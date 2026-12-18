@@ -178,7 +178,13 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     }
     if let Some(dbg) = &d.debug {
         let esc = |s: &str| escape_bytes(s.as_bytes());
-        writeln!(out, "debug {} {} {}", esc(&dbg.producer), esc(&dbg.name), esc(&dbg.comp_dir))?;
+        write!(out, "debug {} {} {}", esc(&dbg.producer), esc(&dbg.name), esc(&dbg.comp_dir))?;
+        match dbg.level {
+            crate::DebugLevel::Full => {}
+            crate::DebugLevel::Limited => write!(out, " limited")?,
+            crate::DebugLevel::LineTablesOnly => write!(out, " line_tables_only")?,
+        }
+        writeln!(out)?;
         for f in &dbg.files {
             writeln!(out, "dfile {}", esc(f))?;
         }

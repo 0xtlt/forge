@@ -16,6 +16,7 @@ fn attach_debug_vars(m: &mut forge_ir::Module, func_name: &str, slots: &[u32]) {
             files: vec!["t.rs".into()],
             funcs: Vec::new(),
             vars: Vec::new(),
+            ..Default::default()
         })
     });
     dbg.funcs.push(DebugFunc {

@@ -562,6 +562,31 @@ impl DataDecl {
     }
 }
 
+/// Debug info verbosity level, mirroring rustc's `-C debuginfo=...`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum DebugLevel {
+    /// Line tables and minimal subprogram DIEs (no linkage name, decl file/line, or variables).
+    LineTablesOnly = 0,
+    /// Subprogram metadata with linkage name and declaration location, without variable DIEs.
+    Limited = 1,
+    /// Full debug info including local variables, parameters, and type DIEs.
+    #[default]
+    Full = 2,
+}
+
+impl DebugLevel {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::LineTablesOnly),
+            1 => Some(Self::Limited),
+            2 => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// Source-level debug information of a module: what the object writer
 /// turns into DWARF line tables, variable DIEs, or CodeView symbols.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -577,6 +602,9 @@ pub struct DebugInfo {
     /// Arguments and local variables, sorted by function.
     #[serde(default)]
     pub vars: Vec<DebugVar>,
+    /// Requested debug info verbosity level.
+    #[serde(default)]
+    pub level: DebugLevel,
 }
 
 impl DebugInfo {
@@ -1250,8 +1278,21 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     for (number, m) in mods.into_iter().enumerate() {
         let Module { mut decls, mut bodies } = m;
         let debug = decls.debug.take();
-        if let (Some(d), None) = (&debug, &out.decls.debug) {
-            out.decls.debug = Some(Box::new(DebugInfo { producer: d.producer.clone(), name: d.name.clone(), comp_dir: d.comp_dir.clone(), ..Default::default() }));
+        if let Some(d) = &debug {
+            match &mut out.decls.debug {
+                None => {
+                    out.decls.debug = Some(Box::new(DebugInfo {
+                        producer: d.producer.clone(),
+                        name: d.name.clone(),
+                        comp_dir: d.comp_dir.clone(),
+                        level: d.level,
+                        ..Default::default()
+                    }));
+                }
+                Some(od) => {
+                    od.level = od.level.max(d.level);
+                }
+            }
         }
         // This module's file numbers in the result (`u32::MAX`: not seen yet).
         let mut file_map: Vec<u32> = vec![u32::MAX; debug.as_ref().map_or(0, |d| d.files.len())];

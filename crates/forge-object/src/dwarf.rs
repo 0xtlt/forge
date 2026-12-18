@@ -1,10 +1,17 @@
-//! DWARF line tables (version 4): `.debug_line`, and a compile unit in
-//! `.debug_info` / `.debug_abbrev` with one subprogram per function (name,
-//! address range, declaration line). With variable debug info (full debug
-//! info at `-Copt-level=0`) subprograms also emit `DW_AT_frame_base`,
-//! `DW_TAG_formal_parameter` and `DW_TAG_variable` children with
-//! `DW_OP_fbreg` locations, plus base and structure type DIEs. Strings are
-//! inline (`DW_FORM_string`), so no `.debug_str` and no relocations into it.
+//! DWARF line tables (version 4): `.debug_line`, a `.debug_str` / `__debug_str`
+//! string table, and a compile unit in `.debug_info` / `.debug_abbrev` with one
+//! subprogram per function. Strings are interned per object and referenced via
+//! `DW_FORM_strp` (relocated against `.debug_str` on ELF so linkers can merge
+//! duplicates across objects via `SHF_MERGE | SHF_STRINGS`, and written as
+//! direct section offsets on Mach-O).
+//!
+//! At `DebugLevel::LineTablesOnly`, subprogram DIEs emit only `DW_AT_low_pc`,
+//! `DW_AT_high_pc`, and `DW_AT_name` (matching LLVM's `-gline-tables-only`
+//! compact layout). At `DebugLevel::Limited` and `DebugLevel::Full`, subprograms
+//! also include `DW_AT_linkage_name`, `DW_AT_decl_file`, and `DW_AT_decl_line`.
+//! With variable debug info (`DebugLevel::Full` at `-Copt-level=0`), subprograms
+//! also emit `DW_AT_frame_base`, `DW_TAG_formal_parameter`, and `DW_TAG_variable`
+//! children with `DW_OP_fbreg` locations, plus base and structure type DIEs.
 //!
 //! On ELF each function is its own line-table sequence (its own section:
 //! the linker is free to move or drop it). On Mach-O, where the functions
@@ -17,7 +24,7 @@
 //! Rows have file, line and column.
 
 use forge_codegen::DebugFrameBase;
-use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, FuncId};
+use forge_ir::{DebugFunc, DebugInfo, DebugLevel, DebugTypeKind, DebugVar, FuncId};
 use object::write::{Object, Relocation, SectionId, SymbolId};
 use object::{Architecture, BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use rustc_hash::FxHashMap;
@@ -113,6 +120,30 @@ fn cstr(out: &mut Vec<u8>, s: &str) {
         out.extend(bytes.iter().copied().filter(|&b| b != 0));
     }
     out.push(0);
+}
+
+/// Per-object `.debug_str` / `__debug_str` string table with deduplication.
+struct StrTable<'a> {
+    data: Vec<u8>,
+    offsets: FxHashMap<&'a str, u32>,
+}
+
+impl<'a> StrTable<'a> {
+    fn with_capacity(bytes: usize, entries: usize) -> Self {
+        let mut offsets = FxHashMap::default();
+        offsets.reserve(entries);
+        Self { data: Vec::with_capacity(bytes), offsets }
+    }
+
+    fn intern(&mut self, s: &'a str) -> Result<u32, ObjectError> {
+        if let Some(&off) = self.offsets.get(s) {
+            return Ok(off);
+        }
+        let off = u32::try_from(self.data.len()).map_err(|_| ObjectError(".debug_str exceeds 4 GiB".into()))?;
+        cstr(&mut self.data, s);
+        self.offsets.insert(s, off);
+        Ok(off)
+    }
 }
 
 fn abs(size: u8) -> RelocationFlags {
@@ -269,10 +300,10 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
 /// them). One range emits `DW_AT_low_pc` + `DW_AT_high_pc`; multiple ranges
 /// (e.g. `__text` + `__text_cold` under PGO) emit `DW_AT_low_pc = 0` +
 /// `DW_AT_ranges` backed by `.debug_ranges` / `__debug_ranges`.
-pub(crate) fn emit(
+pub(crate) fn emit<'a>(
     obj: &mut Object,
-    dbg: &DebugInfo,
-    fns: &[DebugRange],
+    dbg: &'a DebugInfo,
+    fns: &[DebugRange<'a>],
     cu_ranges: &[(SymbolId, i64, u64)],
 ) -> Result<(), ObjectError> {
     if fns.is_empty() {
@@ -289,6 +320,14 @@ pub(crate) fn emit(
     let abbrev_sec = section(obj, "abbrev");
     let info_sec = section(obj, "info");
     let line_sec = section(obj, "line");
+    let str_sec = if macho {
+        obj.add_section(b"__DWARF".to_vec(), b"__debug_str".to_vec(), SectionKind::DebugString)
+    } else {
+        // `object` 0.37 sets `SHF_MERGE | SHF_STRINGS` on both `DebugString`
+        // and `OtherString`, but only sets `sh_entsize = 1` on `OtherString`,
+        // which ELF linkers require to merge strings across objects.
+        obj.add_section(Vec::new(), b".debug_str".to_vec(), SectionKind::OtherString)
+    };
     // The functions of one text section share line sequences.
     let shared = cu_ranges.iter().filter(|&&(_, _, size)| size > 0).count() == 1;
     // No ranges given (ELF, a section per function): the unit covers its
@@ -308,15 +347,18 @@ pub(crate) fn emit(
     let ranges_sec = use_range_list.then(|| section(obj, "ranges"));
     let err = |e: object::write::Error| ObjectError(e.to_string());
 
+    let line_tables_only = dbg.level == DebugLevel::LineTablesOnly;
+    let has_vars = dbg.level == DebugLevel::Full && !dbg.vars.is_empty();
+
     // ---- .debug_abbrev
     #[rustfmt::skip]
     let mut abbrev: Vec<u8> = vec![
         // 1: DW_TAG_compile_unit, has children
         1, 0x11, 1,
-        0x25, 0x08, // producer, string
+        0x25, 0x0e, // producer, strp
         0x13, 0x05, // language, data2
-        0x03, 0x08, // name, string
-        0x1b, 0x08, // comp_dir, string
+        0x03, 0x0e, // name, strp
+        0x1b, 0x0e, // comp_dir, strp
         0x10, 0x17, // stmt_list, sec_offset
     ];
     if single_range.is_some() {
@@ -324,20 +366,31 @@ pub(crate) fn emit(
     } else if use_range_list {
         abbrev.extend_from_slice(&[0x11, 0x01, 0x55, 0x17]); // low_pc, addr (0); ranges, sec_offset
     }
-    let has_vars = !dbg.vars.is_empty();
-    #[rustfmt::skip]
-    abbrev.extend_from_slice(&[
-        0, 0,
-        // 2: DW_TAG_subprogram, no children
-        2, 0x2e, 0,
-        0x11, 0x01, // low_pc, addr
-        0x12, 0x06, // high_pc, data4 (size)
-        0x03, 0x08, // name, string
-        0x6e, 0x08, // linkage_name, string
-        0x3a, 0x0f, // decl_file, udata
-        0x3b, 0x0f, // decl_line, udata
-        0, 0,
-    ]);
+    abbrev.extend_from_slice(&[0, 0]);
+    if line_tables_only {
+        #[rustfmt::skip]
+        abbrev.extend_from_slice(&[
+            // 2: DW_TAG_subprogram, no children (compact line-tables-only)
+            2, 0x2e, 0,
+            0x11, 0x01, // low_pc, addr
+            0x12, 0x06, // high_pc, data4 (size)
+            0x03, 0x0e, // name, strp
+            0, 0,
+        ]);
+    } else {
+        #[rustfmt::skip]
+        abbrev.extend_from_slice(&[
+            // 2: DW_TAG_subprogram, no children
+            2, 0x2e, 0,
+            0x11, 0x01, // low_pc, addr
+            0x12, 0x06, // high_pc, data4 (size)
+            0x03, 0x0e, // name, strp
+            0x6e, 0x0e, // linkage_name, strp
+            0x3a, 0x0f, // decl_file, udata
+            0x3b, 0x0f, // decl_line, udata
+            0, 0,
+        ]);
+    }
     if has_vars {
         #[rustfmt::skip]
         abbrev.extend_from_slice(&[
@@ -345,15 +398,15 @@ pub(crate) fn emit(
             3, 0x2e, 1,
             0x11, 0x01, // low_pc, addr
             0x12, 0x06, // high_pc, data4 (size)
-            0x03, 0x08, // name, string
-            0x6e, 0x08, // linkage_name, string
+            0x03, 0x0e, // name, strp
+            0x6e, 0x0e, // linkage_name, strp
             0x3a, 0x0f, // decl_file, udata
             0x3b, 0x0f, // decl_line, udata
             0x40, 0x18, // frame_base, exprloc
             0, 0,
             // 4: DW_TAG_formal_parameter
             4, 0x05, 0,
-            0x03, 0x08, // name, string
+            0x03, 0x0e, // name, strp
             0x49, 0x13, // type, ref4
             0x02, 0x18, // location, exprloc
             0x3a, 0x0f, // decl_file, udata
@@ -361,7 +414,7 @@ pub(crate) fn emit(
             0, 0,
             // 5: DW_TAG_variable
             5, 0x34, 0,
-            0x03, 0x08, // name, string
+            0x03, 0x0e, // name, strp
             0x49, 0x13, // type, ref4
             0x02, 0x18, // location, exprloc
             0x3a, 0x0f, // decl_file, udata
@@ -369,13 +422,13 @@ pub(crate) fn emit(
             0, 0,
             // 6: DW_TAG_base_type
             6, 0x24, 0,
-            0x03, 0x08, // name, string
+            0x03, 0x0e, // name, strp
             0x0b, 0x0f, // byte_size, udata
             0x3e, 0x0b, // encoding, data1
             0, 0,
             // 7: DW_TAG_structure_type (composite / unit)
             7, 0x13, 0,
-            0x03, 0x08, // name, string
+            0x03, 0x0e, // name, strp
             0x0b, 0x0f, // byte_size, udata
             0, 0,
         ]);
@@ -428,12 +481,12 @@ pub(crate) fn emit(
         }
     }
 
-    // ---- .debug_info
+    // ---- .debug_info + .debug_str
     // Group debug variables by function once in O(V) and deduplicate type DIEs
     // with a hash map so emission stays strictly O(F + V).
     let mut vars_by_func: FxHashMap<FuncId, Vec<&DebugVar>> = FxHashMap::default();
-    let mut type_keys: Vec<(&str, u32, DebugTypeKind)> = Vec::new();
-    let mut type_index: FxHashMap<(&str, u32, DebugTypeKind), usize> = FxHashMap::default();
+    let mut type_keys: Vec<(&'a str, u32, DebugTypeKind)> = Vec::new();
+    let mut type_index: FxHashMap<(&'a str, u32, DebugTypeKind), usize> = FxHashMap::default();
     if has_vars {
         vars_by_func.reserve(fns.len().min(dbg.vars.len()));
         for v in &dbg.vars {
@@ -446,13 +499,34 @@ pub(crate) fn emit(
             });
         }
     }
-    let info_cap = 128
-        + dbg.producer.len()
-        + dbg.name.len()
-        + dbg.comp_dir.len()
-        + fns.iter().map(|r| 28 + r.func.name.len() + r.func.linkage_name.len()).sum::<usize>()
-        + type_keys.iter().map(|t| t.0.len() + 8).sum::<usize>()
-        + dbg.vars.iter().map(|v| 24 + v.name.len()).sum::<usize>();
+    let str_entries_est = 3 + fns.len() * if line_tables_only { 1 } else { 2 } + type_keys.len();
+    let mut strtab = StrTable::with_capacity(
+        dbg.producer.len() + dbg.name.len() + dbg.comp_dir.len() + fns.len() * 32 + 64,
+        str_entries_est,
+    );
+    let mut strp_relocs: Vec<(u64, u32)> = if macho {
+        Vec::new()
+    } else {
+        Vec::with_capacity(str_entries_est + if has_vars { dbg.vars.len() } else { 0 })
+    };
+    let emit_strp = |info: &mut Vec<u8>,
+                     strtab: &mut StrTable<'a>,
+                     strp_relocs: &mut Vec<(u64, u32)>,
+                     s: &'a str|
+     -> Result<(), ObjectError> {
+        let off = strtab.intern(s)?;
+        if macho {
+            info.extend_from_slice(&off.to_le_bytes());
+        } else {
+            strp_relocs.push((info.len() as u64, off));
+            info.extend_from_slice(&[0; 4]);
+        }
+        Ok(())
+    };
+    let info_cap = 64
+        + fns.len() * if line_tables_only { 17 } else { 28 }
+        + type_keys.len() * 10
+        + if has_vars { dbg.vars.len() * 20 } else { 0 };
     let mut info = Vec::with_capacity(info_cap);
     info.extend_from_slice(&[0; 4]); // unit_length
     info.extend_from_slice(&4u16.to_le_bytes());
@@ -460,10 +534,10 @@ pub(crate) fn emit(
     info.extend_from_slice(&[0; 4]); // abbrev offset
     info.push(8); // address size
     info.push(1);
-    cstr(&mut info, &dbg.producer);
+    emit_strp(&mut info, &mut strtab, &mut strp_relocs, &dbg.producer)?;
     info.extend_from_slice(&0x1cu16.to_le_bytes()); // DW_LANG_Rust
-    cstr(&mut info, &dbg.name);
-    cstr(&mut info, &dbg.comp_dir);
+    emit_strp(&mut info, &mut strtab, &mut strp_relocs, &dbg.name)?;
+    emit_strp(&mut info, &mut strtab, &mut strp_relocs, &dbg.comp_dir)?;
     let stmt_at = info.len() as u64;
     info.extend_from_slice(&[0; 4]);
     let mut info_relocs = Vec::with_capacity(fns.len() + 1);
@@ -484,12 +558,12 @@ pub(crate) fn emit(
         type_at.push(info.len() as u32);
         if let Some(encoding) = dwarf_base_encoding(kind) {
             info.push(6); // DW_TAG_base_type
-            cstr(&mut info, name);
+            emit_strp(&mut info, &mut strtab, &mut strp_relocs, name)?;
             uleb(&mut info, u64::from(size));
             info.push(encoding);
         } else {
             info.push(7); // DW_TAG_structure_type
-            cstr(&mut info, name);
+            emit_strp(&mut info, &mut strtab, &mut strp_relocs, name)?;
             uleb(&mut info, u64::from(size));
         }
     }
@@ -498,7 +572,9 @@ pub(crate) fn emit(
     let mut expr: Vec<u8> = Vec::with_capacity(16);
     for r in fns {
         resolved.clear();
-        if let Some(vars) = vars_by_func.get(&r.func.func) {
+        if has_vars
+            && let Some(vars) = vars_by_func.get(&r.func.func)
+        {
             for &v in vars {
                 if let Some(slot) = v.slot
                     && let Some(base_off) = lookup_slot(r.slots, slot)
@@ -513,16 +589,18 @@ pub(crate) fn emit(
         info_relocs.push((info.len() as u64, r.sym, r.addend));
         info.extend_from_slice(&[0; 8]);
         info.extend_from_slice(&(r.size as u32).to_le_bytes());
-        cstr(&mut info, &r.func.name);
-        cstr(&mut info, crate::parse_symbol_name(&r.func.linkage_name).0);
-        // (0: no file, for an index that is none of the unit's files.)
-        uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
-        uleb(&mut info, r.func.line as u64);
+        emit_strp(&mut info, &mut strtab, &mut strp_relocs, &r.func.name)?;
+        if !line_tables_only {
+            emit_strp(&mut info, &mut strtab, &mut strp_relocs, crate::parse_symbol_name(&r.func.linkage_name).0)?;
+            // (0: no file, for an index that is none of the unit's files.)
+            uleb(&mut info, if (r.func.file as usize) < dbg.files.len() { r.func.file as u64 + 1 } else { 0 });
+            uleb(&mut info, r.func.line as u64);
+        }
         if has_children {
             info.extend_from_slice(&[1, frame_base_op(arch, r.frame_base)]);
             for &(v, fb_off) in &resolved {
                 info.push(if v.arg { 4 } else { 5 });
-                cstr(&mut info, &v.name);
+                emit_strp(&mut info, &mut strtab, &mut strp_relocs, &v.name)?;
                 let tidx = type_index[&(v.type_name.as_str(), v.type_size, v.type_kind)];
                 info.extend_from_slice(&type_at[tidx].to_le_bytes());
                 expr.clear();
@@ -539,20 +617,29 @@ pub(crate) fn emit(
     info.push(0); // end of the unit's children
     let len = (info.len() - 4) as u32;
     info[0..4].copy_from_slice(&len.to_le_bytes());
+    obj.append_section_data(str_sec, &strtab.data, 1);
     obj.append_section_data(info_sec, &info, 1);
     for (at, sym, addend) in info_relocs {
         obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
     }
     if !macho {
         // Section offsets are relocated on ELF (the linker
-        // concatenates the sections); Mach-O keeps them as written.
+        // concatenates or merges the sections); Mach-O keeps them as written.
         let a = obj.section_symbol(abbrev_sec);
         let l = obj.section_symbol(line_sec);
+        let s = obj.section_symbol(str_sec);
         obj.add_relocation(info_sec, Relocation { offset: abbrev_at, symbol: a, addend: 0, flags: abs(32) }).map_err(err)?;
         obj.add_relocation(info_sec, Relocation { offset: stmt_at, symbol: l, addend: 0, flags: abs(32) }).map_err(err)?;
         if let (Some(at), Some(rsec)) = (ranges_at, ranges_sec) {
             let r = obj.section_symbol(rsec);
             obj.add_relocation(info_sec, Relocation { offset: at, symbol: r, addend: 0, flags: abs(32) }).map_err(err)?;
+        }
+        for (at, str_off) in strp_relocs {
+            obj.add_relocation(
+                info_sec,
+                Relocation { offset: at, symbol: s, addend: i64::from(str_off), flags: abs(32) },
+            )
+            .map_err(err)?;
         }
     }
     Ok(())
@@ -834,7 +921,7 @@ mod tests {
             let funcs: Vec<_> = (0..sizes.len())
                 .map(|k| DebugFunc { func: forge_ir::FuncId::new(k), name: format!("f{k}"), linkage_name: format!("f{k}"), file: 0, line: 3 })
                 .collect();
-            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone(), vars: Vec::new() };
+            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone(), vars: Vec::new(), ..Default::default() };
             let fns: Vec<_> = sizes
                 .iter()
                 .zip(&funcs)
@@ -863,7 +950,7 @@ mod tests {
 
     #[test]
     fn subprograms_emit_scalar_composite_and_frame_base_variants() {
-        use object::{Object as _, ObjectSection as _};
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
         for (arch, sp_op) in [(Architecture::X86_64, 0x57u8), (Architecture::Aarch64, 0x6fu8)] {
             let mut obj = Object::new(BinaryFormat::Elf, arch, object::Endianness::Little);
@@ -907,6 +994,7 @@ mod tests {
                         offset: 0,
                     },
                 ],
+                level: DebugLevel::Full,
             };
             let fns = [
                 DebugRange { sym: s0, addend: 0, size: 8, func: &dbg.funcs[0], rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[(0, -24)] },
@@ -915,23 +1003,230 @@ mod tests {
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
             let bytes = obj.write().unwrap();
             let file = object::File::parse(&*bytes).unwrap();
-            let info = file.section_by_name(".debug_info").unwrap().data().unwrap();
+            let info_sec = file.section_by_name(".debug_info").unwrap();
+            let info = info_sec.data().unwrap();
+            let strtab = file.section_by_name(".debug_str").unwrap().data().unwrap();
+            let cstr_at = |off: usize| -> &str {
+                let end = strtab[off..].iter().position(|&b| b == 0).unwrap();
+                std::str::from_utf8(&strtab[off..off + end]).unwrap()
+            };
+            // Map each DW_FORM_strp relocation offset in `.debug_info` to its resolved string.
+            let mut strp_at: FxHashMap<usize, &str> = FxHashMap::default();
+            for (rel_off, rel) in info_sec.relocations() {
+                if rel.size() == 32
+                    && let object::RelocationTarget::Symbol(sym_idx) = rel.target()
+                    && let Ok(sym) = file.symbol_by_index(sym_idx)
+                    && sym.section_index() == Some(file.section_by_name(".debug_str").unwrap().index())
+                {
+                    strp_at.insert(rel_off as usize, cstr_at(rel.addend() as usize));
+                }
+            }
+            let find_die_by_strp = |want: &str| -> usize {
+                *strp_at.iter().find(|&(_, &s)| s == want).unwrap_or_else(|| panic!("missing strp `{want}`")).0
+            };
             // Base type (abbrev 6) for u32 and structure type (abbrev 7) for m::Pair.
-            let u32_at = info.windows(4).position(|w| w == b"u32\0").unwrap();
+            let u32_at = find_die_by_strp("u32");
             assert_eq!(info[u32_at - 1], 6, "u32 must be DW_TAG_base_type");
-            let pair_at = info.windows(8).position(|w| w == b"m::Pair\0").unwrap();
+            let pair_at = find_die_by_strp("m::Pair");
             assert_eq!(info[pair_at - 1], 7, "composite must be DW_TAG_structure_type");
-            // Parameter "n" (abbrev 4) with DW_OP_fbreg(-24 = 0x68).
-            let n_at = info.windows(2).position(|w| w == b"n\0").unwrap();
+            // Parameter "n" (abbrev 4): 4-byte strp + 4-byte ref4 + DW_OP_fbreg(-24 = 0x68).
+            let n_at = find_die_by_strp("n");
             assert_eq!(info[n_at - 1], 4, "arg must use DW_TAG_formal_parameter");
-            assert_eq!(info[n_at + 2 + 4..n_at + 2 + 7], [2, 0x91, 0x68]);
-            // Local "pair" (abbrev 5) with DW_OP_fbreg(+16 = 0x10).
-            let p_at = info.windows(5).position(|w| w == b"pair\0").unwrap();
+            assert_eq!(info[n_at + 4 + 4..n_at + 4 + 7], [2, 0x91, 0x68]);
+            // Local "pair" (abbrev 5): 4-byte strp + 4-byte ref4 + DW_OP_fbreg(+16 = 0x10).
+            let p_at = find_die_by_strp("pair");
             assert_eq!(info[p_at - 1], 5, "local must use DW_TAG_variable");
-            assert_eq!(info[p_at + 5 + 4..p_at + 5 + 7], [2, 0x91, 0x10]);
+            assert_eq!(info[p_at + 4 + 4..p_at + 4 + 7], [2, 0x91, 0x10]);
             // Both DW_OP_call_frame_cfa (0x9c) and target SP register frame_base are present.
             assert!(info.windows(2).any(|w| w == [1, 0x9c]), "missing DW_OP_call_frame_cfa");
             assert!(info.windows(2).any(|w| w == [1, sp_op]), "missing SP DW_AT_frame_base");
+        }
+    }
+
+    #[test]
+    fn debug_str_flags_dedup_and_level_layouts() {
+        use object::elf::{SHF_MERGE, SHF_STRINGS};
+        use object::read::elf::SectionHeader as _;
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionFlags};
+
+        let dwarfdump = ["llvm-dwarfdump", "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/llvm-dwarfdump", "dwarfdump"]
+            .into_iter()
+            .find(|bin| std::process::Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success()));
+
+        let build = |fmt: BinaryFormat, arch: Architecture, level: DebugLevel| -> Vec<u8> {
+            let mut obj = Object::new(fmt, arch, object::Endianness::Little);
+            let mut funcs = Vec::new();
+            let mut vars = Vec::new();
+            let shared_name = "core::ops::function::FnOnce::call_once";
+            for i in 0..16 {
+                let fid = FuncId::new(i);
+                let name = if i % 2 == 0 { shared_name.to_string() } else { format!("my_crate::module::func_{i}") };
+                let linkage_name = format!("_RNvCs1234_8my_crate6module6func_{i}");
+                funcs.push(DebugFunc { func: fid, name, linkage_name, file: 0, line: 10 + i as u32 });
+                vars.push(DebugVar {
+                    func: fid,
+                    name: "shared_arg".into(),
+                    type_name: "u64".into(),
+                    type_size: 8,
+                    type_kind: DebugTypeKind::Unsigned,
+                    file: 0,
+                    line: 10 + i as u32,
+                    arg: true,
+                    slot: Some(0),
+                    offset: 0,
+                });
+            }
+            let dbg = DebugInfo {
+                producer: "forge (rustc_codegen_forge)".into(),
+                name: "my_crate".into(),
+                comp_dir: "/workspace/project".into(),
+                files: vec!["src/lib.rs".into()],
+                funcs,
+                vars,
+                level,
+            };
+            let slots = [(0u32, -16i64)];
+            let (ranges, cu_ranges): (Vec<DebugRange<'_>>, Vec<(SymbolId, i64, u64)>) = if fmt == BinaryFormat::MachO {
+                let text = obj.add_section(b"__TEXT".to_vec(), b"__text".to_vec(), SectionKind::Text);
+                let code = vec![0x90u8; dbg.funcs.len() * 16];
+                obj.append_section_data(text, &code, 16);
+                let sym = obj.section_symbol(text);
+                let r = dbg
+                    .funcs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, func)| DebugRange {
+                        sym,
+                        addend: (i * 16) as i64,
+                        size: 16,
+                        func,
+                        rows: &[],
+                        frame_base: DebugFrameBase::Cfa,
+                        slots: &slots,
+                    })
+                    .collect();
+                (r, vec![(sym, 0, code.len() as u64)])
+            } else {
+                let r = dbg
+                    .funcs
+                    .iter()
+                    .map(|func| {
+                        let sec = obj.add_section(Vec::new(), format!(".text.{}", func.linkage_name).into_bytes(), SectionKind::Text);
+                        obj.append_section_data(sec, &[0xc3; 16], 16);
+                        DebugRange {
+                            sym: obj.section_symbol(sec),
+                            addend: 0,
+                            size: 16,
+                            func,
+                            rows: &[],
+                            frame_base: DebugFrameBase::Cfa,
+                            slots: &slots,
+                        }
+                    })
+                    .collect();
+                (r, Vec::new())
+            };
+            emit(&mut obj, &dbg, &ranges, &cu_ranges).unwrap();
+            obj.write().unwrap()
+        };
+
+        for (fmt, arch) in [
+            (BinaryFormat::Elf, Architecture::X86_64),
+            (BinaryFormat::Elf, Architecture::Aarch64),
+            (BinaryFormat::MachO, Architecture::X86_64),
+            (BinaryFormat::MachO, Architecture::Aarch64),
+        ] {
+            let lt_bytes = build(fmt, arch, DebugLevel::LineTablesOnly);
+            let lim_bytes = build(fmt, arch, DebugLevel::Limited);
+            let full_bytes = build(fmt, arch, DebugLevel::Full);
+
+            let parse = |bytes: &[u8]| {
+                let file = object::File::parse(bytes).unwrap();
+                let name = |s: &str| if fmt == BinaryFormat::MachO { format!("__debug_{s}") } else { format!(".debug_{s}") };
+                let abbrev = file.section_by_name(&name("abbrev")).unwrap().data().unwrap().to_vec();
+                let info = file.section_by_name(&name("info")).unwrap().data().unwrap().to_vec();
+                let str_sec = file.section_by_name(&name("str")).unwrap();
+                let strtab = str_sec.data().unwrap().to_vec();
+                let flags = str_sec.flags();
+                (abbrev, info, strtab, flags)
+            };
+
+            let (lt_abbrev, lt_info, lt_str, lt_flags) = parse(&lt_bytes);
+            let (lim_abbrev, lim_info, lim_str, _) = parse(&lim_bytes);
+            let (full_abbrev, full_info, full_str, _) = parse(&full_bytes);
+
+            // ELF `.debug_str` must carry `SHF_MERGE | SHF_STRINGS` and `sh_entsize == 1`.
+            if fmt == BinaryFormat::Elf {
+                let want = u64::from(SHF_MERGE | SHF_STRINGS);
+                assert_eq!(lt_flags, SectionFlags::Elf { sh_flags: want }, "{arch:?}: wrong .debug_str flags");
+                let elf = object::read::elf::ElfFile64::<object::Endianness>::parse(&*lt_bytes).unwrap();
+                let shdr = elf.section_by_name(".debug_str").unwrap().elf_section_header();
+                assert_eq!(shdr.sh_entsize(elf.endian()), 1, "{arch:?}: .debug_str sh_entsize must be 1 for linker merging");
+                // Verify `.debug_info` relocations into `.debug_str` use 32-bit absolute relocs and zero placeholders.
+                let info_sec = elf.section_by_name(".debug_info").unwrap();
+                let str_idx = elf.section_by_name(".debug_str").unwrap().index();
+                let str_relocs: Vec<_> = info_sec
+                    .relocations()
+                    .filter(|(_, r)| {
+                        matches!(r.target(), object::RelocationTarget::Symbol(si)
+                            if elf.symbol_by_index(si).is_ok_and(|s| s.section_index() == Some(str_idx)))
+                    })
+                    .collect();
+                // 3 CU strings + 16 subprogram DW_AT_name strings = 19 relocations at LineTablesOnly.
+                assert_eq!(str_relocs.len(), 19, "{arch:?}: expected 19 strp relocs at LineTablesOnly");
+                for (off, rel) in str_relocs {
+                    assert_eq!(rel.size(), 32);
+                    assert_eq!(rel.kind(), RelocationKind::Absolute);
+                    let o = off as usize;
+                    assert_eq!(&lt_info[o..o + 4], &[0, 0, 0, 0], "RELA placeholder must be 0");
+                    assert!((rel.addend() as usize) < lt_str.len());
+                }
+            }
+
+            // Repeated function/variable names deduplicate to a single copy in `.debug_str`.
+            let needle = b"core::ops::function::FnOnce::call_once\0";
+            assert_eq!(lt_str.windows(needle.len()).filter(|w| *w == needle).count(), 1);
+            assert_eq!(full_str.windows(needle.len()).filter(|w| *w == needle).count(), 1);
+            assert_eq!(full_str.windows(b"shared_arg\0".len()).filter(|w| *w == b"shared_arg\0").count(), 1);
+
+            // LineTablesOnly drops DW_AT_linkage_name (0x6e), DW_AT_decl_file (0x3a), DW_AT_decl_line (0x3b), and vars.
+            assert!(!lt_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "LineTablesOnly must omit DW_AT_linkage_name");
+            assert!(!lt_abbrev.windows(2).any(|w| w == [0x3a, 0x0f]), "LineTablesOnly must omit DW_AT_decl_file");
+            assert!(!lt_abbrev.windows(2).any(|w| w == [0x3b, 0x0f]), "LineTablesOnly must omit DW_AT_decl_line");
+            assert!(!lt_str.windows(b"_RNvCs1234_".len()).any(|w| w == b"_RNvCs1234_"), "LineTablesOnly must not intern linkage_name");
+            assert!(!lt_str.windows(b"shared_arg\0".len()).any(|w| w == b"shared_arg\0"), "LineTablesOnly must not intern vars");
+
+            // Limited keeps DW_AT_linkage_name + decl_file/line via strp, but omits vars.
+            assert!(lim_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "Limited must keep DW_AT_linkage_name");
+            assert!(lim_abbrev.windows(2).any(|w| w == [0x3a, 0x0f]), "Limited must keep DW_AT_decl_file");
+            assert!(lim_abbrev.windows(2).any(|w| w == [0x3b, 0x0f]), "Limited must keep DW_AT_decl_line");
+            assert!(!lim_abbrev.windows(3).any(|w| w == [4, 0x05, 0]), "Limited must omit DW_TAG_formal_parameter");
+            assert!(lim_str.windows(b"_RNvCs1234_".len()).any(|w| w == b"_RNvCs1234_"));
+
+            // Full keeps linkage_name + variables + types.
+            assert!(full_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]));
+            assert!(full_abbrev.windows(3).any(|w| w == [4, 0x05, 0]));
+
+            // LineTablesOnly `.debug_info` + `.debug_str` is substantially smaller than Limited/Full.
+            assert!(lt_info.len() < lim_info.len(), "lt_info={} lim_info={}", lt_info.len(), lim_info.len());
+            assert!(lt_info.len() + lt_str.len() < lim_info.len() + lim_str.len());
+            assert!(lim_info.len() < full_info.len());
+
+            // Verify with llvm-dwarfdump / dwarfdump when available.
+            if let Some(bin) = dwarfdump {
+                for (tag, bytes) in [("lt", &lt_bytes), ("lim", &lim_bytes), ("full", &full_bytes)] {
+                    let p = std::env::temp_dir().join(format!("forge_dwarf_strp_{fmt:?}_{arch:?}_{tag}_{}.o", std::process::id()));
+                    std::fs::write(&p, bytes).unwrap();
+                    let out = std::process::Command::new(bin).args(["--verify"]).arg(&p).output().unwrap();
+                    let _ = std::fs::remove_file(&p);
+                    assert!(
+                        out.status.success(),
+                        "{bin} --verify failed for {fmt:?}/{arch:?}/{tag}:\n{}\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }
         }
     }
 
@@ -969,6 +1264,7 @@ mod tests {
             files: vec!["a.rs".into()],
             funcs,
             vars,
+            ..Default::default()
         };
         let slots: Vec<(u32, i64)> = (0..NV as u32).map(|j| (j, -16 - 8 * i64::from(j))).collect();
         let ranges: Vec<DebugRange<'_>> = dbg

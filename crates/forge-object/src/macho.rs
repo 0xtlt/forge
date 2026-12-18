@@ -1815,6 +1815,7 @@ data @u local rodata align 1 = "de"
                 forge_ir::DebugFunc { func: cold, name: "cold_fn".into(), linkage_name: "cold_fn".into(), file: 0, line: 20 },
             ],
             vars: Vec::new(),
+            ..Default::default()
         }));
         let hot_cf = CompiledFunction {
             code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),

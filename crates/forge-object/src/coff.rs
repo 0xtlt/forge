@@ -2024,6 +2024,7 @@ block0(v0: i64):
             // `u` has no debug info; `w` is a second copy of a name.
             funcs: vec![dbg(f, "t::f"), dbg(g, "t::g<u8>"), dbg(w, "t::f")],
             vars: Vec::new(),
+            ..Default::default()
         }));
         let body = |n, lines| CompiledFunction { code: vec![0x90; n], lines, unwind: UnwindInfo::None, ..Default::default() };
         // `f`: line 1, then line 3 of the other file from offset 2.
@@ -2159,6 +2160,7 @@ block0(v0: i64):
             files: Vec::new(),
             funcs: Vec::new(),
             vars: Vec::new(),
+            ..Default::default()
         }));
         let funcs = [(f, CompiledFunction { code: vec![0xc3], unwind: UnwindInfo::None, ..Default::default() })];
         for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
@@ -2198,6 +2200,7 @@ block0(v0: i64):
             files: vec!["src/long.rs".into()],
             funcs: vec![dbg(f1, name1), dbg(f2, name2), dbg(f3, name3)],
             vars: Vec::new(),
+            ..Default::default()
         }));
         let body = || CompiledFunction { code: vec![0x90; 8], unwind: UnwindInfo::None, ..Default::default() };
         let funcs = [(f1, body()), (f2, body()), (f3, body())];
@@ -3096,6 +3099,7 @@ block0(v0: i64):
                         type_kind: DebugTypeKind::Composite, file: 0, line: 21, arg: false, slot: Some(0), offset: 8,
                     },
                 ],
+                ..Default::default()
             }));
             let cf_fp = CompiledFunction {
                 code: vec![0x90; 32],
@@ -3258,6 +3262,7 @@ block0(v0: i64):
                 slot: Some(0),
                 offset: 0,
             }],
+            ..Default::default()
         }));
         // 48-byte parent body + 16-byte 0xCC padding + 48-byte cleanup funclet = 112 bytes total.
         let cf = CompiledFunction {
