@@ -1082,10 +1082,10 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             let dup_canon = canon_blocks.get(&dup).map(Vec::as_slice);
             let dup_block = |k: usize| dup_canon.map_or(Block::new(k), |c| c[k]);
             let dup_body = m.body(dup).unwrap();
-            // Do not let a size-optimized duplicate (e.g. a cold `-Oz` copy)
+            // Do not let a size-optimized or capped duplicate (e.g. a cold `-Oz` copy)
             // downgrade a speed-optimized peer before `pgo_split` / codegen.
-            if !pre_late && dup_body.opt_size < rep_body.opt_size {
-                rep_body.opt_size = dup_body.opt_size;
+            if !pre_late {
+                (rep_body.opt_cap, rep_body.opt_size) = crate::util::combine_opt_meta([&rep_body, dup_body]);
             }
             for k in 0..nb {
                 let c = dup_body.blocks[dup_block(k).index()].cold;
@@ -1507,6 +1507,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         let rep = skels[group_si[0]].0;
         let rep_sk = &skels[group_si[0]].1;
         let mut body = m.body(rep).unwrap().clone();
+        (body.opt_cap, body.opt_size) = crate::util::combine_opt_meta(group_si.iter().filter_map(|&si| m.body(skels[si].0)));
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
@@ -1585,6 +1586,10 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
             let d = m.decls.func(id);
             let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
             (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
+            if let Some(old) = m.body(id) {
+                thunk.opt_cap = old.opt_cap;
+                thunk.opt_size = old.opt_size;
+            }
             let b = thunk.append_block();
             let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
             let ptr_ty = thunk.ptr_ty();
@@ -2464,10 +2469,11 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
             }
         }
     }
-    for (id, helper, extra_args, returns, fp16) in deferred_thunks {
+    for (id, helper, extra_args, returns, fp16, opt_meta) in deferred_thunks {
         let d = m.decls.func(id);
         let mut thunk = Function::new_with_ptr(d.name.clone(), d.sig.clone(), m.decls.ptr_32);
         (thunk.aarch64_fp16, thunk.stack_protector) = fp16;
+        (thunk.opt_cap, thunk.opt_size) = opt_meta;
         let b = thunk.append_block();
         let mut vals: Vec<_> = d.sig.params.iter().map(|p| thunk.append_block_param(b, p.ty)).collect();
         for &(a, ty) in &extra_args {
@@ -2488,7 +2494,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
 }
 
 type ParamArgs = SmallVec<[(InstData, Type); MAX_EXTRA]>;
-type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector));
+type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector), (u8, OptSize));
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_parameterized(
@@ -2512,6 +2518,7 @@ fn prepare_parameterized(
         })
         .collect();
     let mut body = m.body(rep).unwrap().clone();
+    (body.opt_cap, body.opt_size) = crate::util::combine_opt_meta(group.iter().filter_map(|&id| m.body(id)));
     // Facts about one member's arguments need not hold for the others'.
     body.ro_args.clear();
     body.noalias_args.clear();
@@ -2559,7 +2566,8 @@ fn prepare_parameterized(
     m.define_func(helper, body);
     for (&id, extra_args) in group.iter().zip(args) {
         if referenced.contains(id.index()) {
-            deferred_thunks.push((id, helper, extra_args.clone(), returns.clone(), fp16));
+            let opt_meta = m.body(id).map_or((0, OptSize::None), |old| (old.opt_cap, old.opt_size));
+            deferred_thunks.push((id, helper, extra_args.clone(), returns.clone(), fp16, opt_meta));
         } else {
             m.bodies[id.index()] = None;
         }
@@ -5738,5 +5746,103 @@ block0(x: i64):
         assert_eq!(cold_helpers, 1, "upgraded representative should still split via pgo_split:\n{m}");
         let c3 = crate::pgo::compute_c3_layout(&m);
         assert!(!c3.is_cold[f_cold_oz.index()]);
+    }
+
+    #[test]
+    fn merged_helpers_and_thunks_preserve_opt_size_and_opt_cap() {
+        // 1. Parameterized merge with escaping vtable entries under size_level = 0
+        //    (mixed-profile Default policy): both `forge.param.*` and member thunks
+        //    keep `opt_cap = 2` and `opt_size = MinSize`.
+        let mut param_ops = String::new();
+        for i in 0..20 {
+            let _ = std::fmt::Write::write_fmt(&mut param_ops, format_args!("  v{} = iadd v{i}, c\n", i + 1));
+        }
+        let mut m_param = forge_ir::parse::parse_module(&format!(
+            r#"
+data @vtable_param local rodata align 8 zero 16 reloc 0 @p_a reloc 8 @p_b
+func @p_a(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  c = iconst.i64 11
+{param_ops}  return v20
+}}
+func @p_b(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  c = iconst.i64 13
+{param_ops}  return v20
+}}
+func @use_param() -> ptr export {{
+block0:
+  p = symbol_addr @vtable_param
+  return p
+}}
+"#
+        ))
+        .unwrap();
+        m_param.decls.whole_program = true;
+        run_sized(&mut m_param, 0);
+        forge_ir::verify::verify_module(&m_param).unwrap();
+        let param_helper = m_param
+            .defined_funcs()
+            .find(|(id, _)| m_param.decls.func(*id).name.starts_with("forge.param."))
+            .map(|(_, f)| (f.opt_cap, f.opt_size))
+            .expect("expected parameterized merge helper");
+        assert_eq!(param_helper, (2, OptSize::MinSize));
+        for name in ["p_a", "p_b"] {
+            let f = m_param.body(m_param.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!((f.opt_cap, f.opt_size), (2, OptSize::MinSize), "param thunk {name} lost opt_size/opt_cap");
+        }
+
+        // 2. Shared-callee merge under size_level = 0 (mixed-profile Default policy):
+        //    both `forge.shared.*` and member thunks keep `opt_cap = 2` and `opt_size = MinSize`.
+        let mut shared_ops = String::new();
+        for i in 0..42 {
+            let _ = std::fmt::Write::write_fmt(&mut shared_ops, format_args!("  v{} = iadd v{i}, k\n", i + 1));
+        }
+        let mut m_shared = forge_ir::parse::parse_module(&format!(
+            r#"
+decl @leaf_a(i64) -> i64 import
+decl @leaf_b(i64) -> i64 import
+func @s_a(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{shared_ops}  r = call @leaf_a(v42)
+  return r
+}}
+func @s_b(i64) -> i64 local {{
+  opt_cap 2
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{shared_ops}  r = call @leaf_b(v42)
+  return r
+}}
+func @driver(i64) -> i64 export {{
+block0(x: i64):
+  a = call @s_a(x)
+  b = call @s_b(a)
+  return b
+}}
+"#
+        ))
+        .unwrap();
+        m_shared.decls.whole_program = true;
+        run_sized(&mut m_shared, 0);
+        forge_ir::verify::verify_module(&m_shared).unwrap();
+        let shared_helper = m_shared
+            .defined_funcs()
+            .find(|(id, _)| m_shared.decls.func(*id).name.starts_with("forge.shared."))
+            .map(|(_, f)| (f.opt_cap, f.opt_size))
+            .expect("expected shared-callee merge helper");
+        assert_eq!(shared_helper, (2, OptSize::MinSize));
+        for name in ["s_a", "s_b"] {
+            let f = m_shared.body(m_shared.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!((f.opt_cap, f.opt_size), (2, OptSize::MinSize), "shared thunk {name} lost opt_size/opt_cap");
+        }
     }
 }
