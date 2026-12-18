@@ -1399,6 +1399,8 @@ pub(crate) struct SealContext<'a> {
     pub rustc_id: &'a str,
     pub backend_id: Option<&'a str>,
     pub eager_note: Option<&'a Path>,
+    /// Encoded `__FORGE_LINKER` value forwarded to the wrapper, if any.
+    pub linker_env: Option<&'a str>,
     pub replay_notes: Vec<String>,
 }
 
@@ -1811,6 +1813,7 @@ fn build_seal(ctx: &SealContext<'_>) -> Result<NoopSeal, String> {
     if let Some(eager) = ctx.eager_note {
         b.record_file_or_absent(eager);
     }
+    record_external_linker_shim(&mut b, ctx.linker_env);
     record_forge_cache_files(&mut b, &forge_home);
 
     // 6. Registry & git sentinels.
@@ -2396,6 +2399,16 @@ fn record_workspace_members(b: &mut SealBuilder, ws_root: &Path, member_manifest
                 member_manifests.push(m);
             }
         }
+    }
+}
+
+fn record_external_linker_shim(b: &mut SealBuilder, linker_env: Option<&str>) {
+    if let Some(crate::wrapper::ForgeLinker::External { shim_dir, .. }) =
+        linker_env.and_then(crate::wrapper::ForgeLinker::parse_env)
+    {
+        // Follow `<shim_dir>/ld` to record the resolved `wild`/`mold` binary identity
+        // so upgrading or removing the external linker invalidates the no-op seal.
+        b.record_required_file(&shim_dir.join("ld"));
     }
 }
 
@@ -4717,5 +4730,40 @@ f = { path = "crates/f" }
         assert!(tee_stderr(&mut r, &mut cap, &mut trunc).is_ok());
         assert!(!trunc);
         assert!(cargo_stderr_is_clean_noop(&cap).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_linker_shim_in_seal_invalidates_on_upgrade_or_removal() {
+        let dir = store::test_dir("noop-seal-linker-shim");
+        let bin = dir.join("wild");
+        let shim_dir = dir.join("shim");
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::write(&bin, b"wild-v1").unwrap();
+        std::os::unix::fs::symlink(&bin, shim_dir.join("ld")).unwrap();
+
+        let run_started = SystemTime::now() + Duration::from_secs(3);
+        let mut b = SealBuilder::new(run_started);
+        let encoded = format!("wild\t{}\tWild 0.4.0", shim_dir.display());
+        record_external_linker_shim(&mut b, Some(&encoded));
+        assert!(b.failed.is_none(), "{:?}", b.failed);
+        let entries: Vec<WatchedEntry> = b
+            .entries
+            .into_iter()
+            .map(|(path, expect)| WatchedEntry { path, expect })
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, shim_dir.join("ld"));
+        assert!(verify_entries(&entries, run_started));
+
+        // Upgrading the target binary behind `<shim_dir>/ld` invalidates the seal.
+        fs::write(&bin, b"wild-v2-upgraded").unwrap();
+        assert!(!verify_entries(&entries, SystemTime::now() + Duration::from_secs(6)));
+
+        // Removing the target binary also invalidates the seal.
+        fs::remove_file(&bin).unwrap();
+        assert!(!verify_entries(&entries, SystemTime::now() + Duration::from_secs(6)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
