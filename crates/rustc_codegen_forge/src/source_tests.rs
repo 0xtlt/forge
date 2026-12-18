@@ -3114,3 +3114,87 @@ pub unsafe extern "C" fn use_getexp(v: __m512) -> __m512 {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Adding a new item in one module of an incremental build must not invalidate
+/// unrelated CGUs (#1459). Reading `collect_and_partition_mono_items` inside
+/// each CGU's `dep_graph.with_task` tied every CGU to the crate-wide partition
+/// hash, forcing 100% of CGUs to re-lower whenever any item was added.
+#[test]
+fn incremental_cgu_reuse_survives_item_adding_edit() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("incr-cgu-reuse");
+    let incr = dir.join("incr");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let src = dir.join("lib.rs");
+
+    let build_source = |with_extra: bool| {
+        let mut s = String::new();
+        for i in 0..16 {
+            s.push_str(&format!(
+                "pub mod m{i} {{\n    #[inline(never)]\n    pub fn f(x: u64) -> u64 {{ x.wrapping_mul({}).wrapping_add({}) }}\n",
+                i + 3,
+                i + 1,
+            ));
+            if with_extra && i == 0 {
+                s.push_str("    #[inline(never)]\n    pub fn extra_item(x: u64) -> u64 { x.wrapping_add(99) }\n");
+            }
+            s.push_str("}\n");
+        }
+        s
+    };
+
+    let compile = || {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "--crate-name=incr_cgu_fixture", "-Cpanic=abort"])
+            .arg("-C")
+            .arg(format!("incremental={}", incr.display()))
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&src)
+            .env("FORGE_TIME", "1")
+            .env_remove("__FORGE_TIME_LOG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "rustc failed:\n{stderr}");
+        stderr
+    };
+
+    let count_lowered = |stderr: &str| {
+        stderr
+            .lines()
+            .filter(|l| l.contains("cgu ") && l.contains(": MIR->IR"))
+            .count()
+    };
+
+    // Cold incremental build: all 16 module CGUs are lowered.
+    std::fs::write(&src, build_source(false)).unwrap();
+    let cold_stderr = compile();
+    let cold_cgus = count_lowered(&cold_stderr);
+    assert!(
+        cold_cgus >= 16,
+        "expected at least 16 CGUs on cold incremental build, got {cold_cgus}:\n{cold_stderr}"
+    );
+
+    // Add a new `pub fn extra_item` in `m0` only and rebuild incrementally.
+    std::fs::write(&src, build_source(true)).unwrap();
+    let add_stderr = compile();
+    let add_cgus = count_lowered(&add_stderr);
+    assert!(
+        (1..=2).contains(&add_cgus),
+        "expected 1..=2 CGUs re-lowered after adding an item to m0, got {add_cgus} (cold had {cold_cgus}):\n{add_stderr}"
+    );
+
+    // Removing `extra_item` from `m0` should likewise keep unrelated CGUs green.
+    std::fs::write(&src, build_source(false)).unwrap();
+    let remove_stderr = compile();
+    let remove_cgus = count_lowered(&remove_stderr);
+    assert!(
+        (1..=2).contains(&remove_cgus),
+        "expected 1..=2 CGUs re-lowered after removing an item from m0, got {remove_cgus} (cold had {cold_cgus}):\n{remove_stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

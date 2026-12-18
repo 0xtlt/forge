@@ -634,7 +634,13 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
         dbg.funcs.sort_by_key(|f| f.func);
         dbg.vars.sort_by_key(|v| v.func);
     }
-    let whole_crate = tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
+    // Under incremental compilation, avoid reading `collect_and_partition_mono_items`
+    // inside a CGU dep-graph task: rustc marks that query `eval_always` with a
+    // crate-wide partition hash, so reading it here would invalidate every CGU
+    // whenever any item is added or removed. Whole-program LTO is already off
+    // for incremental builds.
+    let whole_crate = tcx.sess.opts.incremental.is_none()
+        && tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
     let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
     m.has_global_asm = has_global_asm;
     m.asm = std::mem::take(&mut mcx.asm);
