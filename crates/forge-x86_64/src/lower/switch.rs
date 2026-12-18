@@ -99,6 +99,19 @@ impl ValueSwitch {
         let shared = self.args.iter().filter_map(|a| if let TableArg::Value(v) = a { Some(*v) } else { None });
         std::iter::once(self.sel).chain(default.iter().copied()).chain(shared)
     }
+
+    /// Join-block parameters filled by a lookup table on a narrow integer type
+    /// (`i8` / `i16`). `table_op` may choose a signed load such as `LoadOp::S8L`
+    /// that sign-extends above the parameter's type, so these parameters cannot
+    /// be assumed zero-extended.
+    pub(super) fn narrow_table_join_params<'a>(&'a self, f: &'a Function) -> impl Iterator<Item = Value> + 'a {
+        self.join.into_iter().flat_map(move |join| {
+            f.block_params(join)
+                .iter()
+                .zip(&self.args)
+                .filter_map(|(&par, arg)| matches!(arg, TableArg::Table(ty, ..) if ty.bits() < 32).then_some(par))
+        })
+    }
 }
 
 /// The narrowest load that gives every value of type `ty` (bits above the
