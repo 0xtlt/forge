@@ -155,7 +155,7 @@ fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
 /// What the target makes worthwhile.
 #[derive(Copy, Clone, Default)]
 struct Target {
-    /// AArch64 can sum adjacent byte counts with NEON widening pairwise adds.
+    /// Targeting AArch64 (wide popcount byte counts and complete three-stream byte split/merge).
     aarch64: bool,
     /// Targeting x86-64 (SSE2..SSE4.2 baseline, optionally AVX2).
     x86_64: bool,
@@ -629,6 +629,31 @@ struct Stride2StorePair {
     flags: MemFlags,
 }
 
+/// One unit-stride planar byte stream paired with one physical lane of the
+/// contiguous three-byte stream (offset `k` in `base[3 * i + k]`).
+#[derive(Copy, Clone, Debug)]
+struct TripleSide {
+    addr: Value,
+    offset: i32,
+}
+
+/// A complete, statically disjoint three-stream byte split or merge:
+/// either three contiguous-byte loads feeding three unit-stride stores
+/// (`split`) or three unit-stride loads feeding three contiguous-byte stores
+/// (`!split`). Every full vector iteration covers `VF = 16` scalar iterations:
+/// 48 contiguous triple-stream bytes and 16 bytes of each planar stream.
+#[derive(Clone, Debug)]
+struct TriplePlan {
+    split: bool,
+    /// Address and field offset of physical byte 0 of the contiguous stream.
+    triple_addr: Value,
+    triple_offset: i32,
+    /// The planar stream paired with physical triple byte `k` (0, 1, 2).
+    planar: [TripleSide; 3],
+    /// Common flags of all six accesses (notrap, nonvolatile, non-atomic).
+    flags: MemFlags,
+}
+
 struct Plan {
     h: Block,
     /// Outside edges entering the header.
@@ -664,6 +689,8 @@ struct Plan {
     stride2_store_pairs: Vec<Stride2StorePair>,
     /// Maps each stride-2 store instruction to `(pair_idx, is_odd)`.
     stride2_store_map: FxHashMap<Inst, (usize, bool)>,
+    /// Complete three-stream byte split/merge, when this is one.
+    triple: Option<TriplePlan>,
     /// Side exits the vector iterations must not take.
     guards: Vec<SideGuard>,
     /// Present iff `group > 1`.
@@ -1905,6 +1932,177 @@ pub(crate) fn const_addr_diff(
     terms.is_empty().then_some(diff)
 }
 
+/// Recognizes and validates a complete AArch64 three-stream byte split/merge
+/// loop. All six accesses must be plain `i8` `notrap` loads/stores with the
+/// same flags, the triple side must be contiguous at byte offsets 0, 1, 2,
+/// the planar side must be unit-stride, every loaded byte must feed exactly
+/// one store, and every store/access pair must be statically disjoint.
+#[allow(clippy::too_many_arguments)]
+fn match_triple(
+    f: &Function,
+    cfg: &Cfg,
+    h: Block,
+    params: &[ParamKind],
+    iv: usize,
+    body: &[Inst],
+    uses: &FxHashMap<Value, u32>,
+    an: &mut Analyzer,
+) -> Option<TriplePlan> {
+    if f.ptr_32 || !matches!(params.get(iv), Some(&ParamKind::Ind { step: 1 })) {
+        return None;
+    }
+    // Only the canonical induction may change; no carried reductions.
+    if params.iter().enumerate().any(|(k, p)| k != iv && !matches!(p, ParamKind::Same)) {
+        return None;
+    }
+
+    #[derive(Clone)]
+    struct Access {
+        inst: Inst,
+        load: bool,
+        addr: Value,
+        offset: i32,
+        flags: MemFlags,
+        value: Value,
+    }
+    let mut accesses: SmallVec<[Access; 8]> = SmallVec::new();
+    for &i in body {
+        match *f.inst(i) {
+            InstData::Load { ty, flags, addr, offset } => {
+                if ty != Type::I8 || !flags.contains(MemFlags::NOTRAP) || flags.contains(MemFlags::VOLATILE) {
+                    return None;
+                }
+                accesses.push(Access {
+                    inst: i,
+                    load: true,
+                    addr: f.resolve(addr),
+                    offset,
+                    flags,
+                    value: f.first_result(i),
+                });
+            }
+            InstData::Store { flags, value, addr, offset } => {
+                if f.value_type(value) != Type::I8 || !flags.contains(MemFlags::NOTRAP) || flags.contains(MemFlags::VOLATILE) {
+                    return None;
+                }
+                accesses.push(Access {
+                    inst: i,
+                    load: false,
+                    addr: f.resolve(addr),
+                    offset,
+                    flags,
+                    value: f.resolve(value),
+                });
+            }
+            ref d if d.reads_memory() || d.writes_memory() => return None,
+            ref d if !d.is_pure() => return None,
+            _ => {}
+        }
+    }
+    if accesses.len() != 6 {
+        return None;
+    }
+    let flags = accesses[0].flags;
+    if accesses.iter().any(|a| a.flags != flags) {
+        return None;
+    }
+    let load_i: SmallVec<[usize; 3]> = (0..accesses.len()).filter(|&i| accesses[i].load).collect();
+    let store_i: SmallVec<[usize; 3]> = (0..accesses.len()).filter(|&i| !accesses[i].load).collect();
+    if load_i.len() != 3 || store_i.len() != 3 {
+        return None;
+    }
+    // Every loaded byte has exactly one use: its matching store.
+    for &li in &load_i {
+        let r = f.resolve(f.first_result(accesses[li].inst));
+        if uses.get(&r).copied().unwrap_or(0) != 1 {
+            return None;
+        }
+    }
+    let stride = |an: &mut Analyzer, a: &Access| -> Option<i64> {
+        match an.cls(a.addr, 0)? {
+            Kind::Uni { stride, .. } => Some(stride),
+            _ => None,
+        }
+    };
+    let load_stride = stride(an, &accesses[load_i[0]])?;
+    let store_stride = stride(an, &accesses[store_i[0]])?;
+    for &i in &load_i {
+        if stride(an, &accesses[i])? != load_stride {
+            return None;
+        }
+    }
+    for &i in &store_i {
+        if stride(an, &accesses[i])? != store_stride {
+            return None;
+        }
+    }
+    let split = match (load_stride, store_stride) {
+        (3, 1) => true,
+        (1, 3) => false,
+        _ => return None,
+    };
+    let tri_i: &[usize] = if split { &load_i } else { &store_i };
+    let plan_i: &[usize] = if split { &store_i } else { &load_i };
+    // No memory in the header (it also executes on the exit test).
+    if f.block_insts(h).iter().any(|&i| f.inst(i).reads_memory() || f.inst(i).writes_memory()) {
+        return None;
+    }
+    let mut physical = [tri_i[0], tri_i[1], tri_i[2]];
+    physical.sort_by_key(|&i| accesses[i].offset);
+    let base = &accesses[physical[0]];
+    base.offset.checked_add(32)?;
+    let mut planar = [TripleSide { addr: Value::INVALID, offset: 0 }; 3];
+    for (p, &i) in physical.iter().enumerate() {
+        let t = &accesses[i];
+        if t.addr != base.addr || t.offset != base.offset + p as i32 {
+            return None;
+        }
+        let &j = plan_i.iter().find(|&&j| accesses[j].value == t.value)?;
+        let a = &accesses[j];
+        planar[p] = TripleSide { addr: a.addr, offset: a.offset };
+    }
+
+    // Static disjointness of every store from every other access it could
+    // reorder against. No runtime versioning: uncertain alias stays scalar.
+    let tloc = loc(f, base.addr, i64::from(base.offset), u64::MAX);
+    let ploc = |p: TripleSide| loc(f, p.addr, i64::from(p.offset), u64::MAX);
+    let mut alias: Option<(AliasInfo, Option<Vec<Root>>)> = None;
+    let disjoint = |sl: &crate::alias::Loc, al: &crate::alias::Loc, alias: &mut Option<(AliasInfo, Option<Vec<Root>>)>| -> bool {
+        let (info, roots) = alias.get_or_insert_with(|| (AliasInfo::compute(f), noalias_roots(f, cfg)));
+        let trusted = [sl.base, al.base].iter().all(|b| match *b {
+            Base::Val(v) => roots.as_ref().is_some_and(|r| r[v.index()].proven()),
+            _ => true,
+        });
+        trusted && !info.may_alias(sl, al)
+    };
+    let plocs: [crate::alias::Loc; 3] = std::array::from_fn(|p| ploc(planar[p]));
+    if split {
+        for (p, &pl) in plocs.iter().enumerate() {
+            if !disjoint(&pl, &tloc, &mut alias) {
+                return None;
+            }
+            for &ql in &plocs[..p] {
+                if !disjoint(&pl, &ql, &mut alias) {
+                    return None;
+                }
+            }
+        }
+    } else {
+        for &pl in &plocs {
+            if !disjoint(&pl, &tloc, &mut alias) {
+                return None;
+            }
+        }
+    }
+    Some(TriplePlan {
+        split,
+        triple_addr: base.addr,
+        triple_offset: base.offset,
+        planar,
+        flags,
+    })
+}
+
 fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
     let Target { x86_64, avx2, widen_loads, wide_uf, quick_uf2, stream_stores, max_uf, psadbw_widen, .. } = target;
     let (&h, &b) = (chain.first()?, chain.last()?);
@@ -2203,6 +2401,47 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     match an.cls(bound, 0)? {
         Kind::Uni { stride: 0, hoist: true } => {}
         _ => return None,
+    }
+    // AArch64 complete three-stream byte split/merge. Narrow, statically
+    // disjoint, and top-tested so the exact scalar tail stays in the loop.
+    if target.aarch64
+        && !bottom
+        && sides.is_empty()
+        && let Some(triple) = match_triple(f, cfg, h, &params, iv, &body, &uses, &mut an)
+    {
+        let params_len = params.len();
+        let kinds = std::mem::take(&mut an.kinds);
+        let in_loop = std::mem::take(&mut an.in_loop);
+        drop(an);
+        return Some(Plan {
+            h,
+            entries,
+            params,
+            iv,
+            bound,
+            cc,
+            kinds,
+            body,
+            in_loop,
+            checks: Vec::new(),
+            vec_bits: 128,
+            w: 8,
+            group: 1,
+            uf: 1,
+            part_major: false,
+            rev: Vec::new(),
+            stride2_pairs: Vec::new(),
+            stride2_map: FxHashMap::default(),
+            stride2_store_pairs: Vec::new(),
+            stride2_store_map: FxHashMap::default(),
+            triple: Some(triple),
+            guards: Vec::new(),
+            grouped: None,
+            exit: None,
+            widen: vec![None; params_len],
+            psadbw_widen: false,
+            x86_64: false,
+        });
     }
     // Roots: stores, then reductions. If stores advance by a contiguous
     // power-of-two multiple `G * B` of the element size (e.g. `[f32; 2]` stereo
@@ -2916,6 +3155,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         stride2_map,
         stride2_store_pairs,
         stride2_store_map,
+        triple: None,
         guards,
         grouped: None,
         exit,
@@ -3476,6 +3716,7 @@ fn analyze_grouped(
         stride2_map: FxHashMap::default(),
         stride2_store_pairs: Vec::new(),
         stride2_store_map: FxHashMap::default(),
+        triple: None,
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
@@ -4114,6 +4355,83 @@ impl Emitter<'_> {
         push(f, out, InstData::InsertLane { shape, lane: 0, args: [zero, value] }, Type::V128)
     }
 
+    /// Gathers 16 bytes from three `v128` sources with `pick(lane) =
+    /// (source, byte)`. The second shuffle fills the third source's slots.
+    fn emit_three_source(
+        &mut self,
+        f: &mut Function,
+        inputs: [Value; 3],
+        pick: impl Fn(usize) -> (usize, usize),
+    ) -> Value {
+        let mut idx01 = [0u8; 16];
+        let mut idx2 = std::array::from_fn(|i| i as u8);
+        for lane in 0..16 {
+            let (src, byte) = pick(lane);
+            match src {
+                0 => idx01[lane] = byte as u8,
+                1 => idx01[lane] = (16 + byte) as u8,
+                _ => idx2[lane] = (16 + byte) as u8,
+            }
+        }
+        let ab = push(f, &mut self.vb_insts, InstData::Shuffle { args: [inputs[0], inputs[1]], idx: idx01 }, Type::V128);
+        push(f, &mut self.vb_insts, InstData::Shuffle { args: [ab, inputs[2]], idx: idx2 }, Type::V128)
+    }
+
+    /// Emits the vector body of a complete three-stream byte split/merge.
+    fn emit_triple_body(&mut self, f: &mut Function, tp: &TriplePlan) {
+        let flags = tp.flags.widened();
+        let uf = self.uf;
+        debug_assert_eq!(uf, 1);
+        let triple_addr = self.uni(f, tp.triple_addr, Ctx::Body);
+        let planar_addr: [Value; 3] = std::array::from_fn(|p| self.uni(f, tp.planar[p].addr, Ctx::Body));
+        for u in 0..uf {
+            let triple_off = tp.triple_offset.checked_add(48 * u as i32).expect("triple offset overflow");
+            let triple_off_16 = triple_off.checked_add(16).expect("triple offset overflow");
+            let triple_off_32 = triple_off.checked_add(32).expect("triple offset overflow");
+            if tp.split {
+                let raw = [
+                    push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: triple_addr, offset: triple_off }, Type::V128),
+                    push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: triple_addr, offset: triple_off_16 }, Type::V128),
+                    push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr: triple_addr, offset: triple_off_32 }, Type::V128),
+                ];
+                for k in 0..3 {
+                    let v = self.emit_three_source(f, raw, |lane| {
+                        let g = 3 * lane + k;
+                        (g / 16, g % 16)
+                    });
+                    let planar_off = tp.planar[k].offset.checked_add(16 * u as i32).expect("planar offset overflow");
+                    let si = f.make_inst(
+                        InstData::Store { flags, value: v, addr: planar_addr[k], offset: planar_off },
+                        &[],
+                    );
+                    self.vb_insts.push(si);
+                }
+            } else {
+                let inp: [Value; 3] = std::array::from_fn(|p| {
+                    let planar_off = tp.planar[p].offset.checked_add(16 * u as i32).expect("planar offset overflow");
+                    push(
+                        f,
+                        &mut self.vb_insts,
+                        InstData::Load { ty: Type::V128, flags, addr: planar_addr[p], offset: planar_off },
+                        Type::V128,
+                    )
+                });
+                let triple_offs = [triple_off, triple_off_16, triple_off_32];
+                for (c, &offset) in triple_offs.iter().enumerate() {
+                    let v = self.emit_three_source(f, inp, |j| {
+                        let g = 16 * c + j;
+                        (g % 3, g / 3)
+                    });
+                    let si = f.make_inst(
+                        InstData::Store { flags, value: v, addr: triple_addr, offset },
+                        &[],
+                    );
+                    self.vb_insts.push(si);
+                }
+            }
+        }
+    }
+
     fn emit_body(&mut self, f: &mut Function, range: std::ops::Range<u32>) {
         for &i in &self.plan.body {
             match *f.inst(i) {
@@ -4742,7 +5060,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     }
 
     // ---- vector loop body, in program order.
-    if let Some(gp) = &plan.grouped {
+    if let Some(tp) = &plan.triple {
+        em.emit_triple_body(f, tp);
+    } else if let Some(gp) = &plan.grouped {
         let mut gvecs: Vec<[Value; MAX_UF]> = Vec::with_capacity(gp.exprs.len());
         let g = plan.group as usize;
         let wb = (plan.w / 8) as usize;
