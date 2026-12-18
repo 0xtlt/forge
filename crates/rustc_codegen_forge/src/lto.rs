@@ -2347,11 +2347,11 @@ impl Scans {
 
     fn parse(self, live: Option<Vec<bool>>, snapshot: Option<(pruned::Location, [u8; 32])>) -> Result<Vec<Loaded>, String> {
         let (live, nodes) = (&live, &self.nodes);
-        let packer = pruned::Packer::new();
-        let results = par_map(self.files, |fi, f| {
+        let stream = snapshot.and_then(|(loc, roots)| loc.begin(roots, self.files.len()));
+        let modules = par_map(self.files, |fi, f| {
             let dead = |item: &FuncItem| live.as_ref().is_some_and(|l| !l[nodes[fi][item.sym as usize] as usize]);
             let Scan { payload, private, asm_syms, level, opt_size, funcs, .. } = f;
-            match payload {
+            let res: Result<Loaded, String> = (|| match payload {
                 ScanPayload::Text { text, ir } => {
                     let mut pruned = String::new();
                     let ir_text = if funcs.iter().any(dead) {
@@ -2369,8 +2369,11 @@ impl Scans {
                         &text[ir..]
                     };
                     let module = ir::parse::parse_module(ir_text).map_err(|e| format!("a Forge LTO module: {e}"))?;
-                    let block = snapshot.as_ref().and_then(|_| packer.block_text(&text[..ir], private.len(), asm_syms.len(), level, opt_size, ir_text));
-                    Ok((Loaded { module, private, asm_syms, level, opt_size }, block))
+                    if let Some(stream) = &stream {
+                        let block = stream.packer().block_text(&text[..ir], private.len(), asm_syms.len(), level, opt_size, ir_text);
+                        stream.push(fi, block);
+                    }
+                    Ok(Loaded { module, private, asm_syms, level, opt_size })
                 }
                 ScanPayload::Binary { wire, bytes, body_start, bodies_offset, index } => {
                     let (idx, raw_bodies) = match index {
@@ -2383,27 +2386,33 @@ impl Scans {
                     } else {
                         vec![true; idx.funcs.len()]
                     };
-                    let block = snapshot.as_ref().and_then(|_| {
-                        if wire {
-                            packer.block_wire(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                    if let Some(stream) = &stream {
+                        let block = if wire {
+                            stream.packer().block_wire(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
                         } else {
-                            packer.block_binary(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
-                        }
-                    });
+                            stream.packer().block_binary(&private, &asm_syms, level, opt_size, &idx.decls, &idx.funcs, raw_bodies, &keep)
+                        };
+                        stream.push(fi, block);
+                    }
                     let module = if wire {
                         forge_ir::sidecar::decode_wire_indexed_module(idx, raw_bodies, Some(&keep), false)
                     } else {
                         forge_ir::sidecar::decode_indexed_module(idx, raw_bodies, Some(&keep))
                     }
                     .map_err(|e| format!("a Forge LTO module: {e}"))?;
-                    Ok((Loaded { module, private, asm_syms, level, opt_size }, block))
+                    Ok(Loaded { module, private, asm_syms, level, opt_size })
                 }
+            })();
+            if res.is_err()
+                && let Some(stream) = &stream
+            {
+                stream.abort();
             }
+            res
         }).into_iter().map(|r| r.unwrap_or_else(|| Err("reading a Forge LTO module panicked".into())))
             .collect::<Result<Vec<_>, String>>()?;
-        let (modules, blocks): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-        if let Some((snapshot, roots)) = snapshot && let Some(blocks) = blocks.into_iter().collect() {
-            snapshot.write(roots, blocks);
+        if let Some(stream) = stream {
+            stream.finish();
         }
         Ok(modules)
     }
@@ -2947,6 +2956,48 @@ fn sidecar_roundtrips_opt_size_in_wire_text_deferred_and_pruned() {
     for bad in ["4", "S", "Z", "sz", "2s"] {
         assert!(parse_header(&format!("{MAGIC_WIRE} 0 0 {bad}")).is_none(), "{bad}");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scans_load_streams_pruned_snapshot_and_cleans_up_on_error() {
+    let dir = std::env::temp_dir().join(format!("forge-lto-stream-load-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ir_live = "func @keep_wire() -> i64 export {\nblock0:\n  v0 = iconst.i64 42\n  return v0\n}\nfunc @drop_wire() -> i64 export {\nblock0:\n  v0 = iconst.i64 99\n  return v0\n}\n";
+    let mod_wire = ir::parse::parse_module(ir_live).unwrap();
+    let wire_path = dir.join("wire.forge-lto");
+    write(&wire_path, &mod_wire, &["keep_wire".to_string()], &[], 2, ir::OptSize::None).unwrap();
+    let scan_wire = scan(&wire_path, false).unwrap();
+
+    let text_path = dir.join("text.forge-lto");
+    let ir_text = "func @keep_text() -> i64 export {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\nfunc @drop_text() -> i64 export {\nblock0:\n  v0 = iconst.i64 8\n  return v0\n}\n";
+    let scan_txt = scan_text(&text_path, format!("{MAGIC} 1 0 3\nkeep_text\n{ir_text}"), false).unwrap();
+
+    let loc = pruned::Location::new(&dir, "deps-ok", "app", "compiler".as_ref());
+    let loaded = make_scans(vec![scan_wire, scan_txt])
+        .load(&["keep_wire", "keep_text"], Some(pruned::Location::new(&dir, "deps-ok", "app", "compiler".as_ref())))
+        .unwrap();
+    assert_eq!(loaded.len(), 2);
+
+    let snap = loc.read(2).unwrap();
+    assert_eq!(snap.roots, pruned::root_key(&["keep_wire", "keep_text"]));
+    let reparsed = snap.parse(&[wire_path.clone(), text_path.clone()]).unwrap();
+    assert_eq!(reparsed.len(), 2);
+    assert_eq!(reparsed[0].module.to_string(), loaded[0].module.to_string());
+    assert_eq!(reparsed[1].module.to_string(), loaded[1].module.to_string());
+
+    // Error during parse must abort and leave no temp file or partial snapshot.
+    let bad_path = dir.join("bad.forge-lto");
+    let bad_scan = scan_text(&bad_path, format!("{MAGIC} 0 0 2\nfunc @broken() -> i64 export {{\n  not valid ir\n}}\n"), false).unwrap();
+    let ok_scan = scan(&wire_path, false).unwrap();
+    let err_loc = pruned::Location::new(&dir, "deps-err", "app", "compiler".as_ref());
+    assert!(make_scans(vec![ok_scan, bad_scan]).load(&["keep_wire", "broken"], Some(err_loc)).is_err());
+    let err_dir = dir.join("deps-err");
+    let leftovers: Vec<_> = std::fs::read_dir(&err_dir).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(leftovers.is_empty(), "expected no stray files after failed load, found {leftovers:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
