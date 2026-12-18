@@ -62,6 +62,7 @@ mod macro_scan;
 mod native_cache;
 #[cfg(unix)]
 mod native_objects;
+mod noop_seal;
 mod power;
 mod private_tmp;
 mod s3;
@@ -190,6 +191,7 @@ fn usage_text() -> &'static str {
          \x20 FORGE_BUILD_STD=1 (build and run: compile std with Forge too, once per toolchain and flags)\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
+         \x20 FORGE_FAST_NOOP=1|shadow (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
          \x20 FORGE_TRACE=front (print front-end startup timing spans to stderr),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools (`-` as the output: stdout):\n  forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target T] [-j N]\n\
@@ -1082,7 +1084,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         Some("du") => return child_exit_code(front::du_cmd(&rest[1..])),
-        Some("doctor") => return child_exit_code(doctor::run_with_toolchain(tc_name, &rest[1..])),
+        Some("doctor") => {
+            let code = doctor::run_with_toolchain(tc_name, &rest[1..]);
+            if rest[1..].is_empty() {
+                noop_seal::print_doctor_shadow_status(&store::forge_home());
+            }
+            return child_exit_code(code);
+        }
         Some("audit") => return child_exit_code(audit::run(&rest[1..])),
         Some("unused") => return child_exit_code(deps::unused_cmd(&rest[1..])),
         Some("outdated") => return child_exit_code(deps::outdated_cmd(&rest[1..])),

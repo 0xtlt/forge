@@ -3697,6 +3697,19 @@ impl FrontTrace {
         }
         self.0 = None;
     }
+
+    fn finish_noop_hit(&mut self, hit_elapsed: Duration) {
+        use std::fmt::Write as _;
+        if let Some(inner) = self.0.take() {
+            let total = inner.started.elapsed();
+            let mut out = String::from("forge: trace front (ms):\n");
+            let hit_ms = hit_elapsed.as_secs_f64() * 1e3;
+            let total_ms = total.as_secs_f64() * 1e3;
+            let _ = writeln!(out, "  {:<20} {hit_ms:>8.2} ms", "noop_seal_hit");
+            let _ = writeln!(out, "  {:<20} {total_ms:>8.2} ms", "total");
+            eprint!("{out}");
+        }
+    }
 }
 
 impl Drop for FrontTrace {
@@ -4372,6 +4385,20 @@ fn exec_pass_through_cargo(
 /// environment of cargo (and so of every process it starts).
 pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     let mut trace = FrontTrace::from_env();
+    // Direct no-op seal fast path: runs BEFORE alias expansion, toolchain
+    // lookup, plugin checks, or TOML parsing.
+    let noop_state = if let Some(eligible) = crate::noop_seal::check_eligible(args, timings_log) {
+        let hit_start = Instant::now();
+        match crate::noop_seal::try_fast_path(eligible) {
+            crate::noop_seal::FastPathProbe::HitExitZero => {
+                trace.finish_noop_hit(hit_start.elapsed());
+                return 0;
+            }
+            crate::noop_seal::FastPathProbe::RunNormal(state) => Some(*state),
+        }
+    } else {
+        None
+    };
     trace.enter(FrontSpan::ArgsAndAlias);
     let (mut parsed, is_plain_alias, expanded_external) = match expand_alias_outcome(args) {
         AliasExpansion::Build(p) => (*p, true, None),
@@ -4499,7 +4526,8 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         }
         trace = FrontTrace::from_env();
     }
-    run_cargo_traced(&parsed, kind, false, trace).code
+    let noop_state = if matches!(kind, Kind::Codegen | Kind::Check) { noop_state } else { None };
+    run_cargo_traced(&parsed, kind, false, trace, noop_state).code
 }
 
 /// Cargo's own commands that `kind_of` passes through: an alias of the same
@@ -4903,6 +4931,7 @@ fn compilation_config<'a>(
     };
     let codegen = |name: &str| {
         name != FORGE_TRACE_ENV
+            && name != crate::noop_seal::FORGE_FAST_NOOP_ENV
             && ((plugin && name.starts_with("FORGE_")) || name.ends_with("_DEPLOYMENT_TARGET"))
             && crate::wrapper::tracks_env(name)
     };
@@ -7225,15 +7254,25 @@ fn invalidate_plain_cargo_fingerprints(
 /// parallel frontend set up. A path install builds only its selected
 /// binaries and consumes Cargo's JSON artifact messages.
 pub fn run_cargo(parsed: &CargoArgs, kind: Kind, install_bins: bool) -> CargoRun {
-    run_cargo_traced(parsed, kind, install_bins, FrontTrace::from_env())
+    run_cargo_traced(parsed, kind, install_bins, FrontTrace::from_env(), None)
 }
 
-fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trace: FrontTrace) -> CargoRun {
-    let note = |msg: &str| {
-        if !parsed.quiet {
-            eprintln!("forge: {msg}");
-        }
-    };
+fn emit_note(replay_notes: &mut Vec<String>, quiet: bool, msg: &str) {
+    if !quiet {
+        let line = format!("forge: {msg}");
+        eprintln!("{line}");
+        replay_notes.push(line);
+    }
+}
+
+fn run_cargo_traced(
+    parsed: &CargoArgs,
+    kind: Kind,
+    install_bins: bool,
+    mut trace: FrontTrace,
+    noop_state: Option<crate::noop_seal::NormalRunState>,
+) -> CargoRun {
+    let mut replay_notes: Vec<String> = Vec::new();
     trace.enter(FrontSpan::StoreAndToolchain);
     let cwd = invocation_dir(parsed);
     let project_dir = parsed.project.as_ref().map_or_else(|| cwd.clone(), |p| cwd.join(p));
@@ -7248,7 +7287,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
     if !parsed.quiet
         && let Some(notice) = cargo_notice(tc.cargo(), &pass_through_cargo())
     {
-        note(&notice);
+        emit_note(&mut replay_notes, parsed.quiet, &notice);
     }
     trace.enter(FrontSpan::PowerAndSession);
     let (budget, jobs) = match power_plan(parsed, &tc) {
@@ -7277,9 +7316,10 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     clear_plugin_env(&mut cmd);
-    // Never forward FORGE_TRACE to Cargo or wrapper subprocesses so it cannot
-    // enter `wrapper::tracks_env` and bust store keys.
+    // Never forward FORGE_TRACE or FORGE_FAST_NOOP to Cargo or wrapper
+    // subprocesses so they cannot enter `wrapper::tracks_env` and bust store keys.
     cmd.env_remove(FORGE_TRACE_ENV);
+    cmd.env_remove(crate::noop_seal::FORGE_FAST_NOOP_ENV);
     if let Some(log) = &parsed.timings_log {
         cmd.env(crate::timings::ENV, log);
     }
@@ -7366,7 +7406,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
                 cmd.env("CARGO_TARGET_DIR", dir.path());
                 temp_target = Some(dir);
             }
-            Err(e) => note(&format!("no private temporary target directory ({e}); cargo picks its own")),
+            Err(e) => emit_note(&mut replay_notes, parsed.quiet, &format!("no private temporary target directory ({e}); cargo picks its own")),
         }
     }
 
@@ -7418,6 +7458,8 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
+    let mut chosen_plugin: Option<PathBuf> = None;
+    let mut chosen_backend_id: Option<String> = None;
     let mut broken = false;
     // A stable toolchain whose units Forge compiles with `RUSTC_BOOTSTRAP=1`.
     let mut stable_bootstrap = false;
@@ -7496,7 +7538,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
                 return refuse(llvm_units.into_iter().map(refused_error).collect(), link_tools, tc.version);
             }
             for why in llvm_units {
-                note(why);
+                emit_note(&mut replay_notes, parsed.quiet, why);
             }
             // The Forge backend has no LTO. Left on, the crate that links
             // would go to LLVM and find no bitcode in its dependencies.
@@ -7517,6 +7559,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
                 && let Some(warning) = lto_off_warning(&parsed.profile, lto, user_set_lto)
             {
                 eprintln!("{warning}");
+                replay_notes.push(warning);
             }
             if !user_set_lto {
                 match lto {
@@ -7569,6 +7612,8 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             }
             let hash = backend_digest(&plugin).unwrap_or_default();
             let backend_id = format!("forge:{hash}");
+            chosen_plugin = Some(plugin.clone());
+            chosen_backend_id = Some(backend_id.clone());
             cmd.env("__FORGE_BACKEND", &plugin).env("__FORGE_BACKEND_ID", &backend_id);
             if !tc.nightly() {
                 cmd.env("__FORGE_RUSTC_BOOTSTRAP", "1");
@@ -7583,7 +7628,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
                 cmd.env("__FORGE_HOST_MACROS", crate::wrapper::host_generation(&state.0, &state.1, &state.2));
                 host_state = Some(state);
             } else if host_macros && host_macros_asked {
-                note("--host-macros needs a macOS or Linux (glibc) Arm64/x64 host: proc-macros and host libraries are compiled with LLVM");
+                emit_note(&mut replay_notes, parsed.quiet, "--host-macros needs a macOS or Linux (glibc) Arm64/x64 host: proc-macros and host libraries are compiled with LLVM");
             }
             // Invalidate any plain-Cargo LLVM target codegen fingerprints in
             // this profile directory so Forge compiles target units instead of
@@ -7648,7 +7693,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
                 match build_std_args(parsed, &tc, &targets, wasm_eh) {
                     Ok(args) => cargo_args = args,
-                    Err(why) => note(&format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
+                    Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
             }
         }
@@ -7658,10 +7703,12 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             }
             match &llvm {
                 Llvm::NoCode => {}
-                Llvm::Expected(why) => note(&format!("compiling with LLVM: {why}")),
+                Llvm::Expected(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("compiling with LLVM: {why}")),
                 // Even with --quiet.
                 Llvm::Broken(why) => {
-                    eprintln!("{}", broken_warning(why));
+                    let msg = broken_warning(why);
+                    eprintln!("{msg}");
+                    replay_notes.push(msg);
                     broken = true;
                 }
             }
@@ -7669,6 +7716,36 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
         }
     }
     trace.enter(FrontSpan::ColdAndFrontend);
+    let inject_json = noop_state.is_some()
+        && !install_bins
+        && !cargo_args.iter().any(|a| a == "--message-format" || a.starts_with("--message-format="));
+    if inject_json {
+        let at = (parsed.subcommand_at + 1).min(cargo_args.len());
+        cargo_args.insert(at, "--message-format=json-render-diagnostics".to_string());
+        // Piping Cargo's stderr to inspect for warnings would make Cargo see a
+        // non-TTY stderr; preserve terminal colors when our stderr is a TTY and
+        // neither CLI, env, nor Cargo config specifies an explicit color choice.
+        let term_allows_color = match std::env::var_os("TERM") {
+            Some(t) if t == "dumb" => false,
+            #[cfg(unix)]
+            None => false,
+            _ => true,
+        };
+        if std::io::IsTerminal::is_terminal(&io::stderr())
+            && noop_state.as_ref().is_some_and(|ns| ns.inv.color.is_none())
+            && std::env::var_os("CARGO_TERM_COLOR").is_none()
+            && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+            && std::env::var_os("CLICOLOR").is_none_or(|v| v != "0")
+            && term_allows_color
+        {
+            let texts = get_config_texts(&mut cached_config_texts, &cwd);
+            let config_sets_color = parsed.config_args.overrides.iter().any(|o| o.contains("color"))
+                || texts.iter().any(|(_, t)| t.contains("color"));
+            if !config_sets_color {
+                cmd.env("CARGO_TERM_COLOR", "always");
+            }
+        }
+    }
     if jobs.forward {
         // Right after the subcommand: what follows can be the program's.
         let at = parsed.subcommand_at + 1;
@@ -7744,7 +7821,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
                     }
                 }
                 Err(BuildDirUnresolved(why)) if !why.is_empty() => {
-                    note(&format!("incremental packs off: {why}"));
+                    emit_note(&mut replay_notes, parsed.quiet, &format!("incremental packs off: {why}"));
                 }
                 Err(_) => {}
             }
@@ -7841,7 +7918,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             )
         };
         let thread_label = verbose_frontend_threads_label(threads, explicit_rustflags);
-        note(&format!("{} jobs, {} front-end thread(s){}", jobs.count, thread_label, if clamp { ", utility QoS" } else { "" }));
+        emit_note(&mut replay_notes, parsed.quiet, &format!("{} jobs, {} front-end thread(s){}", jobs.count, thread_label, if clamp { ", utility QoS" } else { "" }));
     }
     // A unit LLVM links was found here by an earlier build (see below):
     // the libraries keep their native code.
@@ -7858,7 +7935,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
     match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
-                note(&wrapper_override_note(&other, parsed.no_store, &store_root, native_cache_root.as_deref()));
+                emit_note(&mut replay_notes, parsed.quiet, &wrapper_override_note(&other, parsed.no_store, &store_root, native_cache_root.as_deref()));
             }
             if kind == Kind::Tests && rustdoc_exists {
                 cmd.env("RUSTDOC", exe).env("__FORGE_RUSTDOC", &rustdoc);
@@ -7881,7 +7958,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
                 cmd.env_remove("__FORGE_EXPLAIN");
             }
         }
-        Err(e) => note(&format!("cannot find my own path ({e}): building without the store or the Forge backend")),
+        Err(e) => emit_note(&mut replay_notes, parsed.quiet, &format!("cannot find my own path ({e}): building without the store or the Forge backend")),
     }
     // A crate the Forge backend cannot compile yet is recorded by the
     // wrapper, which compiles it with LLVM right away (`LLVM_RETRY` lines).
@@ -7889,22 +7966,78 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
     // retry failed), the unit fails the build once, and cargo is run again
     // with LLVM for that crate.
     let mut stdout = String::new();
+    let mut json_capture = crate::noop_seal::CargoJsonCapture::default();
+    let mut captured_stderr: Vec<u8> = Vec::new();
+    let mut stderr_truncated = false;
     let mut spawn = |cmd: &mut Command| -> std::io::Result<std::process::ExitStatus> {
         let mut clamped = None;
         let cmd = if clamp && !runs_programs { clamped.insert(power::clamped(cmd)) } else { cmd };
-        if install_bins {
+        if install_bins || inject_json {
             cmd.stdout(Stdio::piped());
         }
+        if inject_json {
+            cmd.stderr(Stdio::piped());
+        }
         let mut cargo = scheduler::Build::spawn(scheduled.as_ref(), cmd)?;
+        // When teeing Cargo's stderr/stdout under `inject_json`, ignore SIGPIPE
+        // in the parent while Cargo is running so a closed downstream reader
+        // (e.g. `FORGE_FAST_NOOP=1 forge build 2>&1 | head -1`) returns EPIPE
+        // instead of killing `forge` mid-build and skipping cleanup.
+        #[cfg(unix)]
+        struct IgnoreSigpipeGuard(Option<libc::sighandler_t>);
+        #[cfg(unix)]
+        impl Drop for IgnoreSigpipeGuard {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0 {
+                    // SAFETY: restoring previous SIGPIPE disposition after tee thread has joined.
+                    unsafe {
+                        libc::signal(libc::SIGPIPE, prev);
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        let _sigpipe_guard = IgnoreSigpipeGuard(if inject_json {
+            // SAFETY: setting SIGPIPE to SIG_IGN before spawning the scoped tee thread.
+            Some(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) })
+        } else {
+            None
+        });
         stdout.clear();
-        let read = cargo.child.stdout.take().map(|mut out| out.read_to_string(&mut stdout));
+        json_capture = crate::noop_seal::CargoJsonCapture::default();
+        captured_stderr.clear();
+        stderr_truncated = false;
+        let child_out = cargo.child.stdout.take();
+        let child_err = cargo.child.stderr.take();
+        let (read_out, read_err) = std::thread::scope(|s| {
+            let err_handle = child_err.map(|err| {
+                let cap = &mut captured_stderr;
+                let trunc = &mut stderr_truncated;
+                s.spawn(move || crate::noop_seal::tee_stderr(err, cap, trunc))
+            });
+            let read_out = child_out.map(|mut out| {
+                if inject_json {
+                    json_capture.read_stream(out)
+                } else {
+                    out.read_to_string(&mut stdout).map(|_| ())
+                }
+            });
+            let read_err = err_handle.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("stderr tee thread panicked")))
+            });
+            (read_out, read_err)
+        });
         let status = cargo.child.wait()?;
-        read.transpose().map(|_| status)
+        read_out.transpose()?;
+        read_err.transpose()?;
+        Ok(status)
     };
     // With `FORGE_TIME` on here, as the plugin prints them; otherwise
     // (cargo's `[env]`), once cargo is done.
     trace.enter(FrontSpan::CargoWait);
     let time_copy = time_lines.map(|lines| lines.copy_to_stderr(time_env_enabled));
+    let mut run_started = SystemTime::now();
     let mut status = spawn(&mut cmd);
     trace.enter(FrontSpan::PostCargo);
     let mut fallbacks = 0;
@@ -7944,6 +8077,7 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             set_config_ids(&mut cmd);
         }
         trace.enter(FrontSpan::CargoWait);
+        run_started = SystemTime::now();
         status = spawn(&mut cmd);
         trace.enter(FrontSpan::PostCargo);
         log = read_log();
@@ -7989,7 +8123,9 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             continue;
         }
         if !warned.iter().any(|w| w == &krate) {
-            eprintln!("{}", fallback_warning(&krate, &reason, true));
+            let msg = fallback_warning(&krate, &reason, true);
+            eprintln!("{msg}");
+            replay_notes.push(msg);
             warned.push(krate);
         }
     }
@@ -8004,7 +8140,9 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
             continue;
         }
         if !warned.iter().any(|w| w == &krate) {
-            eprintln!("{}", fallback_warning(&krate, &reason, true));
+            let msg = fallback_warning(&krate, &reason, true);
+            eprintln!("{msg}");
+            replay_notes.push(msg);
             warned.push(krate);
         }
     }
@@ -8112,6 +8250,54 @@ fn run_cargo_traced(parsed: &CargoArgs, kind: Kind, install_bins: bool, mut trac
         && let Some(note) = memory_note(&log)
     {
         eprintln!("{note}");
+    }
+    if let Some(ref ns) = noop_state
+        && inject_json
+    {
+        let ws_hint = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone();
+        let build_dir_res = cached_build_dir.get_or_insert_with(|| {
+            resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
+        });
+        let build_dir_opt = build_dir_res.as_ref().ok().map(PathBuf::as_path);
+        let prof_dir_name = profile_dir_name(&parsed.profile).unwrap_or(parsed.profile.as_str());
+        let project_doc = read_manifest(&project_dir);
+        let ws_doc = workspace_manifest(&project_dir, project_doc.as_ref());
+        let profile_desc = crate::noop_seal::resolve_profile_description(
+            ws_doc.as_deref(),
+            &parsed.profile,
+            &parsed.config_args.overrides,
+        );
+        let eff_targets = backend_targets.as_deref().unwrap_or(&parsed.targets);
+        let seal_ctx = crate::noop_seal::SealContext {
+            state: ns,
+            run_started,
+            cargo_success: status.as_ref().is_ok_and(std::process::ExitStatus::success),
+            capture: &json_capture,
+            captured_stderr: &captured_stderr,
+            stderr_truncated,
+            session_log: &log,
+            cwd: &cwd,
+            project_dir: &project_dir,
+            ws_root: ws_hint.as_deref(),
+            build_dir: build_dir_opt,
+            profile_name: &parsed.profile,
+            profile_dir_name: prof_dir_name,
+            profile_desc,
+            targets: eff_targets,
+            config_overrides: &parsed.config_args.overrides,
+            rustc_path: &tc.rustc,
+            cargo_path: tc.cargo(),
+            rustdoc_path: &rustdoc,
+            sysroot: tc.sysroot(),
+            host_target: tc.host(),
+            plugin_path: chosen_plugin.as_deref(),
+            store_root: &store_root,
+            rustc_id: &rustc_id,
+            backend_id: chosen_backend_id.as_deref(),
+            eager_note: eager_note.as_deref(),
+            replay_notes,
+        };
+        crate::noop_seal::finalize_after_cargo(&seal_ctx);
     }
     if !parsed.no_store && compiled_anything(&log) {
         collect_after_build(&store_root);
@@ -13480,7 +13666,7 @@ mod tests {
             assert_eq!(frac.len(), 2, "{line}");
         }
 
-        // Turning FORGE_TRACE on must never change Cargo's compilation_config id.
+        // Turning FORGE_TRACE or FORGE_FAST_NOOP on must never change Cargo's compilation_config id.
         let base = compilation_config(ConfigScope::Target, std::iter::empty(), std::iter::empty());
         let with_trace = compilation_config(
             ConfigScope::Target,
@@ -13488,6 +13674,14 @@ mod tests {
             std::iter::empty(),
         );
         assert_eq!(base, with_trace);
+        for mode in ["0", "1", "shadow"] {
+            let with_noop = compilation_config(
+                ConfigScope::Target,
+                [(OsString::from(crate::noop_seal::FORGE_FAST_NOOP_ENV), OsString::from(mode))].into_iter(),
+                std::iter::empty(),
+            );
+            assert_eq!(base, with_noop, "FORGE_FAST_NOOP={mode} must not change compilation_config");
+        }
     }
 
     #[test]
