@@ -1537,6 +1537,13 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     if m.decls.whole_program && !keep_dead {
         remove_dead_functions(m);
     }
+    // Merge identical local helpers before counting call sites. Otherwise a
+    // large match can inline a separate single-use copy into every arm before
+    // the pre-late merge gets a chance to share the body.
+    let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
+    if level >= OptLevel::O2 && std::env::var_os("FORGE_NO_ICF").is_none() {
+        crate::merge_funcs::merge_dispatch_helpers(m, few_sites(few_limit) as usize);
+    }
     // Indirect calls of known functions become direct calls before the
     // call graph is built, so that they are edges of it: the scheduler then
     // finishes the callee first. (Done per function at its turn, such a
@@ -1823,7 +1830,6 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         && crate::options().inline_threshold.is_none();
     let footprint = level >= OptLevel::O3 && crate::options().inline_footprint && crate::options().inline_threshold.is_none();
     let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
-    let few_limit = level >= OptLevel::O3 && crate::options().few_sites_limit;
     let few_gate = few_limit && crate::options().inline_threshold.is_none();
     let size = if level == OptLevel::O2 { policy.size_level() } else { 0 };
     let (pgo_hot_cutoff, pgo_very_hot_cutoff) = compute_pgo_cutoffs(m);
@@ -1934,7 +1940,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         // Each site of a shared callee pays its unrolled copies; few-site limits were tuned on rolled bodies.
         let eff_sites = info.effective_sites(fid, decls.func(fid));
-        let shared = info.call_sites[fid.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE };
+        let shared = info.call_sites[fid.index()] > few_sites(info.few_limit);
         let unrolled = if shared && crate::pipeline_late(level).contains(&"unroll") {
             crate::unroll::copies_cost(&body, decls, level, &crate::unroll::limits(level), inst_cost)
         } else {
@@ -2030,7 +2036,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let predicate_path = predicate_path_cost(&body);
         let costly_to_duplicate = refine_large_inlining
             && decls.func(fid).inline == InlineHint::None
-            && (2..=if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE }).contains(&eff_sites)
+            && (2..=few_sites(info.few_limit)).contains(&eff_sites)
             && (O3_DUPLICATE_COST..=O3_FEW_THRESHOLD).contains(&cost)
             && predicate_path.is_none()
             && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
@@ -3823,7 +3829,7 @@ fn should_inline(
         OptLevel::O2 if caller_size == 1 => SIZE_THRESHOLD,
         OptLevel::O2 => O2_THRESHOLD,
         // Cold and large callers still use the separate limits below.
-        OptLevel::O3 if info.call_sites[callee.index()] > if info.few_limit { O3_FEW_SITES } else { O3_FEW_SITES_WIDE } => O3_THRESHOLD,
+        OptLevel::O3 if info.call_sites[callee.index()] > few_sites(info.few_limit) => O3_THRESHOLD,
         OptLevel::O3 if loop_depth == 0 => {
             if wasm32 {
                 // On wasm32, non-loop calls have no prologue/callee-save cost,
@@ -4091,6 +4097,10 @@ const O3_FEW_LOOP_THRESHOLD: usize = 165;
 const O3_FEW_SITES: u32 = 4;
 const O3_FEW_LOOP_THRESHOLD_WIDE: usize = 250;
 const O3_FEW_SITES_WIDE: u32 = 8;
+
+fn few_sites(tight: bool) -> u32 {
+    if tight { O3_FEW_SITES } else { O3_FEW_SITES_WIDE }
+}
 
 /// The few-site gate (O3): a full copy above `FEW_BENEFIT_COST` (up to
 /// `O3_FEW_THRESHOLD`) of an unhinted callee with 2 to `O3_FEW_SITES`
@@ -8753,6 +8763,7 @@ block0(x: i64, y: i64):
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "inline::tests::few_site_limit_follows_its_variable"])
                     .env_remove("FORGE_INLINE_THRESHOLD")
+                    .env_remove("FORGE_NO_ICF")
                     .env(NAME, value)
                     .env(CHILD, value)
                     .output()
@@ -8762,6 +8773,20 @@ block0(x: i64, y: i64):
             return;
         };
         let wide = off == "1";
+        // Six identical arms cross the tight O3 limit only. Nine cross
+        // both limits. Check the actual pre-inline wiring at both levels.
+        for (level, count, merged) in [
+            (OptLevel::O2, 6, false),
+            (OptLevel::O2, 9, true),
+            (OptLevel::O3, 6, !wide),
+        ] {
+            let mut m = parse_module(&dispatch_fixture(count, "")).unwrap();
+            optimize_module_staged(&mut m, level, Some(&mut |_| {}), true, InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            let route = m.body(m.decls.func_by_name("route").unwrap()).unwrap();
+            let helper = m.decls.func_by_name("h0").unwrap();
+            assert_eq!(direct_callees(route).filter(|&id| id == helper).count() == count, merged, "{level:?} {count}");
+        }
         let (orig, opt) = optimize_early(&few_sites_module());
         for k in 0..3 {
             let c = format!("c{k}");
@@ -10457,6 +10482,77 @@ block1:
         assert!(!calls(&opt4, "seq", "finish"), "straight-line tail after sequential 4-arm matches must stay hot:\n{opt4}");
         for tg in [0, 2, 9] {
             check_run(&orig4, &opt4, "seq", &[tg, 4, 1]);
+        }
+    }
+
+    fn dispatch_fixture(count: usize, suffix: &str) -> String {
+        let mut src = String::new();
+        let body = chain("v", "x", "y", 75);
+        let mut cases = Vec::new();
+        let mut arms = String::new();
+        for k in 0..count {
+            writeln!(src, "func @h{suffix}{k}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{body}  return v75\n}}").unwrap();
+            cases.push(format!("{}: block{}", k * 3, k + 1));
+            writeln!(arms, "block{}:\n  c{k} = iconst.i64 {k}\n  r{k} = call @h{suffix}{k}(x, y)\n  t{k} = iadd r{k}, c{k}\n  return t{k}", k + 1).unwrap();
+        }
+        for k in count..16 {
+            cases.push(format!("{}: block{}", k * 3, k + 1));
+            writeln!(arms, "block{}:\n  return x", k + 1).unwrap();
+        }
+        cases.push("99: block1".to_owned());
+        writeln!(src, "func @route{suffix}(i64, i64, i64) -> i64 export noinline {{\nblock0(tag: i64, x: i64, y: i64):\n  switch tag, block17 [{}]\n{arms}block17:\n  return x\n}}", cases.join(", ")).unwrap();
+        src
+    }
+
+    #[test]
+    fn dispatch_groups_respect_site_budget_and_scope() {
+        let five = dispatch_fixture(5, "");
+        let four_arms = five.replace("  r0 = call", "  extra = call @h1(x, y)\n  r0 = call")
+            .replace("  r1 = call @h1(x, y)", "  r1 = iadd x, y");
+        for (src, tight, expected) in [
+            (dispatch_fixture(4, ""), true, 4),
+            (five.clone(), true, 1),
+            (four_arms, true, 5),
+            (five.replace("  r0 = call", "  ptr = symbol_addr @h0\n  r0 = call"), true, 5),
+            (five.replace("local {", "local alwaysinline {"), true, 5),
+            (five.replace("local {", "local noinline {"), true, 5),
+            (five.replacen("bxor x, y", "iadd x, y", 1), true, 5),
+            (dispatch_fixture(8, ""), false, 8),
+            (dispatch_fixture(9, ""), false, 1),
+            (dispatch_fixture(4, "") + &dispatch_fixture(4, "b"), true, 8),
+            (five + "func @other(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  r = call @h0(x, y)\n  return r\n}\n", true, 5),
+        ] {
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            crate::merge_funcs::merge_dispatch_helpers(&mut m, few_sites(tight) as usize);
+            verify_module(&m).unwrap();
+            assert_eq!(m.defined_funcs().filter(|(id, _)| m.decls.func(*id).name.starts_with('h')).count(), expected);
+        }
+    }
+
+    #[test]
+    fn hot_dispatcher_shares_identical_helpers_before_inlining() {
+        if crate::options().inline_threshold.is_some() || std::env::var_os("FORGE_NO_ICF").is_some() {
+            return;
+        }
+        let mut src = dispatch_fixture(16, "");
+        src += "func @serve(i64, i64) -> i64 export {
+block0(tag: i64, n: i64):
+  one = iconst.i64 1
+  jump block1(n, n)
+block1(acc: i64, i: i64):
+  r = call @route(tag, acc, i)
+  next = isub i, one
+  brif next, block1(r, next), block2
+block2:
+  return r
+}\n";
+        let (orig, opt) = optimize_early(&src);
+        let route = opt.body(opt.decls.func_by_name("route").unwrap()).unwrap();
+        let helper = opt.decls.func_by_name("h0").unwrap();
+        assert_eq!(direct_callees(route).filter(|&id| id == helper).count(), 16, "{opt}");
+        for tag in (0..16).map(|k| k * 3).chain([99, 1, u64::MAX]) {
+            check_run(&orig, &opt, "serve", &[tag, 3]);
         }
     }
 
