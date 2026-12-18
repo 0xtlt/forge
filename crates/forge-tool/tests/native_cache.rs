@@ -1841,3 +1841,92 @@ fn direct_mode_catches_macro_pasted_clock_without_breaking_werror() {
         assert_eq!(f.preprocesses(), pre1, "clean -Werror build must still hit direct mode");
     }
 }
+
+#[test]
+fn re_inoded_compiler_and_replaced_include_dirs_reuse_cache_and_detect_aliasing() {
+    use std::os::unix::fs::MetadataExt;
+
+    let f = Fixture::new("container-overlayfs-portability");
+    let inc1 = f.dir.join("inc1");
+    let inc2 = f.dir.join("inc2");
+    let inc3 = f.dir.join("inc3");
+    fs::create_dir_all(&inc1).unwrap();
+    fs::create_dir_all(&inc2).unwrap();
+    fs::create_dir_all(&inc3).unwrap();
+    fs::write(inc1.join("foo.h"), "#define FOO 7\n").unwrap();
+    f.write("a.c", "#include <foo.h>\nint v(void) { return FOO; }\n");
+
+    let inc1_str = inc1.to_str().unwrap();
+    let inc2_str = inc2.to_str().unwrap();
+    let inc3_str = inc3.to_str().unwrap();
+    let args = ["-I", inc1_str, "-I", inc2_str, "-I", inc3_str, "-c", "a.c", "-o", "a.o"];
+    let source_preprocesses = || {
+        f.argvs()
+            .lines()
+            .filter(|line| line.split_whitespace().any(|a| a == "-E") && line.split_whitespace().any(|a| a == "a.c"))
+            .count()
+    };
+
+    let out1 = f.cc(&args, &[]);
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(f.compilations(), 1);
+    assert_eq!(source_preprocesses(), 1);
+    let obj1 = fs::read(f.dir.join("src/a.o")).unwrap();
+
+    // Simulate a fresh ephemeral container pod sharing the same native-cache:
+    // 1. New session dir (no warm in-session compiler_info memo).
+    // 2. Compiler binary at the same path with identical bytes but new inode/ctime.
+    // 3. Non-relocated include directories replaced with fresh directories (new inodes)
+    //    holding identical header bytes.
+    let cc_bin = f.dir.join("tools/cc");
+    let cc_ino1 = fs::metadata(&cc_bin).unwrap().ino();
+    let cc_copy = f.dir.join("tools/cc.copy");
+    fs::copy(&cc_bin, &cc_copy).unwrap();
+    fs::rename(&cc_copy, &cc_bin).unwrap();
+    assert_ne!(fs::metadata(&cc_bin).unwrap().ino(), cc_ino1);
+
+    for (dir, header) in [(&inc1, Some(("foo.h", "#define FOO 7\n"))), (&inc2, None), (&inc3, None)] {
+        let old_ino = fs::metadata(dir).unwrap().ino();
+        let fresh = dir.with_extension("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        if let Some((name, body)) = header {
+            fs::write(fresh.join(name), body).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+        fs::rename(&fresh, dir).unwrap();
+        assert_ne!(fs::metadata(dir).unwrap().ino(), old_ino);
+    }
+
+    fs::remove_file(f.dir.join("src/a.o")).unwrap();
+    let session2 = f.dir.join("session-2");
+    let out2 = f.cc(&args, &[("__FORGE_SESSION", &session2)]);
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    assert_eq!(f.compilations(), 1, "identical re-inoded compiler must reuse cached object");
+    assert_eq!(source_preprocesses(), 1, "replaced include dirs with preserved grouping must hit direct mode");
+    assert_eq!(fs::read(f.dir.join("src/a.o")).unwrap(), obj1);
+
+    // Replacing a distinct include directory with a symlink aliasing another
+    // (without touching any included or absent header path) breaks the
+    // equivalence-class bijection and must bypass direct mode.
+    fs::remove_dir_all(&inc3).unwrap();
+    symlink(&inc2, &inc3).unwrap();
+    let session3 = f.dir.join("session-3");
+    let out3 = f.cc(&args, &[("__FORGE_SESSION", &session3)]);
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    assert_eq!(source_preprocesses(), 2, "new symlink alias between distinct -I dirs must bypass direct mode");
+
+    // Recompiling the wrapper binary with different bytes must change the
+    // compiler identity and trigger a fresh compilation.
+    let comps_before_v2 = f.compilations();
+    let counter_v2 = f.dir.join("counter_v2.c");
+    let orig_src = fs::read_to_string(f.dir.join("counter.c")).unwrap();
+    fs::write(&counter_v2, format!("{orig_src}\nconst char *forge_test_compiler_v2(void) {{ return \"v2\"; }}\n")).unwrap();
+    let cc_v2 = f.dir.join("tools/cc.v2");
+    assert!(Command::new("/usr/bin/cc").arg(&counter_v2).arg("-o").arg(&cc_v2).status().unwrap().success());
+    fs::rename(&cc_v2, &cc_bin).unwrap();
+
+    let session4 = f.dir.join("session-4");
+    let out4 = f.cc(&args, &[("__FORGE_SESSION", &session4)]);
+    assert!(out4.status.success(), "{}", String::from_utf8_lossy(&out4.stderr));
+    assert_eq!(f.compilations(), comps_before_v2 + 1, "modified compiler binary bytes must invalidate cache");
+}

@@ -1062,8 +1062,12 @@ enum DirectSearchKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectSearchState {
     Missing,
-    Dir { dev: u64, ino: u64 },
-    RelocatedDir,
+    /// Existing search directory labeled by its save-time `(dev, ino)`
+    /// equivalence class (`0, 1, ...`). On direct-hit verification, actual
+    /// `(dev, ino)` pairs must form a bijection with recorded `group` IDs so
+    /// distinctness and aliasing are preserved across container mounts and
+    /// relocated target directories.
+    Dir { group: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1270,7 +1274,7 @@ fn expand_direct_path(raw: &str, target_dir: Option<&str>, cwd: &Path, debug: bo
 
 fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
     let mut lines = text.lines();
-    if lines.next()? != "forge-direct\t3" {
+    if lines.next()? != "forge-direct\t4" {
         return None;
     }
     let mut entries = Vec::new();
@@ -1327,15 +1331,9 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
                     }
                     let state = if state_raw == "m" {
                         DirectSearchState::Missing
-                    } else if state_raw == "r" {
-                        if !path.contains("$FORGE{") {
-                            return None;
-                        }
-                        DirectSearchState::RelocatedDir
                     } else {
-                        let pair = state_raw.strip_prefix("d:")?;
-                        let (dev_s, ino_s) = pair.split_once(':')?;
-                        DirectSearchState::Dir { dev: dev_s.parse().ok()?, ino: ino_s.parse().ok()? }
+                        let group_s = state_raw.strip_prefix("g:")?;
+                        DirectSearchState::Dir { group: group_s.parse().ok()? }
                     };
                     search_dirs.push(DirectSearchDir { kind, path, state });
                     if search_dirs.len() > MAX_DIRECT_SEARCH_DIRS {
@@ -1397,7 +1395,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
 fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
     use std::fmt::Write as _;
 
-    let mut out = String::from("forge-direct\t3\n");
+    let mut out = String::from("forge-direct\t4\n");
     for entry in entries.iter().take(MAX_DIRECT_ENTRIES) {
         out.push_str("entry\n");
         out.push_str("obj\t");
@@ -1420,9 +1418,8 @@ fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
             out.push('\t');
             match sdir.state {
                 DirectSearchState::Missing => out.push('m'),
-                DirectSearchState::RelocatedDir => out.push('r'),
-                DirectSearchState::Dir { dev, ino } => {
-                    let _ = write!(out, "d:{dev}:{ino}");
+                DirectSearchState::Dir { group } => {
+                    let _ = write!(out, "g:{group}");
                 }
             }
             out.push('\t');
@@ -1530,6 +1527,8 @@ fn verify_direct_entry(
         (None, None) => None,
         _ => return None,
     };
+    let mut group_to_inode: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut inode_to_group: HashMap<(u64, u64), u32> = HashMap::new();
     let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
     let mut user_inodes: Vec<(u64, u64)> = Vec::new();
     for sdir in &entry.search_dirs {
@@ -1537,20 +1536,26 @@ fn verify_direct_entry(
         let actual = validate_search_dir(&resolved)?;
         match (sdir.state, actual) {
             (DirectSearchState::Missing, None) => {}
-            (DirectSearchState::Dir { dev, ino }, Some((a_dev, a_ino))) if a_dev == dev && a_ino == ino => {
+            (DirectSearchState::Dir { group }, Some(actual_inode)) => {
+                if let Some(&prev_inode) = group_to_inode.get(&group) {
+                    if prev_inode != actual_inode {
+                        return None;
+                    }
+                } else if let Some(&prev_group) = inode_to_group.get(&actual_inode) {
+                    if prev_group != group {
+                        return None;
+                    }
+                } else {
+                    group_to_inode.insert(group, actual_inode);
+                    inode_to_group.insert(actual_inode, group);
+                }
                 match sdir.kind {
                     DirectSearchKind::System => {
-                        system_inodes.insert((a_dev, a_ino));
+                        system_inodes.insert(actual_inode);
                     }
-                    DirectSearchKind::User => user_inodes.push((a_dev, a_ino)),
+                    DirectSearchKind::User => user_inodes.push(actual_inode),
                 }
             }
-            (DirectSearchState::RelocatedDir, Some((a_dev, a_ino))) if entry_is_shared => match sdir.kind {
-                DirectSearchKind::System => {
-                    system_inodes.insert((a_dev, a_ino));
-                }
-                DirectSearchKind::User => user_inodes.push((a_dev, a_ino)),
-            },
             _ => return None,
         }
     }
@@ -3376,6 +3381,7 @@ fn save_direct(
         };
         let mut search_dirs = Vec::with_capacity(search.recorded_dirs.len());
         let mut seen_sdirs: HashSet<(DirectSearchKind, String)> = HashSet::with_capacity(search.recorded_dirs.len());
+        let mut group_by_inode: HashMap<(u64, u64), u32> = HashMap::new();
         for sdir in &search.recorded_dirs {
             let norm = normalize_direct_path(&sdir.path, prefixes, shared_mode)?;
             if !seen_sdirs.insert((sdir.kind, norm.clone())) {
@@ -3383,12 +3389,10 @@ fn save_direct(
             }
             let dir_state = match sdir.inode {
                 None => DirectSearchState::Missing,
-                Some((dev, ino)) => {
-                    if shared_mode && norm.contains("$FORGE{") {
-                        DirectSearchState::RelocatedDir
-                    } else {
-                        DirectSearchState::Dir { dev, ino }
-                    }
+                Some(inode) => {
+                    let next_group = u32::try_from(group_by_inode.len()).ok()?;
+                    let group = *group_by_inode.entry(inode).or_insert(next_group);
+                    DirectSearchState::Dir { group }
                 }
             };
             search_dirs.push(DirectSearchDir { kind: sdir.kind, path: norm, state: dir_state });
@@ -3525,6 +3529,8 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         }
         h.field(std::env::var_os("PATH").unwrap_or_default().as_encoded_bytes());
         h.field(std::env::var_os("HOME").unwrap_or_default().as_encoded_bytes());
+        h.field(std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default().as_encoded_bytes());
+        h.field(std::env::var_os("DYLD_LIBRARY_PATH").unwrap_or_default().as_encoded_bytes());
         // `xcode-select --switch`
         h.field(fs::read_link("/var/db/xcode_select_link").unwrap_or_default().as_os_str().as_encoded_bytes());
         Some(crate::wrapper::memo_dir(&session).join(format!("cc3-{}", h.hex())))
@@ -3544,7 +3550,7 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
             });
         }
     }
-    let mut h = Hasher::derive_key("forge store v2 native compiler info");
+    let mut h = Hasher::derive_key("forge store v3 native compiler info");
     h.field(crate::native_cache::compiler_identity(compiler)?);
     // The version, the default target, the helper programs' directory and
     // the configuration files the driver reads by itself.
@@ -3569,12 +3575,7 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
             let name = String::from_utf8(out.stdout).ok()?;
             let path: Vec<_> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
             let found = crate::native_cache::find(&path, OsStr::new(name.trim()));
-            if let Some(md) = found.and_then(|p| fs::metadata(p).ok()) {
-                use std::os::unix::fs::MetadataExt;
-                for n in [md.dev(), md.ino(), md.size(), md.mtime() as u64, md.ctime() as u64, md.ctime_nsec() as u64] {
-                    h.field(n.to_le_bytes());
-                }
-            }
+            hash_compiler_helper(found, &mut h)?;
         }
     }
     let identity = h.hex();
@@ -3587,6 +3588,41 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         );
     }
     Some(CompilerInfo { identity, file_prefix_map, date_time_warning })
+}
+
+fn hash_compiler_helper(found: Option<PathBuf>, hash: &mut Hasher) -> Option<()> {
+    let Some(found) = found else {
+        hash.field("absent");
+        return Some(());
+    };
+    let resolved = found.canonicalize().unwrap_or(found);
+    match fs::File::open(&resolved) {
+        Ok(mut file) => {
+            let content_sha = crate::native_cache::binary_content_hash(&resolved, &mut file)?;
+            let shared_libs = crate::native_cache::toolchain_shared_lib_hashes(&resolved, &mut file)?;
+            hash.field("present");
+            hash.field(resolved.as_os_str().as_encoded_bytes());
+            hash.field(&content_sha);
+            for (lib_path, lib_sha) in shared_libs {
+                hash.field("shared-lib");
+                hash.field(lib_path.as_os_str().as_encoded_bytes());
+                hash.field(&lib_sha);
+            }
+            Some(())
+        }
+        Err(_) => {
+            // Preserve tolerance for execute-only / unreadable helper binaries
+            // (such as `as`) instead of disabling the native cache.
+            if let Ok(md) = fs::metadata(&resolved) {
+                hash.field("unreadable");
+                hash.field(resolved.as_os_str().as_encoded_bytes());
+                crate::native_cache::hash_metadata(hash, &md);
+            } else {
+                hash.field("absent");
+            }
+            Some(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4181,7 +4217,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
                 DirectSearchDir {
                     kind: DirectSearchKind::User,
                     path: "$FORGE{TARGET}/out".into(),
-                    state: DirectSearchState::RelocatedDir,
+                    state: DirectSearchState::Dir { group: 0 },
                 },
                 DirectSearchDir {
                     kind: DirectSearchKind::User,
@@ -4191,7 +4227,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
                 DirectSearchDir {
                     kind: DirectSearchKind::System,
                     path: "/usr/include".into(),
-                    state: DirectSearchState::Dir { dev: 10, ino: 20 },
+                    state: DirectSearchState::Dir { group: 1 },
                 },
             ],
             included: vec![
@@ -4222,7 +4258,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
             present: vec!["/usr/include/opt.h".into()],
         }];
         let text = serialize_direct_manifest(&entries);
-        assert!(text.starts_with("forge-direct\t3\n"));
+        assert!(text.starts_with("forge-direct\t4\n"));
         assert!(text.contains(&format!("obj\t{}\n", "a".repeat(64))));
         assert_eq!(parse_direct_manifest(&text), Some(entries));
 
@@ -4230,16 +4266,98 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
             "",
             "forge-direct\t1\n",
             "forge-direct\t2\n",
-            "forge-direct\t4\n",
-            "forge-direct\t3\nentry\nobj\tbad\nobj_shared\t1\nend\n",
-            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
-            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tr\t/not/relocated\nend\n",
-            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tx\tm\t/bad/kind\nend\n",
-            "forge-direct\t3\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\td:bad\t/bad/dev\nend\n",
-            "forge-direct\t3\nentry\n",
+            "forge-direct\t3\n",
+            "forge-direct\t5\n",
+            "forge-direct\t4\nentry\nobj\tbad\nobj_shared\t1\nend\n",
+            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
+            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tr\t$FORGE{TARGET}/out\nend\n",
+            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tx\tm\t/bad/kind\nend\n",
+            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tg:bad\t/bad/group\nend\n",
+            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\td:10:20\t/legacy/dev\nend\n",
+            "forge-direct\t4\nentry\n",
         ] {
             assert!(parse_direct_manifest(bad).is_none(), "must reject malformed: {bad:?}");
         }
+    }
+
+    #[test]
+    fn direct_search_dir_group_bijection_allows_cross_mount_and_rejects_aliasing() {
+        let dir = crate::store::test_dir("direct-sdir-bijection");
+        let src = dir.join("a.c");
+        fs::write(&src, "int v = 1;\n").unwrap();
+        let src_sha = hash::hex_of(b"int v = 1;\n");
+        let d1 = dir.join("d1");
+        let d2 = dir.join("d2");
+        let d3 = dir.join("d3");
+        let alias = dir.join("alias");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::create_dir_all(&d3).unwrap();
+        std::os::unix::fs::symlink(&d1, &alias).unwrap();
+
+        let c = parsed("-c -o a.o a.c").unwrap();
+        let make_entry = |search_dirs: Vec<DirectSearchDir>| DirectEntry {
+            object_key: "a".repeat(64),
+            object_shared: false,
+            dep_content: None,
+            search_dirs,
+            included: vec![DirectIncluded {
+                sha: src_sha.clone(),
+                is_symlink: false,
+                path: src.to_str().unwrap().into(),
+                link_target: None,
+                settled_id: None,
+            }],
+            absent: Vec::new(),
+            present: Vec::new(),
+        };
+        let verify = |entry: &DirectEntry| {
+            verify_direct_entry(entry, false, &c, None, &dir, &src, &src_sha, SystemTime::now()).is_some()
+        };
+
+        // Distinct directories accept replacement with brand-new inodes (as on
+        // a fresh container overlayfs mount).
+        let distinct = make_entry(vec![
+            DirectSearchDir { kind: DirectSearchKind::User, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
+            DirectSearchDir { kind: DirectSearchKind::System, path: d2.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 1 } },
+        ]);
+        assert!(verify(&distinct));
+
+        let d2_fresh = dir.join("d2-fresh");
+        fs::create_dir_all(&d2_fresh).unwrap();
+        fs::remove_dir(&d2).unwrap();
+        fs::rename(&d2_fresh, &d2).unwrap();
+        assert!(verify(&distinct), "replaced dir with new inode must still verify");
+
+        // Two dirs in the same save-time equivalence class must still alias,
+        // and un-aliasing one must invalidate.
+        let aliased = make_entry(vec![
+            DirectSearchDir { kind: DirectSearchKind::System, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
+            DirectSearchDir { kind: DirectSearchKind::System, path: alias.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
+        ]);
+        assert!(verify(&aliased));
+        fs::remove_file(&alias).unwrap();
+        fs::create_dir_all(&alias).unwrap();
+        assert!(!verify(&aliased), "un-aliasing a shared equivalence group must invalidate");
+
+        // Two distinct user dirs becoming aliased must invalidate.
+        let two_user = make_entry(vec![
+            DirectSearchDir { kind: DirectSearchKind::User, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
+            DirectSearchDir { kind: DirectSearchKind::User, path: d3.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 1 } },
+        ]);
+        assert!(verify(&two_user));
+        fs::remove_dir(&d3).unwrap();
+        std::os::unix::fs::symlink(&d1, &d3).unwrap();
+        assert!(!verify(&two_user), "distinct user dirs becoming aliased must invalidate");
+
+        // Corrupt manifest assigning the same group to User and System must still be rejected.
+        let user_sys_same = make_entry(vec![
+            DirectSearchDir { kind: DirectSearchKind::User, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
+            DirectSearchDir { kind: DirectSearchKind::System, path: d3.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
+        ]);
+        assert!(!verify(&user_sys_same));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4315,5 +4433,56 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
         assert!(!stderr_has_date_time_warning(
             b"a.c:1:1: warning: unused variable [\x1b[01;35m\x1b[K-Wunused-variable\x1b[m\x1b[K]\n"
         ));
+    }
+
+    #[test]
+    fn compiler_helper_hash_tolerates_unreadable_execute_only_binary() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = crate::store::test_dir("helper-execute-only");
+        let helper = dir.join("as");
+        let copy = dir.join("as.copy");
+        fs::write(&helper, b"\x7fELFfake-as-v1").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let digest_of = |found: Option<PathBuf>| -> Option<String> {
+            let mut h = Hasher::derive_key("forge store v3 native compiler helper test");
+            hash_compiler_helper(found, &mut h)?;
+            Some(h.hex())
+        };
+
+        let absent_hash = digest_of(None).unwrap();
+        let readable_v1 = digest_of(Some(helper.clone())).unwrap();
+        assert_ne!(readable_v1, absent_hash);
+
+        // Re-inoding with identical bytes preserves the portable helper hash.
+        let ino1 = fs::metadata(&helper).unwrap().ino();
+        fs::write(&copy, b"\x7fELFfake-as-v1").unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&copy, &helper).unwrap();
+        assert_ne!(fs::metadata(&helper).unwrap().ino(), ino1);
+        assert_eq!(digest_of(Some(helper.clone())).unwrap(), readable_v1);
+
+        // Changing helper bytes invalidates the helper hash.
+        fs::write(&copy, b"\x7fELFfake-as-v2").unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&copy, &helper).unwrap();
+        assert_ne!(digest_of(Some(helper.clone())).unwrap(), readable_v1);
+
+        // An execute-only (unreadable) helper binary must not return None and
+        // disable caching; it falls back to metadata hashing instead.
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o111)).unwrap();
+        let exec_only = digest_of(Some(helper.clone()));
+        assert!(exec_only.is_some(), "execute-only helper binary must not disable native cache");
+        if fs::File::open(&helper).is_err() {
+            assert_ne!(exec_only.unwrap(), absent_hash);
+        }
+
+        // A disappeared helper binary also degrades cleanly to "absent".
+        let missing = dir.join("missing-helper");
+        assert_eq!(digest_of(Some(missing)).unwrap(), absent_hash);
+
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }
