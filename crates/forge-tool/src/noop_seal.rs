@@ -4827,4 +4827,11 @@ f = { path = "crates/f" }
     fn forge_dev_dylib_is_tracked_in_noop_seal_env() {
         assert!(!ENV_DENYLIST.contains(&crate::dev_dylib::ENV_FLAG));
     }
+
+    /// Cargo must run again to link the build scripts and proc-macros anew.
+    #[test]
+    fn forge_host_linker_is_tracked_in_noop_seal_env() {
+        let digest = |vars: &[(&str, &str)]| compute_env_digest(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))));
+        assert_ne!(digest(&[]), digest(&[(crate::wrapper::HOST_LINKER_ENV, "keep")]));
+    }
 }

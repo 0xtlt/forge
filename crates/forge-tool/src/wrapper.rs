@@ -338,6 +338,9 @@ pub struct Ctx {
     pub no_lld: NoLld,
     /// Active linker override forwarded from the front-end (`__FORGE_LINKER`).
     pub linker: ForgeLinker,
+    /// `FORGE_HOST_LINKER=keep`: build scripts and proc-macros keep the
+    /// configured linker on Windows MSVC (see [`select_msvc_host_tool_linker`]).
+    pub keep_host_linker: bool,
     /// `--no-llvm-fallback`: Forge compiles every unit it would (target code,
     /// and proc-macros / host libraries when `host_macros` is active), even
     /// one an earlier build gave to LLVM, and a unit it fails on fails the
@@ -432,7 +435,8 @@ pub enum ForgeLinker {
     Default,
     /// Opt-in bundled `rust-lld` (`lld-link` on Windows MSVC; bundled `gcc-ld/ld.lld` on Linux GNU).
     Lld,
-    /// Disable Forge's linker injection (same as `FORGE_NO_LLD=1`).
+    /// Disable Forge's linker injection (same as `FORGE_NO_LLD=1`). On Windows
+    /// MSVC, that of [`select_msvc_host_tool_linker`].
     System { disable_rustc_lld: bool },
     /// External Linux GNU linker (`wild` or `mold`) resolved into a shim directory containing `ld`.
     External {
@@ -444,6 +448,23 @@ pub enum ForgeLinker {
 }
 
 const DISABLE_RUSTC_LLD_FLAG: &str = "disable-rustc-lld";
+
+/// Opt-out of the linker Forge gives build scripts and proc-macros on Windows
+/// MSVC when the configured one is not `link.exe` or `lld-link`.
+pub(crate) const HOST_LINKER_ENV: &str = "FORGE_HOST_LINKER";
+
+/// [`HOST_LINKER_ENV`] as the front-end passes it on (Windows MSVC hosts only).
+pub(crate) const INTERNAL_HOST_LINKER_ENV: &str = "__FORGE_HOST_LINKER";
+
+/// Does this `FORGE_HOST_LINKER` value keep the configured linker? `None` for
+/// a value that is neither `keep` nor `auto` (the default).
+pub(crate) fn parse_keep_host_linker(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keep" => Some(true),
+        "auto" | "" => Some(false),
+        _ => None,
+    }
+}
 
 impl ForgeLinker {
     pub fn encode_env(&self) -> Option<String> {
@@ -619,6 +640,10 @@ impl Ctx {
                     Some(LinkerPreference::System) => ForgeLinker::System { disable_rustc_lld: false },
                     _ => ForgeLinker::Default,
                 },
+            },
+            keep_host_linker: match var(INTERNAL_HOST_LINKER_ENV) {
+                Some(v) => parse_keep_host_linker(&v) == Some(true),
+                None => var(HOST_LINKER_ENV).is_some_and(|v| parse_keep_host_linker(&v) == Some(true)),
             },
             no_llvm_fallback: var("__FORGE_NO_LLVM_FALLBACK").is_some(),
             dev_dylib: match var(crate::dev_dylib::INTERNAL_ENV_FLAG).as_deref() {
@@ -2113,7 +2138,7 @@ pub(super) const APPLE_TOOL_ENV: &[&str] = &[
 /// The rest only configure `forge` subcommands (watch, docker, self-update,
 /// deps, audit, install) and never reach a compilation.
 pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
-    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
+    "FORGE_RELOCATE_WORKSPACE", "FORGE_HOST_MACROS", "FORGE_NO_LLD", "FORGE_LINKER", HOST_LINKER_ENV, "FORGE_DEV_DYLIB", "FORGE_NO_LLVM_FALLBACK", "FORGE_EXPLAIN_MISSES", "FORGE_OFFLINE",
     "FORGE_TURBO",
     "FORGE_WATCH_POLL", "FORGE_DOCKER", "FORGE_REPO", "FORGE_INDEX_URL", "FORGE_ADVISORY_DB_URL", "FORGE_CARGO_INSTALL",
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
@@ -5272,17 +5297,66 @@ fn has_linker_or_flavor<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> b
     codegen_options(args).any(|(key, _)| matches!(key.as_ref(), "linker" | "linker-flavor"))
 }
 
-/// Is the linker `link.exe` or `lld-link` (the default, or named so), which
-/// take `/DEBUG:NONE` and `/Brepro`?
-fn msvc_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    codegen_options(args).all(|(key, value)| match key.as_ref() {
-        "linker-flavor" => matches!(value, Some("msvc" | "msvc-lld" | "lld-link")),
-        "linker" => value.is_some_and(|v| {
-            let name = Path::new(v).file_stem().and_then(OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
-            matches!(name.as_str(), "link" | "lld-link" | "rust-lld")
-        }),
-        _ => true,
-    })
+/// What an MSVC link runs, as far as Forge can tell from its options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsvcLinker {
+    /// `link.exe` or `lld-link` (the default, or named so), which take
+    /// `/DEBUG:NONE` and `/Brepro`.
+    Known,
+    /// Another linker with their command line (`radlink.exe`, a wrapper).
+    Custom,
+    /// A linker flavor that is not MSVC's.
+    Foreign,
+}
+
+/// The linker the options select: rustc takes the last `-C linker` and the
+/// last `-C linker-flavor`.
+fn msvc_linker<'a>(args: impl Iterator<Item = (&'a str, &'a str)>) -> MsvcLinker {
+    let (mut linker, mut flavor) = (None, None);
+    for (key, value) in codegen_options(args) {
+        match key.as_ref() {
+            "linker" => linker = value,
+            "linker-flavor" => flavor = value,
+            _ => {}
+        }
+    }
+    if flavor.is_some_and(|f| !matches!(f, "msvc" | "msvc-lld" | "lld-link")) {
+        return MsvcLinker::Foreign;
+    }
+    let known = linker.is_none_or(|v| {
+        // The stem of a Windows path, on any system (`Path` only knows `\` on Windows).
+        let name = v.rsplit(['/', '\\']).next().unwrap_or(v).to_ascii_lowercase();
+        matches!(name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem), "link" | "lld-link" | "rust-lld")
+    });
+    if known { MsvcLinker::Known } else { MsvcLinker::Custom }
+}
+
+/// What the linker of a build script or a proc-macro is told on MSVC (see
+/// [`link_step`]).
+///
+/// Without debug info, the image depends on neither the target directory nor
+/// the time of the link. With debug info it still does: the PDB names the
+/// linker's inputs by path, which keeps the unit out of the store, and the
+/// image holds an identifier of that PDB. `/PDBALTPATH` only has the image
+/// name its PDB without the directory; rustc asks for that by default, and it
+/// is said again here unless the user chose another name.
+fn msvc_host_tool_link_args(inv: &Invocation) -> Vec<String> {
+    let mut flags = Vec::with_capacity(2);
+    if inv.strips_debuginfo() {
+        flags.push("-Clink-arg=/DEBUG:NONE".to_string());
+    } else if !linker_args(inv.hashed.iter().copied()).any(names_pdb_path) {
+        flags.push("-Clink-arg=/PDBALTPATH:%_PDB%".to_string());
+    }
+    flags.push("-Clink-arg=/Brepro".to_string());
+    flags
+}
+
+/// Is this linker argument `/PDBALTPATH:<path>` (or `-pdbaltpath:<path>`)?
+fn names_pdb_path(arg: &str) -> bool {
+    const OPTION: &str = "pdbaltpath:";
+    arg.strip_prefix(['/', '-'])
+        .and_then(|a| a.get(..OPTION.len()))
+        .is_some_and(|a| a.eq_ignore_ascii_case(OPTION))
 }
 
 /// Cargo forwards a configured target linker as a codegen option.
@@ -5475,13 +5549,13 @@ pub(crate) fn bundled_windows_rust_lld_path(sysroot: &Path, target: &str) -> Opt
 }
 
 /// Spec for retrying a link unit with a fallback linker when an injected
-/// primary linker (`wild`/`mold` on Linux GNU, or `lld-link` on Windows MSVC)
-/// fails at link time.
+/// primary linker (`wild`/`mold` on Linux GNU, `lld-link` on Windows MSVC, or
+/// `rust-lld` for its build scripts and proc-macros) fails at link time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LinkerFallbackSpec {
-    /// Human-readable primary linker name (`"wild"`, `"mold"`, or `"lld-link"`).
+    /// Human-readable primary linker name (`"wild"`, `"mold"`, `"lld-link"`, or `"rust-lld"`).
     primary_name: &'static str,
-    /// Human-readable fallback linker name (`"rust-lld"`, `"system linker"`, or `"link.exe"`).
+    /// Human-readable fallback linker name (`"rust-lld"`, `"system linker"`, `"link.exe"`, or `"the configured linker"`).
     fallback_name: &'static str,
     /// Flags injected for the primary linker (replaced on retry).
     primary_flags: Vec<String>,
@@ -5526,6 +5600,11 @@ fn linker_fallback_marker_path(cache_dir: &Path, ctx: &Ctx, inv: &Invocation, pr
     h.field(inv.crate_name);
     for ty in &inv.crate_types {
         h.field(ty);
+    }
+    // Every build script has the same crate name: one that the primary linker
+    // cannot link must not decide for the others.
+    if inv.crate_name.starts_with("build_script_") {
+        h.field(inv.extra_filename);
     }
     h.field(primary_tag);
     cache_dir.join(format!("{LINKER_FALLBACK_PREFIX}{}", &h.hex()[..24]))
@@ -5730,9 +5809,76 @@ fn default_windows_msvc_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>,
     Some("forge:windows-lld-link")
 }
 
-/// Select host linker flags (native Linux GNU or opt-in Windows MSVC `lld`).
+/// On native Windows MSVC hosts, link a build script or a proc-macro with the
+/// bundled `rust-lld` when the configured linker (`-C linker=radlink.exe`) is
+/// not one Forge knows to write the same bytes in every target directory.
+///
+/// Such a linker can leave the target directory in the output, which keeps the
+/// unit out of the store, or imports and symbols that `macro_scan` takes for a
+/// proc-macro that writes files, which keeps every crate built on it out too.
+/// These tools only run during the build: what the build ships, and its tests,
+/// keep the configured linker. The bundled `rust-lld` comes with rustc, whose
+/// id is in the key.
+///
+/// Not without a store (`--no-store`), which is what this is for, nor when the
+/// user wants no linker of Forge's: `FORGE_HOST_LINKER=keep`, or
+/// `FORGE_LINKER=system` however it is spelled.
+///
+/// The flags for a reproducible output ([`msvc_host_tool_link_args`]) are part
+/// of the selection, so that a retry after a failed link runs exactly what the
+/// user configured.
+fn select_msvc_host_tool_linker(
+    ctx: &Ctx,
+    inv: &Invocation,
+    rustc: Option<&str>,
+    has_cargo_bin_name: bool,
+) -> Option<LinkerSelection> {
+    let system = match ctx.linker {
+        ForgeLinker::System { .. } => true,
+        // `FORGE_NO_LLD=1` on a wrapper that no front-end started.
+        ForgeLinker::Default => ctx.no_lld != NoLld::Off,
+        _ => false,
+    };
+    if ctx.no_store || ctx.keep_host_linker || system {
+        return None;
+    }
+    if !inv.is_link() || !(inv.is_build_script(has_cargo_bin_name) || inv.is_proc_macro()) {
+        return None;
+    }
+    let target = inv.target.unwrap_or(ctx.host.as_str());
+    if target != ctx.host || !target.ends_with("-pc-windows-msvc") {
+        return None;
+    }
+    if msvc_linker(inv.hashed.iter().copied()) != MsvcLinker::Custom || has_explicit_linker_features(&inv.hashed) {
+        return None;
+    }
+    let sysroot = rustc_sysroot(ctx, inv, rustc)?;
+    bundled_windows_rust_lld_path(sysroot, target)?;
+    // rustc uses the last `-C linker`, and infers its flavor from its name
+    // only when no flavor is given.
+    let mut flags = vec!["-Clinker=rust-lld".to_string()];
+    if codegen_options(inv.hashed.iter().copied()).any(|(key, _)| key == "linker-flavor") {
+        flags.push("-Clinker-flavor=lld-link".to_string());
+    }
+    flags.extend(msvc_host_tool_link_args(inv));
+    let tag = "forge:windows-host-linker=rust-lld".to_string();
+    let fallback = Some(LinkerFallbackSpec {
+        primary_name: "rust-lld",
+        fallback_name: "the configured linker",
+        primary_flags: flags.clone(),
+        fallback_flags: Vec::new(),
+        primary_tag: tag.clone(),
+        fallback_tag: None,
+    });
+    Some(LinkerSelection { flags, tag, fallback })
+}
+
+/// Select host linker flags (native Linux GNU, opt-in Windows MSVC `lld`, or
+/// the Windows MSVC build tools of a build with a custom linker).
 fn select_host_linker(ctx: &Ctx, inv: &Invocation, rustc: Option<&str>) -> Option<LinkerSelection> {
-    select_linux_gnu_linker(ctx, inv, rustc).or_else(|| select_windows_msvc_linker(ctx, inv, rustc))
+    select_linux_gnu_linker(ctx, inv, rustc)
+        .or_else(|| select_windows_msvc_linker(ctx, inv, rustc))
+        .or_else(|| select_msvc_host_tool_linker(ctx, inv, rustc, std::env::var_os("CARGO_BIN_NAME").is_some()))
 }
 
 /// Rustdoc compiles doctests itself and Cargo forwards its resolved linker and
@@ -5888,7 +6034,10 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 /// When cargo asked for no debug info there (`-C strip=debuginfo`, as for
 /// build scripts and proc-macros by default), the linker writes no PDB
 /// (`/DEBUG:NONE`) and derives the timestamp from the content (`/Brepro`):
-/// the same unit links to the same bytes in any target directory.
+/// the same unit links to the same bytes in any target directory. One that
+/// keeps its debug info keeps its PDB ([`msvc_host_tool_link_args`]). A custom
+/// linker may not take these flags: [`select_msvc_host_tool_linker`] replaces
+/// it for these units.
 ///
 /// None of this is in the key: it is how the same link is run.
 fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<String>) -> Option<String> {
@@ -5905,9 +6054,11 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     }
     let host_only = inv.crate_name.starts_with("build_script_") || inv.crate_types.contains(&"proc-macro");
     let strips = args.windows(2).any(|w| w[0] == "-C" && w[1] == "strip=debuginfo") || args.iter().any(|a| a == "-Cstrip=debuginfo");
-    if host_only && strips && inv.effective_target().ends_with("-windows-msvc") && msvc_linker(inv.hashed.iter().copied()) {
-        extra.push("-Clink-arg=/DEBUG:NONE".to_string());
-        extra.push("-Clink-arg=/Brepro".to_string());
+    if inv.effective_target().ends_with("-windows-msvc") {
+        let host_tool = inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some()) || inv.is_proc_macro();
+        if host_tool && msvc_linker(inv.hashed.iter().copied()) == MsvcLinker::Known {
+            extra.extend(msvc_host_tool_link_args(inv));
+        }
         return None;
     }
     let mac = cfg!(target_os = "macos") && inv.target.is_none_or(|t| t.ends_with("-apple-darwin"));
@@ -11102,6 +11253,19 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// The rustc of the toolchain that built the tests.
+    fn test_rustc() -> PathBuf {
+        option_env!("RUSTC")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+                let sibling = Path::new(env!("CARGO")).parent()?.join(exe);
+                sibling.is_file().then_some(sibling)
+            })
+            .unwrap_or_else(|| PathBuf::from("rustc"))
+    }
+
     impl Fixture {
         fn new(name: &str) -> Fixture {
             let dir = store::test_dir(name);
@@ -11134,6 +11298,7 @@ mod tests {
                     sysroot: None,
                     no_lld: NoLld::Off,
                     linker: ForgeLinker::Default,
+                    keep_host_linker: false,
                     no_llvm_fallback: false,
                     explain: false,
                     dev_dylib: false,
@@ -17105,7 +17270,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn msvc_host_links_write_no_pdb_and_reproducible_stamps() {
+    fn msvc_host_links_get_the_flags_of_their_linker() {
         let f = Fixture::new("msvc-host-link");
         let step = |cmdline: &str| {
             let args = args(cmdline);
@@ -17128,14 +17293,227 @@ mod tests {
         for linker in ["-C linker=rust-lld.exe", "-Clinker=C:/VS/bin/link.exe", "-C linker=lld-link", "-C linker-flavor=msvc"] {
             assert_eq!(step(&format!("{script} {linker}")), flags, "{linker}");
         }
-        // Debug info asked for, a library, an executable that ships, another linker.
-        assert_eq!(step(&script.replace(" -C strip=debuginfo", " -C debuginfo=2")), "");
+        // Debug info asked for: the PDB stays, named without its directory.
+        let debug = script.replace(" -C strip=debuginfo", " -C debuginfo=2");
+        assert_eq!(step(&debug), "-Clink-arg=/PDBALTPATH:%_PDB% -Clink-arg=/Brepro");
+        assert_eq!(step(&(debug + " -Clink-arg=/PDBALTPATH:mine.pdb")), "-Clink-arg=/Brepro");
+        // A library, an executable that ships, another linker.
         assert_eq!(step(&lib), "");
         assert_eq!(step(&script.replace("build_script_build", "app")), "");
         for linker in ["-C linker=x86_64-w64-mingw32-gcc", "-C linker-flavor=gnu-lld", "-Clinker=C:/tools/my-linker.exe"] {
             assert_eq!(step(&format!("{script} {linker}")), "", "{linker}");
         }
         assert_eq!(step(&format!("{script} --target x86_64-pc-windows-gnu")), "");
+    }
+
+    #[test]
+    fn msvc_linker_is_the_last_one_named() {
+        let f = Fixture::new("msvc-linker-name");
+        let linker = |options: &str| msvc_linker(parse_invocation(&format!("{} {options}", f.cmdline())).unwrap().hashed.iter().copied());
+        for known in [
+            "", "-C linker=rust-lld.exe", "-Clinker=C:/VS/bin/link.exe", "-Clinker=C:/VS17.2/link.bat", r"-Clinker=C:\VS\bin\LINK.EXE", "-C linker=lld-link",
+            "-C linker-flavor=msvc", "-Clinker=radlink.exe -Clinker=link.exe", "-Clinker=lld-link -Clinker_flavor=lld-link",
+        ] {
+            assert_eq!(linker(known), MsvcLinker::Known, "{known}");
+        }
+        for custom in [
+            "-Clinker=radlink.exe", r"-Clinker=C:\tools\radlink.exe", "-C linker=C:/tools/my-linker.bat", "-Clinker=radlink",
+            "-Clinker=link.exe -Clinker=radlink.exe", "-Clinker=radlink.exe -Clinker-flavor=msvc",
+        ] {
+            assert_eq!(linker(custom), MsvcLinker::Custom, "{custom}");
+        }
+        for foreign in ["-Clinker-flavor=gnu-lld", "-Clinker=radlink.exe -Clinker-flavor=gnu-cc"] {
+            assert_eq!(linker(foreign), MsvcLinker::Foreign, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn msvc_host_tool_link_args_follow_the_debug_info() {
+        let f = Fixture::new("msvc-host-tool-args");
+        let lib = f.cmdline();
+        for tool in [
+            lib.replace("--crate-type lib", "--crate-type proc-macro"),
+            lib.replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build"),
+        ] {
+            let args = |options: &str| msvc_host_tool_link_args(&parse_invocation(&format!("{tool} -Clinker=link.exe {options}")).unwrap());
+            for strip in ["-C strip=debuginfo", "-Cstrip=symbols", "-C debuginfo=1 -C strip=none -C strip=debuginfo"] {
+                assert_eq!(args(strip), ["-Clink-arg=/DEBUG:NONE", "-Clink-arg=/Brepro"], "{strip}");
+            }
+            // Debug info is kept: so is the PDB, named without its directory,
+            // unless the user said how to name it.
+            for kept in ["", "-C debuginfo=line-tables-only", "-C strip=debuginfo -C strip=none", "-C link-arg=/PDB:mine.pdb"] {
+                assert_eq!(args(kept), ["-Clink-arg=/PDBALTPATH:%_PDB%", "-Clink-arg=/Brepro"], "{kept}");
+            }
+            for named in [
+                "-Clink-arg=/PDBALTPATH:mine.pdb", "-C link-arg=-pdbaltpath:mine.pdb", "-Clink-args=/PdbAltPath:%_PDB%",
+                "-Zpre-link-arg=/PDBALTPATH:mine.pdb",
+            ] {
+                assert_eq!(args(named), ["-Clink-arg=/Brepro"], "{named}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_msvc_host_tools_replace_a_custom_linker() {
+        let f = Fixture::new("windows-msvc-host-linker");
+        let sysroot = f.dir.join("sysroot");
+        let ctx = Ctx { host: WINDOWS_MSVC.into(), sysroot: Some(sysroot.clone()), ..f.ctx.clone() };
+        let keep = Ctx { keep_host_linker: true, ..ctx.clone() };
+        let lib = f.cmdline() + " -Clinker=radlink.exe";
+        let bin = lib.replace("--crate-type lib", "--crate-type bin");
+        let script = bin.replace("--crate-name foo", "--crate-name build_script_build");
+        let proc_macro = lib.replace("--crate-type lib", "--crate-type proc-macro");
+        let select = |ctx: &Ctx, cmdline: &str| select_msvc_host_tool_linker(ctx, &parse_invocation(cmdline).unwrap(), None, false);
+        let flags = |cmdline: &str| select(&ctx, cmdline).map(|sel| sel.flags.join(" ")).unwrap_or_default();
+
+        // Without the bundled `rust-lld`, the configured linker stays.
+        let stripped = format!("{proc_macro} -C strip=debuginfo");
+        assert_eq!(select(&ctx, &stripped), None);
+        let bin_dir = sysroot.join("lib").join("rustlib").join(WINDOWS_MSVC).join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("rust-lld.exe"), b"fake rust-lld").unwrap();
+
+        for tool in [&script, &proc_macro] {
+            assert_eq!(flags(&format!("{tool} -C strip=debuginfo")), "-Clinker=rust-lld -Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro");
+            assert_eq!(flags(&format!("{tool} -C debuginfo=1")), "-Clinker=rust-lld -Clink-arg=/PDBALTPATH:%_PDB% -Clink-arg=/Brepro");
+            assert_eq!(flags(&format!("{tool} -C debuginfo=1 -Clink-arg=/PDBALTPATH:a.pdb")), "-Clinker=rust-lld -Clink-arg=/Brepro");
+            // rustc would run `rust-lld` as `link.exe` with the user's flavor.
+            assert_eq!(
+                flags(&format!("{tool} -C linker-flavor=msvc -C strip=debuginfo")),
+                "-Clinker=rust-lld -Clinker-flavor=lld-link -Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro"
+            );
+            // `FORGE_LINKER=lld` leaves a configured linker alone; its build tools still change.
+            let lld = Ctx { linker: ForgeLinker::Lld, ..ctx.clone() };
+            assert_eq!(select_host_linker(&lld, &parse_invocation(tool).unwrap(), None), select(&ctx, tool));
+            // Kept on request, or when there is no store to share with.
+            let system = Ctx { linker: ForgeLinker::System { disable_rustc_lld: false }, ..ctx.clone() };
+            let no_lld = Ctx { no_lld: NoLld::SkipForge, ..ctx.clone() };
+            let no_store = Ctx { no_store: true, ..ctx.clone() };
+            for kept in [&keep, &system, &no_lld, &no_store] {
+                assert_eq!(select(kept, tool), None);
+                assert_eq!(select_host_linker(kept, &parse_invocation(tool).unwrap(), None), None);
+            }
+            // Kept for a linker that takes the flags already, for another
+            // flavor, without lld, and on or for another system.
+            for other in [
+                "-Clinker=link.exe", "-Clinker=C:/VS/lld-link.exe", "-Clinker=rust-lld", "-Clinker-flavor=gnu-lld",
+                "-Clinker-features=-lld", "--target=x86_64-unknown-linux-gnu", "--target=x86_64-pc-windows-gnu",
+            ] {
+                assert_eq!(flags(&format!("{tool} {other}")), "", "{other}");
+            }
+            let linux = Ctx { host: "x86_64-unknown-linux-gnu".into(), ..ctx.clone() };
+            assert_eq!(select(&linux, tool), None);
+        }
+        assert_eq!(flags(&script.replace(" -Clinker=radlink.exe", "")), "", "default linker");
+
+        // A retry runs the user's own link: none of Forge's flags is left.
+        let sel = select(&ctx, &stripped).unwrap();
+        let fallback = sel.fallback.unwrap();
+        assert_eq!(fallback.primary_flags, sel.flags);
+        assert!(fallback.fallback_flags.is_empty());
+        assert_eq!((sel.tag.as_str(), fallback.fallback_tag), ("forge:windows-host-linker=rust-lld", None));
+
+        // What the build ships or tests keeps the configured linker: an
+        // executable (even one named like a build script), a test harness, a
+        // dynamic library. A library does not link.
+        for shipped in [
+            bin.clone(), lib.clone(), format!("{script} --test"), format!("{proc_macro} --test"),
+            lib.replace("--crate-type lib", "--crate-type cdylib"), lib.replace("--crate-type lib", "--crate-type dylib"),
+        ] {
+            assert_eq!(flags(&shipped), "", "{shipped}");
+        }
+        assert_eq!(select_msvc_host_tool_linker(&ctx, &parse_invocation(&script).unwrap(), None, true), None);
+
+        // The choice is in the key of the units it is made for, and of no other.
+        let key = |ctx: &Ctx, cmdline: &str| {
+            let inv = parse_invocation(cmdline).unwrap();
+            let tag: Vec<String> = select_host_linker(ctx, &inv, None).map(|sel| sel.tag).into_iter().collect();
+            level1_key(ctx, &inv, "/p", &f.paths, &f.env, &tag, true).0
+        };
+        let system = Ctx { linker: ForgeLinker::System { disable_rustc_lld: false }, ..ctx.clone() };
+        for tool in [&script, &proc_macro] {
+            assert_ne!(key(&ctx, tool), key(&keep, tool));
+            // Two ways to ask for the same link.
+            assert_eq!(key(&system, tool), key(&keep, tool));
+        }
+        for other in [&bin, &lib] {
+            assert_eq!(key(&ctx, other), key(&keep, other));
+            assert_eq!(key(&ctx, other), key(&system, other));
+        }
+    }
+
+    #[test]
+    fn host_linker_setting_stays_out_of_the_keys() {
+        for (raw, keep) in [("keep", Some(true)), (" KEEP ", Some(true)), ("auto", Some(false)), ("", Some(false)), ("1", None), ("link.exe", None)] {
+            assert_eq!(parse_keep_host_linker(raw), keep, "{raw}");
+        }
+        assert!(FRONT_END_ONLY_ENV.contains(&HOST_LINKER_ENV));
+        for name in [HOST_LINKER_ENV, INTERNAL_HOST_LINKER_ENV] {
+            assert!(!tracks_env(name) && !keys_env(name), "{name}");
+        }
+    }
+
+    /// A real proc-macro, linked by rustc in two target directories.
+    #[test]
+    #[cfg(windows)]
+    fn msvc_proc_macro_links_do_not_depend_on_the_target_directory() {
+        if !HOST_TARGET.ends_with("-windows-msvc") {
+            return;
+        }
+        let dir = store::test_dir("msvc-real-host-link");
+        let src = dir.join("lib.rs");
+        fs::write(
+            &src,
+            "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro]\npub fn same(input: TokenStream) -> TokenStream {\n    \
+             input.to_string().parse().unwrap()\n}\n",
+        )
+        .unwrap();
+        let rustc = test_rustc();
+        let sysroot = std::process::Command::new(&rustc).args(["--print", "sysroot"]).output().unwrap().stdout;
+        let ctx = Ctx {
+            host: HOST_TARGET.into(),
+            sysroot: Some(PathBuf::from(String::from_utf8(sysroot).unwrap().trim())),
+            ..Fixture::new("msvc-real-host-link-ctx").ctx.clone()
+        };
+        // The image, and what Forge added to the link.
+        let link = |target: &str, options: &[&str]| {
+            let out = dir.join(target);
+            fs::create_dir_all(&out).unwrap();
+            let mut args = vec!["--crate-name", "same", src.to_str().unwrap(), "--crate-type", "proc-macro", "--emit=dep-info,link"];
+            args.extend(["--out-dir", out.to_str().unwrap(), "-C", "extra-filename=-abc"]);
+            args.extend(options);
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+            let mut extra: Vec<String> = select_host_linker(&ctx, &inv, None).map(|sel| sel.flags).unwrap_or_default();
+            assert_eq!(link_step(&ctx, &inv, &args, &mut extra), None);
+            extra.push(msvc_object_dir_remap(&inv, true).unwrap());
+            let run = std::process::Command::new(&rustc).args(&args).args(&extra).output().unwrap();
+            assert!(run.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&run.stderr));
+            // Neither the image nor its import library names the directory.
+            // `link.exe` also writes an export file, which does.
+            let lld = args.iter().chain(&extra).any(|arg| arg == "-Clinker=rust-lld");
+            let needle = out.to_str().unwrap();
+            for entry in fs::read_dir(&out).unwrap().flatten() {
+                let path = entry.path();
+                if !path.extension().is_some_and(|ext| ext == "d" || ext == "pdb" || (ext == "exp" && !lld)) {
+                    let data = fs::read(&path).unwrap();
+                    assert!(!contains(&data, needle.as_bytes()) && !contains(&data, &win_utf16le(needle)), "{}", path.display());
+                }
+            }
+            (fs::read(out.join("same-abc.dll")).unwrap(), extra.join(" "))
+        };
+        // No such linker is installed: these only link because it is replaced.
+        for linker in ["-Clinker=forge-no-such-linker.exe", "-Clinker=rust-lld", "-Cmetadata=default-linker"] {
+            let (a, flags) = link("a", &[linker, "-Cstrip=debuginfo"]);
+            let (b, _) = link("b", &[linker, "-Cstrip=debuginfo"]);
+            assert!(a == b, "{linker}: the target directory changes the image");
+            assert!(!crate::macro_scan::dylib_is_impure(&a), "{linker}");
+            assert_eq!(flags.contains("-Clinker=rust-lld"), linker.contains("no-such"), "{linker}: {flags}");
+            // With debug info, only the image is checked (in `link`).
+            let (image, _) = link("debug", &[linker, "-Cdebuginfo=1"]);
+            assert!(!crate::macro_scan::dylib_is_impure(&image), "{linker}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -18350,6 +18728,83 @@ mod tests {
         assert_eq!(outcome, store::InflightOutcome::Failed);
         assert!(!persist_marker.exists());
         assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_host_tool_link_is_retried_with_the_configured_linker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new("host-linker-retry");
+        let cache_dir = f.dir.join("cache");
+        let log_file = f.dir.join("invocations.log");
+        let rustc = f.dir.join("fake-rustc.sh");
+        // Mock rustc: the last `-Clinker` counts, and `rust-lld` fails.
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nlinker=\nfor a in \"$@\"; do case \"$a\" in -Clinker=*) linker=\"$a\";; esac; done\n\
+             if [ \"$linker\" = -Clinker=rust-lld ]; then echo 'error: linking with `rust-lld` failed: exit code: 1' >&2; exit 1; fi\n",
+            log_file.display()
+        );
+        fs::write(&rustc, script).unwrap();
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sysroot = f.dir.join("sysroot");
+        let bin_dir = sysroot.join("lib").join("rustlib").join(WINDOWS_MSVC).join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("rust-lld.exe"), b"fake rust-lld").unwrap();
+        let ctx = Ctx { host: WINDOWS_MSVC.into(), sysroot: Some(sysroot), ..f.ctx.clone() };
+        let cmdline = f.cmdline().replace("--crate-type lib", "--crate-type bin").replace("--crate-name foo", "--crate-name build_script_build")
+            + " -C strip=debuginfo -Clinker=radlink.exe";
+        let inv = parse_invocation(&cmdline).unwrap();
+        let sel = select_msvc_host_tool_linker(&ctx, &inv, None, false).unwrap();
+        let (tag, spec) = (sel.tag, sel.fallback.unwrap());
+        let marker = linker_fallback_marker_path(&cache_dir, &ctx, &inv, &tag);
+
+        let store = Store::new(&ctx.store_root);
+        let unit = Unit {
+            llvm_only_marker: None,
+            uses_forge: false,
+            inline_retry: false,
+            ctx: &ctx,
+            inv: &inv,
+            paths: &f.paths,
+            store: &store,
+            k1: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            complete: true,
+            build_script: None,
+            sdkroot: None,
+            clippy: false,
+            incr: IncrementalPlan::default(),
+            key_parts: None,
+        };
+        let compiler = [rustc.to_string_lossy().into_owned()];
+        let user_args = ["-Clinker=radlink.exe".to_string()];
+        let compile = |extra: &[String], fallback: Option<&LinkerFallback>| {
+            let _ = fs::remove_file(&log_file);
+            let (res, outcome) = unit.compile_with_outcome(&compiler, &user_args, extra, None, &HashMap::new(), fallback, None);
+            assert_eq!(res.code, 0);
+            (fs::read_to_string(&log_file).unwrap().lines().map(str::to_owned).collect::<Vec<_>>(), outcome)
+        };
+
+        // The replaced linker fails: one retry, exactly as the user asked,
+        // and nothing is stored under the key of the replaced linker.
+        let mut extra = sel.flags.clone();
+        let mut hashed = vec![tag.clone()];
+        let fallback = apply_linker_fallback_if_cached(spec.clone(), marker.clone(), &mut extra, Some(&mut hashed)).unwrap();
+        let (runs, outcome) = compile(&extra, Some(&fallback));
+        assert_eq!(runs, ["-Clinker=radlink.exe -Clinker=rust-lld -Clink-arg=/DEBUG:NONE -Clink-arg=/Brepro", "-Clinker=radlink.exe"]);
+        assert_eq!(outcome, store::InflightOutcome::Unshareable);
+        assert_eq!(linker_fallback_note(&spec), "forge: rust-lld link failed, retried with the configured linker");
+
+        // The next build goes straight to the configured linker, under its key.
+        assert!(has_fresh_linker_fallback_marker(&marker));
+        assert_eq!(apply_linker_fallback_if_cached(spec, marker.clone(), &mut extra, Some(&mut hashed)), None);
+        assert!(extra.is_empty() && hashed.is_empty());
+        assert_eq!(compile(&extra, None).0, ["-Clinker=radlink.exe"]);
+
+        // Another package's build script, of the same crate name, still tries.
+        let other = cmdline.replace("extra-filename=-abc", "extra-filename=-def");
+        assert_ne!(linker_fallback_marker_path(&cache_dir, &ctx, &parse_invocation(&other).unwrap(), &tag), marker);
     }
 
     #[cfg(unix)]
@@ -19616,16 +20071,7 @@ mod tests {
         let dir = store::test_dir("rustc-forge-config-lint");
         let src = dir.join("lib.rs");
         fs::write(&src, "#![forbid(warnings)]\n#![deny(unknown_lints)]\npub fn answer() -> u32 { 42 }\n").unwrap();
-        let rustc = option_env!("RUSTC")
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
-                let sibling = Path::new(env!("CARGO")).parent()?.join(exe);
-                sibling.is_file().then_some(sibling)
-            })
-            .unwrap_or_else(|| PathBuf::from("rustc"));
-        let out = std::process::Command::new(rustc)
+        let out = std::process::Command::new(test_rustc())
             .args([
                 "--crate-type=lib",
                 "--edition=2021",
