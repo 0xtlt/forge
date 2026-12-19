@@ -253,6 +253,9 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if op == BinaryOp::Iadd && self.try_rounded_average(inst, shape, args, rd) {
+                    return Ok(());
+                }
                 if let Some((x, bits)) = self.byte_rotate(inst, op, shape, args) {
                     let rn = self.reg(x);
                     self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
@@ -782,6 +785,116 @@ impl<'a> Lower<'a> {
             self.consume(v);
         }
         Some(src)
+    }
+
+    /// Fold the overflow-free rounding average of two unsigned packed byte
+    /// or word vectors: `(a & b) + ((a ^ b) >> 1) + ((a ^ b) & 1)`.
+    /// Their conceptual widened sum is `2*(a & b) + (a ^ b)`; shifting the
+    /// xor leaves just the low-bit remainder used to round up.
+    fn try_rounded_average(&mut self, inst: Inst, shape: VecShape, args: [Value; 2], rd: Reg) -> bool {
+        let op = match shape {
+            VecShape::I8x16 => sse::PAVGB,
+            VecShape::I16x8 => sse::PAVGW,
+            VecShape::I8x32 if self.c.avx2 => sse::PAVGB,
+            VecShape::I16x16 if self.c.avx2 => sse::PAVGW,
+            _ => return false,
+        };
+        let f = self.f;
+        let is_one = |v| self.splat_const_of(v, shape) == Some(1);
+        // Portable SIMD bounds its shift counts with a lane-width mask.
+        // The 256-bit fold may still see the AND of two constant splats.
+        let shift_one = |v| {
+            is_one(v)
+                || if let Some(InstData::VBinary { op: BinaryOp::Band, shape: s, args: [a, b] }) = f.value_inst_data(f.resolve(v))
+                    && s.bits() == shape.bits()
+                    && let (Some(a), Some(b)) = (self.splat_const_of(*a, shape), self.splat_const_of(*b, shape))
+                {
+                    a & b == 1
+                } else {
+                    false
+                }
+        };
+        // Addition is associative modulo the lane width. Match any placement
+        // of the single-use inner add and of the carry, halves, and remainder.
+        let candidate = |inner, other| {
+            let add = self.fusable(inner, inst)?;
+            let InstData::VBinary { op: BinaryOp::Iadd, shape: s, args: [x, y] } = *f.inst(add) else { return None };
+            if s != shape {
+                return None;
+            }
+            let leaves = [(x, add), (y, add), (other, inst)];
+            for (j, &(v, user)) in leaves.iter().enumerate() {
+                let Some(half) = self.fusable(v, user) else { continue };
+                let InstData::VBinary { op: BinaryOp::Ushr, shape: s, args: [xor, shift] } = *f.inst(half) else { continue };
+                if s != shape || !shift_one(shift) {
+                    continue;
+                }
+                let xor = f.resolve(xor);
+                let Some(InstData::VBinary { op: BinaryOp::Bxor, shape: s, args: [a, b] }) = f.value_inst_data(xor) else {
+                    continue;
+                };
+                if s.bits() != shape.bits() {
+                    continue;
+                }
+                let (a, b) = (f.resolve(*a), f.resolve(*b));
+                for (k, l) in [((j + 1) % 3, (j + 2) % 3), ((j + 2) % 3, (j + 1) % 3)] {
+                    let Some(parity) = self.fusable(leaves[k].0, leaves[k].1) else { continue };
+                    let Some(carry) = self.fusable(leaves[l].0, leaves[l].1) else { continue };
+                    let (
+                        InstData::VBinary { op: BinaryOp::Band, shape: ps, args: pa },
+                        InstData::VBinary { op: BinaryOp::Band, shape: cs, args: ca },
+                    ) = (*f.inst(parity), *f.inst(carry)) else { continue };
+                    let [ca, cb] = ca.map(|v| f.resolve(v));
+                    if ps.bits() != shape.bits() || cs.bits() != shape.bits() || !((a == ca && b == cb) || (a == cb && b == ca)) {
+                        continue;
+                    }
+                    let mask = if f.resolve(pa[0]) == xor { pa[1] } else if f.resolve(pa[1]) == xor { pa[0] } else { continue };
+                    if is_one(mask) {
+                        return Some(([add, half, parity, carry], xor, shift, mask, a, b));
+                    }
+                }
+            }
+            None
+        };
+        let Some((dead, xor, shift, mask, a, b)) = candidate(args[0], args[1]).or_else(|| candidate(args[1], args[0])) else {
+            return false;
+        };
+        for d in dead {
+            self.fuse(d);
+        }
+        self.consume(shift);
+        self.consume(mask);
+        self.consume(xor);
+        // If the XOR has no other users, fuse it before testing for a memory
+        // operand, so a former second use doesn't block folding either load.
+        if let Some(d) = self.fusable(xor, inst) {
+            self.fuse(d);
+            self.consume(a);
+            self.consume(b);
+        } else {
+            self.consume(xor);
+        }
+
+        let wide = shape.bits() == 256;
+        for (r, m) in [(a, b), (b, a)] {
+            let mem = if wide { self.mem_operand(m, inst, Type::V256) } else { self.v128_mem_operand(m, inst) };
+            if let Some(mem) = mem {
+                let rn = self.reg(r);
+                if wide {
+                    self.emit(MInst::VexAluMem256 { op, rd, rn, mem });
+                } else {
+                    self.emit(MInst::VAluMem { op, rd, rn, mem });
+                }
+                return true;
+            }
+        }
+        let (rn, rm) = (self.reg(a), self.reg(b));
+        if wide {
+            self.emit(MInst::VexAlu256 { op, rd, rn, rm });
+        } else {
+            self.emit(MInst::VAlu { op, comm: true, rd, rn, rm });
+        }
+        true
     }
 
     /// A rotation of every lane by whole bytes is one `pshufb` (BLAKE3's
@@ -2857,6 +2970,47 @@ block2:
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
         let insts = f256("  r = vimul.i64x4 a, b");
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+    }
+
+    #[test]
+    fn split_rounded_average_selects_pavg_for_unsigned_bytes_and_words() {
+        for (shape, one, lower, op) in [
+            ("i8x16", 0x0101_0101_0101_0101u64, f128 as fn(&str) -> Vec<MInst>, sse::PAVGB),
+            ("i16x8", 0x0001_0001_0001_0001u64, f128, sse::PAVGW),
+            ("i8x32", 0x0101_0101_0101_0101u64, f256, sse::PAVGB),
+            ("i16x16", 0x0001_0001_0001_0001u64, f256, sse::PAVGW),
+        ] {
+            let is_wide = shape.ends_with("x32") || shape == "i16x16";
+            let constant = |name: &str, n: u64| {
+                if is_wide {
+                    format!("  {name}h = vconst {n}, {n}\n  {name} = vconcat {name}h, {name}h")
+                } else {
+                    format!("  {name} = vconst {n}, {n}")
+                }
+            };
+            let body = format!(
+                "{}\n{}\n  x = vbxor.{shape} b, a\n  c = vband.{shape} a, b\n  h = vushr.{shape} x, one\n  p = vband.{shape} one, x",
+                constant("one", one), constant("two", one * 2)
+            );
+            for (x, y, z) in [("h", "c", "p"), ("p", "h", "c"), ("c", "p", "h")] {
+                let code = format!("{body}\n  s = viadd.{shape} {x}, {y}\n  r = viadd.{shape} {z}, s");
+                let insts = lower(&code);
+                assert_eq!(count(&insts, op), 1, "{insts:#?}");
+                assert_eq!(count(&insts, sse::PXOR), 0, "{insts:#?}");
+                assert_eq!(count(&insts, sse::PAND), 0, "{insts:#?}");
+                let masked = code.replace("  h =", &format!("  k = vband.{shape} one, one\n  h ="))
+                    .replace("x, one", "x, k");
+                assert_eq!(count(&lower(&masked), op), 1, "{masked}");
+                for wrong in [
+                    code.replace("x, one", "x, two"),
+                    code.replace("one, x", "two, x"),
+                    code.replace("a, b", "a, a"),
+                    code.replace("vushr", "vsshr"),
+                ] {
+                    assert_eq!(count(&lower(&wrong), op), 0, "{wrong}");
+                }
+            }
+        }
     }
 
     #[test]
