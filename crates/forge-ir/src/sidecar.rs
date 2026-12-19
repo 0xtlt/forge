@@ -247,6 +247,9 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.decls.commute_float_nans {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support commute_float_nans"));
     }
+    if module.decls.unordered_float_zeros {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support unordered_float_zeros"));
+    }
     if module.decls.wasm_simd() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support wasm_simd"));
     }

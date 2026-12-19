@@ -1431,7 +1431,22 @@ fn codegen_float_intrinsic<'tcx>(
             let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
             let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
             let op = if base == "minimum" { BinaryOp::Fmin } else { BinaryOp::Fmax };
-            let m = fx.bcx.binary(op, a, b);
+            let mut m = fx.bcx.binary(op, a, b);
+            if fx.mcx.module.decls.unordered_float_zeros {
+                // These order the zeros: the bits of two equal operands
+                // differ in the sign of a zero alone.
+                let int = match ty {
+                    Type::F16 => Type::I16,
+                    Type::F32 => Type::I32,
+                    _ => Type::I64,
+                };
+                let x = fx.bcx.unary(UnaryOp::Bitcast, int, a);
+                let y = fx.bcx.unary(UnaryOp::Bitcast, int, b);
+                let both = fx.bcx.binary(if base == "minimum" { BinaryOp::Bor } else { BinaryOp::Band }, x, y);
+                let both = fx.bcx.unary(UnaryOp::Bitcast, ty, both);
+                let equal = fx.bcx.fcmp(forge_ir::FloatCC::Eq, a, b);
+                m = fx.bcx.select(equal, both, m);
+            }
             let uno = fx.bcx.fcmp(forge_ir::FloatCC::Uno, a, b);
             let nan = fx.bcx.binary(BinaryOp::Fadd, a, b);
             fx.bcx.select(uno, nan, m)

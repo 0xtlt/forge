@@ -2023,7 +2023,12 @@ impl<'a> Lower<'a> {
                         (pr & F_NON_NAN) != 0 && ((pr & F_NOT_POS_ZERO) != 0 || (pl & F_NOT_NEG_ZERO) != 0)
                     }
                 };
-                let (ab, ba) = (safe_rhs(pa, pb), safe_rhs(pb, pa));
+                let (mut ab, mut ba) = (safe_rhs(pa, pb), safe_rhs(pb, pa));
+                // Without an order of the zeros, only a NaN `rhs` is unsafe.
+                // An exact form comes first: `compute_fprop` relies on it.
+                if !ab && !ba && self.decls.unordered_float_zeros {
+                    (ab, ba) = (pb & F_NON_NAN != 0, pa & F_NON_NAN != 0);
+                }
                 if ab || ba {
                     let (lhs, rhs) = if ab { (a, b) } else { (b, a) };
                     let comm = ab && ba;
@@ -2517,10 +2522,10 @@ impl<'a> Lower<'a> {
                     let a = self.promote_f16(rn);
                     let b = self.promote_f16(rm);
                     let t = self.new_float();
-                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: FSz::S, rd: t, rn: a, rm: b });
+                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, any_zero: self.decls.unordered_float_zeros, sz: FSz::S, rd: t, rn: a, rm: b });
                     self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
                 } else {
-                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, sz: fsz(ty), rd, rn, rm });
+                    self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, any_zero: self.decls.unordered_float_zeros, sz: fsz(ty), rd, rn, rm });
                 }
             }
             BinaryOp::Fcopysign => self.emit(MInst::FCopysign { sz: fsz(ty), rd, rn, rm }),

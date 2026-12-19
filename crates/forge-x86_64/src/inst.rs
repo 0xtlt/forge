@@ -884,8 +884,9 @@ pub enum MInst {
     FNegAbs { abs: bool, sz: FSz, rd: Reg, rn: Reg },
     /// rd (early def) = copysign(rn, rm)
     FCopysign { sz: FSz, rd: Reg, rn: Reg, rm: Reg },
-    /// rd (early def) = Rust `min`/`max` (NaN-ignoring, -0 < +0).
-    FMinMax { max: bool, sz: FSz, rd: Reg, rn: Reg, rm: Reg },
+    /// rd (early def) = Rust `min`/`max` (NaN-ignoring, -0 < +0, or either
+    /// of the two zeros with `any_zero`).
+    FMinMax { max: bool, any_zero: bool, sz: FSz, rd: Reg, rn: Reg, rm: Reg },
     /// rd (early def) = round half away from zero.
     FRoundAway { sz: FSz, rd: Reg, rn: Reg },
     /// `ucomiss/ucomisd rn, rm`
