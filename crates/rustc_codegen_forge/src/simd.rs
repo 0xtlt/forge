@@ -734,6 +734,28 @@ pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
 }
 
+/// AVX512CD may be requested explicitly for VPLZCNT while remaining out
+/// of cfg/CPUID advertisement: the rest of the family is not lowered.
+pub(crate) fn x86_cd_cli(sess: &rustc_session::Session) -> bool {
+    let features = &sess.opts.cg.target_feature;
+    if sess.target.arch != rustc_target::spec::Arch::X86_64 || !features.contains("+avx512cd") {
+        return false;
+    }
+    let implied = |feature: &str| {
+        sess.target.rust_target_features().iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    let needs = crate::implied_closure("avx512cd", &implied);
+    features.split(',').map(str::trim).fold(false, |enabled, token| {
+        if token == "+avx512cd" {
+            true
+        } else if let Some(off) = token.strip_prefix('-') {
+            enabled && !needs.contains(&off)
+        } else {
+            enabled
+        }
+    })
+}
+
 fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }

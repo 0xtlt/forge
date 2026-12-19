@@ -122,6 +122,8 @@ pub enum X86IntrinsicKind {
     EvexBinaryImm,
     /// AVX-512 one-operand op with an immediate byte: `(v) -> v`.
     EvexUnaryImm,
+    /// AVX-512 unary op: `(v) -> v`.
+    EvexUnary,
     /// AVX-512 `vinserti32x4`: `(v512, v128) -> v512`, the immediate picks
     /// the 128-bit block.
     EvexInsert,
@@ -179,7 +181,7 @@ pub enum X86IntrinsicKind {
 /// enable (`CodegenError::Unsupported`), so an `EVEX` instruction can never
 /// reach a function that may run on a CPU without it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub struct X86Req(u8);
+pub struct X86Req(u16);
 
 impl X86Req {
     /// Nothing beyond the kind's own gate.
@@ -198,6 +200,8 @@ impl X86Req {
     pub const VPCLMULQDQ: Self = Self(1 | 32);
     /// AVX512F and AVX512VBMI: byte permutes and `vpmultishiftqb`.
     pub const VBMI: Self = Self(1 | 64);
+    /// AVX512F and AVX512CD.
+    pub const CD: Self = Self(1 | 512);
 
     /// Both sets of features.
     #[must_use]
@@ -243,6 +247,11 @@ impl X86Req {
     /// Whether this needs AVX512VBMI.
     pub const fn avx512vbmi(self) -> bool {
         self.0 & 64 != 0
+    }
+
+    /// Whether this needs AVX512CD.
+    pub const fn avx512cd(self) -> bool {
+        self.0 & 512 != 0
     }
 }
 
@@ -768,6 +777,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpalignr_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::BW),
 
     // AVX-512 one-operand ops with an immediate byte: (v) -> v.
+    evex("vplzcntd_128", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntd_256", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntd_512", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD),
+    evex("vplzcntq_128", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntq_256", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntq_512", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD),
     evex("vpshufd_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
     evex("vpermqi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
     evex("vpermpdi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
@@ -1105,6 +1120,7 @@ mod tests {
             X86IntrinsicKind::EvexBinary,
             X86IntrinsicKind::EvexBinaryImm,
             X86IntrinsicKind::EvexUnaryImm,
+            X86IntrinsicKind::EvexUnary,
             X86IntrinsicKind::EvexInsert,
             X86IntrinsicKind::EvexTernary,
             X86IntrinsicKind::EvexTernaryImm,

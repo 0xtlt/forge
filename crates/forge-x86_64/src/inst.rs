@@ -813,6 +813,8 @@ pub enum MInst {
     /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
     /// when the allocator can (the emitter copies `ra` otherwise).
     EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
+    /// A unary EVEX operation with one full-width memory operand.
+    EvexUnMem { op: &'static EvexOp, ll: VecLen, rd: Reg, mem: AMode },
     /// `vpternlog` with its third input read from memory:
     /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
     /// when the allocator can.
@@ -1131,6 +1133,10 @@ impl MInst {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
+            MInst::EvexUnMem { rd, mem, .. } => {
+                v(rd, Def);
+                amode(mem, &mut v)
+            }
             MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
                 v(rd, Def);
                 v(ra, Use);
@@ -1398,6 +1404,7 @@ impl MInst {
                 | MInst::Evex { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
+                | MInst::EvexUnMem { .. }
                 | MInst::EvexCmpVec { .. }
                 | MInst::EvexToGpr { .. }
                 | MInst::EvexK { .. }

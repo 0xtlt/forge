@@ -4340,6 +4340,7 @@ impl<'a> Lower<'a> {
             }
             K::EvexBinary
             | K::EvexBinaryImm
+            | K::EvexUnary
             | K::EvexUnaryImm
             | K::EvexInsert
             | K::EvexTernary

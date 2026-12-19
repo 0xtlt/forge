@@ -144,6 +144,11 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpclmulqdq" => sel(&VPCLMULQDQ, 64),
             _ => None,
         },
+        K::EvexUnary => match base {
+            "vplzcntd" => sel(&VPLZCNTD, 32),
+            "vplzcntq" => sel(&VPLZCNTQ, 64),
+            _ => None,
+        },
         K::EvexUnaryImm => match base {
             "vpshufd" => sel(&VPSHUFD, 32),
             "vpshufhw" => sel(&VPSHUFHW, 16),
@@ -346,6 +351,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512ifma() || f.avx512ifma)
             && (!req.vpclmulqdq() || f.vpclmulqdq)
             && (!req.avx512vbmi() || f.avx512vbmi)
+            && (!req.avx512cd() || f.avx512cd)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -591,7 +597,7 @@ impl<'a> Lower<'a> {
         let shape_ok = args.len() == params.len()
             && match spec.kind {
                 K::EvexBinary | K::EvexBinaryImm => params[..] == [vty, vty] && rets[..] == [vty],
-                K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
+                K::EvexUnary | K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
                 K::EvexInsert => params[..] == [vty, Type::V128] && rets[..] == [vty],
                 K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => {
                     params[..] == [vty, vty, vty] && rets[..] == [vty]
@@ -623,6 +629,15 @@ impl<'a> Lower<'a> {
                 let (a, b) = (self.reg(args[0]), self.reg(args[1]));
                 let (rn, rm) = if s.swap { (b, a) } else { (a, b) };
                 self.emit(MInst::Evex { op: s.op, ll, rd, rn, rm, imm });
+            }
+            K::EvexUnary => {
+                let rd = self.vreg(self.f.first_result(inst));
+                if let Some(mem) = self.mem_operand(args[0], inst, vty) {
+                    self.emit(MInst::EvexUnMem { op: s.op, ll, rd, mem });
+                } else {
+                    let a = self.reg(args[0]);
+                    self.emit(MInst::Evex { op: s.op, ll, rd, rn: a, rm: a, imm: 0 });
+                }
             }
             K::EvexUnaryImm | K::EvexShiftCount | K::EvexInsert => {
                 let rd = self.vreg(self.f.first_result(inst));
@@ -760,7 +775,7 @@ mod tests {
         };
         match spec.kind {
             K::EvexBinary | K::EvexBinaryImm => (vec![v, v], vec![v]),
-            K::EvexUnaryImm => (vec![v], vec![v]),
+            K::EvexUnary | K::EvexUnaryImm => (vec![v], vec![v]),
             K::EvexInsert | K::EvexShiftCount => (vec![v, Type::V128], vec![v]),
             K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
@@ -789,6 +804,7 @@ mod tests {
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
             avx512vbmi: req.avx512vbmi(),
+            avx512cd: req.avx512cd(),
         }
     }
 
@@ -879,12 +895,32 @@ mod tests {
             if spec.req.avx512vbmi() {
                 missing.push(crate::X86Features { avx512vbmi: false, ..all });
             }
+            if spec.req.avx512cd() {
+                missing.push(crate::X86Features { avx512cd: false, ..all });
+            }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` without {feat:?}: {err:?}");
             }
         }
         assert!(n > 200);
+    }
+
+    #[test]
+    fn packed_lzcnt_load_folding_preserves_memory_order() {
+        for (flags, store, fold) in [("", "", true), ("volatile ", "", false), ("", "  store x, p\n", false)] {
+            let ir = format!(
+                "decl @__forge_x86_vplzcntq_256(v256) -> v256 import\n\
+                 func @test(i64, v256) -> v256 export {{\n\
+                 block0(p: i64, x: v256):\n  v = load.v256 {flags}p\n\
+                 {store}  r = call @__forge_x86_vplzcntq_256(v)\n  return r\n}}"
+            );
+            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let c = lower_with(f, &m.decls, features(X86Req::CD.with(X86Req::VL))).unwrap();
+            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::EvexUnMem { op, .. } if op.name == "vplzcntq")), fold, "{:?}", c.insts);
+            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Evex { op, .. } if op.name == "vplzcntq")), !fold, "{:?}", c.insts);
+        }
     }
 
     #[test]
