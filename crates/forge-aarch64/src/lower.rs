@@ -2637,7 +2637,7 @@ impl<'a> Lower<'a> {
             } else if let Some(t) = &triple && t.anchor == inst {
                 self.lower_vec_triple(t);
             } else if strided.last().is_some_and(|p| p.anchor == inst) {
-                self.lower_strided_ld3(strided.pop().unwrap());
+                self.lower_strided_load(strided.pop().unwrap());
             } else {
                 self.lower_inst(inst)?;
             }

@@ -1,12 +1,12 @@
-//! Fold the vectorizer's three fully used 32-bit fields into LD3.4S.
+//! Fold fully used three- and four-field 32-bit records into LD3/LD4.4S.
 //! The permutation is bitwise, so this works for integer and float records.
 use super::*;
 
-pub(super) struct Ld3 {
+pub(super) struct StridedLoad {
     pub(super) anchor: Inst,
     addr: Value,
     offset: i32,
-    out: [Value; 3],
+    out: SmallVec<[Value; 4]>,
 }
 
 fn available(f: &Function, c: &LowerCtx, b: Block, i: Inst) -> bool {
@@ -60,20 +60,31 @@ fn field(f: &Function, c: &LowerCtx, b: Block, loads: [Value; 3], last: Inst) ->
     Some((field, [lo, mid, last]))
 }
 
-fn match_group(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst]) -> Option<Ld3> {
-    let anchor = insts[0];
-    let InstData::Load { ty: Type::V128, flags, addr, offset } = *f.inst(anchor) else { return None };
+struct LoadGroup<const N: usize> {
+    loads: [Value; N],
+    mem: [Inst; N],
+    addr: Value,
+    offset: i32,
+    end: usize,
+}
+
+// Match an exact contiguous footprint at the first load. The remaining
+// loads must be the next effects, so the widened operation cannot cross
+// a store, a trap, or an unrelated read.
+fn match_loads<const N: usize>(
+    f: &Function, c: &LowerCtx, b: Block, insts: &[Inst], uses: u32,
+) -> Option<LoadGroup<N>> {
+    let InstData::Load { ty: Type::V128, flags, addr, offset } = *f.inst(insts[0]) else { return None };
     if flags.contains(MemFlags::VOLATILE) || !flags.contains(MemFlags::NOTRAP) {
         return None;
     }
-    // Keep the first load's address and position. The next two effects
-    // must be the adjacent loads: no trap, store or other read may cross.
     let addr = f.resolve(addr);
-    let mut rest = insts.iter().copied();
-    let mut loads = [Value::INVALID; 3];
-    let mut mem = [Inst::INVALID; 3];
-    for k in 0..3 {
-        let i = rest.find(|&i| {
+    let mut rest = insts.iter().copied().enumerate();
+    let mut loads = [Value::INVALID; N];
+    let mut mem = [Inst::INVALID; N];
+    let mut end = 0;
+    for k in 0..N {
+        let (pos, i) = rest.find(|&(_, i)| {
             let d = f.inst(i);
             !d.is_pure() || d.reads_memory() || d.writes_memory()
         })?;
@@ -82,14 +93,21 @@ fn match_group(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst]) -> Opti
             return None;
         }
         loads[k] = f.first_result(i);
-        if c.uses[loads[k].index()] != 3 {
+        if c.uses[loads[k].index()] != uses {
             return None;
         }
         mem[k] = i;
+        end = pos + 1;
     }
+    Some(LoadGroup { loads, mem, addr, offset, end })
+}
+
+fn match_ld3(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst]) -> Option<StridedLoad> {
+    let LoadGroup { loads, mem, addr, offset, end } = match_loads::<3>(f, c, b, insts, 3)?;
+    let anchor = mem[0];
     let mut out = [Value::INVALID; 3];
     let mut chains = [[Inst::INVALID; 3]; 3];
-    for last in rest {
+    for &last in &insts[end..] {
         let Some((k, chain)) = field(f, c, b, loads, last) else { continue };
         if out[k] != Value::INVALID {
             return None;
@@ -112,13 +130,87 @@ fn match_group(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst]) -> Opti
             }
             // Leave the anchor live for backward selection. Its original
             // base operand already dominates it, even at a nonzero offset.
-            return Some(Ld3 { anchor, addr, offset, out });
+            return Some(StridedLoad { anchor, addr, offset, out: out.into_iter().collect() });
         }
     }
     None
 }
 
-pub(super) fn recognize(f: &Function, c: &mut LowerCtx, b: Block) -> Vec<Ld3> {
+// The regular four-field deinterleave uses two shuffles for each pair
+// of fields, then two output shuffles that share those intermediates.
+// Compose two levels back to the four original loads. Check every byte
+// rather than depending on the order of the shuffle operands.
+fn field4(f: &Function, c: &LowerCtx, b: Block, loads: [Value; 4], last: Inst) -> Option<(usize, [Inst; 2])> {
+    let InstData::Shuffle { args, idx } = *f.inst(last) else { return None };
+    if !available(f, c, b, last) || c.uses[f.first_result(last).index()] == 0 {
+        return None;
+    }
+    let mut mids = [Inst::INVALID; 2];
+    let mut picks = [[0; 16]; 2];
+    let mut bases = [[0; 2]; 2];
+    for (k, v) in args.into_iter().map(|v| f.resolve(v)).enumerate() {
+        let i = f.value_inst(v)?;
+        let InstData::Shuffle { args, idx } = *f.inst(i) else { return None };
+        if !available(f, c, b, i) || c.uses[v.index()] != 2 {
+            return None;
+        }
+        mids[k] = i;
+        picks[k] = idx;
+        for (a, v) in args.into_iter().enumerate() {
+            bases[k][a] = 16 * loads.iter().position(|&q| q == f.resolve(v))?;
+        }
+    }
+    let source = |j: usize| {
+        let top = usize::from(idx[j]);
+        let inner = usize::from(*picks.get(top / 16)?.get(top % 16)?);
+        Some(*bases.get(top / 16)?.get(inner / 16)? + inner % 16)
+    };
+    let field = source(0)? / 4;
+    if field >= 4 || !(0..16).all(|j| source(j) == Some(16 * (j / 4) + 4 * field + j % 4)) {
+        return None;
+    }
+    Some((field, mids))
+}
+
+fn match_ld4(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst]) -> Option<StridedLoad> {
+    let LoadGroup { loads, mem, addr, offset, end } = match_loads::<4>(f, c, b, insts, 2)?;
+    let mut out = [Value::INVALID; 4];
+    let mut finals = [Inst::INVALID; 4];
+    let mut mids = SmallVec::<[(Inst, u8); 4]>::new();
+    for &last in &insts[end..] {
+        let Some((k, pair)) = field4(f, c, b, loads, last) else { continue };
+        if out[k] != Value::INVALID {
+            return None;
+        }
+        out[k] = f.first_result(last);
+        finals[k] = last;
+        for i in pair {
+            if let Some((_, n)) = mids.iter_mut().find(|(prior, _)| *prior == i) {
+                *n += 1;
+            } else {
+                mids.push((i, 1));
+            }
+        }
+        if !out.contains(&Value::INVALID) {
+            // Exact use counts exclude extra consumers of the loads or
+            // intermediates; only the four final field values stay live.
+            if mids.len() != 4 || mids.iter().any(|&(_, n)| n != 2) {
+                return None;
+            }
+            for i in finals {
+                c.fused[i.index()] = true;
+            }
+            for i in mids.into_iter().map(|(i, _)| i).chain(mem[1..].iter().copied()) {
+                c.fused[i.index()] = true;
+                c.uses[f.first_result(i).index()] = 0;
+            }
+            return Some(StridedLoad { anchor: mem[0], addr, offset, out: out.into_iter().collect() });
+        }
+    }
+    None
+}
+
+pub(super) fn recognize(f: &Function, c: &mut LowerCtx, b: Block) -> Vec<StridedLoad> {
     let mut plans = Vec::new();
     let insts = f.block_insts(b);
     if c.fast || f.ptr_32 || insts.len() < 13 {
@@ -128,9 +220,17 @@ pub(super) fn recognize(f: &Function, c: &mut LowerCtx, b: Block) -> Vec<Ld3> {
     // but bound the search per load even in large unrolled blocks.
     const WINDOW: usize = 64;
     for pos in 0..insts.len() - 12 {
-        if matches!(f.inst(insts[pos]), InstData::Load { ty: Type::V128, .. })
-            && let Some(plan) = match_group(f, c, b, &insts[pos..insts.len().min(pos + WINDOW)])
-        {
+        let inst = insts[pos];
+        if !matches!(f.inst(inst), InstData::Load { ty: Type::V128, .. }) {
+            continue;
+        }
+        let window = &insts[pos..insts.len().min(pos + WINDOW)];
+        let plan = match c.uses[f.first_result(inst).index()] {
+            3 => match_ld3(f, c, b, window),
+            2 => match_ld4(f, c, b, window),
+            _ => None,
+        };
+        if let Some(plan) = plan {
             plans.push(plan);
         }
     }
@@ -138,16 +238,21 @@ pub(super) fn recognize(f: &Function, c: &mut LowerCtx, b: Block) -> Vec<Ld3> {
 }
 
 impl Lower<'_> {
-    pub(super) fn lower_strided_ld3(&mut self, p: Ld3) {
-        // Same consecutive scratch registers as `lower_vec_triple`.
+    pub(super) fn lower_strided_load(&mut self, p: StridedLoad) {
+        // VecLdSt models all registers in the fixed tuple as physical defs.
         const FIRST: u8 = 28;
-        const LD3_4S: u32 = 0x4c40_4800;
-        debug_assert!(crate::inst::ldst_valid(LD3_4S) && crate::inst::ldst_regs(LD3_4S) == 3);
-        // Only one of the original three address uses remains.
-        self.consume(p.addr);
-        self.consume(p.addr);
+        let word = match p.out.len() {
+            3 => 0x4c40_4800, // LD3.4S
+            4 => 0x4c40_0800, // LD4.4S
+            _ => unreachable!(),
+        };
+        debug_assert!(crate::inst::ldst_valid(word) && usize::from(crate::inst::ldst_regs(word)) == p.out.len());
+        // Only one of the original address uses remains.
+        for _ in 1..p.out.len() {
+            self.consume(p.addr);
+        }
         let rn = self.addr_reg(p.addr, i64::from(p.offset), 16, p.anchor);
-        self.emit(MInst::VecLdSt { word: LD3_4S, rn, first: FIRST });
+        self.emit(MInst::VecLdSt { word, rn, first: FIRST });
         for (k, v) in p.out.into_iter().enumerate() {
             let rd = self.vreg(v);
             self.emit(MInst::VMov { rd, rn: vr(FIRST + k as u8) });

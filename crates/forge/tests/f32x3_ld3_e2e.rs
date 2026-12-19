@@ -100,6 +100,26 @@ fn full_pipeline_selects_ld3_for_fully_used_f32x3_on_aarch64() {
 }
 
 #[test]
+fn full_pipeline_selects_ld4_for_fully_used_f32x4_on_aarch64() {
+    let map4 = MAP3_SRC.replace("iconst.i64 12", "iconst.i64 16").replace(
+        "  r = fadd a, f2",
+        "  f3 = load.f32 notrap aligned p+12\n  b = fmul f2, f3\n  r = fadd a, b",
+    );
+    for (target, platform) in [
+        ("aarch64-unknown-linux-gnu", Platform::Linux),
+        ("aarch64-apple-darwin", Platform::Darwin),
+        ("aarch64-pc-windows-msvc", Platform::Windows),
+    ] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let insts = lower_optimized(&map4, target, platform, level);
+            assert!(insts.iter().any(|i| matches!(i, MInst::VecLdSt { word: 0x4c40_0800, .. })),
+                "{target} {level:?} expected ld4: {insts:?}");
+            assert_eq!(generic_shuffle_ops(&insts), 0, "{target} {level:?} kept generic shuffles");
+        }
+    }
+}
+
+#[test]
 fn other_record_shapes_keep_their_shuffles() {
     let one = MAP3_SRC.replace("fmul f0, f1", "fmul f0, f0").replace("fadd a, f2", "fadd a, f0");
     let four = MAP3_SRC.replace("iconst.i64 12", "iconst.i64 16");
