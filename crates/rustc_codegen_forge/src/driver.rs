@@ -963,6 +963,46 @@ fn cgu_body_cache_path(module: &ForgeModule, name: &str) -> Option<PathBuf> {
     Some(root.join("cgu").join(format!("{key}.fcache")))
 }
 
+/// Under `FORGE_CGU_CACHE=verify`, after a cached compile differed from a
+/// fresh one: removes the function snapshots of `body_cache` and the stored
+/// whole-program `object` with its `.linked-drop` companion, so that the
+/// next build starts over. Returns what it removed.
+fn purge_verified_caches(body_cache: Option<&Path>, object: Option<&Path>) -> Vec<String> {
+    let mut purged = Vec::new();
+    let mut remove = |p: PathBuf| {
+        let _ = std::fs::remove_file(&p);
+        purged.push(p.display().to_string());
+    };
+    if let Some(path) = body_cache {
+        for ext in ["early", "bodies", "codegen"] {
+            remove(path.with_extension(ext));
+        }
+    }
+    if let Some(object) = object {
+        remove(object.to_path_buf());
+        remove(crate::lto::cache_linked_drop_path(object));
+    }
+    purged
+}
+
+/// `FORGE_TIME`: the function cache's hits of each phase, out of the
+/// functions it keyed (per-CGU, or for a whole program).
+fn print_body_cache_stats(name: &str, cgu: bool, stats: forge_ir::body_cache::BodyCacheStats) {
+    if !forge_ir::time::enabled() || !(cgu || stats.any_activity()) {
+        return;
+    }
+    forge_ir::time::print(format_args!(
+        "cgu {name}: {} early {}/{} bodies {}/{} codegen {}/{}",
+        if cgu { "cgu-cache" } else { "whole-program cache" },
+        stats.early.hits,
+        stats.early.total(),
+        stats.bodies.hits,
+        stats.bodies.total(),
+        stats.codegen.hits,
+        stats.codegen.total(),
+    ));
+}
+
 fn level_number(l: crate::backend::OptLevel) -> u8 {
     match l {
         crate::backend::OptLevel::O0 => 0,
@@ -1807,6 +1847,34 @@ fn parse_cgu_cache_mode_values() {
     assert_eq!(parse_cgu_cache_mode(Some("verify")), CguCacheMode::Verify);
     assert_eq!(parse_cgu_cache_mode(Some("VERIFY")), CguCacheMode::Verify);
     assert_eq!(parse_cgu_cache_mode(Some("unknown")), CguCacheMode::Off);
+}
+
+#[test]
+fn verify_mismatch_purges_snapshots_object_and_linked_drop() {
+    let dir = std::env::temp_dir().join(format!("forge-verify-purge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let snapshots = dir.join("0123.bodies");
+    let object = dir.join("4567.o");
+    let unrelated = [dir.join("0123.o"), dir.join("89ab.bodies"), dir.join("89ab.early")];
+    let removed = [
+        snapshots.with_extension("early"),
+        snapshots.with_extension("bodies"),
+        snapshots.with_extension("codegen"),
+        object.clone(),
+        crate::lto::cache_linked_drop_path(&object),
+    ];
+    for p in removed.iter().chain(&unrelated) {
+        std::fs::write(p, b"x").unwrap();
+    }
+    let purged = purge_verified_caches(Some(&snapshots), Some(&object));
+    assert_eq!(purged, removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>());
+    assert!(removed.iter().all(|p| !p.exists()), "{purged:?}");
+    assert!(unrelated.iter().all(|p| p.exists()));
+    // A per-CGU cache has no object; a missing file is not an error.
+    assert_eq!(purge_verified_caches(Some(&snapshots), None).len(), 3);
+    assert!(purge_verified_caches(None, None).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3259,7 +3327,11 @@ fn emit_module(
     let mut asm_objects = std::mem::take(&mut module.asm_objects);
     asm_objects.extend(assemble_text(output_filenames, &name, &mut module)?);
     let mut cache = whole_program_cache(&module, &name);
-    if let Some((object, hint)) = &cache {
+    // `FORGE_CGU_CACHE=verify` never takes a stored whole-program object as
+    // the output: it compiles the module, with the function cache and
+    // without any, and compares both with what was stored.
+    let verify = cgu_cache_mode() == CguCacheMode::Verify;
+    if !verify && let Some((object, hint)) = &cache {
         let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
         let drop_path = is_dylib.then(|| crate::lto::linked_drop_path(&tmp_file));
         let cache_drop = is_dylib.then(|| crate::lto::cache_linked_drop_path(object));
@@ -3398,8 +3470,7 @@ fn emit_module(
             key.field(name.as_bytes());
             Some(object.with_file_name(format!("{}.bodies", key.hex())))
         });
-        let cgu_mode = cgu_cache_mode();
-        let cgu_body_cache = (cgu_mode != CguCacheMode::Off
+        let cgu_body_cache = (cgu_cache_mode() != CguCacheMode::Off
             && !is_whole_program
             && kind == ModuleKind::Regular
             && !module.dump_ir
@@ -3408,10 +3479,6 @@ fn emit_module(
             .then(|| cgu_body_cache_path(&module, &name))
             .flatten();
         let cgu_cache_active = cgu_body_cache.is_some();
-        let verify_cache_path = (cgu_mode == CguCacheMode::Verify)
-            .then(|| cgu_body_cache.clone())
-            .flatten();
-        let verify_module = verify_cache_path.as_ref().map(|_| module.module.clone());
         let (body_cache, body_cache_opts) = if let Some(path) = whole_program_body_cache {
             (Some(path), forge_ir::body_cache::BodyCacheOptions::default())
         } else if let Some(path) = cgu_body_cache {
@@ -3419,6 +3486,16 @@ fn emit_module(
         } else {
             (None, forge_ir::body_cache::BodyCacheOptions::default())
         };
+        // What `verify` checks, and purges when the fresh compile differs:
+        // the function snapshots and the stored whole-program object.
+        let verify_cache_path = verify.then(|| body_cache.clone()).flatten();
+        let verify_object = cache.as_ref().filter(|_| verify && is_whole_program).map(|(object, _)| object.clone());
+        // (Read once the merge has settled the generation being compiled.)
+        let stored = verify_object.as_deref().and_then(|object| {
+            let linked_drop = is_dylib.then(|| crate::lto::cache_get_linked_drop(&crate::lto::cache_linked_drop_path(object))).flatten();
+            Some((crate::lto::cache_read(object)?, linked_drop))
+        });
+        let verify_module = (verify_cache_path.is_some() || verify_object.is_some()).then(|| module.module.clone());
         let need_bytes_in_memory = verify_module.is_some() || library.is_some() || wasm_object.is_some();
         if !need_bytes_in_memory {
             let cache_target = if is_whole_program {
@@ -3450,35 +3527,32 @@ fn emit_module(
                 .finish(drop_payload.as_deref())
                 .map_err(|e| format!("error writing object file: {e}"))?;
             obj_written = true;
-            if cgu_cache_active && forge_ir::time::enabled() {
-                forge_ir::time::print(format_args!(
-                    "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
-                    cache_stats.early.hits,
-                    cache_stats.early.total(),
-                    cache_stats.bodies.hits,
-                    cache_stats.bodies.total(),
-                    cache_stats.codegen.hits,
-                    cache_stats.codegen.total(),
-                ));
-            }
+            print_body_cache_stats(&name, cgu_cache_active, cache_stats);
             written?;
             (None, len)
         } else {
             let mut write_err: Option<std::io::Error> = None;
             let overlap_write = verify_module.is_none();
+            let store_object = |bytes: &[u8]| {
+                if let (Some((object, hint)), true) = (&cache, is_whole_program) {
+                    if let Some(payload) = drop_payload.as_deref() {
+                        let cache_drop = crate::lto::cache_linked_drop_path(object);
+                        if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
+                            crate::lto::cache_put(object, hint, bytes);
+                        }
+                    } else {
+                        crate::lto::cache_put(object, hint, bytes);
+                    }
+                }
+            };
             let (compile_res, cache_stats) = prof.generic_activity_with_arg("forge compile module", &*name)
                 .run(|| forge_ir::body_cache::with_body_cache_opts(body_cache, body_cache_opts, || {
                     let res = crate::backend::compile_module_hooked(module.module, &module.opts, hook);
                     if let Ok((bytes, _)) = &res {
-                        if let (Some((object, hint)), true) = (&cache, is_whole_program) {
-                            if let Some(payload) = drop_payload.as_deref() {
-                                let cache_drop = crate::lto::cache_linked_drop_path(object);
-                                if crate::lto::cache_put_linked_drop(&cache_drop, payload) {
-                                    crate::lto::cache_put(object, hint, bytes);
-                                }
-                            } else {
-                                crate::lto::cache_put(object, hint, bytes);
-                            }
+                        // Under `verify`, the object is stored once it
+                        // matches a fresh compile, below.
+                        if verify_module.is_none() {
+                            store_object(bytes);
                         }
                         // Overlap writing the object file to disk with any
                         // background FunctionCache publish threads.
@@ -3497,34 +3571,22 @@ fn emit_module(
                     crate::backend::compile_module_hooked(fresh_module, &module.opts, None)
                 })
                 .map_err(|e| format!("forge failed to compile {name} (verify fresh): {e}"))?;
-                if bytes != fresh_bytes {
-                    let mut cache_files = Vec::new();
-                    if let Some(cache_path) = &verify_cache_path {
-                        for ext in ["early", "bodies", "codegen"] {
-                            let p = cache_path.with_extension(ext);
-                            let _ = std::fs::remove_file(&p);
-                            cache_files.push(p.display().to_string());
-                        }
-                    }
+                let stored_differs = stored.as_ref().is_some_and(|(object, linked_drop)| {
+                    *object != fresh_bytes || linked_drop.as_ref().is_some_and(|d| Some(d) != drop_payload.as_ref())
+                });
+                if bytes != fresh_bytes || stored_differs {
+                    let purged = purge_verified_caches(verify_cache_path.as_deref(), verify_object.as_deref());
+                    let stored = stored.as_ref().map_or(String::new(), |(object, _)| format!(", stored {} bytes", object.len()));
                     return Err(format!(
-                        "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes (purged cache files: {})",
+                        "FORGE_CGU_CACHE=verify mismatch for {name}: cached {} bytes vs fresh {} bytes{stored} (purged cache files: {})",
                         bytes.len(),
                         fresh_bytes.len(),
-                        cache_files.join(", "),
+                        purged.join(", "),
                     ));
                 }
+                store_object(&bytes);
             }
-            if cgu_cache_active && forge_ir::time::enabled() {
-                forge_ir::time::print(format_args!(
-                    "cgu {name}: cgu-cache early {}/{} bodies {}/{} codegen {}/{}",
-                    cache_stats.early.hits,
-                    cache_stats.early.total(),
-                    cache_stats.bodies.hits,
-                    cache_stats.bodies.total(),
-                    cache_stats.codegen.hits,
-                    cache_stats.codegen.total(),
-                ));
-            }
+            print_body_cache_stats(&name, cgu_cache_active, cache_stats);
             if let Some(e) = write_err {
                 return Err(format!("error writing object file: {e}"));
             }

@@ -27,21 +27,36 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Forge IR binary data")
 }
 
+/// Index of each symbol in a function's own symbol table (see
+/// [`Writer::positional`]).
+pub(crate) type SymbolPositions = rustc_hash::FxHashMap<Symbol, u32>;
+
 pub(crate) struct Writer<'a, const COUNT: bool = false> {
     buf: &'a mut Vec<u8>,
     len: usize,
+    /// When set, symbols are written as their index in this table instead
+    /// of their module ID.
+    positions: Option<&'a SymbolPositions>,
 }
 
 impl<'a> Writer<'a> {
     #[inline]
     pub(crate) fn new(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf, len: 0 }
+        Self { buf, len: 0, positions: None }
+    }
+
+    /// Writes each function and data symbol as its index in `positions`
+    /// (`u32::MAX` for one the table lacks), so that the bytes do not
+    /// depend on where the symbols sit in the module.
+    #[inline]
+    pub(crate) fn positional(buf: &'a mut Vec<u8>, positions: &'a SymbolPositions) -> Self {
+        Self { buf, len: 0, positions: Some(positions) }
     }
 }
 
 impl<'a> Writer<'a, true> {
     pub(crate) fn counting(buf: &'a mut Vec<u8>) -> Self {
-        Self { buf, len: 0 }
+        Self { buf, len: 0, positions: None }
     }
 
     pub(crate) fn encoded_len(&self) -> usize {
@@ -50,6 +65,17 @@ impl<'a> Writer<'a, true> {
 }
 
 impl<const COUNT: bool> Writer<'_, COUNT> {
+    #[inline(always)]
+    fn symbol_index(&self, sym: Symbol) -> u32 {
+        match self.positions {
+            None => match sym {
+                Symbol::Func(id) => id.0,
+                Symbol::Data(id) => id.0,
+            },
+            Some(positions) => positions.get(&sym).copied().unwrap_or(u32::MAX),
+        }
+    }
+
     #[inline(always)]
     fn extend(&mut self, data: &[u8]) {
         if COUNT {
@@ -681,16 +707,11 @@ fn dec_data_kind(b: u8) -> io::Result<DataKind> {
 
 #[inline]
 fn enc_symbol<const COUNT: bool>(w: &mut Writer<'_, COUNT>, sym: Symbol) {
-    match sym {
-        Symbol::Func(id) => {
-            w.u8(0);
-            w.varu32(id.0);
-        }
-        Symbol::Data(id) => {
-            w.u8(1);
-            w.varu32(id.0);
-        }
-    }
+    w.u8(match sym {
+        Symbol::Func(_) => 0,
+        Symbol::Data(_) => 1,
+    });
+    w.varu32(w.symbol_index(sym));
 }
 
 #[inline]
@@ -924,11 +945,11 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
         }
         InstData::TlsAddr { data } => {
             w.u8(13);
-            w.varu32(data.0);
+            w.varu32(w.symbol_index(Symbol::Data(data)));
         }
         InstData::Call { callee, args } => {
             w.u8(14);
-            w.varu32(callee.0);
+            w.varu32(w.symbol_index(Symbol::Func(callee)));
             enc_value_list_exact(w, args);
         }
         InstData::CallIndirect { sig, callee, args } => {

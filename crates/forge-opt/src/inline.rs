@@ -2409,13 +2409,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // round from it.
     let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
-    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || {
-        let attrs: Vec<_> = (0..nf).map(|i| {
-            let id = FuncId::new(i);
-            (summaries.get(id).map_or(0, |s| s.encode()), summaries.nounwind(id))
-        }).collect();
-        (level as u8 | size << 4, attrs)
-    });
+    // Each key covers the summaries of the functions its body reaches
+    // (`facts` below), not the module's.
+    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = pipeline_threads(bodies.len(), total);
@@ -2442,26 +2438,44 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             run_passes(cleanup, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
-        let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
-        let key = if use_cache { cache.as_ref().and_then(|c| c.key(f, decls)) } else { None };
-        if let (Some(c), Some(k)) = (&cache, key)
-            && let Some(saved) = c.restore_function(fid, k) {
-            *f = saved;
-            return;
-        }
+        // Passes that read summaries are not known clean when one this body
+        // calls (or its own) is better now than the early pipeline saw it.
+        // The mask decides which passes run, so the key covers it: computed
+        // first, it can never restore a body the passes of another mask made.
         if clean & attrs_mask != 0
             && direct_callees(f).any(|g| attr_changed.contains(g.index()) || (g == fid && has_useful_summary(&summaries, fid)))
         {
             clean &= !attrs_mask;
         }
-        if lv != level || fsize != size {
-            let (_, late) = crate::pipeline_indices_sized(lv, fsize);
-            crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
-        } else {
-            crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
+        let use_cache = f.pgo_entry_count.is_none() && f.pgo_block_counts.is_empty();
+        let facts = |g: FuncId| (summaries.get(g).map_or(0, |s| s.encode()), summaries.nounwind(g));
+        let key = if use_cache { cache.as_ref().and_then(|c| c.key_with_state(fid, f, decls, clean, Some(&facts))) } else { None };
+        if let (Some(c), Some(k)) = (&cache, &key)
+            && let Some(saved) = c.restore_function(k) {
+            *f = saved;
+            return;
         }
-        if let (Some(c), Some(k)) = (&cache, key) {
-            c.record_function(fid, k, f);
+        let run = |f: &mut Function| {
+            if lv != level || fsize != size {
+                let (_, late) = crate::pipeline_indices_sized(lv, fsize);
+                crate::run_pass_indices_with_clean(late.iter().copied(), f, &PassCtx { level: lv, ..cx }, clean);
+            } else {
+                crate::run_pass_indices_with_clean(late.iter().copied(), f, &cx, clean);
+            }
+        };
+        match &key {
+            Some(k) => {
+                // A summary read outside the key's functions is one it does
+                // not cover: the result is not recorded.
+                let ((), queried) = k.track(|| crate::fnattr::track_queries(|| run(f)));
+                if queried.into_iter().any(|g| !k.covers(Symbol::Func(g))) {
+                    k.escape();
+                }
+            }
+            None => run(f),
+        }
+        if let (Some(c), Some(k)) = (&cache, &key) {
+            c.record_function(k, f);
         }
     };
     if threads <= 1 {
@@ -3224,25 +3238,35 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
     if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
         return run(body);
     }
-    let Some((cache, key)) = cache.and_then(|c| c.key(body, cx.decls).map(|key| (c, key))) else {
+    let Some((cache, key)) = cache.and_then(|c| c.key(fid, body, cx.decls).map(|key| (c, key))) else {
         return run(body);
     };
     let facts = |id| {
         cx.attrs.map_or((0u128, false), |a| (a.get(id).map_or(0, |s| s.encode()), a.nounwind(id)))
     };
-    type Queries = Vec<(FuncId, (u128, bool))>;
+    // The summaries the passes read, by position in the key (the IDs of
+    // the functions are not the key's), as they were then.
+    type Queries = Vec<(u32, (u128, bool))>;
     // The late pipeline skips passes known clean when the early pipeline
     // finished. Reconstructing only a subset can rerun a pass and change
     // instruction order on an otherwise identical rebuild.
-    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(fid, key)
+    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(&key)
         && clean.leading_zeros() as usize >= u64::BITS as usize - crate::PASSES.len()
-        && queries.iter().all(|&(id, before)| facts(id) == before) {
+        && queries.iter().all(|&(position, before)| matches!(key.symbol(position), Some(Symbol::Func(id)) if facts(id) == before)) {
         *body = saved;
         return clean;
     }
-    let (clean, ids) = crate::fnattr::track_queries(|| run(body));
-    let queries: Queries = ids.into_iter().map(|id| (id, facts(id))).collect();
-    cache.record_with_function(fid, key, &(queries, clean), body);
+    let (clean, ids) = key.track(|| crate::fnattr::track_queries(|| run(body)));
+    let mut queries: Queries = Vec::with_capacity(ids.len());
+    for id in ids {
+        match key.position(Symbol::Func(id)) {
+            Some(position) => queries.push((position, facts(id))),
+            // A summary of a function the key does not cover.
+            None => key.escape(),
+        }
+    }
+    queries.sort_unstable_by_key(|&(position, _)| position);
+    cache.record_with_function(&key, &(queries, clean), body);
     clean
 }
 
@@ -7057,6 +7081,60 @@ block0(x: i64):
             let mut second = m.body(fid).unwrap().clone();
             assert_eq!(run_early(&mut second, fid, &cx, 0, Some(&cache)), clean);
         });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A function added elsewhere that takes the address of `@g` hides its
+    /// summary from the bottom-up phase: `attr_changed` then holds for `@g`,
+    /// and its caller `@f` reruns the passes that read summaries in the late
+    /// pipeline (its `clean` mask loses them). `@f`, its body and what it
+    /// reaches are otherwise the same as before, so only the mask can tell
+    /// the late pipeline's entry of the first build from the second's: it is
+    /// part of the key, and the rebuild is the module a clean build gives.
+    #[test]
+    fn late_cache_key_covers_the_clean_mask_attr_changed_flips() {
+        use forge_ir::body_cache::{BodyCacheOptions, with_body_cache_opts};
+
+        let source = |added: bool| {
+            let mut ir = String::new();
+            if added {
+                ir.push_str("func @h() -> ptr export {\nblock0:\n  p = symbol_addr @g\n  return p\n}\n");
+            }
+            ir.push_str("func @g(i64) -> i64 export noinline {\nblock0(x: i64):\n  k = iconst.i64 3\n  y = imul x, k\n  return y\n}\n");
+            ir.push_str("func @f(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n  a0 = call @g(x)\n");
+            for i in 1..=40 {
+                let op = ["iadd", "imul", "bxor", "isub"][i % 4];
+                writeln!(ir, "  k{i} = iconst.i64 {}\n  a{i} = {op} a{}, k{i}", i * 7 + 3, i - 1).unwrap();
+            }
+            ir.push_str("  r = iadd a40, y\n  return r\n}\n");
+            for i in 0..512 {
+                writeln!(ir, "func @filler{i}() export {{\nblock0:\n  return\n}}").unwrap();
+            }
+            let mut m = parse_module(&ir).unwrap();
+            m.decls.whole_program = true;
+            m
+        };
+        let dir = std::env::temp_dir().join(format!("forge-late-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("test.bodies");
+        let optimize = |added: bool, cache: Option<std::path::PathBuf>| {
+            let mut m = source(added);
+            let (_, stats) = with_body_cache_opts(cache, BodyCacheOptions::default(), || optimize_module_with_inlining(&mut m, OptLevel::O3));
+            verify_module(&m).unwrap();
+            (forge_ir::body_cache::module_digest(&m, ()).unwrap(), stats)
+        };
+        let (_, cold) = optimize(false, Some(path.clone()));
+        assert_eq!(cold.bodies.hits, 0);
+        assert!(cold.bodies.misses >= 1, "{cold:?}");
+        // The same module again restores `@f`.
+        let (same, warm) = optimize(false, Some(path.clone()));
+        assert_eq!(warm.bodies.misses, 0, "{warm:?}");
+        assert_eq!(same, optimize(false, None).0);
+        // With `@h`, the late entry of `@f` is not the first build's.
+        let (rebuilt, stats) = optimize(true, Some(path.clone()));
+        let (fresh, _) = optimize(true, None);
+        assert_eq!(rebuilt, fresh, "the cached rebuild differs from a clean build");
+        assert_eq!(stats.bodies.hits, 0, "{stats:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

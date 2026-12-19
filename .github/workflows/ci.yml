@@ -455,7 +455,7 @@ jobs:
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: |
           set -eu
-          scripts/ci/forge.sh test --release --locked -p rustc_codegen_forge --lib --target-dir target-plugin -- lto:: source_tests::per_cgu_body_cache
+          scripts/ci/forge.sh test --release --locked -p rustc_codegen_forge --lib --target-dir target-plugin -- lto:: source_tests::per_cgu_body_cache source_tests::whole_program_cache_verify driver::verify_mismatch
           sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
 
       - name: Run the edit loop fingerprint, inline LLVM fallback, FORGE_TIME, incremental config invalidation and PGO tests with the release backend

@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::fmt;
 
-use forge_ir::{DataId, FuncId, Function, ModuleDecls};
+use forge_ir::{DataId, FuncId, Function, ModuleDecls, Symbol};
 
 use crate::triple::Triple;
 
@@ -490,6 +490,38 @@ pub struct CompiledFunction {
     /// Read-only data the code refers to, placed by the object writer.
     #[serde(default)]
     pub constants: Vec<Constant>,
+}
+
+/// The symbols compiled code names: the targets of its relocations and the
+/// types its MSVC C++ EH handlers catch. The function cache saves them by
+/// position in the function's key and maps them back on restore.
+impl forge_ir::body_cache::SymbolRefs for CompiledFunction {
+    fn map_symbols(&mut self, map: &mut dyn FnMut(Symbol) -> Option<Symbol>) -> bool {
+        for r in &mut self.relocs {
+            r.target = match r.target {
+                RelocTarget::Func(id) => match map(Symbol::Func(id)) {
+                    Some(Symbol::Func(g)) => RelocTarget::Func(g),
+                    _ => return false,
+                },
+                RelocTarget::Data(id) => match map(Symbol::Data(id)) {
+                    Some(Symbol::Data(d)) => RelocTarget::Data(d),
+                    _ => return false,
+                },
+                other => other,
+            };
+        }
+        if let UnwindInfo::WindowsX64 { cxx: Some(cxx), .. } = &mut self.unwind {
+            for handler in cxx.try_blocks.iter_mut().flat_map(|t| &mut t.handlers) {
+                if let Some(td) = &mut handler.type_descriptor {
+                    match map(Symbol::Data(*td)) {
+                        Some(Symbol::Data(d)) => *td = d,
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

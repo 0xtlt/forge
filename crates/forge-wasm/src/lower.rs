@@ -5606,7 +5606,9 @@ impl<'a> LowerCx<'a> {
     fn plan_tail_calls(&mut self) -> Result<(), CodegenError> {
         let f = self.func;
         let opportunistic = self.decls.wasm_features.contains(WasmFeatures::TAIL_CALL);
-        let has_marker = self.decls.func_by_name(forge_ir::wasm_intrinsic::MUSTTAIL).is_some();
+        // Whether this body calls the marker (rather than whether the module
+        // declares it): what the function's code depends on is in its body.
+        let has_marker = f.layout_insts().any(|(_, i)| self.is_musttail_marker(i));
         if !opportunistic && !has_marker {
             return Ok(());
         }

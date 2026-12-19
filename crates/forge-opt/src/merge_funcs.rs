@@ -1522,10 +1522,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
         body.ro_args.clear();
         body.noalias_args.clear();
         body.deref_args.clear();
-        body.name = format!("forge.shared.{}", rep.0);
-        while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
-            body.name.push('_');
-        }
+        body.name = merged_name(m, "forge.shared.", rep);
         let entry = body.entry_block().unwrap();
         // Reserve callee parameters first to match the thunk argument order.
         let mut indirect = Vec::new();
@@ -2505,6 +2502,20 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
     (changed, uses)
 }
 
+/// A free name for a function made from the body of `rep`: `prefix` and a
+/// hash of `rep`'s name. Not its ID: a function added or removed elsewhere
+/// moves the IDs, and the name would then change, and with it every cached
+/// result that covers the function.
+fn merged_name(m: &Module, prefix: &str, rep: FuncId) -> String {
+    // FNV-1a: the same on every host.
+    let hash = m.decls.func(rep).name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let mut name = format!("{prefix}{hash:016x}");
+    while m.decls.func_by_name(&name).is_some() || m.decls.data_by_name(&name).is_some() {
+        name.push('_');
+    }
+    name
+}
+
 type ParamArgs = SmallVec<[(InstData, Type); MAX_EXTRA]>;
 type DeferredThunk = (FuncId, FuncId, ParamArgs, Vec<Type>, (Option<bool>, forge_ir::StackProtector), (u8, OptSize));
 
@@ -2535,10 +2546,7 @@ fn prepare_parameterized(
     body.ro_args.clear();
     body.noalias_args.clear();
     body.deref_args.clear();
-    body.name = format!("forge.param.{}", rep.0);
-    while m.decls.func_by_name(&body.name).is_some() || m.decls.data_by_name(&body.name).is_some() {
-        body.name.push('_');
-    }
+    body.name = merged_name(m, "forge.param.", rep);
     let entry = body.entry_block().unwrap();
     // Map `(inst, arg_idx_within_inst) -> new block param`.
     let mut rewrites: FxHashMap<(Inst, u32), Value> = FxHashMap::default();
@@ -5802,6 +5810,83 @@ block0(x: i64):
         assert_eq!(cold_helpers, 1, "upgraded representative should still split via pgo_split:\n{m}");
         let c3 = crate::pgo::compute_c3_layout(&m);
         assert!(!c3.is_cold[f_cold_oz.index()]);
+    }
+
+    /// A function added in front moves every ID. The helpers that merging
+    /// makes keep their names, which caches see.
+    #[test]
+    fn merged_helper_names_do_not_depend_on_function_ids() {
+        let mut ops = String::new();
+        for i in 0..42 {
+            let _ = std::fmt::Write::write_fmt(&mut ops, format_args!("  v{} = iadd v{i}, k\n", i + 1));
+        }
+        let helpers = |pad: bool| {
+            let mut ir = String::new();
+            if pad {
+                ir.push_str("func @pad() export {\nblock0:\n  return\n}\n");
+            }
+            ir += &format!(
+                r#"
+data @vtable_param local rodata align 8 zero 16 reloc 0 @p_a reloc 8 @p_b
+decl @leaf_a(i64) -> i64 import
+decl @leaf_b(i64) -> i64 import
+func @p_a(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 11
+{ops}  return v42
+}}
+func @p_b(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 13
+{ops}  return v42
+}}
+func @s_a(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{ops}  r = call @leaf_a(v42)
+  return r
+}}
+func @s_b(i64) -> i64 local {{
+  opt_size z
+block0(v0: i64):
+  k = iconst.i64 3
+{ops}  r = call @leaf_b(v42)
+  return r
+}}
+func @driver(i64) -> i64 export {{
+block0(x: i64):
+  a = call @s_a(x)
+  b = call @s_b(a)
+  return b
+}}
+func @use_param() -> ptr export {{
+block0:
+  p = symbol_addr @vtable_param
+  return p
+}}
+"#
+            );
+            let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+            m.decls.whole_program = true;
+            run_sized(&mut m, 0);
+            forge_ir::verify::verify_module(&m).unwrap();
+            let mut names: Vec<(String, u32)> = m
+                .defined_funcs()
+                .map(|(id, _)| (m.decls.func(id).name.clone(), id.0))
+                .filter(|(name, _)| name.starts_with("forge."))
+                .collect();
+            names.sort();
+            names
+        };
+        let (before, after) = (helpers(false), helpers(true));
+        assert!(before.iter().any(|(n, _)| n.starts_with("forge.param.")), "{before:?}");
+        assert!(before.iter().any(|(n, _)| n.starts_with("forge.shared.")), "{before:?}");
+        let names = |h: &[(String, u32)]| h.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&before), names(&after));
+        assert_ne!(before, after, "the IDs move");
     }
 
     #[test]

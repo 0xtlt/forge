@@ -976,11 +976,15 @@ impl ModuleDecls {
 
     pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
         let funcs = &self.funcs;
-        self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId)
+        let found = self.func_names.get(name, |i| funcs[i].name.as_str()).map(FuncId);
+        crate::body_cache::note_lookup(found.map(Symbol::Func));
+        found
     }
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         let datas = &self.datas;
-        self.data_names.get(name, |i| datas[i].name.as_str()).map(DataId)
+        let found = self.data_names.get(name, |i| datas[i].name.as_str()).map(DataId);
+        crate::body_cache::note_lookup(found.map(Symbol::Data));
+        found
     }
     /// Rebuilds the name-lookup maps from `funcs` and `datas` (e.g. after deserialization).
     pub fn rebuild_indices(&mut self) {

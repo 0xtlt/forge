@@ -783,6 +783,86 @@ fn wasm32_whole_program_body_cache_rebuild_keeps_ptr_32() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A whole program of `n` functions (`@w0` .. `@w<n-1>`), each with a
+/// table naming the next one and the next table, calling two others, after
+/// `@added` and its table when `added`: then every function and data ID of
+/// the rest is one higher.
+fn shifted_ids_program(n: usize, added: bool, ptr32: bool) -> forge::ir::Module {
+    use std::fmt::Write as _;
+    let mut ir = String::from(if ptr32 { "ptr32\n" } else { "" });
+    let body = |ir: &mut String, name: &str, table: &str, seed: usize, callees: &[String]| {
+        writeln!(ir, "func @{name}(i64, i64) -> i64 export noinline {{\nblock0(x: i64, y: i64):").unwrap();
+        writeln!(ir, "  t = symbol_addr @{table}\n  v = load.i64 t+16\n  a0 = iadd x, v").unwrap();
+        for i in 1..=36 {
+            let op = ["iadd", "imul", "bxor", "isub"][(i + seed) % 4];
+            writeln!(ir, "  k{i} = iconst.i64 {}\n  a{i} = {op} a{}, k{i}", (seed * 31 + i * 7) % 1000 + 3, i - 1).unwrap();
+        }
+        writeln!(ir, "  c = icmp ult a36, y\n  brif c, block1, block2\nblock1:").unwrap();
+        let mut last = "a36".to_string();
+        for (j, g) in callees.iter().enumerate() {
+            writeln!(ir, "  r{j} = call @{g}({last}, y)").unwrap();
+            last = format!("r{j}");
+        }
+        writeln!(ir, "  return {last}\nblock2:\n  return a36\n}}").unwrap();
+    };
+    let table = |ir: &mut String, name: &str, func: &str, next: &str, seed: usize| {
+        let value: String = (seed as u64 * 0x9e37_79b9).to_le_bytes().iter().map(|b| format!("\\{b:02x}")).collect();
+        writeln!(ir, "data @{name} local rodata align 8 = \"{}{value}\" reloc 0 @{func} reloc 8 @{next}", "\\00".repeat(16)).unwrap();
+    };
+    if added {
+        table(&mut ir, "added_tab", "w0", "tab0", 999);
+        body(&mut ir, "added", "added_tab", 999, &["w0".into()]);
+    }
+    for k in 0..n {
+        let next = (k + 1) % n;
+        table(&mut ir, &format!("tab{k}"), &format!("w{next}"), &format!("tab{next}"), k);
+        let callees: Vec<String> = [2 * k + 1, 2 * k + 2].into_iter().filter(|&g| g < n).map(|g| format!("w{g}")).collect();
+        body(&mut ir, &format!("w{k}"), &format!("tab{k}"), k, &callees);
+    }
+    let mut m = forge::ir::parse::parse_module(&ir).unwrap();
+    m.decls.whole_program = true;
+    m
+}
+
+/// Adding a function ahead of a whole program's others moves every
+/// function and data ID, which used to change the key of every cached
+/// function. The keys name symbols by position now: the rebuild restores
+/// all but the new function in each phase (`early`, `bodies`, `codegen`),
+/// and its object is the one a build without the cache makes, on each
+/// target.
+#[test]
+fn whole_program_body_cache_survives_an_added_function() {
+    use forge::ir::body_cache::{BodyCacheOptions, with_body_cache_opts};
+    use std::path::PathBuf;
+
+    const N: usize = 600;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("shifted-ids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "wasm32-unknown-unknown"] {
+        let ptr32 = triple.starts_with("wasm32");
+        let opts = forge::CompileOptions { triple: triple.to_string(), opt_level: forge::OptLevel::O3, verify: true, ..Default::default() };
+        let cache = dir.join(format!("{triple}.bodies"));
+        let build = |added: bool, cache: Option<PathBuf>| {
+            with_body_cache_opts(cache, BodyCacheOptions::default(), || forge::compile_module(shifted_ids_program(N, added, ptr32), &opts).unwrap())
+        };
+        let (_, cold) = build(false, Some(cache.clone()));
+        for phase in [cold.early, cold.bodies, cold.codegen] {
+            assert_eq!(phase.hits, 0, "{triple}: {cold:?}");
+            assert!(phase.misses >= N, "{triple}: {cold:?}");
+        }
+        let (warm, stats) = build(true, Some(cache.clone()));
+        let (fresh, none) = build(true, None);
+        assert!(!none.any_activity());
+        assert!(warm == fresh, "{triple}: the cached rebuild differs from a clean build");
+        for (phase, s) in [("early", stats.early), ("bodies", stats.bodies), ("codegen", stats.codegen)] {
+            assert!(s.total() > N && s.hits * 100 >= s.total() * 99, "{triple} {phase}: {} hits of {}", s.hits, s.total());
+        }
+        println!("{triple}: early {}/{} bodies {}/{} codegen {}/{}", stats.early.hits, stats.early.total(), stats.bodies.hits, stats.bodies.total(), stats.codegen.hits, stats.codegen.total());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn opt_size_x86_64_objects_emit_align_1_and_aarch64_stays_4() {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
