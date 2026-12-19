@@ -1522,7 +1522,14 @@ impl Analyzer<'_> {
                 }
                 match addr {
                     Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
-                    Kind::Uni { stride, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => self.rev.push(i),
+                    // NEON can reverse narrow lanes with a byte-table shuffle. Keep
+                    // the existing target/width policy for the other backends.
+                    Kind::Uni { stride, .. }
+                        if stride == -(lt.bytes() as i64)
+                            && (lt.bits() >= 32 || (self.target.aarch64 && matches!(lt, Type::I8 | Type::I16))) =>
+                    {
+                        self.rev.push(i);
+                    }
                     Kind::Uni { stride, .. } if stride == 2 * lt.bytes() as i64 => self.stride2_loads.push(i),
                     Kind::Uni { stride, .. }
                         if matches!(lt.bits(), 32 | 64) && [3, 4].iter().any(|g| stride == g * lt.bytes() as i64) =>
@@ -9078,6 +9085,72 @@ block3:
         assert!(!vectorize_kernel(source).2);
         // The same loop with a plain offset still vectorizes.
         assert!(vectorize_kernel(&source.replace("to+2147483647", "to")).2);
+    }
+
+    #[test]
+    fn aarch64_reversed_narrow_loads_preserve_lanes_tail_and_aliasing() {
+        for (ty, shift, width) in [("i8", 0, 1), ("i16", 1, 2)] {
+            // Distinct byte patterns detect both lane-order and in-lane byte swaps.
+            let data: String = (0..320).map(|i| format!("\\{:02x}", i % 256)).collect();
+            let src = format!(r#"
+data @row local data align 16 = "{data}"
+func @kernel(i64, i64, i64) local {{
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 {shift}
+  offset = ishl i, shift
+  from = isub src, offset
+  to = iadd dst, offset
+  x = load.{ty} notrap from
+  store notrap x, to
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(displacement: i64, n: i64):
+  row = symbol_addr @row
+  off = iconst.i64 {width}
+  end = iconst.i64 128
+  last = isub end, off
+  src = iadd row, last
+  dst = iadd row, displacement
+  call @kernel(dst, src, n)
+  return
+}}
+"#);
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+                assert!(changed, "{ty} {level:?}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                let mut shuffles = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Shuffle { idx, .. } => Some(idx),
+                    _ => None,
+                });
+                assert!(shuffles.any(|idx| idx == std::array::from_fn(|b| (16 - width + b % width - (b / width) * width) as u8)));
+                assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Icmp { cc: IntCC::Ule, .. })));
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for displacement in [0, 64, 127, 128, 147] {
+                    for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 64] {
+                        let args = [Val::i64(displacement), Val::i64(n)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        assert!(before.result.is_ok());
+                        check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap();
+                    }
+                }
+
+                let overflow = src.replace("notrap from", "notrap from-2147483643");
+                assert!(!vectorize_kernel_flags(&overflow, level, true, false).2);
+                assert!(!vectorize_kernel_flags(&src, level, false, true).2);
+            }
+        }
     }
 
     #[test]
