@@ -4028,6 +4028,7 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecRR { rd, .. }
         | MInst::VecReduce { rd, .. }
         | MInst::VecShiftImm { rd, .. }
+        | MInst::VecLogicImm { rd, .. }
         | MInst::VecExt { rd, .. }
         | MInst::VecDupGpr { rd, .. }
         | MInst::VecDupElem { rd, .. }
@@ -8552,6 +8553,13 @@ impl Emitter<'_> {
             MInst::VecRR { op, size, rd, rn } => self.put(enc_vec_rr(op, size, h(rd), h(rn))),
             MInst::VecReduce { op, size, rd, rn } => self.put(enc_vec_reduce(op, size, h(rd), h(rn))),
             MInst::VecShiftImm { op, size, rd, rn, amt } => self.put(enc_vec_shift_imm(op, size, h(rd), h(rn), amt)),
+            MInst::VecLogicImm { bic, cmode, imm, rd, rn } => {
+                let (d, n) = (h(rd), h(rn));
+                if d != n {
+                    self.put(enc_vmov16b(d, n));
+                }
+                self.put(enc_vec_modimm(d, u8::from(bic), cmode, imm));
+            }
             MInst::VecExt { rd, rn, rm, imm } => self.put(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
             MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
             MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),

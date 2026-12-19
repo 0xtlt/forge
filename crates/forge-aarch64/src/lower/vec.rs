@@ -9,6 +9,7 @@
 //! hoisted to the outermost loop preheader like IR constants.
 
 use super::*;
+use crate::encode::vec_logic_imm;
 
 /// log2 of the lane size in bytes.
 pub(super) fn esize(shape: VecShape) -> u8 {
@@ -1059,6 +1060,22 @@ impl<'a> Lower<'a> {
                         let rn = self.reg(x);
                         let rm = self.reg(z);
                         self.emit(MInst::VecRRR { op: inv, size: 0, rd, rn, rm });
+                        return Ok(());
+                    }
+                }
+                let bic = op == Band;
+                for (x, k) in [(a, b), (b, a)] {
+                    // Keep the register form when its constant setup is shared
+                    // or hoisted, or when the immediate form risks a copy of x.
+                    if self.c.uses[self.f.resolve(x).index()] != 1 || self.fusable(k, inst).is_none() {
+                        continue;
+                    }
+                    if let Some(bits) = self.vconst_bits(k)
+                        && let Some((cmode, imm)) = vec_logic_imm(if bic { !bits } else { bits })
+                    {
+                        self.consume(k);
+                        let rn = self.reg(x);
+                        self.emit(MInst::VecLogicImm { bic, cmode, imm, rd, rn });
                         return Ok(());
                     }
                 }
