@@ -2366,16 +2366,16 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
-        if op == BinaryOp::Imul && shape == VecShape::I64x4 && self.c.avx2 {
-            self.mul_qwords_avx2(rd, rn, rm, true);
-            return Ok(());
-        }
         let f32s = shape == VecShape::F32x8;
         if let Some(o) = self.native_vbinary256(op, shape) {
             self.emit(MInst::VexAlu256 { op: o, rd, rn, rm });
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I64x4 => {
+                self.mul_qwords_avx2(rd, rn, rm, true);
+                return Ok(());
+            }
             BinaryOp::Imul if self.c.avx2 && shape == VecShape::I8x32 => {
                 self.mul_bytes(rd, rn, rm, true);
                 return Ok(());
@@ -2431,16 +2431,15 @@ impl<'a> Lower<'a> {
     }
 
     fn vbinary(&mut self, op: BinaryOp, shape: VecShape, fp_comm: bool, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
-        if op == BinaryOp::Imul && shape == VecShape::I64x2 && self.c.avx2 {
-            self.mul_qwords_avx2(rd, rn, rm, false);
-            return Ok(());
-        }
         let f32s = shape == VecShape::F32x4;
         if let Some((o, comm)) = self.native_vbinary128(op, shape, fp_comm) {
             self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I64x2 => {
+                self.mul_qwords_avx2(rd, rn, rm, false);
+            }
             BinaryOp::Imul if shape == VecShape::I8x16 => self.mul_bytes(rd, rn, rm, false),
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane: t1 = op(a, b), t2 = op(b, a) differ
