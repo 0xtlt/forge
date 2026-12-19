@@ -789,6 +789,7 @@ mod tests {
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
             avx512vbmi: req.avx512vbmi(),
+            ..Default::default()
         }
     }
 

@@ -966,7 +966,7 @@ fn host_x86_native_features() -> Vec<&'static str> {
     detect!(
         "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1", "bmi2", "lzcnt", "avx", "avx2",
         "avx512f", "avx512bw", "avx512dq", "avx512vl", "avx512ifma", "fma", "f16c", "cmpxchg16b", "movbe", "xsave",
-        "xsaveopt", "xsavec", "xsaves"
+        "xsaveopt", "xsavec", "xsaves", "avxvnni"
     );
     // `std_detect` has no `lahfsahf`: LAHF/SAHF in 64-bit mode is CPUID
     // 0x8000_0001 ECX bit 0.
@@ -1002,10 +1002,10 @@ fn host_x86_native_features() -> Vec<&'static str> {
 /// VBMI2, BITALG, FP16, VP2INTERSECT) as well as VAES, VPCLMULQDQ, GFNI and
 /// the rest stay out of `cfg`, though enabling one of them still enables
 /// the features it implies (`avx512f` implies `avx2`, `fma` and `f16c`).
-const X86_CFG_FEATURES: [&str; 31] = [
+const X86_CFG_FEATURES: [&str; 32] = [
     "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1",
     "bmi2", "lzcnt", "avx", "avx2", "avx512bw", "avx512dq", "avx512f", "avx512ifma", "avx512vl", "fma", "f16c",
-    "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves",
+    "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves", "avxvnni",
 ];
 
 /// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
@@ -3939,6 +3939,14 @@ fn main() {
             let want: Vec<&str> = want.split_whitespace().collect();
             assert_eq!(x86_cfg(cpu, target_feature, &[]), want, "-Ctarget-cpu={cpu} -Ctarget-feature={target_feature}");
         }
+    }
+
+    #[test]
+    fn x86_target_config_avx_vnni_is_opt_in() {
+        let cfg = x86_cfg("x86-64", "+avxvnni", &[]);
+        assert!(cfg.contains(&"avxvnni") && cfg.contains(&"avx2") && cfg.contains(&"avx"));
+        assert!(!x86_cfg("x86-64", "+avx2", &[]).contains(&"avxvnni"));
+        assert!(!x86_cfg("x86-64", "+avxvnni,-avx2", &[]).contains(&"avxvnni"));
     }
 
     #[test]

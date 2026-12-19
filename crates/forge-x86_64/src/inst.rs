@@ -841,6 +841,8 @@ pub enum MInst {
     EvexMaskStore { op: &'static EvexOp, ll: VecLen, kw: KWidth, k: Reg, rs: Reg, mem: AMode },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
+    /// VEX VPDPBUSD, whose destination is also the accumulator.
+    Vpdpbusd { wide: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// SSE op with unaligned memory operand: rd = op([mem]).
@@ -1064,6 +1066,12 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use);
                 v(mask, Use)
+            }
+            MInst::Vpdpbusd { rd, acc, rn, rm, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use);
             }
             MInst::Fma { rd, ra, rb, rc, .. } => {
                 v(rd, Def);
@@ -1315,6 +1323,7 @@ impl MInst {
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
+                | MInst::Vpdpbusd { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::EvexK { mode: KMode::Merge, .. }
@@ -1424,6 +1433,7 @@ impl MInst {
                 | MInst::VexMaskLoad { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
+                | MInst::Vpdpbusd { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }

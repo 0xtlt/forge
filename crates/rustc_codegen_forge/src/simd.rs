@@ -485,7 +485,7 @@ pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
             matches!(
                 f.as_str(),
-                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+                "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
             )
         })
 }
@@ -494,7 +494,7 @@ pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
 pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+            matches!(f.as_str(), "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
         })
 }
 
@@ -7106,9 +7106,31 @@ fn codegen_x86_vnni<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    let Some((op, _)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
+    let Some((op, width)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
         return false;
     };
+    if op == "busd" && has_x86_feature(fx, "avxvnni") {
+        let native = match width {
+            "128" => Some(("__forge_x86_vpdpbusd_128", Type::V128)),
+            "256" if v256_enabled(fx) => Some(("__forge_x86_vpdpbusd_256", Type::V256)),
+            _ => None,
+        };
+        if let Some((name, vty)) = native {
+            let inputs = [0, 1, 2].map(|i| {
+                let v = codegen_operand(fx, &args[i].node);
+                if vty == Type::V256 {
+                    load_v256(fx, v)
+                } else if let Some(val) = v.try_scalar() && fx.bcx.ty(val) == vty {
+                    val
+                } else {
+                    mem(fx, v).load(fx, vty, MemFlags::default())
+                }
+            });
+            let r = fx.lib_call(name, &[vty; 3], &[vty], &inputs)[0];
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            return true;
+        }
+    }
     let f = op.as_bytes();
     let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
     let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
@@ -8511,6 +8533,7 @@ fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
     let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
     let native = width("avx512.vpmadd52l.uq.")
         || width("avx512.vpmadd52h.uq.")
+        || matches!(rest, "avx512.vpdpbusd.128" | "avx512.vpdpbusd.256" | "avx2.vpdpbusd.128" | "avx2.vpdpbusd.256")
         || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
         || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
     let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
@@ -11123,8 +11146,10 @@ mod x86_avx512_tier_tests {
             ("avx512.cvtsi2sd64", X86Tier::Exact),
             ("avx512.mask.max.ss.round", X86Tier::Exact),
             ("avx512.dbpsadbw.512", X86Tier::Exact),
+            ("avx512.vpdpbusd.128", X86Tier::Native),
+            ("avx512.vpdpbusd.256", X86Tier::Native),
             ("avx512.vpdpbusd.512", X86Tier::Exact),
-            ("avx2.vpdpbusd.256", X86Tier::Exact),
+            ("avx2.vpdpbusd.256", X86Tier::Native),
             ("vgf2p8affineqb.512", X86Tier::Exact),
             ("aesni.aesenc.512", X86Tier::Exact),
             ("avx512.conflict.d.512", X86Tier::Fatal),
@@ -11141,8 +11166,8 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 183;
-    const TIER2: usize = 289;
+    const TIER1: usize = 185;
+    const TIER2: usize = 287;
     const TIER3: usize = 289;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
