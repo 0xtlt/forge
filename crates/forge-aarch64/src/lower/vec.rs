@@ -918,6 +918,75 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `(x & y) + ((x ^ y) >> 1) + ((x ^ y) & 1)` is the unsigned
+    /// rounded-up average without overflow: the widened sum is
+    /// `2*(x & y) + (x ^ y)`, so the low XOR bit is its rounding bit.
+    fn lower_urhadd(&mut self, inst: Inst, shape: VecShape, a: Value, b: Value, rd: Reg) -> bool {
+        if !matches!(shape, VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4) {
+            return false;
+        }
+        let f = self.f;
+        let one = splat_bits(shape.lane_bits(), 1);
+        let is_one = |v| self.vconst_bits(v) == Some(one);
+        let arms = |inner, outer| {
+            let add = self.fusable(inner, inst)?;
+            let InstData::VBinary { op: BinaryOp::Iadd, shape: s, args: [x, y] } = *f.inst(add) else { return None };
+            if s != shape {
+                return None;
+            }
+            let leaves = [(x, add), (y, add), (outer, inst)];
+            for (j, &(v, user)) in leaves.iter().enumerate() {
+                let Some(half) = self.fusable(v, user) else { continue };
+                let InstData::VBinary { op: BinaryOp::Ushr, shape: s, args: [xor, shift] } = *f.inst(half) else { continue };
+                if s != shape || !is_one(shift) {
+                    continue;
+                }
+                let xor = f.resolve(xor);
+                let Some(InstData::VBinary { op: BinaryOp::Bxor, args: [x, y], .. }) = f.value_inst_data(xor) else {
+                    continue;
+                };
+                let (x, y) = (f.resolve(*x), f.resolve(*y));
+                for (k, l) in [((j + 1) % 3, (j + 2) % 3), ((j + 2) % 3, (j + 1) % 3)] {
+                    let Some(parity) = self.fusable(leaves[k].0, leaves[k].1) else { continue };
+                    let Some(carry) = self.fusable(leaves[l].0, leaves[l].1) else { continue };
+                    let (
+                        InstData::VBinary { op: BinaryOp::Band, args: parity_args, .. },
+                        InstData::VBinary { op: BinaryOp::Band, args: carry_args, .. },
+                    ) = (*f.inst(parity), *f.inst(carry)) else { continue };
+                    let [ca, cb] = carry_args.map(|v| f.resolve(v));
+                    if !((x == ca && y == cb) || (x == cb && y == ca)) {
+                        continue;
+                    }
+                    let [p, q] = parity_args.map(|v| f.resolve(v));
+                    let mask = if p == xor { q } else if q == xor { p } else { continue };
+                    if is_one(mask) {
+                        return Some(([add, half, parity, carry], xor, shift, mask, x, y));
+                    }
+                }
+            }
+            None
+        };
+        let Some((dead, xor, shift, mask, x, y)) = arms(a, b).or_else(|| arms(b, a)) else { return false };
+        for d in dead {
+            self.fuse(d);
+        }
+        self.consume(shift);
+        self.consume(mask);
+        if let Some(d) = self.fusable_used(xor, inst, 2) {
+            self.fuse(d);
+            self.consume(x);
+            self.consume(y);
+        } else {
+            // Another user may still need the XOR, or it may live in
+            // another block. Remove only the two matched edges.
+            self.consume(xor);
+            self.consume(xor);
+        }
+        let (rn, rm) = (self.reg(x), self.reg(y));
+        self.emit(MInst::VecRRR { op: VecOp3::Urhadd, size: esize(shape), rd, rn, rm });
+        true
+    }
+
     fn lower_vbinary(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> R<()> {
         use BinaryOp::*;
         let size = esize(shape);
@@ -937,6 +1006,9 @@ impl<'a> Lower<'a> {
             let xr = self.reg(x);
             let yr = self.reg(y);
             self.emit(MInst::VecBsl { rd, mask: mr, a: xr, b: yr, hint });
+            return Ok(());
+        }
+        if op == Iadd && self.lower_urhadd(inst, shape, a, b, rd) {
             return Ok(());
         }
         if op == Iadd && size >= 1 && !shape.is_float() && self.lower_long_add(inst, shape, a, b, rd) {
