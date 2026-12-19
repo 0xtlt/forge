@@ -2121,10 +2121,12 @@ pub(super) fn try_evex_generic<'tcx>(
 /// - anything else on 32- or 64-bit lanes (or byte pairs): one `vpermi2d`,
 ///   `vpermi2q` or (AVX512BW) `vpermi2w` with a constant index;
 /// - bytes within their 128-bit block (AVX512BW): `vpshufb`, twice when
-///   both vectors contribute.
+///   both vectors contribute;
+/// - otherwise, two full byte tables crossing blocks (AVX512VBMI):
+///   `vpermi2b`.
 ///
 /// Returns false, having emitted nothing, for anything else, which then
-/// takes the chunked lowering (bytes across blocks, without AVX512VBMI).
+/// takes the chunked lowering.
 pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[Spanned<Operand<'tcx>>], ret: CPlace<'tcx>) -> bool {
     let e = evex(fx);
     if !e.f {
@@ -2267,6 +2269,26 @@ pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[
                 });
             }
             write_vec(fx, ret, acc.expect("a source"));
+            return true;
+        }
+        // Two live byte sources crossing 128-bit blocks. Keep the cheaper
+        // element-width and in-lane shuffles above; these don't need VBMI.
+        if e.vbmi
+            && lb == 1
+            && !b_zero
+            && !one_source
+            && in_ty.simd_size_and_type(fx.tcx).0 == 64
+            && ret_ty.simd_size_and_type(fx.tcx).0 == 64
+        {
+            let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+            let (a, b) = (load_v512(fx, x), load_v512(fx, y));
+            let mut ib = [0u8; 64];
+            for (byte, i) in ib.iter_mut().zip(bidx) {
+                *byte = i as u8;
+            }
+            let index = vconst512_bytes(fx, ib);
+            let r = fx.lib_call("__forge_x86_vpermi2b_512", &[Type::V512; 3], &[Type::V512], &[a, index, b])[0];
+            write_vec(fx, ret, r);
             return true;
         }
         return false;
