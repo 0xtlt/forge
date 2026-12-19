@@ -74,7 +74,7 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 | `lto = true` / `"fat"` / `"thin"` in the profile | `FORGE_LTO=1` (rustc itself is told nothing) |
 | `lto = false` | Off |
 | `lto = "off"` | Off, and rustc gets `-C lto=off`, so it skips the per-crate merge of an optimized crate's codegen units too (each is optimized alone): larger binaries. `forge` warns unless `FORGE_LTO` is set |
-| `FORGE_LTO=0` / `1` | Off / on anywhere. Overrides the profile |
+| `FORGE_LTO=0` / `local` / `1` / `auto` | Overrides the profile. `0` turns whole-program mode off (preserving `lto = "off"` when set in the profile). `local` keeps whole-program mode off while overriding `lto = "off"` to Cargo's `lto = false` so Forge keeps its per-crate CGU merge (sharing store keys with `lto = false`, without affecting plain `cargo` or `--llvm`). `1` and `auto` enable whole-program mode and also override `lto = "off"` so rustc omits `-C lto=off` |
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |
 | `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows every Rust `dylib` crate in the build to comma-separated exact canonical symbol names or trailing-`*` prefixes (without Mach-O's leading `_`, e.g. `__rustc_codegen_backend,rust_metadata_*`), restricting both the LTO export contract and linker exports across normal, cached, fallback, and `-Zno-link`/`-Zlink-only` split builds while preserving `#[used]` constructors and unmerged dependencies |

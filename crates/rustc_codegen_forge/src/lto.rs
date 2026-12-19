@@ -543,7 +543,7 @@ fn live(m: &ir::Module) -> (Vec<bool>, Vec<bool>) {
 }
 
 pub(crate) fn enabled() -> bool {
-    crate::env_flag("FORGE_LTO")
+    std::env::var("FORGE_LTO").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "local"))
 }
 
 /// `-C lto` (`yes`, `fat`, `thin`): what cargo passes the crate that links
@@ -1290,7 +1290,7 @@ pub(crate) fn stub() -> Option<String> {
 
 fn deferred_mode_allows(lto: Option<&str>, lazy_libs: Option<&str>) -> bool {
     let is_auto = lto == Some("auto");
-    let is_enabled = lto.is_some_and(|v| !v.is_empty() && v != "0");
+    let is_enabled = lto.is_some_and(|v| !matches!(v, "" | "0" | "local"));
     (is_auto && lazy_libs != Some("0")) || (is_enabled && lazy_libs == Some("1"))
 }
 

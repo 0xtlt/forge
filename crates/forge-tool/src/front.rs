@@ -3910,9 +3910,53 @@ fn lto_off_warning(profile: &str, lto: Option<&str>, user_set_lto: bool) -> Opti
         format!(
             "forge: warning: profile `{profile}` sets lto = \"off\": rustc then skips Forge's per-crate merge of codegen units and whole-program mode, \
              which makes binaries larger; use `lto = false` to keep the per-crate merge, or remove the key for whole-program mode too \
-             (set FORGE_LTO=0 to keep \"off\" and silence this)"
+             (set FORGE_LTO=local for per-crate merge without whole-program mode, FORGE_LTO=1/auto for whole-program mode, or FORGE_LTO=0 to keep \"off\" and silence this)"
         )
     })
+}
+
+/// Front-end decision for `FORGE_LTO` and `CARGO_PROFILE_<PROFILE>_LTO` when
+/// invoking Cargo under the Forge backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LtoPlan {
+    /// `Some(Some(v))` sets `FORGE_LTO=v`, `Some(None)` removes `FORGE_LTO`
+    /// from Cargo's environment, and `None` leaves the inherited value as-is.
+    forge_lto: Option<Option<&'static str>>,
+    /// Whether to pass `CARGO_PROFILE_<PROFILE>_LTO=false` so Cargo omits
+    /// `-C lto` / `-C lto=off` (keeping Forge's per-crate CGU merge).
+    force_cargo_lto_false: bool,
+    /// Whether to warn that the profile sets `lto = "off"`.
+    warn_lto_off: bool,
+}
+
+fn plan_forge_lto(
+    profile_release: bool,
+    generates_code: bool,
+    profile_lto: Option<&str>,
+    user_forge_lto: Option<&str>,
+) -> LtoPlan {
+    let user_set_lto = user_forge_lto.is_some();
+    let is_local = user_forge_lto == Some("local");
+    let user_enables_lto = user_forge_lto.is_some_and(|v| !v.is_empty() && v != "0");
+    let warn_lto_off = profile_release && generates_code && profile_lto == Some("off") && !user_set_lto;
+    let forge_lto = if is_local {
+        // `FORGE_LTO=local` asks for Forge's per-crate CGU merge without
+        // whole-program LTO. Removing `FORGE_LTO` ensures both deployed and
+        // new plugins keep whole-program LTO off and share store keys with
+        // profiles that set `lto = false`.
+        Some(None)
+    } else if user_set_lto {
+        None
+    } else {
+        match profile_lto {
+            Some("false" | "off") => None,
+            Some(_) => Some(Some("1")),
+            None if profile_release => Some(Some("auto")),
+            None => None,
+        }
+    };
+    let force_cargo_lto_false = profile_lto != Some("off") || is_local || user_enables_lto;
+    LtoPlan { forge_lto, force_cargo_lto_false, warn_lto_off }
 }
 
 fn exdev_note(text: &str) -> Option<String> {
@@ -8158,38 +8202,41 @@ fn run_cargo_traced(
             // warning when a dependency has no IR); one that sets
             // `lto = false` or "off" does not. `FORGE_LTO` set by the user
             // decides either way (`FORGE_LTO=0`: off).
-            let user_set_lto = std::env::var_os("FORGE_LTO").is_some();
-            if profile.release
-                && generates_code
+            let user_forge_lto_os = std::env::var_os("FORGE_LTO");
+            let user_set_lto = user_forge_lto_os.is_some();
+            let lto_plan = plan_forge_lto(
+                profile.release,
+                generates_code,
+                lto,
+                user_forge_lto_os.as_deref().map(|v| v.to_str().unwrap_or("")),
+            );
+            if lto_plan.warn_lto_off
                 && let Some(warning) = lto_off_warning(&parsed.profile, lto, user_set_lto)
             {
                 eprintln!("{warning}");
                 replay_notes.push(warning);
             }
-            if !user_set_lto {
-                match lto {
-                    Some("false" | "off") => {}
-                    Some(_) => {
-                        cmd.env("FORGE_LTO", "1");
-                    }
-                    None if profile.release => {
-                        cmd.env("FORGE_LTO", "auto");
-                    }
-                    None => {}
+            match lto_plan.forge_lto {
+                Some(Some(val)) => {
+                    cmd.env("FORGE_LTO", val);
                 }
+                Some(None) => {
+                    cmd.env_remove("FORGE_LTO");
+                }
+                None => {}
             }
             // `false` is cargo's default: no `-C lto` flag, the same
             // command lines (and store keys) as a profile that does not
-            // mention LTO. Not "off": `-C lto=off` changes what rustc
-            // inlines across a crate's codegen units, and costs run time.
-            if lto != Some("off") {
+            // mention LTO. Leave `lto = "off"` untouched unless the user
+            // explicitly overrode it via `FORGE_LTO=local`, `1`, or `auto`.
+            if lto_plan.force_cargo_lto_false {
                 cmd.env(format!("{prefix}_LTO"), "false");
                 if kind == Kind::Tests {
                     cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
                 }
             }
             cmd.env_remove("__FORGE_EAGER_CRATES");
-            let lto_mode = cmd.get_envs().find(|(k, _)| *k == "FORGE_LTO").and_then(|(_, v)| v.map(OsStr::to_owned)).or_else(|| std::env::var_os("FORGE_LTO"));
+            let lto_mode = effective_env(&cmd, "FORGE_LTO");
             let has_deferred_target = if targets.is_empty() {
                 is_deferred_target(tc.host())
             } else {
@@ -8318,6 +8365,9 @@ fn run_cargo_traced(
                 }
             }
             cmd.env_remove("__FORGE_BACKEND").env_remove("__FORGE_BACKEND_ID").env_remove("__FORGE_RUSTC_BOOTSTRAP");
+            if std::env::var("FORGE_LTO").as_deref() == Ok("local") {
+                cmd.env_remove("FORGE_LTO");
+            }
         }
     }
     trace.enter(FrontSpan::ColdAndFrontend);
@@ -11896,6 +11946,58 @@ mod tests {
         assert_eq!(effective_env(&cmd, "FORGE_LTO").as_deref(), Some(OsStr::new("1")));
         cmd.env_remove("FORGE_LTO");
         assert_eq!(effective_env(&cmd, "FORGE_LTO"), None);
+    }
+
+    #[test]
+    fn plan_forge_lto_handles_profile_lto_off_and_local_mode() {
+        // Default release profile (no `lto` key): automatic whole-program mode.
+        assert_eq!(
+            plan_forge_lto(true, true, None, None),
+            LtoPlan { forge_lto: Some(Some("auto")), force_cargo_lto_false: true, warn_lto_off: false }
+        );
+        // `lto = "off"` without FORGE_LTO: warns on release codegen and keeps `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), None),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: true }
+        );
+        // `lto = "off"` on dev or check: no warning, still keeps `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(false, true, Some("off"), None),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        assert_eq!(
+            plan_forge_lto(true, false, Some("off"), None),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        // `FORGE_LTO=0` silences warning and preserves `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("0")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: false, warn_lto_off: false }
+        );
+        // `FORGE_LTO=1` and `FORGE_LTO=auto` override `lto = "off"` by forcing
+        // Cargo's profile LTO to `false` so rustc drops `-C lto=off`.
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("1")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: true, warn_lto_off: false }
+        );
+        assert_eq!(
+            plan_forge_lto(true, true, Some("off"), Some("auto")),
+            LtoPlan { forge_lto: None, force_cargo_lto_false: true, warn_lto_off: false }
+        );
+        // `FORGE_LTO=local` overrides `lto = "off"` (and any profile LTO) to
+        // keep Forge's per-crate CGU merge while removing `FORGE_LTO` so
+        // whole-program LTO stays off and store keys match `lto = false`.
+        for profile_lto in [None, Some("off"), Some("false"), Some("thin"), Some("fat")] {
+            assert_eq!(
+                plan_forge_lto(true, true, profile_lto, Some("local")),
+                LtoPlan { forge_lto: Some(None), force_cargo_lto_false: true, warn_lto_off: false },
+                "profile_lto={profile_lto:?}"
+            );
+        }
     }
 
     #[test]
