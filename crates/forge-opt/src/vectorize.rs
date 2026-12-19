@@ -5634,14 +5634,120 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
     }
 }
 
+/// The sum of *all* partial lanes in this many bytes is at most
+/// 65,536 * 255. This bounds every lane, the join, and the horizontal add.
+const SAD_MAX_TRIPS: u128 = 65_536;
+/// Keep small loops out of the extra accumulator join and vector remainder.
+/// The threshold is conservative: for a 64-byte probe the four-part path
+/// retired more instructions than the existing wide-accumulator loop.
+const SAD_MIN_TRIPS: u128 = 128;
+
+#[derive(Copy, Clone)]
+struct BoundedSad {
+    accumulator: usize,
+    /// Original wide vector path for inputs outside the profitable bounded
+    /// range. Absent on the single-vector remainder, reached past the guard.
+    large: Option<Block>,
+}
+
+/// Only a single wrapping u64 sum of two unit-stride, nontrapping byte streams.
+/// The ordinary planner has already proved the loop induction and access
+/// bounds. Do not version a general widening sum or any loop with stores.
+fn bounded_byte_sad(f: &Function, plan: &Plan) -> Option<usize> {
+    if !plan.aarch64 || plan.vec_bits != 128 || plan.w != 8 || plan.group != 1
+        || plan.grouped.is_some() || plan.triple.is_some() || !plan.rev.is_empty()
+        || !plan.strided.groups.is_empty() || !plan.stride2_pairs.is_empty()
+        || !plan.inv.is_empty() || !plan.guards.is_empty()
+        || f.value_type(f.block_params(plan.h)[plan.iv]) != Type::I64
+        || !matches!(plan.params[plan.iv], ParamKind::Ind { step: 1 })
+    {
+        return None;
+    }
+    let mut reduction = None;
+    for (k, pk) in plan.params.iter().enumerate() {
+        match *pk {
+            ParamKind::Ind { .. } if k == plan.iv => {}
+            ParamKind::Same => {}
+            ParamKind::Red { op: BinaryOp::Iadd, x, upd }
+                if reduction.is_none() && f.value_type(upd) == Type::I64 =>
+            {
+                reduction = Some((k, x));
+            }
+            _ => return None,
+        }
+    }
+    let (k, widened) = reduction?;
+    let Some(Widen::Extend { src, signed: false }) = plan.widen[k] else { return None };
+    let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8, arg } = *f.value_inst_data(f.resolve(src))? else { return None };
+    let (IntCC::Ult, a, b) = narrow_absdiff(f, arg, Type::I8)? else { return None };
+    let [a, b] = [f.resolve(a), f.resolve(b)];
+    if a == b { return None; }
+    let loads = [f.value_inst(a)?, f.value_inst(b)?];
+    for inst in loads {
+        let InstData::Load { ty: Type::I8, flags, addr, offset } = *f.inst(inst) else { return None };
+        // Four parts can use offsets up to +48 even if the original plan
+        // only had two. Check this independently of its offset proof.
+        if !flags.contains(MemFlags::NOTRAP) || flags.contains(MemFlags::VOLATILE)
+            || offset.checked_add(48).is_none()
+            || !matches!(plan.kinds.get(&f.resolve(addr)), Some(Kind::Uni { stride: 1, .. }))
+            || !plan.in_loop.contains_key(&inst)
+        {
+            return None;
+        }
+    }
+    for &i in &plan.body {
+        let d = f.inst(i);
+        if (d.reads_memory() || d.writes_memory()) && !loads.contains(&i) { return None; }
+    }
+
+    // Count incoming uses in the exact abs-diff DAG, including the u64
+    // extension's use by the recurrence. Constants are freely shareable.
+    // Compare with *all* layout uses, so an extra live use also rejects it.
+    let mut expected = FxHashMap::<Value, u32>::default();
+    let mut todo = vec![f.resolve(widened)];
+    while let Some(v) = todo.pop() {
+        let i = f.value_inst(v)?;
+        if matches!(*f.inst(i), InstData::Iconst { .. }) { continue; }
+        if !plan.in_loop.contains_key(&i) { return None; }
+        let count = expected.entry(v).or_default();
+        *count += 1;
+        if *count == 1 && !loads.contains(&i) {
+            f.for_each_arg(i, |x| todo.push(f.resolve(x)));
+        }
+    }
+    for (_, i) in f.layout_insts() {
+        let mut extra = false;
+        f.for_each_arg(i, |v| {
+            if let Some(n) = expected.get_mut(&f.resolve(v)) {
+                extra |= *n == 0;
+                *n = n.saturating_sub(1);
+            }
+        });
+        if extra { return None; }
+    }
+    expected.values().all(|&n| n == 0).then_some(k)
+}
+
 fn transform(f: &mut Function, plan: &Plan) {
-    if plan.uf as usize >= WIDE_UF {
+    let sad = bounded_byte_sad(f, plan);
+    // The two versions are independently emitted from the same scalar plan.
+    // Preserve the original edge arguments even when the ordinary vector
+    // guard takes them directly instead of introducing block parameters.
+    let entries: Vec<_> = sad.map(|_| plan.entries.iter().map(|&(t, e)| (edge(f, t, e as usize), t, e)).collect()).unwrap_or_default();
+    let normal = if plan.uf as usize >= WIDE_UF {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
-        let tail = vector_loop(f, plan, 1, None);
-        vector_loop(f, plan, plan.uf, Some(tail));
+        let tail = vector_loop(f, plan, 1, None, None);
+        vector_loop(f, plan, plan.uf, Some(tail), None)
     } else {
-        vector_loop(f, plan, plan.uf, None);
+        vector_loop(f, plan, plan.uf, None, None)
+    };
+    if let Some(accumulator) = sad {
+        for (bc, t, e) in entries {
+            *edge_mut(f, t, e as usize) = bc;
+        }
+        let tail = vector_loop(f, plan, 1, None, Some(BoundedSad { accumulator, large: None }));
+        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedSad { accumulator, large: Some(normal) }));
     }
 }
 
@@ -5649,7 +5755,7 @@ fn transform(f: &mut Function, plan: &Plan) {
 /// the plan's loop. What it leaves goes to `rest`: the guard of the vector
 /// loop made before this one, which takes the header's params, or the
 /// scalar loop when `None`. Returns the guard block.
-fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> Block {
+fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, sad: Option<BoundedSad>) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
@@ -5657,7 +5763,8 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let vw = vf * uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
     // Followed by a wider loop: that one's guard and middle block enter this guard.
-    let entered_twice = rest.is_none() && uf != plan.uf;
+    let entered_twice = rest.is_none() && (uf != plan.uf || sad.is_some());
+    let narrow_acc = |k| sad.is_some_and(|s| s.accumulator == k);
     let rest = rest.unwrap_or(h);
 
     // Guard block on the entry edges. With one entry edge it uses the
@@ -5699,6 +5806,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         }
     };
     let red_shape = |f: &Function, k: usize| -> VecShape {
+        if narrow_acc(k) { return VecShape::I32x4; }
         match plan.params[k] {
             ParamKind::Red { upd, .. } => {
                 let t = lane_ty_of(f, upd);
@@ -6219,7 +6327,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                                     narrow = push(f, &mut em.vb_insts, InstData::VConcat { args: [narrow, z] }, Type::V256);
                                 }
                             }
-                            let to = if em.plan.psadbw_widen && !signed && from == Type::I8 && t == Type::I32 {
+                            let to = if narrow_acc(k) {
+                                Type::I32
+                            } else if em.plan.psadbw_widen && !signed && from == Type::I8 && t == Type::I32 {
                                 Type::I64
                             } else {
                                 t
@@ -6938,7 +7048,12 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 let shape = red_shape(f, k);
                 let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
                 let v = join(f, &mut mid_insts, comb, shape, &vacc_next[k], nacc(k));
-                let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t);
+                let r = if narrow_acc(k) {
+                    let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, Type::I32);
+                    push(f, &mut mid_insts, InstData::Unary { op: UnaryOp::Uext, ty: t, arg: r }, t)
+                } else {
+                    push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t)
+                };
                 let neg_acc = matches!(plan.widen[k], Some(Widen::ExtendMask { .. }))
                     && !plan.psadbw_widen
                     && plan.vec_bits == 128;
@@ -7004,6 +7119,21 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let dest = f.block_call(vb, &init_args);
     let j = f.make_inst(InstData::Jump { dest }, &[]);
     em.vph_insts.push(j);
+    // Fall through to the unmodified vector plan outside the bounded range.
+    // Wrapping subtraction plus an unsigned compare checks both endpoints.
+    if let Some(large) = sad.and_then(|s| s.large) {
+        let min = konst(f, &mut em.g_insts, ivt, SAD_MIN_TRIPS);
+        let adjusted = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Isub, args: [trips, min] }, ivt);
+        let limit = konst(f, &mut em.g_insts, ivt, SAD_MAX_TRIPS - SAD_MIN_TRIPS);
+        let within = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [adjusted, limit] }, Type::I8);
+        let next = f.create_block();
+        let then_dest = f.block_call(next, &[]);
+        let args = if f.block_params(large).is_empty() { &[][..] } else { &em.gparams[..] };
+        let else_dest = f.block_call(large, args);
+        em.g_insts.push(f.make_inst(InstData::Brif { cond: within, then_dest, else_dest }, &[]));
+        f.blocks[gblocks[gblocks.len() - 1].index()].insts = std::mem::take(&mut em.g_insts);
+        gblocks.push(next);
+    }
     // Guard terminator.
     let then_dest = f.block_call(vph, &[]);
     let t = match guard {
@@ -12477,6 +12607,95 @@ block0(n: i64, skip: i64):
         }
         let (_, m, _) = vectorize_kernel_flags(&narrow("uext", "uext", "slt d, z"), O3, false, true);
         assert!(!packed(&m, IntCC::Ult));
+    }
+
+    const BOUNDED_SAD: &str = r#"
+func @kernel(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, n: i64, init: i64):
+  z = iconst.i64 0
+  jump block1(z, init)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  ap = iadd a, i
+  bp = iadd b, i
+  x = load.i8 notrap ap
+  y = load.i8 notrap bp
+  wa = uext.i32 x
+  wb = uext.i32 y
+  d = isub wa, wb
+  zero = iconst.i32 0
+  neg = ineg.i32 d
+  lt = icmp slt d, zero
+  m = select lt, neg, d
+  byte = trunc.i8 m
+  sample = uext.i64 byte
+  sum = iadd acc, sample
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, sum)
+block3:
+  return acc
+}
+func @drive(i64, i64, i64) -> i64 export {
+block0(n: i64, skip: i64, init: i64):
+  a = symbol_addr @aa
+  b = symbol_addr @bb
+  p = iadd a, skip
+  q = iadd b, skip
+  r = call @kernel(p, q, n, init)
+  return r
+}
+"#;
+
+    fn sad_fixture(body: &str, n: usize) -> String {
+        format!("data @aa local rodata align 16 = \"{}\"\ndata @bb local rodata align 16 zero {n}\n{body}",
+            "\\ff".repeat(n))
+    }
+
+    fn has_bounded_sad(m: &Module) -> bool {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+            InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I32x4, .. }))
+    }
+
+    #[test]
+    fn aarch64_bounded_byte_sad_refines_at_tails_and_limit() {
+        let src = sad_fixture(BOUNDED_SAD, 65_553);
+        let (a, b, changed) = vectorize_kernel_flags(&src, crate::OptLevel::O3, true, false);
+        assert!(changed && has_bounded_sad(&b), "{b}");
+        let kernel = b.body(b.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(kernel.layout_insts().any(|(_, i)| matches!(*kernel.inst(i),
+            InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I64x2, .. })), "{kernel}");
+        assert!(kernel.layout_insts().any(|(_, i)| matches!(*kernel.inst(i),
+            InstData::Icmp { cc: IntCC::Ule, args: [_, limit] } if iconst_of(kernel, limit).is_some_and(|(_, n)| n == SAD_MAX_TRIPS - SAD_MIN_TRIPS))),
+            "{kernel}");
+        let drive = a.decls.func_by_name("drive").unwrap();
+        let cases = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 79, 80, 95, 127, 128, 129, 255, 65_535, 65_536, 65_537, 65_546];
+        for (i, n) in cases.into_iter().enumerate() {
+            let init = if i % 2 == 0 { 5u64 } else { u64::MAX - 7 };
+            let args = [Val::i64(n), Val::i64(7), Val::u64(init)];
+            let before = run_outcome(&a, drive, &args, 2_000_000);
+            assert_eq!(before.result.as_ref().unwrap()[0].as_u64(), init.wrapping_add(n as u64 * 255));
+            check_refines(&before, &run_outcome(&b, drive, &args, 2_000_000)).unwrap_or_else(|e| panic!("n={n}: {e}"));
+        }
+    }
+
+    #[test]
+    fn aarch64_bounded_byte_sad_rejects_other_shapes() {
+        for (body, aarch64) in [
+            (BOUNDED_SAD.to_string(), false),
+            (BOUNDED_SAD.replace("uext.i32", "sext.i32"), true),
+            (BOUNDED_SAD.replace("slt d, zero", "sgt d, zero"), true),
+            (BOUNDED_SAD.replace("sample = uext.i64 byte", "extra = iadd m, m\n  sample = uext.i64 byte"), true),
+            (BOUNDED_SAD.replace("x = load.i8 notrap ap", "x = load.i8 ap"), true),
+            (BOUNDED_SAD.replace("m = select lt, neg, d", "store notrap x, bp\n  m = select lt, neg, d"), true),
+        ] {
+            let src = sad_fixture(&body, 128);
+            let (_, m, _) = vectorize_kernel_flags(&src, crate::OptLevel::O2, aarch64, !aarch64);
+            assert!(!has_bounded_sad(&m), "{m}");
+        }
     }
 
     fn assert_product_ir(m: &Module, signed: bool, self_square: bool) {
