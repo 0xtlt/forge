@@ -237,7 +237,7 @@ impl<'a> Lower<'a> {
             InstData::VBinary { op, shape, args } => self.lower_vbinary(inst, op, shape, args[0], args[1], res)?,
             InstData::VIcmp { cc, shape, args } => {
                 let rd = self.vreg(res);
-                self.vicmp_into(cc, shape, args[0], args[1], rd);
+                self.vicmp_into(inst, cc, shape, args[0], args[1], rd);
             }
             InstData::VFcmp { cc, shape, args } => {
                 let rd = self.vreg(res);
@@ -1198,7 +1198,7 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- compares
 
-    fn vicmp_into(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value, rd: Reg) {
+    fn vicmp_into(&mut self, inst: Inst, cc: IntCC, shape: VecShape, a: Value, b: Value, rd: Reg) {
         let size = esize(shape);
         let (mut a, mut b, mut cc) = (a, b, cc);
         if self.vconst_bits(a) == Some(0) && self.vconst_bits(b) != Some(0) {
@@ -1207,6 +1207,18 @@ impl<'a> Lower<'a> {
         }
         if self.vconst_bits(b) == Some(0) {
             self.consume(b);
+            // CMTST tests the lane-wise intersection without materializing it.
+            if matches!(cc, IntCC::Ne | IntCC::Ugt)
+                && let Some(and) = self.fusable(a, inst)
+                && let InstData::VBinary { op: BinaryOp::Band, shape: and_shape, args: [x, y] } = *self.f.inst(and)
+                && shape == and_shape
+            {
+                self.fuse(and);
+                let rn = self.reg(x);
+                let rm = self.reg(y);
+                self.emit(MInst::VecRRR { op: VecOp3::Cmtst, size, rd, rn, rm });
+                return;
+            }
             let zop = match cc {
                 IntCC::Eq | IntCC::Ule => Some(VecOp2::Cmeq0),
                 IntCC::Sgt => Some(VecOp2::Cmgt0),
@@ -1439,7 +1451,7 @@ impl<'a> Lower<'a> {
                 {
                     self.fuse(d);
                     let t = self.new_vreg(RegClass::Vector);
-                    self.vicmp_into(IntCC::Eq, shape, ca[0], ca[1], t);
+                    self.vicmp_into(d, IntCC::Eq, shape, ca[0], ca[1], t);
                     mreg = Some(t);
                     std::mem::swap(&mut a, &mut b);
                 }
