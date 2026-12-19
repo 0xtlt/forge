@@ -9252,6 +9252,43 @@ block0(a: v128, b: v128):
     }
 
     #[test]
+    fn instcombine_folds_vbitrev_of_vconst() {
+        let bytes = [
+            0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x80, 0x7f, 0xff, 0x00, 0x55, 0xaa, 0x37,
+        ];
+        let x = u128::from_le_bytes(bytes);
+        let want = u128::from_le_bytes(std::array::from_fn(|i| bytes[i].reverse_bits()));
+        let src = format!(
+            "func @f() -> v128 export {{\nblock0:\n  c = vconst {:#x}, {:#x}\n  r = vbitrev.i8x16 c\n  return r\n}}\n",
+            x as u64,
+            (x >> 64) as u64
+        );
+        let before = parse_module(&src).unwrap();
+        verify_module(&before).unwrap();
+        let id = before.decls.func_by_name("f").unwrap();
+        let mut after = before.clone();
+        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O2, attrs: None };
+        let f = after.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::run_pass("instcombine", f, &cx), "expected constant vbitrev to fold:\n{f}");
+        crate::run_pass("dce", f, &cx);
+        assert!(!crate::run_pass("instcombine", f, &cx), "must reach fixpoint:\n{f}");
+        verify_module(&after).unwrap();
+        let f = after.body(id).unwrap();
+        let ir = f.to_string();
+        assert!(!ir.contains("vbitrev"), "{ir}");
+        assert!(
+            f.layout_insts().any(|(_, i)| matches!(
+                *f.inst(i),
+                InstData::Vconst { bits } if bits == [want as u64, (want >> 64) as u64]
+            )),
+            "{ir}"
+        );
+        let got = run_outcome(&after, id, &[], 100).result.unwrap();
+        assert_eq!(got, vec![Val::new(Type::V128, want)]);
+        assert_eq!(got, run_outcome(&before, id, &[], 100).result.unwrap());
+    }
+
+    #[test]
     fn split_i64_load_clears_align16_on_high_half() {
         let src = r#"func @both_f32(i64) -> f32 export {
 block0(p: i64):

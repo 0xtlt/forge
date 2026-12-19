@@ -299,6 +299,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             }
         }
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
+        c("rbit v1.16b, v2.16b", enc_vec_rr(VecOp2::Rbit, 0, 1, 2));
+        c("rbit v31.16b, v30.16b", enc_vec_rr(VecOp2::Rbit, 0, 31, 30));
         // Long ops: lanes of `sz` in, twice as wide out.
         let half = ["8b", "4h", "2s"];
         for sz in 0..3u8 {
@@ -499,6 +501,14 @@ fn encodings_match_assembler() {
     }
     assert_eq!(k, words.len(), "instruction count mismatch");
     assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn vector_rbit_encoding_words_match_assembler() {
+    // Apple assembler: `rbit v1.16b, v2.16b` = 0x6E60_5841,
+    // `rbit v31.16b, v30.16b` = 0x6E60_5BDF.
+    assert_eq!(enc_vec_rr(VecOp2::Rbit, 0, 1, 2), 0x6E60_5841);
+    assert_eq!(enc_vec_rr(VecOp2::Rbit, 0, 31, 30), 0x6E60_5BDF);
 }
 
 #[test]
