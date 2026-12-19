@@ -271,6 +271,11 @@ fn accumulating_ops_keep_their_operands_when_registers_are_shared() {
         words(acc(Sdot, 0, false, 2, 1, 2, 3)),
         [enc_vec_rr(VecOp2::Saddlp, 0, 2, 2), enc_vec_rr(VecOp2::Saddlp, 1, 2, 2), enc_vec_rrr(VecOp3::Add, 2, 2, 2, 1)]
     );
+    // Subtract rather than add when a multiplicand overlaps the result;
+    // the order must be accumulator minus the product, not its negation.
+    assert_eq!(words(acc(Umlsl, 1, false, 2, 1, 2, 3)), [enc_vec_mull(false, 1, false, 2, 2, 3), enc_vec_rrr(VecOp3::Sub, 2, 2, 1, 2)]);
+    assert_eq!(words(acc(Smlsl, 2, true, 3, 1, 2, 3)), [enc_vec_mull(true, 2, true, 3, 2, 3), enc_vec_rrr(VecOp3::Sub, 3, 3, 1, 3)]);
+    assert_eq!(words(acc(Umlsl, 2, true, 1, 1, 2, 3)), [enc_vec_mlsl(false, 2, true, 1, 2, 3)]);
     // The register of the ones of a `dot` is free to take the result.
     assert_eq!(
         words(acc(Udot, 0, false, 3, 1, 2, 3)),
@@ -613,4 +618,37 @@ fn widening_product_negative_fallbacks() {
         "{v:?}"
     );
     assert_eq!(accums(&v), [(VecAccOp::Umlal, 2, false)], "{v:?}");
+}
+
+#[test]
+fn widened_products_subtract_into_accumulator() {
+    let sub = STRIPE.replace("viadd.i64x2 v7, v20", "visub.i64x2 v7, v20")
+                    .replace("viadd.i64x2 v8, v28", "visub.i64x2 v8, v28");
+    let v = lower(&sub, true);
+    assert_eq!(accums(&v), [(VecAccOp::Umlsl, 2, false), (VecAccOp::Umlsl, 2, true)], "{v:?}");
+    let c = compile(&sub);
+    for opc in [0x2ea0_a000, 0x6ea0_a000] {
+        assert_eq!(c.iter().filter(|&&w| w & 0xffe0_fc00 == opc).count(), 1, "{c:x?}");
+    }
+    let signed = "func @f(v128, v128, v128) -> v128 export {
+block0(acc: v128, x: v128, y: v128):
+  a = shuffle x, x, [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]
+  b = shuffle y, y, [0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7]
+  shift = vconst 0x1000000010, 0x1000000010
+  a1 = vsshr.i32x4 a, shift
+  b1 = vsshr.i32x4 b, shift
+  p = vimul.i32x4 a1, b1
+  r = visub.i32x4 acc, p
+  return r
+}";
+    assert_eq!(accums(&lower(signed, true)), [(VecAccOp::Smlsl, 1, false)]);
+    let c = compile(signed);
+    assert_eq!(c.iter().filter(|&&w| w & 0xffe0_fc00 == 0x0e60_a000).count(), 1, "{c:x?}");
+    // Product on the left cannot become the accumulator subtraction.
+    assert!(accums(&lower(&signed.replace("acc, p", "p, acc"), true)).is_empty());
+    // Shared multiply and mixed signedness must also remain separate.
+    let shared = signed.replace("return r", "z = vbxor.i32x4 r, p\n  return z");
+    assert!(accums(&lower(&shared, true)).is_empty());
+    let mixed = signed.replace("vsshr.i32x4 b,", "vushr.i32x4 b,");
+    assert!(accums(&lower(&mixed, true)).is_empty());
 }

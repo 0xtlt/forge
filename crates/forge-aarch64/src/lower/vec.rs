@@ -924,6 +924,21 @@ impl<'a> Lower<'a> {
         if op == Iadd && size >= 1 && !shape.is_float() && self.lower_long_add(inst, shape, a, b, rd) {
             return Ok(());
         }
+        // A full-width subtraction of a widened product can stay in one
+        // accumulator op, including 64-bit destination lanes.
+        if op == Isub && size >= 1 && !shape.is_float()
+            && let Some(d) = self.fusable(b, inst)
+            && let InstData::VBinary { op: Imul, shape: ms, args: [x, y] } = *self.f.inst(d)
+            && ms == shape
+            && let Some((signed, la, lb)) = self.match_mull(d, shape, x, y)
+        {
+            self.fuse(d);
+            let (hi, rn, rm) = self.mull_regs(shape, [la, lb]);
+            let acc = self.reg(a);
+            let op = if signed { VecAccOp::Smlsl } else { VecAccOp::Umlsl };
+            self.emit(MInst::VecAccum { op, size: size - 1, hi, rd, acc, rn, rm });
+            return Ok(());
+        }
         if op == Imul
             && let Some((signed, la, lb)) = self.match_mull(inst, shape, a, b)
         {

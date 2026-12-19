@@ -8612,7 +8612,8 @@ impl Emitter<'_> {
                     // rd holds an operand: the sum on its own, then the accumulator.
                     let addlp = if signed { VecOp2::Saddlp } else { VecOp2::Uaddlp };
                     match op {
-                        VecAccOp::Umlal | VecAccOp::Smlal => self.put(enc_vec_mull(signed, size, hi, d, n, m)),
+                        VecAccOp::Umlal | VecAccOp::Smlal | VecAccOp::Umlsl | VecAccOp::Smlsl =>
+                            self.put(enc_vec_mull(signed, size, hi, d, n, m)),
                         VecAccOp::Uadalp | VecAccOp::Sadalp => self.put(enc_vec_rr(addlp, size, d, n)),
                         VecAccOp::Udot | VecAccOp::Sdot => {
                             self.put(enc_vec_rr(addlp, 0, d, n));
@@ -8620,13 +8621,18 @@ impl Emitter<'_> {
                         }
                     }
                     let wide = if matches!(op, VecAccOp::Udot | VecAccOp::Sdot) { 2 } else { size + 1 };
-                    self.put(enc_vec_rrr(VecOp3::Add, wide, d, d, a));
+                    if matches!(op, VecAccOp::Umlsl | VecAccOp::Smlsl) {
+                        self.put(enc_vec_rrr(VecOp3::Sub, wide, d, a, d));
+                    } else {
+                        self.put(enc_vec_rrr(VecOp3::Add, wide, d, d, a));
+                    }
                 } else {
                     if d != a {
                         self.put(enc_vmov16b(d, a));
                     }
                     self.put(match op {
                         VecAccOp::Umlal | VecAccOp::Smlal => enc_vec_mlal(signed, size, hi, d, n, m),
+                        VecAccOp::Umlsl | VecAccOp::Smlsl => enc_vec_mlsl(signed, size, hi, d, n, m),
                         VecAccOp::Uadalp | VecAccOp::Sadalp => enc_vec_adalp(signed, size, d, n),
                         VecAccOp::Udot | VecAccOp::Sdot => enc_vec_dot(signed, d, n, m),
                     });
