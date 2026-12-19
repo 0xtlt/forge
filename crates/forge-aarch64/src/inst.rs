@@ -535,6 +535,7 @@ pub enum VecOp3 {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VecOp2 {
     Neg,
+    Clz,
     /// mvn / not (`.16b`)
     Not,
     /// cnt (`.16b`)
