@@ -4032,6 +4032,7 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecDupGpr { rd, .. }
         | MInst::VecDupElem { rd, .. }
         | MInst::VecFmulElem { rd, .. }
+        | MInst::VecMulElem { rd, .. }
         | MInst::VecUmov { rd, .. }
         | MInst::VecInsGpr { rd, .. }
         | MInst::VecInsElem { rd, .. }
@@ -6340,7 +6341,7 @@ fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> 
             | MInst::MovToFpu { rd, .. }
             | MInst::VecRRR { rd, .. } | MInst::VecRR { rd, .. } | MInst::VecReduce { rd, .. }
             | MInst::VecShiftImm { rd, .. } | MInst::VecExt { rd, .. } | MInst::VecDupGpr { rd, .. }
-            | MInst::VecDupElem { rd, .. } | MInst::VecFmulElem { rd, .. } | MInst::VecMull { rd, .. }
+            | MInst::VecDupElem { rd, .. } | MInst::VecFmulElem { rd, .. } | MInst::VecMulElem { rd, .. } | MInst::VecMull { rd, .. }
             | MInst::VecEorMul { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::VecLd1r { rd, .. }
             | MInst::VecLane0 { rd, .. } | MInst::VecAddv { rd, .. } | MInst::VecCnt { rd, .. }
             | MInst::VMov { rd, .. } | MInst::Load { rd, .. } => (rd.to_preg() == src).then_some(rd),
@@ -8556,6 +8557,7 @@ impl Emitter<'_> {
             MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
             MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
             MInst::VecFmulElem { size, rd, rn, rm, lane, scalar } => self.put(enc_fmul_elem(size, h(rd), h(rn), h(rm), lane, scalar)),
+            MInst::VecMulElem { rd, rn, rm, lane } => self.put(enc_mul_elem_s(h(rd), h(rn), h(rm), lane)),
             MInst::VecUmov { size, rd, rn, lane } => self.put(enc_umov(size, h(rd), h(rn), lane)),
             MInst::VecInsGpr { size, rd, rn, rm, lane } => {
                 self.vmov(rd.to_preg(), rn.to_preg());

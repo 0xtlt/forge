@@ -973,6 +973,31 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecRRR { op: pop, size, rd, rn, rm });
             return Ok(());
         }
+        // i32x4 multiply by an exact repeated lane from one shuffle source.
+        // Keep this same-block/single-use: shared or cross-block shuffles retain
+        // their ordinary lowering, and no narrower integer lane forms are implied.
+        if op == Imul && shape == VecShape::I32x4 {
+            for (x, s) in [(a, b), (b, a)] {
+                let Some(d) = self.fusable(s, inst) else { continue };
+                let InstData::Shuffle { args, idx } = *self.f.inst(d) else { continue };
+                let from_a = idx[0] < 16;
+                let start = usize::from(idx[0] & 15);
+                if start % 4 != 0 || !(0..16).all(|i| {
+                    let expected = start + i % 4;
+                    usize::from(idx[i]) == expected + if from_a { 0 } else { 16 }
+                }) {
+                    continue;
+                }
+                let source = args[usize::from(!from_a)];
+                self.fuse(d);
+                // Ordinary shuffle lowering consumes the unused input exactly once.
+                self.consume(args[usize::from(from_a)]);
+                let rn = self.reg(x);
+                let rm = self.reg(source);
+                self.emit(MInst::VecMulElem { rd, rn, rm, lane: (start / 4) as u8 });
+                return Ok(());
+            }
+        }
         // x * splat(s): FMUL by element, with no DUP. Match the exact float
         // shape, since the scalar in an integer splat lives in a GPR.
         if op == Fmul && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
