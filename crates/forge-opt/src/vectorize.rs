@@ -71,6 +71,16 @@
 //! `(max(T, 1) - 1) & -(VF*UF)`, so the scalar loop always reads a later
 //! record (and `T == 0` still gives `K == 0`). Accesses with the same address
 //! touch the same lane in the same iteration.
+//!
+//! A loop may reload a value from the same address every iteration, because
+//! its stores could write there (`for i in .. { v[i] = y[i - 1] + y[i + 1] }`
+//! with `y: &Vec<f64>`: the pointer and the length of `y` are read for each
+//! index). Such a load is made once, by the guard, and the vector iterations
+//! use that value: the guard checks that none of the stores they make touches
+//! its bytes (see [`InvLoad`]). The guard makes the load only where the first
+//! iteration would: past the tests that come before it, which split the guard
+//! in several blocks.
+//!
 //! If `K == 0` or a check fails the original loop runs alone;
 //! otherwise the vector loop runs `K` iterations, then a middle block
 //! reduces the accumulators and enters the scalar loop with the advanced
@@ -243,9 +253,20 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
                 }
             }
             let Some(vph) = vph else { return false };
-            let &[g] = cfg.preds(vph) else { return false };
-            matches!(f.value_def(x), ValueDef::Result(i, _) if f.block_insts(g).contains(&i))
-                && cfg.preds(h).contains(&g)
+            let ValueDef::Result(i, _) = f.value_def(x) else { return false };
+            // The guard may be a chain of blocks that all leave to `h`.
+            let mut at = vph;
+            for _ in 0..MAX_CHAIN {
+                let &[g] = cfg.preds(at) else { return false };
+                if !cfg.preds(h).contains(&g) {
+                    return false;
+                }
+                if f.block_insts(g).contains(&i) {
+                    return true;
+                }
+                at = g;
+            }
+            false
         };
         f.list(dest.args).get(iv).is_some_and(|&x| {
             let x = f.resolve(x);
@@ -411,6 +432,58 @@ enum SideGuard {
     /// the tail vector loop after a `WIDE_UF` loop) to preserve dominance of a
     /// pruned [`SideGuard::Range`] across wrapping steps.
     TailUle { lo: Value, hi: Value },
+}
+
+/// A load of the loop, from an address that does not change, whose value the
+/// vector iterations take from the guard.
+///
+/// What makes the guard's value that of every vector iteration:
+/// * no store of the vector iterations touches its bytes: proven, or checked
+///   by the guard ([`Plan::inv_checks`]). By induction over the iterations
+///   this also holds where a store's own address comes from such a load;
+/// * the first iteration makes the load before any store
+///   ([`first_turn_loads`]), so the guard reads what it would read, even if
+///   a check fails later and the guard's value goes unused.
+///
+/// What makes the load safe in the guard: it runs only if the first iteration
+/// would reach it, once the tests before it (the loop's own, then the side
+/// exits of earlier blocks) have passed. These are the guard's stages.
+struct InvLoad {
+    inst: Inst,
+    /// The stage of the guard that makes the load (see [`Plan::guards`]).
+    stage: u32,
+}
+
+/// Bytes `[addr + lo, addr + hi)` that hold [`InvLoad`]s.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+struct InvRange {
+    addr: Value,
+    lo: i64,
+    hi: i64,
+}
+
+/// Most bytes an [`InvRange`] spans: loads near each other (the pointer and
+/// the length of one `Vec`) share an overlap check.
+const MAX_INV_RANGE: i64 = 64;
+
+/// The loads that the first iteration through `chain` makes unless it takes a
+/// side exit before them, with the index of their block: nothing ahead of them
+/// writes memory, may trap, or is opaque.
+fn first_turn_loads(f: &Function, chain: &[Block]) -> FxHashMap<Inst, u32> {
+    let mut loads = FxHashMap::default();
+    for (k, &b) in chain.iter().enumerate() {
+        let insts = f.block_insts(b);
+        for &i in &insts[..insts.len() - 1] {
+            match *f.inst(i) {
+                InstData::Load { flags, .. } if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE) => {
+                    loads.insert(i, k as u32);
+                }
+                ref d if d.is_pure() => {}
+                _ => return loads,
+            }
+        }
+    }
+    loads
 }
 
 /// `v` is computed only by pure instructions of `cond` (the loop blocks after the header), so the guard may compute it early.
@@ -818,6 +891,10 @@ struct Plan {
     in_loop: FxHashMap<Inst, ()>,
     /// Pairs of accesses `(store, other)` needing a runtime disjointness check.
     checks: Vec<(Inst, Inst)>,
+    /// Loads the guard makes for the vector iterations, in program order.
+    inv: Vec<InvLoad>,
+    /// Stores and the bytes of [`Plan::inv`] they must be checked against.
+    inv_checks: Vec<(Inst, InvRange)>,
     /// Target vector register width in bits (`128` for `Type::V128`, `256` for AVX2 `Type::V256`).
     vec_bits: u32,
     /// Maximum lane width in bits among vectorized values (`8`, `16`, `32`, or `64`).
@@ -841,8 +918,11 @@ struct Plan {
     strided: StridedLoads,
     /// Complete three-stream byte split/merge, when this is one.
     triple: Option<TriplePlan>,
-    /// Side exits the vector iterations must not take.
-    guards: Vec<SideGuard>,
+    /// Side exits the vector iterations must not take, with the stage of the
+    /// guard that tests each. The loads of a stage ([`InvLoad::stage`]) come
+    /// before its tests and after those of all earlier stages; the tests of
+    /// stage 0 follow the trip count.
+    guards: Vec<(SideGuard, u32)>,
     /// Present iff `group > 1`.
     grouped: Option<GroupPlan>,
     /// The exit of a bottom-tested loop and its edge's arguments.
@@ -1103,6 +1183,9 @@ struct Analyzer<'a> {
     strided_loads: Vec<(Inst, u32)>,
     /// Scalars used as vector operands: each is a splat (or a constant) in a register.
     splats: SmallVec<[Value; 4]>,
+    /// Loads that may become [`InvLoad`]s, by the index of their block in the
+    /// chain (see [`first_turn_loads`]).
+    first_turn: FxHashMap<Inst, u32>,
 }
 
 impl Analyzer<'_> {
@@ -1419,6 +1502,9 @@ impl Analyzer<'_> {
                 }
                 Self::shape(lt)?;
                 let addr = self.cls(addr, depth + 1)?;
+                if addr == (Kind::Uni { stride: 0, hoist: true }) && self.first_turn.contains_key(&i) {
+                    return Some(addr);
+                }
                 if self.target.widen_loads
                     && self.max_w == Some(64)
                     && lt == Type::I32
@@ -1893,20 +1979,22 @@ fn const_at_entry(f: &Function, v: Value, h: Block, entry_args: &[Value], depth:
 /// Drops redundant `SideGuard::Range` entries that are strictly implied by
 /// another guard in `guards` (e.g. `2*i < len` when `2*i + 1 < len` is already
 /// checked against the same bound and stride with constant entry values `0 <= 1`).
-fn prune_dominated_guards(f: &Function, guards: &mut Vec<SideGuard>, h: Block, entry_args: Option<&[Value]>) {
+/// Only a guard tested no later stands in for another: the loads of the stages
+/// between the two rely on it.
+fn prune_dominated_guards(f: &Function, guards: &mut Vec<(SideGuard, u32)>, h: Block, entry_args: Option<&[Value]>) {
     let mut keep = vec![true; guards.len()];
-    let mut tail_checks: SmallVec<[(Value, Value); 4]> = SmallVec::new();
+    let mut tail_checks: SmallVec<[(SideGuard, u32); 4]> = SmallVec::new();
     for i in 0..guards.len() {
-        let SideGuard::Range { x: xi, stride: si, l: li, cc: cci } = guards[i] else {
+        let (SideGuard::Range { x: xi, stride: si, l: li, cc: cci }, stage) = guards[i] else {
             continue;
         };
         let ti = f.value_type(xi);
         let lg = si.trailing_zeros();
         for j in 0..guards.len() {
-            if i == j || !keep[j] {
+            if i == j || !keep[j] || guards[j].1 > stage {
                 continue;
             }
-            let SideGuard::Range { x: xj, stride: sj, l: lj, cc: ccj } = guards[j] else {
+            let SideGuard::Range { x: xj, stride: sj, l: lj, cc: ccj } = guards[j].0 else {
                 continue;
             };
             if si != sj || li != lj || cci != ccj || f.value_type(xj) != ti {
@@ -1928,7 +2016,7 @@ fn prune_dominated_guards(f: &Function, guards: &mut Vec<SideGuard>, h: Block, e
                 // wide vector loop can wrap `xj` past 0 while `xi` is near max,
                 // so require `xi0 <=u xj0` at any re-entry (tail) guard site.
                 if (ci >> lg) != (cj >> lg) {
-                    tail_checks.push((xi, xj));
+                    tail_checks.push((SideGuard::TailUle { lo: xi, hi: xj }, stage));
                 }
                 keep[i] = false;
                 break;
@@ -1941,9 +2029,7 @@ fn prune_dominated_guards(f: &Function, guards: &mut Vec<SideGuard>, h: Block, e
         idx += 1;
         k
     });
-    for (lo, hi) in tail_checks {
-        guards.push(SideGuard::TailUle { lo, hi });
-    }
+    guards.extend(tail_checks);
 }
 
 /// A [`SideGuard::Range`] if the guard can bound `x` over the vector iterations.
@@ -2430,6 +2516,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     };
     // Side exits: one edge to the next block, the others leave the chain.
     let mut sides: SmallVec<[(Inst, Block); 8]> = SmallVec::new();
+    let mut side_at: SmallVec<[u32; 8]> = SmallVec::new();
     for k in 1..chain.len() - 1 {
         let t = f.terminator(chain[k])?;
         let branch = matches!(f.inst(t), InstData::Brif { .. } | InstData::Switch { .. } | InstData::Jump { .. });
@@ -2443,6 +2530,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         }
         if !matches!(f.inst(t), InstData::Jump { .. }) {
             sides.push((t, chain[k + 1]));
+            side_at.push(k as u32);
         }
     }
     // Entry edges.
@@ -2681,6 +2769,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         stride2_loads: Vec::new(),
         strided_loads: Vec::new(),
         splats: SmallVec::new(),
+        first_turn: first_turn_loads(f, chain),
     };
     // The bound must be loop invariant.
     match an.cls(bound, 0)? {
@@ -2709,6 +2798,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             body,
             in_loop,
             checks: Vec::new(),
+            inv: Vec::new(),
+            inv_checks: Vec::new(),
             vec_bits: 128,
             w: 8,
             group: 1,
@@ -3009,12 +3100,35 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     if w < 8 {
         return None;
     }
-    let mut guards: Vec<SideGuard> = Vec::with_capacity(sides.len());
-    for &(t, next) in &sides {
-        guards.push(side_guard(f, &mut an, t, next)?);
+    let mut guards: Vec<(SideGuard, u32)> = Vec::with_capacity(sides.len());
+    for (&(t, next), &at) in sides.iter().zip(&side_at) {
+        guards.push((side_guard(f, &mut an, t, next)?, at));
     }
+    // The loads the guard makes. Every value the plan uses is classified now.
+    let mut inv: Vec<InvLoad> = Vec::new();
+    for &i in &body {
+        if let Some(&at) = an.first_turn.get(&i)
+            && matches!(an.kinds.get(&f.first_result(i)), Some(Kind::Uni { .. }))
+        {
+            inv.push(InvLoad { inst: i, stage: at });
+        }
+    }
+    // A stage for each block after the header with such loads, which start it.
+    let mut starts: SmallVec<[u32; 4]> = inv.iter().map(|l| l.stage).filter(|&at| at != 0).collect();
+    starts.dedup();
+    let stage = |at: u32| starts.iter().filter(|&&s| s <= at).count() as u32;
+    inv.iter_mut().for_each(|l| l.stage = stage(l.stage));
+    guards.iter_mut().for_each(|g| g.1 = stage(g.1));
     let mut seen = FxHashMap::default();
-    let guard_values = guards.iter().flat_map(|g| match *g {
+    for l in &inv {
+        let InstData::Load { addr, .. } = *f.inst(l.inst) else { unreachable!() };
+        if !speculatable(f, &after_h, addr, &mut seen) {
+            return None;
+        }
+        // Its value is at hand wherever the guard needs it from here on.
+        after_h.remove(&l.inst);
+    }
+    let guard_values = guards.iter().flat_map(|(g, _)| match *g {
         SideGuard::Truth { v, .. } | SideGuard::Cases { v, .. } => [v, v],
         SideGuard::Range { x, l, .. } => [x, l.unwrap_or(x)],
         SideGuard::TailUle { lo, hi } => [lo, hi],
@@ -3206,7 +3320,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         } else if let Some(&(g, _)) = strided.map.get(&i) {
             strided.groups[g].base == i
         } else {
-            kinds.contains_key(&f.first_result(i))
+            // (An [`InvLoad`] is a scalar, checked on its own below.)
+            kinds.get(&f.first_result(i)).is_some_and(|k| !matches!(k, Kind::Uni { .. }))
         }
     });
     // Choose 256-bit AVX2 vectors when the function enables AVX2, every op in the
@@ -3408,6 +3523,25 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         true
     };
     let mut alias: Option<(AliasInfo, Option<Vec<Root>>)> = None;
+    // Whether two accesses are known to be in different objects.
+    let mut disjoint = |sl: &crate::alias::Loc, al: &crate::alias::Loc| -> bool {
+        let distinct = match (sl.base, al.base) {
+            (Base::Slot(x), Base::Slot(y)) => x != y,
+            (Base::Sym(x), Base::Sym(y)) => x != y,
+            (Base::Slot(_), Base::Sym(_)) | (Base::Sym(_), Base::Slot(_)) => true,
+            _ => false,
+        };
+        let mut apart = || {
+            let (alias, roots) = alias.get_or_insert_with(|| (AliasInfo::compute(f), noalias_roots(f, cfg)));
+            // The ranges cover all iterations. Only object-level
+            // disjointness suffices, even if single lanes are apart.
+            [sl.base, al.base].iter().all(|b| match *b {
+                Base::Val(v) => roots.as_ref().is_some_and(|r| r[v.index()].proven()),
+                _ => true,
+            }) && !alias.may_alias(sl, al)
+        };
+        distinct || (!f.noalias_args.is_empty() && apart())
+    };
     for (si, &(s, st, sb, s_stride, s_bpi, sa, sl)) in accesses.iter().enumerate() {
         if !st {
             continue;
@@ -3422,22 +3556,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 }
                 continue;
             }
-            let distinct = match (sl.base, al.base) {
-                (Base::Slot(x), Base::Slot(y)) => x != y,
-                (Base::Sym(x), Base::Sym(y)) => x != y,
-                (Base::Slot(_), Base::Sym(_)) | (Base::Sym(_), Base::Slot(_)) => true,
-                _ => false,
-            };
-            let mut apart = || {
-                let (alias, roots) = alias.get_or_insert_with(|| (AliasInfo::compute(f), noalias_roots(f, cfg)));
-                // The ranges cover all iterations. Only object-level
-                // disjointness suffices, even if single lanes are apart.
-                [sl.base, al.base].iter().all(|b| match *b {
-                    Base::Val(v) => roots.as_ref().is_some_and(|r| r[v.index()].proven()),
-                    _ => true,
-                }) && !alias.may_alias(&sl, &al)
-            };
-            if distinct || (!f.noalias_args.is_empty() && apart()) {
+            if disjoint(&sl, &al) {
                 continue;
             }
             if let Some(diff) = const_addr_diff(f, sa.0, sa.1, aa.0, aa.1, entry_args.as_deref().map(|a| (h, a))) {
@@ -3475,6 +3594,43 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             }
         }
     }
+    // Each store against the bytes of the loads the guard makes.
+    let mut inv_checks: Vec<(Inst, InvRange)> = Vec::new();
+    for &(s, st, _, _, s_bpi, sa, sl) in &accesses {
+        if !st {
+            continue;
+        }
+        let first = inv_checks.len();
+        for l in &inv {
+            let InstData::Load { ty, addr, offset, .. } = *f.inst(l.inst) else { unreachable!() };
+            let (addr, lo, size) = (f.resolve(addr), i64::from(offset), i64::from(ty.bytes()));
+            if disjoint(&sl, &loc(f, addr, lo, size as u64)) {
+                continue;
+            }
+            if let Some(diff) = const_addr_diff(f, sa.0, sa.1, addr, offset, entry_args.as_deref().map(|a| (h, a))) {
+                // The store starts `diff` bytes below the load, and only goes up.
+                if diff <= -size {
+                    continue;
+                }
+                if diff < i64::from(vf * s_bpi * uf) {
+                    // Any vector iteration writes there.
+                    return None;
+                }
+            }
+            let hi = lo + size;
+            let near = inv_checks[first..]
+                .iter_mut()
+                .map(|(_, r)| r)
+                .find(|r| r.addr == addr && r.hi.max(hi) - r.lo.min(lo) <= MAX_INV_RANGE);
+            match near {
+                Some(r) => (r.lo, r.hi) = (r.lo.min(lo), r.hi.max(hi)),
+                None => inv_checks.push((s, InvRange { addr, lo, hi })),
+            }
+        }
+    }
+    if checks.len() + inv_checks.len() > MAX_CHECKS {
+        return None;
+    }
     // The guard computes the checked ranges' addresses.
     for &(s, a) in &checks {
         for i in [s, a] {
@@ -3482,6 +3638,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             if !speculatable(f, &after_h, addr, &mut seen) {
                 return None;
             }
+        }
+    }
+    for &(s, _) in &inv_checks {
+        let InstData::Store { addr, .. } = *f.inst(s) else { unreachable!() };
+        if !speculatable(f, &after_h, addr, &mut seen) {
+            return None;
         }
     }
     // The block after the vector loop is a second way out of a bottom-tested
@@ -3511,6 +3673,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         body,
         in_loop,
         checks,
+        inv,
+        inv_checks,
         vec_bits,
         w,
         group: 1,
@@ -3583,6 +3747,7 @@ fn analyze_grouped(
         stride2_loads: Vec::new(),
         strided_loads: Vec::new(),
         splats: SmallVec::new(),
+        first_turn: FxHashMap::default(),
     };
     // Re-classify bound (guaranteed invariant by caller).
     match an.cls(bound, 0)? {
@@ -3915,12 +4080,12 @@ fn analyze_grouped(
     let load_groups = matcher.load_groups;
 
     // Side guards (same as unit-stride).
-    let mut guards: Vec<SideGuard> = Vec::with_capacity(sides.len());
+    let mut guards: Vec<(SideGuard, u32)> = Vec::with_capacity(sides.len());
     for &(t, next) in &sides {
-        guards.push(side_guard(f, &mut an, t, next)?);
+        guards.push((side_guard(f, &mut an, t, next)?, 0));
     }
     let mut seen = FxHashMap::default();
-    let guard_values = guards.iter().flat_map(|g| match *g {
+    let guard_values = guards.iter().flat_map(|(g, _)| match *g {
         SideGuard::Truth { v, .. } | SideGuard::Cases { v, .. } => [v, v],
         SideGuard::Range { x, l, .. } => [x, l.unwrap_or(x)],
         SideGuard::TailUle { lo, hi } => [lo, hi],
@@ -4075,6 +4240,8 @@ fn analyze_grouped(
         body,
         in_loop,
         checks,
+        inv: Vec::new(),
+        inv_checks: Vec::new(),
         vec_bits,
         w,
         group: g,
@@ -4117,6 +4284,8 @@ struct Emitter<'p> {
     /// Scalar clones: in the guard block, in the vector loop.
     uni_g: FxHashMap<Value, Value>,
     uni_v: FxHashMap<Value, Value>,
+    /// The guard's values of the plan's [`InvLoad`]s.
+    inv: FxHashMap<Value, Value>,
     /// Hoisted scalars and splats (vector preheader).
     uni_h: FxHashMap<Value, Value>,
     splat_h: FxHashMap<Value, Value>,
@@ -4190,6 +4359,9 @@ impl Emitter<'_> {
             }
             _ => return v,
         }
+        if let Some(&r) = self.inv.get(&v) {
+            return r;
+        }
         // Hoistable values go to the vector preheader when needed in the body.
         let hoist = matches!(kind, Some(Kind::Uni { hoist: true, .. }));
         let cx = if cx == Ctx::Body && hoist { Ctx::Hoist } else { cx };
@@ -4203,6 +4375,7 @@ impl Emitter<'_> {
         }
         let ValueDef::Result(i, r) = f.value_def(v) else { unreachable!() };
         let d = *f.inst(i);
+        debug_assert!(!matches!(d, InstData::Load { .. }), "{v} is not a load of the guard");
         let args = f.inst_args(i);
         let mapped: SmallVec<[Value; 4]> = args.iter().map(|&a| self.uni(f, a, cx)).collect();
         // All results: the flag of an overflow check is its second result.
@@ -4224,6 +4397,18 @@ impl Emitter<'_> {
             };
         }
         f.result(ni, r as usize)
+    }
+
+    /// Makes the plan's [`InvLoad`]s of `stage` at the end of the guard so far.
+    fn inv_loads(&mut self, f: &mut Function, stage: u32) {
+        let plan = self.plan;
+        for l in plan.inv.iter().filter(|l| l.stage == stage) {
+            let InstData::Load { ty, flags, addr, offset } = *f.inst(l.inst) else { unreachable!() };
+            let old = f.first_result(l.inst);
+            let addr = self.uni(f, addr, Ctx::Guard);
+            let v = push(f, &mut self.g_insts, InstData::Load { ty, flags, addr, offset }, ty);
+            self.inv.insert(old, v);
+        }
     }
 
     /// Vector value of `v` for part `u` (in the vector loop).
@@ -5475,6 +5660,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         vb_insts: Vec::new(),
         uni_g: FxHashMap::default(),
         uni_v: FxHashMap::default(),
+        inv: FxHashMap::default(),
         uni_h: FxHashMap::default(),
         splat_h: FxHashMap::default(),
         vecs: FxHashMap::default(),
@@ -5490,6 +5676,8 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let ivt = ptys[plan.iv];
     let ParamKind::Ind { step } = plan.params[plan.iv] else { unreachable!() };
     let p0 = em.gparams[plan.iv];
+    // The header, and so its loads, run whenever the loop is entered.
+    em.inv_loads(f, 0);
     let n = em.uni(f, plan.bound, Ctx::Guard);
     let gi = &mut em.g_insts;
     let d = match plan.cc {
@@ -5530,7 +5718,14 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
     let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [most, negvw] }, ivt);
     let z = konst(f, gi, ivt, 0);
-    let mut guard = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8);
+    // What the guard has yet to branch on: at first, that there is an iteration.
+    let mut guard = Some(push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8));
+    let and = |f: &mut Function, em: &mut Emitter, guard: &mut Option<Value>, ok: Value| {
+        *guard = Some(match *guard {
+            Some(g) => push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [g, ok] }, Type::I8),
+            None => ok,
+        });
+    };
     // End value of every induction after K iterations: p0 + K*step.
     let mut ind_end = vec![Value::INVALID; hparams.len()];
     for (k, pk) in plan.params.iter().enumerate() {
@@ -5556,19 +5751,38 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     } else {
         kv
     };
-    for g in &plan.guards {
-        if let Some(ok) = side_guard_value(f, &mut em, g, guarded, ivt, entered_twice) {
-            guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
+    // The blocks of the guard, the last one being filled.
+    let mut gblocks: SmallVec<[Block; 4]> = SmallVec::from_slice(&[g]);
+    let stages = plan.inv.iter().map(|l| l.stage).max().unwrap_or(0);
+    for stage in 0..=stages {
+        if stage != 0 {
+            // The first iteration makes these loads if it passes every test so far.
+            if let Some(cond) = guard.take() {
+                let next = f.create_block();
+                let then_dest = f.block_call(next, &[]);
+                let else_dest = f.block_call(rest, &em.gparams.clone());
+                em.g_insts.push(f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]));
+                f.blocks[gblocks[gblocks.len() - 1].index()].insts = std::mem::take(&mut em.g_insts);
+                gblocks.push(next);
+            }
+            em.inv_loads(f, stage);
+        }
+        for (g, _) in plan.guards.iter().filter(|g| g.1 == stage) {
+            if let Some(ok) = side_guard_value(f, &mut em, g, guarded, ivt, entered_twice) {
+                and(f, &mut em, &mut guard, ok);
+            }
         }
     }
-    if !plan.checks.is_empty() {
+    if !plan.checks.is_empty() || !plan.inv_checks.is_empty() {
         // Byte length of each accessed range: K * access_bytes_per_iter (as a
         // pointer-sized integer: i64, or i32 on wasm32).
         let pt = f.ptr_ty();
         let max_bpi = plan
             .checks
             .iter()
-            .flat_map(|&(s, a)| [plan.access_bytes_per_iter(f, s), plan.access_bytes_per_iter(f, a)])
+            .flat_map(|&(s, a)| [s, a])
+            .chain(plan.inv_checks.iter().map(|&(s, _)| s))
+            .map(|i| plan.access_bytes_per_iter(f, i))
             .max()
             .unwrap_or(1);
         let k64 = if ivt == pt {
@@ -5576,7 +5790,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 // `K * bpi` must not wrap the 32-bit pointer type either.
                 let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX / max_bpi) as u128);
                 let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
-                guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
+                and(f, &mut em, &mut guard, fits);
             }
             kv
         } else if ivt.bits() < pt.bits() {
@@ -5586,7 +5800,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             // the pointer type, or the overlap tests below would wrap.
             let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX / max_bpi) as u128);
             let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
-            guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
+            and(f, &mut em, &mut guard, fits);
             push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: pt, arg: kv }, pt)
         };
         let mut lens: FxHashMap<u32, Value> = FxHashMap::default();
@@ -5637,14 +5851,37 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             starts.insert(i, (lo, hi));
             (lo, hi)
         };
-        for &(s, a) in &plan.checks {
-            let (s0, s1) = range(f, &mut em, s);
-            let (a0, a1) = range(f, &mut em, a);
+        let mut apart = |f: &mut Function, em: &mut Emitter, (s0, s1): (Value, Value), (a0, a1): (Value, Value)| {
             let gi = &mut em.g_insts;
             let c1 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [s1, a0] }, Type::I8);
             let c2 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [a1, s0] }, Type::I8);
             let ok = push(f, gi, InstData::Binary { op: BinaryOp::Bor, args: [c1, c2] }, Type::I8);
-            guard = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
+            and(f, em, &mut guard, ok);
+        };
+        for &(s, a) in &plan.checks {
+            let (s, a) = (range(f, &mut em, s), range(f, &mut em, a));
+            apart(f, &mut em, s, a);
+        }
+        let mut inv_ends: SmallVec<[(InvRange, (Value, Value)); 4]> = SmallVec::new();
+        for &(s, r) in &plan.inv_checks {
+            let s = range(f, &mut em, s);
+            let ends = match inv_ends.iter().find(|e| e.0 == r) {
+                Some(&(_, ends)) => ends,
+                None => {
+                    let a = em.uni(f, r.addr, Ctx::Guard);
+                    let mut end = |off: i64| match off {
+                        0 => a,
+                        _ => {
+                            let o = konst(f, &mut em.g_insts, pt, mask(pt, off as i128 as u128));
+                            push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [a, o] }, pt)
+                        }
+                    };
+                    let ends = (end(r.lo), end(r.hi));
+                    inv_ends.push((r, ends));
+                    ends
+                }
+            };
+            apart(f, &mut em, s, ends);
         }
     }
 
@@ -6676,16 +6913,21 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     em.vph_insts.push(j);
     // Guard terminator.
     let then_dest = f.block_call(vph, &[]);
-    let else_dest = f.block_call(rest, &em.gparams.clone());
-    let t = f.make_inst(InstData::Brif { cond: guard, then_dest, else_dest }, &[]);
-    em.g_insts.push(t);
+    let t = match guard {
+        Some(cond) => {
+            let else_dest = f.block_call(rest, &em.gparams.clone());
+            InstData::Brif { cond, then_dest, else_dest }
+        }
+        None => InstData::Jump { dest: then_dest },
+    };
+    em.g_insts.push(f.make_inst(t, &[]));
 
-    f.blocks[g.index()].insts = std::mem::take(&mut em.g_insts);
+    f.blocks[gblocks[gblocks.len() - 1].index()].insts = std::mem::take(&mut em.g_insts);
     f.blocks[vph.index()].insts = std::mem::take(&mut em.vph_insts);
     f.blocks[vb.index()].insts = std::mem::take(&mut em.vb_insts);
     f.blocks[mid.index()].insts = mid_insts;
     let pos = f.layout.iter().position(|&x| x == rest).unwrap();
-    f.layout.splice(pos..pos, [g, vph, vb, mid]);
+    f.layout.splice(pos..pos, gblocks.into_iter().chain([vph, vb, mid]));
     g
 }
 

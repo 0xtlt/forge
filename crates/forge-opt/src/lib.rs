@@ -1770,6 +1770,9 @@ mod tests_ir;
 mod tests_vec;
 
 #[cfg(test)]
+mod tests_vec_inv;
+
+#[cfg(test)]
 mod tests_append;
 
 #[cfg(test)]
