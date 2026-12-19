@@ -804,6 +804,8 @@ pub enum MInst {
     /// Horizontal reduction; `rd` holds a scalar (Float class).
     VecReduce { op: VecRedOp, size: u8, rd: Reg, rn: Reg },
     VecShiftImm { op: VecShiftOp, size: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// ORR/BIC with a vector modified immediate; reads the old destination.
+    VecLogicImm { bic: bool, cmode: u8, imm: u8, rd: Reg, rn: Reg },
     /// ext vd.16b, vn.16b, vm.16b, #imm
     VecExt { rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// dup vd.T, wn/xn
@@ -986,6 +988,7 @@ impl MInst {
             | MInst::VecRR { rd, rn, .. }
             | MInst::VecReduce { rd, rn, .. }
             | MInst::VecShiftImm { rd, rn, .. }
+            | MInst::VecLogicImm { rd, rn, .. }
             | MInst::VecDupGpr { rd, rn, .. }
             | MInst::VecDupElem { rd, rn, .. }
             | MInst::VecUmov { rd, rn, .. }
@@ -1225,6 +1228,7 @@ impl MInst {
             | MInst::VecRR { rd, rn, .. }
             | MInst::VecReduce { rd, rn, .. }
             | MInst::VecShiftImm { rd, rn, .. }
+            | MInst::VecLogicImm { rd, rn, .. }
             | MInst::VecDupGpr { rd, rn, .. }
             | MInst::VecDupElem { rd, rn, .. }
             | MInst::VecUmov { rd, rn, .. }
@@ -1430,6 +1434,7 @@ impl MInst {
                 | MInst::VecInsElem { .. }
                 | MInst::VecBsl { .. }
                 | MInst::VecMla { .. }
+                | MInst::VecLogicImm { .. }
                 | MInst::VecEorMul { .. }
                 | MInst::VecAccum { .. }
                 | MInst::VecDotMmla { .. }

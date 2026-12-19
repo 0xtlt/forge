@@ -301,6 +301,8 @@ fn cases() -> Vec<(String, Vec<u32>)> {
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
         c("rbit v1.16b, v2.16b", enc_vec_rr(VecOp2::Rbit, 0, 1, 2));
         c("rbit v31.16b, v30.16b", enc_vec_rr(VecOp2::Rbit, 0, 31, 30));
+        c("orr v31.4s, #0x5a, lsl #16", enc_vec_modimm(31, 0, 5, 0x5a));
+        c("bic v31.8h, #0x5a, lsl #8", enc_vec_modimm(31, 1, 11, 0x5a));
         // Long ops: lanes of `sz` in, twice as wide out.
         let half = ["8b", "4h", "2s"];
         for sz in 0..3u8 {

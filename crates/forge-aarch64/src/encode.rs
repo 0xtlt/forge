@@ -1027,10 +1027,29 @@ pub fn vec_modimm(bits: u128) -> Option<(u8, u8, u8)> {
     None
 }
 
-/// movi / mvni / fmov (vector, immediate) with Q = 1.
+/// MOVI / MVNI / ORR / BIC / FMOV (vector, immediate) with Q = 1.
 pub fn enc_vec_modimm(rd: u32, op: u8, cmode: u8, imm8: u8) -> u32 {
     let (abc, defgh) = ((imm8 >> 5) as u32, (imm8 & 31) as u32);
     0x4F00_0400 | ((op as u32) << 29) | (abc << 16) | ((cmode as u32) << 12) | (defgh << 5) | rd
+}
+
+/// ORR/BIC accept only a byte at a byte-aligned position in a repeated
+/// halfword or word. `bits` is the mask to set (ORR) or clear (BIC).
+pub fn vec_logic_imm(bits: u128) -> Option<(u8, u8)> {
+    if bits == 0 {
+        return None;
+    }
+    for (width, mode) in [(32, 0), (16, 8)] {
+        let lane_mask = (1u128 << width) - 1;
+        let lane = bits & lane_mask;
+        if bits == lane * (u128::MAX / lane_mask) {
+            let shift = lane.trailing_zeros() & !7;
+            if let Ok(imm) = u8::try_from(lane >> shift) {
+                return Some((mode | (shift / 4) as u8 | 1, imm));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
