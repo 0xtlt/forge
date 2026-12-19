@@ -3,7 +3,7 @@
 //!
 //! Seeds (each a bundle of `L = 128 / W` scalars of `W`-bit lanes, W = 32
 //! or 64; on AArch64 also a complete contiguous 16-byte run of `16 x i8`
-//! or `8 x i16` stores of simple add/sub/bitwise lane ops):
+//! or `8 x i16` stores of native integer lane ops):
 //! * consecutive stores of one block (same base, offsets `off + k*W/8`);
 //! * loop-carried values: consecutive header params of a two-block loop
 //!   (`H: brif c, B, E`, `B: ...; jump H(..)`) become one `v128` param when
@@ -2451,9 +2451,11 @@ fn is_narrow_slp_op(d: &InstData) -> bool {
     matches!(
         *d,
         InstData::Binary {
-            op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor,
+            op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul
+                | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+                | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax,
             ..
-        }
+        } | InstData::Unary { op: UnaryOp::Ineg | UnaryOp::Bnot, .. }
     )
 }
 
@@ -7807,6 +7809,66 @@ block0(a: v128, b: v128):
     }
 
     #[test]
+    fn aarch64_narrow_slp_packs_integer_filters() {
+        for (ty, lane_shape, width) in [("i8", "i8x16", 1), ("i16", "i16x8", 2)] {
+            let lanes = 16 / width as usize;
+            for (op, unary) in [
+                ("imul", false), ("smin", false), ("smax", false), ("umin", false), ("umax", false),
+                ("ineg", true), ("bnot", true),
+            ] {
+                let mut src = narrow_stores_fn("f", ty, op, width, &narrow_offsets(lanes, width), NOTRAP, true);
+                if unary {
+                    for k in 0..lanes {
+                        src = src.replace(&format!("  r{k} = load.{ty} notrap b{}\n", if k == 0 { String::new() } else { format!("+{}", k as i64 * width) }), "");
+                        src = src.replace(&format!("{op} l{k}, r{k}"), &format!("{op}.{ty} l{k}"));
+                    }
+                }
+                src.push_str(r#"
+func @drive(i64, i64) -> i64, i64, i8 export {
+  ss0 = slot 16 align 16
+  ss1 = slot 16 align 16
+  ss2 = slot 32 align 16
+block0(x: i64, y: i64):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pd = stack_addr ss2
+  store x, pa
+  store y, pa+8
+  store y, pb
+  store x, pb+8
+  mark = iconst.i8 195
+  store mark, pd+16
+  call @f(pa, pb, pd)
+  a = load.i64 pd
+  b = load.i64 pd+8
+  c = load.i8 pd+16
+  return a, b, c
+}
+"#);
+                let (original, optimized, changed) = run_slp_target(&src, false, true);
+                assert!(changed, "{ty} {op}");
+                let f = optimized.body(optimized.decls.func_by_name("f").unwrap()).unwrap();
+                let ir = f.to_string();
+                assert!(ir.contains(&format!("v{op}.{lane_shape}")), "{ir}");
+                assert_eq!(ir.matches("load.v128").count(), if unary { 1 } else { 2 }, "{ir}");
+                assert!(!run_slp_target(&src, true, false).2);
+
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for (x, y) in [
+                    (0x0080_8000_ff7f_ffffu64, 0x7fff_00ff_ffff_8080u64),
+                    (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64),
+                    (0, 0xffff_ffff_ffff_ffff),
+                ] {
+                    let args = [Val::i64(x as i64), Val::i64(y as i64)];
+                    let before = run_outcome(&original, driver, &args, 1_000);
+                    assert!(before.result.is_ok(), "{:?}", before.result);
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 1_000)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn aarch64_narrow_slp_does_not_invent_vector_alignment() {
         let offsets = narrow_offsets(16, 1);
         let src = narrow_stores_fn("f", "i8", "iadd", 1, &offsets, ("notrap aligned ", "notrap aligned "), true);
@@ -7965,9 +8027,9 @@ block0(x: i64, y: i64):
         assert!(!changed, "mixed lane ops must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
 
         // Unsupported opcode.
-        let src = narrow_stores_fn("f", "i8", "imul", 1, &offsets16, NOTRAP, true);
+        let src = narrow_stores_fn("f", "i8", "udiv", 1, &offsets16, NOTRAP, true);
         let (_, m, changed) = run_slp_target(&src, false, true);
-        assert!(!changed, "imul must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
+        assert!(!changed, "udiv must stay scalar:\n{}", m.body(m.decls.func_by_name("f").unwrap()).unwrap());
 
         // Contiguous stores but non-contiguous source loads: no arbitrary gather.
         let src = narrow_stores_fn("f", "i8", "iadd", 2, &offsets16, NOTRAP, true);
