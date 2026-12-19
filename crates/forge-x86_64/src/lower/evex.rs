@@ -236,6 +236,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             _ => None,
         },
         K::EvexUnaryMask => match base {
+            "vpopcntd" => sel(&VPOPCNTD, 32),
+            "vpopcntq" => sel(&VPOPCNTQ, 64),
             "vrcp14ps" => sel(&VRCP14PS, 32),
             "vrcp14pd" => sel(&VRCP14PD, 64),
             "vrsqrt14ps" => sel(&VRSQRT14PS, 32),
@@ -346,6 +348,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512ifma() || f.avx512ifma)
             && (!req.vpclmulqdq() || f.vpclmulqdq)
             && (!req.avx512vbmi() || f.avx512vbmi)
+            && (!req.avx512vpopcntdq() || f.avx512vpopcntdq)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -789,6 +792,7 @@ mod tests {
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
             avx512vbmi: req.avx512vbmi(),
+            avx512vpopcntdq: req.avx512vpopcntdq(),
         }
     }
 
@@ -878,6 +882,9 @@ mod tests {
             }
             if spec.req.avx512vbmi() {
                 missing.push(crate::X86Features { avx512vbmi: false, ..all });
+            }
+            if spec.req.avx512vpopcntdq() {
+                missing.push(crate::X86Features { avx512vpopcntdq: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);
