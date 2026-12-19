@@ -6227,6 +6227,11 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
 ///   standard `target/` worktrees and stripped `--release` builds.
 /// - External `CARGO_TARGET_DIR` links strip `target_dir/` so cross-target-dir
 ///   caching stays intact.
+///
+/// Proc-macros are links like the others. One with debug info (a workspace
+/// member, in a dev build) that names its objects by their absolute paths
+/// embeds the target directory: it is never stored, and each crate that
+/// depends on it can be compiled again after a clean.
 fn macos_oso_prefix(
     inv: &Invocation,
     no_store: bool,
@@ -6239,7 +6244,6 @@ fn macos_oso_prefix(
         || no_store
         || inv.uncacheable.is_some()
         || !inv.is_link()
-        || inv.crate_types.contains(&"proc-macro")
         || !inv.target.is_none_or(|t| t.contains("-apple-"))
     {
         return None;
@@ -19638,19 +19642,39 @@ mod tests {
             macos_oso_prefix(&warm_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
             None
         );
-        // Non-link rlib and proc-macro: omitted.
+        // Non-link rlib: omitted.
         let rlib_line = format!(
             "--crate-name base --crate-type lib --emit=dep-info,metadata,link -C debuginfo=2 --out-dir {}/debug/deps src/lib.rs",
             target_in.display()
         );
         let rlib = parse_invocation(&rlib_line).unwrap();
         assert_eq!(macos_oso_prefix(&rlib, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        // A proc-macro with debug info: like an executable, in and out of the workspace.
         let proc_macro_line = format!(
-            "--crate-name pm --crate-type proc-macro --emit=dep-info,link --out-dir {}/debug/deps src/lib.rs",
+            "--crate-name pm --crate-type proc-macro --emit=dep-info,link -C debuginfo=2 --out-dir {}/debug/deps src/lib.rs",
             target_in.display()
         );
         let proc_macro = parse_invocation(&proc_macro_line).unwrap();
-        assert_eq!(macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        assert_eq!(
+            macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+        );
+        assert_eq!(
+            macos_oso_prefix(&proc_macro, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+        );
+        // Without the store: keeps absolute N_OSO paths.
+        assert_eq!(macos_oso_prefix(&proc_macro, true, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
+        // Without debug info (cargo's default for a dependency): the same key as before.
+        let stripped_line = format!(
+            "--crate-name pm --crate-type proc-macro --emit=dep-info,link -C strip=debuginfo --out-dir {}/debug/deps src/lib.rs",
+            target_in.display()
+        );
+        let stripped = parse_invocation(&stripped_line).unwrap();
+        assert_eq!(
+            macos_oso_prefix(&stripped, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), None))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -763,6 +763,70 @@ fn debug_info_names_the_workspace_not_the_checkout() {
     }
 }
 
+/// A proc-macro of the workspace has debug info in a dev build, and its debug
+/// map (the `N_OSO` stabs) names the objects it was linked from. Named with
+/// the target directory, they kept the proc-macro out of the store, and each
+/// build after a clean compiled the crates that depend on it again.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
+    let sandbox = Sandbox::new("debug-proc-macro");
+    let checkout = |name: &str, more: &str| {
+        let root = sandbox.0.join(name);
+        let mac = format!("#[proc_macro]\npub fn seven(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"7\".parse().unwrap() }}\n{more}");
+        for (file, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\", \"mac\"]\nresolver = \"2\"\n"),
+            ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+            ("mac/src/lib.rs", &mac),
+            ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n"),
+            ("dep/src/lib.rs", "pub fn number() -> u32 { mac::seven!() }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n"),
+            ("app/src/main.rs", "fn main() { println!(\"{}\", dep::number()); }\n"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        root
+    };
+    let stored = |names: &[&str]| names.iter().map(|n| (n.to_string(), "stored".to_string())).collect::<Vec<_>>();
+    let all = ["app", "dep", "mac"];
+    let a = checkout("first", "");
+    assert_eq!(sandbox.build(&a, &["build"], &[]), (set(&[]), stored(&all)));
+    // It still has a debug map, from the workspace root.
+    let dylib = fs::read(find_dylib(&a.join("target/debug"), "mac").unwrap()).unwrap();
+    assert!(contains_bytes(&dylib, b"\0target/debug/"));
+    for root in [&a, &a.canonicalize().unwrap()] {
+        assert!(!contains_bytes(&dylib, root.to_str().unwrap().as_bytes()), "{}", root.display());
+    }
+    // After a clean, and in another checkout: nothing to compile.
+    fs::remove_dir_all(a.join("target")).unwrap();
+    assert_eq!(sandbox.build(&a, &["build"], &[]), (set(&all), vec![]));
+    let b = checkout("second", "");
+    assert_eq!(sandbox.build(&b, &["build"], &[]), (set(&all), vec![]));
+    assert_eq!(run(&b.join("target/debug/app")), "7");
+    // Another directory in the workspace gives the objects other names: it
+    // does not get the proc-macro that names those of `target`.
+    let (hits, misses) = sandbox.build(&b, &["build"], &[("CARGO_TARGET_DIR", "target-alt")]);
+    assert!(!hits.contains("mac") && misses.contains(&("mac".into(), "stored".into())), "{hits:?} {misses:?}");
+    // Target directories outside of the workspace share one.
+    let real = sandbox.0.canonicalize().unwrap();
+    let (one, two) = (real.join("one"), real.join("two"));
+    let (_, misses) = sandbox.build(&a, &["build"], &[("CARGO_TARGET_DIR", one.to_str().unwrap())]);
+    assert!(misses.contains(&("mac".into(), "stored".into())), "{misses:?}");
+    assert_eq!(sandbox.build(&b, &["build"], &[("CARGO_TARGET_DIR", two.to_str().unwrap())]), (set(&all), vec![]));
+    assert_eq!(run(&two.join("debug/app")), "7");
+
+    // One whose code names the target directory is still refused.
+    let target = real.join("third/target");
+    let c = checkout("third", &format!("#[proc_macro]\npub fn at(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ {:?}.parse().unwrap() }}\n", target.to_str().unwrap()));
+    for _ in 0..2 {
+        let (hits, misses) = sandbox.build(&c, &["build"], &[]);
+        assert!(!hits.contains("mac") && misses.contains(&("mac".into(), "output embeds the target directory".into())), "{hits:?} {misses:?}");
+        fs::remove_dir_all(c.join("target")).unwrap();
+    }
+}
+
 /// `llvm-dwarfdump` from the rustup `llvm-tools` component, when present.
 /// Apple's `/usr/bin/dwarfdump` no longer reads `.rlib` archives on macOS
 /// 15+, so prefer the rustup-shipped one that goes with the rest of the
