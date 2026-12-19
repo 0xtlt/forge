@@ -973,6 +973,8 @@ enum Widen {
     /// `i32` values, both zero-extended or both sign-extended (`a`/`b` are the
     /// resolved source loads).
     Product { a: Value, b: Value, signed: bool },
+    /// Wrapping qword sum of unsigned byte absolute differences.
+    ByteSad { a: Value, b: Value },
 }
 
 /// If `x` converts an `i8` boolean to a `0`/`1` count (`uext`/`sext` of `i8`,
@@ -1035,6 +1037,52 @@ fn widening(f: &Function, op: BinaryOp, x: Value, sum: Type) -> Option<(Value, b
     let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32) && matches!(sum, Type::I16 | Type::I32 | Type::I64) && from.bits() < sum.bits();
     let mask = matches!(f.value_inst_data(src), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
     (narrower && !mask).then_some((src, ext == UnaryOp::Sext))
+}
+
+/// Match Rust's unsigned byte `abs_diff`: subtract zero-extended bytes
+/// in i32, select the nonnegative sign, truncate to i8, then zero-extend
+/// back to the wrapping i64 accumulator. The i32 difference fits in
+/// -255..=255, so the byte truncation loses no bits of the absolute value.
+fn widening_byte_sad(f: &Function, x: Value) -> Option<(Value, Value)> {
+    let def = |v| f.value_inst_data(f.resolve(v));
+    let &InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg } = def(x)? else { return None };
+    let &InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8, arg } = def(arg)? else { return None };
+    let &InstData::Select { cond, args: [yes, no] } = def(arg)? else { return None };
+    let &InstData::Icmp { mut cc, args: [lhs, rhs] } = def(cond)? else { return None };
+    let is_zero = |v| iconst_of(f, f.resolve(v)) == Some((Type::I32, 0));
+    let diff = if is_zero(rhs) {
+        f.resolve(lhs)
+    } else if is_zero(lhs) {
+        cc = cc.swap();
+        f.resolve(rhs)
+    } else {
+        return None;
+    };
+    if f.value_type(diff) != Type::I32 {
+        return None;
+    }
+    let (nonnegative, negated) = match cc {
+        IntCC::Slt | IntCC::Sle => (no, yes),
+        IntCC::Sgt | IntCC::Sge => (yes, no),
+        _ => return None,
+    };
+    if f.resolve(nonnegative) != diff {
+        return None;
+    }
+    let neg_correct = match *def(negated)? {
+        InstData::Unary { op: UnaryOp::Ineg, ty: Type::I32, arg } => f.resolve(arg) == diff,
+        InstData::Binary { op: BinaryOp::Isub, args: [a, b] } => is_zero(a) && f.resolve(b) == diff,
+        _ => false,
+    };
+    if !neg_correct {
+        return None;
+    }
+    let &InstData::Binary { op: BinaryOp::Isub, args: [a, b] } = def(diff)? else { return None };
+    let byte = |v| match def(v)? {
+        InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg } if f.value_type(*arg) == Type::I8 => Some(f.resolve(*arg)),
+        _ => None,
+    };
+    Some((byte(a)?, byte(b)?))
 }
 
 /// An AArch64 reduction `r' = r + imul(ext(a), ext(b))`, both operands the
@@ -1213,20 +1261,19 @@ impl Analyzer<'_> {
         VecShape::from_lane(ty)
     }
 
-    /// Whether `src` is a direct, nonvolatile, unit-stride `load.i32` in the
-    /// loop (a widening-product operand).
-    fn product_source(&mut self, src: Value) -> Option<()> {
+    /// A direct, nonvolatile unit-stride load in the loop.
+    fn unit_stride_load(&mut self, src: Value, ty: Type) -> Option<()> {
         let f = self.f;
         let ValueDef::Result(li, 0) = f.value_def(src) else { return None };
         if !self.in_loop.contains_key(&li) {
             return None;
         }
-        let InstData::Load { ty: Type::I32, flags, addr, .. } = *f.inst(li) else { return None };
-        if flags.contains(MemFlags::VOLATILE) {
+        let InstData::Load { ty: loaded, flags, addr, .. } = *f.inst(li) else { return None };
+        if loaded != ty || flags.contains(MemFlags::VOLATILE) {
             return None;
         }
         match self.cls(addr, 0)? {
-            Kind::Uni { stride: 4, .. } => Some(()),
+            Kind::Uni { stride, .. } if stride == i64::from(ty.bytes()) => Some(()),
             _ => None,
         }
     }
@@ -2920,7 +2967,25 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 let packs = an.target.widen_loads;
                 let packed = |src, signed: bool| packs && sum == Type::I64 && f.value_type(src) == Type::I32 && !signed;
                 let mut handled = false;
-                if matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                // Try the byte-domain pattern before classifying the i32
+                // abs-diff's scalar expression as an ordinary vector tree.
+                if x86_64
+                    && nstores == 0
+                    && op == BinaryOp::Iadd
+                    && sum == Type::I64
+                    && an.max_w.is_none_or(|mw| mw == 8)
+                    && an.no_interleaved_loads()
+                    && let Some((a, b)) = widening_byte_sad(f, x)
+                    && an.unit_stride_load(a, Type::I8).is_some()
+                    && an.unit_stride_load(b, Type::I8).is_some()
+                {
+                    an.record_width(Type::I8)?;
+                    an.vec_operand(a, 0)?;
+                    an.vec_operand(b, 0)?;
+                    widen[k] = Some(Widen::ByteSad { a, b });
+                    handled = true;
+                }
+                if !handled && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
                     && let Some((cand, invert)) = mask_count_arg(f, x)
                     && let Some(Kind::Mask(mw)) = an.cls(cand, 0)
                 {
@@ -2964,8 +3029,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         && stride2_stores.is_empty()
                         && an.rev.is_empty()
                         && let Some((a, b, signed)) = widening_product(f, op, x, sum, &uses, &an.in_loop)
-                        && an.product_source(a).is_some()
-                        && an.product_source(b).is_some()
+                        && an.unit_stride_load(a, Type::I32).is_some()
+                        && an.unit_stride_load(b, Type::I32).is_some()
                     {
                         product = Some((a, b, signed));
                     }
@@ -3056,7 +3121,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 Some(Widen::ExtendMask { mask_w, .. }) => {
                     mask_w != cur_max_w || !an.no_interleaved_loads() || !stride2_stores.is_empty()
                 }
-                Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty(),
+                Some(Widen::Masked { .. } | Widen::ByteSad { .. }) => {
+                    cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty()
+                }
                 Some(Widen::Product { .. }) => {
                     cur_max_w != 32 || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
                 }
@@ -3100,6 +3167,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 nwiden = nwiden.max(2 + steps);
             }
             Some(Widen::Product { .. }) => nwiden = nwiden.max(4),
+            Some(Widen::ByteSad { .. }) => nwiden = nwiden.max(2),
             _ => {}
         }
     }
@@ -6185,6 +6253,20 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                                 };
                                 em.widen_pairs(f, b01, from, to, false)
                             }
+                        }
+                        Some(Widen::ByteSad { a, b }) => {
+                            // Express the byte abs-diff without target-specific IR.
+                            // The x86 selector folds this cone and the three widening
+                            // stages into (v)psadbw, with a qword result per eight bytes.
+                            let (a, b) = (em.vec(f, a, u), em.vec(f, b, u));
+                            let bs = em.plan.shape_for(Type::I8);
+                            let bin = |f: &mut Function, out: &mut Vec<Inst>, op, args| {
+                                push(f, out, InstData::VBinary { op, shape: bs, args }, bs.vec_type())
+                            };
+                            let hi = bin(f, &mut em.vb_insts, BinaryOp::Umax, [a, b]);
+                            let lo = bin(f, &mut em.vb_insts, BinaryOp::Umin, [a, b]);
+                            let dif = bin(f, &mut em.vb_insts, BinaryOp::Isub, [hi, lo]);
+                            em.widen_pairs(f, dif, Type::I8, Type::I64, false)
                         }
                         Some(Widen::Product { .. }) => unreachable!("widening product handled above"),
                         Some(Widen::ExtendMasked { mask, src, signed, invert }) => {
@@ -12303,6 +12385,88 @@ block3:
             acc = acc.wrapping_add(p);
         }
         acc
+    }
+
+    #[test]
+    fn x86_byte_sad_uses_entire_byte_vectors_and_preserves_wrapping_tail() {
+        let data: String = (0..512).map(|i| format!("\\{:02x}", (i * 101 + i / 7) % 256)).collect();
+        let source = format!(r#"
+data @data local rodata align 16 = "{data}"
+func @kernel(i64, i64, i64, i64) -> i64 local FEAT {{
+block0(a: i64, b: i64, n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  take = icmp ult i, n
+  brif take, block2, block3
+block2:
+  ap = iadd a, i
+  bp = iadd b, i
+  ax = load.i8 notrap ap
+  bx = load.i8 notrap bp
+  x = uext.i32 ax
+  y = uext.i32 bx
+  dif = isub x, y
+  zero = iconst.i32 0
+  neg = ineg.i32 dif
+  negative = icmp slt dif, zero
+  abs = select negative, neg, dif
+  byte = trunc.i8 abs
+  word = uext.i64 byte
+  sum = iadd acc, word
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, sum)
+block3:
+  return acc
+}}
+func @drive(i64, i64, i64, i64) -> i64 export {{
+block0(aoff: i64, boff: i64, n: i64, seed: i64):
+  data = symbol_addr @data
+  a = iadd data, aoff
+  b = iadd data, boff
+  r = call @kernel(a, b, n, seed)
+  return r
+}}
+"#);
+        let shape_count = |m: &Module, shape: VecShape, op: BinaryOp| {
+            vector_ops(m).iter().filter(|&&inst| {
+                matches!(inst, InstData::VBinary { op: o, shape: s, .. } if o == op && s == shape)
+            }).count()
+        };
+        for (feat, shape) in [("", VecShape::I8x16), ("target_features \"avx2\"", VecShape::I8x32)] {
+            let src = source.replace("FEAT", feat);
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, false, true);
+                assert!(changed, "{feat} {level:?}");
+                let nu = shape_count(&optimized, shape, BinaryOp::Umax);
+                assert!(nu > 0, "{feat} {level:?}: {optimized}");
+                assert_eq!(nu, shape_count(&optimized, shape, BinaryOp::Umin));
+                let id = original.decls.func_by_name("drive").unwrap();
+                let ns = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 133];
+                for (a, b) in [(0, 0), (0, 252), (3, 1), (80, 90), (0, 1)] {
+                    for n in ns {
+                        for seed in [0, 71, -1, -255, i64::MAX] {
+                            let args = [Val::i64(a), Val::i64(b), Val::i64(n), Val::i64(seed)];
+                            let before = run_outcome(&original, id, &args, 100_000);
+                            assert!(before.result.is_ok());
+                            check_refines(&before, &run_outcome(&optimized, id, &args, 100_000)).unwrap();
+                        }
+                    }
+                }
+                let negatives = [
+                    src.replace("uext.i32 ax", "sext.i32 ax"),
+                    src.replace("uext.i64 byte", "sext.i64 byte"),
+                    src.replace("icmp slt dif", "icmp ult dif"),
+                    src.replace("neg = ineg.i32 dif", "neg = bnot.i32 dif"),
+                    src.replace("load.i8 notrap ap", "load.i8 volatile ap"),
+                ];
+                for negative in negatives {
+                    let (_, optimized, _) = vectorize_kernel_flags(&negative, level, false, true);
+                    assert_eq!(shape_count(&optimized, shape, BinaryOp::Umax), 0, "{optimized}");
+                }
+            }
+        }
     }
 
     fn vectorize_kernel_flags(

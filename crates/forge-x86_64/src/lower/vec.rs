@@ -262,13 +262,28 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 if let Some(src) = self.widen_u8_sum_psadbw(inst, op, shape, args) {
-                    let rn = self.reg(src);
-                    if shape == VecShape::I64x4 {
-                        let zero = self.vconst256([0; 4]);
-                        self.emit(MInst::VexAlu256 { op: sse::PSADBW, rd, rn, rm: zero });
+                    let wide = shape == VecShape::I64x4;
+                    let bs = if wide { VecShape::I8x32 } else { VecShape::I8x16 };
+                    let (rn, rm) = if let Some([a, b]) = self.fuse_byte_abs_diff(src, bs, inst) {
+                        if wide {
+                            for (r, m) in [(a, b), (b, a)] {
+                                if let Some(mem) = self.mem_operand(m, inst, Type::V256) {
+                                    let rn = self.reg(r);
+                                    self.emit(MInst::VexAluMem256 { op: sse::PSADBW, rd, rn, mem });
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        (self.reg(a), self.reg(b))
                     } else {
-                        let zero = self.vconst([0, 0]);
-                        self.emit(MInst::VAlu { op: sse::PSADBW, comm: true, rd, rn, rm: zero });
+                        let rn = self.reg(src);
+                        let zero = if wide { self.vconst256([0; 4]) } else { self.vconst([0; 2]) };
+                        (rn, zero)
+                    };
+                    if wide {
+                        self.emit(MInst::VexAlu256 { op: sse::PSADBW, rd, rn, rm });
+                    } else {
+                        self.emit(MInst::VAlu { op: sse::PSADBW, comm: true, rd, rn, rm });
                     }
                     return Ok(());
                 }
@@ -782,6 +797,34 @@ impl<'a> Lower<'a> {
             self.consume(v);
         }
         Some(src)
+    }
+
+    /// After matching the exact unsigned-byte widening tree, look through
+    /// a single-use `umax(a,b)-umin(a,b)` to select true two-input SAD.
+    /// Other byte sums still use `psadbw(src, 0)`.
+    fn fuse_byte_abs_diff(&mut self, v: Value, shape: VecShape, user: Inst) -> Option<[Value; 2]> {
+        let f = self.f;
+        let diff = self.fusable(v, user)?;
+        let &InstData::VBinary { op: BinaryOp::Isub, shape: sh, args: [hi, lo] } = f.inst(diff) else { return None };
+        if sh != shape {
+            return None;
+        }
+        let max = self.fusable(hi, diff)?;
+        let min = self.fusable(lo, diff)?;
+        let &InstData::VBinary { op: BinaryOp::Umax, shape: hs, args } = f.inst(max) else { return None };
+        let &InstData::VBinary { op: BinaryOp::Umin, shape: ls, args: other } = f.inst(min) else { return None };
+        let [a, b] = args.map(|v| f.resolve(v));
+        let [c, d] = other.map(|v| f.resolve(v));
+        if hs != shape || ls != shape || (a, b) != (c, d) && (a, b) != (d, c) {
+            return None;
+        }
+        for i in [diff, max, min] {
+            self.fuse(i);
+        }
+        // Both extrema used each input; the SAD instruction uses it once.
+        self.consume(a);
+        self.consume(b);
+        Some([a, b])
     }
 
     /// A rotation of every lane by whole bytes is one `pshufb` (BLAKE3's
