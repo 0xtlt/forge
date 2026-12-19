@@ -274,6 +274,7 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             let lane = elem_bits(base.strip_prefix("maskload_")?)?;
             sel([&VMOVDQU8, &VMOVDQU16, &VMOVDQU32, &VMOVDQU64][lane.trailing_zeros() as usize - 3], lane)
         }
+        K::EvexMaskStore if base == "compressstore_epi32" => sel(&VPCOMPRESSD, 32),
         K::EvexMaskStore => {
             let lane = elem_bits(base.strip_prefix("maskstore_")?)?;
             sel([&VMOVDQU8_ST, &VMOVDQU16_ST, &VMOVDQU32_ST, &VMOVDQU64_ST][lane.trailing_zeros() as usize - 3], lane)

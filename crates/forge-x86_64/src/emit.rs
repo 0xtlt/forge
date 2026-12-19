@@ -390,6 +390,10 @@ struct Emitter<'a> {
     /// Cached sign mask currently in `xmm15` (`(sz, abs)`), valid within one
     /// block when `frame.xscratch == 15`.
     xscratch_mask: Option<(FSz, bool)>,
+    /// The adjacent sequence compare -> compress-store -> zero-extend can
+    /// reuse k1 and the zero-extended KMOVW result. The byte offset catches
+    /// intervening register-allocation edits and address materialization.
+    compress_mask: Option<(u32, u8, bool)>,
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
@@ -1062,6 +1066,7 @@ fn emit_once(
         gap_flags_live: true,
         xscratch_busy: false,
         xscratch_mask: None,
+        compress_mask: None,
         rsp_bias: 0,
         num_insts: 0,
         darwin,
@@ -4311,6 +4316,7 @@ fn emit_body(
             let next = plan.pre_blocks.get(ppos + 1).map_or(plan.prologue_label, |n| n.emit_label);
             let mut pek = 0usize;
             em.xscratch_mask = None;
+            em.compress_mask = None;
             for &(orig_i, mi) in &pb.insts {
                 em.scratch_busy = false;
                 em.xscratch_busy = false;
@@ -4340,6 +4346,7 @@ fn emit_body(
         em.bound[plan.prologue_label as usize] = pro_at;
         em.prologue();
         em.xscratch_mask = None;
+        em.compress_mask = None;
         for op in &plan.deferred {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -4423,6 +4430,7 @@ fn emit_body(
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.xscratch_mask = None;
+        em.compress_mask = None;
         for i in mb.start..mb.end {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -6558,6 +6566,7 @@ impl Emitter<'_> {
     #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
         let inst_start = self.pos();
+        let compress_mask = self.compress_mask.take();
         self.num_insts += 1;
         let h = |r: Reg| hw(r.to_preg());
         // The full register number, for `EVEX`: xmm16-xmm31 too.
@@ -6779,6 +6788,9 @@ impl Emitter<'_> {
                 let w = to == Sz::Q;
                 match (signed, from) {
                     (false, Sz::B) => enc::rr(self.code, 0, false, 0x0FB6, d, n, 2),
+                    (false, Sz::W) if d == n && compress_mask == Some((self.pos(), n, true)) => {
+                        self.num_insts -= 1;
+                    }
                     (false, Sz::W) => enc::rr(self.code, 0, false, 0x0FB7, d, n, 0),
                     (false, _) => enc::rr(self.code, 0, false, 0x8B, d, n, 0),
                     (true, Sz::B) => enc::rr(self.code, 0, w, 0x0FBE, d, n, 2),
@@ -7073,6 +7085,9 @@ impl Emitter<'_> {
                 };
                 self.evex_enc(op, a);
                 self.kmov_from_k1(kw, h(rd));
+                if kw == KWidth::W {
+                    self.compress_mask = Some((self.pos(), h(rd), false));
+                }
             }
             MInst::EvexK { op, ll, kw, mode, k, rd, src, rn, rm, imm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
@@ -7117,8 +7132,15 @@ impl Emitter<'_> {
             }
             MInst::EvexMaskStore { op, ll, kw, k, rs, mem } => {
                 let m = self.amode(mem);
-                self.kmov_to_k1(kw, h(k));
+                let reuse = op.name == evex::VPCOMPRESSD.name
+                    && kw == KWidth::W && compress_mask == Some((self.pos(), h(k), false));
+                if !reuse {
+                    self.kmov_to_k1(kw, h(k));
+                }
                 self.evex_enc(op, EvexArgs { ll, reg: h(rs), vvvv: 0, rm: RegMem::Mem(m), mask: Mask::merge(1), bcst: false, imm: 0 });
+                if reuse {
+                    self.compress_mask = Some((self.pos(), h(k), true));
+                }
             }
             MInst::VConcat { rd, lo, hi } => {
                 let opc = if self.frame.avx2 { 0x38 } else { 0x18 };
@@ -8588,6 +8610,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         gap_flags_live: true,
         xscratch_busy: false,
         xscratch_mask: None,
+        compress_mask: None,
         rsp_bias: 0,
         num_insts: 0,
         darwin: true,

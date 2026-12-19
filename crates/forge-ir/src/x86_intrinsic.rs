@@ -1016,6 +1016,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex_mem("maskstore_epi16_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW),
     evex_mem("maskstore_epi32_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex_mem("maskstore_epi32_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("compressstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
     evex_mem("maskstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
     evex_mem("maskstore_epi64_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex_mem("maskstore_epi64_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
