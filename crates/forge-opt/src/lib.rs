@@ -14,7 +14,7 @@
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
-//! * `FORGE_VECTORIZE=0`: keep `loop_vectorize`, `slp`, `slp_pairs` and `carry_lanes` out of the pipelines.
+//! * `FORGE_VECTORIZE=0`: keep `byte_pred`, `loop_vectorize`, `slp`, `slp_pairs` and `carry_lanes` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 //! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
@@ -25,6 +25,7 @@
 pub mod alias;
 pub mod argfacts;
 pub mod boolmask;
+mod bytepred;
 pub mod cfg_simplify;
 pub mod carry;
 pub mod coiv;
@@ -185,6 +186,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "licm", run: licm::run },
     Pass { name: "coiv", run: coiv::run },
     Pass { name: "modiv", run: coiv::run_urem },
+    Pass { name: "byte_pred", run: bytepred::run },
     Pass { name: "ifconv", run: ifconv::run },
     Pass { name: "jump_thread", run: thread::run },
     Pass { name: "eqprop", run: eqprop::run },
@@ -230,9 +232,9 @@ thread_local! {
     pub static VECTORIZE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Passes that create vector instructions (skipped by the pipelines unless
-/// enabled, see [`Options::vectorize`]).
-const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs", "carry_lanes"];
+/// Passes that create vector instructions, or that only prepare a loop for
+/// them (skipped by the pipelines unless enabled, see [`Options::vectorize`]).
+const VECTORIZERS: &[&str] = &["byte_pred", "loop_vectorize", "slp", "slp_pairs", "carry_lanes"];
 
 #[derive(Clone, Copy)]
 enum Requirement {
@@ -373,7 +375,7 @@ impl Requirement {
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
-            | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
+            | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "byte_pred" => Self::Loop,
             "append_copy" | "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
@@ -586,6 +588,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // shape that the vectorizer recognizes.
             "jump_thread",
             "loop_unswitch",
+            "byte_pred",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -654,6 +657,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // shape that the vectorizer recognizes.
             "jump_thread",
             "loop_unswitch",
+            "byte_pred",
             "ifconv",
             "dce",
             "cfg_simplify",
@@ -818,7 +822,7 @@ pub(crate) fn options() -> &'static Options {
                 is_cse: name == "cse",
                 is_compact: name == "compact",
                 is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
-                is_ifconv: name == "ifconv",
+                is_ifconv: matches!(name, "ifconv" | "byte_pred"),
                 is_runroll: name == "runroll",
                 is_slp: name == "slp",
                 is_cfg_simplify: name == "cfg_simplify",

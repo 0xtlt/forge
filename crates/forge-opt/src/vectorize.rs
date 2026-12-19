@@ -122,10 +122,30 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
     }
+    let (vectorized, counted) = vectorize_loops(f, target_of(f, cx));
+    // A vector loop with a known trip count (`for i in 0..64` over a block)
+    // runs a few trips and never its scalar rest: fold its guard and unroll
+    // it whole, so the copies into and out of the block's temporaries become
+    // straight-line code that SROA and `memcpyopt` take apart.
+    if counted && cx.level == crate::OptLevel::O3 {
+        crate::run_pass("instcombine", f, cx);
+        crate::run_pass("unroll", f, cx);
+    }
+    changed | vectorized
+}
+
+/// Whether [`run`] vectorizes the loop with header `h`.
+pub(crate) fn takes(f: &Function, cx: &PassCtx, h: Block) -> bool {
+    let cfg = Cfg::compute(f);
+    let target = target_of(f, cx);
+    chain_loops(f, &cfg).into_iter().chain(self_loops(f)).any(|chain| chain[0] == h && plan(f, &cfg, &chain, target).is_some())
+}
+
+fn target_of(f: &Function, cx: &PassCtx) -> Target {
     let o3 = cx.level == crate::OptLevel::O3;
     let avx2 = has_avx2(f, cx);
     let x86_64 = cx.decls.x86_64 || avx2;
-    let target = Target {
+    Target {
         x86_64,
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
         avx2,
@@ -135,17 +155,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         stream_stores: x86_64 && o3,
         max_uf: !f.ptr_32 && !x86_64 && o3,
         psadbw_widen: x86_64,
-    };
-    let (vectorized, counted) = vectorize_loops(f, target);
-    // A vector loop with a known trip count (`for i in 0..64` over a block)
-    // runs a few trips and never its scalar rest: fold its guard and unroll
-    // it whole, so the copies into and out of the block's temporaries become
-    // straight-line code that SROA and `memcpyopt` take apart.
-    if counted && o3 {
-        crate::run_pass("instcombine", f, cx);
-        crate::run_pass("unroll", f, cx);
     }
-    changed | vectorized
 }
 
 /// Whether `f`'s declaration enables AVX2 (directly, via `vaes`, or via any AVX-512 feature).
@@ -266,12 +276,7 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut changed = false;
     let mut counted = false;
     for chain in cands {
-        // A cold loop is not worth a guard and a second copy.
-        if chain.iter().any(|b| f.blocks[b.index()].cold) {
-            continue;
-        }
-        let target = Target { widen_loads: target.widen_loads && chain.len() == 2, ..target };
-        if let Some(plan) = analyze(f, &cfg, &chain, target) {
+        if let Some(plan) = plan(f, &cfg, &chain, target) {
             counted |= constant_trips(f, &plan);
             transform(f, &plan);
             changed = true;
@@ -279,6 +284,14 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
         }
     }
     (changed, counted)
+}
+
+fn plan(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
+    // A cold loop is not worth a guard and a second copy.
+    if chain.iter().any(|b| f.blocks[b.index()].cold) {
+        return None;
+    }
+    analyze(f, cfg, chain, Target { widen_loads: target.widen_loads && chain.len() == 2, ..target })
 }
 
 /// Whether the plan's loop is entered once, with its induction starting at
