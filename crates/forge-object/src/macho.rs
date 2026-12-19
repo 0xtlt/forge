@@ -221,22 +221,22 @@ fn build<'a>(
                 && decls.debug.is_none()
                 && d.linkage == Linkage::Local
                 && d.inline == forge_ir::InlineHint::Never
+                // `<name>.cold.<N>` refers to the name as it is.
+                && !local_names.is_split(FuncId::new(i))
             {
                 decls.func_by_name(p).filter(|id| defined[id.index()]).map(|id| (p, id))
             } else {
                 None
             }
         });
-        let symbol_name = local_names.get(&FuncId::new(i)).copied().unwrap_or(&d.name);
+        let symbol_name = local_names.name(FuncId::new(i), d);
         let (raw_symbol_name, verbatim) = crate::parse_symbol_name(symbol_name);
-        let linker_private = d.linkage == Linkage::Local
-            && decls.debug.is_none()
-            && (d.name.starts_with("forge_cold_args_") || d.name.starts_with("forge.shared."));
+        let linker_private = decls.debug.is_none() && crate::local_names::is_forwarder(d);
         let name = if linker_private || (verbatim && parent.is_none()) {
             Vec::new()
         } else {
             parent.map_or_else(|| raw_symbol_name.as_bytes().to_vec(), |(parent, parent_id)| {
-                let parent = local_names.get(&parent_id).copied().unwrap_or(parent);
+                let parent = local_names.renamed(parent_id).unwrap_or(parent);
                 let (parent_raw, parent_verbatim) = crate::parse_symbol_name(parent);
                 if parent_verbatim {
                     format!("slow.{parent_raw}").into_bytes()
@@ -985,6 +985,7 @@ fn build<'a>(
                     addend,
                     size,
                     func: f,
+                    linkage_name: local_names.renamed(f.func).unwrap_or(&f.linkage_name),
                     rows: &funcs[k].1.lines,
                     frame_base: funcs[k].1.debug_frame_base,
                     slots: &funcs[k].1.debug_slots,

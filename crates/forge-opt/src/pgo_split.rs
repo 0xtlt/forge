@@ -21,6 +21,10 @@
 //! function with standard prologue/epilogue/FDE/compact-unwind and normal
 //! `bl`/`call rel32` calls, eliminating cross-section branch-range hazards on
 //! AArch64 (`b.cond`/`tbz`/`cbz`) and x86-64.
+//!
+//! The name says where the code is from. Later passes can still merge or
+//! rename `<fn>` and its fragments, so the object writer decides the final
+//! symbol: `<fn>.cold.<N>` only while `<fn>` exists and alone enters it.
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;

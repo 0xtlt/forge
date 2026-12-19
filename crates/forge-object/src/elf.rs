@@ -96,6 +96,12 @@ fn build<'a>(
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
     let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, opts.keep_functions, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
+    // The linker keeps the local symbols of each object together, after its
+    // `STT_FILE` symbol. When several objects have a local `f` (one copy per
+    // codegen unit), BOLT needs it to find which one `f.cold.N` is from.
+    if local_names.has_split() {
+        all_syms.insert(obj.add_file_symbol(b"forge".to_vec()));
+    }
     // The suffix of a per-symbol section name (`.text.<name>`); empty names
     // the section after its kind alone (`.text`).
     // Without function sections every symbol of a kind shares one section,
@@ -125,7 +131,7 @@ fn build<'a>(
             // address, as the linker's ICF does; otherwise the
             // representative's symbol is private too and can be reused.
             if decls.func(funcs[rep].0).linkage == Linkage::Export {
-                let raw_name = crate::parse_symbol_name(&d.name).0;
+                let raw_name = crate::parse_symbol_name(local_names.name(*id, d)).0;
                 let sym = obj.add_symbol(Symbol {
                     name: raw_name.as_bytes().to_vec(),
                     value: 0,
@@ -150,7 +156,7 @@ fn build<'a>(
             continue;
         }
         let (scope, weak) = scope_of(d.linkage);
-        let raw_name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0;
+        let raw_name = crate::parse_symbol_name(local_names.name(*id, d)).0;
         let sym = obj.add_symbol(Symbol {
             name: raw_name.as_bytes().to_vec(),
             value: 0,
@@ -505,6 +511,7 @@ fn build<'a>(
                     addend: 0,
                     size: funcs[k].1.code.len() as u64,
                     func: f,
+                    linkage_name: local_names.renamed(f.func).unwrap_or(&f.linkage_name),
                     rows: &funcs[k].1.lines,
                     frame_base: funcs[k].1.debug_frame_base,
                     slots: &funcs[k].1.debug_slots,

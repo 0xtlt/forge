@@ -5217,3 +5217,226 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With `FORGE_PGO_USE`, every `<f>.cold.<N>` of a program has a function
+/// `<f>`, and only `<f>` enters it: instantiations that share their cold
+/// code, and private functions whose symbol a whole program shortens
+/// (#1572). The cold code still runs, and panics in it still unwind.
+#[cfg(unix)]
+#[test]
+fn pgo_cold_fragments_belong_to_one_live_function() {
+    use forge_ir::cold_fragment_name;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("pgo-cold-fragments");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "fragdep.rs",
+        r#"
+use std::hint::black_box;
+
+pub struct Guard(pub u64);
+impl Drop for Guard {
+    #[inline(never)]
+    fn drop(&mut self) {
+        black_box(self.0);
+    }
+}
+
+macro_rules! cold_code {
+    ($x:expr, $k:expr) => {{
+        let x: u64 = $x;
+        let mut v = x.wrapping_mul(0x9e37_79b9);
+        v = v.wrapping_add(17) ^ (v >> 7);
+        v = v.wrapping_mul(0xbf58_476d) ^ (v >> 13);
+        v = v.wrapping_add(x.rotate_left(9));
+        v = v.wrapping_mul(0x94d0_49bb) ^ (v >> 11);
+        v = v.wrapping_add(black_box(v));
+        if v & 4 == 0 {
+            panic!("cold {v}");
+        }
+        v.wrapping_add($k)
+    }};
+}
+
+// The instantiations have the same cold code and other hot code.
+#[inline(never)]
+pub fn generic<T: Copy + Into<u64>>(t: T, fail: bool) -> u64 {
+    let x: u64 = t.into();
+    if fail {
+        return cold_code!(x, 3);
+    }
+    black_box(x).wrapping_mul(31)
+}
+
+#[inline(never)]
+pub fn lone<T: Copy + Into<u64>>(t: T, fail: bool) -> u64 {
+    let x: u64 = t.into();
+    let _guard = Guard(x);
+    if fail {
+        return cold_code!(x, 12345) ^ 5;
+    }
+    black_box(x).rotate_left(5)
+}
+
+#[inline(never)]
+pub fn single<T: Copy + Into<u64>>(t: T, fail: bool) -> u64 {
+    let x: u64 = t.into();
+    if fail {
+        return cold_code!(x, 21).rotate_left(3);
+    }
+    black_box(x).wrapping_add(8)
+}
+
+#[inline(always)]
+pub fn inlined(x: u64, fail: bool) -> u64 {
+    if fail {
+        return cold_code!(x ^ 77, 7) | 1;
+    }
+    black_box(x).wrapping_sub(3)
+}
+"#,
+    );
+    write(
+        "fragmain.rs",
+        r#"
+use fragdep::{generic, inlined, lone, single};
+use std::hint::black_box;
+
+#[inline(never)]
+fn outer_a(x: u64, fail: bool) -> u64 {
+    inlined(x, fail) + 1
+}
+
+#[inline(never)]
+fn outer_b(x: u64, fail: bool) -> u64 {
+    inlined(x, fail) ^ 0x55
+}
+
+fn main() {
+    let fail = std::env::args().len() > 1;
+    std::panic::set_hook(Box::new(|_| {}));
+    let (mut sum, mut panics) = (0u64, 0);
+    for i in 0..400u64 {
+        let calls: [fn(u64, bool) -> u64; 7] = [
+            |x, fail| generic(x as u16, fail),
+            |x, fail| generic(x as u32, fail),
+            generic::<u64>,
+            lone::<u64>,
+            single::<u64>,
+            outer_a,
+            outer_b,
+        ];
+        for call in calls {
+            match std::panic::catch_unwind(|| black_box(call)(black_box(i), black_box(fail))) {
+                Ok(v) => sum = sum.wrapping_mul(3).wrapping_add(v),
+                Err(_) => panics += 1,
+            }
+        }
+    }
+    println!("{sum} {panics}");
+}
+"#,
+    );
+    let profile = dir.join("profile");
+    let build = |out: &str, lto: bool, env: &str| {
+        let out = dir.join(out);
+        std::fs::create_dir_all(&out).unwrap();
+        for (source, program) in [("fragdep", false), ("fragmain", true)] {
+            let mut cmd = rustc();
+            for (k, _) in std::env::vars_os() {
+                if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1", "-Csave-temps"])
+                .arg(if program { "--crate-type=bin" } else { "--crate-type=rlib" })
+                .arg("-L")
+                .arg(&out)
+                .arg("--out-dir")
+                .arg(&out)
+                .arg(dir.join(format!("{source}.rs")))
+                .env("FORGE_LTO", if lto { "1" } else { "0" })
+                .env("FORGE_TIME", "1")
+                .env(env, &profile);
+            if program {
+                cmd.arg("--extern").arg(format!("fragdep={}", out.join("libfragdep.rlib").display()));
+            }
+            if lto {
+                cmd.arg(if program { "-Clto=fat" } else { "-Clinker-plugin-lto" });
+            }
+            let built = cmd.output().unwrap();
+            let stderr = String::from_utf8_lossy(&built.stderr);
+            assert!(built.status.success(), "{source} lto={lto} {env}:\n{stderr}");
+            assert!(!lto || !program || stderr.contains("whole program of 2 crates"), "{stderr}");
+        }
+        out
+    };
+    let run = |out: &Path, args: &[&str]| {
+        let run = Command::new(out.join("fragmain")).args(args).output().unwrap();
+        assert!(run.status.success(), "{args:?}: {}\n{}", run.status, String::from_utf8_lossy(&run.stderr));
+        String::from_utf8_lossy(&run.stdout).trim().to_string()
+    };
+    let symbol = |name: &str| if cfg!(target_os = "macos") { name.strip_prefix('_').unwrap_or(name).to_string() } else { name.to_string() };
+
+    for lto in [true, false] {
+        let _ = std::fs::remove_dir_all(&profile);
+        let instrumented = build(&format!("gen-{lto}"), lto, "FORGE_PGO_GEN");
+        let hot = run(&instrumented, &[]);
+        assert!(hot.ends_with(" 0"), "{hot}");
+        let used = build(&format!("use-{lto}"), lto, "FORGE_PGO_USE");
+        assert_eq!(run(&used, &[]), hot, "lto={lto}");
+        // Not a training run: the profile is read already.
+        let cold = run(&instrumented, &["fail"]);
+        assert!(!cold.ends_with(" 0"), "{cold}");
+        assert_eq!(run(&used, &["fail"]), cold, "lto={lto}");
+
+        let nm = Command::new("nm").arg("-P").arg(used.join("fragmain")).output().unwrap();
+        assert!(nm.status.success(), "{}", String::from_utf8_lossy(&nm.stderr));
+        let nm = String::from_utf8_lossy(&nm.stdout);
+        let linked: Vec<String> = nm.lines().filter_map(|l| l.split_whitespace().next()).map(symbol).collect();
+        let fragments: Vec<_> = linked.iter().filter_map(|n| cold_fragment_name(n).map(|(parent, _)| (n, parent))).collect();
+        for (name, parent) in &fragments {
+            assert!(linked.iter().any(|n| n == parent), "lto={lto}: {name} has no parent in the executable");
+        }
+        // `single` and `lone` have cold code of their own (in `lone`, only a
+        // whole program knows that the drop does not unwind). The instantiations
+        // of `generic` share theirs, and so do the functions `inlined` went into.
+        for own in if lto { &["6single", "4lone"][..] } else { &["6single"] } {
+            assert!(fragments.iter().any(|(n, _)| n.contains(own)), "lto={lto}: {own}: {fragments:?}");
+        }
+        for shared in ["7generic", "7outer_"] {
+            assert!(linked.iter().any(|n| n.contains(shared) && n.contains(".forge_cold.")), "lto={lto}: {shared}");
+        }
+
+        for path in std::fs::read_dir(&used).unwrap().map(|e| e.unwrap().path()) {
+            if path.extension().is_none_or(|e| e != "o") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let Ok(obj) = object::File::parse(&*bytes) else { continue };
+            let functions: Vec<_> = obj
+                .symbols()
+                .filter(|s| !matches!(s.kind(), object::SymbolKind::Section | object::SymbolKind::File))
+                .filter_map(|s| {
+                    let sec = obj.section_by_index(s.section_index()?).ok()?;
+                    sec.name().ok()?.contains("text").then(|| (symbol(s.name().unwrap()), sec.index(), s.address()))
+                })
+                .collect();
+            for from in obj.sections().filter(|s| s.name().is_ok_and(|n| n.contains("text"))) {
+                for (at, r) in from.relocations() {
+                    let object::RelocationTarget::Symbol(target) = r.target() else { continue };
+                    let target = obj.symbol_by_index(target).unwrap();
+                    let target_name = symbol(target.name().unwrap_or(""));
+                    let Some((parent, _)) = cold_fragment_name(&target_name) else { continue };
+                    let at = at + from.address();
+                    let source = functions.iter().filter(|f| f.1 == from.index() && f.2 <= at).max_by_key(|f| f.2).unwrap();
+                    assert_eq!(source.0, parent, "lto={lto}: {target_name} is entered from {} ({})", source.0, path.display());
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
