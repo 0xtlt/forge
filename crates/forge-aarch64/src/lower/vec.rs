@@ -1339,8 +1339,49 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// select(a cc b, a-b, b-a), with the larger operand first in each
+    /// subtraction. Equality needs no special case: both arms return zero.
+    fn lower_absdiff_select(&mut self, inst: Inst, args: [Value; 3], rd: Reg) -> Option<()> {
+        let [m, t, f] = args;
+        let d = self.fusable(m, inst)?;
+        let InstData::VIcmp { cc, shape, args: [a, b] } = *self.f.inst(d) else { return None };
+        if shape.is_float() || shape.lane_bits() > 32 { return None; }
+        let (op, greater) = match cc {
+            IntCC::Ugt | IntCC::Uge => (VecOp3::Uabd, true),
+            IntCC::Ult | IntCC::Ule => (VecOp3::Uabd, false),
+            IntCC::Sgt | IntCC::Sge => (VecOp3::Sabd, true),
+            IntCC::Slt | IntCC::Sle => (VecOp3::Sabd, false),
+            _ => return None,
+        };
+        let (a, b) = (self.f.resolve(a), self.f.resolve(b));
+        let (hi, lo) = if greater { (a, b) } else { (b, a) };
+        let sub = |v, expect| {
+            let s = self.fusable(v, inst)?;
+            let InstData::VBinary { op: BinaryOp::Isub, shape: s2, args: [x, y] } = *self.f.inst(s)
+                else { return None };
+            (s2 == shape && (self.f.resolve(x), self.f.resolve(y)) == expect).then_some(s)
+        };
+        let st = sub(t, (hi, lo))?;
+        let sf = sub(f, (lo, hi))?;
+        self.fuse(d);
+        self.fuse(st);
+        self.fuse(sf);
+        // The compare and two subtracts read each operand three times.
+        for _ in 0..2 {
+            self.consume(a);
+            self.consume(b);
+        }
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::VecRRR { op, size: esize(shape), rd, rn, rm });
+        Some(())
+    }
+
     fn lower_vselect(&mut self, inst: Inst, args: [Value; 3], res: Value) {
         let rd = self.vreg(res);
+        if self.lower_absdiff_select(inst, args, rd).is_some() {
+            return;
+        }
         let [m, mut a, mut b] = args;
         // select(x cc y, x, y) is a lane-wise integer min/max.
         if let Some(d) = self.fusable(m, inst)

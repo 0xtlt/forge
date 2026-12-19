@@ -952,6 +952,18 @@ fn stack_protector_mode_roundtrips_through_text_and_wire() {
 }
 
 #[test]
+fn block_hints_round_trip_through_text_and_wire() {
+    let src = "func @f() export {\nblock0:\n  jump block1\nblock1: cold\n  jump block2\nblock2: aside\n  jump block3\nblock3: cold aside\n  return\n}\n";
+    let hints = |m: &Module| m.bodies[0].as_ref().unwrap().blocks.iter().map(|b| (b.cold, b.aside)).collect::<Vec<_>>();
+    let want = [(false, false), (true, false), (false, true), (true, true)];
+    let m = parse_module(src).unwrap();
+    assert_eq!(hints(&m), want);
+    assert_eq!(hints(&parse_module(&crate::print::module_to_string(&m)).unwrap()), want);
+    let payload = crate::sidecar::encode_wire_module(&m).unwrap();
+    assert_eq!(hints(&crate::sidecar::decode_wire_module(&payload).unwrap()), want);
+}
+
+#[test]
 fn win64_call_conv_round_trips_through_text_and_wire() {
     let mut sig = Signature::new(&[Type::I64], &[Type::I32]);
     sig.call_conv = CallConv::Win64;

@@ -99,6 +99,9 @@ impl TargetIsa for Aarch64Isa {
     fn cache_features(&self) -> Option<u64> {
         Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
     }
+    fn dot_product(&self) -> bool {
+        self.dotprod
+    }
     fn compile_function(
         &self,
         decls: &ModuleDecls,

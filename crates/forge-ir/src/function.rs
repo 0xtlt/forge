@@ -35,6 +35,11 @@ pub struct BlockData {
     pub insts: Vec<Inst>,
     /// Optimization hint: block is rarely executed (panics, cold paths).
     pub cold: bool,
+    /// Layout hint: block of an extra version of a loop, placed after the
+    /// blocks of the function that are neither cold nor aside. Not cold: it
+    /// may run often, but its path can afford the branches there and back.
+    #[serde(skip)]
+    pub aside: bool,
 }
 
 // Grow from the values actually read. SmallVec's default deserializer
