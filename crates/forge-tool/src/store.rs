@@ -4220,6 +4220,12 @@ impl Store {
         let _ = fs::remove_dir(&inflight);
     }
 
+    /// Where the backend reports on one rustc invocation (`unit-<id>.report`,
+    /// see `wrapper::UnitReport`). `gc` removes what a crashed wrapper left.
+    pub fn unit_report_path(&self, id: &str) -> PathBuf {
+        self.root.join("tmp").join(format!("unit-{id}.report"))
+    }
+
     fn tmp_path(&self) -> PathBuf {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
@@ -6305,7 +6311,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "linked-drop"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "local" || ext == "linked-drop"))
     }
 
     /// Audits the whole store: every blob is rehashed against its name and
@@ -6703,6 +6709,9 @@ impl Store {
                     }
                     "s3-err" => {
                         st.s3_errors += 1;
+                    }
+                    crate::wrapper::BACKEND_REUSE_EVENT => {
+                        st.backend_reuses += 1;
                     }
                     _ => {}
                 }
@@ -8265,6 +8274,9 @@ pub struct Status {
     pub s3_puts: u64,
     pub s3_put_bytes: u64,
     pub s3_errors: u64,
+    /// Compiled units whose optimized code came from the backend's records
+    /// (not counted in `hits`).
+    pub backend_reuses: u64,
 }
 
 impl Status {
@@ -10971,25 +10983,27 @@ mod tests {
         fs::create_dir_all(&objects).unwrap();
         let old = objects.join("old.pruned");
         let library = objects.join("cache.library");
+        let local = objects.join("cache.local");
         let recent = objects.join("recent.o");
         fs::write(&old, [0; 150]).unwrap();
         fs::write(&library, [0; 12]).unwrap();
+        fs::write(&local, [0; 6]).unwrap();
         fs::write(&recent, [0; 40]).unwrap();
         let now = SystemTime::now();
-        for (path, seconds_ago) in [(&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
+        for (path, seconds_ago) in [(&local, 45), (&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
             fs::File::options().write(true).open(path).unwrap()
                 .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
         }
 
         // Status includes objects and ordinary blobs, including diagnostics.
-        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 40);
+        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 6 + 40);
         let budget = 112 + fs::metadata(&unit_path).unwrap().len();
         let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
         let report = store.gc(&opts).unwrap();
-        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 2, 162));
+        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 3, 168));
         assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
-        assert!(!old.exists());
+        assert!(!old.exists() && !local.exists());
         assert!(recent.exists());
         assert_eq!(store.status().blob_bytes, 112);
 

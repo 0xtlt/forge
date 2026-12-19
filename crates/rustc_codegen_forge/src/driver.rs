@@ -3438,11 +3438,12 @@ fn emit_module(
     };
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     let mut obj_written = false;
-    let (bytes, bytes_len) = if let Some(bytes) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
+    let (bytes, bytes_len) = if let Some((bytes, reuse)) = library.as_ref().and_then(|(entry, path)| entry.restore(path)) {
         library = None;
         if forge_ir::time::enabled() {
-            forge_ir::time::print(format_args!("{name}: reused optimized library IR"));
+            forge_ir::time::print(format_args!("{name}: reused optimized library IR ({} record)", reuse.name()));
         }
+        crate::unit_report::library_reused(&name, reuse.name());
         let len = bytes.len();
         (Some(bytes), len)
     } else if let Some(bytes) = wasm_object.as_ref().and_then(|entry| entry.read()).filter(|b| crate::lto::complete_object(b)) {
@@ -3597,7 +3598,11 @@ fn emit_module(
     };
     if let Some((entry, path)) = library {
         let bytes = bytes.as_deref().expect("library publish keeps object bytes");
-        if let Some(digest) = written_digest.get() {
+        // A unit the store will not keep never puts its sidecar in the
+        // store's blobs: keep both outputs in one local record instead.
+        if crate::lto::library::local_records() {
+            entry.publish_local(path, bytes);
+        } else if let Some(digest) = written_digest.get() {
             entry.publish_with_digest(&digest, bytes);
         } else {
             entry.publish(path, bytes);

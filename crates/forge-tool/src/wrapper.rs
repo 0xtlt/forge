@@ -734,6 +734,8 @@ pub struct Invocation<'a> {
     loads_manifest_reader: OnceLock<bool>,
     /// Memoized result of [`Invocation::loads_impure_macro`].
     loads_impure_macro: OnceLock<ImpureDep>,
+    /// Memoized result of [`Invocation::impure_provenance`].
+    impure_provenance: OnceLock<Option<Provenance>>,
 }
 
 /// Whether a compilation unit can load an impure proc-macro (directly or
@@ -757,6 +759,135 @@ impl ImpureDep {
 
     fn is_verified_impure(self) -> bool {
         self == ImpureDep::VerifiedImpure
+    }
+}
+
+/// Where a unit's exposure to an impure proc-macro comes from, for
+/// `--explain-misses`: the crate that provides the macro, the digest of its
+/// dylib, the symbols `macro_scan` matched in it, and the dependencies
+/// that lead from the unit to it (the provider last). Kept next to each
+/// impure output (`.impure-why`) so the units built on it can name it too.
+/// Only ever shown: nothing is decided on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Provenance {
+    provider: String,
+    digest: String,
+    symbols: Vec<String>,
+    chain: Vec<String>,
+}
+
+impl Provenance {
+    /// A field of a record: no separators, no control characters.
+    fn field(s: &str) -> String {
+        s.chars().map(|c| if c.is_control() || c == ',' { '_' } else { c }).collect()
+    }
+
+    fn to_record(&self) -> String {
+        let list = |items: &[String]| items.iter().map(|i| Self::field(i)).collect::<Vec<_>>().join(",");
+        format!("1\t{}\t{}\t{}\t{}\n", Self::field(&self.provider), Self::field(&self.digest), list(&self.symbols), list(&self.chain))
+    }
+
+    fn parse(text: &str) -> Option<Provenance> {
+        let rest = text.strip_suffix('\n').unwrap_or(text).strip_prefix("1\t")?;
+        let mut parts = rest.split('\t');
+        let (provider, digest, symbols, chain) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        let list = |s: &str| s.split(',').filter(|i| !i.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        (parts.next().is_none() && !provider.is_empty())
+            .then(|| Provenance { provider: provider.to_owned(), digest: digest.to_owned(), symbols: list(symbols), chain: list(chain) })
+    }
+
+    /// The same provider, one dependency further away.
+    fn via(mut self, dependency: &str) -> Provenance {
+        self.chain.insert(0, dependency.to_owned());
+        self
+    }
+
+    /// One session log field (no tabs): provider, digest, dependency chain
+    /// and matched symbols.
+    fn describe(&self) -> String {
+        let digest = self.digest.get(..16).unwrap_or(&self.digest);
+        let mut s = format!("{} (blake3 {digest})", self.provider);
+        if !self.chain.is_empty() {
+            s += &format!(" via {}", self.chain.join(" -> "));
+        }
+        if !self.symbols.is_empty() {
+            s += &format!(", matched {}", self.symbols.join(", "));
+        }
+        s.replace(['\t', '\n', '\r'], " ")
+    }
+}
+
+fn impure_why_file(artifact: &Path) -> PathBuf {
+    let mut name = artifact.file_name().unwrap_or_default().to_os_string();
+    name.push(".impure-why");
+    artifact.parent().unwrap_or(Path::new(".")).join(".forge-ids").join(name)
+}
+
+fn read_impure_why(artifact: &Path) -> Option<Provenance> {
+    Provenance::parse(&fs::read_to_string(impure_why_file(artifact)).ok()?)
+}
+
+/// The crate name of an `--extern` (`opts:name`).
+fn extern_crate_name(e: &Extern) -> String {
+    e.spec.rsplit(':').next().unwrap_or(e.spec).replace('-', "_")
+}
+
+/// The crate name in a dylib's file name (`libname-hash.so`, `name.dll`).
+fn dylib_crate_name(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    stem.rsplit_once('-').map_or(stem, |(name, _)| name).to_owned()
+}
+
+/// A proc-macro dylib that is impure itself: it provides the macro.
+fn own_provenance(name: &str, bytes: &[u8]) -> Option<Provenance> {
+    let symbols = crate::macro_scan::impure_symbols(bytes);
+    (!symbols.is_empty()).then(|| Provenance {
+        provider: name.to_owned(),
+        digest: hash::hex_of(bytes),
+        symbols,
+        chain: vec![name.to_owned()],
+    })
+}
+
+/// The flag of `artifact`'s impure-macro record, as just written.
+fn recorded_impure_flag(artifact: &Path) -> Option<bool> {
+    let text = fs::read_to_string(impure_macro_file(artifact)).ok()?;
+    match text.strip_prefix("2\t")?.split('\t').next()? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// After `artifact`'s impure-macro record was written for `inv`: keeps
+/// where the impurity comes from next to it, or drops a stale note.
+fn note_impure_provenance(artifact: &Path, inv: &Invocation, data: Option<&[u8]>) {
+    let dylib = is_dylib_path(artifact);
+    if !is_rlib_or_rmeta(artifact) && !dylib {
+        return;
+    }
+    // Only a dylib can be impure itself; a library only through its
+    // dependencies, which then marked it verified-impure.
+    if !dylib && !inv.loads_impure_macro().is_verified_impure() {
+        return;
+    }
+    let why = impure_why_file(artifact);
+    if recorded_impure_flag(artifact) != Some(true) {
+        let _ = fs::remove_file(&why);
+        return;
+    }
+    let own = if dylib {
+        match data {
+            Some(bytes) => own_provenance(inv.crate_name, bytes),
+            None => fs::read(artifact).ok().and_then(|bytes| own_provenance(inv.crate_name, &bytes)),
+        }
+    } else {
+        None
+    };
+    match own.or_else(|| inv.impure_provenance().cloned()) {
+        Some(p) => drop(write_artifact_record(&why, &p.to_record())),
+        None => drop(fs::remove_file(&why)),
     }
 }
 
@@ -807,6 +938,7 @@ impl<'a> Invocation<'a> {
             uncacheable: None,
             loads_manifest_reader: OnceLock::new(),
             loads_impure_macro: OnceLock::new(),
+            impure_provenance: OnceLock::new(),
         };
         let mut input = None;
         let mut incremental = false;
@@ -1555,6 +1687,44 @@ impl<'a> Invocation<'a> {
         } else {
             ImpureDep::Clean
         }
+    }
+
+    /// Where this unit's exposure to an impure proc-macro comes from (see
+    /// [`Provenance`]): the first `--extern` that is or leads to one, else
+    /// an impure dylib of the search directories.
+    fn impure_provenance(&self) -> Option<&Provenance> {
+        self.impure_provenance.get_or_init(|| self.compute_impure_provenance()).as_ref()
+    }
+
+    fn compute_impure_provenance(&self) -> Option<Provenance> {
+        for e in &self.externs {
+            let Some(path) = e.path.map(Path::new) else { continue };
+            let name = extern_crate_name(e);
+            if cached_impure_macro(path) != Some(true) && !(is_dylib_path(path) && dylib_is_impure_cached(path)) {
+                continue;
+            }
+            if let Some(p) = read_impure_why(path) {
+                return Some(if p.chain.first() == Some(&name) { p } else { p.via(&name) });
+            }
+            if is_dylib_path(path)
+                && let Some(p) = fs::read(path).ok().and_then(|bytes| own_provenance(&name, &bytes))
+            {
+                return Some(p);
+            }
+            return Some(Provenance { provider: name.clone(), digest: String::new(), symbols: Vec::new(), chain: vec![name] });
+        }
+        let dirs = self.search_dirs.iter().filter(|(kind, _)| matches!(*kind, "all" | "crate")).map(|(_, dir)| *dir).chain(self.dep_dirs.iter().copied());
+        let own_stem = self.output_stem();
+        let mut files: Vec<PathBuf> = dirs
+            .filter_map(|dir| fs::read_dir(dir).ok())
+            .flat_map(|rd| rd.flatten().map(|e| e.path()))
+            .filter(|p| is_dylib_path(p) && !is_own_output_dylib(p, &own_stem))
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        let path = files.into_iter().find(|p| dylib_is_impure_cached(p))?;
+        let bytes = fs::read(&path).ok()?;
+        own_provenance(&dylib_crate_name(&path), &bytes)
     }
 
     /// Can a downstream crate pass this unit's outputs via `--extern`?
@@ -3610,6 +3780,7 @@ fn retire_artifact_records(artifact: &Path) {
     let _ = fs::remove_file(id_file(artifact));
     let _ = fs::remove_file(manifest_reader_file(artifact));
     let _ = fs::remove_file(impure_macro_file(artifact));
+    let _ = fs::remove_file(impure_why_file(artifact));
     let _ = fs::remove_file(proc_macro_marker_file(artifact));
     let _ = fs::remove_file(crate::dev_dylib::graph_file(artifact));
 }
@@ -3634,6 +3805,7 @@ fn write_warm_incr_records(inv: &Invocation, path: &Path, stamp: Option<&str>) {
     write_warm_incr_id_with_stamp(path, stamp);
     write_manifest_reader_stamp_only(path, inv.loads_manifest_reader(), stamp);
     write_impure_macro_stamp_only(path, inv.loads_impure_macro(), stamp);
+    note_impure_provenance(path, inv, None);
 }
 
 fn is_rlib_or_rmeta(path: &Path) -> bool {
@@ -8199,6 +8371,11 @@ struct Unit<'a> {
     /// What went into `k1`, with `--explain-misses` only: the unit then
     /// stores its key record (see `explain.rs`). `None` costs nothing.
     key_parts: Option<KeyParts<'a>>,
+    /// What the plugin reports on the compile (Forge units only).
+    report: Option<&'a UnitReport>,
+    /// The unit can see an impure proc-macro, and is only stored when the
+    /// dylib guard proves its compile loaded no host dylib.
+    guarded: bool,
 }
 
 /// The arguments of [`level1_key`] a [`Unit`] does not have.
@@ -8226,6 +8403,157 @@ enum UnitBackend {
 struct UnitResult {
     code: i32,
     backend: UnitBackend,
+}
+
+/// What the plugin reports about one rustc invocation: whether the dylib
+/// guard proved that rustc loaded no host dylib, and which modules reused
+/// optimized backend outputs (`unit_report.rs` in `rustc_codegen_forge`).
+///
+/// The file does not exist when rustc starts: the plugin creates it, and
+/// echoes a token only this invocation knows. The wrapper removes it.
+struct UnitReport {
+    path: PathBuf,
+    token: String,
+}
+
+/// What a unit report says, once rustc has exited.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReportOutcome {
+    guard: GuardVerdict,
+    /// `(source, module)` of each module whose optimized object and IR
+    /// came from the backend's records (`store` or `local`).
+    reused: Vec<(String, String)>,
+}
+
+/// The dylib guard's answer for a unit that can see an impure proc-macro.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum GuardVerdict {
+    /// Armed by this invocation's plugin, and no dylib was queried until
+    /// rustc dropped its crate store.
+    Clean,
+    /// rustc looked at this dylib (a proc-macro, or any other).
+    DylibLoaded(String),
+    /// No proof either way: not armed, a wrong token, no `clean` line.
+    #[default]
+    Unproven,
+}
+
+impl UnitReport {
+    /// A fresh report path in the store's staging directory, and a token.
+    fn new(store: &Store) -> Option<UnitReport> {
+        let id = format!("{:032x}", crate::private_tmp::random_u128());
+        let path = store.unit_report_path(&id);
+        fs::create_dir_all(path.parent()?).ok()?;
+        if fs::symlink_metadata(&path).is_ok() {
+            return None;
+        }
+        Some(UnitReport { path, token: format!("{:032x}", crate::private_tmp::random_u128()) })
+    }
+
+    /// Names the report to the rustc this wrapper starts next.
+    fn export(&self) {
+        // SAFETY: the wrapper has one thread.
+        unsafe {
+            std::env::set_var("__FORGE_UNIT_REPORT", &self.path);
+            std::env::set_var("__FORGE_UNIT_TOKEN", &self.token);
+        }
+    }
+
+    /// No report for the rustc this wrapper starts next: an earlier unit's
+    /// must not reach it.
+    fn unexport() {
+        // SAFETY: the wrapper has one thread.
+        unsafe {
+            std::env::remove_var("__FORGE_UNIT_REPORT");
+            std::env::remove_var("__FORGE_UNIT_TOKEN");
+        }
+    }
+
+    /// Before rustc runs again for the same unit: what the first run said
+    /// must not be taken for the second's.
+    fn reset(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+
+    fn read(&self) -> ReportOutcome {
+        match fs::read_to_string(&self.path) {
+            Ok(text) => parse_unit_report(&text, &self.token),
+            Err(_) => ReportOutcome::default(),
+        }
+    }
+}
+
+impl Drop for UnitReport {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Reads a unit report. The guard is `Clean` only for exactly `armed
+/// <token>` first, then `clean <token>` once, and no `dylib` line anywhere:
+/// a line this wrapper does not know, a second `armed` or a misplaced
+/// `clean` proves nothing.
+fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
+    let mut out = ReportOutcome::default();
+    let armed = format!("armed {token}");
+    let clean = format!("clean {token}");
+    let (mut first, mut cleans, mut strange, mut dylib) = (true, 0, false, None);
+    for line in text.lines() {
+        let was_first = std::mem::replace(&mut first, false);
+        if let Some(path) = line.strip_prefix("dylib\t") {
+            dylib.get_or_insert_with(|| path.to_owned());
+        } else if let Some(rest) = line.strip_prefix("reuse library ") {
+            match rest.split_once(' ') {
+                Some((source, module)) if matches!(source, "store" | "local") && !module.is_empty() => {
+                    out.reused.push((source.to_owned(), module.to_owned()));
+                }
+                _ => strange = true,
+            }
+        } else if line == armed && was_first {
+        } else if line == clean {
+            cleans += 1;
+        } else {
+            strange = true;
+        }
+    }
+    let armed_first = text.lines().next() == Some(armed.as_str());
+    out.guard = match dylib {
+        Some(path) => GuardVerdict::DylibLoaded(path),
+        None if armed_first && cleans == 1 && !strange => GuardVerdict::Clean,
+        None => GuardVerdict::Unproven,
+    };
+    out
+}
+
+/// The session log event of a module whose optimized object and IR came
+/// from the backend's records: counted apart from units taken from the store.
+pub(crate) const BACKEND_REUSE_EVENT: &str = "backend-reuse";
+
+/// The session log event (`--explain-misses` only) of a compiled unit that
+/// can see an impure proc-macro: which one, how, and what the guard saw.
+pub(crate) const IMPURE_EVENT: &str = "impure";
+
+/// Why a guarded unit was not stored: rustc looked at a host dylib (a
+/// proc-macro, which may then have run), or the guard proved nothing.
+const IMPURE_MACRO_RAN: &str = "loads impure proc-macro (rustc loaded a host dylib)";
+const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard proved nothing)";
+
+/// The key of a unit the dylib guard decides about: such units are only
+/// ever stored after a guarded compile, under keys no other unit has.
+const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
+
+/// Can the dylib guard decide whether this unit, which can see an impure
+/// proc-macro, is stored whole? Only for the Forge plugin compiling a
+/// plain library (rustc reads `libstd`'s dylib for anything that links),
+/// not for clippy, a test harness or wasm. Otherwise the unit bypasses the
+/// store as before, and still reuses backend outputs.
+fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
+    uses_forge
+        && !clippy
+        && !inv.is_test
+        && !inv.crate_types.is_empty()
+        && inv.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
+        && !is_wasm32(inv.effective_target())
 }
 
 impl Unit<'_> {
@@ -8527,6 +8855,7 @@ impl Unit<'_> {
             write_id_with_stamp(&dest, &self.k1, &o.sha, self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&dest, loads_mr, &o.sha, stamp.as_deref(), None);
             write_impure_macro_with_stamp(&dest, loads_impure, &o.sha, stamp.as_deref(), None);
+            note_impure_provenance(&dest, self.inv, None);
             crate::dev_dylib::record_rlib_graph(self.ctx, self.inv, &dest);
         }
         let method = if hardlinked_bytes > 0 && hardlinked_bytes >= cloned_bytes && hardlinked_bytes >= copied_bytes {
@@ -8688,6 +9017,7 @@ impl Unit<'_> {
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
                 write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+                note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
                 return stamp.map(|stamp| (path, hashed, stamp, read_started));
             }
             None
@@ -8756,6 +9086,9 @@ impl Unit<'_> {
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
             let first = *exit;
+            if let Some(report) = self.report {
+                report.reset();
+            }
             pipelined.borrow_mut().clear();
             pipelined_fast.borrow_mut().clear();
             if warm_incr_fast && !skip_outputs {
@@ -8882,6 +9215,32 @@ impl Unit<'_> {
         }
         if linker_retried {
             return (UnitResult { code: 0, backend: initial_backend }, store::InflightOutcome::Unshareable);
+        }
+        let report = self.report.map(UnitReport::read).unwrap_or_default();
+        for (source, module) in &report.reused {
+            session_log(self.ctx, BACKEND_REUSE_EVENT, self.inv, 0, 0, &format!("{source} {module}"));
+        }
+        if !report.reused.is_empty() {
+            self.store.log_stat(BACKEND_REUSE_EVENT, 0, ms, store::Method::Copy);
+        }
+        if self.guarded && why_not.is_none() {
+            why_not = match &report.guard {
+                GuardVerdict::Clean => None,
+                GuardVerdict::DylibLoaded(_) => Some(IMPURE_MACRO_RAN),
+                GuardVerdict::Unproven => Some(IMPURE_MACRO_UNPROVEN),
+            };
+        }
+        if self.ctx.explain && !warm_incr_fast && self.inv.loads_impure_macro().is_impure() {
+            let outcome = match (&report.guard, self.guarded) {
+                (_, false) => "the dylib guard does not cover this unit".to_owned(),
+                (GuardVerdict::Clean, true) => "rustc loaded no host dylib".to_owned(),
+                (GuardVerdict::DylibLoaded(path), true) => {
+                    format!("rustc loaded {}", Path::new(path).file_name().map_or(Cow::Borrowed(path.as_str()), |n| n.to_string_lossy()))
+                }
+                (GuardVerdict::Unproven, true) => "the dylib guard proved nothing".to_owned(),
+            };
+            let who = self.inv.impure_provenance().map_or_else(|| "an impure proc-macro".to_owned(), Provenance::describe);
+            session_log(self.ctx, IMPURE_EVENT, self.inv, 0, 0, &format!("{who}\x1f{}", outcome.replace(['\t', '\n', '\r'], " ")));
         }
         if why_not.is_none()
             && let Some(snap) = &side_effect_snapshot
@@ -9015,6 +9374,7 @@ impl Unit<'_> {
             write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
             write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
             write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
+            note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
             let (leak, kept) = if need_leak_check {
@@ -9294,6 +9654,7 @@ impl Unit<'_> {
                         write_id_with_stamp(path, &self.k1, &o.sha, self.complete, Some(&stamp));
                         write_manifest_reader_with_stamp(path, loads_mr, &o.sha, Some(&stamp), None);
                         write_impure_macro_with_stamp(path, loads_impure, &o.sha, Some(&stamp), None);
+                        note_impure_provenance(path, self.inv, None);
                     }
                 }
                 Method::Copy => copied_bytes = copied_bytes.saturating_add(o.size),
@@ -10939,8 +11300,19 @@ fn run_unit(
         why_not = why_not.or(Some("dev-dylib"));
     }
     let warm_incr_fast = why_not == Some("incremental") && !ctx.cold;
-    if !warm_incr_fast && inv.loads_impure_macro().is_impure() {
+    // A unit that can see an impure proc-macro: the macro's exposure stays
+    // what it was (its outputs are marked for the units built on them), and
+    // whether the unit itself is stored depends on what its compile did. The
+    // dylib guard proves when rustc loaded no host dylib, so that no macro
+    // ran; such units are stored under keys of their own. Otherwise the
+    // unit bypasses the store, and still reuses backend outputs.
+    let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
+    let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
+    if exposed && !guarded {
         why_not = why_not.or(Some("loads impure proc-macro"));
+    }
+    if guarded {
+        hashed_extra.push(DYLIB_GUARD_KEY.to_owned());
     }
     if target_dir.is_none() {
         why_not = why_not.or(Some("no target directory"));
@@ -10993,9 +11365,23 @@ fn run_unit(
     let store = Store::new(&ctx.store_root);
     // The backend keys whole-program objects and local library outputs on
     // their IR. Rustc still generates metadata specific to each checkout.
-    let local_library = inv.crate_types.iter().any(|ty| matches!(*ty, "lib" | "rlib"))
-        && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
-    if uses_forge && (inv.is_link() || local_library) {
+    let library = inv.crate_types.iter().any(|ty| matches!(*ty, "lib" | "rlib"));
+    let local_library = library && inv.hashed.iter().any(|&(flag, value)| flag == "input" && Path::new(value).is_relative());
+    // A library the store may not keep, wherever its sources are: the
+    // backend keeps a self-contained local record of its optimized object
+    // and IR, keyed on the lowered IR, the options and the compiler, so
+    // that a build that runs its macros again can skip optimization and
+    // code generation when they expand to the same code.
+    let local_records = uses_forge && library && (why_not.is_some() || guarded);
+    // SAFETY: the wrapper has one thread.
+    unsafe {
+        if local_records {
+            std::env::set_var("__FORGE_LTO_LOCAL", "1");
+        } else {
+            std::env::remove_var("__FORGE_LTO_LOCAL");
+        }
+    }
+    if uses_forge && (inv.is_link() || local_library || local_records) {
         let mut h = Hasher::derive_key("forge store v2 lto cache");
         h.field(&ctx.rustc_id);
         h.field(&ctx.backend_id);
@@ -11022,7 +11408,17 @@ fn run_unit(
     // Only with `--explain-misses`: without it, no unit hashes its key again
     // or writes a key record.
     let key_parts = ctx.explain.then(|| KeyParts { cwd: &cwd, env: &env, extra: &hashed_extra, key_known: AtomicBool::new(false) });
-    let unit = Unit { llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts };
+    // The plugin's report on this rustc: the dylib guard, and reused
+    // backend outputs.
+    let report = if uses_forge { UnitReport::new(&store) } else { None };
+    match &report {
+        Some(report) => report.export(),
+        None => UnitReport::unexport(),
+    }
+    let unit = Unit {
+        llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts,
+        report: report.as_ref(), guarded,
+    };
     let check_static_link = needs_static_native_link_check(inv, &paths);
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
@@ -12536,7 +12932,7 @@ mod tests {
                 sdkroot: None,
                 clippy: false,
                 incr: IncrementalPlan::default(),
-                key_parts: None,
+                key_parts: None, report: None, guarded: false,
             };
             let (compiler, args) = sh(script);
             let code = unit.compile(&compiler, &args, extra, None, &HashMap::new());
@@ -13123,7 +13519,7 @@ mod tests {
         let inv = parse_invocation(&line).unwrap();
         let store = Store::new(&f.ctx.store_root);
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         let compiler = [rustc.to_str().unwrap().to_string()];
 
         // One that is not there makes the unit incomplete.
@@ -15682,7 +16078,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], inv.uncacheable, &HashMap::new()), 0);
         assert!(!id_file(Path::new(&format!("{out}/app-abc"))).exists());
@@ -15830,7 +16226,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script.clone()], &[], None, &prev_hashes), 0);
         let (_, m) = store.manifests(&k1).next().unwrap();
@@ -15877,7 +16273,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(u_unit.compile(&["/bin/sh".into()], &["-c".into(), u_script], &[], None, &unsettled_hashes), 0);
         let (_, um) = u_store.manifests(&u_k1).next().unwrap();
@@ -15923,7 +16319,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         let unit = make_unit(&store);
 
@@ -16042,7 +16438,7 @@ mod tests {
             assert!(complete && reason.is_none() && build_script.is_some());
             Unit {
                 llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &self.f.ctx, inv, paths: &self.f.paths, store,
-                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None,
+                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false,
             }
         }
 
@@ -16066,7 +16462,7 @@ mod tests {
             let ctx = Ctx { session: Some(session.clone()), ..self.f.ctx.clone() };
             let store = Store::new(&ctx.store_root);
             let (k1, complete, reason, build_script) = level1_key(&ctx, &inv, self.root.to_str().unwrap(), &self.f.paths, &self.f.env, &[], false);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], reason, &HashMap::new()), 0);
             fs::read_to_string(session).unwrap().trim().rsplit('\t').next().unwrap().to_owned()
         }
@@ -16090,7 +16486,7 @@ mod tests {
             let cwd = self.root.to_str().unwrap();
             let key_parts = key_known.map(|known| KeyParts { cwd, env: &self.f.env, extra: &[], key_known: AtomicBool::new(known) });
             let k1 = self.key_in(&self.cmd, &self.root);
-            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts };
+            let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &self.f.paths, store: &store, k1, complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts, report: None, guarded: false };
             assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], None, &HashMap::new()), 0);
             let log = fs::read_to_string(session).unwrap();
             assert!(log.lines().any(|l| l.starts_with("miss\t") && l.ends_with("\tstored")), "{log}");
@@ -16136,7 +16532,7 @@ mod tests {
         let inv = parse_invocation(&c.cmd).unwrap();
         let ctx = Ctx { explain: true, ..c.f.ctx.clone() };
         let key_parts = Some(KeyParts { cwd: c.root.to_str().unwrap(), env: &c.f.env, extra: &[], key_known: AtomicBool::new(true) });
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store, k1: k1.clone(), complete: true, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), build_script: None, key_parts, report: None, guarded: false };
 
         // What `forge store gc` holds while it collects: the unit does not
         // wait for it, and records nothing.
@@ -16494,7 +16890,7 @@ mod tests {
         let inv = parse_invocation(&inv_line).unwrap();
         let store = Store::open(&f.ctx.store_root).unwrap();
         let k1 = "a".repeat(64);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         let (out, source) = (inv.out_dir.display(), source.display());
         let compiler = vec!["/bin/sh".to_string()];
         let args = vec!["-c".into(), format!("printf 'ok' > '{out}/libfoo-abc.rlib'; printf 'libfoo-abc.rlib: {source}\\n\\n{source}:\\n' > '{out}/foo-abc.d'")];
@@ -16609,7 +17005,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         #[cfg(unix)]
         let (compiler, args) = {
@@ -16735,7 +17131,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert_eq!(unit_a.compile(&[rustc.to_str().unwrap().into()], &[], &[], None, &HashMap::new()), 0);
 
@@ -16758,7 +17154,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan::default(),
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         assert!(unit_b.restore(&rkey, &manifest_path, &manifest).unwrap());
         let restored = b.paths.expand_template(&stored_stderr).unwrap();
@@ -16990,7 +17386,7 @@ mod tests {
         assert_eq!(a.compile("code", "'# env-dep:CARGO_PKG_FORGE_UNSET'"), "stored");
         let (path, m) = found(&b).expect("a hit in the other checkout");
         let inv = parse_invocation(&b.cmd).unwrap();
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &b.f.ctx, inv: &inv, paths: &b.f.paths, store: &store, k1: k1.clone(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         assert!(unit.restore(&unit.k1, &path, &m).unwrap());
         let dep = fs::read_to_string(Path::new(&b.f.paths.out_dir).join("foo-abc.d")).unwrap();
         assert!(dep.contains(&format!("\n{}:\n", b.root.join("crates/foo/src/lib.rs").display())), "{dep}");
@@ -18097,7 +18493,7 @@ mod tests {
         let cmd = f.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let store = Store::new(&f.ctx.store_root);
-        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None };
+        let unit = Unit { llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &f.ctx, inv: &inv, paths: &f.paths, store: &store, k1: "k1".into(), complete: true, build_script: None, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false };
         let mut m = Manifest { stderr: store.ingest_replay(b"").unwrap(), ..Manifest::default() };
         let name = "libfoo-abc.rlib";
         let old = inv.out_dir.join(name);
@@ -18898,7 +19294,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
 
         // 1. Linux GNU `wild` fails at link time -> retries once with `rust-lld` -> succeeds & writes marker.
@@ -19089,7 +19485,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         let compiler = [rustc.to_string_lossy().into_owned()];
         let user_args = ["-Clinker=radlink.exe".to_string()];
@@ -19186,7 +19582,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         let compiler = vec![script.to_string_lossy().into_owned()];
         let cache_dir = f.dir.join("cache");
@@ -20012,7 +20408,7 @@ mod tests {
             clippy: false,
             incr: IncrementalPlan { cargo_dir: Some(&incr_dir), stage_pending: true, ..IncrementalPlan::default() },
             build_script: None,
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
         // 1. Cold store hit restores compiled output and stages ONLY a tiny pointer file (lazy).
         assert!(unit.restore(&k1, &manifest_path, &m).unwrap());
@@ -20289,6 +20685,196 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The guard is clean only on exact proof from this invocation: its
+    /// token armed first, one `clean`, no `dylib` line anywhere, nothing
+    /// unknown. Reuse lines are read either way.
+    #[test]
+    fn unit_report_guard_needs_an_exact_clean_proof() {
+        let t = "ab".repeat(16);
+        let other = "cd".repeat(16);
+        let parse = |text: String| parse_unit_report(&text, &t);
+        assert_eq!(parse(format!("armed {t}\nclean {t}\n")).guard, GuardVerdict::Clean);
+        let both = parse(format!("armed {t}\nreuse library local app.x-cgu.0\nreuse library store dep.y-cgu.0\nclean {t}\n"));
+        assert_eq!(both.guard, GuardVerdict::Clean);
+        assert_eq!(both.reused, [("local".to_owned(), "app.x-cgu.0".to_owned()), ("store".to_owned(), "dep.y-cgu.0".to_owned())]);
+        // A dylib query vetoes wherever it is, and a `clean` cannot undo it.
+        for text in [format!("armed {t}\ndylib\t/d/libm.so\nclean {t}\n"), format!("armed {t}\nclean {t}\ndylib\t/d/libm.so\n"), "dylib\t/d/libm.so\n".to_owned()] {
+            assert_eq!(parse(text).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()));
+        }
+        for text in [
+            String::new(),
+            format!("armed {t}\n"),
+            format!("clean {t}\n"),
+            format!("armed {t}\nclean {t}\nclean {t}\n"),
+            format!("armed {other}\nclean {other}\n"),
+            format!("armed {t}\nclean {other}\n"),
+            format!("armed {t}\narmed {t}\nclean {t}\n"),
+            format!("reuse library local m\narmed {t}\nclean {t}\n"),
+            format!("armed {t}\nclean {t}\nsomething else\n"),
+            format!("armed {t}\nreuse library remote m\nclean {t}\n"),
+        ] {
+            assert_eq!(parse(text.clone()).guard, GuardVerdict::Unproven, "{text:?}");
+        }
+    }
+
+    /// A unit that can see an impure proc-macro is stored only on a clean
+    /// report from its own compile: a lost or unarmed report, another
+    /// invocation's token or any dylib query keeps it out of the store.
+    /// Reused backend code is logged apart from store hits either way.
+    #[test]
+    #[cfg(unix)]
+    fn guarded_units_are_stored_only_on_a_clean_report() {
+        let c = Checkout::new("dylib-guard");
+        let inv = parse_invocation(&c.cmd).unwrap();
+        let out = &c.f.paths.out_dir;
+        let source = c.root.join("crates/foo/src/lib.rs");
+        let run = |report_body: Option<&str>| {
+            let session = c.f.dir.join("session");
+            let _ = fs::remove_file(&session);
+            fs::File::create_new(&session).unwrap();
+            let ctx = Ctx { session: Some(session.clone()), ..c.f.ctx.clone() };
+            let store = Store::new(&ctx.store_root);
+            let report = UnitReport::new(&store).unwrap();
+            let mut script = format!(
+                "printf '%s' 'rlib' > {out}/libfoo-abc.rlib; printf '%s\\n' '{out}/libfoo-abc.rlib: {src}' '' '{src}:' > {out}/foo-abc.d",
+                src = source.display()
+            );
+            if let Some(body) = report_body {
+                script += &format!("; printf '{}' > '{}'", body.replace("TOKEN", &report.token), report.path.display());
+            }
+            let _ = fs::remove_file(Path::new(out).join("libfoo-abc.rlib"));
+            let extra = [DYLIB_GUARD_KEY.to_owned()];
+            let (k1, complete, reason, build_script) = level1_key(&ctx, &inv, c.root.to_str().unwrap(), &c.f.paths, &c.f.env, &extra, false);
+            let unit = Unit {
+                llvm_only_marker: None, uses_forge: false, inline_retry: false, ctx: &ctx, inv: &inv, paths: &c.f.paths, store: &store,
+                k1, complete, build_script, sdkroot: None, clippy: false, incr: IncrementalPlan::default(), key_parts: None,
+                report: Some(&report), guarded: true,
+            };
+            assert_eq!(unit.compile(&["/bin/sh".into()], &["-c".into(), script], &[], reason, &HashMap::new()), 0);
+            assert!(!report.path.exists() || report_body.is_some());
+            let log = fs::read_to_string(session).unwrap();
+            let outcome = log.lines().find_map(|l| l.strip_prefix("miss\t")).unwrap().rsplit('\t').next().unwrap().to_owned();
+            (outcome, log)
+        };
+        assert_eq!(run(None).0, IMPURE_MACRO_UNPROVEN, "a lost report");
+        assert_eq!(run(Some("clean TOKEN\\n")).0, IMPURE_MACRO_UNPROVEN, "an unarmed guard");
+        assert_eq!(run(Some("armed 0123456789abcdef0123456789abcdef\\nclean 0123456789abcdef0123456789abcdef\\n")).0, IMPURE_MACRO_UNPROVEN);
+        let (outcome, log) = run(Some("armed TOKEN\\ndylib\\t/d/libwriter_mac.so\\nreuse library local foo.abc-cgu.0\\nclean TOKEN\\n"));
+        assert_eq!(outcome, IMPURE_MACRO_RAN);
+        assert!(log.lines().any(|l| l == format!("{BACKEND_REUSE_EVENT}\tfoo\t0\t0\tlocal foo.abc-cgu.0")), "{log}");
+        assert!(!log.lines().any(|l| l.starts_with("hit\t")), "{log}");
+        assert_eq!(run(Some("armed TOKEN\\nclean TOKEN\\n")).0, "stored");
+    }
+
+    /// The report file is fresh for each unit and gone once read.
+    #[test]
+    fn unit_report_is_fresh_and_removed() {
+        let dir = store::test_dir("unit-report");
+        let store = Store::new(&dir.join("store"));
+        let report = UnitReport::new(&store).unwrap();
+        assert!(!report.path.exists());
+        assert_ne!(UnitReport::new(&store).unwrap().path, report.path);
+        assert_eq!(report.read(), ReportOutcome::default());
+        fs::write(&report.path, format!("armed {}\nclean {}\n", report.token, report.token)).unwrap();
+        assert_eq!(report.read().guard, GuardVerdict::Clean);
+        report.reset();
+        assert_eq!(report.read().guard, GuardVerdict::Unproven);
+        fs::write(&report.path, "armed x\n").unwrap();
+        let path = report.path.clone();
+        drop(report);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The guard decides for plain libraries the plugin compiles; anything
+    /// that links, clippy, test harnesses, wasm and LLVM units keep
+    /// bypassing the store.
+    #[test]
+    fn dylib_guard_covers_plain_forge_libraries_only() {
+        fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
+            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", "/t/deps"];
+            cmd.extend_from_slice(extra);
+            cmd.push("src/lib.rs");
+            Invocation::parse(cmd).unwrap()
+        }
+        let lib = parse(&["--crate-type", "lib"]);
+        assert!(dylib_guard_applies(&lib, true, false));
+        assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
+        assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
+        assert!(!dylib_guard_applies(&lib, true, true), "clippy");
+        for extra in [
+            &["--crate-type", "bin"][..],
+            &["--test"],
+            &["--crate-type", "proc-macro"],
+            &["--crate-type", "lib", "--crate-type", "cdylib"],
+            &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
+        ] {
+            assert!(!dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        }
+    }
+
+    /// `--explain-misses` names the provider of an impure macro, the
+    /// dependencies that lead to it and what matched, from the notes the
+    /// impure outputs keep, one dependency further at each step.
+    #[test]
+    fn impure_provenance_follows_the_dependency_chain() {
+        let p = Provenance {
+            provider: "writer_mac".to_owned(),
+            digest: "0123456789abcdef0123".to_owned(),
+            symbols: vec!["mkdir".to_owned(), "std::fs::write".to_owned()],
+            chain: vec!["writer_mac".to_owned()],
+        };
+        assert_eq!(Provenance::parse(&p.to_record()), Some(p.clone()));
+        assert_eq!(Provenance::parse("1\t\t-\t\t\n"), None);
+        assert_eq!(Provenance::parse("2\twriter_mac\t-\t\t\n"), None);
+        let odd = Provenance { provider: "a,b\tc".to_owned(), ..p.clone() };
+        assert_eq!(Provenance::parse(&odd.to_record()).unwrap().provider, "a_b_c");
+        let via = p.clone().via("wrapper_lib");
+        assert_eq!(via.chain, ["wrapper_lib", "writer_mac"]);
+        assert_eq!(via.describe(), "writer_mac (blake3 0123456789abcdef) via wrapper_lib -> writer_mac, matched mkdir, std::fs::write");
+
+        let dir = store::test_dir("impure-provenance");
+        let deps = dir.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let wrapper = deps.join("libwrapper_lib-1.rlib");
+        fs::write(&wrapper, b"wrapper rlib").unwrap();
+        write_impure_macro_with_stamp(&wrapper, ImpureDep::VerifiedImpure, &hash::hex_of(b"wrapper rlib"), None, None);
+        write_artifact_record(&impure_why_file(&wrapper), &p.to_record()).unwrap();
+        let clean = deps.join("libclean-1.rlib");
+        fs::write(&clean, b"clean rlib").unwrap();
+        write_impure_macro_with_stamp(&clean, ImpureDep::Clean, &hash::hex_of(b"clean rlib"), None, None);
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let args = [
+            "--crate-name".to_owned(),
+            "quiet2".to_owned(),
+            "--crate-type".to_owned(),
+            "lib".to_owned(),
+            "--emit=dep-info,metadata,link".to_owned(),
+            "--out-dir".to_owned(),
+            out_dir.display().to_string(),
+            "--extern".to_owned(),
+            format!("clean={}", clean.display()),
+            "--extern".to_owned(),
+            format!("wrapper_lib={}", wrapper.display()),
+            "src/lib.rs".to_owned(),
+        ];
+        let inv = Invocation::parse(args.iter().map(String::as_str)).unwrap();
+        assert_eq!(inv.loads_impure_macro(), ImpureDep::VerifiedImpure);
+        assert_eq!(inv.impure_provenance(), Some(&via));
+        // Its own outputs pass it on: one dependency further for whoever
+        // builds on them.
+        let rlib = out_dir.join("libquiet2-1.rlib");
+        fs::write(&rlib, b"quiet2 rlib").unwrap();
+        write_impure_macro_with_stamp(&rlib, inv.loads_impure_macro(), &hash::hex_of(b"quiet2 rlib"), None, None);
+        note_impure_provenance(&rlib, &inv, None);
+        assert_eq!(read_impure_why(&rlib), Some(via.clone()));
+        assert_eq!(read_impure_why(&rlib).unwrap().via("quiet2").chain, ["quiet2", "wrapper_lib", "writer_mac"]);
+        retire_artifact_records(&rlib);
+        assert!(!impure_why_file(&rlib).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn side_effect_snapshot_watches_only_non_cargo_target_dirs_and_direct_macros() {
         let dir = store::test_dir("side-effect-snapshot");
@@ -20561,7 +21147,7 @@ mod tests {
             sdkroot: None,
             clippy: false,
             incr: IncrementalPlan::default(),
-            key_parts: None,
+            key_parts: None, report: None, guarded: false,
         };
 
         let seed_stale = || {
