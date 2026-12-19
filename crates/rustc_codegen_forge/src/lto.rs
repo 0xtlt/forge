@@ -2624,6 +2624,8 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_TIMINGS_LOG",
         // Native Forge PGO (hashed explicitly into LTO and library cache keys).
         "FORGE_PGO_GEN", "FORGE_PGO_ATOMIC", "FORGE_PGO_USE",
+        // Where a program built with `FORGE_PGO_GEN` writes its profile.
+        "FORGE_PGO_GEN_OUT",
         // Opt-in per-CGU function body/codegen cache (`1` or `verify`) and turbo meta-flag.
         "FORGE_CGU_CACHE", "FORGE_TURBO",
     ];

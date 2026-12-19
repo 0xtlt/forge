@@ -20,7 +20,9 @@
 //! * `FORGE_KEEP_LOCAL_LABELS=1`    Mach-O executables keep std's `GCC_except_table` labels and the aliases of folded functions
 //! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
 //! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
+//! * `FORGE_PGO_GEN_OUT=<dir>`      read by the instrumented program when it exits: write there, not in the `FORGE_PGO_GEN` directory
 //! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
+//!   (neither mode applies to proc-macros and cargo's build scripts: they run during the build)
 //! * `__FORGE_LLVM_CODEGEN=1`       LLVM generates the code (see [`ForgeCodegenBackend::llvm`])
 
 #![feature(rustc_private)]
