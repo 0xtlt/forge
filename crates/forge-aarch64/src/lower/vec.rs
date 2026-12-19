@@ -244,7 +244,7 @@ impl<'a> Lower<'a> {
                 self.vfcmp_into(cc, shape, args[0], args[1], rd);
             }
             InstData::VSelect { args } => self.lower_vselect(inst, args, res),
-            InstData::Shuffle { args, idx } => self.lower_shuffle(args[0], args[1], idx, res),
+            InstData::Shuffle { args, idx } => self.lower_shuffle(inst, args[0], args[1], idx, res),
             InstData::VReduce { op, shape, arg } => self.lower_vreduce(op, shape, arg, res)?,
             InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
@@ -1449,7 +1449,7 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- shuffles
 
-    fn lower_shuffle(&mut self, a: Value, b: Value, idx: [u8; 16], res: Value) {
+    fn lower_shuffle(&mut self, inst: Inst, a: Value, b: Value, idx: [u8; 16], res: Value) {
         let rd = self.vreg(res);
         let (a, b) = (self.f.resolve(a), self.f.resolve(b));
         let mut idx = idx;
@@ -1474,6 +1474,28 @@ impl<'a> Lower<'a> {
         } else {
             (a, b, true)
         };
+        // A shuffle splat of a single-use, nontrapping vector load needs
+        // only the selected lane. fusable also excludes volatile loads
+        // and prevents moving a load across an intervening memory effect.
+        if !two
+            && let Some(d) = self.fusable(x, inst)
+            && let InstData::Load { ty: Type::V128, addr, offset, flags } = *self.f.inst(d)
+            && flags.contains(MemFlags::NOTRAP)
+        {
+            for lg in 0..4u8 {
+                let es = 1usize << lg;
+                let first = idx[0] as usize;
+                if first.is_multiple_of(es) && idx.iter().enumerate().all(|(i, &k)| k as usize == first + i % es) {
+                    let byte_offset = offset as i64 + first as i64;
+                    if imm12(byte_offset.unsigned_abs()).is_some() {
+                        self.fuse(d);
+                        let rn = self.addr_reg(addr, byte_offset, es as u32, d);
+                        self.emit(MInst::VecLd1r { size: lg, rd, rn });
+                        return;
+                    }
+                }
+            }
+        }
         let rx = self.reg(x);
         let ry = if two { self.reg(y) } else { rx };
         // Lane-level patterns, widest lanes first.
