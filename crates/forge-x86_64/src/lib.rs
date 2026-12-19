@@ -24,7 +24,8 @@
 //!   scalar floats, SSE vectors with a lane-wise fallback).
 //! * [`emit`]: frame layout (rbp frames, described by a compact unwind
 //!   encoding that the ELF writer turns into `.eh_frame`), allocator edits,
-//!   encoding ([`encode`]), RIP-relative literal pool, call sites of
+//!   encoding ([`encode`]), RIP-relative constants (placed in read-only data
+//!   by the object writer), call sites of
 //!   invoking calls for the LSDA (`panic=unwind` on Mach-O, ELF and Windows GNU COFF).
 //!
 //! Darwin and Linux differ in two places: on ELF the address of an exported

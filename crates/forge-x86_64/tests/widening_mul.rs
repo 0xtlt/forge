@@ -3,15 +3,20 @@
 //! or `pmuldq`, with none of the masks, shifts and extensions that only
 //! prepare the high halves these instructions do not read.
 
-use forge_codegen::{CodegenContext, TargetIsa, Triple};
+use forge_codegen::{CodegenContext, CompiledFunction, TargetIsa, Triple};
 use forge_x86_64::X64Isa;
 
 const MASK: &str = "0xffffffff, 0xffffffff";
 const RET: u8 = 0xc3;
 
-/// The code of `body` (computing `r` from `a` and `b`) as a System V
-/// function of two vectors of type `ty` returning one, with `features`.
+/// The code of `body` (see [`compile_function`]).
 fn compile(ty: &str, features: &str, body: &str) -> Vec<u8> {
+    compile_function(ty, features, body).code
+}
+
+/// `body` (computing `r` from `a` and `b`) as a System V function of two
+/// vectors of type `ty` returning one, with `features`.
+fn compile_function(ty: &str, features: &str, body: &str) -> CompiledFunction {
     let attrs = if features.is_empty() { String::new() } else { format!(" target_features \"{features}\"") };
     let ir = format!(
         "decl @__forge_x86_vpmovsxdq_256(v128) -> v256 import\n\
@@ -21,13 +26,13 @@ fn compile(ty: &str, features: &str, body: &str) -> Vec<u8> {
     forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("IR verify failed: {e}\n{ir}"));
     let (_, f) = m.defined_funcs().next().unwrap();
     let isa = X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-    isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}")).code
+    isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"))
 }
 
-/// `code` up to its `ret`, without the padding and literal pool after it.
+/// `code` up to its `ret`, which ends it.
 #[track_caller]
 fn body(code: &[u8], len: usize) -> &[u8] {
-    assert!(code.len() > len && code[len] == RET, "expected {len} bytes and `ret`, got {code:02x?}");
+    assert!(code.len() == len + 1 && code[len] == RET, "expected {len} bytes and `ret`, got {code:02x?}");
     &code[..len]
 }
 
@@ -70,22 +75,20 @@ fn mul_epi32_encodes_as_pmuldq_alone() {
 
 #[test]
 fn constant_and_shifted_operands_multiply_without_scalar_code() {
-    // A constant with clear high halves comes from the literal pool.
-    let code = compile("v128", "", &format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x9e3779b1\n  r = vimul.i64x2 x, k"));
-    let at = code.iter().position(|&b| b == RET).unwrap();
-    // movups xmm, [rip + pool]; pmuludq xmm0, xmm
-    assert_eq!(code[..3], [0x0f, 0x10, 0x3d], "{code:02x?}");
-    assert_eq!(code[7..at], [0x66, 0x0f, 0xf4, 0xc7], "{code:02x?}");
-    assert!(code[at..].windows(8).any(|w| w == 0x9e3779b1u64.to_le_bytes()), "{code:02x?}");
+    // A constant with clear high halves is read from memory.
+    let f = compile_function("v128", "", &format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  k = vconst 0x9e3779b1, 0x9e3779b1\n  r = vimul.i64x2 x, k"));
+    // movups xmm, [rip + constant]; pmuludq xmm0, xmm
+    assert_eq!(body(&f.code, 11), [0x0f, 0x10, 0x3d, 0, 0, 0, 0, 0x66, 0x0f, 0xf4, 0xc7]);
+    let [k] = &f.constants[..] else { panic!("{:?}", f.constants) };
+    assert_eq!((&k.bytes[..], &k.refs[..]), (&[0x9e3779b1u64.to_le_bytes(); 2].concat()[..], &[3][..]));
     // `x >> 32` is one `psrlq`.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 32, 32\n  x = vushr.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
     // psrlq xmm0, 32; pmuludq xmm0, xmm1
     assert_eq!(body(&code, 9), [0x66, 0x0f, 0x73, 0xd0, 0x20, 0x66, 0x0f, 0xf4, 0xc1]);
     // A mask of fewer bits is needed, the one of `mul_epu32` next to it is not.
     let code = compile("v128", "", &format!("  m = vconst {MASK}\n  n = vconst 0xffff, 0xffff\n  x = vband.i64x2 a, n\n  y = vband.i64x2 b, m\n  r = vimul.i64x2 x, y"));
-    let at = code.iter().position(|&b| b == RET).unwrap();
-    // movups xmm, [rip + pool]; pand xmm0, xmm; pmuludq xmm0, xmm1
-    assert_eq!(code[7..at], [0x66, 0x0f, 0xdb, 0xc7, 0x66, 0x0f, 0xf4, 0xc1], "{code:02x?}");
+    // movups xmm, [rip + constant]; pand xmm0, xmm; pmuludq xmm0, xmm1
+    assert_eq!(body(&code, 15)[7..], [0x66, 0x0f, 0xdb, 0xc7, 0x66, 0x0f, 0xf4, 0xc1]);
 }
 
 #[test]

@@ -6,6 +6,8 @@
 //! whose every byte is known: a store that moved past an access it may
 //! not pass shows in the buffer or in the result.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -80,7 +82,7 @@ fn run(name: &str, funcs: &[(&CompiledFunction, Run)]) {
     let mut main = String::from("int main(void) {\n int bad = 0;\n");
     for (i, (f, run)) in funcs.iter().enumerate() {
         let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
-        let bytes: Vec<_> = f.code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f).iter().map(|b| b.to_string()).collect();
         writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
         writeln!(c, "uint64_t f{i}(uint64_t, uint64_t);").unwrap();
         match run {

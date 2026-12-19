@@ -8,6 +8,8 @@
 //! (under Rosetta on an Apple host) where that is possible, against what
 //! they compute.
 
+mod common;
+
 use std::borrow::Borrow;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -57,7 +59,7 @@ fn run(name: &str, funcs: &[(impl Borrow<CompiledFunction>, Run)]) {
     let mut main = String::from("int main(void) {\n int bad = 0;\n");
     for (i, (f, run)) in funcs.iter().enumerate() {
         let sym = if cfg!(target_os = "macos") { format!("_f{i}") } else { format!("f{i}") };
-        let bytes: Vec<_> = f.borrow().code.iter().map(|b| b.to_string()).collect();
+        let bytes: Vec<_> = common::image(f.borrow()).iter().map(|b| b.to_string()).collect();
         writeln!(asm, ".globl {sym}\n.p2align 4\n{sym}: .byte {}", bytes.join(",")).unwrap();
         writeln!(c, "uint64_t f{i}(uint64_t, uint64_t);").unwrap();
         match run {

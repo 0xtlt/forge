@@ -56,6 +56,18 @@ fn err<T>(m: impl Into<String>) -> Result<T, ObjectError> {
     Err(ObjectError(m.into()))
 }
 
+/// The prefix of the COMDAT name MSVC and LLVM give a literal of `size`
+/// bytes; its value in hexadecimal follows.
+fn literal_name_prefix(size: u64) -> Option<&'static str> {
+    Some(match size {
+        4 | 8 => "__real",
+        16 => "__xmm",
+        32 => "__ymm",
+        64 => "__zmm",
+        _ => return None,
+    })
+}
+
 /// Compute sets of atoms that the linker must retain or discard together.
 /// A private atom with just one referring atom lives exactly as long as
 /// that referrer. Collapsing these pairs exposes more pairs further down
@@ -176,7 +188,8 @@ fn build<'a>(
     // Count canonical definitions. A frameless leaf has no unwind sections, and a
     // folded alias adds a symbol to its representative's existing section.
     let defined_datas = decls.datas.iter().enumerate().filter(|(i, d)| d.linkage != Linkage::Import && dcanon[*i] as usize == *i).count();
-    let mut max_sections = defined_datas + 16;
+    let constants = crate::constants::collect(funcs, &fcanon);
+    let mut max_sections = defined_datas + constants.entries.len() + 16;
     // MSVC debug info is CodeView; GNU targets have none here yet.
     let msvc = triple.is_msvc();
     let codeview = decls.debug.is_some() && msvc;
@@ -442,6 +455,62 @@ fn build<'a>(
             obj.add_symbol_data(sym, sec, &d.bytes, align)
         };
         data_place[i] = Some((sec, off));
+    }
+
+    // The constants of the code, each in a COMDAT of its own so that an
+    // unused one is dropped. On MSVC a literal has the name and selection
+    // LLVM and MSVC give it, and the linker keeps one copy of the program's.
+    let mut constant_at: Vec<(SymbolId, i64)> = Vec::with_capacity(constants.entries.len());
+    for (n, c) in constants.entries.iter().enumerate() {
+        let align = c.literal_size().unwrap_or(u64::from(c.align));
+        if !own_section(Linkage::Local) {
+            let std = StandardSection::ReadOnlyData;
+            let sec = if msvc {
+                *shared_data.entry(std).or_insert_with(|| obj.add_subsection(std, &[]))
+            } else {
+                obj.section_id(std)
+            };
+            let off = obj.append_section_data(sec, c.bytes, align);
+            constant_at.push((obj.section_symbol(sec), off as i64));
+            continue;
+        }
+        let shared = if msvc { c.literal_size().and_then(literal_name_prefix) } else { None };
+        let (name, scope, linkage) = match shared {
+            Some(prefix) => {
+                let digits: String = c.bytes.iter().rev().map(|b| format!("{b:02x}")).collect();
+                (format!("{prefix}@{digits}"), SymbolScope::Linkage, Linkage::Weak)
+            }
+            None => (format!(".LC{n:x}"), SymbolScope::Compilation, Linkage::Local),
+        };
+        let sec = obj.add_section(Vec::new(), b".rdata".to_vec(), SectionKind::ReadOnlyData);
+        obj.section_symbol(sec);
+        let sym = obj.add_symbol(Symbol {
+            name: name.into_bytes(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        comdat(&mut obj, linkage, sym, vec![sec]);
+        obj.add_symbol_data(sym, sec, c.bytes, align);
+        constant_at.push((sym, 0));
+    }
+    for &(k, at, n) in &constants.refs {
+        let (sec, base) = placements[k];
+        let (symbol, off) = constant_at[n];
+        obj.add_relocation(
+            sec,
+            Relocation {
+                offset: base + u64::from(at),
+                symbol,
+                addend: off - 4,
+                flags: RelocationFlags::Coff { typ: pe::IMAGE_REL_AMD64_REL32 },
+            },
+        )
+        .map_err(|e| ObjectError(e.to_string()))?;
     }
 
     // Data symbol aliases (e.g. externally implementable statics).

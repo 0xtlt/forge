@@ -75,11 +75,7 @@ fn objdump() -> Option<PathBuf> {
         .find(|p| runs(p))
 }
 
-/// The instructions of `cf`, up to its literal pool, or `None` without
-/// `clang` or `llvm-objdump`.
-///
-/// The pool follows the code; it starts at the lowest address an
-/// instruction reads RIP-relative, so the lines from there on are data.
+/// The instructions of `cf`, or `None` without `clang` or `llvm-objdump`.
 fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
     let objdump = objdump()?;
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -105,25 +101,14 @@ fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
     assert!(out.status.success(), "llvm-objdump failed: {}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
     let mut lines = Vec::new();
-    let mut pool = u64::MAX;
     for line in text.lines() {
         let Some((addr, rest)) = line.split_once(':') else { continue };
         let Ok(addr) = u64::from_str_radix(addr.trim(), 16) else { continue };
         let (raw, inst) = rest.split_once('\t').unwrap_or((rest, ""));
         let bytes: Vec<u8> = raw.split_whitespace().map_while(|b| u8::from_str_radix(b, 16).ok()).collect();
         let inst = inst.split('#').next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
-        // `[rip + 0x16]`: the target is the end of the instruction plus that.
-        if let Some((_, d)) = inst.split_once("[rip ") {
-            let (sign, d) = d.split_at(1);
-            let disp = d.trim().strip_prefix("0x").and_then(|d| i64::from_str_radix(d.split(']').next()?, 16).ok());
-            if let Some(disp) = disp {
-                let end = (addr + bytes.len() as u64) as i64;
-                pool = pool.min((if sign == "-" { end - disp } else { end + disp }) as u64);
-            }
-        }
         lines.push(Line { addr, bytes, text: inst });
     }
-    lines.retain(|l| l.addr < pool);
     Some(lines)
 }
 
@@ -453,9 +438,9 @@ fn v512_constants() {
     for triple in [SYSV, WIN64] {
         let cf = ok(triple, &full);
         let literal: Vec<u8> = (0..64).collect();
-        let at = cf.code.windows(64).position(|w| w == literal.as_slice()).expect("the 64-byte literal is in the pool");
-        assert_eq!(at % 64, 0, "{triple}: the literal is 64-byte aligned in the function");
-        assert!(cf.align >= 64, "{triple}: the function is 64-byte aligned for its literal");
+        let [c] = &cf.constants[..] else { panic!("{triple}: {:?}", cf.constants) };
+        assert_eq!((&c.bytes, c.align, c.refs.len()), (&literal, 64, 1), "{triple}");
+        assert!(cf.align < 64, "{triple}: the literal does not align the function");
         expect("literal", &cf, &[("vmovdqu64", "zmmword ptr [rip")]);
     }
 }

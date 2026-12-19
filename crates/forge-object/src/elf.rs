@@ -11,6 +11,9 @@
 //!   `object` crate leaves relocation sections out of groups, which GNU ld
 //!   rejects): the linker binds every reference to one copy and garbage
 //!   collection drops the sections of the others.
+//! * The constants x86-64 code reads are in `.rodata.cst4` to
+//!   `.rodata.cst64`, mergeable by the linker, or in `.rodata.<name>` (see
+//!   `constants.rs`).
 //! * Symbols carry no prefix. `Import` declarations only become undefined
 //!   symbols when a relocation refers to them (`symbols.rs`).
 //! * Unwind information is `.eh_frame` (see [`eh_frame`]). Functions with
@@ -405,6 +408,61 @@ fn build<'a>(
         }
     }
 
+    // The constants of the code. A relocation to a mergeable section must
+    // name a symbol in it: a linker finds the merged entry from the symbol's
+    // value, and from the addend, which here includes the -4 of the
+    // displacement, for a section symbol. Linkers leave `.L` symbols of
+    // mergeable sections out of the linked symbol table.
+    let constants = crate::constants::collect(funcs, &fcanon);
+    let mut merge_sec: [Option<SectionId>; 7] = [None; 7];
+    let mut constant_at: Vec<(SymbolId, i64)> = Vec::with_capacity(constants.entries.len());
+    for (n, c) in constants.entries.iter().enumerate() {
+        let at = if let Some(size) = c.literal_size() {
+            let sec = *merge_sec[size.trailing_zeros() as usize].get_or_insert_with(|| {
+                let sec = obj.add_section(Vec::new(), format!(".rodata.cst{size}").into_bytes(), SectionKind::ReadOnlyData);
+                // `set_merge_entsize` adds the entry size.
+                obj.section_mut(sec).flags = object::SectionFlags::Elf { sh_flags: u64::from(elf::SHF_ALLOC | elf::SHF_MERGE) };
+                sec
+            });
+            let value = obj.append_section_data(sec, c.bytes, size);
+            let sym = obj.add_symbol(Symbol {
+                name: format!(".LCPI{n}").into_bytes(),
+                value,
+                size: 0,
+                kind: SymbolKind::Label,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(sec),
+                flags: SymbolFlags::None,
+            });
+            (sym, 0)
+        } else {
+            let sec = if split {
+                let owner = &decls.func(funcs[c.owner].0).name;
+                obj.add_subsection(StandardSection::ReadOnlyData, &unique(crate::parse_symbol_name(owner).0.as_bytes()))
+            } else {
+                obj.section_id(StandardSection::ReadOnlyData)
+            };
+            let off = obj.append_section_data(sec, c.bytes, u64::from(c.align));
+            (obj.section_symbol(sec), off as i64)
+        };
+        all_syms.insert(at.0);
+        constant_at.push(at);
+    }
+    for &(k, at, n) in &constants.refs {
+        let (symbol, off) = constant_at[n];
+        obj.add_relocation(
+            func_sec[k],
+            Relocation {
+                offset: func_off[k] + u64::from(at),
+                symbol,
+                addend: off - 4,
+                flags: RelocationFlags::Elf { r_type: elf::R_X86_64_PC32 },
+            },
+        )
+        .map_err(|e| ObjectError(e.to_string()))?;
+    }
+
     // Symbols whose address is observed by non-call code relocations or
     // data relocations (for `.llvm_addrsig`, consumed by `lld --icf=safe`).
     let mut addrsig_syms: rustc_hash::FxHashSet<SymbolId> = Default::default();
@@ -761,6 +819,7 @@ impl<'a, W: std::io::Write> ElfAddrsigStream<'a, W> {
         }
         let symtab_link = u32::try_from(symtab_idx).map_err(|_| ObjectError("ELF64 symtab section index overflow".into()))?;
         let mut shdrs = self.shdrs;
+        set_merge_entsize(&mut shdrs);
         let hdr = addrsig_idx * SHDR_SIZE;
         if self.payload.is_empty() {
             shdrs[hdr + 40..hdr + 44].copy_from_slice(&symtab_link.to_le_bytes());
@@ -864,6 +923,18 @@ impl<W: std::io::Write> WritableBuffer for ElfAddrsigStream<'_, W> {
     }
 }
 
+/// Sets the entry size of the `SHF_MERGE` sections in the ELF64 section
+/// header table `shdrs`, which `object::write` leaves at 0 (it has no field
+/// for it): the writer gives each one its entry size as alignment.
+fn set_merge_entsize(shdrs: &mut [u8]) {
+    for hdr in shdrs.as_chunks_mut::<64>().0 {
+        let sh_flags = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if sh_flags & u64::from(elf::SHF_MERGE) != 0 && hdr[56..64] == [0; 8] {
+            hdr.copy_within(48..56, 56);
+        }
+    }
+}
+
 /// Populates `.llvm_addrsig` with ULEB128-encoded 1-based `.symtab` indices
 /// for every symbol in `wanted` and sets its `sh_link` to the `.symtab`
 /// section index. Preserves all ELF64 invariants including `SHN_XINDEX`
@@ -909,6 +980,7 @@ fn populate_addrsig(
         return Err(ObjectError("ELF64 section header table out of bounds".into()));
     }
 
+    set_merge_entsize(&mut bytes[e_shoff..shdrs_end]);
     let mut symtab_idx: Option<usize> = None;
     let mut addrsig_idx: Option<usize> = None;
     for idx in 0..shnum {

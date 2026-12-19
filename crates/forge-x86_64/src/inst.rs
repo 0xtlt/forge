@@ -969,7 +969,7 @@ pub enum MInst {
     /// extended, and dead afterwards (the instruction overwrites it).
     JumpTable { idx: Reg, tmp: Reg, start: u32, len: u32 },
     /// rd = element `idx` (zero extended, in range) of a constant array
-    /// after the code: `op`-sized elements of `table_values`.
+    /// in read-only data: `op`-sized elements of `table_values`.
     LoadTable { op: LoadOp, rd: Reg, idx: Reg, start: u32, len: u32 },
     /// `after_noreturn`: the instruction before it is a call that never
     /// returns; no code is emitted when that call is what precedes it.

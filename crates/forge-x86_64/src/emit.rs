@@ -32,7 +32,7 @@
 //! register), so a cycle in progress is never disturbed.
 //! Edits never change the condition flags.
 
-use forge_codegen::{Literal, append_literals, intern_literal, intern_literal256, intern_literal512};
+use forge_codegen::{Constant, Literal, intern_literal, intern_literal256, intern_literal512};
 use forge_codegen::regalloc::{
     INST_IS_MOVE as INST_IS_MOVE_FLAG, INST_REUSE_COMMUTES as INST_REUSE_COMMUTES_FLAG, INST_REUSE_HINT as INST_REUSE_HINT_FLAG, INST_UNWINDS as INST_UNWINDS_FLAG, NO_CLOBBER as NO_CLOBBER_ID,
 };
@@ -143,8 +143,11 @@ pub struct EmitCtx {
     entry_tests: Vec<u32>,
     live_blocks: Vec<usize>,
     pool: Vec<Literal>,
+    /// (offset of a rel32 in the code, its literal's index in `pool`).
     pool_fix: Vec<(u32, u32)>,
-    value_tables: ValueTables,
+    /// The arrays of the function's `MInst::LoadTable`s, each distinct one
+    /// once.
+    value_tables: Vec<Constant>,
     /// Deferred jump tables `(lea_disp_off, jt_start, jt_len)` resolved
     /// after relaxation, either locally or by the ELF writer.
     jt_tables: Vec<(u32, u32, u32)>,
@@ -210,56 +213,15 @@ pub struct EhOut {
 /// `EhOut::block_off` of a block without code.
 pub const NO_BLOCK: u32 = NONE;
 
-/// Constant arrays after the code, each distinct one once.
-#[derive(Default)]
-struct ValueTables {
-    bytes: Vec<u8>,
-    /// Where each array lies in `bytes`.
-    arrays: Vec<(u32, u32)>,
-    /// (offset of a rel32 in the code, its array's offset in `bytes`).
-    fixups: Vec<(u32, u32)>,
-}
-
-impl ValueTables {
-    const ALIGN: usize = 8;
-
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.arrays.clear();
-        self.fixups.clear();
-    }
-
-    fn push(&mut self, at: u32, values: &[u64], width: usize) {
-        let start = self.bytes.len().next_multiple_of(width);
-        let end = self.bytes.len();
-        self.bytes.resize(start, 0);
-        for v in values {
-            self.bytes.extend_from_slice(&v.to_le_bytes()[..width]);
-        }
-        let (old, new) = self.bytes.split_at(start);
-        let same = self.arrays.iter().find(|&&(o, n)| (o as usize).is_multiple_of(width) && &old[o as usize..(o + n) as usize] == new);
-        let offset = if let Some(&(o, _)) = same {
-            self.bytes.truncate(end);
-            o
-        } else {
-            self.arrays.push((start as u32, (self.bytes.len() - start) as u32));
-            start as u32
-        };
-        self.fixups.push((at, offset));
-    }
-
-    fn append(&self, code: &mut Vec<u8>) {
-        if self.fixups.is_empty() {
-            return;
-        }
-        let base = code.len().next_multiple_of(Self::ALIGN);
-        code.resize(base, 0xCC);
-        code.extend_from_slice(&self.bytes);
-        for &(at, offset) in &self.fixups {
-            let at = at as usize;
-            let v = (base + offset as usize) as i64 - (at as i64 + 4);
-            code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
-        }
+/// Records the array that the `lea` displacement at `at` names: `values` at
+/// `width` bytes each, shared with an equal array of the function.
+fn push_value_table(tables: &mut Vec<Constant>, at: u32, values: &[u64], width: u32) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(width as usize)).collect();
+    if let Some(t) = tables.iter_mut().find(|t| t.bytes == bytes) {
+        t.align = t.align.max(width);
+        t.refs.push(at);
+    } else {
+        tables.push(Constant { bytes, align: width, refs: vec![at] });
     }
 }
 
@@ -404,7 +366,7 @@ struct Emitter<'a> {
     consts512: &'a [[u64; 8]],
     /// The words of each `MInst::VexAluPool256` literal.
     consts256: &'a [[u64; 4]],
-    value_tables: &'a mut ValueTables,
+    value_tables: &'a mut Vec<Constant>,
     jt_tables: &'a mut Vec<(u32, u32, u32)>,
     code: &'a mut Vec<u8>,
     fixups: &'a mut Vec<Fixup>,
@@ -665,7 +627,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     };
     // Also at least the alignment of every `asm!` block (`place_aligned_asm`).
     // Size-optimized (-Os/-Oz) functions default to 1-byte alignment (matching
-    // LLVM), keeping only the alignment required by inline data/tables, inline
+    // LLVM), keeping only the alignment required by inline jump tables, inline
     // assembly, or explicit function alignment. Link-isolated cold functions
     // without `opt_size` keep a 4-byte floor.
     let base_align = if lc.opt_size {
@@ -676,24 +638,14 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         16
     };
     let mut align = loop_align.max(base_align);
-    if !ec.pool.is_empty() {
-        align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0xCC));
-        for &(at, idx) in ec.pool_fix.iter() {
-            let at = at as usize;
-            let v = i64::from(ec.pool[idx as usize].offset) - (at as i64 + 4);
-            ec.code[at..at + 4].copy_from_slice(&(v as i32).to_le_bytes());
-        }
-    } else if !lc.skip_fetch_padding && ec.code.len() <= 64 && ec.value_tables.fixups.is_empty() && ec.jt_tables.is_empty() && loop_align <= 64 {
+    if !lc.skip_fetch_padding && ec.code.len() <= 64 && ec.jt_tables.is_empty() && loop_align <= 64 {
         // Align small functions to the next power of two of their size (4
         // to 64 bytes) so they never straddle a 16B/32B fetch block or a
         // 64B cache and op-cache line: a hot small function (a recursive
         // one, a callee in a loop) then fetches from one line.
         align = (ec.code.len() as u32).next_power_of_two().clamp(4, 64).max(loop_align);
     }
-    if !ec.value_tables.fixups.is_empty() {
-        align = align.max(ValueTables::ALIGN as u32);
-    }
-    ec.value_tables.append(&mut ec.code);
+    let constants = take_constants(ec);
     let mut jump_tables = Vec::new();
     if !ec.jt_tables.is_empty() {
         for &(lea_at, start, len) in &ec.jt_tables {
@@ -727,8 +679,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     {
         align = align.max(decls.func(fid).align);
     }
-    // Landing pads: the call-site table (the pool after the code is never
-    // a return address; the table covers it all the same).
+    // Landing pads: the call-site table (a jump table after the code is
+    // never a return address; the call-site table covers it all the same).
     let mut lsda = Vec::new();
     if ec.eh.is_some() {
         // The funclet assembly turns these into the C++ EH tables.
@@ -819,7 +771,22 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         debug_frame_base,
         debug_slots,
         jump_tables,
+        constants,
     })
+}
+
+/// The constants the emitted code refers to, as the object writer takes them.
+fn take_constants(ec: &mut EmitCtx) -> Vec<Constant> {
+    let mut out: Vec<Constant> = ec
+        .pool
+        .iter()
+        .map(|lit| Constant { bytes: lit.to_bytes()[..lit.size as usize].to_vec(), align: lit.size, refs: Vec::new() })
+        .collect();
+    for &(at, idx) in &ec.pool_fix {
+        out[idx as usize].refs.push(at);
+    }
+    out.append(&mut ec.value_tables);
+    out
 }
 
 type EmittedCallSites = Vec<(u32, u32, u32, bool)>;
@@ -958,15 +925,9 @@ fn emit_relaxed(
     if ec.short_tables {
         let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
         // Bound the last table's base, not its end: entries point back
-        // into the code. Include literal data and inter-table padding in
-        // the same order as final emission.
+        // into the code. Include inter-table padding in the same order as
+        // final emission.
         let mut bound = ec.code.len() + 31 * headers;
-        if let Some(align) = ec.pool.iter().map(|lit| lit.size).max() {
-            bound = bound.next_multiple_of(align as usize) + ec.pool.iter().map(|lit| lit.size as usize).sum::<usize>();
-        }
-        if !ec.value_tables.fixups.is_empty() {
-            bound = bound.next_multiple_of(ValueTables::ALIGN) + ec.value_tables.bytes.len();
-        }
         let too_far = ec.jt_tables.iter().any(|&(_, _, len)| {
             let base = bound.next_multiple_of(4);
             bound = base + 2 * len as usize;
@@ -1367,8 +1328,8 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for f in ec.pool_fix.iter_mut() {
         map(&mut f.0);
     }
-    for f in ec.value_tables.fixups.iter_mut() {
-        map(&mut f.0);
+    for at in ec.value_tables.iter_mut().flat_map(|t| &mut t.refs) {
+        map(at);
     }
     for jt in ec.jt_tables.iter_mut() {
         map(&mut jt.0);
@@ -1489,8 +1450,8 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     for f in ec.pool_fix.iter_mut() {
         map(&mut f.0);
     }
-    for f in ec.value_tables.fixups.iter_mut() {
-        map(&mut f.0);
+    for at in ec.value_tables.iter_mut().flat_map(|t| &mut t.refs) {
+        map(at);
     }
     for jt in ec.jt_tables.iter_mut() {
         map(&mut jt.0);
@@ -1849,8 +1810,8 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     for f in ec.pool_fix.iter_mut() {
         map(&mut f.0);
     }
-    for f in ec.value_tables.fixups.iter_mut() {
-        map(&mut f.0);
+    for at in ec.value_tables.iter_mut().flat_map(|t| &mut t.refs) {
+        map(at);
     }
     for jt in ec.jt_tables.iter_mut() {
         map(&mut jt.0);
@@ -7371,7 +7332,7 @@ impl Emitter<'_> {
                     self.sse_pool3(op, h(rd), h(rn), lo, 16);
                 } else {
                     // The legacy encoding faults on an unaligned operand: a
-                    // 16-byte literal is 16-byte aligned (`append_literals`).
+                    // 16-byte literal is 16-byte aligned (`Constant::align`).
                     self.two_addr_x(h(rd), h(rn), false, |me, d| me.sse_pool(op, d, lo, 16));
                 }
             }
@@ -8004,7 +7965,7 @@ impl Emitter<'_> {
                 let at = enc::rm(self.code, 0, true, 0x8D, base, Mem::rip(), false);
                 let values = &self.table_values[start as usize..(start + len) as usize];
                 let width = op.bytes();
-                self.value_tables.push(at as u32, values, width as usize);
+                push_value_table(self.value_tables, at as u32, values, width);
                 self.load_reg(op, d, Mem { base, index: i, shift: width.trailing_zeros() as u8, disp: 0 });
             }
             MInst::Trap { after_noreturn, .. } => {
@@ -8610,7 +8571,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         short_tables: false,
         consts512: &[],
         consts256: &[],
-        value_tables: &mut ValueTables::default(),
+        value_tables: &mut Vec::new(),
         jt_tables: &mut Vec::new(),
         code: &mut code,
         fixups: &mut fixups,
@@ -10501,12 +10462,15 @@ block2(res: v128):
         let cf_explicit = compile(linux, explicit_align, false, None);
         assert_eq!(cf_explicit.align, 16, "-Oz function with explicit align 16 must preserve align 16");
 
-        // 4. Literal pool alignment is preserved under -Oz (8-byte f64 constant).
+        // 4. A literal is outside the code: it keeps its own alignment, and
+        // the function the 1 byte of -Oz.
         let literal_pool = "func @fp(f64) -> f64 export {\n  opt_size z\nblock0(x: f64):\n  c = fconst.f64 0x400921fb54442d18\n  r = fadd x, c\n  return r\n}\n";
         let cf_pool = compile(linux, literal_pool, false, None);
-        assert_eq!(cf_pool.align, 8, "-Oz function with f64 literal pool must preserve 8-byte alignment");
+        assert_eq!(cf_pool.align, 1, "a literal does not align the function that reads it");
+        let [pi] = &cf_pool.constants[..] else { panic!("{:?}", cf_pool.constants) };
+        assert_eq!((&pi.bytes[..], pi.align, pi.refs.len()), (&0x400921fb54442d18u64.to_le_bytes()[..], 8, 1));
 
-        // 5. Switch value table alignment (8 bytes) is preserved under -Oz.
+        // 5. So does a switch value table (8 bytes).
         let mut vt_cases = Vec::new();
         let mut vt_arms = String::new();
         for i in 0..8u64 {
@@ -10519,7 +10483,9 @@ block2(res: v128):
             vt_cases.join(", ")
         );
         let cf_vt = compile(linux, &value_table_ir, false, None);
-        assert_eq!(cf_vt.align, ValueTables::ALIGN as u32, "-Oz function with switch value table must preserve 8-byte alignment");
+        assert_eq!(cf_vt.align, 1, "a value table does not align the function that reads it");
+        let [table] = &cf_vt.constants[..] else { panic!("{:?}", cf_vt.constants) };
+        assert_eq!((table.bytes.len(), table.align, table.refs.len()), (8 * 8, 8, 1));
 
         // 6. Inline jump table alignment (4 bytes) is preserved under -Oz;
         // out-of-line relocatable jump tables keep 1-byte function alignment.
