@@ -23,7 +23,7 @@ pub(super) fn esize(shape: VecShape) -> u8 {
 /// The pairwise instruction for a lane-wise `op` of `shape`: `addp` for any
 /// integer lanes, `umaxp`/`uminp`/`smaxp`/`sminp` for lanes of up to 32
 /// bits, `faddp` (whose first operand of each pair is the even lane).
-fn pairwise_op(op: BinaryOp, shape: VecShape) -> Option<VecOp3> {
+pub(super) fn pairwise_op(op: BinaryOp, shape: VecShape) -> Option<VecOp3> {
     let narrow = !shape.is_float() && shape.lane_bits() <= 32;
     Some(match op {
         BinaryOp::Iadd if !shape.is_float() => VecOp3::Addp,

@@ -100,6 +100,31 @@ fn full_pipeline_selects_ld3_for_fully_used_f32x3_on_aarch64() {
 }
 
 #[test]
+fn full_pipeline_combines_fully_used_f32x4_products_pairwise_on_aarch64() {
+    // Four fields: the rows stay plain loads; uzp1/uzp2, two fmul and one
+    // faddp per four records replace the eight-shuffle transpose, and no
+    // LD4 is used for arithmetic at O2/O3.
+    let map4 = MAP3_SRC.replace("iconst.i64 12", "iconst.i64 16").replace(
+        "  r = fadd a, f2",
+        "  f3 = load.f32 notrap aligned p+12\n  b = fmul f2, f3\n  r = fadd a, b",
+    );
+    for (target, platform) in [
+        ("aarch64-unknown-linux-gnu", Platform::Linux),
+        ("aarch64-apple-darwin", Platform::Darwin),
+        ("aarch64-pc-windows-msvc", Platform::Windows),
+    ] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let insts = lower_optimized(&map4, target, platform, level);
+            let op = |op| insts.iter().filter(|i| matches!(i, MInst::VecRRR { op: o, .. } if *o == op)).count();
+            use forge_aarch64::inst::VecOp3::*;
+            assert!(!insts.iter().any(|i| matches!(i, MInst::VecLdSt { .. })), "{target} {level:?}: {insts:?}");
+            assert_eq!((op(Zip1), op(Zip2), op(Tbl)), (0, 0, 0), "{target} {level:?}: {insts:?}");
+            assert!(op(Faddp) >= 1 && op(Uzp1) == 2 * op(Faddp) && op(Uzp2) == 2 * op(Faddp), "{target} {level:?}: {insts:?}");
+        }
+    }
+}
+
+#[test]
 fn other_record_shapes_keep_their_shuffles() {
     let one = MAP3_SRC.replace("fmul f0, f1", "fmul f0, f0").replace("fadd a, f2", "fadd a, f0");
     let four = MAP3_SRC.replace("iconst.i64 12", "iconst.i64 16");
