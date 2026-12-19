@@ -5550,3 +5550,63 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn x86_fractional_power_of_two_remainder_vectorizes() {
+    use object::{Object, ObjectSymbol};
+    let Some(plugin) = plugin() else { return };
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return;
+    }
+
+    let dir = scratch("fractional-power-of-two-remainder");
+    let src = dir.join("phase.rs");
+    let obj = dir.join("phase.o");
+    for (feat, ty, rhs, want_libcall) in [
+        ("+avx2", "f32", "0.25", false),
+        ("+avx2", "f64", "-0.000030517578125", false),
+        ("-avx2", "f32", "0.25", true),
+        ("+avx2", "f32", "0.3", true),
+        ("+avx2", "f32", "0.0000152587890625", true),
+        ("+avx2", "f32", "divisor", true),
+    ] {
+        std::fs::write(
+            &src,
+            format!(
+                r#"#![no_std]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase(src: *const {ty}, dst: *mut {ty}, n: usize, _divisor: {ty}) {{
+    for i in 0..n {{
+        unsafe {{ dst.add(i).write(src.add(i).read() % {}); }}
+    }}
+}}
+"#,
+                if rhs == "divisor" { "_divisor" } else { rhs }
+            ),
+        )
+        .unwrap();
+        let output = rustc()
+            .args(["--edition=2024", "--crate-type=lib", "--emit=obj", "-Copt-level=3", "-Cpanic=abort"])
+            .arg(format!("-Ctarget-feature={feat}"))
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let has_libcall = file.symbols().any(|s| s.is_undefined() && s.name().is_ok_and(|n| matches!(n, "fmodf" | "fmod")));
+        assert_eq!(has_libcall, want_libcall, "{feat}, {ty} % {rhs}");
+        if !want_libcall && let Some(objdump) = find_llvm_objdump() {
+            let output = Command::new(objdump).arg("-d").arg(&obj).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let op = if ty == "f32" { "vroundps" } else { "vroundpd" };
+            assert!(listing.contains(op), "expected {op} for {ty} % {rhs}:\n{listing}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
