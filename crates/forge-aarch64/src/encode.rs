@@ -914,6 +914,12 @@ pub fn enc_fmul_elem(size: u8, rd: u32, rn: u32, rm: u32, lane: u8, scalar: bool
     base | ((d as u32) << 22) | hl | (rm << 16) | (rn << 5) | rd
 }
 
+/// mul vd.4s, vn.4s, vm.s[lane]
+pub fn enc_mul_elem_s(rd: u32, rn: u32, rm: u32, lane: u8) -> u32 {
+    debug_assert!(lane < 4);
+    0x4F80_8000 | ((lane as u32 & 1) << 21) | ((lane as u32 & 2) << 10) | (rm << 16) | (rn << 5) | rd
+}
+
 /// dup vd.T, vn.T[lane] (`scalar`: dup b/h/s/d, vn.T[lane])
 pub fn enc_dup_elem(size: u8, rd: u32, rn: u32, lane: u8, scalar: bool) -> u32 {
     let base = if scalar { 0x5E00_0400 } else { 0x4E00_0400 };
@@ -1030,6 +1036,14 @@ pub fn enc_vec_modimm(rd: u32, op: u8, cmode: u8, imm8: u8) -> u32 {
 #[cfg(test)]
 mod half_tests {
     use super::*;
+    #[test]
+    fn i32_multiply_by_element_encodings() {
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 0), 0x4f82_8020);
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 1), 0x4fa2_8020);
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 2), 0x4f82_8820);
+        assert_eq!(enc_mul_elem_s(0, 1, 2, 3), 0x4fa2_8820);
+    }
+
     #[test]
     fn scalar_half_encodings() {
         assert_eq!(enc_fpu_rrr(FpuOp2::Add, FSize::H, 0, 1, 2), 0x1ee22820);

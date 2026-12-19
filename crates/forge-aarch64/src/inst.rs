@@ -813,6 +813,8 @@ pub enum MInst {
     VecDupElem { size: u8, rd: Reg, rn: Reg, lane: u8, scalar: bool },
     /// fmul vd.T, vn.T, vm.T[lane] (`scalar`: fmul s/d, s/d, vm.s/d[lane])
     VecFmulElem { size: u8, rd: Reg, rn: Reg, rm: Reg, lane: u8, scalar: bool },
+    /// mul vd.4s, vn.4s, vm.s[lane]
+    VecMulElem { rd: Reg, rn: Reg, rm: Reg, lane: u8 },
     /// umov wd/xd, vn.T[lane] (zero-extends)
     VecUmov { size: u8, rd: Reg, rn: Reg, lane: u8 },
     /// rd = rn with lane `lane` = GPR rm (`mov rd, rn` first if they differ).
@@ -992,7 +994,7 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use)
             }
-            MInst::VecRRR { rd, rn, rm, .. } | MInst::VecExt { rd, rn, rm, .. } | MInst::VecFmulElem { rd, rn, rm, .. } => {
+            MInst::VecRRR { rd, rn, rm, .. } | MInst::VecExt { rd, rn, rm, .. } | MInst::VecFmulElem { rd, rn, rm, .. } | MInst::VecMulElem { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -1234,6 +1236,7 @@ impl MInst {
             MInst::VecRRR { rd, rn, rm, .. }
             | MInst::VecExt { rd, rn, rm, .. }
             | MInst::VecFmulElem { rd, rn, rm, .. }
+            | MInst::VecMulElem { rd, rn, rm, .. }
             | MInst::VecInsGpr { rd, rn, rm, .. }
             | MInst::VecInsElem { rd, rn, rm, .. }
             | MInst::BfmInsert { rd, base: rn, src: rm, .. } => {
