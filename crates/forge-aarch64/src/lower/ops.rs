@@ -2328,8 +2328,16 @@ impl<'a> Lower<'a> {
             {
                 self.fuse(d);
                 let rn = self.logic_operand(op, x, ty);
-                let rm = self.reg(arg);
-                self.emit(MInst::AluRRR { op: nop, sz, rd, rn, rm });
+                // BIC/ORN/EON can both shift and invert their second operand.
+                let shifted = self.shifted_operand(arg, d, ty).or_else(|| {
+                    self.rotated_operand(arg, d, ty).map(|(rm, amt)| (rm, ShiftOp::Ror, amt))
+                });
+                if let Some((rm, shift, amt)) = shifted {
+                    self.emit(MInst::AluRRRShift { op: nop, sz, rd, rn, rm, shift, amt });
+                } else {
+                    let rm = self.reg(arg);
+                    self.emit(MInst::AluRRR { op: nop, sz, rd, rn, rm });
+                }
                 return;
             }
         }
