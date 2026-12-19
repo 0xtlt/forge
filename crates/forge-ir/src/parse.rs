@@ -1032,6 +1032,9 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
             if p.eat_ident("cold") {
                 f.blocks[b.index()].cold = true;
             }
+            if p.eat_ident("aside") {
+                f.blocks[b.index()].aside = true;
+            }
             cur = Some(b);
             continue;
         }

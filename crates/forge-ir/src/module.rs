@@ -831,6 +831,10 @@ pub struct ModuleDecls {
     /// implications such as `aes -> neon` and `sm4 -> neon`).
     #[serde(skip)]
     pub aarch64: bool,
+    /// The backend sums bytes into 32-bit lanes in one instruction (AArch64
+    /// DotProd). Set from the target by the driver, off otherwise.
+    #[serde(skip)]
+    pub dot_product: bool,
     /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
     /// backend runs handler and cleanup code as separate funclets
     /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they

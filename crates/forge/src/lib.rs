@@ -364,6 +364,7 @@ fn compile_module_inner<T>(
     // `after_inline` hook see the module's size policy, while preserving
     // stricter per-crate settings imported by LTO.
     propagate_opt_size(&mut module, opts.inline_policy);
+    module.decls.dot_product = isa.dot_product();
     let started = phase_start();
     forge_opt::optimize_module_hooked_for_target(&mut module, opts.opt_level, after_inline, &opts.triple, opts.inline_policy);
     add_phase_time(&OPT_NANOS, started);
@@ -525,6 +526,7 @@ pub fn compile_module_deferred_with_marker(
     module.decls.x86_64 = opts.triple.starts_with("x86_64-");
     module.decls.aarch64 = opts.triple.starts_with("aarch64-") || opts.triple.starts_with("arm64-");
     module.decls.msvc_eh = opts.triple.ends_with("-windows-msvc");
+    module.decls.dot_product = isa.dot_product();
     propagate_opt_size(&mut module, opts.inline_policy);
     forge_opt::optimize_module_early_with_policy(&mut module, opts.opt_level, opts.inline_policy, &mut |m| marker = after_inline(m));
     add_phase_time(&OPT_NANOS, started);

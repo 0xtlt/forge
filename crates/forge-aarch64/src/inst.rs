@@ -481,6 +481,8 @@ pub enum VecOp3 {
     Add,
     Sub,
     Uqsub,
+    Uabd,
+    Sabd,
     Mul,
     And,
     Orr,

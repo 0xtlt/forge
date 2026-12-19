@@ -1665,7 +1665,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
 
     w.len(f.blocks.len());
     for b in &f.blocks {
-        w.bool(b.cold);
+        w.u8(b.cold as u8 | (b.aside as u8) << 1);
         w.len(b.params.len());
         for p in &b.params {
             w.varu32(p.0);
@@ -1855,7 +1855,10 @@ pub(crate) fn read_function(
 
     let (n_blocks, mut blocks) = r.vec(3)?;
     for _ in 0..n_blocks {
-        let cold = r.bool()?;
+        let flags = r.u8()?;
+        if flags > 3 {
+            return Err(invalid());
+        }
         let (np, initial) = r.collection_len::<Value>(1)?;
         let mut params = SmallVec::with_capacity(initial);
         for _ in 0..np {
@@ -1869,7 +1872,7 @@ pub(crate) fn read_function(
             binsts.push(Inst(id));
             prev = id.wrapping_add(1);
         }
-        blocks.push(BlockData { params, insts: binsts, cold });
+        blocks.push(BlockData { params, insts: binsts, cold: flags & 1 != 0, aside: flags & 2 != 0 });
     }
 
     let (n_layout, mut layout) = r.vec(1)?;
