@@ -798,6 +798,8 @@ pub enum MInst {
     /// Horizontal reduction; `rd` holds a scalar (Float class).
     VecReduce { op: VecRedOp, size: u8, rd: Reg, rn: Reg },
     VecShiftImm { op: VecShiftOp, size: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// `usra` / `ssra`: `rd = acc + (rn >> amt)`, with same-width lanes.
+    VecShiftAccum { signed: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, amt: u8 },
     /// ext vd.16b, vn.16b, vm.16b, #imm
     VecExt { rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// dup vd.T, wn/xn
@@ -1024,6 +1026,11 @@ impl MInst {
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::VecShiftAccum { rd, acc, rn, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use)
             }
             MInst::VecMull { rd, rn, rm, .. } => {
                 v(rd, Def);
@@ -1263,6 +1270,11 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::VecShiftAccum { rd, acc, rn, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use)
+            }
             MInst::VecMull { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
@@ -1423,6 +1435,7 @@ impl MInst {
                 | MInst::VecMla { .. }
                 | MInst::VecEorMul { .. }
                 | MInst::VecAccum { .. }
+                | MInst::VecShiftAccum { .. }
                 | MInst::VecDotMmla { .. }
         )
     }

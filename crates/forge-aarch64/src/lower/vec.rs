@@ -630,6 +630,47 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A single-use same-shape packed right shift by one uniform nonzero
+    /// masked constant count.
+    fn packed_shift_amount(&self, c: Value, shape: VecShape) -> Option<u8> {
+        let bits = self.vconst_bits(c)?;
+        let lane_bits = shape.lane_bits();
+        let mask = lane_bits - 1;
+        let amount = lane_of(bits, lane_bits, 0) as u32 & mask;
+        (amount != 0 && (0..shape.lanes()).all(|i| (lane_of(bits, lane_bits, i) as u32 & mask) == amount))
+            .then_some(amount as u8)
+    }
+
+    fn packed_shift_acc(&self, inst: Inst, shape: VecShape, a: Value, b: Value) -> Option<(Inst, Value, bool, u8)> {
+        if shape.is_float() {
+            return None;
+        }
+        for (acc, shifted) in [(a, b), (b, a)] {
+            let Some(d) = self.fusable(shifted, inst) else { continue };
+            let InstData::VBinary { op, shape: s, args: [_, count] } = *self.f.inst(d) else { continue };
+            let signed = match op {
+                BinaryOp::Ushr if s == shape => false,
+                BinaryOp::Sshr if s == shape => true,
+                _ => continue,
+            };
+            if let Some(amount) = self.packed_shift_amount(count, shape) {
+                return Some((d, acc, signed, amount));
+            }
+        }
+        None
+    }
+
+    fn lower_packed_shift_acc(&mut self, inst: Inst, shape: VecShape, a: Value, b: Value, rd: Reg) -> bool {
+        let Some((shift, acc, signed, amount)) = self.packed_shift_acc(inst, shape, a, b) else { return false };
+        let InstData::VBinary { args: [src, count], .. } = *self.f.inst(shift) else { unreachable!() };
+        self.fuse(shift);
+        self.consume(count);
+        let rn = self.reg(src);
+        let racc = self.reg(acc);
+        self.emit(MInst::VecShiftAccum { signed, size: esize(shape), rd, acc: racc, rn, amt: amount });
+        true
+    }
+
     /// `v`, an operand of the lane-wise multiply `user` of `shape` lanes, if
     /// every lane of it is a lane half as wide, zero-extended (`signed`:
     /// sign-extended): where a widening multiply reads those lanes.
@@ -922,6 +963,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if op == Iadd && size >= 1 && !shape.is_float() && self.lower_long_add(inst, shape, a, b, rd) {
+            return Ok(());
+        }
+        if op == Iadd && !shape.is_float() && self.lower_packed_shift_acc(inst, shape, a, b, rd) {
             return Ok(());
         }
         if op == Imul

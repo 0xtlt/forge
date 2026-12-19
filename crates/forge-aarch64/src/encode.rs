@@ -881,6 +881,13 @@ pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) ->
     0x4F00_0400 | (u << 29) | (immhb << 16) | (opc << 11) | (rn << 5) | rd
 }
 
+/// usra / ssra vd.T, vn.T, #amt: vd += vn >> amt.
+pub fn enc_vec_shift_acc(signed: bool, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
+    let esize = 8u32 << size;
+    let immhb = 2 * esize - amt as u32;
+    0x4F00_0400 | ((!signed as u32) << 29) | (immhb << 16) | (0b00010 << 11) | (rn << 5) | rd
+}
+
 /// ext vd.16b, vn.16b, vm.16b, #imm
 pub fn enc_vec_ext(rd: u32, rn: u32, rm: u32, imm: u8) -> u32 {
     0x6E00_0000 | (rm << 16) | ((imm as u32 & 15) << 11) | (rn << 5) | rd
