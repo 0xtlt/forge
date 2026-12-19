@@ -25,6 +25,7 @@ use crate::regs::*;
 
 mod crc;
 mod ops;
+mod strided;
 mod triple;
 mod vec;
 
@@ -2609,6 +2610,7 @@ impl<'a> Lower<'a> {
             }
         }
         let triple = triple::recognize(f, self.c, b);
+        let mut strided = strided::recognize(f, self.c, b);
         for (k, &inst) in insts.iter().enumerate().rev() {
             let is_term = k + 1 == insts.len();
             if !is_term {
@@ -2634,6 +2636,8 @@ impl<'a> Lower<'a> {
                 block_args = self.lower_terminator(inst)?;
             } else if let Some(t) = &triple && t.anchor == inst {
                 self.lower_vec_triple(t);
+            } else if strided.last().is_some_and(|p| p.anchor == inst) {
+                self.lower_strided_ld3(strided.pop().unwrap());
             } else {
                 self.lower_inst(inst)?;
             }

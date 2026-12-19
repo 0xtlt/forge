@@ -5012,6 +5012,31 @@ fn f32x3_length_vectorizes_and_refines() {
 }
 
 #[test]
+fn aarch64_f32x3_keeps_portable_deinterleave_ir_and_refines() {
+    // The AArch64 LD3 fast path lives in lowering, not in the optimizer: the
+    // portable three-load/nine-shuffle IR must stay and refine.
+    let src = Records::default().source();
+    let (orig, opt, changed) = run_loop_vec_for_arch(&src, "aarch64", OptLevel::O3);
+    assert!(changed, "aarch64 f32x3 record loop should vectorize:\n{opt}");
+    let f = kernel_of(&opt);
+    assert_eq!(v128_load_flags(f).len(), 6, "two parts of three vectors\n{f}");
+    assert_eq!(count(f, |d| matches!(d, InstData::Shuffle { .. })), 18, "{f}");
+    let mut full = orig.clone();
+    crate::optimize_module_hooked_for_target(&mut full, OptLevel::O3, None, "aarch64-unknown-linux-gnu", crate::InlinePolicy::Default);
+    verify_module(&full).unwrap();
+    let drv = orig.decls.func_by_name("drive").unwrap();
+    for n in [0i64, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 25] {
+        let args = [Val::i64(n), Val::i64(n)];
+        let before = run_outcome(&orig, drv, &args, 200_000);
+        assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+        for (what, m) in [("loop", &opt), ("O3", &full)] {
+            let drv = m.decls.func_by_name("drive").unwrap();
+            check_refines(&before, &run_outcome(m, drv, &args, 200_000)).unwrap_or_else(|e| panic!("{what} n={n}: {e}"));
+        }
+    }
+}
+
+#[test]
 fn f64x3_length_vectorizes_and_refines() {
     for fields in [[0, 1, 2], [2, 0, 1]] {
         let opt = Records { ty: "f64", fields: &fields, ..Default::default() }.check(false, 0..=15);
