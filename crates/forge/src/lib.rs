@@ -72,6 +72,8 @@ pub struct CompileOptions {
     /// Identical code folding (`-Z merge-functions`, on unless rustc's
     /// MergeFunctions option is `disabled`): functions with the same machine
     /// code share one body, and identical anonymous constants one copy.
+    /// Nothing folds at `OptLevel::O0`, and only constants at `OptLevel::O1`:
+    /// rustc runs MergeFunctions from `opt-level=2` (and at `s` and `z`).
     pub fold_identical: bool,
     /// Native Forge PGO mode (`FORGE_PGO_GEN` / `FORGE_PGO_USE`).
     pub pgo: PgoMode,
@@ -463,6 +465,7 @@ fn compile_module_inner<T>(
     let object_opts = forge_object::ObjectOptions {
         unwind_info: true,
         fold_identical: opts.opt_level != OptLevel::O0 && opts.fold_identical,
+        keep_functions: opts.opt_level < OptLevel::O2,
         static_reloc: opts.static_reloc,
         no_unique_section_names: opts.no_unique_section_names,
         function_sections: opts.function_sections,
@@ -1808,6 +1811,61 @@ block0(x: i64):
                 opts.fast_o0 = true;
                 let obj_true = compile_module(module.clone(), &opts).unwrap();
                 assert_eq!(obj_false, obj_true, "{triple} {level:?}: fast_o0 must not perturb O1+ output");
+            }
+        }
+    }
+
+    /// Two functions with the same body keep their own code at O0 and O1, and
+    /// share it from O2 on (`-Copt-level=s` and `z` are O2 with a size
+    /// policy), as rustc runs MergeFunctions. Identical constants share one
+    /// copy at O1 too.
+    #[test]
+    fn identical_functions_fold_only_from_o2() {
+        use object::{Object as _, ObjectSymbol as _};
+        const IR: &str = r#"
+data @__forge_alloc.1 local rodata align 1 = "identical constant"
+data @__forge_alloc.2 local rodata align 1 = "identical constant"
+func @first(i64) -> i64 export noinline {
+block0(x: i64):
+  k = iconst.i64 1234567
+  y = imul x, k
+  return y
+}
+func @second(i64) -> i64 export noinline {
+block0(x: i64):
+  k = iconst.i64 1234567
+  y = imul x, k
+  return y
+}
+func @texts(ptr) export {
+block0(p: ptr):
+  a = symbol_addr @__forge_alloc.1
+  b = symbol_addr @__forge_alloc.2
+  store.ptr a, p+0
+  store.ptr b, p+8
+  return
+}
+"#;
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            for (opt_level, inline_policy, folds) in [
+                (OptLevel::O0, InlinePolicy::Default, false),
+                (OptLevel::O1, InlinePolicy::Default, false),
+                (OptLevel::O2, InlinePolicy::Default, true),
+                (OptLevel::O2, InlinePolicy::Size, true),
+                (OptLevel::O2, InlinePolicy::MinSize, true),
+                (OptLevel::O3, InlinePolicy::Default, true),
+            ] {
+                let opts = CompileOptions { triple: triple.into(), opt_level, inline_policy, verify: true, threads: 1, ..Default::default() };
+                let bytes = compile_module(ir::parse::parse_module(IR).unwrap(), &opts).unwrap();
+                let file = object::File::parse(&*bytes).unwrap();
+                let place = |name: &str| {
+                    let s = file.symbols().find(|s| s.name().is_ok_and(|n| n.trim_start_matches('_') == name)).unwrap();
+                    (s.section_index().unwrap(), s.address())
+                };
+                let what = format!("{triple} {opt_level:?} {inline_policy:?}");
+                assert_eq!(place("first") == place("second"), folds, "{what}: functions");
+                let texts = bytes.windows(18).filter(|w| w == b"identical constant").count();
+                assert_eq!(texts, if opt_level == OptLevel::O0 { 2 } else { 1 }, "{what}: constants");
             }
         }
     }

@@ -59,16 +59,18 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// which names another target.
 #[cfg(test)]
 pub(crate) fn fold_identical(decls: &ModuleDecls, funcs: &[(FuncId, CompiledFunction)], enabled: bool) -> (Vec<u32>, Vec<u32>) {
-    fold_identical_tagged(decls, funcs, enabled, &[])
+    fold_identical_tagged(decls, funcs, enabled, false, &[])
 }
 
 /// [`fold_identical`] where functions also fold only when their `tags`
 /// are equal (the WebAssembly function type, which the code does not
-/// encode). An empty `tags` tags every function 0.
+/// encode). An empty `tags` tags every function 0. With `keep_functions`,
+/// only constants fold (see [`crate::ObjectOptions::keep_functions`]).
 pub(crate) fn fold_identical_tagged(
     decls: &ModuleDecls,
     funcs: &[(FuncId, CompiledFunction)],
     enabled: bool,
+    keep_functions: bool,
     tags: &[u32],
 ) -> (Vec<u32>, Vec<u32>) {
     if !enabled || std::env::var_os("FORGE_NO_ICF").is_some() {
@@ -79,8 +81,10 @@ pub(crate) fn fold_identical_tagged(
         slot[id.index()] = k as u32;
     }
     // A weak definition may be replaced by another object's at link time.
-    let f_ok: Vec<bool> =
-        funcs.iter().map(|(id, cf)| decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty()).collect();
+    let f_ok: Vec<bool> = funcs
+        .iter()
+        .map(|(id, cf)| !keep_functions && decls.func(*id).linkage != Linkage::Weak && !cf.code.is_empty())
+        .collect();
     let d_ok: Vec<bool> = decls.datas.iter().map(is_anon_const).collect();
     let tag = |k: usize| tags.get(k).copied().unwrap_or(0);
     refine(decls, funcs, &slot, &f_ok, &d_ok, &tag).unwrap_or_else(|| fixed_point(decls, funcs, &slot, &f_ok, &d_ok, &tag))
@@ -488,5 +492,32 @@ mod tests {
         let slot: Vec<u32> = (0..d.funcs.len()).map(|i| funcs.iter().position(|f| f.0.index() == i).map_or(u32::MAX, |k| k as u32)).collect();
         let (fcanon, _) = fixed_point(d, &funcs, &slot, &vec![true; funcs.len()], &[], &|_| 0);
         assert_eq!(fcanon, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 6]);
+    }
+
+    /// With `keep_functions` no function folds, while identical constants
+    /// still do. Constants that name different functions stay apart, since
+    /// those functions keep their own addresses.
+    #[test]
+    fn keep_functions_folds_only_constants() {
+        let ir = r#"
+func @a() local {
+block0:
+  return
+}
+func @b() local {
+block0:
+  return
+}
+data @__forge_alloc.s1 local rodata align 1 = "same"
+data @__forge_alloc.s2 local rodata align 1 = "same"
+data @__forge_alloc.va local rodata align 8 zero 8 reloc 0 @a
+data @__forge_alloc.vb local rodata align 8 zero 8 reloc 0 @b
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let d = &m.decls;
+        let funcs = vec![calls(d, "a", "a", 0), calls(d, "b", "b", 0)];
+        assert_eq!(fold_identical_tagged(d, &funcs, true, false, &[]), (vec![0, 0], vec![0, 0, 2, 2]));
+        assert_eq!(fold_identical_tagged(d, &funcs, true, true, &[]), (vec![0, 1], vec![0, 0, 2, 3]));
+        assert_eq!(fold_identical_tagged(d, &funcs, false, false, &[]), (vec![0, 1], vec![0, 1, 2, 3]));
     }
 }
