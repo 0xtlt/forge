@@ -1301,6 +1301,8 @@ impl Analyzer<'_> {
                     UnaryOp::NonNull => {}
                     // Expanded in emit_body, never a wide VUnary in SLP or grouped plans.
                     UnaryOp::Popcnt if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32 | Type::I64) => {}
+                    // Two i64 lanes did not consistently beat scalar REV on Apple M5.
+                    UnaryOp::Bswap if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32) => {}
                     UnaryOp::Bitcast if from.bits() == rt.bits() && (from.is_int() || from.is_float()) && (rt.is_int() || rt.is_float()) && rt.bits() <= 64 => {}
                     UnaryOp::Uext | UnaryOp::Sext if from.is_int() && rt.is_int() && from.bits() < rt.bits() && rt.bits() <= 64 => {
                         self.record_width(from)?;
@@ -5079,6 +5081,13 @@ impl Emitter<'_> {
                         UnaryOp::Trunc => {
                             let va = self.vec(f, arg, u);
                             self.emit_trunc_int(f, va, from, rt)
+                        }
+                        UnaryOp::Bswap => {
+                            // Flip only the byte offset within each lane. AArch64
+                            // recognizes this single-source shuffle as REV16/32.
+                            let v = self.vec(f, arg, u);
+                            let idx = std::array::from_fn(|i| i as u8 ^ (rt.bytes() as u8 - 1));
+                            push(f, &mut self.vb_insts, InstData::Shuffle { args: [v, v], idx }, Type::V128)
                         }
                         UnaryOp::Popcnt if rt != Type::I8 => {
                             // CNT counts bytes. Each UADDLP doubles the lane width and
@@ -8899,6 +8908,69 @@ block0(skip: i64, n: i64):
             // Main loop plus one vector tail and the scalar remainder.
             assert_eq!(kernel_loads(&m, ty), (if ty == Type::I8 { 9 } else { 5 }, 1));
         }
+    }
+
+    #[test]
+    fn aarch64_bswap_reverses_bytes_within_each_lane() {
+        for ty in [Type::I16, Type::I32, Type::I64] {
+            let step = ty.bytes();
+            let sh = step.trailing_zeros();
+            let data = fold_data(ty, &fold_values(80));
+            let src = format!(r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64) export {{
+block0(base: i64, n: i64):
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd base, len
+  jump block1(base)
+block1(p: i64):
+  go = icmp ne p, end
+  brif go, block2, block3
+block2:
+  x = load.{ty} notrap p
+  y = bswap.{ty} x
+  store notrap y, p
+  step = iconst.i64 {step}
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  call @kernel(p, n)
+  return
+}}
+"#);
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                assert!(!vectorize_kernel_flags(&src, level, false, true).2);
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+                if ty == Type::I64 {
+                    assert!(!changed);
+                    continue;
+                }
+                assert!(changed, "{ty} {level:?}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                let expected = std::array::from_fn(|i| (i as u8) ^ (step as u8 - 1));
+                assert!(f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i), InstData::Shuffle { args: [a, b], idx } if a == b && idx == expected
+                )));
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for skip in [0, 1, 3, 7] {
+                    for n in FOLD_LENS {
+                        let args = [Val::i64(skip), Val::i64(n)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        assert!(before.result.is_ok());
+                        check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap();
+                    }
+                }
+            }
+        }
+        let wasm = wasm32_kernel("iadd", "iadd").replace("y = iadd x, k", "y = bswap.i32 x");
+        assert!(!vectorize_kernel(&wasm).2);
     }
 
     #[test]
