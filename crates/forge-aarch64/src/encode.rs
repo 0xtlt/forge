@@ -821,6 +821,7 @@ pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
         Cnt => misc(0, 0, 0b00101),
         Rbit => misc(1, 1, 0b101),
         Not => misc(1, 0, 0b00101),
+        Abs => misc(0, sz, 0b01011),
         Neg => misc(1, sz, 0b01011),
         Cmgt0 => misc(0, sz, 0b01000),
         Cmeq0 => misc(0, sz, 0b01001),

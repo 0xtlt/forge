@@ -1382,9 +1382,47 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `x < 0 ? -x : x` (including equivalent signed compare spellings).
+    /// NEON ABS, like the IR negation, wraps on the most negative lane.
+    fn lower_wrapping_abs(&mut self, inst: Inst, mask: Value, a: Value, b: Value, rd: Reg) -> bool {
+        let Some(cmp) = self.fusable(mask, inst) else { return false };
+        let InstData::VIcmp { mut cc, shape, args: [mut x, mut zero] } = *self.f.inst(cmp) else { return false };
+        if !matches!(cc, IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge) {
+            return false;
+        }
+        if self.vconst_bits(zero) != Some(0) {
+            if self.vconst_bits(x) != Some(0) {
+                return false;
+            }
+            std::mem::swap(&mut x, &mut zero);
+            cc = cc.swap();
+        }
+        let (negative, positive) = if matches!(cc, IntCC::Slt | IntCC::Sle) { (a, b) } else { (b, a) };
+        if self.f.resolve(positive) != self.f.resolve(x) {
+            return false;
+        }
+        let Some(neg) = self.fusable(negative, inst) else { return false };
+        let InstData::VUnary { op: UnaryOp::Ineg, shape: neg_shape, arg } = *self.f.inst(neg) else { return false };
+        if neg_shape != shape || self.f.resolve(arg) != self.f.resolve(x) {
+            return false;
+        }
+        self.fuse(cmp);
+        self.fuse(neg);
+        self.consume(zero);
+        // The compare, negation and select each read x; ABS reads it once.
+        self.consume(x);
+        self.consume(x);
+        let rn = self.reg(x);
+        self.emit(MInst::VecRR { op: VecOp2::Abs, size: esize(shape), rd, rn });
+        true
+    }
+
     fn lower_vselect(&mut self, inst: Inst, args: [Value; 3], res: Value) {
         let rd = self.vreg(res);
         let [m, mut a, mut b] = args;
+        if self.lower_wrapping_abs(inst, m, a, b, rd) {
+            return;
+        }
         // select(x cc y, x, y) is a lane-wise integer min/max.
         if let Some(d) = self.fusable(m, inst)
             && let InstData::VIcmp { cc, shape, args: [x, y] } = *self.f.inst(d)
