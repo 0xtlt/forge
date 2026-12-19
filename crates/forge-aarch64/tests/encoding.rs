@@ -259,6 +259,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             c(&format!("cmge v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmge0, sz, 1, 2));
             c(&format!("cmlt v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmlt0, sz, 1, 2));
             c(&format!("cmle v1.{t}, v2.{t}, #0"), enc_vec_rr(VecOp2::Cmle0, sz, 1, 2));
+            c(&format!("abs v31.{t}, v30.{t}"), enc_vec_rr(VecOp2::Abs, sz, 31, 30));
             let lb = 8u8 << sz;
             c(&format!("shl v1.{t}, v2.{t}, #{}", lb - 1), enc_vec_shift_imm(VecShiftOp::Shl, sz, 1, 2, lb - 1));
             c(&format!("shl v1.{t}, v2.{t}, #1"), enc_vec_shift_imm(VecShiftOp::Shl, sz, 1, 2, 1));

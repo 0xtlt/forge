@@ -534,6 +534,7 @@ pub enum VecOp3 {
 /// NEON two-register (misc) ops on full 128-bit vectors.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VecOp2 {
+    Abs,
     Neg,
     /// mvn / not (`.16b`)
     Not,
