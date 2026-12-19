@@ -485,6 +485,7 @@ fn random_programs() {
         let p = gen_prog(seed, nregs);
         let p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
         let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\nblocks {:?}\n{}", listing.join("\n"), p.f.blocks, ra.dump());
@@ -506,6 +507,7 @@ fn random_programs_with_cold_blocks() {
         let mut rng = Rng(seed ^ 0x517c_c1b7_2722_0a95);
         p.f.block_cold = (0..p.f.blocks.len()).map(|b| b != 0 && rng.below(4) == 0).collect();
         let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\nblocks {:?}\ncold {:?}\n{}", listing.join("\n"), p.f.blocks, p.f.block_cold, ra.dump());
@@ -1473,6 +1475,7 @@ fn random_vector_programs() {
         let nf = 3 + (seed % 6) as usize;
         let p = gen_vec_prog(seed, nf);
         let (e, _, _) = venv(nf);
+        ra.set_loop_spill_costs(seed % 2 == 0);
         if let Err(err) = ra.run(&p.f, &e, &mut o) {
             let listing: Vec<String> = p.insts.iter().enumerate().map(|(i, t)| format!("{i}: {t:?}")).collect();
             panic!("seed {seed}: {err}\n{}\n{}", listing.join("\n"), ra.dump());
