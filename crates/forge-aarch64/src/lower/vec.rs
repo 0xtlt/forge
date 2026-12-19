@@ -1516,6 +1516,26 @@ impl<'a> Lower<'a> {
                 *i &= 15;
             }
         }
+        // A scalar DUP of a D lane clears the high 64 bits. When the
+        // upper bytes all select a zero operand, avoid materializing it
+        // and avoid a table mask, regardless of which zero bytes are named.
+        if a != b {
+            for (data, zero, base) in [(a, b, 0u8), (b, a, 16)] {
+                if self.vconst_bits(zero) != Some(0)
+                    || !idx[8..].iter().all(|&i| (i < 16) != (base == 0))
+                {
+                    continue;
+                }
+                for lane in 0..2u8 {
+                    if idx[..8].iter().copied().eq(base + lane * 8..base + lane * 8 + 8) {
+                        self.consume(zero);
+                        let rn = self.reg(data);
+                        self.emit(MInst::VecDupElem { size: 3, rd, rn, lane, scalar: true });
+                        return;
+                    }
+                }
+            }
+        }
         let uses_a = idx.iter().any(|&i| i < 16);
         let uses_b = idx.iter().any(|&i| i >= 16);
         // Sources: x (indices 0..16) and y (16..32); single-source shuffles
