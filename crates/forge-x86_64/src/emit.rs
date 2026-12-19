@@ -3187,6 +3187,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VexBroadcastMem { mem, .. }
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
+        | MInst::EvexBinMem { mem, .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
@@ -4531,6 +4532,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
         MInst::Evex { ll, .. }
+        | MInst::EvexBinMem { ll, .. }
         | MInst::EvexToGpr { ll, .. }
         | MInst::EvexK { ll, .. }
         | MInst::EvexMaskLoad { ll, .. }
@@ -7019,6 +7021,10 @@ impl Emitter<'_> {
             MInst::VConst256 { rd, bits } => self.vconst256(h(rd), bits),
             MInst::VConst512 { rd, idx } => self.vconst512(h5(rd), self.consts512[idx as usize]),
             MInst::Evex { op, ll, rd, rn, rm, imm } => self.evex_rr(op, ll, h5(rd), h5(rn), h5(rm), imm, Mask::NONE),
+            MInst::EvexBinMem { op, ll, rd, rn, mem } => {
+                let m = self.amode(mem);
+                self.evex_enc(op, EvexArgs { ll, reg: h5(rd), vvvv: h5(rn), rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm: 0 });
+            }
             MInst::EvexTern { op, ll, rd, ra, rb, rc, imm } => {
                 let (d, a, b, c) = (h5(rd), h5(ra), h5(rb), h5(rc));
                 let copy = |me: &mut Self, d: u8, s: u8| {

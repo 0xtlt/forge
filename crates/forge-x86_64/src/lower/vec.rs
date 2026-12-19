@@ -7,6 +7,8 @@
 //! lowering, and the result is loaded back.
 
 use super::*;
+use crate::encode::VecLen;
+use crate::evex::{self as evex_hw, EvexOp};
 
 fn size_of(shape: VecShape) -> u8 {
     shape.lane_bits().trailing_zeros() as u8 - 3
@@ -253,6 +255,9 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
+                    return Ok(());
+                }
                 if let Some((x, bits)) = self.byte_rotate(inst, op, shape, args) {
                     let rn = self.reg(x);
                     self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
@@ -649,7 +654,9 @@ impl<'a> Lower<'a> {
     pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
         let native = match op {
             BinaryOp::Iadd => true,
-            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => shape.lane_bits() < 64,
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
+                shape.lane_bits() < 64 || self.packed_qword_minmax(op, shape).is_some()
+            }
             BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
@@ -2426,7 +2433,45 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    pub(super) fn try_lower_qword_minmax(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> bool {
+        let Some((op, ll)) = self.packed_qword_minmax(op, shape) else { return false };
+        // The operation is commutative and EVEX r/m reads an unaligned
+        // full vector, so either single-use load can supply the memory.
+        for [x, y] in [args, [args[1], args[0]]] {
+            if let Some(mem) = self.mem_operand(y, inst, shape.vec_type()) {
+                let rn = self.reg(x);
+                self.emit(MInst::EvexBinMem { op, ll, rd, rn, mem });
+                return true;
+            }
+        }
+        let (rn, rm) = (self.reg(args[0]), self.reg(args[1]));
+        self.emit(MInst::Evex { op, ll, rd, rn, rm, imm: 0 });
+        true
+    }
+
+    pub(super) fn packed_qword_minmax(&self, op: BinaryOp, shape: VecShape) -> Option<(&'static EvexOp, VecLen)> {
+        let ll = match shape {
+            VecShape::I64x2 => VecLen::L128,
+            VecShape::I64x4 => VecLen::L256,
+            VecShape::I64x8 => VecLen::L512,
+            _ => return None,
+        };
+        let op = match op {
+            BinaryOp::Smin => &evex_hw::VPMINSQ,
+            BinaryOp::Smax => &evex_hw::VPMAXSQ,
+            BinaryOp::Umin => &evex_hw::VPMINUQ,
+            BinaryOp::Umax => &evex_hw::VPMAXUQ,
+            _ => return None,
+        };
+        op.enabled(ll, &self.c.features).then_some((op, ll))
+    }
+
     fn vbinary(&mut self, op: BinaryOp, shape: VecShape, fp_comm: bool, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+        // Also used by the horizontal reduction, after folding YMM to XMM.
+        if let Some((op, ll)) = self.packed_qword_minmax(op, shape) {
+            self.emit(MInst::Evex { op, ll, rd, rn, rm, imm: 0 });
+            return Ok(());
+        }
         let f32s = shape == VecShape::F32x4;
         if let Some((o, comm)) = self.native_vbinary128(op, shape, fp_comm) {
             self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
@@ -2585,6 +2630,45 @@ mod tests {
             "decl @__forge_x86_vpmovsxdq_256(v128) -> v256 import\ndecl @__forge_x86_vpmovzxdq_256(v128) -> v256 import\n\
              func @f(v256, v256) -> v256 export target_features \"avx2\" {{\nblock0(a: v256, b: v256):\n{body}\n  return r\n}}\n"
         ))
+    }
+
+    #[test]
+    fn qword_minmax_folds_plain_load_and_reduces_in_registers_only_with_vl() {
+        for (ty, shape, ll) in [("v128", "i64x2", VecLen::L128), ("v256", "i64x4", VecLen::L256)] {
+            for (op, evex) in [
+                ("smin", &evex_hw::VPMINSQ),
+                ("smax", &evex_hw::VPMAXSQ),
+                ("umin", &evex_hw::VPMINUQ),
+                ("umax", &evex_hw::VPMAXUQ),
+            ] {
+                for features in ["avx2", "avx512f", "avx512f,avx512vl"] {
+                    for flag in ["notrap", "volatile"] {
+                        let ir = format!(r#"
+func @f(ptr, {ty}) -> i64 export target_features "{features}" {{
+block0(p: ptr, seed: {ty}):
+  x = load.{ty} {flag} p
+  v = v{op}.{shape} seed, x
+  r = vreduce_{op}.{shape} v
+  return r
+}}
+"#);
+                        let insts = lower(&ir);
+                        let native = features.contains("avx512vl");
+                        let memory = insts.iter().filter(|i| matches!(
+                            i, MInst::EvexBinMem { op, ll: l, .. } if *op == evex && *l == ll
+                        )).count();
+                        let register = insts.iter().filter(|i| matches!(
+                            i, MInst::Evex { op, .. } if *op == evex
+                        )).count();
+                        assert_eq!(memory, usize::from(native && flag != "volatile"), "{ir}
+{insts:?}");
+                        let tree = if ty == "v256" { 2 } else { 1 };
+                        assert_eq!(register, if native { tree + usize::from(flag == "volatile") } else { 0 }, "{ir}
+{insts:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
