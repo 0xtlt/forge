@@ -31,6 +31,8 @@ pub enum Feature {
     Vpclmulqdq,
     /// AVX512VBMI: byte permutes and `vpmultishiftqb`.
     Vbmi,
+    /// AVX512BF16.
+    Bf16,
 }
 
 /// Register class of one operand.
@@ -229,6 +231,7 @@ impl EvexOp {
             Feature::Ifma => features.avx512ifma,
             Feature::Vpclmulqdq => features.vpclmulqdq,
             Feature::Vbmi => features.avx512vbmi,
+            Feature::Bf16 => features.avx512bf16,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -376,7 +379,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq};
+use Feature::{Bf16, Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -713,6 +716,7 @@ evex_ops! {
     // the destination
     VFMADD213PS = "vfmadd213ps", Of38, P66, W0, 0xA8, RVM, Full, F, ANY, MZ, BC;
     VFMADD213PD = "vfmadd213pd", Of38, P66, W1, 0xA8, RVM, Full, F, ANY, MZ, BC;
+    VDPBF16PS = "vdpbf16ps", Of38, PF3, W0, 0x52, RVM, Full, Bf16, ANY, MZ, BC;
     VFMADD231PS = "vfmadd231ps", Of38, P66, W0, 0xB8, RVM, Full, F, ANY, MZ, BC;
     VFMADD231PD = "vfmadd231pd", Of38, P66, W1, 0xB8, RVM, Full, F, ANY, MZ, BC;
     VFMSUB213PS = "vfmsub213ps", Of38, P66, W0, 0xAA, RVM, Full, F, ANY, MZ, BC;
@@ -782,6 +786,15 @@ mod tests {
             [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
         );
         assert_eq!(bytes(&VPADDD, rr(L512, 16, 17, 18)), [0x62, 0xA1, 0x75, 0x40, 0xFE, 0xC2]);
+    }
+
+    #[test]
+    fn bf16_dot_register_and_memory_reference_vectors() {
+        let r = rr(VecLen::L512, 23, 26, 29);
+        assert_eq!(bytes(&VDPBF16PS, r), [0x62, 0x82, 0x2e, 0x40, 0x52, 0xfd]);
+        let m = |d, bcst| EvexArgs { rm: RegMem::Mem(Mem::base(10, d)), bcst, ..r };
+        assert_eq!(bytes(&VDPBF16PS, m(64, false)), [0x62, 0xc2, 0x2e, 0x40, 0x52, 0x7a, 1]);
+        assert_eq!(bytes(&VDPBF16PS, m(4, true)), [0x62, 0xc2, 0x2e, 0x50, 0x52, 0x7a, 1]);
     }
 
     #[test]
@@ -907,7 +920,10 @@ mod tests {
         assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
         assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
         assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
-        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi"]);
+        assert!(!VDPBF16PS.enabled(VecLen::L512, &f));
+        assert!(VDPBF16PS.enabled(VecLen::L512, &X86Features::from_names(["avx512bf16"])));
+        assert!(!VDPBF16PS.enabled(VecLen::L256, &X86Features::from_names(["avx512bf16"])));
+        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512bf16"]);
         for op in ALL {
             for ll in VecLen::ALL {
                 assert_eq!(op.enabled(ll, &all), op.has_len(ll), "{} {ll:?}", op.name);

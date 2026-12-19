@@ -813,10 +813,10 @@ pub enum MInst {
     /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
     /// when the allocator can (the emitter copies `ra` otherwise).
     EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
-    /// `vpternlog` with its third input read from memory:
-    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
-    /// when the allocator can.
-    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, imm: u8 },
+    /// An EVEX operation that reads its destination and a memory operand:
+    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s register when the
+    /// allocator can (`rb`'s if `vpternlog` can swap the inputs).
+    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, bcst: bool, imm: u8 },
     /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
     /// each lane of `rd` all ones where `k1` is set and zero elsewhere:
     /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
@@ -1335,7 +1335,7 @@ impl MInst {
             // when `rd` holds the first table. (`vpmadd52*` reads a
             // different operand from its destination.)
             MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some() || permt2(op).is_some(),
-            MInst::EvexTernMem { .. } => true,
+            MInst::EvexTernMem { op, .. } => is_ternlog(op),
             _ => false,
         }
     }

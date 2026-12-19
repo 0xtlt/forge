@@ -4345,6 +4345,7 @@ impl<'a> Lower<'a> {
             | K::EvexTernary
             | K::EvexTernaryImm
             | K::EvexMadd52
+            | K::EvexDot
             | K::EvexFma
             | K::EvexShiftCount
             | K::EvexCmpMask

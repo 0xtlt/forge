@@ -529,7 +529,7 @@ pub(crate) fn v512_allowed() -> bool {
 pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi")
+            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512bf16")
         })
 }
 
@@ -7328,6 +7328,9 @@ fn codegen_x86_avx512_bf16<'tcx>(
     if !x86_bf16_form(form) {
         return false;
     }
+    if form == "dpbf16ps.512" && avx512::codegen_dpbf16_native(fx, args, ret) {
+        return true;
+    }
     let op = if form.starts_with("dpbf16ps.") {
         Bf16Op::DotProduct
     } else if form.starts_with("cvtne2ps2bf16.") {
@@ -8511,7 +8514,7 @@ fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
     let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
     let native = width("avx512.vpmadd52l.uq.")
         || width("avx512.vpmadd52h.uq.")
-        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
+        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512" | "avx512bf16.dpbf16ps.512")
         || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
     let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
         || rest.strip_prefix("avx512bf16.").is_some_and(x86_bf16_form)
@@ -11081,6 +11084,8 @@ mod x86_avx512_tier_tests {
 
         for (name, tier) in [
             ("avx512.vpmadd52l.uq.512", X86Tier::Native),
+            ("avx512bf16.dpbf16ps.512", X86Tier::Native),
+            ("avx512bf16.dpbf16ps.256", X86Tier::Exact),
             ("avx512.vpmadd52h.uq.128", X86Tier::Native),
             ("pclmulqdq.512", X86Tier::Native),
             ("avx512.max.ps.512", X86Tier::Native),
@@ -11141,8 +11146,8 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 183;
-    const TIER2: usize = 289;
+    const TIER1: usize = 184;
+    const TIER2: usize = 288;
     const TIER3: usize = 289;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.

@@ -1002,9 +1002,11 @@ fn host_x86_native_features() -> Vec<&'static str> {
 /// VBMI2, BITALG, FP16, VP2INTERSECT) as well as VAES, VPCLMULQDQ, GFNI and
 /// the rest stay out of `cfg`, though enabling one of them still enables
 /// the features it implies (`avx512f` implies `avx2`, `fma` and `f16c`).
-const X86_CFG_FEATURES: [&str; 31] = [
+/// An explicit `+avx512bf16` enables compile-time BF16, including inlining
+/// stdarch's BF16 dot wrapper; runtime BF16 detection remains masked.
+const X86_CFG_FEATURES: [&str; 32] = [
     "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1",
-    "bmi2", "lzcnt", "avx", "avx2", "avx512bw", "avx512dq", "avx512f", "avx512ifma", "avx512vl", "fma", "f16c",
+    "bmi2", "lzcnt", "avx", "avx2", "avx512bf16", "avx512bw", "avx512dq", "avx512f", "avx512ifma", "avx512vl", "fma", "f16c",
     "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves",
 ];
 
@@ -3909,6 +3911,8 @@ fn main() {
             ("x86-64", "+fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx fma"),
             ("x86-64", "+avx512f", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512f fma f16c"),
             ("x86-64", "+avx512bw", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bw avx512f fma f16c"),
+            ("x86-64", "+avx512bf16", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bf16 avx512bw avx512f fma f16c"),
+            ("x86-64", "+avx512bf16,-avx512bf16", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 avx512bw avx512f fma f16c"),
             ("x86-64", "+vaes", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 aes avx avx2"),
             ("x86-64", "+vpclmulqdq", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 pclmulqdq avx"),
             ("x86-64", "+xsavec", "x87 fxsr sse sse2 xsave xsavec"),
@@ -3944,7 +3948,7 @@ fn main() {
     #[test]
     fn x86_target_config_keeps_what_forge_does_not_lower_out_of_cfg() {
         let unlowered = [
-            "avx512cd", "avx512vbmi", "avx512vbmi2", "avx512bitalg", "avx512bf16", "avx512vnni", "avx512vpopcntdq",
+            "avx512cd", "avx512vbmi", "avx512vbmi2", "avx512bitalg", "avx512vnni", "avx512vpopcntdq",
             "avx512vp2intersect", "avx512fp16", "vaes", "vpclmulqdq", "gfni", "rdrand", "adx",
         ];
         for (cpu, target_feature) in [
