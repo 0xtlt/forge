@@ -238,7 +238,6 @@ const VECTORIZERS: &[&str] = &["loop_vectorize", "slp", "slp_pairs", "carry_lane
 enum Requirement {
     None,
     StackSlot,
-    StackSlotLoop,
     SlotMerge,
     MultipleBlocks,
     ThreeBlocks,
@@ -362,7 +361,6 @@ impl Requirement {
     fn for_pass(name: &str) -> Self {
         match name {
             "sroa" => Self::StackSlot,
-            "append_copy" => Self::StackSlotLoop,
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
@@ -376,7 +374,7 @@ impl Requirement {
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
             | "loop_idiom" | "loop_fill" | "rotate" | "countdown" | "promote" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" => Self::Loop,
-            "carry_store" | "merge_steps" => Self::HasLoopAndStore,
+            "append_copy" | "carry_store" | "merge_steps" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -396,7 +394,6 @@ impl Requirement {
     #[inline]
     fn quick_reject(self, f: &Function, cx: &PassCtx) -> bool {
         match self {
-            Self::StackSlotLoop => f.slots.is_empty() || f.layout.len() < 2,
             Self::Loop | Self::HasLoopAndStore => f.layout.len() < 2,
             Self::HasRoArgs => f.ro_args.is_empty(),
             Self::HasUnwind => !cx.decls.unwind,
@@ -409,8 +406,7 @@ impl Requirement {
     fn needs_flags(self) -> bool {
         matches!(
             self,
-            Self::StackSlotLoop
-                | Self::Loop
+            Self::Loop
                 | Self::HasAllocDealloc
                 | Self::HasAllocMemOp
                 | Self::HasMemOp
@@ -430,7 +426,6 @@ impl Requirement {
         match self {
             Self::None => true,
             Self::StackSlot => !f.slots.is_empty(),
-            Self::StackSlotLoop => !f.slots.is_empty() && flags.unwrap().has(FuncFlags::LOOP),
             Self::SlotMerge => f.layout.len() >= 3 && !f.slots.is_empty(),
             Self::MultipleBlocks => f.layout.len() >= 2,
             Self::ThreeBlocks => f.layout.len() >= 3,
@@ -1769,6 +1764,9 @@ mod tests_ir;
 
 #[cfg(test)]
 mod tests_vec;
+
+#[cfg(test)]
+mod tests_append;
 
 #[cfg(test)]
 mod tests_unwind;
