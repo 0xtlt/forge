@@ -662,6 +662,12 @@ pub enum FmaKind {
     Pd256,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PermuteSrc {
+    Reg(Reg),
+    Mem(AMode),
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MInst {
     // ---------------------------------------------------------- integer
@@ -817,6 +823,8 @@ pub enum MInst {
     /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
     /// when the allocator can.
     EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, imm: u8 },
+    /// Full-width zero-masked byte permute with a known mask.
+    VpermbZeroConst { rd: Reg, index: Reg, source: PermuteSrc, mask: u64 },
     /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
     /// each lane of `rd` all ones where `k1` is set and zero elsewhere:
     /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
@@ -1131,6 +1139,14 @@ impl MInst {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
+            MInst::VpermbZeroConst { rd, index, source, .. } => {
+                v(rd, Def);
+                v(index, Use);
+                match source {
+                    PermuteSrc::Reg(r) => v(r, Use),
+                    PermuteSrc::Mem(mem) => amode(mem, &mut v),
+                }
+            }
             MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
                 v(rd, Def);
                 v(ra, Use);
@@ -1398,6 +1414,7 @@ impl MInst {
                 | MInst::Evex { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
+                | MInst::VpermbZeroConst { .. }
                 | MInst::EvexCmpVec { .. }
                 | MInst::EvexToGpr { .. }
                 | MInst::EvexK { .. }

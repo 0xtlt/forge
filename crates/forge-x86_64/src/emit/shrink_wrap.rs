@@ -12,7 +12,7 @@
 use forge_codegen::{Edit, Loc, OperandKind, PReg, PRegSet, Reg};
 
 use super::{Frame, NONE};
-use crate::inst::{AMode, AluOp, CallInfo, MInst, Sz};
+use crate::inst::{AMode, AluOp, CallInfo, MInst, PermuteSrc, Sz};
 use crate::lower::LowerCtx;
 use crate::regs::{self, RBP, RSP};
 
@@ -164,6 +164,7 @@ fn rewrite_pre_inst(
         | MInst::VexBroadcastMem { mem, .. }
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
+        | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
@@ -606,6 +607,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VexBroadcastMem { mem, .. }
             | MInst::VexMaskLoad { mem, .. }
             | MInst::VexMaskStore { mem, .. }
+            | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
             | MInst::EvexTernMem { mem, .. }
             | MInst::EvexMaskLoad { mem, .. }
             | MInst::EvexMaskStore { mem, .. }
@@ -721,6 +723,7 @@ pub(super) fn plan(
                 | MInst::VexBroadcastMem { mem, .. }
                 | MInst::VexMaskLoad { mem, .. }
                 | MInst::VexMaskStore { mem, .. }
+                | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
                 | MInst::EvexTernMem { mem, .. }
                 | MInst::EvexMaskLoad { mem, .. }
                 | MInst::EvexMaskStore { mem, .. }
