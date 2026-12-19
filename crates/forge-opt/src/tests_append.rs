@@ -437,6 +437,34 @@ fn the_batch_runs_as_often_as_the_loop_is_entered() {
 }
 
 #[test]
+fn blocks_without_a_count_stay_unknown() {
+    use crate::pgo::{PGO_COUNT_UNKNOWN, repair_block_counts};
+    let orig = parse(&format!("{RUNTIME}{ROTATED}"));
+    let id = orig.decls.func_by_name("extend").unwrap();
+    let f = orig.body(id).unwrap();
+    let blocks = f.blocks.len();
+    // `block1` enters the loop, `block4` stores the byte.
+    let (entered, stores) = (f.layout[1].index(), f.layout[4].index());
+    assert!(entered < stores);
+    // The blocks from `known` on are those of earlier passes.
+    for known in 1..blocks {
+        let mut m = orig.clone();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(20);
+        f.pgo_block_counts = (0..known as u64).map(|k| 10 + k).collect();
+        let mut expected = f.pgo_block_counts.clone();
+        expected.resize(blocks, PGO_COUNT_UNKNOWN);
+        expected.resize(blocks + 4, expected[entered]);
+        let mut new = batch(&m);
+        let f = new.bodies[id.index()].as_mut().unwrap();
+        assert_eq!(f.pgo_block_counts, expected, "{known}");
+        repair_block_counts(f);
+        assert!(!f.pgo_block_counts.contains(&PGO_COUNT_UNKNOWN), "{known}");
+        assert_ne!(f.pgo_block_counts[stores], 0, "{known}");
+    }
+}
+
+#[test]
 fn the_whole_pipeline_keeps_the_append() {
     for (src, _) in LOOPS {
         let orig = parse(&format!("{RUNTIME}{src}"));
@@ -458,18 +486,21 @@ fn the_whole_pipeline_keeps_the_append() {
     }
 }
 
+/// `src` with 32-bit addresses and words.
+fn narrow(src: &str) -> String {
+    src.replace("i64", "i32")
+        .replace("h+8", "h+4")
+        .replace("h+16", "h+8")
+        .replace("h+24", "h+12")
+        .replace("mem+8", "mem+4")
+        .replace("mem+16", "mem+8")
+        .replace("mem+24", "mem+12")
+}
+
 #[test]
 fn addresses_of_32_bits() {
     for (src, _) in LOOPS {
-        let src = format!("{RUNTIME}{src}")
-            .replace("i64", "i32")
-            .replace("h+8", "h+4")
-            .replace("h+16", "h+8")
-            .replace("h+24", "h+12")
-            .replace("mem+8", "mem+4")
-            .replace("mem+16", "mem+8")
-            .replace("mem+24", "mem+12");
-        let orig = parse(&format!("ptr32\n{src}"));
+        let orig = parse(&format!("ptr32\n{}", narrow(&format!("{RUNTIME}{src}"))));
         let new = batch(&orig);
         assert!(extend_text(&new).contains("memcpy"));
         for n in [0, 1, 8, 9, 24] {
@@ -479,6 +510,39 @@ fn addresses_of_32_bits() {
             for src in 70..130 {
                 assert!(same(&orig, &new, Run { len: 4, n, dst: 100, src, ..START }).1);
             }
+        }
+    }
+}
+
+#[test]
+fn fields_on_both_sides_of_the_largest_32_bit_offset() {
+    // `@extend` gets an address `below` bytes under the header. The offset
+    // of the length is the largest one that fits, or wraps to the smallest:
+    // from there to the end of the data field are 2^32 bytes, a size of 0.
+    for (below, batches) in [(i32::MAX - 11, true), (i32::MAX - 7, false)] {
+        let runtime = narrow(RUNTIME).replace(
+            "  call @extend(mem, from, n)\n",
+            &format!("  below = iconst.i32 {below}\n  h = isub mem, below\n  call @extend(h, from, n)\n"),
+        );
+        let at = |field: i32| format!("h{:+}", below.wrapping_add(field));
+        for (src, _) in LOOPS {
+            let src = narrow(src)
+                .replace("h+4", &at(4))
+                .replace("h+8", &at(8))
+                .replace("load.i32 h\n", &format!("load.i32 {}\n", at(0)))
+                .replace("  call @grow(h)\n", &format!("  below = iconst.i32 {below}\n  header = iadd h, below\n  call @grow(header)\n"));
+            let orig = parse(&format!("ptr32\n{runtime}{src}"));
+            let new = batch(&orig);
+            for n in [9, 12, 20, 24] {
+                assert!(same(&orig, &new, Run { n, ..START }).1);
+                for at in 0..32 {
+                    // The input, then the data, in the header.
+                    assert!(same(&orig, &new, Run { n, dst: 200, src: at, ..START }).1);
+                    same(&orig, &new, Run { n, dst: at, ..START });
+                }
+            }
+            let t = extend_text(&new);
+            assert_eq!(t.contains("memcpy"), batches, "{t}");
         }
     }
 }

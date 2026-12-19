@@ -623,6 +623,11 @@ fn plan_append(f: &Function, path: &[Block], a: &Analyses, blocks: &[Block], ali
 
     let offsets = [cap.0, data_field.0, save_field.0];
     let (lo, hi) = (*offsets.iter().min()?, *offsets.iter().max()?);
+    // `expand_append` checks the bytes from `lo` to the end of `hi` as one
+    // range. With 32-bit addresses, the size of a longer one would wrap.
+    if hi - lo > i64::from(i32::MAX) {
+        return None;
+    }
     let fields = Loc { base: buf, off: lo, size: (hi - lo + word) as u64 };
     let src_range = Loc { base, off, size: u64::MAX };
     let dst_range = Loc { base: data_ptr, off: 0, size: u64::MAX };
@@ -806,9 +811,10 @@ fn expand_append(f: &mut Function, p: &Append) {
     let dest = e.f.block_call(p.header, &after);
     let jump = e.f.make_inst(InstData::Jump { dest }, &[]);
     e.f.append_inst(e.at, jump);
-    // A block that a profile says nothing about is one that never ran.
+    // The batch runs as often as the loop is entered. Blocks of earlier
+    // passes that have no count yet are left to `repair_block_counts`.
     if !f.pgo_block_counts.is_empty() {
-        f.pgo_block_counts.resize(old_blocks, 0);
+        f.pgo_block_counts.resize(old_blocks, crate::pgo::PGO_COUNT_UNKNOWN);
         let count = f.pgo_block_counts[pre.index()];
         f.pgo_block_counts.resize(f.blocks.len(), count);
     }
