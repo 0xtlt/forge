@@ -975,6 +975,13 @@ enum Widen {
     Product { a: Value, b: Value, signed: bool },
 }
 
+impl Widen {
+    fn biased_byte_sum(self, f: &Function, psadbw_widen: bool, sum: Type) -> bool {
+        psadbw_widen && sum == Type::I64
+            && matches!(self, Self::Extend { src, signed: true } if f.value_type(src) == Type::I8)
+    }
+}
+
 /// If `x` converts an `i8` boolean to a `0`/`1` count (`uext`/`sext` of `i8`,
 /// or `select(cond, 1, 0)` / `select(cond, 0, 1)`), returns `(cond, invert)`.
 fn mask_count_arg(f: &Function, x: Value) -> Option<(Value, bool)> {
@@ -3083,7 +3090,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         let sum = f.value_type(upd);
         match widen[k] {
             Some(Widen::Extend { src, signed } | Widen::ExtendMasked { src, signed, .. }) => {
-                let steps = if psadbw_widen && !signed && f.value_type(src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
+                let steps = if widen[k].is_some_and(|w| w.biased_byte_sum(f, psadbw_widen, sum)) {
+                    1 // The sign-bit mask stays live across iterations.
+                } else if psadbw_widen && !signed && f.value_type(src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
                     0
                 } else {
                     let base = (sum.bits() / f.value_type(src).bits()).trailing_zeros() as usize;
@@ -6129,6 +6138,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                     let mask_bits = (1u128 << active_bits) - 1;
                     em.vconst(f, mask_bits)
                 });
+                let biased = plan.widen[k].is_some_and(|w| w.biased_byte_sum(f, plan.psadbw_widen, t));
                 let mut vxs = [Value::INVALID; MAX_UF];
                 for u in 0..uf {
                     let mut vx = match plan.widen[k] {
@@ -6158,7 +6168,21 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                             } else {
                                 t
                             };
-                            em.widen_pairs(f, narrow, from, to, signed)
+                            if biased {
+                                // The widening plan fills the vector with bytes. Flipping the
+                                // sign bit adds 128 to each signed value, making PSADBW against
+                                // zero legal. Correct the bias once in the middle block.
+                                debug_assert_eq!(narrow_bits, plan.vec_bits);
+                                let shape = plan.shape_for(Type::I8);
+                                let mask = em.vsplat_const(f, shape, 128);
+                                narrow = push(
+                                    f,
+                                    &mut em.vb_insts,
+                                    InstData::VBinary { op: BinaryOp::Bxor, shape, args: [narrow, mask] },
+                                    vty,
+                                );
+                            }
+                            em.widen_pairs(f, narrow, from, to, signed && !biased)
                         }
                         Some(Widen::ExtendMask { mask, mask_w, invert }) => {
                             let from = Type::int(mask_w).unwrap();
@@ -6873,6 +6897,21 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 let comb = if op == BinaryOp::Isub { BinaryOp::Iadd } else { op };
                 let v = join(f, &mut mid_insts, comb, shape, &vacc_next[k], nacc(k));
                 let r = push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t);
+                let r = if plan.widen[k].is_some_and(|w| w.biased_byte_sum(f, plan.psadbw_widen, t)) {
+                    let count = if ivt == t {
+                        kv
+                    } else {
+                        let op = if ivt.bits() > t.bits() { UnaryOp::Trunc } else { UnaryOp::Uext };
+                        push(f, &mut mid_insts, InstData::Unary { op, ty: t, arg: kv }, t)
+                    };
+                    let shift = konst(f, &mut mid_insts, t, 7);
+                    let bias = push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Ishl, args: [count, shift] }, t);
+                    // For subtraction the vector has accumulated the negated sum.
+                    let correction = if op == BinaryOp::Isub { BinaryOp::Iadd } else { BinaryOp::Isub };
+                    push(f, &mut mid_insts, InstData::Binary { op: correction, args: [r, bias] }, t)
+                } else {
+                    r
+                };
                 let neg_acc = matches!(plan.widen[k], Some(Widen::ExtendMask { .. }))
                     && !plan.psadbw_widen
                     && plan.vec_bits == 128;
@@ -10540,6 +10579,34 @@ block3:
                 "expected 3-step u8->u64 widening for psadbw:\n{ops:?}"
             );
             check_widen(&original, &optimized, (Type::I8, Type::I32, "uext"), op, init);
+        }
+    }
+
+    #[test]
+    fn x86_signed_byte_to_i64_sum_biases_full_vectors_and_refines() {
+        let pair = (Type::I8, Type::I64, "sext");
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            for (avx2, byte_shape, sum_shape) in [
+                (false, VecShape::I8x16, VecShape::I64x2),
+                (true, VecShape::I8x32, VecShape::I64x4),
+            ] {
+                for (op, init, counted) in [("iadd", i64::MIN as u64, false), ("isub", i64::MAX as u64, true)] {
+                    let mut source = widen_kernel(pair.0, pair.1, pair.2, op, init, counted);
+                    if avx2 {
+                        source = source.replacen(" export {", " export target_features \"avx2\" {", 1);
+                    }
+                    let (original, optimized, changed) = vectorize_kernel_flags(&source, level, false, true);
+                    assert!(changed, "{source}");
+                    let ops = vector_ops(&optimized);
+                    assert!(ops.iter().any(|d| matches!(d,
+                        InstData::VBinary { op: BinaryOp::Bxor, shape, .. } if *shape == byte_shape)), "{ops:?}");
+                    assert!(ops.iter().any(|d| matches!(d,
+                        InstData::VBinary { op: BinaryOp::Ushr, shape, .. } if *shape == sum_shape)), "{ops:?}");
+                    assert!(!ops.iter().any(|d| matches!(d,
+                        InstData::VBinary { op: BinaryOp::Sshr, .. })), "{ops:?}");
+                    check_widen(&original, &optimized, pair, op, init);
+                }
+            }
         }
     }
 
