@@ -3458,6 +3458,9 @@ pub unsafe extern "C" fn test_dbpsadbw(out: *mut u16) {
             ])
             .arg(&obj)
             .arg(&src)
+            // The IR interpreter exercises exact models, not backend
+            // machine pseudo-ops. Native compression is tested separately.
+            .env("FORGE_NO_V512", if cpu == "x86-64-v4" && opt == "0" { "1" } else { "0" })
             .output()
             .unwrap();
         assert!(
@@ -5549,4 +5552,45 @@ fn main() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The actual stdarch memory-store intrinsic selects the native dword opcode
+/// and writes exactly popcount(mask) contiguous lanes, even beside a guard page.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn x86_avx512_compress_store_uses_native_dword_op() {
+    let Some(plugin) = plugin() else { return };
+    let Some(objdump) = find_llvm_objdump() else { return };
+    let src = workspace_root().join("tests/interop/avx512_compress_store.rs");
+    let dir = scratch("x86-avx512-compress-store");
+    for fallback in [false, true] {
+        let bin = dir.join(if fallback { "fallback" } else { "native" });
+        let out = rustc()
+            .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-Ctarget-feature=+popcnt"])
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&src).arg("-o").arg(&bin)
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_NO_V512", if fallback { "1" } else { "0" })
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(&objdump).arg("-d").arg(&bin).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout);
+        let (_, body) = asm.split_once("<compress_block>:").expect("compress_block symbol");
+        let body = body.split("\n\n").next().unwrap();
+        assert_eq!(body.contains("vpcompressd"), !fallback, "{body}");
+        if !fallback {
+            let (_, positive) = asm.split_once("<compress_positive>:").expect("compress_positive symbol");
+            let positive = positive.split("\n\n").next().unwrap();
+            assert!(positive.contains("vpcompressd") && positive.contains("popcnt"), "{positive}");
+            assert_eq!(positive.matches("kmovw").count(), 1, "{positive}");
+            assert!(!positive.contains("movzx"), "{positive}");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("popcnt") {
+            let out = Command::new(&bin).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

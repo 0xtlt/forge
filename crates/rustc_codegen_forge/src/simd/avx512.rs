@@ -1399,6 +1399,17 @@ pub(super) fn codegen_x86_avx512_exact<'tcx>(
         return true;
     }
     if is_compress_store(rest) {
+        if rest == "avx512.mask.compress.store.d.512"
+            && let Some(name) = evex(fx).pseudo("compressstore_epi32", 512, None)
+        {
+            let dst = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let v = codegen_operand(fx, &args[1].node);
+            let v = load_v512(fx, v);
+            let k = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            let kt = fx.bcx.ty(k);
+            fx.lib_call(&name, &[Type::PTR, kt, Type::V512], &[], &[dst, k, v]);
+            return true;
+        }
         codegen_compress_store(fx, args);
         return true;
     }

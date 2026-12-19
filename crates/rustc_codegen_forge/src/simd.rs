@@ -8509,7 +8509,8 @@ fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
         return None;
     }
     let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
-    let native = width("avx512.vpmadd52l.uq.")
+    let native = rest == "avx512.mask.compress.store.d.512"
+        || width("avx512.vpmadd52l.uq.")
         || width("avx512.vpmadd52h.uq.")
         || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
         || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
@@ -11109,7 +11110,7 @@ mod x86_avx512_tier_tests {
             ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
             ("avx512.mask.rndscale.ss", X86Tier::Exact),
             ("avx512.mask.rndscale.sd", X86Tier::Exact),
-            ("avx512.mask.compress.store.d.512", X86Tier::Exact),
+            ("avx512.mask.compress.store.d.512", X86Tier::Native),
             ("avx512.mask.expand.load.ps.256", X86Tier::Exact),
             ("avx512.mask.pmovs.db.mem.512", X86Tier::Exact),
             ("avx512.fpclass.ps.512", X86Tier::Exact),
@@ -11141,8 +11142,8 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 183;
-    const TIER2: usize = 289;
+    const TIER1: usize = 184;
+    const TIER2: usize = 288;
     const TIER3: usize = 289;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
