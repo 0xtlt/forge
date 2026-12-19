@@ -2792,6 +2792,19 @@ pub(crate) fn cache_get(object: &Path, out: &Path) -> Option<u64> {
     Some(len)
 }
 
+/// The whole object stored at `object`, checked as [`cache_get`] checks
+/// it, or `None`.
+pub(crate) fn cache_read(object: &Path) -> Option<Vec<u8>> {
+    let mut bytes = std::fs::read(object).ok()?;
+    let len = bytes.len().checked_sub(32)?;
+    let (payload, digest) = bytes.split_at(len);
+    if blake3::hash(payload).as_bytes() != digest || !complete_object(payload) {
+        return None;
+    }
+    bytes.truncate(len);
+    Some(bytes)
+}
+
 /// Publish the payload and its checksum as one generation, so a reader
 /// cannot see a digest belonging to a different object.
 pub(crate) fn store_object(object: &Path, bytes: &[u8]) -> std::io::Result<()> {

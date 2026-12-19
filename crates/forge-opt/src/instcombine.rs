@@ -462,7 +462,9 @@ pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
 
 fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bool {
     let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    let memcmp_id = decls.func_by_name("memcmp");
+    // A call of `memcmp`, told by the callee's declaration rather than a
+    // lookup by name: the function cache keys a body by what it names.
+    let is_memcmp = |callee: FuncId| decls.func(callee).name == "memcmp";
     let threeway = crate::options().threeway_fold;
     let entry = f.entry_block();
     let mut changed = false;
@@ -590,7 +592,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         for &v in f.list(args) {
                             bump!(v);
                         }
-                        if memcmp_id == Some(callee) && f.num_results(i) == 1 {
+                        if is_memcmp(callee) && f.num_results(i) == 1 {
                             sc.memcmp_calls.push((f.first_result(i), i, true));
                         }
                     }

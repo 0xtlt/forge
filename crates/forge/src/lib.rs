@@ -766,18 +766,22 @@ fn compile_one(
     f: &ir::Function,
     ctx: &mut codegen::CodegenContext,
 ) -> Result<CompiledFunction, CodegenError> {
-    let key = cache.and_then(|c| c.key(f, decls));
-    if let (Some(c), Some(key)) = (cache, key)
-        && let Some(compiled) = c.restore(id, key)
+    let key = cache.and_then(|c| c.key(id, f, decls));
+    if let (Some(c), Some(key)) = (cache, &key)
+        && let Some(compiled) = c.restore(key)
     {
         return Ok(compiled);
     }
     ctx.relocatable_jump_tables = relocatable_jump_tables;
     ctx.function_cold = Some(padding_cold_for(decls, layout, id, f));
-    let mut compiled = isa.compile_function(decls, f, ctx)?;
+    let mut compile = || isa.compile_function(decls, f, ctx);
+    let mut compiled = match &key {
+        Some(key) => key.track(compile),
+        None => compile(),
+    }?;
     compiled.align = compiled.align.max(decls.func(id).align);
-    if let (Some(c), Some(key)) = (cache, key) {
-        c.record(id, key, &compiled);
+    if let (Some(c), Some(key)) = (cache, &key) {
+        c.record(key, &compiled);
     }
     Ok(compiled)
 }

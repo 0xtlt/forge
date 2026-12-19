@@ -4913,14 +4913,21 @@ fn native_object(dir: &Path, text: &str) -> String {
 /// Builds `dir/<source>.rs` in the whole-program mode, as a library other
 /// crates find in `dir` or (`program`) as the executable `dir/<source>`.
 fn build_whole_program(plugin: &Path, dir: &Path, source: &str, program: bool, args: &[&str]) -> String {
+    let out = whole_program_rustc(plugin, dir, source, program, args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{source} {args:?}:\n{stderr}");
+    stderr
+}
+
+/// The command of [`build_whole_program`].
+fn whole_program_rustc(plugin: &Path, dir: &Path, source: &str, program: bool, args: &[&str]) -> Command {
     let mut cmd = rustc();
     for (k, _) in std::env::vars_os() {
         if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
             cmd.env_remove(k);
         }
     }
-    let out = cmd
-        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
         .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1"])
         .args(if program { ["--crate-type=bin", "-Clto=fat"] } else { ["--crate-type=rlib", "-Clinker-plugin-lto"] })
         .arg("-L")
@@ -4930,12 +4937,115 @@ fn build_whole_program(plugin: &Path, dir: &Path, source: &str, program: bool, a
         .args(args)
         .arg(dir.join(format!("{source}.rs")))
         .env("FORGE_LTO", "1")
-        .env("FORGE_TIME", "1")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "{source} {args:?}:\n{stderr}");
-    stderr
+        .env("FORGE_TIME", "1");
+    cmd
+}
+
+/// `FORGE_CGU_CACHE=verify` on a whole program whose object is in the
+/// store: it compiles the program again, with the function cache and
+/// without, rather than taking the stored object. It stores the object only
+/// once both compiles and the stored object agree; when they differ, it
+/// fails and removes the function snapshots and the object, so the next
+/// build starts over.
+#[test]
+fn whole_program_cache_verify_compiles_over_the_stored_object() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("whole-program-verify");
+    let store = dir.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(dir.join("dep.rs"), "#[inline(never)]\npub fn seed(x: u64) -> u64 {\n    x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (x >> 7)\n}\n").unwrap();
+    // Enough functions for the whole-program function cache to open.
+    let mut app = String::new();
+    for i in 0..600u32 {
+        app += &format!(
+            "#[inline(never)]\nfn f{i}(x: u64) -> u64 {{\n    let mut y = x ^ {i};\n    for k in 0..(x & 7) {{\n        y = y.rotate_left(k as u32 + {}).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y >> {});\n        if y & {} != 0 {{ y = y.wrapping_add({i}) }} else {{ y ^= x << 3 }}\n    }}\n    y.wrapping_sub(x.count_ones() as u64)\n}}\n",
+            i % 13,
+            i % 29 + 1,
+            1u64 << (i % 17),
+        );
+    }
+    let table: Vec<String> = (0..600).map(|i| format!("f{i}")).collect();
+    app += &format!(
+        "static TABLE: [fn(u64) -> u64; 600] = [{}];\nfn main() {{\n    let mut acc = dep::seed(std::hint::black_box(3));\n    for f in std::hint::black_box(&TABLE) {{\n        acc = f(acc);\n    }}\n    println!(\"whole-program-verify {{acc}}\");\n}}\n",
+        table.join(", ")
+    );
+    std::fs::write(dir.join("app.rs"), app).unwrap();
+    build_whole_program(&plugin, &dir, "dep", false, &[]);
+    let build = |mode: Option<&str>| {
+        let mut cmd = whole_program_rustc(&plugin, &dir, "app", true, &["--extern", "dep"]);
+        cmd.env("__FORGE_LTO_CACHE", &store).env("__FORGE_LTO_CACHE_ID", "whole-program-verify-v1");
+        if let Some(mode) = mode {
+            cmd.env("FORGE_CGU_CACHE", mode);
+        }
+        let _ = std::fs::remove_file(dir.join("app"));
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), stderr, std::fs::read(dir.join("app")).unwrap_or_default())
+    };
+    let files = |ext: &str| -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut dirs = vec![store.clone()];
+        while let Some(d) = dirs.pop() {
+            for entry in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|e| e == ext) {
+                    found.push(p);
+                }
+            }
+        }
+        found
+    };
+    let run = || String::from_utf8(Command::new(dir.join("app")).output().unwrap().stdout).unwrap();
+
+    // 1. A plain build compiles the program and stores it with its snapshots.
+    let (ok, cold, exe) = build(None);
+    assert!(ok && !cold.contains("from the store"), "cold build:\n{cold}");
+    let expected = run();
+    assert!(expected.starts_with("whole-program-verify "), "{expected}");
+    let objects = files("o");
+    assert_eq!(objects.len(), 1, "one stored object: {objects:?}");
+    let object = &objects[0];
+    let snapshots: Vec<PathBuf> = ["early", "bodies", "codegen"].iter().flat_map(|e| files(e)).collect();
+    assert_eq!(snapshots.len(), 3, "{snapshots:?}\n{cold}");
+    let (ok, warm, _) = build(None);
+    assert!(ok && warm.contains("whole program from the store"), "a plain build takes the stored object:\n{warm}");
+
+    // 2. `verify` compiles over the stored object: same program, the
+    //    function cache's hits, and the object still stored.
+    let (ok, verified, verified_exe) = build(Some("verify"));
+    assert!(ok, "verify build:\n{verified}");
+    assert!(!verified.contains("from the store"), "verify must not take the stored object:\n{verified}");
+    assert!(verified.contains("whole-program cache early "), "verify reports the function cache:\n{verified}");
+    assert_eq!(verified_exe, exe, "verify links the same program");
+    assert!(object.exists());
+
+    // 3. A stored object that differs from the fresh compile (here edited
+    //    under a valid checksum): `verify` fails and removes the object and
+    //    the snapshots instead of keeping or overwriting either.
+    let mut bytes = std::fs::read(object).unwrap();
+    bytes.truncate(bytes.len() - 32);
+    let at = bytes.windows(21).position(|w| w == b"whole-program-verify ").expect("marker in the stored object");
+    bytes[at] = b'W';
+    let digest = *blake3::hash(&bytes).as_bytes();
+    bytes.extend_from_slice(&digest);
+    std::fs::write(object, &bytes).unwrap();
+    let (ok, mismatch, _) = build(Some("verify"));
+    assert!(!ok && mismatch.contains("FORGE_CGU_CACHE=verify mismatch"), "edited object:\n{mismatch}");
+    assert!(!object.exists(), "the stored object is removed:\n{mismatch}");
+    assert!(snapshots.iter().all(|p| !p.exists()), "the snapshots are removed:\n{mismatch}");
+
+    // 4. The next `verify` build starts over and stores the program again.
+    let (ok, rebuilt, rebuilt_exe) = build(Some("verify"));
+    assert!(ok, "verify after the purge:\n{rebuilt}");
+    assert_eq!(rebuilt_exe, exe);
+    assert_eq!(run(), expected);
+    assert!(object.exists(), "stored once the compiles agree");
+    let (ok, warm, warm_exe) = build(None);
+    assert!(ok && warm.contains("whole program from the store"), "{warm}");
+    assert_eq!(warm_exe, exe);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A crate may declare a native function `extern "C"` (its own calls never
