@@ -312,6 +312,74 @@ impl<'a> Lower<'a> {
         }
     }
 
+    // Match a single-use byte comparison mask, optionally through the
+    // u16 round trip of the two separate Rust simd_bitmask calls.
+    fn byte_mask_for_join(&self, mut at: Inst, mut v: Value) -> Option<(Value, SmallVec<[Inst; 3]>)> {
+        let mut fused = SmallVec::new();
+        let d = self.fusable(v, at)?;
+        if let InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg } = *self.f.inst(d) {
+            let t = self.fusable(arg, d)?;
+            let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I16, arg } = *self.f.inst(t) else {
+                return None;
+            };
+            fused.extend([d, t]);
+            at = t;
+            v = arg;
+        }
+        let d = self.fusable(v, at)?;
+        let InstData::VBitmask { shape: VecShape::I8x16, arg } = *self.f.inst(d) else {
+            return None;
+        };
+        fused.push(d);
+        Some((arg, fused))
+    }
+
+    /// The low word of three pairwise adds is the packed sign bits of both
+    /// byte vectors: [sum(a[0..8]), sum(a[8..16]), sum(b[0..8]), sum(b[8..16])].
+    /// Weight each eight-lane group by distinct powers of two so no add
+    /// overflows a byte. ADDP can draw the first reduction stage from both
+    /// registers instead of doing two reductions and joining in a GPR.
+    pub(super) fn joined_byte_masks(&mut self, inst: Inst, a: Value, b: Value) -> Option<Reg> {
+        let (lo, hi, dl, dh, ds, count) = [(a, b), (b, a)].into_iter().find_map(|(lo, hi)| {
+            let ds = self.fusable(hi, inst)?;
+            let InstData::Binary { op: BinaryOp::Ishl, args: [hi, count] } = *self.f.inst(ds) else {
+                return None;
+            };
+            if self.iconst(count) != Some(16) {
+                return None;
+            }
+            let (lo, dl) = self.byte_mask_for_join(inst, lo)?;
+            let (hi, dh) = self.byte_mask_for_join(ds, hi)?;
+            Some((lo, hi, dl, dh, ds, count))
+        })?;
+        self.fuse(ds);
+        self.consume(count);
+        for d in dl.into_iter().chain(dh) {
+            self.fuse(d);
+        }
+        let weight = self.vec_const_reg(splat_bits(64, 0x8040_2010_0804_0201));
+        let [lo, hi] = [lo, hi].map(|v| {
+            let mut r = self.reg(v);
+            if !matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::VIcmp { shape: VecShape::I8x16, .. })) {
+                // An arbitrary IR byte contributes its sign, not the bit
+                // at the position of that lane's weight.
+                let m = self.new_vreg(RegClass::Vector);
+                self.emit(MInst::VecShiftImm { op: VecShiftOp::Sshr, size: 0, rd: m, rn: r, amt: 7 });
+                r = m;
+            }
+            let m = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: m, rn: r, rm: weight });
+            m
+        });
+        let mut r = lo;
+        for i in 0..3 {
+            let t = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Addp, size: 0, rd: t, rn: r, rm: if i == 0 { hi } else { r } });
+            r = t;
+        }
+        Some(r)
+    }
+
     /// Sign bits of the lanes: each 64-bit half keeps its sign bits, and one
     /// multiply gathers them in the top bits of the product (no two partial
     /// products meet, so nothing carries).
