@@ -40,12 +40,17 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             self_host: true
-          - os: ubuntu-latest
+          # The builder's glibc sets the oldest glibc bin/forge runs on: on 2.38+
+          # the C code in aws-lc-sys binds to __isoc23_sscanf and __isoc23_strtol.
+          # Ubuntu 22.04 has glibc 2.35.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             self_host: true
-          - os: ubuntu-24.04-arm
+            glibc_floor: "2.35"
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             self_host: true
+            glibc_floor: "2.35"
           # The Stage 2 PGO scripts are not ported to Windows yet: the LLVM
           # fallback builds this one.
           - os: windows-2025
@@ -145,6 +150,18 @@ jobs:
             *-windows-msvc) plugin_file=rustc_codegen_forge.dll; exe=.exe; export FORGE_EXPERIMENTAL_WINDOWS=1 ;;
             *) echo "::error::Unsupported target ${{ matrix.target }}"; exit 1 ;;
           esac
+          # A newer runner image would silently raise the glibc floor (#1276).
+          if [ -n "${{ matrix.glibc_floor }}" ]; then
+            floor="GLIBC_${{ matrix.glibc_floor }}"
+            for elf in smoke/bin/forge $(find smoke/backend -name "$plugin_file"); do
+              need=$(readelf --version-info --wide "$elf" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)
+              echo "$elf needs $need"
+              if [ "$(printf '%s\n%s\n' "$need" "$floor" | sort -V | tail -n1)" != "$floor" ]; then
+                echo "::error::$elf needs $need, newer than the $floor floor"
+                exit 1
+              fi
+            done
+          fi
           smoke/bin/forge --forge-version
           test -f "smoke/backend/$plugin_file"
           test -f "smoke/backend/1.99.1/$plugin_file"
