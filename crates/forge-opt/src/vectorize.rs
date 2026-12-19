@@ -26,7 +26,9 @@
 //!   size), grouped contiguous tuples of `G` elements when every store
 //!   advances by `G * element size` (each tuple becomes one v128 memory op),
 //!   lane-wise arithmetic expressible with the vector instructions,
-//!   compares feeding selects. Address arithmetic stays scalar (computed for
+//!   compares feeding selects. Loads may also walk records of 3 or 4 elements
+//!   (`[f32; 3]`, `[f64; 3]`, `[f32; 4]`), whose fields are shuffled apart (see
+//!   [`StridedGroup`]). Address arithmetic stays scalar (computed for
 //!   lane 0, lanes are lane 0 + k * stride). Loop-invariant scalars are
 //!   splatted before the vector loop. All vector values have lanes of one
 //!   width `W`; `VF = 128 / W`, interleaved by 2 (`UF`) when the body is small.
@@ -63,8 +65,12 @@
 //!
 //! The loop itself becomes the scalar epilogue. Every entry edge goes to a
 //! new guard block that computes the trip count `T` and `K = T & -(VF*UF)`,
-//! and checks overlap for ranges whose disjointness is unknown. Accesses
-//! with the same address touch the same lane in the same iteration.
+//! and checks overlap for ranges whose disjointness is unknown. When a
+//! [`StridedGroup`] does not read the last field of its records, its vector
+//! loads end past the last element the scalar loop reads: `K` is then
+//! `(max(T, 1) - 1) & -(VF*UF)`, so the scalar loop always reads a later
+//! record (and `T == 0` still gives `K == 0`). Accesses with the same address
+//! touch the same lane in the same iteration.
 //! If `K == 0` or a check fails the original loop runs alone;
 //! otherwise the vector loop runs `K` iterations, then a middle block
 //! reduces the accumulators and enters the scalar loop with the advanced
@@ -631,6 +637,133 @@ struct Stride2StorePair {
     flags: MemFlags,
 }
 
+/// Loads of the fields of one record of `factor` elements of 32 or 64 bits,
+/// which the loop walks a record per iteration (`v[0]`, `v[1]`, `v[2]` of a
+/// `[f32; 3]`). Each part loads `factor` contiguous vectors per 128 bits of
+/// lanes and shuffles every field that is read into a vector of its own.
+///
+/// Every byte loaded lies between bytes the scalar loop reads, except those
+/// after the last field read of the last record: a group that
+/// [`reads_past_end`](Self::reads_past_end) leaves at least one iteration to
+/// the scalar loop, which reads the record after them.
+#[derive(Clone, Debug)]
+struct StridedGroup {
+    /// A load of the lowest field read, which counts as field 0.
+    base: Inst,
+    /// Elements per record: 3 or 4.
+    factor: u32,
+    /// Bit `k` is set when field `k` is read. Field 0 always is.
+    used: u8,
+    /// Intersected `MemFlags` across all loads of the group.
+    flags: MemFlags,
+}
+
+impl StridedGroup {
+    fn uses(&self, field: u32) -> bool {
+        self.used >> field & 1 != 0
+    }
+
+    /// Whether the last field is not read, so that the vector loads may end
+    /// after the last field that is.
+    fn reads_past_end(&self) -> bool {
+        !self.uses(self.factor - 1)
+    }
+
+    /// Where field `field` of two records of 64-bit elements is: the vector
+    /// and the lane, for each record.
+    fn pair(&self, field: u32) -> [(u32, u8); 2] {
+        [field, field + self.factor].map(|e| (e / 2, (e % 2) as u8))
+    }
+
+    /// The vectors of `lanes` (2 or 4) records that hold a field read, as a
+    /// bit set.
+    fn vectors(&self, lanes: u32) -> u8 {
+        if lanes == 4 {
+            return (1 << self.factor) - 1;
+        }
+        (0..self.factor).filter(|&k| self.uses(k)).flat_map(|k| self.pair(k)).fold(0, |set, (q, _)| set | 1 << q)
+    }
+
+    /// Shuffles [`Emitter::deinterleave`] emits for `lanes` (2 or 4) records.
+    fn shuffles(&self, lanes: u32, x86_64: bool) -> u32 {
+        let fields = self.used.count_ones();
+        let any = |set: u8| u32::from(self.used & set != 0);
+        match (self.factor, lanes) {
+            (_, 2) => fields,
+            (3, _) if x86_64 => fields + 1 + any(0b110),
+            (3, _) => 3 * fields,
+            _ => fields + 2 * any(0b0011) + 2 * any(0b1100),
+        }
+    }
+}
+
+/// The [`StridedGroup`]s of a loop.
+#[derive(Clone, Debug, Default)]
+struct StridedLoads {
+    groups: Vec<StridedGroup>,
+    /// The group and the field of each load.
+    map: FxHashMap<Inst, (usize, u32)>,
+}
+
+impl StridedLoads {
+    /// Groups the loads in `an.strided_loads` the plan uses, whose lanes must
+    /// all be `w` bits wide.
+    fn collect(f: &Function, an: &Analyzer, w: u32, header_entry: Option<(Block, &[Value])>) -> Option<StridedLoads> {
+        let mut out = StridedLoads::default();
+        let mut left = an.strided_loads.clone();
+        left.retain(|&(i, _)| an.kinds.contains_key(&f.first_result(i)));
+        while let Some(&(i0, factor)) = left.first() {
+            let InstData::Load { ty, addr: a0, offset: o0, .. } = *f.inst(i0) else { unreachable!() };
+            if ty.bits() != w {
+                return None;
+            }
+            let b = u64::from(ty.bytes());
+            // The loads a whole number of elements away. They all advance by
+            // the same stride, so the distance holds in every iteration.
+            let mut near: SmallVec<[(i64, Inst); 8]> = SmallVec::new();
+            near.push((0, i0));
+            for &(i, g) in &left[1..] {
+                let InstData::Load { ty: t, addr, offset, .. } = *f.inst(i) else { unreachable!() };
+                if g == factor
+                    && t.bits() == w
+                    && let Some(d) = const_addr_diff(f, a0, o0, addr, offset, header_entry)
+                    && d.unsigned_abs().is_multiple_of(b)
+                {
+                    near.push((d, i));
+                }
+            }
+            // One record from the lowest of them. What lies beyond (`v[i + 1]`
+            // next to `v[i]`) is left for another group.
+            near.sort_by_key(|&(d, _)| d);
+            let (min, base) = near[0];
+            let InstData::Load { flags, .. } = *f.inst(base) else { unreachable!() };
+            let mut group = StridedGroup { base, factor, used: 0, flags };
+            for &(d, i) in &near {
+                let field = d.abs_diff(min) / b;
+                if field >= u64::from(factor) {
+                    break;
+                }
+                let InstData::Load { flags, .. } = *f.inst(i) else { unreachable!() };
+                group.flags = group.flags.common(flags);
+                group.used |= 1 << field;
+                out.map.insert(i, (out.groups.len(), field as u32));
+            }
+            left.retain(|(i, _)| !out.map.contains_key(i));
+            if group.used.count_ones() < factor {
+                // Nothing is known about writes to the fields in between.
+                group.flags = group.flags.without(MemFlags::READONLY).without(MemFlags::SCOPED);
+            }
+            out.groups.push(group);
+        }
+        Some(out)
+    }
+
+    /// Whether the vector loop must leave an iteration to the scalar loop.
+    fn needs_tail(&self) -> bool {
+        self.groups.iter().any(StridedGroup::reads_past_end)
+    }
+}
+
 /// One unit-stride planar byte stream paired with one physical lane of the
 /// contiguous three-byte stream (offset `k` in `base[3 * i + k]`).
 #[derive(Copy, Clone, Debug)]
@@ -691,6 +824,8 @@ struct Plan {
     stride2_store_pairs: Vec<Stride2StorePair>,
     /// Maps each stride-2 store instruction to `(pair_idx, is_odd)`.
     stride2_store_map: FxHashMap<Inst, (usize, bool)>,
+    /// Loads of records of 3 or 4 elements.
+    strided: StridedLoads,
     /// Complete three-stream byte split/merge, when this is one.
     triple: Option<TriplePlan>,
     /// Side exits the vector iterations must not take.
@@ -888,6 +1023,8 @@ impl Plan {
         };
         if self.stride2_map.contains_key(&i) || self.stride2_store_map.contains_key(&i) {
             ty.bytes() * 2
+        } else if let Some(&(g, _)) = self.strided.map.get(&i) {
+            ty.bytes() * self.strided.groups[g].factor
         } else {
             ty.bytes() * self.group
         }
@@ -931,11 +1068,19 @@ struct Analyzer<'a> {
     rev: Vec<Inst>,
     /// Stride-2 forward loads (`stride == 2 * lt.bytes()`), paired up in `analyze`.
     stride2_loads: Vec<Inst>,
+    /// Forward loads of records of 3 or 4 elements, with the number of
+    /// elements: grouped by [`StridedLoads::collect`].
+    strided_loads: Vec<(Inst, u32)>,
     /// Scalars used as vector operands: each is a splat (or a constant) in a register.
     splats: SmallVec<[Value; 4]>,
 }
 
 impl Analyzer<'_> {
+    /// No classified load is shuffled out of interleaved elements.
+    fn no_interleaved_loads(&self) -> bool {
+        self.stride2_loads.is_empty() && self.strided_loads.is_empty()
+    }
+
     fn record_width(&mut self, ty: Type) -> Option<()> {
         if !(ty.is_int() || ty.is_float()) || ty.bits() < 8 || ty.bits() > 64 {
             return None;
@@ -1242,6 +1387,11 @@ impl Analyzer<'_> {
                     Kind::Uni { stride, .. } if stride == lt.bytes() as i64 => {}
                     Kind::Uni { stride, .. } if stride == -(lt.bytes() as i64) && lt.bits() >= 32 => self.rev.push(i),
                     Kind::Uni { stride, .. } if stride == 2 * lt.bytes() as i64 => self.stride2_loads.push(i),
+                    Kind::Uni { stride, .. }
+                        if matches!(lt.bits(), 32 | 64) && [3, 4].iter().any(|g| stride == g * lt.bytes() as i64) =>
+                    {
+                        self.strided_loads.push((i, stride as u32 / lt.bytes()));
+                    }
                     _ => return None,
                 }
                 self.record_width(lt)?;
@@ -2485,6 +2635,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         uext_only_i32,
         rev: Vec::new(),
         stride2_loads: Vec::new(),
+        strided_loads: Vec::new(),
         splats: SmallVec::new(),
     };
     // The bound must be loop invariant.
@@ -2524,6 +2675,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             stride2_map: FxHashMap::default(),
             stride2_store_pairs: Vec::new(),
             stride2_store_map: FxHashMap::default(),
+            strided: StridedLoads::default(),
             triple: Some(triple),
             guards: Vec::new(),
             grouped: None,
@@ -2633,7 +2785,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         && mw < sum.bits()
                         && matches!(sum, Type::I16 | Type::I32 | Type::I64)
                         && an.max_w.is_none_or(|w| w == mw)
-                        && an.stride2_loads.is_empty()
+                        && an.no_interleaved_loads()
                         && stride2_stores.is_empty()
                     {
                         widen[k] = Some(Widen::ExtendMask { mask: cand, mask_w: mw, invert });
@@ -2647,7 +2799,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 if !handled
                     && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
                     && !f.ptr_32
-                    && an.stride2_loads.is_empty()
+                    && an.no_interleaved_loads()
                     && stride2_stores.is_empty()
                     && let Some((cond, src, signed, invert)) = widening_masked_src(f, x, sum)
                     && let Some(Kind::Mask(mw)) = an.cls(cond, 0)
@@ -2665,7 +2817,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     if target.aarch64
                         && nstores == 0
                         && an.max_w.is_none_or(|mw| mw == 32)
-                        && an.stride2_loads.is_empty()
+                        && an.no_interleaved_loads()
                         && stride2_stores.is_empty()
                         && an.rev.is_empty()
                         && let Some((a, b, signed)) = widening_product(f, op, x, sum, &uses, &an.in_loop)
@@ -2684,7 +2836,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                             && !packed(v, s)
                             && !matches!(an.kinds.get(&v), Some(Kind::Mask(_)))
                             && an.max_w.is_none_or(|mw| mw == f.value_type(v).bits())
-                            && an.stride2_loads.is_empty()
+                            && an.no_interleaved_loads()
                             && stride2_stores.is_empty()
                     }) {
                         an.record_width(f.value_type(src))?;
@@ -2692,7 +2844,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         widen[k] = Some(Widen::Extend { src, signed });
                     } else if wide_uf && nstores == 0
                         && an.max_w.is_none_or(|mw| mw == 8)
-                        && an.stride2_loads.is_empty()
+                        && an.no_interleaved_loads()
                         && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
                         && matches!(sum, Type::I32 | Type::I64)
                         && let Some(&InstData::Select { cond: flags, args: [base, zero] }) = f.value_inst_data(x)
@@ -2756,14 +2908,14 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         for (k, pk) in params.iter().enumerate() {
             let mismatch = match widen[k] {
                 Some(Widen::Extend { src, .. } | Widen::ExtendMasked { src, .. }) => {
-                    f.value_type(src).bits() != cur_max_w || !an.stride2_loads.is_empty() || !stride2_stores.is_empty()
+                    f.value_type(src).bits() != cur_max_w || !an.no_interleaved_loads() || !stride2_stores.is_empty()
                 }
                 Some(Widen::ExtendMask { mask_w, .. }) => {
-                    mask_w != cur_max_w || !an.stride2_loads.is_empty() || !stride2_stores.is_empty()
+                    mask_w != cur_max_w || !an.no_interleaved_loads() || !stride2_stores.is_empty()
                 }
-                Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.stride2_loads.is_empty() || !stride2_stores.is_empty(),
+                Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty(),
                 Some(Widen::Product { .. }) => {
-                    cur_max_w != 32 || !an.stride2_loads.is_empty() || !stride2_stores.is_empty() || !an.rev.is_empty()
+                    cur_max_w != 32 || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
                 }
                 None => false,
             };
@@ -2890,6 +3042,43 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             stride2_pairs.push(Stride2Pair { even: even_inst?, flags: common_flags });
         }
     }
+    let strided = StridedLoads::collect(f, &an, w, entry_args.as_deref().map(|e| (h, e)))?;
+    // Whether 256-bit vectors are worth joining the halves of every field.
+    let mut wide_records = true;
+    if !strided.groups.is_empty() {
+        // Operations on `lanes` iterations, scalar and vector: the shuffles
+        // must cost less than the lanes save. x86-64 has fewer ports for
+        // shuffles than for the loads and the arithmetic they replace.
+        let lanes = 128 / w;
+        let shuffle = if target.x86_64 { 2 } else { 1 };
+        let (mut scalar, mut vector, mut joins) = (0, 0, 0);
+        for g in &strided.groups {
+            let fields = g.used.count_ones();
+            scalar += lanes * fields;
+            vector += g.vectors(lanes).count_ones() + shuffle * g.shuffles(lanes, target.x86_64);
+            joins += shuffle * fields;
+        }
+        let lanewise = |i: Inst| match *f.inst(i) {
+            InstData::Store { .. } => true,
+            InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, .. } => false,
+            _ => {
+                f.num_results(i) == 1
+                    && !strided.map.contains_key(&i)
+                    && matches!(an.kinds.get(&f.first_result(i)), Some(Kind::Vec | Kind::Mask(_)))
+            }
+        };
+        let ops = (body.iter().filter(|&&i| lanewise(i)).count() + nred) as u32;
+        // An ordered sum adds lane by lane, after extracting each.
+        let ordered = lanes * n_ordered_fp_red as u32;
+        scalar += lanes * ops + ordered;
+        vector += ops + 2 * ordered;
+        if vector >= scalar {
+            return None;
+        }
+        // Twice the lanes take twice the loads and shuffles, and a
+        // [`InstData::VConcat`] per field: only the operations get cheaper.
+        wide_records = joins < ops;
+    }
     // Pair up adjacent stride-2 stores (`2*i` and `2*i + 1`). Every stride-2
     // store MUST have a unique adjacent partner of the same type so a
     // contiguous `2 * VF` interleaved store writes the exact same elements as
@@ -2955,7 +3144,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // Loads that are not part of the vector computation still execute in
     // the scalar loop only; they need no check but must not be dropped:
     // they are removable, so ignoring them is fine. Keep only classified
-    // loads among the accesses (and one canonical entry per stride-2 pair).
+    // loads among the accesses (and one canonical entry per stride-2 pair
+    // or strided group).
     let kinds = an.kinds;
     let in_loop = an.in_loop;
     let rev = an.rev;
@@ -2968,15 +3158,19 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             }
         } else if let Some(&(pidx, _)) = stride2_map.get(&i) {
             stride2_pairs[pidx].even == i
+        } else if let Some(&(g, _)) = strided.map.get(&i) {
+            strided.groups[g].base == i
         } else {
             kinds.contains_key(&f.first_result(i))
         }
     });
     // Choose 256-bit AVX2 vectors when the function enables AVX2, every op in the
-    // plan lowers natively to 256-bit AVX2, and any known constant trip count is
-    // large enough to execute at least one 256-bit vector iteration.
+    // plan lowers natively to 256-bit AVX2, any known constant trip count is
+    // large enough to execute at least one 256-bit vector iteration, and the
+    // fields of records are not mostly moved around.
     let const_t = constant_trip_count(f, &entries, iv, step, bound, cc);
     let vec_bits = if avx2
+        && wide_records
         && const_t.is_none_or(|t| t >= (256 / w) as u64)
         && avx2_v256_ok(f, &kinds, &params, &widen, w)
     {
@@ -3000,6 +3194,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         && (nred > 0 || n_ordered_fp_red > 0)
         && rev.is_empty()
         && stride2_pairs.is_empty()
+        && strided.groups.is_empty()
         && !kinds.values().any(|&kind| kind == Kind::PackedDwords);
     let uniform_access_width = accesses.iter().all(|&(i, st)| {
         let ty = if st {
@@ -3022,6 +3217,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         && rev.is_empty()
         && stride2_pairs.is_empty()
         && stride2_store_pairs.is_empty()
+        && strided.groups.is_empty()
         && uniform_access_width
         && matches!(accesses.as_slice(), [(_, false), (_, false), (_, true)])
         && an.nvec <= 4
@@ -3067,10 +3263,17 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             && an.splats.len() <= 4
             && stride2_pairs.is_empty()
             && stride2_store_pairs.is_empty()
+            && strided.groups.is_empty()
             && rev.is_empty()
         {
             4
-        } else if vf <= 8 && an.nvec <= 12 && live(2) <= 14 && stride2_pairs.is_empty() && stride2_store_pairs.is_empty() {
+        } else if vf <= 8
+            && an.nvec <= 12
+            && live(2) <= 14
+            && stride2_pairs.is_empty()
+            && stride2_store_pairs.is_empty()
+            && strided.groups.is_empty()
+        {
             2
         } else {
             1
@@ -3098,6 +3301,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         let (signed_stride, bpi) =
             if (!st && stride2_map.contains_key(&i)) || (st && stride2_store_map.contains_key(&i)) {
                 (2 * b as i64, 2 * b)
+            } else if let Some(&(g, _)) = strided.map.get(&i) {
+                let record = strided.groups[g].factor * b;
+                (record as i64, record)
             } else if !st && rev.contains(&i) {
                 (-(b as i64), b)
             } else {
@@ -3111,8 +3317,11 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         let last = step_bytes.checked_mul(uf as i32 - 1)?;
         let fits = if !st && rev.contains(&i) {
             offset.checked_sub(last.checked_add(step_bytes - ty.bytes() as i32)?)
-        } else if (!st && stride2_map.contains_key(&i)) || (st && stride2_store_map.contains_key(&i)) {
-            // Pair accesses span up to `step_bytes` bytes (sub-ops at +16 or +32 inside each part).
+        } else if (!st && stride2_map.contains_key(&i))
+            || (st && stride2_store_map.contains_key(&i))
+            || strided.map.contains_key(&i)
+        {
+            // Interleaved accesses span up to `step_bytes` bytes (sub-ops inside each part).
             offset.checked_add(last.checked_add(step_bytes)?)
         } else {
             offset.checked_add(last)
@@ -3267,6 +3476,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         stride2_map,
         stride2_store_pairs,
         stride2_store_map,
+        strided,
         triple: None,
         guards,
         grouped: None,
@@ -3325,6 +3535,7 @@ fn analyze_grouped(
         uext_only_i32: FxHashMap::default(),
         rev: Vec::new(),
         stride2_loads: Vec::new(),
+        strided_loads: Vec::new(),
         splats: SmallVec::new(),
     };
     // Re-classify bound (guaranteed invariant by caller).
@@ -3828,6 +4039,7 @@ fn analyze_grouped(
         stride2_map: FxHashMap::default(),
         stride2_store_pairs: Vec::new(),
         stride2_store_map: FxHashMap::default(),
+        strided: StridedLoads::default(),
         triple: None,
         guards,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
@@ -3865,6 +4077,8 @@ struct Emitter<'p> {
     vecs: FxHashMap<Value, [Value; MAX_UF]>,
     /// Cached `(even, odd)` per-part vectors for each [`Stride2Pair`].
     stride2_vecs: FxHashMap<usize, ([Value; MAX_UF], [Value; MAX_UF])>,
+    /// Cached per-part vectors of the fields of each [`StridedGroup`].
+    strided_vecs: FxHashMap<usize, [[Value; MAX_UF]; 4]>,
     /// Cached `Kind::Mask` -> `i8` 0/1 vector conversions, by `(mask_val, part)`.
     mask_as_bool: FxHashMap<(Value, u32), Value>,
     /// 128-bit constants of the vector preheader, by their bits.
@@ -3892,6 +4106,13 @@ fn konst(f: &mut Function, out: &mut Vec<Inst>, ty: Type, bits: u128) -> Value {
     let (i, v) = make_const(f, ty, bits).expect("scalar constant");
     out.push(i);
     v
+}
+
+/// The bytes of a two-input [`InstData::Shuffle`] that moves whole lanes:
+/// lanes `0..N` are the first input's, `N..2 * N` the second's.
+fn lane_shuffle<const N: usize>(lanes: [u8; N]) -> [u8; 16] {
+    let wb = 16 / N;
+    std::array::from_fn(|b| lanes[b / wb] * wb as u8 + (b % wb) as u8)
 }
 
 impl Emitter<'_> {
@@ -4313,6 +4534,98 @@ impl Emitter<'_> {
         (evens, odds)
     }
 
+    /// Emits and caches the vectors of the fields read by [`StridedGroup`] `g`.
+    fn emit_strided_group(&mut self, f: &mut Function, g: usize, range: std::ops::Range<u32>) -> [[Value; MAX_UF]; 4] {
+        if let Some(&cached) = self.strided_vecs.get(&g) {
+            return cached;
+        }
+        let group = &self.plan.strided.groups[g];
+        let InstData::Load { addr, offset, .. } = *f.inst(group.base) else { unreachable!() };
+        let a = self.uni(f, addr, Ctx::Body);
+        let wide = self.plan.vec_bits == 256;
+        let part_bytes = (group.factor * self.plan.vec_bytes()) as i32;
+        let mut fields = [[Value::INVALID; MAX_UF]; 4];
+        for u in range {
+            let offset = offset + part_bytes * u as i32;
+            let lo = self.deinterleave(f, group, a, offset);
+            let hi = if wide { self.deinterleave(f, group, a, offset + part_bytes / 2) } else { lo };
+            for k in (0..4).filter(|&k| group.uses(k as u32)) {
+                fields[k][u as usize] = if wide {
+                    push(f, &mut self.vb_insts, InstData::VConcat { args: [lo[k], hi[k]] }, Type::V256)
+                } else {
+                    lo[k]
+                };
+            }
+        }
+        self.strided_vecs.insert(g, fields);
+        fields
+    }
+
+    /// The fields `group` reads, of the `128 / W` records at `a + offset`.
+    fn deinterleave(&mut self, f: &mut Function, group: &StridedGroup, a: Value, offset: i32) -> [Value; 4] {
+        let lanes = 128 / self.plan.w;
+        let used = |k: usize| group.uses(k as u32);
+        let vectors = group.vectors(lanes);
+        let mut q = [Value::INVALID; 4];
+        for (n, q) in q.iter_mut().enumerate().filter(|(n, _)| vectors >> n & 1 != 0) {
+            let load = InstData::Load { ty: Type::V128, flags: group.flags.widened(), addr: a, offset: offset + 16 * n as i32 };
+            *q = push(f, &mut self.vb_insts, load, Type::V128);
+        }
+        let mut sh = |args: [Value; 2], idx: [u8; 16]| push(f, &mut self.vb_insts, InstData::Shuffle { args, idx }, Type::V128);
+        let mut out = [Value::INVALID; 4];
+        if lanes == 2 {
+            for k in (0..4).filter(|&k| used(k)) {
+                let [(q0, l0), (q1, l1)] = group.pair(k as u32);
+                out[k] = sh([q[q0 as usize], q[q1 as usize]], lane_shuffle([l0, 2 + l1]));
+            }
+        } else if group.factor == 3 && self.plan.x86_64 {
+            // [x0 y0 z0 x1] [y1 z1 x2 y2] [z2 x3 y3 z3]: every step takes two
+            // lanes of each input, as one `shufps` does.
+            let xy = sh([q[1], q[2]], lane_shuffle([2, 3, 5, 6])); // [x2 y2 x3 y3]
+            out[0] = sh([q[0], xy], lane_shuffle([0, 3, 4, 6]));
+            if used(1) || used(2) {
+                let yz = sh([q[0], q[1]], lane_shuffle([1, 2, 4, 5])); // [y0 z0 y1 z1]
+                if used(1) {
+                    out[1] = sh([yz, xy], lane_shuffle([0, 2, 5, 7]));
+                }
+                if used(2) {
+                    out[2] = sh([yz, q[2]], lane_shuffle([1, 3, 4, 7]));
+                }
+            }
+        } else if group.factor == 3 {
+            // The same three vectors: put two lanes of a field into the one
+            // that holds the others, one at a time (an AArch64 `ins` each),
+            // then order them.
+            const STEPS: [([usize; 3], [[u8; 4]; 3]); 3] = [
+                ([0, 1, 2], [[0, 1, 6, 3], [0, 5, 2, 3], [0, 3, 2, 1]]),
+                ([1, 0, 2], [[0, 5, 2, 3], [0, 1, 6, 3], [1, 0, 3, 2]]),
+                ([2, 1, 0], [[0, 5, 2, 3], [0, 1, 6, 3], [2, 1, 0, 3]]),
+            ];
+            for k in (0..3).filter(|&k| used(k)) {
+                let ([a, b, c], steps) = STEPS[k];
+                let [s0, s1, s2] = steps.map(lane_shuffle);
+                let t = sh([q[a], q[b]], s0);
+                let t = sh([t, q[c]], s1);
+                out[k] = sh([t, t], s2);
+            }
+        } else {
+            // A 4x4 transpose, two fields at a time.
+            for (first, zip) in [(0, [0, 4, 1, 5]), (2, [2, 6, 3, 7])] {
+                if !used(first) && !used(first + 1) {
+                    continue;
+                }
+                let t0 = sh([q[0], q[1]], lane_shuffle(zip));
+                let t1 = sh([q[2], q[3]], lane_shuffle(zip));
+                for (k, lanes) in [(first, [0, 1, 4, 5]), (first + 1, [2, 3, 6, 7])] {
+                    if used(k) {
+                        out[k] = sh([t0, t1], lane_shuffle(lanes));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Interleaves the even and odd lane vectors of `Stride2StorePair` `pair_idx`
     /// and emits contiguous `2 * VF`-element stores for each part in `range`.
     fn emit_stride2_store_pair(&mut self, f: &mut Function, pair_idx: usize, range: std::ops::Range<u32>) {
@@ -4632,6 +4945,11 @@ impl Emitter<'_> {
         if let Some(&(pair_idx, is_odd)) = self.plan.stride2_map.get(&i) {
             let (evens, odds) = self.emit_stride2_pair(f, pair_idx, range);
             self.vecs.insert(r, if is_odd { odds } else { evens });
+            return;
+        }
+        if let Some(&(g, field)) = self.plan.strided.map.get(&i) {
+            let fields = self.emit_strided_group(f, g, range);
+            self.vecs.insert(r, fields[field as usize]);
             return;
         }
         let mut parts = if range.start == 0 { [Value::INVALID; MAX_UF] } else { self.vecs[&r] };
@@ -5072,6 +5390,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         splat_h: FxHashMap::default(),
         vecs: FxHashMap::default(),
         stride2_vecs: FxHashMap::default(),
+        strided_vecs: FxHashMap::default(),
         mask_as_bool: FxHashMap::default(),
         vconsts: FxHashMap::default(),
         vconsts256: FxHashMap::default(),
@@ -5109,8 +5428,18 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             push(f, gi, InstData::Binary { op: BinaryOp::Iadd, args: [q, nz] }, ivt)
         }
     };
+    // Iterations the vector loop may take. When the last one has to stay
+    // scalar it is `max(T, 1) - 1`, which is 0 for `T == 0`.
+    let needs_tail = plan.strided.needs_tail();
+    let most = if needs_tail {
+        let one = konst(f, gi, ivt, 1);
+        let m = push(f, gi, InstData::Binary { op: BinaryOp::Umax, args: [trips, one] }, ivt);
+        push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [m, one] }, ivt)
+    } else {
+        trips
+    };
     let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
-    let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [trips, negvw] }, ivt);
+    let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [most, negvw] }, ivt);
     let z = konst(f, gi, ivt, 0);
     let mut guard = push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8);
     // End value of every induction after K iterations: p0 + K*step.
@@ -5130,8 +5459,16 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             ind_end[k] = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [em.gparams[k], adv] }, t);
         }
     }
+    // The scalar iteration after the vector loop must reach its loads too: no
+    // side exit may be taken there either.
+    let guarded = if needs_tail && !plan.guards.is_empty() {
+        let one = konst(f, &mut em.g_insts, ivt, 1);
+        push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Iadd, args: [kv, one] }, ivt)
+    } else {
+        kv
+    };
     for g in &plan.guards {
-        if let Some(ok) = side_guard_value(f, &mut em, g, kv, ivt, entered_twice) {
+        if let Some(ok) = side_guard_value(f, &mut em, g, guarded, ivt, entered_twice) {
             guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, ok] }, Type::I8);
         }
     }
@@ -5147,8 +5484,8 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             .unwrap_or(1);
         let k64 = if ivt == pt {
             if f.ptr_32 && max_bpi > 1 {
-                // `K << esz` must not wrap the 32-bit pointer type either.
-                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> max_bpi.trailing_zeros()) as u128);
+                // `K * bpi` must not wrap the 32-bit pointer type either.
+                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX / max_bpi) as u128);
                 let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
                 guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             }
@@ -5158,7 +5495,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
         } else {
             // A 64-bit count on a 32-bit target: the byte length must fit
             // the pointer type, or the overlap tests below would wrap.
-            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX >> max_bpi.trailing_zeros()) as u128);
+            let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX / max_bpi) as u128);
             let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
             guard = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [guard, fits] }, Type::I8);
             push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Trunc, ty: pt, arg: kv }, pt)
@@ -5170,6 +5507,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             }
             let v = if bpi == 1 {
                 k64
+            } else if !bpi.is_power_of_two() {
+                let c = konst(f, &mut em.g_insts, pt, bpi as u128);
+                push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Imul, args: [k64, c] }, pt)
             } else {
                 let esz = konst(f, &mut em.g_insts, pt, bpi.trailing_zeros() as u128);
                 push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Ishl, args: [k64, esz] }, pt)
