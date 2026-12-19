@@ -31,6 +31,8 @@ pub enum Feature {
     Vpclmulqdq,
     /// AVX512VBMI: byte permutes and `vpmultishiftqb`.
     Vbmi,
+    /// AVX512CD.
+    Cd,
 }
 
 /// Register class of one operand.
@@ -229,6 +231,7 @@ impl EvexOp {
             Feature::Ifma => features.avx512ifma,
             Feature::Vpclmulqdq => features.vpclmulqdq,
             Feature::Vbmi => features.avx512vbmi,
+            Feature::Cd => features.avx512cd,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -376,7 +379,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq};
+use Feature::{Bw, Cd, Dq, F, Ifma, Vbmi, Vpclmulqdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -466,6 +469,10 @@ evex_ops! {
     VPXORQ = "vpxorq", Of, P66, W1, 0xEF, RVM, Full, F, ANY, MZ, BC;
     VPTERNLOGD = "vpternlogd", Of3a, P66, W0, 0x25, RVMI, Full, F, ANY, MZ, BC;
     VPTERNLOGQ = "vpternlogq", Of3a, P66, W1, 0x25, RVMI, Full, F, ANY, MZ, BC;
+
+    // ---- packed leading-zero count
+    VPLZCNTD = "vplzcntd", Of38, P66, W0, 0x44, RM, Full, Cd, ANY, MZ, BC;
+    VPLZCNTQ = "vplzcntq", Of38, P66, W1, 0x44, RM, Full, Cd, ANY, MZ, BC;
 
     // ---- minimum, maximum, absolute value
     VPMINSB = "vpminsb", Of38, P66, W0, 0x38, RVM, FullMem, Bw, ANY, MZ, NB;
@@ -907,7 +914,9 @@ mod tests {
         assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
         assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
         assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
-        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi"]);
+        let all = X86Features::from_names([
+            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512cd",
+        ]);
         for op in ALL {
             for ll in VecLen::ALL {
                 assert_eq!(op.enabled(ll, &all), op.has_len(ll), "{} {ll:?}", op.name);

@@ -3188,6 +3188,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::EvexUnMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
@@ -4533,6 +4534,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         MInst::Evex { ll, .. }
         | MInst::EvexToGpr { ll, .. }
         | MInst::EvexK { ll, .. }
+        | MInst::EvexUnMem { ll, .. }
         | MInst::EvexMaskLoad { ll, .. }
         | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
@@ -7294,6 +7296,10 @@ impl Emitter<'_> {
                 self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
                     me.sse(sse::SHA256RNDS2, dst, m);
                 });
+            }
+            MInst::EvexUnMem { op, ll, rd, mem } => {
+                let m = self.amode(mem);
+                self.evex_mem(op, ll, h5(rd), m);
             }
             MInst::EvexTernMem { op, ll, rd, ra, rb, mem, imm } => {
                 debug_assert!(crate::inst::is_ternlog(op));
