@@ -10,7 +10,8 @@
 //!   their back-edge values pack (e.g. the `(x, y)` / `(vx, vy)` pairs of
 //!   an n-body step whose bodies live in registers);
 //! * horizontal reductions of 2-lane 64-bit (`f64`/`i64`) and 4-lane 32-bit
-//!   (`f32`/`i32`) trees whose operands pack into one vector: `vreduce` in
+//!   (`f32`/`i32`) trees, or minimum of eight contiguous unsigned words
+//!   on x86 AVX2, whose operands pack into one vector: `vreduce` in
 //!   lane order (`f32` matches strictly left-linear order with no float
 //!   reassociation).
 //!
@@ -60,7 +61,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // other target (including modules with no target flags set).
     let narrow = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
     let mut touched = SmallVec::<[Block; 4]>::new();
-    let packed = slp_inner(f, cx.decls.x86_64, narrow, Some(&mut touched));
+    let has_avx2 = avx2(cx, f);
+    let packed = slp_inner(f, cx.decls.x86_64, narrow, has_avx2, Some(&mut touched));
     let mut changed = packed;
     if packed {
         changed |= crate::vecload::run(f);
@@ -68,7 +70,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             changed |= hoist_invariant_vec_builds(f, &touched);
         }
     }
-    changed |= avx2(cx, f) && wide_pairs(f);
+    changed |= has_avx2 && wide_pairs(f);
     changed
 }
 
@@ -451,10 +453,10 @@ pub fn run_pairs(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 pub fn slp(f: &mut Function) -> bool {
-    slp_inner(f, false, false, None)
+    slp_inner(f, false, false, false, None)
 }
 
-fn slp_inner(f: &mut Function, x86_64: bool, narrow: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_inner(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     if f.layout.is_empty() {
         return false;
     }
@@ -462,7 +464,7 @@ fn slp_inner(f: &mut Function, x86_64: bool, narrow: bool, touched: Option<&mut 
     if may_have_loops(f) {
         changed |= slp_loops(f, x86_64);
     }
-    changed |= slp_stores(f, x86_64, narrow, touched);
+    changed |= slp_stores(f, x86_64, narrow, minpos, touched);
     if changed {
         fold_vbin_shuffles(f);
     }
@@ -2763,8 +2765,9 @@ struct StoreSeed {
 }
 
 #[inline]
-fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool) -> bool {
+fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool, minpos: bool) -> bool {
     let ok = match ty {
+        Type::I16 => minpos && op == BinaryOp::Umin,
         Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
         Type::I32 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
         Type::I64 => {
@@ -2776,7 +2779,7 @@ fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool) -> bool {
     ok && (!f.ptr_32 || VecShape::from_lane(ty).is_some_and(|shape| wasm_simd_ok(&InstData::VReduce { op, shape, arg: Value::INVALID })))
 }
 
-/// Matches a 2-lane (`f64`/`i64`) or 4-lane (`f32`/`i32`) straight-line
+/// Matches a 2-lane, 4-lane, or eight-word straight-line
 /// horizontal reduction rooted at `root` in the current block.
 /// Floating-point `f32` reductions only match strict left-linear order
 /// `(((l0 op l1) op l2) op l3)` so `vreduce` is bit-exact without reassociation.
@@ -2786,10 +2789,11 @@ fn match_hreduce(
     uses: &[u32],
     root: Inst,
     x86_64: bool,
+    minpos: bool,
 ) -> Option<(BinaryOp, Lanes, SmallVec<[Inst; 3]>)> {
     let InstData::Binary { op, args: [x, y] } = *f.inst(root) else { return None };
     let ty = f.value_type(x);
-    if !is_hreduce_op(f, op, ty, x86_64) {
+    if !is_hreduce_op(f, op, ty, x86_64, minpos) {
         return None;
     }
     let (x, y) = (f.resolve(x), f.resolve(y));
@@ -2813,6 +2817,28 @@ fn match_hreduce(
             })
     };
     match ty {
+        Type::I16 => {
+            // PHMINPOSUW admits a bounded eight-leaf unsigned minimum.
+            // The SLP graph still proves the loads form a legal full tile.
+            let mut lanes = Lanes::new();
+            let mut chain = SmallVec::<[Inst; 3]>::from_slice(&[root]);
+            let mut todo = SmallVec::<[Value; 8]>::from_slice(&[y, x]);
+            while let Some(v) = todo.pop() {
+                if let Some((i, a, b)) = local_op(v) {
+                    if chain.len() == 7 {
+                        return None;
+                    }
+                    chain.push(i);
+                    todo.extend([b, a]);
+                } else {
+                    if lanes.len() == 8 || !matches!(f.value_inst_data(v), Some(InstData::Load { ty: Type::I16, .. })) {
+                        return None;
+                    }
+                    lanes.push(v);
+                }
+            }
+            (lanes.len() == 8 && good_leaves(&lanes)).then_some((op, lanes, chain))
+        }
         Type::F64 | Type::I64 => {
             let lanes = [x, y];
             good_leaves(&lanes).then(|| (op, SmallVec::from_slice(&lanes), SmallVec::from_slice(&[root])))
@@ -2853,7 +2879,7 @@ fn match_hreduce(
     }
 }
 
-fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     let is_pack_bin = |v: Value| {
         let v = f.resolve(v);
         let v = match f.value_inst_data(v) {
@@ -2921,7 +2947,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, mut touched: Option<
                 {
                     has_insert = true;
                 }
-                InstData::Binary { op, args: [x, _] } if !has_h && is_hreduce_op(f, op, f.value_type(x), x86_64) => {
+                InstData::Binary { op, args: [x, _] } if !has_h && is_hreduce_op(f, op, f.value_type(x), x86_64, minpos) => {
                     has_h = true;
                 }
                 InstData::Unary { op: UnaryOp::Bitcast, ty: Type::I32 | Type::I64, arg }
@@ -3218,7 +3244,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, mut touched: Option<
                 if g.owner.contains_key(&i) || g.mask_owner.contains(&i) || g.hroots.contains(&i) {
                     continue;
                 }
-                let Some((op, lanes, chain)) = match_hreduce(fr, &g.pos, uc, i, x86_64) else { continue };
+                let Some((op, lanes, chain)) = match_hreduce(fr, &g.pos, uc, i, x86_64, minpos) else { continue };
                 if chain.iter().any(|c| g.owner.contains_key(c) || g.hroots.contains(c)) {
                     continue;
                 }
@@ -3226,7 +3252,13 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, mut touched: Option<
                 let Some(shape) = VecShape::from_lane(fr.value_type(lanes[0])) else { continue };
                 tried += 1;
                 let cp = g.checkpoint();
-                match g.try_root(lanes) {
+                // Only this bounded root was proven to have eight i16 load
+                // leaves. Do not enable x86 narrow computed stores/gathers.
+                let prior_narrow = g.narrow;
+                g.narrow |= shape == VecShape::I16x8;
+                let node = g.try_root(lanes);
+                g.narrow = prior_narrow;
+                match node {
                     Some(node)
                         if g.is_packed_root(node, seed_len)
                             && chain.iter().all(|c| !g.owner.contains_key(c)) =>
@@ -4381,6 +4413,43 @@ mod tests {
             forge_ir::verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("after slp: {e}\n{f}"));
         }
         (orig, m, changed)
+    }
+
+    #[test]
+    fn x86_avx2_slp_packs_eight_contiguous_unsigned_word_minima() {
+        let src = r#"func @words(i64) -> i16 export target_features "avx2" {
+block0(p: i64):
+  a = load.i16 p
+  b = load.i16 p+2
+  c = load.i16 p+4
+  d = load.i16 p+6
+  e = load.i16 p+8
+  f = load.i16 p+10
+  g = load.i16 p+12
+  h = load.i16 p+14
+  ab = umin a, b
+  cd = umin c, d
+  ef = umin e, f
+  gh = umin g, h
+  lo = umin ab, cd
+  hi = umin ef, gh
+  m = umin lo, hi
+  return m
+}
+"#;
+        let (_, m, _) = run_slp_target(src, true, false);
+        let ir = m.defined_funcs().next().unwrap().1.to_string();
+        assert!(ir.contains("load.v128") && ir.contains("vreduce_umin.i16x8"), "{ir}");
+        for reject in [
+            src.replace(" target_features \"avx2\"", ""),
+            src.replace("p+14", "p+16"),
+            src.replace("load.i16 p+6", "load.i16 volatile p+6"),
+            src.replace("m = umin lo, hi", "m = smin lo, hi"),
+        ] {
+            let (_, m, _) = run_slp_target(&reject, true, false);
+            let ir = m.defined_funcs().next().unwrap().1.to_string();
+            assert!(!ir.contains("vreduce_umin.i16x8"), "{ir}");
+        }
     }
 
     fn narrow_stores_fn(
