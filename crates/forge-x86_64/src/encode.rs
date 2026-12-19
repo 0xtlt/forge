@@ -229,6 +229,22 @@ pub fn vex_rm(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: 
     modrm_mem(code, reg, mem)
 }
 
+/// `VPGATHERDD ymm, [base + ymm_index << shift], ymm_mask`.
+/// VSIB has a vector index, so index field 4 denotes YMM4, not "no index".
+pub fn vpgatherdd256(code: &mut Vec<u8>, dst: u8, base: u8, index: u8, mask: u8, shift: u8) {
+    debug_assert!(dst != index && dst != mask && index != mask && shift < 4);
+    vex_prefix(code, VexMap::Of38, VexPp::P66, false, true, dst, mask, base, index, 0x90);
+
+    // r/m=4 always selects SIB. Base field 5 (RBP/R13) with mod=00
+    // denotes no base, so the real base needs mod=01 and zero disp8.
+    let disp8 = u8::from(base & 7 == 5);
+    code.push(disp8 << 6 | (dst & 7) << 3 | 4);
+    code.push(shift << 6 | (index & 7) << 3 | (base & 7));
+    if disp8 != 0 {
+        code.push(0);
+    }
+}
+
 /// VEX register-register form with an `is4` 4th register operand in bits `[7:4]`
 /// of the trailing immediate byte (e.g. `vblendvps`/`vblendvpd`/`vpblendvb`).
 #[inline]

@@ -4288,6 +4288,24 @@ impl<'a> Lower<'a> {
                 let mem = self.amode(args[0], 0, inst);
                 self.emit(MInst::VexBroadcastMem { op, wide, rd, mem });
             }
+            K::Avx2GatherD256 => {
+                if !self.c.avx2 {
+                    return unsupported("VPGATHERDD requires the `avx2` target feature");
+                }
+                let types = [Type::PTR, Type::V256, Type::V256, Type::V256];
+                if args.len() != 4
+                    || !sig.params.iter().map(|p| p.ty).eq(types)
+                    || !sig.returns.iter().map(|p| p.ty).eq([Type::V256])
+                {
+                    return unsupported("AVX2 VPGATHERDD intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let base = self.reg(args[0]);
+                let src = self.reg(args[1]);
+                let idx = self.reg(args[2]);
+                let mask = self.reg(args[3]);
+                self.emit(MInst::VexGatherD256 { rd, src, idx, mask, base, shift: imm.unwrap() });
+            }
             K::AvxMaskLoad => {
                 if !self.c.avx {
                     return unsupported("AVX masked load instructions require the `avx` target feature on x86-64");
@@ -5866,6 +5884,7 @@ block0(x: {ty}):
                 K::Avx2ShiftImm256 | K::Avx2Unary256 | K::Avx2UnaryImm256 => (vec![Type::V256], vec![Type::V256]),
                 K::Avx2Widen128To256 => (vec![Type::V128], vec![Type::V256]),
                 K::Avx2Blendv256 => (vec![Type::V256, Type::V256, Type::V256], vec![Type::V256]),
+                K::Avx2GatherD256 => (vec![Type::PTR, Type::V256, Type::V256, Type::V256], vec![Type::V256]),
                 K::AvxPtest256 => (vec![Type::V256, Type::V256], vec![Type::I32]),
                 K::Avx2Binary128 => (vec![Type::V128, Type::V128], vec![Type::V128]),
                 K::Fma => {
@@ -5958,6 +5977,7 @@ block0(x: {ty}):
                     | K::Avx2Widen128To256
                     | K::Avx2Insert128
                     | K::Avx2Blendv256
+                    | K::Avx2GatherD256
                     | K::Avx2Binary128
             );
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
@@ -6045,6 +6065,7 @@ block0(x: {ty}):
                         | MInst::Sfence
                         | MInst::VexBroadcastMem { .. }
                         | MInst::VexMaskLoad { .. }
+                        | MInst::VexGatherD256 { .. }
                         | MInst::VexMaskStore { .. }
                 )
             });

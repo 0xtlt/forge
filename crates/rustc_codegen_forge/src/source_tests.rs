@@ -2368,6 +2368,49 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Rust's masked AVX2 dword gather uses the native pseudo-op for every
+/// legal scale. The same source also exercises the lane-wise fallback.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_avx2_gather_dd_is_native_and_preserves_masked_lanes() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("x86-avx2-gather-dd");
+    let src = workspace_root().join("tests/interop/avx2_gather_dd.rs");
+    for native in [true, false] {
+        let compile = |emit: &str, out: &Path| {
+            let output = rustc()
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .env("FORGE_NO_V256", if native { "0" } else { "1" })
+                .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1"])
+                .arg(format!("--emit={emit}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(out)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "native={native}, {emit}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        let ir = dir.join("gather.ll");
+        compile("llvm-ir", &ir);
+        let ir = std::fs::read_to_string(&ir).unwrap();
+        for shift in 0..4 {
+            assert_eq!(ir.contains(&format!("call @__forge_x86_vpgatherdd_256_{shift}(")), native, "scale shift {shift}");
+        }
+
+        let exe = dir.join(format!("gather{native}{}", std::env::consts::EXE_SUFFIX));
+        compile("link", &exe);
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success(), "native={native}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if stdout.trim() == "no avx2" {
+            eprintln!("skipped gather execution: CPU does not advertise AVX2");
+        } else {
+            assert_eq!(stdout.trim(), "gather checks passed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The F16C conversions (#1556) are one instruction each in a function with
 /// the feature, from `#[target_feature]` or from the target CPU: no helper
 /// call, no lane copies and no stack slot. Without the feature a cast keeps
