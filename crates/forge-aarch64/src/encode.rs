@@ -718,6 +718,8 @@ pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
         Add => same(0, sz, 0b10000),
         Sub => same(1, sz, 0b10000),
         Uqsub => same(1, sz, 0b00101),
+        Uabd => same(1, sz, 0b01110),
+        Sabd => same(0, sz, 0b01110),
         Mul => same(0, sz, 0b10011),
         And => same(0, 0b00, 0b00011),
         Bic => same(0, 0b01, 0b00011),

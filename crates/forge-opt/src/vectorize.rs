@@ -542,6 +542,47 @@ enum ParamKind {
     Same,
 }
 
+/// Rust narrow `abs_diff` can arrive as trunc(abs(ext(a)-ext(b))).
+/// Both extensions must have the same signedness and the difference must fit
+/// the wider signed type. Compare the narrow operands *before* subtracting:
+/// looking at the sign of the narrow difference would misclassify e.g. 255-0.
+fn narrow_absdiff(f: &Function, arg: Value, dst: Type) -> Option<(IntCC, Value, Value)> {
+    if !matches!(dst, Type::I8 | Type::I16) || f.value_type(arg).bits() <= dst.bits() {
+        return None;
+    }
+    let def = |v| f.value_inst_data(f.resolve(v)).copied();
+    let zero = |v| iconst_of(f, f.resolve(v)).is_some_and(|(_, k)| k == 0);
+    let InstData::Select { cond, args: [a, b] } = def(arg)? else { return None };
+    let InstData::Icmp { mut cc, args: [mut d, k] } = def(cond)? else { return None };
+    if !zero(k) {
+        if !zero(d) { return None; }
+        d = k;
+        cc = cc.swap();
+    }
+    let (neg, pos) = match cc {
+        IntCC::Slt | IntCC::Sle => (a, b),
+        IntCC::Sgt | IntCC::Sge => (b, a),
+        _ => return None,
+    };
+    let d = f.resolve(d);
+    if f.resolve(pos) != d { return None; }
+    let narg = match def(neg)? {
+        InstData::Unary { op: UnaryOp::Ineg, arg, .. } => arg,
+        InstData::Binary { op: BinaryOp::Isub, args: [z, arg] } if zero(z) => arg,
+        _ => return None,
+    };
+    if f.resolve(narg) != d { return None; }
+    let InstData::Binary { op: BinaryOp::Isub, args: [wa, wb] } = def(d)? else { return None };
+    let ext = |v| match def(v)? {
+        InstData::Unary { op: op @ (UnaryOp::Uext | UnaryOp::Sext), arg, .. }
+            if f.value_type(arg) == dst => Some((op, arg)),
+        _ => None,
+    };
+    let (ea, x) = ext(wa)?;
+    let (eb, y) = ext(wb)?;
+    (ea == eb).then_some((if ea == UnaryOp::Uext { IntCC::Ult } else { IntCC::Slt }, x, y))
+}
+
 /// Matches unsigned saturating subtraction `lhs.saturating_sub(rhs)` in its
 /// lowered IR forms:
 /// * `(val, of) = overflow.usub lhs, rhs; select of, 0, val`
@@ -1390,6 +1431,17 @@ impl Analyzer<'_> {
                 Some(Kind::Vec)
             }
             InstData::Unary { op, ty: rt, arg } => {
+                if self.target.aarch64 && op == UnaryOp::Trunc
+                    && let Some((_, x, y)) = narrow_absdiff(f, arg, rt)
+                {
+                    self.record_width(rt)?;
+                    self.vec_operand(x, depth)?;
+                    self.vec_operand(y, depth)?;
+                    // Account for the IR expansion. The backend can select an
+                    // ABD when it fuses the four vector ops.
+                    self.nvec += 3;
+                    return Some(Kind::Vec);
+                }
                 let ka = self.cls(arg, depth + 1)?;
                 if op == UnaryOp::Uext && rt == Type::I64 && self.target.widen_loads && self.max_w == Some(64)
                     && matches!(ka, Kind::PackedDwords | Kind::Mask(_))
@@ -5319,6 +5371,20 @@ impl Emitter<'_> {
                         UnaryOp::Sext => {
                             let va = self.vec(f, arg, u);
                             self.emit_widen_int(f, va, from, rt, true)
+                        }
+                        UnaryOp::Trunc if self.plan.aarch64
+                            && let Some((cc, x, y)) = narrow_absdiff(f, arg, rt) =>
+                        {
+                            let shape = self.plan.shape_for(rt);
+                            let vty = shape.vec_type();
+                            let (x, y) = (self.vec(f, x, u), self.vec(f, y, u));
+                            let m = push(f, &mut self.vb_insts, InstData::VIcmp { cc, shape, args: [x, y] }, vty);
+                            let sub = |f: &mut Function, out: &mut Vec<Inst>, args| {
+                                push(f, out, InstData::VBinary { op: BinaryOp::Isub, shape, args }, vty)
+                            };
+                            let lo = sub(f, &mut self.vb_insts, [y, x]);
+                            let hi = sub(f, &mut self.vb_insts, [x, y]);
+                            push(f, &mut self.vb_insts, InstData::VSelect { args: [m, lo, hi] }, vty)
                         }
                         UnaryOp::Trunc => {
                             let va = self.vec(f, arg, u);
@@ -12329,6 +12395,88 @@ block3:
         );
         verify_module(&optimized).unwrap_or_else(|e| panic!("{e}\n{optimized}"));
         (original, optimized, changed)
+    }
+
+    #[test]
+    fn aarch64_narrow_absdiff_reduction_refines() {
+        use crate::OptLevel::{O2, O3};
+        let narrow = |ext_a, ext_b, cond: &str| {
+            let a: String = (0..160u32).map(|i| format!("\\{:02x}", (i * 71) & 255)).collect();
+            let b: String = (0..160u32).map(|i| format!("\\{:02x}", (255u32.wrapping_sub(i * 19)) & 255)).collect();
+            format!(r#"
+data @aa local rodata align 16 = "{a}"
+data @bb local rodata align 16 = "{b}"
+func @kernel(i64, i64, i64) -> i64 export {{
+block0(p: i64, q: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  px = iadd p, i
+  qx = iadd q, i
+  x = load.i8 notrap px
+  y = load.i8 notrap qx
+  a = {ext_a}.i32 x
+  b = {ext_b}.i32 y
+  d = isub a, b
+  z = iconst.i32 0
+  neg = isub z, d
+  m = icmp {cond}
+  mag = select m, neg, d
+  byte = trunc.i8 mag
+  sample = uext.i64 byte
+  sum = iadd acc, sample
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, sum)
+block3:
+  return acc
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(n: i64, skip: i64):
+  p = symbol_addr @aa
+  q = symbol_addr @bb
+  x = iadd p, skip
+  y = iadd q, skip
+  r = call @kernel(x, y, n)
+  return r
+}}
+"#)
+        };
+        let packed = |m: &Module, cc: IntCC| {
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                InstData::VIcmp { cc: c, shape: VecShape::I8x16, .. } if c == cc))
+        };
+        for (ext, cc) in [("uext", IntCC::Ult), ("sext", IntCC::Slt)] {
+            for test in ["slt d, z", "sle d, z", "sgt z, d"] {
+                let src = narrow(ext, ext, test);
+                for lv in [O2, O3] {
+                    let (a, b, changed) = vectorize_kernel_flags(&src, lv, true, false);
+                    assert!(changed && packed(&b, cc), "{ext} {test} {lv:?}");
+                    let f = a.decls.func_by_name("drive").unwrap();
+                    for skip in [0, 1, 7] {
+                        for n in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129] {
+                            let args = [Val::i64(n), Val::i64(skip)];
+                            let from = run_outcome(&a, f, &args, 100_000);
+                            assert!(from.result.is_ok());
+                            check_refines(&from, &run_outcome(&b, f, &args, 100_000)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        for src in [
+            narrow("uext", "sext", "slt d, z"),
+            narrow("uext", "uext", "sgt d, z"),
+        ] {
+            let (_, m, _) = vectorize_kernel_flags(&src, O3, true, false);
+            assert!(!packed(&m, IntCC::Ult) && !packed(&m, IntCC::Slt));
+        }
+        let (_, m, _) = vectorize_kernel_flags(&narrow("uext", "uext", "slt d, z"), O3, false, true);
+        assert!(!packed(&m, IntCC::Ult));
     }
 
     fn assert_product_ir(m: &Module, signed: bool, self_square: bool) {
