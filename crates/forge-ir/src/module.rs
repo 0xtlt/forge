@@ -725,6 +725,14 @@ pub struct DebugVar {
     pub offset: i64,
 }
 
+/// Splits the name of a fragment that hot/cold splitting moved out of a
+/// function, `<function>.cold.<N>`, into the function's name and `<N>`.
+pub fn cold_fragment_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let function = rest.strip_suffix(".cold.")?;
+    (rest.len() < name.len() && !function.is_empty()).then_some((function, &name[rest.len()..]))
+}
+
 /// A source location in 64 bits: file index (28 bits: a whole program has
 /// the files of all its crates), line (24 bits) and column (12 bits, in
 /// bytes). Lines and columns are 1-based; zero means no location. An

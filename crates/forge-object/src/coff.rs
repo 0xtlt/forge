@@ -217,7 +217,7 @@ fn build<'a>(
                 syms.funcs[funcs[rep].0.index()]
             } else {
                 Some(obj.add_symbol(Symbol {
-                    name: crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes().to_vec(),
+                    name: crate::parse_symbol_name(local_names.name(*id, d)).0.as_bytes().to_vec(),
                     value: off,
                     size: cf.code.len() as u64,
                     kind: SymbolKind::Text,
@@ -269,10 +269,10 @@ fn build<'a>(
         } else {
             obj.section_id(StandardSection::Text)
         };
-        let name = crate::parse_symbol_name(local_names.get(id).copied().unwrap_or(&d.name)).0.as_bytes();
+        let name = crate::parse_symbol_name(local_names.name(*id, d)).0.as_bytes();
         let weak = msvc && d.linkage == Linkage::Weak;
         if weak {
-            weak_defaults.insert(name);
+            weak_defaults.insert(crate::parse_symbol_name(&d.name).0.as_bytes());
         }
         let sym = obj.add_symbol(Symbol {
             name: name.to_vec(),

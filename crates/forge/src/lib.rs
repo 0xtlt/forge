@@ -1275,6 +1275,140 @@ block2:
         }
     }
 
+    /// Every `<f>.cold.<N>` of an object has a function `<f>` in the same
+    /// object, and only `<f>` enters it (what BOLT expects of the name),
+    /// whatever inlining, merging and folding did to the functions.
+    #[test]
+    fn pgo_cold_fragments_have_a_parent_that_alone_enters_them() {
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+
+        // Other operations for another `k`: not one function with a parameter.
+        let cold = |k: u32| {
+            let mut s = format!("block1:\n  k1 = iconst.i64 {k}\n  a1 = iadd x, k1\n");
+            for i in 2..14 {
+                s += &format!("  a{i} = {} a{}, {}\n", if k >> (i % 6) & 1 == 0 { "imul" } else { "bxor" }, i - 1, ["k1", "x"][i % 2]);
+            }
+            s + "  call @report(a13)\n  return a13\n"
+        };
+        let function = |name: &str, attrs: &str, k: u32, hot: &str| {
+            format!("func @{name}(i64, i8) -> i64 {attrs} {{\nblock0(x: i64, fail: i8):\n  brif fail, block1, block2\n{}block2:\n{hot}}}\n", cold(k))
+        };
+        let work = |k: u32| format!("  c = iconst.i64 {k}\n  y = imul x, c\n  r = call @work(y)\n  return r\n");
+        let call = |callee: &str| format!("  r = call @{callee}(x, fail)\n  return r\n");
+        let ir = [
+            "unwind\ndecl @work(i64) -> i64 import\ndecl @report(i64) import\n".to_string(),
+            // The same cold code in two functions with other hot code.
+            function("left", "export", 3, &work(5)),
+            function("right", "export", 3, &work(7)),
+            // Inlined in both callers, and gone.
+            function("inner", "local alwaysinline", 11, &work(9)),
+            function("outer_a", "export", 13, &call("inner")),
+            function("outer_b", "export", 17, &call("inner")),
+            // Two functions that become one.
+            function("_RNvC3foo4twinCs_3bar", "local noinline", 19, &work(21)),
+            function("_RNvC3foo4twinCs_3baz", "local noinline", 19, &work(21)),
+            function("twins_a", "export", 23, &call("_RNvC3foo4twinCs_3bar")),
+            function("twins_b", "export", 29, &call("_RNvC3foo4twinCs_3baz")),
+            // Its symbol is shortened in a whole program.
+            function("_RNvC3foo5aloneCs_3bar", "local noinline", 31, &work(33)),
+            function("lone", "export", 37, &call("_RNvC3foo5aloneCs_3bar")),
+        ]
+        .concat();
+        let mut module = ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        // The functions ran 1000 times without entering `block1`.
+        let profile = std::sync::Arc::new(ir::pgo::PgoProfile::from_entries(
+            module
+                .defined_funcs()
+                .map(|(id, f)| {
+                    let mst = forge_opt::pgo::CfgMst::build(f);
+                    let mut counters = vec![0u64; mst.num_counters as usize];
+                    for e in &mst.edges {
+                        let is_cold = |b: usize| b != mst.v_root && mst.rpo[b] == f.layout[1];
+                        if let Some(ci) = e.counter_idx
+                            && !is_cold(e.src)
+                            && !is_cold(e.dst)
+                        {
+                            counters[ci as usize] = 1000;
+                        }
+                    }
+                    ir::pgo::FuncProfile {
+                        name: module.decls.func(id).name.clone(),
+                        cfg_hash: ir::pgo::cfg_hash(f),
+                        num_blocks: mst.rpo.len() as u32,
+                        num_counters: mst.num_counters,
+                        counters,
+                    }
+                })
+                .collect(),
+        ));
+
+        for (triple, whole_program, post_opt) in [
+            ("x86_64-unknown-linux-gnu", false, false),
+            ("x86_64-unknown-linux-gnu", true, false),
+            ("x86_64-unknown-linux-gnu", true, true),
+            ("aarch64-unknown-linux-gnu", true, false),
+            ("x86_64-apple-darwin", true, false),
+            ("aarch64-apple-darwin", true, false),
+        ] {
+            let what = format!("{triple} whole_program={whole_program} post_opt={post_opt}");
+            module.decls.whole_program = whole_program;
+            let opts = CompileOptions {
+                triple: triple.to_string(),
+                opt_level: OptLevel::O3,
+                verify: true,
+                threads: 1,
+                fold_identical: true,
+                pgo: PgoMode::Use(profile.clone()),
+                ..Default::default()
+            };
+            let mut hook = |_: &ir::Module| {};
+            let hook: Option<&mut dyn FnMut(&ir::Module)> = if post_opt { Some(&mut hook) } else { None };
+            let (bytes, _) = compile_module_hooked(module.clone(), &opts, hook).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let obj = object::File::parse(&*bytes).unwrap();
+            let functions: Vec<_> = obj
+                .symbols()
+                .filter(|s| !matches!(s.kind(), object::SymbolKind::Section | object::SymbolKind::File))
+                .filter_map(|s| {
+                    let name = s.name().unwrap();
+                    let name = if triple.contains("apple") { name.strip_prefix('_').unwrap_or(name) } else { name };
+                    let sec = obj.section_by_index(s.section_index()?).unwrap();
+                    sec.name().unwrap().contains("text").then(|| (name.to_string(), sec.index(), s.address()))
+                })
+                .collect();
+            let mut fragments = 0;
+            let mut own = 0;
+            for (name, sec, addr) in &functions {
+                own += usize::from(name.contains(".forge_cold."));
+                let Some((parent, _)) = ir::cold_fragment_name(name) else {
+                    assert!(!name.contains(".cold"), "{what}: {name}");
+                    continue;
+                };
+                fragments += 1;
+                assert!(functions.iter().any(|f| f.0 == parent), "{what}: {name} has no parent in {functions:?}");
+                let mut entered = 0;
+                for from in obj.sections().filter(|s| s.name().unwrap().contains("text")) {
+                    for (at, r) in from.relocations() {
+                        let object::RelocationTarget::Symbol(target) = r.target() else { continue };
+                        let target = obj.symbol_by_index(target).unwrap();
+                        if (target.section_index(), target.address()) == (Some(*sec), *addr) {
+                            let at = at + from.address();
+                            let source = functions.iter().filter(|f| f.1 == from.index() && f.2 <= at).max_by_key(|f| f.2).unwrap();
+                            assert_eq!(source.0, parent, "{what}: {name} is entered from {}", source.0);
+                            entered += 1;
+                        }
+                    }
+                }
+                assert!(entered > 0, "{what}: nothing enters {name}");
+            }
+            assert!(fragments >= 4, "{what}: {functions:?}");
+            // The cold code of `left` and `right` is one function.
+            assert!(own >= 1, "{what}: {functions:?}");
+            assert!(!functions.iter().any(|f| f.0.starts_with("inner")), "{what}: {functions:?}");
+            let alone = if whole_program { "_RNvC3foo5alone.cold.0" } else { "_RNvC3foo5aloneCs_3bar.cold.0" };
+            assert!(functions.iter().any(|f| f.0 == alone), "{what}: {functions:?}");
+        }
+    }
+
     #[test]
     fn post_opt_pgo_respects_inline_policy_for_splitting_and_switch_peeling() {
         use object::{Object, ObjectSymbol};
