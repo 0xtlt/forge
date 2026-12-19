@@ -105,6 +105,16 @@ fn parse_section(spec: &str, data: &str) -> Result<SectionSpec, ObjectError> {
     })
 }
 
+/// The `__TEXT,__const` section for constants of alignment `align`.
+fn const_section(obj: &mut Object<'_>, secs: &mut Vec<(u64, SectionId)>, align: u64) -> SectionId {
+    if let Some(s) = secs.iter().find(|s| s.0 == align) {
+        return s.1;
+    }
+    let id = obj.add_section(b"__TEXT".to_vec(), b"__const".to_vec(), SectionKind::ReadOnlyData);
+    secs.push((align, id));
+    id
+}
+
 struct MachoBuilt<'a> {
     obj: Object<'a>,
     eh_pc_patches: Vec<(usize, bool, u64)>,
@@ -564,14 +574,7 @@ fn build<'a>(
             DataKind::ThreadLocal => StandardSection::Tls,
         };
         let sec_id = if sec == StandardSection::ReadOnlyData {
-            match const_secs.iter().find(|s| s.0 == align) {
-                Some(s) => s.1,
-                None => {
-                    let id = obj.add_section(b"__TEXT".to_vec(), b"__const".to_vec(), SectionKind::ReadOnlyData);
-                    const_secs.push((align, id));
-                    id
-                }
-            }
+            const_section(&mut obj, &mut const_secs, align)
         } else {
             obj.section_id(sec)
         };
@@ -581,6 +584,56 @@ fn build<'a>(
             obj.add_symbol_data(data_sym[i].expect("defined data has a symbol"), sec_id, &d.bytes, align)
         };
         data_off[i] = Some((sec_id, off));
+    }
+
+    // The constants of the code: the linker merges the entries of literal
+    // sections by content, the others are atoms of `__TEXT,__const`. Their
+    // symbols are linker-private (`l`).
+    let constants = crate::constants::collect(funcs, &fcanon);
+    let mut literal_secs: [Option<SectionId>; 5] = [None; 5];
+    let mut constant_syms: Vec<SymbolId> = Vec::with_capacity(constants.entries.len());
+    for (n, c) in constants.entries.iter().enumerate() {
+        let align = c.literal_size().unwrap_or(u64::from(c.align));
+        let literal = match c.literal_size() {
+            Some(4) => Some((b"__literal4".as_slice(), macho::S_4BYTE_LITERALS)),
+            Some(8) => Some((b"__literal8".as_slice(), macho::S_8BYTE_LITERALS)),
+            Some(16) => Some((b"__literal16".as_slice(), macho::S_16BYTE_LITERALS)),
+            _ => None,
+        };
+        let sec = match literal {
+            Some((name, flags)) => *literal_secs[align.trailing_zeros() as usize].get_or_insert_with(|| {
+                let sec = obj.add_section(b"__TEXT".to_vec(), name.to_vec(), SectionKind::ReadOnlyData);
+                obj.section_mut(sec).flags = object::SectionFlags::MachO { flags };
+                sec
+            }),
+            None => const_section(&mut obj, &mut const_secs, align),
+        };
+        let sym = obj.add_symbol(Symbol {
+            name: Vec::new(),
+            value: 0,
+            size: 0,
+            kind: SymbolKind::Data,
+            scope: SymbolScope::Compilation,
+            weak: false,
+            section: SymbolSection::Undefined,
+            flags: SymbolFlags::None,
+        });
+        obj.symbol_mut(sym).name = format!("lCPI{n}").into_bytes();
+        obj.add_symbol_data(sym, sec, c.bytes, align);
+        constant_syms.push(sym);
+    }
+    for &(k, at, n) in &constants.refs {
+        let (sec, base, _) = func_loc[k];
+        obj.add_relocation(
+            sec,
+            Relocation {
+                offset: base + u64::from(at),
+                symbol: constant_syms[n],
+                addend: -4,
+                flags: RelocationFlags::MachO { r_type: macho::X86_64_RELOC_SIGNED, r_pcrel: true, r_length: 2 },
+            },
+        )
+        .map_err(|e| ObjectError(e.to_string()))?;
     }
 
     // Data symbol aliases (e.g. externally implementable statics).

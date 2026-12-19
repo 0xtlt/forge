@@ -7,7 +7,8 @@ use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 
-type FunctionKey<'a> = (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, u32, &'a [forge_codegen::JumpTable]);
+type FunctionKey<'a> =
+    (&'a [u8], Vec<forge_codegen::Reloc>, &'a UnwindInfo, &'a [u8], u32, u32, (&'a [forge_codegen::JumpTable], &'a [forge_codegen::Constant]));
 
 /// A hash-map key over a borrowed relocation list. Normalizing its targets
 /// on traversal avoids allocating and retaining a copy of every list.
@@ -48,8 +49,8 @@ pub(crate) const ANON_DATA_PREFIX: &str = "__forge_alloc.";
 /// declaration, the index of the entry it is emitted as (itself when it is
 /// not folded; a representative always comes first).
 ///
-/// Functions are folded when their machine code, relocations, unwind
-/// encoding and LSDA are identical (rustc's functions are `unnamed_addr`:
+/// Functions are folded when their machine code, relocations, constants,
+/// unwind encoding and LSDA are identical (rustc's functions are `unnamed_addr`:
 /// LLVM's MergeFunctions does the same); anonymous read-only allocations
 /// when their bytes, alignment and relocations are. Relocation targets are
 /// compared as what they fold to: two vtables of identical functions
@@ -121,7 +122,7 @@ fn refine(
                 };
                 r
             }));
-            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), &cf.jump_tables[..])).or_insert(k as u32);
+            class[k] = *seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), (&cf.jump_tables[..], &cf.constants[..]))).or_insert(k as u32);
         }
     }
     {
@@ -265,7 +266,7 @@ fn fixed_point(
                         r
                     })
                     .collect();
-                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), &cf.jump_tables[..])) {
+                match seen.entry((&cf.code[..], relocs, &cf.unwind, &cf.lsda[..], cf.align, tag(k), (&cf.jump_tables[..], &cf.constants[..]))) {
                     Entry::Occupied(e) => {
                         fcanon[k] = *e.get();
                         changed = true;

@@ -367,6 +367,17 @@ pub struct Literal {
     pub offset: u32,
 }
 
+impl Literal {
+    /// Bytes `0..64`; the literal is the first `size` of them.
+    pub fn to_bytes(&self) -> [u8; 64] {
+        let mut out = [0; 64];
+        for (chunk, word) in out.as_chunks_mut().0.iter_mut().zip([self.bits, self.hi, self.upper[0], self.upper[1]]) {
+            *chunk = word.to_le_bytes();
+        }
+        out
+    }
+}
+
 /// Append each literal at its natural alignment and record its code offset.
 pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) -> u32 {
     let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
@@ -375,16 +386,7 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
     for size in [64, 32, 16, 8, 4] {
         for c in pool.iter_mut().filter(|c| c.size == size) {
             c.offset = code.len() as u32;
-            if size >= 32 {
-                code.extend_from_slice(&c.bits.to_le_bytes());
-                code.extend_from_slice(&c.hi.to_le_bytes());
-                if size == 64 {
-                    code.extend_from_slice(&c.upper[0].to_le_bytes());
-                    code.extend_from_slice(&c.upper[1].to_le_bytes());
-                }
-            } else {
-                code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
-            }
+            code.extend_from_slice(&c.to_bytes()[..size as usize]);
         }
     }
     align
@@ -438,6 +440,21 @@ pub struct JumpTable {
     pub targets: Vec<u32>,
 }
 
+/// A constant that x86-64 code reads: a literal or a table of values. The
+/// object writer places it in read-only data, outside the function, so that
+/// the function's bytes are instructions only.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Constant {
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+    /// Required alignment in bytes (legacy SSE memory operands fault on a
+    /// misaligned address).
+    pub align: u32,
+    /// Function-relative offsets of the RIP-relative displacements that name
+    /// the constant's first byte. Each one ends its instruction.
+    pub refs: Vec<u32>,
+}
+
 /// The output of compiling one function.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct CompiledFunction {
@@ -470,6 +487,9 @@ pub struct CompiledFunction {
     pub debug_slots: Vec<(u32, i64)>,
     #[serde(default)]
     pub jump_tables: Vec<JumpTable>,
+    /// Read-only data the code refers to, placed by the object writer.
+    #[serde(default)]
+    pub constants: Vec<Constant>,
 }
 
 /// A call instruction with an unwind edge: byte offsets in the function's code.

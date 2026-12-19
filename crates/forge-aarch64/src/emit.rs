@@ -945,6 +945,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 debug_frame_base,
                 debug_slots,
                 jump_tables: Vec::new(),
+                constants: Vec::new(),
             });
         }
         if long == 2 {

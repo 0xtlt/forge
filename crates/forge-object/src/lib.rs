@@ -13,6 +13,7 @@ use forge_codegen::{BinaryFormat, CompiledFunction, RelocKind, RelocTarget, Trip
 use forge_ir::{FuncId, ModuleDecls};
 
 mod codeview;
+mod constants;
 mod coff;
 mod dwarf;
 mod elf;
@@ -221,6 +222,17 @@ fn check_bounds(triple: &Triple, decls: &ModuleDecls, funcs: &[(FuncId, Compiled
                 return Err(ObjectError(format!("{name}: jump table reference outside the function")));
             }
         }
+        for c in &cf.constants {
+            if triple.arch != forge_codegen::Arch::X86_64 {
+                return Err(ObjectError(format!("{name}: out-of-line constants require x86-64")));
+            }
+            if c.bytes.is_empty() || !c.align.is_power_of_two() {
+                return Err(ObjectError(format!("{name}: constant of {} bytes aligned to {}", c.bytes.len(), c.align)));
+            }
+            if c.refs.iter().any(|&at| !inside(at, 4, cf.code.len())) {
+                return Err(ObjectError(format!("{name}: constant reference outside the function")));
+            }
+        }
         for r in &cf.relocs {
             let width = if r.kind == RelocKind::Abs64 { 8 } else { 4 };
             if !inside(r.offset, width, cf.code.len()) {
@@ -422,6 +434,7 @@ mod streaming_tests {
             debug_frame_base: DebugFrameBase::Cfa,
             debug_slots: Vec::new(),
             jump_tables: Vec::new(),
+            constants: Vec::new(),
         }
     }
 

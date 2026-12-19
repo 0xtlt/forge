@@ -3253,7 +3253,7 @@ block0(a: v256, b: v256):
 "#;
     let cf_avx2 = compile(ir_avx2, "x86_64-unknown-linux-gnu");
     if let Some(dis) = disassemble_code("const-shuf-avx2", &cf_avx2.code) {
-        // Only the code bytes up to `ret` matter (trailing bytes are the aligned literal pool).
+        // Only the code bytes up to `ret` matter.
         let body = dis.split("\tret").next().unwrap_or(&dis);
         for mnem in ["vpslldq", "vpalignr", "vshufps", "vpsrad", "vpackssdw", "vpshufd", "vpshufb"] {
             assert!(body.contains(mnem), "missing `{mnem}` in disassembly:\n{body}");
