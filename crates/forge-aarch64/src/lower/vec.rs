@@ -1685,6 +1685,20 @@ impl<'a> Lower<'a> {
                 return;
             }
         }
+        // Reverse all lanes in a single register without loading a TBL mask.
+        // In hot loops with a preheader, keep the existing hoisted mask plus
+        // one TBL per iteration. Half swaps (64-bit lanes) already use EXT.
+        if !two && self.c.block_hoist.get(self.cur_block as usize).copied().unwrap_or(NONE) == NONE {
+            for lg in 0..3u8 {
+                let es = 1usize << lg;
+                if idx.iter().enumerate().all(|(i, &k)| k as usize == (i ^ (16 - es))) {
+                    let half = self.new_vreg(RegClass::Vector);
+                    self.emit(MInst::VecRR { op: VecOp2::Rev64, size: lg, rd: half, rn: rx });
+                    self.emit(MInst::VecExt { rd, rn: half, rm: half, imm: 8 });
+                    return;
+                }
+            }
+        }
         // tbl: out-of-range indices give zero, so a zero second (or first)
         // operand needs only one table register.
         let bytes = |v: &[u8; 16]| v.iter().enumerate().fold(0u128, |acc, (i, &k)| acc | (k as u128) << (8 * i));
