@@ -1,12 +1,13 @@
-//! Lowering of the 128-bit vector instructions to SSE (up to SSE4.2).
+//! Lowering of 128- and 256-bit vector instructions.
 //!
-//! Operations SSE has no instruction for (64-bit multiplies and min/max,
+//! Operations without a native lowering on the target (64-bit multiplies and min/max,
 //! per-lane variable shifts, 8-bit shifts, unsigned conversions, `round`,
 //! ...) are done lane by lane: the operands are
 //! stored to scratch stack slots, each lane goes through the scalar
 //! lowering, and the result is loaded back.
 
 use super::*;
+use crate::{encode::VecLen, evex};
 
 fn size_of(shape: VecShape) -> u8 {
     shape.lane_bits().trailing_zeros() as u8 - 3
@@ -2342,6 +2343,29 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Packed qword arithmetic without scalarizing or splitting YMM inputs.
+    /// Do not widen narrow values to ZMM when VL is missing.
+    fn qword_evex(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> bool {
+        let ll = match shape {
+            VecShape::I64x2 => VecLen::L128,
+            VecShape::I64x4 => VecLen::L256,
+            _ => return false,
+        };
+        let op = match op {
+            BinaryOp::Imul => &evex::VPMULLQ,
+            BinaryOp::Smin => &evex::VPMINSQ,
+            BinaryOp::Smax => &evex::VPMAXSQ,
+            BinaryOp::Umin => &evex::VPMINUQ,
+            BinaryOp::Umax => &evex::VPMAXUQ,
+            _ => return false,
+        };
+        if !op.enabled(ll, &self.c.features) || crate::no_v512() {
+            return false;
+        }
+        self.emit(MInst::Evex { op, ll, rd, rn, rm, imm: 0 });
+        true
+    }
+
     fn native_vbinary256(&self, op: BinaryOp, shape: VecShape) -> Option<SseOp> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x8;
@@ -2366,6 +2390,9 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+        if self.qword_evex(op, shape, rd, rn, rm) {
+            return Ok(());
+        }
         let f32s = shape == VecShape::F32x8;
         if let Some(o) = self.native_vbinary256(op, shape) {
             self.emit(MInst::VexAlu256 { op: o, rd, rn, rm });
@@ -2427,6 +2454,9 @@ impl<'a> Lower<'a> {
     }
 
     fn vbinary(&mut self, op: BinaryOp, shape: VecShape, fp_comm: bool, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+        if self.qword_evex(op, shape, rd, rn, rm) {
+            return Ok(());
+        }
         let f32s = shape == VecShape::F32x4;
         if let Some((o, comm)) = self.native_vbinary128(op, shape, fp_comm) {
             self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
@@ -2857,6 +2887,38 @@ block2:
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
         let insts = f256("  r = vimul.i64x4 a, b");
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+    }
+
+    #[test]
+    fn narrow_qword_evex_checked_by_width_and_features() {
+        for (width, lanes, len) in [(128, 2, VecLen::L128), (256, 4, VecLen::L256)] {
+            for (ir, mnemonic, needs_dq) in [
+                ("vimul", "vpmullq", true),
+                ("vsmin", "vpminsq", false),
+                ("vsmax", "vpmaxsq", false),
+                ("vumin", "vpminuq", false),
+                ("vumax", "vpmaxuq", false),
+            ] {
+                for (features, expect) in [
+                    ("avx2,avx512f,avx512vl,avx512dq", true),
+                    ("avx2,avx512f,avx512vl", !needs_dq),
+                    ("avx2,avx512f,avx512dq", false),
+                    ("avx2", false),
+                ] {
+                    let insts = lower(&format!(
+                        "func @f(v{width}, v{width}) -> v{width} export target_features \"{features}\" {{\n\
+                         block0(a: v{width}, b: v{width}):\n  r = {ir}.i64x{lanes} a, b\n  return r\n}}\n"
+                    ));
+                    let count = insts.iter().filter(|inst| {
+                        matches!(inst, MInst::Evex { op, ll, .. } if op.name == mnemonic && *ll == len)
+                    }).count();
+                    assert_eq!(count, usize::from(expect), "{ir}.i64x{lanes} {features}: {insts:#?}");
+                    if expect {
+                        assert!(!scalarized(&insts), "{ir}.i64x{lanes}: {insts:#?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
