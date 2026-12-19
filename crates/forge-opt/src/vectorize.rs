@@ -1025,6 +1025,8 @@ enum Widen {
     /// `i32` values, both zero-extended or both sign-extended (`a`/`b` are the
     /// resolved source loads).
     Product { a: Value, b: Value, signed: bool },
+    /// Square sign-extended i16 samples, then sum the nonnegative squares.
+    WordSquare { src: Value },
 }
 
 /// If `x` converts an `i8` boolean to a `0`/`1` count (`uext`/`sext` of `i8`,
@@ -1087,6 +1089,43 @@ fn widening(f: &Function, op: BinaryOp, x: Value, sum: Type) -> Option<(Value, b
     let narrower = matches!(from, Type::I8 | Type::I16 | Type::I32) && matches!(sum, Type::I16 | Type::I32 | Type::I64) && from.bits() < sum.bits();
     let mask = matches!(f.value_inst_data(src), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
     (narrower && !mask).then_some((src, ext == UnaryOp::Sext))
+}
+
+/// A sum of signed word squares: sign-extending a word to either 32 or 64
+/// bits makes its square exact and nonnegative (at most 2^30). Any final
+/// extension of the i32 square to i64 is therefore equivalent to zero
+/// extension. This does not hold for a product of different operands.
+fn widening_word_square(
+    f: &Function,
+    op: BinaryOp,
+    x: Value,
+    sum: Type,
+    uses: &FxHashMap<Value, u32>,
+    in_loop: &FxHashMap<Inst, ()>,
+) -> Option<Value> {
+    if op != BinaryOp::Iadd || sum != Type::I64 {
+        return None;
+    }
+    let node = |v: Value, n: u32| {
+        let v = f.resolve(v);
+        let i = f.value_inst(v)?;
+        (in_loop.contains_key(&i) && uses.get(&v) == Some(&n)).then_some(i)
+    };
+    let x = f.resolve(x);
+    let (mul, ty) = match *f.inst(node(x, 1)?) {
+        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, ty: Type::I64, arg }
+            if f.value_type(arg) == Type::I32 =>
+        {
+            (node(arg, 1)?, Type::I32)
+        }
+        _ => (node(x, 1)?, Type::I64),
+    };
+    let InstData::Binary { op: BinaryOp::Imul, args: [a, b] } = *f.inst(mul) else { return None };
+    if f.resolve(a) != f.resolve(b) {
+        return None;
+    }
+    let InstData::Unary { op: UnaryOp::Sext, ty: to, arg } = *f.inst(node(a, 2)?) else { return None };
+    (ty == to && f.value_type(arg) == Type::I16).then(|| f.resolve(arg))
 }
 
 /// An AArch64 reduction `r' = r + imul(ext(a), ext(b))`, both operands the
@@ -1265,20 +1304,20 @@ impl Analyzer<'_> {
         VecShape::from_lane(ty)
     }
 
-    /// Whether `src` is a direct, nonvolatile, unit-stride `load.i32` in the
-    /// loop (a widening-product operand).
-    fn product_source(&mut self, src: Value) -> Option<()> {
+    /// Whether `src` is a direct, nonvolatile, unit-stride load of `lane`
+    /// in the loop (a widening-product operand).
+    fn product_source(&mut self, src: Value, lane: Type) -> Option<()> {
         let f = self.f;
         let ValueDef::Result(li, 0) = f.value_def(src) else { return None };
         if !self.in_loop.contains_key(&li) {
             return None;
         }
-        let InstData::Load { ty: Type::I32, flags, addr, .. } = *f.inst(li) else { return None };
-        if flags.contains(MemFlags::VOLATILE) {
+        let InstData::Load { ty, flags, addr, .. } = *f.inst(li) else { return None };
+        if ty != lane || flags.contains(MemFlags::VOLATILE) {
             return None;
         }
         match self.cls(addr, 0)? {
-            Kind::Uni { stride: 4, .. } => Some(()),
+            Kind::Uni { stride, .. } if stride == i64::from(lane.bytes()) => Some(()),
             _ => None,
         }
     }
@@ -1722,7 +1761,7 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
 
 /// On wasm32, every vector op the plan would emit lowers to SIMD128.
 fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
-    if plan.widen.iter().any(|w| matches!(w, Some(Widen::Product { .. }))) {
+    if plan.widen.iter().any(|w| matches!(w, Some(Widen::Product { .. } | Widen::WordSquare { .. }))) {
         return false;
     }
     if let Some(gp) = &plan.grouped {
@@ -1787,7 +1826,7 @@ fn avx2_v256_ok(
     if kinds.values().any(|&k| k == Kind::PackedDwords) {
         return false;
     }
-    if widen.iter().any(|w| matches!(w, Some(Widen::Masked { .. } | Widen::Product { .. }))) {
+    if widen.iter().any(|w| matches!(w, Some(Widen::Masked { .. } | Widen::Product { .. } | Widen::WordSquare { .. }))) {
         return false;
     }
     let body_ok = kinds.iter().all(|(&v, k)| {
@@ -3038,8 +3077,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         && stride2_stores.is_empty()
                         && an.rev.is_empty()
                         && let Some((a, b, signed)) = widening_product(f, op, x, sum, &uses, &an.in_loop)
-                        && an.product_source(a).is_some()
-                        && an.product_source(b).is_some()
+                        && an.product_source(a, Type::I32).is_some()
+                        && an.product_source(b, Type::I32).is_some()
                     {
                         product = Some((a, b, signed));
                     }
@@ -3048,6 +3087,18 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         an.vec_operand(a, 0)?;
                         an.vec_operand(b, 0)?;
                         widen[k] = Some(Widen::Product { a, b, signed });
+                    } else if target.aarch64
+                        && nstores == 0
+                        && an.max_w.is_none_or(|mw| mw == 16)
+                        && an.no_interleaved_loads()
+                        && stride2_stores.is_empty()
+                        && an.rev.is_empty()
+                        && let Some(src) = widening_word_square(f, op, x, sum, &uses, &an.in_loop)
+                        && an.product_source(src, Type::I16).is_some()
+                    {
+                        an.record_width(Type::I16)?;
+                        an.vec_operand(src, 0)?;
+                        widen[k] = Some(Widen::WordSquare { src });
                     } else if let Some((src, signed)) = widening(f, op, x, sum).filter(|&(v, s)| {
                         !f.ptr_32
                             && !packed(v, s)
@@ -3131,8 +3182,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     mask_w != cur_max_w || !an.no_interleaved_loads() || !stride2_stores.is_empty()
                 }
                 Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty(),
-                Some(Widen::Product { .. }) => {
-                    cur_max_w != 32 || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
+                Some(Widen::Product { .. } | Widen::WordSquare { .. }) => {
+                    let width = if matches!(widen[k], Some(Widen::Product { .. })) { 32 } else { 16 };
+                    cur_max_w != width || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
                 }
                 None => false,
             };
@@ -3173,7 +3225,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 };
                 nwiden = nwiden.max(2 + steps);
             }
-            Some(Widen::Product { .. }) => nwiden = nwiden.max(4),
+            Some(Widen::Product { .. } | Widen::WordSquare { .. }) => nwiden = nwiden.max(4),
             _ => {}
         }
     }
@@ -5068,6 +5120,29 @@ impl Emitter<'_> {
         acc
     }
 
+    /// Eight word squares per vector, with unsigned widening accumulation
+    /// of the nonnegative products. Adjacent squares may sum to 2^31, so
+    /// they must widen *before* adding. The existing NEON selectors use
+    /// SMULL/SMULL2 and UADALP for the two halves.
+    fn emit_word_square(&mut self, f: &mut Function, src: Value, u: u32, mut acc: Value) -> Value {
+        let src = self.vec(f, src, u);
+        let zero = self.vconst(f, 0);
+        let words = VecShape::I32x4;
+        let shift = self.vsplat_const(f, words, 16);
+        for base in [0u8, 8] {
+            let idx = std::array::from_fn(|b| {
+                let b = b as u8;
+                if b % 4 < 2 { 16 } else { base + (b / 4) * 2 + b % 4 - 2 }
+            });
+            let wide = push(f, &mut self.vb_insts, InstData::Shuffle { args: [src, zero], idx }, Type::V128);
+            let signed = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Sshr, shape: words, args: [wide, shift] }, Type::V128);
+            let prod = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Imul, shape: words, args: [signed, signed] }, Type::V128);
+            let sum = self.widen_pairs(f, prod, Type::I32, Type::I64, false);
+            acc = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I64x2, args: [acc, sum] }, Type::V128);
+        }
+        acc
+    }
+
     /// The lanes of `v` (of type `from`) added in pairs, lanes `2k` and
     /// `2k + 1` extended to one lane of twice the width, until the lanes
     /// are `to`'s. No sum wraps: two `w`-bit values fit `2w` bits.
@@ -6370,6 +6445,14 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                     acc_init[k] = [init; MAX_UF];
                     continue;
                 }
+                if let Some(Widen::WordSquare { src }) = plan.widen[k] {
+                    for u in 0..uf {
+                        vacc_next[k][u as usize] = em.emit_word_square(f, src, u, vacc[k][u as usize]);
+                    }
+                    let init = em.vconst_of(f, vty, 0, 0);
+                    acc_init[k] = [init; MAX_UF];
+                    continue;
+                }
                 // On non-x86-64 (AArch64 NEON), `ExtendMask` accumulates the signed
                 // 0/-1 mask directly with `viadd` (`sadalp` / `sdot`) and subtracts
                 // the negated total in `mid` when `op == Iadd` (adds when `op == Isub`).
@@ -6461,7 +6544,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                                 em.widen_pairs(f, b01, from, to, false)
                             }
                         }
-                        Some(Widen::Product { .. }) => unreachable!("widening product handled above"),
+                        Some(Widen::Product { .. } | Widen::WordSquare { .. }) => unreachable!("widening product handled above"),
                         Some(Widen::ExtendMasked { mask, src, signed, invert }) => {
                             let from = f.value_type(src);
                             let mshape = em.plan.shape_for(from);
@@ -12651,6 +12734,76 @@ block3:
         assert_eq!(max_vstores, 4, "simple 1-store AVX2 transform should unroll 4x:\n{f}");
     }
 
+
+    #[test]
+    fn aarch64_word_energy_squares_and_unsigned_pairs_refine() {
+        let mut values = fold_values(140);
+        values[..8].copy_from_slice(&[0x8000, 0x8000, 0x8000, 0x8000, 0x7fff, 0, 0xffff, 1]);
+        let default_data = fold_data(Type::I16, &fold_values(140));
+        let data = fold_data(Type::I16, &values);
+        for (epi, ext) in [
+            ("  w = imul e, e", "  e = sext.i64 x"),
+            ("  sq = imul e, e\n  w = uext.i64 sq", "  e = sext.i32 x"),
+            ("  sq = imul e, e\n  w = sext.i64 sq", "  e = sext.i32 x"),
+        ] {
+            for counted in [false, true] {
+                let seed = u64::MAX - (1 << 30) + 1;
+                let source = widen_kernel(Type::I16, Type::I64, "sext", "iadd", seed, counted)
+                    .replace(&default_data, &data)
+                    .replace("  w = sext.i64 x", &format!("{ext}\n{epi}"));
+                for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                    let (original, optimized, changed) = vectorize_kernel_flags(&source, level, true, false);
+                    assert!(changed, "{source}");
+                    // Only the new full i16 load pattern reaches two signed widening
+                    // products and two unsigned pairwise widening additions.
+                    let ops = vector_ops(&optimized);
+                    let muls = ops.iter().filter(|d| matches!(d, InstData::VBinary { op: BinaryOp::Imul, shape: VecShape::I32x4, .. })).count();
+                    let pairs = ops.iter().filter(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr, shape: VecShape::I64x2, .. })).count();
+                    assert!(muls >= 2 && pairs == muls, "{ops:?}");
+                    let driver = original.decls.func_by_name("drive").unwrap();
+                    for skip in [0usize, 1, 3, 5] {
+                        for n in [0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 130] {
+                            let a = [Val::i64((skip * 2) as i64), Val::i64(n as i64)];
+                            let want = values[skip..skip+n].iter().fold(seed, |acc, &x| {
+                                let x = i64::from(x as i16);
+                                acc.wrapping_add((x * x) as u64)
+                            });
+                            let before = run_outcome(&original, driver, &a, 100_000);
+                            assert_eq!(before.result.as_ref().unwrap()[0].as_u64(), want);
+                            check_refines(&before, &run_outcome(&optimized, driver, &a, 100_000)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_word_energy_rejects_non_square_and_unsigned_inputs() {
+        let source = widen_kernel(Type::I16, Type::I64, "sext", "iadd", 0, true)
+            .replace("  w = sext.i64 x", "  e = sext.i32 x\n  sq = imul e, e\n  w = uext.i64 sq");
+        for (source, want) in [
+            (source.clone(), true),
+            (source.replace("sext.i32 x", "uext.i32 x"), false),
+            (source.replace("  sq = imul e, e", "  c = iconst.i32 5\n  sq = imul e, c"), false),
+        ] {
+            let m = parse_module(&source).unwrap();
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            let mut uses = FxHashMap::default();
+            for (_, i) in f.layout_insts() {
+                f.for_each_arg(i, |v| *uses.entry(f.resolve(v)).or_default() += 1);
+            }
+            let insts = f.layout_insts().map(|(_, i)| (i, ())).collect();
+            let x = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+                InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, .. } => Some(f.first_result(i)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(
+                widening_word_square(f, BinaryOp::Iadd, x, Type::I64, &uses, &insts).is_some(), want,
+                "{source}"
+            );
+        }
+    }
 
     // ---- AArch64 widening 32x32 -> 64-bit product reductions
 
