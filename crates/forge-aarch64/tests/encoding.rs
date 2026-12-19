@@ -312,6 +312,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
                 c(&format!("{s}mlal2 v31.{w}, v2.{t}, v30.{t}"), enc_vec_mlal(signed, sz, true, 31, 2, 30));
                 c(&format!("{s}adalp v1.{w}, v30.{t}"), enc_vec_adalp(signed, sz, 1, 30));
             }
+            c(&format!("urhadd v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(VecOp3::Urhadd, sz, 1, 2, 3));
             c(&format!("uaddlp v1.{w}, v2.{t}"), enc_vec_rr(VecOp2::Uaddlp, sz, 1, 2));
             c(&format!("saddlp v31.{w}, v2.{t}"), enc_vec_rr(VecOp2::Saddlp, sz, 31, 2));
             c(&format!("xtn v1.{h}, v30.{w}"), enc_vec_rr(VecOp2::Xtn, sz, 1, 30));

@@ -481,6 +481,8 @@ pub enum VecOp3 {
     Add,
     Sub,
     Uqsub,
+    /// Unsigned rounding halving add, for 8-, 16- and 32-bit lanes.
+    Urhadd,
     Uabd,
     Sabd,
     Mul,
