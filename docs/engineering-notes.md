@@ -2639,7 +2639,9 @@ How it is built:
   exception pointer. Everything that looks at calls keeps working; the new
   terminator is a two-way branch whose unwind edge leaves from the call.
   `ModuleDecls::unwind` says whether calls unwind at all, `FuncDecl::nounwind`
-  which callees never do. Before code generation
+  which callees never do. Crates may disagree about a symbol (`extern "C"`
+  next to `extern "C-unwind"`): merging modules keeps `nounwind` only when a
+  strong definition has it or every declaration does. Before code generation
   (`forge_ir::unwind::split_unwind_edges`, also run by the plugin and after
   inlining) every unwind edge has a pad block of its own and passes no
   block arguments.

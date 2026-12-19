@@ -38,6 +38,14 @@ pub(crate) enum TodoItem {
     Static(rustc_hir::def_id::DefId),
 }
 
+/// `__rust_alloc` and friends. An allocator must not unwind (`GlobalAlloc`):
+/// `alloc` declares them `#[rustc_nounwind]`, but the definitions that
+/// `#[global_allocator]` generates do not carry that attribute.
+const ALLOCATOR_FLAGS: CodegenFnAttrFlags = CodegenFnAttrFlags::ALLOCATOR
+    .union(CodegenFnAttrFlags::DEALLOCATOR)
+    .union(CodegenFnAttrFlags::REALLOCATOR)
+    .union(CodegenFnAttrFlags::ALLOCATOR_ZEROED);
+
 /// Per-CGU state: the Forge module being built plus caches.
 pub(crate) struct ModuleCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -276,6 +284,7 @@ impl<'tcx> ModuleCx<'tcx> {
         let name = crate::instance_symbol_name(tcx, instance);
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
+        let declared = self.module.decls.funcs.len();
         let id = self.module.declare_func(name, sig, linkage);
         let has_explicit_target_features = !attrs.target_features.is_empty();
         let target_features = if has_explicit_target_features {
@@ -331,6 +340,14 @@ impl<'tcx> ModuleCx<'tcx> {
             is_cold = mir_returns_through_cold_def(tcx, &mut self.cold_return_defs, def_id, 0);
         }
         let decl = &mut self.module.decls.funcs[id.index()];
+        // The unit may declare a symbol twice, say `extern "C"` and
+        // `extern "C-unwind"`, or with and without `-> !`. As when modules
+        // are merged (`try_merge_modules`), a strong definition settles what
+        // holds for every call; else all the declarations must agree.
+        let (first, defines, defined) = (id.index() >= declared, linkage.is_strong_definition(), decl.linkage.is_strong_definition());
+        let agreed = |before: bool, now: bool| {
+            if first || defines { now } else { before && (now || defined) }
+        };
         decl.cold = is_cold;
         decl.drop_glue = matches!(instance.def, ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)));
         if let Some(align) = attrs.alignment {
@@ -345,9 +362,12 @@ impl<'tcx> ModuleCx<'tcx> {
             // landing pads: `noreturn` (nothing of the caller runs after
             // the call) does not hold.
             decl.cold |= fn_abi.ret.layout.is_uninhabited();
-            decl.nounwind = !fn_abi.can_unwind || std_leaf_never_unwinds(tcx, instance);
+            let nounwind = !fn_abi.can_unwind
+                || attrs.flags.intersects(ALLOCATOR_FLAGS)
+                || std_leaf_never_unwinds(tcx, instance);
+            decl.nounwind = agreed(decl.nounwind, nounwind);
         } else {
-            decl.noreturn = fn_abi.ret.layout.is_uninhabited();
+            decl.noreturn = agreed(decl.noreturn, fn_abi.ret.layout.is_uninhabited());
         }
         self.instances.insert(instance, id);
         id
