@@ -1412,6 +1412,9 @@ impl Analyzer<'_> {
                     UnaryOp::NonNull => {}
                     // Expanded in emit_body, never a wide VUnary in SLP or grouped plans.
                     UnaryOp::Popcnt if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32 | Type::I64) => {}
+                    // NEON CLZ is native at 8/16/32 bits, but not in 64-bit lanes.
+                    // Keep this out of the element-agnostic SLP/grouped gate.
+                    UnaryOp::Clz if self.target.aarch64 && from == rt && matches!(rt, Type::I8 | Type::I16 | Type::I32) => {}
                     // Two i64 lanes did not consistently beat scalar REV on Apple M5.
                     UnaryOp::Bswap if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32) => {}
                     // Expanded in emit_body: RBIT.16B, preceded by the byte
@@ -9488,6 +9491,67 @@ block0(doff: i64, n: i64):
                     assert!(before.result.is_ok(), "{name} {args:?}: {:?}", before.result);
                     check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
                         .unwrap_or_else(|e| panic!("{name} {args:?}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_clz_vectorizes_only_native_lane_widths() {
+        let data: String = (0..512)
+            .map(|i| format!("\\{:02x}", if i % 64 < 8 { 0 } else { (i * 37) % 256 }))
+            .collect();
+        for (ty, shift) in [("i8", 0), ("i16", 1), ("i32", 2), ("i64", 3)] {
+            let src = format!(r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64) local {{
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  shift = iconst.i64 {shift}
+  off = ishl i, shift
+  p = iadd base, off
+  x = load.{ty} notrap p
+  y = clz.{ty} x
+  store notrap y, p
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  call @kernel(p, n)
+  return
+}}
+"#);
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                assert!(!vectorize_kernel_flags(&src, level, false, true).2);
+                let (before, after, changed) = vectorize_kernel_flags(&src, level, true, false);
+                assert_eq!(changed, ty != "i64", "{ty} {level:?}");
+                if !changed {
+                    continue;
+                }
+                let f = after.body(after.decls.func_by_name("kernel").unwrap()).unwrap();
+                let shape = [VecShape::I8x16, VecShape::I16x8, VecShape::I32x4][shift];
+                assert!(f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i), InstData::VUnary { op: UnaryOp::Clz, shape: s, .. } if s == shape
+                )), "{ty} {level:?}\n{f}");
+                let id = before.decls.func_by_name("drive").unwrap();
+                for skip in [0, 1, 7] {
+                    for n in [0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63] {
+                        let args = [Val::i64(skip), Val::i64(n)];
+                        let original = run_outcome(&before, id, &args, 100_000);
+                        assert!(original.result.is_ok());
+                        check_refines(&original, &run_outcome(&after, id, &args, 100_000)).unwrap();
+                    }
                 }
             }
         }
