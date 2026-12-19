@@ -222,6 +222,23 @@ impl<'a> Lower<'a> {
         rd
     }
 
+    /// Whether `addr` reaches an access as a plain register: no stack slot,
+    /// symbol or sum that [`Lower::amode`] could fold, so an access at
+    /// offset 0 is `[rn]` with no `add` in front.
+    fn plain_address(&self, addr: Value) -> bool {
+        let addr = self.f.resolve(addr);
+        [addr, self.strip_nonnull(addr)].into_iter().all(|v| {
+            !matches!(
+                self.f.value_inst_data(v),
+                Some(
+                    InstData::StackAddr { .. }
+                        | InstData::SymbolAddr { .. }
+                        | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. }
+                )
+            )
+        })
+    }
+
     pub(super) fn lower_vector(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
         let res = f.first_result(inst);
@@ -244,7 +261,7 @@ impl<'a> Lower<'a> {
                 self.vfcmp_into(cc, shape, args[0], args[1], rd);
             }
             InstData::VSelect { args } => self.lower_vselect(inst, args, res),
-            InstData::Shuffle { args, idx } => self.lower_shuffle(args[0], args[1], idx, res),
+            InstData::Shuffle { args, idx } => self.lower_shuffle(inst, args[0], args[1], idx, res),
             InstData::VReduce { op, shape, arg } => self.lower_vreduce(op, shape, arg, res)?,
             InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
@@ -1449,7 +1466,7 @@ impl<'a> Lower<'a> {
 
     // ------------------------------------------------------- shuffles
 
-    fn lower_shuffle(&mut self, a: Value, b: Value, idx: [u8; 16], res: Value) {
+    fn lower_shuffle(&mut self, inst: Inst, a: Value, b: Value, idx: [u8; 16], res: Value) {
         let rd = self.vreg(res);
         let (a, b) = (self.f.resolve(a), self.f.resolve(b));
         let mut idx = idx;
@@ -1474,6 +1491,30 @@ impl<'a> Lower<'a> {
         } else {
             (a, b, true)
         };
+        // A shuffle splat of a single-use, nontrapping vector load needs
+        // only the selected lane. fusable also excludes volatile loads
+        // and prevents moving a load across an intervening memory effect.
+        // `ld1r` has no offset form: fold only a lane at the address itself
+        // in a plain register, so it replaces both the `ldr q` and the
+        // `dup`. Any other lane or address needs an `add` first, which
+        // saves nothing and puts address arithmetic ahead of the load.
+        let first = idx[0] as usize;
+        if !two
+            && let Some(d) = self.fusable(x, inst)
+            && let InstData::Load { ty: Type::V128, addr, offset, flags } = *self.f.inst(d)
+            && flags.contains(MemFlags::NOTRAP)
+            && offset as i64 + first as i64 == 0
+            && self.plain_address(addr)
+            && let Some(lg) = (0..4u8).find(|&lg| {
+                let es = 1usize << lg;
+                first.is_multiple_of(es) && idx.iter().enumerate().all(|(i, &k)| k as usize == first + i % es)
+            })
+        {
+            self.fuse(d);
+            let rn = self.reg(addr);
+            self.emit(MInst::VecLd1r { size: lg, rd, rn });
+            return;
+        }
         let rx = self.reg(x);
         let ry = if two { self.reg(y) } else { rx };
         // Lane-level patterns, widest lanes first.
