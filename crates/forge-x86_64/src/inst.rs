@@ -809,6 +809,8 @@ pub enum MInst {
     /// the `EVEX.vvvv` source. A form without `vvvv` ignores `rn`, which
     /// the lowering sets to `rm`.
     Evex { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// A three-operand EVEX instruction with a full-width r/m source.
+    EvexBinMem { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, mem: AMode },
     /// An `EVEX` instruction that also reads its destination
     /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
     /// when the allocator can (the emitter copies `ra` otherwise).
@@ -1131,6 +1133,11 @@ impl MInst {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
+            MInst::EvexBinMem { rd, rn, mem, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                amode(mem, &mut v);
+            }
             MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
                 v(rd, Def);
                 v(ra, Use);
@@ -1396,6 +1403,7 @@ impl MInst {
                 | MInst::VConst256 { .. }
                 | MInst::VConst512 { .. }
                 | MInst::Evex { .. }
+                | MInst::EvexBinMem { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::EvexCmpVec { .. }

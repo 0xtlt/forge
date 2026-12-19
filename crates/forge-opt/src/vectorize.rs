@@ -107,6 +107,9 @@ const MAX_VEC_FOR_UF2: usize = 24;
 const MAX_UF: usize = 8;
 /// Parts of a loop that only reduces, where the vector registers allow.
 const WIDE_UF: usize = 4;
+/// Only enter the experimental ZMM tier when at least four 32-element
+/// iterations fit. Shorter scans keep the established YMM tiers.
+const ZMM_QRED_MIN_TRIPS: u128 = 128;
 /// Vector registers a loop interleaved by [`WIDE_UF`] may keep live at once:
 /// what x86-64 has without AVX-512.
 const WIDE_UF_REGS: usize = 16;
@@ -155,10 +158,17 @@ fn target_of(f: &Function, cx: &PassCtx) -> Target {
     let o3 = cx.level == crate::OptLevel::O3;
     let avx2 = has_avx2(f, cx);
     let x86_64 = cx.decls.x86_64 || avx2;
+    // AVX512VL implies AVX512F in this backend and enables 128/256-bit
+    // packed qword min/max. Plain AVX2 has no corresponding instructions.
+    let qword_minmax = x86_64 && !f.ptr_32 && cx.decls.func_by_name(&f.name).is_some_and(|id| {
+        cx.decls.func(id).target_features().iter().any(|t| t == "avx512vl")
+    });
     Target {
         x86_64,
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
         avx2,
+        qword_minmax,
+        zmm_qword_minmax: qword_minmax && o3 && experimental_qred_zmm(),
         widen_loads: (x86_64 || cx.decls.wasm_simd()) && o3,
         wide_uf: !f.ptr_32 && o3,
         quick_uf2: x86_64,
@@ -180,6 +190,17 @@ fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
         })
 }
 
+/// The width experiment is opt-in, so CPUs that prefer YMM keep their
+/// existing codegen by default. Do not emit V512 when it is disabled.
+fn experimental_qred_zmm() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FORGE_X86_QRED_ZMM").is_some_and(|v| v == "1")
+            // Match rustc_codegen_forge::env_flag for the rollback switch.
+            && !std::env::var("FORGE_NO_V512").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
 /// What the target makes worthwhile.
 #[derive(Copy, Clone, Default)]
 struct Target {
@@ -189,6 +210,10 @@ struct Target {
     x86_64: bool,
     /// Function enables AVX2 (native 256-bit `v256` integer/FP ops and per-lane variable shifts).
     avx2: bool,
+    /// The function has packed qword min/max at both 128 and 256 bits.
+    qword_minmax: bool,
+    /// Permit the opt-in ZMM tier for a narrow class of qword scans.
+    zmm_qword_minmax: bool,
     /// Pairs of unsigned 32-bit loads widen to 64-bit lanes (see the module docs).
     widen_loads: bool,
     /// Loops that only reduce are interleaved by [`WIDE_UF`].
@@ -297,9 +322,11 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut changed = false;
     let mut counted = false;
     for chain in cands {
-        if let Some(plan) = plan(f, &cfg, &chain, target) {
-            counted |= constant_trips(f, &plan);
-            transform(f, &plan);
+        if let Some(mut plan) = plan(f, &cfg, &chain, target) {
+            let constant = constant_trips(f, &plan);
+            counted |= constant;
+            let zmm = target.zmm_qword_minmax && !constant && zmm_qred_ok(f, &plan);
+            transform(f, &mut plan, zmm);
             changed = true;
             cfg = Cfg::compute(f);
         }
@@ -902,7 +929,7 @@ struct Plan {
     inv: Vec<InvLoad>,
     /// Stores and the bytes of [`Plan::inv`] they must be checked against.
     inv_checks: Vec<(Inst, InvRange)>,
-    /// Target vector register width in bits (`128` for `Type::V128`, `256` for AVX2 `Type::V256`).
+    /// Target vector register width in bits: 128, 256, or the qword-scan-only 512.
     vec_bits: u32,
     /// Maximum lane width in bits among vectorized values (`8`, `16`, `32`, or `64`).
     w: u32,
@@ -1122,7 +1149,11 @@ impl Plan {
 
     /// Vector type holding `self.vf()` lanes of scalar type `ty`.
     fn vec_ty_for(&self, ty: Type) -> Type {
-        if self.vf() * ty.bits() == 256 { Type::V256 } else { Type::V128 }
+        match self.vf() * ty.bits() {
+            512 => Type::V512,
+            256 => Type::V256,
+            _ => Type::V128,
+        }
     }
 
     /// Vector shape holding `self.vf()` lanes of scalar type `ty` (at least 128 bits).
@@ -1708,6 +1739,7 @@ fn avx2_v256_ok(
     params: &[ParamKind],
     widen: &[Option<Widen>],
     max_w: u32,
+    qword_minmax: bool,
 ) -> bool {
     // Keep PackedDwords (u32 -> u64) and Masked byte-sum reductions at v128
     // (Masked assumes 16 lanes so the lane-index sum 0..15 = 120 fits in u8).
@@ -1783,7 +1815,7 @@ fn avx2_v256_ok(
             let t = f.value_type(upd);
             match op {
                 BinaryOp::Iadd | BinaryOp::Isub => true,
-                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32,
+                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32 || qword_minmax,
                 BinaryOp::Fmin | BinaryOp::Fmax => matches!(t, Type::F32 | Type::F64),
                 _ => false,
             }
@@ -2698,8 +2730,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             BinaryOp::Isub if x == p && y != p => y,
             _ => return None,
         };
-        // x86-64 lowers 64-bit min/max lanes one by one through the stack.
-        if target.x86_64 && ty == Type::I64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax) {
+        // With no packed qword min/max, x86-64 lowers these lane by lane.
+        if target.x86_64 && !target.qword_minmax && ty == Type::I64
+            && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax) {
             return None;
         }
         // `r` feeds only its update, the update only the latch.
@@ -3339,7 +3372,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let vec_bits = if avx2
         && wide_records
         && const_t.is_none_or(|t| t >= (256 / w) as u64)
-        && avx2_v256_ok(f, &kinds, &params, &widen, w)
+        && avx2_v256_ok(f, &kinds, &params, &widen, w, target.qword_minmax)
     {
         256
     } else {
@@ -4519,9 +4552,10 @@ impl Emitter<'_> {
     }
 
     /// Loads `count` contiguous elements of type `ty` (`count * ty.bits()` in
-    /// `{16, 32, 64, 128, 256}`) without reading past the accessed range.
+    /// `{16, 32, 64, 128, 256, 512}`) without reading past the accessed range.
     fn emit_load_lanes(&mut self, f: &mut Function, ty: Type, flags: MemFlags, addr: Value, offset: i32, count: u32) -> Value {
         match count * ty.bits() {
+            512 => push(f, &mut self.vb_insts, InstData::Load { ty: Type::V512, flags, addr, offset }, Type::V512),
             256 => push(f, &mut self.vb_insts, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256),
             128 => push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr, offset }, Type::V128),
             64 => {
@@ -5568,14 +5602,57 @@ fn side_guard_value(f: &mut Function, em: &mut Emitter, g: &SideGuard, kv: Value
     }
 }
 
-fn transform(f: &mut Function, plan: &Plan) {
+/// Limit the 512-bit plan to one unit-stride qword load feeding one
+/// min/max accumulator, so no other vector operation needs V512 support.
+/// The YMM plan already proved that the load goes forward within bounds.
+fn zmm_qred_ok(f: &Function, plan: &Plan) -> bool {
+    if plan.vec_bits != 256 || plan.w != 64 || plan.uf != WIDE_UF as u32
+        || plan.group != 1 || !plan.rev.is_empty() || !plan.inv.is_empty()
+        || !plan.inv_checks.is_empty() || !plan.checks.is_empty() || !plan.guards.is_empty()
+        || !plan.stride2_pairs.is_empty() || !plan.stride2_store_pairs.is_empty()
+        || !plan.strided.groups.is_empty() || plan.grouped.is_some() || plan.triple.is_some()
+        || plan.body.iter().any(|&i| matches!(f.inst(i), InstData::Store { .. }))
+        || !matches!(plan.params[plan.iv], ParamKind::Ind { step: 1 })
+        || f.value_type(f.block_params(plan.h)[plan.iv]) != Type::I64
+    {
+        return false;
+    }
+    let mut load = None;
+    for p in &plan.params {
+        match *p {
+            ParamKind::Ind { .. } | ParamKind::Same => {}
+            ParamKind::Red { op: BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax, x, upd }
+                if f.value_type(upd) == Type::I64 && load.is_none() =>
+            {
+                let x = f.resolve(x);
+                let Some(InstData::Load { ty: Type::I64, offset, .. }) = f.value_inst_data(x) else { return false };
+                // Largest ZMM part starts at offset + 3*64 (the YMM
+                // plan's i32 displacement proof only covered +3*32).
+                if offset.checked_add(3 * 64).is_none() {
+                    return false;
+                }
+                load = Some(x);
+            }
+            _ => return false,
+        }
+    }
+    load.is_some_and(|x| {
+        plan.kinds.iter().all(|(&v, k)| (v == x && *k == Kind::Vec) || matches!(k, Kind::Uni { .. }))
+    })
+}
+
+fn transform(f: &mut Function, plan: &mut Plan, zmm: bool) {
     if plan.uf as usize >= WIDE_UF {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
-        let tail = vector_loop(f, plan, 1, None);
-        vector_loop(f, plan, plan.uf, Some(tail));
+        let tail = vector_loop(f, plan, 1, None, true);
+        let ymm = vector_loop(f, plan, plan.uf, Some(tail), zmm);
+        if zmm {
+            plan.vec_bits = 512;
+            vector_loop(f, plan, plan.uf, Some(ymm), false);
+        }
     } else {
-        vector_loop(f, plan, plan.uf, None);
+        vector_loop(f, plan, plan.uf, None, false);
     }
 }
 
@@ -5583,15 +5660,15 @@ fn transform(f: &mut Function, plan: &Plan) {
 /// the plan's loop. What it leaves goes to `rest`: the guard of the vector
 /// loop made before this one, which takes the header's params, or the
 /// scalar loop when `None`. Returns the guard block.
-fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> Block {
+fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, entered_twice: bool) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
     let vf = plan.vf();
     let vw = vf * uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
-    // Followed by a wider loop: that one's guard and middle block enter this guard.
-    let entered_twice = rest.is_none() && uf != plan.uf;
+    // With an incoming wider tier, both its guard and its middle block
+    // enter this guard and supply the current scalar induction/reduction.
     let rest = rest.unwrap_or(h);
 
     // Guard block on the entry edges. With one entry edge it uses the
@@ -5728,9 +5805,11 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
     };
     let negvw = konst(f, gi, ivt, mask(ivt, (vw as u128).wrapping_neg()));
     let kv = push(f, gi, InstData::Binary { op: BinaryOp::Band, args: [most, negvw] }, ivt);
-    let z = konst(f, gi, ivt, 0);
-    // What the guard has yet to branch on: at first, that there is an iteration.
-    let mut guard = Some(push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8));
+    // A ZMM tier is only worthwhile for long scans. A failed threshold
+    // takes the usual YMM tiers, with the untouched scalar start/seed.
+    let (cc, low) = if plan.vec_bits == 512 { (IntCC::Uge, ZMM_QRED_MIN_TRIPS) } else { (IntCC::Ne, 0) };
+    let low = konst(f, gi, ivt, low);
+    let mut guard = Some(push(f, gi, InstData::Icmp { cc, args: [kv, low] }, Type::I8));
     let and = |f: &mut Function, em: &mut Emitter, guard: &mut Option<Value>, ok: Value| {
         *guard = Some(match *guard {
             Some(g) => push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Band, args: [g, ok] }, Type::I8),
@@ -11685,6 +11764,98 @@ block3:
             let cx_ae = PassCtx { decls: &mae.decls, level: crate::OptLevel::O3, attrs: None };
             assert!(run(mae.bodies[0].as_mut().unwrap(), &cx_ae), "AArch64 should vectorize elementwise i64 {op}");
             verify_module(&mae).unwrap();
+        }
+    }
+
+    #[test]
+    fn x86_qword_minmax_reductions_require_vl_and_refine() {
+        let values = fold_values(80);
+        for op in ["umin", "umax", "smin", "smax"] {
+            for init in [0, 25, 1 << 63, i64::MAX as u64, u64::MAX] {
+                let source = fold_kernel(Type::I64, op, init);
+                for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                    for features in ["avx2", "avx512f", "avx512f,avx512vl"] {
+                        let src = source.replacen("export {", &format!("export target_features \"{features}\" {{"), 1);
+                        let (before, after, changed) = vectorize_kernel_flags(&src, level, false, true);
+                        assert_eq!(changed, features.contains("avx512vl"), "{op} {level:?} {features}");
+                        if !changed {
+                            continue;
+                        }
+                        let k = after.decls.func_by_name("kernel").unwrap();
+                        let f = after.body(k).unwrap();
+                        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                            InstData::VReduce { shape: VecShape::I64x4, .. }
+                        )), "{f}");
+                        let driver = after.decls.func_by_name("drive").unwrap();
+                        for skip in [0, 1, 3] {
+                            for len in FOLD_LENS {
+                                let args = [Val::i64((skip * 8) as i64), Val::i64(len)];
+                                let expect = values[skip..skip + len as usize].iter().fold(init, |a, &b| fold_step(Type::I64, op, a, b));
+                                let old = run_outcome(&before, driver, &args, 100_000);
+                                let new = run_outcome(&after, driver, &args, 100_000);
+                                assert_eq!(old.result.as_ref().unwrap()[0].as_u64(), expect, "{op} {init} {args:?}");
+                                check_refines(&old, &new).unwrap_or_else(|e| panic!("{op} {init} {args:?}: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zmm_qword_minmax_keeps_ymm_fallback_and_refines_around_threshold() {
+        let values = fold_values(512);
+        for op in ["umin", "umax", "smin", "smax"] {
+            let seed = 0xdead_beef_0123_4567;
+            let old_data = fold_data(Type::I64, &fold_values(80));
+            let data = fold_data(Type::I64, &values);
+            let source = fold_kernel(Type::I64, op, seed).replace(&old_data, &data);
+            for plain in [true, false] {
+                let source = if plain {
+                    source.clone()
+                } else {
+                    source.replace("  next =", "  bias = iconst.i64 3\n  y = iadd x, bias\n  next =").replace("acc, x", "acc, y")
+                };
+                let original = parse_module(&source).unwrap();
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for zmm in [false, true] {
+                    let mut optimized = original.clone();
+                    let mut target = Target {
+                        x86_64: true,
+                        avx2: true,
+                        qword_minmax: true,
+                        zmm_qword_minmax: zmm,
+                        wide_uf: true,
+                        ..Target::default()
+                    };
+                    let f = optimized.bodies[0].as_mut().unwrap();
+                    assert!(vectorize_loops(f, target).0);
+                    assert!(f.uses_v256(), "the YMM tiers must remain");
+                    assert_eq!(f.uses_v512(), plain && zmm, "{f}");
+                    verify_module(&optimized).unwrap();
+                    if !plain || !zmm {
+                        continue;
+                    }
+                    for skip in [0, 1, 3] {
+                        for len in [0, 1, 3, 4, 7, 16, 31, 32, 112, 127, 128, 129, 135, 143, 159, 160, 161, 255, 256, 257, 400] {
+                            let args = [Val::i64((skip * 8) as i64), Val::i64(len)];
+                            let expected = values[skip..skip + len as usize].iter().fold(seed, |a, &b| fold_step(Type::I64, op, a, b));
+                            let before = run_outcome(&original, driver, &args, 100_000);
+                            let after = run_outcome(&optimized, driver, &args, 100_000);
+                            assert_eq!(before.result.as_ref().unwrap()[0].as_u64(), expected, "{op} {args:?}");
+                            check_refines(&before, &after).unwrap_or_else(|e| panic!("{op} {args:?}: {e}"));
+                        }
+                    }
+
+                    // Even an experimental request never bypasses the VL
+                    // legality check that protects the narrow fallback.
+                    target.qword_minmax = false;
+                    target.zmm_qword_minmax = false;
+                    let mut no_vl = original.clone();
+                    assert!(!vectorize_loops(no_vl.bodies[0].as_mut().unwrap(), target).0);
+                }
+            }
         }
     }
 
