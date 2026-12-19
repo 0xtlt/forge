@@ -1035,8 +1035,11 @@ impl State<'_> {
             }
             _ => unsigned_offset(f, x).filter(|&(lo, w)| self.sum_cannot_wrap(f, x, lo, w, at)),
         };
-        if let Some((lo, w)) = sum {
-            self.add_window(f, lo, y, w + u128::from(strict), at);
+        // `w` is a whole constant: `i128` -1 leaves no room for the strict one.
+        if let Some((lo, w)) = sum
+            && let Some(width) = w.checked_add(u128::from(strict))
+        {
+            self.add_window(f, lo, y, width, at);
         }
     }
 
@@ -1113,7 +1116,8 @@ impl State<'_> {
                     _ => return false,
                 }
             };
-            j + u128::from(strict) <= w.width
+            // An `i128` offset of -1 is `u128::MAX`: the strict sum must not wrap.
+            j.checked_add(u128::from(strict)).is_some_and(|e| e <= w.width)
                 && self.dominates(w.at, cur)
                 && (w.hi == y || self.query_base(f, IntCC::Ule, w.hi, y, cur) == Some(true))
         })
@@ -6907,6 +6911,114 @@ MORE
                 let before = run_outcome(&original, id, &args, 100_000);
                 assert!(!matches!(before.result, Err(forge_interp::Trap::StepLimit)), "{args:?}");
                 forge_interp::check_refines(&before, &run_outcome(&m, id, &args, 100_000)).unwrap_or_else(|e| panic!("{e}: {args:?}"));
+            }
+        }
+    }
+
+    /// `i128` values around zero, four and both ends of the signed and
+    /// unsigned ranges.
+    fn edges_i128() -> Vec<i128> {
+        let mut v: Vec<i128> = (0..10).collect();
+        for k in 0..4 {
+            v.extend([-1 - k, i128::MAX - k, i128::MIN + k]);
+        }
+        v
+    }
+
+    /// Runs `cse` on `src`, verifies it and checks that the result refines
+    /// `@f` of the original on every pair of `values`.
+    fn cse_refines_i128(src: &str, values: &[i128]) -> Module {
+        let original = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = original.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        cse(f, &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        for &a in values {
+            for &b in values {
+                let args = [Val::i128(a), Val::i128(b)];
+                let before = run_outcome(&original, id, &args, 1000);
+                forge_interp::check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap_or_else(|e| panic!("{e}: {args:?}\n{src}"));
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn i128_offset_of_minus_one_is_not_in_the_window() {
+        // `i < len && len - i >= 4` proves `[i, i + 4)`; `i - 1` is
+        // `i + u128::MAX` in `i128`, below `len` only when `i > 0`.
+        for minus_one in ["m = iconst.i128 -1\n  x = iadd i, m", "m = iconst.i128 1\n  x = isub i, m"] {
+            let src = format!(
+                "func @f(i128, i128) -> i8, i8, i8 export {{
+block0(i: i128, len: i128):
+  zero = iconst.i8 0
+  g0 = icmp ult i, len
+  brif g0, block1, block9
+block1:
+  d = isub len, i
+  four = iconst.i128 4
+  g1 = icmp uge d, four
+  brif g1, block2, block9
+block2:
+  three = iconst.i128 3
+  x3 = iadd i, three
+  ok = icmp ult x3, len
+  {minus_one}
+  lt = icmp ult x, len
+  ge = icmp uge x, len
+  return ok, lt, ge
+block9: cold
+  return zero, zero, zero
+}}
+"
+            );
+            let m = cse_refines_i128(&src, &edges_i128());
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.body(id).unwrap();
+            let ret = f
+                .layout
+                .iter()
+                .filter(|&&b| !f.blocks[b.index()].cold)
+                .filter_map(|&b| f.terminator(b))
+                .find(|&t| matches!(f.inst(t), InstData::Return { .. }))
+                .unwrap();
+            let folded: Vec<Option<u128>> = f.inst_args(ret).iter().map(|&v| iconst_of(f, f.resolve(v)).map(|(_, k)| k)).collect();
+            // The window holds (`i + 3 < len` folds), and neither check on
+            // `i - 1` does.
+            assert_eq!(folded, [Some(1), None, None], "{f}");
+            let got = run_outcome(&m, id, &[Val::i128(0), Val::i128(4)], 1000).result.unwrap();
+            assert_eq!(got, [Val::i8(1), Val::i8(0), Val::i8(1)], "{f}");
+        }
+    }
+
+    #[test]
+    fn checked_sum_of_i128_minus_one_gives_no_window() {
+        // `uadd_overflow i, -1` is clear only for `i = 0`, and the strict
+        // check on its sum adds one past `u128::MAX`. The check comes
+        // before the flag is known, so it stays and its edge records it.
+        for sum in ["s, o = uadd_overflow i, m", "s, o = uadd_overflow m, i"] {
+            for check in ["ult s, len", "ugt len, s"] {
+                let src = format!(
+                    "func @f(i128, i128) -> i8 export {{
+block0(i: i128, len: i128):
+  zero = iconst.i8 0
+  m = iconst.i128 -1
+  {sum}
+  g = icmp {check}
+  brif o, block9, block1
+block1:
+  brif g, block2, block9
+block2:
+  c = icmp ult i, len
+  return c
+block9:
+  return zero
+}}
+"
+                );
+                cse_refines_i128(&src, &edges_i128());
             }
         }
     }
