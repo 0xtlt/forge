@@ -529,7 +529,7 @@ pub(crate) fn v512_allowed() -> bool {
 pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
         && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi")
+            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq")
         })
 }
 

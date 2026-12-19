@@ -133,6 +133,8 @@ pub struct X86Features {
     pub avx512ifma: bool,
     /// AVX-512 byte permutes (`vpermb`, `vpermi2b`) and `vpmultishiftqb`.
     pub avx512vbmi: bool,
+    /// AVX-512 packed dword and qword population count.
+    pub avx512vpopcntdq: bool,
 }
 
 impl X86Features {
@@ -153,6 +155,7 @@ impl X86Features {
                 "avx512bw" => f.avx512bw = true,
                 "avx512dq" => f.avx512dq = true,
                 "avx512ifma" => f.avx512ifma = true,
+                "avx512vpopcntdq" => f.avx512vpopcntdq = true,
                 // AVX512VBMI implies AVX512BW.
                 "avx512vbmi" => {
                     f.avx512vbmi = true;
@@ -161,7 +164,7 @@ impl X86Features {
                 _ => {}
             }
         }
-        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi;
+        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi | f.avx512vpopcntdq;
         f.avx2 |= f.avx512f;
         f.fma |= f.avx512f;
         f.f16c |= f.avx512f;
