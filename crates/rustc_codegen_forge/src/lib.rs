@@ -71,6 +71,7 @@ mod simd;
 #[cfg(all(test, unix))]
 mod source_tests;
 mod timings;
+mod unit_report;
 
 use std::any::Any;
 
@@ -346,6 +347,15 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     fn print_version(&self) {
         println!("Forge backend version: {}", env!("CARGO_PKG_VERSION"));
+    }
+
+    /// rustc's own loader, with every dylib query noted for `forge`'s
+    /// wrapper (see `unit_report`). With LLVM generating the code
+    /// (`__FORGE_LLVM_CODEGEN`) the guard stays unarmed: such a unit is not
+    /// stored whole on the strength of it.
+    fn metadata_loader(&self) -> Box<rustc_metadata::creader::MetadataLoaderDyn> {
+        let inner = Box::new(rustc_codegen_ssa::back::metadata::DefaultMetadataLoader);
+        Box::new(unit_report::GuardedLoader::new(inner, self.llvm.is_none()))
     }
 
     fn has_mnemonic(&self, _sess: &Session, mnemonic: &str) -> bool {

@@ -4130,6 +4130,7 @@ fn summarize(text: &str) -> Option<String> {
     let (mut cloned, mut hardlinked, mut copied) = (false, false, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
     let (mut s3_hits, mut s3_puts) = (0u64, 0u64);
+    let mut backend_reused = std::collections::BTreeSet::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
         let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
@@ -4154,6 +4155,9 @@ fn summarize(text: &str) -> Option<String> {
             "cc-miss" => native_misses += 1,
             "s3-hit" => s3_hits += 1,
             "s3-put" => s3_puts += 1,
+            crate::wrapper::BACKEND_REUSE_EVENT => {
+                backend_reused.insert(line.split('\t').nth(1).unwrap_or_default());
+            }
             _ => {}
         }
     }
@@ -4171,6 +4175,11 @@ fn summarize(text: &str) -> Option<String> {
         s += &format!(" ({} {how}; {:.1} s of rustc skipped)", human(hit_bytes), hit_ms as f64 / 1000.0);
     }
     s += &format!(", {misses} compiled ({stored} added to the store)");
+    // Compiled units, not store hits: rustc ran, the optimizer did not.
+    if !backend_reused.is_empty() {
+        let n = backend_reused.len();
+        s += &format!("; backend: {n} compiled unit{} reused optimized code", if n == 1 { "" } else { "s" });
+    }
     if s3_hits + s3_puts > 0 {
         s += &format!("; remote S3: {s3_hits} hit{}, {s3_puts} uploaded", if s3_hits == 1 { "" } else { "s" });
     }
@@ -8951,7 +8960,8 @@ fn run_cargo_traced(
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
         for line in log.lines() {
-            let line = if line.starts_with("explain\t") { crate::explain::readable(line) } else { line.to_owned() };
+            let readable = line.starts_with("explain\t") || line.starts_with(&format!("{}\t", crate::wrapper::IMPURE_EVENT));
+            let line = if readable { crate::explain::readable(line) } else { line.to_owned() };
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
@@ -9719,6 +9729,9 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 println!("max size         {} (store.max_size: collected in the background after builds)", human(max));
             }
             println!("reused           {}, {:.1} s of rustc skipped", counted(st.hits, "time", "times"), st.hit_ms as f64 / 1000.0);
+            if st.backend_reuses > 0 {
+                println!("backend reuse    {} rustc ran, then took the optimized code from the backend's records", counted(st.backend_reuses, "time", "times"));
+            }
             println!("space saved      {} cloned into target dirs instead of rebuilt and stored again", human(st.hit_bytes_cloned));
             if st.hit_bytes_hardlinked > 0 {
                 println!("                 {} hardlinked (read-only) into target dirs", human(st.hit_bytes_hardlinked));

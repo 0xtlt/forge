@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 use std::time::SystemTime;
 
 use crate::store::{esc, unesc};
-use crate::wrapper::{PACK_EVENT, PACK_RESTORED, PACK_SKIPPED, PACK_STORED};
+use crate::wrapper::{BACKEND_REUSE_EVENT, IMPURE_EVENT, PACK_EVENT, PACK_RESTORED, PACK_SKIPPED, PACK_STORED};
 
 /// At most this many records of one package are compared: the newest.
 pub(crate) const MAX_RECORDS: usize = 256;
@@ -249,6 +249,10 @@ type Tally = BTreeMap<String, (usize, BTreeMap<String, usize>)>;
 pub(crate) fn summary(log: &str) -> Option<String> {
     let mut compiled = 0;
     let mut dims = Tally::new();
+    // (crate, provider and chain, what the dylib guard saw), and the
+    // compiled crates that reused optimized backend code (local records).
+    let mut impure: Vec<(&str, &str, &str)> = Vec::new();
+    let mut reused: BTreeMap<&str, bool> = BTreeMap::new();
     let mut note = |dim: &str, what: &str| {
         let entry = dims.entry(dim.to_owned()).or_default();
         entry.0 += 1;
@@ -265,6 +269,13 @@ pub(crate) fn summary(log: &str) -> Option<String> {
                 if !detail.starts_with("stored") {
                     note("not stored", detail);
                 }
+            }
+            IMPURE_EVENT => {
+                let (who, outcome) = detail.split_once(WHAT).unwrap_or((detail, ""));
+                impure.push((f[1], who, outcome));
+            }
+            BACKEND_REUSE_EVENT => {
+                *reused.entry(f[1]).or_default() |= detail.starts_with("local ");
             }
             "explain" => {
                 let parts: Vec<(&str, &str)> = detail.split(NEXT).filter_map(|p| p.split_once(WHAT)).collect();
@@ -313,6 +324,23 @@ pub(crate) fn summary(log: &str) -> Option<String> {
     }
     if rows.len() > 8 {
         let _ = write!(s, "\nforge:         {} more dimensions", rows.len() - 8);
+    }
+    if !impure.is_empty() {
+        let _ = write!(s, "\nforge: impure proc-macros the compiled units can see (provider, dependency chain, matched symbols):");
+        for (krate, who, outcome) in impure.iter().take(8) {
+            let _ = write!(s, "\nforge:   {}: {}: {}", printable(krate), printable(who), printable(outcome));
+        }
+        if impure.len() > 8 {
+            let _ = write!(s, "\nforge:   +{} other", impure.len() - 8);
+        }
+    }
+    if !reused.is_empty() {
+        let local = reused.values().filter(|l| **l).count();
+        let _ = write!(
+            s,
+            "\nforge: {} of them reused optimized backend code ({local} from local records): rustc ran, the optimizer and code generator did not; not counted as store hits",
+            reused.len(),
+        );
     }
     if dims.contains_key("new") {
         let _ = write!(s, "\nforge: hint: {NO_RECORD_HINT}: build once with it where the other units were stored");

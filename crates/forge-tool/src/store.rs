@@ -4220,6 +4220,19 @@ impl Store {
         let _ = fs::remove_dir(&inflight);
     }
 
+    /// Where the backend reports on one rustc invocation (`unit-<id>.report`,
+    /// see `wrapper::UnitReport`), in a staging directory that exists, is
+    /// private when this creates it, and is no symbolic link. `gc` leaves
+    /// recent reports to their builds and removes what a crashed wrapper
+    /// left.
+    pub fn unit_report_path(&self, id: &str) -> io::Result<PathBuf> {
+        let path = self.root.join("tmp").join(format!("unit-{id}.report"));
+        self.check_parent(&path)?;
+        create_private_dir_all(path.parent().unwrap_or(&self.root))?;
+        self.check_parent(&path)?;
+        Ok(path)
+    }
+
     fn tmp_path(&self) -> PathBuf {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         self.root.join("tmp").join(format!("{}-{n}", std::process::id()))
@@ -6305,7 +6318,7 @@ impl Store {
 
     fn lto_objects(&self) -> impl Iterator<Item = fs::DirEntry> {
         shard_entries(&self.lto_dir())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "linked-drop"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "o" || ext == "bodies" || ext == "codegen" || ext == "early" || ext == "pruned" || ext == "library" || ext == "local" || ext == "linked-drop"))
     }
 
     /// Audits the whole store: every blob is rehashed against its name and
@@ -6703,6 +6716,9 @@ impl Store {
                     }
                     "s3-err" => {
                         st.s3_errors += 1;
+                    }
+                    crate::wrapper::BACKEND_REUSE_EVENT => {
+                        st.backend_reuses += 1;
                     }
                     _ => {}
                 }
@@ -7912,6 +7928,10 @@ impl Store {
             let _ = fs::remove_dir(shard.path());
         }
         for entry in root_entries(&self.root.join("tmp")) {
+            // A build in progress still needs its unit report.
+            if is_recent_unit_report(&entry, now) {
+                continue;
+            }
             let _ = fs::remove_file(entry.path());
         }
         // Clean up LTO hints and temporary files by age.
@@ -8196,6 +8216,19 @@ fn is_directory(entry: &fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|t| t.is_dir())
 }
 
+/// How long `gc` leaves a unit report in `tmp` to the build that made it.
+const UNIT_REPORT_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// A `unit-<id>.report` file of `tmp` changed less than
+/// [`UNIT_REPORT_GRACE`] ago: its rustc may still be running.
+fn is_recent_unit_report(entry: &fs::DirEntry, now: SystemTime) -> bool {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else { return false };
+    name.starts_with("unit-")
+        && name.ends_with(".report")
+        && entry.metadata().is_ok_and(|md| md.is_file() && md.modified().is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) < UNIT_REPORT_GRACE))
+}
+
 fn child_entries(entry: fs::DirEntry) -> Vec<fs::DirEntry> {
     if is_directory(&entry) { read_dir_entries(&entry.path()) } else { Vec::new() }
 }
@@ -8265,6 +8298,9 @@ pub struct Status {
     pub s3_puts: u64,
     pub s3_put_bytes: u64,
     pub s3_errors: u64,
+    /// Compiled units whose optimized code came from the backend's records
+    /// (not counted in `hits`).
+    pub backend_reuses: u64,
 }
 
 impl Status {
@@ -10971,25 +11007,27 @@ mod tests {
         fs::create_dir_all(&objects).unwrap();
         let old = objects.join("old.pruned");
         let library = objects.join("cache.library");
+        let local = objects.join("cache.local");
         let recent = objects.join("recent.o");
         fs::write(&old, [0; 150]).unwrap();
         fs::write(&library, [0; 12]).unwrap();
+        fs::write(&local, [0; 6]).unwrap();
         fs::write(&recent, [0; 40]).unwrap();
         let now = SystemTime::now();
-        for (path, seconds_ago) in [(&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
+        for (path, seconds_ago) in [(&local, 45), (&library, 40), (&old, 30), (&unit_path, 20), (&recent, 10)] {
             fs::File::options().write(true).open(path).unwrap()
                 .set_modified(now - Duration::from_secs(seconds_ago)).unwrap();
         }
 
         // Status includes objects and ordinary blobs, including diagnostics.
-        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 40);
+        assert_eq!(store.status().blob_bytes, 64 + 8 + 150 + 12 + 6 + 40);
         let budget = 112 + fs::metadata(&unit_path).unwrap().len();
         let mut opts = GcOpts { older_than: None, max_bytes: Some(budget), all: false };
         let report = store.gc(&opts).unwrap();
-        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 2, 162));
+        assert_eq!((report.units_removed, report.blobs_removed, report.bytes_freed), (0, 3, 168));
         assert_eq!(report.bytes_left, budget);
         assert!(store.read_blob(&unit.outputs[0].sha).is_ok());
-        assert!(!old.exists());
+        assert!(!old.exists() && !local.exists());
         assert!(recent.exists());
         assert_eq!(store.status().blob_bytes, 112);
 
@@ -12370,6 +12408,36 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(result.unwrap(), (io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A unit report is staged in a private `tmp` that is no link, and
+    /// `gc` sweeps `tmp` without taking a recent report from its build.
+    #[test]
+    fn gc_leaves_recent_unit_reports_to_their_builds() {
+        let dir = test_dir("store-unit-report-gc");
+        let store = Store::new(&dir.join("store"));
+        let live = store.unit_report_path("live").unwrap();
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(live.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        let stale = store.unit_report_path("stale").unwrap();
+        let scratch = store.root.join("tmp").join("123-0");
+        for path in [&live, &stale, &scratch] {
+            fs::write(path, "armed x\n").unwrap();
+        }
+        set_mtime(&stale, SystemTime::now() - UNIT_REPORT_GRACE - Duration::from_secs(60));
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(live.is_file(), "an in-flight report must survive gc");
+        assert!(!stale.exists() && !scratch.exists());
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::remove_dir_all(store.root.join("tmp")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, store.root.join("tmp")).unwrap();
+            assert!(store.unit_report_path("linked").is_err());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
