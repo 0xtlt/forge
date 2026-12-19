@@ -202,6 +202,8 @@ impl X86Req {
     pub const VPCLMULQDQ: Self = Self(1 | 32);
     /// AVX512F and AVX512VBMI: byte permutes and `vpmultishiftqb`.
     pub const VBMI: Self = Self(1 | 64);
+    /// AVX512F and AVX512VPOPCNTDQ: packed dword/qword population count.
+    pub const VPOPCNTDQ: Self = Self(1 | 128);
 
     /// Both sets of features.
     #[must_use]
@@ -247,6 +249,11 @@ impl X86Req {
     /// Whether this needs AVX512VBMI.
     pub const fn avx512vbmi(self) -> bool {
         self.0 & 64 != 0
+    }
+
+    /// Whether this needs AVX512VPOPCNTDQ.
+    pub const fn avx512vpopcntdq(self) -> bool {
+        self.0 & 128 != 0
     }
 }
 
@@ -923,6 +930,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vexpandpd_512", X86IntrinsicKind::EvexExpand, X86ImmKind::None, X86Req::F),
 
     // AVX-512 14-bit reciprocal and reciprocal square root estimates under an integer mask: (a, src, mask) -> v.
+    evex("vpopcntd_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntd_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntd_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ),
+    evex("vpopcntq_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntq_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ.with(X86Req::VL)),
+    evex("vpopcntq_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::VPOPCNTDQ),
     evex("vrcp14ps_128", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vrcp14ps_256", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex("vrcp14ps_512", X86IntrinsicKind::EvexUnaryMask, X86ImmKind::None, X86Req::F),

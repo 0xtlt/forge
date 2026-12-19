@@ -191,6 +191,7 @@ impl<'tcx> ModuleCx<'tcx> {
                     matches!(
                         *f,
                         "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
+                        | "avx512vpopcntdq"
                     )
                 })
                 .map(str::to_string)

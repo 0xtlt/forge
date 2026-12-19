@@ -26,6 +26,7 @@ struct Evex {
     ifma: bool,
     vpclmulqdq: bool,
     vbmi: bool,
+    vpopcntdq: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -38,6 +39,7 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         ifma: f && has_x86_feature(fx, "avx512ifma"),
         vpclmulqdq: f && fn_has_vpclmulqdq(fx),
         vbmi: f && has_x86_feature(fx, "avx512vbmi"),
+        vpopcntdq: f && has_x86_feature(fx, "avx512vpopcntdq"),
     }
 }
 
@@ -50,6 +52,7 @@ impl Evex {
             && (!req.avx512ifma() || self.ifma)
             && (!req.vpclmulqdq() || self.vpclmulqdq)
             && (!req.avx512vbmi() || self.vbmi)
+            && (!req.avx512vpopcntdq() || self.vpopcntdq)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -1988,7 +1991,8 @@ fn same_operand<'tcx>(a: &Operand<'tcx>, b: &Operand<'tcx>) -> bool {
 /// `simd_select_bitmask` (`vpblendm*`), `simd_masked_load` and
 /// `simd_masked_store` (fault-suppressing masked `vmovdqu*`: a lane the
 /// mask clears is neither read nor written, so it cannot fault), and
-/// rotates (`simd_funnel_*` of a value with itself, `vprolv*`/`vprorv*`).
+/// rotates (`simd_funnel_*` of a value with itself, `vprolv*`/`vprorv*`),
+/// and packed dword/qword `simd_ctpop` (`vpopcntd`/`vpopcntq`).
 /// Returns false, having emitted nothing, when the function lacks a
 /// feature or the operands do not fit.
 pub(super) fn try_evex_generic<'tcx>(
@@ -1997,7 +2001,7 @@ pub(super) fn try_evex_generic<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    if !matches!(n, "simd_select_bitmask" | "simd_masked_load" | "simd_masked_store" | "simd_funnel_shl" | "simd_funnel_shr") {
+    if !matches!(n, "simd_select_bitmask" | "simd_masked_load" | "simd_masked_store" | "simd_funnel_shl" | "simd_funnel_shr" | "simd_ctpop") {
         return false;
     }
     let e = evex(fx);
@@ -2013,6 +2017,23 @@ pub(super) fn try_evex_generic<'tcx>(
         _ => "q",
     };
     match n {
+        "simd_ctpop" => {
+            let vt = arg_ty(fx, 0);
+            let Some(bits) = vec_bits(fx, vt) else { return false };
+            let (count, lane) = vt.simd_size_and_type(fx.tcx);
+            let w = lane_bits(fx, vt);
+            if ret.layout().ty != vt || !lane.is_integral() || !matches!(w, 32 | 64) || count * u64::from(w) != u64::from(bits) {
+                return false;
+            }
+            let Some(name) = e.pseudo(if w == 32 { "vpopcntd" } else { "vpopcntq" }, bits, None) else { return false };
+            let x = op(fx, 0);
+            let v = load_vec(fx, x, bits);
+            // Every lane is active: no merge operand is read and no k register is needed.
+            let k = fx.bcx.iconst(Type::I16, (1i64 << count) - 1);
+            let r = fx.lib_call(&name, &[vty(bits), vty(bits), Type::I16], &[vty(bits)], &[v, v, k])[0];
+            write_vec(fx, ret, r);
+            true
+        }
         "simd_select_bitmask" => {
             let vt = arg_ty(fx, 1);
             let Some(bits) = vec_bits(fx, vt) else { return false };

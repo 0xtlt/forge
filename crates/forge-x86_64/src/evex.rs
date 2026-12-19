@@ -31,6 +31,8 @@ pub enum Feature {
     Vpclmulqdq,
     /// AVX512VBMI: byte permutes and `vpmultishiftqb`.
     Vbmi,
+    /// AVX512VPOPCNTDQ.
+    Vpopcntdq,
 }
 
 /// Register class of one operand.
@@ -229,6 +231,7 @@ impl EvexOp {
             Feature::Ifma => features.avx512ifma,
             Feature::Vpclmulqdq => features.vpclmulqdq,
             Feature::Vbmi => features.avx512vbmi,
+            Feature::Vpopcntdq => features.avx512vpopcntdq,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -376,7 +379,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq};
+use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -466,6 +469,10 @@ evex_ops! {
     VPXORQ = "vpxorq", Of, P66, W1, 0xEF, RVM, Full, F, ANY, MZ, BC;
     VPTERNLOGD = "vpternlogd", Of3a, P66, W0, 0x25, RVMI, Full, F, ANY, MZ, BC;
     VPTERNLOGQ = "vpternlogq", Of3a, P66, W1, 0x25, RVMI, Full, F, ANY, MZ, BC;
+
+    // ---- packed population count
+    VPOPCNTD = "vpopcntd", Of38, P66, W0, 0x55, RM, Full, Vpopcntdq, ANY, MZ, BC;
+    VPOPCNTQ = "vpopcntq", Of38, P66, W1, 0x55, RM, Full, Vpopcntdq, ANY, MZ, BC;
 
     // ---- minimum, maximum, absolute value
     VPMINSB = "vpminsb", Of38, P66, W0, 0x38, RVM, FullMem, Bw, ANY, MZ, NB;
@@ -907,7 +914,13 @@ mod tests {
         assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
         assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
         assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
-        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi"]);
+        assert!(!VPOPCNTD.enabled(VecLen::L512, &f), "packed popcount needs avx512vpopcntdq");
+        let popcntdq = X86Features::from_names(["avx512vpopcntdq"]);
+        assert!(VPOPCNTQ.enabled(VecLen::L512, &popcntdq));
+        assert!(!VPOPCNTQ.enabled(VecLen::L256, &popcntdq), "packed popcount below 512 bits needs avx512vl");
+        let all = X86Features::from_names([
+            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq",
+        ]);
         for op in ALL {
             for ll in VecLen::ALL {
                 assert_eq!(op.enabled(ll, &all), op.has_len(ll), "{} {ll:?}", op.name);
@@ -916,6 +929,21 @@ mod tests {
         }
         // VPCLMULQDQ without AVX512F is the VEX form only.
         assert!(!VPCLMULQDQ.enabled(VecLen::L256, &X86Features::from_names(["vpclmulqdq", "avx2"])));
+    }
+
+    #[test]
+    fn packed_popcnt_opcode_and_w_bit() {
+        for (op, ll, p1, p2) in [
+            (&VPOPCNTQ, VecLen::L128, 0xfd, 0x08),
+            (&VPOPCNTQ, VecLen::L256, 0xfd, 0x28),
+            (&VPOPCNTD, VecLen::L512, 0x7d, 0x48),
+        ] {
+            let mut bytes = Vec::new();
+            op.encode(&mut bytes, EvexArgs {
+                ll, reg: 1, vvvv: 0, rm: RegMem::Reg(2), mask: Mask::NONE, bcst: false, imm: 0,
+            });
+            assert_eq!(bytes, [0x62, 0xf2, p1, p2, 0x55, 0xca]);
+        }
     }
 
     #[test]
