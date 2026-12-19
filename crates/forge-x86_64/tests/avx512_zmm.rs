@@ -1455,3 +1455,38 @@ fn global_avx512_upper_xmm_pressure_encodes_cleanly() {
         }
     }
 }
+
+#[test]
+fn packed_float_to_byte_saturation_selects_exact_evex_sequence() {
+    let ir = r#"func @quantize(i64, i64) export target_features "avx512f,avx512vl" {
+block0(p: i64, q: i64):
+  x = load.v128 notrap p
+  cast = vftou_sat.i32x4 x
+  cap = vconst 0x000000ff000000ff, 0x000000ff000000ff
+  clipped = vumin.i32x4 cast, cap
+  zero = vconst 0, 0
+  packed = shuffle clipped, zero, [0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16]
+  store packed, q
+  return
+}
+"#;
+    let has_pack = |code: &[u8]| {
+        code.windows(6).any(|w| w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xf7 == 0 && w[4] == 0x11)
+    };
+    let code = ok(SYSV, ir);
+    assert!(has_pack(&code.code), "expected EVEX VPMOVUSDB: {:02x?}", code.code);
+    assert!(code.code.windows(6).any(|w| w[0] == 0x62 && w[1] & 7 == 1 && w[2] & 0x83 == 0 && w[3] & 0xf7 == 0 && w[4] == 0x78),
+            "expected EVEX VCVTTPS2UDQ: {:02x?}", code.code);
+    for bad in [
+        ir.replace("avx512f,avx512vl", "avx512f"),
+        ir.replace("0x000000ff000000ff", "0x0000007f0000007f"),
+        ir.replace("[0, 4, 8, 12,", "[0, 8, 4, 12,"),
+        ir.replace("  store packed, q", "  store clipped, q+16
+  store packed, q"),
+        ir.replace("  store packed, q", "  store cast, q+16
+  store packed, q"),
+        ir.replace("zero = vconst 0, 0", "zero = vconst 1, 0"),
+    ] {
+        assert!(!has_pack(&ok(SYSV, &bad).code), "{bad}");
+    }
+}
