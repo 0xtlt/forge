@@ -397,6 +397,9 @@ fn apply_mixed_lto_profiles(
 
     if merged_level != root_level {
         opts.opt_level = opt_level_from_number(merged_level);
+        // As with LLVM, the root's level decides whether the linked module
+        // folds identical functions: not at `opt-level=1`.
+        opts.fold_identical &= root_level >= 2;
     }
     if merged_size != root_size {
         opts.inline_policy = inline_policy_of(merged_size);
@@ -430,6 +433,8 @@ fn apply_mixed_lto_profiles(
 
 /// Whether identical function bodies may share code: `-Z merge-functions`
 /// (the target's setting when not given), off only when it is `disabled`.
+/// Functions still keep their own bodies below `opt-level=2` (see
+/// [`crate::backend::CompileOptions::fold_identical`]).
 fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
     #[cfg(forge_rustc_1_100)]
     let merge = tcx.sess.merge_functions();
@@ -2732,7 +2737,17 @@ fn apply_mixed_lto_profiles_preserves_hot_deps_under_size_root() {
     assert_eq!(opts.opt_level, OptLevel::O2);
     assert_eq!(body_meta(&own), (0, ir::OptSize::None));
 
-    // 7. Monotonic preservation: pre-existing stricter opt_cap / opt_size stays.
+    // 7. An -O1 root keeps identical functions apart (`fold_identical` off)
+    //    when an -O3 dep promotes the module; an -O2 root still folds them.
+    for (root_level, folds) in [(OptLevel::O1, false), (OptLevel::O2, true), (OptLevel::O3, true)] {
+        let mut own = make_mod("root", 0, ir::OptSize::None);
+        let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
+        let mut opts = make_opts(root_level, InlinePolicy::Default);
+        apply_mixed_lto_profiles(&mut own, &mut deps, &mut opts, false);
+        assert_eq!((opts.opt_level, opts.fold_identical), (OptLevel::O3, folds), "{root_level:?} root");
+    }
+
+    // 8. Monotonic preservation: pre-existing stricter opt_cap / opt_size stays.
     let mut own = make_mod("root", 1, ir::OptSize::MinSize);
     let mut deps = vec![make_dep("hot_o3", 3, ir::OptSize::None)];
     let mut opts = make_opts(OptLevel::O2, InlinePolicy::Size);

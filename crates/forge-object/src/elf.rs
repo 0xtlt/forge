@@ -94,7 +94,7 @@ fn build<'a>(
         rustc_hash::FxHashSet::with_capacity_and_hasher(funcs.len() + decls.datas.len(), Default::default());
 
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, opts.keep_functions, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // The suffix of a per-symbol section name (`.text.<name>`); empty names
     // the section after its kind alone (`.text`).

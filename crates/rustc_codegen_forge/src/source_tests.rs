@@ -5121,3 +5121,99 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two functions with the same body keep their own address, and their own
+/// name and line in a backtrace, at `opt-level` 0 and 1. From 2 on (and at
+/// `s` and `z`) they share one body. Both as with LLVM. With fat LTO the
+/// root's `opt-level=1` still counts when a dependency is built at 3.
+#[test]
+fn identical_functions_keep_their_names_in_backtraces_at_opt_level_1() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("identical-functions");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "dep.rs",
+        r#"
+#[inline(never)]
+pub fn sum(n: u64) -> u64 {
+    (0..std::hint::black_box(n)).fold(0, |s, i| s.wrapping_mul(31).wrapping_add(i))
+}
+"#,
+    );
+    let program = r#"use std::backtrace::Backtrace;
+use std::hint::black_box;
+
+#[inline(never)]
+fn first() {
+    let trace = Backtrace::force_capture();
+    println!("{trace}");
+    black_box(&trace);
+}
+
+#[inline(never)]
+fn second() {
+    let trace = Backtrace::force_capture();
+    println!("{trace}");
+    black_box(&trace);
+}
+
+fn main() {
+    first();
+    second();
+    black_box(());
+"#;
+    write("single.rs", &format!("{program}    println!(\"same address: {{}}\", black_box(first as fn()) == black_box(second as fn()));\n}}\n"));
+    write("linked.rs", &format!("{program}    black_box(dep::sum(9));\n}}\n"));
+
+    let mut debug = vec!["-Cdebuginfo=line-tables-only"];
+    if cfg!(target_os = "macos") {
+        debug.push("-Csplit-debuginfo=packed");
+    }
+    // The frames of `first` and `second`, with the line each one is at.
+    let frames = |exe: &Path| -> (Vec<(String, String)>, String) {
+        let run = Command::new(exe).output().unwrap();
+        assert!(run.status.success(), "{}: {}", exe.display(), run.status);
+        let out = String::from_utf8(run.stdout).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        let found = lines
+            .windows(2)
+            .filter_map(|w| {
+                let name = w[0].rsplit([':', ' ']).next().filter(|n| ["first", "second"].contains(n))?;
+                Some((name.to_owned(), w[1].rsplit(".rs:").next()?.split(':').next()?.to_owned()))
+            })
+            .collect();
+        (found, out)
+    };
+    let pairs = |v: [(&str, &str); 2]| v.map(|(name, line)| (name.to_owned(), line.to_owned())).to_vec();
+    let distinct = pairs([("first", "6"), ("second", "13")]);
+    let folded = pairs([("first", "6"), ("first", "6")]);
+
+    for (level, folds) in [("0", false), ("1", false), ("2", true), ("3", true), ("s", true), ("z", true)] {
+        let exe = dir.join(format!("single-{level}"));
+        let build = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-name=single", &format!("-Copt-level={level}")])
+            .args(&debug)
+            .arg(dir.join("single.rs"))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "opt-level={level}:\n{}", String::from_utf8_lossy(&build.stderr));
+        let (found, out) = frames(&exe);
+        assert_eq!(&found, if folds { &folded } else { &distinct }, "opt-level={level}:\n{out}");
+        assert!(out.contains(&format!("same address: {folds}")), "opt-level={level}:\n{out}");
+    }
+
+    for (root, dep, folds) in [("1", "1", false), ("1", "3", false), ("2", "3", true), ("3", "3", true)] {
+        build_whole_program(&plugin, &dir, "dep", false, &[&format!("-Copt-level={dep}")]);
+        let level = format!("-Copt-level={root}");
+        let mut args = vec![level.as_str(), "--extern", "dep"];
+        args.extend(&debug);
+        let log = build_whole_program(&plugin, &dir, "linked", true, &args);
+        assert!(log.contains("whole program of "), "root {root}, dep {dep}: no LTO:\n{log}");
+        let (found, out) = frames(&dir.join("linked"));
+        assert_eq!(&found, if folds { &folded } else { &distinct }, "fat LTO, root {root}, dep {dep}:\n{out}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

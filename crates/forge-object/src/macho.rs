@@ -153,7 +153,7 @@ fn build<'a>(
         defined[id.index()] = true;
     }
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, &fold_tags);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, opts.fold_identical, opts.keep_functions, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // A folded local function has no symbol of its own: references go to
     // its representative. Other folded functions are aliases of it.

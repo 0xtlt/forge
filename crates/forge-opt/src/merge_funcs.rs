@@ -12,7 +12,8 @@
 //! differ in a few constants or symbol addresses share one that takes them as
 //! arguments. `FORGE_NO_PARAM_MERGE=1` turns off both kinds of shared body.
 //! A function that leaves with a guaranteed tail call keeps its body
-//! ([`MustTail`]).
+//! ([`MustTail`]), and so does one of an `opt-level=1` crate
+//! ([`keeps_identity`]).
 use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, atomic::{AtomicUsize, Ordering}};
 
@@ -44,6 +45,14 @@ impl MustTail {
     fn in_body(self, f: &Function) -> bool {
         self.0.is_some_and(|marker| f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == marker)))
     }
+}
+
+/// Whether `f` comes from an `opt-level=1` crate that LTO put in a module
+/// optimized at a higher level (no function is merged in an O1 module).
+/// Such a function keeps its own body, so that backtraces name it, as they
+/// do without LTO.
+fn keeps_identity(f: &Function) -> bool {
+    f.opt_cap == 1
 }
 
 /// Deduplicate identical local anonymous read-only data allocations
@@ -701,6 +710,7 @@ fn merge_direct_duplicates_impl(m: &mut Module, pre_late: bool, mut dispatch: Op
             // to tiny forwarding thunks so their addresses stay distinct.
             && (allow_thunks || (!address_taken.contains(id.index()) && decl.inline != InlineHint::Never))
             && !decl.name.starts_with("__forge_")
+            && !keeps_identity(f)
             && decl.sig == f.sig).then_some(id)
     }).collect();
     if candidates.len() < 2 {
@@ -1300,6 +1310,7 @@ fn merge_shared_callees_with_uses(m: &mut Module, cached_uses: Option<Uses>, all
                 || f.sig.params.len() >= 7
                 || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
                 || decl.linkage != Linkage::Local
+                || keeps_identity(f)
                 // Every member becomes a thunk.
                 || musttail.in_body(f)
             {
@@ -2248,6 +2259,7 @@ fn merge_parameterized_with_uses(m: &mut Module, allow_warm: bool) -> (bool, Use
                 || f.sig.call_conv != CallConv::default()
                 || f.sig.params.len() >= MAX_REG_ARGS
                 || f.entry_block().is_none()
+                || keeps_identity(f)
                 // A member whose address escapes becomes a thunk.
                 || musttail.in_body(f)
             {
@@ -3560,6 +3572,50 @@ block0:
             "synthesized helper should have a cloned DebugFunc entry"
         );
         assert_eq!(Interpreter::new(&m).call("caller", &[Val::i64(5)]).unwrap(), before);
+    }
+
+    /// Functions of an `opt-level=1` crate (`opt_cap 1`) keep their bodies
+    /// in an LTO module optimized at O3, with each kind of merging. The same
+    /// functions without the cap, or capped at O2, do merge.
+    #[test]
+    fn functions_capped_at_o1_are_not_merged() {
+        // `twin_*` are identical, `param_*` differ in a constant, and
+        // `callee_*` in the function they call.
+        let src = |cap: &str| {
+            let mut s = String::from("decl @ext_a(i64) -> i64 import\ndecl @ext_b(i64) -> i64 import\n");
+            for (name, k, callee) in
+                [("twin_a", 7, "ext_a"), ("twin_b", 7, "ext_a"), ("param_a", 1001, "ext_a"), ("param_b", 2002, "ext_a"), ("callee_a", 5, "ext_a"), ("callee_b", 5, "ext_b")]
+            {
+                s.push_str(&format!("func @{name}(i64) -> i64 local noinline cold {{\n{cap}block0(x: i64):\n  v0 = iadd x, x\n"));
+                let family = name.len() as i64;
+                for i in 0..24 {
+                    s.push_str(&format!("  k{i} = iconst.i64 {}\n  t{i} = imul v{i}, k{i}\n  v{} = bxor t{i}, x\n", 1000 * family + 2 * i + 3, i + 1));
+                }
+                s.push_str(&format!("  c = iconst.i64 {k}\n  r = iadd v24, c\n  z = call @{callee}(r)\n  return z\n}}\n"));
+            }
+            s.push_str("func @driver(i64) -> i64 export {\nblock0(x: i64):\n  a = call @twin_a(x)\n  b = call @twin_b(a)\n  c = call @param_a(b)\n  d = call @param_b(c)\n  e = call @callee_a(d)\n  f = call @callee_b(e)\n  return f\n}\n");
+            s
+        };
+        let names = ["twin_a", "twin_b", "param_a", "param_b", "callee_a", "callee_b"];
+        // How many functions still have the body they started with.
+        let kept = |cap: &str, pre_late: bool| {
+            let mut m = forge_ir::parse::parse_module(&src(cap)).unwrap();
+            m.decls.whole_program = true;
+            let size = |m: &Module, name: &str| m.body(m.decls.func_by_name(name).unwrap()).map(|f| f.layout_insts().count());
+            let before = names.map(|n| size(&m, n));
+            if pre_late {
+                merge_direct_duplicates_pre_late(&mut m);
+            }
+            run_sized(&mut m, 0);
+            forge_ir::verify::verify_module(&m).unwrap();
+            names.iter().zip(before).filter(|&(n, old)| size(&m, n) == old).count()
+        };
+        for pre_late in [false, true] {
+            assert_eq!(kept("  opt_cap 1\n", pre_late), names.len(), "pre_late={pre_late}: an O1 function was merged");
+            for cap in ["", "  opt_cap 2\n"] {
+                assert!(kept(cap, pre_late) <= 1, "pre_late={pre_late} {cap:?}: {} bodies left", kept(cap, pre_late));
+            }
+        }
     }
 
     #[test]

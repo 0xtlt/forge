@@ -56,6 +56,10 @@ pub struct ObjectOptions {
     /// ELF, AMD64 COFF and WebAssembly; off for unoptimized builds, where
     /// every function keeps its own code).
     pub fold_identical: bool,
+    /// Every function keeps its own body, whatever `fold_identical` says,
+    /// so that a backtrace names the function that was called. Identical
+    /// constants still fold.
+    pub keep_functions: bool,
     /// Static relocation model (`-Crelocation-model=static`): relocated
     /// read-only data on ELF lives in `.rodata` rather than `.data.rel.ro`,
     /// since no dynamic relocations are applied at load time.
@@ -79,6 +83,7 @@ impl Default for ObjectOptions {
         ObjectOptions {
             unwind_info: false,
             fold_identical: false,
+            keep_functions: false,
             static_reloc: false,
             no_unique_section_names: false,
             function_sections: true,
@@ -148,7 +153,7 @@ fn write_wasm(
 ) -> Result<Vec<u8>, ObjectError> {
     let (fcanon, dcanon) = if opts.fold_identical {
         let tags = forge_wasm::object::func_type_tags(decls, funcs).map_err(ObjectError)?;
-        fold::fold_identical_tagged(decls, funcs, true, &tags)
+        fold::fold_identical_tagged(decls, funcs, true, opts.keep_functions, &tags)
     } else {
         (Vec::new(), Vec::new())
     };

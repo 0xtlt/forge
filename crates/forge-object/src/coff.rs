@@ -171,7 +171,7 @@ fn build<'a>(
     let mut obj = Object::new(BinaryFormat::Coff, arch, Endianness::Little);
     let mut syms = Symbols::new(decls, SymbolScope::Linkage);
     let fold_tags: Vec<u32> = funcs.iter().map(|(_, cf)| u32::from(cf.cold)).collect();
-    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, amd64 && opts.fold_identical, &fold_tags);
+    let (fcanon, dcanon) = fold_identical_tagged(decls, funcs, amd64 && opts.fold_identical, opts.keep_functions, &fold_tags);
     let local_names = crate::local_names::local_names(decls, funcs, &fcanon);
     // Count canonical definitions. A frameless leaf has no unwind sections, and a
     // folded alias adds a symbol to its representative's existing section.
@@ -1715,6 +1715,12 @@ mod tests {
         assert_ne!(location("first"), location("weak"));
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 2);
         assert_eq!(obj.sections().filter(|s| s.name() == Ok(".xdata")).count(), 1);
+
+        let bytes = write(&target, &m.decls, &funcs, &ObjectOptions { keep_functions: true, ..opts }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let section = |name| obj.symbol_by_name(name).unwrap().section_index().unwrap();
+        assert_ne!(section("first"), section("alias"), "`keep_functions` keeps both bodies");
+        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 3);
     }
 
     #[test]
