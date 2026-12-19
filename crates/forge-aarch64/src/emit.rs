@@ -5884,9 +5884,12 @@ fn emit_body(
         let mut last_cond_br: Option<MInst> = None;
         let mut did_copied_test: Option<(u32, u32)> = None;
         let mut skip_at = NONE;
-        // An increment held back for the access that absorbs it (see
-        // `writeback_at`): its position, the access's, the word.
-        let mut bumped: Option<(u32, u32, u32)> = None;
+        // Post-index increments already absorbed (and skipped) by an earlier
+        // access's fused word.
+        let mut wb_skip: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+        // Pre-index writebacks deferred to their access:
+        // `(increment pos, access pos, fused word)`.
+        let mut deferred: smallvec::SmallVec<[(u32, u32, u32); 4]> = smallvec::SmallVec::new();
         // Constants materialized straight into the registers of the block
         // parameters they are passed to (see `const_arg_forward`): the
         // register the allocator gave them, their vreg.
@@ -5967,35 +5970,41 @@ fn emit_body(
                 }
             }
             let mi = lc.insts[i as usize];
+            if let Some(pos) = deferred.iter().position(|&(_, j, _)| i == j) {
+                let (at, _, word) = deferred.remove(pos);
+                em.track_flags(&mi);
+                em.track_flags(&lc.insts[at as usize]);
+                em.cp_after(&mi);
+                em.cp_after(&lc.insts[at as usize]);
+                em.put(word);
+                continue;
+            }
             if i == skip_at {
                 skip_at = NONE;
                 continue;
             }
-            if let Some((at, j, word)) = bumped {
-                if i == j {
-                    bumped = None;
-                    em.track_flags(&mi);
-                    em.track_flags(&lc.insts[at as usize]);
-                    em.cp_after(&mi);
-                    em.cp_after(&lc.insts[at as usize]);
-                    em.put(word);
-                    continue;
-                }
-            } else if skip_at == NONE
+            if let Some(pos) = wb_skip.iter().position(|&j| i == j) {
+                wb_skip.remove(pos);
+                continue;
+            }
+            if skip_at == NONE
                 && let Some((j, word, bump_first)) = writeback_at(lc, edits, ek, i, mb.end, !em.no_bumped)
+                && !wb_skip.contains(&j)
+                && !deferred.iter().any(|&(at, target, _)| at == j || target == j)
             {
                 if bump_first {
-                    bumped = Some((i, j, word));
+                    deferred.push((i, j, word));
                 } else {
                     em.track_flags(&mi);
                     em.track_flags(&lc.insts[j as usize]);
                     em.cp_after(&mi);
                     em.cp_after(&lc.insts[j as usize]);
                     em.put(word);
-                    skip_at = j;
+                    wb_skip.push(j);
                 }
                 continue;
             }
+            let pending_writeback = !wb_skip.is_empty() || !deferred.is_empty();
             // A constant whose register is written again before any read
             // (a hoisted constant whose interval was split right away).
             if let MInst::LoadConst { rd, .. } = mi
@@ -6013,7 +6022,7 @@ fn emit_body(
             // Compute a value and its comparison in one flag-setting ALU
             // instruction. A comparison of the result with zero can share N/Z
             // only when the subsequent condition cannot observe carry/overflow.
-            if skip_at == NONE && bumped.is_none()
+            if skip_at == NONE && !pending_writeback
                 && let Some((j, fused, exact)) = alu_compare_at(lc, &edits[ek..], i, mb.end)
             {
                 em.emit_inst(&fused, next, forward, &lc.jt_targets)?;
@@ -6032,7 +6041,7 @@ fn emit_body(
                 // Fold `tst rn, #mask; b.eq/b.ne` when `rn` holds a known constant.
                 if i + 2 == mb.end
                     && skip_at == NONE
-                    && bumped.is_none()
+                    && !pending_writeback
                     && edits.get(ek).is_none_or(|e| e.gap != i + 1)
                     && !edge_csel::has_selects(selects, i + 1)
                     && let MInst::AluRRImmLogic { op: AluOp::Ands, sz, rd, rn, bits } = mi
@@ -6053,7 +6062,7 @@ fn emit_body(
                 // and its branch (with no move between them) are one `cbz`.
                 if i + 2 == mb.end
                     && skip_at == NONE
-                    && bumped.is_none()
+                    && !pending_writeback
                     && edits.get(ek).is_none_or(|e| e.gap != i + 1)
                     && !edge_csel::has_selects(selects, i + 1)
                     && let Some(br) = em.zero_test(&mi, &lc.insts[i as usize + 1])
@@ -6166,6 +6175,7 @@ fn emit_body(
                 }
             }
         }
+        debug_assert!(wb_skip.is_empty() && deferred.is_empty(), "pending writeback at block end: {wb_skip:?} {deferred:?}");
         let mut prop = |tgt: u32, c: &IntConstants| {
             let t = tgt as usize;
             if seen_preds[t] == 0 {
@@ -6800,7 +6810,7 @@ fn sink_zero_offset_load_for_writeback(lc: &mut LowerCtx, edits: &[Edit]) {
                     continue;
                 }
             };
-            let ek = edits.partition_point(|e| e.gap <= i);
+            let ek = edits.partition_point(|e| e.gap < i);
             let mut last = i;
             for k in i + 1..mb.end.min(i + 8) {
                 if edits.get(ek).is_some_and(|e| e.gap <= k) {
@@ -9173,6 +9183,28 @@ mod post_alloc_tests {
         Edit { gap, from, to, class: RegClass::Int }
     }
 
+    fn ld_x(rd: u8, rn: u8, off: i64) -> MInst {
+        MInst::Load { op: LoadOp::X64, rd: xr(rd), mem: AMode::RegOff { rn: xr(rn), off } }
+    }
+    fn ldp_x(rd1: u8, rd2: u8, rn: u8, off: i64) -> MInst {
+        MInst::LoadPair { op: LoadOp::X64, rd1: xr(rd1), rd2: xr(rd2), mem: AMode::RegOff { rn: xr(rn), off } }
+    }
+    fn stp_x(rt1: u8, rt2: u8, rn: u8, off: i64) -> MInst {
+        MInst::StorePair { op: StoreOp::X64, rt1: xr(rt1), rt2: xr(rt2), mem: AMode::RegOff { rn: xr(rn), off } }
+    }
+    fn add_x(r: u8, imm: u16) -> MInst {
+        MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: xr(r), rn: xr(r), imm, lsl12: false }
+    }
+    fn mov_x(rd: u8, rm: u8) -> MInst {
+        MInst::Mov { rd: xr(rd), rm: xr(rm) }
+    }
+    fn post_load(op: LoadOp, rt: u8, rn: u8, bump: i32) -> u32 {
+        enc_ldst_simm9(ldst_base_load(op), rt as u32, rn as u32, bump) | (1 << 10)
+    }
+    fn pre_load(op: LoadOp, rt: u8, rn: u8, bump: i32) -> u32 {
+        enc_ldst_simm9(ldst_base_load(op), rt as u32, rn as u32, bump) | (3 << 10)
+    }
+
     #[test]
     fn allocator_edits_and_flag_readers_bound_compare_fusion() {
         let alu = MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: xr(9), rn: xr(1), rm: xr(2) };
@@ -9657,9 +9689,15 @@ mod post_alloc_tests {
     /// `emit_body` of a function with no frame and no forwarding: the code
     /// words and the blocks in the order emitted.
     fn emit_blocks(lc: &LowerCtx) -> (Vec<u32>, Vec<u32>) {
+        emit_blocks_opt(lc, &[], false)
+    }
+
+    fn emit_blocks_opt(lc: &LowerCtx, edits: &[Edit], no_bumped: bool) -> (Vec<u32>, Vec<u32>) {
         let n = lc.num_mblock_ids as usize;
+        let ra = RaOutput { edits: edits.to_vec(), ..Default::default() };
         let (live, words) = with_emitter(lc, &no_frame(), &[], &[], |em| {
             em.blk_end = 0;
+            em.no_bumped = no_bumped;
             let forward: Vec<u32> = (0..n as u32).collect();
             let mut label_off = vec![NONE; n];
             let mut loop_header_of = vec![NONE; n];
@@ -9670,7 +9708,7 @@ mod post_alloc_tests {
             emit_body(
                 em,
                 lc,
-                &RaOutput::default(),
+                &ra,
                 &forward,
                 &mut label_off,
                 &mut loop_header_of,
@@ -10023,6 +10061,315 @@ mod post_alloc_tests {
         let ldr = enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 9, 0);
         assert_eq!(pre_index_word(ldr, 9, 16), Some(enc_ldst_simm9(ldst_base_load(LoadOp::X64), 1, 9, 16) | 0xc00));
         assert_eq!(pre_index_word(0xf980_0120, 9, 16), None);
+    }
+
+    #[test]
+    fn multiple_post_index_streams_fuse_exact_words() {
+        // Two independent post-index loads.
+        let insts = [ld_x(1, 0, 0), ld_x(2, 1, 0), add_x(0, 8), add_x(1, 8), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(words, [post_load(LoadOp::X64, 1, 0, 8), post_load(LoadOp::X64, 2, 1, 8), RET]);
+
+        // Three streams including a load pair and a store pair.
+        let insts = [
+            ldp_x(1, 2, 3, 0),
+            ld_x(7, 8, 0),
+            stp_x(4, 5, 6, 0),
+            add_x(3, 16),
+            add_x(8, 8),
+            add_x(6, 16),
+            MInst::Ret { info: 0 },
+        ];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_pair(true, false, 3, 1, 1, 2, 3, 16),
+                post_load(LoadOp::X64, 7, 8, 8),
+                enc_pair(false, false, 3, 1, 4, 5, 6, 16),
+                RET,
+            ]
+        );
+    }
+
+    #[test]
+    fn multiple_pre_index_pairs_and_mixed_pre_post_fuse_exact_words() {
+        let insts = [
+            add_x(3, 16),
+            ldp_x(1, 2, 3, 0),
+            add_x(6, 16),
+            ldp_x(4, 5, 6, 0),
+            MInst::Ret { info: 0 },
+        ];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_pair(true, false, 3, 3, 1, 2, 3, 16),
+                enc_pair(true, false, 3, 3, 4, 5, 6, 16),
+                RET,
+            ]
+        );
+
+        // A post-index pair and a deferred pre-index pair coexist in one block.
+        let insts = [
+            ldp_x(1, 2, 3, 0),
+            add_x(6, 16),
+            ldp_x(4, 5, 6, 0),
+            add_x(3, 16),
+            MInst::Ret { info: 0 },
+        ];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_pair(true, false, 3, 1, 1, 2, 3, 16),
+                enc_pair(true, false, 3, 3, 4, 5, 6, 16),
+                RET,
+            ]
+        );
+    }
+
+    #[test]
+    fn writeback_claims_are_unique_and_range_guards_hold() {
+        // Two offset-0 loads with one increment: only the access adjacent to
+        // the increment consumes it.
+        let insts = [ld_x(1, 0, 0), ld_x(2, 0, 0), add_x(0, 8), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 0, 0),
+                post_load(LoadOp::X64, 2, 0, 8),
+                RET,
+            ]
+        );
+
+        // An access is consumed once: a later increment is not folded into a
+        // different access position after the first pre-index fusion.
+        let insts = [add_x(0, 8), ld_x(1, 0, 0), add_x(0, 8), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(words, [pre_load(LoadOp::X64, 1, 0, 8), enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 8, false), RET]);
+
+        // Out-of-range or misaligned increments keep the separate increment.
+        let insts = [ld_x(1, 0, 0), add_x(0, 300), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_ldst_uimm(ldst_base_load(LoadOp::X64), 1, 0, 0),
+                enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 300, false),
+                RET,
+            ]
+        );
+        for bump in [520u16, 12] {
+            let insts = [ldp_x(1, 2, 0, 0), add_x(0, bump), MInst::Ret { info: 0 }];
+            let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+            assert_eq!(
+                words,
+                [
+                    enc_pair(true, false, 3, 2, 1, 2, 0, 0),
+                    enc_alu_imm12(AluOp::Add, Size::X, 0, 0, bump, false),
+                    RET,
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn intervening_use_edit_and_barrier_block_only_their_stream() {
+        let insts = [
+            ld_x(5, 0, 0),
+            ld_x(6, 1, 0),
+            mov_x(7, 0),
+            add_x(0, 8),
+            add_x(1, 8),
+            MInst::Ret { info: 0 },
+        ];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_ldst_uimm(ldst_base_load(LoadOp::X64), 5, 0, 0),
+                post_load(LoadOp::X64, 6, 1, 8),
+                enc_alu_rrr(AluOp::Orr, Size::X, 7, 31, 0),
+                enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 8, false),
+                RET,
+            ]
+        );
+
+        let insts = [
+            ld_x(5, 0, 0),
+            ld_x(6, 1, 0),
+            add_x(0, 8),
+            add_x(1, 8),
+            MInst::Ret { info: 0 },
+        ];
+        let lc = build_blocks(&[&insts]);
+        let edits = [edit(1, Loc::Reg(x(9)), Loc::Reg(x(10)))];
+        let (words, _) = emit_blocks_opt(&lc, &edits, false);
+        assert_eq!(
+            words,
+            [
+                enc_ldst_uimm(ldst_base_load(LoadOp::X64), 5, 0, 0),
+                enc_alu_rrr(AluOp::Orr, Size::X, 10, 31, 9),
+                post_load(LoadOp::X64, 6, 1, 8),
+                enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 8, false),
+                RET,
+            ]
+        );
+
+        let insts = [
+            ld_x(5, 0, 0),
+            MInst::CompilerBarrier,
+            ld_x(6, 1, 0),
+            add_x(0, 8),
+            add_x(1, 8),
+            MInst::Ret { info: 0 },
+        ];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_ldst_uimm(ldst_base_load(LoadOp::X64), 5, 0, 0),
+                post_load(LoadOp::X64, 6, 1, 8),
+                enc_alu_imm12(AluOp::Add, Size::X, 0, 0, 8, false),
+                RET,
+            ]
+        );
+
+        // A call between the first access and its increment blocks only the
+        // first stream.
+        let insts = [
+            ld_x(5, 0, 0),
+            MInst::CallInd { rn: xr(9), info: 0 },
+            ld_x(6, 1, 0),
+            add_x(0, 8),
+            add_x(1, 8),
+            MInst::Ret { info: 0 },
+        ];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert!(!words.contains(&post_load(LoadOp::X64, 5, 0, 8)));
+        assert!(words.contains(&post_load(LoadOp::X64, 6, 1, 8)));
+        assert!(words.contains(&enc_ldst_uimm(ldst_base_load(LoadOp::X64), 5, 0, 0)));
+
+        // A branch to another block starts a new scope for writebacks; the
+        // other stream fuses within its own block.
+        let block0 = [ld_x(5, 0, 0), MInst::Jump { target: 1 }];
+        let block1 = [ld_x(6, 1, 0), add_x(0, 8), add_x(1, 8), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&block0, &block1]));
+        assert!(!words.contains(&post_load(LoadOp::X64, 5, 0, 8)));
+        assert!(words.contains(&post_load(LoadOp::X64, 6, 1, 8)));
+    }
+
+    #[test]
+    fn fused_writeback_tracks_flags_and_copies() {
+        let cmp = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(1), rm: xr(2) };
+        // Operands untouched by the fused access/increment: the repeated
+        // compare is redundant and is not emitted.
+        let insts = [cmp, ld_x(3, 0, 0), add_x(0, 8), cmp, MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(words, [enc_alu_rrr(AluOp::Subs, Size::X, 31, 1, 2), post_load(LoadOp::X64, 3, 0, 8), RET]);
+
+        // The access defines a compare operand: flags tracking must forget it.
+        let cmp_rd = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(3), rm: xr(2) };
+        let insts = [cmp_rd, ld_x(3, 0, 0), add_x(0, 8), cmp_rd, MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_alu_rrr(AluOp::Subs, Size::X, 31, 3, 2),
+                post_load(LoadOp::X64, 3, 0, 8),
+                enc_alu_rrr(AluOp::Subs, Size::X, 31, 3, 2),
+                RET,
+            ]
+        );
+
+        // The increment defines a compare operand: also forget the flags.
+        let cmp_base = MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(0), rm: xr(2) };
+        let insts = [cmp_base, ld_x(3, 0, 0), add_x(0, 8), cmp_base, MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_alu_rrr(AluOp::Subs, Size::X, 31, 0, 2),
+                post_load(LoadOp::X64, 3, 0, 8),
+                enc_alu_rrr(AluOp::Subs, Size::X, 31, 0, 2),
+                RET,
+            ]
+        );
+
+        // A fused access redefining x3 invalidates the copy x7 = x3, so the
+        // later move is emitted again.
+        let insts = [mov_x(7, 3), ld_x(3, 0, 0), add_x(0, 8), mov_x(7, 3), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_alu_rrr(AluOp::Orr, Size::X, 7, 31, 3),
+                post_load(LoadOp::X64, 3, 0, 8),
+                enc_alu_rrr(AluOp::Orr, Size::X, 7, 31, 3),
+                RET,
+            ]
+        );
+
+        // The fused increment redefining x0 invalidates the copy x7 = x0.
+        let insts = [mov_x(7, 0), ld_x(3, 0, 0), add_x(0, 8), mov_x(7, 0), MInst::Ret { info: 0 }];
+        let (words, _) = emit_blocks(&build_blocks(&[&insts]));
+        assert_eq!(
+            words,
+            [
+                enc_alu_rrr(AluOp::Orr, Size::X, 7, 31, 0),
+                post_load(LoadOp::X64, 3, 0, 8),
+                enc_alu_rrr(AluOp::Orr, Size::X, 7, 31, 0),
+                RET,
+            ]
+        );
+    }
+
+    #[test]
+    fn no_bumped_access_keeps_pre_index_increments_separate() {
+        let insts = [
+            ldp_x(1, 2, 3, 0),
+            add_x(6, 16),
+            ldp_x(4, 5, 6, 0),
+            add_x(3, 16),
+            MInst::Ret { info: 0 },
+        ];
+        let lc = build_blocks(&[&insts]);
+        let (words, _) = emit_blocks_opt(&lc, &[], true);
+        assert_eq!(
+            words,
+            [
+                enc_pair(true, false, 3, 1, 1, 2, 3, 16),
+                enc_alu_imm12(AluOp::Add, Size::X, 6, 6, 16, false),
+                enc_pair(true, false, 3, 2, 4, 5, 6, 0),
+                RET,
+            ]
+        );
+    }
+
+    #[test]
+    fn sink_zero_offset_load_does_not_rotate_across_edits() {
+        let insts = [
+            ld_x(4, 12, 0),
+            ld_x(3, 12, 8),
+            ld_x(2, 12, 16),
+            ld_x(1, 12, 24),
+            add_x(12, 32),
+            MInst::Ret { info: 0 },
+        ];
+        // An edit at the gap before the offset-0 load must stop the rotation;
+        // moving the load across the edit would reorder the move and the load.
+        for gap in [0u32, 1] {
+            let mut lc = build_blocks(&[&insts]);
+            let edits = [edit(gap, Loc::Reg(x(9)), Loc::Reg(x(10)))];
+            sink_zero_offset_load_for_writeback(&mut lc, &edits);
+            assert_eq!(lc.insts, insts, "edit gap {gap} must prevent rotation");
+        }
+        let mut clean = build_blocks(&[&insts]);
+        sink_zero_offset_load_for_writeback(&mut clean, &[]);
+        assert_eq!(clean.insts[3], ld_x(4, 12, 0), "no edit: offset-0 load still rotates after its siblings");
     }
 }
 
