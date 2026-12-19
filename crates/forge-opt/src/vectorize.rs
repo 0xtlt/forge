@@ -440,7 +440,14 @@ enum SideGuard {
 /// What makes the guard's value that of every vector iteration:
 /// * no store of the vector iterations touches its bytes: proven, or checked
 ///   by the guard ([`Plan::inv_checks`]). By induction over the iterations
-///   this also holds where a store's own address comes from such a load;
+///   this also holds where a store's own address, the loop's bound or a side
+///   exit comes from such a load;
+/// * that check compares ranges that do not wrap around the address space.
+///   The count `K` of vector iterations is only what the loop would run if no
+///   store changed such a load. A store that does may end a correct loop much
+///   earlier, so `K` can be any number, and nothing else bounds a range by the
+///   size of an object. The guard requires `K * bytes <= ptr_max` and
+///   `start <= end` of each range, stored or loaded;
 /// * the first iteration makes the load before any store
 ///   ([`first_turn_loads`]), so the guard reads what it would read, even if
 ///   a check fails later and the guard's value goes unused.
@@ -5785,16 +5792,17 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             .map(|i| plan.access_bytes_per_iter(f, i))
             .max()
             .unwrap_or(1);
-        let k64 = if ivt == pt {
-            if f.ptr_32 && max_bpi > 1 {
-                // `K * bpi` must not wrap the 32-bit pointer type either.
-                let lim = konst(f, &mut em.g_insts, ivt, (u32::MAX / max_bpi) as u128);
+        let k64 = if ivt.bits() <= pt.bits() {
+            // `K * bpi` must not wrap the pointer type. In 64 bits it cannot if
+            // the loop runs `K` iterations, all within objects; but it may run
+            // fewer where a store changes a load the guard made ([`InvLoad`]).
+            let lim = mask(pt, u128::MAX) / max_bpi as u128;
+            if (f.ptr_32 || !plan.inv_checks.is_empty()) && lim < mask(ivt, u128::MAX) {
+                let lim = konst(f, &mut em.g_insts, ivt, lim);
                 let fits = push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [kv, lim] }, Type::I8);
                 and(f, &mut em, &mut guard, fits);
             }
-            kv
-        } else if ivt.bits() < pt.bits() {
-            push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: pt, arg: kv }, pt)
+            if ivt == pt { kv } else { push(f, &mut em.g_insts, InstData::Unary { op: UnaryOp::Uext, ty: pt, arg: kv }, pt) }
         } else {
             // A 64-bit count on a 32-bit target: the byte length must fit
             // the pointer type, or the overlap tests below would wrap.
@@ -5851,17 +5859,22 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
             starts.insert(i, (lo, hi));
             (lo, hi)
         };
+        let ule = |f: &mut Function, em: &mut Emitter, a: Value, b: Value| {
+            push(f, &mut em.g_insts, InstData::Icmp { cc: IntCC::Ule, args: [a, b] }, Type::I8)
+        };
         let mut apart = |f: &mut Function, em: &mut Emitter, (s0, s1): (Value, Value), (a0, a1): (Value, Value)| {
-            let gi = &mut em.g_insts;
-            let c1 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [s1, a0] }, Type::I8);
-            let c2 = push(f, gi, InstData::Icmp { cc: IntCC::Ule, args: [a1, s0] }, Type::I8);
-            let ok = push(f, gi, InstData::Binary { op: BinaryOp::Bor, args: [c1, c2] }, Type::I8);
+            let c1 = ule(f, em, s1, a0);
+            let c2 = ule(f, em, a1, s0);
+            let ok = push(f, &mut em.g_insts, InstData::Binary { op: BinaryOp::Bor, args: [c1, c2] }, Type::I8);
             and(f, em, &mut guard, ok);
         };
         for &(s, a) in &plan.checks {
             let (s, a) = (range(f, &mut em, s), range(f, &mut em, a));
             apart(f, &mut em, s, a);
         }
+        // Once these checks hold, the loop does run `K` iterations (see
+        // [`InvLoad`]), so the ranges of `plan.checks` lie within objects.
+        let mut ordered: SmallVec<[(Value, Value); 8]> = SmallVec::new();
         let mut inv_ends: SmallVec<[(InvRange, (Value, Value)); 4]> = SmallVec::new();
         for &(s, r) in &plan.inv_checks {
             let s = range(f, &mut em, s);
@@ -5882,6 +5895,16 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>) -> B
                 }
             };
             apart(f, &mut em, s, ends);
+            for r in [s, ends] {
+                if !ordered.contains(&r) {
+                    ordered.push(r);
+                }
+            }
+        }
+        // A range that wraps would pass for one that ends before the other starts.
+        for (start, end) in ordered {
+            let ok = ule(f, &mut em, start, end);
+            and(f, &mut em, &mut guard, ok);
         }
     }
 

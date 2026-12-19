@@ -504,10 +504,11 @@ fn known_distances_decide_the_header_check() {
         refines(&orig, &opt, &[512, 1024, 0, n]).unwrap();
     }
     // The pointer and the length of one slice share a check; scalars far apart do not.
+    // The count, the stored range and each range of loads must not wrap either.
     let near = "  t = load.i64 notrap s+8\n  u = load.i64 notrap s+16\n  scale = iadd t, u";
-    assert_eq!(checks(&vectorize(&scaled(near, ""), "aarch64", &[]).1), 4);
+    assert_eq!(checks(&vectorize(&scaled(near, ""), "aarch64", &[]).1), 4 + 3);
     let far = near.replace("s+16", "s+256");
-    assert_eq!(checks(&vectorize(&scaled(&far, ""), "aarch64", &[]).1), 6);
+    assert_eq!(checks(&vectorize(&scaled(&far, ""), "aarch64", &[]).1), 6 + 4);
 }
 
 #[test]
@@ -525,6 +526,199 @@ fn guards_stay_implied_only_by_those_of_their_stage() {
     for n in [0, 1, 4, 5, 9, 40] {
         for na in [0, n / 2, n, n + 1] {
             refines(&orig, &opt, &[na, 64, 0, n]).unwrap();
+        }
+    }
+}
+
+/// `for i in 0.. { if i >= *s { break } *p.add(i) = value }` over raw pointers, or with `flag`
+/// `for i in 0..n { if *s != 0 { break } *p.add(i) = value }`. `iv` is the type of `i` (and of `*s`
+/// as a bound), `cell` that of the stores (and of `*s` as a flag).
+#[derive(Copy, Clone, Debug)]
+struct RawFill {
+    ptr32: bool,
+    iv: &'static str,
+    cell: &'static str,
+    value: u8,
+    flag: bool,
+}
+
+/// Bytes of the buffer, and where in it `p` points to.
+const RAW: usize = 4096;
+const P: usize = 1024;
+
+impl RawFill {
+    fn size(ty: &str) -> usize {
+        ty[1..].parse::<usize>().unwrap() / 8
+    }
+
+    /// The type of `*s`.
+    fn stop(&self) -> &'static str {
+        if self.flag { self.cell } else { self.iv }
+    }
+
+    /// `drive(stop, at, n)` fills the buffer with cells of `value ^ 1`, then runs the loop with `*s = stop` at `p + at`.
+    fn source(&self) -> String {
+        let RawFill { ptr32, iv, cell, value, flag } = *self;
+        let pt = if ptr32 { "i32" } else { "i64" };
+        let size = Self::size(cell);
+        let cast = |to: &str, v: &str| if to == "i64" { format!("iadd {v}, zero") } else { format!("trunc.{to} {v}") };
+        let test = if flag {
+            format!("  go = icmp ult i, n\n  brif go, block2, block4\nblock2:\n  stop = load.{cell} notrap s\n  none = iconst.{cell} 0\n  more = icmp eq stop, none\n  brif more, block3, block4\n")
+        } else {
+            format!("  stop = load.{iv} notrap s\n  go = icmp ult i, stop\n  brif go, block3, block4\n")
+        };
+        // An index as wide as a pointer scales to the offset; another runs next to the pointer.
+        let (extra, at, next) = if iv == pt {
+            ("", format!("  sh = iconst.{pt} {}\n  off = ishl i, sh\n  q = iadd p, off\n", size.trailing_zeros()), "")
+        } else {
+            (", q: PT", format!("  size = iconst.{pt} {size}\n  nq = iadd q, size\n"), ", nq")
+        };
+        format!(
+            r#"
+{target}data @arena local data align 16 zero {RAW}
+func @kernel({pt}, {pt}, {iv}) local {{
+block0(p: {pt}, s: {pt}, n: {iv}):
+  zero = iconst.{iv} 0
+  top = iconst.{iv} -1
+  jump block1(zero{init})
+block1(i: {iv}{extra}):
+{test}block3:
+{at}  x = iconst.{cell} {value}
+  store notrap x, q
+  one = iconst.{iv} 1
+  next = iadd i, one
+  jump block1(next{next})
+block4:
+  return
+}}
+func @drive(i64, i64, i64) export {{
+block0(stop: i64, at: i64, n: i64):
+  arena = symbol_addr @arena
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  size = iconst.i64 {size}
+  cells = iconst.i64 {cells}
+  fill = iconst.{cell} {fill}
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, cells
+  brif go, block2, block3
+block2:
+  off = imul i, size
+  o = {off}
+  c = iadd arena, o
+  store fill, c
+  next = iadd i, one
+  jump block1(next)
+block3:
+  dp = iconst.{pt} {P}
+  p = iadd arena, dp
+  ds = {at_cast}
+  s = iadd p, ds
+  x = {stop}
+  store x, s
+  bound = {bound}
+  call @kernel(p, s, bound)
+  return
+}}
+"#,
+            target = if ptr32 { "ptr32\nwasm_simd\n" } else { "" },
+            init = if extra.is_empty() { "" } else { ", p" },
+            extra = extra.replace("PT", pt),
+            cells = RAW / size,
+            fill = value ^ 1,
+            off = cast(pt, "off"),
+            at_cast = cast(pt, "at"),
+            stop = cast(self.stop(), "stop"),
+            bound = cast(iv, "n"),
+        )
+    }
+
+    /// The buffer after `drive(stop, at, n)`, from the bytes of `p` on, and how many cells the loop stored.
+    fn model(&self, stop: i64, at: usize, n: u64) -> (Vec<u8>, usize) {
+        let (size, wide) = (Self::size(self.cell), Self::size(self.stop()));
+        let cell = |v: u8| (0..size).map(move |b| if b == 0 { v } else { 0 });
+        let mut mem: Vec<u8> = (0..(RAW - P) / size).flat_map(|_| cell(self.value ^ 1)).collect();
+        mem[at..at + wide].copy_from_slice(&stop.to_le_bytes()[..wide]);
+        let mut i = 0usize;
+        loop {
+            let stop = mem[at..at + wide].iter().rev().fold(0, |v, &b| v << 8 | u64::from(b));
+            let done = if self.flag { i as u64 >= n || stop != 0 } else { i as u64 >= stop };
+            if done {
+                return (mem, i);
+            }
+            for (b, v) in cell(self.value).enumerate() {
+                mem[i * size + b] = v;
+            }
+            i += 1;
+        }
+    }
+}
+
+#[test]
+fn a_loop_that_overwrites_its_huge_bound_or_its_flag_stops_there() {
+    // The guard sees the bound or the flag of the first iteration, so a count of iterations that
+    // never run: the bytes they would store may wrap around the address space.
+    let fill = |ptr32, iv, cell, value| RawFill { ptr32, iv, cell, value, flag: false };
+    let flag = |ptr32, iv, cell| RawFill { ptr32, iv, cell, value: 1, flag: true };
+    let cases: &[(RawFill, &[i64])] = &[
+        (fill(false, "i64", "i64", 1), &[-1, i64::MAX, 1 << 61, 1 << 60, 1 << 62]),
+        (fill(false, "i64", "i32", 0), &[-1, i64::MAX, 1 << 62]),
+        (fill(false, "i64", "i16", 0), &[-1, i64::MAX, 1 << 62]),
+        // The length fits a pointer here, the end of the range does not.
+        (fill(false, "i64", "i8", 0), &[-1, i64::MAX]),
+        (flag(false, "i64", "i64"), &[0]),
+        (flag(false, "i64", "i32"), &[0]),
+        (flag(false, "i64", "i8"), &[0]),
+        // Counts narrower than a pointer.
+        (fill(false, "i32", "i64", 1), &[-1, 1 << 29]),
+        (fill(false, "i32", "i8", 0), &[-1]),
+        (flag(false, "i32", "i64"), &[0]),
+        // 32-bit pointers, with counts as wide and then wider.
+        (fill(true, "i32", "i64", 1), &[0x1fff_ffff, -1, 1 << 29]),
+        (fill(true, "i32", "i32", 1), &[0x3fff_ffff, -1, 1 << 30]),
+        (fill(true, "i32", "i8", 0), &[-1, i32::MAX as i64]),
+        (flag(true, "i32", "i64"), &[0]),
+        (flag(true, "i32", "i8"), &[0]),
+        (fill(true, "i64", "i64", 1), &[0x1fff_ffff, -1, 1 << 29, 1 << 61]),
+        (fill(true, "i64", "i8", 0), &[0xffff_ffff, -1]),
+        (flag(true, "i64", "i64"), &[0]),
+        (flag(true, "i64", "i8"), &[0]),
+    ];
+    for &(k, stops) in cases {
+        let src = k.source();
+        // `n` as an argument, and as the constant `usize::MAX`: the pass also simplifies the latter.
+        let constant = src.replace("icmp ult i, n\n", "icmp ult i, top\n");
+        for (src, n_is_max) in [(src, false), (constant, true)].iter().take(1 + usize::from(k.flag)) {
+            for arch in if k.ptr32 { &ARCHS[..1] } else { &ARCHS[..] } {
+                let (orig, opt, changed) = vectorize(src, arch, &[]);
+                assert!(changed, "{k:?} {arch}");
+                let size = RawFill::size(k.cell);
+                for &stop in stops {
+                    for turn in [10, 0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100] {
+                        let (want, stored) = k.model(stop, turn * size, u64::MAX);
+                        let args = [stop, (turn * size) as i64, -1];
+                        let got = run(&opt, &args);
+                        assert_eq!(got.result, Ok(vec![]), "{k:?} {arch} {stop:#x} at {turn}\n{opt}");
+                        assert!(got.arena[P..] == want, "{k:?} {arch} {stop:#x} at {turn}\n{opt}");
+                        let vector = refines(&orig, &opt, &args).unwrap();
+                        assert!(*n_is_max || !vector, "{k:?} {arch} {stop:#x} at {turn}");
+                        if turn == 10 && k.value == 1 {
+                            // Turn 10 ends the loop: `[1, 1, ..., 0, 0]`.
+                            let cells: Vec<u8> = got.arena[P..].iter().step_by(size).take(16).copied().collect();
+                            assert_eq!((stored, cells), (11, vec![1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]));
+                        }
+                    }
+                }
+                if *n_is_max {
+                    continue;
+                }
+                // Out of the way of the stores, at either end of them, the vector loop runs.
+                let stop = if k.flag { 0 } else { 64 };
+                for at in [-16, 64 * size as i64] {
+                    assert_eq!(refines(&orig, &opt, &[stop, at, 64]), Some(true), "{k:?} {arch} at {at}");
+                }
+            }
         }
     }
 }
@@ -641,7 +835,9 @@ fn random_kernel(seed: u64) -> String {
 }
 
 fn random_args(r: &mut Rng) -> Vec<i64> {
-    let len = |r: &mut Rng| *r.pick(&[0, 1, 2, 5, 9, 16, 17, 33, 40, 64, 64, 64, 64]);
+    // Lengths no buffer has, one time in six: the loop is defined if a store overwrites one in time.
+    let huge = r.chance(1, 6);
+    let len = |r: &mut Rng| if huge { *r.pick(&[-1, i64::MAX, 1 << 61, 1 << 62]) } else { *r.pick(&[0, 1, 2, 5, 9, 16, 17, 33, 40, 64, 64, 64, 64]) };
     // Three buffers in the middle, the headers apart from them or across.
     let place = |r: &mut Rng| 1024 + 8 * r.below(192) as i64;
     let mut a = vec![place(r), len(r), r.below(5) as i64, *r.pick(&[0, 3, 4, 8, 13, 24, 31, 60])];
