@@ -1242,6 +1242,14 @@ impl Analyzer<'_> {
                 }
                 // Lane-wise vector op.
                 let shape = Self::shape(ty)?;
+                // Expand constant rotates in the regular loop emitter only.
+                // Grouped plans cannot emit a VBinary rotate.
+                if self.target.aarch64 && ty == Type::I32 && matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
+                    iconst_of(f, b)?;
+                    self.record_width(ty)?;
+                    self.vec_operand(a, depth)?;
+                    return Some(Kind::Vec);
+                }
                 if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b)) {
                     vbinary_ok(op, shape, self.target)?;
                 }
@@ -5029,6 +5037,27 @@ impl Emitter<'_> {
                         self.emit_load_lanes(f, lt, flags, a, offset + step_bytes * u as i32, vf)
                     }
                 }
+                InstData::Binary { op: op @ (BinaryOp::Rotl | BinaryOp::Rotr), args: [a, b] } => {
+                    let x = self.vec(f, a, u);
+                    let (_, count) = iconst_of(f, b).expect("constant rotate amount");
+                    // `count` holds the masked i32 bits, so `% 32` is the
+                    // rotation amount modulo the lane width.
+                    let k = count % 32;
+                    if k == 0 {
+                        x
+                    } else {
+                        // Canonicalize to a left rotate. The two fields are disjoint.
+                        let left = if op == BinaryOp::Rotl { k } else { 32 - k };
+                        let shape = self.plan.shape_for(ty);
+                        let vty = shape.vec_type();
+                        let l = self.vsplat_const(f, shape, left);
+                        let r = self.vsplat_const(f, shape, 32 - left);
+                        let mut bin = |op, a, b| push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [a, b] }, vty);
+                        let hi = bin(BinaryOp::Ishl, x, l);
+                        let lo = bin(BinaryOp::Ushr, x, r);
+                        bin(BinaryOp::Bor, hi, lo)
+                    }
+                }
                 InstData::Binary { op, args: [a, b] } => {
                     if let Some(&Kind::Mask(mw)) = self.plan.kinds.get(&r) {
                         let shape = self.plan.shape_for(Type::int(mw).unwrap());
@@ -7196,6 +7225,24 @@ block0(nbuf: i64, na: i64, nb: i64, sel: i64, disp: i64):
         f.layout_insts().map(|(_, i)| *f.inst(i)).filter(|d| matches!(d, InstData::VBinary { .. } | InstData::VSelect { .. })).collect()
     }
 
+    /// Constant i32 rotates emit one `Ishl`/`Ushr`/`Bor` triple per part, with
+    /// logical right shift only, and nothing when normalized to zero.
+    fn assert_i32_rotate_ops(ops: &[InstData], nonzero: bool) {
+        let count = |want: BinaryOp| {
+            ops.iter()
+                .filter(|d| matches!(**d, InstData::VBinary { op, shape: VecShape::I32x4, .. } if op == want))
+                .count()
+        };
+        let ishl = count(BinaryOp::Ishl);
+        assert_eq!(ishl > 0, nonzero, "{ops:?}");
+        assert_eq!(ishl, count(BinaryOp::Ushr), "{ops:?}");
+        assert_eq!(ishl, count(BinaryOp::Bor), "{ops:?}");
+        assert!(
+            !ops.iter().any(|d| matches!(*d, InstData::VBinary { op: BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr, .. })),
+            "unexpected vector op: {ops:?}"
+        );
+    }
+
     fn steps(m: &Module, args: &[Val]) -> u64 {
         let mut it = forge_interp::Interpreter::new(m);
         it.step_limit = 100_000;
@@ -8971,6 +9018,169 @@ block0(skip: i64, n: i64):
         }
         let wasm = wasm32_kernel("iadd", "iadd").replace("y = iadd x, k", "y = bswap.i32 x");
         assert!(!vectorize_kernel(&wasm).2);
+    }
+
+    #[test]
+    fn aarch64_constant_i32_rotates_use_logical_shifts() {
+        let kernel = |ty, op: &str, amount: &str| {
+            fold_kernel(ty, "iadd", 37).replace(
+                "next = iadd acc, x",
+                &format!("k = iconst.{ty} {amount}\n  rotated = {op} x, k\n  mixed = bxor rotated, x\n  next = iadd acc, mixed"),
+            )
+        };
+        for op in ["rotl", "rotr"] {
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                for ty in [Type::I8, Type::I16, Type::I64] {
+                    assert!(!vectorize_kernel_flags(&kernel(ty, op, "7"), level, true, false).2);
+                }
+                let src = kernel(Type::I32, op, "7");
+                assert!(!vectorize_kernel_flags(&src, level, false, true).2);
+                let dynamic = src.replace(&format!("{op} x, k"), &format!("{op} x, x"));
+                assert!(!vectorize_kernel_flags(&dynamic, level, true, false).2);
+                for count in [
+                    0, 1, 7, 13, 16, 31, 32, 33, 63, -1, -31, -32, -33, i32::MIN, i32::MIN + 1, i32::MAX,
+                ] {
+                    let src = kernel(Type::I32, op, &count.to_string());
+                    let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+                    assert!(changed, "{op} {count} {level:?}");
+                    assert_i32_rotate_ops(&vector_ops(&optimized), count & 31 != 0);
+                    let driver = original.decls.func_by_name("drive").unwrap();
+                    for skip in [0, 1, 7] {
+                        for n in FOLD_LENS {
+                            let args = [Val::i64(skip), Val::i64(n)];
+                            let before = run_outcome(&original, driver, &args, 100_000);
+                            assert!(before.result.is_ok());
+                            check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_constant_i32_rotate_aliases_and_multiple_consumers() {
+        for op in ["rotl", "rotr"] {
+            let src = fold_kernel(Type::I32, "iadd", 37).replace(
+                "next = iadd acc, x",
+                &format!(
+                    "k = iconst.i32 7\n  rotated = {op} x, k\n  other = bxor x, rotated\n  mixed = iadd rotated, other\n  next = iadd acc, mixed"
+                ),
+            );
+            let mut optimized = parse_module(&src).unwrap();
+            verify_module(&optimized).unwrap();
+            optimized.decls.aarch64 = true;
+            optimized.decls.x86_64 = false;
+            let kid = optimized.decls.func_by_name("kernel").unwrap();
+            {
+                let f = optimized.bodies[kid.index()].as_mut().unwrap();
+                let (ri, a, b, op) = f
+                    .layout_insts()
+                    .find_map(|(_, i)| match *f.inst(i) {
+                        InstData::Binary { op: op @ (BinaryOp::Rotl | BinaryOp::Rotr), args: [a, b] } => Some((i, a, b, op)),
+                        _ => None,
+                    })
+                    .expect("rotate in kernel");
+                let ty = f.value_type(b);
+                let alias2 = |f: &mut Function, v| {
+                    let a1 = f.make_value(ty, ValueDef::Alias(v));
+                    f.make_value(ty, ValueDef::Alias(a1))
+                };
+                let a_alias = alias2(f, a);
+                let b_alias = alias2(f, b);
+                *f.inst_mut(ri) = InstData::Binary { op, args: [a_alias, b_alias] };
+                let r = f.first_result(ri);
+                let r_alias = alias2(f, r);
+                let uses: Vec<_> = f
+                    .layout_insts()
+                    .filter_map(|(_, i)| match *f.inst(i) {
+                        InstData::Binary { args, .. } if i != ri && args.contains(&r) => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(uses.len(), 2, "rotated must have two consumers");
+                for i in uses {
+                    f.map_args(i, |v| if v == r { r_alias } else { v });
+                }
+            }
+            verify_module(&optimized).unwrap();
+            let baseline = optimized.clone();
+            let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+            let changed = crate::run_pass("loop_vectorize", optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
+            assert!(changed, "{op}: aliased rotate did not vectorize");
+            verify_module(&optimized).unwrap();
+            assert_i32_rotate_ops(&vector_ops(&optimized), true);
+            let driver = baseline.decls.func_by_name("drive").unwrap();
+            for skip in [0, 1, 7] {
+                for n in [0, 1, 7, 8, 9, 16, 17] {
+                    let args = [Val::i64(skip), Val::i64(n)];
+                    let before = run_outcome(&baseline, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{op} {args:?}: {:?}", before.result);
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
+                        .unwrap_or_else(|e| panic!("{op} {args:?}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_constant_i32_rotate_stride2_loop_falls_back_and_refines() {
+        let data = fold_data(Type::I32, &fold_values(80));
+        for (name, r0, r1) in [("same-op", "rotl", "rotl"), ("mixed-op", "rotl", "rotr")] {
+            let src = format!(
+                r#"
+data @in local rodata align 16 = "{data}"
+data @out local data align 16 zero 1024
+func @kernel(i64, i64, i64) local {{
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  k = iconst.i32 7
+  r0 = {r0} s0, k
+  r1 = {r1} s1, k
+  store r0, pd
+  store r1, pd+4
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(doff: i64, n: i64):
+  out = symbol_addr @out
+  src = symbol_addr @in
+  dst = iadd out, doff
+  call @kernel(dst, src, n)
+  zero = iconst.i64 0
+  return zero
+}}
+"#
+            );
+            let (original, optimized, changed) = vectorize_kernel_flags(&src, crate::OptLevel::O2, true, false);
+            assert!(changed, "{name}: stride-two loop with constant rotate must fall back to the regular vector path");
+            assert_i32_rotate_ops(&vector_ops(&optimized), true);
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for doff in [0i64, 4] {
+                for n in [0i64, 1, 2, 3, 4, 5, 8, 9, 16] {
+                    let args = [Val::i64(doff), Val::i64(n)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{name} {args:?}: {:?}", before.result);
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
+                        .unwrap_or_else(|e| panic!("{name} {args:?}: {e}"));
+                }
+            }
+        }
     }
 
     #[test]
