@@ -4358,11 +4358,13 @@ impl<'a> Lower<'a> {
             }
             K::EvexBinary
             | K::EvexBinaryImm
+            | K::EvexUnary
             | K::EvexUnaryImm
             | K::EvexInsert
             | K::EvexTernary
             | K::EvexTernaryImm
             | K::EvexMadd52
+            | K::EvexDot
             | K::EvexFma
             | K::EvexShiftCount
             | K::EvexCmpMask

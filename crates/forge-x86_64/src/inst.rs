@@ -823,10 +823,12 @@ pub enum MInst {
     /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
     /// when the allocator can (the emitter copies `ra` otherwise).
     EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
-    /// `vpternlog` with its third input read from memory:
-    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
-    /// when the allocator can.
-    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, imm: u8 },
+    /// A unary EVEX operation with one full-width memory operand.
+    EvexUnMem { op: &'static EvexOp, ll: VecLen, rd: Reg, mem: AMode },
+    /// An EVEX operation that reads its destination and a memory operand:
+    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s register when the
+    /// allocator can (`rb`'s if `vpternlog` can swap the inputs).
+    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, bcst: bool, imm: u8 },
     /// Full-width zero-masked byte permute with a known mask.
     VpermbZeroConst { rd: Reg, index: Reg, source: PermuteSrc, mask: u64 },
     /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
@@ -1158,6 +1160,10 @@ impl MInst {
                     PermuteSrc::Mem(mem) => amode(mem, &mut v),
                 }
             }
+            MInst::EvexUnMem { rd, mem, .. } => {
+                v(rd, Def);
+                amode(mem, &mut v)
+            }
             MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
                 v(rd, Def);
                 v(ra, Use);
@@ -1362,7 +1368,7 @@ impl MInst {
             // when `rd` holds the first table. (`vpmadd52*` reads a
             // different operand from its destination.)
             MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some() || permt2(op).is_some(),
-            MInst::EvexTernMem { .. } => true,
+            MInst::EvexTernMem { op, .. } => is_ternlog(op),
             _ => false,
         }
     }
@@ -1426,6 +1432,7 @@ impl MInst {
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::VpermbZeroConst { .. }
+                | MInst::EvexUnMem { .. }
                 | MInst::EvexCmpVec { .. }
                 | MInst::EvexToGpr { .. }
                 | MInst::EvexK { .. }

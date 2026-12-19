@@ -392,6 +392,10 @@ struct Emitter<'a> {
     xscratch_mask: Option<(FSz, bool)>,
     /// k2 is reserved for the sole constant byte-permute mask of a leaf loop.
     vpermb_mask: Option<u64>,
+    /// The adjacent sequence compare -> compress-store -> zero-extend can
+    /// reuse k1 and the zero-extended KMOVW result. The byte offset catches
+    /// intervening register-allocation edits and address materialization.
+    compress_mask: Option<(u32, u8, bool)>,
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
@@ -1065,6 +1069,7 @@ fn emit_once(
         xscratch_busy: false,
         xscratch_mask: None,
         vpermb_mask: None,
+        compress_mask: None,
         rsp_bias: 0,
         num_insts: 0,
         darwin,
@@ -3192,6 +3197,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
+        | MInst::EvexUnMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
@@ -4315,6 +4321,7 @@ fn emit_body(
             let next = plan.pre_blocks.get(ppos + 1).map_or(plan.prologue_label, |n| n.emit_label);
             let mut pek = 0usize;
             em.xscratch_mask = None;
+            em.compress_mask = None;
             for &(orig_i, mi) in &pb.insts {
                 em.scratch_busy = false;
                 em.xscratch_busy = false;
@@ -4344,6 +4351,7 @@ fn emit_body(
         em.bound[plan.prologue_label as usize] = pro_at;
         em.prologue();
         em.xscratch_mask = None;
+        em.compress_mask = None;
         for op in &plan.deferred {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -4442,6 +4450,7 @@ fn emit_body(
         }
         let next = post_live.get(pos + 1).map_or(NONE, |&n| lc.mblocks[n].id);
         em.xscratch_mask = None;
+        em.compress_mask = None;
         for i in mb.start..mb.end {
             em.scratch_busy = false;
             em.xscratch_busy = false;
@@ -4554,6 +4563,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         MInst::Evex { ll, .. }
         | MInst::EvexToGpr { ll, .. }
         | MInst::EvexK { ll, .. }
+        | MInst::EvexUnMem { ll, .. }
         | MInst::EvexMaskLoad { ll, .. }
         | MInst::EvexMaskStore { ll, .. } => ll != VecLen::L128,
         MInst::VMov { rd, rn } => wide && rd != rn,
@@ -6589,6 +6599,7 @@ impl Emitter<'_> {
     #[allow(clippy::only_used_in_recursion)]
     fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
         let inst_start = self.pos();
+        let compress_mask = self.compress_mask.take();
         self.num_insts += 1;
         let h = |r: Reg| hw(r.to_preg());
         // The full register number, for `EVEX`: xmm16-xmm31 too.
@@ -6810,6 +6821,9 @@ impl Emitter<'_> {
                 let w = to == Sz::Q;
                 match (signed, from) {
                     (false, Sz::B) => enc::rr(self.code, 0, false, 0x0FB6, d, n, 2),
+                    (false, Sz::W) if d == n && compress_mask == Some((self.pos(), n, true)) => {
+                        self.num_insts -= 1;
+                    }
                     (false, Sz::W) => enc::rr(self.code, 0, false, 0x0FB7, d, n, 0),
                     (false, _) => enc::rr(self.code, 0, false, 0x8B, d, n, 0),
                     (true, Sz::B) => enc::rr(self.code, 0, w, 0x0FBE, d, n, 2),
@@ -7118,6 +7132,9 @@ impl Emitter<'_> {
                 };
                 self.evex_enc(op, a);
                 self.kmov_from_k1(kw, h(rd));
+                if kw == KWidth::W {
+                    self.compress_mask = Some((self.pos(), h(rd), false));
+                }
             }
             MInst::EvexK { op, ll, kw, mode, k, rd, src, rn, rm, imm } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
@@ -7162,8 +7179,15 @@ impl Emitter<'_> {
             }
             MInst::EvexMaskStore { op, ll, kw, k, rs, mem } => {
                 let m = self.amode(mem);
-                self.kmov_to_k1(kw, h(k));
+                let reuse = op.name == evex::VPCOMPRESSD.name
+                    && kw == KWidth::W && compress_mask == Some((self.pos(), h(k), false));
+                if !reuse {
+                    self.kmov_to_k1(kw, h(k));
+                }
                 self.evex_enc(op, EvexArgs { ll, reg: h(rs), vvvv: 0, rm: RegMem::Mem(m), mask: Mask::merge(1), bcst: false, imm: 0 });
+                if reuse {
+                    self.compress_mask = Some((self.pos(), h(k), true));
+                }
             }
             MInst::VConcat { rd, lo, hi } => {
                 let opc = if self.frame.avx2 { 0x38 } else { 0x18 };
@@ -7351,16 +7375,32 @@ impl Emitter<'_> {
                     me.sse(sse::SHA256RNDS2, dst, m);
                 });
             }
-            MInst::EvexTernMem { op, ll, rd, ra, rb, mem, imm } => {
-                debug_assert!(crate::inst::is_ternlog(op));
+            MInst::EvexUnMem { op, ll, rd, mem } => {
                 let m = self.amode(mem);
-                let (d, a, b) = (h5(rd), h5(ra), h5(rb));
-                // `rd` holding `rb`: read it from the destination instead.
-                let (a, b, imm) = if d != a && d == b { (b, a, crate::inst::tern_permute(imm, [1, 0, 2])) } else { (a, b, imm) };
-                if d != a {
-                    self.evex_rr(&evex::VMOVDQA64, ll, d, a, a, 0, Mask::NONE);
+                self.evex_mem(op, ll, h5(rd), m);
+            }
+            MInst::EvexTernMem { op, ll, rd, ra, rb, mem, bcst, imm } => {
+                let m = self.amode(mem);
+                let (d, mut a, mut b) = (h5(rd), h5(ra), h5(rb));
+                let (mut out, mut imm) = (d, imm);
+                if d != a && d == b {
+                    if crate::inst::is_ternlog(op) {
+                        std::mem::swap(&mut a, &mut b);
+                        imm = crate::inst::tern_permute(imm, [1, 0, 2]);
+                    } else {
+                        // A dot product cannot overwrite a factor with the
+                        // accumulator. Preserve source order and use scratch.
+                        self.xscratch_mask = None;
+                        out = self.frame.xscratch;
+                    }
                 }
-                self.evex_enc(op, EvexArgs { ll, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });
+                if out != a {
+                    self.evex_rr(&evex::VMOVDQA64, ll, out, a, a, 0, Mask::NONE);
+                }
+                self.evex_enc(op, EvexArgs { ll, reg: out, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst, imm });
+                if out != d {
+                    self.evex_rr(&evex::VMOVDQA64, ll, d, out, out, 0, Mask::NONE);
+                }
             }
             MInst::VAluMem { op, rd, rn, mem } => {
                 let m = self.amode(mem);
@@ -8645,6 +8685,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         xscratch_busy: false,
         xscratch_mask: None,
         vpermb_mask: None,
+        compress_mask: None,
         rsp_bias: 0,
         num_insts: 0,
         darwin: true,
@@ -8812,7 +8853,7 @@ mod tests {
         let x = |n: u8| Reg::preg(crate::regs::xmm(n));
         let mem = AMode::Base { base: Reg::preg(crate::regs::RDI), disp: 64 };
         let m = Mem::base(7, 64);
-        let enc = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, imm: 0xe8 });
+        let enc = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, bcst: false, imm: 0xe8 });
         let bytes = |d: u8, b: u8, imm: u8| {
             let mut code = Vec::new();
             evex::VPTERNLOGQ.encode(&mut code, evex::EvexArgs { ll: VecLen::L512, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });
