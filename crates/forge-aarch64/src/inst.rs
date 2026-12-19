@@ -538,6 +538,7 @@ pub enum VecOp3 {
 /// NEON two-register (misc) ops on full 128-bit vectors.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum VecOp2 {
+    Abs,
     Neg,
     Clz,
     /// mvn / not (`.16b`)
@@ -806,6 +807,8 @@ pub enum MInst {
     /// Horizontal reduction; `rd` holds a scalar (Float class).
     VecReduce { op: VecRedOp, size: u8, rd: Reg, rn: Reg },
     VecShiftImm { op: VecShiftOp, size: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// `usra` / `ssra`: `rd = acc + (rn >> amt)`, with same-width lanes.
+    VecShiftAccum { signed: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, amt: u8 },
     /// ORR/BIC with a vector modified immediate; reads the old destination.
     VecLogicImm { bic: bool, cmode: u8, imm: u8, rd: Reg, rn: Reg },
     /// ext vd.16b, vn.16b, vm.16b, #imm
@@ -1037,6 +1040,11 @@ impl MInst {
                 v(acc, Use);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::VecShiftAccum { rd, acc, rn, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use)
             }
             MInst::VecMull { rd, rn, rm, .. } => {
                 v(rd, Def);
@@ -1278,6 +1286,11 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use)
             }
+            MInst::VecShiftAccum { rd, acc, rn, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use)
+            }
             MInst::VecMull { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
@@ -1439,6 +1452,7 @@ impl MInst {
                 | MInst::VecLogicImm { .. }
                 | MInst::VecEorMul { .. }
                 | MInst::VecAccum { .. }
+                | MInst::VecShiftAccum { .. }
                 | MInst::VecDotMmla { .. }
         )
     }

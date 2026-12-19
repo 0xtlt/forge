@@ -738,7 +738,7 @@ fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
 
-fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
+pub(crate) fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     if !is_aarch64(fx) {
         return false;
     }

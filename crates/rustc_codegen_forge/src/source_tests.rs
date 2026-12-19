@@ -5653,3 +5653,290 @@ pub unsafe extern "C" fn phase(src: *const {ty}, dst: *mut {ty}, n: usize, _divi
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn aarch64_fractional_power_of_two_remainder_vectorizes() {
+    use object::{Object, ObjectSymbol};
+    let Some(plugin) = plugin() else { return };
+    let target = if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "aarch64-unknown-linux-gnu" };
+    let has_core = rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libcore-")));
+    if !has_core {
+        eprintln!("skipped: no {target} standard library");
+        return;
+    }
+    let dir = scratch("aarch64-fractional-power-of-two-remainder");
+    let src = dir.join("phase.rs");
+    let obj = dir.join("phase.o");
+    for (ty, rhs, want_libcall) in [
+        ("f32", "0.25", false),
+        ("f64", "-0.000030517578125", false),
+        ("f32", "0.3", true),
+        ("f32", "0.0000152587890625", true),
+        ("f32", "_divisor", true),
+    ] {
+        std::fs::write(
+            &src,
+            format!(
+                r#"#![no_std]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase(src: *const {ty}, dst: *mut {ty}, n: usize, _divisor: {ty}) {{
+    for i in 0..n {{
+        unsafe {{ dst.add(i).write(src.add(i).read() % {rhs}); }}
+    }}
+}}
+"#,
+            ),
+        )
+        .unwrap();
+        let output = rustc()
+            .args(["--target", target, "--edition=2024", "--crate-type=lib", "--emit=obj", "-Copt-level=3", "-Cpanic=abort"])
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let has_libcall = file.symbols().any(|s| s.is_undefined()
+            && s.name().is_ok_and(|n| matches!(n, "fmodf" | "fmod" | "_fmodf" | "_fmod")));
+        assert_eq!(has_libcall, want_libcall, "{ty} % {rhs}");
+        if !want_libcall
+            && let Some(objdump) = find_llvm_objdump()
+            && objdump.file_name().is_some_and(|n| n.to_string_lossy().starts_with("llvm-objdump"))
+        {
+            let output = Command::new(objdump).arg("-d").arg(&obj).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let shape = if ty == "f32" { ".4s" } else { ".2d" };
+            assert!(
+                listing.lines().any(|line| line.contains("frintz") && line.contains(shape)),
+                "expected packed frintz{shape} for {ty} % {rhs}:\n{listing}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn aarch64_fractional_power_of_two_remainder_matches_fmod() {
+    let Some(plugin) = plugin() else { return };
+    if !cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let dir = scratch("aarch64-fractional-power-of-two-remainder-exec");
+    let src = dir.join("rem_values.rs");
+    let bin = dir.join("rem_values");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+unsafe extern "C" {
+    fn fmodf(x: f32, y: f32) -> f32;
+    fn fmod(x: f64, y: f64) -> f64;
+}
+
+#[inline(never)]
+fn rem_f32_pos_quarter(src: &[f32], dst: &mut [f32]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % 0.25f32;
+    }
+}
+
+#[inline(never)]
+fn rem_f32_neg_pow15(src: &[f32], dst: &mut [f32]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % -0.000030517578125f32;
+    }
+}
+
+#[inline(never)]
+fn rem_f64_pos_quarter(src: &[f64], dst: &mut [f64]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % 0.25f64;
+    }
+}
+
+#[inline(never)]
+fn rem_f64_neg_pow15(src: &[f64], dst: &mut [f64]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % -0.000030517578125f64;
+    }
+}
+
+fn check_f32(label: &str, d: f32, k: u32, f: fn(&[f32], &mut [f32])) {
+    let d_abs = d.abs();
+    let boundary = f32::from_bits(((127 + 23 - k) << 23) as u32);
+    let inputs: [f32; 29] = [
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::from_bits(0x0040_0000),
+        -f32::from_bits(0x0040_0000),
+        f32::from_bits(0x007f_ffff),
+        -f32::from_bits(0x007f_ffff),
+        d_abs * 0.5,
+        -d_abs * 0.5,
+        d_abs.next_down(),
+        -d_abs.next_down(),
+        d_abs,
+        -d_abs,
+        d_abs.next_up(),
+        -d_abs.next_up(),
+        1.375,
+        -1.375,
+        boundary.next_down(),
+        -boundary.next_down(),
+        boundary,
+        -boundary,
+        boundary.next_up(),
+        -boundary.next_up(),
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x7fc0_0001),
+    ];
+    let mut all = inputs.to_vec();
+    all.push(f32::from_bits(0xffc0_0042));
+    all.push(f32::from_bits(0x7f80_0001));
+    let mut out = vec![0.0f32; all.len()];
+    black_box(f)(black_box(&all), black_box(&mut out));
+    for (i, (&x, &got)) in all.iter().zip(out.iter()).enumerate() {
+        let want = unsafe { fmodf(black_box(x), black_box(d)) };
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label}[{i}] x={x:#x}: got={got:#x} expected NaN", x = x.to_bits(), got = got.to_bits());
+            assert_ne!(got.to_bits() & 0x0040_0000, 0, "{label}[{i}] expected quiet NaN, got={:#x}", got.to_bits());
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{label}[{i}] x={x:?} ({:#010x}) d={d:?}: got={got:?} ({:#010x}) want={want:?} ({:#010x})",
+                x.to_bits(),
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    // Also exercise the single-element scalar tail path.
+    for (i, &x) in all.iter().enumerate() {
+        let mut single = [0.0f32; 1];
+        black_box(f)(black_box(&[x]), black_box(&mut single));
+        let want = unsafe { fmodf(black_box(x), black_box(d)) };
+        let got = single[0];
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label} scalar[{i}]");
+            assert_ne!(got.to_bits() & 0x0040_0000, 0, "{label} scalar[{i}] quiet NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label} scalar[{i}] x={x:?}");
+        }
+    }
+}
+
+fn check_f64(label: &str, d: f64, k: u64, f: fn(&[f64], &mut [f64])) {
+    let d_abs = d.abs();
+    let boundary = f64::from_bits((1023 + 52 - k) << 52);
+    let inputs: [f64; 29] = [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::from_bits(0x0008_0000_0000_0000),
+        -f64::from_bits(0x0008_0000_0000_0000),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        -f64::from_bits(0x000f_ffff_ffff_ffff),
+        d_abs * 0.5,
+        -d_abs * 0.5,
+        d_abs.next_down(),
+        -d_abs.next_down(),
+        d_abs,
+        -d_abs,
+        d_abs.next_up(),
+        -d_abs.next_up(),
+        1.375,
+        -1.375,
+        boundary.next_down(),
+        -boundary.next_down(),
+        boundary,
+        -boundary,
+        boundary.next_up(),
+        -boundary.next_up(),
+        f64::MAX,
+        -f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+    ];
+    let mut all = inputs.to_vec();
+    all.push(f64::from_bits(0xfff8_0000_0000_0042));
+    all.push(f64::from_bits(0x7ff0_0000_0000_0001));
+    let mut out = vec![0.0f64; all.len()];
+    black_box(f)(black_box(&all), black_box(&mut out));
+    for (i, (&x, &got)) in all.iter().zip(out.iter()).enumerate() {
+        let want = unsafe { fmod(black_box(x), black_box(d)) };
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label}[{i}] x={:#x}: got={:#x} expected NaN", x.to_bits(), got.to_bits());
+            assert_ne!(got.to_bits() & 0x0008_0000_0000_0000, 0, "{label}[{i}] expected quiet NaN, got={:#x}", got.to_bits());
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{label}[{i}] x={x:?} ({:#018x}) d={d:?}: got={got:?} ({:#018x}) want={want:?} ({:#018x})",
+                x.to_bits(),
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    for (i, &x) in all.iter().enumerate() {
+        let mut single = [0.0f64; 1];
+        black_box(f)(black_box(&[x]), black_box(&mut single));
+        let want = unsafe { fmod(black_box(x), black_box(d)) };
+        let got = single[0];
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label} scalar[{i}]");
+            assert_ne!(got.to_bits() & 0x0008_0000_0000_0000, 0, "{label} scalar[{i}] quiet NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label} scalar[{i}] x={x:?}");
+        }
+    }
+}
+
+fn main() {
+    check_f32("f32 % 2^-2", 0.25, 2, rem_f32_pos_quarter);
+    check_f32("f32 % -2^-15", -0.000030517578125, 15, rem_f32_neg_pow15);
+    check_f64("f64 % 2^-2", 0.25, 2, rem_f64_pos_quarter);
+    check_f64("f64 % -2^-15", -0.000030517578125, 15, rem_f64_neg_pow15);
+}
+"#,
+    )
+    .unwrap();
+    let output = rustc()
+        .args(["--edition=2024", "--crate-type=bin", "-Copt-level=3"])
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let run = Command::new(&bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

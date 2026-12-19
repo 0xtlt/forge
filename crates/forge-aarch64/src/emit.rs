@@ -4028,6 +4028,7 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecRR { rd, .. }
         | MInst::VecReduce { rd, .. }
         | MInst::VecShiftImm { rd, .. }
+        | MInst::VecShiftAccum { rd, .. }
         | MInst::VecLogicImm { rd, .. }
         | MInst::VecExt { rd, .. }
         | MInst::VecDupGpr { rd, .. }
@@ -8554,6 +8555,21 @@ impl Emitter<'_> {
             MInst::VecRR { op, size, rd, rn } => self.put(enc_vec_rr(op, size, h(rd), h(rn))),
             MInst::VecReduce { op, size, rd, rn } => self.put(enc_vec_reduce(op, size, h(rd), h(rn))),
             MInst::VecShiftImm { op, size, rd, rn, amt } => self.put(enc_vec_shift_imm(op, size, h(rd), h(rn), amt)),
+            MInst::VecShiftAccum { signed, size, rd, acc, rn, amt } => {
+                let (d, a, n) = (h(rd), h(acc), h(rn));
+                if d == a {
+                    self.put(enc_vec_shift_acc(signed, size, d, n, amt));
+                } else if d == n {
+                    // Preserve the distinct accumulator when the destination
+                    // overlaps the shifted source: shift in place, then add.
+                    let op = if signed { VecShiftOp::Sshr } else { VecShiftOp::Ushr };
+                    self.put(enc_vec_shift_imm(op, size, d, n, amt));
+                    self.put(enc_vec_rrr(VecOp3::Add, size, d, d, a));
+                } else {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_vec_shift_acc(signed, size, d, n, amt));
+                }
+            }
             MInst::VecLogicImm { bic, cmode, imm, rd, rn } => {
                 let (d, n) = (h(rd), h(rn));
                 if d != n {

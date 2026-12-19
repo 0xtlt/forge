@@ -313,6 +313,74 @@ impl<'a> Lower<'a> {
         }
     }
 
+    // Match a single-use byte comparison mask, optionally through the
+    // u16 round trip of the two separate Rust simd_bitmask calls.
+    fn byte_mask_for_join(&self, mut at: Inst, mut v: Value) -> Option<(Value, SmallVec<[Inst; 3]>)> {
+        let mut fused = SmallVec::new();
+        let d = self.fusable(v, at)?;
+        if let InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg } = *self.f.inst(d) {
+            let t = self.fusable(arg, d)?;
+            let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I16, arg } = *self.f.inst(t) else {
+                return None;
+            };
+            fused.extend([d, t]);
+            at = t;
+            v = arg;
+        }
+        let d = self.fusable(v, at)?;
+        let InstData::VBitmask { shape: VecShape::I8x16, arg } = *self.f.inst(d) else {
+            return None;
+        };
+        fused.push(d);
+        Some((arg, fused))
+    }
+
+    /// The low word of three pairwise adds is the packed sign bits of both
+    /// byte vectors: [sum(a[0..8]), sum(a[8..16]), sum(b[0..8]), sum(b[8..16])].
+    /// Weight each eight-lane group by distinct powers of two so no add
+    /// overflows a byte. ADDP can draw the first reduction stage from both
+    /// registers instead of doing two reductions and joining in a GPR.
+    pub(super) fn joined_byte_masks(&mut self, inst: Inst, a: Value, b: Value) -> Option<Reg> {
+        let (lo, hi, dl, dh, ds, count) = [(a, b), (b, a)].into_iter().find_map(|(lo, hi)| {
+            let ds = self.fusable(hi, inst)?;
+            let InstData::Binary { op: BinaryOp::Ishl, args: [hi, count] } = *self.f.inst(ds) else {
+                return None;
+            };
+            if self.iconst(count) != Some(16) {
+                return None;
+            }
+            let (lo, dl) = self.byte_mask_for_join(inst, lo)?;
+            let (hi, dh) = self.byte_mask_for_join(ds, hi)?;
+            Some((lo, hi, dl, dh, ds, count))
+        })?;
+        self.fuse(ds);
+        self.consume(count);
+        for d in dl.into_iter().chain(dh) {
+            self.fuse(d);
+        }
+        let weight = self.vec_const_reg(splat_bits(64, 0x8040_2010_0804_0201));
+        let [lo, hi] = [lo, hi].map(|v| {
+            let mut r = self.reg(v);
+            if !matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::VIcmp { shape: VecShape::I8x16, .. })) {
+                // An arbitrary IR byte contributes its sign, not the bit
+                // at the position of that lane's weight.
+                let m = self.new_vreg(RegClass::Vector);
+                self.emit(MInst::VecShiftImm { op: VecShiftOp::Sshr, size: 0, rd: m, rn: r, amt: 7 });
+                r = m;
+            }
+            let m = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: m, rn: r, rm: weight });
+            m
+        });
+        let mut r = lo;
+        for i in 0..3 {
+            let t = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Addp, size: 0, rd: t, rn: r, rm: if i == 0 { hi } else { r } });
+            r = t;
+        }
+        Some(r)
+    }
+
     /// Sign bits of the lanes: each 64-bit half keeps its sign bits, and one
     /// multiply gathers them in the top bits of the product (no two partial
     /// products meet, so nothing carries).
@@ -919,6 +987,47 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// A single-use same-shape packed right shift by one uniform nonzero
+    /// masked constant count.
+    fn packed_shift_amount(&self, c: Value, shape: VecShape) -> Option<u8> {
+        let bits = self.vconst_bits(c)?;
+        let lane_bits = shape.lane_bits();
+        let mask = lane_bits - 1;
+        let amount = lane_of(bits, lane_bits, 0) as u32 & mask;
+        (amount != 0 && (0..shape.lanes()).all(|i| (lane_of(bits, lane_bits, i) as u32 & mask) == amount))
+            .then_some(amount as u8)
+    }
+
+    fn packed_shift_acc(&self, inst: Inst, shape: VecShape, a: Value, b: Value) -> Option<(Inst, Value, bool, u8)> {
+        if shape.is_float() {
+            return None;
+        }
+        for (acc, shifted) in [(a, b), (b, a)] {
+            let Some(d) = self.fusable(shifted, inst) else { continue };
+            let InstData::VBinary { op, shape: s, args: [_, count] } = *self.f.inst(d) else { continue };
+            let signed = match op {
+                BinaryOp::Ushr if s == shape => false,
+                BinaryOp::Sshr if s == shape => true,
+                _ => continue,
+            };
+            if let Some(amount) = self.packed_shift_amount(count, shape) {
+                return Some((d, acc, signed, amount));
+            }
+        }
+        None
+    }
+
+    fn lower_packed_shift_acc(&mut self, inst: Inst, shape: VecShape, a: Value, b: Value, rd: Reg) -> bool {
+        let Some((shift, acc, signed, amount)) = self.packed_shift_acc(inst, shape, a, b) else { return false };
+        let InstData::VBinary { args: [src, count], .. } = *self.f.inst(shift) else { unreachable!() };
+        self.fuse(shift);
+        self.consume(count);
+        let rn = self.reg(src);
+        let racc = self.reg(acc);
+        self.emit(MInst::VecShiftAccum { signed, size: esize(shape), rd, acc: racc, rn, amt: amount });
+        true
+    }
+
     /// `(x & y) + ((x ^ y) >> 1) + ((x ^ y) & 1)` is the unsigned
     /// rounded-up average without overflow: the widened sum is
     /// `2*(x & y) + (x ^ y)`, so the low XOR bit is its rounding bit.
@@ -1013,6 +1122,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if op == Iadd && size >= 1 && !shape.is_float() && self.lower_long_add(inst, shape, a, b, rd) {
+            return Ok(());
+        }
+        if op == Iadd && !shape.is_float() && self.lower_packed_shift_acc(inst, shape, a, b, rd) {
             return Ok(());
         }
         // A full-width subtraction of a widened product can stay in one
@@ -1579,12 +1691,50 @@ impl<'a> Lower<'a> {
         Some(())
     }
 
+    /// `x < 0 ? -x : x` (including equivalent signed compare spellings).
+    /// NEON ABS, like the IR negation, wraps on the most negative lane.
+    fn lower_wrapping_abs(&mut self, inst: Inst, mask: Value, a: Value, b: Value, rd: Reg) -> bool {
+        let Some(cmp) = self.fusable(mask, inst) else { return false };
+        let InstData::VIcmp { mut cc, shape, args: [mut x, mut zero] } = *self.f.inst(cmp) else { return false };
+        if !matches!(cc, IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge) {
+            return false;
+        }
+        if self.vconst_bits(zero) != Some(0) {
+            if self.vconst_bits(x) != Some(0) {
+                return false;
+            }
+            std::mem::swap(&mut x, &mut zero);
+            cc = cc.swap();
+        }
+        let (negative, positive) = if matches!(cc, IntCC::Slt | IntCC::Sle) { (a, b) } else { (b, a) };
+        if self.f.resolve(positive) != self.f.resolve(x) {
+            return false;
+        }
+        let Some(neg) = self.fusable(negative, inst) else { return false };
+        let InstData::VUnary { op: UnaryOp::Ineg, shape: neg_shape, arg } = *self.f.inst(neg) else { return false };
+        if neg_shape != shape || self.f.resolve(arg) != self.f.resolve(x) {
+            return false;
+        }
+        self.fuse(cmp);
+        self.fuse(neg);
+        self.consume(zero);
+        // The compare, negation and select each read x; ABS reads it once.
+        self.consume(x);
+        self.consume(x);
+        let rn = self.reg(x);
+        self.emit(MInst::VecRR { op: VecOp2::Abs, size: esize(shape), rd, rn });
+        true
+    }
+
     fn lower_vselect(&mut self, inst: Inst, args: [Value; 3], res: Value) {
         let rd = self.vreg(res);
         if self.lower_absdiff_select(inst, args, rd).is_some() {
             return;
         }
         let [m, mut a, mut b] = args;
+        if self.lower_wrapping_abs(inst, m, a, b, rd) {
+            return;
+        }
         // select(x cc y, x, y) is a lane-wise integer min/max.
         if let Some(d) = self.fusable(m, inst)
             && let InstData::VIcmp { cc, shape, args: [x, y] } = *self.f.inst(d)

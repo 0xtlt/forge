@@ -56,6 +56,19 @@ impl<'a> Lower<'a> {
             }
             InstData::Store { flags, value, addr, offset } => {
                 let ty = self.ty(value);
+                if ty == Type::I32
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && let Some(d) = self.fusable(value, inst)
+                    && let InstData::Binary { op: BinaryOp::Bor, args: [a, b] } = *f.inst(d)
+                    && let Some(rt) = self.joined_byte_masks(d, a, b)
+                {
+                    self.fuse(d);
+                    let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                    // Store the low word in the SIMD register without a
+                    // round trip through a general-purpose register.
+                    self.emit_access(MInst::Store { op: StoreOp::F32, rt, mem }, false);
+                    return Ok(());
+                }
                 let rt = if ty.is_int() && self.iconst(value) == Some(0) {
                     self.consume(value);
                     zr()
@@ -1990,6 +2003,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
+        if op == BinaryOp::Bor && ty == Type::I32 && let Some(rn) = self.joined_byte_masks(inst, a, b) {
+            self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn });
+            return;
+        }
         if let Some(c) = self.boolean_compare_flags(inst) {
             self.cset(rd, c);
             return;

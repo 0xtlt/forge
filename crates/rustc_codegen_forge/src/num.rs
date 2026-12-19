@@ -276,7 +276,7 @@ pub(crate) fn quad_binop<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, op: BinOp, lhs
 /// arithmetic: smaller magnitudes are unchanged, and larger ones are
 /// exact multiples (their smallest ulp is already 2^-k).
 fn rem_fractional_power_of_two(fx: &mut FunctionCx<'_, '_, '_>, ty: Type, x: Value, divisor: Value) -> Option<Value> {
-    if !crate::simd::fn_has_avx2(fx) {
+    if !crate::simd::fn_has_avx2(fx) && !crate::simd::has_a64_feature(fx, "neon") {
         return None;
     }
     let (ity, frac, bias) = match ty {
