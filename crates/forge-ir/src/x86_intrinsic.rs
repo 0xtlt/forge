@@ -71,6 +71,8 @@ pub enum X86IntrinsicKind {
     Avx2Insert128,
     /// 256-bit AVX2 variable byte blend (`vpblendvb`): `(v256, v256, v256) -> v256`.
     Avx2Blendv256,
+    /// 128-/256-bit AVX-VNNI wrapping unsigned-byte × signed-byte dot product.
+    AvxVnni,
     /// 256-bit VPCLMULQDQ carry-less multiply of one qword per 128-bit lane
     /// (`+vpclmulqdq`, which implies `+avx`): `(v256, v256) -> v256`.
     Vpclmulqdq256,
@@ -469,6 +471,10 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("vpblendd_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
     spec("vperm2i128_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
     spec("vmpsadbw_256", X86IntrinsicKind::Avx2BinaryImm256, X86ImmKind::U8, true),
+
+    // AVX-VNNI (VEX only): the accumulator is the first operand.
+    spec("vpdpbusd_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpbusd_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
 
     // VPCLMULQDQ 256-bit carry-less multiply (`+vpclmulqdq`): (v256, v256) -> v256.
     spec("vpclmulqdq_256", X86IntrinsicKind::Vpclmulqdq256, X86ImmKind::U8, true),

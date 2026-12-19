@@ -115,6 +115,8 @@ pub struct X86Features {
     pub avx: bool,
     /// AVX2, or a feature that implies it.
     pub avx2: bool,
+    /// VEX-encoded AVX-VNNI dot products (distinct from AVX512-VNNI).
+    pub avxvnni: bool,
     /// FMA3.
     pub fma: bool,
     /// F16C.
@@ -143,6 +145,7 @@ impl X86Features {
             match name {
                 "avx" => f.avx = true,
                 "avx2" => f.avx2 = true,
+                "avxvnni" => f.avxvnni = true,
                 "fma" => f.fma = true,
                 "f16c" => f.f16c = true,
                 "vpclmulqdq" => f.vpclmulqdq = true,
@@ -162,7 +165,7 @@ impl X86Features {
             }
         }
         f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi;
-        f.avx2 |= f.avx512f;
+        f.avx2 |= f.avx512f | f.avxvnni;
         f.fma |= f.avx512f;
         f.f16c |= f.avx512f;
         f.avx |= f.avx2 | f.fma | f.f16c | f.vpclmulqdq;
