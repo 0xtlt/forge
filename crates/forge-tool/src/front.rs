@@ -10763,6 +10763,12 @@ mod tests {
         assert_eq!(check(&plugin), None);
         assert!(resolve_trusted(&plugin, false, &crate::trust::Writers::strict(uid)).unwrap_err().contains("writable by group"));
         chmod(&plugin, 0o644);
+        chmod(&dir, 0o775);
+        assert_eq!(check(&plugin), None);
+        let why = format!("the directory {} is writable by group {gid}, which other users can be in (mode 775)", dir.display());
+        if gid != 0 {
+            assert_eq!(resolve_trusted(&plugin, false, &crate::trust::Writers::strict(uid)), Err(why));
+        }
         // A directory above it that everyone can write to, unless it is sticky.
         chmod(&dir, 0o777);
         assert!(check(&plugin).unwrap().contains("the directory"));

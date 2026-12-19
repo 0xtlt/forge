@@ -530,6 +530,16 @@ fn private_primary_group() -> Option<bool> {
     let members = group.trim().rsplit(':').next().unwrap_or("");
     let alone = members.split(',').filter(|m| !m.is_empty()).all(|m| m == user);
     let others = run("getent", &["passwd"]).lines().any(|l| l.split(':').nth(3) == Some(gid.as_str()) && l.split(':').next() != Some(user.as_str()));
+    // SSSD without a configuration, a socket or a cache, as Ubuntu Desktop
+    // installs it, and no symbolic link on the way to them.
+    let no_file = |path: &str| fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let real_dir = |path: &str| fs::symlink_metadata(path).is_ok_and(|md| md.is_dir());
+    let sssd_unused = (no_file("/etc/sssd") || real_dir("/etc/sssd"))
+        && no_file("/etc/sssd/sssd.conf")
+        && (no_file("/etc/sssd/conf.d") || (real_dir("/etc/sssd/conf.d") && fs::read_dir("/etc/sssd/conf.d").is_ok_and(|mut d| d.next().is_none())))
+        && ["/var/lib/sss", "/var/lib/sss/pipes", "/var/lib/sss/mc"].iter().all(|dir| real_dir(dir))
+        && no_file("/var/lib/sss/pipes/nss")
+        && fs::read_dir("/var/lib/sss/mc").is_ok_and(|mut d| d.next().is_none());
     let local = fs::read_to_string("/etc/nsswitch.conf").map_or(true, |text| {
         ["passwd", "group", "initgroups"].iter().all(|db| {
             let lines: Vec<&str> = text
@@ -556,7 +566,7 @@ fn private_primary_group() -> Option<bool> {
                             (c, false) => sources.push(c),
                         }
                     }
-                    !in_action && sources.split_whitespace().all(|w| matches!(w, "files" | "compat" | "altfiles" | "systemd"))
+                    !in_action && sources.split_whitespace().all(|w| matches!(w, "files" | "compat" | "altfiles" | "systemd") || (w == "sss" && sssd_unused))
                 }),
                 _ => false,
             }
