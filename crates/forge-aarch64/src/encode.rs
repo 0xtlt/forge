@@ -896,10 +896,14 @@ pub fn enc_dup_gpr(size: u8, rd: u32, rn: u32) -> u32 {
     0x4E00_0C00 | (imm5(size, 0) << 16) | (rn << 5) | rd
 }
 
-/// fmul.2d vd, vn, vm.d[lane]
-pub fn enc_fmul_elem_2d(rd: u32, rn: u32, rm: u32, lane: u8, scalar: bool) -> u32 {
-    let base = if scalar { 0x5FC0_9000 } else { 0x4FC0_9000 };
-    base | (rm << 16) | ((lane as u32 & 1) << 11) | (rn << 5) | rd
+/// fmul.4s/.2d vd, vn, vm.s/d[lane] (or the scalar form)
+pub fn enc_fmul_elem(size: u8, rd: u32, rn: u32, rm: u32, lane: u8, scalar: bool) -> u32 {
+    let base = if scalar { 0x5F80_9000 } else { 0x4F80_9000 };
+    let d = size == 3;
+    let lane = lane as u32;
+    debug_assert!(matches!(size, 2 | 3) && lane < if d { 2 } else { 4 });
+    let hl = if d { (lane & 1) << 11 } else { ((lane & 2) << 10) | ((lane & 1) << 21) };
+    base | ((d as u32) << 22) | hl | (rm << 16) | (rn << 5) | rd
 }
 
 /// dup vd.T, vn.T[lane] (`scalar`: dup b/h/s/d, vn.T[lane])

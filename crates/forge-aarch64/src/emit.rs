@@ -8555,7 +8555,7 @@ impl Emitter<'_> {
             MInst::VecExt { rd, rn, rm, imm } => self.put(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
             MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
             MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
-            MInst::VecFmulElem { rd, rn, rm, lane, scalar } => self.put(enc_fmul_elem_2d(h(rd), h(rn), h(rm), lane, scalar)),
+            MInst::VecFmulElem { size, rd, rn, rm, lane, scalar } => self.put(enc_fmul_elem(size, h(rd), h(rn), h(rm), lane, scalar)),
             MInst::VecUmov { size, rd, rn, lane } => self.put(enc_umov(size, h(rd), h(rn), lane)),
             MInst::VecInsGpr { size, rd, rn, rm, lane } => {
                 self.vmov(rd.to_preg(), rn.to_preg());

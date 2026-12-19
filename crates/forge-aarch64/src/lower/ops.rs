@@ -1077,7 +1077,7 @@ impl<'a> Lower<'a> {
                             self.c.uses[w.index()] += 1;
                             let rm = self.reg(w);
                             let rn = self.reg(x);
-                            self.emit(MInst::VecFmulElem { rd, rn, rm, lane: 1, scalar: true });
+                            self.emit(MInst::VecFmulElem { size: 3, rd, rn, rm, lane: 1, scalar: true });
                             return Ok(());
                         }
                     }
