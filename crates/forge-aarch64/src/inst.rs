@@ -539,6 +539,8 @@ pub enum VecOp2 {
     Not,
     /// cnt (`.16b`)
     Cnt,
+    /// rbit (`.16b`)
+    Rbit,
     Rev16,
     Rev32,
     Rev64,

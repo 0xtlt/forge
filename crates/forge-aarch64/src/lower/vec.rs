@@ -411,6 +411,8 @@ impl<'a> Lower<'a> {
             Ineg => VecOp2::Neg,
             Bnot => VecOp2::Not,
             Popcnt => VecOp2::Cnt,
+            // RBIT reverses bits within each byte, valid only on byte lanes.
+            Bitrev if shape == VecShape::I8x16 => VecOp2::Rbit,
             Fneg => VecOp2::Fneg,
             Fabs => VecOp2::Fabs,
             Sqrt => VecOp2::Fsqrt,

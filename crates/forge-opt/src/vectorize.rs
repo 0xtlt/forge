@@ -1324,6 +1324,10 @@ impl Analyzer<'_> {
                     UnaryOp::Popcnt if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32 | Type::I64) => {}
                     // Two i64 lanes did not consistently beat scalar REV on Apple M5.
                     UnaryOp::Bswap if self.target.aarch64 && from == rt && matches!(rt, Type::I16 | Type::I32) => {}
+                    // Expanded in emit_body: RBIT.16B, preceded by the byte
+                    // reversal shuffle for i16/i32. Never a wide VUnary in SLP
+                    // or grouped plans; keep i64 scalar pending measurement.
+                    UnaryOp::Bitrev if self.target.aarch64 && from == rt && matches!(rt, Type::I8 | Type::I16 | Type::I32) => {}
                     UnaryOp::Bitcast if from.bits() == rt.bits() && (from.is_int() || from.is_float()) && (rt.is_int() || rt.is_float()) && rt.bits() <= 64 => {}
                     UnaryOp::Uext | UnaryOp::Sext if from.is_int() && rt.is_int() && from.bits() < rt.bits() && rt.bits() <= 64 => {
                         self.record_width(from)?;
@@ -5130,6 +5134,20 @@ impl Emitter<'_> {
                             let v = self.vec(f, arg, u);
                             let idx = std::array::from_fn(|i| i as u8 ^ (rt.bytes() as u8 - 1));
                             push(f, &mut self.vb_insts, InstData::Shuffle { args: [v, v], idx }, Type::V128)
+                        }
+                        UnaryOp::Bitrev => {
+                            // Reverse the bytes of each lane for wider lanes,
+                            // then reverse the bits of every byte. i8 needs no
+                            // identity shuffle; i16/i32 use the same single-source
+                            // byte shuffle as REV16/32, followed by RBIT.16B.
+                            let v = self.vec(f, arg, u);
+                            let v = if rt == Type::I8 {
+                                v
+                            } else {
+                                let idx = std::array::from_fn(|i| i as u8 ^ (rt.bytes() as u8 - 1));
+                                push(f, &mut self.vb_insts, InstData::Shuffle { args: [v, v], idx }, Type::V128)
+                            };
+                            push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, arg: v }, Type::V128)
                         }
                         UnaryOp::Popcnt if rt != Type::I8 => {
                             // CNT counts bytes. Each UADDLP doubles the lane width and
@@ -9193,6 +9211,569 @@ block0(doff: i64, n: i64):
                         .unwrap_or_else(|e| panic!("{name} {args:?}: {e}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn aarch64_bitrev_vectorizes_admitted_widths_and_refines() {
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            let step = ty.bytes();
+            let w = step as usize;
+            let sh = step.trailing_zeros();
+            let mut init: Vec<u8> = (0..1100)
+                .map(|i| ((i as u32).wrapping_mul(73).wrapping_add(19) ^ ((i as u32) >> 3)) as u8)
+                .collect();
+            init[..16].copy_from_slice(&[
+                0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x80, 0x7f, 0xff, 0x00, 0x55, 0xaa, 0x37,
+            ]);
+            let data: String = init.iter().map(|b| format!("\\{b:02x}")).collect();
+            let src = format!(
+                r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64) export {{
+block0(base: i64, n: i64):
+  sh = iconst.i64 {sh}
+  len = ishl n, sh
+  end = iadd base, len
+  jump block1(base)
+block1(p: i64):
+  go = icmp ne p, end
+  brif go, block2, block3
+block2:
+  x = load.{ty} notrap p
+  y = bitrev.{ty} x
+  store notrap y, p
+  step = iconst.i64 {step}
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  call @kernel(p, n)
+  return
+}}
+"#
+            );
+            let expected = std::array::from_fn(|i| (i as u8) ^ (step as u8 - 1));
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                assert!(!vectorize_kernel_flags(&src, level, false, true).2);
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+                assert!(changed, "{ty:?} {level:?}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(
+                    f.layout_insts().any(|(_, i)| matches!(
+                        *f.inst(i),
+                        InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, .. }
+                    )),
+                    "{ty:?} {level:?}\n{f}"
+                );
+                let shuffles: Vec<[u8; 16]> = f
+                    .layout_insts()
+                    .filter_map(|(_, i)| match *f.inst(i) {
+                        InstData::Shuffle { idx, .. } => Some(idx),
+                        _ => None,
+                    })
+                    .collect();
+                if ty == Type::I8 {
+                    assert!(shuffles.is_empty(), "{ty:?} {level:?} {shuffles:?}\n{f}");
+                } else {
+                    assert!(!shuffles.is_empty(), "{ty:?} {level:?}\n{f}");
+                    assert!(shuffles.iter().all(|&idx| idx == expected), "{ty:?} {level:?} {shuffles:?}\n{f}");
+                }
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for skip in [0usize, 1, 3, 7] {
+                    for n in FOLD_LENS.into_iter().chain([255, 256, 257]) {
+                        let args = [Val::i64(skip as i64), Val::i64(n)];
+                        let mut want = init.clone();
+                        for j in 0..n as usize {
+                            let at = skip + j * w;
+                            let lane: Vec<u8> = init[at..at + w].iter().rev().map(|b| b.reverse_bits()).collect();
+                            want[at..at + w].copy_from_slice(&lane);
+                        }
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        assert!(before.result.is_ok(), "{ty:?} {level:?} {args:?}");
+                        let before_mem = &before.data.iter().find(|(name, _)| name == "mem").unwrap().1;
+                        assert_eq!(before_mem, &want, "{ty:?} {level:?} {args:?} original");
+                        let after = run_outcome(&optimized, driver, &args, 100_000);
+                        check_refines(&before, &after).unwrap_or_else(|e| panic!("{ty:?} {level:?} {args:?}: {e}"));
+                        let after_mem = &after.data.iter().find(|(name, _)| name == "mem").unwrap().1;
+                        assert_eq!(after_mem, &want, "{ty:?} {level:?} {args:?} optimized");
+                    }
+                }
+            }
+        }
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            assert_eq!(vunary_shape(UnaryOp::Bitrev, ty, ty), None);
+        }
+    }
+
+    #[test]
+    fn aarch64_bitrev_mixed_expression_and_reduction_refine() {
+        let values = fold_values(80);
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            let src = fold_kernel(ty, "iadd", 37).replace(
+                "next = iadd acc, x",
+                &format!("bits = bitrev.{ty} x\n  mixed = bxor bits, x\n  next = iadd acc, mixed"),
+            );
+            let (bits_count, lane_mask) = (ty.bits(), mask(ty, u128::MAX) as u64);
+            let shape = VecShape::from_lane(ty).unwrap();
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+                assert!(changed, "{ty:?} {level:?}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(
+                    f.layout_insts().any(|(_, i)| matches!(
+                        *f.inst(i),
+                        InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, .. }
+                    )),
+                    "{ty:?} {level:?}\n{f}"
+                );
+                assert!(
+                    vector_ops(&optimized).iter().any(|d| matches!(
+                        *d,
+                        InstData::VBinary { op: BinaryOp::Bxor, shape: s, .. } if s == shape
+                    )),
+                    "{ty:?} {level:?}"
+                );
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for skip in [0usize, 1, 3] {
+                    for n in FOLD_LENS {
+                        let args = [Val::i64((skip * ty.bytes() as usize) as i64), Val::i64(n)];
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        assert!(before.result.is_ok(), "{ty:?} {level:?} {args:?}");
+                        let want = values[skip..].iter().take(n as usize).fold(37u64, |acc, &x| {
+                            let x = x & lane_mask;
+                            let rev = (x.reverse_bits() >> (64 - bits_count)) & lane_mask;
+                            acc.wrapping_add(rev ^ x) & lane_mask
+                        });
+                        assert_eq!(
+                            before.result.as_ref().unwrap()[0].as_u64() & lane_mask,
+                            want,
+                            "{ty:?} {level:?} {args:?}"
+                        );
+                        check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
+                            .unwrap_or_else(|e| panic!("{ty:?} {level:?} {args:?}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_bitrev_aliases_and_multiple_consumers() {
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            let w = ty.bytes() as usize;
+            let src = fold_kernel(ty, "iadd", 37).replace(
+                "next = iadd acc, x",
+                &format!("bits = bitrev.{ty} x\n  other = bxor x, bits\n  mixed = iadd bits, other\n  next = iadd acc, mixed"),
+            );
+            let mut optimized = parse_module(&src).unwrap();
+            verify_module(&optimized).unwrap();
+            optimized.decls.aarch64 = true;
+            optimized.decls.x86_64 = false;
+            let kid = optimized.decls.func_by_name("kernel").unwrap();
+            {
+                let f = optimized.bodies[kid.index()].as_mut().unwrap();
+                let (ui, arg) = f
+                    .layout_insts()
+                    .find_map(|(_, i)| match *f.inst(i) {
+                        InstData::Unary { op: UnaryOp::Bitrev, arg, .. } => Some((i, arg)),
+                        _ => None,
+                    })
+                    .expect("bitrev in kernel");
+                let alias2 = |f: &mut Function, v| {
+                    let a1 = f.make_value(ty, ValueDef::Alias(v));
+                    f.make_value(ty, ValueDef::Alias(a1))
+                };
+                let arg_alias = alias2(f, arg);
+                *f.inst_mut(ui) = InstData::Unary { op: UnaryOp::Bitrev, ty, arg: arg_alias };
+                let r = f.first_result(ui);
+                let r_alias = alias2(f, r);
+                let uses: Vec<_> = f
+                    .layout_insts()
+                    .filter_map(|(_, i)| match *f.inst(i) {
+                        InstData::Binary { args, .. } if i != ui && args.contains(&r) => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(uses.len(), 2, "bitrev result must have two consumers");
+                for i in uses {
+                    f.map_args(i, |v| if v == r { r_alias } else { v });
+                }
+            }
+            verify_module(&optimized).unwrap();
+            let baseline = optimized.clone();
+            let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
+            let changed = crate::run_pass("loop_vectorize", optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
+            assert!(changed, "{ty:?}: aliased bitrev did not vectorize");
+            verify_module(&optimized).unwrap();
+            let f = optimized.body(kid).unwrap();
+            let bitrevs = f
+                .layout_insts()
+                .filter(|&(_, i)| matches!(*f.inst(i), InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, .. }))
+                .count();
+            assert!(bitrevs > 0, "{ty:?}\n{f}");
+            let shuffles: Vec<[u8; 16]> = f
+                .layout_insts()
+                .filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Shuffle { idx, .. } => Some(idx),
+                    _ => None,
+                })
+                .collect();
+            if ty == Type::I8 {
+                assert!(shuffles.is_empty(), "{ty:?} {shuffles:?}\n{f}");
+            } else {
+                let expected = std::array::from_fn(|i| (i as u8) ^ (w as u8 - 1));
+                assert_eq!(shuffles.len(), bitrevs, "{ty:?}: one shuffle per vector bitrev\n{f}");
+                assert!(shuffles.iter().all(|&idx| idx == expected), "{ty:?} {shuffles:?}\n{f}");
+            }
+            let driver = baseline.decls.func_by_name("drive").unwrap();
+            for skip in [0usize, 1, 3] {
+                for n in [0i64, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
+                    let args = [Val::i64((skip * w) as i64), Val::i64(n)];
+                    let before = run_outcome(&baseline, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{ty:?} {args:?}: {:?}", before.result);
+                    check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000))
+                        .unwrap_or_else(|e| panic!("{ty:?} {args:?}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_bitrev_stride2_and_grouped_fallback_refine() {
+        let values = fold_values(80);
+        let out_init: Vec<u8> = (0..256)
+            .map(|i| ((i as u32).wrapping_mul(37).wrapping_add(0x5a)) as u8)
+            .collect();
+        let out_data: String = out_init.iter().map(|b| format!("\\{b:02x}")).collect();
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            let w = ty.bytes() as usize;
+            let sh = (2 * w).trailing_zeros();
+            let data = fold_data(ty, &values);
+            let in_bytes: Vec<u8> = values.iter().flat_map(|&v| v.to_le_bytes()[..w].to_vec()).collect();
+            let src = format!(
+                r#"
+data @in local rodata align 16 = "{data}"
+data @out local data align 16 = "{out_data}"
+func @kernel(i64, i64, i64) local {{
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 {sh}
+  off = ishl i, sh
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.{ty} ps
+  s1 = load.{ty} ps+{w}
+  r0 = bitrev.{ty} s0
+  r1 = bitrev.{ty} s1
+  store r0, pd
+  store r1, pd+{w}
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(doff: i64, n: i64):
+  out = symbol_addr @out
+  src = symbol_addr @in
+  dst = iadd out, doff
+  call @kernel(dst, src, n)
+  zero = iconst.i64 0
+  return zero
+}}
+"#
+            );
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+                assert!(changed, "{ty:?} {level:?}: stride-two bitrev must fall back to the regular vector path");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(
+                    f.layout_insts().any(|(_, i)| matches!(
+                        *f.inst(i),
+                        InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, .. }
+                    )),
+                    "{ty:?} {level:?}\n{f}"
+                );
+                if ty != Type::I8 {
+                    let expected = std::array::from_fn(|i| (i as u8) ^ (w as u8 - 1));
+                    assert!(
+                        f.layout_insts().any(|(_, i)| matches!(
+                            *f.inst(i),
+                            InstData::Shuffle { args: [a, b], idx } if a == b && idx == expected
+                        )),
+                        "{ty:?} {level:?}\n{f}"
+                    );
+                }
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for doff in [0i64, 4] {
+                    for n in [0i64, 1, 2, 3, 4, 5, 8, 9, 16] {
+                        let args = [Val::i64(doff), Val::i64(n)];
+                        let mut want = out_init.clone();
+                        for i in 0..n as usize {
+                            for lane in 0..2usize {
+                                let at = (i * 2 + lane) * w;
+                                let dst_at = doff as usize + at;
+                                let rev: Vec<u8> = in_bytes[at..at + w].iter().rev().map(|b| b.reverse_bits()).collect();
+                                want[dst_at..dst_at + w].copy_from_slice(&rev);
+                            }
+                        }
+                        let before = run_outcome(&original, driver, &args, 100_000);
+                        assert!(before.result.is_ok(), "{ty:?} {level:?} {args:?}: {:?}", before.result);
+                        let before_out = &before.data.iter().find(|(name, _)| name == "out").unwrap().1;
+                        assert_eq!(before_out, &want, "{ty:?} {level:?} {args:?} original");
+                        let after = run_outcome(&optimized, driver, &args, 100_000);
+                        check_refines(&before, &after).unwrap_or_else(|e| panic!("{ty:?} {level:?} {args:?}: {e}"));
+                        let after_out = &after.data.iter().find(|(name, _)| name == "out").unwrap().1;
+                        assert_eq!(after_out, &want, "{ty:?} {level:?} {args:?} optimized");
+                    }
+                }
+            }
+        }
+
+        // A stride-4 grouped-only store loop is declined by the grouped
+        // matcher (Bitrev is not in vunary_shape) and refines as scalar.
+        let data = fold_data(Type::I32, &values);
+        let in_bytes: Vec<u8> = values.iter().flat_map(|&v| v.to_le_bytes()[..4].to_vec()).collect();
+        let grouped = format!(
+            r#"
+data @in local rodata align 16 = "{data}"
+data @out local data align 16 = "{out_data}"
+func @kernel(i64, i64, i64) local {{
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  four = iconst.i64 4
+  off = ishl i, four
+  pd = iadd dst, off
+  ps = iadd src, off
+  s0 = load.i32 ps
+  s1 = load.i32 ps+4
+  s2 = load.i32 ps+8
+  s3 = load.i32 ps+12
+  r0 = bitrev.i32 s0
+  r1 = bitrev.i32 s1
+  r2 = bitrev.i32 s2
+  r3 = bitrev.i32 s3
+  store r0, pd
+  store r1, pd+4
+  store r2, pd+8
+  store r3, pd+12
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) -> i64 export {{
+block0(doff: i64, n: i64):
+  out = symbol_addr @out
+  src = symbol_addr @in
+  dst = iadd out, doff
+  call @kernel(dst, src, n)
+  zero = iconst.i64 0
+  return zero
+}}
+"#
+        );
+        let (original, optimized, changed) = vectorize_kernel_flags(&grouped, crate::OptLevel::O3, true, false);
+        assert!(!changed, "grouped-only stride-4 bitrev must stay scalar");
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for doff in [0i64, 4] {
+            for n in [0i64, 1, 2, 3, 4, 5, 8, 9] {
+                let args = [Val::i64(doff), Val::i64(n)];
+                let mut want = out_init.clone();
+                for i in 0..n as usize {
+                    for lane in 0..4usize {
+                        let at = (i * 4 + lane) * 4;
+                        let dst_at = doff as usize + at;
+                        let rev: Vec<u8> = in_bytes[at..at + 4].iter().rev().map(|b| b.reverse_bits()).collect();
+                        want[dst_at..dst_at + 4].copy_from_slice(&rev);
+                    }
+                }
+                let before = run_outcome(&original, driver, &args, 100_000);
+                assert!(before.result.is_ok(), "{args:?}: {:?}", before.result);
+                let before_out = &before.data.iter().find(|(name, _)| name == "out").unwrap().1;
+                assert_eq!(before_out, &want, "{args:?} original");
+                let after = run_outcome(&optimized, driver, &args, 100_000);
+                check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                let after_out = &after.data.iter().find(|(name, _)| name == "out").unwrap().1;
+                assert_eq!(after_out, &want, "{args:?} optimized");
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_bitrev_i8_uext_i32_sum_and_store_refine() {
+        let values = fold_values(80);
+        let in_data = fold_data(Type::I8, &values);
+        let in_bytes: Vec<u8> = values.iter().map(|&v| v as u8).collect();
+        let out_init: Vec<u8> = (0..256)
+            .map(|i| ((i as u32).wrapping_mul(29).wrapping_add(0x33)) as u8)
+            .collect();
+        let out_data: String = out_init.iter().map(|b| format!("\\{b:02x}")).collect();
+        let src = format!(
+            r#"
+data @in local rodata align 16 = "{in_data}"
+data @out local data align 16 = "{out_data}"
+func @kernel(i64, i64, i64) -> i32 local {{
+  noalias_args 0 1
+block0(dst: i64, src: i64, n: i64):
+  zero = iconst.i64 0
+  init = iconst.i32 0
+  empty = icmp eq n, zero
+  brif empty, block3(init), block2(zero, init)
+block2(i: i64, acc: i32):
+  at = iadd src, i
+  x = load.i8 notrap at
+  b = bitrev.i8 x
+  w = uext.i32 b
+  next = iadd acc, w
+  to = iadd dst, i
+  store notrap b, to
+  one = iconst.i64 1
+  i2 = iadd i, one
+  done = icmp eq n, i2
+  brif done, block3(next), block2(i2, next)
+block3(r: i32):
+  return r
+}}
+func @drive(i64, i64) -> i32 export {{
+block0(skip: i64, n: i64):
+  src = symbol_addr @in
+  out = symbol_addr @out
+  p = iadd src, skip
+  q = iadd out, skip
+  r = call @kernel(q, p, n)
+  return r
+}}
+"#
+        );
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
+            assert!(changed, "{level:?}: i8 bitrev widened to i32 sum must vectorize");
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(
+                f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i),
+                    InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, .. }
+                )),
+                "{level:?}\n{f}"
+            );
+            let ops = vector_ops(&optimized);
+            assert!(
+                ops.iter().any(|d| matches!(
+                    *d,
+                    InstData::VBinary { op: BinaryOp::Ushr, shape: VecShape::I16x8, .. }
+                )),
+                "{level:?}: missing i8->i16 widening:\n{f}"
+            );
+            assert!(
+                ops.iter().any(|d| matches!(
+                    *d,
+                    InstData::VBinary { op: BinaryOp::Ushr, shape: VecShape::I32x4, .. }
+                )),
+                "{level:?}: missing i16->i32 widening:\n{f}"
+            );
+            assert!(
+                ops.iter().any(|d| matches!(
+                    *d,
+                    InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I32x4, .. }
+                )),
+                "{level:?}: missing i32 accumulator:\n{f}"
+            );
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for skip in [0usize, 1, 3] {
+                for n in FOLD_LENS {
+                    let args = [Val::i64(skip as i64), Val::i64(n)];
+                    let mut want_out = out_init.clone();
+                    let mut sum = 0u32;
+                    for j in 0..n as usize {
+                        let b = in_bytes[skip + j].reverse_bits();
+                        want_out[skip + j] = b;
+                        sum = sum.wrapping_add(u32::from(b));
+                    }
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    assert!(before.result.is_ok(), "{level:?} {args:?}: {:?}", before.result);
+                    let before_sum = before.result.as_ref().unwrap()[0].as_u64() & 0xffff_ffff;
+                    assert_eq!(before_sum, u64::from(sum), "{level:?} {args:?} original sum");
+                    let before_out = &before.data.iter().find(|(name, _)| name == "out").unwrap().1;
+                    assert_eq!(before_out, &want_out, "{level:?} {args:?} original out");
+                    let after = run_outcome(&optimized, driver, &args, 100_000);
+                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{level:?} {args:?}: {e}"));
+                    let after_out = &after.data.iter().find(|(name, _)| name == "out").unwrap().1;
+                    assert_eq!(after_out, &want_out, "{level:?} {args:?} optimized out");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_bitrev_declines_other_targets_and_widths() {
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            let src = fold_kernel(ty, "iadd", 7).replace("next = iadd acc, x", &format!("y = bitrev.{ty} x\n  next = iadd acc, y"));
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                assert!(vectorize_kernel_flags(&src, level, true, false).2, "{ty:?} {level:?} aarch64 positive");
+                assert!(!vectorize_kernel_flags(&src, level, false, true).2, "{ty:?} {level:?} x86");
+                assert!(!vectorize_kernel_flags(&src, level, false, false).2, "{ty:?} {level:?} generic");
+            }
+            let volatile = src.replace(&format!("load.{ty} notrap at"), &format!("load.{ty} volatile at"));
+            assert!(!vectorize_kernel_flags(&volatile, crate::OptLevel::O3, true, false).2, "{ty:?} volatile");
+        }
+        let avx2 = fold_kernel(Type::I32, "iadd", 7)
+            .replace("next = iadd acc, x", "y = bitrev.i32 x\n  next = iadd acc, y")
+            .replacen(" export {", " export target_features \"avx2\" {", 1);
+        assert!(!vectorize_kernel_flags(&avx2, crate::OptLevel::O3, false, true).2, "avx2");
+        let wasm = wasm32_kernel("iadd", "iadd").replace("y = iadd x, k", "y = bitrev.i32 x");
+        assert!(!vectorize_kernel(&wasm).2, "wasm32");
+
+        let i64_src = fold_kernel(Type::I64, "iadd", 7).replace("next = iadd acc, x", "y = bitrev.i64 x\n  next = iadd acc, y");
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            assert!(!vectorize_kernel_flags(&i64_src, level, true, false).2, "i64 {level:?}");
+        }
+        let i128_src = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64) export {
+block0(base: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  four = iconst.i64 4
+  off = ishl i, four
+  p = iadd base, off
+  x = load.i128 notrap p
+  y = bitrev.i128 x
+  store notrap y, p
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+"#;
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            assert!(!vectorize_kernel_flags(i128_src, level, true, false).2, "i128 {level:?}");
+        }
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {
+            assert_eq!(vunary_shape(UnaryOp::Bitrev, ty, ty), None, "{ty:?}");
         }
     }
 

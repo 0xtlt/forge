@@ -48,6 +48,51 @@ fn parse_print_roundtrip() {
     assert_eq!(s1, s2);
 }
 
+#[test]
+fn vbitrev_requires_i8x16_shape_and_matching_types() {
+    let good = "func @ok(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vbitrev.i8x16 v0\n  return v1\n}\n";
+    let m = parse_module(good).unwrap();
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    assert!(text.contains("vbitrev.i8x16"), "{text}");
+    let reparsed = parse_module(&text).unwrap();
+    verify_module(&reparsed).unwrap();
+    assert_eq!(module_to_string(&reparsed), text);
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&decoded).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+
+    for shape in ["i16x8", "i32x4", "i64x2", "f32x4", "f64x2"] {
+        let src = format!(
+            "func @f(v128) -> v128 export {{\nblock0(v0: v128):\n  v1 = vbitrev.{shape} v0\n  return v1\n}}\n"
+        );
+        let m = parse_module(&src).unwrap();
+        let err = verify_module(&m).unwrap_err();
+        assert!(err.msg.contains("invalid"), "{shape}: {}", err.msg);
+    }
+    let wide = "func @f(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vbitrev.i8x32 v0\n  return v1\n}\n";
+    let err = verify_module(&parse_module(wide).unwrap()).unwrap_err();
+    assert!(err.msg.contains("invalid"), "{wide}: {}", err.msg);
+
+    // Operand and result must both be v128 for the i8x16 shape.
+    let bad_operand = "func @f(v256) -> v128 export {\nblock0(v0: v256):\n  v1 = vbitrev.i8x16 v0\n  return v1\n}\n";
+    let err = verify_module(&parse_module(bad_operand).unwrap()).unwrap_err();
+    assert!(err.msg.contains("operand/result must be v128"), "{}", err.msg);
+
+    let mut f = Function::new("bad", Signature::new(&[Type::V128], &[Type::V256]));
+    let b = f.append_block();
+    let p = f.append_block_param(b, Type::V128);
+    let v = f.make_inst(InstData::VUnary { op: UnaryOp::Bitrev, shape: VecShape::I8x16, arg: p }, &[Type::V256]);
+    f.append_inst(b, v);
+    let r = f.first_result(v);
+    let args = f.make_list(&[r]);
+    let ret = f.make_inst(InstData::Return { args }, &[]);
+    f.append_inst(b, ret);
+    let err = crate::verify::verify_function(&f, None).unwrap_err();
+    assert!(err.msg.contains("expected v128"), "{}", err.msg);
+}
+
 /// The example at the top of [`crate::print`] is the text format users
 /// copy: it must parse, verify, and be what the printer writes. Read from
 /// the source so it cannot go stale.
