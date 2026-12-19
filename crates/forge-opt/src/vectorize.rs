@@ -5254,6 +5254,10 @@ impl Emitter<'_> {
                     let k = count % 32;
                     if k == 0 {
                         x
+                    } else if k == 16 {
+                        // Swap the halfwords in each i32 lane; AArch64 lowers this to REV32.8H.
+                        let idx = std::array::from_fn(|i| i as u8 ^ 2);
+                        push(f, &mut self.vb_insts, InstData::Shuffle { args: [x, x], idx }, Type::V128)
                     } else {
                         // Canonicalize to a left rotate. The two fields are disjoint.
                         let left = if op == BinaryOp::Rotl { k } else { 32 - k };
@@ -9334,12 +9338,22 @@ block0(skip: i64, n: i64):
                 let dynamic = src.replace(&format!("{op} x, k"), &format!("{op} x, x"));
                 assert!(!vectorize_kernel_flags(&dynamic, level, true, false).2);
                 for count in [
-                    0, 1, 7, 13, 16, 31, 32, 33, 63, -1, -31, -32, -33, i32::MIN, i32::MIN + 1, i32::MAX,
+                    0, 1, 7, 13, 16, 31, 32, 33, 48, 63, -1, -16, -31, -32, -33, i32::MIN, i32::MIN + 1, i32::MAX,
                 ] {
                     let src = kernel(Type::I32, op, &count.to_string());
                     let (original, optimized, changed) = vectorize_kernel_flags(&src, level, true, false);
                     assert!(changed, "{op} {count} {level:?}");
-                    assert_i32_rotate_ops(&vector_ops(&optimized), count & 31 != 0);
+                    let half_swap = count & 31 == 16;
+                    assert_i32_rotate_ops(&vector_ops(&optimized), count & 31 != 0 && !half_swap);
+                    let kernel = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                    let idx = std::array::from_fn(|i| i as u8 ^ 2);
+                    let swaps = kernel
+                        .layout_insts()
+                        .filter(|&(_, i)| {
+                            matches!(*kernel.inst(i), InstData::Shuffle { args: [a, b], idx: mask } if a == b && mask == idx)
+                        })
+                        .count();
+                    assert_eq!(swaps > 0, half_swap, "{op} {count} {level:?}");
                     let driver = original.decls.func_by_name("drive").unwrap();
                     for skip in [0, 1, 7] {
                         for n in FOLD_LENS {
