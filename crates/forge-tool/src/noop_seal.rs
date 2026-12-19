@@ -182,6 +182,8 @@ pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Opt
         || std::env::var_os("FORGE_VERBOSE").is_some()
         || std::env::var_os("FORGE_EXPLAIN_MISSES").is_some_and(|v| !v.is_empty() && v != "0")
         || env_cargo_term_verbose()
+        // The profile's contents are not among the files a seal checks.
+        || std::env::var_os(crate::wrapper::PGO_USE_ENV).is_some_and(|v| !v.is_empty())
     {
         return None;
     }

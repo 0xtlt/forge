@@ -451,6 +451,30 @@ fn is_proc_macro_crate(tcx: TyCtxt<'_>) -> bool {
         || tcx.crates(()).iter().any(|&c| tcx.crate_name(c).as_str() == "proc_macro")
 }
 
+/// Does the build run this crate, rather than make it: a proc-macro, which
+/// rustc loads, or a build script? Native PGO leaves those alone: they are
+/// not the program being profiled, and counters there would write `.fprof`
+/// files during the build. `env`: is this variable set? Cargo names a build
+/// script `build_script_<file>`, and sets `CARGO_BIN_NAME` for every other
+/// executable.
+fn runs_during_build(types: &[crate::CrateType], name: &str, test: bool, env: impl Fn(&str) -> bool) -> bool {
+    types.contains(&crate::CrateType::ProcMacro)
+        || (types == [crate::CrateType::Executable]
+            && !test
+            && name.starts_with("build_script_")
+            && env("CARGO_PKG_NAME")
+            && !env("CARGO_BIN_NAME"))
+}
+
+/// The native PGO mode of this crate (see [`runs_during_build`]).
+fn pgo_mode(tcx: TyCtxt<'_>) -> crate::backend::PgoMode {
+    let name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
+    if runs_during_build(tcx.crate_types(), name.as_str(), tcx.sess.opts.test, |var| std::env::var_os(var).is_some()) {
+        return crate::backend::PgoMode::Off;
+    }
+    crate::pgo_mode().unwrap_or_default()
+}
+
 fn fast_o0_for(opt: crate::backend::OptLevel, is_proc_macro: bool) -> bool {
     matches!(opt, crate::backend::OptLevel::O0) && !is_proc_macro
 }
@@ -477,7 +501,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
         fold_identical: merge_functions_enabled(tcx),
-        pgo: crate::pgo_mode().unwrap_or_default(),
+        pgo: pgo_mode(tcx),
         fast_o0: fast_o0_for(opt, is_proc_macro_crate(tcx)),
         // Post-link optimizers need relocations for both the dispatch and
         // the table. Otherwise keep compact function-local tables.
@@ -1747,6 +1771,23 @@ fn link_cgus(
     fm.target_cpu = target_cpu;
     fm.target_feature = target_feature;
     (names.swap_remove(0), fm)
+}
+
+#[test]
+fn proc_macros_and_build_scripts_run_during_the_build() {
+    use crate::CrateType::{Executable, ProcMacro, Rlib};
+    let cargo = |var: &str| var == "CARGO_PKG_NAME";
+    let cargo_bin = |var: &str| matches!(var, "CARGO_PKG_NAME" | "CARGO_BIN_NAME");
+    let no_cargo = |_: &str| false;
+    assert!(runs_during_build(&[ProcMacro], "mac", false, cargo));
+    assert!(runs_during_build(&[ProcMacro], "mac", false, no_cargo));
+    assert!(runs_during_build(&[Executable], "build_script_build", false, cargo));
+    // A program, a test harness and a library, and a file rustc was given.
+    assert!(!runs_during_build(&[Executable], "app", false, cargo_bin));
+    assert!(!runs_during_build(&[Executable], "build_script_build", false, cargo_bin));
+    assert!(!runs_during_build(&[Executable], "build_script_build", true, cargo));
+    assert!(!runs_during_build(&[Executable], "build_script_build", false, no_cargo));
+    assert!(!runs_during_build(&[Rlib], "build_script_utils", false, cargo));
 }
 
 #[test]

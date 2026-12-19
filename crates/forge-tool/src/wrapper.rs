@@ -1302,6 +1302,35 @@ impl<'a> Invocation<'a> {
         self.target.is_none() && !self.is_test && (proc_macro || (library && host_side))
     }
 
+    /// Host code as native PGO sees it: what the build itself runs (a
+    /// proc-macro, a build script) and the libraries only that links. It is
+    /// not the program being profiled, and with counters it would write
+    /// profiles during the build.
+    ///
+    /// When cargo compiles for the machine that builds, nothing says which
+    /// libraries those are: `host` (the value of [`PGO_HOST_ENV`]) is how to
+    /// recognize them. A library the program links too is the program's, and
+    /// keeps its counters: [`drop_build_time_profiles`] is for that one.
+    fn pgo_host_code(&self, ctx: &Ctx, has_cargo_bin_name: bool, host: Option<&str>) -> bool {
+        if self.is_test {
+            return false;
+        }
+        if self.is_proc_macro() || self.is_build_script(has_cargo_bin_name) || self.host_code(ctx) {
+            return true;
+        }
+        let library = !self.crate_types.is_empty() && self.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib" | "dylib"));
+        library
+            && self.target.is_none()
+            && match host {
+                Some(PGO_HOST_NO_TARGET) => true,
+                Some(PGO_HOST_NO_OPT) => codegen_options(self.hashed.iter().copied())
+                    .filter(|(key, _)| key == "opt-level")
+                    .last()
+                    .is_none_or(|(_, level)| level == Some("0")),
+                _ => false,
+            }
+    }
+
     /// Any unit whose linked artifact a host proc-macro can load or link: a
     /// proc-macro itself, or a native unwinding library (including libraries
     /// shared with the target side of a native unwinding build, where
@@ -2254,6 +2283,30 @@ pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_STORE_INCR_MAX_SIZE", "__FORGE_FRESH_PROFILE",
 ];
 
+/// Native PGO: the plugin adds counters to what it compiles.
+pub(crate) const PGO_GEN_ENV: &str = "FORGE_PGO_GEN";
+/// Native PGO: the profile the plugin compiles with.
+pub(crate) const PGO_USE_ENV: &str = "FORGE_PGO_USE";
+/// Where a program with counters writes them, read when it exits. No
+/// compilation depends on it ([`tracks_env`]).
+pub(crate) const PGO_GEN_OUT_ENV: &str = "FORGE_PGO_GEN_OUT";
+/// A [`PGO_GEN_OUT_ENV`] no file can be created in: the counters are lost.
+pub(crate) const PGO_NOWHERE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+/// The contents of the profile [`PGO_USE_ENV`] names (`front::Pgo`):
+/// with the path alone, a new profile at the same path would change nothing.
+pub(crate) const PGO_USE_ID_ENV: &str = "__FORGE_PGO_USE_ID";
+/// How to recognize the libraries only host code links
+/// ([`Invocation::pgo_host_code`]): [`PGO_HOST_NO_TARGET`] or
+/// [`PGO_HOST_NO_OPT`].
+pub(crate) const PGO_HOST_ENV: &str = "__FORGE_PGO_HOST";
+/// Cargo has a `--target`, which it does not pass for host code.
+pub(crate) const PGO_HOST_NO_TARGET: &str = "no-target";
+/// The profile is optimized. Cargo compiles the libraries of build scripts
+/// and proc-macros without optimization, unless the profile says otherwise.
+pub(crate) const PGO_HOST_NO_OPT: &str = "no-opt";
+/// What native PGO tells the plugin, kept from host code and from its key.
+const PGO_ENV: &[&str] = &[PGO_GEN_ENV, "FORGE_PGO_ATOMIC", PGO_USE_ENV, PGO_USE_ID_ENV];
+
 /// The environment variables that go into the key: what cargo sets for the
 /// crate, what the linker reads, and the Forge plugin's knobs.
 pub(super) fn tracks_env(name: &str) -> bool {
@@ -2269,6 +2322,8 @@ pub(super) fn tracks_env(name: &str) -> bool {
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
+          // Read by the programs `FORGE_PGO_GEN` builds, when they exit.
+          PGO_GEN_OUT_ENV,
           // Where `forge timings` collects events: what is built does not depend on it.
           crate::timings::ENV,
           // The plugin's wall times, and nothing else: no output depends on
@@ -2285,7 +2340,8 @@ pub(super) fn tracks_env(name: &str) -> bool {
 }
 
 /// The environment variables in a unit's key: the tracked ones
-/// ([`tracks_env`]) but `FORGE_LAZY_LIBS`. The plugin reads it only for a
+/// ([`tracks_env`]) and the contents of the PGO profile
+/// ([`PGO_USE_ID_ENV`]), but not `FORGE_LAZY_LIBS`. The plugin reads it only for a
 /// library the wrapper defers the native code of (`__FORGE_LAZY_LIB`), and
 /// the key says that one is (`forge:deferred-native-code`); every other
 /// unit is the same whatever its value. So a build that keeps the
@@ -2296,7 +2352,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
 /// cargo must compile again a library whose native code an earlier build
 /// deferred.
 pub(super) fn keys_env(name: &str) -> bool {
-    tracks_env(name) && name != "FORGE_LAZY_LIBS"
+    (tracks_env(name) && name != "FORGE_LAZY_LIBS") || name == PGO_USE_ID_ENV
 }
 
 /// The part of the environment `vars` a unit's key hashes ([`keys_env`]).
@@ -9801,11 +9857,22 @@ fn undirect_rustc_mismatched(rustc: &str) -> bool {
     vh.hex() != expected_hash
 }
 
+/// `FORGE_PGO_GEN`: a proc-macro can link a library that has counters, as
+/// the program links it too ([`Invocation::pgo_host_code`]). The rustc that
+/// loads it must not write a profile when it exits.
+fn drop_build_time_profiles() {
+    if std::env::var_os(PGO_GEN_ENV).is_some_and(|v| !v.is_empty()) {
+        // SAFETY: the wrapper has one thread.
+        unsafe { std::env::set_var(PGO_GEN_OUT_ENV, PGO_NOWHERE) };
+    }
+}
+
 /// Entry point: `args` is `<rustc> <rustc args...>`, or a
 /// `RUSTC_WORKSPACE_WRAPPER` chain `<wrapper> <rustc> <rustc args...>`, as
 /// cargo runs a `RUSTC_WRAPPER`. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let Some((compiler, rargs)) = split_compiler(args) else { return 2 };
+    drop_build_time_profiles();
     let Some(mut ctx) = Ctx::from_env() else { return exec_plain(compiler, rargs, &[], None, false) };
     let undirect_mismatch = compiler.last().is_some_and(|rustc| undirect_rustc_mismatched(rustc));
     if undirect_mismatch || opaque_wrapper(compiler) {
@@ -9838,6 +9905,14 @@ pub fn run(args: &[String]) -> i32 {
     let Some(mut inv) = Invocation::parse(expanded.iter().map(String::as_str)) else {
         return exec_plain(compiler, rargs, &[], None, false);
     };
+    // Native PGO is for the program. Before the unit's key is made, so that
+    // host code is the same unit of the store with and without PGO.
+    if inv.pgo_host_code(&ctx, std::env::var_os("CARGO_BIN_NAME").is_some(), std::env::var(PGO_HOST_ENV).ok().as_deref()) {
+        for name in PGO_ENV {
+            // SAFETY: the wrapper has one thread.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
     // The flag goes, not cargo's setting (`CARGO_INCREMENTAL=0`): that one is
     // in cargo's fingerprints, and the next build would compile every
     // workspace crate again. (Arguments in a file stay as they are.)
@@ -16168,6 +16243,63 @@ mod tests {
         assert_eq!(key(None), key(Some(("FORGE_TIME", "1"))));
         assert_eq!(key(None), key(Some(("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"))));
         assert_ne!(key(None), key(Some(("FORGE_OPT", "1"))));
+    }
+
+    /// Native PGO is for the program: what the build runs, and the libraries
+    /// only that links, are compiled without it (#1574).
+    #[test]
+    fn pgo_leaves_host_code_alone() {
+        let f = Fixture::new("pgo-host");
+        let mut ctx = f.ctx.clone();
+        ctx.backend = Some("/plugin".into());
+        ctx.host_macros = true;
+        ctx.unwind = true;
+        ctx.cross = false;
+        let t = &f.paths.target_dir;
+        let host = |ctx: &Ctx, name: &str, args: &str, bin_name: bool, hint: Option<&str>| {
+            let args = format!("--crate-name {name} src/lib.rs --emit=dep-info,link --out-dir {t}/release/deps {args}");
+            let args: Vec<&str> = args.split_whitespace().collect();
+            Invocation::parse(args.iter().copied()).unwrap().pgo_host_code(ctx, bin_name, hint)
+        };
+        let lib = "--crate-type lib";
+        let optimized = "--crate-type lib -C opt-level=3";
+        for hint in [None, Some(PGO_HOST_NO_OPT), Some(PGO_HOST_NO_TARGET)] {
+            // What the build runs, however it is compiled.
+            assert!(host(&ctx, "mac", "--crate-type proc-macro", false, hint), "{hint:?}");
+            assert!(host(&ctx, "mac", "--crate-type proc-macro -C opt-level=3", false, hint), "{hint:?}");
+            assert!(host(&ctx, "build_script_build", "--crate-type bin", false, hint), "{hint:?}");
+            // A program of that name, programs and tests.
+            assert!(!host(&ctx, "build_script_build", "--crate-type bin -C opt-level=3", true, hint), "{hint:?}");
+            assert!(!host(&ctx, "app", "--crate-type bin", true, hint), "{hint:?}");
+            assert!(!host(&ctx, "mac", "--test", false, hint), "{hint:?}");
+            assert!(!host(&ctx, "x", &format!("{lib} --target aarch64-apple-darwin"), false, hint), "{hint:?}");
+        }
+        // A library, for this machine: nothing tells, then its `opt-level`,
+        // then that it has no `--target`.
+        assert!(!host(&ctx, "x", lib, false, None));
+        assert!(host(&ctx, "x", lib, false, Some(PGO_HOST_NO_OPT)));
+        assert!(host(&ctx, "x", "--crate-type lib -C opt-level=3 -C opt-level=0", false, Some(PGO_HOST_NO_OPT)));
+        assert!(!host(&ctx, "x", optimized, false, Some(PGO_HOST_NO_OPT)));
+        assert!(!host(&ctx, "x", "--crate-type lib -C opt-level=s", false, Some(PGO_HOST_NO_OPT)));
+        assert!(host(&ctx, "x", optimized, false, Some(PGO_HOST_NO_TARGET)));
+        // The host side the wrapper knows by itself.
+        ctx.cross = true;
+        assert!(host(&ctx, "x", optimized, false, None));
+        ctx.cross = false;
+        ctx.unwind = false;
+        assert!(host(&ctx, "x", optimized, false, None));
+        assert!(!host(&ctx, "x", &format!("{optimized} -C panic=abort"), false, None));
+    }
+
+    /// The contents of a PGO profile are in the key. Where a program with
+    /// counters writes them when it runs is not.
+    #[test]
+    fn pgo_profiles_reach_the_key_by_their_contents() {
+        for name in PGO_ENV {
+            assert!(keys_env(name), "{name}");
+        }
+        assert!(!tracks_env(PGO_GEN_OUT_ENV) && !keys_env(PGO_GEN_OUT_ENV));
+        assert!(!keys_env(PGO_HOST_ENV));
     }
 
     /// `FORGE_LAZY_LIBS` reaches a key as `forge:deferred-native-code`,

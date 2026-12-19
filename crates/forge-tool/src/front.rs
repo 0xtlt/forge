@@ -306,6 +306,8 @@ struct Profile<'a> {
     lto: Option<&'a str>,
     rustflags: Option<Vec<String>>,
     release: bool,
+    /// Is `opt-level` more than 0? `None` when the profile does not set it.
+    optimized: Option<bool>,
     /// Packages given an explicit non-zero `opt-level` in `[profile.<name>.package.<pkg>]`
     /// (typically host proc-macro/build-script dependencies like `syn` or `proc-macro2`
     /// that LLVM links and therefore must keep their native code).
@@ -364,6 +366,7 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
             lto.as_str().or_else(|| lto.as_bool().map(|b| if b { "true" } else { "false" }))
         });
         settings.rustflags = settings.rustflags.or_else(|| profile.get("rustflags").and_then(toml_rustflags));
+        settings.optimized = settings.optimized.or_else(|| profile.get("opt-level").map(|_| profile_opt_level_nonzero(profile)));
         if let Some(pkgs) = profile.get("package").and_then(|p| p.as_table()) {
             for (spec, item) in pkgs.iter() {
                 if item.get("opt-level").is_none() {
@@ -4076,8 +4079,9 @@ fn refused_error(why: &str) -> String {
     format!("forge: error: {why}, and --no-llvm-fallback forbids that (drop the option to allow LLVM)")
 }
 
-/// Ends a `--no-llvm-fallback` build that would give target code to LLVM,
-/// before cargo runs and before anything in the target directory changes.
+/// Ends a build that cannot be what its options ask for (one with
+/// `--no-llvm-fallback` that would give target code to LLVM, say), before
+/// cargo runs and before anything in the target directory changes.
 fn refuse(errors: Vec<String>, link_tools: LinkTools, rustc_version: String) -> CargoRun {
     // Even with --quiet.
     for error in &errors {
@@ -5512,7 +5516,8 @@ fn compilation_config<'a>(
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB",
+              crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV],
             true,
         ),
         ConfigScope::Host => (
@@ -6040,6 +6045,64 @@ fn keep_native_code(cmd: &mut Command) {
     let var = |name: &str| effective_env(cmd, name).and_then(|v| v.into_string().ok());
     if crate::wrapper::defers_native_code(var("FORGE_LTO").as_deref(), var("FORGE_LAZY_LIBS").as_deref()) {
         cmd.env("FORGE_LAZY_LIBS", "0");
+    }
+}
+
+/// The native PGO of a build.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Pgo {
+    /// `FORGE_PGO_GEN`: the program gets counters.
+    counters: bool,
+    /// `FORGE_PGO_USE`: the profile's path, and the id of its contents.
+    profile: Option<(PathBuf, String)>,
+}
+
+impl Pgo {
+    /// What `FORGE_PGO_GEN` and `FORGE_PGO_USE` ask for, or why they cannot
+    /// have it. The plugin refuses the same settings, but crate by crate:
+    /// LLVM would compile each of them, and go on doing so in later builds.
+    fn new(counters: Option<&OsStr>, profile: Option<&OsStr>) -> Result<Pgo, String> {
+        let set = |v: Option<&OsStr>| v.filter(|v| !v.to_string_lossy().trim().is_empty()).map(Path::new).map(Path::to_owned);
+        let (counters, profile) = (set(counters), set(profile));
+        if counters.is_some() && profile.is_some() {
+            return Err("FORGE_PGO_GEN and FORGE_PGO_USE cannot be set at the same time".into());
+        }
+        if let Some(dir) = &counters
+            && (dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("fprof")) || (dir.exists() && !dir.is_dir()))
+        {
+            return Err(format!("FORGE_PGO_GEN takes a directory, not a file (`{}`)", dir.display()));
+        }
+        let profile = match profile {
+            Some(path) => {
+                let contents = forge::ir::pgo::PgoProfile::load(&path).map_err(|why| format!("FORGE_PGO_USE: {why}"))?;
+                Some((std::path::absolute(&path).unwrap_or(path), crate::hash::hex(&contents.content_hash())))
+            }
+            None => None,
+        };
+        Ok(Pgo { counters: counters.is_some(), profile })
+    }
+
+    /// Tells the wrapper. `has_target`: cargo is given a `--target`.
+    /// `optimized`: the `opt-level` of the profile is not 0.
+    fn set_env(&self, cmd: &mut Command, subcommand: Option<&str>, has_target: bool, optimized: bool) {
+        use crate::wrapper::{PGO_GEN_OUT_ENV, PGO_HOST_ENV, PGO_HOST_NO_OPT, PGO_HOST_NO_TARGET, PGO_NOWHERE, PGO_USE_ENV, PGO_USE_ID_ENV};
+        if let Some((path, id)) = &self.profile {
+            // rustc does not run in this directory for every crate.
+            cmd.env(PGO_USE_ENV, path).env(PGO_USE_ID_ENV, id);
+        }
+        if self.counters || self.profile.is_some() {
+            if has_target {
+                cmd.env(PGO_HOST_ENV, PGO_HOST_NO_TARGET);
+            } else if optimized {
+                cmd.env(PGO_HOST_ENV, PGO_HOST_NO_OPT);
+            }
+        }
+        // Cargo runs the build scripts, and one can link a library that has
+        // counters as the program links it too. These commands never run
+        // the program: no profile is worth writing.
+        if self.counters && matches!(subcommand, Some("build" | "b" | "rustc" | "install" | "check" | "c" | "clippy" | "doc" | "d")) {
+            cmd.env(PGO_GEN_OUT_ENV, PGO_NOWHERE);
+        }
     }
 }
 
@@ -8101,6 +8164,7 @@ fn run_cargo_traced(
     }
     // The wrapper sets the plugin's LLVM switch for one rustc only.
     cmd.env_remove(crate::wrapper::LLVM_CODEGEN_ENV);
+    cmd.env_remove(crate::wrapper::PGO_USE_ID_ENV).env_remove(crate::wrapper::PGO_HOST_ENV);
     if strict {
         cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
     }
@@ -8123,6 +8187,10 @@ fn run_cargo_traced(
     match backend_choice {
         Ok((plugin, targets)) => {
             backend_targets = Some(targets.clone());
+            let pgo = match Pgo::new(std::env::var_os(crate::wrapper::PGO_GEN_ENV).as_deref(), std::env::var_os(crate::wrapper::PGO_USE_ENV).as_deref()) {
+                Ok(pgo) => pgo,
+                Err(why) => return refuse(vec![format!("forge: error: {why}")], link_tools, tc.version),
+            };
             // A check takes this path for its host code only: what is said
             // or done about target code is for the commands that have some.
             let generates_code = kind != Kind::Check;
@@ -8348,6 +8416,10 @@ fn run_cargo_traced(
                     Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
             }
+            let opt_level = std::env::var(format!("{prefix}_OPT_LEVEL")).ok();
+            let optimized = opt_level.map(|v| v != "0").or(profile.optimized).unwrap_or(profile.release);
+            let has_target = !targets.is_empty() || cargo_args.iter().any(|a| a.starts_with("--target="));
+            pgo.set_env(&mut cmd, parsed.subcommand.as_deref(), has_target, optimized);
         }
         Err(llvm) => {
             if strict && let Some(error) = whole_build_refusal(&llvm) {
@@ -11273,6 +11345,8 @@ mod tests {
             ("__FORGE_NO_LLVM_FALLBACK", "1"),
             ("FORGE_OPT", "0"),
             ("FORGE_LTO", "0"),
+            ("FORGE_PGO_GEN", "/prof"),
+            ("__FORGE_PGO_USE_ID", "0123456789abcdef"),
         ] {
             assert_ne!(key(&base), key(&[base[0], base[1], extra]), "{extra:?}");
         }
@@ -11280,7 +11354,7 @@ mod tests {
         for extra in [
             ("FORGE_HOME", "/elsewhere"), ("FORGE_STORE", "/store"),
             ("FORGE_VERBOSE", "1"), ("FORGE_NATIVE_CACHE", "0"), ("FORGE_HOST_MACROS", "1"), ("FORGE_NO_LLD", "1"), ("FORGE_HOST_LINKER", "keep"),
-            ("FORGE_NO_LLVM_FALLBACK", "1"),
+            ("FORGE_NO_LLVM_FALLBACK", "1"), ("FORGE_PGO_GEN_OUT", "/prof"),
             // A build unplugged half way goes on where it was.
             ("__FORGE_THREADS", "4"), ("__FORGE_LLVM_THREADS", "4"), ("__FORGE_ADAPTIVE_THREADS", "1"), ("__FORGE_SYSROOT", "/sysroot"),
             ("__FORGE_FRESH_PROFILE", "1"),
@@ -13215,6 +13289,40 @@ mod tests {
 
         let all_reset = profile_settings(Some(&manifest), "all_reset");
         assert!(!all_reset.eager_all);
+    }
+
+    #[test]
+    fn profile_settings_know_whether_the_profile_is_optimized() {
+        let manifest = toml_edit::Document::parse(
+            "[profile.release]\npanic = \"abort\"\n[profile.fast]\ninherits = \"dev\"\nopt-level = \"s\"\n[profile.slow]\ninherits = \"fast\"\nopt-level = 0\n[profile.child]\ninherits = \"fast\"\n",
+        )
+        .unwrap();
+        for (name, optimized) in [("release", None), ("dev", None), ("fast", Some(true)), ("slow", Some(false)), ("child", Some(true))] {
+            assert_eq!(profile_settings(Some(&manifest), name).optimized, optimized, "{name}");
+        }
+    }
+
+    #[test]
+    fn pgo_tells_the_wrapper_about_host_code() {
+        use crate::wrapper::{PGO_GEN_OUT_ENV, PGO_HOST_ENV};
+        let env = |counters: Option<&str>, subcommand: &str, has_target: bool, optimized: bool| {
+            let pgo = Pgo::new(counters.map(OsStr::new), None).unwrap();
+            let mut cmd = Command::new("cargo");
+            pgo.set_env(&mut cmd, Some(subcommand), has_target, optimized);
+            let var = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v?.to_str().map(str::to_owned));
+            (var(PGO_HOST_ENV), var(PGO_GEN_OUT_ENV).is_some())
+        };
+        let host = |value: &str| Some(value.to_string());
+        for off in [None, Some(""), Some(" ")] {
+            assert_eq!(env(off, "build", true, true), (None, false));
+        }
+        assert_eq!(env(Some("/p"), "build", false, true), (host("no-opt"), true));
+        assert_eq!(env(Some("/p"), "build", true, true), (host("no-target"), true));
+        assert_eq!(env(Some("/p"), "build", false, false), (None, true));
+        // Cargo runs the program: it writes its profile.
+        for subcommand in ["run", "r", "test", "t", "bench"] {
+            assert_eq!(env(Some("/p"), subcommand, false, true), (host("no-opt"), false), "{subcommand}");
+        }
     }
 
     #[test]
