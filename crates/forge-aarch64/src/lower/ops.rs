@@ -733,6 +733,23 @@ impl<'a> Lower<'a> {
                     }
                     let rn = self.reg(src);
                     self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: lsb, imms: lsb });
+                } else if let Some((rm, shift, amt)) = self.shifted_operand(arg, inst, ty) {
+                    self.emit(MInst::AluRRRShift { op: AluOp::Sub, sz, rd, rn: zr(), rm, shift, amt });
+                } else if let Some(d) = self.fusable(arg, inst)
+                    && let InstData::Binary { op: BinaryOp::Imul, args: [a, b] } = *f.inst(d)
+                    && self.iconst(a).is_none() && self.iconst(b).is_none()
+                    && self.mul_plus_one_operands(d, a, b).is_none()
+                {
+                    // Negate a variable product directly (MNEG is MSUB with
+                    // the zero accumulator). Leave products with constants
+                    // or an existing one-instruction MADD to multiply lowering.
+                    self.fuse(d);
+                    if sz == Size::X && self.lower_mul_wide32(d, rd, a, b, true) {
+                        return Ok(());
+                    }
+                    let rn = self.reg(a);
+                    let rm = self.reg(b);
+                    self.emit(MInst::AluRRRR { op: Alu3Op::Msub, sz, rd, rn, rm, ra: zr() });
                 } else {
                     let rn = self.reg(arg);
                     self.emit(MInst::AluRRR { op: AluOp::Sub, sz, rd, rn: zr(), rm: rn });
@@ -973,7 +990,7 @@ impl<'a> Lower<'a> {
                 if self.lower_mul_const(rd, a, b, sz, bits) {
                     return Ok(());
                 }
-                if sz == Size::X && self.lower_mul_wide32(inst, rd, a, b) {
+                if sz == Size::X && self.lower_mul_wide32(inst, rd, a, b, false) {
                     return Ok(());
                 }
                 if self.lower_mul_plus_one(inst, rd, a, b, sz) {
@@ -1252,8 +1269,14 @@ impl<'a> Lower<'a> {
 
     /// Lowers widening `u32 * u32 -> u64` (`umull`) and `i32 * i32 -> i64` (`smull`),
     /// fusing `uext`/`sext` from `i32`, `band(_, 0xffff_ffff)`, or a 32-bit constant
-    /// paired with a fused extension.
-    fn lower_mul_wide32(&mut self, inst: Inst, rd: Reg, a: Value, b: Value) -> bool {
+    /// paired with a fused extension. `negate` selects the subtract-long form.
+    fn lower_mul_wide32(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, negate: bool) -> bool {
+        let opcode = |signed| match (signed, negate) {
+            (false, false) => Alu3Op::Umaddl,
+            (true, false) => Alu3Op::Smaddl,
+            (false, true) => Alu3Op::Umsubl,
+            (true, true) => Alu3Op::Smsubl,
+        };
         #[derive(Copy, Clone)]
         enum WideArg {
             FusedExt(Inst, Value),
@@ -1280,7 +1303,7 @@ impl<'a> Lower<'a> {
             self.fuse(da);
             self.c.uses[ar.index()] = 0;
             let r = self.reg(arg);
-            let mop = if op == UnaryOp::Sext { Alu3Op::Smaddl } else { Alu3Op::Umaddl };
+            let mop = opcode(op == UnaryOp::Sext);
             self.emit(MInst::AluRRRR { op: mop, sz: Size::X, rd, rn: r, rm: r, ra: zr() });
             return true;
         }
@@ -1350,7 +1373,7 @@ impl<'a> Lower<'a> {
                 };
                 let rn = materialize(wa);
                 let rm = materialize(wb);
-                let mop = if signed { Alu3Op::Smaddl } else { Alu3Op::Umaddl };
+                let mop = opcode(signed);
                 self.emit(MInst::AluRRRR { op: mop, sz: Size::X, rd, rn, rm, ra: zr() });
                 return true;
             }
@@ -1878,9 +1901,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// `x * (y + 1)` is `x * y + x`: one `madd`, not `add; mul` (the
-    /// triangular numbers `s * (s + 1) / 2`).
-    fn lower_mul_plus_one(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, sz: Size) -> bool {
+    fn mul_plus_one_operands(&self, inst: Inst, a: Value, b: Value) -> Option<(Inst, Value, Value, Value)> {
         for (x, t) in [(a, b), (b, a)] {
             let Some(d) = self.fusable(t, inst) else { continue };
             let InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } = *self.f.inst(d) else { continue };
@@ -1891,14 +1912,21 @@ impl<'a> Lower<'a> {
             } else {
                 continue;
             };
-            self.fuse(d);
-            self.consume(one);
-            let rn = self.reg(x);
-            let rm = self.reg(y);
-            self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: rn });
-            return true;
+            return Some((d, x, y, one));
         }
-        false
+        None
+    }
+
+    /// `x * (y + 1)` is `x * y + x`: one `madd`, not `add; mul` (the
+    /// triangular numbers `s * (s + 1) / 2`).
+    fn lower_mul_plus_one(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, sz: Size) -> bool {
+        let Some((d, x, y, one)) = self.mul_plus_one_operands(inst, a, b) else { return false };
+        self.fuse(d);
+        self.consume(one);
+        let rn = self.reg(x);
+        let rm = self.reg(y);
+        self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: rn });
+        true
     }
 
     /// `((uext(icmp/fcmp) << k) | 1)` or `((uext(icmp/fcmp) << k) + 1)`:
