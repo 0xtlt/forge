@@ -2055,6 +2055,146 @@ fn merge_keeps_one_symbol_for_a_mangled_local_instance() {
     assert_eq!(m.decls.home[id.index()], crate::HOME_SHARED);
 }
 
+/// Merges declarations of `@f` (each a linkage and its attributes, with a
+/// body when the linkage ends in `body`) of modules where calls unwind, and
+/// returns whether calls of `@f` still may.
+fn merged_f_may_unwind(copies: &[&str]) -> bool {
+    use crate::parse::parse_module;
+    let mods = copies
+        .iter()
+        .map(|copy| {
+            let src = match copy.split_once(" body") {
+                Some((linkage, attrs)) => format!("unwind\nfunc @f() {linkage}{attrs} {{\nblock0:\n  return\n}}\n"),
+                None => format!("unwind\ndecl @f() {copy}\n"),
+            };
+            parse_module(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+        })
+        .collect();
+    let m = crate::try_merge_modules(mods).unwrap();
+    crate::verify::verify_module(&m).unwrap();
+    m.decls.may_unwind(m.decls.func_by_name("f").unwrap())
+}
+
+/// An `extern "C"` declaration (`nounwind`) in one crate promises nothing
+/// about the calls of a crate that declares the same symbol
+/// `extern "C-unwind"`: those may unwind, into landing pads that run
+/// destructors or catch the panic.
+#[test]
+fn merge_keeps_an_import_that_may_unwind() {
+    for (copies, may_unwind) in [
+        (&["import nounwind", "import"][..], true),
+        (&["import", "import nounwind"], true),
+        (&["import nounwind", "import nounwind"], false),
+        (&["import", "import"], true),
+        // A third crate does not bring the promise back.
+        (&["import nounwind", "import", "import nounwind"], true),
+        // A weak reference is a declaration like any other, whichever
+        // linkage the merged symbol takes.
+        (&["weak_import", "import nounwind"], true),
+        (&["import nounwind", "weak_import"], true),
+        (&["weak_import nounwind", "import nounwind"], false),
+    ] {
+        assert_eq!(merged_f_may_unwind(copies), may_unwind, "{copies:?}");
+    }
+}
+
+/// A strong definition knows its body: what it says stands, whatever the
+/// other modules declare and in either order. Without one, a weak definition
+/// included (the linker may prefer another), every copy has to agree.
+#[test]
+fn merge_takes_nounwind_from_a_strong_definition_only() {
+    let check = |a: &str, b: &str, may_unwind: bool| {
+        assert_eq!(merged_f_may_unwind(&[a, b]), may_unwind, "{a} then {b}");
+        assert_eq!(merged_f_may_unwind(&[b, a]), may_unwind, "{b} then {a}");
+    };
+    for strong in ["export body", "hidden body"] {
+        let quiet = format!("{strong} nounwind");
+        for other in ["import", "import nounwind", "weak_import", "weak body", "weak body nounwind"] {
+            check(strong, other, true);
+            check(&quiet, other, false);
+        }
+    }
+    for other in ["import", "weak", "weak body"] {
+        check("weak body nounwind", other, true);
+        check("weak body nounwind", &format!("{other} nounwind"), false);
+        check("weak body", &format!("{other} nounwind"), true);
+    }
+    // A strong declaration without a body leaves the weak one in place.
+    check("export nounwind", "weak body", true);
+    check("export", "weak body nounwind", true);
+    check("export nounwind", "weak body nounwind", false);
+    // The strong definition decides, also last of three.
+    assert!(!merged_f_may_unwind(&["import", "weak body", "export body nounwind"]));
+    assert!(merged_f_may_unwind(&["import nounwind", "weak body nounwind", "export body"]));
+}
+
+/// `noreturn` is merged the same way: a crate may declare `-> !` a function
+/// it only calls where that function exits, while the calls of another crate
+/// return and what they wrote is read.
+#[test]
+fn merge_keeps_a_declaration_that_may_return() {
+    use crate::parse::parse_module;
+    let body = "{\nblock0:\n  return\n}";
+    let check = |a: &str, b: &str, noreturn: bool| {
+        for (first, second) in [(a, b), (b, a)] {
+            let part = |copy: &str| {
+                let src = match copy.split_once(" body") {
+                    Some((linkage, attrs)) => format!("func @f() {linkage}{attrs} {body}\n"),
+                    None => format!("decl @f() {copy}\n"),
+                };
+                parse_module(&src).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+            };
+            let m = crate::try_merge_modules(vec![part(first), part(second)]).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            assert_eq!(m.decls.func(id).noreturn, noreturn, "{first} then {second}");
+        }
+    };
+    check("import noreturn", "import", false);
+    check("import noreturn", "import noreturn", true);
+    check("import noreturn", "export body", false);
+    check("import", "export body noreturn", true);
+    check("import noreturn", "weak body", false);
+    check("import", "weak body noreturn", false);
+    check("weak body noreturn", "weak body", false);
+    check("weak body", "hidden body noreturn", true);
+}
+
+/// The body of a mangled local instance decides for its declarations.
+#[test]
+fn merge_takes_nounwind_from_the_body_of_a_local_instance() {
+    use crate::parse::parse_module;
+    let body = |attr: &str| parse_module(&format!("unwind\nfunc @_Rfoo() local{attr} {{\nblock0:\n  return\n}}\n")).unwrap();
+    let decl = |attr: &str| parse_module(&format!("unwind\ndecl @_Rfoo() local{attr}\n")).unwrap();
+    for (of_body, of_decl, nounwind) in [("", " nounwind", false), (" nounwind", "", true)] {
+        for mods in [vec![body(of_body), decl(of_decl)], vec![decl(of_decl), body(of_body)]] {
+            let m = crate::try_merge_modules(mods).unwrap();
+            let id = m.decls.func_by_name("_Rfoo").unwrap();
+            assert_eq!(m.decls.func(id).nounwind, nounwind, "body{of_body}, declaration{of_decl}");
+        }
+    }
+}
+
+/// Modules where calls do not unwind (`panic=abort`) leave `nounwind` unset
+/// on most declarations: that is no claim that calls may unwind, and must
+/// not take the attribute from a module that does set it.
+#[test]
+fn merge_ignores_unset_nounwind_where_calls_do_not_unwind() {
+    use crate::parse::parse_module;
+    let import = |header: &str, attr: &str| parse_module(&format!("{header}decl @logf(f32) -> f32 import{attr}\n")).unwrap();
+    for (first, second, nounwind) in [
+        (("", ""), ("", " nounwind"), true),
+        (("", " nounwind"), ("", ""), true),
+        (("", ""), ("unwind\n", " nounwind"), true),
+        (("unwind\n", " nounwind"), ("", ""), true),
+        (("unwind\n", ""), ("", " nounwind"), false),
+        (("", " nounwind"), ("unwind\n", ""), false),
+    ] {
+        let m = crate::try_merge_modules(vec![import(first.0, first.1), import(second.0, second.1)]).unwrap();
+        let id = m.decls.func_by_name("logf").unwrap();
+        assert_eq!(m.decls.func(id).nounwind, nounwind, "{first:?} then {second:?}");
+    }
+}
+
 #[test]
 fn lifetime_markers_roundtrip_through_text_and_binary() {
     let src = "\nfunc @scoped(i64) -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  lifetime_start ss0\n  store v0, v1\n  v2 = load.i64 v1\n  lifetime_end ss0\n  lifetime_start ss1\n  lifetime_end ss1\n  return v2\n}\n";

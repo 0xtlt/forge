@@ -190,6 +190,11 @@ impl Linkage {
     pub fn is_definition(self) -> bool {
         !matches!(self, Self::Import | Self::WeakImport)
     }
+    /// A definition the linker never replaces with another one, so what it
+    /// says about its body holds for every call of the symbol.
+    pub fn is_strong_definition(self) -> bool {
+        self.is_definition() && self != Self::Weak
+    }
     /// Linker precedence for declarations with the same external name.
     fn supersedes(self, old: Self) -> bool {
         match old {
@@ -1232,6 +1237,32 @@ fn remap_body(
     }
 }
 
+/// Whether the calls of a symbol that two modules declare never unwind.
+/// `kept` is the declaration that stays; each one comes with whether calls
+/// unwind in its module ([`ModuleDecls::unwind`]).
+///
+/// A strong definition knows its body and settles it. Any other declaration
+/// only speaks for the calls of its own module: one crate may call an
+/// `extern "C-unwind"` function that another one declares `extern "C"`, and
+/// the landing pads of the first must stay. One declaration that may unwind
+/// is therefore enough. A weak definition is no better than an import here:
+/// the linker may pick another one that unwinds. A module where calls do not
+/// unwind leaves `nounwind` unset, which says nothing.
+fn merged_nounwind((kept, kept_unwinds): (&FuncDecl, bool), (other, other_unwinds): (&FuncDecl, bool)) -> bool {
+    if kept.linkage.is_strong_definition() {
+        return kept.nounwind;
+    }
+    let may_unwind = (kept_unwinds && !kept.nounwind) || (other_unwinds && !other.nounwind);
+    !may_unwind && (kept.nounwind || other.nounwind)
+}
+
+/// Like [`merged_nounwind`], for `noreturn`: a crate that only calls the
+/// symbol where it diverges may declare it `-> !`, and another one read what
+/// the call wrote. Left unset, it always means that calls may return.
+fn merged_noreturn(kept: &FuncDecl, other: &FuncDecl) -> bool {
+    kept.noreturn && (other.noreturn || kept.linkage.is_strong_definition())
+}
+
 /// Links several modules into one, as the static linker would, so the
 /// optimizer sees every body of a crate at once.
 ///
@@ -1296,7 +1327,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         }
         // This module's file numbers in the result (`u32::MAX`: not seen yet).
         let mut file_map: Vec<u32> = vec![u32::MAX; debug.as_ref().map_or(0, |d| d.files.len())];
-        out.decls.unwind |= decls.unwind;
+        let (out_unwinds, unwinds) = (out.decls.unwind, decls.unwind);
+        out.decls.unwind |= unwinds;
         out.decls.no_trap_after_noreturn |= decls.no_trap_after_noreturn;
         out.decls.unreachable_traps |= decls.unreachable_traps;
         // Function declarations: moved into the result, not copied (a
@@ -1338,8 +1370,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         } else if defined {
                             let ed = &mut out.decls.funcs[e.index()];
                             let mut replacement = d;
-                            replacement.noreturn |= ed.noreturn;
-                            replacement.nounwind |= ed.nounwind;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
@@ -1375,12 +1407,12 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     } else if !d.linkage.is_definition() {
                         // A regular import makes an unresolved reference strong.
                         let ed = &mut out.decls.funcs[e.index()];
+                        ed.noreturn = merged_noreturn(ed, &d);
+                        ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
                         if d.linkage.supersedes(el) {
                             ed.linkage = d.linkage;
                             ed.sig = d.sig;
                         }
-                        ed.noreturn |= d.noreturn;
-                        ed.nounwind |= d.nounwind;
                         ed.cold |= d.cold;
                         ed.drop_glue |= d.drop_glue;
                         ed.align = ed.align.max(d.align);
@@ -1403,8 +1435,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         let ed = &mut out.decls.funcs[e.index()];
                         if !el.is_definition() {
                             let mut replacement = d;
-                            replacement.noreturn |= ed.noreturn;
-                            replacement.nounwind |= ed.nounwind;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
@@ -1415,6 +1447,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             // definition), so only the symbol's linkage changes.
                             // The signature, target features and other attributes
                             // describe the kept body, and the inliner gates on them.
+                            ed.noreturn = merged_noreturn(ed, &d);
+                            ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
                             ed.linkage = d.linkage;
                         } else {
                             if defined
@@ -1438,8 +1472,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         if defined && !edef {
                             let ed = &mut out.decls.funcs[e.index()];
                             let mut replacement = d;
-                            replacement.noreturn |= ed.noreturn;
-                            replacement.nounwind |= ed.nounwind;
+                            replacement.noreturn = merged_noreturn(&replacement, ed);
+                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
                             replacement.cold |= ed.cold;
                             replacement.drop_glue |= ed.drop_glue;
                             replacement.align = replacement.align.max(ed.align);
@@ -1448,8 +1482,13 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             }
                             *ed = replacement;
                             keep[i] = true;
-                        } else if defined && el == d.linkage {
-                            home[e.index()] = HOME_SHARED;
+                        } else {
+                            let ed = &mut out.decls.funcs[e.index()];
+                            ed.noreturn = merged_noreturn(ed, &d);
+                            ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
+                            if defined && el == d.linkage {
+                                home[e.index()] = HOME_SHARED;
+                            }
                         }
                         e
                     }
