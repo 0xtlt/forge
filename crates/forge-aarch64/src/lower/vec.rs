@@ -1267,11 +1267,16 @@ impl<'a> Lower<'a> {
     fn vfcmp_into(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value, rd: Reg) {
         let size = esize(shape);
         let (mut a, mut b, mut cc) = (a, b, cc);
-        if self.vconst_bits(a) == Some(0) && self.vconst_bits(b) != Some(0) {
+        // IEEE comparisons treat +0 and -0 alike. Immediate zero forms
+        // also cover constants mixing the two signs in different lanes.
+        let sign = splat_bits(shape.lane_bits(), 1u64 << (shape.lane_bits() - 1));
+        let a_zero = self.vconst_bits(a).is_some_and(|bits| bits & !sign == 0);
+        let b_zero = self.vconst_bits(b).is_some_and(|bits| bits & !sign == 0);
+        if a_zero && !b_zero {
             std::mem::swap(&mut a, &mut b);
             cc = fcc_swap(cc);
         }
-        if self.vconst_bits(b) == Some(0) && !matches!(cc, FloatCC::Ord | FloatCC::Uno) {
+        if (a_zero || b_zero) && !matches!(cc, FloatCC::Ord | FloatCC::Uno) {
             self.consume(b);
             let rn = self.reg(a);
             let op = match cc {
@@ -1289,6 +1294,35 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VecRR { op, size, rd, rn });
             }
             return;
+        }
+        // Ordered/unordered compares against a constant known not to be
+        // NaN in *any* lane need test only the other operand. This does
+        // not use never_snan: quiet NaNs must still make lanes unordered.
+        if matches!(cc, FloatCC::Ord | FloatCC::Uno) {
+            let (exp, frac) = match shape {
+                VecShape::F32x4 => (0x7f80_0000, 0x007f_ffff),
+                VecShape::F64x2 => (0x7ff0_0000_0000_0000, 0x000f_ffff_ffff_ffff),
+                _ => unreachable!("NEON vector float compare requires f32 or f64 lanes"),
+            };
+            let no_nan = |v| {
+                self.vconst_bits(v).is_some_and(|bits| {
+                    (0..shape.lanes()).all(|i| {
+                        let k = lane_of(bits, shape.lane_bits(), i);
+                        k & exp != exp || k & frac == 0
+                    })
+                })
+            };
+            if no_nan(a) || no_nan(b) {
+                let (x, k) = if no_nan(b) { (a, b) } else { (b, a) };
+                self.consume(k);
+                let rn = self.reg(x);
+                let out = if cc == FloatCC::Ord { rd } else { self.new_vreg(RegClass::Vector) };
+                self.emit(MInst::VecRRR { op: VecOp3::Fcmeq, size, rd: out, rn, rm: rn });
+                if cc == FloatCC::Uno {
+                    self.emit(MInst::VecRR { op: VecOp2::Not, size: 0, rd, rn: out });
+                }
+                return;
+            }
         }
         let same = self.f.resolve(a) == self.f.resolve(b);
         let ra = self.reg(a);
