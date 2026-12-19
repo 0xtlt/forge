@@ -2682,6 +2682,14 @@ impl<'a> LowerCx<'a> {
         // Explicit work stack so deep dominator/branch/merge chains do not
         // overflow the host thread stack (e.g. unrolled debug functions with
         // hundreds or thousands of sequential overflow checks).
+        struct SwitchState {
+            from: Block,
+            arg: Value,
+            ty: Type,
+            default_label: usize,
+            cases: SwitchCases,
+        }
+
         enum TreeWork {
             EmitTree(Block),
             EmitNode(Block),
@@ -2697,35 +2705,27 @@ impl<'a> LowerCx<'a> {
                 else_dest: BlockCall,
             },
             SwitchBsearch {
-                from: Block,
-                arg: Value,
-                ty: Type,
-                table_idx: usize,
-                start: usize,
-                end: usize,
-                default_label: usize,
+                table_idx: u32,
+                start: u32,
+                end: u32,
             },
             SwitchLinearCase {
-                from: Block,
-                arg: Value,
-                ty: Type,
-                table_idx: usize,
-                idx: usize,
+                table_idx: u32,
+                idx: u32,
             },
             SwitchPivotIf {
-                arg: Value,
-                ty: Type,
-                pivot: u64,
+                table_idx: u32,
+                idx: u32,
             },
             SwitchBrDefault {
-                default_label: usize,
+                table_idx: u32,
             },
             EmitEnd,
             EmitElse,
         }
 
         let mut work = vec![TreeWork::EmitTree(root)];
-        let mut switch_tables: Vec<SwitchCases> = Vec::new();
+        let mut switch_tables: Vec<SwitchState> = Vec::new();
 
         while let Some(item) = work.pop() {
             match item {
@@ -2897,19 +2897,21 @@ impl<'a> LowerCx<'a> {
                                 // Sparse switch: balanced binary search tree (or linear for <= 4 cases).
                                 let default_label = self.labels.len();
                                 self.emit_block(Label::Anon);
-                                let table_idx = switch_tables.len();
-                                let len = sorted.len();
-                                switch_tables.push(sorted);
-                                work.push(TreeWork::EmitBranch { from: b, bc: default });
-                                work.push(TreeWork::EmitEnd);
-                                work.push(TreeWork::SwitchBsearch {
+                                let table_idx = switch_tables.len() as u32;
+                                let len = sorted.len() as u32;
+                                switch_tables.push(SwitchState {
                                     from: b,
                                     arg,
                                     ty,
+                                    default_label,
+                                    cases: sorted,
+                                });
+                                work.push(TreeWork::EmitBranch { from: b, bc: default });
+                                work.push(TreeWork::EmitEnd);
+                                work.push(TreeWork::SwitchBsearch {
                                     table_idx,
                                     start: 0,
                                     end: len,
-                                    default_label,
                                 });
                             }
                         }
@@ -2943,29 +2945,33 @@ impl<'a> LowerCx<'a> {
                         work.push(TreeWork::EmitBranch { from, bc: else_dest });
                     }
                 }
-                TreeWork::SwitchBsearch { from, arg, ty, table_idx, start, end, default_label } => {
+                TreeWork::SwitchBsearch { table_idx, start, end } => {
                     if end - start <= 4 {
-                        work.push(TreeWork::SwitchBrDefault { default_label });
+                        work.push(TreeWork::SwitchBrDefault { table_idx });
                         for idx in (start..end).rev() {
-                            work.push(TreeWork::SwitchLinearCase { from, arg, ty, table_idx, idx });
+                            work.push(TreeWork::SwitchLinearCase { table_idx, idx });
                         }
                     } else {
                         let mid = start + (end - start) / 2;
-                        let (pivot, pivot_bc) = switch_tables[table_idx][mid];
+                        let st = &switch_tables[table_idx as usize];
+                        let (pivot, pivot_bc) = st.cases[mid as usize];
+                        let (from, arg, ty) = (st.from, st.arg, st.ty);
                         self.push_ult_const(arg, ty, pivot);
                         self.emit_if();
                         work.push(TreeWork::EmitEnd);
                         work.push(TreeWork::EmitEnd);
-                        work.push(TreeWork::SwitchBsearch { from, arg, ty, table_idx, start: mid + 1, end, default_label });
+                        work.push(TreeWork::SwitchBsearch { table_idx, start: mid + 1, end });
                         work.push(TreeWork::EmitElse);
                         work.push(TreeWork::EmitBranch { from, bc: pivot_bc });
-                        work.push(TreeWork::SwitchPivotIf { arg, ty, pivot });
+                        work.push(TreeWork::SwitchPivotIf { table_idx, idx: mid });
                         work.push(TreeWork::EmitElse);
-                        work.push(TreeWork::SwitchBsearch { from, arg, ty, table_idx, start, end: mid, default_label });
+                        work.push(TreeWork::SwitchBsearch { table_idx, start, end: mid });
                     }
                 }
-                TreeWork::SwitchLinearCase { from, arg, ty, table_idx, idx } => {
-                    let (val, bc) = switch_tables[table_idx][idx];
+                TreeWork::SwitchLinearCase { table_idx, idx } => {
+                    let st = &switch_tables[table_idx as usize];
+                    let (val, bc) = st.cases[idx as usize];
+                    let (from, arg, ty) = (st.from, st.arg, st.ty);
                     self.push_eq_const(arg, ty, val);
                     if let Some(depth) = self.bare_branch(info, from, &bc).and_then(|l| self.find_label_depth(l)) {
                         self.emit_br_if(depth);
@@ -2975,11 +2981,14 @@ impl<'a> LowerCx<'a> {
                         work.push(TreeWork::EmitBranch { from, bc });
                     }
                 }
-                TreeWork::SwitchPivotIf { arg, ty, pivot } => {
-                    self.push_eq_const(arg, ty, pivot);
+                TreeWork::SwitchPivotIf { table_idx, idx } => {
+                    let st = &switch_tables[table_idx as usize];
+                    let pivot = st.cases[idx as usize].0;
+                    self.push_eq_const(st.arg, st.ty, pivot);
                     self.emit_if();
                 }
-                TreeWork::SwitchBrDefault { default_label } => {
+                TreeWork::SwitchBrDefault { table_idx } => {
+                    let default_label = switch_tables[table_idx as usize].default_label;
                     self.emit_br((self.labels.len() - 1 - default_label) as u32);
                 }
                 TreeWork::EmitEnd => self.emit_end(),
