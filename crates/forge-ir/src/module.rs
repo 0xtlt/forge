@@ -788,6 +788,12 @@ pub struct ModuleDecls {
     /// non-NaN.
     #[serde(skip)]
     pub commute_float_nans: bool,
+    /// `fmin` and `fmax` of two zeros of opposite signs may give either one
+    /// (Rust's `f32::min` and `f32::max`). When false (the default), -0 is
+    /// less than +0. Only x86-64 reads it: the instructions of the other
+    /// targets order the zeros.
+    #[serde(skip)]
+    pub unordered_float_zeros: bool,
     /// The personality routine of functions with landing pads
     /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
@@ -1289,6 +1295,8 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     // Conservative AND: only allow commuting NaN payloads when every input
     // module opts in, so a strict module cannot lose NaN operand ordering.
     out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);
+    // The same for the order of zeros in `fmin` and `fmax`.
+    out.decls.unordered_float_zeros = !mods.is_empty() && mods.iter().all(|m| m.decls.unordered_float_zeros);
     if mods.iter().any(|m| {
         m.decls.ptr_32 != out.decls.ptr_32
             || m.bodies.iter().flatten().any(|body| body.ptr_32 != out.decls.ptr_32)

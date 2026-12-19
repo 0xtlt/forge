@@ -161,6 +161,7 @@ impl<'tcx> ModuleCx<'tcx> {
         module.decls.no_trap_after_noreturn = true;
         module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
         module.decls.commute_float_nans = true;
+        module.decls.unordered_float_zeros = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
         if !crate::env_flag("FORGE_NO_DEBUGINFO") {
             let level = match tcx.sess.opts.debuginfo {
                 rustc_session::config::DebugInfo::None => None,

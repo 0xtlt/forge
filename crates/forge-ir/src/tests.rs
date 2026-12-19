@@ -717,6 +717,9 @@ fn legacy_binary_sidecar_rejects_metadata_it_cannot_carry() {
     m.decls.commute_float_nans = true;
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("commute_float_nans"));
     let mut m = parse_module(source).unwrap();
+    m.decls.unordered_float_zeros = true;
+    assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("unordered_float_zeros"));
+    let mut m = parse_module(source).unwrap();
     m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
     assert!(crate::sidecar::encode_binary_module(&m).unwrap_err().to_string().contains("wasm_simd"));
     for (feature, name, _) in crate::WasmFeatures::ALL {
@@ -953,6 +956,32 @@ fn commute_float_nans_roundtrips_through_text_wire_merge_and_cache() {
     // Body cache digest distinguishes strict vs RFC 3514 NaN commutativity.
     let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
     assert_ne!(digest(&m), digest(&strict));
+}
+
+#[test]
+fn unordered_float_zeros_roundtrips_through_text_wire_merge_and_cache() {
+    assert!(!crate::ModuleDecls::default().unordered_float_zeros);
+    let src = "unordered_float_zeros\nfunc @f(f32, f32) -> f32 export {\nblock0(a: f32, b: f32):\n  c = fmin a, b\n  return c\n}\n";
+    let relaxed = parse_module(src).unwrap();
+    let strict = parse_module(&src.replace("unordered_float_zeros\n", "")).unwrap();
+    for (m, want) in [(&relaxed, true), (&strict, false)] {
+        assert_eq!(m.decls.unordered_float_zeros, want);
+        assert!(!m.decls.commute_float_nans);
+        assert_eq!(parse_module(&module_to_string(m)).unwrap().decls.unordered_float_zeros, want);
+        let payload = crate::sidecar::encode_wire_module(m).unwrap();
+        let decoded = crate::sidecar::decode_wire_module(&payload).unwrap();
+        assert_eq!(decoded.decls.unordered_float_zeros, want);
+        assert!(!decoded.decls.commute_float_nans);
+    }
+
+    // A merge keeps the order unless every module gives it up.
+    let g = parse_module(&src.replace("@f", "@g")).unwrap();
+    assert!(crate::try_merge_modules(vec![relaxed.clone(), g.clone()]).unwrap().decls.unordered_float_zeros);
+    assert!(!crate::try_merge_modules(vec![strict.clone(), g.clone()]).unwrap().decls.unordered_float_zeros);
+    assert!(!crate::try_merge_modules(vec![g, strict.clone()]).unwrap().decls.unordered_float_zeros);
+
+    let digest = |m: &crate::Module| crate::body_cache::module_digest(m, "k").unwrap();
+    assert_ne!(digest(&relaxed), digest(&strict));
 }
 
 #[test]

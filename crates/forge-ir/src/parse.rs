@@ -626,6 +626,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
                 "commute_float_nans" => m.decls.commute_float_nans = true,
+                "unordered_float_zeros" => m.decls.unordered_float_zeros = true,
                 "home" => {
                     while !p.at_eol() {
                         m.decls.home.push(p.integer("home module")?);

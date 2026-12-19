@@ -1925,6 +1925,76 @@ block0(bits: i64, _unused: i64):
     );
 }
 
+/// With `unordered_float_zeros`, `fmin`/`fmax` of two unknown values are one
+/// `minss`/`maxss`, and so they are without a NaN check when one operand is
+/// known not to be a NaN. A form that keeps the order of zeros is still taken
+/// where one exists. The result plus +0 reads either zero as +0.
+#[test]
+fn unordered_float_zeros_take_one_min_or_max() {
+    let vals = [0.0f32, -0.0, 1.5, -2.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let mut funcs = Vec::new();
+    for features in ["", " target_features \"avx2\""] {
+        for op in ["fmin", "fmax"] {
+            let ir = |header: &str, y: &str| {
+                format!(
+                    "{header}func @f(i64, i64) -> i64 export{features} {{
+block0(p: i64, q: i64):
+  xi = trunc.i32 p
+  x = bitcast.f32 xi
+  yi = trunc.i32 q
+  y = {y}
+  m = {op} x, y
+  z = fconst.f32 0x0
+  s = fadd m, z
+  i = bitcast.i32 s
+  r = uext.i64 i
+  return r
+}}"
+                )
+            };
+            let apply = |x: f32, y: f32| if op == "fmin" { x.min(y) } else { x.max(y) };
+            let mins_and_tests = |f: &CompiledFunction| {
+                // `ucomiss` and `minss`/`maxss`, as SSE and as VEX.
+                let opcode = if op == "fmin" { 0x5d } else { 0x5f };
+                let tests = f.code.windows(2).filter(|w| matches!(w[0], 0x0f | 0xf8 | 0x78) && w[1] == 0x2e).count();
+                (f.code.iter().filter(|&&b| b == opcode).count(), tests)
+            };
+            let strict = compile(&ir("", "bitcast.f32 yi"));
+            let relaxed = compile(&ir("unordered_float_zeros\n", "bitcast.f32 yi"));
+            assert_eq!(mins_and_tests(&strict).0, 2, "{op}{features}: {:02x?}", strict.code);
+            assert_eq!(mins_and_tests(&relaxed).0, 1, "{op}{features}: {:02x?}", relaxed.code);
+            let pairs = || vals.iter().flat_map(|&x| vals.iter().map(move |&y| (x, y))).filter(|(x, y)| !(x.is_nan() && y.is_nan()));
+            let want = |(x, y): (f32, f32)| (x.to_bits() as u64, y.to_bits() as u64, (apply(x, y) + 0.0).to_bits() as u64);
+            for f in [strict, relaxed] {
+                funcs.push((f, pairs().map(want).collect::<Vec<_>>()));
+            }
+
+            // `y` is an integer as a float: never a NaN, and +0 or not zero.
+            let number = compile(&ir("unordered_float_zeros\n", "stof.f32 yi"));
+            assert_eq!(mins_and_tests(&number), (1, 0), "{op}{features}: {:02x?}", number.code);
+            let cases = vals.iter().flat_map(|&x| [0i32, 3, -3].map(|y| (x.to_bits() as u64, y as u32 as u64, (apply(x, y as f32) + 0.0).to_bits() as u64)));
+            funcs.push((number, cases.collect()));
+        }
+    }
+    // Neither operand is a NaN, and `maxss n, z` alone gives +0 for -0 and +0.
+    let exact = compile(
+        "unordered_float_zeros
+func @f(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  x = stof.f32 p
+  n = fneg.f32 x
+  z = fconst.f32 0x0
+  m = fmax z, n
+  i = bitcast.i32 m
+  r = uext.i64 i
+  return r
+}",
+    );
+    funcs.push((exact, vec![(0, 0, 0), (2, 0, 0), (-2i64 as u64, 0, 2.0f32.to_bits() as u64)]));
+    let runs: Vec<_> = funcs.iter().map(|(f, values)| (f, Run::Values(values.clone()))).collect();
+    run("unordered_float_zeros", &runs);
+}
+
 #[test]
 fn value_switch_join_param_fprop() {
     let value_switch_ir = |trap_default: bool, ybits: u64| {

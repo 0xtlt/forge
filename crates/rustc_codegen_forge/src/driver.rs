@@ -878,6 +878,7 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
             u8::from(d.unreachable_traps),
             u8::from(d.no_trap_after_noreturn),
             u8::from(d.commute_float_nans),
+            u8::from(d.unordered_float_zeros),
             u8::from(d.ptr_32),
             u8::from(d.msvc_eh),
             d.wasm_features.bits(),

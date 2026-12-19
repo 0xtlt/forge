@@ -6441,6 +6441,32 @@ impl Emitter<'_> {
         }
     }
 
+    /// `d` = the min or max of `a` and `b`, neither a NaN. Of two equal
+    /// operands the instruction gives the second, so -0 < +0 takes it both
+    /// ways round.
+    fn fminmax_ordered(&mut self, max: bool, any_zero: bool, sz: FSz, d: u8, a: u8, b: u8) {
+        let op = match (sz, max) {
+            (FSz::H, _) => unreachable!("f16 minmax is promoted to f32"),
+            (FSz::S, false) => sse::MINSS,
+            (FSz::S, true) => sse::MAXSS,
+            (FSz::D, false) => sse::MINSD,
+            (FSz::D, true) => sse::MAXSD,
+        };
+        if any_zero && self.frame.avx {
+            self.sse3(op, d, a, b);
+            return;
+        }
+        if !any_zero {
+            self.movaps(self.frame.xscratch, b);
+            self.sse(op, self.frame.xscratch, a);
+        }
+        self.movaps(d, a);
+        self.sse(op, d, b);
+        if !any_zero {
+            self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+        }
+    }
+
     fn emit_fminmax_stubs(&mut self, dbg: bool) {
         if self.fminmax_stubs.is_empty() {
             return;
@@ -7455,15 +7481,13 @@ impl Emitter<'_> {
                 self.sse(sse::ANDNPS, self.frame.xscratch, n);
                 self.sse(sse::ORPS, d, self.frame.xscratch);
             }
-            MInst::FMinMax { max, sz, rd, rn, rm } => {
+            MInst::FMinMax { max, any_zero, sz, rd, rn, rm } => {
                 self.xscratch_mask = None;
                 let (d, a, b) = (h(rd), h(rn), h(rm));
-                let (cmp, op, sub) = match (sz, max) {
-                    (FSz::H, _) => unreachable!("f16 minmax is promoted to f32"),
-                    (FSz::S, false) => (sse::UCOMISS, sse::MINSS, sse::SUBSS),
-                    (FSz::S, true) => (sse::UCOMISS, sse::MAXSS, sse::SUBSS),
-                    (FSz::D, false) => (sse::UCOMISD, sse::MINSD, sse::SUBSD),
-                    (FSz::D, true) => (sse::UCOMISD, sse::MAXSD, sse::SUBSD),
+                let (cmp, sub) = match sz {
+                    FSz::H => unreachable!("f16 minmax is promoted to f32"),
+                    FSz::S => (sse::UCOMISS, sse::SUBSS),
+                    FSz::D => (sse::UCOMISD, sse::SUBSD),
                 };
                 self.sse(cmp, a, b);
                 if !self.cold && self.allow_cold_stubs && !self.in_pre_prologue {
@@ -7477,20 +7501,12 @@ impl Emitter<'_> {
                         self.b(0x80 + Cc::P.enc());
                         self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
                     }
-                    self.movaps(self.frame.xscratch, b);
-                    self.sse(op, self.frame.xscratch, a);
-                    self.movaps(d, a);
-                    self.sse(op, d, b);
-                    self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+                    self.fminmax_ordered(max, any_zero, sz, d, a, b);
                     let resume_off = self.pos();
                     self.fminmax_stubs.push(FMinMaxStub { sz, d, a, b, jp_fixup, resume_off, loc: self.cur_row });
                 } else {
                     let nan = self.jcc8(Cc::P);
-                    self.movaps(self.frame.xscratch, b);
-                    self.sse(op, self.frame.xscratch, a);
-                    self.movaps(d, a);
-                    self.sse(op, d, b);
-                    self.sse(if max { sse::ANDPS } else { sse::ORPS }, d, self.frame.xscratch);
+                    self.fminmax_ordered(max, any_zero, sz, d, a, b);
                     let done = self.jmp8();
                     // A NaN operand: the other one; of two NaNs the first,
                     // quieted, as the vector form and the reference do
