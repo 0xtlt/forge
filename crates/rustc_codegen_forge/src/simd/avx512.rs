@@ -26,6 +26,7 @@ struct Evex {
     ifma: bool,
     vpclmulqdq: bool,
     vbmi: bool,
+    bf16: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -38,6 +39,7 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         ifma: f && has_x86_feature(fx, "avx512ifma"),
         vpclmulqdq: f && fn_has_vpclmulqdq(fx),
         vbmi: f && has_x86_feature(fx, "avx512vbmi"),
+        bf16: f && has_x86_feature(fx, "avx512bf16"),
     }
 }
 
@@ -50,6 +52,7 @@ impl Evex {
             && (!req.avx512ifma() || self.ifma)
             && (!req.vpclmulqdq() || self.vpclmulqdq)
             && (!req.avx512vbmi() || self.vbmi)
+            && (!req.avx512bf16() || self.bf16)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -160,6 +163,23 @@ pub(super) fn codegen_vpclmulqdq_512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, im
     let Some(name) = evex(fx).pseudo("vpclmulqdq", 512, Some(imm & 0x11)) else { return false };
     let (a, b) = (load_vec(fx, x, 512), load_vec(fx, y, 512));
     let r = fx.lib_call(&name, &[Type::V512; 2], &[Type::V512], &[a, b])[0];
+    write_vec(fx, ret, r);
+    true
+}
+
+/// Unmasked zmm BF16 dot product. Keep the existing model for narrower
+/// forms, and for functions without BF16 or with `FORGE_NO_V512=1`.
+pub(super) fn codegen_dpbf16_native<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let Some(name) = evex(fx).pseudo("vdpbf16ps", 512, None) else { return false };
+    let [acc, a, b] = [0, 1, 2].map(|i| {
+        let v = codegen_operand(fx, &args[i].node);
+        load_v512(fx, v)
+    });
+    let r = fx.lib_call(&name, &[Type::V512; 3], &[Type::V512], &[acc, a, b])[0];
     write_vec(fx, ret, r);
     true
 }

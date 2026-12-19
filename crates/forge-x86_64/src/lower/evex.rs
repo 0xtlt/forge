@@ -180,6 +180,7 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpternlogq" => sel(&VPTERNLOGQ, 64),
             _ => None,
         },
+        K::EvexDot if base == "vdpbf16ps" => sel(&VDPBF16PS, 32),
         K::EvexMadd52 => match base {
             "vpmadd52luq" => sel(&VPMADD52LUQ, 64),
             "vpmadd52huq" => sel(&VPMADD52HUQ, 64),
@@ -346,6 +347,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512ifma() || f.avx512ifma)
             && (!req.vpclmulqdq() || f.vpclmulqdq)
             && (!req.avx512vbmi() || f.avx512vbmi)
+            && (!req.avx512bf16() || f.avx512bf16)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -394,7 +396,7 @@ impl<'a> Lower<'a> {
                 && r2 != self.f.resolve(ins[1])
                 && let Some(mem) = self.mem_operand(ins[2], inst, ty)
             {
-                self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0x96 });
+                self.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: 0x96 });
                 return true;
             }
             let rc = self.reg(ins[2]);
@@ -432,7 +434,7 @@ impl<'a> Lower<'a> {
             {
                 let ra = me.reg(a_val);
                 let rb = me.reg(m_val);
-                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0xb8 });
+                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: 0xb8 });
                 return;
             }
             // Otherwise try folding `m` as the memory operand (`imm = 0xd8`: A=a, B=b, C=m).
@@ -443,7 +445,7 @@ impl<'a> Lower<'a> {
             {
                 let ra = me.reg(a_val);
                 let rb = me.reg(b_val);
-                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, imm: 0xd8 });
+                me.emit(MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll, rd, ra, rb, mem, bcst: false, imm: 0xd8 });
                 return;
             }
             let ra = me.reg(a_val);
@@ -593,7 +595,7 @@ impl<'a> Lower<'a> {
                 K::EvexBinary | K::EvexBinaryImm => params[..] == [vty, vty] && rets[..] == [vty],
                 K::EvexUnaryImm => params[..] == [vty] && rets[..] == [vty],
                 K::EvexInsert => params[..] == [vty, Type::V128] && rets[..] == [vty],
-                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => {
+                K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexDot | K::EvexFma => {
                     params[..] == [vty, vty, vty] && rets[..] == [vty]
                 }
                 K::EvexShiftCount => params[..] == [vty, Type::V128] && rets[..] == [vty],
@@ -670,6 +672,27 @@ impl<'a> Lower<'a> {
                 let rd = self.vreg(self.f.first_result(inst));
                 let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
                 self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
+            }
+            K::EvexDot => {
+                let rd = self.vreg(self.f.first_result(inst));
+                let (ra, rb) = (self.overwritten_reg(args[0]), self.reg(args[1]));
+                // Only the last operand can be read from memory. Do not
+                // swap factors: their order selects the propagated NaN.
+                let src = args[2];
+                if let Some(splat) = self.fusable(src, inst)
+                    && let InstData::Splat { shape: VecShape::I32x16, arg } = *self.f.inst(splat)
+                    && let Some(mem) = self.mem_operand(arg, inst, Type::I32)
+                {
+                    // A dword is exactly one packed BF16 pair. The memory
+                    // broadcast has the same four-byte footprint as the load.
+                    self.fuse(splat);
+                    self.emit(MInst::EvexTernMem { op: s.op, ll, rd, ra, rb, mem, bcst: true, imm });
+                } else if let Some(mem) = self.mem_operand(src, inst, vty) {
+                    self.emit(MInst::EvexTernMem { op: s.op, ll, rd, ra, rb, mem, bcst: false, imm });
+                } else {
+                    let rc = self.reg(src);
+                    self.emit(MInst::EvexTern { op: s.op, ll, rd, ra, rb, rc, imm });
+                }
             }
             K::EvexTernaryImm | K::EvexMadd52 => {
                 // `vpternlog` and `vpmadd52*` read their destination: the
@@ -762,7 +785,7 @@ mod tests {
             K::EvexBinary | K::EvexBinaryImm => (vec![v, v], vec![v]),
             K::EvexUnaryImm => (vec![v], vec![v]),
             K::EvexInsert | K::EvexShiftCount => (vec![v, Type::V128], vec![v]),
-            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => (vec![v, v, v], vec![v]),
+            K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexDot | K::EvexFma => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
             K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => (vec![v, v, m], vec![v]),
@@ -789,6 +812,7 @@ mod tests {
             avx512ifma: req.avx512ifma(),
             vpclmulqdq: req.vpclmulqdq(),
             avx512vbmi: req.avx512vbmi(),
+            avx512bf16: req.avx512bf16(),
         }
     }
 
@@ -878,6 +902,9 @@ mod tests {
             }
             if spec.req.avx512vbmi() {
                 missing.push(crate::X86Features { avx512vbmi: false, ..all });
+            }
+            if spec.req.avx512bf16() {
+                missing.push(crate::X86Features { avx512bf16: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);

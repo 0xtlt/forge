@@ -7295,16 +7295,28 @@ impl Emitter<'_> {
                     me.sse(sse::SHA256RNDS2, dst, m);
                 });
             }
-            MInst::EvexTernMem { op, ll, rd, ra, rb, mem, imm } => {
-                debug_assert!(crate::inst::is_ternlog(op));
+            MInst::EvexTernMem { op, ll, rd, ra, rb, mem, bcst, imm } => {
                 let m = self.amode(mem);
-                let (d, a, b) = (h5(rd), h5(ra), h5(rb));
-                // `rd` holding `rb`: read it from the destination instead.
-                let (a, b, imm) = if d != a && d == b { (b, a, crate::inst::tern_permute(imm, [1, 0, 2])) } else { (a, b, imm) };
-                if d != a {
-                    self.evex_rr(&evex::VMOVDQA64, ll, d, a, a, 0, Mask::NONE);
+                let (d, mut a, mut b) = (h5(rd), h5(ra), h5(rb));
+                let (mut out, mut imm) = (d, imm);
+                if d != a && d == b {
+                    if crate::inst::is_ternlog(op) {
+                        std::mem::swap(&mut a, &mut b);
+                        imm = crate::inst::tern_permute(imm, [1, 0, 2]);
+                    } else {
+                        // A dot product cannot overwrite a factor with the
+                        // accumulator. Preserve source order and use scratch.
+                        self.xscratch_mask = None;
+                        out = self.frame.xscratch;
+                    }
                 }
-                self.evex_enc(op, EvexArgs { ll, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });
+                if out != a {
+                    self.evex_rr(&evex::VMOVDQA64, ll, out, a, a, 0, Mask::NONE);
+                }
+                self.evex_enc(op, EvexArgs { ll, reg: out, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst, imm });
+                if out != d {
+                    self.evex_rr(&evex::VMOVDQA64, ll, d, out, out, 0, Mask::NONE);
+                }
             }
             MInst::VAluMem { op, rd, rn, mem } => {
                 let m = self.amode(mem);
@@ -8755,7 +8767,7 @@ mod tests {
         let x = |n: u8| Reg::preg(crate::regs::xmm(n));
         let mem = AMode::Base { base: Reg::preg(crate::regs::RDI), disp: 64 };
         let m = Mem::base(7, 64);
-        let enc = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, imm: 0xe8 });
+        let enc = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, bcst: false, imm: 0xe8 });
         let bytes = |d: u8, b: u8, imm: u8| {
             let mut code = Vec::new();
             evex::VPTERNLOGQ.encode(&mut code, evex::EvexArgs { ll: VecLen::L512, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });

@@ -138,6 +138,9 @@ pub enum X86IntrinsicKind {
     /// plus the low or high 52 bits of the 104-bit product of the low 52
     /// bits of `b` and `c`.
     EvexMadd52,
+    /// AVX-512 BF16 dot product: `(acc, a, b) -> v512`, accumulating each
+    /// pair of BF16 products into the corresponding FP32 lane.
+    EvexDot,
     /// AVX-512 shift by the count in the low quadword of an `xmm`:
     /// `(v, v128) -> v`.
     EvexShiftCount,
@@ -179,7 +182,7 @@ pub enum X86IntrinsicKind {
 /// enable (`CodegenError::Unsupported`), so an `EVEX` instruction can never
 /// reach a function that may run on a CPU without it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub struct X86Req(u8);
+pub struct X86Req(u16);
 
 impl X86Req {
     /// Nothing beyond the kind's own gate.
@@ -198,6 +201,8 @@ impl X86Req {
     pub const VPCLMULQDQ: Self = Self(1 | 32);
     /// AVX512F and AVX512VBMI: byte permutes and `vpmultishiftqb`.
     pub const VBMI: Self = Self(1 | 64);
+    /// AVX512F and AVX512BF16.
+    pub const BF16: Self = Self(1 | 256);
 
     /// Both sets of features.
     #[must_use]
@@ -243,6 +248,11 @@ impl X86Req {
     /// Whether this needs AVX512VBMI.
     pub const fn avx512vbmi(self) -> bool {
         self.0 & 64 != 0
+    }
+
+    /// Whether this needs AVX512BF16.
+    pub const fn avx512bf16(self) -> bool {
+        self.0 & 256 != 0
     }
 }
 
@@ -826,6 +836,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpmadd52huq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
     evex("vpmadd52huq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
     evex("vpmadd52huq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+    evex("vdpbf16ps_512", X86IntrinsicKind::EvexDot, X86ImmKind::None, X86Req::BF16),
 
     // VPCLMULQDQ `EVEX.512` carry-less multiply of one qword per 128-bit lane: (v512, v512) -> v512.
     evex("vpclmulqdq_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::VPCLMULQDQ),
@@ -1109,6 +1120,7 @@ mod tests {
             X86IntrinsicKind::EvexTernary,
             X86IntrinsicKind::EvexTernaryImm,
             X86IntrinsicKind::EvexMadd52,
+            X86IntrinsicKind::EvexDot,
             X86IntrinsicKind::EvexFma,
             X86IntrinsicKind::EvexShiftCount,
             X86IntrinsicKind::EvexCmpMask,
