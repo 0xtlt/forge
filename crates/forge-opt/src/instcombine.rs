@@ -468,13 +468,13 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     let mut changed = false;
 
     // Single fused scan: count uses AND detect whether `vecload::run`,
-    // `vecload::join_words`, `fold_ord_params`, `simplify_remainder_tests`, or
+    // `vecload::join_bytes`, `fold_ord_params`, `simplify_remainder_tests`, or
     // `memcmp` eq-only analysis could apply. On >95% of calls none of the
     // pre-passes apply, eliminating 3 full-function walks.
     let mut resolved = crate::util::pipe_operands_resolved(f);
     let mut has_v128_cand = false;
     let mut has_bor = false;
-    let mut has_bor64 = false;
+    let mut has_bytes_bor = false;
     let mut has_rem = false;
     let mut has_non_entry_int_param = false;
     let mut has_float_bitcast = false;
@@ -490,7 +490,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                      check_pre: bool,
                      has_v128_cand: &mut bool,
                      has_bor: &mut bool,
-                     has_bor64: &mut bool,
+                     has_bytes_bor: &mut bool,
                      has_rem: &mut bool,
                      has_non_entry_int_param: &mut bool,
                      has_float_bitcast: &mut bool| {
@@ -559,8 +559,8 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                             *has_rem = true;
                         } else if check_pre && op == BinaryOp::Bor {
                             *has_bor = true;
-                            if run_vecload && !*has_bor64 && f.value_type(a) == Type::I64 {
-                                *has_bor64 = true;
+                            if run_vecload && !*has_bytes_bor && matches!(f.value_type(a), Type::I16 | Type::I32 | Type::I64) {
+                                *has_bytes_bor = true;
                             }
                         }
                         bump!(a);
@@ -652,7 +652,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
         true,
         &mut has_v128_cand,
         &mut has_bor,
-        &mut has_bor64,
+        &mut has_bytes_bor,
         &mut has_rem,
         &mut has_non_entry_int_param,
         &mut has_float_bitcast,
@@ -665,7 +665,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
-    if has_bor64 && crate::vecload::join_words(f) {
+    if has_bytes_bor && crate::vecload::join_bytes(f) {
         pre_changed = true;
     }
     if has_float_bitcast && narrow_float_loads(f) {
