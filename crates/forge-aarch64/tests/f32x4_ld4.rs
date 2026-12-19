@@ -2,9 +2,12 @@
 //! LD4.4S only in a size-optimized function, pairwise arithmetic on the
 //! row loads for common consumers, and the generic shuffles for everything
 //! else.
+use std::collections::HashSet;
+
 use forge_aarch64::abi::Platform;
 use forge_aarch64::inst::{LoadOp, MInst, VecOp3};
 use forge_aarch64::lower::{Lower, LowerCtx};
+use forge_codegen::{CodegenContext, OperandKind, Reg, Triple};
 use forge_ir::parse::parse_module;
 
 fn shuffle(lanes: [u8; 4]) -> String {
@@ -71,7 +74,7 @@ fn per_part(body: &'static str) -> impl Fn(usize) -> String {
     }
 }
 
-fn lower_with(src: &str, platform: Platform, fast: bool) -> Vec<MInst> {
+fn lower_ctx(src: &str, platform: Platform, fast: bool) -> LowerCtx {
     let m = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
     forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
     let (_, f) = m.defined_funcs().next().unwrap();
@@ -80,7 +83,11 @@ fn lower_with(src: &str, platform: Platform, fast: bool) -> Vec<MInst> {
     Lower { f, decls: &m.decls, c: &mut c, platform, lse: true, crc: true, dotprod: false, fp16: true, x18: false, cur_block: 0 }
         .run()
         .unwrap();
-    std::mem::take(&mut c.insts)
+    c
+}
+
+fn lower_with(src: &str, platform: Platform, fast: bool) -> Vec<MInst> {
+    std::mem::take(&mut lower_ctx(src, platform, fast).insts)
 }
 
 fn lower(src: &str) -> Vec<MInst> {
@@ -353,4 +360,72 @@ fn four_fields_reject_partial_permuted_volatile_escaping_and_narrow_cones() {
             assert_eq!(count(&insts, VecOp3::Faddp, 2) + count(&insts, VecOp3::Addp, 2), 0, "{src}\n{insts:?}");
         }
     }
+}
+
+/// Virtual registers read without a definition anywhere.
+fn undefined_vregs(c: &LowerCtx) -> Vec<Reg> {
+    let mut defs = HashSet::new();
+    for i in &c.insts {
+        i.visit_operands_ref(&c.call_infos, |r, k| {
+            if k != OperandKind::Use && r.is_virtual() {
+                defs.insert(r);
+            }
+        });
+    }
+    let mut missing = Vec::new();
+    for i in &c.insts {
+        i.visit_operands_ref(&c.call_infos, |r, k| {
+            if k == OperandKind::Use && r.is_virtual() && !defs.contains(&r) {
+                missing.push(r);
+            }
+        });
+    }
+    missing
+}
+
+#[test]
+fn a_plain_field_anchor_is_never_fused_into_its_consumer() {
+    // zip1/zip2.4s of rows (0, 2) and (1, 3), then of those. `z + w` is
+    // the pair, so `x`, the first field shuffle and the plan's anchor,
+    // stays plain. `(x >> 32) * k` would fuse `x` into an `smull` of the
+    // removed `t2`, and the plan would never define `y` or `z + w`.
+    let zip = |hi: bool| shuffle(if hi { [2, 6, 3, 7] } else { [0, 4, 1, 5] });
+    let (lo, hi) = (zip(false), zip(true));
+    let src = format!(
+        "func @f(i64, i64) export {{
+block0(p: i64, q: i64):
+  l0 = load.v128 notrap p
+  l1 = load.v128 notrap p+16
+  l2 = load.v128 notrap p+32
+  l3 = load.v128 notrap p+48
+  t0 = shuffle l0, l2, [{lo}]
+  t1 = shuffle l0, l2, [{hi}]
+  t2 = shuffle l1, l3, [{lo}]
+  t3 = shuffle l1, l3, [{hi}]
+  x = shuffle t0, t2, [{lo}]
+  y = shuffle t0, t2, [{hi}]
+  z = shuffle t1, t3, [{lo}]
+  w = shuffle t1, t3, [{hi}]
+  c32 = vconst 0x20, 0x20
+  s = vsshr.i64x2 x, c32
+  k = vconst 0x7, 0x3
+  m = vimul.i64x2 s, k
+  pz = viadd.i32x4 z, w
+  store notrap m, q
+  store notrap pz, q+16
+  store notrap y, q+32
+  return
+}}
+"
+    );
+    for platform in [Platform::Darwin, Platform::Linux, Platform::Windows] {
+        let c = lower_ctx(&src, platform, false);
+        assert_eq!(undefined_vregs(&c), [], "{platform:?}: {:?}", c.insts);
+        rows_plan(&c.insts, 1);
+        assert_eq!(count(&c.insts, VecOp3::Addp, 2), 1, "{:?}", c.insts);
+    }
+    let m = parse_module(&src).unwrap();
+    let (_, f) = m.defined_funcs().next().unwrap();
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    assert!(!isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code.is_empty());
 }

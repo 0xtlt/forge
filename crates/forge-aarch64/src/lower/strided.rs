@@ -281,8 +281,9 @@ fn match_group4(f: &Function, c: &LowerCtx, b: Block, insts: &[Inst]) -> Option<
 
 /// The lane-wise vector instruction of `op` on 32-bit lanes that these
 /// recipes may move: no other lowering would have fused into it. Also
-/// whether its operands commute exactly (floats do not: with two NaN
-/// operands the first one's payload is the result).
+/// whether its operands commute exactly. Float operands never do: with
+/// two NaN operands AArch64 returns the first one, or the first signaling
+/// NaN (quieted) when either is signaling, so they must never be swapped.
 fn simple_op(op: BinaryOp, shape: VecShape) -> Option<(VecOp3, bool)> {
     use BinaryOp::*;
     Some(match (op, shape) {
@@ -416,7 +417,7 @@ fn match_pair(f: &Function, c: &LowerCtx, b: Block, g: &Group4, rest: &[Inst]) -
         if a == b2 || c.uses[g.out[a].index()] != 1 || c.uses[g.out[b2].index()] != 1 {
             continue;
         }
-        let (_, comm) = simple_op(op, shape)?;
+        let Some((_, comm)) = simple_op(op, shape) else { continue };
         let half = Half::of(a, b2).or_else(|| if comm { Half::of(b2, a) } else { None });
         let Some(half) = half else { continue };
         let mut rest_fields = (0..4).filter(|&j| j != a && j != b2);
@@ -461,6 +462,10 @@ fn match_four_fields(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst], p
         } else {
             return None;
         };
+    // The recipe reads the rows in place of these shuffles. The row loads
+    // keep their use count of 2: a nonzero count keeps them live, and one
+    // above 1 keeps any single-use load folder (LD1R, for one) from taking
+    // a row.
     for i in g.mids {
         kill(c, i);
     }
@@ -472,6 +477,12 @@ fn match_four_fields(f: &Function, c: &mut LowerCtx, b: Block, insts: &[Inst], p
         let i = f.value_inst(v)?;
         if i != anchor {
             c.fused[i.index()] = true;
+        } else {
+            // A plain field of a pair can be the anchor. Its consumers must
+            // not fuse it either: that would read the removed intermediate
+            // shuffles and skip the anchor, so the plan would never be
+            // lowered. One extra use fails every exact use count check.
+            c.uses[v.index()] += 1;
         }
     }
     Some((at, anchor, Kind::Rows { rows: g.loads, recipe }))

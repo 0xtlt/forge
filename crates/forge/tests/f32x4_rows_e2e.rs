@@ -248,12 +248,25 @@ void os_fmap(void *, const void *, long long);
 static float fl(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static uint32_t bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
-/* Scalar references: one operation per statement, no contraction. */
-static uint32_t r_fmap(const uint32_t *s) { volatile float a = fl(s[0]) * fl(s[1]); volatile float b = fl(s[2]) * fl(s[3]); volatile float r = a + b; return bits(r); }
-static uint32_t r_fsub(const uint32_t *s) { volatile float a = fl(s[0]) * fl(s[1]); volatile float b = fl(s[2]) * fl(s[3]); volatile float r = a - b; return bits(r); }
-static uint32_t r_fsum(const uint32_t *s) { volatile float a = fl(s[0]) + fl(s[1]); volatile float b = a + fl(s[2]); volatile float r = b + fl(s[3]); return bits(r); }
-static uint32_t r_fpairs(const uint32_t *s) { volatile float a = fl(s[0]) + fl(s[1]); volatile float b = fl(s[2]) + fl(s[3]); volatile float r = a + b; return bits(r); }
-static uint32_t r_fprod(const uint32_t *s) { volatile float a = fl(s[0]) * fl(s[1]); volatile float b = a * fl(s[2]); volatile float r = b * fl(s[3]); return bits(r); }
+/* Scalar float operations with their operands in IR order. With two NaN
+   operands the result depends on that order, and a C compiler may swap
+   them (GCC does on AArch64), so there each one is a fixed instruction. */
+#ifdef __aarch64__
+static float mul(float a, float b) { float r; __asm__("fmul %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); return r; }
+static float add(float a, float b) { float r; __asm__("fadd %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); return r; }
+static float sub(float a, float b) { float r; __asm__("fsub %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); return r; }
+#else
+static float mul(float a, float b) { volatile float r = a * b; return r; }
+static float add(float a, float b) { volatile float r = a + b; return r; }
+static float sub(float a, float b) { volatile float r = a - b; return r; }
+#endif
+
+/* Scalar references: one operation per step, no contraction. */
+static uint32_t r_fmap(const uint32_t *s) { return bits(add(mul(fl(s[0]), fl(s[1])), mul(fl(s[2]), fl(s[3])))); }
+static uint32_t r_fsub(const uint32_t *s) { return bits(sub(mul(fl(s[0]), fl(s[1])), mul(fl(s[2]), fl(s[3])))); }
+static uint32_t r_fsum(const uint32_t *s) { return bits(add(add(add(fl(s[0]), fl(s[1])), fl(s[2])), fl(s[3]))); }
+static uint32_t r_fpairs(const uint32_t *s) { return bits(add(add(fl(s[0]), fl(s[1])), add(fl(s[2]), fl(s[3])))); }
+static uint32_t r_fprod(const uint32_t *s) { return bits(mul(mul(mul(fl(s[0]), fl(s[1])), fl(s[2])), fl(s[3]))); }
 static uint32_t r_umap(const uint32_t *s) { return s[0] * s[1] + s[2] * s[3]; }
 static uint32_t r_usum(const uint32_t *s) { return s[0] + s[1] + s[2] + s[3]; }
 
