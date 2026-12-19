@@ -1234,10 +1234,12 @@ workspace root with zero configuration (no `.lldbinit` or `source-map`
 needed). Launching a debugger from outside the workspace root can point at
 the checkout with `settings set target.source-map . <ws>` in LLDB or
 `dir <ws>` in GDB, and `dsymutil --oso-prepend-path=<CARGO_TARGET_DIR>`
-when `CARGO_TARGET_DIR` lies outside the workspace. While incremental warming
-is active (default for local Forge dev builds outside CI, or with
-`FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold session's `.` path
-mapping across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm
+when `CARGO_TARGET_DIR` lies outside the workspace. Proc-macros get the same
+prefix: the absolute paths in the debug map of one built with debug info (a
+workspace member in a dev build) would keep it out of the store. While
+incremental warming is active (default for local Forge dev builds outside CI,
+or with `FORGE_STORE_INCREMENTAL=1`), warm edits retain the cold session's `.`
+path mapping across warm edits (set `FORGE_STORE_INCREMENTAL=0` to revert warm
 edits to unmapped local paths). On Windows, portable `v2/incr-packs/` cover the
 MSVC targets only.
 
