@@ -4353,6 +4353,7 @@ impl<'a> Lower<'a> {
             | K::EvexExpand
             | K::EvexNarrow
             | K::EvexUnaryMask
+            | K::EvexPermuteZero
             | K::EvexMaskLoad
             | K::EvexMaskStore => self.lower_evex_intrinsic(inst, sig, spec, imm, args)?,
         }

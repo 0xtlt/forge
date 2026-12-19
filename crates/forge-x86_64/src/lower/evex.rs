@@ -235,6 +235,10 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vexpandpd" => sel(&VEXPANDPD, 64),
             _ => None,
         },
+        K::EvexPermuteZero => match base {
+            "vpermb_zero" => sel(&VPERMB, 8),
+            _ => None,
+        },
         K::EvexUnaryMask => match base {
             "vrcp14ps" => sel(&VRCP14PS, 32),
             "vrcp14pd" => sel(&VRCP14PD, 64),
@@ -599,7 +603,7 @@ impl<'a> Lower<'a> {
                 K::EvexShiftCount => params[..] == [vty, Type::V128] && rets[..] == [vty],
                 K::EvexCmpMask => params[..] == [vty, vty] && rets.len() == 1 && is_mask(rets[0]),
                 K::EvexBlendMask => params.len() == 3 && is_mask(params[0]) && params[1..] == [vty, vty] && rets[..] == [vty],
-                K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => {
+                K::EvexCompress | K::EvexExpand | K::EvexUnaryMask | K::EvexPermuteZero => {
                     params.len() == 3 && params[..2] == [vty, vty] && is_mask(params[2]) && rets[..] == [vty]
                 }
                 K::EvexNarrow => {
@@ -692,6 +696,26 @@ impl<'a> Lower<'a> {
                 let (a, b) = (self.reg(args[1]), self.reg(args[2]));
                 self.emit(MInst::EvexK { op: s.op, ll, kw, mode: KMode::Blend, k, rd, src: a, rn: a, rm: b, imm: 0 });
             }
+            K::EvexPermuteZero => {
+                let rd = self.vreg(self.f.first_result(inst));
+                if let Some(mask) = self.iconst(args[2]) {
+                    // VPERMB follows the E4NF.nb exception class: masked-off
+                    // results do not suppress a fault in the full vector load.
+                    let source = if self.f.resolve(args[0]) != self.f.resolve(args[1])
+                        && let Some(mem) = self.mem_operand(args[0], inst, vty)
+                    {
+                        PermuteSrc::Mem(mem)
+                    } else {
+                        PermuteSrc::Reg(self.reg(args[0]))
+                    };
+                    self.consume(args[2]);
+                    let index = self.reg(args[1]);
+                    self.emit(MInst::VpermbZeroConst { rd, index, source, mask });
+                } else {
+                    let (rm, rn, k) = (self.reg(args[0]), self.reg(args[1]), self.reg(args[2]));
+                    self.emit(MInst::EvexK { op: s.op, ll, kw, mode: KMode::Zero, k, rd, src: rd, rn, rm, imm: 0 });
+                }
+            }
             K::EvexCompress | K::EvexExpand | K::EvexNarrow | K::EvexUnaryMask => {
                 let rd = self.vreg(self.f.first_result(inst));
                 let a = self.reg(args[0]);
@@ -765,7 +789,7 @@ mod tests {
             K::EvexTernary | K::EvexTernaryImm | K::EvexMadd52 | K::EvexFma => (vec![v, v, v], vec![v]),
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
-            K::EvexCompress | K::EvexExpand | K::EvexUnaryMask => (vec![v, v, m], vec![v]),
+            K::EvexCompress | K::EvexExpand | K::EvexUnaryMask | K::EvexPermuteZero => (vec![v, v, m], vec![v]),
             K::EvexNarrow => {
                 let out = vec_type((lanes * narrow_out_bits(base)).max(128));
                 (vec![v, out, m], vec![out])
@@ -885,6 +909,29 @@ mod tests {
             }
         }
         assert!(n > 200);
+    }
+
+    #[test]
+    fn zero_padded_vpermb_folds_only_safe_full_vector_loads() {
+        for (flags, effect, fold) in [("", "", true), ("volatile ", "", false), ("", "  store x, p\n", false)] {
+            let ir = format!(
+                "decl @__forge_x86_vpermb_zero_512(v512, v512, i64) -> v512 import\n\
+                 func @test(i64, v512, v512) -> v512 export {{\n\
+                 block0(p: i64, x: v512, idx: v512):\n  v = load.v512 {flags}p\n\
+                 {effect}  k = iconst.i64 0x7777777777777777\n\
+                   r = call @__forge_x86_vpermb_zero_512(v, idx, k)\n  return r\n}}"
+            );
+            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let c = lower_with(f, &m.decls, features(X86Req::VBMI.with(X86Req::BW))).unwrap();
+            let operands: Vec<_> = c.insts.iter().filter_map(|i| match i {
+                MInst::VpermbZeroConst { source, mask, .. } => Some((source, mask)),
+                _ => None,
+            }).collect();
+            assert_eq!(operands.len(), 1, "{:?}", c.insts);
+            assert_eq!(*operands[0].1, 0x7777777777777777);
+            assert_eq!(matches!(operands[0].0, PermuteSrc::Mem(_)), fold);
+        }
     }
 
     #[test]

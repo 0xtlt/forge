@@ -163,6 +163,8 @@ pub enum X86IntrinsicKind {
     /// `(a, src, mask) -> v`, lane `i` is the op on `a[i]` where bit `i` of
     /// `mask` is set and `src[i]` elsewhere.
     EvexUnaryMask,
+    /// AVX-512 byte permutation with zero-masking: `(a, indices, mask) -> v`.
+    EvexPermuteZero,
     /// AVX-512 masked load (`vmovdqu{8,16,32,64}` with `{k}`):
     /// `(ptr, mask, src) -> v`. The processor suppresses faults on the lanes
     /// the mask clears and never reads them; they keep `src`'s.
@@ -722,6 +724,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpermvarb_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpermvarb_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpermvarb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI),
+    evex("vpermb_zero_512", X86IntrinsicKind::EvexPermuteZero, X86ImmKind::None, X86Req::VBMI),
     evex("vpmultishiftqb_128", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpmultishiftqb_256", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI.with(X86Req::VL)),
     evex("vpmultishiftqb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::VBMI),
@@ -1117,6 +1120,7 @@ mod tests {
             X86IntrinsicKind::EvexExpand,
             X86IntrinsicKind::EvexNarrow,
             X86IntrinsicKind::EvexUnaryMask,
+            X86IntrinsicKind::EvexPermuteZero,
             X86IntrinsicKind::EvexMaskLoad,
             X86IntrinsicKind::EvexMaskStore,
         ];

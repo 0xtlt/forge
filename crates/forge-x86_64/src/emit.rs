@@ -390,6 +390,8 @@ struct Emitter<'a> {
     /// Cached sign mask currently in `xmm15` (`(sz, abs)`), valid within one
     /// block when `frame.xscratch == 15`.
     xscratch_mask: Option<(FSz, bool)>,
+    /// k2 is reserved for the sole constant byte-permute mask of a leaf loop.
+    vpermb_mask: Option<u64>,
     rsp_bias: i32,
     num_insts: u32,
     darwin: bool,
@@ -1062,6 +1064,7 @@ fn emit_once(
         gap_flags_live: true,
         xscratch_busy: false,
         xscratch_mask: None,
+        vpermb_mask: None,
         rsp_bias: 0,
         num_insts: 0,
         darwin,
@@ -3188,6 +3191,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
@@ -4355,6 +4359,21 @@ fn emit_body(
         }
     } else {
         em.prologue();
+        // k2 is not otherwise used by generated code. Set it once before the
+        // loop only when no call, opaque assembly or alternate entry can
+        // clobber it. Ordinary non-loop kernels and functions with calls
+        // keep the scratch-k1 implementation.
+        if !lc.loop_parent.is_empty() && !lc.has_calls
+            && !lc.insts.iter().any(|i| matches!(i, MInst::Call { .. } | MInst::RawCall { .. } | MInst::CallInd { .. }
+                | MInst::Invoke { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. }))
+            && let Some(mask) = lc.insts.iter().find_map(|i| match *i {
+                MInst::VpermbZeroConst { mask, .. } => Some(mask),
+                _ => None,
+            })
+        {
+            em.vpermb_mask = Some(mask);
+            em.load_permute_mask(2, mask);
+        }
     }
 
     let post_live: &[usize] = shrink.map_or(live.as_slice(), |p| p.post_blocks.as_slice());
@@ -4503,6 +4522,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VConst512 { .. }
         | MInst::EvexTern { .. }
         | MInst::EvexTernMem { .. }
+        | MInst::VpermbZeroConst { .. }
         | MInst::EvexCmpVec { .. }
         | MInst::VConcat { .. }
         | MInst::VConcatMem { .. }
@@ -4996,6 +5016,13 @@ impl Emitter<'_> {
             KWidth::D | KWidth::Q => f.avx512bw,
         }
     }
+    /// Load the 64 result-lane enables for a byte permute.
+    fn load_permute_mask(&mut self, k: u8, bits: u64) {
+        let idx = intern_literal(self.pool, u128::from(bits), 8);
+        let at = enc::kmov_km(self.code, KWidth::Q, k, Mem::rip());
+        self.pool_fix.push((at as u32, idx));
+    }
+
     /// `kmov{kw} gpr, k1` after a compare or sign-bit move into `k1`.
     fn kmov_from_k1(&mut self, kw: KWidth, gpr: u8) {
         assert!(self.kmov_ok(kw), "kmov{kw:?} selected in a function whose target features do not enable it");
@@ -7054,6 +7081,20 @@ impl Emitter<'_> {
                     copy(self, d, x);
                 }
             }
+            MInst::VpermbZeroConst { rd, index, source, mask } => {
+                let k = if self.vpermb_mask == Some(mask) {
+                    2
+                } else {
+                    self.load_permute_mask(1, mask);
+                    1
+                };
+                let rm = match source {
+                    PermuteSrc::Reg(r) => RegMem::Reg(h5(r)),
+                    PermuteSrc::Mem(m) => RegMem::Mem(self.amode(m)),
+                };
+                let a = EvexArgs { ll: VecLen::L512, reg: h5(rd), vvvv: h5(index), rm, mask: Mask::zero(k), bcst: false, imm: 0 };
+                self.evex_enc(&evex::VPERMB, a);
+            }
             MInst::EvexCmpVec { cmp, to_vec, rd, rn, rm, imm } => {
                 let ll = VecLen::L512;
                 self.evex_enc(cmp, EvexArgs { ll, reg: 1, vvvv: h(rn), rm: RegMem::Reg(h(rm)), mask: Mask::NONE, bcst: false, imm });
@@ -8588,6 +8629,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         gap_flags_live: true,
         xscratch_busy: false,
         xscratch_mask: None,
+        vpermb_mask: None,
         rsp_bias: 0,
         num_insts: 0,
         darwin: true,
