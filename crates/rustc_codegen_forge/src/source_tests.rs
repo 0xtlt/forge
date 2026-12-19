@@ -4899,3 +4899,225 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Compiles `text` as C in `dir` and returns the linker argument for it.
+fn native_object(dir: &Path, text: &str) -> String {
+    let (source, object) = (dir.join("native.c"), dir.join("native.o"));
+    std::fs::write(&source, text).unwrap();
+    let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let out = Command::new(cc).args(["-O1", "-fexceptions", "-c", "-o"]).arg(&object).arg(&source).output().unwrap();
+    assert!(out.status.success(), "native.c:\n{}", String::from_utf8_lossy(&out.stderr));
+    format!("-Clink-arg={}", object.display())
+}
+
+/// Builds `dir/<source>.rs` in the whole-program mode, as a library other
+/// crates find in `dir` or (`program`) as the executable `dir/<source>`.
+fn build_whole_program(plugin: &Path, dir: &Path, source: &str, program: bool, args: &[&str]) -> String {
+    let mut cmd = rustc();
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1"])
+        .args(if program { ["--crate-type=bin", "-Clto=fat"] } else { ["--crate-type=rlib", "-Clinker-plugin-lto"] })
+        .arg("-L")
+        .arg(dir)
+        .arg("--out-dir")
+        .arg(dir)
+        .args(args)
+        .arg(dir.join(format!("{source}.rs")))
+        .env("FORGE_LTO", "1")
+        .env("FORGE_TIME", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{source} {args:?}:\n{stderr}");
+    stderr
+}
+
+/// A crate may declare a native function `extern "C"` (its own calls never
+/// unwind) and another one `extern "C-unwind"`: the whole-program merge, or
+/// one codegen unit with both, must keep the landing pads of the second, so
+/// that a panic crossing the function runs `Drop` and reaches `catch_unwind`.
+/// Likewise when the function is a Rust `extern "C-unwind"` definition that
+/// the other crate imports as `extern "C"`.
+#[test]
+fn clashing_c_and_c_unwind_declarations_keep_landing_pads() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("clashing-c-unwind");
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    let native = native_object(&dir, "void native_call(void (*cb)(void *), void *arg) {\n    cb(arg);\n    __asm__ volatile(\"\");\n}\n");
+    write(
+        "quiet.rs",
+        r#"
+unsafe extern "C" {
+    fn native_call(cb: extern "C" fn(*mut u8), arg: *mut u8);
+    fn rust_call(fail: bool);
+}
+extern "C" fn bump(p: *mut u8) {
+    unsafe { *p += 1 }
+}
+#[inline(never)]
+pub fn quiet(mut n: u8) -> u8 {
+    unsafe {
+        native_call(bump, &mut n);
+        rust_call(n == 0);
+    }
+    n
+}
+"#,
+    );
+    write(
+        "loud.rs",
+        r#"
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub static DROPS: AtomicU32 = AtomicU32::new(0);
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+unsafe extern "C-unwind" {
+    fn native_call(cb: extern "C-unwind" fn(*mut u8), arg: *mut u8);
+}
+extern "C-unwind" fn throw(p: *mut u8) {
+    rust_call(unsafe { *p } != 0)
+}
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C-unwind" fn rust_call(fail: bool) {
+    if fail {
+        std::panic::resume_unwind(Box::new(7u32))
+    }
+}
+#[inline(never)]
+pub fn through_native(mut fail: u8) -> bool {
+    std::panic::catch_unwind(move || {
+        let _guard = Guard;
+        unsafe { native_call(throw, &mut fail) }
+    })
+    .is_err()
+}
+#[inline(never)]
+pub fn through_rust(fail: bool) -> bool {
+    std::panic::catch_unwind(move || {
+        let _guard = Guard;
+        rust_call(fail)
+    })
+    .is_err()
+}
+"#,
+    );
+    let main = r#"
+fn main() {
+    use std::hint::black_box;
+    let quiet = quiet::quiet(black_box(4));
+    let caught = match std::env::args().nth(1).as_deref() {
+        Some("native") => (loud::through_native(black_box(0)), loud::through_native(black_box(1))),
+        _ => (loud::through_rust(black_box(false)), loud::through_rust(black_box(true))),
+    };
+    println!("{quiet} {caught:?} {:?}", loud::DROPS);
+}
+"#;
+    // Each crate in turn is the program itself, merged before its
+    // dependencies; the last program has both declarations in one unit.
+    for (program, dependency) in [("quiet", Some("loud")), ("loud", Some("quiet")), ("both", None)] {
+        let modules: String =
+            ["loud", "quiet"].iter().filter(|&&m| dependency != Some(m)).map(|m| format!("mod {m};\n")).collect();
+        let exe = format!("{program}_main");
+        write(&format!("{exe}.rs"), &(modules + main));
+        let mut args = vec!["-Cpanic=unwind", native.as_str()];
+        if let Some(dependency) = dependency {
+            build_whole_program(&plugin, &dir, dependency, false, &["-Cpanic=unwind"]);
+            args.extend(["--extern", dependency]);
+        }
+        let stderr = build_whole_program(&plugin, &dir, &exe, true, &args);
+        assert!(
+            dependency.is_none() || stderr.contains("whole program of 2 crates"),
+            "{program}: expected a whole-program merge:\n{stderr}"
+        );
+        for through in ["native", "rust"] {
+            let run = Command::new(dir.join(&exe)).arg(through).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                "5 (false, true) 2",
+                "{program}, through {through}: {}\n{}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A crate may declare `-> !` a native function that it only calls to exit,
+/// and another one the same function returning: the merge must not make the
+/// calls of the second `noreturn`, or what they wrote is not read back.
+#[test]
+fn clashing_noreturn_declarations_keep_the_effects_of_calls_that_return() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("clashing-noreturn");
+    let native = native_object(
+        &dir,
+        "#include <stdlib.h>\nvoid add_or_exit(int *p, int code) {\n    if (code) exit(code);\n    *p += 41;\n}\n",
+    );
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        "stops.rs",
+        r#"
+unsafe extern "C" {
+    fn add_or_exit(p: *mut i32, code: i32) -> !;
+}
+#[inline(never)]
+pub fn stop(code: i32) -> ! {
+    let mut unused = 0;
+    unsafe { add_or_exit(&mut unused, code) }
+}
+"#,
+    );
+    write(
+        "adds.rs",
+        r#"
+unsafe extern "C" {
+    fn add_or_exit(p: *mut i32, code: i32);
+}
+#[inline(never)]
+fn relay(p: &mut i32) {
+    unsafe { add_or_exit(p, std::hint::black_box(0)) }
+}
+#[inline(never)]
+pub fn add(n: i32) -> i32 {
+    let mut sum = n;
+    relay(&mut sum);
+    sum
+}
+"#,
+    );
+    let main = r#"
+fn main() {
+    println!("{}", adds::add(std::hint::black_box(1)));
+    stops::stop(std::hint::black_box(3))
+}
+"#;
+    for (program, dependency) in [("adds", Some("stops")), ("stops", Some("adds")), ("both", None)] {
+        let modules: String =
+            ["stops", "adds"].iter().filter(|&&m| dependency != Some(m)).map(|m| format!("mod {m};\n")).collect();
+        let exe = format!("{program}_main");
+        write(&format!("{exe}.rs"), &(modules + main));
+        let mut args = vec!["-Cpanic=abort", native.as_str()];
+        if let Some(dependency) = dependency {
+            build_whole_program(&plugin, &dir, dependency, false, &["-Cpanic=abort"]);
+            args.extend(["--extern", dependency]);
+        }
+        build_whole_program(&plugin, &dir, &exe, true, &args);
+        let run = Command::new(dir.join(&exe)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42", "{program}: {}", run.status);
+        assert_eq!(run.status.code(), Some(3), "{program}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

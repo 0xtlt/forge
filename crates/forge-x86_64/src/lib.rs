@@ -395,21 +395,24 @@ impl TargetIsa for X64Isa {
                 .saturating_add(spill_bound)
                 .saturating_add(16);
             // A frameless SysV function with a call inside a non-cold loop can
-            // allocate rbp as a sixth callee-saved GPR. Skip size-optimized
-            // builds (which rely on the `[rbp - disp8]` window and `fp_bias`),
-            // functions whose calls are all outside non-cold loops (caller-saved
-            // GPRs already cover call-free loops), and stack-heavy functions
-            // where losing `[rbp - disp8]` turns many stack accesses into
-            // `[rsp + disp32]` / SIB encodings. Over-aligned frames, stack
-            // protectors, inline asm that uses the stack and frames that could
-            // reach 64 KiB (where Linux < 4.20 refuses to expand the stack on a
-            // negative-offset probe below rsp) also keep the frame record.
-            let allow_rbp = self.elf()
+            // allocate rbp as a sixth callee-saved GPR. One whose loops make no
+            // call only does if they spill without it (`rbp_on_loop_spill`):
+            // the caller-saved GPRs usually cover them. Only where any function
+            // may go without a record: under `NonLeaf` a leaf has none either,
+            // but rbp must still hold its caller's frame, as in LLVM, for stack
+            // walkers that follow frame pointers. Skip size-optimized
+            // builds (which rely on the `[rbp - disp8]` window and `fp_bias`)
+            // and stack-heavy functions where losing `[rbp - disp8]` turns many
+            // stack accesses into `[rsp + disp32]` / SIB encodings. Over-aligned
+            // frames, stack protectors, inline asm that uses the stack and
+            // frames that could reach 64 KiB (where Linux < 4.20 refuses to
+            // expand the stack on a negative-offset probe below rsp) also keep
+            // the frame record.
+            let rbp_ok = self.elf()
                 && !self.darwin
                 && !win64
                 && !s.lower.opt_size
-                && self.frame_pointers.may_omit(s.lower.has_calls)
-                && s.lower.has_calls
+                && self.frame_pointers == FramePointers::MayOmit
                 && !s.lower.loop_parent.is_empty()
                 && s.lower.canary_slot.is_none()
                 && !s.lower.asm_stack
@@ -417,36 +420,30 @@ impl TargetIsa for X64Isa {
                 && max_stack_align <= 16
                 && stack_bound <= emit::FRAMELESS_RBP_STACK_MAX
                 && {
-                    let has_loop_call = s.lower.mblocks.iter().any(|mb| {
-                        !mb.cold
-                            && mb.ir_block != u32::MAX
-                            && s.lower.loop_of.get(mb.ir_block as usize).copied().unwrap_or(u32::MAX) != u32::MAX
-                            && (mb.start..mb.end).any(|i| {
-                                matches!(
-                                    s.lower.insts[i as usize],
-                                    inst::MInst::Call { .. }
-                                        | inst::MInst::RawCall { .. }
-                                        | inst::MInst::CallInd { .. }
-                                        | inst::MInst::Invoke { .. }
-                                )
-                            })
-                    });
-                    if !has_loop_call {
-                        false
-                    } else {
-                        let slot_accesses = s.lower.insts.iter().filter(|mi| emit::slot_of(mi).is_some()).count();
-                        let max_accesses = if outgoing_bound.saturating_add(slot_bound) <= 128 { 16 } else { 8 };
-                        slot_accesses <= max_accesses
-                    }
+                    let slot_accesses = s.lower.insts.iter().filter(|mi| emit::slot_of(mi).is_some()).count();
+                    let max_accesses = if outgoing_bound.saturating_add(slot_bound) <= 128 { 16 } else { 8 };
+                    slot_accesses <= max_accesses
                 };
+            let allow_rbp = rbp_ok
+                && s.lower.has_calls
+                && s.lower.mblocks.iter().any(|mb| {
+                    !mb.cold
+                        && mb.ir_block != u32::MAX
+                        && s.lower.loop_of.get(mb.ir_block as usize).copied().unwrap_or(u32::MAX) != u32::MAX
+                        && (mb.start..mb.end).any(|i| {
+                            matches!(
+                                s.lower.insts[i as usize],
+                                inst::MInst::Call { .. }
+                                    | inst::MInst::RawCall { .. }
+                                    | inst::MInst::CallInd { .. }
+                                    | inst::MInst::Invoke { .. }
+                            )
+                        })
+                });
+            s.lower.rbp_on_loop_spill = rbp_ok && !allow_rbp;
             s.lower.allow_rbp = allow_rbp;
             let base_env = self.select_env(win64, vregs, upper::enabled(&features));
-            let env_owned = allow_rbp.then(|| {
-                let mut e = base_env.clone();
-                e.allocatable[0].push(regs::RBP);
-                e.callee_saved = e.callee_saved.with(regs::RBP);
-                e
-            });
+            let env_owned = allow_rbp.then(|| regs::with_rbp(base_env));
             let env = env_owned.as_ref().unwrap_or(base_env);
             emit::finish(&mut s.lower, &mut s.emit, env, func, decls, self.darwin)
         })();
@@ -539,6 +536,7 @@ impl X64Isa {
             s.lower.tls = None;
             s.lower.frame_pointers = FramePointers::Always;
             s.lower.allow_rbp = false;
+            s.lower.rbp_on_loop_spill = false;
             s.lower.fast = ctx.fast;
             s.lower.cold_padding = Some(cold_padding);
             s.lower.funclet = funclet;
