@@ -584,6 +584,9 @@ pub enum VecAccOp {
     Umlal,
     /// `smlal`: the same with sign extension.
     Smlal,
+    /// `umlsl` / `smlsl`: subtract the widening product.
+    Umlsl,
+    Smlsl,
     /// `uadalp`: lanes `2k` and `2k + 1` of `rn`, zero-extended and added.
     Uadalp,
     /// `sadalp`: the same with sign extension.
@@ -597,7 +600,7 @@ pub enum VecAccOp {
 
 impl VecAccOp {
     pub fn signed(self) -> bool {
-        matches!(self, VecAccOp::Smlal | VecAccOp::Sadalp | VecAccOp::Sdot)
+        matches!(self, VecAccOp::Smlal | VecAccOp::Smlsl | VecAccOp::Sadalp | VecAccOp::Sdot)
     }
 }
 
