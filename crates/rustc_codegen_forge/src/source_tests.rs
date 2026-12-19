@@ -5550,3 +5550,75 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aarch64_fractional_power_of_two_remainder_vectorizes() {
+    use object::{Object, ObjectSymbol};
+    let Some(plugin) = plugin() else { return };
+    let target = if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "aarch64-unknown-linux-gnu" };
+    let has_core = rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libcore-")));
+    if !has_core {
+        eprintln!("skipped: no {target} standard library");
+        return;
+    }
+    let dir = scratch("aarch64-fractional-power-of-two-remainder");
+    let src = dir.join("phase.rs");
+    let obj = dir.join("phase.o");
+    for (ty, rhs, want_libcall) in [
+        ("f32", "0.25", false),
+        ("f64", "-0.000030517578125", false),
+        ("f32", "0.3", true),
+        ("f32", "0.0000152587890625", true),
+        ("f32", "_divisor", true),
+    ] {
+        std::fs::write(
+            &src,
+            format!(
+                r#"#![no_std]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase(src: *const {ty}, dst: *mut {ty}, n: usize, _divisor: {ty}) {{
+    for i in 0..n {{
+        unsafe {{ dst.add(i).write(src.add(i).read() % {rhs}); }}
+    }}
+}}
+"#,
+            ),
+        )
+        .unwrap();
+        let output = rustc()
+            .args(["--target", target, "--edition=2024", "--crate-type=lib", "--emit=obj", "-Copt-level=3", "-Cpanic=abort"])
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let has_libcall = file.symbols().any(|s| s.is_undefined()
+            && s.name().is_ok_and(|n| matches!(n, "fmodf" | "fmod" | "_fmodf" | "_fmod")));
+        assert_eq!(has_libcall, want_libcall, "{ty} % {rhs}");
+        if !want_libcall
+            && let Some(objdump) = find_llvm_objdump()
+            && objdump.file_name().is_some_and(|n| n.to_string_lossy().starts_with("llvm-objdump"))
+        {
+            let output = Command::new(objdump).arg("-d").arg(&obj).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let shape = if ty == "f32" { ".4s" } else { ".2d" };
+            assert!(
+                listing.lines().any(|line| line.contains("frintz") && line.contains(shape)),
+                "expected packed frintz{shape} for {ty} % {rhs}:\n{listing}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
