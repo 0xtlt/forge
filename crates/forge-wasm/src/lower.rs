@@ -319,6 +319,8 @@ struct LowerCx<'a> {
     sp_base: Option<u32>,
 }
 
+type SwitchCases = Vec<(u64, BlockCall)>;
+
 fn widened_dwords(f: &Function, d: &InstData) -> Option<(Value, bool)> {
     let InstData::Shuffle { args: [packed, zero], idx } = *d else { return None };
     if !matches!(f.value_inst_data(f.resolve(zero)), Some(InstData::Vconst { bits: [0, 0] })) {
@@ -2676,92 +2678,313 @@ impl<'a> LowerCx<'a> {
         }
     }
 
-    fn emit_reducible_tree(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
-        if self.frame_home == Some(Some(b)) {
-            self.emit_prologue();
+    fn emit_reducible_tree(&mut self, info: &ReducibleInfo, root: Block) -> Result<(), CodegenError> {
+        // Explicit work stack so deep dominator/branch/merge chains do not
+        // overflow the host thread stack (e.g. unrolled debug functions with
+        // hundreds or thousands of sequential overflow checks).
+        enum TreeWork {
+            EmitTree(Block),
+            EmitNode(Block),
+            CloseMerge(Block),
+            EmitTerminator(Block),
+            AssertNoPending(Block),
+            EmitBranch {
+                from: Block,
+                bc: BlockCall,
+            },
+            FinishIfElse {
+                from: Block,
+                else_dest: BlockCall,
+            },
+            SwitchBsearch {
+                from: Block,
+                arg: Value,
+                ty: Type,
+                table_idx: usize,
+                start: usize,
+                end: usize,
+                default_label: usize,
+            },
+            SwitchLinearCase {
+                from: Block,
+                arg: Value,
+                ty: Type,
+                table_idx: usize,
+                idx: usize,
+            },
+            SwitchPivotIf {
+                arg: Value,
+                ty: Type,
+                pivot: u64,
+            },
+            SwitchBrDefault {
+                default_label: usize,
+            },
+            EmitEnd,
+            EmitElse,
         }
-        if info.is_loop_header[b.index()]
-            && let Some((cond, stays, body, exit)) = self.rotation(info, b)
-        {
-            self.emit_block(Label::LoopExit(b));
-            self.emit_block_body(b)?;
-            self.push_loop_test(cond, !stays)?;
-            self.debug_assert_no_pending(b);
-            self.emit_br_if(0);
-            self.emit_loop(Label::Loop(b));
-            self.emit_reducible_branch(info, b, &body)?;
-            self.emit_end();
-            self.emit_end();
-            return self.emit_reducible_branch(info, b, &exit);
-        }
-        if info.is_loop_header[b.index()] {
-            self.emit_loop(Label::Loop(b));
-            self.emit_node_within(info, b)?;
-            self.emit_end();
-        } else {
-            self.emit_node_within(info, b)?;
-        }
-        Ok(())
-    }
 
-    fn emit_node_within(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
-        let merges = &info.merge_children[b.index()];
-        // Open enclosing `block`s for merge children in reverse RPO order so the
-        // earliest merge child is the innermost block. Any shared edge-copy
-        // stubs for a merge sit immediately inside its `block`.
-        for &m in merges.iter().rev() {
-            match self.typed_merge[m.index()].then(|| self.merge_type(m)).flatten() {
-                Some(vt) => {
-                    self.emit_ctl(Ctl::Block);
-                    self.emit_op(op::BLOCK);
-                    self.code.push(vt as u8);
-                    self.labels.push(Label::Block(m));
-                }
-                None => {
-                    self.emit_block(Label::Block(m));
-                    if let Some(stubs) = self.merge_stubs.get(m.index()) {
-                        for &sid in stubs.clone().iter().rev() {
-                            self.emit_block(Label::Stub(sid));
-                        }
+        let mut work = vec![TreeWork::EmitTree(root)];
+        let mut switch_tables: Vec<SwitchCases> = Vec::new();
+
+        while let Some(item) = work.pop() {
+            match item {
+                TreeWork::EmitTree(b) => {
+                    if self.frame_home == Some(Some(b)) {
+                        self.emit_prologue();
+                    }
+                    if info.is_loop_header[b.index()]
+                        && let Some((cond, stays, body, exit)) = self.rotation(info, b)
+                    {
+                        self.emit_block(Label::LoopExit(b));
+                        self.emit_block_body(b)?;
+                        self.push_loop_test(cond, !stays)?;
+                        self.debug_assert_no_pending(b);
+                        self.emit_br_if(0);
+                        self.emit_loop(Label::Loop(b));
+                        work.push(TreeWork::EmitBranch { from: b, bc: exit });
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::EmitBranch { from: b, bc: body });
+                    } else if info.is_loop_header[b.index()] {
+                        self.emit_loop(Label::Loop(b));
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::EmitNode(b));
+                    } else {
+                        work.push(TreeWork::EmitNode(b));
                     }
                 }
-            }
-        }
-
-        // Emit non-terminator instructions of `b`, then its terminator.
-        self.emit_block_body(b)?;
-        self.emit_reducible_terminator(info, b)?;
-
-        // Close each merge block (and its inner edge-copy stubs) and emit its dominator subtree.
-        for &m in merges.iter() {
-            if self.typed_merge[m.index()] {
-                // Every edge into `m` ends in a `br` (the one that falls
-                // through lost its `br 0`, its argument is on the stack);
-                // anything else before the `end` (a void `if` both arms of
-                // which branch out) is never run past.
-                if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
-                    self.emit_exit(op::UNREACHABLE);
-                }
-                self.emit_end();
-                let p = self.slot(self.func.block_params(m)[0]).lo;
-                self.emit_local_set(p);
-            } else {
-                if let Some(stubs) = self.merge_stubs.get(m.index()).filter(|s| !s.is_empty()).cloned() {
-                    let n = stubs.len();
-                    for (idx, sid) in stubs.into_iter().enumerate() {
-                        self.emit_end(); // close Label::Stub(sid)
-                        self.emit_stub_copies(sid);
-                        if idx + 1 < n {
-                            let depth = self
-                                .find_label_depth(Label::Block(m))
-                                .expect("merge block encloses its edge stubs");
-                            self.emit_br(depth);
+                TreeWork::EmitNode(b) => {
+                    let merges = &info.merge_children[b.index()];
+                    // Open enclosing `block`s for merge children in reverse RPO order so the
+                    // earliest merge child is the innermost block. Any shared edge-copy
+                    // stubs for a merge sit immediately inside its `block`.
+                    for &m in merges.iter().rev() {
+                        match self.typed_merge[m.index()].then(|| self.merge_type(m)).flatten() {
+                            Some(vt) => {
+                                self.emit_ctl(Ctl::Block);
+                                self.emit_op(op::BLOCK);
+                                self.code.push(vt as u8);
+                                self.labels.push(Label::Block(m));
+                            }
+                            None => {
+                                self.emit_block(Label::Block(m));
+                                if let Some(stubs) = self.merge_stubs.get(m.index()) {
+                                    for &sid in stubs.clone().iter().rev() {
+                                        self.emit_block(Label::Stub(sid));
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    // Emit non-terminator instructions of `b`, then its terminator.
+                    self.emit_block_body(b)?;
+
+                    // Close each merge block (and its inner edge-copy stubs) and emit its dominator subtree.
+                    for &m in merges.iter().rev() {
+                        work.push(TreeWork::EmitTree(m));
+                        work.push(TreeWork::CloseMerge(m));
+                    }
+                    work.push(TreeWork::EmitTerminator(b));
                 }
-                self.emit_end();
+                TreeWork::CloseMerge(m) => {
+                    if self.typed_merge[m.index()] {
+                        // Every edge into `m` ends in a `br` (the one that falls
+                        // through lost its `br 0`, its argument is on the stack);
+                        // anything else before the `end` (a void `if` both arms of
+                        // which branch out) is never run past.
+                        if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
+                            self.emit_exit(op::UNREACHABLE);
+                        }
+                        self.emit_end();
+                        let p = self.slot(self.func.block_params(m)[0]).lo;
+                        self.emit_local_set(p);
+                    } else {
+                        if let Some(stubs) = self.merge_stubs.get(m.index()).filter(|s| !s.is_empty()).cloned() {
+                            let n = stubs.len();
+                            for (idx, sid) in stubs.into_iter().enumerate() {
+                                self.emit_end(); // close Label::Stub(sid)
+                                self.emit_stub_copies(sid);
+                                if idx + 1 < n {
+                                    let depth = self
+                                        .find_label_depth(Label::Block(m))
+                                        .expect("merge block encloses its edge stubs");
+                                    self.emit_br(depth);
+                                }
+                            }
+                        }
+                        self.emit_end();
+                    }
+                }
+                TreeWork::EmitTerminator(b) => {
+                    let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+                    if let Some(tail) = self.tail_calls.get(b.index()).copied().flatten() {
+                        self.emit_tail_call(b, tail)?;
+                        self.debug_assert_no_pending(b);
+                        continue;
+                    }
+                    if cfg!(debug_assertions) {
+                        work.push(TreeWork::AssertNoPending(b));
+                    }
+                    match *self.func.inst(term) {
+                        InstData::Jump { ref dest } => {
+                            self.debug_assert_no_pending_multi_use(b);
+                            work.push(TreeWork::EmitBranch { from: b, bc: *dest });
+                        }
+                        InstData::Invoke { ref normal, ref unwind, .. } if self.has_pads => {
+                            // The landing pad and all it alone leads to sit in the
+                            // `block` the call leaves when it returns: the pad never
+                            // falls out of it, and the normal path follows.
+                            self.emit_invoking_call(b, unwind.block)?;
+                            work.push(TreeWork::EmitBranch { from: b, bc: *normal });
+                            work.push(TreeWork::EmitEnd);
+                            work.push(TreeWork::EmitBranch { from: b, bc: *unwind });
+                        }
+                        InstData::Invoke { ref normal, .. } => {
+                            // panic=abort on wasm32: unwind edge is never taken.
+                            self.debug_assert_no_pending_multi_use(b);
+                            work.push(TreeWork::EmitBranch { from: b, bc: *normal });
+                        }
+                        InstData::Brif { cond, ref then_dest, ref else_dest } => {
+                            // An arm that is a bare `br` needs no `if`: `br_if` takes
+                            // it and the other arm follows. Neither arm falls through,
+                            // so nothing is needed after the `if` either.
+                            if let Some(label) = self.bare_branch(info, b, then_dest) {
+                                self.push_cond_i32(cond);
+                                self.debug_assert_no_pending_multi_use(b);
+                                let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", then_dest.block)))?;
+                                self.emit_br_if(depth);
+                                work.push(TreeWork::EmitBranch { from: b, bc: *else_dest });
+                            } else if let Some(label) = self.bare_branch(info, b, else_dest) {
+                                self.push_not_cond_i32(cond)?;
+                                self.debug_assert_no_pending_multi_use(b);
+                                let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", else_dest.block)))?;
+                                self.emit_br_if(depth);
+                                work.push(TreeWork::EmitBranch { from: b, bc: *then_dest });
+                            } else {
+                                self.push_cond_i32(cond);
+                                self.debug_assert_no_pending_multi_use(b);
+                                self.emit_if();
+                                work.push(TreeWork::FinishIfElse { from: b, else_dest: *else_dest });
+                                work.push(TreeWork::EmitBranch { from: b, bc: *then_dest });
+                            }
+                        }
+                        InstData::Switch { arg, table } => {
+                            self.debug_assert_no_pending_multi_use(b);
+                            let default = self.func.switches[table.index()].default;
+                            let prepared = {
+                                let sw = &self.func.switches[table.index()];
+                                self.prepare_switch(arg, &sw.cases, &sw.default)?
+                            };
+                            let Some((ty, sorted)) = prepared else {
+                                work.push(TreeWork::EmitBranch { from: b, bc: default });
+                                continue;
+                            };
+                            if let Some((arms, default_arm)) =
+                                self.try_emit_switch_br_table(arg, ty, &sorted, &default, &|cx, bc| cx.bare_branch(info, b, bc))?
+                            {
+                                // No arm falls through: each ends in a branch, a return or a trap.
+                                if default_arm {
+                                    work.push(TreeWork::EmitBranch { from: b, bc: default });
+                                    work.push(TreeWork::EmitEnd);
+                                }
+                                for bc in arms.into_iter().rev() {
+                                    work.push(TreeWork::EmitBranch { from: b, bc });
+                                    work.push(TreeWork::EmitEnd);
+                                }
+                            } else {
+                                // Sparse switch: balanced binary search tree (or linear for <= 4 cases).
+                                let default_label = self.labels.len();
+                                self.emit_block(Label::Anon);
+                                let table_idx = switch_tables.len();
+                                let len = sorted.len();
+                                switch_tables.push(sorted);
+                                work.push(TreeWork::EmitBranch { from: b, bc: default });
+                                work.push(TreeWork::EmitEnd);
+                                work.push(TreeWork::SwitchBsearch {
+                                    from: b,
+                                    arg,
+                                    ty,
+                                    table_idx,
+                                    start: 0,
+                                    end: len,
+                                    default_label,
+                                });
+                            }
+                        }
+                        InstData::Return { args } => {
+                            self.emit_return(b, self.func.list(args))?;
+                        }
+                        InstData::Trap { .. } => {
+                            self.debug_assert_no_pending_multi_use(b);
+                            self.emit_exit(op::UNREACHABLE);
+                        }
+                        _ => unreachable!("non-terminator at end of {b}"),
+                    }
+                }
+                TreeWork::AssertNoPending(b) => {
+                    self.debug_assert_no_pending(b);
+                }
+                TreeWork::EmitBranch { from, bc } => {
+                    if let Some(dst) = self.emit_reducible_branch_inner(info, from, &bc)? {
+                        work.push(TreeWork::EmitTree(dst));
+                    }
+                }
+                TreeWork::FinishIfElse { from, else_dest } => {
+                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
+                        // The arm leaves before its end: the other one
+                        // needs no `else`, it follows the `if`.
+                        self.emit_end();
+                        work.push(TreeWork::EmitBranch { from, bc: else_dest });
+                    } else {
+                        self.emit_else();
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::EmitBranch { from, bc: else_dest });
+                    }
+                }
+                TreeWork::SwitchBsearch { from, arg, ty, table_idx, start, end, default_label } => {
+                    if end - start <= 4 {
+                        work.push(TreeWork::SwitchBrDefault { default_label });
+                        for idx in (start..end).rev() {
+                            work.push(TreeWork::SwitchLinearCase { from, arg, ty, table_idx, idx });
+                        }
+                    } else {
+                        let mid = start + (end - start) / 2;
+                        let (pivot, pivot_bc) = switch_tables[table_idx][mid];
+                        self.push_ult_const(arg, ty, pivot);
+                        self.emit_if();
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::SwitchBsearch { from, arg, ty, table_idx, start: mid + 1, end, default_label });
+                        work.push(TreeWork::EmitElse);
+                        work.push(TreeWork::EmitBranch { from, bc: pivot_bc });
+                        work.push(TreeWork::SwitchPivotIf { arg, ty, pivot });
+                        work.push(TreeWork::EmitElse);
+                        work.push(TreeWork::SwitchBsearch { from, arg, ty, table_idx, start, end: mid, default_label });
+                    }
+                }
+                TreeWork::SwitchLinearCase { from, arg, ty, table_idx, idx } => {
+                    let (val, bc) = switch_tables[table_idx][idx];
+                    self.push_eq_const(arg, ty, val);
+                    if let Some(depth) = self.bare_branch(info, from, &bc).and_then(|l| self.find_label_depth(l)) {
+                        self.emit_br_if(depth);
+                    } else {
+                        self.emit_if();
+                        work.push(TreeWork::EmitEnd);
+                        work.push(TreeWork::EmitBranch { from, bc });
+                    }
+                }
+                TreeWork::SwitchPivotIf { arg, ty, pivot } => {
+                    self.push_eq_const(arg, ty, pivot);
+                    self.emit_if();
+                }
+                TreeWork::SwitchBrDefault { default_label } => {
+                    self.emit_br((self.labels.len() - 1 - default_label) as u32);
+                }
+                TreeWork::EmitEnd => self.emit_end(),
+                TreeWork::EmitElse => self.emit_else(),
             }
-            self.emit_reducible_tree(info, m)?;
         }
         Ok(())
     }
@@ -3184,7 +3407,10 @@ impl<'a> LowerCx<'a> {
         true
     }
 
-    fn emit_reducible_branch(&mut self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Result<(), CodegenError> {
+    /// Emits branch edge `from -> bc`. Returns `Some(dst)` when `dst` is a
+    /// sole-predecessor forward target whose dominator subtree should be
+    /// emitted inline next by the caller's work stack.
+    fn emit_reducible_branch_inner(&mut self, info: &ReducibleInfo, from: Block, bc: &BlockCall) -> Result<Option<Block>, CodegenError> {
         if let Some(sid) = self.edge_stub(info, from, bc) {
             // Emit any varying copies not covered by the stub, then branch to the stub.
             if !self.stub_is_full_for(sid, bc) {
@@ -3195,7 +3421,7 @@ impl<'a> LowerCx<'a> {
                 .find_label_depth(Label::Stub(sid))
                 .ok_or_else(|| CodegenError::Invalid(format!("missing stub label {sid} for {}", bc.block)))?;
             self.emit_br(depth);
-            return Ok(());
+            return Ok(None);
         }
         let dst = bc.block;
         if self.typed_merge[dst.index()] && info.rpo_pos[dst.index()] > info.rpo_pos[from.index()] {
@@ -3221,20 +3447,21 @@ impl<'a> LowerCx<'a> {
                 self.debug_assert_no_pending(dst);
                 self.emit_br_if(depth);
                 self.emit_br(exit);
-                return Ok(());
+                return Ok(None);
             }
             self.emit_br(depth);
+            Ok(None)
         } else if info.is_merge[dst.index()] {
             // Forward branch to enclosing merge block.
             let depth = self
                 .find_label_depth(Label::Block(dst))
                 .ok_or_else(|| CodegenError::Invalid(format!("missing block label for {dst}")))?;
             self.emit_br(depth);
+            Ok(None)
         } else {
-            // Sole forward predecessor: inline `dst`'s dominator subtree directly once.
-            self.emit_reducible_tree(info, dst)?;
+            // Sole forward predecessor: caller emits `dst`'s dominator subtree next.
+            Ok(Some(dst))
         }
-        Ok(())
     }
 
     /// The label an edge branches to when it is nothing but a `br`: no
@@ -3269,83 +3496,6 @@ impl<'a> LowerCx<'a> {
         } else {
             None
         }
-    }
-
-    fn emit_reducible_terminator(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
-        let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
-        if let Some(tail) = self.tail_calls.get(b.index()).copied().flatten() {
-            self.emit_tail_call(b, tail)?;
-            self.debug_assert_no_pending(b);
-            return Ok(());
-        }
-        match *self.func.inst(term) {
-            InstData::Jump { ref dest } => {
-                self.debug_assert_no_pending_multi_use(b);
-                self.emit_reducible_branch(info, b, dest)?;
-            }
-            InstData::Invoke { ref normal, ref unwind, .. } if self.has_pads => {
-                // The landing pad and all it alone leads to sit in the
-                // `block` the call leaves when it returns: the pad never
-                // falls out of it, and the normal path follows.
-                self.emit_invoking_call(b, unwind.block)?;
-                self.emit_reducible_branch(info, b, unwind)?;
-                self.emit_end();
-                self.emit_reducible_branch(info, b, normal)?;
-            }
-            InstData::Invoke { ref normal, .. } => {
-                // panic=abort on wasm32: unwind edge is never taken.
-                self.debug_assert_no_pending_multi_use(b);
-                self.emit_reducible_branch(info, b, normal)?;
-            }
-            InstData::Brif { cond, ref then_dest, ref else_dest } => {
-                // An arm that is a bare `br` needs no `if`: `br_if` takes
-                // it and the other arm follows. Neither arm falls through,
-                // so nothing is needed after the `if` either.
-                if let Some(label) = self.bare_branch(info, b, then_dest) {
-                    self.push_cond_i32(cond);
-                    self.debug_assert_no_pending_multi_use(b);
-                    let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", then_dest.block)))?;
-                    self.emit_br_if(depth);
-                    self.emit_reducible_branch(info, b, else_dest)?;
-                } else if let Some(label) = self.bare_branch(info, b, else_dest) {
-                    self.push_not_cond_i32(cond)?;
-                    self.debug_assert_no_pending_multi_use(b);
-                    let depth = self.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", else_dest.block)))?;
-                    self.emit_br_if(depth);
-                    self.emit_reducible_branch(info, b, then_dest)?;
-                } else {
-                    self.push_cond_i32(cond);
-                    self.debug_assert_no_pending_multi_use(b);
-                    self.emit_if();
-                    self.emit_reducible_branch(info, b, then_dest)?;
-                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
-                        // The arm leaves before its end: the other one
-                        // needs no `else`, it follows the `if`.
-                        self.emit_end();
-                        self.emit_reducible_branch(info, b, else_dest)?;
-                    } else {
-                        self.emit_else();
-                        self.emit_reducible_branch(info, b, else_dest)?;
-                        self.emit_end();
-                    }
-                }
-            }
-            InstData::Switch { arg, table } => {
-                self.debug_assert_no_pending_multi_use(b);
-                let sw = &self.func.switches[table.index()];
-                self.emit_switch(arg, &sw.cases, &sw.default, |cx, bc| cx.emit_reducible_branch(info, b, bc), |cx, bc| cx.bare_branch(info, b, bc))?;
-            }
-            InstData::Return { args } => {
-                self.emit_return(b, self.func.list(args))?;
-            }
-            InstData::Trap { .. } => {
-                self.debug_assert_no_pending_multi_use(b);
-                self.emit_exit(op::UNREACHABLE);
-            }
-            _ => unreachable!("non-terminator at end of {b}"),
-        }
-        self.debug_assert_no_pending(b);
-        Ok(())
     }
 
     // ------------------------------------------------------------------ irreducible CFG dispatcher
@@ -3429,21 +3579,15 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ switch lowering
 
-    /// Lowers `switch arg`. `emit_branch` emits an edge (it never falls
-    /// through) and `bare` gives the label an edge is a plain `br` to,
-    /// when it is one.
-    fn emit_switch<F, B>(
-        &mut self,
+    /// Filters and sorts switch cases for `arg` (first entry wins on duplicate
+    /// keys, keys out of range or equal to `default` are dropped). Returns
+    /// `Ok(None)` when every case goes to `default`.
+    fn prepare_switch(
+        &self,
         arg: Value,
         cases: &[(u64, BlockCall)],
         default: &BlockCall,
-        mut emit_branch: F,
-        bare: B,
-    ) -> Result<(), CodegenError>
-    where
-        F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
-        B: Fn(&Self, &BlockCall) -> Option<Label>,
-    {
+    ) -> Result<Option<(Type, SwitchCases)>, CodegenError> {
         let ty = self.val_ty(arg);
         let max_key = match ty {
             Type::I8 => u64::from(u8::MAX),
@@ -3460,10 +3604,27 @@ impl<'a> LowerCx<'a> {
         // Cases that go where the default goes are the default.
         let mut sorted: Vec<_> = first.filter(|&(key, ref bc)| key <= max_key && !same(bc, default)).collect();
         if sorted.is_empty() {
-            return emit_branch(self, default);
+            return Ok(None);
         }
         sorted.sort_unstable_by_key(|&(k, _)| k);
+        Ok(Some((ty, sorted)))
+    }
 
+    /// Emits a dense `br_table` dispatch when `sorted` is compact enough,
+    /// returning the non-bare arm targets and whether `default` needs its own
+    /// arm (to be emitted after closing each arm's `block`).
+    fn try_emit_switch_br_table<B>(
+        &mut self,
+        arg: Value,
+        ty: Type,
+        sorted: &[(u64, BlockCall)],
+        default: &BlockCall,
+        bare: &B,
+    ) -> Result<Option<(Vec<BlockCall>, bool)>, CodegenError>
+    where
+        B: Fn(&Self, &BlockCall) -> Option<Label>,
+    {
+        let same = |a: &BlockCall, b: &BlockCall| a.block == b.block && self.func.list(a.args) == self.func.list(b.args);
         let n = sorted.len() as u64;
         let mut min_val = sorted.first().unwrap().0;
         let max_val = sorted.last().unwrap().0;
@@ -3475,64 +3636,87 @@ impl<'a> LowerCx<'a> {
 
         // A `br_table` costs a byte per entry, a comparison about seven:
         // dense enough, the table is smaller, and always faster.
-        if n >= 2 && span < 1024 && span < 8 * n + 8 {
-            // One arm per distinct edge that is more than a `br`, the
-            // default's outermost; a `br` edge is taken by the table itself.
-            let mut arms: Vec<BlockCall> = Vec::new();
-            for (_, bc) in &sorted {
-                if bare(self, bc).is_none() && !arms.iter().any(|a| same(a, bc)) {
-                    arms.push(*bc);
-                }
+        if !(n >= 2 && span < 1024 && span < 8 * n + 8) {
+            return Ok(None);
+        }
+        // One arm per distinct edge that is more than a `br`, the
+        // default's outermost; a `br` edge is taken by the table itself.
+        let mut arms: Vec<BlockCall> = Vec::new();
+        for (_, bc) in sorted {
+            if bare(self, bc).is_none() && !arms.iter().any(|a| same(a, bc)) {
+                arms.push(*bc);
             }
-            let default_arm = bare(self, default).is_none();
-            for _ in 0..arms.len() + usize::from(default_arm) {
-                self.emit_block(Label::Anon);
+        }
+        let default_arm = bare(self, default).is_none();
+        for _ in 0..arms.len() + usize::from(default_arm) {
+            self.emit_block(Label::Anon);
+        }
+        let depth_of = |cx: &Self, bc: &BlockCall| -> Result<u32, CodegenError> {
+            if let Some(i) = arms.iter().position(|a| same(a, bc)) {
+                return Ok(i as u32);
             }
-            let depth_of = |cx: &Self, bc: &BlockCall| -> Result<u32, CodegenError> {
-                if let Some(i) = arms.iter().position(|a| same(a, bc)) {
-                    return Ok(i as u32);
-                }
-                if same(bc, default) && default_arm {
-                    return Ok(arms.len() as u32);
-                }
-                let label = bare(cx, bc).expect("an edge without arm is bare");
-                cx.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", bc.block)))
-            };
-            let default_depth = depth_of(self, default)?;
+            if same(bc, default) && default_arm {
+                return Ok(arms.len() as u32);
+            }
+            let label = bare(cx, bc).expect("an edge without arm is bare");
+            cx.find_label_depth(label).ok_or_else(|| CodegenError::Invalid(format!("missing label for {}", bc.block)))
+        };
+        let default_depth = depth_of(self, default)?;
 
-            // `arg - min_val` as an `i32`: a key out of range is an index
-            // past the table, which takes the default.
-            match ty {
-                Type::I8 | Type::I16 | Type::I32 => {
-                    self.push_zext_i32(arg);
-                    if min_val != 0 {
-                        self.emit_i32_const(min_val as i32);
-                        self.emit_op(op::I32_SUB);
-                    }
+        // `arg - min_val` as an `i32`: a key out of range is an index
+        // past the table, which takes the default.
+        match ty {
+            Type::I8 | Type::I16 | Type::I32 => {
+                self.push_zext_i32(arg);
+                if min_val != 0 {
+                    self.emit_i32_const(min_val as i32);
+                    self.emit_op(op::I32_SUB);
                 }
-                Type::I64 => {
-                    let tmp = self.scratch_i64(0);
-                    self.emit_local_get(self.slot(arg).lo);
-                    if min_val != 0 {
-                        self.emit_i64_const(min_val as i64);
-                        self.emit_op(op::I64_SUB);
-                    }
-                    self.emit_local_tee(tmp);
-                    self.emit_i64_const(span as i64);
-                    self.emit_op(op::I64_GT_U);
-                    self.emit_br_if(default_depth);
-                    self.emit_local_get(tmp);
-                    self.emit_op(op::I32_WRAP_I64);
+            }
+            Type::I64 => {
+                let tmp = self.scratch_i64(0);
+                self.emit_local_get(self.slot(arg).lo);
+                if min_val != 0 {
+                    self.emit_i64_const(min_val as i64);
+                    self.emit_op(op::I64_SUB);
                 }
-                _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
+                self.emit_local_tee(tmp);
+                self.emit_i64_const(span as i64);
+                self.emit_op(op::I64_GT_U);
+                self.emit_br_if(default_depth);
+                self.emit_local_get(tmp);
+                self.emit_op(op::I32_WRAP_I64);
             }
+            _ => return Err(CodegenError::Unsupported(format!("switch on {ty}"))),
+        }
 
-            let mut table = vec![default_depth; (span + 1) as usize];
-            for (val, bc) in &sorted {
-                table[(val - min_val) as usize] = depth_of(self, bc)?;
-            }
-            self.emit_br_table(&table, default_depth);
+        let mut table = vec![default_depth; (span + 1) as usize];
+        for (val, bc) in sorted {
+            table[(val - min_val) as usize] = depth_of(self, bc)?;
+        }
+        self.emit_br_table(&table, default_depth);
+        Ok(Some((arms, default_arm)))
+    }
 
+    /// Lowers `switch arg`. `emit_branch` emits an edge (it never falls
+    /// through) and `bare` gives the label an edge is a plain `br` to,
+    /// when it is one.
+    fn emit_switch<F, B>(
+        &mut self,
+        arg: Value,
+        cases: &[(u64, BlockCall)],
+        default: &BlockCall,
+        mut emit_branch: F,
+        bare: B,
+    ) -> Result<(), CodegenError>
+    where
+        F: FnMut(&mut Self, &BlockCall) -> Result<(), CodegenError>,
+        B: Fn(&Self, &BlockCall) -> Option<Label>,
+    {
+        let Some((ty, sorted)) = self.prepare_switch(arg, cases, default)? else {
+            return emit_branch(self, default);
+        };
+        if let Some((arms, default_arm)) = self.try_emit_switch_br_table(arg, ty, &sorted, default, &bare)? {
             // No arm falls through: each ends in a branch, a return or a trap.
             for bc in &arms {
                 self.emit_end();
