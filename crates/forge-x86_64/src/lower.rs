@@ -130,6 +130,9 @@ pub struct LowerCtx {
     /// The function omits its frame record and may allocate rbp as a
     /// callee-saved GPR.
     pub allow_rbp: bool,
+    /// The function could omit its frame record as for `allow_rbp`, but makes
+    /// no call in a loop: it only allocates rbp if a loop spills without it.
+    pub rbp_on_loop_spill: bool,
     // per value
     vreg_of: Vec<u32>,
     uses: Vec<u32>,

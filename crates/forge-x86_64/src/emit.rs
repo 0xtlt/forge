@@ -550,7 +550,31 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     // holds a whole vector: vector cycles go through it, as float ones do.
     ec.regalloc.set_vector_scratch(true);
     ec.regalloc.set_fast(fast);
+    ec.regalloc.set_loop_spill_costs(true);
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
+    // A loop that does not fit in the other GPRs is worth the save and the
+    // restore of rbp: allocate again with it, and keep the better result
+    // (the first one too if the second allocation fails).
+    // With more spills than the 128 bytes above rsp hold, the shorter
+    // displacements from rbp are worth more than one more register.
+    let rbp_env;
+    let mut env = env;
+    if lc.rbp_on_loop_spill && !fast {
+        let spills = ec.regalloc.int_loop_spill_weight(&ec.ra_out);
+        if spills > 0 {
+            rbp_env = crate::regs::with_rbp(env);
+            let without = std::mem::take(&mut ec.ra_out);
+            if ec.regalloc.run(&ec.ra, &rbp_env, &mut ec.ra_out).is_ok()
+                && ec.ra_out.num_spill_slots <= 128 / 8
+                && ec.regalloc.int_loop_spill_weight(&ec.ra_out) < spills
+            {
+                lc.allow_rbp = true;
+                env = &rbp_env;
+            } else {
+                ec.ra_out = without;
+            }
+        }
+    }
     ec.ra_out.edits.retain(|e| e.from != e.to);
     apply_allocations(lc, &ec.ra_out);
     if !fast {
