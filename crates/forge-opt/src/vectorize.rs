@@ -308,7 +308,7 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     for chain in cands {
         if let Some(plan) = plan(f, &cfg, &chain, target) {
             counted |= constant_trips(f, &plan);
-            transform(f, &plan);
+            transform(f, &plan, target.wide_uf);
             changed = true;
             cfg = Cfg::compute(f);
         }
@@ -5668,8 +5668,10 @@ const SAD_MIN_TRIPS: u128 = 128;
 const _: () = assert!(SAD_MIN_TRIPS >= 16 * WIDE_UF as u128);
 
 #[derive(Copy, Clone)]
-struct BoundedSad {
+struct BoundedReduction {
     accumulator: usize,
+    min_trips: u128,
+    max_trips: u128,
     /// The guard of the ordinary vector loop, for inputs outside the bounded
     /// range. Absent on the single-vector remainder, reached past that test.
     ordinary: Option<Block>,
@@ -5753,12 +5755,62 @@ fn bounded_byte_sad(f: &Function, plan: &Plan) -> Option<usize> {
     expected.values().all(|&n| n == 0).then_some(k)
 }
 
-fn transform(f: &mut Function, plan: &Plan) {
-    let sad = bounded_byte_sad(f, plan);
+// A plain u16 sum fits u32 for this many samples, even when every value is
+// 65535. This bounds the sum of all accumulator lanes, not just each lane.
+const WORD_SUM_MAX_TRIPS: u128 = 65_536;
+const WORD_SUM_MIN_TRIPS: u128 = 128;
+const _: () = assert!(WORD_SUM_MIN_TRIPS >= 16 * WIDE_UF as u128);
+
+/// Version one read-only stream on AVX2. The regular vector plan proves
+/// both the loop iteration count and memory safety. The additional test
+/// only changes the accumulator width; larger inputs go to the old plan.
+fn bounded_word_sum(f: &Function, plan: &Plan) -> Option<usize> {
+    if !plan.x86_64 || plan.vec_bits != 256 || plan.w != 16 || plan.group != 1
+        || plan.grouped.is_some() || plan.triple.is_some() || !plan.rev.is_empty()
+        || !plan.strided.groups.is_empty() || !plan.stride2_pairs.is_empty()
+        || !plan.inv.is_empty() || !plan.guards.is_empty()
+        || f.value_type(f.block_params(plan.h)[plan.iv]) != Type::I64
+        || !matches!(plan.params[plan.iv], ParamKind::Ind { step: 1 | 2 })
+    {
+        return None;
+    }
+    let mut reduction = None;
+    for (k, pk) in plan.params.iter().enumerate() {
+        match *pk {
+            ParamKind::Ind { .. } if k == plan.iv => {}
+            ParamKind::Same => {}
+            ParamKind::Red { op: BinaryOp::Iadd, upd, .. }
+                if reduction.is_none() && f.value_type(upd) == Type::I64 =>
+            {
+                reduction = Some(k);
+            }
+            _ => return None,
+        }
+    }
+    let k = reduction?;
+    let Some(Widen::Extend { src, signed: false }) = plan.widen[k] else { return None };
+    let load = f.value_inst(src)?;
+    let InstData::Load { ty: Type::I16, flags, offset, .. } = *f.inst(load) else { return None };
+    if flags.contains(MemFlags::VOLATILE)
+        || offset.checked_add(32 * (WIDE_UF as i32 - 1)).is_none()
+        || !plan.in_loop.contains_key(&load)
+        || plan.body.iter().any(|&i| i != load && (f.inst(i).reads_memory() || f.inst(i).writes_memory()))
+    {
+        return None;
+    }
+    Some(k)
+}
+
+fn transform(f: &mut Function, plan: &Plan, allow_versioning: bool) {
+    let bounded = bounded_byte_sad(f, plan)
+        .map(|accumulator| BoundedReduction { accumulator, min_trips: SAD_MIN_TRIPS, max_trips: SAD_MAX_TRIPS, ordinary: None })
+        .or_else(|| allow_versioning.then(|| bounded_word_sum(f, plan)).flatten().map(|accumulator| BoundedReduction {
+            accumulator, min_trips: WORD_SUM_MIN_TRIPS, max_trips: WORD_SUM_MAX_TRIPS, ordinary: None,
+        }));
     // The two versions are independently emitted from the same scalar plan.
     // Preserve the original edge arguments even when the ordinary vector
     // guard takes them directly instead of introducing block parameters.
-    let entries: Vec<_> = sad.map(|_| plan.entries.iter().map(|&(t, e)| (edge(f, t, e as usize), t, e)).collect()).unwrap_or_default();
+    let entries: Vec<_> = bounded.map(|_| plan.entries.iter().map(|&(t, e)| (edge(f, t, e as usize), t, e)).collect()).unwrap_or_default();
     let normal = if plan.uf as usize >= WIDE_UF {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
@@ -5767,12 +5819,12 @@ fn transform(f: &mut Function, plan: &Plan) {
     } else {
         vector_loop(f, plan, plan.uf, None, None)
     };
-    if let Some(accumulator) = sad {
+    if let Some(bounded) = bounded {
         for (bc, t, e) in entries {
             *edge_mut(f, t, e as usize) = bc;
         }
-        let tail = vector_loop(f, plan, 1, None, Some(BoundedSad { accumulator, ordinary: None }));
-        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedSad { accumulator, ordinary: Some(normal) }));
+        let tail = vector_loop(f, plan, 1, None, Some(bounded));
+        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedReduction { ordinary: Some(normal), ..bounded }));
     }
 }
 
@@ -5780,7 +5832,7 @@ fn transform(f: &mut Function, plan: &Plan) {
 /// the plan's loop. What it leaves goes to `rest`: the guard of the vector
 /// loop made before this one, which takes the header's params, or the
 /// scalar loop when `None`. Returns the guard block.
-fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, sad: Option<BoundedSad>) -> Block {
+fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, bounded: Option<BoundedReduction>) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
@@ -5788,8 +5840,8 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, sad:
     let vw = vf * uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
     // Followed by a wider loop: that one's guard and middle block enter this guard.
-    let entered_twice = rest.is_none() && (uf != plan.uf || sad.is_some());
-    let narrow_acc = |k| sad.is_some_and(|s| s.accumulator == k);
+    let entered_twice = rest.is_none() && (uf != plan.uf || bounded.is_some());
+    let narrow_acc = |k| bounded.is_some_and(|s| s.accumulator == k);
     let rest = rest.unwrap_or(h);
 
     // Guard block on the entry edges. With one entry edge it uses the
@@ -5831,7 +5883,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, sad:
         }
     };
     let red_shape = |f: &Function, k: usize| -> VecShape {
-        if narrow_acc(k) { return VecShape::I32x4; }
+        if narrow_acc(k) { return VecShape::with_lane(Type::I32, plan.vec_bits).unwrap(); }
         match plan.params[k] {
             ParamKind::Red { upd, .. } => {
                 let t = lane_ty_of(f, upd);
@@ -5930,11 +5982,12 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, sad:
     // A bounded loop tests its range before anything else: that is all short
     // inputs pay before they fall through to the ordinary guard. Wrapping
     // subtraction plus an unsigned compare checks both endpoints.
-    let ordinary = sad.and_then(|s| s.ordinary);
+    let ordinary = bounded.and_then(|b| b.ordinary);
     if let Some(ordinary) = ordinary {
-        let min = konst(f, gi, ivt, SAD_MIN_TRIPS);
+        let bounded = bounded.unwrap();
+        let min = konst(f, gi, ivt, bounded.min_trips);
         let adjusted = push(f, gi, InstData::Binary { op: BinaryOp::Isub, args: [trips, min] }, ivt);
-        let limit = konst(f, gi, ivt, SAD_MAX_TRIPS - SAD_MIN_TRIPS);
+        let limit = konst(f, gi, ivt, bounded.max_trips - bounded.min_trips);
         let cond = push(f, gi, InstData::Icmp { cc: IntCC::Ugt, args: [adjusted, limit] }, Type::I8);
         let next = f.create_block();
         let args = if f.block_params(ordinary).is_empty() { &[][..] } else { &em.gparams[..] };
@@ -7180,7 +7233,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, sad:
     f.blocks[vph.index()].insts = std::mem::take(&mut em.vph_insts);
     f.blocks[vb.index()].insts = std::mem::take(&mut em.vb_insts);
     f.blocks[mid.index()].insts = mid_insts;
-    if sad.is_some() {
+    if bounded.is_some() {
         // All but the test that picks a version: every path makes it.
         let picks = usize::from(ordinary.is_some());
         for &b in gblocks[picks..].iter().chain(&[vph, vb, mid]) {
@@ -10901,6 +10954,36 @@ block3:
                 "expected 3-step u8->u64 widening for psadbw:\n{ops:?}"
             );
             check_widen(&original, &optimized, (Type::I8, Type::I32, "uext"), op, init);
+        }
+    }
+
+    #[test]
+    fn x86_word_sum_versions_full_range_unsigned_samples_at_o3() {
+        let pair = (Type::I16, Type::I64, "uext");
+        for counted in [false, true] {
+            let init = u64::MAX - 512;
+            let source = widen_kernel(pair.0, pair.1, pair.2, "iadd", init, counted);
+            for (level, avx2, want) in [
+                (crate::OptLevel::O3, true, true),
+                (crate::OptLevel::O3, false, false),
+                (crate::OptLevel::O2, true, false),
+            ] {
+                let source = if avx2 {
+                    source.replacen(" export {", " export target_features \"avx2\" {", 1)
+                } else {
+                    source.clone()
+                };
+                let (original, optimized, changed) = vectorize_kernel_flags(&source, level, false, true);
+                assert!(changed, "{source}");
+                let kernel = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                let ops: Vec<_> = kernel.layout_insts().map(|(_, i)| kernel.inst(i)).collect();
+                assert_eq!(ops.iter().any(|d| matches!(d,
+                    InstData::VReduce { op: BinaryOp::Iadd, shape: VecShape::I32x8, .. })), want, "{ops:?}");
+                assert!(ops.iter().any(|d| matches!(d, InstData::VReduce {
+                    op: BinaryOp::Iadd, shape: VecShape::I64x2 | VecShape::I64x4, ..
+                })), "{ops:?}");
+                check_widen(&original, &optimized, pair, "iadd", init);
+            }
         }
     }
 
