@@ -2238,6 +2238,34 @@ pub(super) fn try_v512_shuffle<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, args: &[
             write_vec(fx, ret, r);
             return true;
         }
+        // Keep the existing one-instruction VPSHUFB for in-lane layouts. For
+        // cross-lane byte shuffles from one table and zero, use a non-destructive
+        // VPERMB with destination zero masking instead of a two-table permute
+        // and recurring zero-table setup.
+        let bytes_cross_lanes = bidx.iter().enumerate().any(|(i, &b)| b < 64 && b / 16 != i as u64 / 16);
+        if lb == 1 && b_zero && bytes_cross_lanes
+            && in_ty.simd_size_and_type(fx.tcx).0 == 64
+            && ret_ty.simd_size_and_type(fx.tcx).0 == 64
+            && let Some(name) = e.pseudo("vpermb_zero", 512, None)
+        {
+            let mut control = [0u8; 64];
+            let mut mask = 0u64;
+            for (i, &b) in bidx.iter().enumerate() {
+                if b < 64 {
+                    control[i] = b as u8;
+                    mask |= 1 << i;
+                }
+            }
+            if mask != u64::MAX {
+                let x = codegen_operand(fx, &args[0].node);
+                let data = load_v512(fx, x);
+                let indices = vconst512_bytes(fx, control);
+                let k = fx.bcx.iconst(Type::I64, mask as i64);
+                let r = fx.lib_call(&name, &[Type::V512, Type::V512, Type::I64], &[Type::V512], &[data, indices, k])[0];
+                write_vec(fx, ret, r);
+                return true;
+            }
+        }
         // Bytes within their 128-bit block: `vpshufb` (a control byte with
         // its top bit set gives zero).
         let in_block = bidx.iter().enumerate().all(|(i, &b)| (b % 64) / 16 == i as u64 / 16);
