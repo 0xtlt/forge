@@ -617,6 +617,19 @@ impl<'a> Lower<'a> {
                 self.vbitmask128(shape, rd, rn);
             }
             InstData::VReduce { op, shape, arg } => {
+                // PHMINPOSUW also computes the index, but only the value in
+                // the low word is observable from this reduction.
+                if op == BinaryOp::Umin && shape == VecShape::I16x8 && self.c.avx2 {
+                    let min = self.new_vec();
+                    if let Some(mem) = self.v128_mem_operand(arg, inst) {
+                        self.emit(MInst::VUnMem { op: sse::PHMINPOSUW, rd: min, mem });
+                    } else {
+                        let rn = self.reg(arg);
+                        self.emit(MInst::VUn { op: sse::PHMINPOSUW, rd: min, rn });
+                    }
+                    self.extract_lane(shape, 0, rd, min);
+                    return Ok(());
+                }
                 let rn = self.reg(arg);
                 if self.vreduce_tree(op, shape, rd, rn)? {
                     return Ok(());
@@ -3090,6 +3103,19 @@ block2:
 
     fn n(insts: &[MInst], f: impl Fn(&MInst) -> bool) -> usize {
         insts.iter().filter(|i| f(i)).count()
+    }
+
+    #[test]
+    fn unsigned_word_minimum_uses_phminpos_with_safe_memory_operand() {
+        for (features, flags, folded) in [("avx2", "", true), ("avx2", "volatile ", false), ("sse2", "", false)] {
+            let src = format!(
+                "func @words(i64) -> i16 export target_features \"{features}\" {{\n\
+                 block0(p: i64):\n  v = load.v128 {flags}p\n  r = vreduce_umin.i16x8 v\n  return r\n}}"
+            );
+            let insts = lower(&src);
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VUnMem { op: sse::PHMINPOSUW, .. })), usize::from(folded), "{insts:?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VUn { op: sse::PHMINPOSUW, .. })), usize::from(features == "avx2" && !folded), "{insts:?}");
+        }
     }
 
     #[test]
