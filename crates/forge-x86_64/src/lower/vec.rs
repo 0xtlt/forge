@@ -2498,6 +2498,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I64x4 => {
+                self.mul_qwords_avx2(rd, rn, rm, true);
+                return Ok(());
+            }
             BinaryOp::Imul if self.c.avx2 && shape == VecShape::I8x32 => {
                 self.mul_bytes(rd, rn, rm, true);
                 return Ok(());
@@ -2559,6 +2563,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         match op {
+            BinaryOp::Imul if self.c.avx2 && shape == VecShape::I64x2 => {
+                self.mul_qwords_avx2(rd, rn, rm, false);
+            }
             BinaryOp::Imul if shape == VecShape::I8x16 => self.mul_bytes(rd, rn, rm, false),
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // Rust min/max per lane: t1 = op(a, b), t2 = op(b, a) differ
@@ -2603,6 +2610,31 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Multiply modulo 2^64. A dword swap and `pmulld` put the low 32
+    /// bits of the two cross products in each qword. Add those modulo 2^32,
+    /// shift the sum into the high dword, and add the full low-by-low product.
+    fn mul_qwords_avx2(&mut self, rd: Reg, a: Reg, b: Reg, wide: bool) {
+        let (swapped, cross, hi, sum, shifted, low) =
+            (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        if wide {
+            self.emit(MInst::VexUnImm256 { op: sse::PSHUFD, rd: swapped, rn: b, imm: 0xB1 });
+            self.emit(MInst::VexAlu256 { op: sse::PMULLD, rd: cross, rn: a, rm: swapped });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 2, rd: hi, rn: cross, amt: 32 });
+            self.emit(MInst::VexAlu256 { op: sse::PADDD, rd: sum, rn: cross, rm: hi });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 6, rd: shifted, rn: sum, amt: 32 });
+            self.emit(MInst::VexAlu256 { op: sse::PMULUDQ, rd: low, rn: a, rm: b });
+            self.emit(MInst::VexAlu256 { op: sse::PADDQ, rd, rn: low, rm: shifted });
+        } else {
+            self.emit(MInst::VUnImm { op: sse::PSHUFD, rd: swapped, rn: b, imm: 0xB1 });
+            self.emit(MInst::VAlu { op: sse::PMULLD, comm: true, rd: cross, rn: a, rm: swapped });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTQ, ext: 2, rd: hi, rn: cross, amt: 32 });
+            self.emit(MInst::VAlu { op: sse::PADDD, comm: true, rd: sum, rn: cross, rm: hi });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTQ, ext: 6, rd: shifted, rn: sum, amt: 32 });
+            self.emit(MInst::VAlu { op: sse::PMULUDQ, comm: true, rd: low, rn: a, rm: b });
+            self.emit(MInst::VAlu { op: sse::PADDQ, comm: true, rd, rn: low, rm: shifted });
+        }
     }
 
     /// Byte multiply (`i8x16`, or `i8x32` with `wide`), which x86 has no
@@ -2981,8 +3013,15 @@ block2:
         // One operand alone is not enough.
         let insts = f128(&format!("  m = vconst {MASK}\n  x = vband.i64x2 a, m\n  r = vimul.i64x2 x, b"));
         assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
-        let insts = f256("  r = vimul.i64x4 a, b");
-        assert_eq!((count(&insts, sse::PMULUDQ), count(&insts, sse::PMULDQ), scalarized(&insts)), (0, 0, true), "{insts:#?}");
+    }
+
+    #[test]
+    fn avx2_full_qword_multiply_stays_packed() {
+        let v128 = lower("func @f(v128, v128) -> v128 export target_features \"avx2\" {\nblock0(a: v128, b: v128):\n  r = vimul.i64x2 a, b\n  return r\n}\n");
+        let v256 = f256("  r = vimul.i64x4 a, b");
+        for insts in [&v128, &v256] {
+            assert_eq!((count(insts, sse::PMULUDQ), count(insts, sse::PMULLD), scalarized(insts)), (1, 1, false), "{insts:#?}");
+        }
     }
 
     #[test]
