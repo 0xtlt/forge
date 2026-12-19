@@ -8603,6 +8603,27 @@ fn codegen_x86_intrinsic_call<'tcx>(
         codegen_x86_madd52(fx, true, width, args, ret);
         return;
     }
+    // The AVX2 gather intrinsic takes an immediate byte scale.
+    // Keep the branch-per-lane model for every other gather form, for
+    // unsupported scales, and when native V256 emission is disabled.
+    if rest == "avx2.gather.d.d.256" && v256_avx2_enabled(fx) {
+        // stdarch casts the const generic from i32 to i8 in MIR, so it
+        // often arrives in an IR temporary rather than as a MIR constant.
+        let scale = op(fx, 4).load_scalar(fx);
+        if let Some(scale @ (1 | 2 | 4 | 8)) = const_int_operand(fx.bcx.func, scale) {
+            let base = op(fx, 1).load_scalar(fx);
+            let (src, idx, mask) = (op(fx, 0), op(fx, 2), op(fx, 3));
+            let (src, idx, mask) = (load_v256(fx, src), load_v256(fx, idx), load_v256(fx, mask));
+            let v = fx.lib_call(
+                &format!("__forge_x86_vpgatherdd_256_{}", scale.trailing_zeros()),
+                &[Type::PTR, Type::V256, Type::V256, Type::V256],
+                &[Type::V256],
+                &[base, src, idx, mask],
+            )[0];
+            store_v256(fx, ret, v);
+            return;
+        }
+    }
     // AVX-512 F16C conversions under a mask (tier 2, exact).
     if avx512::codegen_x86_avx512_f16c(fx, rest, args, ret, span) {
         return;

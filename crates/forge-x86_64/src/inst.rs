@@ -780,6 +780,10 @@ pub enum MInst {
     VexShiftImm256 { op: SseOp, ext: u8, rd: Reg, rn: Reg, amt: u8 },
     /// 256-bit non-destructive VEX 4-operand `is4` blend (`vpblendvb`): `rd = op(rn, rm, mask)`.
     VexBlendv256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
+    /// Copy src to rd (early def), copy mask to reserved vector scratch,
+    /// then gather with signed dword indices. The hardware overwrites the
+    /// destination and the mask scratch.
+    VexGatherD256 { rd: Reg, src: Reg, idx: Reg, mask: Reg, base: Reg, shift: u8 },
     /// 256-bit VEX movemask to 32-bit GPR (`vpmovmskb`, `vmovmskps`, `vmovmskpd`).
     VexMovmsk256 { op: SseOp, rd: Reg, rn: Reg },
     /// 256-bit AVX `vptest rn, rm` followed by `setcc rd; movzx rd, dl` (modifies flags).
@@ -1064,6 +1068,13 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use);
                 v(mask, Use)
+            }
+            MInst::VexGatherD256 { rd, src, idx, mask, base, .. } => {
+                v(rd, EarlyDef);
+                v(src, Use);
+                v(idx, Use);
+                v(mask, Use);
+                v(base, Use);
             }
             MInst::Fma { rd, ra, rb, rc, .. } => {
                 v(rd, Def);
@@ -1422,6 +1433,7 @@ impl MInst {
                 | MInst::VexBroadcastMem { .. }
                 | MInst::VexBroadcastSym { .. }
                 | MInst::VexMaskLoad { .. }
+                | MInst::VexGatherD256 { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
                 | MInst::SymbolAddr { .. }
