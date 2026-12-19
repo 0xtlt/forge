@@ -805,8 +805,8 @@ pub enum MInst {
     /// dup vd.T, vn.T[lane] (`scalar`: dup s/d/h/b, vn.T[lane], i.e. a
     /// scalar `mov`)
     VecDupElem { size: u8, rd: Reg, rn: Reg, lane: u8, scalar: bool },
-    /// fmul.2d vd, vn, vm.d[lane] (`scalar`: fmul dd, dn, vm.d[lane])
-    VecFmulElem { rd: Reg, rn: Reg, rm: Reg, lane: u8, scalar: bool },
+    /// fmul vd.T, vn.T, vm.T[lane] (`scalar`: fmul s/d, s/d, vm.s/d[lane])
+    VecFmulElem { size: u8, rd: Reg, rn: Reg, rm: Reg, lane: u8, scalar: bool },
     /// umov wd/xd, vn.T[lane] (zero-extends)
     VecUmov { size: u8, rd: Reg, rn: Reg, lane: u8 },
     /// rd = rn with lane `lane` = GPR rm (`mov rd, rn` first if they differ).
