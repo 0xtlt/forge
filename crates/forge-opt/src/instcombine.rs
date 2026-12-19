@@ -163,6 +163,19 @@ impl Cx<'_> {
     fn single_use(&self, v: Value) -> bool {
         self.uses.get(self.f.resolve(v).index()) == Some(&1)
     }
+    /// `(x, k, bits of k)` when `v` is a sum `x + k` with one constant operand
+    /// that only the current instruction, in the same block, uses.
+    fn single_use_add_const(&self, v: Value) -> Option<(Value, Value, u128)> {
+        if !self.single_use(v) || !self.same_block(v) {
+            return None;
+        }
+        let Some(InstData::Binary { op: BinaryOp::Iadd, args: [l, r] }) = self.def(v) else { return None };
+        match (self.ic(l), self.ic(r)) {
+            (None, Some(k)) => Some((l, r, k)),
+            (Some(k), None) => Some((r, l, k)),
+            _ => None,
+        }
+    }
 }
 
 /// Instructions [`computed_from`] looks through.
@@ -3479,11 +3492,15 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
             let rem = if c.f.resolve(x) == c.f.resolve(b) { y } else { x };
             return Act::Rewrite(InstData::Binary { op: Iadd, args: [rem, k] });
         }
-        (Isub, _, Some(InstData::Binary { op: Iadd, args: [x, y] })) if x == a => {
-            return Act::Rewrite(InstData::Unary { op: UnaryOp::Ineg, ty, arg: y });
-        }
-        (Isub, _, Some(InstData::Binary { op: Iadd, args: [x, y] })) if y == a => {
-            return Act::Rewrite(InstData::Unary { op: UnaryOp::Ineg, ty, arg: x });
+        // x - (x + y)  =>  -y, and x - (x + (y + C))  =>  (-C) - y
+        (Isub, _, Some(InstData::Binary { op: Iadd, args: [x, y] })) if x == a || y == a => {
+            let rem = if x == a { y } else { x };
+            if let Some((y, _, k)) = c.single_use_add_const(rem)
+                && let Some(neg_k) = c.konst(ty, mask(ty, k.wrapping_neg()))
+            {
+                return Act::Rewrite(InstData::Binary { op: Isub, args: [neg_k, y] });
+            }
+            return Act::Rewrite(InstData::Unary { op: UnaryOp::Ineg, ty, arg: rem });
         }
         (Isub, _, Some(InstData::Binary { op: Iadd, args: [inner, k] }))
             if let Some(kv) = c.ic(k)
@@ -3554,21 +3571,17 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
     // 1)`), that addition is on the path from trip to trip, and `acc` is no
     // longer an operand of its update, which is what `loop_vectorize` and
     // `reassoc` take for a reduction: such a `y` keeps its place.
+    //
+    // A single constant also has to be below 2^24 in magnitude, the range of
+    // two AArch64 `add` immediates. A larger one takes a register wherever it
+    // is added, and no load or store offset there holds it, so moving it only
+    // delays `y`. SHA rounds add `K_t` to a value that is ready early, and
+    // their dependency chain runs through the later addends: `(e + K_t) + w +
+    // f + rotl(a, 5)`. Merging two constants drops an addition and delays
+    // neither `x` nor `y`, so it takes constants of any size.
     if op == Iadd && ca.is_none() && cb.is_none() {
-        let add_const = |v: Value, d: Option<InstData>| -> Option<(Value, Value, u128)> {
-            if !c.single_use(v) || !c.same_block(v) {
-                return None;
-            }
-            let Some(InstData::Binary { op: Iadd, args: [l, r] }) = d else { return None };
-            if let Some(k) = c.ic(r) && c.ic(l).is_none() {
-                Some((l, r, k))
-            } else if let Some(k) = c.ic(l) && c.ic(r).is_none() {
-                Some((r, l, k))
-            } else {
-                None
-            }
-        };
-        match (add_const(a, da), add_const(b, db)) {
+        let near = |k: u128| mask(ty, k).min(mask(ty, k.wrapping_neg())) < 1 << 24;
+        match (c.single_use_add_const(a), c.single_use_add_const(b)) {
             (Some((x, _, k1)), Some((y, _, k2))) => {
                 let sum = mask(ty, k1.wrapping_add(k2));
                 if sum == 0 {
@@ -3579,11 +3592,11 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                     return Act::Rewrite(InstData::Binary { op: Iadd, args: [xy, kv] });
                 }
             }
-            (Some((x, kv, _)), None) if !c.carried_through(b, inst) => {
+            (Some((x, kv, k)), None) if near(k) && !c.carried_through(b, inst) => {
                 let xy = c.bin(Iadd, x, b);
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [xy, kv] });
             }
-            (None, Some((y, kv, _))) if !c.carried_through(a, inst) => {
+            (None, Some((y, kv, k))) if near(k) && !c.carried_through(a, inst) => {
                 let xy = c.bin(Iadd, a, y);
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [xy, kv] });
             }
@@ -10213,6 +10226,233 @@ block3:
         let f = m.bodies[0].as_mut().unwrap();
         crate::run_passes(&["instcombine", "dce"], f, &cx);
         assert!(crate::run_pass("loop_vectorize", f, &cx), "sum reduction must vectorize after instcombine:\n{f}");
+        verify_module(&m).unwrap();
+    }
+
+    /// `(x + k) + y` and `y + (x + k)` in type `ty`.
+    fn add_const_module(ty: &str, k: i128) -> Module {
+        let m = parse_module(&format!(
+            r#"
+func @left({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  k = iconst.{ty} {k}
+  a = iadd x, k
+  r = iadd a, y
+  return r
+}}
+func @right({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  k = iconst.{ty} {k}
+  a = iadd x, k
+  r = iadd y, a
+  return r
+}}
+"#
+        ))
+        .unwrap();
+        verify_module(&m).unwrap();
+        m
+    }
+
+    /// Constant operand of the sum `f` returns, if it has one.
+    fn returned_add_const(f: &Function) -> Option<u128> {
+        let ret = f.terminator(f.layout[0])?;
+        let InstData::Return { args } = *f.inst(ret) else { return None };
+        let InstData::Binary { op: BinaryOp::Iadd, args: [_, k] } = *f.value_inst_data(f.list(args)[0])? else { return None };
+        iconst_of(f, k).map(|(_, bits)| bits)
+    }
+
+    /// Runs `instcombine` on both functions of [`add_const_module`] and checks
+    /// that the constant is outermost exactly when `moves`.
+    fn check_add_const_moves(ty: Type, k: i128, moves: bool) {
+        use forge_interp::check_refines;
+
+        let orig = add_const_module(&ty.to_string(), k);
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for name in ["left", "right"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(crate::run_pass("instcombine", f, &cx), moves, "{name} {ty} {k}:\n{f}");
+            crate::run_pass("dce", f, &cx);
+            assert!(!crate::run_pass("instcombine", f, &cx), "{name} {ty} {k} must reach fixpoint:\n{f}");
+            assert_eq!(returned_add_const(f), moves.then(|| mask(ty, k as u128)), "{name} {ty} {k}:\n{f}");
+        }
+        verify_module(&m).unwrap();
+        let vals = [0, 1, k as u128, (k as u128).wrapping_neg(), u128::MAX, 1 << (ty.bits() - 1)];
+        for name in ["left", "right"] {
+            let id = m.decls.func_by_name(name).unwrap();
+            for x in vals {
+                for y in vals {
+                    let args = [Val::new(ty, mask(ty, x)), Val::new(ty, mask(ty, y))];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn add_const_reassoc_moves_small_constants_outermost() {
+        for ty in [Type::I32, Type::I64, Type::I128] {
+            for k in [4, -8, 0x1000, -(1 << 20), (1 << 24) - 1, 1 - (1 << 24)] {
+                check_add_const_moves(ty, k, true);
+            }
+        }
+    }
+
+    #[test]
+    fn add_const_reassoc_keeps_large_constants_inner() {
+        for k in [0x5a82_7999, 0xca62_c1d6_u32 as i32 as i128, -0x0200_0000, 1 << 24, -(1 << 24), i128::from(i32::MIN)] {
+            check_add_const_moves(Type::I32, k, false);
+        }
+        for k in [0x428a_2f98_d728_ae22, 0xb5c0_fbcf_ec4d_3b2f_u64 as i64 as i128, -0x0200_0000, 1 << 24, -(1 << 24), i128::from(i64::MIN)] {
+            check_add_const_moves(Type::I64, k, false);
+        }
+        for k in [1 << 24, -(1 << 24), 1 << 40] {
+            check_add_const_moves(Type::I128, k, false);
+        }
+    }
+
+    /// Every `i8` and `i16` constant is below 2^24, so narrow sums always take
+    /// the constant out: it fits two `add` immediates.
+    #[test]
+    fn add_const_reassoc_moves_every_narrow_constant() {
+        for k in [1, -1, 0x55, i128::from(i8::MAX), i128::from(i8::MIN)] {
+            check_add_const_moves(Type::I8, k, true);
+        }
+        for k in [1, -8, 0x1000, 0x5a82, i128::from(i16::MAX), i128::from(i16::MIN)] {
+            check_add_const_moves(Type::I16, k, true);
+        }
+    }
+
+    #[test]
+    fn add_const_reassoc_keeps_sha_round_constant_on_first_add() {
+        let src = r#"
+func @sha1_round(i32, i32, i32, i32) -> i32 export {
+block0(e: i32, w: i32, f: i32, a5: i32):
+  k = iconst.i32 1518500249
+  t1 = iadd e, k
+  t2 = iadd t1, w
+  t3 = iadd t2, f
+  t4 = iadd t3, a5
+  return t4
+}
+func @sha512_round(i64, i64, i64, i64) -> i64 export {
+block0(h: i64, w: i64, ch: i64, s1: i64):
+  k = iconst.i64 4794697086780616226
+  t1 = iadd h, k
+  t2 = iadd t1, w
+  t3 = iadd t2, ch
+  t4 = iadd t3, s1
+  return t4
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for f in m.bodies.iter_mut().flatten() {
+            assert!(!crate::run_pass("instcombine", f, &cx), "round constant must stay on the first add:\n{f}");
+        }
+    }
+
+    #[test]
+    fn add_const_reassoc_merges_two_constants_of_any_size() {
+        use forge_interp::check_refines;
+
+        let src = r#"
+func @large_large(i32, i32) -> i32 export {
+block0(x: i32, y: i32):
+  k1 = iconst.i32 1518500249
+  k2 = iconst.i32 1859775393
+  a = iadd x, k1
+  b = iadd y, k2
+  r = iadd a, b
+  return r
+}
+func @small_large(i32, i32) -> i32 export {
+block0(x: i32, y: i32):
+  k1 = iconst.i32 4
+  k2 = iconst.i32 1518500249
+  a = iadd x, k1
+  b = iadd y, k2
+  r = iadd a, b
+  return r
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for (name, want) in [("large_large", 0x5a82_7999_u32.wrapping_add(0x6ed9_eba1)), ("small_large", 0x5a82_799d)] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(crate::run_pass("instcombine", f, &cx), "{name} should merge:\n{f}");
+            crate::run_pass("dce", f, &cx);
+            assert!(!crate::run_pass("instcombine", f, &cx), "{name} must reach fixpoint:\n{f}");
+            assert_eq!(returned_add_const(f), Some(u128::from(want)), "{name}:\n{f}");
+            assert_eq!(f.to_string().matches("iadd").count(), 2, "{name}:\n{f}");
+            for x in [0i32, 1, -1, i32::MIN, i32::MAX] {
+                for y in [0i32, 1, -1, i32::MIN, i32::MAX] {
+                    let args = [Val::i32(x), Val::i32(y)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
+        verify_module(&m).unwrap();
+    }
+
+    /// `isub` still cancels `p` around a large constant that stays inner:
+    /// `(p + (n + C)) - p -> n + C` and `p - (p + (n + C)) -> (-C) - n`.
+    #[test]
+    fn isub_cancels_around_large_inner_add_const() {
+        use forge_interp::check_refines;
+
+        let mut src = String::new();
+        for (name, end, d) in [
+            ("end_minus_p", "p, t", "end, p"),
+            ("end_minus_p_swapped", "t, p", "end, p"),
+            ("p_minus_end", "p, t", "p, end"),
+            ("p_minus_end_swapped", "t, p", "p, end"),
+        ] {
+            src.push_str(&format!(
+                r#"
+func @{name}(i64, i64) -> i64 export {{
+block0(p: i64, n: i64):
+  k = iconst.i64 4794697086780616226
+  t = iadd n, k
+  end = iadd {end}
+  d = isub {d}
+  return d
+}}
+"#
+            ));
+        }
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for (name, op, k) in [
+            ("end_minus_p", "iadd", 4794697086780616226i64),
+            ("end_minus_p_swapped", "iadd", 4794697086780616226),
+            ("p_minus_end", "isub", -4794697086780616226),
+            ("p_minus_end_swapped", "isub", -4794697086780616226),
+        ] {
+            let id = m.decls.func_by_name(name).unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert!(crate::run_pass("instcombine", f, &cx), "{name} should fold:\n{f}");
+            crate::run_pass("dce", f, &cx);
+            assert!(!crate::run_pass("instcombine", f, &cx), "{name} must reach fixpoint:\n{f}");
+            let insts: Vec<InstData> = f.layout_insts().map(|(_, i)| *f.inst(i)).collect();
+            assert_eq!(insts.len(), 3, "{name} should be one constant, one {op} and the return:\n{f}");
+            assert!(f.to_string().contains(op), "{name}:\n{f}");
+            assert!(f.layout_insts().any(|(_, i)| f.inst_results(i).any(|v| f.iconst_value(v) == Some(k))), "{name}:\n{f}");
+            for p in [0u64, 1, u64::MAX, i64::MIN as u64] {
+                for n in [0u64, 1, u64::MAX, k as u64, (k as u64).wrapping_neg()] {
+                    let args = [Val::u64(p), Val::u64(n)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
+            }
+        }
         verify_module(&m).unwrap();
     }
 }
