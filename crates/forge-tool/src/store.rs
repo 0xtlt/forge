@@ -4221,9 +4221,16 @@ impl Store {
     }
 
     /// Where the backend reports on one rustc invocation (`unit-<id>.report`,
-    /// see `wrapper::UnitReport`). `gc` removes what a crashed wrapper left.
-    pub fn unit_report_path(&self, id: &str) -> PathBuf {
-        self.root.join("tmp").join(format!("unit-{id}.report"))
+    /// see `wrapper::UnitReport`), in a staging directory that exists, is
+    /// private when this creates it, and is no symbolic link. `gc` leaves
+    /// recent reports to their builds and removes what a crashed wrapper
+    /// left.
+    pub fn unit_report_path(&self, id: &str) -> io::Result<PathBuf> {
+        let path = self.root.join("tmp").join(format!("unit-{id}.report"));
+        self.check_parent(&path)?;
+        create_private_dir_all(path.parent().unwrap_or(&self.root))?;
+        self.check_parent(&path)?;
+        Ok(path)
     }
 
     fn tmp_path(&self) -> PathBuf {
@@ -7921,6 +7928,10 @@ impl Store {
             let _ = fs::remove_dir(shard.path());
         }
         for entry in root_entries(&self.root.join("tmp")) {
+            // A build in progress still needs its unit report.
+            if is_recent_unit_report(&entry, now) {
+                continue;
+            }
             let _ = fs::remove_file(entry.path());
         }
         // Clean up LTO hints and temporary files by age.
@@ -8203,6 +8214,19 @@ fn root_entries(dir: &Path) -> Vec<fs::DirEntry> {
 
 fn is_directory(entry: &fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|t| t.is_dir())
+}
+
+/// How long `gc` leaves a unit report in `tmp` to the build that made it.
+const UNIT_REPORT_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// A `unit-<id>.report` file of `tmp` changed less than
+/// [`UNIT_REPORT_GRACE`] ago: its rustc may still be running.
+fn is_recent_unit_report(entry: &fs::DirEntry, now: SystemTime) -> bool {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else { return false };
+    name.starts_with("unit-")
+        && name.ends_with(".report")
+        && entry.metadata().is_ok_and(|md| md.is_file() && md.modified().is_ok_and(|t| now.duration_since(t).unwrap_or(Duration::ZERO) < UNIT_REPORT_GRACE))
 }
 
 fn child_entries(entry: fs::DirEntry) -> Vec<fs::DirEntry> {
@@ -12384,6 +12408,36 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(result.unwrap(), (io::ErrorKind::InvalidData, io::ErrorKind::InvalidData));
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A unit report is staged in a private `tmp` that is no link, and
+    /// `gc` sweeps `tmp` without taking a recent report from its build.
+    #[test]
+    fn gc_leaves_recent_unit_reports_to_their_builds() {
+        let dir = test_dir("store-unit-report-gc");
+        let store = Store::new(&dir.join("store"));
+        let live = store.unit_report_path("live").unwrap();
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(live.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        let stale = store.unit_report_path("stale").unwrap();
+        let scratch = store.root.join("tmp").join("123-0");
+        for path in [&live, &stale, &scratch] {
+            fs::write(path, "armed x\n").unwrap();
+        }
+        set_mtime(&stale, SystemTime::now() - UNIT_REPORT_GRACE - Duration::from_secs(60));
+        store.gc(&GcOpts { older_than: None, max_bytes: None, all: true }).unwrap();
+        assert!(live.is_file(), "an in-flight report must survive gc");
+        assert!(!stale.exists() && !scratch.exists());
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.join("elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::remove_dir_all(store.root.join("tmp")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, store.root.join("tmp")).unwrap();
+            assert!(store.unit_report_path("linked").is_err());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

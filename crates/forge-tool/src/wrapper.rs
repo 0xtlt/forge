@@ -8442,8 +8442,7 @@ impl UnitReport {
     /// A fresh report path in the store's staging directory, and a token.
     fn new(store: &Store) -> Option<UnitReport> {
         let id = format!("{:032x}", crate::private_tmp::random_u128());
-        let path = store.unit_report_path(&id);
-        fs::create_dir_all(path.parent()?).ok()?;
+        let path = store.unit_report_path(&id).ok()?;
         if fs::symlink_metadata(&path).is_ok() {
             return None;
         }
@@ -8988,13 +8987,14 @@ impl Unit<'_> {
         let output_hashes = std::sync::atomic::AtomicUsize::new(0);
         // With pipelining, cargo starts the dependents as soon as it sees
         // the metadata: write its id BEFORE forwarding the line, then run
-        // leak scanning AFTER forwarding so dependents start immediately.
+        // leak scanning and the display-only provenance note AFTER
+        // forwarding so dependents start immediately.
         // Warm-incremental units skip content hashing and instead write a
         // lightweight `v4` record and stamp-only sidecars (1 stat + cached
         // `loads_manifest_reader`/`loads_impure_macro` evaluation on the first
         // metadata line, zero output hashing) before forwarding so pipelined
         // consumers stay off the dylib scan fallback.
-        let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, String, SystemTime)> {
+        let before_line = |line: &[u8]| -> Option<(PathBuf, store::HashedBytes, Option<String>, SystemTime)> {
             if skip_outputs {
                 return None;
             }
@@ -9017,8 +9017,7 @@ impl Unit<'_> {
                 write_id_with_stamp(&path, &self.k1, hashed.sha(), self.complete, stamp.as_deref());
                 write_manifest_reader_with_stamp(&path, loads_mr, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
                 write_impure_macro_with_stamp(&path, loads_impure, hashed.sha(), stamp.as_deref(), Some(hashed.bytes()));
-                note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
-                return stamp.map(|stamp| (path, hashed, stamp, read_started));
+                return Some((path, hashed, stamp, read_started));
             }
             None
         };
@@ -9027,8 +9026,10 @@ impl Unit<'_> {
         // within a bounded memory budget.
         const MAX_BUFFERED_INGEST_BYTES: usize = 64 << 20;
         let buffer_outputs = self.store.prefers_buffered_ingest(self.inv.out_dir);
-        let after_line = |pending: Option<(PathBuf, store::HashedBytes, String, SystemTime)>| {
+        let after_line = |pending: Option<(PathBuf, store::HashedBytes, Option<String>, SystemTime)>| {
             if let Some((path, hashed, stamp, read_started)) = pending {
+                note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
+                let Some(stamp) = stamp else { return };
                 let leak = if why_not.is_none() { check_leaks(hashed.bytes()) } else { None };
                 let sha = hashed.sha().to_owned();
                 let size = hashed.len() as u64;
@@ -11371,8 +11372,9 @@ fn run_unit(
     // backend keeps a self-contained local record of its optimized object
     // and IR, keyed on the lowered IR, the options and the compiler, so
     // that a build that runs its macros again can skip optimization and
-    // code generation when they expand to the same code.
-    let local_records = uses_forge && library && (why_not.is_some() || guarded);
+    // code generation when they expand to the same code. Incremental units
+    // are left alone: they would pay for the record on every edit.
+    let local_records = uses_forge && library && inv.uncacheable != Some("incremental") && (why_not.is_some() || guarded);
     // SAFETY: the wrapper has one thread.
     unsafe {
         if local_records {
@@ -20792,7 +20794,8 @@ mod tests {
     #[test]
     fn dylib_guard_covers_plain_forge_libraries_only() {
         fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
-            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", "/t/deps"];
+            let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
+            let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
             cmd.extend_from_slice(extra);
             cmd.push("src/lib.rs");
             Invocation::parse(cmd).unwrap()

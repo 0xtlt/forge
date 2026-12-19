@@ -72,12 +72,17 @@ fn append(report: &Report, line: &str) -> bool {
     file.write_all(line.as_bytes()).is_ok()
 }
 
-/// Arms the guard: creates the report file, which must not exist yet.
+/// Arms the guard: creates the report file, which must not exist yet,
+/// readable and writable by its owner only on Unix.
 fn arm(report: &Report) {
     if ARMED.load(Ordering::SeqCst) || DYLIB_QUERIED.load(Ordering::SeqCst) {
         return;
     }
-    let Ok(mut file) = File::options().write(true).create_new(true).open(&report.path) else { return };
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let Ok(mut file) = options.open(&report.path) else { return };
     if file.write_all(format!("armed {}\n", report.token).as_bytes()).is_ok() {
         ARMED.store(true, Ordering::SeqCst);
     }
@@ -98,8 +103,7 @@ fn note_dylib(path: &Path) {
 
 /// Writes `clean <token>` if the guard was armed by this process and no
 /// dylib was ever queried.
-fn finish() {
-    let Some(report) = report() else { return };
+fn finish(report: &Report) {
     if !ARMED.load(Ordering::SeqCst) || DYLIB_QUERIED.load(Ordering::SeqCst) || FINISHED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -147,7 +151,9 @@ impl Drop for GuardedLoader {
     /// rustc drops its crate store, and this loader with it, once no crate
     /// can be loaded anymore.
     fn drop(&mut self) {
-        finish();
+        if let Some(report) = report() {
+            finish(report);
+        }
     }
 }
 
@@ -178,10 +184,15 @@ mod tests {
         std::fs::remove_file(&report.path).unwrap();
         arm(&report);
         assert!(ARMED.load(Ordering::SeqCst));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&report.path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         DYLIB_QUERIED.store(true, Ordering::SeqCst);
         assert!(append(&report, "dylib\t/x/libm.dylib\n"));
-        // What `finish` checks before it writes.
-        assert!(DYLIB_QUERIED.load(Ordering::SeqCst));
+        finish(&report);
+        assert!(!FINISHED.load(Ordering::SeqCst));
         let text = std::fs::read_to_string(&report.path).unwrap();
         assert_eq!(text, format!("armed {}\ndylib\t/x/libm.dylib\n", report.token));
         std::fs::remove_dir_all(dir).unwrap();
