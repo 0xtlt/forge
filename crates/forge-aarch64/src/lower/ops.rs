@@ -801,6 +801,21 @@ impl<'a> Lower<'a> {
             UnaryOp::Sext | UnaryOp::Uext => {
                 let signed = op == UnaryOp::Sext;
                 let fb = aty.bits();
+                // An arithmetic right shift of a narrow value already uses
+                // its original sign bit; extend that same bit through the
+                // final result width in the shift's SBFM.
+                if signed
+                    && let Some(d) = self.fusable(arg, inst)
+                    && let InstData::Binary { op: BinaryOp::Sshr, args: [x, amount] } = *f.inst(d)
+                    && let Some(k) = self.iconst(amount).map(|n| (n & u64::from(fb - 1)) as u8)
+                    && k != 0
+                {
+                    self.fuse(d);
+                    self.consume(amount);
+                    let rn = self.reg(x);
+                    self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: k, imms: (fb - 1) as u8 });
+                    return Ok(());
+                }
                 // Extending loads.
                 if let Some(d) = self.fusable(arg, inst)
                     && let InstData::Load { ty: lty, addr, offset, .. } = *f.inst(d)
