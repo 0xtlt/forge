@@ -1440,6 +1440,20 @@ fn retry_raw_or_compressed<T>(
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "blob not found")))
 }
 
+/// Renames a directory whose files were just written, with `rename`. Windows
+/// may refuse for a moment, while a virus scanner or an indexer has one of them
+/// open (rust-lang/rust#86929): on `PermissionDenied`, and while `retry` says
+/// so, it is tried three more times, 50 ms apart.
+fn retry_denied(retry: impl Fn() -> bool, mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..3 {
+        match rename() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && retry() => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+    rename()
+}
+
 /// Checks whether a raw `<sha>` blob is genuinely live (not a Windows NTFS
 /// delete-pending directory entry whose metadata is still visible via
 /// `FindFirstFileW` while `CreateFileW` fails with `ERROR_ACCESS_DENIED`).
@@ -1869,6 +1883,17 @@ impl Drop for StagedIncrementalPack {
             let _ = fs::remove_file(&self.tmp_path);
         }
     }
+}
+
+/// Why [`Store::stage_incremental_pack`] makes no pack of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackRefusal {
+    /// A file names a forbidden path.
+    Leak,
+    /// Over the limits on a session's files and bytes, or on a pack's bytes.
+    TooLarge,
+    /// A file cannot be read, changed meanwhile, or has a name no pack takes.
+    Unusable,
 }
 
 const INCR_RECORD_HEADER_V1: &str = "forge-incr\t1";
@@ -5473,7 +5498,7 @@ impl Store {
             }
         }
         let final_dir = crate_path.join(&session.session_dir);
-        match fs::rename(&staging.path, &final_dir) {
+        match retry_denied(|| cfg!(windows) && !final_dir.exists(), || fs::rename(&staging.path, &final_dir)) {
             Ok(()) => {
                 staging.published = true;
                 Ok(true)
@@ -6030,9 +6055,9 @@ impl Store {
     /// Compresses and BLAKE3-hashes a finalized workspace incremental session
     /// into `<store>/v2/tmp/` completely OUTSIDE all locks.
     ///
-    /// Returns `Ok(None)` (and deletes the temporary file) if any file leaks a
-    /// forbidden path (`has_leak`), exceeds size/file-count caps, changes size
-    /// concurrently, or compresses larger than `max_pack_bytes`.
+    /// Returns a [`PackRefusal`] (and deletes the temporary file) if any file
+    /// leaks a forbidden path (`has_leak`), exceeds size/file-count caps,
+    /// changes size concurrently, or compresses larger than `max_pack_bytes`.
     pub fn stage_incremental_pack(
         &self,
         crate_dir: &str,
@@ -6041,15 +6066,17 @@ impl Store {
         max_pack_bytes: u64,
         max_needle_len: usize,
         has_leak: impl Fn(&[u8]) -> bool,
-    ) -> io::Result<Option<StagedIncrementalPack>> {
+    ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
         if max_pack_bytes == 0
             || !valid_single_component(crate_dir)
             || !valid_single_component(session_dir)
             || !is_finalized_session_name(session_dir)
             || files.is_empty()
-            || files.len() > MAX_INCR_FILES as usize
         {
-            return Ok(None);
+            return Ok(Err(PackRefusal::Unusable));
+        }
+        if files.len() > MAX_INCR_FILES as usize {
+            return Ok(Err(PackRefusal::TooLarge));
         }
 
         let mut sorted: Vec<(&str, &Path, u64)> = Vec::with_capacity(files.len());
@@ -6057,13 +6084,13 @@ impl Store {
         let mut stream_bytes: u64 = 8 + 4;
         for (rel, path, size) in files {
             if !valid_incr_rel_path(rel) || rel.len() > u16::MAX as usize {
-                return Ok(None);
+                return Ok(Err(PackRefusal::Unusable));
             }
             let Some(next_raw) = raw_bytes.checked_add(*size) else {
-                return Ok(None);
+                return Ok(Err(PackRefusal::TooLarge));
             };
             if next_raw > MAX_INCREMENTAL_SESSION_BYTES {
-                return Ok(None);
+                return Ok(Err(PackRefusal::TooLarge));
             }
             raw_bytes = next_raw;
             let entry_overhead = 2u64
@@ -6073,14 +6100,14 @@ impl Store {
                 .checked_add(entry_overhead)
                 .and_then(|s| s.checked_add(*size))
             else {
-                return Ok(None);
+                return Ok(Err(PackRefusal::TooLarge));
             };
             stream_bytes = next_stream;
             sorted.push((rel.as_str(), path.as_path(), *size));
         }
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
         if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Ok(None);
+            return Ok(Err(PackRefusal::Unusable));
         }
 
         let mut tmp_guard = TempFileGuard::new(self.tmp_path());
@@ -6103,7 +6130,7 @@ impl Store {
         const CHUNK: usize = 256 * 1024;
         let overlap = max_needle_len.saturating_sub(1);
         let Some(buf_len) = overlap.checked_add(CHUNK) else {
-            return Ok(None);
+            return Ok(Err(PackRefusal::Unusable));
         };
         let mut buf = vec![0u8; buf_len];
 
@@ -6114,7 +6141,7 @@ impl Store {
 
             let mut src = match open_regular(path) {
                 Ok(f) => f,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(Err(PackRefusal::Unusable)),
             };
             let mut read_total: u64 = 0;
             let mut carry: usize = 0;
@@ -6125,11 +6152,11 @@ impl Store {
                 }
                 let filled = carry + n;
                 if has_leak(&buf[..filled]) {
-                    return Ok(None);
+                    return Ok(Err(PackRefusal::Leak));
                 }
                 read_total = read_total.saturating_add(n as u64);
                 if read_total > expected_size {
-                    return Ok(None);
+                    return Ok(Err(PackRefusal::Unusable));
                 }
                 write_both(&mut hasher, &mut encoder, &buf[carry..filled])?;
                 let next_carry = filled.min(overlap);
@@ -6137,7 +6164,7 @@ impl Store {
                 carry = next_carry;
             }
             if read_total != expected_size {
-                return Ok(None);
+                return Ok(Err(PackRefusal::Unusable));
             }
         }
 
@@ -6147,12 +6174,12 @@ impl Store {
         let compressed_bytes = tmp_file.metadata()?.len();
         drop(tmp_file);
         if compressed_bytes == 0 || compressed_bytes > max_pack_bytes {
-            return Ok(None);
+            return Ok(Err(PackRefusal::TooLarge));
         }
 
         let sha = hasher.finalize().to_hex().to_string();
         tmp_guard.disarm();
-        Ok(Some(StagedIncrementalPack {
+        Ok(Ok(StagedIncrementalPack {
             tmp_path: tmp_guard.path.clone(),
             crate_dir: crate_dir.to_owned(),
             session_dir: session_dir.to_owned(),
@@ -13418,6 +13445,27 @@ mod tests {
     }
 
     #[test]
+    fn a_denied_rename_is_tried_again_only_while_it_may_pass() {
+        let tries = |denied: usize, kind: io::ErrorKind, retry: bool| {
+            let mut tries = 0;
+            let done = retry_denied(
+                || retry,
+                || {
+                    tries += 1;
+                    if tries > denied { Ok(()) } else { Err(kind.into()) }
+                },
+            );
+            (tries, done.map_err(|e| e.kind()))
+        };
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(tries(0, denied, true), (1, Ok(())));
+        assert_eq!(tries(3, denied, true), (4, Ok(())));
+        assert_eq!(tries(9, denied, true), (4, Err(denied)));
+        assert_eq!(tries(9, denied, false), (1, Err(denied)));
+        assert_eq!(tries(9, io::ErrorKind::AlreadyExists, true), (1, Err(io::ErrorKind::AlreadyExists)));
+    }
+
+    #[test]
     fn raw_or_compressed_fallback_handles_win_delete_pending_and_preserves_permission_denied() {
         let not_found = || io::Error::new(io::ErrorKind::NotFound, "missing");
         let perm_denied = || io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
@@ -13702,13 +13750,9 @@ mod tests {
         assert!(timeout_err.to_string().contains("incr.lock"), "{timeout_err}");
         drop(excl);
 
-        // 3. Per-pack cap rejection cleans up temp file and returns None.
-        assert!(
-            store
-                .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| false)
-                .unwrap()
-                .is_none()
-        );
+        // 3. Per-pack cap rejection cleans up temp file and says so.
+        let refusal = store.stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| false).unwrap().err();
+        assert_eq!(refusal, Some(PackRefusal::TooLarge));
 
         // 4. Leak detection across 256 KiB chunk boundaries rejects staging,
         //    including needles longer than 4096 bytes (e.g. long Windows/UTF-16 paths).
@@ -13717,7 +13761,7 @@ mod tests {
         let marker = b"/leaked/checkout/path";
         big_bytes[256 * 1024 - 7..256 * 1024 - 7 + marker.len()].copy_from_slice(marker);
         fs::write(&big_file, &big_bytes).unwrap();
-        assert!(
+        assert_eq!(
             store
                 .stage_incremental_pack(
                     "demo-1abc",
@@ -13728,7 +13772,8 @@ mod tests {
                     |chunk| chunk.windows(marker.len()).any(|w| w == marker),
                 )
                 .unwrap()
-                .is_none()
+                .err(),
+            Some(PackRefusal::Leak)
         );
         let mut long_marker = vec![b'A'; 5000];
         long_marker[0] = b'<';
@@ -13737,7 +13782,7 @@ mod tests {
         let start = 256 * 1024 - 4500;
         long_bytes[start..start + long_marker.len()].copy_from_slice(&long_marker);
         fs::write(&big_file, &long_bytes).unwrap();
-        assert!(
+        assert_eq!(
             store
                 .stage_incremental_pack(
                     "demo-1abc",
@@ -13748,7 +13793,8 @@ mod tests {
                     |chunk| chunk.windows(long_marker.len()).any(|w| w == long_marker.as_slice()),
                 )
                 .unwrap()
-                .is_none()
+                .err(),
+            Some(PackRefusal::Leak)
         );
 
         // 5. BLAKE3 mismatch, corrupt zstd, bad magic, file-count cap, size cap,

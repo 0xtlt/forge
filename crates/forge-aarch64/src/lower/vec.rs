@@ -640,6 +640,12 @@ impl<'a> Lower<'a> {
     /// * 64-bit lanes only, as a wider multiply is one instruction there:
     ///   any value with the high halves masked or shifted out.
     fn long_arg(&self, v: Value, user: Inst, shape: VecShape, signed: bool) -> Option<LongArg> {
+        self.long_arg_used(v, user, shape, signed, 1)
+    }
+
+    /// [`Lower::long_arg`] for an operand the multiply reads `uses` times
+    /// (`2` when both operands are the same extension chain).
+    fn long_arg_used(&self, v: Value, user: Inst, shape: VecShape, signed: bool, uses: u32) -> Option<LongArg> {
         let f = self.f;
         let lb = shape.lane_bits();
         let (w, wb, n) = (lb / 2, (lb / 16) as usize, shape.lanes() as usize);
@@ -665,7 +671,7 @@ impl<'a> Lower<'a> {
             let ok = (0..n).all(|j| (0..wb).all(|t| idx[j * 2 * wb + at + t] as usize == (first & !15) + (hi as usize * n + j) * wb + t));
             ok.then_some((first / 16, hi))
         };
-        let d = self.fusable(v, user);
+        let d = self.fusable_used(v, user, uses);
         // The match, and how often its shuffle reads the operand with the lanes.
         let mut arg = None;
         match d.map(|d| *f.inst(d)) {
@@ -736,8 +742,22 @@ impl<'a> Lower<'a> {
         if shape.is_float() || shape.lane_bits() < 16 {
             return None;
         }
+        let same = self.f.resolve(x) == self.f.resolve(y);
         [false, true].into_iter().find_map(|signed| {
-            let (a, b) = (self.long_arg(x, mul, shape, signed)?, self.long_arg(y, mul, shape, signed)?);
+            let (a, b) = if same {
+                // A self-square reads its extension chain twice. Fuse the
+                // chain once; a constant/narrow fallback keeps its own
+                // unread accounting for each operand.
+                let a = self.long_arg_used(x, mul, shape, signed, 2)?;
+                let b = if a.fuse.is_empty() {
+                    self.long_arg_used(y, mul, shape, signed, 2)?
+                } else {
+                    LongArg { src: a.src, fuse: SmallVec::new(), unread: SmallVec::new() }
+                };
+                (a, b)
+            } else {
+                (self.long_arg(x, mul, shape, signed)?, self.long_arg(y, mul, shape, signed)?)
+            };
             // Nothing to gain: a constant product, or two more narrowings
             // than the multiply the lanes already have.
             let apart = |l: &LongArg| matches!(l.src, LongSrc::Half(..));

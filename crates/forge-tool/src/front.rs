@@ -8881,6 +8881,11 @@ fn run_cargo_traced(
     {
         eprintln!("{why}");
     }
+    if (std::env::var_os("FORGE_VERBOSE").is_some() || parsed.timings_log.is_some())
+        && let Some(packs) = crate::explain::pack_summary(&log)
+    {
+        eprintln!("{packs}");
+    }
     if !parsed.quiet
         && !run
         && let Some(note) = exdev_note(&log)
