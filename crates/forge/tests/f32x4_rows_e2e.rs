@@ -298,11 +298,12 @@ static uint32_t value(int fp) {
 
 static unsigned char *mem;
 static size_t pg;
+static size_t data_len;
 
 /* `n` records ending exactly at the guard page; results checked bit for bit. */
 static int guard(int k, long long n) {
-  memset(mem, 0x5A, 3 * pg);
-  uint32_t *src = (uint32_t *)(mem + 3 * pg - (size_t)16 * (size_t)n);
+  memset(mem, 0x5A, data_len);
+  uint32_t *src = (uint32_t *)(mem + data_len - (size_t)16 * (size_t)n);
   uint32_t *dst = (uint32_t *)(mem + 64 + 4 * (size_t)(n % 4));
   for (long long i = 0; i < 4 * n; i++) src[i] = value(K[k].fp);
   memset(dst + n, 0xA5, 64);
@@ -338,8 +339,8 @@ static int overlap(int k, int n, int d) {
 
 /* `split` for n records, or the LD4 loop `os_split` for n / 4 groups. */
 static int split_guard(long long n, int ld4) {
-  memset(mem, 0x5A, 3 * pg);
-  float *src = (float *)(mem + 3 * pg - (size_t)16 * (size_t)n);
+  memset(mem, 0x5A, data_len);
+  float *src = (float *)(mem + data_len - (size_t)16 * (size_t)n);
   float *out[4];
   for (int f = 0; f < 4; f++) {
     out[f] = (float *)(mem + 64 + (size_t)f * 4352 + 4 * (size_t)(n % 4));
@@ -367,10 +368,11 @@ int main(void) {
   long p = sysconf(_SC_PAGESIZE);
   if (p <= 0) return 2;
   pg = (size_t)p;
-  size_t len = 4 * pg;
+  data_len = ((32768 + pg - 1) / pg) * pg;
+  size_t len = data_len + pg;
   mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mem == MAP_FAILED) return 3;
-  if (mprotect(mem + 3 * pg, pg, PROT_NONE) != 0) return 4;
+  if (mprotect(mem + data_len, pg, PROT_NONE) != 0) return 4;
   for (int k = 0; k < (int)(sizeof K / sizeof K[0]); k++) {
     for (long long n = 0; n <= 257; n++)
       for (int rep = 0; rep < 4; rep++)
@@ -383,8 +385,8 @@ int main(void) {
     if (split_guard(n, 0) || (n % 4 == 0 && split_guard(n, 1))) return 7;
   /* The LD4 loop of `os_fmap`: exact 64-byte groups at the guard page. */
   for (long long g = 0; g <= 64; g++) {
-    memset(mem, 0x5A, 3 * pg);
-    uint32_t *src = (uint32_t *)(mem + 3 * pg - (size_t)64 * (size_t)g);
+    memset(mem, 0x5A, data_len);
+    uint32_t *src = (uint32_t *)(mem + data_len - (size_t)64 * (size_t)g);
     uint32_t *dst = (uint32_t *)(mem + 64);
     for (long long i = 0; i < 16 * g; i++) src[i] = value(1);
     os_fmap(dst, src, g);
