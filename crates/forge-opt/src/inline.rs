@@ -841,7 +841,10 @@ impl<'a> Callees<'a> {
         {
             return None;
         }
-        Some(self.done[g.index()].get().expect("callee must finish before its caller"))
+        // A body inlined from a recursive family at a hot site
+        // (`FORGE_PGO_EARLY_HOT`) can name functions ordered after this
+        // caller: they are not done yet, and count as opaque.
+        self.done[g.index()].get()
     }
 }
 
@@ -1943,6 +1946,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
+    // Profile-hot call sites inline in this round, before the caller's
+    // pipeline (`FORGE_PGO_EARLY_HOT=<max cost>`): callees done in this
+    // round give their new body, members of recursive families (never
+    // ordered before their callers) the one their crate optimized.
+    let early_limit = if level >= OptLevel::O2 { env_usize("FORGE_PGO_EARLY_HOT", 0) } else { 0 };
+    let early_hot = hot_snapshot(m, early_limit);
+    let any_early_hot = early_hot.iter().any(|t| t.is_some());
+    let early_depth = env_usize("FORGE_PGO_EARLY_DEPTH", 0) as u8;
+    let early_caller_max = env_usize("FORGE_PGO_EARLY_CALLER_MAX", 4 * MAX_CALLER_SIZE);
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
     let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
 
@@ -1962,7 +1974,20 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let mut out = InlineOut::default();
         let before_inline = inline_into(&mut body, decls, &callees, level, func_size, &mut out);
         let InlineOut { mut late, repeat_capped } = out;
-        let inlined = before_inline.is_some();
+        let early_hot_ran = any_early_hot
+            && crate::pgo::has_hot_pgo(&body)
+            && inline_calls_of(&mut body, fid, decls, early_depth, true, false, Some(early_caller_max), &|g, _| {
+                if g == fid {
+                    return None;
+                }
+                if info.ordered_bodies.contains(g.index()) {
+                    // Done before this caller, or not a dependency of it.
+                    done[g.index()].get().filter(|d| d.cost <= early_limit && crate::pgo::has_hot_pgo(&d.body)).map(|d| &d.body)
+                } else {
+                    early_hot.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b)
+                }
+            }, Some(info.pgo_hot_cutoff));
+        let inlined = before_inline.is_some() || early_hot_ran;
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
             eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
@@ -2712,7 +2737,12 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
 /// the round, up to that cost, whatever recursive family they are in. A
 /// body that calls itself or has no profile stays out.
 fn hot_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
-    let limit = env_usize("FORGE_PGO_LATE_HOT", 0);
+    hot_snapshot(m, env_usize("FORGE_PGO_LATE_HOT", 0))
+}
+
+/// The bodies (as they are now) of profiled functions whose inlining cost
+/// is at most `limit` (see [`hot_callees`]).
+fn hot_snapshot(m: &Module, limit: usize) -> Vec<Option<(Function, bool)>> {
     if limit == 0 || !m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo) {
         return Vec::new();
     }
