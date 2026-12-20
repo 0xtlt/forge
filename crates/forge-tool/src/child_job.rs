@@ -126,6 +126,7 @@ impl GroupJob {
     fn process_ids<'a>(&self, buffer: &'a mut Vec<usize>, deadline: Instant) -> io::Result<&'a [usize]> {
         // JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORD counts, then ULONG_PTRs.
         const HEADER: usize = size_of::<[u32; 2]>() / size_of::<usize>();
+        const MAX_WORDS: usize = 65_536;
         loop {
             remaining_ms(deadline)?;
             // SAFETY: the buffer is pointer-aligned and includes the header.
@@ -146,11 +147,17 @@ impl GroupJob {
             } else {
                 // SAFETY: the first two DWORDs fit and are aligned on both ABIs.
                 let [assigned, listed] = unsafe { *buffer.as_ptr().cast::<[u32; 2]>() };
-                if listed == assigned {
-                    return Ok(&buffer[HEADER..HEADER + listed as usize]);
+                // A short list fits even if the assigned count changed during the query.
+                if listed == assigned || (listed as usize) < buffer.len() - HEADER {
+                    return buffer[HEADER..]
+                        .get(..listed as usize)
+                        .ok_or_else(|| io::ErrorKind::InvalidData.into());
                 }
             }
-            buffer.resize(buffer.len() * 2, 0);
+            if buffer.len() >= MAX_WORDS {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            buffer.resize((buffer.len() * 2).min(MAX_WORDS), 0);
         }
     }
 

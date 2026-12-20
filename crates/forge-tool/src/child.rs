@@ -318,7 +318,12 @@ impl Group {
         // descendants still belong to the job, so stop them first.
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
-            job.terminate()?;
+            let stopped = job.terminate();
+            // Descendant cleanup cannot invalidate a reaped leader's status.
+            if let Some(status) = self.status {
+                return Ok(status);
+            }
+            stopped?;
             // The leader was among the processes waited on. Never start a
             // second, unbounded wait after the job's deadline.
             let status = self.child.try_wait()?.ok_or(io::ErrorKind::TimedOut)?;
