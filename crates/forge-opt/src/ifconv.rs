@@ -27,7 +27,10 @@ const MAIN_ROUNDS: usize = 3;
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // Converting an inner diamond can make the one around it convertible
     // (`if x == y { if z ^ x { c } else { b } } else { a }`).
-    let mut a = false;
+    let mut a = cx.level == crate::OptLevel::O3
+        && cx.decls.x86_64
+        && f.opt_size.level() == 0
+        && select_load_arms(f);
     if f.layout.len() >= 2 {
         for round in 0..MAX_ROUNDS {
             if !ifconv_where(f, None, round >= MAIN_ROUNDS) {
@@ -45,6 +48,143 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         resolve_aliases(f);
     }
     a | b
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadArmEnd {
+    Return,
+    Jump(Block),
+}
+
+struct LoadArm {
+    base: Value,
+    offset: i32,
+    ty: Type,
+    flags: MemFlags,
+    end: LoadArmEnd,
+}
+
+/// Match a private side block that does nothing except compute a constant
+/// displacement, load one scalar and return or pass it to a common join.
+fn load_arm(f: &Function, b: Block) -> Option<LoadArm> {
+    if f.blocks[b.index()].cold || !f.block_params(b).is_empty() {
+        return None;
+    }
+    let (&term, body) = f.block_insts(b).split_last()?;
+    let (&ld, addr_insts) = body.split_last()?;
+    if addr_insts.len() > 2 { return None; }
+    let InstData::Load { ty, flags, addr, offset } = *f.inst(ld) else { return None };
+    if flags.contains(MemFlags::VOLATILE) || ty.is_vector() || f.value_type(addr) != Type::I64 {
+        return None;
+    }
+    let r = f.first_result(ld);
+    let (end, args) = match *f.inst(term) {
+        InstData::Return { args } => (LoadArmEnd::Return, args),
+        InstData::Jump { dest } => (LoadArmEnd::Jump(dest.block), dest.args),
+        _ => return None,
+    };
+    if f.list(args) != [r] { return None; }
+    let mut base = f.resolve(addr);
+    let mut off = offset;
+    let addr_def = f.value_inst(base);
+    if let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) = f.value_inst_data(base) {
+        let (x, k) = match (iconst_of(f, a), iconst_of(f, b)) {
+            (None, Some((_, k))) => (a, k),
+            (Some((_, k)), None) => (b, k),
+            _ => return None,
+        };
+        let delta = i32::try_from(k as u64 as i64).ok()?;
+        off = off.checked_add(delta)?;
+        base = f.resolve(x);
+    } else if !addr_insts.is_empty() {
+        return None;
+    }
+    for &i in addr_insts {
+        if Some(i) != addr_def && !matches!(f.inst(i), InstData::Iconst { .. }) {
+            return None;
+        }
+    }
+    Some(LoadArm { base, offset: off, ty, flags, end })
+}
+
+/// Convert a private two-way load diamond to a single conditional address
+/// followed by a load. Unlike speculation of both loads, this still accesses
+/// exactly one original address even when the other address would trap.
+/// Restrict to nearby offsets that can use an x86 SIB scale.
+fn select_load_arms(f: &mut Function) -> bool {
+    if f.layout.len() < 3 { return false; }
+    let Some(entry) = f.entry_block() else { return false };
+    let mut npreds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(t) = f.terminator(b) {
+            f.for_each_dest(t, |d| npreds[d.block.index()] += 1);
+        }
+    }
+    let mut changed = false;
+    for bi in 0..f.layout.len() {
+        let h = f.layout[bi];
+        let Some(term) = f.terminator(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        let (tb, eb) = (then_dest.block, else_dest.block);
+        if tb == eb || tb == h || eb == h || tb == entry || eb == entry
+            || npreds[tb.index()] != 1 || npreds[eb.index()] != 1
+            || !f.list(then_dest.args).is_empty() || !f.list(else_dest.args).is_empty()
+        {
+            continue;
+        }
+        if !f.pgo_block_counts.is_empty() {
+            let t = f.pgo_block_counts.get(tb.index()).copied().unwrap_or(0);
+            let e = f.pgo_block_counts.get(eb.index()).copied().unwrap_or(0);
+            if u128::from(t.min(e)) * 10 < u128::from(t) + u128::from(e) { continue; }
+        }
+        let (Some(t), Some(e)) = (load_arm(f, tb), load_arm(f, eb)) else { continue };
+        if t.base != e.base || t.ty != e.ty || t.end != e.end { continue; }
+        if matches!(t.end, LoadArmEnd::Jump(j) if j == h || j == tb || j == eb) { continue; }
+        // A shared input must be defined outside both arms.
+        match f.value_def(t.base) {
+            ValueDef::Param(b, _) if b == tb || b == eb => continue,
+            ValueDef::Result(i, _) if f.block_insts(tb).contains(&i) || f.block_insts(eb).contains(&i) => continue,
+            _ => {}
+        }
+        let delta = i64::from(t.offset).abs_diff(i64::from(e.offset));
+        if !matches!(delta, 1 | 2 | 4 | 8) { continue; }
+        let ty = Type::I64;
+        let (zi, z) = make1(f, InstData::Iconst { ty, imm: 0 }, ty);
+        let (oi, o) = make1(f, InstData::Iconst { ty, imm: 1 }, ty);
+        let args = if t.offset > e.offset { [o, z] } else { [z, o] };
+        let (si, index) = make1(f, InstData::Select { cond: f.resolve(cond), args }, ty);
+        let mut inserted = vec![zi, oi, si];
+        let scaled = if delta == 1 {
+            index
+        } else {
+            let (ki, k) = make1(f, InstData::Iconst { ty, imm: i64::from(delta.trailing_zeros()) }, ty);
+            let (mi, m) = make1(f, InstData::Binary { op: BinaryOp::Ishl, args: [index, k] }, ty);
+            inserted.extend([ki, mi]);
+            m
+        };
+        let (ai, addr) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [t.base, scaled] }, ty);
+        let (li, val) = make1(f, InstData::Load { ty: t.ty, flags: t.flags.common(e.flags), addr, offset: t.offset.min(e.offset) }, t.ty);
+        inserted.extend([ai, li]);
+        let end = match t.end {
+            LoadArmEnd::Return => InstData::Return { args: f.make_list(&[val]) },
+            LoadArmEnd::Jump(j) => {
+                npreds[j.index()] -= 1; // two old incoming edges collapse into one
+                InstData::Jump { dest: f.block_call(j, &[val]) }
+            }
+        };
+        let insts = &mut f.blocks[h.index()].insts;
+        insts.pop();
+        insts.extend(inserted);
+        insts.push(term);
+        f.insts[term.index()] = end;
+        npreds[tb.index()] -= 1;
+        npreds[eb.index()] -= 1;
+        changed = true;
+    }
+    if changed {
+        remove_unreachable_blocks(f);
+    }
+    changed
 }
 
 type Address = (Value, i64);
@@ -826,6 +966,69 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
             }
         })
         .collect()
+}
+
+
+#[cfg(test)]
+mod load_select_tests {
+    use super::*;
+
+    const DIAMOND: &str = r#"
+func @f(i64, i8) -> i64 export {
+block0(p: i64, c: i8):
+  brif c, block1, block2
+block1:
+  a = load.i64 p+8
+  return a
+block2:
+  b = load.i64 p+16
+  return b
+}
+"#;
+
+    #[test]
+    fn choose_address_reads_only_one_original_load() {
+        let mut m = forge_ir::parse::parse_module(DIAMOND).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(select_load_arms(f));
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Brif { .. })));
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn choose_address_can_forward_one_load_to_a_join() {
+        let src = DIAMOND.replace("return a", "jump block3(a)")
+            .replace("return b", "jump block3(b)\nblock3(v: i64):\n  return v");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(select_load_arms(f));
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+        forge_ir::verify::verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn choose_address_respects_profile_bias_and_volatile_accesses() {
+        let mut m = forge_ir::parse::parse_module(DIAMOND).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.pgo_block_counts = vec![1000, 999, 1];
+        assert!(!select_load_arms(f));
+        let src = DIAMOND.replace("load.i64 p+8", "load.i64 volatile p+8");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!select_load_arms(m.bodies[id.index()].as_mut().unwrap()));
+    }
+
+    #[test]
+    fn choose_address_rejects_large_displacement_delta() {
+        let src = DIAMOND.replace("p+16", "p+24");
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        assert!(!select_load_arms(m.bodies[id.index()].as_mut().unwrap()));
+    }
 }
 
 #[cfg(test)]
