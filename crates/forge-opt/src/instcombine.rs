@@ -5265,6 +5265,20 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     if a == b {
         return Act::Replace(a);
     }
+    // A scalar select tests the full condition for nonzero, not just its
+    // low bit. On the false edge the condition itself is zero, so selecting
+    // it is identical to selecting an integer zero constant. Unlike
+    // folding two distinct equal pointers, the nonzero edge keeps the
+    // exact original SSA value.
+    if ty.is_int() && c.ty(cond) == ty {
+        let cond = c.f.resolve(cond);
+        if cond == c.f.resolve(a) && c.ic(b) == Some(0) {
+            return Act::Replace(a);
+        }
+        if cond == c.f.resolve(b) && c.ic(a) == Some(0) {
+            return Act::Replace(a);
+        }
+    }
     let cmp = c.def(cond);
     let same = |p, q| p == q || iconst_of(c.f, p).is_some_and(|k| iconst_of(c.f, q) == Some(k));
     // `x != y ? x < y : false` is `x < y`: the arm taken when the operands
@@ -6595,6 +6609,31 @@ block0(x: i32):
             );
             assert!(ir.contains(expected), "{src}\n{ir}");
             assert!(!ir.contains("select"), "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn scalar_select_of_condition_and_zero_is_identity_or_zero() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128] {
+            for arms in ["x, z", "z, x"] {
+                let src = format!("func @f({ty}) -> {ty} export {{
+block0(x: {ty}):
+  z = iconst.{ty} 0
+  r = select x, {arms}
+  return r
+}}");
+                let vals = [0, 1, 2, 1u128 << (ty.bits() - 1), if ty == Type::I128 { u128::MAX } else { u128::from(ty.mask()) }];
+                let ir = check(&src, vals.map(|x| [Val::new(ty, x)]));
+                assert!(!ir.contains("select"), "{src}\n{ir}");
+            }
+            let src = format!("func @f({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  z = iconst.{ty} 0
+  r = select x, y, z
+  return r
+}}");
+            let ir = check(&src, [[Val::new(ty, 0), Val::new(ty, 47)], [Val::new(ty, 1), Val::new(ty, 47)]]);
+            assert!(ir.contains("select"), "{src}\n{ir}");
         }
     }
 
