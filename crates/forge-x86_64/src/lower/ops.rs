@@ -1796,18 +1796,19 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(c) = self.iconst(b) {
                     // A low mask wider than an immediate, `x & (2^n - 1)` for 32 < n < 63: `shl 64-n; shr 64-n`,
-                    // 8 bytes instead of movabs + and (13), when every use of the constant is such a mask and there are
-                    // at most two (with two, the shifts are no longer than movabs and two register `and`s: 2 * 8 =
-                    // 10 + 2 * 3). A constant with other uses is materialized anyway and stays an `and` (3 bytes).
-                    // n = 63 keeps its form. The shifts set CF unlike `and`: machine_dce elides a later `test` only
-                    // after an ALU `and` / `or` / `xor` / `add` / `sub`, so a flag reader keeps its own.
+                    // One pair saves five bytes over movabs + and. For two masks, the register form is the
+                    // same size (2 * 8 = 10 + 2 * 3), uses one fewer instruction, and replaces each pair's
+                    // serial shift chain with an independent AND. Prefer it unless optimizing for size,
+                    // where rematerialization and register pressure can favor the shift pairs.
+                    // A constant with other uses is materialized anyway and stays an `and` (3 bytes).
+                    // n = 63 keeps its form. The shifts set CF unlike `and`, so comparisons needing CF/OF keep their own flags.
                     // Uses are counted on the constant, through its `nonnull` / `trunc` aliases.
                     if op == BinaryOp::Band
                         && ty == Type::I64
                         && c > u32::MAX as u64
                         && c.leading_zeros() >= 2
                         && c & (c + 1) == 0
-                        && self.const_root(b).is_some_and(|k| self.c.non_mask_uses[k.index()] == 0 && self.c.mask_uses[k.index()] <= 2)
+                        && self.const_root(b).is_some_and(|k| self.c.non_mask_uses[k.index()] == 0 && self.c.mask_uses[k.index()] <= if self.c.opt_size { 2 } else { 1 })
                     {
                         self.consume(b);
                         let amt = c.leading_zeros() as u8;
@@ -7574,4 +7575,35 @@ block0(dst: i64, init: i64):
             ch.insts
         );
     }
+
+    #[test]
+    fn logical_shift_zero_check_tests_high_input_bits() {
+        let ir = "func @f(i64) -> i8 export {
+block0(x: i64):
+  n = iconst.i64 48
+  z = iconst.i64 0
+  y = ushr x, n
+  c = icmp ne y, z
+  return c
+}";
+        let c = lower_ir(&ir.replace("block0(x: i64):", "block0(p: i64):\n  x = load.i64 notrap p"));
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. } | MInst::Load { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::TestMemImm { sz: Sz::W, mem: AMode::Base { disp: 6, .. }, imm: 65535 })), "{:?}", c.insts);
+        let trapping = lower_ir(&ir.replace("block0(x: i64):", "block0(p: i64):\n  x = load.i64 p"));
+        assert!(trapping.insts.iter().any(|i| matches!(i, MInst::Load { op: LoadOp::Q64, .. })), "{:?}", trapping.insts);
+        assert!(!trapping.insts.iter().any(|i| matches!(i, MInst::TestMemImm { sz: Sz::W, .. })), "{:?}", trapping.insts);
+
+        let c = lower_ir(&ir.replace("i64 48", "i64 28").replace("block0(x: i64):", "block0(a: i64):\n  q = trunc.i32 a\n  x = uext.i64 q"));
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::TestImm { sz: Sz::L, imm, .. } if *imm as u32 == 0xf000_0000)), "{:?}", c.insts);
+
+        let sign = lower_ir(&ir.replace("i64 48", "i64 63"));
+        assert!(!sign.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. })), "{:?}", sign.insts);
+        assert!(sign.insts.iter().any(|i| matches!(i, MInst::Test { sz: Sz::Q, .. })), "{:?}", sign.insts);
+        // Counts are masked by the IR width, so a shift by 64 is no shift.
+        let wrap = lower_ir(&ir.replace("i64 48", "i64 64"));
+        assert!(!wrap.insts.iter().any(|i| matches!(i, MInst::TestImm { .. })), "{:?}", wrap.insts);
+    }
+
+
 }

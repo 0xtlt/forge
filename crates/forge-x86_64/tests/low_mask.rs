@@ -1,7 +1,8 @@
 //! `x & (2^n - 1)` for 32 < n < 63 (a mask no immediate holds) is
-//! `shl; shr` when the constant's only uses are at most two such masks:
-//! NaN-boxed pointers' 48-bit payloads. Other widths (63 included), masks
-//! that are not low bits, a constant of three uses or of other uses keep
+//! `shl; shr` when the constant's only use is such a mask (or at most
+//! two such masks when optimizing for size): NaN-boxed pointers' 48-bit payloads.
+//! Other widths (63 included), masks that are not low bits, a reused constant
+//! in speed mode or a constant with other uses keep
 //! `movabs; and`; flag readers after the mask see its result. Every case
 //! runs (on x86-64 Linux / macOS a failure to build or run fails the test).
 
@@ -136,23 +137,27 @@ fn masks_that_are_not_low_bits_keep_movabs() {
 }
 
 #[test]
-fn a_mask_of_two_masks_is_shifts_of_three_a_register() {
-    // Two masks: the shifts are no longer than `movabs; and; and`. Three: one constant in a register and `and`s.
+fn two_masks_use_a_register_unless_optimizing_for_size() {
+    // Two masks: one shared immediate and two ANDs in speed mode, but two shift pairs in size mode.
+    // Three masks: one constant and three ANDs in both modes.
     let m = mask(48);
-    let two = compile(&format!(
+    let ir = format!(
         "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n a = band x, m\n b = band y, m\n r = bxor a, b\n return r\n}}\n",
         m as i64
-    ));
-    assert_eq!((shifts(&two, 16), movabs(&two)), ((2, 2), 0), "two masks: shifts, {:02x?}", two.code);
+    );
+    let two = compile(&ir);
+    assert_eq!((shifts(&two, 16), movabs(&two)), ((0, 0), 1), "two masks: shared constant, {:02x?}", two.code);
+    let size = compile(&ir.replace("block0(", " opt_size s\nblock0("));
+    assert_eq!((shifts(&size, 16), movabs(&size)), ((2, 2), 0), "size mode: shifts, {:02x?}", size.code);
     let three = compile(&format!(
         "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n a = band x, m\n b = band y, m\n s = iadd x, y\n c = band s, m\n t = bxor a, b\n r = bxor t, c\n return r\n}}\n",
         m as i64
     ));
     assert_eq!((shifts(&three, 16), movabs(&three)), ((0, 0), 1), "three masks: the constant in a register, {:02x?}", three.code);
     let p = probes();
-    let c2 = p.iter().zip(p.iter().rev()).map(|(&x, &y)| (x, y, (x & m) ^ (y & m))).collect();
+    let c2: Vec<_> = p.iter().zip(p.iter().rev()).map(|(&x, &y)| (x, y, (x & m) ^ (y & m))).collect();
     let c3 = p.iter().zip(p.iter().rev()).map(|(&x, &y)| (x, y, (x & m) ^ (y & m) ^ (x.wrapping_add(y) & m))).collect();
-    run("reused", &vec![(two, c2), (three, c3)]);
+    run("reused", &vec![(two, c2.clone()), (size, c2), (three, c3)]);
 }
 
 #[test]
@@ -435,4 +440,26 @@ fn masks_through_twenty_thousand_value_aliases_compile_in_linear_time() {
     }
     let cases = || probes().into_iter().map(|y| (0, y, y & m)).collect();
     run("value-alias-chain", &vec![(flat, cases()), (chain, cases()), (kept, cases())]);
+}
+
+#[test]
+fn high_bits_zero_comparisons_match_shift_semantics() {
+    let mut runs = vec![];
+    for n in [0u32, 1, 28, 31, 32, 47, 48, 56, 62, 63, 64, 127] {
+        for zext in [false, true] {
+            for eq in [false, true] {
+                let source = if zext { " q = trunc.i32 x\n v = uext.i64 q\n" } else { "" };
+                let v = if zext { "v" } else { "x" };
+                let cc = if eq { "eq" } else { "ne" };
+                let f = compile(&format!("func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n{source} n = iconst.i64 {n}\n z = iconst.i64 0\n m = ushr {v}, n\n c = icmp {cc} m, z\n r = uext.i64 c\n return r\n}}\n"));
+                let cases = probes().into_iter().map(|x| {
+                    let selected = if zext { x & u64::from(u32::MAX) } else { x };
+                    let is_zero = selected.wrapping_shr(n) == 0;
+                    (x, 0, u64::from(is_zero == eq))
+                }).collect();
+                runs.push((f, cases));
+            }
+        }
+    }
+    run("high-bits", &runs);
 }

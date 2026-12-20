@@ -2670,6 +2670,16 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
                     zext32_sign_clear = matches!(mi, MInst::AluImm { op: AluOp::And, sz: Sz::L, imm, .. } if imm >= 0);
                     cur = Some(MInst::Test { sz, rn: rd, rm: rd });
                 }
+                MInst::ShiftImm { op: ShOp::Shl | ShOp::Shr | ShOp::Sar, sz, rd, amt, .. }
+                    if matches!(sz, Sz::L | Sz::Q) && amt != 0 && u32::from(amt) < sz.bits() => {
+                    // A nonzero constant shift sets ZF, SF and PF from its result.
+                    // CF/OF do not generally agree with TEST, and no shift by a
+                    // masked-to-zero count can supply these flags.
+                    result_flags_only = true;
+                    zext32 = sz == Sz::L;
+                    zext32_sign_clear = false;
+                    cur = Some(MInst::Test { sz, rn: rd, rm: rd });
+                }
                 _ if !mi.keeps_flags() => {
                     cur = None;
                     zext32 = false;
@@ -4085,6 +4095,42 @@ fn is_terminator_inst(mi: MInst) -> bool {
     )
 }
 
+/// Mark side-effect-free register comparisons whose flags reach no reader.
+/// Compare/branch pairs can become dead after allocation when both branch
+/// destinations forward to the same block. Flags are block-local, just as in
+/// the emitter's flag liveness walk; the conditional edges read them only
+/// when the emitted control flow actually depends on their condition.
+/// Memory comparisons are not pure: even a dead result may have to fault.
+fn dead_integer_compares(lc: &LowerCtx, forward: &[u32], dead: &mut [bool], live_blocks: &[usize]) {
+    for &li in live_blocks {
+        let mb = &lc.mblocks[li];
+        let mut live = false;
+        for i in (mb.start as usize..mb.end as usize).rev() {
+            if dead[i] { continue; }
+            let mi = lc.insts[i];
+            if !live && matches!(mi, MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. }) {
+                dead[i] = true;
+                continue;
+            }
+            let reads = match mi {
+                MInst::CondBr { taken, not_taken, .. } => forward[taken as usize] != forward[not_taken as usize],
+                MInst::CmpBr3 { eq, lt, gt } => forward[eq as usize] != forward[lt as usize] || forward[lt as usize] != forward[gt as usize],
+                _ => mi.reads_flags(),
+            };
+            // Only clear the dependency on a guaranteed full integer-flag
+            // writer; other writers can leave some flags alone (INC/DEC, BT,
+            // or a shift by zero). This is deliberately more conservative
+            // than the emitter's ordinary local liveness walk.
+            if reads {
+                live = true;
+            } else if matches!(mi, MInst::Cmp { .. } | MInst::CmpImm { .. } | MInst::Test { .. } | MInst::TestImm { .. }
+                | MInst::CmpMem { .. } | MInst::CmpMemImm { .. } | MInst::TestMem { .. } | MInst::TestMemImm { .. }) {
+                live = false;
+            }
+        }
+    }
+}
+
 /// Post-regalloc backward physical-register liveness over the emitted CFG to
 /// identify dead pure definitions (notably evicted rematerializable constants
 /// whose uses all became `Loc::Remat`). `lc.insts` is left untouched so
@@ -4105,6 +4151,7 @@ fn compute_dead_insts(lc: &LowerCtx, ec: &mut EmitCtx) {
         );
     }
     let live_blocks = &ec.live_blocks;
+    dead_integer_compares(lc, forward, &mut ec.dead_inst, live_blocks);
     let mut id_to_li = vec![NONE; lc.num_mblock_ids as usize];
     for &li in live_blocks {
         id_to_li[lc.mblocks[li].id as usize] = li as u32;
@@ -6809,7 +6856,7 @@ impl Emitter<'_> {
             }
             MInst::ShiftImm { op, sz, rd, rn, amt } => {
                 let (d, n) = (h(rd), h(rn));
-                if op == ShOp::Shl && d != n && (1..=3).contains(&amt) && matches!(sz, Sz::L | Sz::Q) {
+                if op == ShOp::Shl && d != n && !flags_live && (1..=3).contains(&amt) && matches!(sz, Sz::L | Sz::Q) {
                     if amt == 1 {
                         self.lea(sz, d, Mem { base: n, index: n, shift: 0, disp: 0 });
                     } else {
@@ -9263,6 +9310,47 @@ mod tests {
     }
 
     #[test]
+    fn immediate_shift_result_flags_across_neutral_instructions() {
+        let tmp = Reg::vreg(VReg(0));
+        let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
+        let load = MInst::Load { op: LoadOp::Q64, rd: rr(RDX), mem: AMode::Base { base: rr(RSI), disp: 0 } };
+        for sz in [Sz::L, Sz::Q] {
+            let test = MInst::Test { sz, rn: tmp, rm: tmp };
+            for op in [ShOp::Shl, ShOp::Shr, ShOp::Sar] {
+                for amt in [1, 2, sz.bits() as u8 - 1] {
+                    let shift = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt };
+                    for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::P, Cc::Np] {
+                        assert_eq!(optimize(&[shift, load, test, set(cc)], &[]), [shift, load, set(cc)]);
+                    }
+                    for cc in [Cc::B, Cc::Ae, Cc::O, Cc::No, Cc::L, Cc::G] {
+                        let code = [shift, load, test, set(cc)];
+                        assert_eq!(optimize(&code, &[]), code);
+                    }
+                    let code = [shift, load, test, set(Cc::E), set(Cc::B)];
+                    assert_eq!(optimize(&code, &[]), code);
+                }
+                for amt in [0, sz.bits() as u8] {
+                    let shift = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt };
+                    let code = [shift, test, set(Cc::E)];
+                    assert_eq!(optimize(&code, &[]), code);
+                }
+            }
+            for op in [ShOp::Rol, ShOp::Ror] {
+                let shift = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt: 1 };
+                let code = [shift, test, set(Cc::E)];
+                assert_eq!(optimize(&code, &[]), code);
+            }
+        }
+        // Allocation may choose a distinct destination and the LEA spelling of
+        // small left shifts. Once TEST has been dropped, that spelling is illegal.
+        let shift = MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: rr(RAX), rn: rr(RDI), amt: 1 };
+        let no_flags = encode_inst(&shift, false).unwrap();
+        let with_flags = encode_inst(&shift, true).unwrap();
+        assert!(no_flags.contains(&0x8d), "{no_flags:02x?}");
+        assert!(!with_flags.contains(&0x8d) && with_flags.contains(&0xd1), "{with_flags:02x?}");
+    }
+
+    #[test]
     fn zext32_alu_flags_satisfy_qword_test_only_for_valid_flags() {
         let tmp = Reg::vreg(forge_codegen::VReg(0));
         let test_q = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
@@ -9306,6 +9394,32 @@ mod tests {
         let test_q_rdi = MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) };
         let non_writing = [test_l, test_q_rdi, set(Cc::E)];
         assert_eq!(optimize(&non_writing, &[]), non_writing);
+    }
+
+    #[test]
+    fn dead_compares_after_branch_forwarding_and_overwritten_flags() {
+        let test = MInst::Test { sz: Sz::L, rn: rr(RCX), rm: rr(RCX) };
+        let copy = MInst::Mov { rd: rr(RDX), rm: rr(RCX) };
+        let cmp = MInst::CmpImm { sz: Sz::Q, rn: rr(RDX), imm: 9 };
+        let br = MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 };
+        let mem = MInst::CmpMemImm { sz: Sz::Q, mem: AMode::Base { base: rr(RDI), disp: 0 }, imm: 0 };
+        let adc = MInst::AluImm { op: AluOp::Adc, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX), imm: 0, flags: false };
+        let check = |insts: &[MInst], forward: &[u32]| {
+            let mut lc = LowerCtx::default();
+            lc.insts.extend_from_slice(insts);
+            lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
+            let mut dead = vec![false; insts.len()];
+            dead_integer_compares(&lc, forward, &mut dead, &[0]);
+            dead
+        };
+        assert_eq!(check(&[test, copy, cmp, br], &[0, 1, 2]), [true, false, false, false]);
+        assert_eq!(check(&[test, copy, cmp, br], &[0, 2, 2]), [true, false, true, false]);
+        assert_eq!(check(&[mem, copy, br], &[0, 2, 2]), [false, false, false]);
+        assert_eq!(check(&[test, adc, br], &[0, 2, 2]), [false, false, false]);
+        assert_eq!(check(&[test, MInst::Setcc { cc: Cc::E, rd: rr(RAX) }, cmp, br], &[0, 2, 2]), [false, false, true, false]);
+        let br3 = MInst::CmpBr3 { eq: 1, lt: 2, gt: 3 };
+        assert_eq!(check(&[cmp, br3], &[0, 3, 3, 3]), [true, false]);
+        assert_eq!(check(&[cmp, br3], &[0, 2, 2, 3]), [false, false]);
     }
 
     #[test]
