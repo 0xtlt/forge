@@ -8382,7 +8382,11 @@ impl Emitter<'_> {
             _ => return err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;
-        let pair = |rn, disp| enc_pair(load, fp, log2, 2, r1, r2, rn, disp);
+        let pair = |rn, disp| {
+            let word = enc_pair(load, fp, log2, 2, r1, r2, rn, disp);
+            // LDPSW uses the integer W-pair address scale and opc=01.
+            if load && base_word == ldst_base_load(LoadOp::S32) { word | (1 << 30) } else { word }
+        };
         if off % size == 0 && (-64 * size..64 * size).contains(&off) {
             self.put(pair(base, off as i32));
             return Ok(());
@@ -8530,7 +8534,7 @@ impl Emitter<'_> {
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
             MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
             MInst::LoadPair { op, rd1, rd2, mem } => {
-                self.mem_pair(true, ldst_base_load(op), op.log2(), !matches!(op, LoadOp::X64 | LoadOp::U32), h(rd1), h(rd2), mem)?
+                self.mem_pair(true, ldst_base_load(op), op.log2(), !matches!(op, LoadOp::X64 | LoadOp::U32 | LoadOp::S32), h(rd1), h(rd2), mem)?
             }
             MInst::StorePair { op, rt1, rt2, mem } => {
                 self.mem_pair(false, ldst_base_store(op), op.log2(), !matches!(op, StoreOp::X64 | StoreOp::W32), h(rt1), h(rt2), mem)?
