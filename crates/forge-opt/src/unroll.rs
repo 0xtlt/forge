@@ -1360,7 +1360,7 @@ fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
 /// (`for i in 1..4 { let max = max_scalar_value(i); if .. { push(start,
 /// max); .. } }` in regex-syntax's `Utf8Sequences`), and every copy of the
 /// body passes its own.
-fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
+pub(crate) fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
     let mut def = BitSet::new(f.values.len());
     let mut def_block: FxHashMap<Value, Block> = FxHashMap::default();
     let mut targets: SmallVec<[Block; 4]> = SmallVec::new();
@@ -1424,25 +1424,15 @@ pub(crate) fn carry_loop_exit_values(f: &mut Function, cfg: &Cfg, dt: &DomTree, 
     let Some(carried) = exit_values(f, cfg, dt, blocks, in_loop) else {
         return false;
     };
-    let dummy = Plan {
-        header: blocks[0],
-        blocks: blocks.to_vec(),
-        trips: 0,
-        guarded: false,
-        exit_edge: 0,
-        iv: Value::INVALID,
-        cursor_load: None,
-        carried,
-    };
-    carry_exit_values(f, &dummy, dt);
+    carry_exit_values(f, blocks, &carried, dt);
     true
 }
 
-/// Passes the plan's `carried` values to their exit targets as arguments.
-fn carry_exit_values(f: &mut Function, p: &Plan, dt: &DomTree) {
-    for &(s, v) in &p.carried {
+/// Passes the values found by [`exit_values`] to their exit targets as arguments.
+pub(crate) fn carry_exit_values(f: &mut Function, blocks: &[Block], carried: &[(Block, Value)], dt: &DomTree) {
+    for &(s, v) in carried {
         let np = f.append_block_param(s, f.value_type(v));
-        for &b in &p.blocks {
+        for &b in blocks {
             let Some(t) = f.terminator(b) else { continue };
             for e in 0..num_edges(f, t) {
                 if edge(f, t, e).block == s {
@@ -1452,7 +1442,7 @@ fn carry_exit_values(f: &mut Function, p: &Plan, dt: &DomTree) {
         }
         for bi in 0..f.layout.len() {
             let u = f.layout[bi];
-            if !dt.dominates(s, u) || !dt.is_reachable(u) || p.blocks.contains(&u) {
+            if !dt.dominates(s, u) || !dt.is_reachable(u) || blocks.contains(&u) {
                 continue;
             }
             for k in 0..f.blocks[u.index()].insts.len() {
@@ -1511,7 +1501,7 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     }
     // (Before any copy is made: the dominator tree is of this function.)
     for p in &plans {
-        carry_exit_values(f, p, dt);
+        carry_exit_values(f, &p.blocks, &p.carried, dt);
     }
     for p in &plans {
         apply(f, p, dt);
@@ -1656,7 +1646,7 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
             add(&mut out, &round(&work, &plans), &origins);
         }
         for p in &plans {
-            carry_exit_values(&mut work, p, dt);
+            carry_exit_values(&mut work, &p.blocks, &p.carried, dt);
         }
         for p in &plans {
             apply_with_origins(&mut work, p, dt, Some(&mut origins));
