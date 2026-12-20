@@ -3504,6 +3504,7 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
             | MInst::VUnMem { mem, .. }
             | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
             | MInst::EvexUnMem { mem, .. }
+            | MInst::EvexBinMem { mem, .. }
             | MInst::EvexTernMem { mem, .. } => {
                 last.get_or_insert((i, mem));
             }

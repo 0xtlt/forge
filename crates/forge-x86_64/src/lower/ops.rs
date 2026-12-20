@@ -3061,6 +3061,24 @@ impl<'a> Lower<'a> {
         use crate::X86IntrinsicKind as K;
         match spec.kind {
             K::RawCall => return Ok(false),
+            K::AvxVnni => {
+                if !self.c.features.avxvnni {
+                    return unsupported(format!("AVX-VNNI intrinsic `{}` requires the `avxvnni` target feature", spec.name));
+                }
+                let wide = spec.name.ends_with("_256");
+                let ty = if wide { Type::V256 } else { Type::V128 };
+                if args.len() != 3
+                    || sig.params.len() != 3
+                    || sig.params.iter().any(|p| p.ty != ty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ty
+                {
+                    return unsupported("AVX-VNNI dot product signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let (acc, rn, rm) = (self.overwritten_reg(args[0]), self.reg(args[1]), self.reg(args[2]));
+                self.emit(MInst::Vpdpbusd { wide, rd, acc, rn, rm });
+            }
             K::Avx2Binary256 => {
                 if !self.c.avx2 {
                     return unsupported(format!("AVX2 intrinsic `{}` requires the `avx2` target feature", spec.name));
@@ -5886,6 +5904,10 @@ block0(x: {ty}):
                 K::Avx2ShiftImm256 | K::Avx2Unary256 | K::Avx2UnaryImm256 => (vec![Type::V256], vec![Type::V256]),
                 K::Avx2Widen128To256 => (vec![Type::V128], vec![Type::V256]),
                 K::Avx2Blendv256 => (vec![Type::V256, Type::V256, Type::V256], vec![Type::V256]),
+                K::AvxVnni => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![t, t, t], vec![t])
+                }
                 K::Avx2GatherD256 => (vec![Type::PTR, Type::V256, Type::V256, Type::V256], vec![Type::V256]),
                 K::AvxPtest256 => (vec![Type::V256, Type::V256], vec![Type::I32]),
                 K::Avx2Binary128 => (vec![Type::V128, Type::V128], vec![Type::V128]),
@@ -5983,8 +6005,10 @@ block0(x: {ty}):
                     | K::Avx2Binary128
             );
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
+            let needs_avxvnni = spec.kind == K::AvxVnni;
             let needs_f16c = matches!(spec.kind, K::F16cExtend | K::F16cTruncate);
             let needs_avx = needs_avx2
+                || needs_avxvnni
                 || needs_f16c
                 || matches!(
                     spec.kind,
@@ -6010,7 +6034,8 @@ block0(x: {ty}):
             let uses_v256 = f.uses_v256();
             let mut c = super::super::LowerCtx {
                 avx: needs_avx,
-                avx2: needs_avx2,
+                avx2: needs_avx2 || needs_avxvnni,
+                features: crate::X86Features { avxvnni: needs_avxvnni, ..Default::default() },
                 fma: needs_fma,
                 f16c: needs_f16c,
                 vpclmulqdq: needs_vpclmulqdq,
@@ -6020,6 +6045,15 @@ block0(x: {ty}):
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }
                 .run()
                 .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
+
+            if needs_avxvnni {
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::Vpdpbusd { wide, .. } if *wide == uses_v256)));
+                let mut avx2_only = super::super::LowerCtx { avx: true, avx2: true, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut avx2_only, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err("AVX2 alone must not lower a VEX dot product");
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+            }
 
             // F16C is its own CPUID bit: no other feature provides it.
             if needs_f16c {

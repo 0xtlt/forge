@@ -1,9 +1,11 @@
 #!/bin/sh
 # AVX-VNNI / AVX-VNNI-INT8 / AVX-VNNI-INT16 / AVX512-VNNI dot products against
 # a scalar model. LLVM's build runs each group when the CPU has the feature.
-# Forge emulates them: its FORGE_NO_V512=1 build runs them on any CPU
-# (--emulated), its default build when the CPU has AVX512-VNNI
-# (tests/x86_host.sh).
+# Forge lowers wrapping 128-/256-bit AVX-VNNI byte dot products (dpbusd)
+# natively with VEX vpdpbusd and emulates the remaining forms: its
+# FORGE_NO_V512=1 build runs the emulated forms on any CPU (--emulated), its
+# default build when the CPU has AVX512-VNNI (tests/x86_host.sh). Native
+# dpbusd only runs when the host detects avxvnni.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}

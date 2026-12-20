@@ -858,6 +858,7 @@ mod tests {
             avx512vpopcntdq: req.avx512vpopcntdq(),
             avx512bf16: req.avx512bf16(),
             avx512cd: req.avx512cd(),
+            ..Default::default()
         }
     }
 

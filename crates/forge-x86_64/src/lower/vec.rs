@@ -7,7 +7,8 @@
 //! lowering, and the result is loaded back.
 
 use super::*;
-use crate::{encode::VecLen, evex};
+use crate::encode::VecLen;
+use crate::evex::{self, EvexOp};
 
 fn size_of(shape: VecShape) -> u8 {
     shape.lane_bits().trailing_zeros() as u8 - 3
@@ -254,6 +255,9 @@ impl<'a> Lower<'a> {
                 self.vunary(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => {
+                if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
+                    return Ok(());
+                }
                 if op == BinaryOp::Iadd && self.try_rounded_average(inst, shape, args, rd) {
                     return Ok(());
                 }
@@ -266,13 +270,28 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 if let Some(src) = self.widen_u8_sum_psadbw(inst, op, shape, args) {
-                    let rn = self.reg(src);
-                    if shape == VecShape::I64x4 {
-                        let zero = self.vconst256([0; 4]);
-                        self.emit(MInst::VexAlu256 { op: sse::PSADBW, rd, rn, rm: zero });
+                    let wide = shape == VecShape::I64x4;
+                    let bs = if wide { VecShape::I8x32 } else { VecShape::I8x16 };
+                    let (rn, rm) = if let Some([a, b]) = self.fuse_byte_abs_diff(src, bs, inst) {
+                        if wide {
+                            for (r, m) in [(a, b), (b, a)] {
+                                if let Some(mem) = self.mem_operand(m, inst, Type::V256) {
+                                    let rn = self.reg(r);
+                                    self.emit(MInst::VexAluMem256 { op: sse::PSADBW, rd, rn, mem });
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        (self.reg(a), self.reg(b))
                     } else {
-                        let zero = self.vconst([0, 0]);
-                        self.emit(MInst::VAlu { op: sse::PSADBW, comm: true, rd, rn, rm: zero });
+                        let rn = self.reg(src);
+                        let zero = if wide { self.vconst256([0; 4]) } else { self.vconst([0; 2]) };
+                        (rn, zero)
+                    };
+                    if wide {
+                        self.emit(MInst::VexAlu256 { op: sse::PSADBW, rd, rn, rm });
+                    } else {
+                        self.emit(MInst::VAlu { op: sse::PSADBW, comm: true, rd, rn, rm });
                     }
                     return Ok(());
                 }
@@ -666,7 +685,9 @@ impl<'a> Lower<'a> {
     pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
         let native = match op {
             BinaryOp::Iadd => true,
-            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => shape.lane_bits() < 64,
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
+                shape.lane_bits() < 64 || self.packed_qword_minmax(op, shape).is_some()
+            }
             BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
@@ -799,6 +820,34 @@ impl<'a> Lower<'a> {
             self.consume(v);
         }
         Some(src)
+    }
+
+    /// After matching the exact unsigned-byte widening tree, look through
+    /// a single-use `umax(a,b)-umin(a,b)` to select true two-input SAD.
+    /// Other byte sums still use `psadbw(src, 0)`.
+    fn fuse_byte_abs_diff(&mut self, v: Value, shape: VecShape, user: Inst) -> Option<[Value; 2]> {
+        let f = self.f;
+        let diff = self.fusable(v, user)?;
+        let &InstData::VBinary { op: BinaryOp::Isub, shape: sh, args: [hi, lo] } = f.inst(diff) else { return None };
+        if sh != shape {
+            return None;
+        }
+        let max = self.fusable(hi, diff)?;
+        let min = self.fusable(lo, diff)?;
+        let &InstData::VBinary { op: BinaryOp::Umax, shape: hs, args } = f.inst(max) else { return None };
+        let &InstData::VBinary { op: BinaryOp::Umin, shape: ls, args: other } = f.inst(min) else { return None };
+        let [a, b] = args.map(|v| f.resolve(v));
+        let [c, d] = other.map(|v| f.resolve(v));
+        if hs != shape || ls != shape || (a, b) != (c, d) && (a, b) != (d, c) {
+            return None;
+        }
+        for i in [diff, max, min] {
+            self.fuse(i);
+        }
+        // Both extrema used each input; the SAD instruction uses it once.
+        self.consume(a);
+        self.consume(b);
+        Some([a, b])
     }
 
     /// Fold the overflow-free rounding average of two unsigned packed byte
@@ -2492,6 +2541,42 @@ impl<'a> Lower<'a> {
         true
     }
 
+    pub(super) fn try_lower_qword_minmax(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> bool {
+        let Some((op, ll)) = self.packed_qword_minmax(op, shape) else { return false };
+        // The operation is commutative and EVEX r/m reads an unaligned
+        // full vector, so either single-use load can supply the memory.
+        for [x, y] in [args, [args[1], args[0]]] {
+            if let Some(mem) = self.mem_operand(y, inst, shape.vec_type()) {
+                let rn = self.reg(x);
+                self.emit(MInst::EvexBinMem { op, ll, rd, rn, mem });
+                return true;
+            }
+        }
+        let (rn, rm) = (self.reg(args[0]), self.reg(args[1]));
+        self.emit(MInst::Evex { op, ll, rd, rn, rm, imm: 0 });
+        true
+    }
+
+    pub(super) fn packed_qword_minmax(&self, op: BinaryOp, shape: VecShape) -> Option<(&'static EvexOp, VecLen)> {
+        if crate::no_v512() {
+            return None;
+        }
+        let ll = match shape {
+            VecShape::I64x2 => VecLen::L128,
+            VecShape::I64x4 => VecLen::L256,
+            VecShape::I64x8 => VecLen::L512,
+            _ => return None,
+        };
+        let op = match op {
+            BinaryOp::Smin => &evex::VPMINSQ,
+            BinaryOp::Smax => &evex::VPMAXSQ,
+            BinaryOp::Umin => &evex::VPMINUQ,
+            BinaryOp::Umax => &evex::VPMAXUQ,
+            _ => return None,
+        };
+        op.enabled(ll, &self.c.features).then_some((op, ll))
+    }
+
     fn native_vbinary256(&self, op: BinaryOp, shape: VecShape) -> Option<SseOp> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x8;
@@ -2823,6 +2908,43 @@ block2:
         let load = insts.iter().position(|mi| matches!(mi, MInst::Load { mem: AMode::Index { shift: 3, .. }, .. })).unwrap();
         let inc = insts.iter().position(|mi| matches!(mi, MInst::AluImm { op: AluOp::Add, imm: 2, .. })).unwrap();
         assert!(load < inc, "{insts:#?}");
+    }
+
+    #[test]
+    fn qword_minmax_folds_plain_load_and_reduces_in_registers_only_with_vl() {
+        for (ty, shape, ll) in [("v128", "i64x2", VecLen::L128), ("v256", "i64x4", VecLen::L256)] {
+            for (op, evex_op) in [
+                ("smin", &evex::VPMINSQ),
+                ("smax", &evex::VPMAXSQ),
+                ("umin", &evex::VPMINUQ),
+                ("umax", &evex::VPMAXUQ),
+            ] {
+                for features in ["avx2", "avx512f", "avx512f,avx512vl"] {
+                    for flag in ["notrap", "volatile"] {
+                        let ir = format!(r#"
+func @f(ptr, {ty}) -> i64 export target_features "{features}" {{
+block0(p: ptr, seed: {ty}):
+  x = load.{ty} {flag} p
+  v = v{op}.{shape} seed, x
+  r = vreduce_{op}.{shape} v
+  return r
+}}
+"#);
+                        let insts = lower(&ir);
+                        let native = features.contains("avx512vl");
+                        let memory = insts.iter().filter(|i| matches!(
+                            i, MInst::EvexBinMem { op, ll: l, .. } if op.name == evex_op.name && *l == ll
+                        )).count();
+                        let register = insts.iter().filter(|i| matches!(
+                            i, MInst::Evex { op, .. } if op.name == evex_op.name
+                        )).count();
+                        assert_eq!(memory, usize::from(native && flag != "volatile"), "{ir}\n{insts:?}");
+                        let tree = if ty == "v256" { 2 } else { 1 };
+                        assert_eq!(register, if native { tree + usize::from(flag == "volatile") } else { 0 }, "{ir}\n{insts:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

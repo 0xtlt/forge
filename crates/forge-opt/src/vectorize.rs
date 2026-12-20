@@ -111,6 +111,9 @@ const MAX_VEC_FOR_UF2: usize = 24;
 const MAX_UF: usize = 8;
 /// Parts of a loop that only reduces, where the vector registers allow.
 const WIDE_UF: usize = 4;
+/// Only enter the experimental ZMM tier when at least four 32-element
+/// iterations fit. Shorter scans keep the established YMM tiers.
+const ZMM_QRED_MIN_TRIPS: u128 = 128;
 /// Vector registers a loop interleaved by [`WIDE_UF`] may keep live at once:
 /// what x86-64 has without AVX-512.
 const WIDE_UF_REGS: usize = 16;
@@ -156,13 +159,28 @@ pub(crate) fn takes(f: &Function, cx: &PassCtx, h: Block) -> bool {
 }
 
 fn target_of(f: &Function, cx: &PassCtx) -> Target {
+    target_of_with(f, cx, no_v512())
+}
+
+fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
     let o3 = cx.level == crate::OptLevel::O3;
     let avx2 = has_avx2(f, cx);
     let x86_64 = cx.decls.x86_64 || avx2;
+    // AVX512VL implies AVX512F in this backend and enables 128/256-bit
+    // packed qword min/max. Plain AVX2 has no corresponding instructions,
+    // and FORGE_NO_V512 disables EVEX lowering altogether.
+    let qword_minmax = x86_64
+        && !f.ptr_32
+        && !disable_v512
+        && cx.decls.func_by_name(&f.name).is_some_and(|id| {
+            cx.decls.func(id).target_features().iter().any(|t| t == "avx512vl")
+        });
     Target {
         x86_64,
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
         avx2,
+        qword_minmax,
+        zmm_qword_minmax: qword_minmax && o3 && experimental_qred_zmm(),
         widen_loads: (x86_64 || cx.decls.wasm_simd()) && o3,
         wide_uf: !f.ptr_32 && o3,
         quick_uf2: x86_64,
@@ -173,7 +191,7 @@ fn target_of(f: &Function, cx: &PassCtx) -> Target {
     }
 }
 
-/// Whether `f`'s declaration enables AVX2 (directly, via `vaes`, or via any AVX-512 feature).
+/// Whether `f`'s declaration enables AVX2 (directly, via `avxvnni`/`vaes`, or via any AVX-512 feature).
 fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
     !f.ptr_32
         && cx.decls.func_by_name(&f.name).is_some_and(|id| {
@@ -181,8 +199,23 @@ fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
                 .func(id)
                 .target_features()
                 .iter()
-                .any(|t| matches!(t.as_str(), "avx2" | "vaes") || t.starts_with("avx512"))
+                .any(|t| matches!(t.as_str(), "avx2" | "avxvnni" | "vaes") || t.starts_with("avx512"))
         })
+}
+
+/// Match `rustc_codegen_forge::env_flag` for the `FORGE_NO_V512` rollback switch.
+fn no_v512() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("FORGE_NO_V512").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// The width experiment is opt-in, so CPUs that prefer YMM keep their
+/// existing codegen by default. Do not emit V512 when it is disabled.
+fn experimental_qred_zmm() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("FORGE_X86_QRED_ZMM").is_some_and(|v| v == "1") && !no_v512()
+    })
 }
 
 /// What the target makes worthwhile.
@@ -194,6 +227,10 @@ struct Target {
     x86_64: bool,
     /// Function enables AVX2 (native 256-bit `v256` integer/FP ops and per-lane variable shifts).
     avx2: bool,
+    /// The function has packed qword min/max at both 128 and 256 bits.
+    qword_minmax: bool,
+    /// Permit the opt-in ZMM tier for a narrow class of qword scans.
+    zmm_qword_minmax: bool,
     /// Pairs of unsigned 32-bit loads widen to 64-bit lanes (see the module docs).
     widen_loads: bool,
     /// Loops that only reduce are interleaved by [`WIDE_UF`].
@@ -306,9 +343,11 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut changed = false;
     let mut counted = false;
     for chain in cands {
-        if let Some(plan) = plan(f, &cfg, &chain, target) {
-            counted |= constant_trips(f, &plan);
-            transform(f, &plan, target.wide_uf);
+        if let Some(mut plan) = plan(f, &cfg, &chain, target) {
+            let constant = constant_trips(f, &plan);
+            counted |= constant;
+            let zmm = target.zmm_qword_minmax && !constant && zmm_qred_ok(f, &plan);
+            transform(f, &mut plan, target.wide_uf, zmm);
             changed = true;
             cfg = Cfg::compute(f);
         }
@@ -952,7 +991,7 @@ struct Plan {
     inv: Vec<InvLoad>,
     /// Stores and the bytes of [`Plan::inv`] they must be checked against.
     inv_checks: Vec<(Inst, InvRange)>,
-    /// Target vector register width in bits (`128` for `Type::V128`, `256` for AVX2 `Type::V256`).
+    /// Target vector register width in bits: 128, 256, or the qword-scan-only 512.
     vec_bits: u32,
     /// Maximum lane width in bits among vectorized values (`8`, `16`, `32`, or `64`).
     w: u32,
@@ -1027,6 +1066,25 @@ enum Widen {
     Product { a: Value, b: Value, signed: bool },
     /// Square sign-extended i16 samples, then sum the nonnegative squares.
     WordSquare { src: Value },
+    /// Wrapping qword sum of unsigned byte absolute differences.
+    ByteSad { a: Value, b: Value },
+}
+
+impl Widen {
+    fn biased_byte_sum(self, f: &Function, psadbw_widen: bool, sum: Type) -> bool {
+        psadbw_widen && sum == Type::I64
+            && matches!(self, Self::Extend { src, signed: true } if f.value_type(src) == Type::I8)
+    }
+}
+
+/// Match Rust's unsigned byte `abs_diff` accumulated into a wrapping `i64`:
+/// `uext.i64(trunc.i8(abs(uext(a) - uext(b))))`.
+fn widening_byte_sad(f: &Function, x: Value) -> Option<(Value, Value)> {
+    let def = |v| f.value_inst_data(f.resolve(v));
+    let &InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg } = def(x)? else { return None };
+    let &InstData::Unary { op: UnaryOp::Trunc, ty: Type::I8, arg } = def(arg)? else { return None };
+    let (IntCC::Ult, a, b) = narrow_absdiff(f, arg, Type::I8)? else { return None };
+    Some((f.resolve(a), f.resolve(b)))
 }
 
 /// If `x` converts an `i8` boolean to a `0`/`1` count (`uext`/`sext` of `i8`,
@@ -1213,7 +1271,11 @@ impl Plan {
 
     /// Vector type holding `self.vf()` lanes of scalar type `ty`.
     fn vec_ty_for(&self, ty: Type) -> Type {
-        if self.vf() * ty.bits() == 256 { Type::V256 } else { Type::V128 }
+        match self.vf() * ty.bits() {
+            512 => Type::V512,
+            256 => Type::V256,
+            _ => Type::V128,
+        }
     }
 
     /// Vector shape holding `self.vf()` lanes of scalar type `ty` (at least 128 bits).
@@ -1305,8 +1367,8 @@ impl Analyzer<'_> {
     }
 
     /// Whether `src` is a direct, nonvolatile, unit-stride load of `lane`
-    /// in the loop (a widening-product operand).
-    fn product_source(&mut self, src: Value, lane: Type) -> Option<()> {
+    /// in the loop.
+    fn unit_stride_load(&mut self, src: Value, lane: Type) -> Option<()> {
         let f = self.f;
         let ValueDef::Result(li, 0) = f.value_def(src) else { return None };
         if !self.in_loop.contains_key(&li) {
@@ -1820,6 +1882,7 @@ fn avx2_v256_ok(
     params: &[ParamKind],
     widen: &[Option<Widen>],
     max_w: u32,
+    qword_minmax: bool,
 ) -> bool {
     // Keep PackedDwords (u32 -> u64) and Masked byte-sum reductions at v128
     // (Masked assumes 16 lanes so the lane-index sum 0..15 = 120 fits in u8).
@@ -1895,7 +1958,7 @@ fn avx2_v256_ok(
             let t = f.value_type(upd);
             match op {
                 BinaryOp::Iadd | BinaryOp::Isub => true,
-                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32,
+                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32 || qword_minmax,
                 BinaryOp::Fmin | BinaryOp::Fmax => matches!(t, Type::F32 | Type::F64),
                 _ => false,
             }
@@ -2810,8 +2873,12 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             BinaryOp::Isub if x == p && y != p => y,
             _ => return None,
         };
-        // x86-64 lowers 64-bit min/max lanes one by one through the stack.
-        if target.x86_64 && ty == Type::I64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax) {
+        // With no packed qword min/max, x86-64 lowers these lane by lane.
+        if target.x86_64
+            && !target.qword_minmax
+            && ty == Type::I64
+            && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax)
+        {
             return None;
         }
         // `r` feeds only its update, the update only the latch.
@@ -3033,7 +3100,25 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 let packs = an.target.widen_loads;
                 let packed = |src, signed: bool| packs && sum == Type::I64 && f.value_type(src) == Type::I32 && !signed;
                 let mut handled = false;
-                if matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
+                // Try the byte-domain pattern before classifying the i32
+                // abs-diff's scalar expression as an ordinary vector tree.
+                if x86_64
+                    && nstores == 0
+                    && op == BinaryOp::Iadd
+                    && sum == Type::I64
+                    && an.max_w.is_none_or(|mw| mw == 8)
+                    && an.no_interleaved_loads()
+                    && let Some((a, b)) = widening_byte_sad(f, x)
+                    && an.unit_stride_load(a, Type::I8).is_some()
+                    && an.unit_stride_load(b, Type::I8).is_some()
+                {
+                    an.record_width(Type::I8)?;
+                    an.vec_operand(a, 0)?;
+                    an.vec_operand(b, 0)?;
+                    widen[k] = Some(Widen::ByteSad { a, b });
+                    handled = true;
+                }
+                if !handled && matches!(op, BinaryOp::Iadd | BinaryOp::Isub)
                     && let Some((cand, invert)) = mask_count_arg(f, x)
                     && let Some(Kind::Mask(mw)) = an.cls(cand, 0)
                 {
@@ -3077,8 +3162,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         && stride2_stores.is_empty()
                         && an.rev.is_empty()
                         && let Some((a, b, signed)) = widening_product(f, op, x, sum, &uses, &an.in_loop)
-                        && an.product_source(a, Type::I32).is_some()
-                        && an.product_source(b, Type::I32).is_some()
+                        && an.unit_stride_load(a, Type::I32).is_some()
+                        && an.unit_stride_load(b, Type::I32).is_some()
                     {
                         product = Some((a, b, signed));
                     }
@@ -3094,7 +3179,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                         && stride2_stores.is_empty()
                         && an.rev.is_empty()
                         && let Some(src) = widening_word_square(f, op, x, sum, &uses, &an.in_loop)
-                        && an.product_source(src, Type::I16).is_some()
+                        && an.unit_stride_load(src, Type::I16).is_some()
                     {
                         an.record_width(Type::I16)?;
                         an.vec_operand(src, 0)?;
@@ -3181,7 +3266,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 Some(Widen::ExtendMask { mask_w, .. }) => {
                     mask_w != cur_max_w || !an.no_interleaved_loads() || !stride2_stores.is_empty()
                 }
-                Some(Widen::Masked { .. }) => cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty(),
+                Some(Widen::Masked { .. } | Widen::ByteSad { .. }) => {
+                    cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty()
+                }
                 Some(Widen::Product { .. } | Widen::WordSquare { .. }) => {
                     let width = if matches!(widen[k], Some(Widen::Product { .. })) { 32 } else { 16 };
                     cur_max_w != width || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
@@ -3209,7 +3296,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         let sum = f.value_type(upd);
         match widen[k] {
             Some(Widen::Extend { src, signed } | Widen::ExtendMasked { src, signed, .. }) => {
-                let steps = if psadbw_widen && !signed && f.value_type(src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
+                let steps = if widen[k].is_some_and(|w| w.biased_byte_sum(f, psadbw_widen, sum)) {
+                    1 // The sign-bit mask stays live across iterations.
+                } else if psadbw_widen && !signed && f.value_type(src) == Type::I8 && matches!(sum, Type::I32 | Type::I64) {
                     0
                 } else {
                     let base = (sum.bits() / f.value_type(src).bits()).trailing_zeros() as usize;
@@ -3226,6 +3315,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 nwiden = nwiden.max(2 + steps);
             }
             Some(Widen::Product { .. } | Widen::WordSquare { .. }) => nwiden = nwiden.max(4),
+            Some(Widen::ByteSad { .. }) => nwiden = nwiden.max(2),
             _ => {}
         }
     }
@@ -3465,7 +3555,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let vec_bits = if avx2
         && wide_records
         && const_t.is_none_or(|t| t >= (256 / w) as u64)
-        && avx2_v256_ok(f, &kinds, &params, &widen, w)
+        && avx2_v256_ok(f, &kinds, &params, &widen, w, target.qword_minmax)
     {
         256
     } else {
@@ -4647,9 +4737,10 @@ impl Emitter<'_> {
     }
 
     /// Loads `count` contiguous elements of type `ty` (`count * ty.bits()` in
-    /// `{16, 32, 64, 128, 256}`) without reading past the accessed range.
+    /// `{16, 32, 64, 128, 256, 512}`) without reading past the accessed range.
     fn emit_load_lanes(&mut self, f: &mut Function, ty: Type, flags: MemFlags, addr: Value, offset: i32, count: u32) -> Value {
         match count * ty.bits() {
+            512 => push(f, &mut self.vb_insts, InstData::Load { ty: Type::V512, flags, addr, offset }, Type::V512),
             256 => push(f, &mut self.vb_insts, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256),
             128 => push(f, &mut self.vb_insts, InstData::Load { ty: Type::V128, flags, addr, offset }, Type::V128),
             64 => {
@@ -5876,7 +5967,46 @@ fn bounded_word_sum(f: &Function, plan: &Plan) -> Option<usize> {
     Some(k)
 }
 
-fn transform(f: &mut Function, plan: &Plan, allow_versioning: bool) {
+/// Limit the 512-bit plan to one unit-stride qword load feeding one
+/// min/max accumulator, so no other vector operation needs V512 support.
+/// The YMM plan already proved that the load goes forward within bounds.
+fn zmm_qred_ok(f: &Function, plan: &Plan) -> bool {
+    if plan.vec_bits != 256 || plan.w != 64 || plan.uf != WIDE_UF as u32
+        || plan.group != 1 || !plan.rev.is_empty() || !plan.inv.is_empty()
+        || !plan.inv_checks.is_empty() || !plan.checks.is_empty() || !plan.guards.is_empty()
+        || !plan.stride2_pairs.is_empty() || !plan.stride2_store_pairs.is_empty()
+        || !plan.strided.groups.is_empty() || plan.grouped.is_some() || plan.triple.is_some()
+        || plan.body.iter().any(|&i| matches!(f.inst(i), InstData::Store { .. }))
+        || !matches!(plan.params[plan.iv], ParamKind::Ind { step: 1 })
+        || f.value_type(f.block_params(plan.h)[plan.iv]) != Type::I64
+    {
+        return false;
+    }
+    let mut load = None;
+    for p in &plan.params {
+        match *p {
+            ParamKind::Ind { .. } | ParamKind::Same => {}
+            ParamKind::Red { op: BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax, x, upd }
+                if f.value_type(upd) == Type::I64 && load.is_none() =>
+            {
+                let x = f.resolve(x);
+                let Some(InstData::Load { ty: Type::I64, offset, .. }) = f.value_inst_data(x) else { return false };
+                // Largest ZMM part starts at offset + 3*64 (the YMM
+                // plan's i32 displacement proof only covered +3*32).
+                if offset.checked_add(3 * 64).is_none() {
+                    return false;
+                }
+                load = Some(x);
+            }
+            _ => return false,
+        }
+    }
+    load.is_some_and(|x| {
+        plan.kinds.iter().all(|(&v, k)| (v == x && *k == Kind::Vec) || matches!(k, Kind::Uni { .. }))
+    })
+}
+
+fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: bool) {
     let bounded = bounded_byte_sad(f, plan)
         .map(|accumulator| BoundedReduction { accumulator, min_trips: SAD_MIN_TRIPS, max_trips: SAD_MAX_TRIPS, ordinary: None })
         .or_else(|| allow_versioning.then(|| bounded_word_sum(f, plan)).flatten().map(|accumulator| BoundedReduction {
@@ -5889,17 +6019,23 @@ fn transform(f: &mut Function, plan: &Plan, allow_versioning: bool) {
     let normal = if plan.uf as usize >= WIDE_UF {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
-        let tail = vector_loop(f, plan, 1, None, None);
-        vector_loop(f, plan, plan.uf, Some(tail), None)
+        let tail = vector_loop(f, plan, 1, None, None, true);
+        let ymm = vector_loop(f, plan, plan.uf, Some(tail), None, zmm);
+        if zmm {
+            plan.vec_bits = 512;
+            vector_loop(f, plan, plan.uf, Some(ymm), None, false)
+        } else {
+            ymm
+        }
     } else {
-        vector_loop(f, plan, plan.uf, None, None)
+        vector_loop(f, plan, plan.uf, None, None, false)
     };
     if let Some(bounded) = bounded {
         for (bc, t, e) in entries {
             *edge_mut(f, t, e as usize) = bc;
         }
-        let tail = vector_loop(f, plan, 1, None, Some(bounded));
-        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedReduction { ordinary: Some(normal), ..bounded }));
+        let tail = vector_loop(f, plan, 1, None, Some(bounded), true);
+        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedReduction { ordinary: Some(normal), ..bounded }), false);
     }
 }
 
@@ -5907,15 +6043,22 @@ fn transform(f: &mut Function, plan: &Plan, allow_versioning: bool) {
 /// the plan's loop. What it leaves goes to `rest`: the guard of the vector
 /// loop made before this one, which takes the header's params, or the
 /// scalar loop when `None`. Returns the guard block.
-fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, bounded: Option<BoundedReduction>) -> Block {
+fn vector_loop(
+    f: &mut Function,
+    plan: &Plan,
+    uf: u32,
+    rest: Option<Block>,
+    bounded: Option<BoundedReduction>,
+    entered_twice: bool,
+) -> Block {
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
     let vf = plan.vf();
     let vw = vf * uf;
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
-    // Followed by a wider loop: that one's guard and middle block enter this guard.
-    let entered_twice = rest.is_none() && (uf != plan.uf || bounded.is_some());
+    // With an incoming wider tier, both its guard and its middle block
+    // enter this guard and supply the current scalar induction/reduction.
     let narrow_acc = |k| bounded.is_some_and(|s| s.accumulator == k);
     let rest = rest.unwrap_or(h);
 
@@ -6078,8 +6221,11 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
     // iteration, which the bounded range implies.
     let mut guard = None;
     if ordinary.is_none() {
-        let z = konst(f, gi, ivt, 0);
-        guard = Some(push(f, gi, InstData::Icmp { cc: IntCC::Ne, args: [kv, z] }, Type::I8));
+        // A ZMM tier is only worthwhile for long scans. A failed threshold
+        // takes the usual YMM tiers, with the untouched scalar start/seed.
+        let (cc, low) = if plan.vec_bits == 512 { (IntCC::Uge, ZMM_QRED_MIN_TRIPS) } else { (IntCC::Ne, 0) };
+        let low = konst(f, gi, ivt, low);
+        guard = Some(push(f, gi, InstData::Icmp { cc, args: [kv, low] }, Type::I8));
     }
     let and = |f: &mut Function, em: &mut Emitter, guard: &mut Option<Value>, ok: Value| {
         *guard = Some(match *guard {
@@ -6485,6 +6631,7 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                     let mask_bits = (1u128 << active_bits) - 1;
                     em.vconst(f, mask_bits)
                 });
+                let biased = plan.widen[k].is_some_and(|w| w.biased_byte_sum(f, plan.psadbw_widen, t));
                 let mut vxs = [Value::INVALID; MAX_UF];
                 for u in 0..uf {
                     let mut vx = match plan.widen[k] {
@@ -6516,7 +6663,21 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                             } else {
                                 t
                             };
-                            em.widen_pairs(f, narrow, from, to, signed)
+                            if biased {
+                                // The widening plan fills the vector with bytes. Flipping the
+                                // sign bit adds 128 to each signed value, making PSADBW against
+                                // zero legal. Correct the bias once in the middle block.
+                                debug_assert_eq!(narrow_bits, plan.vec_bits);
+                                let shape = plan.shape_for(Type::I8);
+                                let mask = em.vsplat_const(f, shape, 128);
+                                narrow = push(
+                                    f,
+                                    &mut em.vb_insts,
+                                    InstData::VBinary { op: BinaryOp::Bxor, shape, args: [narrow, mask] },
+                                    vty,
+                                );
+                            }
+                            em.widen_pairs(f, narrow, from, to, signed && !biased)
                         }
                         Some(Widen::ExtendMask { mask, mask_w, invert }) => {
                             let from = Type::int(mask_w).unwrap();
@@ -6543,6 +6704,20 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                                 };
                                 em.widen_pairs(f, b01, from, to, false)
                             }
+                        }
+                        Some(Widen::ByteSad { a, b }) => {
+                            // Express the byte abs-diff without target-specific IR.
+                            // The x86 selector folds this cone and the three widening
+                            // stages into (v)psadbw, with a qword result per eight bytes.
+                            let (a, b) = (em.vec(f, a, u), em.vec(f, b, u));
+                            let bs = em.plan.shape_for(Type::I8);
+                            let bin = |f: &mut Function, out: &mut Vec<Inst>, op, args| {
+                                push(f, out, InstData::VBinary { op, shape: bs, args }, bs.vec_type())
+                            };
+                            let hi = bin(f, &mut em.vb_insts, BinaryOp::Umax, [a, b]);
+                            let lo = bin(f, &mut em.vb_insts, BinaryOp::Umin, [a, b]);
+                            let dif = bin(f, &mut em.vb_insts, BinaryOp::Isub, [hi, lo]);
+                            em.widen_pairs(f, dif, Type::I8, Type::I64, false)
                         }
                         Some(Widen::Product { .. } | Widen::WordSquare { .. }) => unreachable!("widening product handled above"),
                         Some(Widen::ExtendMasked { mask, src, signed, invert }) => {
@@ -7235,6 +7410,21 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                     push(f, &mut mid_insts, InstData::Unary { op: UnaryOp::Uext, ty: t, arg: r }, t)
                 } else {
                     push(f, &mut mid_insts, InstData::VReduce { op: comb, shape, arg: v }, t)
+                };
+                let r = if plan.widen[k].is_some_and(|w| w.biased_byte_sum(f, plan.psadbw_widen, t)) {
+                    let count = if ivt == t {
+                        kv
+                    } else {
+                        let op = if ivt.bits() > t.bits() { UnaryOp::Trunc } else { UnaryOp::Uext };
+                        push(f, &mut mid_insts, InstData::Unary { op, ty: t, arg: kv }, t)
+                    };
+                    let shift = konst(f, &mut mid_insts, t, 7);
+                    let bias = push(f, &mut mid_insts, InstData::Binary { op: BinaryOp::Ishl, args: [count, shift] }, t);
+                    // For subtraction the vector has accumulated the negated sum.
+                    let correction = if op == BinaryOp::Isub { BinaryOp::Iadd } else { BinaryOp::Isub };
+                    push(f, &mut mid_insts, InstData::Binary { op: correction, args: [r, bias] }, t)
+                } else {
+                    r
                 };
                 let neg_acc = matches!(plan.widen[k], Some(Widen::ExtendMask { .. }))
                     && !plan.psadbw_widen
@@ -14500,6 +14690,220 @@ block0(disp: i64, n: i64):
             .flat_map(|n| [0i64, -512, -256, -500].into_iter().map(move |disp| (vec![Val::i64(disp), Val::i64(n)], true)))
             .collect();
         check_kernel_refines(&orig, &opt, &cases);
+    }
+
+    #[test]
+    fn x86_byte_sad_uses_entire_byte_vectors_and_preserves_wrapping_tail() {
+        let data: String = (0..512).map(|i| format!("\\{:02x}", (i * 101 + i / 7) % 256)).collect();
+        let source = format!(r#"
+data @data local rodata align 16 = "{data}"
+func @kernel(i64, i64, i64, i64) -> i64 local FEAT {{
+block0(a: i64, b: i64, n: i64, seed: i64):
+  z = iconst.i64 0
+  jump block1(z, seed)
+block1(i: i64, acc: i64):
+  take = icmp ult i, n
+  brif take, block2, block3
+block2:
+  ap = iadd a, i
+  bp = iadd b, i
+  ax = load.i8 notrap ap
+  bx = load.i8 notrap bp
+  x = uext.i32 ax
+  y = uext.i32 bx
+  dif = isub x, y
+  zero = iconst.i32 0
+  neg = ineg.i32 dif
+  negative = icmp slt dif, zero
+  abs = select negative, neg, dif
+  byte = trunc.i8 abs
+  word = uext.i64 byte
+  sum = iadd acc, word
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next, sum)
+block3:
+  return acc
+}}
+func @drive(i64, i64, i64, i64) -> i64 export {{
+block0(aoff: i64, boff: i64, n: i64, seed: i64):
+  data = symbol_addr @data
+  a = iadd data, aoff
+  b = iadd data, boff
+  r = call @kernel(a, b, n, seed)
+  return r
+}}
+"#);
+        let shape_count = |m: &Module, shape: VecShape, op: BinaryOp| {
+            vector_ops(m).iter().filter(|&&inst| {
+                matches!(inst, InstData::VBinary { op: o, shape: s, .. } if o == op && s == shape)
+            }).count()
+        };
+        for (feat, shape) in [("", VecShape::I8x16), ("target_features \"avx2\"", VecShape::I8x32)] {
+            let src = source.replace("FEAT", feat);
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, optimized, changed) = vectorize_kernel_flags(&src, level, false, true);
+                assert!(changed, "{feat} {level:?}");
+                let nu = shape_count(&optimized, shape, BinaryOp::Umax);
+                assert!(nu > 0, "{feat} {level:?}: {optimized}");
+                assert_eq!(nu, shape_count(&optimized, shape, BinaryOp::Umin));
+                let id = original.decls.func_by_name("drive").unwrap();
+                let ns = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 133];
+                for (a, b) in [(0, 0), (0, 252), (3, 1), (80, 90), (0, 1)] {
+                    for n in ns {
+                        for seed in [0, 71, -1, -255, i64::MAX] {
+                            let args = [Val::i64(a), Val::i64(b), Val::i64(n), Val::i64(seed)];
+                            let before = run_outcome(&original, id, &args, 100_000);
+                            assert!(before.result.is_ok());
+                            check_refines(&before, &run_outcome(&optimized, id, &args, 100_000)).unwrap();
+                        }
+                    }
+                }
+                let negatives = [
+                    src.replace("uext.i32 ax", "sext.i32 ax"),
+                    src.replace("uext.i64 byte", "sext.i64 byte"),
+                    src.replace("icmp slt dif", "icmp ult dif"),
+                    src.replace("neg = ineg.i32 dif", "neg = bnot.i32 dif"),
+                    src.replace("load.i8 notrap ap", "load.i8 volatile ap"),
+                ];
+                for negative in negatives {
+                    let (_, optimized, _) = vectorize_kernel_flags(&negative, level, false, true);
+                    assert_eq!(shape_count(&optimized, shape, BinaryOp::Umax), 0, "{optimized}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x86_signed_byte_to_i64_sum_biases_full_vectors_and_refines() {
+        let pair = (Type::I8, Type::I64, "sext");
+        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+            for (avx2, byte_shape, sum_shape) in [
+                (false, VecShape::I8x16, VecShape::I64x2),
+                (true, VecShape::I8x32, VecShape::I64x4),
+            ] {
+                for (op, init, counted) in [("iadd", i64::MIN as u64, false), ("isub", i64::MAX as u64, true)] {
+                    let mut source = widen_kernel(pair.0, pair.1, pair.2, op, init, counted);
+                    if avx2 {
+                        source = source.replacen(" export {", " export target_features \"avx2\" {", 1);
+                    }
+                    let (original, optimized, changed) = vectorize_kernel_flags(&source, level, false, true);
+                    assert!(changed, "{source}");
+                    let ops = vector_ops(&optimized);
+                    assert!(ops.iter().any(|d| matches!(d,
+                        InstData::VBinary { op: BinaryOp::Bxor, shape, .. } if *shape == byte_shape)), "{ops:?}");
+                    assert!(ops.iter().any(|d| matches!(d,
+                        InstData::VBinary { op: BinaryOp::Ushr, shape, .. } if *shape == sum_shape)), "{ops:?}");
+                    assert!(!ops.iter().any(|d| matches!(d,
+                        InstData::VBinary { op: BinaryOp::Sshr, .. })), "{ops:?}");
+                    check_widen(&original, &optimized, pair, op, init);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn x86_qword_minmax_reductions_require_vl_and_respect_no_v512() {
+        let values = fold_values(80);
+        for op in ["umin", "umax", "smin", "smax"] {
+            for init in [0, 25, 1 << 63, i64::MAX as u64, u64::MAX] {
+                let source = fold_kernel(Type::I64, op, init);
+                for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                    for features in ["avx2", "avx512f", "avx512f,avx512vl"] {
+                        let src = source.replacen("export {", &format!("export target_features \"{features}\" {{"), 1);
+                        let (before, after, changed) = vectorize_kernel_flags(&src, level, false, true);
+                        assert_eq!(changed, features.contains("avx512vl"), "{op} {level:?} {features}");
+                        if !changed {
+                            continue;
+                        }
+                        let k = after.decls.func_by_name("kernel").unwrap();
+                        let f = after.body(k).unwrap();
+                        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                            InstData::VReduce { shape: VecShape::I64x4, .. }
+                        )), "{f}");
+                        let driver = after.decls.func_by_name("drive").unwrap();
+                        for skip in [0, 1, 3] {
+                            for len in FOLD_LENS {
+                                let args = [Val::i64((skip * 8) as i64), Val::i64(len)];
+                                let expect = values[skip..skip + len as usize].iter().fold(init, |a, &b| fold_step(Type::I64, op, a, b));
+                                let old = run_outcome(&before, driver, &args, 100_000);
+                                let new = run_outcome(&after, driver, &args, 100_000);
+                                assert_eq!(old.result.as_ref().unwrap()[0].as_u64(), expect, "{op} {init} {args:?}");
+                                check_refines(&old, &new).unwrap_or_else(|e| panic!("{op} {init} {args:?}: {e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            // FORGE_NO_V512 disables qword_minmax even when AVX512VL is enabled.
+            let src = fold_kernel(Type::I64, op, 0).replacen("export {", "export target_features \"avx512f,avx512vl\" {", 1);
+            let mut m = parse_module(&src).unwrap();
+            m.decls.x86_64 = true;
+            let k = m.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.body(k).unwrap();
+            assert!(target_of_with(f, &cx, false).qword_minmax);
+            let disabled = target_of_with(f, &cx, true);
+            assert!(!disabled.qword_minmax && !disabled.zmm_qword_minmax);
+            let f = m.bodies[k.index()].as_mut().unwrap();
+            assert!(!vectorize_loops(f, disabled).0, "{op} must stay scalar when FORGE_NO_V512 is set");
+        }
+    }
+
+    #[test]
+    fn zmm_qword_minmax_keeps_ymm_fallback_and_refines_around_threshold() {
+        let values = fold_values(512);
+        for op in ["umin", "umax", "smin", "smax"] {
+            let seed = 0xdead_beef_0123_4567;
+            let old_data = fold_data(Type::I64, &fold_values(80));
+            let data = fold_data(Type::I64, &values);
+            let source = fold_kernel(Type::I64, op, seed).replace(&old_data, &data);
+            for plain in [true, false] {
+                let source = if plain {
+                    source.clone()
+                } else {
+                    source.replace("  next =", "  bias = iconst.i64 3\n  y = iadd x, bias\n  next =").replace("acc, x", "acc, y")
+                };
+                let original = parse_module(&source).unwrap();
+                let driver = original.decls.func_by_name("drive").unwrap();
+                for zmm in [false, true] {
+                    let mut optimized = original.clone();
+                    let mut target = Target {
+                        x86_64: true,
+                        avx2: true,
+                        qword_minmax: true,
+                        zmm_qword_minmax: zmm,
+                        wide_uf: true,
+                        ..Target::default()
+                    };
+                    let f = optimized.bodies[0].as_mut().unwrap();
+                    assert!(vectorize_loops(f, target).0);
+                    assert!(f.uses_v256(), "the YMM tiers must remain");
+                    assert_eq!(f.uses_v512(), plain && zmm, "{f}");
+                    verify_module(&optimized).unwrap();
+                    if !plain || !zmm {
+                        continue;
+                    }
+                    for skip in [0, 1, 3] {
+                        for len in [0, 1, 3, 4, 7, 16, 31, 32, 112, 127, 128, 129, 135, 143, 159, 160, 161, 255, 256, 257, 400] {
+                            let args = [Val::i64((skip * 8) as i64), Val::i64(len)];
+                            let expected = values[skip..skip + len as usize].iter().fold(seed, |a, &b| fold_step(Type::I64, op, a, b));
+                            let before = run_outcome(&original, driver, &args, 100_000);
+                            let after = run_outcome(&optimized, driver, &args, 100_000);
+                            assert_eq!(before.result.as_ref().unwrap()[0].as_u64(), expected, "{op} {args:?}");
+                            check_refines(&before, &after).unwrap_or_else(|e| panic!("{op} {args:?}: {e}"));
+                        }
+                    }
+
+                    // Even an experimental request never bypasses the VL
+                    // legality check that protects the narrow fallback.
+                    target.qword_minmax = false;
+                    target.zmm_qword_minmax = false;
+                    let mut no_vl = original.clone();
+                    assert!(!vectorize_loops(no_vl.bodies[0].as_mut().unwrap(), target).0);
+                }
+            }
+        }
     }
 
 }
