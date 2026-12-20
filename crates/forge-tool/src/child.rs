@@ -63,10 +63,9 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 const RUNNING_GROUPS: usize = 128;
 
-/// How long to wait for SIGKILL to finish ending a process group before giving
-/// up (for example, a task stuck in uninterruptible sleep).
-#[cfg(unix)]
-const KILL_WAIT: Duration = Duration::from_secs(1);
+/// How long to wait for SIGKILL or Windows job termination to finish.
+#[cfg(any(unix, windows))]
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// The process groups running now, by leader id (0: free). A slot is taken
 /// when a group starts and freed just before its leader is reaped, while
@@ -297,6 +296,20 @@ impl Group {
         }
     }
 
+    /// Finish a watch step whose leader exited on its own. On Windows, let
+    /// shared linker servers survive, as the build scheduler does. Test
+    /// binaries use `stop` instead to clean up leaked children.
+    pub fn finish_step(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        #[cfg(windows)]
+        if let Some(status) = self.status {
+            if let Some(job) = self.job.take() {
+                job.finish()?;
+            }
+            return Ok(status);
+        }
+        self.stop(grace)
+    }
+
     /// Stops what still runs in the group (SIGTERM, then SIGKILL for what
     /// is still there after `grace`; nothing for a group that is gone),
     /// then reaps the leader. Returns the leader's status.
@@ -304,7 +317,14 @@ impl Group {
         // On Windows try_wait may already have reaped the leader. Its
         // descendants still belong to the job, so stop them first.
         #[cfg(windows)]
-        let stopped = self.job.take().is_some_and(|job| job.terminate().is_ok());
+        if let Some(job) = self.job.take() {
+            job.terminate()?;
+            // The leader was among the processes waited on. Never start a
+            // second, unbounded wait after the job's deadline.
+            let status = self.child.try_wait()?.ok_or(io::ErrorKind::TimedOut)?;
+            self.status = Some(status);
+            return Ok(status);
+        }
         if let Some(status) = self.status {
             return Ok(status);
         }
@@ -357,11 +377,7 @@ impl Group {
         #[cfg(not(unix))]
         {
             let _ = grace;
-            #[cfg(not(windows))]
-            let stopped = false;
-            if !stopped {
-                let _ = self.child.kill();
-            }
+            let _ = self.child.kill();
         }
         // From here on nothing signals it: once the leader is reaped, the
         // id may be another group's (see `Group`).
@@ -376,8 +392,14 @@ impl Group {
 }
 
 impl Drop for Group {
-    /// Nothing of the group outlives its handle.
     fn drop(&mut self) {
+        // Closing an unfinished job kills its tree. Avoid an unbounded
+        // child.wait() here if explicit termination hit its deadline.
+        #[cfg(windows)]
+        if self.job.is_none() && self.status.is_none() {
+            let _ = self.child.kill();
+        }
+        #[cfg(not(windows))]
         let _ = self.stop(Duration::ZERO);
     }
 }

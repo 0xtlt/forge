@@ -907,7 +907,7 @@ fn start(mut cmd: Command, capture: Capture) -> Result<Running, String> {
 impl Running {
     /// Waits for the command's end, or stops it at `timeout` and when the
     /// user interrupts. `slow` is called once if it still runs after
-    /// `slow_after`. Nothing of its process group is left behind.
+    /// `slow_after`. A timeout or interrupt stops the entire group.
     fn wait(mut self, timeout: Option<Duration>, slow_after: Duration, slow: &mut dyn FnMut(Duration)) -> Ended {
         let mut outputs: [Option<Vec<u8>>; 2] = [None, None];
         let mut missing = self.pipes;
@@ -960,10 +960,9 @@ impl Running {
         // The command is over, its output may not be: something it started
         // still holds the pipe, and gets a moment to finish.
         receive(&mut missing, LEAK_GRACE);
-        // Whatever it left running goes with it, while the leader's id is
-        // still its group's; then the leader is reaped.
-        let stopped = timed_out || interrupted;
-        let status = self.group.stop(LEAK_GRACE).ok().filter(|_| !stopped);
+        // The build runs separately. A test binary owns even quiet children
+        // it leaked on success, unlike a watch step that can start a linker.
+        let status = if timed_out || interrupted { None } else { self.group.stop(LEAK_GRACE).ok() };
         receive(&mut missing, Duration::from_secs(2));
         let [output, errors] = outputs.map(Option::unwrap_or_default);
         Ended { status, timed_out, interrupted, duration, output, errors }
@@ -2215,28 +2214,38 @@ mod tests {
     #[test]
     #[ignore = "a helper of the runner's own tests"]
     fn helper_starts_ping() {
-        if helper("wait") || helper("leave") {
-            let mut ping = Command::new("ping.exe")
-                .args(["-n", "60", "127.0.0.1"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            std::fs::write(std::env::var_os("FORGE_RUNNER_MARKER").unwrap(), ping.id().to_string()).unwrap();
-            if helper("wait") {
-                ping.wait().unwrap();
+        if helper("wait") || helper("leave") || helper("quiet") || helper("spawning") {
+            let mut cmd = Command::new("ping.exe");
+            cmd.args(["-n", "60", "127.0.0.1"]);
+            if !helper("wait") {
+                cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            let mut ping = cmd.spawn().unwrap();
+            let marker = std::env::var_os("FORGE_RUNNER_MARKER").unwrap();
+            if helper("spawning") {
+                // Keep racing job termination with process creation, without
+                // accumulating children if the runner fails to stop us.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut child = Command::new("cmd.exe");
+                child.args(["/d", "/c", "exit 0"]);
+                child.status().unwrap();
+                std::fs::write(marker, ping.id().to_string()).unwrap();
+                while Instant::now() < deadline {
+                    child.status().unwrap();
+                }
             } else {
-                // Deliberately leave a process behind after a successful test.
+                std::fs::write(marker, ping.id().to_string()).unwrap();
+            }
+            if helper("leave") {
                 drop(ping);
+            } else {
+                ping.wait().unwrap();
             }
         }
     }
 
-    /// The test can time out or exit successfully leaving a quiet child.
-    /// In either case the child must be gone when the attempt returns.
     #[cfg(windows)]
-    #[test]
-    fn a_test_and_its_descendants_stop_together() {
+    fn check_descendant(mode: &str, capture: Capture, finish: impl FnOnce(Running), survives: bool) {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 
         #[link(name = "kernel32")]
@@ -2251,32 +2260,81 @@ mod tests {
         const WAIT_TIMEOUT: u32 = 258;
         const WAIT_OBJECT_0: u32 = 0;
 
-        for (mode, expected) in [("wait", Outcome::TimedOut), ("leave", Outcome::Passed)] {
-            let dir = PrivateDir::new("runner-tree").unwrap();
-            let marker = dir.path().join("pid");
-            let cmd = test_command(&this_binary(mode, &marker), &case("helper_starts_ping"), &options(&["test", "--fast"]));
-            let running = start(cmd, Capture::Together).unwrap();
-            // Wait for the child to exist before triggering the timeout.
-            // Hold a handle across the attempt so PID reuse cannot fool us.
-            let pid = fs_pid(&marker);
-            // SAFETY: OpenProcess takes only integer arguments.
-            let raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
-            assert!(!raw.is_null(), "cannot open ping {pid}: {}", std::io::Error::last_os_error());
-            // SAFETY: OpenProcess returned a new handle owned by this test.
-            let ping = unsafe { OwnedHandle::from_raw_handle(raw) };
-            // SAFETY: the handle is live and has SYNCHRONIZE access.
-            assert_eq!(unsafe { WaitForSingleObject(ping.as_raw_handle(), 0) }, WAIT_TIMEOUT);
-            let timeout = if mode == "wait" { Duration::ZERO } else { Duration::from_secs(10) };
-            let attempt = running.attempt(Some(timeout), Duration::from_secs(60), &mut |_| {});
-            // SAFETY: the same live handle has wait and terminate access.
-            let state = unsafe { WaitForSingleObject(ping.as_raw_handle(), 0) };
-            if state == WAIT_TIMEOUT {
-                // SAFETY: clean up our own child on regression.
-                unsafe { TerminateProcess(ping.as_raw_handle(), 1) };
+        let dir = PrivateDir::new("runner-tree").unwrap();
+        let marker = dir.path().join("pid");
+        let cmd = test_command(&this_binary(mode, &marker), &case("helper_starts_ping"), &options(&["test", "--fast"]));
+        let running = start(cmd, capture).unwrap();
+        // Wait for the child to exist before triggering the timeout.
+        // Hold a handle across the attempt so PID reuse cannot fool us.
+        let pid = fs_pid(&marker);
+        // SAFETY: OpenProcess takes only integer arguments.
+        let raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        assert!(!raw.is_null(), "cannot open ping {pid}: {}", std::io::Error::last_os_error());
+        // SAFETY: OpenProcess returned a new handle owned by this test.
+        let ping = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the handle is live and has SYNCHRONIZE access.
+        assert_eq!(unsafe { WaitForSingleObject(ping.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+        finish(running);
+        // SAFETY: the same live handle has wait and terminate access.
+        let state = unsafe { WaitForSingleObject(ping.as_raw_handle(), if survives { 200 } else { 0 }) };
+        if state == WAIT_TIMEOUT {
+            // SAFETY: clean up our own child, including on regression.
+            unsafe {
+                TerminateProcess(ping.as_raw_handle(), 1);
+                assert_eq!(WaitForSingleObject(ping.as_raw_handle(), 5000), WAIT_OBJECT_0);
             }
-            assert_eq!(state, WAIT_OBJECT_0, "ping {pid} outlived the {mode} attempt");
-            assert_eq!(attempt.outcome, expected);
         }
+        assert_eq!(state, if survives { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }, "ping {pid} after {mode}");
+    }
+
+    #[cfg(windows)]
+    fn time_out(running: Running) {
+        let attempt = running.attempt(Some(Duration::ZERO), Duration::from_secs(60), &mut |_| {});
+        assert_eq!(attempt.outcome, Outcome::TimedOut);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn completed_watch_step_preserves_background_servers() {
+        let finish = |mut running: Running| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !running.group.leader_exited() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(running.group.finish_step(Duration::ZERO).unwrap().success());
+        };
+        check_descendant("leave", Capture::Together, finish, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_test_and_its_descendants_stop_together() {
+        check_descendant("wait", Capture::Together, time_out, false);
+        let finish = |running: Running| {
+            let attempt = running.attempt(Some(Duration::from_secs(10)), Duration::from_secs(60), &mut |_| {});
+            assert_eq!(attempt.outcome, Outcome::Passed);
+        };
+        check_descendant("leave", Capture::Together, finish, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeout_waits_for_a_descendant_without_pipes() {
+        // No reader thread or pipe EOF can delay the handle check.
+        check_descendant("quiet", Capture::No, time_out, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeout_is_bounded_while_a_test_spawns_children() {
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            check_descendant("spawning", Capture::Together, time_out, false);
+            done.send(()).unwrap();
+        });
+        assert_ne!(result.recv_timeout(Duration::from_secs(15)), Err(RecvTimeoutError::Timeout), "job termination hung");
+        worker.join().unwrap();
     }
 
     #[test]
