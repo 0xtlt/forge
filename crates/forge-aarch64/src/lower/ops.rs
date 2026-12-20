@@ -470,6 +470,54 @@ impl<'a> Lower<'a> {
         if separate { self.emit(MInst::CompilerBarrier); }
     }
 
+    /// Keep a wide numeric base visible to `reuse_consts`. A `RegOff`
+    /// here would leave the shift separate and rebuild the constant in
+    /// the emitter's scratch register at every access.
+    fn wide_indexed(&mut self, add: Inst, index: Value, off: i64, size: u32) -> Option<AMode> {
+        let index = self.f.resolve(index);
+        let d = self.f.value_inst(index)?;
+        let InstData::Binary { op: BinaryOp::Ishl, args: [i, shift] } = *self.f.inst(d) else { return None };
+        let scale = size.trailing_zeros();
+        if size <= 1
+            || !size.is_power_of_two()
+            || self.ty(index) != Type::I64
+            || self.iconst(shift)? & 63 != u64::from(scale)
+            || self.iconst(i).is_some()
+            || self.c.inst_block[d.index()] != self.c.inst_block[add.index()]
+            || self.c.fused[d.index()]
+            || self.c.hoist_to[d.index()] != NONE
+        {
+            return None;
+        }
+
+        // A64 cannot encode both a register index and a displacement.
+        // Only spend an ADD on a field if dropping the low halfword
+        // saves at least one move even without another use of the base.
+        let low = off as u16;
+        let high = off as u64 & !0xffff;
+        let scaled = u32::from(low).is_multiple_of(size) && (u32::from(low) >> scale) < 4096;
+        let split = low != 0 && (low < 256 || scaled) && const_cost(high, Size::X) < const_cost(off as u64, Size::X);
+        if self.c.uses[index.index()] == 1 {
+            self.fuse(d);
+            self.consume(shift);
+        } else {
+            // Other readers still need the shift. This access now
+            // reads its input directly instead of the shifted result.
+            self.consume(index);
+            self.c.uses[self.f.resolve(i).index()] += 1;
+        }
+        let rn = self.new_int();
+        self.mark_fresh(rn);
+        self.emit(MInst::LoadConst { sz: Size::X, rd: rn, value: if split { high } else { off as u64 } });
+        let rm = self.reg(i);
+        if !split {
+            return Some(AMode::RegReg { rn, rm, scaled: true });
+        }
+        let rd = self.new_int();
+        self.emit(MInst::AluRRRShift { op: AluOp::Add, sz: Size::X, rd, rn, rm, shift: ShiftOp::Lsl, amt: scale as u8 });
+        Some(AMode::RegOff { rn: rd, off: i64::from(low) })
+    }
+
     /// Address mode for an access of `size` bytes at `addr + offset`.
     pub(super) fn amode(&mut self, addr: Value, offset: i64, size: u32, user: Inst) -> AMode {
         let addr = self.f.resolve(addr);
@@ -611,8 +659,16 @@ impl<'a> Lower<'a> {
                             }
                             self.fuse(d);
                             self.consume(y);
+                            let off = c.wrapping_add(offset);
+                            // Leave ordinary fields and shifted-page offsets to `access`.
+                            if off.unsigned_abs() > u64::from(u32::MAX)
+                                && !self.c.fast
+                                && let Some(mem) = self.wide_indexed(d, x, off, size)
+                            {
+                                return mem;
+                            }
                             let rn = self.reg(x);
-                            return AMode::RegOff { rn, off: c.wrapping_add(offset) };
+                            return AMode::RegOff { rn, off };
                         }
                     }
                     if offset == 0 {
@@ -3710,7 +3766,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `r` is a constant that `reuse_consts` may share within its block.
-    fn mark_fresh(&mut self, r: Reg) {
+    pub(super) fn mark_fresh(&mut self, r: Reg) {
         let k = r.as_vreg().unwrap().0 as usize;
         if self.c.fresh_const.len() <= k {
             self.c.fresh_const.resize(k + 1, false);
