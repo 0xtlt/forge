@@ -3695,6 +3695,43 @@ pub unsafe extern "C" fn use_getexp(v: __m512) -> __m512 {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A change to the backend's CPU defaults can leave a green asm_target_features
+/// node with the previous session's fingerprint (#1650). Ordinary functions
+/// should never need that query, including generic instances from std.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn incremental_target_features_do_not_query_asm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("incr-features");
+    let src = dir.join("lib.rs");
+    for revision in [1, 2] {
+        std::fs::write(&src, format!(r#"
+static INIT: std::sync::Once = std::sync::Once::new();
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub unsafe fn run() -> u32 {{
+    INIT.call_once(|| std::hint::black_box(()));
+    {revision}
+}}
+"#)).unwrap();
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "-Ccodegen-units=1", "-Zincremental-verify-ich", "-Zincremental-info"])
+            .arg(format!("-Cincremental={}", dir.join("incr").display()))
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(&src)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "revision {revision}: {stderr}");
+        assert!(stderr.contains("codegen_fn_attrs"), "missing incremental statistics: {stderr}");
+        assert!(!stderr.contains("asm_target_features"), "unexpected asm query: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Adding a new item in one module of an incremental build must not invalidate
 /// unrelated CGUs (#1459). Reading `collect_and_partition_mono_items` inside
 /// each CGU's `dep_graph.with_task` tied every CGU to the crate-wide partition

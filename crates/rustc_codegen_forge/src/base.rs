@@ -10,7 +10,7 @@ use forge_ir::{
 };
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::AllocId;
@@ -24,7 +24,7 @@ use rustc_middle::ty::layout::{
 #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
-use rustc_span::{BytePos, SourceFile, Span, Spanned};
+use rustc_span::{BytePos, SourceFile, Span, Spanned, Symbol};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
@@ -45,6 +45,35 @@ const ALLOCATOR_FLAGS: CodegenFnAttrFlags = CodegenFnAttrFlags::ALLOCATOR
     .union(CodegenFnAttrFlags::DEALLOCATOR)
     .union(CodegenFnAttrFlags::REALLOCATOR)
     .union(CodegenFnAttrFlags::ALLOCATOR_ZEROED);
+
+/// On Forge targets the features visible to asm are the session baseline
+/// plus the function attributes. Read them directly: after a backend upgrade
+/// changes CPU defaults, rustc can still mark the old asm_target_features
+/// query green and reject its recomputed fingerprint (#1650).
+pub(crate) fn target_features<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: Option<rustc_hir::def_id::DefId>,
+) -> impl Iterator<Item = &'tcx str> {
+    let local = def_id.into_iter().flat_map(move |did| {
+        tcx.codegen_fn_attrs(did).target_features.iter().map(|feature| feature.name.as_str())
+    });
+    tcx.sess.internal_target_features.iter().map(Symbol::as_str).chain(local)
+}
+
+/// IR declarations carry features beyond the baseline and the session AVX
+/// features that the x86 backend needs even on unannotated functions.
+fn declaration_target_features(
+    baseline: &FxIndexSet<Symbol>,
+    features: impl Iterator<Item = Symbol>,
+    session_avx: Option<&forge_ir::TargetFeatures>,
+) -> Option<Box<forge_ir::TargetFeatures>> {
+    let list = features
+        .filter(|f| !baseline.contains(f))
+        .map(|f| f.as_str().to_string())
+        .chain(session_avx.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
+        .collect();
+    forge_ir::TargetFeatures::new(list)
+}
 
 /// Per-CGU state: the Forge module being built plus caches.
 pub(crate) struct ModuleCx<'tcx> {
@@ -183,8 +212,7 @@ impl<'tcx> ModuleCx<'tcx> {
             }
         }
         let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
-            let mut list: Vec<String> = tcx
-                .asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id())
+            let mut list: Vec<String> = tcx.sess.internal_target_features
                 .iter()
                 .map(|f| f.as_str())
                 .filter(|f| {
@@ -293,21 +321,14 @@ impl<'tcx> ModuleCx<'tcx> {
         let id = self.module.declare_func(name, sig, linkage);
         let has_explicit_target_features = !attrs.target_features.is_empty();
         let target_features = if has_explicit_target_features {
-            let sess_feats = tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id());
-            let sess_avx = self.sess_x86_avx_feats.as_deref();
             self.target_feature_defs
                 .entry(instance.def_id())
                 .or_insert_with(|| {
-                    let list: Vec<String> = tcx
-                        .asm_target_features(instance.def_id())
-                        .iter()
-                        .copied()
-                        .chain(attrs.target_features.iter().map(|f| f.name))
-                        .filter(|f| !sess_feats.contains(f))
-                        .map(|f| f.as_str().to_string())
-                        .chain(sess_avx.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
-                        .collect();
-                    forge_ir::TargetFeatures::new(list)
+                    declaration_target_features(
+                        &tcx.sess.internal_target_features,
+                        attrs.target_features.iter().map(|f| f.name),
+                        self.sess_x86_avx_feats.as_deref(),
+                    )
                 })
                 .clone()
         } else {
@@ -582,6 +603,10 @@ pub(crate) fn try_scalar_to_ir(tcx: TyCtxt<'_>, s: Scalar) -> Option<Type> {
 }
 
 impl<'tcx> FunctionCx<'_, '_, 'tcx> {
+    pub(crate) fn target_features(&self) -> impl Iterator<Item = &'tcx str> {
+        target_features(self.tcx, Some(self.instance.def_id()))
+    }
+
     #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
         self.mcx.layout_of(ty)
@@ -1158,7 +1183,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             None => *mcx
                 .fp16_defs
                 .entry(instance.def_id())
-                .or_insert_with(|| tcx.asm_target_features(instance.def_id()).iter().any(|f| f.as_str() == "fp16")),
+                .or_insert_with(|| target_features(tcx, Some(instance.def_id())).any(|f| f == "fp16")),
         };
         func.aarch64_fp16 = Some(fp16);
     }
@@ -2983,5 +3008,27 @@ fn leave_inline_asm<'tcx>(
             fx.bcx.jump(b, &[]);
         }
         (_, None) => fx.bcx.trap(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declaration_features_keep_function_additions_and_session_avx() {
+        rustc_span::create_default_session_globals_then(|| {
+            let baseline = FxIndexSet::from_iter(["neon", "fp16"].map(Symbol::intern));
+            let features = ["neon", "dotprod"].map(Symbol::intern);
+            let result = declaration_target_features(&baseline, features.into_iter(), None).unwrap();
+            assert_eq!(result.as_slice(), ["dotprod"]);
+            assert!(declaration_target_features(&baseline, baseline.iter().copied(), None).is_none());
+
+            let baseline = FxIndexSet::from_iter(["sse2", "avx"].map(Symbol::intern));
+            let avx = forge_ir::TargetFeatures::new(vec!["avx".into()]);
+            let features = ["sse2", "avx", "avx2"].map(Symbol::intern);
+            let result = declaration_target_features(&baseline, features.into_iter(), avx.as_deref()).unwrap();
+            assert_eq!(result.as_slice(), ["avx", "avx2"]);
+        });
     }
 }
