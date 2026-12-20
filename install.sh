@@ -37,7 +37,7 @@ main() {
         cat <<'USAGE'
 usage: install.sh [--version TAG | --nightly] [--bin-name NAME] [--help]
   --version TAG    install that release (v0.1.0; also FORGE_VERSION)
-  --nightly        install the rolling nightly pre-release (FORGE_VERSION=nightly)
+  --nightly        install the latest nightly pre-release (FORGE_VERSION=nightly)
   --bin-name NAME  install only as NAME in $FORGE_HOME/bin (also FORGE_BIN_NAME; default: forge + rforge alias)
 environment: FORGE_HOME (default ~/.forge), FORGE_REPO (default 0xtlt/forge), FORGE_BIN_NAME (default forge)
 USAGE
@@ -131,7 +131,41 @@ USAGE
                 *) die "$FORGE_REPO has no stable release yet; try --nightly" ;;
             esac
             ;;
-        nightly|NIGHTLY) TAG=nightly ;;
+        nightly|NIGHTLY)
+            need python3
+            # Only channel discovery needs JSON. A pinned tag skips this lookup.
+            TAG=$(python3 -I - "$FORGE_REPO" <<'PYTHON'
+import json
+import re
+import subprocess
+import sys
+
+repo = sys.argv[1]
+curl = ["curl", "-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3",
+        "--connect-timeout", "15", "--max-time", "300"]
+nightly = re.compile(r"nightly(-[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(-[A-Za-z0-9][A-Za-z0-9._+-]*)?)?")
+best = None
+page = 1
+while True:
+    url = f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"
+    releases = json.loads(subprocess.check_output(curl + [url]))
+    for release in releases:
+        tag = release["tag_name"]
+        if release["draft"] or not release["prerelease"] or not nightly.fullmatch(tag):
+            continue
+        # Compare dates, then publication times, never SHA prefixes.
+        key = (tag[:18], release["published_at"], release["id"], tag)
+        if best is None or key > best:
+            best = key
+    if len(releases) < 100:
+        break
+    page += 1
+if best is None:
+    sys.exit(f"{repo} has no nightly pre-release yet")
+print(best[-1])
+PYTHON
+            ) || die "could not resolve the latest nightly for $FORGE_REPO"
+            ;;
         [0-9]*) TAG=v$VERSION ;;
         *) TAG=$VERSION ;;
     esac

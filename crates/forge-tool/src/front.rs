@@ -10186,9 +10186,10 @@ fn download_release(home: &Path, download: &Download) -> Result<crate::self_upda
         return Err(none("FORGE_OFFLINE is set"));
     }
     let build = release::BuildInfo::current();
-    let tag = release::setup_release(&build, requested)
+    let request = release::setup_release(&build, requested)
         .map_err(|why| format!("{}\n  or download a release's backend:    forge setup --version vX.Y.Z", none(&why)))?;
     let repo = release::release_repo()?;
+    let tag = request.resolve(&repo)?;
     store::create_private_dir_all(home).map_err(|e| format!("setup failed: {}: {e}", home.display()))?;
     trusted_dir(home).map_err(|why| {
         let dir = home.display();
