@@ -1047,7 +1047,7 @@ fn unroll_once(src: &str, lim: &crate::unroll::Limits) -> Module {
 /// The O3 limits without the call, nesting and cold rules (what
 /// `FORGE_UNROLL=legacy` gives).
 const UNROLL_LEGACY: crate::unroll::Limits =
-    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false };
+    crate::unroll::Limits { max_trips: 16, budget: 400, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false };
 
 /// Four trips over a body that calls `@use`: copies would repeat the call to
 /// save three loop tests. They are made when the whole unrolled loop is
