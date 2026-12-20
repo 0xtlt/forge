@@ -6,11 +6,14 @@ use crate::asm::{AsmArg, parse};
 impl Lower<'_> {
     pub(super) fn lower_asm(&mut self, inst: Inst, desc: &str, args: &[Value]) -> R<()> {
         let f = self.f;
-        let Some(d) = parse(desc) else {
+        let Some(mut d) = parse(desc) else {
             return Err(CodegenError::Invalid(format!("malformed inline assembly descriptor {desc}")));
         };
         if d.args.len() != args.len() || d.rets.len() != f.inst_results(inst).count() {
             return Err(CodegenError::Invalid(format!("inline assembly {desc}: operand count")));
+        }
+        if self.c.avx {
+            crate::asm::vex_packed_f64(&mut d);
         }
         let mut uses = PRegSet::EMPTY;
         let mut moves: SmallVec<[(Reg, Reg, Type); 8]> = SmallVec::new();
