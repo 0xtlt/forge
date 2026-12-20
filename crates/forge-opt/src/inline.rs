@@ -1380,6 +1380,7 @@ fn break_cycles(
     sizes: &[usize],
     single: &[bool],
     always: &[bool],
+    hinted: &[bool],
 ) -> (Vec<u32>, BitSet, Vec<Vec<FuncId>>) {
     let mut head = BitSet::new(nf);
     let mut cur = succ;
@@ -1401,7 +1402,7 @@ fn break_cycles(
         // its body. Cutting another member of its cycle keeps the remaining
         // graph acyclic without blocking the requested inlining.
         let big: Vec<bool> = (0..nf)
-            .map(|f| count[scc[f] as usize] > 1 && sizes[f] > small && !(single[f] && sizes[f] <= SINGLE.max(small)) && !always[f])
+            .map(|f| count[scc[f] as usize] > 1 && sizes[f] > small && !(single[f] && sizes[f] <= SINGLE.max(small)) && !always[f] && !hinted[f])
             .collect();
         for (f, &is_big) in big.iter().enumerate() {
             if is_big {
@@ -1436,6 +1437,7 @@ fn break_cycles(
             let better = match pick[c] {
                 None => true,
                 Some(g) if always[g] != always[f] => !always[f],
+                Some(g) if hinted[g] != hinted[f] => !hinted[f],
                 Some(g) => sizes[f] > sizes[g] || (sizes[f] == sizes[g] && f < g),
             };
             if better {
@@ -1853,7 +1855,27 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         propagate_wrappers(&mut loop_called);
     }
     let always: Vec<bool> = (0..nf).map(|i| decls.funcs[i].inline == InlineHint::Always).collect();
-    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single, &always);
+    // `#[inline]` members of a cycle stay inlinable up to a larger size: the
+    // size here is that of the body before its own callees are inlined
+    // (`t.flags().intersects(A | B)` is four calls until then).
+    let hint_small = env_usize("FORGE_INLINE_CYCLE_HINT", 0);
+    let hinted: Vec<bool> = (0..nf).map(|i| hint_small > 0 && decls.funcs[i].inline == InlineHint::Hint && sizes[i] <= hint_small).collect();
+    let (scc, head, mut succ) = break_cycles(nf, succ, &sizes, &single, &always, &hinted);
+    if std::env::var_os("FORGE_INLINE_TRACE").is_some() {
+        for f in 0..nf {
+            if inline_trace(&decls.funcs[f].name) {
+                eprintln!(
+                    "[inline-trace] {} size={} single={} head={} family={}",
+                    decls.funcs[f].name, sizes[f], single[f], head.contains(f), family_size[family[f] as usize]
+                );
+                if std::env::var_os("FORGE_INLINE_TRACE_BODY").is_some()
+                    && let Some(b) = m.bodies[f].as_ref()
+                {
+                    eprintln!("{}", forge_ir::print::function_to_string(b, Some(decls)));
+                }
+            }
+        }
+    }
     // AttrView hides all address-taken functions. Callees can also check
     // the caller's exact dependencies, so it can still inline a known
     // direct call to a function whose address is taken elsewhere.
