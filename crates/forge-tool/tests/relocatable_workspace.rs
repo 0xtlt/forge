@@ -8,6 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(target_os = "macos")]
+mod common;
+
 const FILES: &[(&str, &str)] = &[
     ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n"),
     ("crates/base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
@@ -61,6 +64,26 @@ impl Sandbox {
     fn checkout(&self, name: &str) -> PathBuf {
         let root = self.0.join(name);
         for (file, text) in FILES {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        root
+    }
+
+    #[cfg(target_os = "macos")]
+    fn proc_macro_checkout(&self, name: &str, more: &str) -> PathBuf {
+        let root = self.0.join(name);
+        let mac = format!("#[proc_macro]\npub fn seven(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"7\".parse().unwrap() }}\n{more}");
+        for (file, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\", \"mac\"]\nresolver = \"2\"\n"),
+            ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+            ("mac/src/lib.rs", &mac),
+            ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n"),
+            ("dep/src/lib.rs", "pub fn number() -> u32 { mac::seven!() }\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n"),
+            ("app/src/main.rs", "fn main() { println!(\"{}\", dep::number()); }\n"),
+        ] {
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
@@ -771,27 +794,9 @@ fn debug_info_names_the_workspace_not_the_checkout() {
 #[cfg(target_os = "macos")]
 fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
     let sandbox = Sandbox::new("debug-proc-macro");
-    let checkout = |name: &str, more: &str| {
-        let root = sandbox.0.join(name);
-        let mac = format!("#[proc_macro]\npub fn seven(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"7\".parse().unwrap() }}\n{more}");
-        for (file, text) in [
-            ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"dep\", \"mac\"]\nresolver = \"2\"\n"),
-            ("mac/Cargo.toml", "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
-            ("mac/src/lib.rs", &mac),
-            ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n"),
-            ("dep/src/lib.rs", "pub fn number() -> u32 { mac::seven!() }\n"),
-            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n"),
-            ("app/src/main.rs", "fn main() { println!(\"{}\", dep::number()); }\n"),
-        ] {
-            let path = root.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
-        }
-        root
-    };
     let stored = |names: &[&str]| names.iter().map(|n| (n.to_string(), "stored".to_string())).collect::<Vec<_>>();
     let all = ["app", "dep", "mac"];
-    let a = checkout("first", "");
+    let a = sandbox.proc_macro_checkout("first", "");
     assert_eq!(sandbox.build(&a, &["build"], &[]), (set(&[]), stored(&all)));
     // It still has a debug map, from the workspace root.
     let dylib = fs::read(find_dylib(&a.join("target/debug"), "mac").unwrap()).unwrap();
@@ -802,7 +807,7 @@ fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
     // After a clean, and in another checkout: nothing to compile.
     fs::remove_dir_all(a.join("target")).unwrap();
     assert_eq!(sandbox.build(&a, &["build"], &[]), (set(&all), vec![]));
-    let b = checkout("second", "");
+    let b = sandbox.proc_macro_checkout("second", "");
     assert_eq!(sandbox.build(&b, &["build"], &[]), (set(&all), vec![]));
     assert_eq!(run(&b.join("target/debug/app")), "7");
     // Another directory in the workspace gives the objects other names: it
@@ -819,11 +824,76 @@ fn a_proc_macro_with_debug_info_is_stored_and_so_are_its_dependents() {
 
     // One whose code names the target directory is still refused.
     let target = real.join("third/target");
-    let c = checkout("third", &format!("#[proc_macro]\npub fn at(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ {:?}.parse().unwrap() }}\n", target.to_str().unwrap()));
+    let c = sandbox.proc_macro_checkout("third", &format!("#[proc_macro]\npub fn at(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ {:?}.parse().unwrap() }}\n", target.to_str().unwrap()));
     for _ in 0..2 {
         let (hits, misses) = sandbox.build(&c, &["build"], &[]);
         assert!(!hits.contains("mac") && misses.contains(&("mac".into(), "output embeds the target directory".into())), "{hits:?} {misses:?}");
         fs::remove_dir_all(c.join("target")).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_c_drivers_share_proc_macros_across_checkouts() {
+    let libdir = Command::new("rustc").args(["--print", "target-libdir"]).output().unwrap();
+    assert!(libdir.status.success());
+    let libdir = PathBuf::from(String::from_utf8(libdir.stdout).unwrap().trim());
+    let lld = libdir.parent().unwrap().join("bin/gcc-ld/ld64.lld");
+    for (name, extra) in [("clang", format!("\x1f-Clink-arg=-fuse-ld={}", lld.display())), ("clang-21", String::new())] {
+        let sandbox = Sandbox::new(name);
+        let a = sandbox.proc_macro_checkout("first", "");
+        let b = sandbox.proc_macro_checkout("second-checkout", "");
+        let driver = sandbox.0.join(name);
+        common::write_executable(&driver, "#!/bin/sh\nprintf '%s\\n' \"$@\" >> link-args\nexec /usr/bin/clang \"$@\"\n");
+        let flags = format!("-Clinker={}{extra}", driver.display());
+        let env = [("CARGO_ENCODED_RUSTFLAGS", flags.as_str())];
+        for (profile, dir) in [("dev", "debug"), ("release", "release")] {
+            let args = ["build", "--profile", profile];
+            sandbox.build(&a, &args, &env);
+            assert_eq!(sandbox.build(&b, &args, &env), (set(&["mac", "dep", "app"]), vec![]), "{name} {profile}");
+            assert_eq!(run(&b.join("target").join(dir).join("app")), "7");
+        }
+        let args = fs::read_to_string(a.join("link-args")).unwrap();
+        assert!(args.lines().any(|arg| arg.starts_with("-Wl,-install_name,@rpath/libmac-")), "{name}");
+        assert!(args.lines().any(|arg| arg == "-Wl,-S"), "{name}");
+        assert!(args.lines().any(|arg| arg == "-Wl,-oso_prefix,."), "{name}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_direct_linkers_handle_build_scripts_and_proc_macros() {
+    for linker in ["rust-lld", "ld"] {
+        let sandbox = Sandbox::new(linker);
+        let ws = sandbox.proc_macro_checkout("direct", "");
+        fs::write(ws.join("app/build.rs"), "fn main() {}\n").unwrap();
+        sandbox.build(&ws, &["build", "--release"], &[("RUSTFLAGS", &format!("-Clinker={linker}"))]);
+        assert_eq!(run(&ws.join("target/release/app")), "7");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires FORGE_BACKEND, Zig, cargo-zigbuild and both Darwin targets runnable"]
+fn macos_zig_drivers_link_both_architectures() {
+    assert!(std::env::var_os("FORGE_BACKEND").is_some());
+    for arch in ["aarch64", "x86_64"] {
+        let target = format!("{arch}-apple-darwin");
+        for command in ["zigbuild", "build"] {
+            let sandbox = Sandbox::new(&format!("{command}-{arch}"));
+            let ws = sandbox.proc_macro_checkout("zig", "");
+            let wrapper = sandbox.0.join("zig-cc");
+            let key = format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_"));
+            let mut env = Vec::new();
+            if command == "build" {
+                common::write_executable(&wrapper, &format!("#!/bin/sh\nexec zig cc -target {arch}-macos \"$@\"\n"));
+                env.push((key.as_str(), wrapper.to_str().unwrap()));
+            }
+            for (profile, dir) in [("dev", "debug"), ("release", "release")] {
+                sandbox.build(&ws, &[command, "--target", &target, "--profile", profile], &env);
+                assert_eq!(run(&ws.join("target").join(&target).join(dir).join("app")), "7");
+            }
+        }
     }
 }
 

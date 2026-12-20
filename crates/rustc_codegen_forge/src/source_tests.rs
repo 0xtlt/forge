@@ -248,7 +248,9 @@ fn macho_executable_linker_flags() {
     let dir = scratch("macho-linker");
     let src = dir.join("main.rs");
     std::fs::write(&src, "fn main() {}").unwrap();
-    for linker in ["cc", "zigcc-aarch64-apple-darwin-aeba.sh", "ld64.lld"] {
+    let drivers = ["gcc-15", "clang-21", "aarch64-apple-darwin-clang", "x86_64-apple-darwin-gcc-15"];
+    let other = ["zigcc-aarch64-apple-darwin-aeba.sh", "zig-cc", "cargo-zigbuild", "ld64.lld", "rust-lld"];
+    for linker in ["cc"].into_iter().chain(drivers).chain(other) {
         std::os::unix::fs::symlink("/usr/bin/true", dir.join(linker)).unwrap();
     }
     let flags = |linker: &str, extra: &[&str], export: &str, keep: &str| {
@@ -272,8 +274,13 @@ fn macho_executable_linker_flags() {
     assert_eq!(flags("cc", &[], "1", "0"), (false, native));
     assert_eq!(flags("cc", &[], "0", "1"), (native, false));
     assert_eq!(flags("cc", &[], "1", "1"), (false, false));
-    assert_eq!(flags("zigcc-aarch64-apple-darwin-aeba.sh", &[], "0", "0"), (false, false));
-    assert_eq!(flags("ld64.lld", &[], "0", "0"), (false, false));
+    for driver in drivers {
+        assert_eq!(flags(driver, &[], "0", "0"), (native, native), "{driver}");
+    }
+    for linker in other {
+        assert_eq!(flags(linker, &[], "0", "0"), (false, false), "{linker}");
+    }
+    assert_eq!(flags("clang-21", &["-Clink-arg=-fuse-ld=/opt/ld64.lld"], "0", "0"), (false, false));
     assert_eq!(flags("cc", &["-Clink-arg=-fuse-ld=lld"], "0", "0"), (false, false));
     assert_eq!(flags("cc", &["-Clinker-flavor=ld64.lld"], "0", "0"), (false, false));
     let _ = std::fs::remove_dir_all(&dir);
