@@ -838,6 +838,12 @@ fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
 /// read after register allocation) with elided self-copies, while preserving
 /// their original `MInst` past the end of all `mblocks` for `remat_def`
 /// lookups.
+/// `FORGE_NO_SHL_REMAT=1`: no rematerialization of `x << 1..=3`.
+fn shl_remat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_SHL_REMAT").is_none())
+}
+
 fn elide_dead_remat_defs(lc: &mut LowerCtx, remat_def: &mut [u32], dead: &[(u32, u32)]) {
     if dead.is_empty() {
         return;
@@ -3079,6 +3085,19 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
                 }
             }
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q | Sz::L, flags: false, rd, rn, .. } if ext_remat => {
+                if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
+                    && v != base_v
+                {
+                    if ra.remat_base.is_empty() {
+                        ra.remat_base.resize(nv, forge_codegen::VReg(NONE));
+                    }
+                    ra.remat_base[v.index()] = base_v;
+                    ec.remat_def[v.index()] = i as u32;
+                }
+            }
+            // `idx << 1..=3` (an index scaled for an address): two instructions
+            // from its base again beat a spill store and a reload.
+            MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q | Sz::L, rd, rn, amt: 1..=3 } if ext_remat && shl_remat_enabled() => {
                 if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
                     && v != base_v
                 {
@@ -6172,6 +6191,42 @@ impl Emitter<'_> {
         let di = self.remat_def[v as usize];
         if di == NONE {
             return err("remat_base of an unknown definition");
+        }
+        if let MInst::ShiftImm { op: ShOp::Shl, sz: sz @ (Sz::Q | Sz::L), amt, .. } = self.insts[di as usize] {
+            let src_hw = base.map_or(R11H, hw);
+            let to = if to == Loc::Scratch {
+                self.scratch_busy = true;
+                Loc::Reg(scratch)
+            } else {
+                to
+            };
+            match to {
+                Loc::Reg(p) if !is_xmm(p) => {
+                    if hw(p) != src_hw {
+                        self.mov_rr(sz, hw(p), src_hw);
+                    }
+                    self.shift_imm(ShOp::Shl, sz, hw(p), amt);
+                }
+                Loc::Stack(s) => {
+                    let save = self.scratch_busy || base.is_none();
+                    if save {
+                        self.push(R11H);
+                        self.rsp_bias += 8;
+                    }
+                    if src_hw != R11H {
+                        self.mov_rr(sz, R11H, src_hw);
+                    }
+                    self.shift_imm(ShOp::Shl, sz, R11H, amt);
+                    let d = self.spill(s);
+                    self.store64(R11H, d);
+                    if save {
+                        self.rsp_bias -= 8;
+                        self.pop(R11H);
+                    }
+                }
+                _ => return err("bad remat_base destination"),
+            }
+            return Ok(());
         }
         let (sz, disp) = match self.insts[di as usize] {
             MInst::Lea { sz: sz @ (Sz::Q | Sz::L), mem: AMode::Base { disp, .. }, .. } => (sz, disp),
