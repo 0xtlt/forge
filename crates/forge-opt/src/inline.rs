@@ -2478,6 +2478,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let any_tiny = tiny.iter().any(|t| t.is_some());
     let family_late = if level >= OptLevel::O3 { family_callees(m) } else { Vec::new() };
     let any_family = family_late.iter().any(|t| t.is_some());
+    let hot_late = if level >= OptLevel::O2 { hot_callees(m) } else { Vec::new() };
+    let any_hot = hot_late.iter().any(|t| t.is_some());
+    let (hot_cut, very_hot_cut) = compute_pgo_cutoffs(m);
+    let info_hot_cut = if env_usize("FORGE_PGO_LATE_HOT_VERY", 1) != 0 { very_hot_cut } else { hot_cut };
+    let hot_caller_max = env_usize("FORGE_PGO_LATE_CALLER_MAX", 4 * MAX_CALLER_SIZE);
+    let hot_depth = env_usize("FORGE_PGO_LATE_DEPTH", 0) as u8;
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
@@ -2503,7 +2509,19 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let ran_family = any_family
             && inline_calls_of(f, fid, decls, 1, true, false, Some(MAX_CALLER_SIZE), &|g, _| {
                 if g != fid { family_late.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
-            });
+            }, None);
+        // Calls at the hottest sites of a profiled function, to any body that
+        // fits the hot-site budget, recursive family members included (LLVM
+        // inlines up to ~3000 cost units at a hot call site).
+        let ran_hot = any_hot
+            && crate::pgo::has_hot_pgo(f)
+            && inline_calls_of(f, fid, decls, hot_depth, true, false, Some(hot_caller_max), &|g, _| {
+                if g != fid { hot_late.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
+            }, Some(info_hot_cut));
+        if ran_hot {
+            run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
+            clean = 0;
+        }
         if ran_family {
             run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
             clean = 0;
@@ -2682,6 +2700,45 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
 /// places in its family stays a call everywhere. Here every body is
 /// final: these are copied one level deep, which cannot recurse.
 /// `FORGE_INLINE_FAMILY_LATE=<max cost>` (0: off).
+/// The bodies that profiled call sites may take in the late hot round
+/// (`FORGE_PGO_LATE_HOT=<max cost>`, 0: off): those of this module before
+/// the round, up to that cost, whatever recursive family they are in. A
+/// body that calls itself or has no profile stays out.
+fn hot_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
+    let limit = env_usize("FORGE_PGO_LATE_HOT", 0);
+    if limit == 0 || !m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo) {
+        return Vec::new();
+    }
+    let mut picked = 0usize;
+    let out: Vec<Option<(Function, bool)>> = m
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let b = b.as_ref()?;
+            let d = &m.decls.funcs[i];
+            if d.inline == InlineHint::Never || d.linkage == Linkage::Weak || b.sig.variadic_from.is_some() || b.sig != d.sig {
+                return None;
+            }
+            if d.cold || d.noreturn || d.drop_glue || !crate::pgo::has_hot_pgo(b) {
+                return None;
+            }
+            if direct_callees(b).any(|g| g.index() == i) {
+                return None;
+            }
+            if callee_cost(b, &m.decls, 0, &[]) > limit {
+                return None;
+            }
+            picked += 1;
+            Some((b.clone(), false))
+        })
+        .collect();
+    if std::env::var_os("FORGE_INLINE_STATS").is_some() {
+        eprintln!("[inline-stats] hot_late: {picked} bodies (cost <= {limit})");
+    }
+    out
+}
+
 fn family_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
     let limit = env_usize("FORGE_INLINE_FAMILY_LATE", 0);
     let nf = m.decls.funcs.len();
@@ -2748,7 +2805,7 @@ fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Optio
     });
     let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, &|g, _| {
         if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
-    });
+    }, None);
     (changed, changed && has_simd_leaf)
 }
 
@@ -2904,7 +2961,7 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             }
         };
         let max_caller_size = (lv == OptLevel::O1).then_some(O1_MAX_CALLER_SIZE);
-        if inline_calls_of(f, fid, decls, 0, true, true, max_caller_size, &body_of) {
+        if inline_calls_of(f, fid, decls, 0, true, true, max_caller_size, &body_of, None) {
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
@@ -3122,6 +3179,7 @@ fn inline_calls_of<'a>(
     loops: bool,
     max_caller_size: Option<usize>,
     body_of: &dyn Fn(FuncId, bool) -> Option<&'a Function>,
+    min_count: Option<u64>,
 ) -> bool {
     let caller_decl = decls.func(fid);
     if !direct_callees(f).any(|g| {
@@ -3159,6 +3217,13 @@ fn inline_calls_of<'a>(
                         == 0))
         {
             continue;
+        }
+        // Only call sites that ran at least `min_count` times.
+        if let Some(mc) = min_count {
+            let c = f.pgo_block_counts.get(b.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+            if c == crate::pgo::PGO_COUNT_UNKNOWN || c < mc {
+                continue;
+            }
         }
         let looped = in_loop.get(b.index()).copied().unwrap_or(false);
         let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| match *f.inst(i) {
@@ -3288,7 +3353,7 @@ pub fn inline_always(m: &mut Module) -> bool {
         let bodies = &m.bodies;
         if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
             if target[g.index()] { bodies[g.index()].as_ref() } else { None }
-        }) {
+        }, None) {
             // Unoptimized code keeps every variable in a place of its own,
             // as without inlining (rustc gives `-O0` no lifetime markers).
             crate::util::drop_lifetimes_where(&mut f, |_| true);
