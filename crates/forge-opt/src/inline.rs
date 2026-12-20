@@ -636,6 +636,39 @@ fn pgo_xcrate_very_hot() -> usize {
     })
 }
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
+/// Lower bound of the inline threshold at a PGO-hot call site (`FORGE_PGO_HOT_MIN`).
+fn pgo_hot_min() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| env_usize("FORGE_PGO_HOT_MIN", 160))
+}
+
+/// Lower bound of the inline threshold at a PGO-very-hot call site (`FORGE_PGO_VERY_HOT_MIN`).
+fn pgo_very_hot_min() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| env_usize("FORGE_PGO_VERY_HOT_MIN", 220))
+}
+
+/// Extra copies of one callee per caller at PGO-very-hot sites (`FORGE_PGO_REPEAT_EXTRA`).
+fn pgo_repeat_extra() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| env_usize("FORGE_PGO_REPEAT_EXTRA", 2) as u32)
+}
+
+/// Treat PGO-hot call sites in a recursive family like in-loop sites (`FORGE_PGO_FAMILY_HOT=1`).
+fn pgo_family_hot() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_usize("FORGE_PGO_FAMILY_HOT", 0) != 0)
+}
+
+fn inline_trace(name: &str) -> bool {
+    static V: OnceLock<Option<String>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("FORGE_INLINE_TRACE").ok()).as_deref().is_some_and(|t| name.contains(t))
+}
+
 fn pgo_hot_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
@@ -1356,7 +1389,7 @@ fn break_cycles(
     // members of a recursive family (`drop_glue<TokenTree>` inside
     // `TokenStream::drop`) stay inlinable; inlining the big ones into each
     // other costs compile time for little.
-    const SMALL: usize = 40;
+    let small: usize = env_usize("FORGE_INLINE_CYCLE_SMALL", 40);
     const SINGLE: usize = 250;
     {
         let scc = sccs(nf, &cur);
@@ -1368,7 +1401,7 @@ fn break_cycles(
         // its body. Cutting another member of its cycle keeps the remaining
         // graph acyclic without blocking the requested inlining.
         let big: Vec<bool> = (0..nf)
-            .map(|f| count[scc[f] as usize] > 1 && sizes[f] > SMALL && !(single[f] && sizes[f] <= SINGLE) && !always[f])
+            .map(|f| count[scc[f] as usize] > 1 && sizes[f] > small && !(single[f] && sizes[f] <= SINGLE.max(small)) && !always[f])
             .collect();
         for (f, &is_big) in big.iter().enumerate() {
             if is_big {
@@ -1379,13 +1412,17 @@ fn break_cycles(
             cur[f].retain(|g| !(big[g.index()] && scc[g.index()] == scc[f]));
         }
     }
-    for _ in 0..64 {
+    let iters = env_usize("FORGE_INLINE_CYCLE_ITERS", 64);
+    for it in 0..iters {
         let scc = sccs(nf, &cur);
         let mut count = vec![0u32; nf];
         for &c in &scc {
             count[c as usize] += 1;
         }
         if !count.iter().any(|&n| n > 1) {
+            if std::env::var_os("FORGE_INLINE_STATS").is_some() {
+                eprintln!("[inline-stats] nf={nf} heads={} acyclic after {it} cut rounds", head.iter().count());
+            }
             return (scc, head, cur);
         }
         let mut pick: Vec<Option<usize>> = vec![None; nf];
@@ -1416,6 +1453,14 @@ fn break_cycles(
         }
     }
     let scc = sccs(nf, &cur);
+    if std::env::var_os("FORGE_INLINE_STATS").is_some() {
+        let mut count = vec![0u32; nf];
+        for &c in &scc {
+            count[c as usize] += 1;
+        }
+        let cyclic = (0..nf).filter(|&f| count[scc[f] as usize] > 1).count();
+        eprintln!("[inline-stats] nf={nf} heads={} STILL CYCLIC after {iters} rounds: {cyclic} functions", head.iter().count());
+    }
     (scc, head, cur)
 }
 
@@ -2409,6 +2454,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     // round from it.
     let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
+    let family_late = if level >= OptLevel::O3 { family_callees(m) } else { Vec::new() };
+    let any_family = family_late.iter().any(|t| t.is_some());
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
     let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
@@ -2428,6 +2475,17 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         } else {
             (false, false)
         };
+        // Small members of recursive families, which the first round never
+        // inlines into each other (see `family_callees`): one level, from the
+        // bodies they had before this round, outside cold blocks.
+        let ran_family = any_family
+            && inline_calls_of(f, fid, decls, 1, true, false, Some(MAX_CALLER_SIZE), &|g, _| {
+                if g != fid { family_late.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
+            });
+        if ran_family {
+            run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
+            clean = 0;
+        }
         let needs_wide_sroa = lv >= OptLevel::O1 && deferred_wide.contains(fid.index()) && !f.slots.is_empty();
         if ran_tiny || needs_wide_sroa {
             let cleanup = if needs_wide_sroa || (inlined_simd_leaf && !f.slots.is_empty()) {
@@ -2593,6 +2651,65 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             fits.then(|| (b.clone(), feature_leaf))
         })
         .collect()
+}
+
+/// Bodies of small members of multi-function recursive families (the
+/// type checker of a compiler: thousands of mutually recursive functions).
+/// The first round cuts every family member above 40 instructions out of
+/// the inlinable order, so a 60-instruction cache lookup called from 280
+/// places in its family stays a call everywhere. Here every body is
+/// final: these are copied one level deep, which cannot recurse.
+/// `FORGE_INLINE_FAMILY_LATE=<max cost>` (0: off).
+fn family_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
+    let limit = env_usize("FORGE_INLINE_FAMILY_LATE", 0);
+    let nf = m.decls.funcs.len();
+    if limit == 0 {
+        return Vec::new();
+    }
+    let succ: Vec<Vec<FuncId>> = (0..nf)
+        .map(|i| m.bodies[i].as_ref().map(|b| direct_callees(b).collect()).unwrap_or_default())
+        .collect();
+    let scc = sccs(nf, &succ);
+    let mut count = vec![0u32; nf];
+    for &c in &scc {
+        count[c as usize] += 1;
+    }
+    let max_blocks = env_usize("FORGE_INLINE_FAMILY_BLOCKS", 32);
+    let mut picked = 0usize;
+    let out: Vec<Option<(Function, bool)>> = m
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let b = b.as_ref()?;
+            let d = &m.decls.funcs[i];
+            if count[scc[i] as usize] < 2 {
+                return None;
+            }
+            if d.inline == InlineHint::Never || d.linkage == Linkage::Weak || b.sig.variadic_from.is_some() || b.sig != d.sig {
+                return None;
+            }
+            if d.cold || d.noreturn || d.drop_glue {
+                return None;
+            }
+            if b.layout.len() > max_blocks || crate::util::may_have_loops(b) {
+                return None;
+            }
+            if direct_callees(b).any(|g| g.index() == i) {
+                return None;
+            }
+            let cost = callee_cost(b, &m.decls, 0, &[]);
+            if cost > limit {
+                return None;
+            }
+            picked += 1;
+            Some((b.clone(), false))
+        })
+        .collect();
+    if std::env::var_os("FORGE_INLINE_STATS").is_some() {
+        eprintln!("[inline-stats] family_late: {picked} small members of recursive families (cost <= {limit})");
+    }
+    out
 }
 
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns `(changed,
@@ -4014,11 +4131,11 @@ fn should_inline(
         let cap = pgo_hot_cap();
         match pgo_site {
             PgoSite::Hot => {
-                let boosted = (threshold.saturating_mul(3) / 2).max(160);
+                let boosted = (threshold.saturating_mul(3) / 2).max(pgo_hot_min());
                 threshold = threshold.max(boosted.min(cap));
             }
             PgoSite::VeryHot => {
-                let boosted = threshold.saturating_mul(2).max(220);
+                let boosted = threshold.saturating_mul(2).max(pgo_very_hot_min());
                 threshold = threshold.max(boosted.min(cap));
             }
             _ => {}
@@ -5109,10 +5226,23 @@ fn inline_into(
                 if judged(callee) && !pgo_hot && !block_freopen {
                     continue;
                 }
+                let trace = inline_trace(&decls.func(callee).name);
+                if trace {
+                    eprintln!(
+                        "[inline-trace] {} -> {} pgo={:?} judged={} ordered={} head_family={} entry={}",
+                        decls.func(fid).name, decls.func(callee).name, pgo_site, judged(callee),
+                        info.ordered_bodies.contains(callee.index()),
+                        info.family_size[info.family[callee.index()] as usize],
+                        info.entry_member.contains(callee.index()),
+                    );
+                }
                 let reopen = block_ponly && reopened.iter().any(|&(g, n)| g == callee && n > 0);
                 let lvl_depth = if reopen { real_depth.get(&b).copied() } else { None }.unwrap_or_else(|| depth.get(b.index()).copied().unwrap_or(0));
                 let d = decls.func(callee);
-                let Some(dn) = inline_candidate(decls.func(fid), f, callee, d, decls, callees, lvl_depth) else { continue };
+                // A PGO-hot site inside a recursive family is that family's loop: let its
+                // members inline into each other there, as they do inside loops.
+                let family_depth = if pgo_hot && pgo_family_hot() { lvl_depth.max(1) } else { lvl_depth };
+                let Some(dn) = inline_candidate(decls.func(fid), f, callee, d, decls, callees, family_depth) else { continue };
                 if !call_matches_signature(f, i, args, &dn.body.sig) {
                     continue;
                 }
@@ -5136,6 +5266,9 @@ fn inline_into(
                         && (dn.has_loop || dn.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &dn.specializes);
                 let mut choice = if only { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                if trace {
+                    eprintln!("[inline-trace]   cost={} has_loop={} depth={} cold={} only={} choice={:?}", dn.cost, dn.has_loop, lvl_depth, cold, only, choice);
+                }
                 // Whether `choice` takes a SIMD feature leaf: judged by what
                 // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
                 let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
@@ -5736,7 +5869,7 @@ fn inline_into(
                         && cost <= REPEAT_HINT_LOOP_COST
                         && dn.slot_bytes <= REPEAT_HINT_LOOP_MAX_SLOTS
                         && dn.non_cold_calls <= REPEAT_HINT_LOOP_MAX_CALLS;
-                    let rep_limit = if pgo_site == PgoSite::VeryHot || hinted_o3_loop { REPEAT_MAX + 2 } else { REPEAT_MAX };
+                    let rep_limit = if pgo_site == PgoSite::VeryHot { REPEAT_MAX + pgo_repeat_extra() } else if hinted_o3_loop { REPEAT_MAX + 2 } else { REPEAT_MAX };
                     // (See `REPEAT_MAX` for the sites that run with a copy already taken.)
                     let same_run = rep_cost == REPEAT_COST && run_copies.contains(&(callee, run_of(&runs, b)));
                     if counted && !same_run && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
