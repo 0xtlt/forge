@@ -265,8 +265,9 @@ fn simplify_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let mut changed = false;
     let mut alias_bloom = 0u64;
     let mut round_changed = false;
+    let traps = cx.is_some_and(|cx| cx.decls.unreachable_traps);
     for round in 0..6 {
-        let fb = fold_branches_inner(f, if round == 0 { cx } else { None });
+        let fb = fold_branches_inner(f, if round == 0 { cx } else { None }, traps);
         round_changed = fb | thread_and_merge(f, &mut alias_bloom);
         if !round_changed {
             break;
@@ -354,7 +355,8 @@ fn fold_div_ceil(f: &mut Function, b: Block, cond: Value, inc: BlockCall, join: 
 /// (for example 'A' and 'a') compare equal after clearing that bit.
 fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
     let sw = &f.switches[table.index()];
-    if sw.cases.is_empty() || sw.cases.len() > 3 {
+    // More than three labels only as one run of consecutive ones.
+    if sw.cases.is_empty() || (sw.cases.len() > 3 && !arm_merge_enabled()) {
         return false;
     }
     let hit = sw.cases[0].1;
@@ -382,6 +384,24 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     } else {
         return false;
     };
+    range_brif(f, b, t, arg, adjust, cc, limit, hit, default);
+    true
+}
+
+/// Replaces switch `t` (ending `b`) with `brif (arg op imm) cc limit, hit, miss`.
+#[allow(clippy::too_many_arguments)]
+fn range_brif(
+    f: &mut Function,
+    b: Block,
+    t: Inst,
+    arg: Value,
+    adjust: Option<(BinaryOp, u64)>,
+    cc: IntCC,
+    limit: u64,
+    hit: BlockCall,
+    default: BlockCall,
+) {
+    let ty = f.value_type(arg);
     // Switch selectors are at most 64 bits, so every immediate fits.
     let at = f.block_insts(b).len() - 1;
     let x = if let Some((op, imm)) = adjust {
@@ -397,6 +417,183 @@ fn small_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRe
     let at = f.block_insts(b).len() - 1;
     f.blocks[b.index()].insts.splice(at..at, [ki, cmp]);
     f.insts[t.index()] = InstData::Brif { cond, then_dest: hit, else_dest: default };
+}
+
+fn arm_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_ARM_MERGE").is_none())
+}
+
+/// Instructions an arm may have for [`equal_arms`] to compare it.
+const MAX_ARM_INSTS: usize = 8;
+
+/// Edges to `a` and to `b` do the same thing: the two blocks have no
+/// parameters and the same instructions on the same outside operands, and
+/// leave the same way (with the same values). Rust lowers a `match` arm
+/// per variant, so `TypeData::A(d) | TypeData::B(d) | TypeData::C(d) => d`
+/// (each variant's payload as one shared base type) is one block per
+/// variant, each computing the same reference.
+///
+/// Sending an edge to `a` instead of `b` is sound: the outside operands of
+/// `b` are defined above `b`, so they are available where the edge leaves,
+/// and adding a predecessor to `a` does not change what `a` dominates.
+fn equal_arms(f: &Function, a: BlockCall, b: BlockCall) -> bool {
+    if a.block == b.block {
+        return same_args(f, &a, &b);
+    }
+    if !a.args.is_empty()
+        || !b.args.is_empty()
+        || !f.block_params(a.block).is_empty()
+        || !f.block_params(b.block).is_empty()
+    {
+        return false;
+    }
+    let (ia, ib) = (f.block_insts(a.block), f.block_insts(b.block));
+    if ia.len() != ib.len() || ia.is_empty() || ia.len() > MAX_ARM_INSTS {
+        return false;
+    }
+    // `b`'s results -> `a`'s.
+    let mut map: SmallVec<[(Value, Value); 8]> = SmallVec::new();
+    let same = |map: &SmallVec<[(Value, Value); 8]>, x: Value, y: Value| {
+        let (x, y) = (f.resolve(x), f.resolve(y));
+        x == map.iter().find(|p| p.0 == y).map_or(y, |p| p.1)
+    };
+    let same_list = |map: &SmallVec<[(Value, Value); 8]>, x: &[Value], y: &[Value]| {
+        x.len() == y.len() && x.iter().zip(y).all(|(&u, &w)| same(map, u, w))
+    };
+    let n = ia.len();
+    for (k, (&x, &y)) in ia.iter().zip(ib).enumerate() {
+        let (dx, dy) = (*f.inst(x), *f.inst(y));
+        if k + 1 == n {
+            return match (dx, dy) {
+                (InstData::Jump { dest: p }, InstData::Jump { dest: q }) => {
+                    p.block == q.block
+                        && p.block != a.block
+                        && p.block != b.block
+                        && same_list(&map, f.list(p.args), f.list(q.args))
+                }
+                (InstData::Return { args: p }, InstData::Return { args: q }) => same_list(&map, f.list(p), f.list(q)),
+                (InstData::Trap { code: p }, InstData::Trap { code: q }) => p == q,
+                _ => false,
+            };
+        }
+        if matches!(
+            dx,
+            InstData::Call { .. }
+                | InstData::CallIndirect { .. }
+                | InstData::Invoke { .. }
+                | InstData::Switch { .. }
+                | InstData::Brif { .. }
+                | InstData::Jump { .. }
+                | InstData::Return { .. }
+                | InstData::Trap { .. }
+                | InstData::LandingPad
+                | InstData::TlsAddr { .. }
+                | InstData::VariadicStart
+        ) {
+            return false;
+        }
+        let z = Value::new(0);
+        let (mut sx, mut sy) = (dx, dy);
+        crate::inline::remap_fixed(&mut sx, |_| z);
+        crate::inline::remap_fixed(&mut sy, |_| z);
+        if sx != sy || f.num_results(x) != f.num_results(y) || !same_list(&map, &f.inst_args(x), &f.inst_args(y)) {
+            return false;
+        }
+        for (rx, ry) in f.inst_results(x).zip(f.inst_results(y)) {
+            if f.value_type(rx) != f.value_type(ry) {
+                return false;
+            }
+            map.push((ry, rx));
+        }
+    }
+    false
+}
+
+/// Cases of a switch whose arms do the same ([`equal_arms`]) go to one of
+/// them: to the default when it is one of them (such cases are then
+/// dropped), otherwise to the first.
+fn merge_equal_arms(f: &mut Function, table: SwitchRef) -> bool {
+    let sw = &f.switches[table.index()];
+    if sw.cases.len() > 256 {
+        return false;
+    }
+    let mut reps: SmallVec<[BlockCall; 8]> = smallvec::smallvec![sw.default];
+    let mut cases = sw.cases.clone();
+    let mut changed = false;
+    for c in cases.iter_mut() {
+        if reps.iter().any(|r| same_args(f, r, &c.1)) {
+            continue;
+        }
+        if let Some(&r) = reps.iter().find(|r| reps.len() <= 32 && equal_arms(f, **r, c.1)) {
+            c.1 = r;
+            changed = true;
+        } else {
+            reps.push(c.1);
+        }
+    }
+    if changed {
+        f.switches[table.index()].cases = cases;
+    }
+    changed
+}
+
+/// A switch whose default is a point the program never reaches (Rust's
+/// `match` on an enum discriminant) and whose cases go two places, one of
+/// them for a run of consecutive labels, is that range test:
+/// `match tag { 4 | 5 | 6 => a, _ => b }` is `tag - 4 <= 2`. A jump table
+/// costs a load and an indirect jump; arm merging ([`merge_equal_arms`])
+/// leaves many such switches.
+fn two_way_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: SwitchRef) -> bool {
+    let sw = &f.switches[table.index()];
+    let d = sw.default;
+    if !(d.args.is_empty()
+        && matches!(*f.block_insts(d.block), [i] if matches!(*f.inst(i), InstData::Trap { code } if code.0 == 1)))
+    {
+        return false;
+    }
+    let first = sw.cases[0].1;
+    let ty_mask = f.value_type(arg).mask();
+    let mut other: Option<BlockCall> = None;
+    let mut ka: SmallVec<[u64; 16]> = SmallVec::new();
+    let mut kb: SmallVec<[u64; 16]> = SmallVec::new();
+    for &(k, bc) in &sw.cases {
+        // The first case of a key wins; out-of-width keys never match.
+        if k > ty_mask || ka.contains(&k) || kb.contains(&k) {
+            continue;
+        }
+        if same_args(f, &bc, &first) {
+            ka.push(k);
+        } else if other.is_none_or(|o| same_args(f, &bc, &o)) {
+            other = Some(bc);
+            kb.push(k);
+        } else {
+            return false;
+        }
+    }
+    let Some(other) = other else {
+        f.insts[t.index()] = InstData::Jump { dest: first };
+        return true;
+    };
+    let run = |keys: &mut SmallVec<[u64; 16]>| {
+        keys.sort_unstable();
+        keys.windows(2).all(|w| w[0] + 1 == w[1]).then(|| (keys[0], *keys.last().unwrap()))
+    };
+    let (lo, hi, hit, miss) = if let Some((lo, hi)) = run(&mut ka) {
+        (lo, hi, first, other)
+    } else if let Some((lo, hi)) = run(&mut kb) {
+        (lo, hi, other, first)
+    } else {
+        return false;
+    };
+    let (adjust, cc, limit) = if lo == 0 {
+        (None, IntCC::Ule, hi)
+    } else if hi == ty_mask {
+        (None, IntCC::Uge, lo)
+    } else {
+        (Some((BinaryOp::Isub, lo)), IntCC::Ule, hi - lo)
+    };
+    range_brif(f, b, t, arg, adjust, cc, limit, hit, miss);
     true
 }
 
@@ -454,10 +651,13 @@ fn covered_default(f: &mut Function, arg: Value, table: SwitchRef) -> bool {
 
 /// Folds terminators whose outcome is known.
 pub fn fold_branches(f: &mut Function) -> bool {
-    fold_branches_inner(f, None)
+    fold_branches_inner(f, None, false)
 }
 
-fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
+/// `traps`: a `trap 1` marks a point the program never reaches
+/// ([`ModuleDecls::unreachable_traps`]).
+fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> bool {
+    let arms = arm_merge_enabled();
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -478,7 +678,7 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     let dest = if taken { then_dest } else { else_dest };
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
-                } else if same_args(f, &then_dest, &else_dest) {
+                } else if same_args(f, &then_dest, &else_dest) || (arms && equal_arms(f, then_dest, else_dest)) {
                     f.insts[t.index()] = InstData::Jump { dest: then_dest };
                     changed = true;
                 } else if let Some(dest) = fold_div_ceil(f, b, cond, then_dest, else_dest) {
@@ -494,6 +694,9 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     f.insts[t.index()] = InstData::Jump { dest };
                     changed = true;
                     continue;
+                }
+                if arms {
+                    changed |= merge_equal_arms(f, table);
                 }
                 // Drop cases that can never match or that behave like the default.
                 let default = f.switches[table.index()].default;
@@ -520,6 +723,8 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
                     // The default may be a case's edge now.
                     let dest = f.switches[table.index()].default;
                     f.insts[t.index()] = InstData::Jump { dest };
+                    changed = true;
+                } else if arms && traps && two_way_switch(f, b, t, arg, table) {
                     changed = true;
                 } else {
                     changed |= absorb_u8_switch_default(f, b, arg, table);
@@ -1908,6 +2113,62 @@ block1(result: i64):
             let args = [Val::new(ty, n as u128), Val::i64(37), Val::i64(-5)];
             check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
         }
+    }
+
+    /// One arm per variant that all compute the same reference
+    /// (`A(d) | B(d) | C(d) => Some(d)`), the rest `None`.
+    const UPCAST_MATCH: &str = r#"
+func @f(i8, i64) -> i64 export {
+block0(tag: i8, idx: i64):
+  switch tag, DEFAULT [0: block4, 1: block4, 2: block1, 3: block2, 4: block3, 5: block4, 6: block4]
+block1:
+  k1 = iconst.i64 70373039144984
+  a1 = iadd idx, k1
+  jump block5(a1)
+block2:
+  k2 = iconst.i64 70373039144984
+  a2 = iadd idx, k2
+  jump block5(a2)
+block3:
+  k3 = iconst.i64 70373039144984
+  a3 = iadd idx, k3
+  jump block5(a3)
+block4:
+  z = iconst.i64 0
+  jump block5(z)
+block5(r: i64):
+  return r
+block9: cold
+  trap 1
+}
+"#;
+
+    fn check_upcast(default: &str, traps: bool, expected: &str, inputs: impl IntoIterator<Item = u64>) {
+        let orig = parse_module(&UPCAST_MATCH.replace("DEFAULT", default)).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let mut rounds = 0;
+        while fold_branches_inner(f, None, traps) {
+            rounds += 1;
+            assert!(rounds < 4);
+        }
+        let text = forge_ir::print::function_to_string(f, None);
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("switch "), "{text}");
+        verify_module(&m).unwrap();
+        for n in inputs {
+            let args = [Val::new(Type::I8, n as u128), Val::i64(37)];
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn equal_arms_of_a_switch_become_one_range_test() {
+        // The default is a real arm: the equal arms 2..=4 are one range.
+        check_upcast("block4", false, "icmp ule", 0..=255);
+        // The default never runs (Rust's `unreachable`): two places left.
+        check_upcast("block9", true, "icmp ule", 0..=6);
     }
 
     #[test]
