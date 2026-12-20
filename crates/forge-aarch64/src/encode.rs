@@ -832,6 +832,7 @@ pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
         Cnt => misc(0, 0, 0b00101),
         Rbit => misc(1, 1, 0b101),
         Not => misc(1, 0, 0b00101),
+        Abs => misc(0, sz, 0b01011),
         Neg => misc(1, sz, 0b01011),
         Clz => misc(1, sz, 0b00100),
         Cmgt0 => misc(0, sz, 0b01000),
@@ -891,6 +892,13 @@ pub fn enc_vec_shift_imm(op: VecShiftOp, size: u8, rd: u32, rn: u32, amt: u8) ->
         VecShiftOp::Sshr => (0, 0b00000, 2 * esize - amt as u32),
     };
     0x4F00_0400 | (u << 29) | (immhb << 16) | (opc << 11) | (rn << 5) | rd
+}
+
+/// usra / ssra vd.T, vn.T, #amt: vd += vn >> amt.
+pub fn enc_vec_shift_acc(signed: bool, size: u8, rd: u32, rn: u32, amt: u8) -> u32 {
+    let esize = 8u32 << size;
+    let immhb = 2 * esize - amt as u32;
+    0x4F00_0400 | ((!signed as u32) << 29) | (immhb << 16) | (0b00010 << 11) | (rn << 5) | rd
 }
 
 /// ext vd.16b, vn.16b, vm.16b, #imm
