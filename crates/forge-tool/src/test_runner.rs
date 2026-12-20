@@ -2171,8 +2171,8 @@ mod tests {
         assert_eq!((ended.status.and_then(|s| s.code()), ended.output.as_slice(), ended.errors.as_slice()), (Some(4), &b"out\n"[..], &b"err\n"[..]));
     }
 
-    #[cfg(unix)]
-    fn fs_pid(file: &Path) -> i32 {
+    #[cfg(any(unix, windows))]
+    fn fs_pid<T: std::str::FromStr>(file: &Path) -> T {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(pid) = std::fs::read_to_string(file).ok().and_then(|s| s.trim().parse().ok()) {
@@ -2209,6 +2209,74 @@ mod tests {
         assert!(runs[0][0].duration >= Duration::from_millis(500) && start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
         assert!(text(&runs[0][0]).contains("about to hang"));
         assert_eq!(events, ["slow 0", "TIMEOUT 0"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a helper of the runner's own tests"]
+    fn helper_starts_ping() {
+        if helper("wait") || helper("leave") {
+            let mut ping = Command::new("ping.exe")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::fs::write(std::env::var_os("FORGE_RUNNER_MARKER").unwrap(), ping.id().to_string()).unwrap();
+            if helper("wait") {
+                ping.wait().unwrap();
+            } else {
+                // Deliberately leave a process behind after a successful test.
+                drop(ping);
+            }
+        }
+    }
+
+    /// The test can time out or exit successfully leaving a quiet child.
+    /// In either case the child must be gone when the attempt returns.
+    #[cfg(windows)]
+    #[test]
+    fn a_test_and_its_descendants_stop_together() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+            fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+            fn TerminateProcess(process: RawHandle, code: u32) -> i32;
+        }
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_TERMINATE: u32 = 1;
+        const WAIT_TIMEOUT: u32 = 258;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        for (mode, expected) in [("wait", Outcome::TimedOut), ("leave", Outcome::Passed)] {
+            let dir = PrivateDir::new("runner-tree").unwrap();
+            let marker = dir.path().join("pid");
+            let cmd = test_command(&this_binary(mode, &marker), &case("helper_starts_ping"), &options(&["test", "--fast"]));
+            let running = start(cmd, Capture::Together).unwrap();
+            // Wait for the child to exist before triggering the timeout.
+            // Hold a handle across the attempt so PID reuse cannot fool us.
+            let pid = fs_pid(&marker);
+            // SAFETY: OpenProcess takes only integer arguments.
+            let raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            assert!(!raw.is_null(), "cannot open ping {pid}: {}", std::io::Error::last_os_error());
+            // SAFETY: OpenProcess returned a new handle owned by this test.
+            let ping = unsafe { OwnedHandle::from_raw_handle(raw) };
+            // SAFETY: the handle is live and has SYNCHRONIZE access.
+            assert_eq!(unsafe { WaitForSingleObject(ping.as_raw_handle(), 0) }, WAIT_TIMEOUT);
+            let timeout = if mode == "wait" { Duration::ZERO } else { Duration::from_secs(10) };
+            let attempt = running.attempt(Some(timeout), Duration::from_secs(60), &mut |_| {});
+            // SAFETY: the same live handle has wait and terminate access.
+            let state = unsafe { WaitForSingleObject(ping.as_raw_handle(), 0) };
+            if state == WAIT_TIMEOUT {
+                // SAFETY: clean up our own child on regression.
+                unsafe { TerminateProcess(ping.as_raw_handle(), 1) };
+            }
+            assert_eq!(state, WAIT_OBJECT_0, "ping {pid} outlived the {mode} attempt");
+            assert_eq!(attempt.outcome, expected);
+        }
     }
 
     #[test]

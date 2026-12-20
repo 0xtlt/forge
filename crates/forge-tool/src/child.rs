@@ -5,7 +5,8 @@
 //! one leads its own process group, so one signal reaches cargo, rustc and
 //! whatever a test spawned. That takes the children out of the terminal's
 //! foreground group: Ctrl-C no longer reaches them, and [`catch_interrupts`]
-//! lets the caller stop them itself.
+//! lets the caller stop them itself. On Windows a job object holds each
+//! tree from before its leader starts until the group is stopped.
 
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output};
@@ -210,16 +211,18 @@ fn group_runs(group: i32) -> Option<bool> {
     Some(false)
 }
 
-/// A child that leads its own process group (Unix), and the group with it.
+/// A child and its process group (Unix) or job object (Windows).
 ///
-/// A group is signalled by the id of its leader, and that id is only the
+/// On Unix a group is signalled by the id of its leader, which is only the
 /// group's for as long as the leader was not reaped: afterwards the system
 /// may give it to a process that has nothing to do with this one. So the
 /// leader is watched without being reaped ([`Group::leader_exited`]), and
 /// [`Group::stop`] reaps it once the last signal was sent.
 pub struct Group {
     child: Child,
-    /// The leader's status, once it was reaped: nothing is signalled anymore.
+    #[cfg(windows)]
+    job: Option<crate::child_job::GroupJob>,
+    /// The leader's status, once it was reaped.
     status: Option<ExitStatus>,
 }
 
@@ -227,15 +230,23 @@ impl Group {
     /// Starts `cmd` as the leader of a new process group.
     pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
         own_group(cmd);
+        #[cfg(windows)]
+        let (child, job) = crate::child_job::GroupJob::spawn(cmd)?;
+        #[cfg(not(windows))]
         let child = spawn(cmd)?;
         #[cfg(unix)]
         if let Ok(pid) = i32::try_from(child.id()) {
             keep_group(pid);
         }
-        Ok(Group { child, status: None })
+        Ok(Group {
+            child,
+            #[cfg(windows)]
+            job,
+            status: None,
+        })
     }
 
-    /// Whether the leader ended. It stays a zombie until [`Group::stop`],
+    /// Whether the leader ended. On Unix it stays a zombie until [`Group::stop`],
     /// which keeps the group's id.
     pub fn leader_exited(&mut self) -> bool {
         if self.status.is_some() {
@@ -290,6 +301,10 @@ impl Group {
     /// is still there after `grace`; nothing for a group that is gone),
     /// then reaps the leader. Returns the leader's status.
     pub fn stop(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        // On Windows try_wait may already have reaped the leader. Its
+        // descendants still belong to the job, so stop them first.
+        #[cfg(windows)]
+        let stopped = self.job.take().is_some_and(|job| job.terminate().is_ok());
         if let Some(status) = self.status {
             return Ok(status);
         }
@@ -342,7 +357,11 @@ impl Group {
         #[cfg(not(unix))]
         {
             let _ = grace;
-            let _ = self.child.kill();
+            #[cfg(not(windows))]
+            let stopped = false;
+            if !stopped {
+                let _ = self.child.kill();
+            }
         }
         // From here on nothing signals it: once the leader is reaped, the
         // id may be another group's (see `Group`).
