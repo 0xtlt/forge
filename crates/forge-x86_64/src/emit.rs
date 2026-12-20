@@ -519,7 +519,19 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     ec.regalloc.set_vector_scratch(true);
     ec.regalloc.set_fast(fast);
     ec.regalloc.set_loop_spill_costs(true);
+    let trace_fn = std::env::var("FORGE_DUMP_MIR_RA").is_ok_and(|v| f.name.contains(v.as_str()));
+    forge_codegen::regalloc::TRACE_FN.with(|t| t.set(trace_fn));
+    if trace_fn {
+        eprintln!("== machine code of {} (vregs, numbered as after allocation)", f.name);
+        for mb in &lc.mblocks {
+            eprintln!("mblock {}", mb.id);
+            for i in mb.start..mb.end {
+                eprintln!("  {i}: {:?}", lc.insts[i as usize]);
+            }
+        }
+    }
     ec.regalloc.run(&ec.ra, env, &mut ec.ra_out).map_err(CodegenError::RegAlloc)?;
+    forge_codegen::regalloc::TRACE_FN.with(|t| t.set(false));
     // A loop that does not fit in the other GPRs is worth the save and the
     // restore of rbp: allocate again with it, and keep the better result
     // (the first one too if the second allocation fails).

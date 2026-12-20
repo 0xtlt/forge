@@ -364,12 +364,37 @@ fn forward_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
 }
 
-/// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
+// Set by the backend around the allocation of the function that
+// `FORGE_DUMP_MIR_RA` names; with `FORGE_RA_TRACE_VREG=<n>`, the decisions
+// about that vreg are printed.
+thread_local! {
+    pub static TRACE_FN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn traced(v: u32) -> bool {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    TRACE_FN.with(|t| t.get()) && V.get_or_init(|| std::env::var("FORGE_RA_TRACE_VREG").ok().and_then(|s| s.parse().ok())) == &Some(v)
+}
+
+/// `FORGE_RA_STATIC_WEIGHTS=1`: see `run`.
+fn static_weights_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_RA_STATIC_WEIGHTS").is_some())
+}
+
+/// `FORGE_RA_RELOAD_WEIGHT=1`: see `alloc_blocked`.
+fn reload_weight_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_RA_RELOAD_WEIGHT").is_some())
+}
+
+/// `FORGE_RA_REFORWARD=1`: reload forwarding again after slot coloring.
 fn reforward_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_RA_REFORWARD").is_some())
 }
 
+/// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
 pub fn ext_remat_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_EXT_REMAT").is_none())
@@ -2589,6 +2614,20 @@ impl RegAllocator {
         } else {
             self.compute_copy_weights(f);
             self.build_copy_adj(f.vreg_class.len());
+            // Without a profile, a loop's blocks all weigh the same: the
+            // value a turn reads in its first block weighs no more than one
+            // that only a rare arm reads. Give spill decisions the branch
+            // split that `copy_weight` already estimates (the loop's weight
+            // times the share of turns that reach the block, at least 1).
+            if !self.has_pgo && static_weights_enabled() && self.copy_weight.len() == self.block_weight.len() {
+                for b in 0..self.block_weight.len() {
+                    let bw = self.block_weight[b];
+                    if bw > 1 {
+                        let refined = self.copy_weight[b] / bw.saturating_mul(16).max(1);
+                        self.block_weight[b] = refined.clamp(1, bw);
+                    }
+                }
+            }
         }
         let t1 = now();
         self.build_intervals(f, env)?;
@@ -4520,6 +4559,10 @@ impl RegAllocator {
         let cur = &self.intervals[id as usize];
         let start = cur.start();
         let end = cur.end();
+        let tr = traced(cur.vreg);
+        if tr {
+            eprintln!("[ra] free? id={id} start={start} end={end} lazy={lazy} next_use={:?}", cur.next_reg_use(&self.uses, start));
+        }
         let single_range = cur.ranges.len() == 1;
         // Fast path: track whole-interval register conflicts in a 16-byte bitset
         // instead of filling a 512-byte `free_until` array on every interval.
@@ -4578,6 +4621,7 @@ impl RegAllocator {
             let h = PReg(h);
             if reuse_avoid_reg != Some(h) && regs.contains(&h) && whole(h) {
                 self.fixed_scan = scan;
+                if tr { eprintln!("[ra]   whole {:?}", h); }
                 self.assign(id, h, env);
                 return true;
             }
@@ -4588,6 +4632,7 @@ impl RegAllocator {
             && whole(h)
         {
             self.fixed_scan = scan;
+            if tr { eprintln!("[ra]   whole {:?}", h); }
             self.assign(id, h, env);
             return true;
         }
@@ -4604,6 +4649,7 @@ impl RegAllocator {
             && whole(h)
         {
             self.fixed_scan = scan;
+            if tr { eprintln!("[ra]   whole {:?}", h); }
             self.assign(id, h, env);
             return true;
         }
@@ -4630,6 +4676,7 @@ impl RegAllocator {
         }
         if let Some((_, r)) = pick {
             self.fixed_scan = scan;
+            if tr { eprintln!("[ra]   whole {:?}", r); }
             self.assign(id, r, env);
             return true;
         }
@@ -4701,6 +4748,7 @@ impl RegAllocator {
                 if child != NONE {
                     self.push_unhandled(child);
                 }
+                if tr { eprintln!("[ra]   lazy wait until {}", fu & !1); }
                 return true;
             }
         }
@@ -4750,6 +4798,7 @@ impl RegAllocator {
         } else {
             false
         };
+        if tr { eprintln!("[ra]   partial best={best:?} eff={eff} use_before_eff={has_use_before_eff}"); }
         if !has_use_before_eff {
             return false;
         }
@@ -4762,6 +4811,7 @@ impl RegAllocator {
                 return false;
             }
         }
+        if tr { eprintln!("[ra]   prefix {best:?} until {eff}"); }
         self.assign(id, best, env);
         let child = self.split(id, eff);
         if child != NONE {
@@ -5033,11 +5083,16 @@ impl RegAllocator {
         // Weight of the store and the reload that evicting the occupant of
         // the register costs (see `set_loop_spill_costs`).
         let mut reg_spill_cost = [0u32; PREG_LIMIT as usize];
+        // The weight of the block where the occupant of the register would
+        // be reloaded (the block of its next use, around the loop).
+        let mut reg_reload_w = [0u32; PREG_LIMIT as usize];
         let (start, end, first_use, vreg, class) = {
             let cur = &self.intervals[id as usize];
             (cur.start(), cur.end(), cur.next_reg_use(&self.uses, cur.start()), cur.vreg, cur.class)
         };
         let cur_b = self.inst_block[(start / 2) as usize] as usize;
+        let tr = traced(vreg);
+        if tr { eprintln!("[ra] blocked id={id} start={start} end={end} first_use={first_use:?} w_cur={}", self.block_weight[cur_b]); }
         let w_cur = self.block_weight[cur_b];
         let cur_loop = self.loop_inner[cur_b];
         let spill_costs = self.loop_spill_costs && cur_loop != NONE && !self.loop_dispatch[cur_loop as usize];
@@ -5054,6 +5109,7 @@ impl RegAllocator {
                     let (u, used_in_cur_loop, reload_weight) = self.next_use_around(it, use_from);
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
+                    reg_reload_w[r] = reg_reload_w[r].max(reload_weight);
                     reg_has_vreg[r] = true;
                     if spill_costs && !self.is_remat(it.vreg) {
                         let cost = self.spill_store_weight(it.vreg).saturating_add(reload_weight);
@@ -5111,6 +5167,7 @@ impl RegAllocator {
         let Some(fu) = first_use else {
             // No use needs a register: spill the whole interval.
             self.slot_of(vreg, class);
+            if tr { eprintln!("[ra]   spill cur"); }
             self.intervals[id as usize].spilled = true;
             self.has_spills = true;
             return Ok(());
@@ -5133,8 +5190,13 @@ impl RegAllocator {
                 best = Some((r, key));
             }
         }
+        let fu_w = self.block_weight[self.inst_block[(fu / 2) as usize] as usize];
         let spill_cur = match best {
             None => true,
+            // The occupant would be reloaded in a hotter block than the one
+            // where `cur` needs its register: `cur` waits in its slot.
+            // With profile weights only: static ones are too coarse for it.
+            Some((reg, _)) if (fu & !1) > start && self.has_pgo && reload_weight_enabled() && reg_reload_w[reg.index()] > fu_w => true,
             Some((reg, (best_tier, _, _, _, _, _))) if (fu & !1) > start => {
                 let ri = reg.index();
                 if w_cur == 0 && best_tier >= 2 {
@@ -5183,6 +5245,7 @@ impl RegAllocator {
             let (sp, lazy) = self.reload_pos((start & !1) + 2, fu);
             self.slot_of(vreg, class);
             let child = self.split(id, sp);
+            if tr { eprintln!("[ra]   spill cur"); }
             self.intervals[id as usize].spilled = true;
             self.has_spills = true;
             if child != NONE {
@@ -5192,6 +5255,25 @@ impl RegAllocator {
             return Ok(());
         }
         let reg = best.unwrap().0;
+        if tr { eprintln!("[ra]   evict for {reg:?} use_pos={} block_pos={}", use_pos[reg.index()], block_pos[reg.index()]); }
+        if TRACE_FN.with(|t| t.get()) {
+            let victim = self
+                .active
+                .iter()
+                .map(|e| (e.reg, e.id))
+                .chain(self.inactive.iter().map(|e| (e.reg, e.id)))
+                .find(|&(r, _)| PReg(r) == reg)
+                .map(|(_, id)| self.intervals[id as usize].vreg);
+            if victim.is_some_and(traced) {
+                eprintln!(
+                    "[ra] %{vreg} [{start},{end}) first_use={first_use:?} w={w_cur} evicts the traced vreg from {reg:?}; candidates:"
+                );
+                for &r in regs {
+                    let ri = r.index();
+                    eprintln!("[ra]     {r:?} use_pos={} tier={} mw={} uw={} cost={} block_pos={}", use_pos[ri], reg_tier[ri], reg_max_weight[ri], reg_use_weight[ri], reg_spill_cost[ri], block_pos[ri]);
+                }
+            }
+        }
         self.assign(id, reg, env);
         if block_pos[reg.index()] < end {
             let child = self.split(id, block_pos[reg.index()] & !1);
@@ -5324,6 +5406,9 @@ impl RegAllocator {
     /// Splits interval `id` at position `at`; returns the new interval
     /// covering `[at, end)` or `NONE` if there is nothing after `at`.
     fn split(&mut self, id: u32, at: u32) -> u32 {
+        if traced(self.intervals[id as usize].vreg) {
+            eprintln!("[ra]   split id={id} at={at}");
+        }
         self.has_splits = true;
         let it = &mut self.intervals[id as usize];
         debug_assert!(at > it.start(), "split at {at} <= start {}", it.start());
