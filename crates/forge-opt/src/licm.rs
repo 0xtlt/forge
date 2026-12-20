@@ -389,11 +389,11 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
-        // On x86-64, hoisting many inexpensive scalar expressions from a
+        // On x86-64 and AArch64, hoisting many inexpensive scalar expressions from a
         // large conditional loop with calls makes the results compete for
         // the few callee-saved registers throughout the loop. Recompute
         // cheap expressions only on paths that actually use them instead.
-        let pressure_sensitive = cx.decls.x86_64
+        let pressure_sensitive = (cx.decls.x86_64 || (cx.decls.aarch64 && !f.ptr_32))
             && cx.level == crate::OptLevel::O3
             && f.opt_size == OptSize::None
             && has_call
@@ -594,6 +594,40 @@ block2:
         }
         src.push_str(&format!("block{latch}:\n  one = iconst.i64 1\n  next = iadd i, one\n  jump block1(next)\nblock{exit}:\n  return i\n}}\n"));
         src
+    }
+
+    #[test]
+    fn aarch64_dispatch_pressure_respects_profile_and_call_thresholds() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        for (chain, calls, header, arm, hoist) in [
+            (7, true, 0, 0, true), // 31 blocks
+            (8, false, 0, 0, true),
+            (8, true, 0, 0, false),
+            (8, true, 101, 50, false),
+            (8, true, 101, 51, true),
+            (8, true, 100, 50, true),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&dispatch_loop(chain, calls)).unwrap();
+            m.decls.x86_64 = false;
+            m.decls.aarch64 = true;
+            let orig = m.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_block_counts.resize(f.blocks.len(), arm);
+            f.pgo_block_counts[f.layout[1].index()] = header;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let count = |op| f.block_insts(f.entry_block().unwrap()).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)).count();
+            assert_eq!(count(BinaryOp::Band), if hoist { 4 } else { 0 }, "{f}");
+            assert_eq!(count(BinaryOp::Imul), 4);
+            for n in [0, 1, 4, 17] {
+                let args = [Val::i64(0x50), Val::i64(-7), Val::i64(n)];
+                let before = run_outcome(&orig, id, &args, 10000);
+                assert!(before.result.is_ok(), "{:?}", before.result);
+                check_refines(&before, &run_outcome(&m, id, &args, 10000)).unwrap();
+            }
+        }
     }
 
     #[test]
