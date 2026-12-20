@@ -101,6 +101,8 @@ use crate::alias::{AliasInfo, Base, loc};
 use crate::unroll::strip_nonnull;
 use crate::util::*;
 
+mod conditional;
+
 /// Largest loop body (header + body instructions) considered.
 const MAX_BODY: usize = 96;
 /// Most runtime overlap checks per loop.
@@ -178,6 +180,7 @@ fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
     Target {
         x86_64,
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
+        conditional_stores: o3 && cx.decls.aarch64 && !f.ptr_32 && !x86_64,
         avx2,
         qword_minmax,
         zmm_qword_minmax: qword_minmax && o3 && experimental_qred_zmm(),
@@ -223,6 +226,8 @@ fn experimental_qred_zmm() -> bool {
 struct Target {
     /// Targeting AArch64 (wide popcount byte counts and complete three-stream byte split/merge).
     aarch64: bool,
+    /// Pack floating-point predicates before individually guarded stores.
+    conditional_stores: bool,
     /// Targeting x86-64 (SSE2..SSE4.2 baseline, optionally AVX2).
     x86_64: bool,
     /// Function enables AVX2 (native 256-bit `v256` integer/FP ops and per-lane variable shifts).
@@ -335,12 +340,12 @@ pub fn loop_vectorize(f: &mut Function) -> bool {
 /// loops it vectorized has a constant trip count ([`constant_trips`]).
 fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut cfg = Cfg::compute(f);
+    let mut changed = target.conditional_stores && conditional::run(f, &cfg);
+    if changed {
+        cfg = Cfg::compute(f);
+    }
     let mut cands = chain_loops(f, &cfg);
     cands.extend(self_loops(f));
-    if cands.is_empty() {
-        return (false, false);
-    }
-    let mut changed = false;
     let mut counted = false;
     for chain in cands {
         if let Some(mut plan) = plan(f, &cfg, &chain, target) {
