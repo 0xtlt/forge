@@ -23,6 +23,7 @@
 //!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
 
 pub mod addr_sink;
+pub mod late_sink;
 pub mod alias;
 pub mod argfacts;
 pub mod boolmask;
@@ -224,6 +225,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
     Pass { name: "tail_dup", run: taildup::run },
+    Pass { name: "late_sink", run: late_sink::run },
     Pass { name: "addr_sink", run: addr_sink::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
@@ -641,6 +643,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "merge_tails",
             "tail_dup",
             "addr_sink",
+            "late_sink",
             "layout",
             "compact",
         ],
@@ -734,6 +737,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "tail_dup",
             "bit_const_diamond",
             "addr_sink",
+            "late_sink",
             "layout",
             "compact",
         ],
