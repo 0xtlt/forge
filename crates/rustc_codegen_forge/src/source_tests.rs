@@ -240,6 +240,52 @@ fn target_has_std(target: &str) -> bool {
         .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libstd-")))
 }
 
+/// Inspect rustc's final command without requiring Zig, LLD or an Apple SDK.
+#[test]
+fn macho_executable_linker_flags() {
+    let Some(plugin) = plugin() else { return };
+    let Some(target) = ["aarch64-apple-darwin", "x86_64-apple-darwin"].into_iter().find(|t| target_has_std(t)) else { return };
+    let dir = scratch("macho-linker");
+    let src = dir.join("main.rs");
+    std::fs::write(&src, "fn main() {}").unwrap();
+    let drivers = ["gcc-15", "clang-21", "aarch64-apple-darwin-clang", "x86_64-apple-darwin-gcc-15"];
+    let other = ["zigcc-aarch64-apple-darwin-aeba.sh", "zig-cc", "cargo-zigbuild", "ld64.lld", "rust-lld"];
+    for linker in ["cc"].into_iter().chain(drivers).chain(other) {
+        std::os::unix::fs::symlink("/usr/bin/true", dir.join(linker)).unwrap();
+    }
+    let flags = |linker: &str, extra: &[&str], export: &str, keep: &str| {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--target", target, "--print", "link-args"])
+            .arg(format!("-Clinker={}", dir.join(linker).display()))
+            .args(extra)
+            .env("SDKROOT", &dir)
+            .env("FORGE_EXPORT_RUST_SYMBOLS", export)
+            .env("FORGE_KEEP_LOCAL_LABELS", keep)
+            .arg(&src).arg("-o").arg(dir.join("app"))
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let args = String::from_utf8_lossy(&out.stdout);
+        assert!(args.contains("-dead_strip"), "{args}");
+        (args.contains("-unexported_symbol"), args.contains("-non_global_symbols_strip_list"))
+    };
+    let native = cfg!(target_os = "macos");
+    assert_eq!(flags("cc", &[], "0", "0"), (native, native));
+    assert_eq!(flags("cc", &[], "1", "0"), (false, native));
+    assert_eq!(flags("cc", &[], "0", "1"), (native, false));
+    assert_eq!(flags("cc", &[], "1", "1"), (false, false));
+    for driver in drivers {
+        assert_eq!(flags(driver, &[], "0", "0"), (native, native), "{driver}");
+    }
+    for linker in other {
+        assert_eq!(flags(linker, &[], "0", "0"), (false, false), "{linker}");
+    }
+    assert_eq!(flags("clang-21", &["-Clink-arg=-fuse-ld=/opt/ld64.lld"], "0", "0"), (false, false));
+    assert_eq!(flags("cc", &["-Clink-arg=-fuse-ld=lld"], "0", "0"), (false, false));
+    assert_eq!(flags("cc", &["-Clinker-flavor=ld64.lld"], "0", "0"), (false, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn find_llvm_objdump() -> Option<PathBuf> {
     let sysroot = rustc().args(["--print", "sysroot"]).output().ok().filter(|o| o.status.success())?;
     let host = rustc().arg("-vV").output().ok().filter(|o| o.status.success())?;

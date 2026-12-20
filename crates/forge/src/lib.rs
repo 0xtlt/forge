@@ -140,6 +140,36 @@ impl From<CodegenError> for Error {
     }
 }
 
+/// Ignore a numeric version suffix, as rustc does when inferring the linker flavor.
+pub fn unversioned_linker_name(name: &str) -> &str {
+    name.rsplit_once('-')
+        .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(stem, _)| stem)
+}
+
+/// Zig itself, a `zig-cc` wrapper, or cargo-zigbuild's `zigcc-<target>-<hash>.sh`.
+pub fn is_zig_driver(name: &str) -> bool {
+    name.split(['-', '_', '.', ' ']).any(|part| matches!(part, "zig" | "zigcc" | "zigc++" | "zigbuild"))
+}
+
+/// Whether a Darwin link can use Apple's optional symbol-table flags. A Darwin
+/// linker flavor alone is insufficient: cargo-zigbuild's `zigcc-*.sh`
+/// looks like a C driver to rustc, and even clang can invoke another ld.
+/// Leave unknown wrappers and cross-host toolchains to their own defaults.
+pub fn uses_apple_ld<'a>(macos_host: bool, linker: &std::path::Path, mut args: impl Iterator<Item = &'a str>) -> bool {
+    let Some(name) = linker.file_name().and_then(|s| s.to_str()) else { return false };
+    let driver = unversioned_linker_name(name).rsplit('-').next();
+    macos_host
+        && !is_zig_driver(name)
+        && (matches!(name, "ld" | "ld64") || matches!(driver, Some("cc" | "c++" | "clang" | "clang++" | "gcc" | "g++")))
+        && !args.any(|arg| {
+            if let Some(ld) = arg.strip_prefix("-fuse-ld=").or_else(|| arg.strip_prefix("--ld-path=")) {
+                return !matches!(std::path::Path::new(ld).file_name().and_then(|s| s.to_str()), Some("ld" | "ld64"));
+            }
+            matches!(arg, "-fuse-ld" | "--ld-path") || arg.starts_with("-B")
+        })
+}
+
 /// Looks up the instruction-set backend for `triple`.
 pub fn lookup_isa(triple: &str) -> Result<Box<dyn TargetIsa>, Error> {
     lookup_isa_with_tls(triple, TlsOptions::default())
@@ -975,6 +1005,31 @@ fn compile_functions_with_layout_consuming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_ld_requires_a_native_driver_without_a_linker_override() {
+        let uses = |mac, exe: &str, args: &[&str]| uses_apple_ld(mac, std::path::Path::new(exe), args.iter().copied());
+        for exe in [
+            "cc", "/usr/bin/clang", "/Xcode/Toolchains/usr/bin/cc", "/usr/bin/ld", "ld64",
+            "gcc-15", "clang-21", "cc-15", "aarch64-apple-darwin-clang", "x86_64-apple-darwin-gcc-15",
+            "aarch64-apple-darwin-cc", "/opt/bin/clang++-21",
+        ] {
+            assert!(uses(true, exe, &["-Wl,-dead_strip"]), "{exe}");
+            assert!(!uses(false, exe, &[]), "{exe}");
+            assert!(!uses(true, exe, &["-fuse-ld=/opt/ld64.lld"]), "{exe}");
+        }
+        for exe in [
+            "zig", "zig-wrapper", "/tmp/zigcc-aarch64-apple-darwin-aeba.sh",
+            "zigcc-x86_64-apple-darwin-1bd8.sh", "zig-cc", "cargo-zigbuild", "cargo-zigbuild-cc",
+            "ld64.lld", "lld", "rust-lld", "custom-wrapper", "clang-wrapper",
+        ] {
+            assert!(!uses(true, exe, &[]), "{exe}");
+        }
+        for arg in ["-fuse-ld=lld", "-fuse-ld=/opt/ld64.lld", "--ld-path=/opt/ld64.lld", "-B/tools"] {
+            assert!(!uses(true, "clang", &[arg]), "{arg}");
+        }
+        assert!(uses(true, "clang", &["--ld-path=/usr/bin/ld"]));
+    }
 
     #[test]
     fn x86_elf_relocatable_switch_places_the_table_outside_the_function() {
