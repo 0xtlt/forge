@@ -102,6 +102,7 @@ use crate::unroll::strip_nonnull;
 use crate::util::*;
 
 mod conditional;
+mod narrow;
 
 /// Largest loop body (header + body instructions) considered.
 const MAX_BODY: usize = 96;
@@ -1024,6 +1025,8 @@ struct Plan {
     /// before its tests and after those of all earlier stages; the tests of
     /// stage 0 follow the trip count.
     guards: Vec<(SideGuard, u32)>,
+    /// If both parts can feed one full-width store, their shared computation.
+    narrow: Option<narrow::Pairs>,
     /// Present iff `group > 1`.
     grouped: Option<GroupPlan>,
     /// The exit of a bottom-tested loop and its edge's arguments.
@@ -3004,6 +3007,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             strided: StridedLoads::default(),
             triple: Some(triple),
             guards: Vec::new(),
+            narrow: None,
             grouped: None,
             exit: None,
             widen: vec![None; params_len],
@@ -3890,7 +3894,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             || (f.num_results(i) == 1 && kinds.get(&f.first_result(i)) == Some(&Kind::Vec)));
         body.sort_by_key(|&i| !matches!(f.inst(i), InstData::Load { .. }));
     }
-    let plan = Plan {
+    let mut plan = Plan {
         h,
         entries,
         params,
@@ -3916,6 +3920,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         strided,
         triple: None,
         guards,
+        narrow: None,
         grouped: None,
         exit,
         widen,
@@ -3924,6 +3929,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         aarch64: target.aarch64,
         dot_sad: target.dot_sad,
     };
+    if target.aarch64 && vf == 2 && uf == 2 && nstores == 1 && nred == 0 && n_ordered_fp_red == 0 {
+        plan.narrow = narrow::plan(f, &plan, &uses);
+    }
     // wasm32: only what the SIMD128 lowering supports.
     if f.ptr_32 && !wasm_plan_ok(f, &plan) {
         return None;
@@ -4484,6 +4492,7 @@ fn analyze_grouped(
         strided: StridedLoads::default(),
         triple: None,
         guards,
+        narrow: None,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
         widen,
@@ -6576,6 +6585,8 @@ fn vector_loop(
         for u in 0..uf {
             em.emit_body(f, u..u + 1);
         }
+    } else if let Some(pairs) = &plan.narrow {
+        pairs.emit(f, &mut em);
     } else {
         em.emit_body(f, 0..uf);
     }
@@ -13141,6 +13152,134 @@ block3:
         );
         verify_module(&optimized).unwrap_or_else(|e| panic!("{e}\n{optimized}"));
         (original, optimized, changed)
+    }
+
+    fn narrow_source() -> String {
+        let mut words = fold_values(48);
+        words[..4].copy_from_slice(&[0, u64::MAX, 1 << 31, 1]);
+        let data = fold_data(Type::I64, &words);
+        format!(r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64, i64, i32, i32) local {{
+block0(src: i64, dst: i64, n: i64, l: i32, flag: i32):
+  zero = iconst.i64 0
+  one = iconst.i32 1
+  q = band flag, one
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  two = iconst.i64 2
+  a = ishl i, three
+  b = ishl i, two
+  from = iadd src, a
+  to = iadd dst, b
+  x = load.i64 notrap aligned from
+  m = trunc.i32 x
+  shifted = ushr m, l
+  inv = bnot.i32 shifted
+  delta = band inv, q
+  count = iadd delta, l
+  bit = ishl one, count
+  result = bxor bit, m
+  store notrap aligned result, to
+  inc = iconst.i64 1
+  next = iadd i, inc
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64, i32, i32) export {{
+block0(off: i64, n: i64, l: i32, q: i32):
+  src = symbol_addr @mem
+  dst = iadd src, off
+  call @kernel(src, dst, n, l, q)
+  return
+}}
+"#)
+    }
+
+    #[test]
+    fn narrow_halves_preserve_wrapping_counts_and_overlap_guard() {
+        let (original, optimized, changed) = vectorize_kernel_flags(&narrow_source(), crate::OptLevel::O3, true, false);
+        assert!(changed);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        let count = |pred: fn(&InstData) -> bool| f.layout_insts().filter(|&(_, i)| pred(f.inst(i))).count();
+        assert_eq!(count(|d| matches!(d, InstData::Load { ty: Type::V128, .. })), 2);
+        assert_eq!(count(|d| matches!(d, InstData::Shuffle { idx, .. } if *idx == lane_shuffle([0, 2, 4, 6]))), 1);
+        assert_eq!(count(|d| matches!(d, InstData::VBinary { op: BinaryOp::Ushr | BinaryOp::Ishl, .. })), 0);
+        assert_eq!(count(|d| matches!(d, InstData::VSelect { .. })), 1);
+        assert_eq!(count(|d| matches!(d, InstData::Store { flags, .. } if !flags.contains(MemFlags::ALIGNED))), 1);
+        assert!(find_aliased_operand(f).is_none());
+
+        // The first two magnitudes test both values of the selected bit
+        // for every shift residue. -1 also wraps the 32-bit addition.
+        let mut cases = vec![];
+        for l in (0..32).chain([32, 63, i32::MIN, -1]) {
+            for q in [0, 1] {
+                for (offset, n) in [(224, 23), (8, 7)] {
+                    cases.push((vec![Val::i64(offset), Val::i64(n), Val::i32(l), Val::i32(q)], true));
+                }
+            }
+        }
+        check_kernel_refines(&original, &optimized, &cases);
+    }
+
+    #[test]
+    fn narrow_halves_require_a_single_bit_and_matching_invariant_counts() {
+        let src = narrow_source();
+        for variant in [
+            src.replace("band inv, q", "band inv, flag"),
+            src.replace("ushr m, l", "ushr m, q"),
+            src.replace("band inv, q", "band inv, m"),
+            src.replace("bxor bit, m", "bxor bit, shifted"),
+        ] {
+            let (original, optimized, changed) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, true, false);
+            assert!(changed);
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VBinary { op: BinaryOp::Ushr, .. })), "{f}");
+            check_kernel_refines(&original, &optimized, &[(vec![Val::i64(224), Val::i64(19), Val::i32(31), Val::i32(3)], true)]);
+        }
+    }
+
+    #[test]
+    fn narrow_halves_preserve_high_words_and_mask_lanes() {
+        let src = narrow_source().replace("result = bxor bit, m", r#"width = iconst.i64 32
+  upper = ushr x, width
+  high = trunc.i32 upper
+  pred = icmp ult high, m
+  result = select pred, high, m"#);
+        let (original, optimized, changed) = vectorize_kernel_flags(&src, crate::OptLevel::O2, true, false);
+        assert!(changed);
+        let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+        for lanes in [[0, 2, 4, 6], [1, 3, 5, 7]] {
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Shuffle { idx, .. }
+                if *idx == lane_shuffle(lanes))), "{f}");
+        }
+        check_kernel_refines(&original, &optimized, &[(vec![Val::i64(224), Val::i64(23), Val::i32(0), Val::i32(0)], true)]);
+    }
+
+    #[test]
+    fn narrow_halves_keep_unpaired_consumers_and_other_targets_unchanged() {
+        let src = narrow_source();
+        let simple = src.replace("result = bxor bit, m", "result = iadd m, one");
+        let wasm = simple.replace("i64", "i32").replace("load.i32", "load.i64");
+        for (variant, arm, x86) in [
+            (simple.replace("store notrap aligned", "store aligned"), true, false),
+            (simple.replace("next = iadd", "store notrap m, to+128\n  next = iadd"), true, false),
+            // Two shifts and their setup would only break even for this bare bit.
+            (src.replace("aligned result, to", "aligned bit, to"), true, false),
+            (simple, false, true),
+            (format!("ptr32\nwasm_simd\n{wasm}"), false, false),
+        ] {
+            let (_, optimized, changed) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, arm, x86);
+            assert!(changed, "{variant}");
+            let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Shuffle { idx, .. }
+                if *idx == lane_shuffle([0, 2, 4, 6]))), "{f}");
+        }
     }
 
     #[test]
