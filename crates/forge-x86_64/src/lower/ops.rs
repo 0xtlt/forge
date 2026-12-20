@@ -1412,7 +1412,7 @@ impl<'a> Lower<'a> {
             // scans the 32-bit register as it is.
             UnaryOp::Ctz | UnaryOp::Clz if (aty.bits() >= 32 || op == UnaryOp::Ctz) && self.nonzero_at(inst, arg) => {
                 let rn = self.reg(arg);
-                let op = if op == UnaryOp::Ctz { BitOp::CtzNonZero } else { BitOp::ClzNonZero };
+                let op = if op == UnaryOp::Ctz { self.ctz_op(true) } else { self.clz_op(true) };
                 let sz = if aty.bits() >= 32 { op_sz(aty) } else { Sz::L };
                 self.emit(MInst::Bit { op, sz, rd, rn });
             }
@@ -1484,6 +1484,14 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn clz_op(&self, nonzero: bool) -> BitOp {
+        if self.c.features.lzcnt { BitOp::Lzcnt } else if nonzero { BitOp::ClzNonZero } else { BitOp::Clz }
+    }
+
+    fn ctz_op(&self, nonzero: bool) -> BitOp {
+        if self.c.features.bmi1 { BitOp::Tzcnt } else if nonzero { BitOp::CtzNonZero } else { BitOp::Ctz }
+    }
+
     /// `rd = op(rn)` on registers; `rn` holds a value of type `aty` (upper
     /// bits undefined), `rd` receives one of type `ty`.
     pub(super) fn unary_rr(&mut self, op: UnaryOp, aty: Type, ty: Type, rd: Reg, rn: Reg) -> R<()> {
@@ -1504,23 +1512,23 @@ impl<'a> Lower<'a> {
             UnaryOp::Bnot => self.emit(MInst::Un { op: UnOp::Not, sz, rd, rn }),
             UnaryOp::Clz => {
                 if bits >= 32 {
-                    self.emit(MInst::Bit { op: BitOp::Clz, sz, rd, rn });
+                    self.emit(MInst::Bit { op: self.clz_op(false), sz, rd, rn });
                 } else {
                     let t = zext32(self);
                     let c = self.new_int();
-                    self.emit(MInst::Bit { op: BitOp::Clz, sz: Sz::L, rd: c, rn: t });
+                    self.emit(MInst::Bit { op: self.clz_op(false), sz: Sz::L, rd: c, rn: t });
                     self.emit(MInst::AluImm { op: AluOp::Sub, sz: Sz::L, flags: false, rd, rn: c, imm: 32 - bits as i32 });
                 }
             }
             UnaryOp::Ctz => {
                 if bits >= 32 {
-                    self.emit(MInst::Bit { op: BitOp::Ctz, sz, rd, rn });
+                    self.emit(MInst::Bit { op: self.ctz_op(false), sz, rd, rn });
                 } else {
                     // The bit above the operand stops the scan at `bits` for
                     // a zero input, so `bsf` never sees zero: no fix-up.
                     let t = self.new_int();
                     self.emit(MInst::AluImm { op: AluOp::Or, sz: Sz::L, flags: false, rd: t, rn, imm: 1 << bits });
-                    self.emit(MInst::Bit { op: BitOp::CtzNonZero, sz: Sz::L, rd, rn: t });
+                    self.emit(MInst::Bit { op: self.ctz_op(true), sz: Sz::L, rd, rn: t });
                 }
             }
             UnaryOp::Popcnt => {
@@ -1746,6 +1754,11 @@ impl<'a> Lower<'a> {
         }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
+                if op == BinaryOp::Band && matches!(bits, 32 | 64) && (self.c.features.bmi1 || self.c.features.bmi2)
+                    && self.lower_bmi_and(inst, a, b, sz, rd)
+                {
+                    return Ok(());
+                }
                 if op == BinaryOp::Isub && bits >= 32 && self.bit_length(inst, a, b, rd).is_some() {
                     return Ok(());
                 }
@@ -2453,6 +2466,98 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// Fold scalar bit-mask idioms only when their intermediate values are
+    /// local single-use pure instructions. BZHI saturates rather than wraps
+    /// its count, so retain the IR's modulo-width shift semantics explicitly.
+    fn lower_bmi_and(&mut self, inst: Inst, a: Value, b: Value, sz: Sz, rd: Reg) -> bool {
+        let f = self.f;
+        for (x, y) in [(a, b), (b, a)] {
+            let Some(d) = self.fusable(y, inst) else { continue };
+            let data = *f.inst(d);
+            if self.c.features.bmi1 {
+                match data {
+                    InstData::Unary { op: UnaryOp::Ineg, arg, .. } if f.resolve(arg) == f.resolve(x) => {
+                        self.fuse(d);
+                        // Both references to x become the one machine operand.
+                        self.consume(x);
+                        let rn = self.reg(x);
+                        self.emit(MInst::Bit { op: BitOp::Blsi, sz, rd, rn });
+                        return true;
+                    }
+                    InstData::Binary { op: BinaryOp::Isub, args: [arg, k] }
+                        if f.resolve(arg) == f.resolve(x) && self.iconst(k) == Some(1) =>
+                    {
+                        self.fuse(d);
+                        self.consume(k);
+                        self.consume(x);
+                        let rn = self.reg(x);
+                        self.emit(MInst::Bit { op: BitOp::Blsr, sz, rd, rn });
+                        return true;
+                    }
+                    InstData::Binary { op: BinaryOp::Iadd, args: [arg, k] }
+                        if f.resolve(arg) == f.resolve(x) && self.iconst(k) == Some(self.ty(x).mask()) =>
+                    {
+                        self.fuse(d);
+                        self.consume(k);
+                        self.consume(x);
+                        let rn = self.reg(x);
+                        self.emit(MInst::Bit { op: BitOp::Blsr, sz, rd, rn });
+                        return true;
+                    }
+                    InstData::Unary { op: UnaryOp::Bnot, arg, .. } if self.iconst(x).is_none() => {
+                        self.fuse(d);
+                        let rn = self.reg(arg);
+                        let rm = self.reg(x);
+                        self.emit(MInst::Bmi { op: BmiOp::Andn, sz, rd, rn, rm });
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if self.c.features.bmi2
+                && let InstData::Binary { op: op @ (BinaryOp::Isub | BinaryOp::Iadd), args: [shift, k] } = data
+                && self.iconst(k) == Some(if op == BinaryOp::Isub { 1 } else { self.ty(y).mask() })
+                && let Some(ds) = self.fusable(shift, d)
+                && let InstData::Binary { op: BinaryOp::Ishl, args: [one, count] } = *f.inst(ds)
+                && self.iconst(one) == Some(1)
+                && self.iconst(count).is_none()
+            {
+                self.fuse(d);
+                self.fuse(ds);
+                self.consume(k);
+                self.consume(one);
+                let rn = self.reg(x);
+                let width = sz.bits();
+                let rm = if self.bmi_count_in_range(count, width) {
+                    self.reg(count)
+                } else {
+                    let count = self.shift_count(count, ds, width);
+                    let r = self.reg(count);
+                    let t = self.new_int();
+                    self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: t, rn: r, imm: width as i32 - 1 });
+                    t
+                };
+                self.emit(MInst::Bmi { op: BmiOp::Bzhi, sz, rd, rn, rm });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// BZHI uses the low byte of its count, not the low log2(width) bits.
+    /// Only a proven in-range value may bypass the explicit width mask.
+    fn bmi_count_in_range(&self, mut count: Value, width: u32) -> bool {
+        loop {
+            match self.f.value_inst_data(self.f.resolve(count)).copied() {
+                Some(InstData::Unary { op: UnaryOp::Uext | UnaryOp::NonNull, arg, .. }) => count = arg,
+                Some(InstData::Binary { op: BinaryOp::Band, args: [a, b] }) => {
+                    return self.iconst(a).or_else(|| self.iconst(b)).is_some_and(|mask| mask < u64::from(width));
+                }
+                _ => return false,
+            }
+        }
+    }
+
     /// `rd = rn op k` for a shift/rotate by the constant `k < bits`.
     fn shift_imm(&mut self, op: BinaryOp, ty: Type, rd: Reg, rn: Reg, k: u8) {
         let bits = ty.bits();
@@ -2553,8 +2658,18 @@ impl<'a> Lower<'a> {
                     rm
                 };
                 let x = if matches!(op, BinaryOp::Ushr | BinaryOp::Sshr) { ext(self, rn, signed) } else { rn };
-                self.emit(MInst::Mov { rd: rr(RCX), rm: cnt });
-                self.emit(MInst::Shift { op: sop, sz: if rot { nsz } else { sz }, rd, rn: x });
+                if self.c.features.bmi2 && !rot {
+                    let op = match sop {
+                        ShOp::Shl => BmiOp::Shlx,
+                        ShOp::Shr => BmiOp::Shrx,
+                        ShOp::Sar => BmiOp::Sarx,
+                        _ => unreachable!(),
+                    };
+                    self.emit(MInst::Bmi { op, sz, rd, rn: x, rm: cnt });
+                } else {
+                    self.emit(MInst::Mov { rd: rr(RCX), rm: cnt });
+                    self.emit(MInst::Shift { op: sop, sz: if rot { nsz } else { sz }, rd, rn: x });
+                }
             }
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
                 let cc = match op {
@@ -5596,6 +5711,40 @@ block1(v6: i64, v7: i64):
         let mut c = super::super::LowerCtx::default();
         Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
         c
+    }
+
+    #[test]
+    fn scalar_bmi_ordinary_ir_and_feature_isolation() {
+        for ty in ["i32", "i64"] {
+            for (instr, bmi, bit, feature) in [
+                ("r = ishl x, y", Some(BmiOp::Shlx), None, "bmi2"),
+                ("r = ushr x, y", Some(BmiOp::Shrx), None, "bmi2"),
+                ("r = sshr x, y", Some(BmiOp::Sarx), None, "bmi2"),
+                ("t = bnot.T x\n  r = band t, y", Some(BmiOp::Andn), None, "bmi1"),
+                ("t = ineg.T x\n  r = band x, t", None, Some(BitOp::Blsi), "bmi1"),
+                ("t = isub x, one\n  r = band t, x", None, Some(BitOp::Blsr), "bmi1"),
+                ("t = ishl one, y\n  m = isub t, one\n  r = band x, m", Some(BmiOp::Bzhi), None, "bmi2"),
+                ("r = clz.T x", None, Some(BitOp::Lzcnt), "lzcnt"),
+                ("r = ctz.T x", None, Some(BitOp::Tzcnt), "bmi1"),
+            ] {
+                for flags in ["", "avx2", "bmi1", "bmi2", "lzcnt", "bmi1,bmi2,lzcnt"] {
+                    let instr = instr.replace(".T", &format!(".{ty}"));
+                    let ir = format!("func @test({ty}, {ty}) -> {ty} export {{\nblock0(x: {ty}, y: {ty}):\n  one = iconst.{ty} 1\n  {instr}\n  return r\n}}");
+                    let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+                    forge_ir::verify::verify_module(&m).unwrap();
+                    let (_, f) = m.defined_funcs().next().unwrap();
+                    let mut c = super::super::LowerCtx::default();
+                    c.set_features(crate::X86Features::from_names(flags.split(',')), false, false);
+                    Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+                    let got = c.insts.iter().any(|i| match i {
+                        MInst::Bmi { op, .. } => Some(*op) == bmi,
+                        MInst::Bit { op, .. } => Some(*op) == bit,
+                        _ => false,
+                    });
+                    assert_eq!(got, flags.split(',').any(|f| f == feature), "{ir}: {:?}", c.insts);
+                }
+            }
+        }
     }
 
     #[test]

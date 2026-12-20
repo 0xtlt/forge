@@ -195,11 +195,21 @@ pub enum BitOp {
     /// Index of the highest set bit of a nonzero input.
     Bsr,
     Popcnt,
+    Lzcnt,
+    Tzcnt,
+    Blsi,
+    Blsr,
 }
 
 /// BMI1 / BMI2 three-operand VEX GPR instructions.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BmiOp {
+    /// Non-destructive shifts; the count is in rm and flags are preserved.
+    Shlx,
+    Shrx,
+    Sarx,
+    /// rd = !rn & rm.
+    Andn,
     /// `bextr rd, rn, rm` (`RMV`: `rn` = src, `rm` = control; modifies flags).
     Bextr,
     /// `bzhi rd, rn, rm` (`RMV`: `rn` = src, `rm` = index; modifies flags).
@@ -1483,7 +1493,7 @@ impl MInst {
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
-                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext, .. }
+                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext | BmiOp::Shlx | BmiOp::Shrx | BmiOp::Sarx, .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
         )
