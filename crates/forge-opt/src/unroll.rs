@@ -902,6 +902,20 @@ fn analyze(
         if step == 0 {
             return None;
         }
+        // The short byte scan of an already bounded 32-byte chunk is a
+        // particularly cheap unroll: all 32 copies retain the early-exit
+        // branch, but eliminate the pointer/count updates and bound tests.
+        // Keep the ordinary code-growth budget and do not extend arbitrary
+        // nested, writing, calling or non-byte loops beyond the normal cap.
+        // No read is moved ahead of a potentially failing earlier test.
+        let max_trips = if decls.x86_64 && max_trips == 16 && step == 1
+            && nk.wrapping_sub(x) == 32 && early_exit
+            && byte_scan_chunk(f, l, size)
+        {
+            32
+        } else {
+            max_trips
+        };
         // (Offsets add up modulo 2^64; a narrower IV compares modulo its
         // own width, which divides it.)
         let width = ty.mask() as i64;
@@ -920,6 +934,36 @@ fn analyze(
         }
     }
     finish(iv, trips, guarded, None)
+}
+
+/// Tiny, two-block read-only byte classifiers. Exactly two byte loads,
+/// one of which is a boolean table lookup; no calls, writes, extra
+/// branches, or potentially trapping arithmetic are admitted.
+fn byte_scan_chunk(f: &Function, l: &Loop, size: usize) -> bool {
+    if l.blocks.len() != 2 || size > 12 {
+        return false;
+    }
+    let mut loads = 0;
+    let mut bool_loads = 0;
+    for &b in &l.blocks {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Load { ty: Type::I8, flags, .. }
+                    if !flags.contains(MemFlags::VOLATILE) =>
+                {
+                    loads += 1;
+                    bool_loads += usize::from(flags.contains(MemFlags::BOOL));
+                }
+                InstData::Brif { .. } | InstData::Jump { .. }
+                | InstData::Iconst { .. } | InstData::SymbolAddr { .. }
+                | InstData::Icmp { .. }
+                | InstData::Unary { op: UnaryOp::Uext | UnaryOp::NonNull, .. }
+                | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => {}
+                _ => return false,
+            }
+        }
+    }
+    loads == 2 && bool_loads == 1
 }
 
 /// The value of `v` if it is an integer constant, or arithmetic on constants
@@ -1861,6 +1905,78 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn x86_bounded_byte_classifier_unrolls_thirty_two_preserving_early_exit() {
+        let table: String = (0..256).map(|x| if x == 97 { "\\01" } else { "\\00" }).collect();
+        let inputs: String = (0..=32).flat_map(|stop| (0..32).map(move |i| if i == stop { "\\00" } else { "a" })).collect();
+        let src = format!(r#"
+data @table local rodata align 1 = "{table}"
+data @inputs local rodata align 1 = "{inputs}"
+func @scan(i64) -> i64 local noinline {{
+block0(p: i64):
+  n = iconst.i64 32
+  z = iconst.i64 0
+  end = iadd p, n
+  tab = symbol_addr @table
+  jump block1(p, z)
+block1(q: i64, count: i64):
+  done = icmp eq q, end
+  brif done, block3(count), block2
+block2:
+  b = load.i8 notrap q
+  ix = uext.i64 b
+  addr = iadd tab, ix
+  ok = load.i8 notrap bool addr
+  one = iconst.i64 1
+  next = iadd q, one
+  c = iadd count, one
+  brif ok, block1(next, c), block3(count)
+block3(r: i64):
+  return r
+}}
+func @driver(i64) -> i64 export {{
+block0(i: i64):
+  base = symbol_addr @inputs
+  k = iconst.i64 32
+  off = imul i, k
+  p = iadd base, off
+  r = call @scan(p)
+  return r
+}}
+"#);
+        for (x86, level, bound, volatile, expected) in [
+            (true, OptLevel::O3, 32, false, true),
+            (true, OptLevel::O2, 32, false, false),
+            (false, OptLevel::O3, 32, false, false),
+            (true, OptLevel::O3, 33, false, false),
+            (true, OptLevel::O3, 32, true, false),
+        ] {
+            let mut src = src.replace("n = iconst.i64 32", &format!("n = iconst.i64 {bound}"));
+            if volatile {
+                src = src.replace("load.i8 notrap q", "load.i8 notrap volatile q");
+            }
+            let mut m = parse_module(&src).unwrap();
+            m.decls.x86_64 = x86;
+            verify_module(&m).unwrap();
+            let orig = m.clone();
+            let id = m.decls.func_by_name("scan").unwrap();
+            let driver = m.decls.func_by_name("driver").unwrap();
+            let cx = PassCtx { decls: &m.decls, level, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["unroll", "cfg_simplify", "instcombine", "dce"], f, &cx);
+            assert_eq!(!may_have_loops(f), expected);
+            verify_module(&m).unwrap();
+            if expected {
+                for stop in 0..=32 {
+                    let args = [Val::i64(stop)];
+                    let before = run_outcome(&orig, driver, &args, 2048);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&m, driver, &args, 2048)).unwrap();
+                }
+            }
+        }
+    }
 
     const STACK_ITER: &str = r#"
 func @walk(i64) -> i64 export {
