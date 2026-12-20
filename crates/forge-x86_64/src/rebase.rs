@@ -53,6 +53,11 @@ fn access(d: &InstData) -> Option<(Value, i32)> {
 /// `func` with the accesses through such `t` rebased on `p`, or `None`
 /// when there is none.
 pub(crate) fn rebase(func: &Function) -> Option<Function> {
+    let offsets = rebase_offsets(func);
+    rebase_absolute(offsets.as_ref().unwrap_or(func)).or(offsets)
+}
+
+fn rebase_offsets(func: &Function) -> Option<Function> {
     let f = func;
     // Cheap test first: an access whose address is `t` or `t + x`.
     let through = |a: Value| -> Option<Value> {
@@ -170,6 +175,111 @@ pub(crate) fn rebase(func: &Function) -> Option<Function> {
     Some(g)
 }
 
+/// An address computed from a dynamic index and a constant too large for a
+/// signed displacement. These constants otherwise need separate movabs
+/// instructions even if they differ by only a field offset.
+fn absolute_base(f: &Function, a: Value) -> Option<(Value, i64)> {
+    if f.value_type(a) != Type::I64 {
+        return None;
+    }
+    let &InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = f.value_inst_data(a)? else {
+        return None;
+    };
+    let k = |v: Value| match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::Iconst { imm, .. }) => Some(imm),
+        _ => None,
+    };
+    let (base, c) = match (k(x), k(y)) {
+        (Some(c), None) => (x, c),
+        (None, Some(c)) => (y, c),
+        _ => return None,
+    };
+    // Keep both the original base and the representative as actual full-width
+    // constants. A signed i32 could have been folded without a register.
+    if i32::try_from(c).is_ok() || (c as u64) <= u64::from(u32::MAX) {
+        return None;
+    }
+    Some((f.resolve(base), c))
+}
+
+/// Share a nearby absolute base between address-only adds in one block, e.g.
+/// `(i << 3) + 0x1000000008` and `(j << 3) + 0x1000000010`.
+/// Reuse the first base's existing SSA definition and put the difference into
+/// each load/store's displacement. No constants or addresses change meaning,
+/// and no extra base register is introduced. Bound the reuse window and
+/// exclude cross-block accesses and calls to avoid lengthening live ranges
+/// across control flow or call-clobbered registers.
+fn rebase_absolute(f: &Function) -> Option<Function> {
+    if !f.layout_insts().any(|(_, i)| access(f.inst(i)).is_some_and(|(a, _)| absolute_base(f, f.resolve(a)).is_some())) {
+        return None;
+    }
+    let uses = f.use_counts();
+    let mut accesses: rustc_hash::FxHashMap<Value, Vec<(usize, Inst, i32)>> = Default::default();
+    let mut region = 0;
+    let mut previous = None;
+    for (b, i) in f.layout_insts() {
+        if previous != Some(b) || f.inst(i).is_call() {
+            region += 1;
+            previous = Some(b);
+        }
+        let Some((a, o)) = access(f.inst(i)) else { continue };
+        let a = f.resolve(a);
+        if absolute_base(f, a).is_none()
+            || matches!(*f.inst(i), InstData::Store { value, .. } if f.resolve(value) == a)
+        {
+            continue;
+        }
+        accesses.entry(a).or_default().push((region, i, o));
+    }
+
+    // One representative per 4 KiB region, per basic block. The page is
+    // only a profitability heuristic; we still check each signed addition.
+    let mut representatives: rustc_hash::FxHashMap<u64, (Value, i64, usize)> = Default::default();
+    let mut last_block = None;
+    let mut region = 0;
+    let mut plans = Vec::new();
+    for (pos, (b, i)) in f.layout_insts().enumerate() {
+        if last_block != Some(b) || f.inst(i).is_call() {
+            representatives.clear();
+            region += 1;
+            last_block = Some(b);
+        }
+        let InstData::Binary { op: BinaryOp::Iadd, .. } = *f.inst(i) else { continue };
+        let a = f.first_result(i);
+        let Some((base, c)) = absolute_base(f, a) else { continue };
+        let Some(readers) = accesses.get(&a) else { continue };
+        if readers.len() != uses[a.index()] as usize || readers.iter().any(|&(r, _, _)| r != region) {
+            continue;
+        }
+        let key = (c as u64) >> 12;
+        let representative = representatives.get(&key).copied();
+        if let Some((r, rc, at)) = representative
+            && pos - at <= 64
+            && r != base
+            && let Some(delta) = c.checked_sub(rc).and_then(|d| i32::try_from(d).ok())
+            && readers.iter().all(|&(_, _, o)| o.checked_add(delta).is_some())
+        {
+            plans.push((i, base, r, a, delta));
+        } else {
+            representatives.insert(key, (base, c, pos));
+        }
+    }
+    if plans.is_empty() {
+        return None;
+    }
+    let mut g = f.clone();
+    for (i, base, representative, a, delta) in plans {
+        g.map_args(i, |v| if f.resolve(v) == base { representative } else { v });
+        for &(_, user, _) in &accesses[&a] {
+            match &mut g.insts[user.index()] {
+                InstData::Load { offset, .. } | InstData::Store { offset, .. } => *offset += delta,
+                _ => unreachable!(),
+            }
+        }
+    }
+    Some(g)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +304,7 @@ block0(v0: i64, v1: i64):
         let m = forge_ir::parse::parse_module(src).unwrap();
         let (_, f) = m.defined_funcs().next().unwrap();
         let g = rebase(f)?;
+        forge_ir::verify::verify_function(&g, Some(&m.decls)).unwrap();
         Some(forge_ir::print::function_to_string(&g, Some(&m.decls)))
     }
 
@@ -216,4 +327,80 @@ block0(v0: i64, v1: i64):
         let returned = TABLES.replace("  v10 = iadd v8, v9\n", "  v11 = iadd v8, v9\n  v10 = iadd v11, v5\n");
         assert_eq!(rebased(&returned), None);
     }
+    const ABSOLUTE: &str = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 70373039144960
+  v3 = iadd v0, v2
+  v4 = load.i64 v3
+  v5 = iconst.i64 70373039144968
+  v6 = iadd v5, v1
+  v7 = load.i64 v6+16
+  store v4, v6+8
+  v8 = iadd v4, v7
+  return v8
+}
+"#;
+
+    #[test]
+    fn adjacent_absolute_bases_share_existing_constant() {
+        let t = rebased(ABSOLUTE).expect("rebased");
+        assert!(t.contains("v6 = iadd v2, v1"), "{t}");
+        assert!(t.contains("v7 = load.i64 v6+24"), "{t}");
+        assert!(t.contains("store v4, v6+16"), "{t}");
+    }
+
+    #[test]
+    fn adjacent_absolute_bases_lower_to_one_shared_movabs() {
+        use crate::inst::{AMode, MInst, Sz};
+        use crate::lower::{Lower, LowerCtx};
+        let src = ABSOLUTE.replace("  v3 = iadd v0, v2", "  sh = iconst.i64 3\n  scaled = ishl v0, sh\n  v3 = iadd scaled, v2");
+        let m = forge_ir::parse::parse_module(&src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let g = rebase(f).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f: &g, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::MovImm { sz: Sz::Q, value, .. } if *value > u32::MAX as u64)).count(), 1, "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { shift: 3, disp: 0, .. }, .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { disp: 24, .. }, .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Store { mem: AMode::Index { disp: 16, .. }, .. })), "{:?}", c.insts);
+    }
+
+    #[test]
+    fn absolute_base_with_non_address_use_is_unchanged() {
+        let s = ABSOLUTE.replace("  return v8", "  v9 = iadd v8, v6\n  return v9");
+        assert_eq!(rebased(&s), None);
+    }
+
+    #[test]
+    fn absolute_displacement_overflow_is_unchanged() {
+        let s = ABSOLUTE.replace("load.i64 v6+16", "load.i64 v6+2147483647");
+        assert_eq!(rebased(&s), None);
+    }
+
+    #[test]
+    fn adjacent_absolute_bases_share_negative_constants() {
+        let src = ABSOLUTE.replace("70373039144960", "-70373039144960")
+            .replace("70373039144968", "-70373039144952");
+        let t = rebased(&src).expect("rebased");
+        assert!(t.contains("v7 = load.i64 v6+24"), "{t}");
+    }
+
+    #[test]
+    fn absolute_bases_do_not_extend_register_liveness_across_calls_or_blocks() {
+        let call = format!("decl @barrier() import\n{}", ABSOLUTE.replace("  v5 = iconst", "  call @barrier()\n  v5 = iconst"));
+        assert_eq!(rebased(&call), None);
+        let jump = ABSOLUTE.replace("  v5 = iconst", "  jump block1\nblock1:\n  v5 = iconst");
+        assert_eq!(rebased(&jump), None);
+        let across = format!("decl @barrier() import\n{}", ABSOLUTE.replace("  v7 = load", "  call @barrier()\n  v7 = load"));
+        assert_eq!(rebased(&across), None);
+    }
+
+    #[test]
+    fn absolute_bases_in_different_pages_are_unchanged() {
+        let s = ABSOLUTE.replace("70373039144968", "70373039149056");
+        assert_eq!(rebased(&s), None);
+    }
+
 }
