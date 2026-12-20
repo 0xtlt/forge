@@ -37,8 +37,8 @@ jobs:
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
           head=$(gh api "$repo/commits/main" --jq .sha)
-          # Include drafts when reserving names, but only published prereleases
-          # count as successful builds. A SHA suffix does not sort by time.
+          # Reserve visible release names and Git tags. This read-only token
+          # cannot list drafts. Only published prereleases count as builds.
           releases=$(gh api --paginate "$repo/releases?per_page=100" \
             --jq '.[] | {tag_name, draft, prerelease, published_at, id}')
           latest=$(jq -sr '

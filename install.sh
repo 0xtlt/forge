@@ -132,39 +132,51 @@ USAGE
             esac
             ;;
         nightly|NIGHTLY)
-            need python3
-            # Only channel discovery needs JSON. A pinned tag skips this lookup.
-            TAG=$(python3 -I - "$FORGE_REPO" <<'PYTHON'
-import json
-import re
-import subprocess
-import sys
-
-repo = sys.argv[1]
-curl = ["curl", "-q", "--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3",
-        "--connect-timeout", "15", "--max-time", "300"]
-nightly = re.compile(r"nightly(-[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(-[A-Za-z0-9][A-Za-z0-9._+-]*)?)?")
-best = None
-page = 1
-while True:
-    url = f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"
-    releases = json.loads(subprocess.check_output(curl + [url]))
-    for release in releases:
-        tag = release["tag_name"]
-        if release["draft"] or not release["prerelease"] or not nightly.fullmatch(tag):
-            continue
-        # Compare dates, then publication times, never SHA prefixes.
-        key = (tag[:18], release["published_at"], release["id"], tag)
-        if best is None or key > best:
-            best = key
-    if len(releases) < 100:
-        break
-    page += 1
-if best is None:
-    sys.exit(f"{repo} has no nightly pre-release yet")
-print(best[-1])
-PYTHON
-            ) || die "could not resolve the latest nightly for $FORGE_REPO"
+            page=1
+            found=""
+            while :; do
+                json=$(fetch "https://api.github.com/repos/$FORGE_REPO/releases?per_page=100&page=$page") \
+                    || die "could not list releases for $FORGE_REPO. If GitHub rate-limited the request, pin a build with --version nightly-YYYY-MM-DD"
+                # Ignore escaped quotes, then split only outside strings so a
+                # release body cannot introduce fields or object boundaries.
+                rows=$(printf '%s\n' "$json" | tr -d '\r' | LC_ALL=C awk -F '"' '
+                    {
+                        gsub(/\\./, "?")
+                        for (i = 1; i <= NF; i++) {
+                            part = $i
+                            if (i % 2) gsub(/[,{}]/, "\n&\n", part)
+                            printf "%s%s", part, (i == NF ? ORS : FS)
+                        }
+                    }' | LC_ALL=C awk '
+                    function val(s) { sub(/^[^:]*:[ \t]*"?/, "", s); sub(/"?[ \t]*$/, "", s); return s }
+                    $0 == "{" {
+                        if (++depth == 1) {
+                            count++
+                            tag = draft = pre = published = ""
+                            id = 0
+                        }
+                        next
+                    }
+                    $0 == "}" {
+                        if (--depth == 0 && draft == "false" && pre == "true" &&
+                            tag ~ /^nightly(-[0-9][0-9][0-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(-[A-Za-z0-9][A-Za-z0-9._+-]*)?)?$/)
+                            print substr(tag, 1, 18), published, id, tag
+                        next
+                    }
+                    depth != 1 { next }
+                    /^[ \t]*"tag_name"[ \t]*:/ { tag = val($0) }
+                    /^[ \t]*"draft"[ \t]*:/ { draft = val($0) }
+                    /^[ \t]*"prerelease"[ \t]*:/ { pre = val($0) }
+                    /^[ \t]*"published_at"[ \t]*:/ { published = val($0) }
+                    /^[ \t]*"id"[ \t]*:/ { id = val($0) }
+                    END { print "count", count + 0 }')
+                found="$found
+$rows"
+                case "$rows" in *"count 100") page=$((page + 1)) ;; *) break ;; esac
+            done
+            # Rank by date, publication time and numeric release ID, like self-update.
+            TAG=$(printf '%s\n' "$found" | grep '^nightly' | LC_ALL=C sort -t ' ' -k1,1 -k2,2 -k3,3n | tail -n 1 | cut -d' ' -f4)
+            [ -n "$TAG" ] || die "$FORGE_REPO has no nightly pre-release yet"
             ;;
         [0-9]*) TAG=v$VERSION ;;
         *) TAG=$VERSION ;;

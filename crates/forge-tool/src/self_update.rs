@@ -544,7 +544,10 @@ fn nightly_date(tag: &str) -> Option<&str> {
 fn latest_nightly(repo: &str, fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {
     let mut best = None;
     for page in 1.. {
-        let data = fetch(&format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"))?;
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100&page={page}");
+        let data = fetch(&url).map_err(|e| {
+            format!("{e}. If GitHub rate-limited the request, pin a build with --version nightly-YYYY-MM-DD")
+        })?;
         let releases: Vec<serde_json::Value> = serde_json::from_slice(&data).map_err(|e| format!("invalid release list for {repo}: {e}"))?;
         for release in &releases {
             if release["draft"] != false || release["prerelease"] != true {
@@ -1291,7 +1294,8 @@ mod tests {
         releases.as_array_mut().unwrap().push(serde_json::json!({"tag_name":"nightly-2026-12-09","draft":false,"prerelease":true}));
         assert_eq!(resolve(&releases).unwrap(), "nightly-2026-12-09");
         assert!(latest_nightly("o/r", &|_| Ok(b"invalid".to_vec())).is_err());
-        assert_eq!(latest_nightly("o/r", &|_| Err("rate limited".into())), Err("rate limited".into()));
+        let err = latest_nightly("o/r", &|_| Err("rate limited".into())).unwrap_err();
+        assert!(err.contains("rate limited") && err.contains("--version nightly-YYYY-MM-DD"), "{err}");
     }
 
     #[test]

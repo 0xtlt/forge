@@ -96,7 +96,9 @@ function Install-Forge {
             do {
                 $url = "https://api.github.com/repos/$repo/releases?per_page=100&page=$page"
                 $json = & $curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 $url
-                if ($LASTEXITCODE -ne 0) { Fail "could not list releases for $repo" }
+                if ($LASTEXITCODE -ne 0) {
+                    Fail "could not list releases for $repo. If GitHub rate-limited the request, pin a build with -Version nightly-YYYY-MM-DD"
+                }
                 $releases = @($json | ConvertFrom-Json | ForEach-Object { $_ })
                 # Same-day builds sort by publication time, not SHA prefix.
                 $best = @($best) + $releases | Where-Object {
