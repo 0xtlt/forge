@@ -318,6 +318,79 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Use the flags of an in-place increment/decrement when the updated
+    /// word is used only by the store and its zero-tested branch.
+    pub(super) fn lower_store_zero_branch(&mut self, cond: Value, branch: Inst) -> Option<Cc> {
+        let f = self.f;
+        let cmp = self.fusable(cond, branch).and_then(|i| {
+            if let InstData::Icmp { cc: test @ (IntCC::Eq | IntCC::Ne), args: [mut value, mut zero] } = *f.inst(i) {
+                if self.iconst(value) == Some(0) {
+                    std::mem::swap(&mut value, &mut zero);
+                }
+                if self.iconst(zero) == Some(0) {
+                    return Some((i, test, value, zero));
+                }
+            }
+            None
+        });
+        let (test, value) = cmp.map_or((IntCC::Ne, cond), |(_, test, value, _)| (test, value));
+        let value = f.resolve(value);
+        let ty = self.ty(value);
+        if !matches!(ty, Type::I32 | Type::I64) || self.c.uses[value.index()] != 2 {
+            return None;
+        }
+        let insts = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+        let &[.., penultimate, last] = insts else { return None };
+        let (pos, store) = if cmp.is_some_and(|(cmp, ..)| last == cmp) {
+            (insts.len() - 2, penultimate)
+        } else {
+            (insts.len() - 1, last)
+        };
+        let InstData::Store { flags, value: stored, addr, offset } = *f.inst(store) else { return None };
+        if flags.contains(MemFlags::VOLATILE) || f.resolve(stored) != value {
+            return None;
+        }
+        let update = f.value_inst(value)?;
+        if self.c.inst_block[update.index()] != self.cur_block
+            || self.c.fused[update.index()]
+            || self.c.hoist_to[update.index()] != NONE
+        {
+            return None;
+        }
+        let InstData::Binary { op, args: [mut lhs, mut rhs] } = *f.inst(update) else { return None };
+        if op == BinaryOp::Iadd && self.iconst(lhs).is_some() {
+            std::mem::swap(&mut lhs, &mut rhs);
+        }
+        let op = match (op, self.iconst(rhs)) {
+            (BinaryOp::Iadd, Some(1)) => AluOp::Add,
+            (BinaryOp::Isub, Some(1)) => AluOp::Sub,
+            (BinaryOp::Iadd, Some(n)) if n == ty.mask() => AluOp::Sub,
+            _ => return None,
+        };
+        let load = self.fusable(lhs, update)?;
+        if insts[..pos].iter().rfind(|&&i| !f.inst(i).is_pure()).copied() != Some(load) {
+            return None;
+        }
+        let InstData::Load { flags: load_flags, ty: from_ty, addr: from, offset: from_offset } = *f.inst(load) else {
+            return None;
+        };
+        if load_flags.contains(MemFlags::VOLATILE) || from_ty != ty || from_offset != offset || f.resolve(from) != f.resolve(addr) {
+            return None;
+        }
+        if let Some((cmp, _, _, zero)) = cmp {
+            self.fuse(cmp);
+            self.consume(zero);
+        }
+        self.fuse(store);
+        self.fuse(update);
+        self.fuse(load);
+        self.consume(rhs);
+        self.consume(from);
+        let mem = self.amode(addr, i64::from(offset), store);
+        self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm: 1, locked: false });
+        Some(if test == IntCC::Eq { Cc::E } else { Cc::Ne })
+    }
+
     fn store_update(&mut self, store: Inst, value: Value, addr: Value, offset: i32) -> bool {
         let f = self.f;
         let ty = self.ty(value);
@@ -4656,6 +4729,49 @@ mod tests {
     use super::*;
 
     /// `vpblendd` on dwords: bit `i` of `imm` takes dword `i` of `b`.
+    #[test]
+    fn branches_on_flags_from_unlocked_memory_increment_and_decrement() {
+        for (load_flag, store_flag, step, other, pred, take) in [
+            ("", "", "1", "", "c = icmp eq updated, z", "c"),
+            ("", "", "-1", "", "c = icmp ne updated, z", "c"),
+            ("", "", "1", "", "", "updated"),
+            ("volatile ", "", "1", "", "c = icmp eq updated, z", "c"),
+            ("", "volatile ", "1", "", "c = icmp eq updated, z", "c"),
+            ("", "", "1", "store updated, q", "c = icmp eq updated, z", "c"),
+        ] {
+            let input = format!(r#"
+func @change(ptr, ptr) -> i64 export {{
+block0(p: ptr, q: ptr):
+  one = iconst.i64 {step}
+  z = iconst.i64 0
+  two = iconst.i64 2
+  three = iconst.i64 3
+  old = load.i64 {load_flag}p
+  updated = iadd old, one
+  store {store_flag}updated, p
+  {other}
+  {pred}
+  brif {take}, block1, block2
+block1:
+  return two
+block2:
+  return three
+}}
+"#);
+            let m = forge_ir::parse::parse_module(&input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            let mut ctx = super::super::LowerCtx::default();
+            let func = m.defined_funcs().next().unwrap().1;
+            Lower { f: func, decls: &m.decls, c: &mut ctx, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            let want = load_flag.is_empty() && store_flag.is_empty() && other.is_empty();
+            let has = ctx.insts.windows(2).any(|w| matches!(w, [
+                MInst::AluMemImm { sz: Sz::Q, imm: 1, locked: false, op, .. },
+                MInst::CondBr { cc, .. },
+            ] if *op == if step == "1" { AluOp::Add } else { AluOp::Sub }
+                && *cc == if pred.contains(" eq ") { Cc::E } else { Cc::Ne }));
+            assert_eq!(has, want, "{input}\n{:?}",ctx.insts);
+        }
+    }
+
     fn vpblendd(a: [u32; 8], b: [u32; 8], imm: u8) -> [u32; 8] {
         std::array::from_fn(|i| if imm >> i & 1 != 0 { b[i] } else { a[i] })
     }
