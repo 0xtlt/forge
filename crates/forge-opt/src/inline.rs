@@ -2716,6 +2716,30 @@ fn hot_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
     if limit == 0 || !m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo) {
         return Vec::new();
     }
+    // A local function called from one place disappears with that call
+    // (LLVM's last-call-to-static bonus): it may be as large as
+    // `FORGE_PGO_LATE_SINGLE`.
+    let single_limit = env_usize("FORGE_PGO_LATE_SINGLE", 0);
+    let nf = m.decls.funcs.len();
+    let mut sites = vec![0u32; nf];
+    if single_limit > 0 {
+        for b in m.bodies.iter().flatten() {
+            for (_, i) in b.layout_insts() {
+                match b.inst(i) {
+                    InstData::Call { callee, .. } => sites[callee.index()] = sites[callee.index()].saturating_add(1),
+                    InstData::SymbolAddr { sym: Symbol::Func(g), .. } => sites[g.index()] = u32::MAX,
+                    _ => {}
+                }
+            }
+        }
+        for d in &m.decls.datas {
+            for r in &d.relocs {
+                if let Symbol::Func(g) = r.target {
+                    sites[g.index()] = u32::MAX;
+                }
+            }
+        }
+    }
     let mut picked = 0usize;
     let out: Vec<Option<(Function, bool)>> = m
         .bodies
@@ -2733,7 +2757,8 @@ fn hot_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             if direct_callees(b).any(|g| g.index() == i) {
                 return None;
             }
-            if callee_cost(b, &m.decls, 0, &[]) > limit {
+            let lim = if single_limit > 0 && d.linkage == Linkage::Local && sites[i] == 1 { single_limit.max(limit) } else { limit };
+            if callee_cost(b, &m.decls, 0, &[]) > lim {
                 return None;
             }
             picked += 1;

@@ -396,6 +396,12 @@ fn pr_norm() -> u64 {
     *V.get_or_init(|| std::env::var("FORGE_RA_PRIORITY_NORM").ok().and_then(|s| s.parse().ok()).unwrap_or(1024))
 }
 
+/// `FORGE_RA_PRIORITY_PREFIX=0` turns off the prefix split of the priority allocator.
+fn prefix_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FORGE_RA_PRIORITY_PREFIX").map_or(true, |v| v != "0"))
+}
+
 /// `FORGE_RA_PRIORITY_BLOCKS=0` turns off the block split of the priority allocator.
 fn block_split_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4616,6 +4622,57 @@ impl RegAllocator {
         }
     }
 
+    /// The register free from the start of piece `id` for the longest
+    /// stretch, and the gap where that stretch ends: only when it covers
+    /// at least two register uses and ends before the piece does.
+    fn pr_best_prefix(&self, segs: &[std::collections::BTreeMap<u32, (u32, u32)>], id: u32, order: &[PReg]) -> Option<(PReg, u32)> {
+        let it = &self.intervals[id as usize];
+        let (start, end) = (it.start(), it.end());
+        let ups: SmallVec<[u32; 16]> = it.uses(&self.uses).iter().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).collect();
+        if ups.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(usize, PReg, u32)> = None;
+        let mut scan = vec![0u32; self.fixed_scan.len()];
+        for &r in order {
+            // First position where `r` is not free for `it`.
+            let mut stop = end;
+            for rg in &it.ranges {
+                if let Some((_, &(to, _))) = segs[r.index()].range(..rg.to).next_back()
+                    && to > rg.from
+                {
+                    // Earliest overlap in this range.
+                    let mut first = u32::MAX;
+                    for (&from, &(to, _)) in segs[r.index()].range(..rg.to).rev() {
+                        if to <= rg.from {
+                            break;
+                        }
+                        first = first.min(from.max(rg.from));
+                    }
+                    stop = stop.min(first);
+                    break;
+                }
+            }
+            scan.iter_mut().for_each(|x| *x = 0);
+            if let Some(p) = self.call_hits(&mut scan, it, start, stop).at(r) {
+                stop = stop.min(p);
+            }
+            scan.iter_mut().for_each(|x| *x = 0);
+            if let Some(p) = self.next_explicit_fixed_below(&mut scan, r, it, start, stop) {
+                stop = stop.min(p);
+            }
+            let at = stop & !1;
+            if at <= start || at >= end {
+                continue;
+            }
+            let covered = ups.iter().filter(|&&p| p < at).count();
+            if covered >= 2 && best.is_none_or(|(c, _, _)| covered > c) {
+                best = Some((covered, r, at));
+            }
+        }
+        best.map(|(_, r, at)| (r, at))
+    }
+
     /// Leaves the parts of piece `id` before its first register use and
     /// after its last one in the spill slot (the value is reloaded right
     /// before the first, and its slot already holds it after the last).
@@ -4794,6 +4851,25 @@ impl RegAllocator {
                     }
                     continue;
                 }
+            }
+            // Within a block: the longest stretch from its first use that a
+            // register holds (at least two uses), as the linear scan's
+            // prefix; the rest goes back in the queue.
+            if prefix_split_enabled() && let Some((r, at)) = self.pr_best_prefix(&segs, id, &order) {
+                let rest = self.split(id, at);
+                self.pr_assign(&mut segs, id, r, env);
+                if rest != NONE {
+                    let rest = self.pr_trim(rest);
+                    if self.intervals[rest as usize].uses(&self.uses).iter().any(|&u| u & 1 != 0) && !self.intervals[rest as usize].spilled {
+                        heap.push((self.pr_weight(rest), Reverse(self.intervals[rest as usize].start()), rest));
+                    } else if !self.intervals[rest as usize].spilled {
+                        let (v, c) = (self.intervals[rest as usize].vreg, self.intervals[rest as usize].class);
+                        self.slot_of(v, c);
+                        self.intervals[rest as usize].spilled = true;
+                        self.has_spills = true;
+                    }
+                }
+                continue;
             }
             for piece in self.pr_split_around_uses(id) {
                 if self.pr_must.len() <= piece as usize {
