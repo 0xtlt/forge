@@ -2934,6 +2934,85 @@ impl<'a> Lower<'a> {
         Some(zero)
     }
 
+    /// A logical right shift compared to zero tests only the input's high
+    /// bits, not the shifted value itself. For a foldable NOTRAP load use
+    /// the smallest naturally sized upper slice; for register operands
+    /// only fold masks with a single-instruction test.
+    fn shifted_zero(&mut self, value: Value, user: Inst, at: Inst) -> Option<Cc> {
+        let ty = self.ty(value);
+        if !matches!(ty, Type::I32 | Type::I64) { return None; }
+        let d = self.fusable(value, user)?;
+        let InstData::Binary { op: BinaryOp::Ushr, args: [mut src, count] } = *self.f.inst(d) else { return None; };
+        let n = self.iconst(count)? % u64::from(ty.bits());
+        if n == 0 { return None; }
+
+        // A zero-extended dword has no set bits past bit 31. In particular
+        // comparisons of a 28-bit packed field can test a dword immediate.
+        let ext = self.fusable(src, d).filter(|&i| {
+            matches!(*self.f.inst(i), InstData::Unary { op: UnaryOp::Uext, arg, .. } if self.ty(arg) == Type::I32)
+        });
+        if let Some(i) = ext
+            && let InstData::Unary { arg, .. } = *self.f.inst(i)
+        {
+            src = arg;
+        }
+        let width = self.ty(src).bits();
+        if n >= u64::from(width) { return None; }
+        let bits = self.ty(src).mask() & (u64::MAX << n);
+        let full_sz = nat_sz(self.ty(src));
+        let imm = if width == 32 || bits as i64 == i64::from(bits as i32) {
+            Some(bits as i32)
+        } else {
+            None
+        };
+        if let Some(ld) = self.fusable(src, ext.unwrap_or(d))
+            && let InstData::Load { ty: lty, addr, offset, flags } = *self.f.inst(ld)
+            && lty == self.ty(src)
+            && self.c.inst_color[ld.index()] == self.c.inst_color[at.index()]
+        {
+            let remaining = width - n as u32;
+            let bytes = width / 8;
+            let narrow = if remaining <= 8 { Sz::B } else if remaining <= 16 { Sz::W } else if remaining <= 32 { Sz::L } else { Sz::Q };
+            let (sz, byte, imm) = if flags.contains(MemFlags::NOTRAP) && narrow.bits() < width {
+                let byte = bytes - narrow.bytes();
+                (narrow, byte, (bits >> (byte * 8)) as i32)
+            } else if let Some(imm) = imm {
+                (full_sz, 0, imm)
+            } else {
+                // A trapping load cannot be narrowed. The full-width sign
+                // comparison is still safe if exactly the sign bit is tested.
+                if n != u64::from(width - 1) { return None; }
+                self.fuse(d);
+                if let Some(i) = ext { self.fuse(i); }
+                self.fuse(ld);
+                self.consume(count);
+                let mem = self.amode(addr, i64::from(offset), ld);
+                self.emit(MInst::CmpMemImm { sz: full_sz, mem, imm: 0 });
+                return Some(Cc::S);
+            };
+            self.fuse(d);
+            if let Some(i) = ext { self.fuse(i); }
+            self.fuse(ld);
+            self.consume(count);
+            let mem = self.amode(addr, i64::from(offset) + i64::from(byte), ld);
+            self.emit(MInst::TestMemImm { sz, mem, imm });
+            return Some(Cc::Ne);
+        }
+        let sign = n == u64::from(width - 1);
+        if !sign && imm.is_none() { return None; }
+        self.fuse(d);
+        if let Some(i) = ext { self.fuse(i); }
+        self.consume(count);
+        let rn = self.reg(src);
+        if sign {
+            self.emit(MInst::Test { sz: full_sz, rn, rm: rn });
+            Some(Cc::S)
+        } else {
+            self.emit(MInst::TestImm { sz: full_sz, rn, imm: imm.unwrap() });
+            Some(Cc::Ne)
+        }
+    }
+
     /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
     /// BT's imm8 even when the mask itself would need a MOVABS.
     fn masked_nonzero(&mut self, args: [Value; 2], mask: Option<Inst>, at: Inst) -> Cc {
@@ -3117,6 +3196,12 @@ impl<'a> Lower<'a> {
                     self.fuse(d);
                     self.consume(b);
                     let set = self.masked_nonzero(args, Some(d), at);
+                    return if cc == IntCC::Eq { set.invert() } else { set };
+                }
+                if let Some(u) = user
+                    && let Some(set) = self.shifted_zero(a, u, at)
+                {
+                    self.consume(b);
                     return if cc == IntCC::Eq { set.invert() } else { set };
                 }
                 // (x ^ y) ==/!= 0 and (x - y) ==/!= 0: cmp x, y
