@@ -1058,8 +1058,12 @@ impl<'a> Lower<'a> {
         }
         if let Some(d) = self.fusable(a, user)
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
-            && self.iconst(args[0]).is_none()
-            && self.iconst(args[1]).is_none()
+            // A constant beyond disp32 can be materialized as the SIB base.
+            // Preserve the previous path for small immediates whose offset
+            // sum overflowed, and for two constants.
+            && (self.iconst(args[0]).is_none() || self.iconst(args[1]).is_none())
+            && self.imm(args[0]).is_none()
+            && self.imm(args[1]).is_none()
         {
             self.fuse(d);
             return self.add_amode(d, args[0], args[1], disp);
@@ -1075,8 +1079,12 @@ impl<'a> Lower<'a> {
             && !self.c.fused[d.index()]
             && self.c.hoist_to[d.index()] == NONE
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
-            && self.iconst(args[0]).is_none()
-            && self.iconst(args[1]).is_none()
+            // A constant beyond disp32 can be materialized as the SIB base.
+            // Preserve the previous path for small immediates whose offset
+            // sum overflowed, and for two constants.
+            && (self.iconst(args[0]).is_none() || self.iconst(args[1]).is_none())
+            && self.imm(args[0]).is_none()
+            && self.imm(args[1]).is_none()
         {
             self.consume(a);
             let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
@@ -1131,7 +1139,7 @@ impl<'a> Lower<'a> {
     ///
     /// Single-use values match at 32-bit (for `lea`) and 64-bit widths.
     /// Multi-use values match only at 64-bit pointer width and only when
-    /// every use is a same-block 64-bit `iadd` (`non_scale_uses == 0`), so
+    /// every use is a foldable 64-bit `iadd` (`non_scale_uses == 0`), so
     /// folding every user eliminates the shift/mul without keeping both the
     /// index and the scaled value live.
     fn scaled_index(&self, v: Value, user: Inst) -> Option<(Inst, Value, Value, u8, bool)> {
@@ -5858,6 +5866,90 @@ block0(a: i64):
                 assert!(c.insts.iter().any(|i| matches!(i, MInst::StackAddr { off: 0, .. })), "{:?}", c.insts);
             }
         }
+    }
+
+    #[test]
+    fn shifted_high_bit_mask_becomes_direct_sign_test() {
+        let ir = "func @f(i64) -> i8 export {
+block0(x: i64):
+  n = iconst.i64 62
+  k = iconst.i64 2
+  z = iconst.i64 0
+  y = ushr x, n
+  m = band y, k
+  c = icmp ne m, z
+  return c
+}";
+        let c = lower_ir(ir);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Test { sz: Sz::Q, .. })), "{:?}", c.insts);
+        let c = lower_ir(&ir.replace("block0(x: i64):", "block0(p: i64):\n  x = load.i64 notrap p"));
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. } | MInst::Load { .. })), "{:?}", c.insts);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::TestMemImm { sz: Sz::B, mem: AMode::Base { disp: 7, .. }, imm: 128 })), "{:?}", c.insts);
+        let trapping = lower_ir(&ir.replace("block0(x: i64):", "block0(p: i64):\n  x = load.i64 p"));
+        assert!(trapping.insts.iter().any(|i| matches!(i, MInst::CmpMemImm { sz: Sz::Q, mem: AMode::Base { disp: 0, .. }, imm: 0 })), "{:?}", trapping.insts);
+        assert!(!trapping.insts.iter().any(|i| matches!(i, MInst::TestMemImm { .. } | MInst::ShiftImm { .. })), "{:?}", trapping.insts);
+    }
+
+    #[test]
+    fn shifted_mask_does_not_sink_a_load_across_a_store() {
+        let c = lower_ir("func @f(i64, i64) -> i8 export {
+block0(p: i64, v: i64):
+  x = load.i64 p
+  n = iconst.i64 56
+  k = iconst.i64 160
+  z = iconst.i64 0
+  y = ushr x, n
+  m = band y, k
+  store v, p
+  c = icmp ne m, z
+  return c
+}");
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { .. })), "{:?}", c.insts);
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::TestMemImm { .. })), "{:?}", c.insts);
+    }
+
+    #[test]
+    fn wide_constant_bases_can_share_a_folded_scale() {
+        for (scale, shift) in [(2, 1u8), (4, 2), (8, 3)] {
+            for (op, k) in [("imul", scale), ("ishl", shift as i64)] {
+                let c = lower_ir(&format!("func @f(i64, i64) -> i64 export {{
+block0(row: i64, j: i64):
+  k = iconst.i64 {k}
+  off = {op} j, k
+  base = iconst.i64 70373039144960
+  p1 = iadd base, off
+  p2 = iadd off, row
+  a = load.i64 p1+4
+  b = load.i64 p2+16
+  r = iadd a, b
+  return r
+}}"));
+                assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. } | MInst::AluImm { op: AluOp::Imul, .. } | MInst::Lea { .. })), "{:?}", c.insts);
+                let mut disps: Vec<i32> = c.insts.iter().filter_map(|i| match *i {
+                    MInst::Load { mem: AMode::Index { shift: s, disp, .. }, .. }
+                    | MInst::AluMem { mem: AMode::Index { shift: s, disp, .. }, .. } if s == shift => Some(disp),
+                    _ => None,
+                }).collect();
+                disps.sort_unstable();
+                assert_eq!(disps, vec![4, 16], "{:?}", c.insts);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_constant_scale_reuse_preserves_non_address_use() {
+        let c = lower_ir("func @f(i64) -> i64 export {
+block0(j: i64):
+  sh = iconst.i64 3
+  off = ishl j, sh
+  base = iconst.i64 70373039144960
+  p = iadd base, off
+  a = load.i64 p
+  r = bxor a, off
+  return r
+}");
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. })), "{:?}", c.insts);
     }
 
     #[test]
