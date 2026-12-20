@@ -545,6 +545,24 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
     }
     ec.ra_out.edits.retain(|e| e.from != e.to);
     apply_allocations(lc, &ec.ra_out);
+    if std::env::var("FORGE_DUMP_MIR_RA").is_ok_and(|v| f.name.contains(v.as_str())) {
+        eprintln!("== machine code of {} (after register allocation)", f.name);
+        let edits = &ec.ra_out.edits;
+        let mut k = 0;
+        for mb in &lc.mblocks {
+            eprintln!("mblock {} cold={}", mb.id, mb.cold);
+            while k < edits.len() && edits[k].gap < mb.start {
+                k += 1;
+            }
+            for i in mb.start..mb.end {
+                while k < edits.len() && edits[k].gap == i {
+                    eprintln!("      edit {:?} <- {:?}", edits[k].to, edits[k].from);
+                    k += 1;
+                }
+                eprintln!("  {i}: {:?}", lc.insts[i as usize]);
+            }
+        }
+    }
     if !fast {
         elide_dead_remat_defs(lc, &mut ec.remat_def, &ec.ra_out.dead_remat_defs);
     }
