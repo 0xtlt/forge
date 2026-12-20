@@ -131,9 +131,12 @@ fn extract(obj: &[u8]) -> Result<Assembled, &'static str> {
     for (offset, r) in text.relocations() {
         let RelocationTarget::Symbol(idx) = r.target() else { return Err("a relocation that is not against a symbol") };
         let sym = file.symbol_by_index(idx).map_err(|_| "unreadable assembler output")?;
+        // object does not infer a size for this ELF TLS relocation.
+        let tpoff = matches!(r.flags(), RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 });
         let kind = match r.flags() {
-            _ if r.size() != 32 || !sym.is_undefined() => return Err("a relocation that is not a 32-bit reference to an operand"),
+            _ if (!tpoff && r.size() != 32) || !sym.is_undefined() => return Err("a relocation that is not a 32-bit reference to an operand"),
             RelocationFlags::Elf { r_type: object::elf::R_X86_64_PC32 } => 'p',
+            RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 } => 't',
             RelocationFlags::Elf { r_type: object::elf::R_X86_64_PLT32 } => 'c',
             RelocationFlags::Elf {
                 r_type: object::elf::R_X86_64_GOTPCREL | object::elf::R_X86_64_GOTPCRELX | object::elf::R_X86_64_REX_GOTPCRELX,
@@ -331,7 +334,23 @@ pub(super) fn codegen<'tcx>(
         return Outcome::OutOfLine("symbol operands outside ELF and COFF");
     }
     let mut referenced: Vec<usize> = Vec::new();
-    for (_, _, name, _) in &asm.relocs {
+    let mut referenced_tls: Vec<&str> = Vec::new();
+    for (_, kind, name, _) in &asm.relocs {
+        if *kind == 't' {
+            // GAS's local-exec @tpoff operand can name an undefined ELF
+            // TLS symbol supplied by a separate object (e.g. global_asm).
+            // Keep the original relocation and do not materialize its address.
+            let decls = &fx.mcx.module.decls;
+            if decls.func_by_name(name).is_some()
+                || decls.data_by_name(name).is_some_and(|id| decls.data(id).kind != forge_ir::DataKind::ThreadLocal)
+            {
+                return Outcome::OutOfLine("local-exec relocation against a non-TLS symbol");
+            }
+            if !referenced_tls.contains(&name.as_str()) {
+                referenced_tls.push(name);
+            }
+            continue;
+        }
         let Some(k) = syms.iter().position(|s| s.link == *name) else {
             return Outcome::OutOfLine("the template names a symbol that is not an operand");
         };
@@ -397,10 +416,21 @@ pub(super) fn codegen<'tcx>(
         args.push(fx.symbol_addr(sym));
     }
     let regs = args.len() - referenced.len();
+    for name in &referenced_tls {
+        let d = fx.mcx.module.declare_data(name, forge_ir::Linkage::Import, forge_ir::DataKind::ThreadLocal);
+        desc.push_str("_tls");
+        params.push(Type::PTR);
+        args.push(fx.bcx.tls_addr(d));
+        // The assembler refers to the exact symbol name, not a private alias.
+        fx.mcx.asm_syms.push((*name).to_owned());
+    }
     for (offset, kind, name, addend) in &asm.relocs {
-        let arg = regs + referenced.iter().position(|&k| syms[k].link == *name).unwrap();
-        // The backend's addend leaves out the 4-byte bias of a field that ends its instruction.
-        let addend = addend + 4;
+        let (arg, addend) = if *kind == 't' {
+            (regs + referenced.len() + referenced_tls.iter().position(|&n| n == name).unwrap(), *addend)
+        } else {
+            // PC-relative relocations in the backend omit the 4-byte field bias.
+            (regs + referenced.iter().position(|&k| syms[k].link == *name).unwrap(), addend + 4)
+        };
         let _ = write!(desc, "_r{offset}{kind}{arg}a{}{}", if addend < 0 { "m" } else { "" }, addend.unsigned_abs());
     }
     if !options.contains(InlineAsmOptions::NOSTACK) || names_register(body, &FRAME_POINTER) {
@@ -427,6 +457,14 @@ fn selector_register(ops: &[Op]) -> Option<Reg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn extracts_elf_local_exec_tls_with_its_absolute_addend() {
+        let text = ".att_syntax prefix\nmovq %fs:forge_test_tls@tpoff+8, %rax\n";
+        let a = assemble("x86_64-unknown-linux-gnu", text).unwrap();
+        assert_eq!(a.relocs, [(5, 't', "forge_test_tls".to_owned(), 8)]);
+    }
 
     #[test]
     fn frame_reads_and_bare_rip() {

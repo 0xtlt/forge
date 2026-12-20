@@ -11,6 +11,8 @@ pub enum AsmArg {
     Reg(Type, PReg),
     /// A `symbol_addr` that relocations of the code refer to.
     Sym,
+    /// A tls_addr whose symbol an ELF TPOFF32 relocation names.
+    TlsSym,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,12 +120,14 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
                     b'c' => RelocKind::X86CallPc32,
                     b'p' => RelocKind::X86PcRel32,
                     b'g' => RelocKind::X86GotPcRel32,
+                    b't' => RelocKind::X86TpOff32,
                     _ => return None,
                 };
                 let (arg, addend) = rest[k + 1..].split_once('a')?;
                 d.relocs.push(AsmReloc { offset, kind, arg: arg.parse().ok()?, addend: int(addend)? });
             }
             "t" if rest.is_empty() => d.stack = true,
+            "t" if rest == "ls" => d.args.push(AsmArg::TlsSym),
             "a" if d.align == 0 => {
                 let a: u32 = rest.parse().ok().filter(|a: &u32| a.is_power_of_two() && (2..=X86_ASM_MAX_ALIGN).contains(a))?;
                 d.align = a;
@@ -131,7 +135,10 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
             _ => return None,
         }
     }
-    let fits = |r: &AsmReloc| r.offset as usize + 4 <= d.code.len() && d.args.get(r.arg) == Some(&AsmArg::Sym);
+    let fits = |r: &AsmReloc| {
+        let arg = if r.kind == RelocKind::X86TpOff32 { AsmArg::TlsSym } else { AsmArg::Sym };
+        r.offset as usize + 4 <= d.code.len() && d.args.get(r.arg) == Some(&arg)
+    };
     d.relocs.iter().all(fits).then_some(d)
 }
 
@@ -139,6 +146,15 @@ pub fn parse(desc: &str) -> Option<AsmDesc> {
 mod tests {
     use super::*;
     use crate::regs::{R10, RAX, RDX};
+
+    #[test]
+    fn local_exec_relocation_requires_a_tls_operand() {
+        let desc = parse("64488b042500000000_oq0_tls_r5t0a8").unwrap();
+        assert_eq!(desc.args, [AsmArg::TlsSym]);
+        assert_eq!(desc.relocs, [AsmReloc { offset: 5, kind: RelocKind::X86TpOff32, arg: 0, addend: 8 }]);
+        assert!(parse("64488b042500000000_oq0_s_r5t0a8").is_none());
+        assert!(parse("64488b042500000000_oq0_tls_r5p0a8").is_none());
+    }
 
     #[test]
     fn parses_registers_relocations_and_stack_use() {

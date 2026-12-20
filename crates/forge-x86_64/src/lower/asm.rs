@@ -30,6 +30,16 @@ impl Lower<'_> {
                     self.consume(a);
                     syms.push(Some((target, offset)));
                 }
+                AsmArg::TlsSym => {
+                    let Some(&InstData::TlsAddr { data }) = f.value_inst_data(f.resolve(a)) else {
+                        return unsupported("inline assembly TLS operand that is not a TLS address");
+                    };
+                    if self.c.tls.is_none() || self.decls.data(data).kind != DataKind::ThreadLocal {
+                        return unsupported("local-exec inline assembly TLS relocation outside ELF");
+                    }
+                    self.consume(a);
+                    syms.push(Some((RelocTarget::Data(data), 0)));
+                }
                 AsmArg::Reg(ty, p) => {
                     if self.ty(a) != ty {
                         return Err(CodegenError::Invalid(format!("inline assembly {desc}: operand type {}", self.ty(a))));
