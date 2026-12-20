@@ -1028,6 +1028,20 @@ impl<'a> Lower<'a> {
                     && f.value_type(f.first_result(inst)) == Type::I64
                 {
                     let (rx, ry) = (f.resolve(x), f.resolve(y));
+                    // A wide constant that cannot be encoded as a signed
+                    // disp32 is a register base too. All users of a power-of-two
+                    // scaled index can fold the scale in LEA or a memory SIB,
+                    // including users in different blocks. Keep ordinary small
+                    // add-immediates and odd-scale multiplication unchanged.
+                    if rx != ry {
+                        for (v, other) in [(rx, ry), (ry, rx)] {
+                            if const_val(other).is_some_and(|k| i32::try_from(k as i64).is_err())
+                                && is_pow2_scale_def(f, v)
+                            {
+                                c.non_scale_uses[v.index()] += 1;
+                            }
+                        }
+                    }
                     if rx != ry && root_of(&c.const_root, rx).is_none() && root_of(&c.const_root, ry).is_none() {
                         let sx = is_pow2_scale_def(f, rx) || odd_shift_scale_def(f, rx).is_some();
                         let sy = is_pow2_scale_def(f, ry) || odd_shift_scale_def(f, ry).is_some();
@@ -2936,9 +2950,83 @@ impl<'a> Lower<'a> {
 
     /// Set flags for a nonzero bitwise AND. A wide single-bit mask fits in
     /// BT's imm8 even when the mask itself would need a MOVABS.
+    /// For a single-use logical right shift tested through a constant mask,
+    /// move the mask back onto the original value. E.g. testing bit 1 of
+    /// `x >> 62` is just a sign-bit test of x, not a shift plus test.
+    /// When a foldable load supplies the bits, a byte-local mask can test
+    /// that byte directly without loading the entire value into a register.
+    fn shifted_mask_nonzero(&mut self, x: Value, m: Value, mask: Inst, at: Inst) -> Option<Cc> {
+        let ty = self.ty(x);
+        if !ty.is_int() || ty.bits() > 64 { return None; }
+        let sd = self.fusable(x, mask)?;
+        let InstData::Binary { op: BinaryOp::Ushr, args: [v, shift] } = *self.f.inst(sd) else { return None; };
+        let n = self.iconst(shift)? % u64::from(ty.bits());
+        if n == 0 { return None; }
+        let moved = (self.iconst(m)? << n) & ty.mask();
+        if moved == 0 { return None; }
+        let low_bit = moved.trailing_zeros();
+        let byte = low_bit / 8;
+        let byte_mask = moved >> (byte * 8);
+
+        // A byte test may narrow a nonvolatile, known-nontrapping load. For
+        // a potentially trapping load, retain its original width: a comparison
+        // with zero still tests the sign bit without shifting or narrowing.
+        if let Some(ld) = self.fusable(v, sd)
+            && let InstData::Load { ty: lty, flags, addr, offset } = *self.f.inst(ld)
+            && lty == ty
+            && self.c.inst_color[ld.index()] == self.c.inst_color[at.index()]
+            && ((byte_mask <= 255 && flags.contains(MemFlags::NOTRAP))
+                || moved == 1u64 << (ty.bits() - 1))
+        {
+            self.fuse(sd);
+            self.fuse(ld);
+            self.consume(shift);
+            self.consume(m);
+            if byte_mask <= 255 && flags.contains(MemFlags::NOTRAP) {
+                let mem = self.amode(addr, i64::from(offset) + i64::from(byte), ld);
+                self.emit(MInst::TestMemImm { sz: Sz::B, mem, imm: byte_mask as i32 });
+                return Some(Cc::Ne);
+            }
+            let mem = self.amode(addr, i64::from(offset), ld);
+            self.emit(MInst::CmpMemImm { sz: nat_sz(ty), mem, imm: 0 });
+            return Some(Cc::S);
+        }
+
+        let imm = if moved <= 255 {
+            Some((Sz::B, moved as i32))
+        } else if moved <= u64::from(u32::MAX) && ty.bits() >= 32 {
+            Some((Sz::L, moved as i32))
+        } else if ty.bits() <= 32 || (moved as i64) == (moved as i32 as i64) {
+            Some((nat_sz(ty), moved as i32))
+        } else {
+            None
+        };
+        // Do not replace a shift+test with movabs+test.
+        if imm.is_none() && !moved.is_power_of_two() { return None; }
+        self.fuse(sd);
+        self.consume(shift);
+        self.consume(m);
+        let rn = self.reg(v);
+        if moved.is_power_of_two() && matches!(low_bit, 7 | 15 | 31 | 63) {
+            self.emit(MInst::Test { sz: Sz::from_bits(low_bit + 1), rn, rm: rn });
+            return Some(Cc::S);
+        }
+        if let Some((sz, imm)) = imm {
+            self.emit(MInst::TestImm { sz, rn, imm });
+            return Some(Cc::Ne);
+        }
+        self.emit(MInst::BtImm { rn, bit: low_bit as u8 });
+        Some(Cc::B)
+    }
+
     fn masked_nonzero(&mut self, args: [Value; 2], mask: Option<Inst>, at: Inst) -> Cc {
         let (x, m) = if self.iconst(args[0]).is_some() { (args[1], args[0]) } else { (args[0], args[1]) };
         let ty = self.ty(x);
+        if let Some(mask) = mask
+            && let Some(cc) = self.shifted_mask_nonzero(x, m, mask, at)
+        {
+            return cc;
+        }
         if let Some(bits) = self.iconst(m) {
             let test = if bits <= 255 {
                 Some((Sz::B, bits as i32))
