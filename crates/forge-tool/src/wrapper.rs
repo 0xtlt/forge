@@ -6381,7 +6381,7 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 ///
 /// The executable's `strip` stays: it also drops from the string table
 /// the names the linker removed from the symbol table. A build script or
-/// a proc-macro is not shipped: its linker is told not to write the debug
+/// a proc-macro is not shipped: Apple's driver is told not to write the debug
 /// notes (`-S`), which is the part of stripping that matters there (they
 /// name object files by their path, and would keep the output out of the
 /// store).
@@ -6425,7 +6425,7 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     if !mac {
         return None;
     }
-    if host_only && strips {
+    if host_only && strips && apple_ld_driver(inv) {
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
     }
@@ -6436,6 +6436,29 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         extra.push(format!("-Clinker={cc}"));
     }
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
+}
+
+/// Cargo passes its target linker (including a plugin's wrapper) as
+/// `-C linker`. Like rustc, take the last linker and flavor. Zig rejects
+/// `-oso_prefix`, and direct linkers reject even `-S` and `-install_name`
+/// when passed in the driver's `-Wl,` form.
+fn apple_ld_driver(inv: &Invocation) -> bool {
+    if inv.target.is_some_and(|t| !t.contains("-apple-")) {
+        return false;
+    }
+    let (mut linker, mut flavor) = ("cc", None);
+    for (key, value) in codegen_options(inv.hashed.iter().copied()) {
+        match key.as_ref() {
+            "linker" => linker = value.unwrap_or_default(),
+            "linker-flavor" => flavor = value,
+            "linker-features" if value.is_some_and(|v| v.split(',').any(|f| f == "+lld")) => return false,
+            _ => {}
+        }
+    }
+    let path = Path::new(linker);
+    matches!(flavor, None | Some("darwin-cc" | "gcc"))
+        && !matches!(path.file_name().and_then(|s| s.to_str()), Some("ld" | "ld64"))
+        && forge::uses_apple_ld(cfg!(target_os = "macos"), path, linker_args(inv.hashed.iter().copied()))
 }
 
 /// Choose the macOS linker `-Wl,-oso_prefix` flag and optional K1 cache-key
@@ -6468,12 +6491,7 @@ fn macos_oso_prefix(
     cwd: &Path,
     rel_out_str: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    if !cfg!(target_os = "macos")
-        || no_store
-        || inv.uncacheable.is_some()
-        || !inv.is_link()
-        || !inv.target.is_none_or(|t| t.contains("-apple-"))
-    {
+    if no_store || inv.uncacheable.is_some() || !inv.is_link() || !apple_ld_driver(inv) {
         return None;
     }
     let t = target_dir?;
@@ -11073,7 +11091,7 @@ fn run_unit(
     // A dylib records its own path as its install name. rustc loads a
     // proc-macro by path and nothing links against it, so give it a fixed
     // name: the same proc-macro is then byte-identical in every project.
-    if inv.crate_types.contains(&"proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
+    if inv.crate_types.contains(&"proc-macro") && !ctx.no_store && apple_ld_driver(inv) {
         extra.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()));
     }
     // The standard library (`-Zbuild-std`; cargo marks its crates) at -O2
@@ -18279,6 +18297,9 @@ mod tests {
         assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // A direct linker rejects the driver's `-Wl,-S`. Keep Cargo's strip setting.
+        assert_eq!(step(&f, &(script.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
+        assert_eq!(step(&f, &(mac.clone() + " -Clinker-flavor=ld64.lld")), (String::new(), sdk.clone()));
         // The user's linker stays, and so does another target's.
         assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
@@ -20125,6 +20146,22 @@ mod tests {
             target_in.display()
         );
         let debug_bin = parse_invocation(&debug_bin_line).unwrap();
+        for option in [
+            "-Clinker=/tmp/zigcc-aarch64-apple-darwin-aeba.sh",
+            "-C linker=zig",
+            "-Clinker=ld64.lld",
+            "-Clinker-flavor=darwin-lld-cc",
+            "--codegen=linker_features=+lld",
+            "-Clink-arg=-fuse-ld=lld",
+            "-C link_args=--ld-path=/opt/ld64.lld",
+            "-Zpre-link-arg=-fuse-ld=lld",
+        ] {
+            let line = format!("{debug_bin_line} {option}");
+            let inv = parse_invocation(&line).unwrap();
+            assert_eq!(macos_oso_prefix(&inv, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None, "{option}");
+        }
+        let native = format!("{debug_bin_line} -Clinker=zig -C linker=/usr/bin/clang");
+        assert!(apple_ld_driver(&parse_invocation(&native).unwrap()));
         // In-workspace target at root: strips `.`, keys `forge:oso-rel=target`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
