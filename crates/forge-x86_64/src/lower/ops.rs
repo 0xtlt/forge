@@ -1058,8 +1058,12 @@ impl<'a> Lower<'a> {
         }
         if let Some(d) = self.fusable(a, user)
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
-            && self.iconst(args[0]).is_none()
-            && self.iconst(args[1]).is_none()
+            // A constant beyond disp32 can be materialized as the SIB base.
+            // Preserve the previous path for small immediates whose offset
+            // sum overflowed, and for two constants.
+            && (self.iconst(args[0]).is_none() || self.iconst(args[1]).is_none())
+            && self.imm(args[0]).is_none()
+            && self.imm(args[1]).is_none()
         {
             self.fuse(d);
             return self.add_amode(d, args[0], args[1], disp);
@@ -1075,8 +1079,12 @@ impl<'a> Lower<'a> {
             && !self.c.fused[d.index()]
             && self.c.hoist_to[d.index()] == NONE
             && let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(d)
-            && self.iconst(args[0]).is_none()
-            && self.iconst(args[1]).is_none()
+            // A constant beyond disp32 can be materialized as the SIB base.
+            // Preserve the previous path for small immediates whose offset
+            // sum overflowed, and for two constants.
+            && (self.iconst(args[0]).is_none() || self.iconst(args[1]).is_none())
+            && self.imm(args[0]).is_none()
+            && self.imm(args[1]).is_none()
         {
             self.consume(a);
             let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
