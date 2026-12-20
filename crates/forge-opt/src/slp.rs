@@ -62,8 +62,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let narrow = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
     let mut touched = SmallVec::<[Block; 4]>::new();
     let has_avx2 = avx2(cx, f);
+    let mut changed = has_avx2 && pack_strict_dots(f);
     let packed = slp_inner(f, cx.decls.x86_64, narrow, has_avx2, Some(&mut touched));
-    let mut changed = packed;
+    changed |= packed;
     if packed {
         changed |= crate::vecload::run(f);
         if !touched.is_empty() {
@@ -204,6 +205,196 @@ fn avx2(cx: &PassCtx, f: &Function) -> bool {
                 matches!(t.as_str(), "avx2" | "vaes" | "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma")
             })
         })
+}
+
+// Four independent strict sums of products are already parallel: carry
+// them in one YMM, without changing the order within or between lanes.
+fn pack_strict_dots(f: &mut Function) -> bool {
+    if !f.layout.iter().any(|&b| f.block_params(b).windows(4).any(|p| p.iter().all(|&v| f.value_type(v) == Type::F64))) {
+        return false;
+    }
+    let mut changed = false;
+    for (h, b) in crate::vectorize::two_block_loops(f) {
+        changed |= pack_strict_dot_loop(f, h, b);
+    }
+    changed
+}
+
+/// Canonicalize the affine address shape made by indexed slice accesses,
+/// e.g. `base + (index * 32 + 8)`. Other producers remain opaque.
+fn strict_dot_addr(f: &Function, body: &FxHashSet<Inst>, addr: Value, off: i32) -> Option<(SmallVec<[Value; 2]>, i64)> {
+    fn walk(f: &Function, body: &FxHashSet<Inst>, v: Value, depth: u32, terms: &mut SmallVec<[Value; 2]>, off: &mut i64) -> Option<()> {
+        if depth == 8 || terms.len() > 2 { return None; }
+        let v = f.resolve(v);
+        if let Some((_, c)) = iconst_of(f, v) {
+            *off = off.checked_add(c as u64 as i64)?;
+        } else if let Some(i) = f.value_inst(v)
+            && body.contains(&i)
+            && let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.inst(i)
+        {
+            walk(f, body, a, depth + 1, terms, off)?;
+            walk(f, body, b, depth + 1, terms, off)?;
+        } else {
+            terms.push(v);
+        }
+        Some(())
+    }
+    let mut terms = SmallVec::new();
+    let mut off = i64::from(off);
+    walk(f, body, addr, 0, &mut terms, &mut off)?;
+    if terms.is_empty() || terms.len() > 2 { return None; }
+    terms.sort_unstable_by_key(|v| v.index());
+    Some((terms, off))
+}
+
+fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
+    if !f.block_params(b).is_empty() || f.block_params(h).len() < 4 {
+        return false;
+    }
+    let (Some(ht), Some(bt)) = (f.terminator(h), f.terminator(b)) else { return false };
+    let InstData::Brif { then_dest, else_dest, .. } = *f.inst(ht) else { return false };
+    let exit = if then_dest.block == b { else_dest } else { then_dest };
+    let InstData::Jump { dest: latch } = *f.inst(bt) else { return false };
+    if !exit.args.is_empty() {
+        return false;
+    }
+    let body: FxHashSet<Inst> = f.block_insts(b).iter().copied().collect();
+    if body.iter().any(|&i| !match f.inst(i) {
+        InstData::Load { flags, .. } => flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE),
+        InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul
+            | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+            | BinaryOp::Fadd | BinaryOp::Fmul, .. }
+        | InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast | UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. }
+        | InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } => true,
+        _ => false,
+    }) {
+        return false;
+    }
+    let params = f.block_params(h).to_vec();
+    let next = f.list(latch.args).to_vec();
+    let lane = |k: usize| {
+        let (p, n) = (params[k], f.resolve(next[k]));
+        if f.value_type(p) != Type::F64 { return None; }
+        let add = f.value_inst(n)?;
+        if !body.contains(&add) { return None; }
+        let InstData::Binary { op: BinaryOp::Fadd, args: [x, y] } = *f.inst(add) else { return None };
+        let (mul, lhs) = if f.resolve(x) == p { (f.resolve(y), true) } else if f.resolve(y) == p { (f.resolve(x), false) } else { return None };
+        let m = f.value_inst(mul)?;
+        if !body.contains(&m) { return None; }
+        let InstData::Binary { op: BinaryOp::Fmul, args } = *f.inst(m) else { return None };
+        let load = |v| {
+            let i = f.value_inst(f.resolve(v))?;
+            if !body.contains(&i) { return None; }
+            let InstData::Load { ty: Type::F64, flags, addr, offset } = *f.inst(i) else { return None };
+            Some((addr, offset, flags))
+        };
+        Some((add, lhs, [load(args[0])?, load(args[1])?]))
+    };
+    let mut groups = Vec::new();
+    let mut k = 0;
+    while k + 4 <= params.len() {
+        let m = (|| {
+            let lanes = [lane(k)?, lane(k + 1)?, lane(k + 2)?, lane(k + 3)?];
+            for (j, &(_, lhs, loads)) in lanes.iter().enumerate() {
+                if lhs != lanes[0].1 { return None; }
+                for (t, &(addr, offset, flags)) in loads.iter().enumerate() {
+                    let (a, o, fl) = lanes[0].2[t];
+                    let (base, start) = strict_dot_addr(f, &body, a, o)?;
+                    let (other, off) = strict_dot_addr(f, &body, addr, offset)?;
+                    if base != other || start.checked_add(8 * j as i64) != Some(off) || flags != fl {
+                        return None;
+                    }
+                }
+            }
+            Some((k, lanes[0].1, lanes[0].2, lanes.map(|l| l.0)))
+        })();
+        if let Some(group) = m { groups.push(group); k += 4; } else { k += 1; }
+    }
+    if groups.is_empty() { return false; }
+    let cfg = forge_ir::analysis::Cfg::compute(f);
+    if cfg.preds(exit.block) != [h] { return false; }
+    let dom = forge_ir::analysis::DomTree::compute(f, &cfg);
+    let block_of = inst_blocks(f);
+    let mut users: FxHashMap<Value, SmallVec<[Inst; 2]>> = FxHashMap::default();
+    for (_, i) in f.layout_insts() {
+        f.for_each_arg(i, |v| users.entry(f.resolve(v)).or_default().push(i));
+    }
+    groups.retain(|&(k, _, _, adds)| {
+        adds.iter().enumerate().all(|(j, &add)| {
+            users.get(&f.resolve(next[k + j])).is_some_and(|us| us.as_slice() == [bt])
+                && users.get(&params[k + j]).is_some_and(|is| {
+                    is.iter().all(|&i| i == add || dom.dominates(exit.block, block_of[i.index()]))
+                })
+        })
+    });
+    if groups.is_empty() { return false; }
+    let mut edges = Vec::new();
+    for &p in cfg.preds(h) {
+        let Some(term) = f.terminator(p) else { return false };
+        // Do not insert ahead of a terminator that itself computes operands.
+        if p != b && !matches!(f.inst(term), InstData::Jump { .. } | InstData::Brif { .. }) { return false; }
+        for e in 0..num_edges(f, term) {
+            if edge(f, term, e).block == h {
+                edges.push((p, term, e));
+            }
+        }
+    }
+    let mut packed_loads = FxHashMap::default();
+    for (k, lhs, loads, _) in groups {
+        let acc = f.append_block_param(h, Type::V256);
+        let mut code = Vec::new();
+        let mut push = |f: &mut Function, d, ty| { let (i, v) = make1(f, d, ty); code.push(i); v };
+        let [x, y] = loads.map(|(addr, offset, flags)| {
+            *packed_loads.entry((addr, offset)).or_insert_with(|| push(f, InstData::Load {
+                ty: Type::V256, flags: flags.widened(), addr, offset,
+            }, Type::V256))
+        });
+        let shape = VecShape::F64x4;
+        let mul = push(f, InstData::VBinary { op: BinaryOp::Fmul, shape, args: [x, y] }, Type::V256);
+        let sum = push(f, InstData::VBinary { op: BinaryOp::Fadd, shape, args: if lhs { [acc, mul] } else { [mul, acc] } }, Type::V256);
+        let end = f.end_insert_pos(b);
+        f.blocks[b.index()].insts.splice(end..end, code);
+        for &(p, t, e) in &edges {
+            if p == b { append_edge_args(f, t, e, &[sum]); continue; }
+            let args: [Value; 4] = f.list(edge(f, t, e).args)[k..k + 4].try_into().unwrap();
+            let mut is = Vec::new();
+            let [lo, hi] = [0, 2].map(|off| {
+                let shape = VecShape::F64x2;
+                let (i, v) = make1(f, InstData::Splat { shape, arg: args[off] }, Type::V128);
+                let (j, r) = make1(f, InstData::InsertLane { shape, lane: 1, args: [v, args[off + 1]] }, Type::V128);
+                is.extend([i, j]);
+                r
+            });
+            let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
+            is.push(i);
+            let end = f.end_insert_pos(p);
+            f.blocks[p.index()].insts.splice(end..end, is);
+            append_edge_args(f, t, e, &[v]);
+        }
+        let mut extract = Vec::new();
+        let mut replacement = FxHashMap::default();
+        for (j, &p) in params[k..k + 4].iter().enumerate() {
+            let (i, v) = make1(f, InstData::ExtractLane { shape, lane: j as u8, arg: acc }, Type::F64);
+            extract.push(i);
+            replacement.insert(p, v);
+        }
+        for i in f.layout_insts().map(|(_, i)| i).collect::<Vec<_>>() {
+            if !body.contains(&i) {
+                let mut args = FxHashMap::default();
+                f.for_each_arg(i, |v| {
+                    if let Some(&new) = replacement.get(&f.resolve(v)) {
+                        args.insert(v, new);
+                    }
+                });
+                if !args.is_empty() {
+                    f.map_args(i, |v| args.get(&v).copied().unwrap_or(v));
+                }
+            }
+        }
+        f.blocks[exit.block.index()].insts.splice(0..0, extract);
+    }
+    crate::dce::dce(f);
+    true
 }
 
 /// A node of two 128-bit trees paired into one 256-bit tree.
@@ -4397,6 +4588,98 @@ mod tests {
     use forge_ir::{
         BinaryOp, Block, Function, InstData, MemFlags, Type, VecShape, parse::parse_module, verify::verify_module,
     };
+
+    fn strict_dot_loop() -> String {
+        let mut src = String::from(r#"block1(i: i64, p0: f64, p1: f64, p2: f64, p3: f64):
+  keep = icmp ult i, n
+  brif keep, block2, block3
+block2:
+  a0 = iadd aa, i
+  b0 = iadd bb, i
+"#);
+        for lane in 0..4 {
+            let off = if lane == 0 { String::new() } else { format!("+{}", lane * 8) };
+            src.push_str(&format!("  x{lane} = load.f64 notrap a0{off}\n  y{lane} = load.f64 notrap b0{off}\n  m{lane} = fmul x{lane}, y{lane}\n  r{lane} = fadd p{lane}, m{lane}\n"));
+        }
+        src.push_str(r#"  step = iconst.i64 32
+  j = iadd i, step
+  jump block1(j, r0, r1, r2, r3)
+block3:
+  s01 = fadd p0, p1
+  s23 = fadd p2, p3
+  sum = fadd s01, s23
+"#);
+        src
+    }
+
+    #[test]
+    fn packs_four_strict_float_accumulators_at_avx2() {
+        let src = format!(r#"func @dot(i64, i64, i64) -> f64 export target_features "avx2" {{
+block0(a: i64, b: i64, n: i64):
+  z = fconst.f64 0x0000000000000000
+  off = iconst.i64 0
+  aa = iadd a, n
+  bb = iadd b, n
+  jump block1(off, z, z, z, z)
+{}  return sum
+}}
+"#, strict_dot_loop());
+        for enabled in [false, true] {
+            let source = if enabled { src.clone() } else { src.replace(" target_features \"avx2\"", "") };
+            let (_, m, _) = run_slp_target(&source, true, false);
+            let f = m.bodies.iter().flatten().next().unwrap();
+            for op in [BinaryOp::Fadd, BinaryOp::Fmul] {
+                assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i),
+                    InstData::VBinary { op: actual, shape: VecShape::F64x4, .. } if *actual == op)), enabled, "{f}");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_strict_dots_preserve_nan_and_signed_zero() {
+        let mut src = String::from(r#"func @dot(f64, f64, f64, f64) -> f64 export target_features "avx2" {
+  ss0 = slot 128 align 8
+block0(a: f64, b: f64, c: f64, d: f64):
+  aa = stack_addr ss0
+  bb = stack_addr ss0+64
+  unit = fconst.f64 0x3ff0000000000000
+  z = fconst.f64 0x8000000000000000
+  off = iconst.i64 0
+  n = iconst.i64 64
+  one = iconst.i64 1
+  two = iconst.i64 2
+"#);
+        for k in 0..8 {
+            let v = ["a", "b", "c", "d"][k % 4];
+            let off = if k == 0 { String::new() } else { format!("+{}", k * 8) };
+            src.push_str(&format!("  store {v}, aa{off}\n  store unit, bb{off}\n"));
+        }
+        src.push_str(r#"  jump block4(off, z)
+block4(row: i64, total: f64):
+  jump block1(off, z, z, z, z)
+"#);
+        src += &strict_dot_loop();
+        src.push_str(r#"  result = fadd total, sum
+  next = iadd row, one
+  more = icmp ult next, two
+  brif more, block4(next, result), block5
+block5:
+  return result
+}
+"#);
+        let (orig, m, _) = run_slp_target(&src, true, false);
+        let id = m.decls.func_by_name("dot").unwrap();
+        let f = m.body(id).unwrap();
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i),
+            InstData::VBinary { op: BinaryOp::Fmul, shape: VecShape::F64x4, .. })), "{f}");
+        let nan = f64::from_bits(0x7ff8_0000_0000_1234);
+        for input in [[-0.0; 4], [1.0, nan, 2.0, -0.0], [1e30, -1e30, 2.0, 3.0]] {
+            let args = input.map(Val::f64);
+            let before = run_outcome(&orig, id, &args, 1000);
+            assert!(before.result.is_ok(), "{:?}", before.result);
+            check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap();
+        }
+    }
 
     fn run_slp_target(src: &str, x86_64: bool, aarch64: bool) -> (forge_ir::Module, forge_ir::Module, bool) {
         let orig = parse_module(src).unwrap_or_else(|e| panic!("parse: {e}\n{src}"));

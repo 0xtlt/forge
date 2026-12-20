@@ -2811,9 +2811,10 @@ call to an import whose name carries it, `__forge_x86_asm_<hex>` followed by
 |---|---|
 | `i<t><n>` | the next call argument goes in register `n` before the code |
 | `s` | the next call argument is a `symbol_addr` that relocations refer to; it is never materialized |
+| `tls` | the next call argument is a `tls_addr` naming the ELF thread-local symbol for a local-exec relocation |
 | `o<t><n>` | the next call result is register `n` after the code |
 | `kg<n>` / `kx<n>` | the code overwrites GPR / XMM `n` |
-| `r<offset><kind><arg>a<addend>` | relocation of the 32-bit field at `offset` against the symbol of argument `arg`; kind `c` (call), `p` (RIP-relative) or `g` (GOT entry); addend in Forge's convention (`m` = negative) |
+| `r<offset><kind><arg>a<addend>` | 32-bit relocation at `offset` against the symbol of argument `arg`. Kinds are `c` (call), `p` (RIP-relative), `g` (GOT entry) and `t` (TPOFF32 with the original ELF addend). Prefix negative addends with `m` |
 | `t` | the code may use the stack (no `nostack`) or reads rbp: the function gets an aligned rbp frame |
 | `a<bytes>` | the code starts at a multiple of `bytes` (a power of two, 2 to 64) |
 
@@ -2825,7 +2826,10 @@ saved by the prologue, other values stay out of the clobbered registers.
 rsp and rbp never hold operands (the frame's); operands in r11 or xmm15
 are staged through per-asm stack slots inside `MInst::Asm` emission so
 allocator edits never disturb them. `pause`, `nop` and the x86 fences are
-their exact instruction whenever an assembler is present.
+their exact instruction whenever an assembler is present. With AVX enabled,
+the backend rewrites legacy SSE `addpd` and `mulpd` bytes to VEX only for a
+single register-only instruction whose inputs and output expose just the
+low 128 bits. This keeps the operand order and makes upper-lane clearing safe.
 
 Templates with alignment directives (`.p2align`, `.balign`, `.align`, and
 their `w`/`l` forms) also go in place. The assembler pads them, fill bytes

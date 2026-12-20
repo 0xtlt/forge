@@ -240,6 +240,67 @@ fn find_llvm_objdump() -> Option<PathBuf> {
     None
 }
 
+/// CSE shares the bumps' TLS operand. The unrolled loop's shared early exit
+/// must still name COUNTER directly, even with multiple incoming edges.
+#[test]
+fn x86_64_inline_tls_asm_survives_o3_loop_unrolling() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget};
+
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !has_target_core(target) {
+        eprintln!("skipped: {target} libcore unavailable");
+        return;
+    }
+    let dir = scratch("x86-inline-tls");
+    std::fs::write(dir.join("scan.rs"), r#"
+#![no_std]
+#![feature(thread_local)]
+#[thread_local]
+#[unsafe(no_mangle)]
+pub static mut COUNTER: u64 = 0;
+
+#[inline(always)]
+fn bump() {
+    unsafe { core::arch::asm!("inc qword ptr fs:[{}@tpoff]", sym COUNTER) }
+}
+
+#[unsafe(no_mangle)]
+pub fn scan(v: &[u8; 4], w: &[u8; 4]) {
+    for i in 0..4 {
+        if v[i] != 0 {
+            bump();
+            if w[i] != 0 {
+                bump();
+                return;
+            }
+        }
+    }
+}
+"#).unwrap();
+    let out = rustc()
+        .current_dir(&dir)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--target", target, "--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-type=lib", "--emit=obj", "scan.rs"])
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(dir.join("scan.o"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = bytes.unwrap();
+    let obj = object::File::parse(&*bytes).unwrap();
+    let text = obj.section_by_name(".text.scan").unwrap();
+    let mut bumps = 0;
+    for (_, r) in text.relocations() {
+        assert_eq!(r.flags(), RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 });
+        let RelocationTarget::Symbol(idx) = r.target() else { panic!("missing TLS symbol") };
+        assert_eq!(obj.symbol_by_index(idx).unwrap().name().unwrap(), "COUNTER");
+        assert_eq!(r.addend(), 0);
+        bumps += 1;
+    }
+    assert!(bumps >= 2, "expected both inline increments");
+}
+
 #[test]
 fn black_box_float_aggregates_use_v128_on_x86_64_sse2() {
     use forge_ir::{InstData, MemFlags, Type};

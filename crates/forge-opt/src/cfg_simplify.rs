@@ -1029,6 +1029,20 @@ fn remove_trivial_params_bloom(f: &mut Function, alias_bloom: &mut u64) -> bool 
                     }
                     same = Some(a);
                 }
+                // Cloning a loop can send distinct copies of one TLS address
+                // to its exit. Inline asm needs the literal symbol for @tpoff.
+                if !trivial && let Some(&addr @ InstData::TlsAddr { .. }) = same.and_then(|v| f.value_inst_data(v))
+                    && inc.iter().all(|&(t, e)| {
+                        let a = f.resolve(f.list(edge(f, t, e as usize).args)[pi]);
+                        a == p || f.value_inst_data(a) == Some(&addr)
+                    })
+                {
+                    let (i, v) = make1(f, addr, f.value_type(p));
+                    let at = usize::from(matches!(f.block_insts(b).first().map(|&i| f.inst(i)), Some(InstData::LandingPad)));
+                    f.blocks[b.index()].insts.insert(at, i);
+                    same = Some(v);
+                    trivial = true;
+                }
                 if trivial && let Some(s) = same {
                     f.replace_uses(p, s);
                     *alias_bloom |= 1u64 << (p.0 & 63);
