@@ -997,6 +997,44 @@ impl<'a> Lower<'a> {
         }
         let bits = ty.bits();
         let sz = size_of(ty);
+        // CLS is CLZ(x ^ (x >> sign_bit)) - 1. CLZ fits in i32
+        // even for a 64-bit source, so a truncation may sit before the subtract.
+        let decrement = match op {
+            BinaryOp::Isub if self.iconst(b) == Some(1) => Some((a, b)),
+            BinaryOp::Iadd if self.iconst(b) == Some(ty.mask()) => Some((a, b)),
+            BinaryOp::Iadd if self.iconst(a) == Some(ty.mask()) => Some((b, a)),
+            _ => None,
+        };
+        if bits >= 32 && let Some((a, b)) = decrement
+            && let Some(outer) = self.fusable(a, inst)
+        {
+            let (cv, user, trunc) = match *f.inst(outer) {
+                InstData::Unary { op: UnaryOp::Trunc, arg, .. } => (arg, outer, Some(outer)),
+                _ => (a, inst, None),
+            };
+            if let Some(clz) = self.fusable(cv, user)
+                && let InstData::Unary { op: UnaryOp::Clz, arg: v, .. } = *f.inst(clz)
+                && let Some(xor) = self.fusable(v, clz)
+                && let InstData::Binary { op: BinaryOp::Bxor, args: [x, y] } = *f.inst(xor)
+            {
+                let width = self.ty(v).bits();
+                for (raw, sign) in [(x, y), (y, x)] {
+                    if matches!(width, 32 | 64)
+                        && let Some(shift) = self.fusable(sign, xor)
+                        && let InstData::Binary { op: BinaryOp::Sshr, args: [src, count] } = *f.inst(shift)
+                        && f.resolve(src) == f.resolve(raw)
+                        && self.iconst(count).is_some_and(|n| n & (u64::from(width) - 1) == u64::from(width - 1))
+                    {
+                        if let Some(t) = trunc { self.fuse(t); }
+                        for d in [clz, xor, shift] { self.fuse(d); }
+                        for unused in [b, count, src] { self.consume(unused); }
+                        let rn = self.reg(raw);
+                        self.emit(MInst::BitRR { op: BitOp::Cls, sz: size_of(self.ty(raw)), rd, rn });
+                        return Ok(());
+                    }
+                }
+            }
+        }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub => self.lower_addsub(inst, op == BinaryOp::Iadd, rd, a, b, ty),
             BinaryOp::Imul => {
@@ -2175,6 +2213,19 @@ impl<'a> Lower<'a> {
                             if let Some((sv, immr, imms, fuse_y)) = matched {
                                 self.fuse(dx);
                                 self.consume(mask_v);
+                                let (sv, immr, imms) = if let Some((dy, Some(_))) = fuse_y
+                                    && immr == 0
+                                    && matches!(self.f.inst(dy), InstData::Binary { op: BinaryOp::Band, .. })
+                                    && let Some(ds) = self.fusable(sv, dy)
+                                    && let InstData::Binary { op: BinaryOp::Ushr, args: [raw, count] } = *self.f.inst(ds)
+                                    && let Some(k) = self.iconst(count)
+                                    && let k = (k & (u64::from(bits) - 1)) as u32
+                                    && k + width <= bits
+                                {
+                                    self.fuse(ds);
+                                    self.consume(count);
+                                    (raw, k as u8, (k + width - 1) as u8)
+                                } else { (sv, immr, imms) };
                                 if let Some((dy, ec)) = fuse_y {
                                     self.fuse(dy);
                                     if let Some(ec) = ec {
@@ -2422,6 +2473,22 @@ impl<'a> Lower<'a> {
                         self.emit(MInst::Bfm { signed: false, sz, rd, rn, immr: k as u8, imms: (k + field.trailing_ones() - 1) as u8 });
                         return;
                     }
+                }
+            }
+            // A left shift followed by an arithmetic right shift selects
+            // and sign-extends a field when the right shift is at least as big.
+            if op == BinaryOp::Sshr && bits >= 32
+                && let Some(d) = self.fusable(a, inst)
+                && let InstData::Binary { op: BinaryOp::Ishl, args: [raw, amount] } = *self.f.inst(d)
+                && let Some(l) = self.iconst(amount)
+            {
+                let l = (l & (u64::from(bits) - 1)) as u32;
+                if l > 0 && k >= l {
+                    self.fuse(d);
+                    self.consume(amount);
+                    let rn = self.reg(raw);
+                    self.emit(MInst::Bfm { signed: true, sz, rd, rn, immr: (k-l) as u8, imms: (bits-l-1) as u8 });
+                    return;
                 }
             }
             let rn = if op == BinaryOp::Ishl { self.left_shift_input(a, inst, bits, k) } else { self.reg(a) };
@@ -3017,6 +3084,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(spec) = name.strip_prefix("raw_").or_else(|| name.strip_prefix("asm_")) {
+            if name.starts_with("raw_") && self.try_neon_raw_fold(inst, spec, args) {
+                return Ok(());
+            }
             return self.lower_a64_raw(inst, spec, args);
         }
         if let Some(hex) = name.strip_prefix("ldst_") {
