@@ -347,19 +347,27 @@ fn is_deferred_target(t: &str) -> bool {
             && (t.ends_with("-linux-gnu") || t.ends_with("-linux-musl")))
 }
 
-fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, mut name: &'a str) -> Profile<'a> {
+fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>>>, name: &'a str) -> Profile<'a> {
     let profiles = manifest.and_then(|doc| doc.get("profile"));
     let mut settings = Profile::default();
-    let mut release = None;
+    let mut next = Some(name);
+    let mut seen_profiles = HashSet::new();
     let mut seen_star = false;
     let mut seen_pkgs: HashSet<&str> = HashSet::new();
-    for _ in 0..8 {
-        release = release.or(match name {
-            "release" | "bench" => Some(true),
-            "dev" | "test" => Some(false),
+    while let Some(name) = next {
+        let profile = profiles.and_then(|p| p.get(name));
+        // Cargo supplies these parents even without a [profile.bench] or
+        // [profile.test] table. An explicit inherits takes precedence.
+        next = profile.and_then(|p| p.get("inherits")).and_then(|v| v.as_str()).or(match name {
+            "bench" => Some("release"),
+            "test" => Some("dev"),
             _ => None,
         });
-        let Some(profile) = profiles.and_then(|p| p.get(name)) else { break };
+        if next.is_some() && !seen_profiles.insert(name) {
+            break; // Let Cargo diagnose the cycle.
+        }
+        settings.release = name == "release";
+        let Some(profile) = profile else { continue };
         settings.panic = settings.panic.or_else(|| profile.get("panic").and_then(|v| v.as_str()));
         settings.lto = settings.lto.or_else(|| {
             let lto = profile.get("lto")?;
@@ -386,12 +394,9 @@ fn profile_settings<'a>(manifest: Option<&'a toml_edit::Document<impl AsRef<str>
                 }
             }
         }
-        let Some(parent) = profile.get("inherits").and_then(|v| v.as_str()) else { break };
-        name = parent;
     }
     settings.eager_crates.sort();
     settings.eager_crates.dedup();
-    settings.release = release.unwrap_or(false);
     settings
 }
 
@@ -3918,14 +3923,14 @@ fn lto_off_warning(profile: &str, lto: Option<&str>, user_set_lto: bool) -> Opti
     })
 }
 
-/// Front-end decision for `FORGE_LTO` and `CARGO_PROFILE_<PROFILE>_LTO` when
+/// Front-end decision for `FORGE_LTO` and Cargo's profile LTO setting when
 /// invoking Cargo under the Forge backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LtoPlan {
     /// `Some(Some(v))` sets `FORGE_LTO=v`, `Some(None)` removes `FORGE_LTO`
     /// from Cargo's environment, and `None` leaves the inherited value as-is.
     forge_lto: Option<Option<&'static str>>,
-    /// Whether to pass `CARGO_PROFILE_<PROFILE>_LTO=false` so Cargo omits
+    /// Whether to set the profile's `lto = false` so Cargo omits
     /// `-C lto` / `-C lto=off` (keeping Forge's per-crate CGU merge).
     force_cargo_lto_false: bool,
     /// Whether to warn that the profile sets `lto = "off"`.
@@ -3960,6 +3965,29 @@ fn plan_forge_lto(
     };
     let force_cargo_lto_false = profile_lto != Some("off") || is_local || user_enables_lto;
     LtoPlan { forge_lto, force_cargo_lto_false, warn_lto_off }
+}
+
+impl LtoPlan {
+    fn apply_cargo_lto(self, cmd: &mut Command, args: &mut Vec<String>, parsed: &CargoArgs, var: &str) {
+        // Cargo also reads CARGO_PROFILE_RELEASE_LTO_LTO as a child of
+        // profile.release.lto. Both '-' and '_' become separators. Keep
+        // such names in one quoted TOML key, after validating the name.
+        let profile = &parsed.profile;
+        if profile.contains(['-', '_']) && profile_dir_name(profile).is_some() {
+            let value = if self.force_cargo_lto_false {
+                "false"
+            } else if effective_env(cmd, var).as_deref() == Some(OsStr::new("off")) {
+                "'off'"
+            } else {
+                return;
+            };
+            cmd.env_remove(var);
+            // `run` can take program arguments even without a `--`.
+            args.insert(parsed.subcommand_at + 1, format!("--config=profile.'{profile}'.lto={value}"));
+        } else if self.force_cargo_lto_false {
+            cmd.env(var, "false");
+        }
+    }
 }
 
 fn exdev_note(text: &str) -> Option<String> {
@@ -8211,7 +8239,7 @@ fn run_cargo_traced(
             // default, and always for tests and benches). The wrapper only
             // needs to know which it is: in a `panic = "abort"` build, the
             // units that still unwind are host code and stay on LLVM.
-            let var = format!("CARGO_PROFILE_{}_PANIC", parsed.profile.to_uppercase().replace('-', "_"));
+            let prefix = format!("CARGO_PROFILE_{}", parsed.profile.to_uppercase().replace('-', "_"));
             let mut dir = cwd.clone();
             if let Some(project) = &parsed.project {
                 dir = dir.join(project);
@@ -8222,7 +8250,7 @@ fn run_cargo_traced(
             let manifest = (!elsewhere).then(|| workspace_manifest(&dir, project.as_ref())).flatten();
             let profile = profile_settings(manifest.as_deref(), &parsed.profile);
             profile_rustflags = profile.rustflags.clone();
-            let configured = std::env::var(&var).ok();
+            let configured = std::env::var(format!("{prefix}_PANIC")).ok();
             let panic = configured.as_deref().or(profile.panic).unwrap_or("unwind");
             let panic_abort = crate::wrapper::is_panic_abort(panic);
             let wasm_target = targets.iter().any(|t| crate::wrapper::is_wasm32(t));
@@ -8268,8 +8296,8 @@ fn run_cargo_traced(
             }
             // The Forge backend has no LTO. Left on, the crate that links
             // would go to LLVM and find no bitcode in its dependencies.
-            let prefix = var.strip_suffix("_PANIC").unwrap_or(&var);
-            let configured_lto = std::env::var(format!("{prefix}_LTO")).ok();
+            let lto_var = format!("{prefix}_LTO");
+            let configured_lto = std::env::var(&lto_var).ok();
             let lto = configured_lto.as_deref().or(profile.lto);
             // The profile's LTO becomes Forge's whole-program mode
             // (`FORGE_LTO=1`): rustc itself is told nothing, and the
@@ -8301,16 +8329,6 @@ fn run_cargo_traced(
                     cmd.env_remove("FORGE_LTO");
                 }
                 None => {}
-            }
-            // `false` is cargo's default: no `-C lto` flag, the same
-            // command lines (and store keys) as a profile that does not
-            // mention LTO. Leave `lto = "off"` untouched unless the user
-            // explicitly overrode it via `FORGE_LTO=local`, `1`, or `auto`.
-            if lto_plan.force_cargo_lto_false {
-                cmd.env(format!("{prefix}_LTO"), "false");
-                if kind == Kind::Tests {
-                    cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
-                }
             }
             cmd.env_remove("__FORGE_EAGER_CRATES");
             let lto_mode = effective_env(&cmd, "FORGE_LTO");
@@ -8424,6 +8442,11 @@ fn run_cargo_traced(
                     Ok(args) => cargo_args = args,
                     Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
                 }
+            }
+            // Apply after build_std_args, which replaces the argument list.
+            lto_plan.apply_cargo_lto(&mut cmd, &mut cargo_args, parsed, &lto_var);
+            if lto_plan.force_cargo_lto_false && kind == Kind::Tests {
+                cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
             }
             let opt_level = std::env::var(format!("{prefix}_OPT_LEVEL")).ok();
             let optimized = opt_level.map(|v| v != "0").or(profile.optimized).unwrap_or(profile.release);
@@ -12043,6 +12066,63 @@ mod tests {
     }
 
     #[test]
+    fn custom_profile_lto_keeps_the_profile_name_intact() {
+        let manifest = toml_edit::Document::parse(r#"
+            [profile.foo]
+            inherits = "release"
+            [profile.release-lto]
+            inherits = "release"
+            lto = "thin"
+            codegen-units = 1
+            strip = true
+            panic = "abort"
+            [profile.my-release]
+            inherits = "release-lto"
+        "#).unwrap();
+        for (name, mode, panic) in [
+            ("foo", "auto", None),
+            ("release-lto", "1", Some("abort")),
+            ("my-release", "1", Some("abort")),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert!(profile.release);
+            assert_eq!(profile.panic, panic);
+            let plan = plan_forge_lto(profile.release, true, profile.lto, None);
+            assert_eq!(plan.forge_lto, Some(Some(mode)));
+            let var = format!("CARGO_PROFILE_{}_LTO", name.to_uppercase().replace('-', "_"));
+            let mut cmd = Command::new("cargo");
+            let parsed = parse(&format!("--offline run --profile {name} arg -- --flag"));
+            let mut args = parsed.cargo.clone();
+            plan.apply_cargo_lto(&mut cmd, &mut args, &parsed, &var);
+            if name == "foo" {
+                assert_eq!(effective_env(&cmd, &var).as_deref(), Some(OsStr::new("false")));
+                assert_eq!(args, parsed.cargo);
+            } else {
+                assert_eq!(effective_env(&cmd, &var), None);
+                let config = format!("--config=profile.'{name}'.lto=false");
+                assert_eq!(args, ["--offline", "run", &config, "--profile", name, "arg", "--", "--flag"]);
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_lto_override_avoids_ambiguous_environment_keys() {
+        for name in ["release-debug", "release_strip", "dev-codegen-units", "test-panic", "bench-lto", "prüfung-lto"] {
+            let var = format!("CARGO_PROFILE_{}_LTO", name.to_uppercase().replace('-', "_"));
+            for (mode, value) in [(None, "'off'"), (Some("local"), "false")] {
+                let mut cmd = Command::new("cargo");
+                cmd.env(&var, "off");
+                let parsed = parse(&format!("build --profile {name}"));
+                let mut args = parsed.cargo.clone();
+                let plan = plan_forge_lto(true, true, Some("off"), mode);
+                plan.apply_cargo_lto(&mut cmd, &mut args, &parsed, &var);
+                assert_eq!(effective_env(&cmd, &var), None);
+                assert_eq!(args, ["build", &format!("--config=profile.'{name}'.lto={value}"), "--profile", name]);
+            }
+        }
+    }
+
+    #[test]
     fn plan_forge_lto_handles_profile_lto_off_and_local_mode() {
         // Default release profile (no `lto` key): automatic whole-program mode.
         assert_eq!(
@@ -13245,12 +13325,43 @@ mod tests {
             ("ship", Some("abort"), Some("true"), true),
             ("dev", Some("unwind"), None, false),
             ("fast", Some("abort"), Some("off"), false),
-            ("bench", None, None, true),
-            ("test", None, None, false),
+            ("bench", Some("abort"), Some("true"), true),
+            ("test", Some("unwind"), None, false),
             ("unknown", None, None, false),
         ] {
             let profile = profile_settings(Some(&manifest), name);
             assert_eq!((profile.panic, profile.lto, profile.release), (panic, lto, release), "{name}");
+        }
+    }
+
+    #[test]
+    fn custom_profiles_follow_inheritance_to_the_builtin_root() {
+        let mut text = String::from(r#"
+            [profile.dev]
+            lto = "off"
+            [profile.release]
+            lto = "thin"
+            [profile.from-test]
+            inherits = "test"
+            [profile.from-bench]
+            inherits = "bench"
+            [profile.cycle]
+            inherits = "cycle"
+        "#);
+        let mut parent = "from-bench".to_owned();
+        for i in 0..10 {
+            text.push_str(&format!("[profile.step-{i}]\ninherits = '{parent}'\n"));
+            parent = format!("step-{i}");
+        }
+        let manifest = toml_edit::Document::parse(text).unwrap();
+        for (name, release, lto) in [
+            ("from-test", false, Some("off")),
+            ("from-bench", true, Some("thin")),
+            ("step-9", true, Some("thin")),
+            ("cycle", false, None),
+        ] {
+            let profile = profile_settings(Some(&manifest), name);
+            assert_eq!((profile.release, profile.lto), (release, lto), "{name}");
         }
     }
 
