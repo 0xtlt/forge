@@ -2025,18 +2025,29 @@ impl<'a> Lower<'a> {
         matches!(self.f.value_inst_data(v), Some(InstData::VHalf { .. }))
     }
 
-    /// Win64 keeps rsp fixed for SEH. Round the address inside an oversized
-    /// slot when the requested alignment exceeds the ABI stack alignment.
+    /// Frame layout can add up to X86_FRAME_MAX (2 GiB minus 64 KiB)
+    /// in either direction. Reserve half the remaining space for stack
+    /// adjustments and offsets within a multiword access.
+    fn fits_slot_disp(off: i32) -> bool {
+        i16::try_from(off).is_ok()
+    }
+
     fn stack_addr(&mut self, rd: Reg, slot: forge_ir::StackSlot, off: i32) {
         let align = self.f.slots[slot.index()].align;
-        if !self.c.win64 || align <= 16 {
+        let realign = self.c.win64 && align > 16;
+        if !realign && Self::fits_slot_disp(off) {
             self.emit(MInst::StackAddr { rd, slot: slot.0, off });
             return;
         }
-        let base = self.new_int();
-        self.emit(MInst::StackAddr { rd: base, slot: slot.0, off: (align - 16) as i32 });
         let aligned = if off == 0 { rd } else { self.new_int() };
-        self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::Q, flags: false, rd: aligned, rn: base, imm: (align as i32).wrapping_neg() });
+        if realign {
+            // Win64 keeps rsp fixed for SEH. Round inside an oversized slot.
+            let base = self.new_int();
+            self.emit(MInst::StackAddr { rd: base, slot: slot.0, off: (align - 16) as i32 });
+            self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::Q, flags: false, rd: aligned, rn: base, imm: (align as i32).wrapping_neg() });
+        } else {
+            self.emit(MInst::StackAddr { rd: aligned, slot: slot.0, off: 0 });
+        }
         if off != 0 {
             self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::Base { base: aligned, disp: off } });
         }
