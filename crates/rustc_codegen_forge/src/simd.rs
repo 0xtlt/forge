@@ -482,9 +482,9 @@ pub(crate) fn v256_allowed() -> bool {
 /// Whether the current x86-64 function enables AVX (or a feature implying AVX).
 pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+        && fx.target_features().any(|f| {
             matches!(
-                f.as_str(),
+                f,
                 "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
             )
         })
@@ -493,15 +493,15 @@ pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// Whether the current x86-64 function enables AVX2 (or a feature implying AVX2).
 pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
         })
 }
 
 /// Whether the current x86-64 function enables VPCLMULQDQ, the 256-bit
 /// `VEX`-encoded carry-less multiply (the feature implies AVX, not AVX2).
 pub(crate) fn fn_has_vpclmulqdq(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    is_x86_64(fx) && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "vpclmulqdq")
+    is_x86_64(fx) && fx.target_features().any(|f| f == "vpclmulqdq")
 }
 
 /// Whether the current function may emit `Type::V256` IR instructions.
@@ -528,8 +528,8 @@ pub(crate) fn v512_allowed() -> bool {
 /// AVX-512 feature implies it).
 pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq" | "avx512bf16")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq" | "avx512bf16")
         })
 }
 
@@ -731,7 +731,7 @@ fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
 
 pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+        && fx.target_features().any(|f| f == feat)
 }
 
 /// AVX512CD may be requested explicitly for VPLZCNT while remaining out
@@ -778,7 +778,7 @@ pub(crate) fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     }) {
         return cli;
     }
-    fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+    fx.tcx.sess.internal_target_features.iter().any(|f| f.as_str() == feat)
 }
 
 fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -788,7 +788,7 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
 fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
         || fx.mcx.module.decls.wasm_simd()
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+        || fx.target_features().any(|f| f == "simd128")
 }
 
 /// Whether the function may use relaxed SIMD: the crate's target features
@@ -796,7 +796,7 @@ fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// own `#[target_feature(enable = "relaxed-simd")]`.
 fn wasm_relaxed_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::RELAXED_SIMD)
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "relaxed-simd")
+        || fx.target_features().any(|f| f == "relaxed-simd")
 }
 
 fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
