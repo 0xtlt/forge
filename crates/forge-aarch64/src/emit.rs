@@ -8683,6 +8683,27 @@ impl Emitter<'_> {
                 }
             }
             MInst::VecLdSt { word, rn, first } => self.put(word | (h(rn) << 5) | u32::from(first)),
+            MInst::Neon { enc, rd, rn, rm, acc } => {
+                let (d, n, m) = (h(rd), h(rn), rm.map_or(0, h));
+                let op = enc | (n << 5) | (m << 16);
+                let Some(a) = acc.map(h) else { self.put(op | d); return Ok(()); };
+                if d == a {
+                    self.put(op | d);
+                } else if d != n && (rm.is_none() || d != m) {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(op | d);
+                } else {
+                    // Same preservation strategy as VecDotMmla: rd is a
+                    // source, so execute in the accumulator register, then
+                    // copy the result and restore the original accumulator.
+                    self.put(enc_umov(3, 16, a, 0));
+                    self.put(enc_umov(3, 17, a, 1));
+                    self.put(op | a);
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_ins_gpr(3, a, 16, 0));
+                    self.put(enc_ins_gpr(3, a, 17, 1));
+                }
+            }
             MInst::Raw { enc, regs, shifts, n, tied, .. } => {
                 if tied != 0 {
                     let (d, s) = (h(regs[0]), h(regs[n as usize]));

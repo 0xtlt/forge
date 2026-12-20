@@ -3017,6 +3017,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(spec) = name.strip_prefix("raw_").or_else(|| name.strip_prefix("asm_")) {
+            if name.starts_with("raw_") && self.try_neon_raw_fold(inst, spec, args) {
+                return Ok(());
+            }
             return self.lower_a64_raw(inst, spec, args);
         }
         if let Some(hex) = name.strip_prefix("ldst_") {
