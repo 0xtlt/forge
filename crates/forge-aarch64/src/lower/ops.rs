@@ -2000,7 +2000,9 @@ impl<'a> Lower<'a> {
             InstData::Binary { op: BinaryOp::Band, args: [a, b] } => self.iconst(a).or_else(|| self.iconst(b)),
             InstData::Binary { op: BinaryOp::Ushr, args: [a, b] } => {
                 let k = self.iconst(b)? & (self.ty(v).bits() as u64 - 1);
-                let mask = self.ty(v).mask();
+                // A zero shift can be a whole-register copy in lower_shift.
+                // Only a real extraction discards bits above the IR width.
+                let mask = if k == 0 { u64::MAX } else { self.ty(v).mask() };
                 let hi = if depth == 0 { mask } else { self.possible_int_bits(a, depth - 1).unwrap_or(mask) & mask };
                 Some(hi >> k)
             }
@@ -2412,18 +2414,22 @@ impl<'a> Lower<'a> {
             _ => (AluOp::Eor, AluOp::Eon),
         };
         for (x, y) in [(a, b), (b, a)] {
-            if op == BinaryOp::Band
-                && let Some(mask) = self.iconst(y)
-                && self.possible_int_bits(x, 3).is_some_and(|bits| bits & !mask == 0)
-            {
+            let Some(c) = self.iconst(y) else { continue };
+            if op == BinaryOp::Band && self.possible_int_bits(x, 3).is_some_and(|bits| bits & !c == 0) {
                 self.consume(y);
                 let rm = self.reg(x);
                 self.emit(MInst::Mov { rd, rm });
                 return;
             }
-            if let Some(c) = self.iconst(y)
-                && let Some(bits) = logical_imm(c, sz.bits())
-            {
+            // An all-ones word isn't a logical immediate. A W move clears
+            // the upper half without materializing the mask in a register.
+            if op == BinaryOp::Band && ty == Type::I32 && c == ty.mask() {
+                self.consume(y);
+                let rm = self.reg(x);
+                self.emit(MInst::AluRRR { op: AluOp::Orr, sz: Size::W, rd, rn: zr(), rm });
+                return;
+            }
+            if let Some(bits) = logical_imm(c, sz.bits()) {
                 self.consume(y);
                 // A mask within the low word of a zero-extended word is
                 // the `w` instruction on the word: no extension to make.

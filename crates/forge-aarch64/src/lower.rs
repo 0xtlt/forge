@@ -1818,9 +1818,10 @@ impl<'a> Lower<'a> {
                 // umov / fmov w, s / reductions zero the upper bits.
                 InstData::ExtractLane { shape, .. } | InstData::VReduce { shape, .. } => !shape.is_float(),
                 InstData::VBitmask { .. } => true,
+                // Even an all-ones i32 mask writes a W register unless
+                // lower_logic proves the input already fits.
                 InstData::Binary { op: BinaryOp::Band, args } => {
-                    (ty == Type::I32 && self.iconst(args[0]) != Some(0xffff_ffff) && self.iconst(args[1]) != Some(0xffff_ffff))
-                        || (ty.bits() < 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some()))
+                    ty == Type::I32 || (ty.bits() < 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some()))
                 }
                 // A logical shift right by a constant is `ubfx w` (`lsr w`),
                 // by a register `lsr w` for 32 bits.
@@ -5989,6 +5990,33 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
 #[cfg(test)]
 mod extract_tests {
     use super::*;
+
+    #[test]
+    fn narrow_mask_after_a_shift_needs_only_one_instruction() {
+        let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
+        for bits in [8, 16, 32] {
+            // A zero shift of a truncation still needs the mask. A load or
+            // a nonzero shift already clears the high bits by itself.
+            for (source, count) in [("trunc", 0), ("trunc", bits), ("load", 0), ("trunc", 1)] {
+                let src = format!(
+                    "func @f(i64) -> i64 export {{
+block0(a: i64):
+  x = {source}.i{bits} a
+  k = iconst.i{bits} {count}
+  s = ushr x, k
+  m = iconst.i{bits} -1
+  w = band s, m
+  u = uext.i64 w
+  return u
+}}"
+                );
+                let m = forge_ir::parse::parse_module(&src).unwrap();
+                let (_, f) = m.defined_funcs().next().unwrap();
+                let code = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap().code;
+                assert_eq!(code.len(), 8, "expected one instruction and ret: {src}\n{code:02x?}");
+            }
+        }
+    }
 
     #[test]
     fn combines_high_word_and_preserves_signed_word_extension() {
