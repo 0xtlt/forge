@@ -477,6 +477,8 @@ struct PipelineStep {
     is_cse: bool,
     is_compact: bool,
     is_loop_xform: bool,
+    is_loop_vectorize: bool,
+    is_promote: bool,
     is_ifconv: bool,
     is_runroll: bool,
     is_slp: bool,
@@ -823,6 +825,8 @@ pub(crate) fn options() -> &'static Options {
                 is_cse: name == "cse",
                 is_compact: name == "compact",
                 is_loop_xform: matches!(name, "unroll" | "loop_idiom" | "loop_vectorize" | "runroll"),
+                is_loop_vectorize: name == "loop_vectorize",
+                is_promote: name == "promote",
                 is_ifconv: matches!(name, "ifconv" | "byte_pred"),
                 is_runroll: name == "runroll",
                 is_slp: name == "slp",
@@ -938,7 +942,7 @@ pub fn run_pass(name: &str, func: &mut Function, cx: &PassCtx) -> bool {
     let idx = pass_index(name);
     let step = opts.steps[idx];
     util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
-    let changed = run_pass_at(idx, func, cx, opts, true, cx.decls.unwind, cx.decls.unwind);
+    let changed = run_pass_at(idx, func, cx, opts, Some(PASSES[idx].run), cx.decls.unwind, cx.decls.unwind);
     util::pipe_fast_after_pass(func, changed, step.cfg_preserving, step.is_compact);
     changed
 }
@@ -1007,13 +1011,13 @@ fn run_pass_at(
     func: &mut Function,
     cx: &PassCtx,
     opts: &Options,
-    run_body: bool,
+    run: Option<PassFn>,
     force_invoke_check: bool,
     may_have_invoke: bool,
 ) -> bool {
     let name = PASSES[idx].name;
     let t0 = opts.time.then(Instant::now);
-    let mut changed = run_body && (PASSES[idx].run)(func, cx);
+    let mut changed = run.is_some_and(|run| run(func, cx));
     // Instructions a pass left after an invoking call run on the normal
     // edge only: give them their block, so that the next pass does not
     // take their values for available on the unwind path. `compact` only
@@ -1238,6 +1242,7 @@ fn run_pipeline(
         util::resolve_aliases(func);
     }
     let _pipe_fast = util::pipe_fast_enter(func, true);
+    let mut loop_vectorize_ran = false;
     let mut indices = indices.into_iter();
     while let Some(idx) = indices.next() {
         let step = steps[idx];
@@ -1343,7 +1348,11 @@ fn run_pipeline(
         let may_have_invoke = cx.decls.unwind && cached_flags.is_none_or(|fl| fl.has(FuncFlags::INVOKE));
         check_incoming_invoke_tails = false;
         util::pipe_fast_before_pass(step.cfg_preserving, step.cfg_read_first);
-        let pass_changed = run_pass_at(idx, func, cx, opts, run_body, force_invoke, may_have_invoke);
+        // Only a pipeline that actually ran loop_vectorize may retry it.
+        // This also respects size pipelines, disabled passes and target features.
+        loop_vectorize_ran |= step.is_loop_vectorize && run_body;
+        let run = if step.is_promote && loop_vectorize_ran { promote::run_after_vectorize } else { PASSES[idx].run };
+        let pass_changed = run_pass_at(idx, func, cx, opts, run_body.then_some(run), force_invoke, may_have_invoke);
         util::pipe_fast_after_pass(func, pass_changed, step.cfg_preserving, step.is_compact);
         if pass_changed {
             if step.is_compact {

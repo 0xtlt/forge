@@ -1792,7 +1792,7 @@ block2: cold
         let flags = Some(crate::FuncFlags::compute(&f, &cx));
         assert!(!requirement.met(&f, &cx, flags));
         let mut unguarded = f.clone();
-        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, true, true, true));
+        assert!(crate::run_pass_at(idx, &mut unguarded, &cx, opts, Some(crate::PASSES[idx].run), true, true));
         crate::run_passes(&["sroa"], &mut f, &cx);
         assert!(!forge_ir::unwind::has_invoke_tail(&f));
         assert_eq!(format!("{f:?}"), format!("{unguarded:?}"));
