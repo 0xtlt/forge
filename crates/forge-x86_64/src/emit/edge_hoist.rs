@@ -351,6 +351,7 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
     // branch to redirect.
     let mut removed = vec![false; edits.len()];
     let mut ins: Vec<Edit> = Vec::new();
+    let mut others: Vec<(usize, usize, usize)> = Vec::new();
     let mut count = 0;
     for (p, side, e, m) in &cands {
         let (p, e) = (*p, *e);
@@ -400,7 +401,16 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
         if let MInst::CondBr { taken, not_taken, .. } = &mut lc.insts[last as usize] {
             *(if *side { taken } else { not_taken }) = m.target;
         }
+        if dedup_enabled() && refs[s as usize] == 1 && si != 0 {
+            others.push((si, m.first, m.last));
+        }
         count += 1;
+    }
+    // The moves now also run on the other side, which often begins with
+    // the same moves of its own (the allocator reloads a value for both
+    // successors): those find their register already holding the value.
+    for &(si, first, last) in &others {
+        drop_repeated_moves(lc, edits, &mut removed, &edits[first..last].to_vec(), si, &ins);
     }
     if count == 0 {
         return 0;
@@ -423,6 +433,64 @@ pub(super) fn hoist(lc: &mut LowerCtx, forward: &[u32], edits: &mut Vec<Edit>, r
     out.extend_from_slice(&ins[k..]);
     *edits = out;
     count
+}
+
+/// `FORGE_X86_NO_EDGE_DEDUP=1`: the other side of a branch keeps the moves
+/// that hoisted ones already made.
+fn dedup_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("FORGE_X86_NO_EDGE_DEDUP").is_none())
+}
+
+/// After `hoisted` (in order) ran right before the branch into block `si`
+/// (entered from that branch only), the edits of `si` that copy what a
+/// register already holds are marked `removed`. A fact `to == from` lasts
+/// until something writes `to`, or the register or slot `from`. Edits
+/// hoisted into `si` itself (`ins`, at its end) bound the walk.
+fn drop_repeated_moves(lc: &LowerCtx, edits: &[Edit], removed: &mut [bool], hoisted: &[Edit], si: usize, ins: &[Edit]) {
+    let mb = &lc.mblocks[si];
+    let mut facts: Vec<(Loc, Loc, forge_codegen::RegClass)> = Vec::with_capacity(hoisted.len());
+    let kill = |facts: &mut Vec<(Loc, Loc, forge_codegen::RegClass)>, w: Loc| {
+        facts.retain(|&(to, from, _)| to != w && from != w);
+    };
+    for h in hoisted {
+        kill(&mut facts, h.to);
+        if h.from != h.to {
+            facts.push((h.to, h.from, h.class));
+        }
+    }
+    let stop = ins.iter().filter(|e| e.gap >= mb.start && e.gap < mb.end).map(|e| e.gap).min().unwrap_or(mb.end);
+    let mut k = edits.partition_point(|e| e.gap < mb.start);
+    for i in mb.start..stop {
+        while k < edits.len() && edits[k].gap == i {
+            let e = edits[k];
+            if !removed[k] {
+                let same = facts.iter().any(|&(to, from, c)| {
+                    c == e.class && ((to == e.to && from == e.from) || (to == e.from && from == e.to))
+                });
+                if same {
+                    removed[k] = true;
+                } else {
+                    kill(&mut facts, e.to);
+                    if e.from != e.to && matches!(e.to, Loc::Reg(p) if is_ra_preg(p)) && !matches!(e.from, Loc::Scratch) {
+                        facts.push((e.to, e.from, e.class));
+                    }
+                }
+            }
+            k += 1;
+        }
+        if facts.is_empty() {
+            return;
+        }
+        let (_, d) = uses_defs(lc.insts[i as usize], &lc.call_infos);
+        if d == ALL {
+            return;
+        }
+        facts.retain(|&(to, from, _)| {
+            let r = |l: Loc| if let Loc::Reg(p) = l { bit(p) } else { 0 };
+            (r(to) | r(from)) & d == 0 && !matches!(to, Loc::Reg(p) if !is_ra_preg(p))
+        });
+    }
 }
 
 #[cfg(test)]

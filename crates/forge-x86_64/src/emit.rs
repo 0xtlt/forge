@@ -489,7 +489,7 @@ fn align_up(v: u32, a: u32) -> u32 {
 /// Runs register allocation on the lowered function and emits machine code.
 pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls, darwin: bool) -> R<CompiledFunction> {
     let fast = lc.fast;
-    if dump_enabled() {
+    if dump_enabled() && std::env::var("FORGE_DUMP_MIR").is_ok_and(|v| v == "1" || f.name.contains(v.as_str())) {
         eprintln!("== machine code of {} (before register allocation)", f.name);
         for mb in &lc.mblocks {
             eprintln!(
