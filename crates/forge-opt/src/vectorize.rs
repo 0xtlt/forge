@@ -61,8 +61,9 @@
 //! B(p, r, ..):  ... ; p' = p + 1 ; c = icmp ne p', n ; brif c, B(p', r + x, ..), E(r + x, ..)
 //! ```
 //!
-//! Its test is on the induction's next value, and its values reach the
-//! outside only as arguments of the exit edge, each loop invariant or the
+//! Its test is on the induction's next value. Direct uses of final integer
+//! reductions are threaded through a dedicated exit before vectorization.
+//! Values then leave only as exit arguments, each loop invariant or the
 //! next value of a param. It runs at least once, so the block after the
 //! vector loop makes the last vector iteration's test itself and leaves
 //! without the scalar loop when that was the last one.
@@ -91,7 +92,7 @@
 //! inductions, which runs the remaining `T - K` iterations (and the exit
 //! test).
 
-use forge_ir::analysis::Cfg;
+use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -395,6 +396,14 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
 }
 
 fn transform_plan(f: &mut Function, plan: &mut Plan, target: Target) -> bool {
+    if let Some(carried) = plan.exit.as_mut().and_then(|exit| exit.carried.take()) {
+        crate::unroll::carry_exit_values(f, &[plan.h], &carried.values, &carried.dt);
+        // Keep the scalar loop if any direct use remains: the vector exit
+        // would bypass its definition. The added parameters are valid SSA.
+        if crate::unroll::loop_values_used_outside(f, &[plan.h], &carried.blocks) {
+            return false;
+        }
+    }
     let constant = constant_trips(f, plan);
     let zmm = target.zmm_qword_minmax && !constant && zmm_qred_ok(f, plan);
     transform(f, plan, target.wide_uf, zmm);
@@ -1071,7 +1080,7 @@ struct Plan {
     /// Present iff `group > 1`.
     grouped: Option<GroupPlan>,
     /// The exit of a bottom-tested loop and its edge's arguments.
-    exit: Option<(Block, SmallVec<[ExitArg; 4]>)>,
+    exit: Option<BottomExit>,
     /// By header param: the sum is wider than what it adds (see [`Widen`]).
     widen: Vec<Option<Widen>>,
     /// Emit 3-step `u8 -> u64` unsigned widening sums for SSE2/AVX2 `psadbw`.
@@ -1296,6 +1305,19 @@ fn widening_product(
         return None;
     }
     Some((a, b, signed))
+}
+
+struct BottomExit {
+    block: Block,
+    args: SmallVec<[ExitArg; 4]>,
+    /// Defer changes to the scalar edge until the whole plan succeeds.
+    carried: Option<Box<CarriedReductions>>,
+}
+
+struct CarriedReductions {
+    blocks: BitSet,
+    dt: DomTree,
+    values: Vec<(Block, Value)>,
 }
 
 /// An argument of the exit edge of a bottom-tested loop.
@@ -2957,12 +2979,13 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         return None;
     }
     // The exit edge of a bottom-tested loop gets the values of the last iteration.
-    let exit = if bottom {
+    let mut exit = if bottom {
         let arg = |&v: &Value| {
             let v = f.resolve(v);
             if defined_in_loop(v) { largs.iter().position(|&a| a == v).map(ExitArg::Next) } else { Some(ExitArg::Inv(v)) }
         };
-        Some((exit, f.list(leave.args).iter().map(arg).collect::<Option<SmallVec<[ExitArg; 4]>>>()?))
+        let args = f.list(leave.args).iter().map(arg).collect::<Option<_>>()?;
+        Some(BottomExit { block: exit, args, carried: None })
     } else {
         None
     };
@@ -3921,11 +3944,26 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     }
     // The block after the vector loop is a second way out of a bottom-tested
     // loop: nothing outside may use the loop's values but through the exit edge.
-    if bottom {
+    if let Some(exit) = &mut exit {
         let mut blocks = BitSet::new(f.blocks.len());
         blocks.insert(h.index());
         if crate::unroll::loop_values_used_outside(f, &[h], &blocks) {
-            return None;
+            // Only the final reduction updates are available on both paths.
+            // Check every use before adding any parameters, including uses
+            // beyond the immediate exit (which it must dominate).
+            if nred == 0 || cfg.preds(exit.block) != [h] {
+                return None;
+            }
+            let dt = DomTree::compute(f, cfg);
+            let values = crate::unroll::exit_values(f, cfg, &dt, &[h], &blocks)?;
+            for &(block, v) in &values {
+                if block != exit.block || !f.value_type(v).is_int() {
+                    return None;
+                }
+                let k = params.iter().position(|p| matches!(*p, ParamKind::Red { upd, .. } if upd == v))?;
+                exit.args.push(ExitArg::Next(k));
+            }
+            exit.carried = Some(Box::new(CarriedReductions { blocks, dt, values }));
         }
     }
     if part_major {
@@ -7533,13 +7571,13 @@ fn vector_loop(
     let j = match &plan.exit {
         None => f.make_inst(InstData::Jump { dest }, &[]),
         // The test of the last vector iteration, on the value its induction reached.
-        Some((exit, args)) => {
+        Some(BottomExit { block, args, .. }) => {
             let stay = push(f, &mut mid_insts, InstData::Icmp { cc: plan.cc, args: [next_iv[plan.iv], n] }, Type::I8);
             let args: SmallVec<[Value; 4]> = args.iter().map(|a| match *a {
                 ExitArg::Inv(v) => v,
                 ExitArg::Next(k) => final_args[k],
             }).collect();
-            let leave = f.block_call(*exit, &args);
+            let leave = f.block_call(*block, &args);
             f.make_inst(InstData::Brif { cond: stay, then_dest: dest, else_dest: leave }, &[])
         }
     };
@@ -10983,6 +11021,93 @@ block0(skip: i64, n: i64):
     }
 
     #[test]
+    fn bottom_tested_reductions_widen_after_the_last_update() {
+        for ty in [Type::I8, Type::I16, Type::I32] {
+            let data = fold_data(ty, &fold_values(80));
+            let sh = ty.bytes().trailing_zeros();
+            let source = format!(r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> i64, i64 export {{
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  init = iconst.{ty} 0
+  empty = icmp eq n, zero
+  brif empty, block4(zero, zero), block1(zero, init, init)
+block1(i: i64, sum: {ty}, diff: {ty}):
+  shift = iconst.i64 {sh}
+  off = ishl i, shift
+  at = iadd p, off
+  x = load.{ty} at
+  add = iadd sum, x
+  sub = isub diff, x
+  one = iconst.i64 1
+  next = iadd i, one
+  go = icmp ult next, n
+  brif go, block1(next, add, sub), block2(next)
+block2(count: i64):
+  wide_diff = sext.i64 sub
+  jump block3
+block3:
+  wide_sum = uext.i64 add
+  result = iadd wide_sum, count
+  jump block4(result, wide_diff)
+block4(a: i64, b: i64):
+  return a, b
+}}
+func @drive(i64, i64) -> i64, i64 export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  a, b = call @kernel(p, n)
+  return a, b
+}}
+"#);
+            // The existing exit argument stays first. The two reductions
+            // are used in reverse order, one beyond the immediate exit.
+            let (_, optimized, _) = vectorize_kernel(&source);
+            assert!(!vector_ops(&optimized).is_empty(), "{source}");
+            check_fold(&source, ty, 2 * 128 / ty.bits() as i64, |v, n| {
+                let sum = v[..n as usize].iter().fold(0, |acc, &x| fold_step(ty, "iadd", acc, x));
+                vec![sum + n as u64, sext(ty, sum.wrapping_neg() as u128) as u64]
+            });
+        }
+    }
+
+    #[test]
+    fn bottom_tested_direct_uses_require_only_final_reductions() {
+        let base = fold_kernel(Type::I32, "iadd", 0).replace(
+            "brif done, block3(next), block2(i2, next)",
+            "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(next)",
+        );
+        for factor in [1, 2] {
+            let source = if factor == 1 { base.clone() } else { base.replace("jump block3(next)", "twice = iadd next, next\n  jump block3(twice)") };
+            check_fold(&source, Type::I32, 8, |v, n| {
+                let sum = v[..n as usize].iter().fold(0, |acc, &x| fold_step(Type::I32, "iadd", acc, x));
+                vec![(sum * factor) & u32::MAX as u64]
+            });
+        }
+        for (from, to) in [
+            ("jump block3(next)", "jump block3(acc)"),
+            ("jump block3(next)", "jump block3(x)"),
+            ("jump block3(next)", "idx = trunc.i32 i2\n  jump block3(idx)"),
+            ("jump block3(next)", "both = iadd next, acc\n  jump block3(both)"),
+            ("jump block3(next)", "both = iadd next, x\n  jump block3(both)"),
+            ("jump block3(next)", "brif empty, block4, block3(next)"),
+            ("load.i32 notrap at", "load.i32 volatile at"),
+            ("load.i32 notrap at", "atomic_load.i32 relaxed at"),
+            ("iadd acc, x", "rotl acc, x"),
+            ("done = icmp eq n, i2", "end_test = icmp eq n, i2\n  stop = icmp eq x, init\n  done = bor stop, end_test"),
+        ] {
+            let source = base.replace(from, to);
+            assert_ne!(source, base);
+            let (original, optimized, changed) = vectorize_kernel(&source);
+            assert!(!changed, "{source}");
+            let kernel = original.decls.func_by_name("kernel").unwrap();
+            assert_eq!(original.body(kernel).unwrap().to_string(), optimized.body(kernel).unwrap().to_string());
+        }
+    }
+
+    #[test]
     fn bottom_tested_loops_the_exit_cannot_follow_stay_scalar() {
         let base = fold_kernel(Type::I32, "iadd", 0);
         assert!(vectorize_kernel(&base).2);
@@ -10991,8 +11116,6 @@ block0(skip: i64, n: i64):
             ("brif done, block3(next), block2(i2, next)", "brif done, block3(acc), block2(i2, next)"),
             // The last element.
             ("brif done, block3(next), block2(i2, next)", "brif done, block3(x), block2(i2, next)"),
-            // A loop value the exit block takes without an argument.
-            ("brif done, block3(next), block2(i2, next)", "brif done, block4, block2(i2, next)\nblock4:\n  jump block3(next)"),
             // The test on the induction itself: one more iteration.
             ("done = icmp eq n, i2", "done = icmp eq n, i"),
             // A bound that changes.
