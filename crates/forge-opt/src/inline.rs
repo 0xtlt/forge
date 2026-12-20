@@ -2519,7 +2519,14 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 if g != fid { hot_late.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
             }, Some(info_hot_cut));
         if ran_hot {
-            run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
+            if env_usize("FORGE_PGO_LATE_REOPT", 0) != 0 {
+                // The whole early pipeline again: what the inlined bodies
+                // repeat of their caller (and of each other) goes.
+                let (early, _) = crate::pipeline_indices_sized(lv, fsize);
+                crate::run_pass_indices(early.iter().copied(), f, &PassCtx { level: lv, ..cx });
+            } else {
+                run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
+            }
             clean = 0;
         }
         if ran_family {
