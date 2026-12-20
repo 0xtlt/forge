@@ -382,6 +382,32 @@ fn static_weights_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_RA_STATIC_WEIGHTS").is_some())
 }
 
+/// `FORGE_RA_PRIORITY=1`: allocate by priority instead of by start
+/// position (see `allocate_bank_priority`).
+fn priority_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_RA_PRIORITY").is_some_and(|v| v != "0"))
+}
+
+/// Length added to a piece's when its weight is normalized
+/// (`FORGE_RA_PRIORITY_NORM`, in positions: two per instruction).
+fn pr_norm() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("FORGE_RA_PRIORITY_NORM").ok().and_then(|s| s.parse().ok()).unwrap_or(1024))
+}
+
+/// `FORGE_RA_PRIORITY_BLOCKS=0` turns off the block split of the priority allocator.
+fn block_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FORGE_RA_PRIORITY_BLOCKS").map_or(true, |v| v != "0"))
+}
+
+/// `FORGE_RA_EVICT=cost`: see `alloc_blocked`.
+fn evict_by_cost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FORGE_RA_EVICT").is_ok_and(|v| v == "cost"))
+}
+
 /// `FORGE_RA_RELOAD_WEIGHT=1`: see `alloc_blocked`.
 fn reload_weight_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2519,6 +2545,8 @@ pub struct RegAllocator {
     /// within a bank the allocation position only grows, and a stale hint is
     /// caught by [`seek_hint`].
     fixed_scan: Vec<u32>,
+    /// Priority allocator: pieces made around uses, which must get a register.
+    pr_must: Vec<bool>,
     fixed_nonempty: PRegSet,
     fixed_vec_nonempty: PRegSet,
     allocatable: PRegSet,
@@ -2633,7 +2661,11 @@ impl RegAllocator {
         self.build_intervals(f, env)?;
         let t2 = now();
         for bank in 0..RegClass::NUM_BANKS {
-            self.allocate_bank(bank, env)?;
+            if priority_enabled() && !self.fast {
+                self.allocate_bank_priority(bank, env)?;
+            } else {
+                self.allocate_bank(bank, env)?;
+            }
         }
         let t3 = now();
         self.resolve(f, env, out)?;
@@ -4416,6 +4448,367 @@ impl RegAllocator {
         Ok(())
     }
 
+    /// Spill weight of piece `id` (LLVM's greedy allocator): the block
+    /// weights of its register uses over its length. A piece that is no
+    /// longer than the instruction it is read or written in cannot get
+    /// cheaper by spilling: `u64::MAX`.
+    fn pr_weight(&self, id: u32) -> u64 {
+        if self.pr_must.get(id as usize).copied().unwrap_or(false) {
+            return u64::MAX;
+        }
+        let it = &self.intervals[id as usize];
+        let len: u64 = it.ranges.iter().map(|r| u64::from(r.to - r.from)).sum();
+        let mut sum = 0u64;
+        let mut n = 0u32;
+        for &u in it.uses(&self.uses) {
+            if u & 1 != 0 {
+                let b = self.inst_block[(u >> 2) as usize] as usize;
+                sum += u64::from(self.block_weight[b]) + 1;
+                n += 1;
+            }
+        }
+        if n > 0 && len <= 2 {
+            return u64::MAX;
+        }
+        if n == 0 {
+            return 0;
+        }
+        let w = sum.saturating_mul(1024) / (len + pr_norm());
+        w.max(1)
+    }
+
+    /// The pieces of the register's assignment `segs` that piece `id`
+    /// overlaps; `None` when one of them cannot be evicted (`limit`: only
+    /// those lighter than it can).
+    fn pr_interference(&self, segs: &std::collections::BTreeMap<u32, (u32, u32)>, id: u32, limit: Option<u64>, out: &mut SmallVec<[u32; 8]>) -> bool {
+        out.clear();
+        for r in &self.intervals[id as usize].ranges {
+            for (_, &(to, other)) in segs.range(..r.to).rev() {
+                if to <= r.from {
+                    break;
+                }
+                if !out.contains(&other) {
+                    if let Some(w) = limit
+                        && self.pr_weight(other) >= w
+                    {
+                        return false;
+                    }
+                    out.push(other);
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether register `r` is taken from piece `id` by a fixed operand or a
+    /// call it lives across.
+    fn pr_fixed_conflict(&self, id: u32, r: PReg) -> bool {
+        let it = &self.intervals[id as usize];
+        let mut scan = vec![0u32; self.fixed_scan.len()];
+        if self.call_hits(&mut scan, it, it.start(), it.end()).blocked().contains(r) {
+            return true;
+        }
+        scan.iter_mut().for_each(|x| *x = 0);
+        self.conflicts_with_explicit_fixed_scan(&mut scan, r, it)
+    }
+
+    fn pr_assign(&mut self, segs: &mut [std::collections::BTreeMap<u32, (u32, u32)>], id: u32, r: PReg, env: &RegEnv) {
+        for rg in self.intervals[id as usize].ranges.clone() {
+            segs[r.index()].insert(rg.from, (rg.to, id));
+        }
+        self.assign(id, r, env);
+    }
+
+    fn pr_unassign(&mut self, segs: &mut [std::collections::BTreeMap<u32, (u32, u32)>], id: u32) {
+        let r = self.intervals[id as usize].reg;
+        if r == NO_REG {
+            return;
+        }
+        for rg in &self.intervals[id as usize].ranges {
+            segs[r as usize].remove(&rg.from);
+        }
+        self.intervals[id as usize].reg = NO_REG;
+    }
+
+    /// Splits piece `id` around its register uses: one piece per
+    /// instruction that reads or writes it in a register, from the gap
+    /// before the instruction to the instruction; the rest waits in the
+    /// spill slot. Returns the use pieces.
+    fn pr_split_around_uses(&mut self, id: u32) -> SmallVec<[u32; 8]> {
+        let vreg = self.intervals[id as usize].vreg;
+        let class = self.intervals[id as usize].class;
+        let mut groups: SmallVec<[(u32, u32); 8]> = SmallVec::new();
+        for &u in self.intervals[id as usize].uses(&self.uses) {
+            if u & 1 == 0 {
+                continue;
+            }
+            let p = u >> 1;
+            // Whole gaps: a piece starts in the gap before its instruction
+            // (or at its def) and ends at the next gap.
+            let (from, to) = (if p & 1 == 1 { p } else { p & !1 }, (p & !1) + 2);
+            match groups.last_mut() {
+                Some(g) if from < g.1 || (from & !1) == (g.0 & !1) => g.1 = g.1.max(to),
+                _ => groups.push((from, to)),
+            }
+        }
+        let mut out = SmallVec::new();
+        if groups.is_empty() {
+            self.slot_of(vreg, class);
+            self.intervals[id as usize].spilled = true;
+            self.has_spills = true;
+            return out;
+        }
+        self.slot_of(vreg, class);
+        let mut cur = id;
+        for (from, to) in groups {
+            let start = self.intervals[cur as usize].start();
+            let from = from.max(start);
+            if from > start {
+                let c = self.split(cur, from);
+                self.intervals[cur as usize].spilled = true;
+                self.has_spills = true;
+                if c == NONE {
+                    return out;
+                }
+                cur = c;
+            }
+            if to < self.intervals[cur as usize].end() {
+                let c = self.split(cur, to);
+                out.push(cur);
+                if c == NONE {
+                    return out;
+                }
+                cur = c;
+            } else {
+                out.push(cur);
+                return out;
+            }
+        }
+        self.intervals[cur as usize].spilled = true;
+        self.has_spills = true;
+        out
+    }
+
+    fn pr_check(&self, bank: usize) {
+        let ids: Vec<u32> = (0..self.intervals.len() as u32).filter(|&i| self.intervals[i as usize].class.bank() == bank).collect();
+        for &a in &ids {
+            let ia = &self.intervals[a as usize];
+            if ia.reg == NO_REG && !ia.spilled {
+                eprintln!("[pr-check] int{a} %{} neither assigned nor spilled", ia.vreg);
+            }
+            if ia.reg == NO_REG {
+                for &u in ia.uses(&self.uses) {
+                    if u & 1 != 0 {
+                        eprintln!("[pr-check] int{a} %{} spilled but has reg use at {}", ia.vreg, u >> 1);
+                    }
+                }
+                continue;
+            }
+            if self.pr_fixed_conflict(a, PReg(ia.reg)) {
+                eprintln!("[pr-check] int{a} %{} in p{} conflicts with fixed/call", ia.vreg, ia.reg);
+            }
+            for &b in &ids {
+                let ib = &self.intervals[b as usize];
+                if b > a && ib.reg == ia.reg && next_intersection(&ia.ranges, &ib.ranges, 0).is_some() {
+                    eprintln!("[pr-check] int{a} %{} and int{b} %{} overlap in p{}", ia.vreg, ib.vreg, ia.reg);
+                }
+            }
+        }
+    }
+
+    /// Leaves the parts of piece `id` before its first register use and
+    /// after its last one in the spill slot (the value is reloaded right
+    /// before the first, and its slot already holds it after the last).
+    /// Returns the middle piece.
+    fn pr_trim(&mut self, id: u32) -> u32 {
+        let (vreg, class) = (self.intervals[id as usize].vreg, self.intervals[id as usize].class);
+        let ups: SmallVec<[u32; 8]> = self.intervals[id as usize].uses(&self.uses).iter().filter(|&&u| u & 1 != 0).map(|&u| u >> 1).collect();
+        let (Some(&first), Some(&last)) = (ups.first(), ups.last()) else { return id };
+        let mut cur = id;
+        let from = if first & 1 == 1 { first } else { first & !1 };
+        if from > self.intervals[cur as usize].start() {
+            let c = self.split(cur, from);
+            if c == NONE {
+                return cur;
+            }
+            self.slot_of(vreg, class);
+            self.intervals[cur as usize].spilled = true;
+            self.has_spills = true;
+            cur = c;
+        }
+        let to = (last & !1) + 2;
+        if to < self.intervals[cur as usize].end() {
+            let c = self.split(cur, to);
+            if c != NONE {
+                self.slot_of(vreg, class);
+                self.intervals[c as usize].spilled = true;
+                self.has_spills = true;
+            }
+        }
+        cur
+    }
+
+    /// Splits piece `id` at the starts of the blocks inside it. Returns the
+    /// pieces (just `id` when it lies in one block).
+    fn pr_split_at_blocks(&mut self, id: u32) -> SmallVec<[u32; 8]> {
+        let (start, end) = (self.intervals[id as usize].start(), self.intervals[id as usize].end());
+        let b0 = self.inst_block[(start / 2) as usize] as usize;
+        let mut cuts: SmallVec<[u32; 8]> = SmallVec::new();
+        let mut b = b0 + 1;
+        while b < self.block_start.len() && self.block_start[b] < end {
+            if self.block_start[b] > start {
+                cuts.push(self.block_start[b]);
+            }
+            b += 1;
+        }
+        let mut out = SmallVec::new();
+        let mut cur = id;
+        for at in cuts {
+            if at <= self.intervals[cur as usize].start() {
+                continue;
+            }
+            let c = self.split(cur, at);
+            out.push(cur);
+            if c == NONE {
+                return out;
+            }
+            cur = c;
+        }
+        out.push(cur);
+        out
+    }
+
+    /// Priority-based allocation of one bank (LLVM's greedy allocator,
+    /// simplified): pieces in order of spill weight, heaviest first, take
+    /// a free register (hints first); else evict lighter pieces that
+    /// overlap them in the cheapest register (they go back in the queue);
+    /// else the piece is split around its uses and waits in its slot
+    /// between them. Resolution (moves at splits and edges, spill stores)
+    /// is the linear scan's.
+    fn allocate_bank_priority(&mut self, bank: usize, env: &RegEnv) -> Result<(), String> {
+        if self.bank_count[bank] == 0 {
+            return Ok(());
+        }
+        self.ensure_vreg_weights();
+        let all: SmallVec<[PReg; 32]> = env.allocatable[bank].iter().copied().collect();
+        let lower: SmallVec<[PReg; 32]> = all.iter().copied().filter(|&r| !self.upper.contains(r)).collect();
+        let mut segs: Vec<std::collections::BTreeMap<u32, (u32, u32)>> = vec![std::collections::BTreeMap::new(); PREG_LIMIT as usize];
+        let mut heap: BinaryHeap<(u64, Reverse<u32>, u32)> = BinaryHeap::new();
+        for id in 0..self.intervals.len() as u32 {
+            let it = &self.intervals[id as usize];
+            if it.class.bank() == bank && it.reg == NO_REG && !it.spilled {
+                heap.push((self.pr_weight(id), Reverse(it.start()), id));
+            }
+        }
+        self.pr_must.clear();
+        let mut budget = self.intervals.len() * 16 + 4096;
+        let mut inter: SmallVec<[u32; 8]> = SmallVec::new();
+        while let Some((_, _, id)) = heap.pop() {
+            if self.intervals[id as usize].reg != NO_REG || self.intervals[id as usize].spilled {
+                continue;
+            }
+            let vreg = self.intervals[id as usize].vreg;
+            let regs: &[PReg] = if self.takes_upper(vreg) { &all } else { &lower };
+            // Order: hints, then registers that cost no new save.
+            let mut order: SmallVec<[PReg; 40]> = SmallVec::new();
+            let mut hints = SmallVec::new();
+            self.affinity_hints(vreg, &mut hints);
+            for &(h, _) in &hints {
+                if regs.contains(&PReg(h)) && !order.contains(&PReg(h)) {
+                    order.push(PReg(h));
+                }
+            }
+            for h in [self.hint_for(vreg), self.class_hint(vreg)].into_iter().flatten() {
+                if regs.contains(&h) && !order.contains(&h) {
+                    order.push(h);
+                }
+            }
+            let fresh = |r: PReg| env.callee_saved.contains(r) && !self.used_callee.contains(r);
+            for &r in regs.iter().filter(|&&r| !fresh(r)).chain(regs.iter().filter(|&&r| fresh(r))) {
+                if !order.contains(&r) {
+                    order.push(r);
+                }
+            }
+            let mut free = None;
+            for &r in &order {
+                if self.pr_fixed_conflict(id, r) {
+                    continue;
+                }
+                if self.pr_interference(&segs[r.index()], id, None, &mut inter) && inter.is_empty() {
+                    free = Some(r);
+                    break;
+                }
+            }
+            if let Some(r) = free {
+                self.pr_assign(&mut segs, id, r, env);
+                continue;
+            }
+            // Evict: the register whose overlapping pieces are all lighter,
+            // at the least total weight.
+            let w = self.pr_weight(id);
+            let mut best: Option<(u64, PReg, SmallVec<[u32; 8]>)> = None;
+            if budget > 0 && w > 0 {
+                for &r in &order {
+                    if self.pr_fixed_conflict(id, r) {
+                        continue;
+                    }
+                    if !self.pr_interference(&segs[r.index()], id, Some(w), &mut inter) {
+                        continue;
+                    }
+                    let cost: u64 = inter.iter().map(|&j| self.pr_weight(j)).fold(0u64, |a, b| a.saturating_add(b));
+                    if best.as_ref().is_none_or(|b| cost < b.0) {
+                        best = Some((cost, r, inter.clone()));
+                    }
+                }
+            }
+            if let Some((_, r, victims)) = best {
+                budget -= 1;
+                for j in victims {
+                    self.pr_unassign(&mut segs, j);
+                    heap.push((self.pr_weight(j), Reverse(self.intervals[j as usize].start()), j));
+                }
+                self.pr_assign(&mut segs, id, r, env);
+                continue;
+            }
+            if w == u64::MAX {
+                return Err(format!("no register available for vreg %{vreg} at position {} (priority allocator)", self.intervals[id as usize].start()));
+            }
+            // Across blocks: one piece per block, so that the blocks that
+            // read it hold it in a register and the others leave it in its
+            // slot (edges move it); a piece within one block is split
+            // around its uses.
+            if block_split_enabled() {
+                let pieces = self.pr_split_at_blocks(id);
+                if pieces.len() > 1 {
+                    for piece in pieces {
+                        let has_use = self.intervals[piece as usize].uses(&self.uses).iter().any(|&u| u & 1 != 0);
+                        if has_use {
+                            let piece = self.pr_trim(piece);
+                            heap.push((self.pr_weight(piece), Reverse(self.intervals[piece as usize].start()), piece));
+                        } else {
+                            let (v, c) = (self.intervals[piece as usize].vreg, self.intervals[piece as usize].class);
+                            self.slot_of(v, c);
+                            self.intervals[piece as usize].spilled = true;
+                            self.has_spills = true;
+                        }
+                    }
+                    continue;
+                }
+            }
+            for piece in self.pr_split_around_uses(id) {
+                if self.pr_must.len() <= piece as usize {
+                    self.pr_must.resize(self.intervals.len().max(piece as usize + 1), false);
+                }
+                self.pr_must[piece as usize] = true;
+                heap.push((self.pr_weight(piece), Reverse(self.intervals[piece as usize].start()), piece));
+            }
+        }
+        if std::env::var_os("FORGE_RA_PRIORITY_CHECK").is_some() {
+            self.pr_check(bank);
+        }
+        Ok(())
+    }
+
     #[inline]
     fn std_mask_for(&self, class: RegClass) -> PRegSet {
         if class == RegClass::Vector {
@@ -5086,6 +5479,11 @@ impl RegAllocator {
         // The weight of the block where the occupant of the register would
         // be reloaded (the block of its next use, around the loop).
         let mut reg_reload_w = [0u32; PREG_LIMIT as usize];
+        // What evicting the occupants of the register costs: the stores
+        // they still need and their reloads, by the weight of the blocks
+        // they happen in (`FORGE_RA_EVICT=cost`).
+        let mut reg_evict_cost = [0u32; PREG_LIMIT as usize];
+        let by_cost = evict_by_cost();
         let (start, end, first_use, vreg, class) = {
             let cur = &self.intervals[id as usize];
             (cur.start(), cur.end(), cur.next_reg_use(&self.uses, cur.start()), cur.vreg, cur.class)
@@ -5110,6 +5508,10 @@ impl RegAllocator {
                     let r = it.reg as usize;
                     use_pos[r] = use_pos[r].min(u);
                     reg_reload_w[r] = reg_reload_w[r].max(reload_weight);
+                    if by_cost {
+                        let store = if self.is_remat(it.vreg) { 0 } else { self.spill_store_weight(it.vreg) };
+                        reg_evict_cost[r] = reg_evict_cost[r].saturating_add(store.saturating_add(reload_weight));
+                    }
                     reg_has_vreg[r] = true;
                     if spill_costs && !self.is_remat(it.vreg) {
                         let cost = self.spill_store_weight(it.vreg).saturating_add(reload_weight);
@@ -5233,6 +5635,34 @@ impl RegAllocator {
             }
             Some(_) => false,
         };
+        // By cost: the cheapest register to free against `cur` waiting in
+        // its slot until its first use. A tie keeps the decision above.
+        let (best, spill_cur) = if by_cost {
+            let cur_wait = if (fu & !1) > start {
+                (if self.is_remat(vreg) { 0 } else { self.spill_store_weight(vreg) }).saturating_add(fu_w)
+            } else {
+                u32::MAX
+            };
+            let mut cheapest: Option<(PReg, (u32, Reverse<u32>, bool))> = None;
+            for &r in regs {
+                let ri = r.index();
+                if use_pos[ri] <= fu {
+                    continue;
+                }
+                let key = (reg_evict_cost[ri], Reverse(use_pos[ri]), Some(r) != hint);
+                if cheapest.is_none_or(|(_, k)| key < k) {
+                    cheapest = Some((r, key));
+                }
+            }
+            match cheapest {
+                Some((r, (c, _, _))) if c < cur_wait => (Some((r, (0u8, 0, 0, 0, Reverse(0), false))), false),
+                Some((_, (c, _, _))) if c > cur_wait => (best, true),
+                _ => (best, spill_cur),
+            }
+        } else {
+            (best, spill_cur)
+        };
+        if tr { eprintln!("[ra]   by_cost={by_cost} spill_cur={spill_cur} best={:?}", best.map(|b| b.0)); }
         if spill_cur {
             // Every register is needed before `cur` needs one, or every
             // candidate is hotter than `cur` and `cur` can wait in a spill
@@ -7027,10 +7457,15 @@ impl RegAllocator {
             if !self.has_splits {
                 self.group_pieces(nv);
             }
+            let skip = std::env::var("FORGE_RA_PRIORITY_SKIP").unwrap_or_default();
             if !self.fast {
-                self.share_slots(f);
-                self.params_wait_in_slot(f);
-                if self.trim_reloads(f) {
+                if !skip.contains("share") {
+                    self.share_slots(f);
+                }
+                if !skip.contains("wait") {
+                    self.params_wait_in_slot(f);
+                }
+                if !skip.contains("trim") && self.trim_reloads(f) {
                     self.group_pieces(nv);
                 }
             }
@@ -7051,7 +7486,7 @@ impl RegAllocator {
             out.edits.clear();
         } else {
             self.collect_transfers(f);
-            if !self.fast {
+            if !self.fast && !std::env::var("FORGE_RA_PRIORITY_SKIP").unwrap_or_default().contains("recolor") {
                 self.recolor(f, env, used);
             }
             self.resolve_edits(f, &mut out.edits)?;
