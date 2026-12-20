@@ -161,6 +161,42 @@ pub(crate) fn takes(f: &Function, cx: &PassCtx, h: Block) -> bool {
     chain_loops(f, &cfg).into_iter().chain(self_loops(f)).any(|chain| chain[0] == h && plan(f, &cfg, &chain, target).is_some())
 }
 
+/// A promoted, bottom-tested reduction has a dedicated writeback block
+/// (promotion splits shared exits). Its store names the last update directly.
+/// Pass live-outs through that edge so the SIMD path can bypass the scalar
+/// tail. The usual planner still rejects e.g. the *previous* accumulator.
+pub(crate) fn retry_promoted(f: &mut Function, cx: &PassCtx, h: Block) {
+    let body = f.block_insts(h);
+    if body.len() > MAX_BODY
+        || f.blocks[h.index()].cold
+        || !is_self_loop(f, h)
+        || !body.iter().any(|&i| matches!(f.inst(i), InstData::Load { ty, .. } if ty.is_int()))
+        || body.iter().any(|&i| f.inst(i).writes_memory())
+        || f.block_params(h).iter().any(|&p| !f.value_type(p).is_int())
+    {
+        return;
+    }
+    // carry_store may already have threaded the sum. In that case the
+    // extra parameter for the sunk store is dead and duplicates the update
+    // on the backedge. Keep both cleanup and exit arguments speculative.
+    let mut trial = f.clone();
+    crate::run_pass("dce", &mut trial, cx);
+    let ana = analyses_dom(&trial);
+    let mut blocks = BitSet::new(trial.blocks.len());
+    blocks.insert(h.index());
+    if !crate::unroll::carry_loop_exit_values(&mut trial, &ana.cfg, ana.dt(), &[h], &blocks) {
+        return;
+    }
+    let target = target_of(&trial, cx);
+    let Some(mut plan) = plan(&trial, &ana.cfg, &[h], target) else { return };
+    if is_vector_tail(&trial, &ana.cfg, h, plan.iv) || !plan.params.iter().any(|k| matches!(k, ParamKind::Red { .. })) {
+        return;
+    }
+    transform_plan(&mut trial, &mut plan, target);
+    *f = trial;
+    pipe_fast_mark_cfg_dirty();
+}
+
 fn target_of(f: &Function, cx: &PassCtx) -> Target {
     target_of_with(f, cx, no_v512())
 }
@@ -350,15 +386,19 @@ fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut counted = false;
     for chain in cands {
         if let Some(mut plan) = plan(f, &cfg, &chain, target) {
-            let constant = constant_trips(f, &plan);
-            counted |= constant;
-            let zmm = target.zmm_qword_minmax && !constant && zmm_qred_ok(f, &plan);
-            transform(f, &mut plan, target.wide_uf, zmm);
+            counted |= transform_plan(f, &mut plan, target);
             changed = true;
             cfg = Cfg::compute(f);
         }
     }
     (changed, counted)
+}
+
+fn transform_plan(f: &mut Function, plan: &mut Plan, target: Target) -> bool {
+    let constant = constant_trips(f, plan);
+    let zmm = target.zmm_qword_minmax && !constant && zmm_qred_ok(f, plan);
+    transform(f, plan, target.wide_uf, zmm);
+    constant
 }
 
 fn plan(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan> {
@@ -467,10 +507,11 @@ pub(crate) fn chain_loops(f: &Function, cfg: &Cfg) -> Vec<Vec<Block>> {
 /// Bottom-tested loops of one block `B`, which ends in a `brif` with one
 /// edge back to `B`: each a chain of that block alone.
 fn self_loops(f: &Function) -> impl Iterator<Item = Vec<Block>> + '_ {
-    f.layout.iter().filter_map(move |&b| {
-        let t = f.terminator(b)?;
-        (matches!(f.inst(t), InstData::Brif { .. }) && edges_to(f, t, b) == 1).then(|| vec![b])
-    })
+    f.layout.iter().copied().filter(|&b| is_self_loop(f, b)).map(|b| vec![b])
+}
+
+fn is_self_loop(f: &Function, b: Block) -> bool {
+    f.terminator(b).is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. }) && edges_to(f, t, b) == 1)
 }
 
 /// What must hold on the hot path at a side exit, for every vector iteration.
