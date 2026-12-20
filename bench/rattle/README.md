@@ -155,3 +155,42 @@ recorded in every rlib, and it needs a design review first.
 - **Edit**: a frontend whose incremental unit is the function, as Rattle's is.
   Inside rustc, the reachable sum of the measured levers is: `FORGE_TURBO`,
   dev dylib, no `cc` driver and early cutoff, about ×1.5–2 on a leaf edit.
+
+## Iteration 5: databend's selective ThinLTO, transposed to Forge
+
+databend#21529 (merged 2026-12-19) speeds up its release builds with a rustc
+wrapper that borrows from Rattle: ThinLTO and `-O3` on about 20 hot crates
+only, native `embed-bitcode=no` objects (cached by sccache) for the other 95%,
+and `rust-lld` with `--thinlto-jobs` and a ThinLTO cache. Its numbers, on 32
+vCPU: cold release build 1199.8 → 673.3 s (×1.78), incremental release relink
+514.3 → 22.7 s (×22.7). The relink gain comes from not redoing whole-program
+work for unchanged code.
+
+Forge's analogue is its whole-program mode, the default for release
+executables. On a release leaf edit of `realworld` (`edit_leaf.sh rw 5
+--release`, two interleaved series, median):
+
+| Configuration | Series 1 | Series 2 |
+|---|---:|---:|
+| default (whole program) | 523 ms | 572 ms |
+| `FORGE_LTO=0` | 291 ms | 354 ms |
+
+The whole-program step costs ×1.7 on every release edit. Forge already caches
+it per function: `FORGE_TIME=1` on the edit shows `whole-program cache early
+384/384 bodies 569/570 codegen 547/548`, yet `optimize` still takes 199 ms of
+the 237 ms backend. `FORGE_OPT_TIME=1` shows the late pipelines running on
+about 1 164 functions (`cse` 163 ms, `instcombine` 100 ms CPU): the functions
+under the cache's `min_insts` (32 instructions) are never keyed, so they are
+optimized again on every build.
+
+Lowering `min_insts` to 1 (a local experiment through an environment
+variable, not kept): 754 and 862 ms against 495 and 461 ms. Keying and
+storing hundreds of small functions costs more than optimizing them again.
+**Rejected**: the threshold is tuned.
+
+Verdict: databend's two levers already exist in Forge. Tiering matches
+`FORGE_LTO=0` (×1.7 on a release edit, at the cost of the whole-program
+binary), and the LTO cache matches the body cache (99.8% hits). What is left
+is the uncached small functions. Two options, neither tried: run whole-program
+work only for crates listed as hot, as databend does, or key small functions
+by crate instead of one by one.
