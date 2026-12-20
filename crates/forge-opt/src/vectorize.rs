@@ -9994,6 +9994,15 @@ block0(skip: i64, n: i64):
         }
     }
 
+    // Exercise planning on the injected alias chains, then establish
+    // the same operand invariant as the pipeline before running the pass.
+    fn vectorize_aliased_kernel(f: &mut Function, cx: &PassCtx) -> bool {
+        let header = self_loops(f).next().unwrap()[0];
+        assert!(takes(f, cx, header), "{f}");
+        crate::util::resolve_aliases(f);
+        crate::run_pass("loop_vectorize", f, cx)
+    }
+
     #[test]
     fn aarch64_constant_i32_rotate_aliases_and_multiple_consumers() {
         for op in ["rotl", "rotr"] {
@@ -10042,7 +10051,7 @@ block0(skip: i64, n: i64):
             verify_module(&optimized).unwrap();
             let baseline = optimized.clone();
             let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
-            let changed = crate::run_pass("loop_vectorize", optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
+            let changed = vectorize_aliased_kernel(optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
             assert!(changed, "{op}: aliased rotate did not vectorize");
             verify_module(&optimized).unwrap();
             assert_i32_rotate_ops(&vector_ops(&optimized), true);
@@ -10374,7 +10383,7 @@ block0(skip: i64, n: i64):
             verify_module(&optimized).unwrap();
             let baseline = optimized.clone();
             let cx = PassCtx { decls: &optimized.decls, level: crate::OptLevel::O2, attrs: None };
-            let changed = crate::run_pass("loop_vectorize", optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
+            let changed = vectorize_aliased_kernel(optimized.bodies[kid.index()].as_mut().unwrap(), &cx);
             assert!(changed, "{ty:?}: aliased bitrev did not vectorize");
             verify_module(&optimized).unwrap();
             let f = optimized.body(kid).unwrap();

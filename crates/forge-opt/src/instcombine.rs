@@ -5272,9 +5272,11 @@ fn simplify_select(c: &mut Cx, cond: Value, a: Value, b: Value) -> Act {
     // last step of `a.cmp(b) == Less` on a key of several fields).
     if let Some(InstData::Icmp { cc: ec @ (IntCC::Ne | IntCC::Eq), args: [x, y] }) = cmp {
         let (on_eq, other) = if ec == IntCC::Eq { (a, b) } else { (b, a) };
-        // The equality arm gives the same value as the other arm when
-        // both compare operands are also the two selected values.
-        if (same(x, on_eq) && same(y, other)) || (same(y, on_eq) && same(x, other)) {
+        // Equal addresses can have different provenance. Only a null
+        // comparison or a type too narrow for a pointer removes that risk.
+        if ((same(x, on_eq) && same(y, other)) || (same(y, on_eq) && same(x, other)))
+            && (ty.bytes() < 4 || c.ic(on_eq) == Some(0) || c.ic(other) == Some(0))
+        {
             return Act::Replace(other);
         }
         if let (Some(k), Some(InstData::Icmp { cc, args: [p, q] })) = (c.ic(on_eq), c.def(other)) {
@@ -5743,13 +5745,22 @@ fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) 
     }
 }
 
+fn is_zero_vector(c: &Cx, v: Value) -> bool {
+    match c.def(v) {
+        Some(InstData::Vconst { bits }) => bits == [0, 0],
+        Some(InstData::VConcat { args: [lo, hi] }) => c.vc(lo) == Some(0) && c.vc(hi) == Some(0),
+        Some(InstData::Splat { arg, .. }) => const_of(c.f, arg).is_some_and(|(_, x)| x == 0),
+        _ => false,
+    }
+}
+
 /// `vselect(m, a, b)` with an inverted or compare mask:
 /// * `vselect(!m, a, b)` is `vselect(m, b, a)`;
 /// * `vselect(a cc b, a, b)`, the compare's operands in either order, is
 ///   the lane-wise integer min or max of `a` and `b` (`pminsd`, NEON
 ///   `smin`, ...) for 8- to 32-bit lanes, which every SIMD target has
 ///   (64-bit lanes stay a compare and a select: SSE4.2 and NEON have no
-///   64-bit min/max); `eq` selects `b` and `ne` selects `a`.
+///   64-bit min/max). Equality folds follow the scalar provenance rule.
 fn vselect_of_compare(c: &mut Cx, m: Value, a: Value, b: Value) -> Option<Act> {
     let r = |v: Value| c.f.resolve(v);
     let (m, a, b) = (r(m), r(a), r(b));
@@ -5766,8 +5777,12 @@ fn vselect_of_compare(c: &mut Cx, m: Value, a: Value, b: Value) -> Option<Act> {
                 return None;
             };
             let op = match cc {
-                IntCC::Eq => return Some(Act::Replace(b)),
-                IntCC::Ne => return Some(Act::Replace(a)),
+                IntCC::Eq | IntCC::Ne => {
+                    if shape.lane_bits() >= 32 && !is_zero_vector(c, a) && !is_zero_vector(c, b) {
+                        return None;
+                    }
+                    return Some(Act::Replace(if cc == IntCC::Eq { b } else { a }));
+                }
                 _ if shape.lane_bits() > 32 => return None,
                 IntCC::Sgt | IntCC::Sge => BinaryOp::Smax,
                 IntCC::Slt | IntCC::Sle => BinaryOp::Smin,
@@ -6171,21 +6186,13 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 let bits = (0..shape.lanes()).fold(0u128, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i);
                 return c.konst(Type::I32, bits).map_or(Act::Keep, Act::Replace);
             }
-            let is_zero = |v: Value| -> bool {
-                match c.def(v) {
-                    Some(InstData::Vconst { bits }) => bits == [0, 0],
-                    Some(InstData::VConcat { args: [lo, hi] }) => c.vc(lo) == Some(0) && c.vc(hi) == Some(0),
-                    Some(InstData::Splat { arg: s, .. }) => const_of(c.f, s).is_some_and(|(_, x)| x == 0),
-                    _ => false,
-                }
-            };
             // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8` / `_mm256_movemask_epi8`).
             if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
                 && s2.bits() == shape.bits()
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
-                    IntCC::Slt if is_zero(b) => Some(a),
-                    IntCC::Sgt if is_zero(a) => Some(b),
+                    IntCC::Slt if is_zero_vector(c, b) => Some(a),
+                    IntCC::Sgt if is_zero_vector(c, a) => Some(b),
                     _ => None,
                 }
             {
@@ -6577,8 +6584,6 @@ block0(x: i32):
             ("sle", "x, k2", "smin"),
             ("sge", "x, k2", "smax"),
             ("slt", "k2, x", "smax"),
-            ("eq", "k2, x", "return v0"),
-            ("ne", "x, k2", "return v0"),
         ] {
             let src = format!(
                 "func @f(i64) -> i64 export {{\nblock0(x: i64):\n  k = iconst.i64 47\n  k2 = iconst.i64 47\n  \
@@ -6591,6 +6596,61 @@ block0(x: i32):
             assert!(ir.contains(expected), "{src}\n{ir}");
             assert!(!ir.contains("select"), "{src}\n{ir}");
         }
+    }
+
+    #[test]
+    fn equality_select_preserves_pointer_provenance() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            let val = |n| Val::new(ty, n);
+            for cc in ["eq", "ne"] {
+                for arms in ["x, y", "y, x"] {
+                    let src = format!("func @f({ty}, {ty}) -> {ty} export {{
+block0(x: {ty}, y: {ty}):
+  c = icmp {cc} x, y
+  r = select c, {arms}
+  return r
+}}");
+                    let ir = check(&src, [[val(47), val(47)], [val(1), val(47)]]);
+                    assert_eq!(ir.contains("select"), ty.bytes() >= 4, "{src}\n{ir}");
+                    for k in [0, 47] {
+                        let src = format!("func @f({ty}) -> {ty} export {{
+block0(x: {ty}):
+  k = iconst.{ty} {k}
+  y = iconst.{ty} {k}
+  c = icmp {cc} x, k
+  r = select c, {arms}
+  return r
+}}");
+                        let ir = check(&src, [[val(0)], [val(1)], [val(47)]]);
+                        assert_eq!(ir.contains("select"), ty.bytes() >= 4 && k != 0, "{src}\n{ir}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equality_select_keeps_a_possible_alias_of_a_fresh_allocation_at_o3() {
+        let mut m = parse_module("
+decl @__rust_alloc(i64, i64) -> i64 import
+func @f(i64) -> i64 export {
+block0(old: i64):
+  size = iconst.i64 8
+  fresh = call @__rust_alloc(size, size)
+  same = icmp eq fresh, old
+  p = select same, fresh, old
+  one = iconst.i64 1
+  two = iconst.i64 2
+  store one, fresh
+  store two, p
+  r = load.i64 fresh
+  return r
+}").unwrap();
+        verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        assert!(f.to_string().contains("load.i64"), "{f}");
     }
 
     #[test]
@@ -7422,7 +7482,7 @@ block0(v: v128):
                             cc.name()
                         );
                         let ir = check(&src, lane_pairs(bits));
-                        let folds = matches!(cc, IntCC::Eq | IntCC::Ne) || bits <= 32;
+                        let folds = if matches!(cc, IntCC::Eq | IntCC::Ne) { bits < 32 } else { bits <= 32 };
                         assert_eq!(!ir.contains("vselect"), folds, "{src}\n{ir}");
                         if folds && !matches!(cc, IntCC::Eq | IntCC::Ne) {
                             let op = if (x, y) == (p, q) { *cc } else { cc.swap() };
@@ -7435,6 +7495,25 @@ block0(v: v128):
                             assert!(ir.contains(&format!("{want}.{shape}")) && !ir.contains("vicmp"), "{src}\n{ir}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equality_vselect_folds_only_zero_constants_in_pointer_lanes() {
+        for shape in ["i32x4", "i64x2"] {
+            for cc in ["eq", "ne"] {
+                for k in [0, 47] {
+                    let src = format!("func @f(v128) -> v128 export {{
+block0(x: v128):
+  y = vconst {k}, 0
+  m = vicmp.{shape} {cc} x, y
+  r = vselect m, y, x
+  return r
+}}");
+                    let ir = check(&src, [0, 47, u128::MAX].map(|x| [Val::new(Type::V128, x)]));
+                    assert_eq!(ir.contains("vselect"), k != 0, "{src}\n{ir}");
                 }
             }
         }

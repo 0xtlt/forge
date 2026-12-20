@@ -7144,7 +7144,7 @@ block0(x: i64):
     /// parameters it is not passed.
     #[test]
     fn a_call_that_does_not_match_the_body_signature_is_not_inlined() {
-        let mut m = parse_module(r#"
+        let mut m = parse_module(r#"ptr32
 func @div(i64, i64) -> i64 local {
 block0(a: i64, b: i64):
   q = udiv a, b
@@ -7156,8 +7156,8 @@ block0(a: i64, b: i64):
   return r
 }
 "#).unwrap();
-        // The definition that replaced the declaration the call was made for.
-        let mut def = parse_module(r#"
+        // A definition using the wasm32 ABI meets a call using the IR signature.
+        let mut def = parse_module(r#"ptr32
 func @div(i32 sret, i64, i64) local {
 block0(p: i32, a: i64, b: i64):
   q = udiv a, b
@@ -7167,8 +7167,14 @@ block0(p: i32, a: i64, b: i64):
 "#).unwrap();
         let div = m.decls.func_by_name("div").unwrap();
         let def_id = def.decls.func_by_name("div").unwrap();
-        m.decls.funcs[div.index()].sig = def.decls.func(def_id).sig.clone();
         m.bodies[div.index()] = def.bodies[def_id.index()].take();
+        // Keep the call valid against its original declaration. Exercise
+        // the call-site guard against the replacement body directly too.
+        verify_module(&m).unwrap();
+        let caller = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+        let (_, call) = caller.layout_insts().next().unwrap();
+        let InstData::Call { args, .. } = *caller.inst(call) else { panic!("{caller}") };
+        assert!(!call_matches_signature(caller, call, args, &m.body(div).unwrap().sig));
         for level in [OptLevel::O2, OptLevel::O3] {
             let mut copy = m.clone();
             optimize_module_staged(&mut copy, level, None, false, InlinePolicy::Default);

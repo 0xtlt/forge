@@ -1037,7 +1037,8 @@ impl<'a> Lower<'a> {
         if self.c.win64 && self.f.slots[slot.index()].align > 16 {
             return None;
         }
-        Some((slot.0, offset.checked_add(disp)?))
+        let off = offset.checked_add(disp)?;
+        Self::fits_slot_disp(off).then_some((slot.0, off))
     }
 
     fn indexed_amode(&mut self, base: Value, index: Value, shift: u8, disp: i32) -> AMode {
@@ -5559,6 +5560,34 @@ block0(p: i64, byte: i8):
         let c = lower_defs_first(&body("  p = stack_addr ss0\n  c = iconst.i64 8\n  q = iadd p, c\n  return q\n"));
         assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::AluImm { op: AluOp::Add, .. })).count(), 1, "{:?}", c.insts);
         assert!(!c.insts.iter().any(|i| matches!(i, MInst::Lea { .. })), "{:?}", c.insts);
+    }
+
+    #[test]
+    fn large_stack_displacements_use_a_register_base() {
+        for disp in [i32::MAX, i32::MAX - 1, i32::MIN, i32::MIN + 1] {
+            for addr in [format!("p = stack_addr ss0\n  k = iconst.i64 {disp}\n  q = iadd p, k"), format!("q = stack_addr ss0{disp:+}")] {
+                // Outgoing stack arguments put the slot above rsp. Realignment
+                // prevents addressing it via rbp on System V.
+                let src = format!("decl @g(i64, i64, i64, i64, i64, i64, i64) import
+func @f(i64) -> i64 export {{
+  ss0 = slot 64 align 32
+block0(a: i64):
+  call @g(a, a, a, a, a, a, a)
+  {addr}
+  x = load.i64 q
+  return x
+}}");
+                let m = forge_ir::parse::parse_module(&src).unwrap();
+                let (_, f) = m.defined_funcs().next().unwrap();
+                for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+                    let isa = crate::isa(forge_codegen::Triple::parse(triple).unwrap());
+                    let cf = isa.compile_function(&m.decls, f, &mut Default::default()).unwrap();
+                    assert!(cf.code.windows(4).any(|w| w == disp.to_le_bytes()), "{triple} {src}\n{:x?}", cf.code);
+                }
+                let c = lower_defs_first(&src);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::StackAddr { off: 0, .. })), "{:?}", c.insts);
+            }
+        }
     }
 
     #[test]
