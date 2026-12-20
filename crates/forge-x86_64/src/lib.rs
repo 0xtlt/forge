@@ -111,6 +111,14 @@ struct Scratch {
 /// implies `avx512f`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct X86Features {
+    /// BMI1 scalar bit manipulation (ANDN, BLSI, BLSR, TZCNT).
+    pub bmi1: bool,
+    /// BMI2 scalar shifts and zero-high-bits.
+    pub bmi2: bool,
+    /// Leading-zero count.
+    pub lzcnt: bool,
+    /// Population count (also part of Forge's x86-64-v2 baseline).
+    pub popcnt: bool,
     /// AVX, or a feature that implies it.
     pub avx: bool,
     /// AVX2, or a feature that implies it.
@@ -149,6 +157,10 @@ impl X86Features {
         let mut f = X86Features::default();
         for name in names {
             match name {
+                "bmi1" => f.bmi1 = true,
+                "bmi2" => f.bmi2 = true,
+                "lzcnt" => f.lzcnt = true,
+                "popcnt" => f.popcnt = true,
                 "avx" => f.avx = true,
                 "avx2" => f.avx2 = true,
                 "avxvnni" => f.avxvnni = true,
@@ -698,6 +710,20 @@ mod wide_vector_tests {
         assert!(!features(&["avx512bw", "avx512vl"]).avx512vbmi);
     }
 
+    #[test]
+    fn scalar_bit_features_are_independent() {
+        for (name, want) in [
+            ("bmi1", X86Features { bmi1: true, ..Default::default() }),
+            ("bmi2", X86Features { bmi2: true, ..Default::default() }),
+            ("lzcnt", X86Features { lzcnt: true, ..Default::default() }),
+            ("popcnt", X86Features { popcnt: true, ..Default::default() }),
+        ] {
+            assert_eq!(features(&[name]), want, "{name}");
+        }
+        let f = features(&["avx2"]);
+        assert!(!f.bmi1 && !f.bmi2 && !f.lzcnt && !f.popcnt);
+    }
+
     /// The flags that select code before AVX-512 (`avx`, `avx2`, `fma`,
     /// `vpclmulqdq`) read the feature names they read before the struct
     /// existed, so no function without an AVX-512 feature compiles
@@ -714,7 +740,7 @@ mod wide_vector_tests {
             ("vpclmulqdq", true, false, false, false, true),
             ("sse4.2", false, false, false, false, false),
             ("pclmulqdq", false, false, false, false, false),
-            ("bmi2", false, false, false, false, false),
+
         ];
         for (name, avx, avx2, fma, f16c, vpclmulqdq) in table {
             let want = X86Features { avx, avx2, fma, f16c, vpclmulqdq, ..X86Features::default() };

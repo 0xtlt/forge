@@ -60,17 +60,17 @@ pub(crate) fn target_features<'tcx>(
     tcx.sess.internal_target_features.iter().map(Symbol::as_str).chain(local)
 }
 
-/// IR declarations carry features beyond the baseline and the session AVX
+/// IR declarations carry features beyond the baseline and the session x86
 /// features that the x86 backend needs even on unannotated functions.
 fn declaration_target_features(
     baseline: &FxIndexSet<Symbol>,
     features: impl Iterator<Item = Symbol>,
-    session_avx: Option<&forge_ir::TargetFeatures>,
+    session_x86: Option<&forge_ir::TargetFeatures>,
 ) -> Option<Box<forge_ir::TargetFeatures>> {
     let list = features
         .filter(|f| !baseline.contains(f))
         .map(|f| f.as_str().to_string())
-        .chain(session_avx.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
+        .chain(session_x86.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
         .collect();
     forge_ir::TargetFeatures::new(list)
 }
@@ -103,9 +103,9 @@ pub(crate) struct ModuleCx<'tcx> {
     target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
     /// Cached MIR cold-return analysis for imported functions, keyed by `DefId`.
     cold_return_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
-    /// Session-wide x86 AVX-family features (`-Ctarget-feature=+avx/+avx2/+fma`),
-    /// if any, so `forge-x86_64` sees AVX/FMA even on functions without `#[target_feature]`.
-    sess_x86_avx_feats: Option<Box<forge_ir::TargetFeatures>>,
+    /// Session-wide x86 features used by instruction selection, so the backend
+    /// sees them even on functions without `#[target_feature]`.
+    sess_x86_codegen_feats: Option<Box<forge_ir::TargetFeatures>>,
     /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
     pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
@@ -211,14 +211,14 @@ impl<'tcx> ModuleCx<'tcx> {
                 }));
             }
         }
-        let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+        let sess_x86_codegen_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
             let mut list: Vec<String> = tcx.sess.internal_target_features
                 .iter()
                 .map(|f| f.as_str())
                 .filter(|f| {
                     matches!(
                         *f,
-                        "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
+                        "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
                         | "avx512vpopcntdq" | "avx512bf16"
                     )
                 })
@@ -255,7 +255,7 @@ impl<'tcx> ModuleCx<'tcx> {
             fp16_defs: FxHashMap::default(),
             target_feature_defs: FxHashMap::default(),
             cold_return_defs: FxHashMap::default(),
-            sess_x86_avx_feats,
+            sess_x86_codegen_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
@@ -327,12 +327,12 @@ impl<'tcx> ModuleCx<'tcx> {
                     declaration_target_features(
                         &tcx.sess.internal_target_features,
                         attrs.target_features.iter().map(|f| f.name),
-                        self.sess_x86_avx_feats.as_deref(),
+                        self.sess_x86_codegen_feats.as_deref(),
                     )
                 })
                 .clone()
         } else {
-            self.sess_x86_avx_feats.clone()
+            self.sess_x86_codegen_feats.clone()
         };
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
@@ -3016,7 +3016,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn declaration_features_keep_function_additions_and_session_avx() {
+    fn declaration_features_keep_function_additions_and_session_x86() {
         rustc_span::create_default_session_globals_then(|| {
             let baseline = FxIndexSet::from_iter(["neon", "fp16"].map(Symbol::intern));
             let features = ["neon", "dotprod"].map(Symbol::intern);
@@ -3029,6 +3029,12 @@ mod tests {
             let features = ["sse2", "avx", "avx2"].map(Symbol::intern);
             let result = declaration_target_features(&baseline, features.into_iter(), avx.as_deref()).unwrap();
             assert_eq!(result.as_slice(), ["avx", "avx2"]);
+
+            let baseline = FxIndexSet::from_iter(["sse2", "avx", "bmi2", "popcnt"].map(Symbol::intern));
+            let session = forge_ir::TargetFeatures::new(vec!["avx".into(), "bmi2".into(), "popcnt".into()]);
+            let local = ["bmi1", "bmi2", "lzcnt"].map(Symbol::intern);
+            let result = declaration_target_features(&baseline, local.into_iter(), session.as_deref()).unwrap();
+            assert_eq!(result.as_slice(), ["avx", "bmi1", "bmi2", "lzcnt", "popcnt"]);
         });
     }
 }

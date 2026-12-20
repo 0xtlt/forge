@@ -1989,6 +1989,8 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::MovImm { sz, rd, value } => (rd, sz.bits().min(64 - value.leading_zeros())),
         MInst::Ext { signed: false, from, rd, .. } => (rd, from.bits()),
         MInst::Setcc { rd, .. } | MInst::VexPtest256 { rd, .. } => (rd, 1),
+        MInst::Bit { op: BitOp::Blsi | BitOp::Blsr, sz: Sz::L, rd, .. } => (rd, 32),
+        MInst::Bit { op: BitOp::Blsi | BitOp::Blsr, .. } => return None,
         MInst::Bit { rd, .. } => (rd, 7),
         MInst::VExtr { rd, size, .. } => (rd, 8 << size),
         MInst::Load { op, rd, .. } | MInst::LoadSymbol { op, rd, .. } | MInst::LoadTable { op, rd, .. } => (rd, match op {
@@ -6813,6 +6815,14 @@ impl Emitter<'_> {
                     } else {
                         enc::rm_index_only(self.code, sz == Sz::Q, 0x8D, d, n, amt, 0);
                     }
+                } else if self.frame.features.bmi2 && d != n && !flags_live
+                    && matches!(op, ShOp::Rol | ShOp::Ror) && matches!(sz, Sz::L | Sz::Q)
+                {
+                    // RORX saves the source copy when the allocator could not
+                    // coalesce the rotate. Keep the shorter legacy form in-place.
+                    let count = if op == ShOp::Rol { (sz.bits() as u8).wrapping_sub(amt) } else { amt };
+                    enc::vex_gpr_rr(self.code, 0x03F0, 3, sz == Sz::Q, d, 0, n);
+                    self.b(count & (sz.bits() as u8 - 1));
                 } else {
                     self.two_addr(sz, d, n, false, |me, d| me.shift_imm(op, sz, d, amt));
                 }
@@ -6997,6 +7007,11 @@ impl Emitter<'_> {
                 let w = sz == Sz::Q;
                 let bits = sz.bits();
                 match op {
+                    BitOp::Lzcnt => enc::rr(self.code, 0xF3, w, 0x0FBD, d, n, 0),
+                    BitOp::Tzcnt => enc::rr(self.code, 0xF3, w, 0x0FBC, d, n, 0),
+                    // BMI1 group 17: destination in VEX.vvvv, source in ModRM.r/m.
+                    BitOp::Blsi => enc::vex_gpr_rr(self.code, 0x02F3, 0, w, 3, d, n),
+                    BitOp::Blsr => enc::vex_gpr_rr(self.code, 0x02F3, 0, w, 1, d, n),
                     BitOp::Popcnt => enc::rr(self.code, 0xF3, w, 0x0FB8, d, n, 0),
                     BitOp::CtzNonZero => enc::rr(self.code, 0, w, 0x0FBC, d, n, 0),
                     BitOp::Bsr => enc::rr(self.code, 0, w, 0x0FBD, d, n, 0),
@@ -7021,6 +7036,10 @@ impl Emitter<'_> {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
                 let w = sz == Sz::Q;
                 match op {
+                    BmiOp::Shlx => enc::vex_gpr_rr(self.code, 0x02F7, 1, w, d, m, n),
+                    BmiOp::Shrx => enc::vex_gpr_rr(self.code, 0x02F7, 3, w, d, m, n),
+                    BmiOp::Sarx => enc::vex_gpr_rr(self.code, 0x02F7, 2, w, d, m, n),
+                    BmiOp::Andn => enc::vex_gpr_rr(self.code, 0x02F2, 0, w, d, n, m),
                     BmiOp::Bextr => enc::vex_gpr_rr(self.code, 0x02F7, 0, w, d, m, n),
                     BmiOp::Bzhi => enc::vex_gpr_rr(self.code, 0x02F5, 0, w, d, m, n),
                     BmiOp::Pdep => enc::vex_gpr_rr(self.code, 0x02F5, 3, w, d, n, m),
@@ -8939,6 +8958,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scalar_bmi_encodings_and_flags() {
+        let rd = rr(PReg(9));
+        let rn = rr(PReg(12));
+        let rm = rr(PReg(13));
+        for (op, bytes, preserves) in [
+            (BmiOp::Shlx, [0xc4, 0x42, 0x91, 0xf7, 0xcc], true),
+            (BmiOp::Shrx, [0xc4, 0x42, 0x93, 0xf7, 0xcc], true),
+            (BmiOp::Sarx, [0xc4, 0x42, 0x92, 0xf7, 0xcc], true),
+            (BmiOp::Andn, [0xc4, 0x42, 0x98, 0xf2, 0xcd], false),
+            (BmiOp::Bzhi, [0xc4, 0x42, 0x90, 0xf5, 0xcc], false),
+        ] {
+            let mi = MInst::Bmi { op, sz: Sz::Q, rd, rn, rm };
+            assert_eq!(encode_inst(&mi, false).unwrap(), bytes);
+            assert_eq!(mi.keeps_flags(), preserves);
+            assert!(!mi.wants_reuse());
+            let mut narrow = bytes;
+            narrow[2] &= 0x7f;
+            assert_eq!(encode_inst(&MInst::Bmi { op, sz: Sz::L, rd, rn, rm }, false).unwrap(), narrow);
+        }
+        for (op, bytes) in [
+            (BitOp::Blsi, &[0xc4, 0xc2, 0xb0, 0xf3, 0xdc][..]),
+            (BitOp::Blsr, &[0xc4, 0xc2, 0xb0, 0xf3, 0xcc][..]),
+            (BitOp::Lzcnt, &[0xf3, 0x4d, 0x0f, 0xbd, 0xcc][..]),
+            (BitOp::Tzcnt, &[0xf3, 0x4d, 0x0f, 0xbc, 0xcc][..]),
+        ] {
+            let mi = MInst::Bit { op, sz: Sz::Q, rd, rn };
+            assert_eq!(encode_inst(&mi, false).unwrap(), bytes);
+            assert!(!mi.keeps_flags());
+            let mut narrow = bytes.to_vec();
+            if narrow[0] == 0xc4 { narrow[2] &= 0x7f; } else { narrow[1] &= !8; }
+            assert_eq!(encode_inst(&MInst::Bit { op, sz: Sz::L, rd, rn }, false).unwrap(), narrow);
+        }
+        let mi = MInst::ShiftImm { op: ShOp::Ror, sz: Sz::Q, rd, rn, amt: 13 };
+        let bmi2 = crate::X86Features::from_names(["bmi2"]);
+        assert_eq!(encode_inst_with(&mi, false, bmi2, false).unwrap(), [0xc4, 0x43, 0xfb, 0xf0, 0xcc, 13]);
+        assert_ne!(encode_inst(&mi, false).unwrap()[0], 0xc4);
+        assert_ne!(encode_inst_with(&mi, true, bmi2, false).unwrap()[0], 0xc4);
     }
 
     #[test]

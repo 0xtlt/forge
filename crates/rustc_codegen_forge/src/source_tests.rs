@@ -48,6 +48,23 @@ fn rosetta_target() -> bool {
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
 }
 
+/// Check actual rustc target-cpu and function-feature propagation, not just
+/// the machine instruction encoder. The script also runs a scalar oracle when
+/// the host supports BMI1/BMI2/LZCNT.
+#[test]
+fn scalar_bmi_codegen_and_native_fallback() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let out = Command::new("sh")
+        .arg(workspace_root().join("tests/run_scalar_bmi.sh"))
+        .env("PLUGIN", plugin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 /// C-variadic definitions and calls (`tests/interop/c_variadic.rs`) behave
 /// like LLVM's, against C, with a System V x86-64 `va_list` (natively, or
 /// under Rosetta 2) and with the pointer list of Apple arm64.
