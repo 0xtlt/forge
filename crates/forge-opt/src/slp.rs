@@ -57,12 +57,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
     }
-    // Narrow 8/16-bit store packing is AArch64-only. Keep it out of every
-    // other target (including modules with no target flags set).
-    let narrow = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
+    let aarch64 = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
     let mut touched = SmallVec::<[Block; 4]>::new();
     let has_avx2 = avx2(cx, f);
-    let packed = slp_inner(f, cx.decls.x86_64, narrow, has_avx2, Some(&mut touched));
+    let packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, Some(&mut touched));
     let mut changed = packed;
     if packed {
         changed |= crate::vecload::run(f);
@@ -456,7 +454,7 @@ pub fn slp(f: &mut Function) -> bool {
     slp_inner(f, false, false, false, None)
 }
 
-fn slp_inner(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_inner(f: &mut Function, x86_64: bool, aarch64: bool, minpos: bool, touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     if f.layout.is_empty() {
         return false;
     }
@@ -464,7 +462,7 @@ fn slp_inner(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, touched
     if may_have_loops(f) {
         changed |= slp_loops(f, x86_64);
     }
-    changed |= slp_stores(f, x86_64, narrow, minpos, touched);
+    changed |= slp_stores(f, x86_64, aarch64, minpos, touched);
     if changed {
         fold_vbin_shuffles(f);
     }
@@ -822,6 +820,17 @@ impl<'a> Graph<'a> {
     fn local(&self, v: Value) -> Option<Inst> {
         let i = self.f.value_inst(v)?;
         self.pos.contains_key(&i).then_some(i)
+    }
+
+    /// An unrolled inclusive scan: all but the first result take the
+    /// preceding lane's result as an operand.
+    fn is_i32_add_chain(&self, lanes: &[Value]) -> bool {
+        lanes.len() == 4 && self.f.value_type(lanes[0]) == Type::I32
+            && lanes.iter().enumerate().all(|(lane, &v)| {
+                let Some(i) = self.local(v) else { return false };
+                let InstData::Binary { op: BinaryOp::Iadd, args } = *self.f.inst(i) else { return false };
+                lane == 0 || args.iter().any(|&arg| self.f.resolve(arg) == lanes[lane - 1])
+            })
     }
 
     fn outside_loop(&self, v: Value) -> bool {
@@ -2879,7 +2888,7 @@ fn match_hreduce(
     }
 }
 
-fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
+fn slp_stores(f: &mut Function, x86_64: bool, aarch64: bool, minpos: bool, mut touched: Option<&mut SmallVec<[Block; 4]>>) -> bool {
     let is_pack_bin = |v: Value| {
         let v = f.resolve(v);
         let v = match f.value_inst_data(v) {
@@ -2932,7 +2941,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut to
                         }
                     } else if bits == 128 && ty == Type::I128 && is_slp_store_val(f, value) {
                         has_store128 = true;
-                    } else if narrow && matches!(ty, Type::I8 | Type::I16) && is_narrow_slp_store_val(f, value) {
+                    } else if aarch64 && matches!(ty, Type::I8 | Type::I16) && is_narrow_slp_store_val(f, value) {
                         if ty == Type::I8 {
                             narrow_i8 += 1;
                         } else if ty == Type::I16 {
@@ -2967,7 +2976,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut to
         }
         // Only pay for address decomposition when a block could hold a full
         // 16-byte narrow run.
-        let has_narrow = narrow
+        let has_narrow = aarch64
             && (narrow_i8 >= 16 || narrow_i16 >= 8)
             && has_narrow_store_group(f, b);
         let has_stores = nstores >= 2 || has_store128 || (has_v128_load && nstores_any >= 2) || has_narrow;
@@ -2988,7 +2997,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut to
         let mut run_stlf_only = false;
         loop {
             let fr: &Function = f;
-            let mut g = Graph::new(fr, b, None, x86_64, narrow);
+            let mut g = Graph::new(fr, b, None, x86_64, aarch64);
             let mut seeds: Vec<StoreSeed> = Vec::new();
             let mut deferred_stlf = false;
             if has_stores {
@@ -3058,7 +3067,7 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut to
                         }
                         let narrow_ty = matches!(ty, Type::I8 | Type::I16);
                         if narrow_ty {
-                            if !narrow || run_stlf_only || !is_narrow_slp_store_val(fr, value) {
+                            if !aarch64 || run_stlf_only || !is_narrow_slp_store_val(fr, value) {
                                 continue;
                             }
                         } else if !(ty.is_int() || ty.is_float()) || !matches!(ty.bits(), 32 | 64) {
@@ -3110,6 +3119,15 @@ fn slp_stores(f: &mut Function, x86_64: bool, narrow: bool, minpos: bool, mut to
                         let stlf_match = !narrow_ty && feeds_v128_load(key.0, v[k].0, &st);
                         if run_stlf_only && !stlf_match {
                             k += 1;
+                            continue;
+                        }
+                        // Packing a serial scan still computes the scalar
+                        // prefix to gather the operands into NEON. It adds
+                        // lane inserts, and a scalar carry needs an extract.
+                        // A matching wide reload still gets the forwarding retry.
+                        if aarch64 && !run_stlf_only && g.is_i32_add_chain(&raw) {
+                            deferred_stlf |= stlf_match;
+                            k += l;
                             continue;
                         }
                         // Two consecutive 64-bit stores packing 32-bit pairs
@@ -4413,6 +4431,116 @@ mod tests {
             forge_ir::verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("after slp: {e}\n{f}"));
         }
         (orig, m, changed)
+    }
+
+    const PREFIX_SUM_STORES: &str = r#"
+decl @observe(i32, i32, i32, i32, i32, i32, i32, i32) import
+func @scan(i64, i32) -> i32 local {
+block0(p: i64, sum: i32):
+  a = load.i32 notrap p
+  s0 = iadd sum, a
+  store notrap s0, p
+  b = load.i32 notrap p+4
+  s1 = iadd s0, b
+  store notrap s1, p+4
+  c = load.i32 notrap p+8
+  s2 = iadd s1, c
+  store notrap s2, p+8
+  d = load.i32 notrap p+12
+  s3 = iadd s2, d
+  store notrap s3, p+12
+
+  e = load.i32 notrap p+16
+  f = load.i32 notrap p+20
+  g = load.i32 notrap p+24
+  h = load.i32 notrap p+28
+  t0 = iadd sum, e
+  t1 = iadd sum, f
+  t2 = iadd sum, g
+  t3 = iadd sum, h
+  store notrap t0, p+16
+  store notrap t1, p+20
+  store notrap t2, p+24
+  store notrap t3, p+28
+  return s3
+}
+func @drive(i32, i32, i32, i32, i32) -> i32 export {
+  ss0 = slot 32 align 16
+block0(sum: i32, a: i32, b: i32, c: i32, d: i32):
+  p = stack_addr ss0
+  store a, p
+  store b, p+4
+  store c, p+8
+  store d, p+12
+  store d, p+16
+  store c, p+20
+  store b, p+24
+  store a, p+28
+  r = call @scan(p, sum)
+  x0 = load.i32 p
+  x1 = load.i32 p+4
+  x2 = load.i32 p+8
+  x3 = load.i32 p+12
+  x4 = load.i32 p+16
+  x5 = load.i32 p+20
+  x6 = load.i32 p+24
+  x7 = load.i32 p+28
+  call @observe(x0, x1, x2, x3, x4, x5, x6, x7)
+  return r
+}
+"#;
+
+    fn check_prefix_sum_stores(src: &str, x86_64: bool, aarch64: bool, packed_offsets: &[i32]) {
+        let (orig, optimized, _) = run_slp_target(src, x86_64, aarch64);
+        let scan = optimized.body(optimized.decls.func_by_name("scan").unwrap()).unwrap();
+        let base = scan.block_params(scan.entry_block().unwrap())[0];
+        let mut actual_offsets = Vec::new();
+        for (_, i) in scan.layout_insts() {
+            if let InstData::Store { value, addr, offset, .. } = *scan.inst(i)
+                && scan.value_type(value) == Type::V128
+            {
+                assert_eq!(scan.resolve(addr), base, "{scan}");
+                actual_offsets.push(offset);
+            }
+        }
+        actual_offsets.sort_unstable();
+        assert_eq!(actual_offsets, packed_offsets, "{scan}");
+        if packed_offsets == [16] {
+            let text = scan.to_string();
+            assert!(!text.contains("extractlane"), "the final sum should stay scalar:\n{text}");
+            assert_eq!(text.matches("store notrap").count(), 5, "four scalar stores and one packed store:\n{text}");
+        }
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for vals in [[0, 1, 2, 3, 4], [u32::MAX, 1, u32::MAX, 9, 17], [0x8000_0000; 5]] {
+            let args = vals.map(|val| Val::new(Type::I32, u128::from(val)));
+            let before = run_outcome(&orig, drive, &args, 500);
+            assert!(before.result.is_ok(), "{before:?}");
+            check_refines(&before, &run_outcome(&optimized, drive, &args, 500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn aarch64_slp_keeps_serial_prefix_sum_stores_scalar() {
+        let commuted = PREFIX_SUM_STORES
+            .replace("iadd sum, a", "iadd a, sum")
+            .replace("iadd s0, b", "iadd b, s0")
+            .replace("iadd s1, c", "iadd c, s1")
+            .replace("iadd s2, d", "iadd d, s2");
+        check_prefix_sum_stores(PREFIX_SUM_STORES, false, true, &[16]);
+        check_prefix_sum_stores(&commuted, false, true, &[16]);
+    }
+
+    #[test]
+    fn slp_keeps_packable_prefix_sum_store_variants() {
+        let broken_chain = PREFIX_SUM_STORES.replace("iadd s1, c", "iadd sum, c");
+        let wide_reload = PREFIX_SUM_STORES.replace(
+            "return s3",
+            "v = load.v128 volatile p\n  r = extractlane.i32x4 v, 3\n  return r",
+        );
+        check_prefix_sum_stores(&broken_chain, false, true, &[0, 16]);
+        check_prefix_sum_stores(&wide_reload, false, true, &[0, 16]);
+        check_prefix_sum_stores(PREFIX_SUM_STORES, true, false, &[0, 16]);
+        check_prefix_sum_stores(PREFIX_SUM_STORES, false, false, &[0, 16]);
     }
 
     #[test]
