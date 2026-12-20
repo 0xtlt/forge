@@ -3174,6 +3174,13 @@ fn try_vector_intrinsic<'tcx>(
         }
         "simd_cast" | "simd_as" => {
             let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if is_aarch64(fx) && vt.shape == VecShape::F32x4 && vt.bytes == 8 && rt.shape == VecShape::F64x2 && rt.bytes == 16 {
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let v = fx.lib_call("__forge_a64_raw_0e617800_Dn_v128v128", &[Type::V128], &[Type::V128], &[a])[0];
+                store_v(fx, ret, v, rt);
+                return true;
+            }
             if rt.count == vt.count
                 && !vt.shape.is_float()
                 && !rt.shape.is_float()

@@ -663,9 +663,65 @@ impl<'a> Lower<'a> {
             pair_accesses(&mut c.insts, &mut c.mblocks, &mut c.pair_gone, &mut c.vreg_class, &c.call_infos);
             compact_locs(&mut c.inst_locs, &c.pair_gone, c.insts.len());
             sink_edge_increments(c);
+            self.widen_final_copy(entry);
         }
         self.plan_emission(entry);
         Ok(())
+    }
+
+    /// A complete, bounded 32-byte copy that ends a single-block leaf:
+    /// LDP X; LDP X; STP X; STP X -> LDP Q; STP Q. All loads still precede
+    /// stores, and exact argument metadata proves the whole widened access
+    /// dereferenceable and the two ranges nonoverlapping. Volatile/atomic
+    /// accesses are fenced in machine code and cannot match this sequence.
+    fn widen_final_copy(&mut self, entry: Block) {
+        if self.c.mblocks.len() != 1 || self.c.insts.len() < 5 || self.f.noalias_args.len() < 2 {
+            return;
+        }
+        let at = self.c.insts.len() - 5;
+        let [
+            MInst::LoadPair { op: LoadOp::X64, rd1: a, rd2: b, mem: src },
+            MInst::LoadPair { op: LoadOp::X64, rd1: c, rd2: d, mem: src2 },
+            MInst::StorePair { op: StoreOp::X64, rt1: sa, rt2: sb, mem: dst },
+            MInst::StorePair { op: StoreOp::X64, rt1: sc, rt2: sd, mem: dst2 },
+            MInst::Ret { .. },
+        ] = self.c.insts[at..] else { return };
+        if [a, b, c, d] != [sa, sb, sc, sd]
+            || !next_to(src, src2, 16) || !next_to(dst, dst2, 16)
+        {
+            return;
+        }
+        let f = self.f;
+        let mut arg = |mem| {
+            let AMode::RegOff { rn, off } = mem else { return None };
+            if off < 0 || off % 16 != 0 || off >= 1024 {
+                return None;
+            }
+            f.deref_args.iter().copied().find_map(|(i, bytes)| {
+                if i as usize >= f.block_params(entry).len()
+                    || u32::try_from(off + 32).ok()? > bytes || !f.noalias_args.contains(&i)
+                {
+                    return None;
+                }
+                let v = f.block_params(entry)[i as usize];
+                (self.vreg(v) == rn).then_some(i)
+            })
+        };
+        if !matches!((arg(src), arg(dst)), (Some(a), Some(b)) if a != b) {
+            return;
+        }
+        let q0 = self.new_vreg(RegClass::Vector);
+        let q1 = self.new_vreg(RegClass::Vector);
+        let c = &mut self.c;
+        c.insts[at] = MInst::LoadPair { op: LoadOp::Q128, rd1: q0, rd2: q1, mem: src };
+        c.insts[at + 2] = MInst::StorePair { op: StoreOp::Q128, rt1: q0, rt2: q1, mem: dst };
+        c.insts.remove(at + 3);
+        c.insts.remove(at + 1);
+        if !c.inst_locs.is_empty() {
+            c.inst_locs.remove(at + 3);
+            c.inst_locs.remove(at + 1);
+        }
+        c.mblocks[0].end -= 2;
     }
 
     /// Emission order: the function's preferred block order when it has one
@@ -5425,7 +5481,7 @@ fn pair_accesses(
                 continue;
             }
             match insts[i] {
-                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::F32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
+                MInst::Load { op: op @ (LoadOp::X64 | LoadOp::U32 | LoadOp::S32 | LoadOp::F32 | LoadOp::F64 | LoadOp::Q128), rd, mem } if rd.is_virtual() => {
                     let size = 1i64 << op.log2();
                     // The stores passed on the way down.
                     let mut stores: SmallVec<[(AMode, i64); 4]> = SmallVec::new();
