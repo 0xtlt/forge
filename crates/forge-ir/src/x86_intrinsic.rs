@@ -124,6 +124,8 @@ pub enum X86IntrinsicKind {
     EvexBinaryImm,
     /// AVX-512 one-operand op with an immediate byte: `(v) -> v`.
     EvexUnaryImm,
+    /// AVX-512 unary op: `(v) -> v`.
+    EvexUnary,
     /// AVX-512 `vinserti32x4`: `(v512, v128) -> v512`, the immediate picks
     /// the 128-bit block.
     EvexInsert,
@@ -140,6 +142,9 @@ pub enum X86IntrinsicKind {
     /// plus the low or high 52 bits of the 104-bit product of the low 52
     /// bits of `b` and `c`.
     EvexMadd52,
+    /// AVX-512 BF16 dot product: `(acc, a, b) -> v512`, accumulating each
+    /// pair of BF16 products into the corresponding FP32 lane.
+    EvexDot,
     /// AVX-512 shift by the count in the low quadword of an `xmm`:
     /// `(v, v128) -> v`.
     EvexShiftCount,
@@ -183,7 +188,7 @@ pub enum X86IntrinsicKind {
 /// enable (`CodegenError::Unsupported`), so an `EVEX` instruction can never
 /// reach a function that may run on a CPU without it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub struct X86Req(u8);
+pub struct X86Req(u16);
 
 impl X86Req {
     /// Nothing beyond the kind's own gate.
@@ -204,6 +209,10 @@ impl X86Req {
     pub const VBMI: Self = Self(1 | 64);
     /// AVX512F and AVX512VPOPCNTDQ: packed dword/qword population count.
     pub const VPOPCNTDQ: Self = Self(1 | 128);
+    /// AVX512F and AVX512BF16.
+    pub const BF16: Self = Self(1 | 256);
+    /// AVX512F and AVX512CD.
+    pub const CD: Self = Self(1 | 512);
 
     /// Both sets of features.
     #[must_use]
@@ -254,6 +263,16 @@ impl X86Req {
     /// Whether this needs AVX512VPOPCNTDQ.
     pub const fn avx512vpopcntdq(self) -> bool {
         self.0 & 128 != 0
+    }
+
+    /// Whether this needs AVX512BF16.
+    pub const fn avx512bf16(self) -> bool {
+        self.0 & 256 != 0
+    }
+
+    /// Whether this needs AVX512CD.
+    pub const fn avx512cd(self) -> bool {
+        self.0 & 512 != 0
     }
 }
 
@@ -782,6 +801,12 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpalignr_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::BW),
 
     // AVX-512 one-operand ops with an immediate byte: (v) -> v.
+    evex("vplzcntd_128", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntd_256", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntd_512", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD),
+    evex("vplzcntq_128", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntq_256", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD.with(X86Req::VL)),
+    evex("vplzcntq_512", X86IntrinsicKind::EvexUnary, X86ImmKind::None, X86Req::CD),
     evex("vpshufd_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
     evex("vpermqi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
     evex("vpermpdi_512", X86IntrinsicKind::EvexUnaryImm, X86ImmKind::U8, X86Req::F),
@@ -840,6 +865,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex("vpmadd52huq_128", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
     evex("vpmadd52huq_256", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA.with(X86Req::VL)),
     evex("vpmadd52huq_512", X86IntrinsicKind::EvexMadd52, X86ImmKind::None, X86Req::IFMA),
+    evex("vdpbf16ps_512", X86IntrinsicKind::EvexDot, X86ImmKind::None, X86Req::BF16),
 
     // VPCLMULQDQ `EVEX.512` carry-less multiply of one qword per 128-bit lane: (v512, v512) -> v512.
     evex("vpclmulqdq_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::VPCLMULQDQ),
@@ -1036,6 +1062,7 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     evex_mem("maskstore_epi16_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::BW),
     evex_mem("maskstore_epi32_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex_mem("maskstore_epi32_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
+    evex_mem("compressstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
     evex_mem("maskstore_epi32_512", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F),
     evex_mem("maskstore_epi64_128", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
     evex_mem("maskstore_epi64_256", X86IntrinsicKind::EvexMaskStore, X86ImmKind::None, X86Req::F.with(X86Req::VL)),
@@ -1125,10 +1152,12 @@ mod tests {
             X86IntrinsicKind::EvexBinary,
             X86IntrinsicKind::EvexBinaryImm,
             X86IntrinsicKind::EvexUnaryImm,
+            X86IntrinsicKind::EvexUnary,
             X86IntrinsicKind::EvexInsert,
             X86IntrinsicKind::EvexTernary,
             X86IntrinsicKind::EvexTernaryImm,
             X86IntrinsicKind::EvexMadd52,
+            X86IntrinsicKind::EvexDot,
             X86IntrinsicKind::EvexFma,
             X86IntrinsicKind::EvexShiftCount,
             X86IntrinsicKind::EvexCmpMask,

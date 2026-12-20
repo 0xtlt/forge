@@ -135,6 +135,10 @@ pub struct X86Features {
     pub avx512vbmi: bool,
     /// AVX-512 packed dword and qword population count.
     pub avx512vpopcntdq: bool,
+    /// AVX-512 BF16 dot products and conversions.
+    pub avx512bf16: bool,
+    /// AVX-512 conflict detection and packed leading-zero count.
+    pub avx512cd: bool,
 }
 
 impl X86Features {
@@ -156,6 +160,8 @@ impl X86Features {
                 "avx512dq" => f.avx512dq = true,
                 "avx512ifma" => f.avx512ifma = true,
                 "avx512vpopcntdq" => f.avx512vpopcntdq = true,
+                "avx512bf16" => f.avx512bf16 = true,
+                "avx512cd" => f.avx512cd = true,
                 // AVX512VBMI implies AVX512BW.
                 "avx512vbmi" => {
                     f.avx512vbmi = true;
@@ -164,7 +170,7 @@ impl X86Features {
                 _ => {}
             }
         }
-        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi | f.avx512vpopcntdq;
+        f.avx512f |= f.avx512vl | f.avx512bw | f.avx512dq | f.avx512ifma | f.avx512vbmi | f.avx512vpopcntdq | f.avx512bf16 | f.avx512cd;
         f.avx2 |= f.avx512f;
         f.fma |= f.avx512f;
         f.f16c |= f.avx512f;

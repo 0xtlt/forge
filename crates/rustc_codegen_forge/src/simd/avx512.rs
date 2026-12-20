@@ -27,6 +27,8 @@ struct Evex {
     vpclmulqdq: bool,
     vbmi: bool,
     vpopcntdq: bool,
+    bf16: bool,
+    cd: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -40,6 +42,8 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         vpclmulqdq: f && fn_has_vpclmulqdq(fx),
         vbmi: f && has_x86_feature(fx, "avx512vbmi"),
         vpopcntdq: f && has_x86_feature(fx, "avx512vpopcntdq"),
+        bf16: f && has_x86_feature(fx, "avx512bf16"),
+        cd: f && (has_x86_feature(fx, "avx512cd") || x86_cd_cli(fx.tcx.sess)),
     }
 }
 
@@ -53,6 +57,8 @@ impl Evex {
             && (!req.vpclmulqdq() || self.vpclmulqdq)
             && (!req.avx512vbmi() || self.vbmi)
             && (!req.avx512vpopcntdq() || self.vpopcntdq)
+            && (!req.avx512bf16() || self.bf16)
+            && (!req.avx512cd() || self.cd)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists
@@ -163,6 +169,23 @@ pub(super) fn codegen_vpclmulqdq_512<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, im
     let Some(name) = evex(fx).pseudo("vpclmulqdq", 512, Some(imm & 0x11)) else { return false };
     let (a, b) = (load_vec(fx, x, 512), load_vec(fx, y, 512));
     let r = fx.lib_call(&name, &[Type::V512; 2], &[Type::V512], &[a, b])[0];
+    write_vec(fx, ret, r);
+    true
+}
+
+/// Unmasked zmm BF16 dot product. Keep the existing model for narrower
+/// forms, and for functions without BF16 or with `FORGE_NO_V512=1`.
+pub(super) fn codegen_dpbf16_native<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    ret: CPlace<'tcx>,
+) -> bool {
+    let Some(name) = evex(fx).pseudo("vdpbf16ps", 512, None) else { return false };
+    let [acc, a, b] = [0, 1, 2].map(|i| {
+        let v = codegen_operand(fx, &args[i].node);
+        load_v512(fx, v)
+    });
+    let r = fx.lib_call(&name, &[Type::V512; 3], &[Type::V512], &[acc, a, b])[0];
     write_vec(fx, ret, r);
     true
 }
@@ -1402,6 +1425,17 @@ pub(super) fn codegen_x86_avx512_exact<'tcx>(
         return true;
     }
     if is_compress_store(rest) {
+        if rest == "avx512.mask.compress.store.d.512"
+            && let Some(name) = evex(fx).pseudo("compressstore_epi32", 512, None)
+        {
+            let dst = codegen_operand(fx, &args[0].node).load_scalar(fx);
+            let v = codegen_operand(fx, &args[1].node);
+            let v = load_v512(fx, v);
+            let k = codegen_operand(fx, &args[2].node).load_scalar(fx);
+            let kt = fx.bcx.ty(k);
+            fx.lib_call(&name, &[Type::PTR, kt, Type::V512], &[], &[dst, k, v]);
+            return true;
+        }
         codegen_compress_store(fx, args);
         return true;
     }
@@ -1992,7 +2026,8 @@ fn same_operand<'tcx>(a: &Operand<'tcx>, b: &Operand<'tcx>) -> bool {
 /// `simd_masked_store` (fault-suppressing masked `vmovdqu*`: a lane the
 /// mask clears is neither read nor written, so it cannot fault), and
 /// rotates (`simd_funnel_*` of a value with itself, `vprolv*`/`vprorv*`),
-/// and packed dword/qword `simd_ctpop` (`vpopcntd`/`vpopcntq`).
+/// packed dword/qword `simd_ctpop` (`vpopcntd`/`vpopcntq`), and packed
+/// dword/qword `simd_ctlz` (`vplzcntd`/`vplzcntq`).
 /// Returns false, having emitted nothing, when the function lacks a
 /// feature or the operands do not fit.
 pub(super) fn try_evex_generic<'tcx>(
@@ -2001,7 +2036,10 @@ pub(super) fn try_evex_generic<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    if !matches!(n, "simd_select_bitmask" | "simd_masked_load" | "simd_masked_store" | "simd_funnel_shl" | "simd_funnel_shr" | "simd_ctpop") {
+    if !matches!(
+        n,
+        "simd_select_bitmask" | "simd_masked_load" | "simd_masked_store" | "simd_funnel_shl" | "simd_funnel_shr" | "simd_ctpop" | "simd_ctlz"
+    ) {
         return false;
     }
     let e = evex(fx);
@@ -2017,7 +2055,7 @@ pub(super) fn try_evex_generic<'tcx>(
         _ => "q",
     };
     match n {
-        "simd_ctpop" => {
+        "simd_ctpop" | "simd_ctlz" => {
             let vt = arg_ty(fx, 0);
             let Some(bits) = vec_bits(fx, vt) else { return false };
             let (count, lane) = vt.simd_size_and_type(fx.tcx);
@@ -2025,12 +2063,19 @@ pub(super) fn try_evex_generic<'tcx>(
             if ret.layout().ty != vt || !lane.is_integral() || !matches!(w, 32 | 64) || count * u64::from(w) != u64::from(bits) {
                 return false;
             }
-            let Some(name) = e.pseudo(if w == 32 { "vpopcntd" } else { "vpopcntq" }, bits, None) else { return false };
-            let x = op(fx, 0);
-            let v = load_vec(fx, x, bits);
-            // Every lane is active: no merge operand is read and no k register is needed.
-            let k = fx.bcx.iconst(Type::I16, (1i64 << count) - 1);
-            let r = fx.lib_call(&name, &[vty(bits), vty(bits), Type::I16], &[vty(bits)], &[v, v, k])[0];
+            let r = if n == "simd_ctpop" {
+                let Some(name) = e.pseudo(if w == 32 { "vpopcntd" } else { "vpopcntq" }, bits, None) else { return false };
+                let x = op(fx, 0);
+                let v = load_vec(fx, x, bits);
+                // Every lane is active: no merge operand is read and no k register is needed.
+                let k = fx.bcx.iconst(Type::I16, (1i64 << count) - 1);
+                fx.lib_call(&name, &[vty(bits), vty(bits), Type::I16], &[vty(bits)], &[v, v, k])[0]
+            } else {
+                let Some(name) = e.pseudo(if w == 32 { "vplzcntd" } else { "vplzcntq" }, bits, None) else { return false };
+                let x = op(fx, 0);
+                let v = load_vec(fx, x, bits);
+                fx.lib_call(&name, &[vty(bits)], &[vty(bits)], &[v])[0]
+            };
             write_vec(fx, ret, r);
             true
         }

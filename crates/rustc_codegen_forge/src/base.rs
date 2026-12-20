@@ -183,7 +183,7 @@ impl<'tcx> ModuleCx<'tcx> {
             }
         }
         let sess_x86_avx_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
-            let list: Vec<String> = tcx
+            let mut list: Vec<String> = tcx
                 .asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id())
                 .iter()
                 .map(|f| f.as_str())
@@ -191,11 +191,14 @@ impl<'tcx> ModuleCx<'tcx> {
                     matches!(
                         *f,
                         "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
-                        | "avx512vpopcntdq"
+                        | "avx512vpopcntdq" | "avx512bf16"
                     )
                 })
                 .map(str::to_string)
                 .collect();
+            if crate::simd::x86_cd_cli(tcx.sess) {
+                list.push("avx512cd".to_string());
+            }
             forge_ir::TargetFeatures::new(list)
         } else {
             None

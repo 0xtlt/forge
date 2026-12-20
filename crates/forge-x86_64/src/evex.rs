@@ -33,6 +33,10 @@ pub enum Feature {
     Vbmi,
     /// AVX512VPOPCNTDQ.
     Vpopcntdq,
+    /// AVX512BF16.
+    Bf16,
+    /// AVX512CD.
+    Cd,
 }
 
 /// Register class of one operand.
@@ -232,6 +236,8 @@ impl EvexOp {
             Feature::Vpclmulqdq => features.vpclmulqdq,
             Feature::Vbmi => features.avx512vbmi,
             Feature::Vpopcntdq => features.avx512vpopcntdq,
+            Feature::Bf16 => features.avx512bf16,
+            Feature::Cd => features.avx512cd,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -379,7 +385,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bw, Dq, F, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
+use Feature::{Bf16, Bw, Cd, Dq, F, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -473,6 +479,10 @@ evex_ops! {
     // ---- packed population count
     VPOPCNTD = "vpopcntd", Of38, P66, W0, 0x55, RM, Full, Vpopcntdq, ANY, MZ, BC;
     VPOPCNTQ = "vpopcntq", Of38, P66, W1, 0x55, RM, Full, Vpopcntdq, ANY, MZ, BC;
+
+    // ---- packed leading-zero count
+    VPLZCNTD = "vplzcntd", Of38, P66, W0, 0x44, RM, Full, Cd, ANY, MZ, BC;
+    VPLZCNTQ = "vplzcntq", Of38, P66, W1, 0x44, RM, Full, Cd, ANY, MZ, BC;
 
     // ---- minimum, maximum, absolute value
     VPMINSB = "vpminsb", Of38, P66, W0, 0x38, RVM, FullMem, Bw, ANY, MZ, NB;
@@ -720,6 +730,7 @@ evex_ops! {
     // the destination
     VFMADD213PS = "vfmadd213ps", Of38, P66, W0, 0xA8, RVM, Full, F, ANY, MZ, BC;
     VFMADD213PD = "vfmadd213pd", Of38, P66, W1, 0xA8, RVM, Full, F, ANY, MZ, BC;
+    VDPBF16PS = "vdpbf16ps", Of38, PF3, W0, 0x52, RVM, Full, Bf16, ANY, MZ, BC;
     VFMADD231PS = "vfmadd231ps", Of38, P66, W0, 0xB8, RVM, Full, F, ANY, MZ, BC;
     VFMADD231PD = "vfmadd231pd", Of38, P66, W1, 0xB8, RVM, Full, F, ANY, MZ, BC;
     VFMSUB213PS = "vfmsub213ps", Of38, P66, W0, 0xAA, RVM, Full, F, ANY, MZ, BC;
@@ -789,6 +800,15 @@ mod tests {
             [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
         );
         assert_eq!(bytes(&VPADDD, rr(L512, 16, 17, 18)), [0x62, 0xA1, 0x75, 0x40, 0xFE, 0xC2]);
+    }
+
+    #[test]
+    fn bf16_dot_register_and_memory_reference_vectors() {
+        let r = rr(VecLen::L512, 23, 26, 29);
+        assert_eq!(bytes(&VDPBF16PS, r), [0x62, 0x82, 0x2e, 0x40, 0x52, 0xfd]);
+        let m = |d, bcst| EvexArgs { rm: RegMem::Mem(Mem::base(10, d)), bcst, ..r };
+        assert_eq!(bytes(&VDPBF16PS, m(64, false)), [0x62, 0xc2, 0x2e, 0x40, 0x52, 0x7a, 1]);
+        assert_eq!(bytes(&VDPBF16PS, m(4, true)), [0x62, 0xc2, 0x2e, 0x50, 0x52, 0x7a, 1]);
     }
 
     #[test]
@@ -918,8 +938,14 @@ mod tests {
         let popcntdq = X86Features::from_names(["avx512vpopcntdq"]);
         assert!(VPOPCNTQ.enabled(VecLen::L512, &popcntdq));
         assert!(!VPOPCNTQ.enabled(VecLen::L256, &popcntdq), "packed popcount below 512 bits needs avx512vl");
+        assert!(!VDPBF16PS.enabled(VecLen::L512, &f));
+        assert!(VDPBF16PS.enabled(VecLen::L512, &X86Features::from_names(["avx512bf16"])));
+        assert!(!VDPBF16PS.enabled(VecLen::L256, &X86Features::from_names(["avx512bf16"])));
+        assert!(!VPLZCNTD.enabled(VecLen::L512, &f));
+        assert!(VPLZCNTD.enabled(VecLen::L512, &X86Features::from_names(["avx512cd"])));
+        assert!(!VPLZCNTD.enabled(VecLen::L256, &X86Features::from_names(["avx512cd"])));
         let all = X86Features::from_names([
-            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq",
+            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd",
         ]);
         for op in ALL {
             for ll in VecLen::ALL {
