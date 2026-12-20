@@ -28,6 +28,7 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
+use crate::pgo::PGO_COUNT_UNKNOWN;
 use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
@@ -49,6 +50,32 @@ fn hoistable(f: &Function, d: &InstData) -> bool {
         // front, even when its uses are cold; it is pure for CSE, not LICM.
         InstData::TlsAddr { .. } => false,
         _ => d.is_pure(),
+    }
+}
+
+/// Scalar operations that take at most a short integer instruction sequence
+/// without an expensive division, multiplication, or memory access.
+fn cheap_scalar_calc(d: &InstData) -> bool {
+    matches!(d,
+        InstData::Icmp { .. }
+        | InstData::Binary {
+            op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub
+                | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr,
+            ..
+        }
+        | InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. }
+    )
+}
+
+/// A profiled arm that runs on at least half of the loop's iterations is
+/// worth the usual LICM profitability tradeoff. Without block counts use the
+/// conservative structural rule for speculative motion.
+fn profile_hot_arm(f: &Function, h: Block, b: Block) -> bool {
+    match (f.pgo_block_counts.get(h.index()), f.pgo_block_counts.get(b.index())) {
+        (Some(&header), Some(&arm)) if header != 0 && header != PGO_COUNT_UNKNOWN && arm != PGO_COUNT_UNKNOWN => {
+            arm >= header.div_ceil(2)
+        }
+        _ => false,
     }
 }
 
@@ -365,6 +392,16 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         }
+        // On x86-64 and AArch64, hoisting many inexpensive scalar expressions from a
+        // large conditional loop with calls makes the results compete for
+        // the few callee-saved registers throughout the loop. Recompute
+        // cheap expressions only on paths that actually use them instead.
+        let pressure_sensitive = (cx.decls.x86_64 || (cx.decls.aarch64 && !f.ptr_32))
+            && cx.level == crate::OptLevel::O3
+            && f.opt_size == OptSize::None
+            && has_call
+            && blocks.len() >= 32;
+        let latches: SmallVec<[Block; 4]> = cfg.preds(h).iter().copied().filter(|p| in_loop.contains(p.index())).collect();
         let mut hoisted: Vec<Inst> = Vec::new();
         let mut const_copies: FxHashMap<Value, Value> = FxHashMap::default();
         let mut hoisted_set = BitSet::new(f.insts.len());
@@ -372,6 +409,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
         // avoid adding liveness across a call.
         let mut stack_hoisted = false;
         for &b in &blocks {
+            // A header exit can skip the body entirely, but a block dominating
+            // every latch runs on every completed trip. This only affects cost.
+            let every_trip = pressure_sensitive && !latches.is_empty() && latches.iter().all(|&t| dt.dominates(b, t));
             let n = f.blocks[b.index()].insts.len();
             let mut prefix_safe = must_exec.contains(b.index());
             for k in 0..n.saturating_sub(1) {
@@ -381,6 +421,9 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                 prefix_safe &= transfer_safe_inst(f, cx, &d);
                 let is_load = matches!(d, InstData::Load { .. });
                 if is_load && dispatch_arms.iter().any(|&arm| dt.dominates(arm, b)) && !guaranteed {
+                    continue;
+                }
+                if pressure_sensitive && !guaranteed && !every_trip && cheap_scalar_calc(&d) && !profile_hot_arm(f, h, b) {
                     continue;
                 }
                 let stack_proof = if hoistable(f, &d) && anywhere(f, i, guaranteed) {
@@ -524,6 +567,173 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Four conditional arms, each with a chain of blocks, model a large
+    /// dispatcher. Calls make values live over the loop particularly costly.
+    fn dispatch_loop(chain: u32, calls: bool) -> String {
+        let latch = 3 + 4 * chain;
+        let exit = latch + 1;
+        let mut src = format!(r#"
+decl @use(i64, i64) import
+func @f(i64, i64, i64) -> i64 export {{
+block0(flags: i64, key: i64, end: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  done = icmp eq i, end
+  brif done, block{exit}, block2
+block2:
+  three = iconst.i64 3
+  kind = band i, three
+  switch kind, block3 [1: block{}, 2: block{}, 3: block{}]
+"#, 3 + chain, 3 + 2 * chain, 3 + 3 * chain);
+        for arm in 0..4 {
+            let start = 3 + arm * chain;
+            src.push_str(&format!("block{start}:\n  mask{arm} = iconst.i64 {}\n  bit{arm} = band flags, mask{arm}\n  expensive{arm} = imul key, mask{arm}\n", 1 << (arm+4)));
+            if calls {
+                src.push_str(&format!("  call @use(bit{arm}, expensive{arm})\n"));
+            }
+            for step in 1..chain {
+                let next = start + step;
+                src.push_str(&format!("  jump block{next}\nblock{next}:\n"));
+            }
+            src.push_str(&format!("  jump block{latch}\n"));
+        }
+        src.push_str(&format!("block{latch}:\n  one = iconst.i64 1\n  next = iadd i, one\n  jump block1(next)\nblock{exit}:\n  return i\n}}\n"));
+        src
+    }
+
+    #[test]
+    fn large_while_loop_hoists_only_scalars_shared_by_both_latches() {
+        // The header can exit immediately. On each trip the body computes
+        // the key, then takes one of two backedges with its own mask.
+        let mut src = String::from(r#"
+decl @use(i64, i64) import
+func @f(i64, i64, i64) -> i64 export {
+block0(flags: i64, seed: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero)
+block1(i: i64):
+  more = icmp ult i, n
+  brif more, block2, block33
+block2:
+  key = bxor flags, seed
+  next = iadd i, one
+  first = icmp ult i, seed
+  brif first, block3, block32
+"#);
+        // Reach the 32-block pressure threshold.
+        for b in 3..31 {
+            src.push_str(&format!("block{b}:\n  jump block{}\n", b + 1));
+        }
+        src.push_str(r#"
+block31:
+  a = band flags, seed
+  call @use(key, a)
+  jump block1(next)
+block32:
+  b = bor flags, seed
+  call @use(key, b)
+  jump block1(next)
+block33:
+  return i
+}
+"#);
+        for x86 in [true, false] {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            m.decls.x86_64 = x86;
+            m.decls.aarch64 = !x86;
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let has = |block, op| f.block_insts(f.layout[block]).iter().any(|&i| {
+                matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)
+            });
+            assert!(has(0, BinaryOp::Bxor), "{f}");
+            assert!(has(31, BinaryOp::Band), "{f}");
+            assert!(has(32, BinaryOp::Bor), "{f}");
+        }
+    }
+
+    #[test]
+    fn unknown_profile_counts_never_make_an_arm_hot() {
+        use crate::pgo::PGO_COUNT_MAX;
+        let mut f = Function::default();
+        let h = f.append_block();
+        let b = f.append_block();
+        for (header, arm) in [
+            (100, PGO_COUNT_UNKNOWN),
+            (PGO_COUNT_UNKNOWN, PGO_COUNT_MAX),
+            (PGO_COUNT_UNKNOWN, PGO_COUNT_UNKNOWN),
+        ] {
+            f.pgo_block_counts = vec![header, arm];
+            assert!(!profile_hot_arm(&f, h, b), "header={header}, arm={arm}");
+        }
+    }
+
+    #[test]
+    fn aarch64_dispatch_pressure_respects_profile_and_call_thresholds() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        for (chain, calls, header, arm, hoist) in [
+            (7, true, 0, 0, true), // 31 blocks
+            (8, false, 0, 0, true),
+            (8, true, 0, 0, false),
+            (8, true, 101, 50, false),
+            (8, true, 101, 51, true),
+            (8, true, 100, 50, true),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&dispatch_loop(chain, calls)).unwrap();
+            m.decls.x86_64 = false;
+            m.decls.aarch64 = true;
+            let orig = m.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_block_counts.resize(f.blocks.len(), arm);
+            f.pgo_block_counts[f.layout[1].index()] = header;
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            licm(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let count = |op| f.block_insts(f.entry_block().unwrap()).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)).count();
+            assert_eq!(count(BinaryOp::Band), if hoist { 4 } else { 0 }, "{f}");
+            assert_eq!(count(BinaryOp::Imul), 4);
+            for n in [0, 1, 4, 17] {
+                let args = [Val::i64(0x50), Val::i64(-7), Val::i64(n)];
+                let before = run_outcome(&orig, id, &args, 10000);
+                assert!(before.result.is_ok(), "{:?}", before.result);
+                check_refines(&before, &run_outcome(&m, id, &args, 10000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn large_x86_call_loop_leaves_cheap_speculation_in_its_arms() {
+        for (chain, calls, x86, level, opt_size, hot_profile, expect_hoisted) in [
+            (9, true, true, crate::OptLevel::O3, OptSize::None, false, false),
+            (9, true, true, crate::OptLevel::O3, OptSize::None, true, true),
+            (9, true, true, crate::OptLevel::O2, OptSize::None, false, true),
+            (9, true, true, crate::OptLevel::O3, OptSize::Size, false, true),
+            (9, true, false, crate::OptLevel::O3, OptSize::None, false, true),
+            (3, true, true, crate::OptLevel::O3, OptSize::None, false, true),
+            (9, false, true, crate::OptLevel::O3, OptSize::None, false, true),
+        ] {
+            let mut m = forge_ir::parse::parse_module(&dispatch_loop(chain, calls)).unwrap();
+            m.decls.x86_64 = x86;
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            f.opt_size = opt_size;
+            if hot_profile {
+                f.pgo_block_counts.resize(f.blocks.len(), 1000);
+            }
+            let cx = PassCtx { decls: &m.decls, level, attrs: None };
+            assert!(licm(f, &cx));
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let entry = f.entry_block().unwrap();
+            let count = |op| f.block_insts(entry).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: o, .. } if *o == op)).count();
+            assert_eq!(count(BinaryOp::Band), if expect_hoisted { 4 } else { 0 }, "{f}");
+            assert_eq!(count(BinaryOp::Imul), 4, "{f}");
+        }
+    }
 
     #[test]
     fn plain_stack_load_hoisting_checks_clobbers_bounds_and_pressure() {
