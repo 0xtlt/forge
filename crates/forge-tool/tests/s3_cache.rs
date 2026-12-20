@@ -387,6 +387,7 @@ fn forge_cmd(home: &Path, cwd: &Path) -> Command {
         .env_remove("FORGE_STORE_S3_REGION")
         .env_remove("FORGE_STORE_S3_ENDPOINT")
         .env_remove("FORGE_STORE_S3_PREFIX")
+        .env_remove("FORGE_STORE_S3_TEST_LINK_SCOPE")
         .env_remove("FORGE_STORE_S3_PATH_STYLE")
         .env_remove("FORGE_STORE_S3_READ_ONLY")
         .env_remove("FORGE_STORE_S3_ALLOW_HTTP")
@@ -1131,6 +1132,65 @@ mod e2e_builds {
     }
 
     #[test]
+    fn s3_shares_test_harnesses_only_within_an_explicit_link_scope() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new("test-links");
+        let root = tmp.path();
+        let home = root.join("home");
+        let cargo = PathBuf::from(env!("CARGO"));
+        let real_rustc = std::env::var_os("RUSTC").map(PathBuf::from).unwrap_or_else(|| cargo.with_file_name("rustc"));
+        let log = root.join("compiles");
+        let rustc = write_counting_rustc(&root.join("bin"), &real_rustc, "s3_demo", &log, &root.join("leaks"));
+        let project = root.join("project");
+        create_demo_crate(&project, "#[test] fn original() {}");
+        let build = |store: &str, target: &str, scope: Option<&str>| {
+            let mut cmd = forge_cmd(&home, &project);
+            cmd.args(["test", "--llvm", "--lib"])
+                .env("FORGE_CARGO", &cargo)
+                .env("FORGE_RUSTC", &rustc)
+                .env("FORGE_STORE", root.join(store))
+                .env("CARGO_TARGET_DIR", root.join(target))
+                .env("FORGE_STORE_S3_BUCKET", TEST_BUCKET)
+                .env("FORGE_STORE_S3_REGION", "us-east-1")
+                .env("FORGE_STORE_S3_ENDPOINT", server.endpoint())
+                .env("FORGE_STORE_S3_PREFIX", TEST_PREFIX)
+                .env("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID)
+                .env("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET);
+            if let Some(scope) = scope {
+                cmd.env("FORGE_STORE_S3_TEST_LINK_SCOPE", scope);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{}", combined(&out));
+            combined(&out)
+        };
+
+        build("default", "target-default", None);
+        build("invalid", "target-invalid", Some("../bad"));
+        assert!(server.requests().is_empty(), "unscoped tests must stay local");
+
+        let scope = "a".repeat(64);
+        build("a", "target-a", Some(&scope));
+        let prefix = format!("{TEST_PREFIX}/test-links-v1/{scope}/v2/");
+        let keys = server.object_keys();
+        assert!(!keys.is_empty() && keys.iter().all(|key| key.starts_with(&prefix)), "{keys:?}");
+        let warm = build("b", "target-b", Some(&scope));
+        assert!(warm.contains("test original ... ok"), "{warm}");
+        assert_eq!(count_lines(&log), 3, "a fresh store must restore and run the harness");
+        let unit = keys.iter().find_map(|key| key.strip_prefix(&prefix)?.strip_prefix("units/")).unwrap();
+        let dir = root.join("b/v2/units").join(unit.strip_suffix(".json.zst").unwrap());
+        assert!(fs::read_dir(dir).unwrap().any(|entry| {
+            fs::read_to_string(entry.unwrap().path()).unwrap().lines().any(|line| line == "final-link")
+        }), "restored harness must retain its L1 eviction class");
+
+        build("b", "target-other", Some(&"b".repeat(64)));
+        assert_eq!(count_lines(&log), 4, "a different scope must miss both L1 and S3");
+        create_demo_crate(&project, "#[test] fn edited() {}");
+        let edited = build("c", "target-edited", Some(&scope));
+        assert!(edited.contains("test edited ... ok"), "{edited}");
+        assert_eq!(count_lines(&log), 5, "changed inputs must miss");
+    }
+
+    #[test]
     fn s3_caches_library_rlib_but_keeps_binary_links_local() {
         let server = MockS3Server::start();
         let tmp = TempDir::new("non-link-only");
@@ -1188,9 +1248,11 @@ mod e2e_builds {
                 server.endpoint()
             ),
         );
+        let scope = "a".repeat(64);
         let creds = [
             ("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID),
             ("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET),
+            ("FORGE_STORE_S3_TEST_LINK_SCOPE", scope.as_str()),
         ];
 
         // Build 1 (store A): compiles both lib and bin, uploads ONLY the lib unit manifest to S3.
