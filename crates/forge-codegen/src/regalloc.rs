@@ -365,6 +365,11 @@ fn forward_enabled() -> bool {
 }
 
 /// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
+fn reforward_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_RA_REFORWARD").is_some())
+}
+
 pub fn ext_remat_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_EXT_REMAT").is_none())
@@ -2607,6 +2612,14 @@ impl RegAllocator {
         const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
         if out.num_spill_slots > if self.fast { FAST_SPILL_COLOR_THRESHOLD } else { 0 } {
             color_spill_slots(f, env, &self.block_weight, out);
+            // Slots shared after coloring: a block parameter and its
+            // arguments, or values whose lives do not overlap, now name one
+            // slot. A register that mirrors it there needs no reload of the
+            // other name.
+            if !self.fast && forward_enabled() && self.has_spills && reforward_enabled() {
+                let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
+                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
+            }
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
         if edit_stats_enabled() {
