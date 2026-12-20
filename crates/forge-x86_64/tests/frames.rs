@@ -1030,6 +1030,24 @@ fn frame_disps(code: &[u8]) -> (usize, usize) {
 }
 
 #[test]
+fn spilled_loop_branches_on_the_memory_decrement_flags() {
+    // All 24 accumulators cross the branch. Check the final encoding after
+    // register allocation, including any spill reloads on the loop edge.
+    let ir = leaf_loop(24, None).replace("c = icmp ult i1, n", "old = load.i64 n
+  next = isub old, one
+  store next, n
+  c = icmp ne next, z");
+    let code = compile(&ir, LINUX).code;
+    let (short, long) = frame_disps(&code);
+    assert!(short + long > 10, "expected spills: {code:02x?}");
+    // REX.W FF /1 [reg] followed immediately by short or near JZ/JNZ.
+    assert!(code.windows(5).any(|w| {
+        w[0] & 0xf8 == 0x48 && w[1] == 0xff && w[2] & 0xf8 == 0x08
+            && (matches!(w[3], 0x74 | 0x75) || (w[3] == 0x0f && matches!(w[4], 0x84 | 0x85)))
+    }), "{code:02x?}");
+}
+
+#[test]
 fn optional_elf_frame_base_uses_both_halves_of_disp8() {
     // The last two arguments arrive on the stack. In size-optimized builds,
     // a 96-byte bias lets both (at rbp+112 and rbp+120) and the locals use

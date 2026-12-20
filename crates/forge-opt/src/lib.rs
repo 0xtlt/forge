@@ -39,6 +39,7 @@ mod fastpath;
 mod append_copy;
 mod loop_loads;
 pub mod dce;
+mod dead_args;
 pub mod deadloop;
 mod devirt;
 pub mod dse;
@@ -1687,6 +1688,13 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         let t0 = timing.then(Instant::now);
         sret_promote_and_clean(module, level);
         record("sret_promote", t0);
+        // This pass uses the x86-64 System V integer register budget.
+        // Limit the default policy to the Linux ABI validated here.
+        if module.decls.x86_64 && !module.decls.ptr_32 && triple.contains("-linux-") {
+            let t0 = timing.then(Instant::now);
+            dead_args::run(module);
+            record("dead_args", t0);
+        }
         if options().verify_each {
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }

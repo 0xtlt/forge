@@ -17163,6 +17163,33 @@ block0:
     check_runs(src, &m, &[("f", vec![])]);
 }
 
+#[test]
+fn cloned_tls_addresses_fold_only_for_the_same_symbol() {
+    let src = r#"
+data @a local tls align 8 zero 8
+data @b local tls align 8 zero 8
+func @f(i8) -> i64 export {
+block0(c: i8):
+  brif c, block1, block2
+block1:
+  x = tls_addr @a
+  jump block3(x)
+block2:
+  y = tls_addr @b
+  jump block3(y)
+block3(p: i64):
+  v = load.i64 p
+  return v
+}
+"#;
+    for (input, expected) in [(src.to_owned(), 2), (src.replace("tls_addr @b", "tls_addr @a"), 1)] {
+        let m = passes(&input, &["cfg_simplify", "dce"]);
+        let t = text(&m, "f");
+        assert_eq!(count(&t, "tls_addr"), expected, "{t}");
+        check_runs(&input, &m, &[("f", vec![Val::i8(0)]), ("f", vec![Val::i8(1)])]);
+    }
+}
+
 /// A thread-local lookup may lower to a runtime call, so LICM leaves it on
 /// the path that uses it rather than speculating it to the loop preheader.
 #[test]

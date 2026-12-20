@@ -2522,7 +2522,7 @@ impl<'a> Lower<'a> {
             InstData::Brif { cond, then_dest, else_dest } => {
                 let t = self.edge_target(then_dest);
                 let e = self.edge_target(else_dest);
-                let cc = self.lower_cond(cond, inst);
+                let cc = self.lower_store_zero_branch(cond, inst).unwrap_or_else(|| self.lower_cond(cond, inst));
                 self.emit(MInst::CondBr { cc, taken: t, not_taken: e });
                 Ok(none)
             }
