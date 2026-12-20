@@ -1636,11 +1636,7 @@ impl<'a> Lower<'a> {
             }
             let c = self.iconst(v).unwrap();
             let r = self.new_int();
-            let k = r.as_vreg().unwrap().0 as usize;
-            if self.c.fresh_const.len() <= k {
-                self.c.fresh_const.resize(k + 1, false);
-            }
-            self.c.fresh_const[k] = true;
+            self.mark_fresh(r);
             self.emit(MInst::LoadConst { sz: size_of(ty), rd: r, value: c });
             return r;
         }
@@ -5060,7 +5056,7 @@ fn fold_bit_test(c: &mut LowerCtx, uses: &mut [u32], defs: &[u32], edge: &[bool]
     }
 }
 
-/// A constant rematerialized at each use (see `is_cheap_const`) that
+/// A constant rematerialized at each use (see `mark_fresh`) that
 /// another such constant of the same block already holds, a few
 /// instructions before and with no call in between, is that register:
 /// `mov w9, #1; strb w9, [x0, #8]; mov w9, #1; strb w9, [x0, #9]` sets
