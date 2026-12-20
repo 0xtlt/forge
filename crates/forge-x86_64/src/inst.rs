@@ -819,6 +819,8 @@ pub enum MInst {
     /// the `EVEX.vvvv` source. A form without `vvvv` ignores `rn`, which
     /// the lowering sets to `rm`.
     Evex { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// A three-operand EVEX instruction with a full-width r/m source.
+    EvexBinMem { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, mem: AMode },
     /// An `EVEX` instruction that also reads its destination
     /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
     /// when the allocator can (the emitter copies `ra` otherwise).
@@ -855,6 +857,8 @@ pub enum MInst {
     EvexMaskStore { op: &'static EvexOp, ll: VecLen, kw: KWidth, k: Reg, rs: Reg, mem: AMode },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
+    /// VEX VPDPBUSD, whose destination is also the accumulator.
+    Vpdpbusd { wide: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// SSE op with unaligned memory operand: rd = op([mem]).
@@ -1086,6 +1090,12 @@ impl MInst {
                 v(mask, Use);
                 v(base, Use);
             }
+            MInst::Vpdpbusd { rd, acc, rn, rm, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use);
+            }
             MInst::Fma { rd, ra, rb, rc, .. } => {
                 v(rd, Def);
                 v(rc, Use);
@@ -1163,6 +1173,11 @@ impl MInst {
             MInst::EvexUnMem { rd, mem, .. } => {
                 v(rd, Def);
                 amode(mem, &mut v)
+            }
+            MInst::EvexBinMem { rd, rn, mem, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                amode(mem, &mut v);
             }
             MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
                 v(rd, Def);
@@ -1348,6 +1363,7 @@ impl MInst {
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
+                | MInst::Vpdpbusd { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::EvexK { mode: KMode::Merge, .. }
@@ -1429,6 +1445,7 @@ impl MInst {
                 | MInst::VConst256 { .. }
                 | MInst::VConst512 { .. }
                 | MInst::Evex { .. }
+                | MInst::EvexBinMem { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::VpermbZeroConst { .. }
@@ -1460,6 +1477,7 @@ impl MInst {
                 | MInst::VexGatherD256 { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
+                | MInst::Vpdpbusd { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }

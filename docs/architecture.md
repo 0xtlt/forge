@@ -114,6 +114,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_NO_WIDE_SIMD=1` | Emulate vectors wider than 128 bits lane by lane |
 | `FORGE_X86_EXPOSE=<groups>` | x86-64: expose only these groups of CPU features to run-time detection (`avx`, `avx2`, `fma`, `avx512`, `ext`, or `none`); unset exposes all of them. See [x86-64 CPU features](x86-64-cpu-features.md) |
 | `FORGE_NO_V256=1` / `FORGE_NO_V512=1` | x86-64: no `v256` / `v512` instructions inside function bodies (128-bit, resp. 128/256-bit, lowering instead); the `ymm` / `zmm` ABI is kept |
+| `FORGE_X86_QRED_ZMM=1` | x86-64 O3: opt into a 512-bit tier for simple contiguous qword min/max scans in AVX512F+VL functions, entered at 128 or more elements. Shorter scans use the YMM/scalar loops, though vector register copies can still use the function's ZMM-sized frame. Off by default; `FORGE_NO_V512` takes priority. |
 | `FORGE_NO_CRATE_OPT=1` | Optimize each CGU alone |
 | `FORGE_NO_TAIL_CALLS=1` | No tail calls |
 | `FORGE_INLINE_THRESHOLD=<n>` | Inliner threshold |

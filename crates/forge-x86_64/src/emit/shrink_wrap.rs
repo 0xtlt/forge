@@ -167,6 +167,7 @@ fn rewrite_pre_inst(
         | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
         | MInst::EvexTernMem { mem, .. }
         | MInst::EvexUnMem { mem, .. }
+        | MInst::EvexBinMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
@@ -611,6 +612,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
             | MInst::EvexTernMem { mem, .. }
             | MInst::EvexUnMem { mem, .. }
+            | MInst::EvexBinMem { mem, .. }
             | MInst::EvexMaskLoad { mem, .. }
             | MInst::EvexMaskStore { mem, .. }
             | MInst::LockCmpxchg { mem, .. }
@@ -728,6 +730,7 @@ pub(super) fn plan(
                 | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
                 | MInst::EvexTernMem { mem, .. }
                 | MInst::EvexUnMem { mem, .. }
+                | MInst::EvexBinMem { mem, .. }
                 | MInst::EvexMaskLoad { mem, .. }
                 | MInst::EvexMaskStore { mem, .. }
                 | MInst::LockCmpxchg { mem, .. }
