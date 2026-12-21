@@ -48,6 +48,56 @@ fn rosetta_target() -> bool {
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
 }
 
+/// A niche-producing unsafe constructor promises a nonzero result using a
+/// MIR assume; its following switch must not need another null check. The
+/// checked constructor still has a real zero case.
+#[test]
+fn niche_constructor_assume_elides_only_redundant_switch() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("niche-assume");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[inline(always)]
+unsafe fn nth(first: NonZeroU32, index: u32) -> NonZeroU32 {
+    unsafe { NonZeroU32::new_unchecked(first.get().wrapping_add((index & 4095) * 2)) }
+}
+
+#[inline(always)]
+unsafe fn lookup(first: Option<NonZeroU32>, slot: u32) -> Option<NonZeroU32> {
+    Some(unsafe { nth(first?, slot) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_unchecked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = (unsafe { lookup(Some(first), slot) }) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_checked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = NonZeroU32::new(first.get().wrapping_add((slot & 4095) * 2)) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "niche_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let unchecked = ir.split("func @niche_unchecked(").nth(1).unwrap().split("\n}").next().unwrap();
+    let checked = ir.split("func @niche_checked(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!unchecked.contains("switch ") && !unchecked.contains("brif "), "{unchecked}");
+    assert!(checked.contains("switch ") || checked.contains("brif "), "{checked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Check actual rustc target-cpu and function-feature propagation, not just
 /// the machine instruction encoder. The script also runs a scalar oracle when
 /// the host supports BMI1/BMI2/LZCNT.
