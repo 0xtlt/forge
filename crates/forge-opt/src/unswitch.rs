@@ -29,6 +29,13 @@
 //! check does not simplify or vectorize the inner loop, while cloning the nest
 //! inflates code size and register pressure around the inner loop.
 //!
+//! For small, call-free x86-64 speed loops an invariant interior branch
+//! may also choose between continuing and exiting the loop. The exiting
+//! copy still executes everything before the original branch, including
+//! the loop's zero-trip guard, loads, stores and bounds checks; only the
+//! invariant test itself moves to the preheader. The other copy retains
+//! the loop without the repeated test.
+//!
 //! At most [`MAX_UNSWITCHES`] distinct invariant conditions per function are
 //! unswitched, creating at most [`MAX_CLONES`] clones in total (the third
 //! condition applies only to loops of at most [`MAX_THIRD_BODY`]
@@ -49,6 +56,9 @@ use crate::util::*;
 const MAX_BODY: usize = 96;
 /// Largest loop allowed for a third invariant condition (keeps 8-way copies small).
 const MAX_THIRD_BODY: usize = 48;
+/// Early-exit copies may not grow large loops merely to move one branch.
+const MAX_EARLY_EXIT_BODY: usize = 48;
+const MAX_EARLY_EXIT_BLOCKS: usize = 8;
 /// Most distinct invariant conditions unswitched per function.
 const MAX_UNSWITCHES: usize = 3;
 /// Most loop clones created in one function.
@@ -62,6 +72,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
         return false;
     }
+    let allow_early_exit = cx.decls.x86_64
+        && cx.level >= crate::OptLevel::O3
+        && f.opt_size == OptSize::None
+        && f.pgo_entry_count.is_none();
     let mut changed = false;
     let mut tried: Vec<Value> = Vec::new();
     let mut clones = 0usize;
@@ -70,7 +84,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         let max_body = if round < 2 { MAX_BODY } else { MAX_THIRD_BODY };
-        let Some(first) = pick(f, None, &tried, &[], max_body) else { break };
+        let Some(first) = pick(f, None, &tried, &[], max_body, allow_early_exit) else { break };
         let arg = first.arg;
         tried.push(arg);
         // Cover every existing family testing this condition, including the
@@ -98,7 +112,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     break;
                 }
             }
-            next = pick(f, Some(arg), &[], &done, max_body);
+            next = pick(f, Some(arg), &[], &done, max_body, allow_early_exit);
         }
     }
     changed
@@ -150,7 +164,14 @@ fn same_dest(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     }
 }
 
-fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], max_body: usize) -> Option<Candidate> {
+fn pick(
+    f: &Function,
+    wanted: Option<Value>,
+    tried: &[Value],
+    done: &[Block],
+    max_body: usize,
+    allow_early_exit: bool,
+) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let blocks_of = inst_blocks(f);
@@ -224,12 +245,32 @@ fn pick(f: &Function, wanted: Option<Value>, tried: &[Value], done: &[Block], ma
                 }
                 _ => continue,
             };
-            // Every destination stays in the loop, and none is the header
-            // (a copy would be entered at its own back edge).
-            if (0..num_edges(f, bt)).any(|e| {
-                let d = edge(f, bt, e).block;
-                d == h || !in_loop.contains(d.index())
-            }) {
+            // Keep the original rule for invariant diamonds. The small
+            // early-exit case may have exactly one outside edge, but only
+            // for a brif (not an arbitrary switch) and never a header edge.
+            // The full loop is cloned first, rather than shortcutting the
+            // exiting copy: earlier effects and zero-trip guards stay in
+            // both copies, even for an exit on the first iteration.
+            let mut outside = 0;
+            let mut header_edge = false;
+            for e in 0..num_edges(f, bt) {
+                let dest = edge(f, bt, e).block;
+                header_edge |= dest == h;
+                outside += usize::from(!in_loop.contains(dest.index()));
+            }
+            if header_edge {
+                continue;
+            }
+            if outside != 0
+                && !(allow_early_exit
+                    && outside == 1
+                    && matches!(*f.inst(bt), InstData::Brif { .. })
+                    && size <= MAX_EARLY_EXIT_BODY
+                    && l.blocks.len() <= MAX_EARLY_EXIT_BLOCKS
+                    && !l.blocks.iter().any(|&bb| {
+                        f.block_insts(bb).iter().any(|&i| f.inst(i).is_call())
+                    }))
+            {
                 continue;
             }
             if const_of(f, arg).is_some() || tried.contains(&arg) || wanted.is_some_and(|v| v != arg) {
@@ -743,6 +784,92 @@ block0(n: i64, sel_first: i8, sel_second: i8):
                         .unwrap_or_else(|e| panic!("n={n} sel_first={sel_first} sel_second={sel_second}: {e}"));
                 }
             }
+        }
+    }
+
+    /// One branch exits a loop and one continues, with a varying loop
+    /// guard and bounds check preceding the invariant branch. The exiting
+    /// copy must still take a preceding trap or update memory, and the
+    /// zero-trip case must execute neither. The post-loop use of `i`
+    /// requires the existing export-cone machinery.
+    #[test]
+    fn invariant_early_exit_preserves_zero_trips_traps_and_stores() {
+        let source = r#"
+data @mem local data align 8 = "\00\00\00\00\00\00\00\00"
+func @kernel(i64, i64, i8) -> i64 export {
+block0(n: i64, limit: i64, sel: i8):
+  p = symbol_addr @mem
+  zero = iconst.i64 0
+  store notrap zero, p
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block5
+block2:
+  ok = icmp ult i, limit
+  brif ok, block3, block6
+block3:
+  old = load.i64 notrap p
+  one = iconst.i64 1
+  updated = iadd old, one
+  store notrap updated, p
+  brif sel, block4, block5
+block4:
+  four = iconst.i64 4
+  after = iadd updated, four
+  store notrap after, p
+  next = iadd i, one
+  jump block1(next)
+block5:
+  return i
+block6: cold
+  trap 0
+}
+"#;
+        for inverted in [false, true] {
+            let source = if inverted {
+                source.replace("brif sel, block4, block5", "brif sel, block5, block4")
+            } else {
+                source.to_owned()
+            };
+            let mut original = parse_module(&source).unwrap();
+            original.decls.x86_64 = true;
+            verify_module(&original).unwrap();
+            let mut optimized = original.clone();
+            let id = optimized.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O3, attrs: None };
+            assert!(run(optimized.bodies[id.index()].as_mut().unwrap(), &cx));
+            verify_module(&optimized).unwrap();
+
+            let f = kernel(&optimized);
+            let cfg = Cfg::compute(f);
+            let dt = DomTree::compute(f, &cfg);
+            let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+            assert_eq!(li.loops.len(), 1, "{f}");
+            let sel = f.block_params(f.entry_block().unwrap())[2];
+            for &b in &li.loops[0].blocks {
+                assert!(!f.terminator(b).is_some_and(|t| {
+                    matches!(*f.inst(t), InstData::Brif { cond, .. } if f.resolve(cond) == sel)
+                }), "{f}");
+            }
+            let mut traps = 0;
+            for n in [0i64, 1, 2, 7, 16] {
+                for limit in [0i64, 1, 2, 7, 16] {
+                    for sel in [0i8, 1, 2] {
+                        let args = [Val::i64(n), Val::i64(limit), Val::i8(sel)];
+                        let before = run_outcome(&original, id, &args, 100_000);
+                        let after = run_outcome(&optimized, id, &args, 100_000);
+                        traps += usize::from(before.result.is_err());
+                        check_refines(&before, &after)
+                            .unwrap_or_else(|e| panic!("args={args:?}, inverted={inverted}: {e}"));
+                        // A trap in the original is defined, not UB: also
+                        // compare the stores which preceded it.
+                        assert_eq!(before.result, after.result);
+                        assert_eq!(before.data, after.data);
+                    }
+                }
+            }
+            assert!(traps > 0);
         }
     }
 
