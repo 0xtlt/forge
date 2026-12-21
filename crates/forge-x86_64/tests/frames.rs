@@ -1,6 +1,6 @@
 //! Leaf frames, narrow bit scans and loop entries on x86-64.
 
-use forge_codegen::{CompiledFunction, FramePointers, Triple, UnwindInfo};
+use forge_codegen::{CompiledFunction, FramePointers, TargetIsa, Triple, UnwindInfo};
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
 const DARWIN: &str = "x86_64-apple-darwin";
@@ -470,6 +470,44 @@ fn a_spilling_loop_next_to_a_cold_call_saves_rbp_and_aligns_the_call() {
             assert_eq!(saved.1, 8 * (push as u64 + 2), "{rows:?} {what}");
         }
     }
+}
+
+/// Six arguments live across a call, in straight-line code.
+const SIX_ACROSS_A_CALL: &str = r#"
+decl @g(i64) -> i64 import
+func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64):
+  r = call @g(a)
+  s1 = iadd r, a
+  s2 = bxor s1, b
+  s3 = iadd s2, c
+  s4 = bxor s3, d
+  s5 = iadd s4, e
+  s6 = bxor s5, f
+  return s6
+}
+"#;
+
+#[test]
+fn rbp_gpr_holds_a_value_in_a_function_without_loops() {
+    let compile_rbp = |on: bool| {
+        let module = forge_ir::parse::parse_module(SIX_ACROSS_A_CALL).unwrap();
+        let (_, body) = module.defined_funcs().next().unwrap();
+        let isa = forge_x86_64::X64Isa::new(Triple::parse(LINUX).unwrap()).with_frame_pointers(FramePointers::MayOmit).with_rbp_gpr(on);
+        isa.compile_function(&module.decls, body, &mut Default::default()).unwrap()
+    };
+    // Without it, only a call in a loop makes rbp worth its save: the
+    // sixth value goes through a stack slot.
+    let off = compile_rbp(false);
+    assert!(!pushes(&off.code).contains(&5), "{:02x?}", off.code);
+    let on = compile_rbp(true);
+    let code = &on.code;
+    assert!(pushes(code).contains(&5), "push rbp: {code:02x?}");
+    assert_eq!(count(code, &[0x48, 0x89, 0xe5]), 0, "mov rbp, rsp: {code:02x?}");
+    let UnwindInfo::DwarfCfi(cfi) = &on.unwind else { panic!("{:?}", on.unwind) };
+    let rows = cfi_rows(cfi);
+    assert!(rows.iter().all(|r| r.3 == 7), "CFA from rsp: {rows:?}");
+    assert!(rows.iter().any(|row| row.2.iter().any(|&(r, _)| r == 6)), "rbp is saved: {rows:?}");
 }
 
 #[test]

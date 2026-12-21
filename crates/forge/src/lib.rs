@@ -189,7 +189,11 @@ pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePoint
     // another platform's conventions.
     match (t.arch, t.os) {
         (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
-        (Arch::X86_64, Os::Darwin | Os::Linux) => Ok(forge_x86_64::isa_with_options(t, tls, frame_pointers)),
+        (Arch::X86_64, Os::Darwin | Os::Linux) => {
+            // `FORGE_RBP_GPR=1`: see `X64Isa::with_rbp_gpr`.
+            let rbp_gpr = std::env::var_os("FORGE_RBP_GPR").is_some();
+            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers).with_rbp_gpr(rbp_gpr)))
+        }
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
