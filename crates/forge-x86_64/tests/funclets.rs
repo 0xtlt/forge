@@ -491,6 +491,58 @@ fn try_in_catch_inner_landing_sits_in_outer_funclet() {
     assert!(cxx.ip_to_state.contains(&(inner_call + 1, inner_try.try_low)), "{:?}", cxx.ip_to_state);
 }
 
+#[test]
+fn a_shared_landing_reached_only_from_handlers_has_code_in_the_parent() {
+    // Both calls that run the cleanup are in catch funclets. There is no
+    // invoke edge to the final handler's landing in the parent itself.
+    let m = module(
+        "func @siblings(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  x = call @thrower(a)
+  invoke block1, catch block3
+block1:
+  y = call @thrower(b)
+  invoke block2, catch block4
+block2:
+  return y
+block3: cold
+  e = landingpad
+  z = call @thrower(b)
+  invoke block9, unwind block5
+block4: cold
+  f = landingpad
+  w = call @thrower(a)
+  invoke block9, unwind block6
+block5: cold
+  g = landingpad
+  jump block7(g)
+block6: cold
+  h = landingpad
+  jump block7(h)
+block7(p: ptr): cold
+  call @note(a)
+  call @_Unwind_Resume(p)
+  invoke block9, catch block8
+block8: cold
+  i = landingpad
+  return a
+block9: cold
+  trap 1
+}",
+    );
+    let cf = compile(&m, "siblings").unwrap();
+    let (parent_len, ranges, cxx) = parts(&cf);
+    let [left, right, shared] = &cxx.try_blocks[..] else { panic!("{cxx:?}") };
+    assert!(shared.try_low < left.try_low && left.catch_high < right.try_low && right.catch_high <= shared.try_high);
+    let start = shared.handlers[0].handler;
+    let handler = ranges.iter().find(|r| r.start == start).unwrap();
+    let id = m.decls.func_by_name("siblings").unwrap();
+    assert!(cf.relocs.iter().any(|r| {
+        r.target == RelocTarget::Func(id) && r.kind == RelocKind::X86PcRel32
+            && (start..handler.end).contains(&r.offset) && (1..i64::from(parent_len)).contains(&r.addend)
+    }));
+}
+
 fn xmm_saving_catch_ir() -> String {
     let mut s = String::from(
         "func @xmm_catch(i64, f64, f64) -> f64 export {\n\

@@ -751,6 +751,10 @@ impl<'a> Lower<'a> {
     // ------------------------------------------------------------ setup
 
     pub fn run(&mut self) -> R<()> {
+        self.run_with_landings(&[])
+    }
+
+    pub(super) fn run_with_landings(&mut self, landings: &[Block]) -> R<()> {
         let f = self.f;
         // No `zmm` register and no `EVEX` instruction without AVX512F. (One
         // walk answers both widths, and none is needed when both are allowed.)
@@ -873,6 +877,13 @@ impl<'a> Lower<'a> {
         let Some(entry) = f.entry_block() else { return Err(CodegenError::Invalid("function without blocks".into())) };
         // Reachability (DFS).
         c.stack.clear();
+        // The CRT can enter a shared landing even when only calls in
+        // nested handlers unwind to it. In that case no invoke in this
+        // piece reaches it. Outlining has demoted its live-ins to slots.
+        for &b in landings {
+            c.stack.push(b);
+            c.reachable[b.index()] = true;
+        }
         c.stack.push(entry);
         c.reachable[entry.index()] = true;
         while let Some(b) = self.c.stack.pop() {
