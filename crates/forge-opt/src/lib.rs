@@ -21,6 +21,9 @@
 //! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory
 //!   ([`sret_promote`]); `FORGE_SRET_RULE=all` promotes only callees all
 //!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
+//! * `FORGE_LATE_SINK=1`: sink pure instructions to the common dominator of
+//!   their uses in whole-program bodies ([`late_sink`]); `=all` in every
+//!   module.
 
 pub mod alias;
 pub mod argfacts;
@@ -54,6 +57,7 @@ pub mod ifconv;
 pub mod inline;
 pub mod ipcp;
 pub mod instcombine;
+pub mod late_sink;
 pub mod layout;
 mod length_thread;
 pub mod licm;
@@ -218,6 +222,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "append_copy", run: append_copy::run },
     Pass { name: "field_cursor", run: bump::field::run },
     Pass { name: "sink", run: sink::run },
+    Pass { name: "late_sink", run: late_sink::run },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "reassoc", run: reassoc::run },
     Pass { name: "tre", run: tre::run },
@@ -648,6 +653,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "merge_tails",
             "tail_dup",
             "layout",
+            "late_sink",
             "compact",
         ],
         OptLevel::O3 => &[
@@ -743,6 +749,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "flag_pairs",
             "length_thread",
             "layout",
+            "late_sink",
             "compact",
         ],
     }
