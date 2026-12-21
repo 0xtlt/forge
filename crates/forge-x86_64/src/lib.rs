@@ -77,6 +77,7 @@ pub mod regs;
 mod upper;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, FramePointers, RegEnv, TargetIsa, TlsOptions, Triple};
+use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
 /// The x86-64 ISA.
@@ -94,6 +95,9 @@ pub struct X64Isa {
     darwin: bool,
     tls: TlsOptions,
     frame_pointers: FramePointers,
+    /// See [`X64Isa::with_rbp_gpr`].
+    rbp_gpr: bool,
+    ra_options: RaOptions,
 }
 
 #[derive(Default)]
@@ -256,6 +260,8 @@ impl X64Isa {
             darwin,
             tls: TlsOptions::default(),
             frame_pointers: FramePointers::default(),
+            rbp_gpr: false,
+            ra_options: RaOptions::default(),
         }
     }
 
@@ -287,6 +293,21 @@ impl X64Isa {
         self
     }
 
+    /// Where frame pointers may be omitted, every function that calls gets
+    /// rbp as a sixth callee-saved register (as LLVM does), not only those
+    /// with a call in a loop and few stack accesses. Off by default:
+    /// `[rsp + disp32]` encodings make the code larger.
+    pub fn with_rbp_gpr(mut self, on: bool) -> Self {
+        self.rbp_gpr = on;
+        self
+    }
+
+    /// The register allocator's opt-in choices.
+    pub fn with_ra_options(mut self, options: RaOptions) -> Self {
+        self.ra_options = options;
+        self
+    }
+
     fn elf(&self) -> bool {
         self.triple.format == forge_codegen::BinaryFormat::Elf
     }
@@ -301,7 +322,8 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 } else { 0 })
+        let ra = self.ra_options.cache_bits() << 24;
+        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 | u64::from(self.rbp_gpr) << 18 | ra } else { ra })
     }
     fn compile_function(
         &self,
@@ -360,6 +382,7 @@ impl TargetIsa for X64Isa {
         let rebased = (!ctx.fast).then(|| rebase::rebase(func)).flatten();
         let func = rebased.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
@@ -438,7 +461,7 @@ impl TargetIsa for X64Isa {
                 && !win64
                 && !s.lower.opt_size
                 && self.frame_pointers == FramePointers::MayOmit
-                && !s.lower.loop_parent.is_empty()
+                && (self.rbp_gpr || !s.lower.loop_parent.is_empty())
                 && s.lower.canary_slot.is_none()
                 && !s.lower.asm_stack
                 && s.emit.eh.is_none()
@@ -447,11 +470,11 @@ impl TargetIsa for X64Isa {
                 && {
                     let slot_accesses = s.lower.insts.iter().filter(|mi| emit::slot_of(mi).is_some()).count();
                     let max_accesses = if outgoing_bound.saturating_add(slot_bound) <= 128 { 16 } else { 8 };
-                    slot_accesses <= max_accesses
+                    self.rbp_gpr || slot_accesses <= max_accesses
                 };
             let allow_rbp = rbp_ok
                 && s.lower.has_calls
-                && s.lower.mblocks.iter().any(|mb| {
+                && (self.rbp_gpr || s.lower.mblocks.iter().any(|mb| {
                     !mb.cold
                         && mb.ir_block != u32::MAX
                         && s.lower.loop_of.get(mb.ir_block as usize).copied().unwrap_or(u32::MAX) != u32::MAX
@@ -464,7 +487,7 @@ impl TargetIsa for X64Isa {
                                     | inst::MInst::Invoke { .. }
                             )
                         })
-                });
+                }));
             s.lower.rbp_on_loop_spill = rbp_ok && !allow_rbp;
             s.lower.allow_rbp = allow_rbp;
             let base_env = self.select_env(win64, vregs, upper::enabled(&features));
@@ -558,6 +581,7 @@ impl X64Isa {
         cold_padding: bool,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
             s.lower.win64 = true;
