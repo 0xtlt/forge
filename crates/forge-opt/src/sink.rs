@@ -615,6 +615,7 @@ pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
                 f.map_args(u, |old| if old==*v {cv} else {old});
             }
             let at=f.block_insts(b).iter().position(|i|changed.contains(i)).unwrap();
+            let at = at.min(f.end_insert_pos(b));
             f.blocks[b.index()].insts.insert(at,ci);
         }
     }
@@ -733,6 +734,54 @@ block4(c: i64): cold
                 }
             }
         }
+    }
+
+    #[test]
+    fn cold_compare_constant_is_available_on_the_invoke_unwind_edge() {
+        // Two calls share the pad so its argument survives simplification at -O3.
+        let mut m = parse_module(r#"
+unwind
+decl @thrower(i64) -> i64 import
+func @f(i64, i64) -> i64 export {
+block0(x: i64, rare: i64):
+  k = iconst.i64 278
+  eq = icmp eq x, k
+  brif eq, block3, block1
+block1:
+  brif rare, block6, block2
+block2:
+  return x
+block3: cold
+  t = call @thrower(rare)
+  invoke block4, catch block5(k)
+block4:
+  return t
+block5(c: i64): cold
+  p = landingpad
+  r = iadd p, c
+  return r
+block6: cold
+  u = call @thrower(x)
+  invoke block7, catch block5(rare)
+block7:
+  return u
+}
+"#).unwrap();
+        m.decls.x86_64 = true;
+        verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(crate::run_pass("layout", f, &cx));
+
+        // The unwind edge leaves at the call. Check that the argument was
+        // cloned into the calling block and let the verifier check its order.
+        assert!(f.layout_insts().any(|(b, i)| {
+            let InstData::Invoke { unwind, .. } = *f.inst(i) else { return false };
+            let [arg] = f.list(unwind.args) else { return false };
+            f.value_inst(*arg).is_some_and(|def| f.block_insts(b).contains(&def))
+        }), "{f}");
+        verify_module(&m).unwrap();
     }
 
     #[test]
