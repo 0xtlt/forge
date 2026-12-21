@@ -91,8 +91,9 @@ pub struct Pad {
     pub kind: PadKind,
     /// The block whose `invoke` unwinds to the pad.
     pub invoker: Block,
-    /// Where the invoking call runs: the parent or a catch funclet. A
-    /// resume takes the common region of the cleanups that reach it.
+    /// Where the invoking call runs: the parent or a catch funclet. For a
+    /// resume, only the innermost common region of the cleanups that reach
+    /// it is valid.
     pub region: Color,
     /// Where an exception continues that the pad's code lets through;
     /// `None` when that code cannot unwind.

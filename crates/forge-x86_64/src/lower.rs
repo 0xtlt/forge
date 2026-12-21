@@ -186,6 +186,8 @@ pub struct LowerCtx {
     order: Vec<Block>,
     /// Vreg holding the incoming struct-return pointer (returned in rax).
     sret: Option<Reg>,
+    /// Frame copy for the implicit return use, which IR outlining cannot see.
+    sret_slot: Option<u32>,
     /// Virtual YMM register holding the duplicated-u16 `vpshufb` mask loaded
     /// once at entry, when pre-scanned for a matching shift chain.
     pub(super) pshufb_mask: Option<Reg>,
@@ -264,6 +266,9 @@ pub struct LowerCtx {
     /// A catch funclet returns in rax the address where its parent
     /// continues: a landing of this function ([`crate::LANDING_MARK`]).
     pub landing_of: Option<forge_ir::FuncId>,
+    /// The CRT can enter this piece at a catch landing. Dominance from the
+    /// ordinary entry alone cannot justify keeping constants in registers.
+    pub(super) has_landings: bool,
     // scratch
     cur: Vec<MInst>,
     rev: Vec<MInst>,
@@ -857,6 +862,8 @@ impl<'a> Lower<'a> {
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
+        c.sret_slot = None;
+        c.has_landings = !landings.is_empty();
         // Blocks are lowered before the entry parameters, so the slot of a
         // System V variadic definition is allocated up front.
         c.va_area = None;
@@ -1177,6 +1184,9 @@ impl<'a> Lower<'a> {
                 None => self.new_int(),
             };
             self.c.sret = Some(r);
+            if self.c.has_landings {
+                self.c.sret_slot = Some(self.scratch_slot(8, 8));
+            }
         }
         if !self.c.fast {
             self.compute_fprop(entry);
@@ -1195,7 +1205,9 @@ impl<'a> Lower<'a> {
                 if !f.pgo_block_counts.is_empty() {
                     self.c.loop_pgo.extend(li.loops.iter().map(|l| f.pgo_block_counts.get(l.header.index()).copied().unwrap_or(0)));
                 }
-                self.plan_constant_hoisting(&cfg, &dt, &li);
+                if !self.c.has_landings {
+                    self.plan_constant_hoisting(&cfg, &dt, &li);
+                }
                 self.keep_looped_masks(&li);
             } else if self.c.has_emit_order {
                 self.c.loop_of.resize(f.blocks.len(), NONE);
@@ -1204,7 +1216,7 @@ impl<'a> Lower<'a> {
             self.c.loop_of.resize(f.blocks.len(), NONE);
         }
 
-        let pre_scan_mask = !self.c.fast && self.c.avx2 && has_i32x8_shl;
+        let pre_scan_mask = !self.c.fast && !self.c.has_landings && self.c.avx2 && has_i32x8_shl;
         if pre_scan_mask {
             let mut found = false;
             'scan: for idx in 0..self.c.order.len() {
@@ -2341,6 +2353,9 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.c.cur.clear();
             self.lower_params()?;
+            if let (Some(rs), Some(slot)) = (self.c.sret, self.c.sret_slot) {
+                self.emit(MInst::Store { op: StoreOp::Q64, rs, mem: AMode::Slot { slot, off: 0 } });
+            }
             if let Some(mask) = self.c.pshufb_mask {
                 self.emit(MInst::VConst256 { rd: mask, bits: shuffle::duplicated_u16_shift_mask_qwords() });
             }
@@ -2669,7 +2684,14 @@ impl<'a> Lower<'a> {
         if let Some(s) = self.c.sret
             && !uses.contains(RAX)
         {
-            moves.push((rr(RAX), s, Type::I64));
+            let ptr = if let Some(slot) = self.c.sret_slot {
+                let rd = self.new_int();
+                self.emit(MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Slot { slot, off: 0 } });
+                rd
+            } else {
+                s
+            };
+            moves.push((rr(RAX), ptr, Type::I64));
             uses.insert(RAX);
         }
         if let Some(func) = self.c.landing_of {
