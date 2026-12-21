@@ -1023,15 +1023,14 @@ pub fn vec3_array(a: [f32; 3]) -> f32 {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Exercise the backend directly, without a Darwin SDK or target libcore.
-#[test]
-fn darwin_global_asm_uses_the_rust_targets_cc() {
-    let Some(plugin) = plugin() else { return };
+/// Exercise the backend directly without a target libcore.
+fn darwin_global_asm(name: &str) -> Option<(PathBuf, Command)> {
+    let plugin = plugin()?;
     if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
         eprintln!("skipped: clang unavailable");
-        return;
+        return None;
     }
-    let dir = scratch("darwin-global-asm-cc");
+    let dir = scratch(name);
     let src = dir.join("lib.rs");
     std::fs::write(&src, r#"
 #![feature(no_core, rustc_attrs)]
@@ -1041,20 +1040,102 @@ fn darwin_global_asm_uses_the_rust_targets_cc() {
 macro_rules! global_asm { () => {} }
 global_asm!("nop");
 "#).unwrap();
-    let out = rustc()
-        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+    let mut cmd = rustc();
+    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
         .args(["--edition=2024", "--target=aarch64-apple-darwin", "--crate-type=lib"])
         .arg("--out-dir").arg(&dir)
         .arg(&src)
         .env("MACOSX_DEPLOYMENT_TARGET", "13.0")
         .env_remove("CC_aarch64-apple-darwin")
-        .env("CC_aarch64_apple_darwin", "clang")
+        .env_remove("CFLAGS_aarch64-apple-darwin")
         .env("TARGET_CC", "missing-cc")
+        .env("CC", "missing-cc");
+    Some((dir, cmd))
+}
+
+#[test]
+fn darwin_global_asm_uses_the_rust_targets_cc() {
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-global-asm-cc") else { return };
+    for (target_cc, cc) in [("clang", "missing-cc"), ("", "clang -v")] {
+        let out = cmd.env("CC_aarch64_apple_darwin", target_cc)
+            .env("CC", cc).env_remove("TARGET_CC").output().unwrap();
+        assert!(out.status.success(), "target CC={target_cc:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn darwin_wrapped_cc_assembles_and_combines_objects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-wrapped-cc") else { return };
+    let script = |path: &Path, body: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let compiler = dir.join("My Tools/clang");
+    std::fs::create_dir(compiler.parent().unwrap()).unwrap();
+    script(&compiler, r#"exec clang "$@""#);
+    let out = cmd.env("CC_aarch64_apple_darwin", &compiler).output().unwrap();
+    assert!(out.status.success(), "compiler path: {}", String::from_utf8_lossy(&out.stderr));
+
+    script(&dir.join("ccache"), "echo \"$@\" >> \"$CC_LOG\"\nexec \"$@\"");
+    let log = dir.join("cc.log");
+    cmd.env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+        .env("CC_LOG", &log)
+        .env("CC_aarch64_apple_darwin", format!("ccache \"{}\"", compiler.display()))
+        .env("CFLAGS_aarch64_apple_darwin", "--target=arm64-apple-macosx14.0.0")
+        .env("CFLAGS_arm64-apple-macosx13.0.0", "--target=invalid");
+    // Combining Mach-O objects also needs the Darwin linker.
+    if cfg!(target_os = "macos") {
+        cmd.arg("--emit=obj");
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "wrapped compiler: {}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("-target arm64-apple-macosx14.0.0 -c "), "{calls}");
+    if cfg!(target_os = "macos") {
+        assert!(calls.contains("-target arm64-apple-macosx14.0.0 -nostdlib -Wl,-r,"), "{calls}");
+        assert!(dir.join("lib.o").is_file());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unlike global_asm!, a naked function is assembled after the CGUs are linked.
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_merged_cgus_keep_the_rust_assembly_target() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("darwin-merged-asm");
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+pub mod first {
+    #[unsafe(naked)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn entry() { core::arch::naked_asm!("ret"); }
+}
+pub mod second {
+    #[unsafe(no_mangle)]
+    pub fn value() -> u32 { 42 }
+}
+"#).unwrap();
+    let arch = std::env::consts::ARCH;
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-O", "-Ccodegen-units=2"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env_remove("FORGE_NO_CRATE_OPT")
+        .env("FORGE_TIME", "1")
+        .env_remove("__FORGE_TIME_LOG")
+        .env_remove(format!("CC_{arch}-apple-darwin"))
+        .env(format!("CC_{arch}_apple_darwin"), "clang")
         .env("CC", "missing-cc")
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("linked 2 CGUs"), "{stderr}");
 }
 
 /// Each CGU owns both its local entry point and the data that points to
