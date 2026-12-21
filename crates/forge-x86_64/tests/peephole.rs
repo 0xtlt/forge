@@ -3053,3 +3053,43 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
     assert_eq!(cf_oz.align, 1, "-Oz function must stay 1-byte aligned");
 }
+
+#[test]
+fn dynamic_bit_set_and_test_wrap_32_and_64_bit_counts() {
+    let mut functions = Vec::new();
+    for ty in ["i32", "i64"] {
+        let bits = if ty == "i32" { 32 } else { 64 };
+        let mask = if bits == 32 { u64::from(u32::MAX) } else { u64::MAX };
+        let inputs = [0, 1, 0xfeed_face_1234_5678, u64::MAX, 1 << 63];
+        let counts = (0..130).chain([255, 256, u64::MAX, 1 << 63]);
+        for operation in ["set", "test", "clear"] {
+            let combine = match operation {
+                "set" if bits == 32 => "  r = bor x, m\n  z = uext.i64 r",
+                "set" => "  z = bor x, m",
+                "test" => "  b = band x, m\n  c = icmp ne b, zval\n  z = uext.i64 c",
+                _ => "  b = band x, m\n  c = icmp eq b, zval\n  z = uext.i64 c",
+            };
+            let src = format!("func @f(i64, i64) -> i64 export {{\nblock0(a: i64, n: i64):\n  zero = iconst.i64 0\n  zval = iconst.{ty} 0\n  x = {}\n  k = {}\n  one = iconst.{ty} 1\n  m = ishl one, k\n{combine}\n  return z\n}}",
+                if bits == 32 { "trunc.i32 a" } else { "iadd a, zero" },
+                if bits == 32 { "trunc.i32 n" } else { "iadd n, zero" });
+            let f = compile(&src);
+            let opcode = if operation == "set" { 0xab } else { 0xa3 };
+            assert_eq!(count(&f.code, &[0x0f, opcode]), 1, "{ty} {operation}: {:02x?}", f.code);
+            let mut cases = Vec::new();
+            for a in inputs {
+                for n in counts.clone() {
+                    let bit = 1u64 << (n % bits);
+                    let want = match operation {
+                        "set" => (a | bit) & mask,
+                        "test" => u64::from((a & mask & bit) != 0),
+                        _ => u64::from((a & mask & bit) == 0),
+                    };
+                    cases.push((a, n, want));
+                }
+            }
+            functions.push((f, Run::Values(cases)));
+        }
+    }
+    let refs: Vec<_> = functions.iter().map(|(f, cases)| (f, cases.clone())).collect();
+    run("dynamic_bitops", &refs);
+}
