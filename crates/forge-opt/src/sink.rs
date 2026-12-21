@@ -479,6 +479,69 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
+/// A tag constant can feed an immediate-only comparison on the hot path
+/// and a cold panic diagnostic. Keeping that SSA value live for the panic
+/// otherwise makes x86 materialize it in a GPR on every successful iteration.
+/// Rematerialize it in the cold block instead, leaving the hot immediate
+/// use undisturbed. Run after block placement has marked the cold region.
+pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64 || f.opt_size.level() != 0
+        || !f.layout.iter().any(|&b| f.blocks[b.index()].cold)
+    {
+        return false;
+    }
+    let mut candidates = Vec::new();
+    for (b, i) in f.layout_insts() {
+        if f.blocks[b.index()].cold { continue; }
+        let InstData::Iconst { ty, imm } = *f.inst(i) else { continue; };
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) || (ty == Type::I64 && imm != imm as i32 as i64) {
+            continue;
+        }
+        candidates.push((b,i,f.first_result(i)));
+    }
+    if candidates.is_empty() { return false; }
+    let mut uses = vec![SmallVec::<[(Block,Inst);2]>::new(); f.values.len()];
+    for (b,i) in f.layout_insts() {
+        f.for_each_arg(i, |v| uses[f.resolve(v).index()].push((b,i)));
+    }
+    let mut plans = Vec::new();
+    for (b,i,v) in candidates {
+        let mut has_cmp=false;
+        let mut cold=SmallVec::<[Block;4]>::new();
+        let mut ok=true;
+        for &(ub,u) in &uses[v.index()] {
+            if f.blocks[ub.index()].cold {
+                if !cold.contains(&ub) {
+                    if cold.len()==4 {ok=false;break;}
+                    cold.push(ub);
+                }
+            } else if ub==b && matches!(f.inst(u), InstData::Icmp { .. }) {
+                has_cmp=true;
+            } else {ok=false;break;}
+        }
+        if ok && has_cmp && !cold.is_empty() {plans.push((i,v,cold));}
+    }
+    for (i,v,cold) in &plans {
+        for &b in cold {
+            let (ci,cv)=make1(f,*f.inst(*i),f.value_type(*v));
+            f.copy_loc(*i,ci);
+            let mut changed=SmallVec::<[Inst;4]>::new();
+            for &(ub,u) in &uses[v.index()] {
+                if ub!=b || changed.contains(&u) {continue;}
+                changed.push(u);
+                if f.inst(u).is_terminator() || f.inst(u).is_call() {
+                    crate::thread::clone_lists(f,u);
+                }
+                resolve_args(f,u);
+                f.map_args(u, |old| if old==*v {cv} else {old});
+            }
+            let at=f.block_insts(b).iter().position(|i|changed.contains(i)).unwrap();
+            f.blocks[b.index()].insts.insert(at,ci);
+        }
+    }
+    !plans.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +557,52 @@ mod tests {
         let changed = crate::run_pass("sink", m.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&m).unwrap();
         (orig, m, changed)
+    }
+
+    #[test]
+    fn cold_diagnostic_constant_is_not_live_on_the_hot_compare() {
+        let src=r#"
+func @f(i64, i8) -> i64 export {
+block0(x: i64, rare: i8):
+  k = iconst.i64 278
+  eq = icmp eq x, k
+  brif eq, block1, block2
+block1:
+  brif rare, block3, block2
+block2:
+  return x
+block3: cold
+  jump block4(k)
+block4(c: i64): cold
+  return c
+}
+"#;
+        for (from,to,expected) in [
+            ("k = iconst.i64 278","k = iconst.i64 278",true),
+            ("k = iconst.i64 278","k = iconst.i64 4294967296",false),
+            ("block3: cold","block3:",false),
+            ("return x","return k",false),
+        ] {
+            let before=parse_module(&src.replace(from,to)).unwrap();
+            verify_module(&before).unwrap();
+            let mut m=before.clone();
+            m.decls.x86_64=true;
+            let id=m.decls.func_by_name("f").unwrap();
+            let cx=PassCtx{decls:&m.decls,level:crate::OptLevel::O3,attrs:None};
+            let f=m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(clone_cold_cmp_constants(f,&cx),expected,"{to}");
+            verify_module(&m).unwrap();
+            let f=m.body(id).unwrap();
+            let n=f.layout_insts().filter(|&(_,i)|matches!(f.inst(i),InstData::Iconst{..})).count();
+            assert_eq!(n,if expected {2}else{1});
+            for x in [0,277,278,279,4294967296] {
+                for rare in [0,1] {
+                    let inputs=[Val::u64(x),Val::i8(rare)];
+                    let mut a=Interpreter::new(&before);let mut b=Interpreter::new(&m);
+                    assert_eq!(a.call(id,&inputs).unwrap(),b.call(id,&inputs).unwrap());
+                }
+            }
+        }
     }
 
     #[test]
