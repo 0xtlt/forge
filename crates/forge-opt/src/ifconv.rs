@@ -79,7 +79,7 @@ fn tested_bit(f: &Function, cond: Value) -> Option<(Value, u32, bool)> {
 
 /// Late tail merging may expose a two-way constant displacement diamond
 /// after ordinary if-conversion has already run. If the two offsets differ
-/// in just one bit and the guard tests one input bit, move that bit directly
+/// by a power of two and the guard tests one input bit, move that bit directly
 /// to the offset's bit position instead of comparing and branching.
 /// The selected displacement is still the same constant on each original
 /// edge; no load executes earlier or on an additional path.
@@ -132,15 +132,19 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
         if f.value_type(p) != Type::I64 || uses[p.index()] != 1 { continue; }
         // This is an address-selection optimization, not a blanket policy
         // to replace arbitrary predictable branches with arithmetic.
-        let is_address_offset = f.block_insts(j).iter().any(|&i| matches!(*f.inst(i),
-            InstData::Binary { op: BinaryOp::Iadd, args: [u,v] }
-                if (f.resolve(u) == p && f.resolve(v) != p) || (f.resolve(v) == p && f.resolve(u) != p)));
-        if !is_address_offset { continue; }
-        let diff = a ^ b;
+        let address = f.block_insts(j).iter().find_map(|&i| {
+            let InstData::Binary { op: BinaryOp::Iadd, args: [u,v] } = *f.inst(i) else { return None };
+            let (u,v) = (f.resolve(u), f.resolve(v));
+            if u == p && v != p { Some((i,v)) }
+            else if v == p && u != p { Some((i,u)) }
+            else { None }
+        });
+        let Some((address, base)) = address else { continue };
+        let diff = a.abs_diff(b);
         if !diff.is_power_of_two() || diff.trailing_zeros() > source_bit { continue; }
-        let common = a & b;
+        let common = a.min(b);
         let set_arm = if set_true { a } else { b };
-        let invert = set_arm & diff == 0;
+        let invert = set_arm == common;
         let ty = f.value_type(x);
         let mut seq = Vec::new();
         let src = if invert {
@@ -162,9 +166,21 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
             let (i,v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: v }, Type::I64);
             seq.push(i); v
         } else { v };
-        // The bit is disjoint from the common constant, so use addition:
-        // an addressing mode can absorb the common displacement.
-        let v = if common != 0 {
+        // For a new carry-containing offset pair, pass just the variable
+        // delta to the private join. Reassociate its unique address user
+        // to (base + delta) + common so the backend can use a single LEA
+        // even when the address is kept across multiple memory accesses.
+        let carry = (a ^ b) != diff;
+        if carry {
+            let (ki, k) = make_const(f, Type::I64, u128::from(common)).unwrap();
+            let (si, sum) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base,p] }, Type::I64);
+            f.copy_loc(address, ki);
+            f.copy_loc(address, si);
+            let at = f.block_insts(j).iter().position(|&i| i == address).unwrap();
+            f.blocks[j.index()].insts.splice(at..at, [si,ki]);
+            *f.inst_mut(address) = InstData::Binary { op: BinaryOp::Iadd, args: [sum,k] };
+        }
+        let v = if common != 0 && !carry {
             let (i,c) = make_const(f, Type::I64, u128::from(common)).unwrap();
             seq.push(i);
             let (i,v) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [v,c] }, Type::I64);
@@ -1169,6 +1185,33 @@ block3(off: i64):
                     let args = |p| [Val::u64(p),Val::new(Type::I32,id)];
                     assert_eq!(a.call("get",&args(pa)),b.call("get",&args(pb)), "{src} id={id}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bit_diamond_folds_single_bit_arithmetic_delta_with_carry() {
+        let src = DIAMOND.replace("856", "1648").replace("888", "1712")
+            .replace("return result", "other = load.i32 p+4\n  sum = iadd result, other\n  return sum");
+        for swap in [false, true] {
+            let src = if swap { src.replace("1648", "9999").replace("1712", "1648").replace("9999", "1712") } else { src.clone() };
+            let mut orig = forge_ir::parse::parse_module(&src).unwrap();
+            orig.decls.x86_64 = true;
+            let mut opt = orig.clone();
+            assert!(optimize(&mut opt, crate::OptLevel::O3));
+            let f = opt.body(opt.decls.func_by_name("get").unwrap()).unwrap();
+            assert!(!f.layout_insts().any(|(_,i)| matches!(f.inst(i), InstData::Brif { .. })));
+            let mut a = Interpreter::new(&orig);
+            let mut b = Interpreter::new(&opt);
+            let pa = a.mem.malloc(1720).unwrap();
+            let pb = b.mem.malloc(1720).unwrap();
+            for (off,val) in [(1648,10),(1652,20),(1712,40),(1716,80)] {
+                a.mem.write_uint(pa+off,4,val).unwrap();
+                b.mem.write_uint(pb+off,4,val).unwrap();
+            }
+            for id in [0,1,0x7fff_ffff,0x8000_0000,0xffff_ffff] {
+                let args = |p| [Val::u64(p),Val::new(Type::I32,id)];
+                assert_eq!(a.call("get",&args(pa)), b.call("get",&args(pb)));
             }
         }
     }
