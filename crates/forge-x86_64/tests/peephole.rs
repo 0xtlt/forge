@@ -3053,3 +3053,64 @@ fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     let cf_oz = forge_codegen::TargetIsa::compile_function(&isa, &m.decls, f, &mut forge_codegen::CodegenContext::default()).unwrap();
     assert_eq!(cf_oz.align, 1, "-Oz function must stay 1-byte aligned");
 }
+
+#[test]
+fn compatible_nonzero_ctz_and_defined_zero_for_generic_and_bmi1() {
+    let guarded = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  brif x, block1, block2
+block1:
+  v = nonnull.i64 x
+  t = ctz.i64 v
+  z = iconst.i64 0
+  eq = icmp eq t, z
+  r = select eq, y, t
+  return r
+block2:
+  n = iconst.i64 64
+  return n
+}
+"#;
+    let arbitrary = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  t = ctz.i64 x
+  return t
+}
+"#;
+    let f = compile(guarded);
+    let g = compile(arbitrary);
+    let bmi = |ir: &str| compile(&ir.replace("export {", "export target_features \"bmi1\" {"));
+    let fb = bmi(guarded);
+    let gb = bmi(arbitrary);
+
+    // Known nonzero: generic and BMI1 both use F3 0F BC (with optional
+    // REX). Unknown zero: generic retains plain BSF + CMOVE, BMI1 may
+    // use TZCNT directly because its zero result is defined.
+    let prefixed = |cf: &CompiledFunction| {
+        cf.code.windows(4).any(|w| w[0] == 0xf3 && (0x40..=0x4f).contains(&w[1]) && w[2..] == [0x0f, 0xbc])
+            || count(&cf.code, &[0xf3, 0x0f, 0xbc]) != 0
+    };
+    assert!(prefixed(&f) && prefixed(&fb) && prefixed(&gb));
+    assert!(!prefixed(&g));
+    assert_eq!(count(&g.code, &[0x0f, 0x44]), 1);
+    assert_eq!(count(&gb.code, &[0x0f, 0x44]), 0);
+
+    let mut cases = vec![(0, 101, 64), (1, 101, 101), (3, 101, 101)];
+    cases.extend((1..64).map(|n| (1u64 << n, 101, n)));
+    let mut arbitrary_cases = vec![(0, 0, 64), (1, 0, 0), (3, 0, 0)];
+    arbitrary_cases.extend((1..64).map(|n| (1u64 << n, 0, n)));
+    // The generic encoding executes on either CPU class; on older x86
+    // the result-dependent select also checks that we did not use BSF's
+    // different condition flags. Only run forced-BMI code on BMI1 hosts.
+    let mut refs = vec![(&f, Run::Values(cases.clone())), (&g, Run::Values(arbitrary_cases.clone()))];
+    #[cfg(target_arch = "x86_64")]
+    let bmi1 = std::arch::is_x86_feature_detected!("bmi1");
+    #[cfg(not(target_arch = "x86_64"))]
+    let bmi1 = false;
+    if bmi1 {
+        refs.extend([(&fb, Run::Values(cases)), (&gb, Run::Values(arbitrary_cases))]);
+    }
+    run("compatible-ctz", &refs);
+}
