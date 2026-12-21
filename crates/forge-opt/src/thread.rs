@@ -1876,6 +1876,153 @@ impl EdgeTest {
     }
 }
 
+/// Decode a branch testing a masked word for zero/nonzero. The boolean records
+/// whether the branch's true outcome means at least one selected bit is set.
+fn mask_test(f: &Function, cond: Value) -> Option<(Value, u128, bool)> {
+    let mut cond = f.resolve(cond);
+    let mut nonzero = true;
+    if let Some(&InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] }) = f.value_inst_data(cond) {
+        cond = if iconst_of(f, a).is_some_and(|(_, k)| k == 0) {
+            f.resolve(b)
+        } else if iconst_of(f, b).is_some_and(|(_, k)| k == 0) {
+            f.resolve(a)
+        } else {
+            return None;
+        };
+        nonzero = cc == IntCC::Ne;
+    }
+    let &InstData::Binary { op: BinaryOp::Band, args: [a, b] } = f.value_inst_data(cond)? else { return None };
+    let (x, k) = if let Some((_, k)) = iconst_of(f, b) { (f.resolve(a), k) }
+        else { (f.resolve(b), iconst_of(f, a)?.1) };
+    f.value_type(x).is_int().then_some((x, k, nonzero))
+}
+
+/// Fold an in-place branch or select after late transforms have exposed a redundant
+/// path test. Unlike jump threading, the block may have side effects and
+/// local definitions: only the predicate user is replaced, so side effects still execute.
+/// Use facts established by a single-predecessor edge; SSA values are
+/// unchanged, and all original edge arguments are preserved.
+pub fn late_path_tests(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64
+        || f.opt_size.level() != 0 || !f.pgo_block_counts.is_empty()
+        || f.layout.len() < 2
+    {
+        return false;
+    }
+    #[derive(Clone, Copy)]
+    enum Site { Branch(BlockCall, BlockCall), Select([Value; 2]) }
+    let mut queries = Vec::new();
+    let mut has_guard = false;
+    for &b in &f.layout {
+        for &i in f.block_insts(b) {
+            match *f.inst(i) {
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    has_guard = true;
+                    queries.push((b, i, cond, Site::Branch(then_dest, else_dest)));
+                }
+                InstData::Switch { .. } => has_guard = true,
+                InstData::Select { cond, args } => queries.push((b, i, cond, Site::Select(args))),
+                _ => {}
+            }
+        }
+    }
+    if !has_guard || queries.is_empty() { return false; }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut edits = Vec::new();
+    for (b, t, cond, site) in queries {
+        if !dt.is_reachable(b) { continue; }
+        let cond = f.resolve(cond);
+        if iconst_of(f, cond).is_some() || !f.value_type(cond).is_int() { continue; }
+        let query = match f.value_inst_data(cond) {
+            Some(&InstData::Icmp { cc, args: [x, y] }) => EdgeTest::compare(f, cc, f.resolve(x), f.resolve(y)),
+            _ => EdgeTest::Constant(IntCC::Ne, cond, 0),
+        };
+        let masked = mask_test(f, cond);
+        let mut cur = Some(b);
+        for _ in 0..48 {
+            let Some(d) = cur else { break };
+            cur = dt.idom(d);
+            let [p] = cfg.preds(d) else { continue };
+            if !dt.is_reachable(*p) { continue; }
+            let Some(pt) = f.terminator(*p) else { continue };
+            let answer = match *f.inst(pt) {
+                InstData::Brif { cond: guard, then_dest: a, else_dest: z } if a.block != z.block => {
+                    let guard = f.resolve(guard);
+                    let truth = a.block == d;
+                    if guard == cond { Some(truth) }
+                    else if let Some(r) = query.under(f, guard, truth) { Some(r) }
+                    else if let (Some((x, q, qnz)), Some((y, k, knz))) = (masked, mask_test(f, guard)) {
+                        if x != y { None }
+                        // Every bit in the smaller mask is zero; or at least
+                        // one bit in the smaller mask is set.
+                        else if truth != knz && q & !k == 0 { Some(!qnz) }
+                        else if truth == knz && k & !q == 0 { Some(qnz) }
+                        else { None }
+                    } else { None }
+                }
+                InstData::Switch { arg, table } => {
+                    let sw = &f.switches[table.index()];
+                    let arg = f.resolve(arg);
+                    let ty = f.value_type(arg);
+                    if sw.cases.len() > 64 { continue; }
+                    if sw.default.block == d {
+                        // If every matching case for k avoids d, the default
+                        // edge proves arg != k. Out-of-width keys cannot match.
+                        if let EdgeTest::Constant(cc @ (IntCC::Eq | IntCC::Ne), x, k) = query
+                            && x == arg && k <= ty.mask() as u128
+                            && sw.cases.iter().any(|&(v, _)| v as u128 == k)
+                            && sw.cases.iter().all(|&(v, bc)| v as u128 != k || bc.block != d)
+                        { Some(cc == IntCC::Ne) } else { None }
+                    } else {
+                        // All reachable labels targeting d must imply the
+                        // same answer; ignore impossible out-of-width labels.
+                        let mut result = None;
+                        let mut ok = true;
+                        for &(k, bc) in &sw.cases {
+                            if bc.block != d || k > ty.mask() { continue; }
+                            let r = query.under_eq_const(f, arg, k as u128);
+                            if r.is_none() || result.is_some_and(|v| Some(v) != r) {
+                                ok = false;
+                                break;
+                            }
+                            result = r;
+                        }
+                        if ok { result } else { None }
+                    }
+                }
+                _ => None,
+            };
+            if let Some(truth) = answer {
+                edits.push((b, t, site, truth));
+                break;
+            }
+        }
+    }
+    if edits.is_empty() { return false; }
+    let mut cfg_changed = false;
+    for (b, t, site, truth) in edits {
+        match site {
+            Site::Branch(then_dest, else_dest) => {
+                f.insts[t.index()] = InstData::Jump { dest: if truth { then_dest } else { else_dest } };
+                cfg_changed = true;
+            }
+            Site::Select(args) => {
+                let value = f.first_result(t);
+                f.replace_uses(value, if truth { args[0] } else { args[1] });
+                f.blocks[b.index()].insts.retain(|&i| i != t);
+            }
+        }
+    }
+    f.resolve_all_aliases();
+    if cfg_changed {
+        crate::util::pipe_fast_mark_cfg_dirty();
+        remove_unreachable_blocks(f);
+    }
+    crate::dce::dce(f);
+    true
+}
+
 /// Substitute block parameters just once. A comparison passed in as an
 /// argument was already evaluated before entry, so its operands stay as is.
 fn incoming_test(f: &Function, b: Block, body: &[Inst], cond: Value, args: &[Value]) -> Option<(Value, EdgeTest)> {
@@ -3147,6 +3294,120 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn late_path_folds_mask_implications_without_dropping_computations() {
+        for (guard_mask, query_mask, invert, folds) in [
+            (7, 3, false, true), (3, 7, true, true),
+            (3, 4, false, false), (3, 7, false, false),
+        ] {
+            // False guard means all bits zero; true guard means one set.
+            let (yes, no) = if invert { ("block1", "block4") } else { ("block4", "block1") };
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(x: i8, y: i8, z: i8):
+  gk = iconst.i8 {guard_mask}
+  g = band x, gk
+  brif g, {yes}, {no}
+block1:
+  sum = iadd y, z
+  qk = iconst.i8 {query_mask}
+  q = band x, qk
+  brif q, block2(sum), block3(sum)
+block2(n: i8):
+  k = iconst.i8 5
+  r = iadd n, k
+  return r
+block3(n3: i8):
+  return n3
+block4:
+  return x
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(late_path_tests(f, &cx), folds, "{f}");
+            verify_module(&m).unwrap();
+            for x in 0..=255u8 {
+                let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
+                check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn late_path_folds_if_converted_mask_test() {
+        let src = r#"
+func @f(i8, i8, i8) -> i8 export {
+block0(x: i8, y: i8, z: i8):
+  m = iconst.i8 3
+  g = band x, m
+  brif g, block1, block2
+block1:
+  m2 = iconst.i8 7
+  q = band x, m2
+  a = iadd y, z
+  b = isub y, z
+  r = select q, a, b
+  return r
+block2:
+  return x
+}
+"#;
+        let before = parse_module(src).unwrap();
+        let mut m = before.clone();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(late_path_tests(f, &cx), "{f}");
+        verify_module(&m).unwrap();
+        for x in 0..=255u8 {
+            let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
+            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
+
+    #[test]
+    fn late_path_switch_set_folds_only_uniform_outcomes() {
+        for (cc, k, folded) in [("ult", 10, true), ("eq", 3, false), ("eq", 11, true)] {
+            let src = format!(r#"
+func @f(i8, i8, i8) -> i8 export {{
+block0(x: i8, y: i8, z: i8):
+  switch x, block4 [3: block1, 7: block1, 260: block1]
+block1:
+  sum = iadd y, z
+  k = iconst.i8 {k}
+  q = icmp {cc} x, k
+  brif q, block2(sum), block3(sum)
+block2(n: i8):
+  return n
+block3(n3: i8):
+  k3 = iconst.i8 5
+  r = iadd n3, k3
+  return r
+block4:
+  return x
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(late_path_tests(f, &cx), folded, "{f}");
+            verify_module(&m).unwrap();
+            for x in 0..=255u8 {
+                let args = [Val::i8(x as i8), Val::i8(49), Val::i8(-19)];
+                check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn threads_only_the_edge_whose_comparison_proves_the_parameter_guard() {
