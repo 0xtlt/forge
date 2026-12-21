@@ -1787,6 +1787,25 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Load { op: load_op(ty), rd, mem });
                     return Ok(());
                 }
+                // A register BTS directly sets one dynamically selected bit.
+                // Its index wraps modulo the operand width, exactly like IR ISHL.
+                if op == BinaryOp::Bor && matches!(bits, 32 | 64) {
+                    for (base, mask) in [(a, b), (b, a)] {
+                        if let Some(d) = self.fusable(mask, inst)
+                            && let InstData::Binary { op: BinaryOp::Ishl, args: [one, count] } = *self.f.inst(d)
+                            && self.iconst(one) == Some(1)
+                            && self.iconst(count).is_none()
+                        {
+                            self.fuse(d);
+                            self.consume(one);
+                            let count = self.shift_count(count, d, bits);
+                            let rn = self.reg(base);
+                            let rm = self.reg(count);
+                            self.emit(MInst::Bts { sz, rd, rn, rm });
+                            return Ok(());
+                        }
+                    }
+                }
                 if op == BinaryOp::Bor && bits >= 32 && self.double_shift(inst, rd, a, b) {
                     return Ok(());
                 }
@@ -2394,7 +2413,7 @@ impl<'a> Lower<'a> {
 
     /// x86 and the narrow-shift expansion below only observe the low
     /// log2(width) bits. Strip single-use masks and extensions preserving them.
-    fn shift_count(&mut self, mut count: Value, mut user: Inst, bits: u32) -> Value {
+    pub(super) fn shift_count(&mut self, mut count: Value, mut user: Inst, bits: u32) -> Value {
         let needed = u64::from(bits - 1);
         while let Some(d) = self.fusable(count, user) {
             count = match *self.f.inst(d) {
