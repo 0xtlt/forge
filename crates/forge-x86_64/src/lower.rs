@@ -3106,6 +3106,25 @@ impl<'a> Lower<'a> {
         {
             return cc;
         }
+        if matches!(ty, Type::I32 | Type::I64)
+            && let Some(mask) = mask
+        {
+            for (base, shifted) in [(x, m), (m, x)] {
+                if let Some(d) = self.fusable(shifted, mask)
+                    && let InstData::Binary { op: BinaryOp::Ishl, args: [one, count] } = *self.f.inst(d)
+                    && self.iconst(one) == Some(1)
+                    && self.iconst(count).is_none()
+                {
+                    self.fuse(d);
+                    self.consume(one);
+                    let count = self.shift_count(count, d, ty.bits());
+                    let rn = self.reg(base);
+                    let rm = self.reg(count);
+                    self.emit(MInst::Bt { sz: nat_sz(ty), rn, rm });
+                    return Cc::B;
+                }
+            }
+        }
         if let Some(bits) = self.iconst(m) {
             let test = if bits <= 255 {
                 Some((Sz::B, bits as i32))
