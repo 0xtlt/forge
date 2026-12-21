@@ -2002,6 +2002,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         MInst::AluImm { op: AluOp::And, sz: Sz::L | Sz::Q, rd, imm, .. } if imm >= 0 => (rd, 32 - imm.leading_zeros()),
         MInst::XmmToGpr { sz: Sz::W, rd, .. } => (rd, 16),
         MInst::Alu { sz: Sz::L, rd, .. } | MInst::AluImm { sz: Sz::L, rd, .. } | MInst::AluMem { sz: Sz::L, rd, .. }
+        | MInst::Bts { sz: Sz::L, rd, .. }
         | MInst::Bmi { sz: Sz::L, rd, .. }
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
@@ -6814,6 +6815,13 @@ impl Emitter<'_> {
             MInst::Bt { sz, rn, rm } => {
                 debug_assert!(matches!(sz, Sz::L | Sz::Q));
                 enc::rr(self.code, 0, sz == Sz::Q, 0x0fa3, h(rm), h(rn), 0);
+            }
+            MInst::Bts { sz, rd, rn, rm } => {
+                debug_assert!(matches!(sz, Sz::L | Sz::Q));
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                self.two_addr(sz, d, n, d == m, |this, dst| {
+                    enc::rr(this.code, 0, sz == Sz::Q, 0x0fab, m, dst, 0);
+                });
             }
             MInst::TestImm { sz, rn, imm } => {
                 let r = h(rn);

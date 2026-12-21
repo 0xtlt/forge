@@ -714,6 +714,8 @@ pub enum MInst {
     /// CF = bit rm (modulo the width) of rn. Only a carry condition may
     /// consume this test.
     Bt { sz: Sz, rn: Reg, rm: Reg },
+    /// rd = rn | (1 << (rm modulo width)); sets CF, other flags undefined.
+    Bts { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
     Un { op: UnOp, sz: Sz, rd: Reg, rn: Reg },
     /// rd = rn shifted by `cl` (rcx is an implicit use).
     Shift { op: ShOp, sz: Sz, rd: Reg, rn: Reg },
@@ -1049,7 +1051,7 @@ impl MInst {
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bts { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -1354,6 +1356,7 @@ impl MInst {
         matches!(
             self,
             MInst::Alu { .. }
+                | MInst::Bts { .. }
                 | MInst::AluImm { .. }
                 | MInst::AluMem { .. }
                 | MInst::Crc32 { .. }
