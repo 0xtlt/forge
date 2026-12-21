@@ -3743,6 +3743,18 @@ block3:
     }
 
     #[test]
+    fn a_catch_landing_keeps_the_duplicated_word_mask_at_the_shuffle() {
+        let m = forge_ir::parse::parse_module(NV12_ROW).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = LowerCtx::default();
+        c.set_features(crate::X86Features::of(&m.decls, f), true, false);
+        let mut lower = Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 };
+        lower.run_with_landings(&[f.layout[1]]).unwrap();
+        assert!(c.pshufb_mask.is_none());
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })));
+    }
+
+    #[test]
     fn unrelated_i32x8_shift_does_not_materialize_duplicated_u16_mask() {
         let insts = lower(r#"
 func @f(v256) -> v256 export target_features "avx2" {

@@ -521,16 +521,21 @@ impl X64Isa {
             orig_align.push(align);
         }
         let slot_coloring = forge_codegen::stack_slots::color_stack_slots(func, decls, None, &orig_size, &orig_align);
+        let mut landings = vec![smallvec::SmallVec::<[forge_ir::Block; 1]>::new(); o.funclets.len()];
+        for (to, block) in o.funclets.iter().filter_map(|fl| fl.returns_to) {
+            landings[to].push(block);
+        }
         let mut pieces = Vec::with_capacity(o.funclets.len());
-        pieces.push(self.compile_piece(decls, parent, canary, emit::EhFrame::Parent { slot_coloring }, None, (features, vregs), ctx, cold_padding)?);
+        let eh = emit::EhFrame::Parent { slot_coloring };
+        pieces.push(self.compile_piece(decls, parent, canary, eh, None, &landings[0], (features, vregs), ctx, cold_padding)?);
         let parent_slot_off = pieces[0].1.slot_off.clone();
-        for fl in &o.funclets[1..] {
+        for (k, fl) in o.funclets.iter().enumerate().skip(1) {
             let landing = matches!(fl.kind, forge_codegen::wineh::FuncletKind::Catch { .. }).then_some(id);
             let eh = emit::EhFrame::Funclet { parent_slot_off: parent_slot_off[..o.funclets[0].func.slots.len()].to_vec() };
             let legal = forge_codegen::legalize::legalize_i128(&fl.func, decls, &mut ctx.legalize)?;
             let fl_func = legal.as_ref().unwrap_or(&fl.func);
             let fl_vregs = VecRegs::of(fl_func, features)?;
-            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, (features, fl_vregs), ctx, cold_padding)?);
+            pieces.push(self.compile_piece(decls, fl_func, None, eh, landing, &landings[k], (features, fl_vregs), ctx, cold_padding)?);
         }
         funclets::assemble(o, pieces, id, typeinfo).map_err(|e| match e {
             CodegenError::Invalid(m) => CodegenError::Invalid(format!("{}: {m}", func.name)),
@@ -547,6 +552,7 @@ impl X64Isa {
         canary_slot: Option<u32>,
         eh: emit::EhFrame,
         landing_of: Option<forge_ir::FuncId>,
+        landings: &[forge_ir::Block],
         (features, vregs): (X86Features, VecRegs),
         ctx: &mut CodegenContext,
         cold_padding: bool,
@@ -568,7 +574,7 @@ impl X64Isa {
             s.lower.landing_of = landing_of;
             s.emit.eh = Some(eh);
             let mut l = lower::Lower { f, decls, c: &mut s.lower, darwin: self.darwin, cur_block: 0, cur_pos: 0 };
-            l.run()?;
+            l.run_with_landings(landings)?;
             // A funclet shares its parent's frame: both keep to `xmm0..xmm15`.
             let env = self.select_env(abi::uses_win64(&f.sig, true), vregs, false);
             let cf = emit::finish(&mut s.lower, &mut s.emit, env, f, decls, self.darwin)?;

@@ -2057,7 +2057,7 @@ fn reads_within_flags(insts: &[MInst], dead: &[bool], start: usize, end: usize, 
 /// memory-operand vector ops (e.g. `vandps xmm, xmm, [rip+...]` for `vfabs`
 /// or `vpshufb ymm, ymm, [rip+...]`) into shorter reg-reg instructions.
 fn hoist_pool_consts(lc: &mut LowerCtx) {
-    if lc.loop_parent.is_empty() || lc.mblocks.len() < 2 {
+    if lc.has_landings || lc.loop_parent.is_empty() || lc.mblocks.len() < 2 {
         return;
     }
     let nb = lc.mblocks.len();
@@ -4423,7 +4423,7 @@ fn emit_body(
         // loop only when no call, opaque assembly or alternate entry can
         // clobber it. Ordinary non-loop kernels and functions with calls
         // keep the scratch-k1 implementation.
-        if !lc.loop_parent.is_empty() && !lc.has_calls
+        if !lc.loop_parent.is_empty() && !lc.has_calls && !lc.has_landings
             && !lc.insts.iter().any(|i| matches!(i, MInst::Call { .. } | MInst::RawCall { .. } | MInst::CallInd { .. }
                 | MInst::Invoke { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. }))
             && let Some(mask) = lc.insts.iter().find_map(|i| match *i {
