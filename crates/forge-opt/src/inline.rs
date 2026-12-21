@@ -784,7 +784,7 @@ struct Done {
     /// lanes (see [`has_simd_or_intrinsic`]).
     is_simd_leaf: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
-    early_clean: u64,
+    early_clean: crate::PassMask,
 }
 
 /// Both stage 1 schedules may read only direct or transitive dependencies.
@@ -2262,7 +2262,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
 
     if let Some(c) = early_cache { c.publish(); }
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
-    let mut early_clean = vec![0u64; nf];
+    let mut early_clean: Vec<crate::PassMask> = vec![0; nf];
     let mut deferred_wide = BitSet::new(nf);
     for (i, d) in done.into_iter().enumerate() {
         if let Some(d) = d.into_inner() {
@@ -3354,7 +3354,7 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
 /// The bottom-up worker has finished inlining. Its early passes read the
 /// resulting IR, declarations, and the summaries visible to this caller.
 /// Recheck the summaries actually queried by the previous evaluation.
-fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> u64 {
+fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> crate::PassMask {
     let (early, _) = crate::pipeline_indices_sized(cx.level, size);
     let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
     if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
@@ -3372,8 +3372,8 @@ fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Op
     // The late pipeline skips passes known clean when the early pipeline
     // finished. Reconstructing only a subset can rerun a pass and change
     // instruction order on an otherwise identical rebuild.
-    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, u64)>(&key)
-        && clean.leading_zeros() as usize >= u64::BITS as usize - crate::PASSES.len()
+    if let Some(((queries, clean), saved)) = cache.restore_with_function::<(Queries, crate::PassMask)>(&key)
+        && clean.leading_zeros() as usize >= crate::PassMask::BITS as usize - crate::PASSES.len()
         && queries.iter().all(|&(position, before)| matches!(key.symbol(position), Some(Symbol::Func(id)) if facts(id) == before)) {
         *body = saved;
         return clean;

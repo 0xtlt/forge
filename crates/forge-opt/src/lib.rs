@@ -507,7 +507,10 @@ struct PipelineStep {
     stage_d_kind: u8, // 0: none, 1: sroa, 2: instcombine, 3: cse, 4: mem_clean (memcpyopt/dse/heapfwd)
 }
 
-const _: () = assert!(PASSES.len() <= 64);
+/// A set of [`PASSES`], by index.
+pub type PassMask = u128;
+
+const _: () = assert!(PASSES.len() <= PassMask::BITS as usize);
 
 pub fn pass_by_name(name: &str) -> Option<&'static Pass> {
     PASSES.iter().find(|p| p.name == name)
@@ -1073,21 +1076,21 @@ pub fn run_passes(names: &[&str], func: &mut Function, cx: &PassCtx) {
     run_pass_indices(names.iter().map(|name| pass_index(name)), func, cx);
 }
 
-pub(crate) fn attrs_pass_mask() -> u64 {
+pub(crate) fn attrs_pass_mask() -> PassMask {
     let opts = options();
-    let mut mask = 0u64;
+    let mut mask: PassMask = 0;
     for (idx, step) in opts.steps.iter().enumerate() {
         if step.reads_attrs {
-            mask |= 1u64 << idx;
+            mask |= 1 << idx;
         }
     }
     mask
 }
 
 /// Imported pre-optimized bodies do not carry the full clean mask.
-pub(crate) fn imported_clean_mask(level: OptLevel, has_invoke: bool) -> u64 {
+pub(crate) fn imported_clean_mask(level: OptLevel, has_invoke: bool) -> PassMask {
     if level >= OptLevel::O1 && !has_invoke {
-        1u64 << pass_index("cfg_simplify")
+        1 << pass_index("cfg_simplify")
     } else {
         0
     }
@@ -1102,8 +1105,8 @@ pub(crate) fn run_pass_indices_with_clean(
     indices: impl IntoIterator<Item = usize, IntoIter: Clone>,
     func: &mut Function,
     cx: &PassCtx,
-    initial_clean: u64,
-) -> u64 {
+    initial_clean: PassMask,
+) -> PassMask {
     let opts = options();
     run_pipeline(indices, func, cx, opts, &opts.steps, initial_clean)
 }
@@ -1152,8 +1155,8 @@ fn run_pipeline(
     cx: &PassCtx,
     opts: &Options,
     steps: &[PipelineStep; PASSES.len()],
-    initial_clean: u64,
-) -> u64 {
+    initial_clean: PassMask,
+) -> PassMask {
     if opts.time {
         PIPELINE_INSTS.fetch_add(func.num_live_insts() as u64, Ordering::Relaxed);
     }
@@ -1504,7 +1507,7 @@ fn run_pipeline(
             in_stage_d = true;
         }
     }
-    let mut out_clean = 0u64;
+    let mut out_clean: PassMask = 0;
     if adaptive {
         for (idx, step) in steps.iter().enumerate() {
             if noop_at[idx] == epoch
@@ -1519,13 +1522,13 @@ fn run_pipeline(
                 || (step.is_heap2stack && heap2stack_clean_epoch == heap_epoch)
                 || (step.is_heapfwd && heapfwd_clean_epoch == heap_epoch)
             {
-                out_clean |= 1u64 << idx;
+                out_clean |= 1 << idx;
             }
         }
     } else {
         for (idx, _) in steps.iter().enumerate() {
             if noop_at[idx] == epoch {
-                out_clean |= 1u64 << idx;
+                out_clean |= 1 << idx;
             }
         }
     }
