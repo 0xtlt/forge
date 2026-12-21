@@ -42,7 +42,8 @@
 //! instructions). Each condition is unswitched in every loop family that still
 //! tests it, so independent selectors do not leave the original family scalar
 //! after a clone was specialized. A family is cloned at most once per
-//! condition.
+//! condition. Early-exit branches have an independent budget and run only
+//! after the diamond phase.
 
 use forge_ir::*;
 use forge_ir::analysis::{Cfg, DomTree};
@@ -76,6 +77,16 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         && cx.level >= crate::OptLevel::O3
         && f.opt_size == OptSize::None
         && f.pgo_entry_count.is_none();
+    // Preserve the original diamond budget: specializing early exits must
+    // not displace a diamond that unlocks vectorization.
+    let mut changed = run_phase(f, cx, false);
+    if allow_early_exit {
+        changed |= run_phase(f, cx, true);
+    }
+    changed
+}
+
+fn run_phase(f: &mut Function, cx: &PassCtx, early_exit: bool) -> bool {
     let mut changed = false;
     let mut tried: Vec<Value> = Vec::new();
     let mut clones = 0usize;
@@ -84,7 +95,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             break;
         }
         let max_body = if round < 2 { MAX_BODY } else { MAX_THIRD_BODY };
-        let Some(first) = pick(f, None, &tried, &[], max_body, allow_early_exit) else { break };
+        let Some(first) = pick(f, None, &tried, &[], max_body, early_exit) else { break };
         let arg = first.arg;
         tried.push(arg);
         // Cover every existing family testing this condition, including the
@@ -112,7 +123,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     break;
                 }
             }
-            next = pick(f, Some(arg), &[], &done, max_body, allow_early_exit);
+            next = pick(f, Some(arg), &[], &done, max_body, early_exit);
         }
     }
     changed
@@ -170,7 +181,7 @@ fn pick(
     tried: &[Value],
     done: &[Block],
     max_body: usize,
-    allow_early_exit: bool,
+    early_exit: bool,
 ) -> Option<Candidate> {
     let ana = analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
@@ -261,9 +272,11 @@ fn pick(
             if header_edge {
                 continue;
             }
-            if outside != 0
-                && !(allow_early_exit
-                    && outside == 1
+            if (outside != 0) != early_exit {
+                continue;
+            }
+            if early_exit
+                && !(outside == 1
                     && matches!(*f.inst(bt), InstData::Brif { .. })
                     && size <= MAX_EARLY_EXIT_BODY
                     && l.blocks.len() <= MAX_EARLY_EXIT_BLOCKS
@@ -870,6 +883,71 @@ block6: cold
                 }
             }
             assert!(traps > 0);
+        }
+    }
+
+    #[test]
+    fn early_exits_do_not_displace_vectorizable_diamonds() {
+        // The switch visits three independent early-exit loops before the
+        // diamond in DFS order (the picker walks reverse RPO). Each has
+        // only one entry, even after the other loops have been cloned.
+        let mut src = source()
+            .replace("func @kernel(i64, i64, i64, i64, i8)", "func @kernel(i64, i64, i64, i64, i8, i8, i8, i8, i8)")
+            .replace("b: i64, sel: i8):", "b: i64, sel: i8, e0: i8, e1: i8, e2: i8, mode: i8):")
+            .replace("  jump block1(zero)", "  switch mode, block1(zero) [0: block_early0(zero), 1: block_early1(zero), 2: block_early2(zero)]")
+            .replace("func @drive(i64, i8)", "func @drive(i64, i8, i8)")
+            .replace("block0(n: i64, sel: i8):", "block0(n: i64, sel: i8, mode: i8):")
+            .replace("call @kernel(buf, n, a, b, sel)", "call @kernel(buf, n, a, b, sel, sel, sel, sel, mode)");
+        let mut tail = String::new();
+        for k in 0..3 {
+            tail += &format!(r#"
+block_early{k}(j{k}: i64):
+  go{k} = icmp ult j{k}, n
+  brif go{k}, block_test{k}, block8
+block_test{k}:
+  brif e{k}, block_step{k}, block8
+block_step{k}:
+  v{k} = load.i64 notrap buf
+  one{k} = iconst.i64 1
+  sum{k} = iadd v{k}, one{k}
+  store notrap sum{k}, buf
+  next{k} = iadd j{k}, one{k}
+  jump block_early{k}(next{k})
+"#);
+        }
+        src = src.replace("}\nfunc @drive", &format!("{tail}}}\nfunc @drive"));
+        let mut original = parse_module(&src).unwrap();
+        original.decls.x86_64 = true;
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let id = optimized.decls.func_by_name("kernel").unwrap();
+        let cx = PassCtx { decls: &optimized.decls, level: OptLevel::O3, attrs: None };
+        run_passes(TO_VECTORIZE, optimized.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&optimized).unwrap();
+        assert!(has_vector_mul(&optimized), "{}", kernel(&optimized));
+        let f = kernel(&optimized);
+        let cfg = Cfg::compute(f);
+        let dt = DomTree::compute(f, &cfg);
+        let li = forge_ir::analysis::LoopInfo::compute(f, &cfg, &dt);
+        let selectors = &f.block_params(f.entry_block().unwrap())[5..8];
+        for lp in &li.loops {
+            for &b in &lp.blocks {
+                assert!(!f.terminator(b).is_some_and(|t| {
+                    matches!(*f.inst(t), InstData::Brif { cond, .. } if selectors.contains(&f.resolve(cond)))
+                }), "{f}");
+            }
+        }
+        let driver = original.decls.func_by_name("drive").unwrap();
+        for n in [0, 1, 2, 7, 16, 32] {
+            for sel in [0, 1, 2] {
+                for mode in [0, 1, 2, 3] {
+                    let args = [Val::i64(n), Val::i8(sel), Val::i8(mode)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    let after = run_outcome(&optimized, driver, &args, 100_000);
+                    check_refines(&before, &after).unwrap();
+                    assert_eq!(before.data, after.data);
+                }
+            }
         }
     }
 
