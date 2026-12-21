@@ -86,7 +86,104 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         fold_constants(f);
     }
     let g = ord_switch_dup(f);
-    a | b | c | d | e | f_dup | g
+    let h = redundant_join_bounds(f);
+    a | b | c | d | e | f_dup | g | h
+}
+
+/// A readonly bound in a join often repeats checks already performed on each
+/// incoming index (e.g. linear and hash-table paths both checked their index).
+/// Match only loads from the same immutable entry argument, offset and width.
+/// A zero extension preserves unsigned ordering, so narrow guards can prove
+/// the widened join comparison too.
+fn readonly_bound(f: &Function, v: Value) -> Option<(Type, Value, i32)> {
+    let v = uext_source(f, f.resolve(v));
+    let InstData::Load { ty, flags, addr, offset } = *f.value_inst_data(v)? else { return None };
+    let addr = f.resolve(addr);
+    if !ty.is_int() || !flags.contains(MemFlags::READONLY) || !flags.contains(MemFlags::NOTRAP)
+        || flags.contains(MemFlags::VOLATILE)
+        || !matches!(f.value_def(addr), ValueDef::Param(b, _) if Some(b) == f.entry_block())
+    {
+        return None;
+    }
+    Some((ty, addr, offset))
+}
+
+/// The strict unsigned less-than fact represented by a taken branch.
+fn unsigned_bound_guard(f: &Function, term: Inst, truth: bool) -> Option<(Value, (Type, Value, i32))> {
+    let InstData::Brif { cond, .. } = *f.inst(term) else { return None };
+    let InstData::Icmp { cc, args: [x, y] } = *f.value_inst_data(f.resolve(cond))? else { return None };
+    let (idx, bound) = match if truth { cc } else { cc.inverse() } {
+        IntCC::Ult => (x, y),
+        IntCC::Ugt => (y, x),
+        _ => return None,
+    };
+    Some((uext_source(f, f.resolve(idx)), readonly_bound(f, bound)?))
+}
+
+pub(crate) fn redundant_join_bounds(f: &mut Function) -> bool {
+    // Fast reject without computing dominators on functions without a
+    // parameter-specific bound check.
+    let candidates: Vec<_> = f.layout.iter().filter_map(|&b| {
+        if Some(b) == f.entry_block() || f.block_params(b).is_empty() {
+            return None;
+        }
+        let term = f.terminator(b)?;
+        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(term) else { return None };
+        if then_dest.block == else_dest.block { return None; }
+        let (idx, bound) = unsigned_bound_guard(f, term, true)?;
+        let ValueDef::Param(pb, k) = f.value_def(idx) else { return None };
+        if pb != b { return None; }
+        Some((b, term, k as usize, bound, then_dest))
+    }).collect();
+    if candidates.is_empty() { return false; }
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
+    let mut edits = Vec::new();
+    for (b, term, k, bound, dest) in candidates {
+        if !dt.is_reachable(b) || cfg.preds(b).len() < 2 { continue; }
+        let mut checked = 0;
+        let mut seen = SmallVec::<[Block; 4]>::new();
+        let mut all = true;
+        'preds: for &p in cfg.preds(b) {
+            if seen.contains(&p) || !dt.is_reachable(p) { continue; }
+            seen.push(p);
+            // No proof from a backedge: the check may itself be the fact
+            // relied on to prove a later iteration.
+            if dt.dominates(b, p) { all = false; break; }
+            let Some(pt) = f.terminator(p) else { all = false; break; };
+            for e in 0..num_edges(f, pt) {
+                let bc = edge(f, pt, e);
+                if bc.block != b { continue; }
+                let idx = uext_source(f, f.resolve(f.list(bc.args)[k]));
+                let expected = Some((idx, bound));
+                // Compare on this exact edge, or a branch whose uniquely
+                // entered successor dominates the predecessor.
+                let mut proven = unsigned_bound_guard(f, pt, e == 0) == expected;
+                let mut cur = p;
+                for _ in 0..32 {
+                    if proven { break; }
+                    if let [gp] = cfg.preds(cur)
+                        && let Some(gt) = f.terminator(*gp)
+                        && let InstData::Brif { then_dest, else_dest, .. } = *f.inst(gt)
+                        && then_dest.block != else_dest.block
+                    {
+                        proven = unsigned_bound_guard(f, gt, then_dest.block == cur) == expected;
+                    }
+                    let Some(d) = dt.idom(cur) else { break };
+                    cur = d;
+                }
+                if !proven { all = false; break 'preds; }
+                checked += 1;
+            }
+        }
+        if all && checked >= 2 { edits.push((term, dest)); }
+    }
+    for &(term, dest) in &edits {
+        f.insts[term.index()] = InstData::Jump { dest };
+    }
+    if edits.is_empty() { return false; }
+    remove_unreachable_blocks(f);
+    true
 }
 
 /// A block that holds nothing but a `switch` on its only param is taken
@@ -3147,6 +3244,66 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn readonly_bounds_on_all_join_edges_eliminate_widened_recheck() {
+        let src = r#"
+data @bounds local rodata align 4 = "\08\00\00\00\0d\00\00\00"
+func @f(i64, i8, i32, i64) -> i64 export {
+block0(ptr: i64, route: i8, a: i32, b: i64):
+  brif route, block1, block2
+block1:
+  len1 = load.i32 readonly notrap ptr
+  g1 = icmp ult a, len1
+  aw = uext.i64 a
+  brif g1, block3(aw), block5
+block2:
+  len2 = load.i32 readonly notrap ptr
+  lw2 = uext.i64 len2
+  g2 = icmp ule lw2, b
+  brif g2, block5, block3(b)
+block3(idx: i64):
+  len3 = load.i32 readonly notrap ptr
+  lw3 = uext.i64 len3
+  g3 = icmp ult idx, lw3
+  brif g3, block4, block5
+block4:
+  return idx
+block5:
+  fail = iconst.i64 100
+  return fail
+}
+"#;
+        for (first, replacement, expected) in [
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly notrap ptr", true),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly notrap ptr+4", false),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 notrap ptr", false),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly ptr", false),
+            ("len3 = load.i32 readonly notrap ptr", "len3 = load.i32 readonly notrap volatile ptr", false),
+            ("g2 = icmp ule lw2, b", "g2 = icmp ult lw2, b", false),
+            ("g1 = icmp ult a, len1", "g1 = icmp slt a, len1", false),
+            ("brif g1, block3(aw), block5", "brif g1, block3(aw), block3(aw)", false),
+            ("brif g1, block3(aw), block5", "brif g1, block6, block5\nblock6:\n  jump block3(aw)", true),
+            ("brif g2, block5, block3(b)", "brif g2, block5, block7\nblock7:\n  jump block3(b)", true),
+        ] {
+            let before = parse_module(&src.replace(first, replacement)).unwrap();
+            verify_module(&before).unwrap();
+            let mut m = before.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            assert_eq!(redundant_join_bounds(m.bodies[id.index()].as_mut().unwrap()), expected, "{replacement}");
+            verify_module(&m).unwrap();
+            let data = before.decls.data_by_name("bounds").unwrap();
+            for route in [0, 1] {
+                for idx in [0, 7, 8, 12, 13, u32::MAX] {
+                    let mut a = forge_interp::Interpreter::new(&before);
+                    let mut b = forge_interp::Interpreter::new(&m);
+                    let input = [Val::u64(a.symbol_addr(Symbol::Data(data))), Val::i8(route), Val::i32(idx as i32), Val::u64(idx.into())];
+                    let other = [Val::u64(b.symbol_addr(Symbol::Data(data))), Val::i8(route), Val::i32(idx as i32), Val::u64(idx.into())];
+                    assert_eq!(a.call(id, &input).unwrap(), b.call(id, &other).unwrap());
+                }
+            }
+        }
+    }
 
     #[test]
     fn threads_only_the_edge_whose_comparison_proves_the_parameter_guard() {
