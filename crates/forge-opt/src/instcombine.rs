@@ -223,7 +223,107 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // First, so that the folds below see the value behind a redundant mask.
     let stripped = crate::boolmask::strip(f);
-    combine_inner(f, cx.decls, true) | stripped
+    let changed = combine_inner(f, cx.decls, true) | stripped;
+    // The combiner conservatively accumulates counts as it rewrites. Recheck
+    // affine multiply chains against the resulting live layout, where dead
+    // operands no longer make single-use values look shared.
+    let affine = cx.decls.x86_64 && f.opt_size == OptSize::None && fold_affine_multiply_chains(f);
+    changed | affine
+}
+
+fn fold_affine_multiply_chains(f: &mut Function) -> bool {
+    use BinaryOp::{Iadd, Imul};
+    let const_pair = |f: &Function, a: Value, b: Value| {
+        if let Some((_, k)) = iconst_of(f, b) {
+            Some((a, k))
+        } else {
+            iconst_of(f, a).map(|(_, k)| (b, k))
+        }
+    };
+    let mut counts = None;
+    let mut plans = Vec::new();
+    for (block, inst) in f.layout_insts() {
+        let InstData::Binary {
+            op: Imul,
+            args: [a, b],
+        } = *f.inst(inst)
+        else {
+            continue;
+        };
+        let ty = f.value_type(a);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let Some((sum, k)) = const_pair(f, a, b) else {
+            continue;
+        };
+        if sext(ty, k).unsigned_abs() < 16 || k.is_power_of_two() {
+            continue;
+        }
+        let Some(&InstData::Binary {
+            op: Iadd,
+            args: [a, b],
+        }) = f.value_inst_data(sum)
+        else {
+            continue;
+        };
+        let Some((product, d)) = const_pair(f, a, b) else {
+            continue;
+        };
+        let Some(&InstData::Binary {
+            op: Imul,
+            args: [a, b],
+        }) = f.value_inst_data(product)
+        else {
+            continue;
+        };
+        let Some((value, m)) = const_pair(f, a, b) else {
+            continue;
+        };
+        if sext(ty, m).unsigned_abs() < 16 || m.is_power_of_two() {
+            continue;
+        }
+        let uses = counts.get_or_insert_with(|| f.use_counts());
+        let single_here = |v: Value| {
+            let v = f.resolve(v);
+            uses[v.index()] == 1
+                && f.value_inst(v)
+                    .is_some_and(|i| f.block_insts(block).contains(&i))
+        };
+        if single_here(sum) && single_here(product) {
+            plans.push((
+                block,
+                inst,
+                ty,
+                value,
+                mask(ty, m.wrapping_mul(k)),
+                mask(ty, d.wrapping_mul(k)),
+            ));
+        }
+    }
+    // ((x * m) + d) * k = x * (m * k) + (d * k), modulo 2^w.
+    // Both original multiplies are costly, both intermediates die, and
+    // size-optimized functions keep their original constant materializations.
+    for &(block, inst, ty, value, scale, offset) in &plans {
+        let (scale_inst, scale_value) = make_const(f, ty, scale).expect("32/64-bit constant");
+        let (offset_inst, offset_value) = make_const(f, ty, offset).expect("32/64-bit constant");
+        let (mul_inst, mul_value) = make1(
+            f,
+            InstData::Binary {
+                op: Imul,
+                args: [value, scale_value],
+            },
+            ty,
+        );
+        let body = &mut f.blocks[block.index()].insts;
+        let at = body.iter().position(|&i| i == inst).expect("live multiply");
+        body.splice(at..at, [scale_inst, offset_inst, mul_inst]);
+        f.insts[inst.index()] = InstData::Binary {
+            op: Iadd,
+            args: [mul_value, offset_value],
+        };
+    }
+    !plans.is_empty()
 }
 
 /// Distributes a shared `(x + c) << k` whose sum is used only by constant
@@ -6242,6 +6342,102 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn combines_affine_multiply_chains_with_modular_constants() {
+        for (ty, m, d, k) in [
+            ("i64", -1065810590584100411i64, 255, -1065810590584100411i64),
+            ("i64", i64::MIN + 17, i64::MAX, -31),
+            ("i32", 1664525, 1013904223, -1103515245),
+            ("i32", -2147483647, -2147483648, 31),
+        ] {
+            let src = format!(
+                "func @f({ty}) -> {ty} export {{\nblock0(x: {ty}):\n m = iconst.{ty} {m}\n a = imul x, m\n d = iconst.{ty} {d}\n b = iadd a, d\n k = iconst.{ty} {k}\n r = imul b, k\n return r\n}}"
+            );
+            let mut before = parse_module(&src).unwrap();
+            before.decls.x86_64 = true;
+            verify_module(&before).unwrap();
+            let id = before.decls.func_by_name("f").unwrap();
+            let mut after = before.clone();
+            let cx = PassCtx {
+                decls: &after.decls,
+                level: crate::OptLevel::O3,
+                attrs: None,
+            };
+            let f = after.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            assert_eq!(f.to_string().matches("imul").count(), 1, "{f}");
+            verify_module(&after).unwrap();
+            let mut seed = 0x9e3779b97f4a7c15u64;
+            for x in [0, 1, u64::MAX, 1 << 63, u32::MAX as u64]
+                .into_iter()
+                .chain((0..256).map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                }))
+            {
+                let arg = if ty == "i64" {
+                    Val::u64(x)
+                } else {
+                    Val::i32(x as i32)
+                };
+                assert_eq!(
+                    run_outcome(&before, id, &[arg], 100).result.unwrap(),
+                    run_outcome(&after, id, &[arg], 100).result.unwrap(),
+                    "{src} x={x}"
+                );
+            }
+        }
+        // Canonicalizing the outer multiply adds a conservative use count.
+        // The live-layout check must still fold the shared-constant chain.
+        let shared = "func @f(i64) -> i64 export {
+block0(x: i64):
+ k = iconst.i64 -1065810590584100411
+ a = imul x, k
+ d = iconst.i64 255
+ b = iadd a, d
+ r = imul k, b
+ return r
+}";
+        let mut module = parse_module(shared).unwrap();
+        module.decls.x86_64 = true;
+        let id = module.decls.func_by_name("f").unwrap();
+        let cx = PassCtx {
+            decls: &module.decls,
+            level: crate::OptLevel::O3,
+            attrs: None,
+        };
+        let f = module.bodies[id.index()].as_mut().unwrap();
+        crate::run_passes(&["instcombine", "dce"], f, &cx);
+        assert_eq!(f.to_string().matches("imul").count(), 1, "{f}");
+        verify_module(&module).unwrap();
+
+        // Do not fold when the inner multiply is genuinely shared.
+        let src = "func @f(i64) -> i64 export {
+block0(x: i64):
+ m = iconst.i64 97
+ a = imul x, m
+ d = iconst.i64 13
+ b = iadd a, d
+ k = iconst.i64 101
+ r = imul b, k
+ z = bxor a, r
+ return z
+}";
+        let mut m = parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx {
+            decls: &m.decls,
+            level: crate::OptLevel::O3,
+            attrs: None,
+        };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        crate::run_passes(&["instcombine", "dce"], f, &cx);
+        assert_eq!(f.to_string().matches("imul").count(), 2, "{f}");
     }
 
     #[test]
