@@ -18,10 +18,13 @@
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 //! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
+//! * `FORGE_NO_ADDR_SINK=1`: keep shared address computations where they are
+//!   on x86-64 ([`addr_sink`]).
 //! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory
 //!   ([`sret_promote`]); `FORGE_SRET_RULE=all` promotes only callees all
 //!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
 
+pub mod addr_sink;
 pub mod alias;
 pub mod argfacts;
 pub mod boolmask;
@@ -225,6 +228,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "merge_ends", run: cfg_simplify::merge_ends },
     Pass { name: "merge_tails", run: tailmerge::run },
     Pass { name: "tail_dup", run: taildup::run },
+    Pass { name: "addr_sink", run: addr_sink::run },
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
     Pass { name: "bit_const_diamond", run: ifconv::bit_const_diamond },
@@ -373,7 +377,7 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" | "addr_sink" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
@@ -647,6 +651,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "merge_ends",
             "merge_tails",
             "tail_dup",
+            "addr_sink",
             "layout",
             "compact",
         ],
@@ -742,6 +747,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "late_path_tests",
             "flag_pairs",
             "length_thread",
+            "addr_sink",
             "layout",
             "compact",
         ],
