@@ -834,6 +834,12 @@ fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
     debug_assert_eq!(operand, ra.allocs.len());
 }
 
+/// `FORGE_NO_SHL_REMAT=1`: no rematerialization of `x << 1..=3`.
+fn shl_remat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FORGE_NO_SHL_REMAT").is_none())
+}
+
 /// Replaces dead rematerializable definitions (whose defining piece is never
 /// read after register allocation) with elided self-copies, while preserving
 /// their original `MInst` past the end of all `mblocks` for `remat_def`
@@ -3080,6 +3086,19 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
                 }
             }
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q | Sz::L, flags: false, rd, rn, .. } if ext_remat => {
+                if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
+                    && v != base_v
+                {
+                    if ra.remat_base.is_empty() {
+                        ra.remat_base.resize(nv, forge_codegen::VReg(NONE));
+                    }
+                    ra.remat_base[v.index()] = base_v;
+                    ec.remat_def[v.index()] = i as u32;
+                }
+            }
+            // `idx << 1..=3` (an index scaled for an address): recomputing it
+            // from its base again with one `lea` beats a spill store and a reload.
+            MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q | Sz::L, rd, rn, amt: 1..=3 } if ext_remat && shl_remat_enabled() => {
                 if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
                     && v != base_v
                 {
@@ -6166,7 +6185,7 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// Recomputes a 1-input rematerializable vreg (`Lea` / `AddImm` / `SubImm`)
+    /// Recomputes a 1-input rematerializable vreg (`Lea` / `AddImm` / `SubImm` / `Shl`)
     /// from its live base register (`Some(r)` or `None` = scratch `r11`) into
     /// `to`, always via `LEA` so condition flags (`RFLAGS`) are never clobbered.
     fn remat_base(&mut self, v: u32, base: Option<PReg>, to: Loc, scratch: PReg) -> R<()> {
@@ -6174,18 +6193,25 @@ impl Emitter<'_> {
         if di == NONE {
             return err("remat_base of an unknown definition");
         }
-        let (sz, disp) = match self.insts[di as usize] {
-            MInst::Lea { sz: sz @ (Sz::Q | Sz::L), mem: AMode::Base { disp, .. }, .. } => (sz, disp),
-            MInst::AluImm { op: AluOp::Add, sz: sz @ (Sz::Q | Sz::L), flags: false, imm, .. } => (sz, imm),
+        // `disp` is the displacement, or with `shift` the scaled `src << shift`.
+        let (sz, disp, shift) = match self.insts[di as usize] {
+            MInst::Lea { sz: sz @ (Sz::Q | Sz::L), mem: AMode::Base { disp, .. }, .. } => (sz, disp, 0),
+            MInst::AluImm { op: AluOp::Add, sz: sz @ (Sz::Q | Sz::L), flags: false, imm, .. } => (sz, imm, 0),
             MInst::AluImm { op: AluOp::Sub, sz: sz @ (Sz::Q | Sz::L), flags: false, imm, .. } => {
                 let Some(neg) = imm.checked_neg() else {
                     return err("bad remat_base sub immediate");
                 };
-                (sz, neg)
+                (sz, neg, 0)
             }
+            MInst::ShiftImm { op: ShOp::Shl, sz: sz @ (Sz::Q | Sz::L), amt: amt @ 1..=3, .. } => (sz, 0, amt),
             _ => return err("bad remat_base definition"),
         };
         let src_hw = base.map_or(R11H, hw);
+        let lea = |me: &mut Self, d: u8| match shift {
+            0 => me.lea(sz, d, Mem::base(src_hw, disp)),
+            1 => me.lea(sz, d, Mem { base: src_hw, index: src_hw, shift: 0, disp: 0 }),
+            _ => enc::rm_index_only(me.code, sz == Sz::Q, 0x8D, d, src_hw, shift, 0),
+        };
         let to = if to == Loc::Scratch {
             self.scratch_busy = true;
             Loc::Reg(scratch)
@@ -6193,16 +6219,14 @@ impl Emitter<'_> {
             to
         };
         match to {
-            Loc::Reg(p) if !is_xmm(p) => {
-                self.lea(sz, hw(p), Mem::base(src_hw, disp));
-            }
+            Loc::Reg(p) if !is_xmm(p) => lea(self, hw(p)),
             Loc::Stack(s) => {
                 let save = self.scratch_busy || base.is_none();
                 if save {
                     self.push(R11H);
                     self.rsp_bias += 8;
                 }
-                self.lea(sz, R11H, Mem::base(src_hw, disp));
+                lea(self, R11H);
                 let d = self.spill(s);
                 self.store64(R11H, d);
                 if save {
@@ -9998,6 +10022,77 @@ mod tests {
         // Verify no `add r64, 24` (0x83 /0 0x18) was emitted anywhere.
         let has_add_imm_24 = compiled.code.windows(3).any(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xc0 && w[2] == 24);
         assert!(!has_add_imm_24, "must use LEA, not ADD, and elide dead def: {:02x?}", compiled.code);
+    }
+
+    #[test]
+    fn shl_remat_emits_lea_preserving_flags() {
+        use forge_codegen::PRegSet;
+        // `scaled = base << amt` is live across the call with both callee-saved
+        // regs taken, so it is rematerialized from `base` between the compare and
+        // the `cmov`: it must be a LEA, never a flag-clobbering SHL.
+        for amt in [1, 3] {
+            let env = RegEnv {
+                allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]],
+                callee_saved: PRegSet::EMPTY.with(RBX).with(R12),
+                partially_saved: PRegSet::EMPTY,
+                vector_units: 2,
+            };
+            let mut lc = LowerCtx::default();
+            let mk_vreg = |lc: &mut LowerCtx| {
+                let v = forge_codegen::VReg(lc.vreg_class.len() as u32);
+                lc.vreg_class.push(RegClass::Int);
+                Reg::vreg(v)
+            };
+            let base = mk_vreg(&mut lc);
+            let other = mk_vreg(&mut lc);
+            let scaled = mk_vreg(&mut lc);
+            let sum1 = mk_vreg(&mut lc);
+            let ci = lc.call_infos.len() as u32;
+            let clobbers = PRegSet::EMPTY.with(RDI).with(RSI);
+            lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
+            let ret_ci = lc.call_infos.len() as u32;
+            let uses = PRegSet::EMPTY.with(RDI);
+            lc.call_infos.push(CallInfo { uses, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
+            lc.insts = vec![
+                MInst::Mov { rd: base, rm: Reg::preg(RDI) },
+                MInst::Mov { rd: other, rm: Reg::preg(RSI) },
+                MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: scaled, rn: base, amt },
+                MInst::Call { target: RelocTarget::Func(forge_ir::FuncId(0)), info: ci },
+                MInst::CmpImm { sz: Sz::Q, rn: other, imm: 0 },
+                MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: sum1, rn: scaled, rm: base },
+                MInst::Mov { rd: Reg::preg(RDI), rm: sum1 },
+                MInst::Ret { info: ret_ci },
+            ];
+            lc.mblocks.push(crate::lower::MBlock {
+                id: 0,
+                cold: false,
+                sunk: false,
+                ir_block: NONE,
+                shared_tail: false,
+                start: 0,
+                end: lc.insts.len() as u32,
+                params: (0, 0),
+                args: (0, 0),
+            });
+            lc.num_mblock_ids = 1;
+            lc.emit_seq = vec![0];
+            lc.has_calls = true;
+            let f = Function::new("shl_remat", forge_ir::Signature::new(&[forge_ir::Type::I64, forge_ir::Type::I64], &[forge_ir::Type::I64]));
+            let decls = forge_ir::ModuleDecls::default();
+            let mut ec = EmitCtx::default();
+            let compiled = finish(&mut lc, &mut ec, &env, &f, &decls, false).unwrap();
+            assert!(
+                ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::RematBase(v, _) if v == scaled.as_vreg().unwrap().0)),
+                "expected a Loc::RematBase edit of the shift: {:?}",
+                ec.ra_out.edits
+            );
+            assert!(elided_copy(&lc.insts[2]), "dead shift def must be elided: {:?}", lc.insts[2]);
+            let code = &compiled.code;
+            let shl = code.windows(2).any(|w| matches!(w[0], 0xC1 | 0xD1) && w[1] & 0xF8 == 0xE0);
+            assert!(!shl, "amt {amt}: remat of a shift must not emit SHL: {code:02x?}");
+            let lea_sib = code.windows(2).any(|w| w[0] == 0x8D && w[1] & 0x07 == 0x04);
+            assert!(lea_sib, "amt {amt}: expected an indexed LEA: {code:02x?}");
+        }
     }
 
     #[test]
