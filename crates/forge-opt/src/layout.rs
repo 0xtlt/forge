@@ -16,7 +16,8 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    layout(f, Some(cx.decls))
+    let changed = crate::sink::sink_probe_bounds(f, cx);
+    layout(f, Some(cx.decls)) || changed
 }
 
 pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {

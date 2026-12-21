@@ -479,6 +479,85 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
+/// Sink a single-use readonly scalar bound to a nested probe's comparison,
+/// where x86 can consume it as a memory operand instead of keeping a GPR
+/// live throughout the outer loop. This deliberately runs after LICM.
+pub(crate) fn sink_probe_bounds(f: &mut Function, cx: &PassCtx) -> bool {
+    if !cx.decls.x86_64 || cx.level != crate::OptLevel::O3 || f.opt_size != OptSize::None {
+        return false;
+    }
+    let Some(entry) = f.entry_block() else { return false };
+    let ana = crate::util::analyses_loops(f);
+    let li = ana.li();
+    if !li.loops.iter().any(|l| l.parent.is_some()) {
+        return false;
+    }
+    let mut users = vec![SmallVec::<[(Block, Inst); 2]>::new(); f.values.len()];
+    for (b, i) in f.layout_insts() {
+        f.for_each_arg(i, |v| users[f.resolve(v).index()].push((b, i)));
+    }
+    let mut moves = Vec::new();
+    for (b, i) in f.layout_insts() {
+        let InstData::Load { ty: Type::I32, flags, addr, .. } = *f.inst(i) else { continue };
+        if !flags.contains(MemFlags::READONLY) || !flags.contains(MemFlags::NOTRAP)
+            || flags.contains(MemFlags::VOLATILE) || li.block_loop[b.index()].is_some()
+            || !f.block_params(entry).contains(&f.resolve(addr))
+        {
+            continue;
+        }
+        let bound_users = &users[f.first_result(i).index()];
+        let Some(&(t, u)) = bound_users.iter().find(|&&(_, u)| matches!(f.inst(u), InstData::Icmp { .. })) else { continue };
+        let mut cold = None;
+        if bound_users.len() != 1 {
+            // Bounds diagnostics may widen the length for panic_bounds_check.
+            // Reload only on the cold edge so the hot compare can still fold.
+            let [(_, a), (_, b2)] = bound_users.as_slice() else { continue };
+            let ext = if *a == u { *b2 } else { *a };
+            if !matches!(f.inst(ext), InstData::Unary { op: UnaryOp::Uext, .. }) { continue; }
+            let [(cb, cu)] = users[f.first_result(ext).index()].as_slice() else { continue };
+            if !f.blocks[cb.index()].cold || !ana.dt().dominates(t, *cb)
+                || *cb == t || !matches!(f.inst(*cu), InstData::Jump { .. } | InstData::Call { .. })
+                || !f.block_insts(b).contains(&ext)
+            {
+                continue;
+            }
+            cold = Some((ext, *cb, *cu));
+        }
+        let Some(inner) = li.block_loop[t.index()] else { continue };
+        let Some(outer) = li.loops[inner as usize].parent else { continue };
+        let InstData::Icmp { args, .. } = *f.inst(u) else { continue };
+        let other = if f.resolve(args[0]) == f.first_result(i) { args[1] } else { args[0] };
+        let Some(other_def) = f.value_inst(f.resolve(other)) else { continue };
+        if !f.block_insts(t).contains(&other_def) || !matches!(f.inst(other_def), InstData::Load { .. }) {
+            continue;
+        }
+        let [(cb, branch)] = users[f.first_result(u).index()].as_slice() else { continue };
+        if *cb != t || !matches!(f.inst(*branch), InstData::Brif { .. }) {
+            continue;
+        }
+        if !li.loops[outer as usize].blocks.iter().any(|&lb| f.block_insts(lb).iter().any(|&inst| {
+            matches!(f.inst(inst), InstData::Load { ty, .. } if ty.is_vector())
+        })) {
+            continue;
+        }
+        moves.push((b, i, t, u, cold));
+    }
+    for &(b, i, t, u, cold) in &moves {
+        if let Some((ext, cb, cu)) = cold {
+            let (reload, v) = make1(f, *f.inst(i), Type::I32);
+            f.copy_loc(i, reload);
+            f.map_args(ext, |_| v);
+            f.blocks[b.index()].insts.retain(|&j| j != ext);
+            let at = f.block_insts(cb).iter().position(|&j| j == cu).unwrap();
+            f.blocks[cb.index()].insts.splice(at..at, [reload, ext]);
+        }
+        f.blocks[b.index()].insts.retain(|&j| j != i);
+        let at = f.block_insts(t).iter().position(|&j| j == u).unwrap();
+        f.blocks[t.index()].insts.insert(at, i);
+    }
+    !moves.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +573,57 @@ mod tests {
         let changed = crate::run_pass("sink", m.bodies[id.index()].as_mut().unwrap(), &cx);
         verify_module(&m).unwrap();
         (orig, m, changed)
+    }
+
+    #[test]
+    fn nested_probe_bound_sinks_to_compare_and_cold_diagnostic() {
+        let ir = r#"
+func @f(i64, i64, i64) -> i64 export {
+block0(v0: i64, v1: i64, v2: i64):
+  v3 = load.i32 readonly notrap scoped v0+8
+  v4 = uext.i64 v3
+  v5 = iconst.i16 1
+  jump block1
+block1:
+  v6 = load.v128 notrap v1
+  v7 = vbitmask.i8x16 v6
+  v8 = trunc.i16 v7
+  brif v8, block2(v8), block6
+block2(v9: i16):
+  v10 = load.i32 notrap v2
+  v11 = icmp ult v10, v3
+  brif v11, block3, block5
+block3:
+  v12 = isub v9, v5
+  brif v12, block2(v12), block4
+block4:
+  jump block1
+block5: cold
+  jump block7(v4)
+block7(v13: i64): cold
+  return v13
+block6:
+  return v0
+}
+"#;
+        for (flags, expected) in [("readonly notrap scoped", true), ("readonly scoped", false), ("notrap", false),
+            ("readonly notrap volatile", false)] {
+            let mut m = parse_module(&ir.replace("readonly notrap scoped", flags)).unwrap();
+            verify_module(&m).unwrap();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let changed = sink_probe_bounds(f, &cx);
+            assert_eq!(changed, expected, "{flags}");
+            if expected {
+                let loads: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { offset: 8, .. })).collect();
+                assert_eq!(loads.len(), 2);
+                assert!(loads.iter().all(|&(b, _)| Some(b) != f.entry_block()));
+                assert!(loads.iter().any(|&(b, _)| f.blocks[b.index()].cold));
+            }
+            verify_module(&m).unwrap();
+        }
     }
 
     #[test]
