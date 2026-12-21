@@ -226,6 +226,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
     Pass { name: "bit_const_diamond", run: ifconv::bit_const_diamond },
+    Pass { name: "late_path_tests", run: thread::late_path_tests },
 ];
 
 thread_local! {
@@ -372,7 +373,7 @@ impl Requirement {
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
-            "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" | "bit_const_diamond" => Self::ThreeBlocks,
+            "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" | "bit_const_diamond" | "late_path_tests" => Self::ThreeBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
@@ -730,6 +731,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "merge_tails",
             "tail_dup",
             "bit_const_diamond",
+            "late_path_tests",
             "layout",
             "compact",
         ],
