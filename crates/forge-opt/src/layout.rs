@@ -16,7 +16,8 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    layout(f, Some(cx.decls))
+    let placed = layout(f, Some(cx.decls));
+    crate::sink::clone_cold_cmp_constants(f, cx) || placed
 }
 
 pub fn layout(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
