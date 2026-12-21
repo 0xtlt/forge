@@ -447,6 +447,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub caller_location: Option<CValue<'tcx>>,
     /// Emit `nonnull` markers (only when optimizing).
     pub emit_nonnull: bool,
+    /// Last explicit MIR assume in the current MIR block, normalized to
+    /// an SSA value being nonzero (or zero). Never carries across blocks.
+    assumed_condition: Option<(Value, bool)>,
     /// Where a call of the terminator being translated unwinds to.
     pub unwind_dest: Option<Block>,
     /// Landing pad per MIR cleanup block.
@@ -1219,6 +1222,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             local_map: IndexVec::with_capacity(mir.local_decls.len()),
             caller_location: None,
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
+            assumed_condition: None,
             unwind_dest: None,
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
@@ -1653,6 +1657,48 @@ fn assumes_false<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>) ->
     }
 }
 
+/// True only for integer SSA expressions known to represent 0 or 1.
+fn is_boolean_ssa(f: &forge_ir::Function, value: Value, budget: u8) -> bool {
+    use forge_ir::InstData;
+    if budget == 0 { return false; }
+    match f.value_inst_data(value) {
+        Some(InstData::Icmp { .. } | InstData::Fcmp { .. }) => true,
+        Some(InstData::Iconst { imm: 0 | 1, .. }) => true,
+        Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => is_boolean_ssa(f, *arg, budget - 1),
+        _ => false,
+    }
+}
+
+/// A boolean test expressed in terms of whether an SSA value is nonzero.
+/// Strip only predicates with equivalent truth, never arbitrary equality
+/// against 1: that is equivalent to a nonzero test only for a boolean.
+fn condition_truth(f: &forge_ir::Function, mut value: Value, mut nonzero: bool) -> (Value, bool) {
+    use forge_ir::InstData;
+    for _ in 0..8 {
+        value = f.resolve(value);
+        match f.value_inst_data(value) {
+            Some(InstData::Unary { op: UnaryOp::Uext, arg, .. }) => value = *arg,
+            Some(InstData::Icmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a,b] }) => {
+                let (inner, constant) = if let Some(k) = f.iconst_value(*b) {
+                    (*a, k)
+                } else if let Some(k) = f.iconst_value(*a) {
+                    (*b, k)
+                } else { break; };
+                if constant == 0 {
+                    nonzero ^= *cc == IntCC::Eq;
+                } else if constant == 1 && is_boolean_ssa(f, inner, 8) {
+                    nonzero ^= *cc == IntCC::Ne;
+                } else {
+                    break;
+                }
+                value = inner;
+            }
+            _ => break,
+        }
+    }
+    (f.resolve(value), nonzero)
+}
+
 fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
     // Entry block params = function params.
     for i in 0..fx.bcx.func.sig.params.len() {
@@ -1682,6 +1728,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
     let predecessors = fx.mir.basic_blocks.predecessors();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
+        fx.assumed_condition = None;
         let block = fx.get_block(bb);
         fx.bcx.switch_to_block(block);
         // Lowering an incoming MIR edge can introduce intermediate Forge
@@ -1947,6 +1994,22 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             let discr = codegen_operand(fx, discr);
             let switch_ty = discr.layout().ty;
             let discr = discr.load_scalar(fx);
+            // Rust's NonZero::new_unchecked emits assume(discriminant ==
+            // Some) followed by a second discriminant switch. Since both
+            // refer to the same SSA value in this block, the switch already
+            // has a known result. Do not add a runtime assertion.
+            if let Some((assumed, assumed_nonzero)) = fx.assumed_condition
+                && (switch_ty == fx.tcx.types.bool || is_boolean_ssa(fx.bcx.func, discr, 8))
+            {
+                let (source, nonzero) = condition_truth(fx.bcx.func, discr, true);
+                if source == assumed {
+                    let known = u128::from(nonzero == assumed_nonzero);
+                    let target = targets.iter().find_map(|(v, b)| (v == known).then_some(b)).unwrap_or(targets.otherwise());
+                    let target = fx.get_block(target);
+                    fx.bcx.jump(target, &[]);
+                    return;
+                }
+            }
             let otherwise = fx.get_block(targets.otherwise());
             let n = targets.iter().count();
             if n == 1 {
@@ -2082,7 +2145,17 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
         | StatementKind::AscribeUserType(..)
         | StatementKind::Coverage(..) => {}
         StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
-            NonDivergingIntrinsic::Assume(_) => {}
+            NonDivergingIntrinsic::Assume(operand) => {
+                // Only record a direct by-value local. A later reread of
+                // mutable memory is not the same assumption, and should not
+                // acquire an extra load solely for this optimization.
+                if fx.emit_nonnull
+                    && matches!(operand, Operand::Move(p) | Operand::Copy(p) if p.as_local().is_some())
+                    && let Some(value) = codegen_operand(fx, operand).try_scalar()
+                {
+                    fx.assumed_condition = Some(condition_truth(fx.bcx.func, value, true));
+                }
+            }
             NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) => {
                 let dst = codegen_operand(fx, dst);
                 let pointee = dst.layout().ty.builtin_deref(true).unwrap();
@@ -2469,7 +2542,18 @@ pub(crate) fn codegen_operand<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, operand: 
     match operand {
         Operand::Move(place) | Operand::Copy(place) => {
             let cplace = codegen_place(fx, *place);
-            cplace.to_cvalue(fx)
+            let value = cplace.to_cvalue(fx);
+            // Preserve nonzero validity on a computed 32-bit handle as it
+            // crosses a typed by-value wrapper. Avoid marking every copied
+            // pointer (which inflates the inliner's instruction budget).
+            if let Some(v) = value.try_scalar()
+                && fx.bcx.ty(v) == Type::I32
+                && matches!(fx.bcx.func.value_inst_data(v), Some(forge_ir::InstData::Binary { op: forge_ir::BinaryOp::Iadd, .. }))
+            {
+                fx.mark_value(value)
+            } else {
+                value
+            }
         }
         Operand::Constant(const_) => crate::constant::codegen_constant_operand(fx, const_),
         Operand::RuntimeChecks(checks) => {
@@ -3014,6 +3098,38 @@ fn leave_inline_asm<'tcx>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assume_truth_only_strips_tests_of_zero_or_boolean_one() {
+        let m = forge_ir::parse::parse_module(r#"
+func @f(i32) -> i8 export {
+block0(x: i32):
+  z = iconst.i32 0
+  c = icmp ne x, z
+  d = uext.i64 c
+  one = iconst.i64 1
+  assumed = icmp eq d, one
+  invert = icmp eq x, z
+  arbitrary = iconst.i32 1
+  exact = icmp eq x, arbitrary
+  return assumed
+}
+"#).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let block = f.entry_block().unwrap();
+        let x = f.block_params(block)[0];
+        let insts = f.block_insts(block);
+        let d = f.first_result(insts[2]);
+        let assumed = f.first_result(insts[4]);
+        let invert = f.first_result(insts[5]);
+        let exact = f.first_result(insts[7]);
+        assert!(is_boolean_ssa(f, d, 8));
+        assert!(!is_boolean_ssa(f, x, 8));
+        assert_eq!(condition_truth(f, assumed, true), (x, true));
+        assert_eq!(condition_truth(f, d, true), (x, true));
+        assert_eq!(condition_truth(f, invert, true), (x, false));
+        assert_eq!(condition_truth(f, exact, true), (exact, true));
+    }
 
     #[test]
     fn declaration_features_keep_function_additions_and_session_x86() {
