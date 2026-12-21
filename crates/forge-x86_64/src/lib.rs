@@ -77,6 +77,7 @@ pub mod regs;
 mod upper;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, FramePointers, RegEnv, TargetIsa, TlsOptions, Triple};
+use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
 /// The x86-64 ISA.
@@ -96,6 +97,7 @@ pub struct X64Isa {
     frame_pointers: FramePointers,
     /// See [`X64Isa::with_rbp_gpr`].
     rbp_gpr: bool,
+    ra_options: RaOptions,
 }
 
 #[derive(Default)]
@@ -259,6 +261,7 @@ impl X64Isa {
             tls: TlsOptions::default(),
             frame_pointers: FramePointers::default(),
             rbp_gpr: false,
+            ra_options: RaOptions::default(),
         }
     }
 
@@ -299,6 +302,12 @@ impl X64Isa {
         self
     }
 
+    /// The register allocator's opt-in choices.
+    pub fn with_ra_options(mut self, options: RaOptions) -> Self {
+        self.ra_options = options;
+        self
+    }
+
     fn elf(&self) -> bool {
         self.triple.format == forge_codegen::BinaryFormat::Elf
     }
@@ -313,7 +322,8 @@ impl TargetIsa for X64Isa {
     }
     fn cache_features(&self) -> Option<u64> {
         // SIMD features are encoded in the input IR. The triple selects the ABI.
-        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 | u64::from(self.rbp_gpr) << 18 } else { 0 })
+        let ra = self.ra_options.cache_bits() << 24;
+        Some(if self.elf() { self.tls.cache_bits() | self.frame_pointers.cache_bits() << 16 | u64::from(self.rbp_gpr) << 18 | ra } else { ra })
     }
     fn compile_function(
         &self,
@@ -372,6 +382,7 @@ impl TargetIsa for X64Isa {
         let rebased = (!ctx.fast).then(|| rebase::rebase(func)).flatten();
         let func = rebased.as_ref().unwrap_or(func);
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.win64 = self.triple.format == forge_codegen::BinaryFormat::Coff;
             s.lower.msvc = self.triple.is_msvc();
@@ -570,6 +581,7 @@ impl X64Isa {
         cold_padding: bool,
     ) -> Result<(CompiledFunction, emit::EhOut), CodegenError> {
         let mut s = ctx.take_isa_scratch::<Scratch>();
+        s.emit.regalloc.set_options(self.ra_options);
         let funclet = matches!(eh, emit::EhFrame::Funclet { .. });
         let r = (|| {
             s.lower.win64 = true;

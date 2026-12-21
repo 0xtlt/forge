@@ -364,6 +364,25 @@ fn forward_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FORGE_NO_RELOAD_FORWARD").is_none())
 }
 
+/// Opt-in allocator choices that a backend takes from its configuration
+/// ([`RegAllocator::set_options`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaOptions {
+    /// See [`RegAllocator::set_reforward`].
+    pub reforward: bool,
+}
+
+impl RaOptions {
+    /// `FORGE_RA_REFORWARD=1` sets `reforward`.
+    pub fn from_env() -> Self {
+        RaOptions { reforward: std::env::var_os("FORGE_RA_REFORWARD").is_some() }
+    }
+
+    pub fn cache_bits(self) -> u64 {
+        u64::from(self.reforward)
+    }
+}
+
 /// `FORGE_NO_EXT_REMAT=1` disables extended rematerialization (`AddImm`/`Lea`).
 pub fn ext_remat_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2505,6 +2524,8 @@ pub struct RegAllocator {
     branching_loop_heuristics: bool,
     /// See [`RegAllocator::set_loop_spill_costs`].
     loop_spill_costs: bool,
+    /// See [`RegAllocator::set_reforward`].
+    reforward: bool,
 
     unhandled: BinaryHeap<Reverse<u64>>,
     unhandled_init: Vec<u64>,
@@ -2607,6 +2628,10 @@ impl RegAllocator {
         const FAST_SPILL_COLOR_THRESHOLD: u32 = 32;
         if out.num_spill_slots > if self.fast { FAST_SPILL_COLOR_THRESHOLD } else { 0 } {
             color_spill_slots(f, env, &self.block_weight, out);
+            if self.reforward && !self.fast && forward_enabled() && self.has_spills {
+                let predecessors = BlockPredecessors { blocks: &self.preds, offsets: &self.pred_start };
+                forward_reloads_with_preds(f, env, predecessors, Some(&self.def_pos), out);
+            }
         }
         debug_assert!(out.edits.is_sorted_by_key(|e| e.gap), "edits out of gap order");
         if edit_stats_enabled() {
@@ -3995,6 +4020,18 @@ impl RegAllocator {
     /// dispatch itself.
     pub fn set_loop_spill_costs(&mut self, on: bool) {
         self.loop_spill_costs = on;
+    }
+
+    /// Whether to forward reloads again after spill-slot coloring: a block
+    /// parameter and its arguments, or values whose lives do not overlap,
+    /// may now name one slot, and a register that holds the value of that
+    /// slot needs no reload under the other name. Off by default.
+    pub fn set_reforward(&mut self, on: bool) {
+        self.reforward = on;
+    }
+
+    pub fn set_options(&mut self, options: RaOptions) {
+        self.set_reforward(options.reforward);
     }
 
     pub fn set_callee_pairs(&mut self, pairs: &'static [(PReg, PReg)], env: &RegEnv) {

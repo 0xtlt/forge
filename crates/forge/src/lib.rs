@@ -184,27 +184,28 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
 pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePointers) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
+    let ra = codegen::regalloc::RaOptions::from_env();
     // One arm per supported (architecture, OS) pair: a target without its
     // own ABI and object-format support must be refused, not compiled with
     // another platform's conventions.
     match (t.arch, t.os) {
-        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(forge_aarch64::isa(t)),
+        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(Box::new(forge_aarch64::Aarch64Isa::new(t).with_ra_options(ra))),
         (Arch::X86_64, Os::Darwin | Os::Linux) => {
             // `FORGE_RBP_GPR=1`: see `X64Isa::with_rbp_gpr`.
             let rbp_gpr = std::env::var_os("FORGE_RBP_GPR").is_some();
-            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers).with_rbp_gpr(rbp_gpr)))
+            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers).with_rbp_gpr(rbp_gpr).with_ra_options(ra)))
         }
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
                 return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
             }
-            Ok(forge_x86_64::isa(t))
+            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_ra_options(ra)))
         }
         // Windows ARM64 is opt-in while SEH and DLL data support are incomplete.
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok_and(|v| v == "1") {
-                Ok(forge_aarch64::isa(t))
+                Ok(Box::new(forge_aarch64::Aarch64Isa::new(t).with_ra_options(ra)))
             } else {
                 Err(Error(format!(
                     "target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it"

@@ -518,6 +518,33 @@ fn random_programs_with_cold_blocks() {
     }
 }
 
+/// Reloads from the stack in `o`.
+fn reloads(o: &RaOutput) -> usize {
+    o.edits.iter().filter(|e| matches!((e.from, e.to), (Loc::Stack(_), Loc::Reg(_)))).count()
+}
+
+#[test]
+fn reforward_after_slot_coloring_only_removes_reloads() {
+    let (mut ra, mut o, mut o2) = (RegAllocator::new(), RaOutput::default(), RaOutput::default());
+    let (mut before, mut after) = (0, 0);
+    for seed in 1..seeds(3000) {
+        let nregs = 4 + (seed % 5) as usize;
+        let p = gen_prog(seed, nregs);
+        let p = if seed % 2 == 0 { shuffle(&p, seed) } else { p };
+        let e = env(nregs);
+        ra.set_loop_spill_costs(seed % 4 < 2);
+        ra.set_reforward(false);
+        ra.run(&p.f, &e, &mut o).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        ra.set_reforward(true);
+        ra.run(&p.f, &e, &mut o2).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        assert_eq!(run_ref(&p), run_alloc(&p, &o2, &e, seed), "seed {seed} nregs {nregs}\nprog {:?}\nedits {:?}", p.insts, o2.edits);
+        assert!(reloads(&o2) <= reloads(&o), "seed {seed}: {:?}\n{:?}", o.edits, o2.edits);
+        before += reloads(&o);
+        after += reloads(&o2);
+    }
+    assert!(after < before, "{before} -> {after}");
+}
+
 #[test]
 fn simple_straight_line() {
     // v0 = 1; v1 = 2; v2 = v0 + v1; out v2
