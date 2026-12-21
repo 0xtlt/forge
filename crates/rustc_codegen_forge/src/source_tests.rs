@@ -1023,6 +1023,40 @@ pub fn vec3_array(a: [f32; 3]) -> f32 {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Exercise the backend directly, without a Darwin SDK or target libcore.
+#[test]
+fn darwin_global_asm_uses_the_rust_targets_cc() {
+    let Some(plugin) = plugin() else { return };
+    if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: clang unavailable");
+        return;
+    }
+    let dir = scratch("darwin-global-asm-cc");
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, rustc_attrs)]
+#![allow(internal_features)]
+#![no_core]
+#[rustc_builtin_macro]
+macro_rules! global_asm { () => {} }
+global_asm!("nop");
+"#).unwrap();
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--target=aarch64-apple-darwin", "--crate-type=lib"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env("MACOSX_DEPLOYMENT_TARGET", "13.0")
+        .env_remove("CC_aarch64-apple-darwin")
+        .env("CC_aarch64_apple_darwin", "clang")
+        .env("TARGET_CC", "missing-cc")
+        .env("CC", "missing-cc")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Each CGU owns both its local entry point and the data that points to
 /// it, including when Forge links the Rust IR into one module (#1316).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

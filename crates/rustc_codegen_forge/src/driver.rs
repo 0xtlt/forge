@@ -70,6 +70,8 @@ pub(crate) struct ForgeModule {
     crate_private: Vec<String>,
     /// Assembly text (`ModuleCx::asm`).
     asm: Vec<(String, String)>,
+    /// Rust's name for the assembly target when it differs from `opts.triple` (LLVM).
+    asm_rust_target: Option<String>,
     /// Whether this CGU contains native `global_asm!` items.
     has_global_asm: bool,
     /// Original CGUs' assembly objects when their Rust IR has been merged.
@@ -111,6 +113,7 @@ impl ForgeModule {
             dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
             crate_private: Vec::new(),
             asm: Vec::new(),
+            asm_rust_target: None,
             has_global_asm: false,
             asm_objects: Vec::new(),
             asm_syms: Vec::new(),
@@ -779,6 +782,10 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     m.has_global_asm = has_global_asm;
     m.asm = std::mem::take(&mut mcx.asm);
     m.asm_syms = std::mem::take(&mut mcx.asm_syms);
+    let rust_target = tcx.sess.opts.target_triple.tuple();
+    if !m.asm.is_empty() && rust_target != m.opts.triple {
+        m.asm_rust_target = Some(rust_target.to_owned());
+    }
     if !m.asm.is_empty() && tcx.sess.opts.output_types.contains_key(&OutputType::Object) {
         use rustc_target::spec::BinaryFormat;
         m.assembly_linker = match tcx.sess.target.binary_format {
@@ -1423,12 +1430,36 @@ fn run_object_tool(
     cmd.arg("-o").arg(output).args(inputs).output()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AssemblerTarget<'a> {
+    pub rust: &'a str,
+    pub llvm: &'a str,
+}
+
+impl AssemblerTarget<'_> {
+    /// Try cc-rs's Rust target names first, then the legacy LLVM names,
+    /// `TARGET_CC` for cross builds, and finally `CC`.
+    fn cc(self, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+        var(&format!("CC_{}", self.rust))
+            .or_else(|| var(&format!("CC_{}", self.rust.replace(['-', '.'], "_"))))
+            .or_else(|| {
+                if self.rust == self.llvm {
+                    return None;
+                }
+                var(&format!("CC_{}", self.llvm))
+                    .or_else(|| var(&format!("CC_{}", self.llvm.replace('-', "_"))))
+            })
+            .or_else(|| if is_cross(self.llvm) { var("TARGET_CC") } else { None })
+            .or_else(|| var("CC"))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn assembler_command(triple: &str, cc: Option<OsString>) -> Command {
     assembler_command_with_target(triple, cc, None)
 }
 
-pub(crate) fn assembler_command_with_target(
+fn assembler_command_with_target(
     triple: &str,
     cc: Option<OsString>,
     cflags_target: Option<&str>,
@@ -1463,12 +1494,13 @@ pub(crate) fn assembler_command_with_target(
 
 // Even on Linux, `cc` can be clang. Share the probe across codegen units
 // and reassembly after aliasing local symbols.
-pub(crate) fn uses_gnu_as(triple: &str) -> bool {
+pub(crate) fn uses_gnu_as(target: AssemblerTarget<'_>) -> bool {
     use std::sync::{Mutex, OnceLock};
 
     type Cache = Mutex<FxHashMap<(String, Option<OsString>, Option<String>), bool>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
-    let cc = target_cc(triple, |v| std::env::var_os(v));
+    let triple = target.llvm;
+    let cc = target.cc(|v| std::env::var_os(v));
     let cflags_target = target_cflags_target(triple, |v| std::env::var_os(v));
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     *cache.entry((triple.to_owned(), cc, cflags_target)).or_insert_with_key(|(_, cc, cflags_target)| {
@@ -1482,10 +1514,11 @@ pub(crate) fn uses_gnu_as(triple: &str) -> bool {
 
 /// Both in-place x86 templates and whole assembly files go through here.
 /// Probe the assembler only for sources that would change.
-pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_assembly(target: AssemblerTarget<'_>, source: &Path, text: &str) -> std::io::Result<()> {
+    let triple = target.llvm;
     if triple.starts_with("x86_64-") && triple.contains("-linux-")
         && let Some(adapted) = crate::asm::gnu::adapt(text)
-        && uses_gnu_as(triple)
+        && uses_gnu_as(target)
     {
         return std::fs::write(source, adapted);
     }
@@ -1493,9 +1526,14 @@ pub(crate) fn write_assembly(triple: &str, source: &Path, text: &str) -> std::io
 }
 
 /// Assembles `source` (AT&T syntax at the start, like `as`) into `object` with
-/// the assembler for `triple`.
-pub(crate) fn run_assembler(triple: &str, source: &Path, object: &Path) -> std::io::Result<std::process::Output> {
-    let cc = target_cc(triple, |v| std::env::var_os(v));
+/// the assembler for `target`.
+pub(crate) fn run_assembler(
+    target: AssemblerTarget<'_>,
+    source: &Path,
+    object: &Path,
+) -> std::io::Result<std::process::Output> {
+    let triple = target.llvm;
+    let cc = target.cc(|v| std::env::var_os(v));
     if triple == "x86_64-pc-windows-msvc"
         && cc.is_none()
         && let Some(mut cmd) = rustc_assembler(triple, false, on_path("clang"), source)?
@@ -1663,19 +1701,9 @@ fn extract_target_flag(cflags: &str) -> Option<String> {
     target
 }
 
-/// The C compiler configured for `triple`, in the order of the `cc` crate:
-/// `CC_<triple>` (also with `_` for `-`), `TARGET_CC` when cross compiling,
-/// then `CC`.
-pub(crate) fn target_cc(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
-    var(&format!("CC_{triple}"))
-        .or_else(|| var(&format!("CC_{}", triple.replace('-', "_"))))
-        .or_else(|| if is_cross(triple) { var("TARGET_CC") } else { None })
-        .or_else(|| var("CC"))
-}
-
 /// Target triple extracted from `CFLAGS_<triple>` (also with `_` for `-`),
 /// `TARGET_CFLAGS` when cross compiling, or `CFLAGS`, in `cc`-crate order.
-pub(crate) fn target_cflags_target(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+fn target_cflags_target(triple: &str, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
     let raw = var(&format!("CFLAGS_{triple}"))
         .filter(|v| !v.is_empty())
         .or_else(|| var(&format!("CFLAGS_{}", triple.replace('-', "_"))).filter(|v| !v.is_empty()))
@@ -1723,6 +1751,7 @@ fn link_cgus(
     let mut asm_syms: Vec<String> = Vec::new();
     let mut lto = &crate::lto::Role::None;
     let mut lto_private: Vec<String> = Vec::new();
+    let mut asm_rust_target = None;
     let mut assembly_linker = None;
     let mut asm_objects = Vec::new();
     let mut stable_crate_id = 0u64;
@@ -1748,6 +1777,7 @@ fn link_cgus(
             target_feature = m.target_feature;
         }
         opts.get_or_insert(m.opts);
+        asm_rust_target = asm_rust_target.or(m.asm_rust_target);
         assembly_linker = assembly_linker.or(m.assembly_linker);
         dump_ir |= m.dump_ir;
         private.extend(m.crate_private);
@@ -1801,6 +1831,7 @@ fn link_cgus(
     asm_objects.sort();
     fm.asm_objects = asm_objects;
     fm.asm = asm;
+    fm.asm_rust_target = asm_rust_target;
     fm.asm_syms = asm_syms;
     fm.assembly_linker = assembly_linker;
     fm.lto = lto;
@@ -2004,6 +2035,50 @@ fn msvc_assembly_without_clang_falls_back_to_rustc() {
     assert_eq!(std::fs::read_to_string(&stub_path).unwrap(), expected_stub);
 }
 
+#[cfg(test)]
+fn env_lookup<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+    move |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v))
+}
+
+#[test]
+fn darwin_assembly_selects_cc_by_rust_target_and_passes_the_deployment_target() {
+    // MACOSX_DEPLOYMENT_TARGET=13.0 only affects the LLVM target.
+    for (rust, llvm, key) in [
+        ("aarch64-apple-darwin", "arm64-apple-macosx13.0.0", "CC_aarch64_apple_darwin"),
+        ("x86_64-apple-darwin", "x86_64-apple-macosx13.0.0", "CC_x86_64_apple_darwin"),
+    ] {
+        let target = AssemblerTarget { rust, llvm };
+        let cc = target.cc(env_lookup(&[(key, "clang"), ("CC", "missing-cc")]));
+        let cmd = assembler_command(llvm, cc);
+        assert_eq!(cmd.get_program(), "clang");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", llvm]);
+    }
+}
+
+#[test]
+fn assembler_prefers_rust_cc_names_then_llvm_names_then_generic_cc() {
+    let target = AssemblerTarget { rust: "aarch64-apple-darwin", llvm: "arm64-apple-macosx13.0.0" };
+    let env = [
+        ("CC_aarch64-apple-darwin", "rust-cc"),
+        ("CC_aarch64_apple_darwin", "rust-underscore-cc"),
+        ("CC_arm64-apple-macosx13.0.0", "llvm-cc"),
+        ("CC_arm64_apple_macosx13.0.0", "llvm-underscore-cc"),
+        ("TARGET_CC", "cross-cc"),
+        ("CC", "generic-cc"),
+    ];
+    for (i, &(key, expected)) in env.iter().enumerate() {
+        if key == "TARGET_CC" && !is_cross(target.llvm) {
+            continue;
+        }
+        assert_eq!(target.cc(env_lookup(&env[i..])), Some(expected.into()), "{key}");
+    }
+    assert_eq!(target.cc(env_lookup(&[])), None);
+
+    let linux = AssemblerTarget { rust: "x86_64-unikraft-linux-musl", llvm: "x86_64-unknown-linux-musl" };
+    let env = [("CC_x86_64_unikraft_linux_musl", "unikraft-cc"), ("CC_x86_64_unknown_linux_musl", "linux-cc")];
+    assert_eq!(linux.cc(env_lookup(&env)), Some("unikraft-cc".into()));
+}
+
 #[test]
 fn cross_assembly_uses_the_targets_c_compiler() {
     let host = format!("{}-unknown-{}-gnu", std::env::consts::ARCH, std::env::consts::OS);
@@ -2012,7 +2087,7 @@ fn cross_assembly_uses_the_targets_c_compiler() {
     assert!(is_cross(cross));
     let underscored = format!("CC_{}", cross.replace('-', "_"));
     let cc = |triple: &str, set: &[(&str, &str)]| {
-        target_cc(triple, |name| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v)))
+        AssemblerTarget { rust: triple, llvm: triple }.cc(env_lookup(set))
     };
     assert_eq!(cc(cross, &[("CC", "host-cc")]), Some("host-cc".into()));
     assert_eq!(cc(cross, &[("CC", "host-cc"), ("TARGET_CC", "t-cc")]), Some("t-cc".into()));
@@ -2036,17 +2111,14 @@ fn cross_assembly_with_clang_and_android_cflags_passes_target() {
     let android = "aarch64-linux-android";
     assert!(is_cross(android));
 
-    fn env_lookup<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
-        move |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| OsString::from(v))
-    }
-
     // cargo-ndk style: bare NDK clang in CC_<triple> with API-qualified --target in CFLAGS_<triple>.
     let ndk_clang = "/opt/ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang";
     let env = [
         ("CC_aarch64-linux-android", ndk_clang),
         ("CFLAGS_aarch64-linux-android", "--target=aarch64-linux-android24 -D__ANDROID_API__=24"),
     ];
-    let cc = target_cc(android, env_lookup(&env));
+    let target = AssemblerTarget { rust: android, llvm: android };
+    let cc = target.cc(env_lookup(&env));
     let cflags_target = target_cflags_target(android, env_lookup(&env));
     assert_eq!(cc, Some(OsString::from(ndk_clang)));
     assert_eq!(cflags_target.as_deref(), Some("aarch64-linux-android24"));
@@ -2061,7 +2133,7 @@ fn cross_assembly_with_clang_and_android_cflags_passes_target() {
     ];
     let cflags_target = target_cflags_target(android, env_lookup(&env_underscored));
     assert_eq!(cflags_target.as_deref(), Some("aarch64-linux-android28"));
-    let cmd = assembler_command_with_target(android, target_cc(android, env_lookup(&env_underscored)), cflags_target.as_deref());
+    let cmd = assembler_command_with_target(android, target.cc(env_lookup(&env_underscored)), cflags_target.as_deref());
     assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", "aarch64-linux-android28"]);
 
     // Bare `clang` / `clang-18` without CFLAGS passes `-target <triple>` for cross targets.
@@ -2971,12 +3043,13 @@ fn assemble_text(
         return Ok(Some(object));
     }
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
+    let target = AssemblerTarget { rust: module.asm_rust_target.as_deref().unwrap_or(triple), llvm: triple };
     let assemble = |text: &str| -> Result<(), String> {
-        write_assembly(triple, &source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
+        write_assembly(target, &source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
         // Both errors start like a failure of Forge's own code generation, so
         // `forge` gives the crate to LLVM, whose integrated assembler takes
         // what the system one may not (#258).
-        let out = run_assembler(triple, &source, &object)
+        let out = run_assembler(target, &source, &object)
             .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
         if !out.status.success() {
             return Err(format!(
