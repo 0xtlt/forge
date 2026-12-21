@@ -54,6 +54,7 @@ pub mod inline;
 pub mod ipcp;
 pub mod instcombine;
 pub mod layout;
+mod length_thread;
 pub mod licm;
 pub mod magic;
 mod merge_funcs;
@@ -226,6 +227,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "layout", run: layout::run },
     Pass { name: "compact", run: compact::run },
     Pass { name: "bit_const_diamond", run: ifconv::bit_const_diamond },
+    Pass { name: "length_thread", run: length_thread::run },
 ];
 
 thread_local! {
@@ -368,7 +370,7 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
@@ -730,6 +732,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "merge_tails",
             "tail_dup",
             "bit_const_diamond",
+            "length_thread",
             "layout",
             "compact",
         ],
