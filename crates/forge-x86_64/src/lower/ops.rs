@@ -1497,7 +1497,11 @@ impl<'a> Lower<'a> {
     }
 
     fn ctz_op(&self, nonzero: bool) -> BitOp {
-        if self.c.features.bmi1 { BitOp::Tzcnt } else if nonzero { BitOp::CtzNonZero } else { BitOp::Ctz }
+        // REP BSF decodes as TZCNT on BMI1 and BSF otherwise. A proven
+        // nonzero scalar input has the same value in both cases. Do not
+        // change raw CtzNonZero in the emitter: power-of-two switch
+        // dispatch explicitly consumes BSF's zero-input ZF semantics.
+        if self.c.features.bmi1 || nonzero { BitOp::Tzcnt } else { BitOp::Ctz }
     }
 
     /// `rd = op(rn)` on registers; `rn` holds a value of type `aty` (upper
