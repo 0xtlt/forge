@@ -152,6 +152,9 @@ struct Plan {
     home: Vec<Block>,
     /// Instructions both halves hold, instructions kept, cold targets.
     shape: (usize, usize, usize),
+    /// The copy is the whole function, entered with the function's own
+    /// arguments (see [`plan_restart`]): nothing else is handed over.
+    restart: bool,
 }
 
 /// A value any block can compute again: a constant or an address.
@@ -734,7 +737,234 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
             *j = renum[*j];
         }
     }
-    Ok(Plan { targets, rest, params, live, xfer, remat: again, home, shape })
+    Ok(Plan { targets, rest, params, live, xfer, remat: again, home, shape, restart: false })
+}
+
+/// Fewest profiled entries for a restart split ([`plan_restart`]).
+const RESTART_MIN_ENTRIES: u64 = 4096;
+/// Most instructions the kept part of a restart split may hold: both halves
+/// hold them.
+const RESTART_MAX_KEPT: usize = 512;
+/// A block the profile runs for fewer than one entry in this many is left to
+/// the copy of a restart split.
+const RESTART_HOT_SHARE: u64 = 256;
+/// What a restart split saves on an entry that stays in the first half: the
+/// pushes and pops of about six callee-saved registers.
+const RESTART_FRAME_COST: u128 = 12;
+/// What it adds to one that leaves, besides running the kept part again:
+/// the jump into the copy and its argument moves.
+const RESTART_CALL_COST: u128 = 4;
+
+/// Whether `i` is a call whose results the next instruction returns: the
+/// code generator makes it a jump, which needs no frame.
+fn is_tail_call(f: &Function, b: Block, i: Inst) -> bool {
+    let insts = f.block_insts(b);
+    let Some(pos) = insts.iter().position(|&x| x == i) else { return false };
+    let InstData::Call { .. } = f.inst(i) else { return false };
+    let Some(&next) = insts.get(pos + 1) else { return false };
+    let InstData::Return { args } = *f.inst(next) else { return false };
+    let res: Vec<Value> = f.inst_results(i).collect();
+    f.list(args).iter().map(|&v| f.resolve(v)).eq(res.iter().copied())
+}
+
+/// Whether `i` may change memory or order it: a kept part with such an
+/// instruction cannot be run twice.
+fn has_effect(f: &Function, i: Inst) -> bool {
+    match *f.inst(i) {
+        InstData::Store { .. }
+        | InstData::AtomicLoad { .. }
+        | InstData::AtomicStore { .. }
+        | InstData::AtomicRmw { .. }
+        | InstData::AtomicCas { .. }
+        | InstData::Fence { .. }
+        | InstData::VariadicStart => true,
+        InstData::Load { flags, .. } => flags.contains(MemFlags::VOLATILE),
+        _ => needs_frame(f, i),
+    }
+}
+
+/// A split for a profiled function [`plan_in`] cannot split: its kept part
+/// hands over more than the registers hold, or a stack address. When the
+/// kept part only reads (no store, no atomic, no volatile access, no call),
+/// each block it leaves for becomes `return call @f.slow(<own args>)`, and
+/// `f.slow` is all of the function: on the slow way the kept part runs
+/// again from the entry, which reads the same memory and comes to the same
+/// block. The slow way pays for the kept part twice; the profile says it is
+/// taken by at most a third of the entries, which save the frame.
+fn plan_restart(f: &Function, decls: &ModuleDecls, win64: bool) -> Result<Plan, &'static str> {
+    use crate::pgo::PGO_COUNT_UNKNOWN;
+    let known = |c: u64| c != PGO_COUNT_UNKNOWN;
+    let e = f.pgo_entry_count.filter(|&c| known(c) && c >= RESTART_MIN_ENTRIES).ok_or("no profile for a restart")?;
+    if f.pgo_block_counts.len() != f.blocks.len() {
+        return Err("no profile for a restart");
+    }
+    if !decls.x86_64 || win64 || f.sig.call_conv == forge_ir::CallConv::Win64 {
+        return Err("target of a restart");
+    }
+    let ints = f.sig.params.iter().filter(|p| !p.ty.uses_fp_regs()).count();
+    let fps = f.sig.params.len() - ints;
+    if ints > MAX_X86_SYSV_INT_REGS
+        || fps > MAX_REGS
+        || f.sig.params.iter().any(|p| p.ty == Type::I128 || matches!(p.purpose, ArgPurpose::ByVal { .. }))
+    {
+        return Err("arguments of a restart");
+    }
+    let entry = f.entry_block().ok_or("no body")?;
+    let n = f.blocks.len();
+    let count = |b: Block| f.pgo_block_counts[b.index()];
+    let hot = (e / RESTART_HOT_SHARE).max(1);
+    let is_slot_addr = |v: Value| matches!(f.value_inst_data(f.resolve(v)), Some(InstData::StackAddr { .. }));
+    let mut bad = BitSet::new(n);
+    let mut keep;
+    let mut rounds = 0;
+    loop {
+        let mut cand = BitSet::new(n);
+        let mut stack = vec![entry];
+        let mut seen = BitSet::new(n);
+        seen.insert(entry.index());
+        while let Some(b) = stack.pop() {
+            // Only the blocks the profile runs often: a rarer one is left
+            // to the copy, and keeps the duplicated part small.
+            if f.blocks[b.index()].cold || bad.contains(b.index()) || !known(count(b)) || count(b) < hot {
+                continue;
+            }
+            if f.block_insts(b).iter().any(|&i| has_effect(f, i)) {
+                bad.insert(b.index());
+                continue;
+            }
+            cand.insert(b.index());
+            for s in f.successors(b) {
+                if seen.insert(s.index()) {
+                    stack.push(s);
+                }
+            }
+        }
+        if !cand.contains(entry.index()) {
+            return Err("the entry needs a frame");
+        }
+        keep = reaches_return(f, &cand);
+        if !keep.contains(entry.index()) {
+            return Err("no way out without a frame");
+        }
+        // A stack address may only be handed to the rest, which the
+        // restart drops: a kept use (an operand, or an argument of an edge
+        // to a kept block) needs the frame.
+        let mut more = false;
+        for b in keep.iter() {
+            let blk = Block::new(b);
+            let insts = f.block_insts(blk);
+            let Some((&term, body)) = insts.split_last() else { continue };
+            let mut uses = false;
+            for &i in body {
+                f.for_each_arg(i, |v| uses |= is_slot_addr(v));
+            }
+            match f.inst(term) {
+                InstData::Jump { dest } => {
+                    uses |= keep.contains(dest.block.index()) && f.list(dest.args).iter().any(|&v| is_slot_addr(v));
+                }
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    uses |= is_slot_addr(*cond);
+                    for d in [then_dest, else_dest] {
+                        uses |= keep.contains(d.block.index()) && f.list(d.args).iter().any(|&v| is_slot_addr(v));
+                    }
+                }
+                InstData::Return { .. } => f.for_each_arg(term, |v| uses |= is_slot_addr(v)),
+                _ => f.for_each_arg(term, |v| uses |= is_slot_addr(v)),
+            }
+            if uses {
+                bad.insert(b);
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+        rounds += 1;
+        if rounds == 4 {
+            return Err(ADDRESSES);
+        }
+    }
+    let kept: usize = keep.iter().map(|b| f.blocks[b].insts.len()).sum();
+    if kept > RESTART_MAX_KEPT {
+        return Err("kept part too large for a restart");
+    }
+    let mut rest = BitSet::new(n);
+    for b in keep.iter() {
+        for s in f.successors(Block::new(b)) {
+            if !keep.contains(s.index()) {
+                rest.insert(s.index());
+            }
+        }
+    }
+    let targets: Vec<Block> = f.layout.iter().copied().filter(|b| rest.contains(b.index())).collect();
+    if targets.is_empty() {
+        return Err("nothing needs a frame");
+    }
+    // The entries that leave: at most what the targets count (they may
+    // have other predecessors in the rest).
+    let mut slow = 0u64;
+    for &t in &targets {
+        let c = count(t);
+        if !known(c) {
+            return Err("no profile for a restart");
+        }
+        slow = slow.saturating_add(c);
+    }
+    // The entries that leave run the kept part again (about its average
+    // way, by the profile) and the call into the copy; the others save the
+    // frame. The split must save half more than it adds.
+    let work: u128 = keep.iter().map(|b| u128::from(f.pgo_block_counts[b]) * f.blocks[b].insts.len() as u128).sum();
+    let again = u128::from(slow) * (work / u128::from(e) + RESTART_CALL_COST);
+    let saved = u128::from(e.saturating_sub(slow)) * RESTART_FRAME_COST;
+    if slow.saturating_mul(2) > e || again * 3 > saved * 2 {
+        return Err("too slow a restart");
+    }
+    let mut stack = targets.clone();
+    while let Some(b) = stack.pop() {
+        for s in f.successors(b) {
+            if rest.insert(s.index()) {
+                stack.push(s);
+            }
+        }
+    }
+    // A tail call needs no frame, and nothing lives across a call that
+    // does not return: a function whose rest calls only so has its frame
+    // for other reasons, which the split keeps.
+    let saves = |b: usize, i: Inst| {
+        needs_frame(f, i)
+            && !is_tail_call(f, Block::new(b), i)
+            && !matches!(*f.inst(i), InstData::Call { callee, .. } if decls.func(callee).noreturn)
+    };
+    if !rest.iter().any(|b| f.blocks[b].insts.iter().any(|&i| saves(b, i))) {
+        return Err("nothing needs a frame");
+    }
+    let own = f.block_params(entry);
+    if own.len() != f.sig.params.len() {
+        return Err("parameters");
+    }
+    let ident: Vec<(Value, usize)> = own.iter().copied().zip(0..).collect();
+    let live = vec![ident; targets.len()];
+    let xfer = vec![Vec::new(); targets.len()];
+    let cold = targets.iter().filter(|t| f.blocks[t.index()].cold).count();
+    Ok(Plan { targets, rest, params: f.sig.params.clone(), live, xfer, remat: Vec::new(), home: Vec::new(), shape: (0, kept, cold), restart: true })
+}
+
+/// The copy of a restart split: the whole function under its new name. Its
+/// profile is the original's, but for the entries that stay in the first
+/// half: the kept blocks run for the leaving entries only.
+fn restart_half(f: &Function, p: &Plan, name: &str) -> Function {
+    let mut g = f.clone();
+    g.name = name.to_string();
+    g.emit_order.clear();
+    if let Some(e) = f.pgo_entry_count.filter(|&c| c > 0 && c != crate::pgo::PGO_COUNT_UNKNOWN) {
+        let slow: u64 = p.targets.iter().map(|&t| f.pgo_block_counts[t.index()]).fold(0, u64::saturating_add);
+        for (b, c) in g.pgo_block_counts.iter_mut().enumerate() {
+            if !p.rest.contains(b) && *c != crate::pgo::PGO_COUNT_UNKNOWN {
+                *c = (u128::from(*c) * u128::from(slow) / u128::from(e)) as u64;
+            }
+        }
+    }
+    g
 }
 
 fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
@@ -948,7 +1178,7 @@ fn fast_half(f: &mut Function, p: &Plan, slow: FuncId) {
             };
             args.push(v);
         }
-        if p.targets.len() > 1 {
+        if p.targets.len() > 1 && !p.restart {
             let (i, v) = make_const(f, Type::I32, ti as u128).unwrap();
             insts.push(i);
             args.push(v);
@@ -1052,6 +1282,20 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
                 p = Ok(q);
             }
         }
+        // With a profile, a kept part that hands over too much may still
+        // run again in a copy of the whole function.
+        if let Err(why) = p
+            && matches!(why, ADDRESSES | "too many values" | "costs too much")
+        {
+            match plan_restart(f, &m.decls, win64) {
+                Ok(q) => {
+                    replacement = None;
+                    p = Ok(q);
+                }
+                Err(r) if show_stats && f.pgo_entry_count.is_some_and(|c| c > 0) => eprintln!("fastpath: {} no restart: {r}", f.name),
+                Err(_) => {}
+            }
+        }
         p.map(|p| (replacement, p))
     };
     let n = candidates.len();
@@ -1101,10 +1345,11 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         let mut f = replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
         m.bodies[k] = None;
         if show_stats {
-            eprintln!("fastpath: {} split, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
+            let how = if p.restart { "restart split" } else { "split" };
+            eprintln!("fastpath: {} {how}, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
         }
-        let (mut g, slots) = slow_half(&f, &p, &name);
-        if f.pgo_entry_count.is_some() {
+        let (mut g, slots) = if p.restart { (restart_half(&f, &p, &name), false) } else { slow_half(&f, &p, &name) };
+        if f.pgo_entry_count.is_some() && !p.restart {
             let slow_cnt: u64 = p
                 .targets
                 .iter()
@@ -1139,10 +1384,16 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
     let cx = PassCtx { decls, level, attrs: None };
     let clean_pair = |(_, _, f, g, slots): &mut (usize, FuncId, Function, Function, bool)| {
         let passes: [&[&str]; 2] = [if *slots { &["sroa", "dce", "cfg_simplify", "layout", "compact"] } else { &["layout", "compact"] }, &["dce", "cfg_simplify", "layout", "compact"]];
-        for (func, list) in [g, f].into_iter().zip(passes) {
+        for (func, list) in [&mut *g, &mut *f].into_iter().zip(passes) {
             for name in list {
                 (crate::pass_by_name(name).unwrap().run)(func, &cx);
             }
+        }
+        // A restart split leaves the addresses its kept part handed to the
+        // rest dead: once they are gone, the first half needs no slot.
+        if !f.slots.is_empty() && !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })) {
+            crate::util::drop_lifetimes_where(f, |_| true);
+            f.slots.clear();
         }
     };
     let nw = work.len();
@@ -1292,6 +1543,112 @@ block2:
         let slow_sig = &m.decls.func(m.decls.func_by_name("with_byval.slow").unwrap()).sig;
         assert_eq!(slow_sig.params.len(), 2);
         assert!(slow_sig.params.iter().all(|p| p.purpose == ArgPurpose::Normal), "{slow_sig:?}");
+    }
+
+    /// A profiled lookup whose miss needs seven loaded values and a stack
+    /// address: too much to hand over, so the miss calls a copy of the
+    /// whole function with the original arguments. The hit stays a leaf
+    /// with no slot, and both answers are those of the original.
+    #[test]
+    fn profiled_read_only_fast_path_restarts_in_a_full_copy() {
+        let src = r#"
+decl @work(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 import
+func @look(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(p: i64, k: i64):
+  a = load.i64 notrap aligned p
+  b = load.i64 notrap aligned p+8
+  c = load.i64 notrap aligned p+16
+  d = load.i64 notrap aligned p+24
+  e = load.i64 notrap aligned p+32
+  f = load.i64 notrap aligned p+40
+  g = load.i64 notrap aligned p+48
+  s = stack_addr ss0
+  t = icmp eq a, k
+  brif t, block1, block2(s)
+block1:
+  return b
+block2(q: i64):
+  store notrap aligned stack c, q
+  r = call @work(a, b, c, d, e, f, g, q)
+  r2 = iadd r, a
+  return r2
+}
+func @look_tail(i64, i64) -> i64 export {
+block0(p: i64, k: i64):
+  a = load.i64 notrap aligned p
+  b = load.i64 notrap aligned p+8
+  c = load.i64 notrap aligned p+16
+  d = load.i64 notrap aligned p+24
+  e = load.i64 notrap aligned p+32
+  f = load.i64 notrap aligned p+40
+  g = load.i64 notrap aligned p+48
+  t = icmp eq a, k
+  brif t, block1, block2
+block1:
+  return b
+block2:
+  r = call @work(a, b, c, d, e, f, g, k)
+  return r
+}
+func @look_store(i64, i64) -> i64 export {
+block0(p: i64, k: i64):
+  a = load.i64 notrap aligned p
+  store notrap aligned k, p
+  b = load.i64 notrap aligned p+8
+  c = load.i64 notrap aligned p+16
+  d = load.i64 notrap aligned p+24
+  e = load.i64 notrap aligned p+32
+  f = load.i64 notrap aligned p+40
+  g = load.i64 notrap aligned p+48
+  t = icmp eq a, k
+  brif t, block1, block2
+block1:
+  return b
+block2:
+  r = call @work(a, b, c, d, e, f, g, k)
+  r2 = iadd r, a
+  return r2
+}
+"#;
+        let profile = |m: &mut Module, slow: u64| {
+            for name in ["look", "look_store", "look_tail"] {
+                let id = m.decls.func_by_name(name).unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                f.pgo_entry_count = Some(10_000);
+                f.pgo_block_counts = vec![10_000, 10_000 - slow, slow];
+            }
+        };
+        // Without a profile, and with a slow side taken too often: no split.
+        let (m, _) = run_case(src, true, false);
+        assert!(m.decls.func_by_name("look.slow").is_none(), "{m}");
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        m.decls.x86_64 = true;
+        profile(&mut m, 4_000);
+        run_with(&mut m, OptLevel::O3, Budget { cost: 8, shared: 8 }, false, true);
+        assert!(m.decls.func_by_name("look.slow").is_none(), "{m}");
+        // Profiled, the miss rare: the restart split.
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        profile(&mut m, 1_000);
+        assert!(run_with(&mut m, OptLevel::O3, Budget { cost: 8, shared: 8 }, false, true));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        let look = m.decls.func_by_name("look").unwrap();
+        let slow = m.decls.func_by_name("look.slow").expect("restart split");
+        assert_eq!(m.decls.func(slow).sig, m.decls.func(look).sig);
+        let fast = m.bodies[look.index()].as_ref().unwrap();
+        assert!(fast.slots.is_empty(), "the fast half keeps no slot:\n{m}");
+        let calls: Vec<FuncId> = fast.layout_insts().filter_map(|(_, i)| match *fast.inst(i) {
+            InstData::Call { callee, .. } => Some(callee),
+            _ => None,
+        }).collect();
+        assert_eq!(calls, [slow], "{m}");
+        // A store in the kept part: it must not run twice.
+        assert!(m.decls.func_by_name("look_store.slow").is_none(), "{m}");
+        // Only a tail call on the slow side: no frame to save.
+        assert!(m.decls.func_by_name("look_tail.slow").is_none(), "{m}");
+        let _ = orig;
     }
 
     #[test]
