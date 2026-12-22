@@ -1246,6 +1246,39 @@ impl<'a> Lower<'a> {
                 }
                 return Some(self.indexed_amode(base, index, shift, disp));
             }
+            // SIB scales stop at 8. For a live index into 16-byte elements,
+            // reduce base + (idx << 4) to (idx + idx) followed by scale 8.
+            // This avoids copying the original index before a destructive
+            // shift and computes exactly the same wrapping i64 address.
+            if !self.c.fast && !self.c.opt_size
+                && self.ty(scaled) == Type::I64
+                && let Some(di) = self.fusable(scaled, d)
+                && let InstData::Binary { op, args: [a, b] } = *self.f.inst(di)
+            {
+                let (index, scale) = if op == BinaryOp::Imul && self.iconst(a).is_some() { (b, a) } else { (a, b) };
+                let shift_four = match op {
+                    BinaryOp::Ishl => self.iconst(scale).is_some_and(|k| k % 64 == 4),
+                    BinaryOp::Imul => self.iconst(scale) == Some(16),
+                    _ => false,
+                };
+                if shift_four && self.iconst(index).is_none()
+                    && self.c.uses[self.f.resolve(index).index()] > 1
+                {
+                    self.fuse(di);
+                    self.consume(scale);
+                    let idx_r = self.reg(index);
+                    let tmp = self.new_int();
+                    self.emit(MInst::Lea {
+                        sz: Sz::Q, rd: tmp,
+                        mem: AMode::Index { base: idx_r, index: idx_r, shift: 0, disp: 0 },
+                    });
+                    if let Some((slot, off)) = self.frame_slot(base, disp) {
+                        self.consume(base);
+                        return Some(AMode::SlotIndex { slot, off, index: tmp, shift: 3 });
+                    }
+                    return Some(AMode::Index { base: self.reg(base), index: tmp, shift: 3, disp });
+                }
+            }
             // Fold `base + idx * ((3|5|9) << s)` for `s in 1..=3` (e.g. 6, 10, 12,
             // 18, 20, 24, 36, 40, 72) into a 1-cycle `lea (idx, idx, m-1), tmp`
             // plus free SIB scale `<< s` in `[base + tmp*2^s + disp]`.
@@ -6118,6 +6151,63 @@ block0(p: i64, q: i64, j: i64):
                 _ => None,
             }).collect();
             assert_eq!(indexed, vec![(expected_shift, 8), (expected_shift, -8)]);
+        }
+    }
+
+    #[test]
+    fn live_stride16_splits_into_two_leas_or_scaled_memory() {
+        for (op, k) in [("ishl", 4), ("ishl", 68), ("imul", 16)] {
+            for disp in [-129, -128, 0, 127, 128, 4096] {
+                let c = lower_ir(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+block0(base: i64, idx: i64):
+  k = iconst.i64 {k}
+  off = {op} idx, k
+  p = iadd base, off
+  v = load.i64 p{disp:+}
+  r = bxor v, idx
+  return r
+}}"
+                ));
+                assert!(!c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Shl, amt: 4, .. })), "{:?}", c.insts);
+                let twice = c.insts.iter().find_map(|i| match *i {
+                    MInst::Lea { sz: Sz::Q, rd, mem: AMode::Index { base, index, shift: 0, disp: 0 } } if base == index => Some(rd),
+                    _ => None,
+                }).expect("one non-destructive doubling");
+                assert!(c.insts.iter().any(|i| matches!(*i, MInst::Load { mem: AMode::Index { index, shift: 3, disp: d, .. }, .. } | MInst::AluMem { mem: AMode::Index { index, shift: 3, disp: d, .. }, .. } if index == twice && d == disp)), "{:?}", c.insts);
+            }
+        }
+        // Non-memory integer addresses and aliasing base/index also wrap
+        // modulo 2^64; the original index is live in the XOR.
+        let c = lower_ir("func @f(i64) -> i64 export {
+block0(idx: i64):
+  k = iconst.i64 4
+  off = ishl idx, k
+  sum = iadd idx, off
+  r = bxor sum, idx
+  return r
+}");
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Lea { .. })).count(), 2, "{:?}", c.insts);
+    }
+
+    #[test]
+    fn stride16_retains_shift_when_dead_or_shared_or_size_optimized() {
+        for (header, tail) in [
+            ("", "return p"),
+            ("", "x = bxor p, off\n  r = bxor x, idx\n  return r"),
+            ("opt_size s", "r = bxor p, idx\n  return r"),
+        ] {
+            let c = lower_ir(&format!(
+                "func @f(i64, i64) -> i64 export {{
+  {header}
+block0(base: i64, idx: i64):
+  k = iconst.i64 4
+  off = ishl idx, k
+  p = iadd base, off
+  {tail}
+}}"
+            ));
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Shl, amt: 4, .. })), "{:?}", c.insts);
         }
     }
 
