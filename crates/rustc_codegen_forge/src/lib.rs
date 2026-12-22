@@ -3762,6 +3762,46 @@ fn main() {
         }
     }
 
+    #[test]
+    fn black_box_large_value_uses_one_stack_slot() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rust/black_box_large.rs");
+        let dir = test_temp_dir("black-box-large");
+        let bin = exe_path(&dir.0, "deep");
+        for opt in ["1", "2", "3", "s"] {
+            let out = std::process::Command::new(&rustc)
+                .env("FORGE_NO_LLVM_FALLBACK", "1")
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg("--edition=2024")
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustc -O{opt}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(
+                run.status.success(),
+                "-O{opt}: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                "3240",
+                "-O{opt}"
+            );
+        }
+    }
+
     /// `become` is a jump at every optimization level: each chain of
     /// `tests/rust/explicit_tail_calls.rs` is a million calls deep. Upstream
     /// `tests/ui/explicit-tail-calls/recursion-etc.rs` overflowed the stack
