@@ -1257,7 +1257,10 @@ impl<'a> Lower<'a> {
     /// Emission order: the function's preferred block order when it has one
     /// (blocks it misses keep their place at the end); each block's
     /// auxiliary blocks stay right after it, except loop-exit edge blocks,
-    /// which go to the end.
+    /// which go to the end, and, with a profile, the edge block of the
+    /// colder side of a branch whose other side comes next: right after the
+    /// branch, it would make the hotter side jump over it. That one waits
+    /// for the next block that does not fall through.
     fn plan_emission(&mut self, entry: Block) {
         let f = self.f;
         let c = &mut *self.c;
@@ -1293,6 +1296,36 @@ impl<'a> Lower<'a> {
             epos[c.mblock_of[b.index()] as usize] = k as u32;
         }
         let mut deferred: Vec<u32> = Vec::new();
+        // The target of each edge block: an auxiliary block that is one jump.
+        let mut edge_to = vec![NONE; c.mblocks.iter().map(|mb| mb.id as usize + 1).max().unwrap_or(0)];
+        for mb in &c.mblocks {
+            if mb.id >= norder
+                && mb.end > mb.start
+                && let MInst::Jump { target } = c.insts[mb.end as usize - 1]
+                && target < norder
+            {
+                edge_to[mb.id as usize] = target;
+            }
+        }
+        let main_of = |id: u32| if id < norder { id } else { edge_to.get(id as usize).copied().unwrap_or(NONE) };
+        let count = |id: u32| c.pgo_block_counts.get(c.order[id as usize].index()).copied().unwrap_or(0);
+        // How often `b` takes the edge to `x` rather than to `y` (IR block
+        // ids): exact into a block with one way in, the rest of `b`'s count
+        // when that is the other side, otherwise in proportion.
+        let edge_count = |b: Block, x: u32, y: u32| {
+            let cb = c.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
+            let single = |id: u32| c.in_edges[c.order[id as usize].index()] == 1;
+            if single(x) {
+                count(x).min(cb)
+            } else if single(y) {
+                cb.saturating_sub(count(y))
+            } else {
+                let (cx, cy) = (count(x), count(y));
+                if cx + cy == 0 { 0 } else { ((cb as u128 * cx as u128) / (cx as u128 + cy as u128)) as u64 }
+            }
+        };
+        let pgo = !c.pgo_block_counts.is_empty();
+        let mut waiting: Vec<u32> = Vec::new();
         let exits = |b: Block, t: Block| {
             let l = c.loop_of.get(b.index()).copied().unwrap_or(NONE);
             if l == NONE {
@@ -1313,19 +1346,63 @@ impl<'a> Lower<'a> {
                 continue;
             }
             c.emit_seq.push(li);
+            let next = ord.get(k + 1).map_or(NONE, |&n| c.mblock_of[n.index()]);
+            let main = &c.mblocks[li as usize];
+            let branch = match (main.end > main.start).then(|| c.insts[main.end as usize - 1]) {
+                Some(MInst::CondBr { taken, not_taken, .. }) => Some((taken, not_taken)),
+                _ => None,
+            };
+            let mut last = li as usize;
             let mut j = li as usize + 1;
             while j < c.mblocks.len() && c.mblocks[j].id >= norder {
                 let mb = &c.mblocks[j];
                 let far_forward = mb.end > mb.start
                     && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && epos[target as usize] != u32::MAX && epos[target as usize] != k as u32 + 1 && exits(b, c.order[target as usize]));
+                // The other side of the branch comes next and, by the
+                // profile, runs more often.
+                let colder_side = pgo
+                    && next != NONE
+                    && branch.is_some_and(|(taken, not_taken)| {
+                        let other = if mb.id == taken {
+                            not_taken
+                        } else if mb.id == not_taken {
+                            taken
+                        } else {
+                            return false;
+                        };
+                        let t = main_of(mb.id);
+                        if main_of(other) != next || t == NONE || t == next {
+                            return false;
+                        }
+                        edge_count(b, t, next) < edge_count(b, next, t)
+                    });
                 if far_forward && !f.blocks[b.index()].cold {
                     deferred.push(j as u32);
+                } else if colder_side {
+                    waiting.push(j as u32);
                 } else {
                     c.emit_seq.push(j as u32);
+                    last = j;
                 }
                 j += 1;
             }
+            // Nothing falls out of the last block placed: the edge blocks
+            // that wait go here. Not after a jump that may be all there is
+            // to its block once copies are coalesced: branches skip such a
+            // block, and what comes before it may fall through.
+            if !waiting.is_empty() {
+                let mb = &c.mblocks[last];
+                let ends = c.insts[mb.start as usize..mb.end as usize].split_last().is_some_and(|(end, body)| match *end {
+                    MInst::Ret { .. } | MInst::Trap { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } => true,
+                    MInst::Jump { target } => target != next && body.iter().any(|mi| mi.copy_regs().is_none() && !matches!(mi, MInst::Cmov { .. })),
+                    _ => false,
+                });
+                if ends {
+                    c.emit_seq.append(&mut waiting);
+                }
+            }
         }
+        c.emit_seq.append(&mut waiting);
         c.emit_seq.extend(deferred);
         debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
     }
@@ -4222,4 +4299,63 @@ fn rotate_loops(f: &Function, order: &mut Vec<Block>, scratch: &mut Vec<Block>) 
         }
     }
     std::mem::swap(order, scratch);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where each block goes in `emit_seq`: (IR block of the block, or of the
+    /// block an edge block leaves, and whether it is an edge block).
+    fn emission(ir: &str, counts: Option<&[u64]>) -> Vec<(u32, bool)> {
+        let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+        let (_, f) = module.defined_funcs().next().unwrap();
+        let mut f = f.clone();
+        f.emit_order = f.layout.clone();
+        if let Some(counts) = counts {
+            f.pgo_entry_count = Some(counts[0]);
+            f.pgo_block_counts = counts.to_vec();
+        }
+        let mut c = LowerCtx::default();
+        Lower { f: &f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        let norder = c.order.len() as u32;
+        c.emit_seq.iter().map(|&li| (c.mblocks[li as usize].ir_block, c.mblocks[li as usize].id >= norder)).collect()
+    }
+
+    #[test]
+    fn the_edge_block_of_the_colder_side_waits_for_a_block_that_does_not_fall_through() {
+        // block0 and block1 each branch to the next block or to block2,
+        // whose parameter takes an edge block. (Blocks are numbered as
+        // they first appear, the text order is the layout.)
+        let ir = "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  c = icmp eq x, y
+  brif c, block1, block2(x)
+block1:
+  t = iadd x, y
+  brif t, block3, block2(t)
+block3:
+  return y
+block2(v: i64):
+  return v
+}";
+        let edge = |seq: &[(u32, bool)], from: u32| seq.iter().position(|&e| e == (from, true)).unwrap();
+        let main = |seq: &[(u32, bool)], b: u32| seq.iter().position(|&e| e == (b, false)).unwrap();
+        // block2 is the rare way out of both: its edge blocks go after the
+        // return of block3, and each branch falls into the next block.
+        let seq = emission(ir, Some(&[1000, 990, 100, 900]));
+        assert_eq!(main(&seq, 1), main(&seq, 0) + 1, "{seq:?}");
+        assert_eq!(main(&seq, 3), main(&seq, 1) + 1, "{seq:?}");
+        assert!(edge(&seq, 0) > main(&seq, 3) && edge(&seq, 1) > main(&seq, 3), "{seq:?}");
+        assert!(edge(&seq, 0) < main(&seq, 2) && edge(&seq, 1) < main(&seq, 2), "{seq:?}");
+        // block2 is the common way out of block0: its edge block stays
+        // after the branch.
+        let seq = emission(ir, Some(&[1000, 100, 910, 90]));
+        assert_eq!(edge(&seq, 0), main(&seq, 0) + 1, "{seq:?}");
+        // Without a profile, every edge block follows its branch.
+        let seq = emission(ir, None);
+        assert_eq!(edge(&seq, 0), main(&seq, 0) + 1, "{seq:?}");
+        assert_eq!(edge(&seq, 1), main(&seq, 1) + 1, "{seq:?}");
+    }
 }
