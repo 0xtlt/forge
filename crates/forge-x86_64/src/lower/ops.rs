@@ -87,6 +87,18 @@ impl<'a> Lower<'a> {
                     let mem = self.amode(addr, offset as i64, inst);
                     let sz = if bytes == 4 { Sz::L } else { Sz::Q };
                     self.emit(MInst::StoreImm { sz, imm: bits as u32 as i32, mem });
+                } else if !flags.contains(MemFlags::VOLATILE)
+                    && let Some(d) = self.fusable(value, inst)
+                    && let InstData::Unary { op: UnaryOp::Bitcast, arg, .. } = *self.f.inst(d)
+                    && matches!((self.ty(arg), ty), (Type::F32, Type::I32) | (Type::F64, Type::I64) | (Type::I32, Type::F32) | (Type::I64, Type::F64))
+                {
+                    // A bitcast changes only the register class, not the
+                    // stored bytes. Use the original register's store and
+                    // avoid a move between the XMM and integer files.
+                    self.fuse(d);
+                    let rs = self.reg(arg);
+                    let mem = self.amode(addr, offset as i64, inst);
+                    self.emit(MInst::Store { op: store_op(self.ty(arg)), rs, mem });
                 } else if self.foldable_tls_addr(addr, inst)
                     && let InstData::TlsAddr { data } = *self.f.inst(self.f.value_inst(self.f.resolve(addr)).unwrap())
                     && store_op(ty) == StoreOp::Q64
@@ -6839,6 +6851,28 @@ block2:
             "folded load must not remain: {:?}",
             c.insts
         );
+    }
+
+    #[test]
+    fn scalar_float_integer_bitcast_stores_use_source_register_class() {
+        for (src, dst, expected) in [
+            ("f32", "i32", StoreOp::F32),
+            ("f64", "i64", StoreOp::F64),
+            ("i32", "f32", StoreOp::L32),
+            ("i64", "f64", StoreOp::Q64),
+        ] {
+            for (flags, single) in [("", true), ("volatile ", true), ("", false)] {
+                let ret = if single { String::new() } else { format!(" -> {dst}") };
+                let val = if single { "" } else { " v" };
+                let ir = format!("func @f(i64, {src}){ret} export {{\nblock0(p: i64, arg: {src}):\n  v = bitcast.{dst} arg\n  store {flags}v, p\n  return{val}\n}}");
+                let c = lower_ir(&ir);
+                let folded = flags.is_empty() && single;
+                assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::XmmToGpr { .. } | MInst::GprToXmm { .. })), !folded, "{ir}: {:?}", c.insts);
+                if folded {
+                    assert!(c.insts.iter().any(|i| matches!(i, MInst::Store { op, .. } if *op == expected)), "{ir}: {:?}", c.insts);
+                }
+            }
+        }
     }
 
     #[test]
