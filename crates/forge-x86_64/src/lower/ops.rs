@@ -1263,6 +1263,11 @@ impl<'a> Lower<'a> {
                 };
                 if shift_four && self.iconst(index).is_none()
                     && self.c.uses[self.f.resolve(index).index()] > 1
+                    // Let the other operand use its existing SIB fold.
+                    // In particular, a deferred odd product is not yet
+                    // the full base value until its scale is consumed.
+                    && self.scaled_index(base, d).is_none()
+                    && self.deferred_scale_mul(base, d).is_none()
                 {
                     self.fuse(di);
                     self.consume(scale);
@@ -6188,6 +6193,30 @@ block0(idx: i64):
   return r
 }");
         assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Lea { .. })).count(), 2, "{:?}", c.insts);
+    }
+
+    #[test]
+    fn stride16_keeps_the_existing_encodable_base_scale() {
+        for shift in 1..=3 {
+            for reverse in [false, true] {
+                let operands = if reverse { "stride, scaled" } else { "scaled, stride" };
+                let c = lower_ir(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  k = iconst.i64 {shift}
+  scaled = ishl a, k
+  s = iconst.i64 4
+  stride = ishl b, s
+  sum = iadd {operands}
+  r = bxor sum, b
+  return r
+}}"
+                ));
+                assert!(c.insts.iter().any(|i| matches!(*i, MInst::Lea { mem: AMode::Index { shift: sh, .. }, .. } if sh == shift)), "{:?}", c.insts);
+                assert!(c.insts.iter().any(|i| matches!(*i, MInst::ShiftImm { op: ShOp::Shl, amt: 4, .. })), "{:?}", c.insts);
+                assert!(!c.insts.iter().any(|i| matches!(*i, MInst::Lea { mem: AMode::Index { base, index, shift: 0, disp: 0 }, .. } if base == index)), "{:?}", c.insts);
+            }
+        }
     }
 
     #[test]
