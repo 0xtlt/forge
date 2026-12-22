@@ -10013,13 +10013,15 @@ mod tests {
     #[test]
     fn align_loops_pgo_skips_hot_fallthrough_entries() {
         // IR block 1 falls into the loop header (IR block 0, the loop).
-        let run = |pred_cnt: u64, loop_cnt: u64, falls_in: bool| -> usize {
+        let run = |profile: Option<(u64, u64)>, falls_in: bool| -> usize {
             let mut lc = LowerCtx::default();
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0, NONE];
-            lc.pgo_entry_count = Some(pred_cnt);
-            lc.loop_pgo = vec![loop_cnt];
-            lc.pgo_block_counts = vec![loop_cnt, pred_cnt];
+            if let Some((pred_cnt, loop_cnt)) = profile {
+                lc.pgo_entry_count = Some(1);
+                lc.loop_pgo = vec![loop_cnt];
+                lc.pgo_block_counts = vec![loop_cnt, pred_cnt];
+            }
             let mut ec = EmitCtx {
                 forward: vec![0, 1],
                 loop_header_of: vec![NONE, 0],
@@ -10042,12 +10044,21 @@ mod tests {
             align_loops(&lc, &mut ec, &mut [], 0);
             ec.code.len()
         };
+        // Without a profile the header is padded however it is entered.
+        assert!(run(None, true) > 16);
         // Two trips a visit, entered by falling in: no padding.
-        assert_eq!(run(1000, 2000, true), 16);
-        // Ten trips a visit: the entry is cold next to the header.
-        assert!(run(1000, 10_000, true) > 16);
+        assert_eq!(run(Some((1000, 2000)), true), 16);
+        // Exactly a fifth is still cold; one more is not.
+        assert!(run(Some((1000, 5000)), true) > 16);
+        assert_eq!(run(Some((1001, 5000)), true), 16);
+        assert!(run(Some((1000, 10_000)), true) > 16);
         // Entered by a jump: the padding never runs on entry.
-        assert!(run(1000, 2000, false) > 16);
+        assert!(run(Some((1000, 2000)), false) > 16);
+        // A count that does not fit five times over is hot.
+        assert_eq!(run(Some((u64::MAX / 4, 1000)), true), 16);
+        // Unknown counts leave the header as it was without a profile.
+        assert!(run(Some((u64::MAX, 1000)), true) > 16);
+        assert!(run(Some((1000, u64::MAX)), true) > 16);
     }
 
     #[test]
