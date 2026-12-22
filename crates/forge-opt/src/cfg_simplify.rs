@@ -1181,6 +1181,28 @@ fn reachable_predecessor_counts(f: &mut Function, entry: Block, npreds: &mut Vec
     (has_forwarder, has_jump, has_single_exit)
 }
 
+/// A jumping predecessor whose terminator is replaced by an exit no longer
+/// executes that shared exit. Keep the remaining block's profile consistent.
+/// The source count is unknown if a preceding forwarding rewrite bypassed
+/// any of its incoming edges.
+fn subtract_duplicated_exit_count(f: &mut Function, source: Block, dest: Block) {
+    use crate::pgo::PGO_COUNT_UNKNOWN;
+    let counts = &mut f.pgo_block_counts;
+    if counts.is_empty() {
+        return;
+    }
+    let from = counts.get(source.index()).copied().unwrap_or(PGO_COUNT_UNKNOWN);
+    let to = counts.get(dest.index()).copied().unwrap_or(PGO_COUNT_UNKNOWN);
+    if dest.index() >= counts.len() {
+        counts.resize(dest.index() + 1, PGO_COUNT_UNKNOWN);
+    }
+    counts[dest.index()] = if from == PGO_COUNT_UNKNOWN || to == PGO_COUNT_UNKNOWN {
+        PGO_COUNT_UNKNOWN
+    } else {
+        to.checked_sub(from).unwrap_or(PGO_COUNT_UNKNOWN)
+    };
+}
+
 fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
     let before = f.layout.len();
     if before <= 1 {
@@ -1224,6 +1246,12 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                         args_buf.extend(f.list(bc.args).iter().copied());
                         subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
                         let l = f.make_list(&buf);
+                        // The forwarded block no longer receives this edge.
+                        // Its old count cannot be used for a subsequent exit
+                        // duplication, including in a later CFG cleanup round.
+                        if let Some(count) = f.pgo_block_counts.get_mut(bc.block.index()) {
+                            *count = crate::pgo::PGO_COUNT_UNKNOWN;
+                        }
                         sc.npreds[bc.block.index()] -= 1;
                         sc.npreds[fwd.block.index()] += 1;
                         *edge_mut(f, t, e) = BlockCall { block: fwd.block, args: l };
@@ -1258,11 +1286,17 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                             subst_params(f, d, &args_buf, f.list(args), &mut buf);
                             let l = f.make_list(&buf);
                             f.insts[t.index()] = InstData::Return { args: l };
+                            if p == entry || sc.npreds[p.index()] > 0 {
+                                subtract_duplicated_exit_count(f, p, d);
+                            }
                             sc.npreds[d.index()] -= 1;
                             changed = true;
                         }
                         InstData::Trap { code } => {
                             f.insts[t.index()] = InstData::Trap { code };
+                            if p == entry || sc.npreds[p.index()] > 0 {
+                                subtract_duplicated_exit_count(f, p, d);
+                            }
                             sc.npreds[d.index()] -= 1;
                             changed = true;
                         }
@@ -2384,6 +2418,115 @@ block5:
         let (text, counts) = upcast_with_counts(|s| s.replace("block9: cold", "block6:\n  jump block2\nblock9: cold"), &[]);
         assert!(text.contains("block2"), "{text}");
         assert_eq!(counts, [100, 40, 20, 0, 40], "{text}");
+    }
+
+    #[test]
+    fn duplicated_shared_exits_preserve_remaining_profile_counts() {
+        let src = r#"
+func @f(i32, i32, i64) export {
+block0(c1: i32, c2: i32, p: i64):
+  brif c1, block1, block3
+block1:
+  brif c2, block2, block4
+block2:
+  v1 = iconst.i32 7
+  store volatile v1, p
+  jump block3
+block4:
+  v2 = iconst.i32 8
+  store volatile v2, p
+  jump block3
+block3:
+  EXIT
+}
+"#;
+        for exit in ["return", "trap 1"] {
+            for (initial, expected) in [
+                ([100, 95, 90, 5, 100], Some(5)),
+                ([100, 95, 90, 5, 95], Some(0)),
+                ([100, 95, 90, 5, 89], Some(crate::pgo::PGO_COUNT_UNKNOWN)),
+                ([100, 95, crate::pgo::PGO_COUNT_UNKNOWN, 5, 100], Some(crate::pgo::PGO_COUNT_UNKNOWN)),
+                ([100, 95, 90, 5, crate::pgo::PGO_COUNT_UNKNOWN], Some(crate::pgo::PGO_COUNT_UNKNOWN)),
+                ([0; 5], None),
+            ] {
+                let mut m = parse_module(&src.replace("EXIT", exit)).unwrap();
+                let f = m.bodies.iter_mut().flatten().next().unwrap();
+                let blocks = f.layout.clone();
+                if expected.is_some() {
+                    f.pgo_entry_count = Some(initial[0]);
+                    f.pgo_block_counts = vec![0; f.blocks.len()];
+                    for (&b, c) in blocks.iter().zip(initial) {
+                        f.pgo_block_counts[b.index()] = c;
+                    }
+                }
+                let mut alias_bloom = 0;
+                assert!(thread_and_merge(f, &mut alias_bloom));
+                assert!(matches!(f.inst(f.terminator(blocks[2]).unwrap()), InstData::Return { .. } | InstData::Trap { .. }));
+                assert!(matches!(f.inst(f.terminator(blocks[3]).unwrap()), InstData::Return { .. } | InstData::Trap { .. }));
+                assert_eq!(f.pgo_block_counts.get(blocks[4].index()).copied(), expected);
+                verify_module(&m).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn bypassed_dead_forwarder_does_not_subtract_profile_flow_twice() {
+        let mut m = parse_module(r#"
+func @f(i32, i32, i64) export {
+block0(c1: i32, c2: i32, p: i64):
+  brif c1, block1, block2
+block1:
+  jump block3
+block2:
+  brif c2, block3, block4
+block4:
+  v1 = iconst.i32 7
+  store volatile v1, p
+  jump block3
+block3:
+  return
+}
+"#).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let blocks = f.layout.clone();
+        f.pgo_entry_count = Some(100);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&b, c) in blocks.iter().zip([100, 60, 40, 5, 100]) {
+            f.pgo_block_counts[b.index()] = c;
+        }
+        let mut alias_bloom = 0;
+        assert!(thread_and_merge(f, &mut alias_bloom));
+        assert_eq!(f.pgo_block_counts[blocks[4].index()], 95);
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn duplicated_hot_return_is_laid_out_as_fallthrough() {
+        let mut m = parse_module(r#"
+func @f(i32, i64) export {
+block0(c: i32, p: i64):
+  brif c, block2, block1
+block1:
+  v1 = iconst.i32 7
+  store volatile v1, p
+  jump block2
+block2:
+  return
+}
+"#).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let blocks = f.layout.clone();
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&b, c) in blocks.iter().zip([1000, 999, 1000]) {
+            f.pgo_block_counts[b.index()] = c;
+        }
+        let mut alias_bloom = 0;
+        assert!(thread_and_merge(f, &mut alias_bloom));
+        assert_eq!(f.pgo_block_counts[blocks[2].index()], 1);
+        crate::layout::layout(f, Some(&m.decls));
+        assert_eq!(f.emit_order, blocks);
+        verify_module(&m).unwrap();
     }
 
     #[test]
