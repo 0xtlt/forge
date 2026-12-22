@@ -3818,8 +3818,24 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                 }
                 _ => {}
             }
+            // A displacement is not merged into a wide constant (beyond a
+            // signed 32-bit displacement) on 64-bit targets: `(x + W) + 8`
+            // keeps `x + W`, the address of an object in a fixed-address
+            // arena that the accesses to its other fields share, and each
+            // access folds its field offset into its displacement
+            // (`fold_addr`). As `x + (W + 8)` every field needs its own
+            // 64-bit constant (`movabs` on x86-64, `movz`+`movk` on AArch64)
+            // and its own register, and CSE no longer sees the shared sum.
+            let wide_ok = !c.f.ptr_32;
+            let keeps_wide = |k1: u128| {
+                wide_ok
+                    && ty == Type::I64
+                    && i32::try_from(sk).is_ok()
+                    && i32::try_from(sext(ty, k1)).is_err()
+            };
             if let Some(InstData::Binary { op: Iadd, args: [x, y] }) = da
                 && let Some(k1) = c.ic(y)
+                && !keeps_wide(k1)
                 && let Some(v) = c.konst(ty, k.wrapping_add(k1))
             {
                 return Act::Rewrite(InstData::Binary { op: Iadd, args: [x, v] });
@@ -3837,6 +3853,7 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
                     (None, 0)
                 };
                 if let Some(base) = base
+                    && !keeps_wide(k1)
                     && let Some(v) = c.konst(ty, k.wrapping_add(k1))
                 {
                     return Act::Rewrite(InstData::Binary { op: Iadd, args: [base, v] });
@@ -10760,6 +10777,60 @@ block0(x: i32, y: i32):
                     check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
                 }
             }
+        }
+        verify_module(&m).unwrap();
+    }
+
+    /// A field offset stays out of a wide constant on 64-bit targets:
+    /// `(o + W) + 8`, with `W` beyond a signed 32-bit displacement (a
+    /// fixed-address arena base), keeps `o + W` (the object's address) and
+    /// the 8 moves into the displacement of the access through it. As
+    /// `o + (W + 8)` the field would need its own 64-bit constant and the
+    /// object's address would no longer be shared with its other fields.
+    #[test]
+    fn add_const_keeps_wide_base_apart_from_field_offsets() {
+        let src = r#"
+func @plain(i32) -> i64 export {
+block0(h: i32):
+  w = iconst.i64 70373039144960
+  x = uext.i64 h
+  s = iconst.i64 3
+  o = ishl x, s
+  p = iadd o, w
+  e = iconst.i64 8
+  q = iadd p, e
+  a = load.i64 notrap p
+  b = load.i64 notrap q
+  r = iadd a, b
+  return r
+}
+func @nonnull(i32) -> i64 export {
+block0(h: i32):
+  w = iconst.i64 70373039144960
+  x = uext.i64 h
+  s = iconst.i64 3
+  o = ishl x, s
+  p = iadd o, w
+  n = nonnull.i64 p
+  e = iconst.i64 24
+  q = iadd n, e
+  a = load.i64 notrap n
+  b = load.i32 notrap q
+  c = uext.i64 b
+  r = iadd a, c
+  return r
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        for (name, off) in [("plain", 8), ("nonnull", 24)] {
+            let id = m.decls.func_by_name(name).unwrap();
+            crate::run_passes(&["instcombine", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+            let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
+            assert_eq!(ir.matches("iconst.i64 70373039144960").count(), 1, "{name}: one wide constant:\n{ir}");
+            assert!(!ir.contains(&format!("iconst.i64 {}", 70373039144960_i64 + off)), "{name}: no W + {off}:\n{ir}");
+            assert!(ir.contains(&format!("+{off}\n")), "{name}: {off} in the access's displacement:\n{ir}");
         }
         verify_module(&m).unwrap();
     }
