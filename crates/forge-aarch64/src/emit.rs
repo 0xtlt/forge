@@ -344,8 +344,7 @@ struct Emitter<'a> {
     hot_returns: u32,
     /// Offset of the first block that only traps, or NONE.
     trap_at: u32,
-    /// Code offset that only a branch reaches (after a call that does not
-    /// return), or NONE.
+    /// End of a non-returning call or jump table, or NONE.
     dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
     block_cold: &'a mut Vec<(u32, u8)>,
@@ -5776,6 +5775,7 @@ fn emit_body(
             owner[li] = at;
         }
     }
+    let mut falls_in = true;
     let mut prev_fallthrough_ir_block = NONE;
     for (pos, &li) in post_live.iter().enumerate() {
         let mb = &lc.mblocks[li];
@@ -5794,7 +5794,7 @@ fn emit_body(
         {
             if em.trap_at == NONE {
                 em.trap_at = em.code.len() as u32;
-            } else if !em.long_branches && em.no_fallthrough() {
+            } else if !em.long_branches && !falls_in {
                 label_off[mb.id as usize] = em.trap_at;
                 em.bound[mb.id as usize] = em.trap_at;
                 em.last_cmp = None;
@@ -5810,7 +5810,7 @@ fn emit_body(
             && !(ek < edits.len() && edits[ek].gap <= mb.start)
             && em.epilogue_at != NONE
             && !em.long_branches
-            && em.no_fallthrough()
+            && !falls_in
         {
             label_off[mb.id as usize] = em.epilogue_at;
             em.bound[mb.id as usize] = em.epilogue_at;
@@ -5819,7 +5819,6 @@ fn emit_body(
             continue;
         }
         let block_start = em.code.len() as u32;
-        let falls_in = !em.no_fallthrough();
         label_off[mb.id as usize] = block_start;
         em.cold = lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false);
         let is_main = (mb.id as usize) < lc.order.len();
@@ -6241,7 +6240,11 @@ fn emit_body(
                 }
             }
         }
-        if em.code.len() as u32 > block_start {
+        // An empty block can still be a branch target. It falls through
+        // even when the instruction before its label ends control flow.
+        let end = em.pos();
+        falls_in = end == block_start || (end != em.dead_end && !starts_run(em.code, end));
+        if end > block_start {
             prev_fallthrough_ir_block = ir_block;
             if !em.cold && is_main && !seen_loop.is_empty() {
                 let mut l = lc.loop_of.get(ir_block as usize).copied().unwrap_or(NONE);
@@ -7514,26 +7517,6 @@ impl Emitter<'_> {
     #[inline]
     fn pos(&self) -> u32 {
         self.code.len() as u32
-    }
-
-    /// The instruction emitted last never continues to the next one: `b`,
-    /// `br`, `ret`, `brk`, or a call that does not return. (Not the `b` of
-    /// a long conditional branch, `b.cc +8; b far`: the conditional one
-    /// continues after it.)
-    fn no_fallthrough(&self) -> bool {
-        let n = self.code.len();
-        if n < 4 {
-            return false;
-        }
-        if self.dead_end == n as u32 {
-            return true;
-        }
-        let word = |p: usize| u32::from_le_bytes([self.code[p], self.code[p + 1], self.code[p + 2], self.code[p + 3]]);
-        let w = word(n - 4);
-        if w & 0xfc00_0000 == 0x1400_0000 {
-            return !(n >= 8 && is_hop(word(n - 8)));
-        }
-        w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
     }
 
     fn branch(&mut self, word: u32, label: u32, kind: FixKind) {
