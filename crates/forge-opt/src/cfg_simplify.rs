@@ -810,6 +810,14 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> b
                     f.insts[t.index()] = InstData::Jump { dest };
                     facts.invalidate();
                     changed = true;
+                } else if let Some(cx) = cx
+                    && let Some(fa) = facts.get(f)
+                    && implied_zero_test(f, cx.decls, &fa.preds, b, cond, then_dest, else_dest)
+                {
+                    // The zero edge is one of the comparison's now.
+                    fa.preds[else_dest.block.index()] -= 1;
+                    f.insts[t.index()] = InstData::Jump { dest: then_dest };
+                    changed = true;
                 }
             }
             InstData::Switch { arg, table } => {
@@ -864,6 +872,54 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> b
         }
     }
     changed
+}
+
+/// `brif x, nz, zero` where `nz`, entered only from here, compares `x`
+/// with a value that is never zero and sends the unequal case to `zero`
+/// as well: `x == 0` fails that comparison anyway, so the zero test is
+/// redundant and `nz` can be entered directly. This is how
+/// `opt == Some(p)` comes out for an `Option` of a non-null handle or
+/// reference (the niche is 0): `opt != 0 && opt == p`.
+///
+/// `nz` must hold only the comparison (and constants), so that running it
+/// when `x` is zero does nothing more than pick the same destination. The
+/// comparison then also runs when `x` is zero, so `y` must be nonzero
+/// there too: not a `nonnull` of `x`, nor one in this block (where a
+/// `nonnull` hoisted out of `nz` would be: it is only sure below the test).
+fn implied_zero_test(f: &Function, decls: &ModuleDecls, preds: &[u32], b: Block, cond: Value, then_dest: BlockCall, else_dest: BlockCall) -> bool {
+    let (x, nz, zero) = match f.value_inst_data(f.resolve(cond)) {
+        Some(&InstData::Icmp { cc: IntCC::Eq, args: [a, k] }) if iconst_of(f, f.resolve(k)).is_some_and(|(_, c)| c == 0) => (a, else_dest, then_dest),
+        Some(&InstData::Icmp { cc: IntCC::Ne, args: [a, k] }) if iconst_of(f, f.resolve(k)).is_some_and(|(_, c)| c == 0) => (a, then_dest, else_dest),
+        _ => (cond, then_dest, else_dest),
+    };
+    let x = f.resolve(x);
+    if nz.block == zero.block || nz.block == b || !f.list(nz.args).is_empty() || preds.get(nz.block.index()) != Some(&1) || !f.value_type(x).is_int() {
+        return false;
+    }
+    let insts = f.block_insts(nz.block);
+    let Some((&t, body)) = insts.split_last() else { return false };
+    let InstData::Brif { cond: c2, then_dest: t2, else_dest: e2 } = f.insts[t.index()] else { return false };
+    let c2 = f.resolve(c2);
+    let Some(&InstData::Icmp { cc, args: [p, q] }) = f.value_inst_data(c2) else { return false };
+    let unequal = match cc {
+        IntCC::Eq => e2,
+        IntCC::Ne => t2,
+        _ => return false,
+    };
+    let (p, q) = (f.resolve(p), f.resolve(q));
+    let y = if p == x { q } else if q == x { p } else { return false };
+    if !body.iter().all(|&i| f.inst_results(i).next().is_some_and(|r| f.resolve(r) == c2) || matches!(f.insts[i.index()], InstData::Iconst { .. }))
+        || !same_args(f, &unequal, &zero)
+        || !known_nonzero(f, decls, y)
+    {
+        return false;
+    }
+    match f.value_inst_data(y) {
+        Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) => {
+            f.resolve(arg) != x && !f.block_insts(b).iter().any(|&i| f.inst_results(i).next().is_some_and(|r| f.resolve(r) == y))
+        }
+        _ => true,
+    }
 }
 
 /// When a dense `i8` switch (`cases.len() >= 8`, non-size opt) sends its
@@ -2147,6 +2203,47 @@ block2(result: i8):
             verify_module(&m).unwrap();
             for x in 0..=255 {
                 let args = [Val::new(Type::I8, x)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_test_before_an_equality_with_a_nonzero_value_goes() {
+        // `opt == Some(p)` with a 0 niche: `opt != 0 && opt == p`.
+        let src = |y: &str| format!(r#"
+func @f(i32, i32) -> i32 export {{
+block0(x: i32, h: i32):
+  {y}
+  jump block1
+block1:
+  brif x, block2, block3
+block2:
+  c = icmp eq x, y
+  brif c, block4, block3
+block3:
+  k = iconst.i32 7
+  return k
+block4:
+  return x
+}}
+"#);
+        for (y, folded) in [("y = nonnull.i32 h", true), ("y = iconst.i32 5", true), ("y = iadd h, h", false), ("y = nonnull.i32 x", false)] {
+            let orig = parse_module(&src(y)).unwrap();
+            let mut m = orig.clone();
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &orig.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            fold_branches_inner(f, Some(&cx), false);
+            let b1 = f.layout[1];
+            let jumps = matches!(f.insts[f.terminator(b1).unwrap().index()], InstData::Jump { .. });
+            assert_eq!(jumps, folded, "{y}\n{f}");
+            verify_module(&m).unwrap();
+            if y.contains("nonnull") {
+                continue;
+            }
+            for x in [0u128, 5, 9] {
+                let args = [Val::new(Type::I32, x), Val::new(Type::I32, 3)];
                 check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
             }
         }
