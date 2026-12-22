@@ -501,7 +501,7 @@ impl Lease {
                 let mem_enabled = mem::memory_gating_enabled();
                 let (est_rss, policy) = if mem_enabled {
                     let est_rss = job.as_ref().map_or(mem::DEFAULT_ESTIMATED_RSS, |j| mem::lookup_crate_rss(&scheduler.root, j));
-                    (est_rss, mem::active_policy(mem::max_memory_from_env()))
+                    (est_rss, mem::active_policy(mem::max_memory_from_env(), mem::max_heavy_from_env()))
                 } else {
                     (mem::DEFAULT_ESTIMATED_RSS, None)
                 };
@@ -632,6 +632,8 @@ mod mem {
     const HEAVY_ABSOLUTE_BYTES: u64 = 2 << 30;
     /// Relative RSS threshold (% of memory budget) for serializing heavy crates.
     const HEAVY_BUDGET_PERCENT: u64 = 35;
+    /// How many heavy crates run at once, at most (`FORGE_MAX_HEAVY_CRATES`).
+    pub(super) const DEFAULT_MAX_HEAVY: usize = 2;
     /// Maximum persisted crate weight entries in `rss-weights.tsv`.
     const MAX_WEIGHT_ENTRIES: usize = 1024;
     /// Floor for recorded crate RSS to avoid noisy tiny measurements (16 MiB).
@@ -662,7 +664,8 @@ mod mem {
     pub(super) const NOTICE: Duration = Duration::from_secs(1);
     /// The session log's lines of jobs memory held back for `NOTICE` or more:
     /// `memwait <crate> <bytes> <ms> low|budget`, where the bytes are what was
-    /// available (`low`) or the budget (`budget`).
+    /// available (`low`) or the budget (`budget`), or
+    /// `memwait <crate> <limit> <ms> heavy`, with the limit on heavy crates.
     pub(crate) const SESSION_KIND: &str = "memwait";
 
     static MEM_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -739,6 +742,14 @@ mod mem {
         std::env::var("FORGE_MAX_MEMORY").ok().and_then(|s| parse_memory_limit(&s))
     }
 
+    pub(super) fn max_heavy_from_env() -> usize {
+        std::env::var("FORGE_MAX_HEAVY_CRATES").ok().and_then(|s| parse_max_heavy(&s)).unwrap_or(DEFAULT_MAX_HEAVY)
+    }
+
+    pub(super) fn parse_max_heavy(raw: &str) -> Option<usize> {
+        raw.trim().parse().ok().filter(|&n| n > 0)
+    }
+
     /// Parses a memory cap such as `8G`, `8GiB`, `4096M`, `4096MiB`, `1.5G`, or raw bytes.
     pub(super) fn parse_memory_limit(raw: &str) -> Option<u64> {
         let s = raw.trim();
@@ -786,6 +797,7 @@ mod mem {
     pub(super) struct MemoryPolicy {
         pub budget_bytes: u64,
         pub headroom_bytes: u64,
+        pub max_heavy: usize,
     }
 
     /// Why memory holds a job back.
@@ -794,8 +806,10 @@ mod mem {
         /// Little memory is available (these bytes), whoever uses the rest.
         Low(u64),
         /// The estimated peaks of the jobs would not fit in the budget (these
-        /// bytes), or heavy crates run one or two at a time.
+        /// bytes), or that many crates as heavy as this one would not.
         Budget(u64),
+        /// This many heavy crates run, the most that may at once.
+        Heavy(usize),
     }
 
     /// How long memory held a job back, and why it last did.
@@ -813,7 +827,7 @@ mod mem {
             let headroom_bytes = pct_headroom.max(MIN_HEADROOM_BYTES).min(snap.total_bytes / 100 * 40);
             let auto_budget = snap.total_bytes.saturating_sub(headroom_bytes).max(1);
             let budget_bytes = explicit_cap.unwrap_or(auto_budget).max(1);
-            Self { budget_bytes, headroom_bytes }
+            Self { budget_bytes, headroom_bytes, max_heavy: DEFAULT_MAX_HEAVY }
         }
 
         pub(super) fn is_heavy(&self, est_rss: u64) -> bool {
@@ -821,13 +835,18 @@ mod mem {
                 || u128::from(est_rss).saturating_mul(100) >= u128::from(self.budget_bytes).saturating_mul(u128::from(HEAVY_BUDGET_PERCENT))
         }
 
-        pub(super) fn max_concurrent_heavy(&self, est_rss: u64) -> usize {
+        /// How many heavy crates the budget alone lets run beside each other,
+        /// if they are all like this one.
+        fn heavy_in_budget(&self, est_rss: u64) -> usize {
             if u128::from(est_rss).saturating_mul(100) >= u128::from(self.budget_bytes).saturating_mul(u128::from(HEAVY_BUDGET_PERCENT)) {
                 1
             } else {
-                let by_budget = (self.budget_bytes / est_rss.max(1)) as usize;
-                by_budget.clamp(1, 2)
+                ((self.budget_bytes / est_rss.max(1)) as usize).max(1)
             }
+        }
+
+        pub(super) fn max_concurrent_heavy(&self, est_rss: u64) -> usize {
+            self.heavy_in_budget(est_rss).min(self.max_heavy)
         }
 
         /// Below this much available memory, one job runs at a time: a
@@ -864,8 +883,12 @@ mod mem {
             if live_available < self.headroom_bytes && committed > live_available.saturating_sub(self.critical_bytes()) {
                 return Some(Refusal::Low(live_available));
             }
-            if committed > self.budget_bytes || (self.is_heavy(est_rss) && active_heavy >= self.max_concurrent_heavy(est_rss)) {
+            if committed > self.budget_bytes {
                 return Some(Refusal::Budget(self.budget_bytes));
+            }
+            if self.is_heavy(est_rss) && active_heavy >= self.max_concurrent_heavy(est_rss) {
+                let budget_allows = active_heavy < self.heavy_in_budget(est_rss);
+                return Some(if budget_allows { Refusal::Heavy(self.max_heavy) } else { Refusal::Budget(self.budget_bytes) });
             }
             None
         }
@@ -878,7 +901,7 @@ mod mem {
 
     #[derive(Clone, Copy, Debug)]
     pub(super) enum PolicySource {
-        Live { explicit_cap: Option<u64> },
+        Live { explicit_cap: Option<u64>, max_heavy: usize },
         #[cfg(test)]
         Fixed { policy: MemoryPolicy, live_available: u64 },
         #[cfg(test)]
@@ -888,10 +911,10 @@ mod mem {
     impl PolicySource {
         fn evaluate(&self) -> Option<(MemoryPolicy, u64)> {
             match *self {
-                PolicySource::Live { explicit_cap } => match system_memory() {
-                    Some(snap) => Some((MemoryPolicy::from_snapshot(snap, explicit_cap), snap.available_bytes)),
+                PolicySource::Live { explicit_cap, max_heavy } => match system_memory() {
+                    Some(snap) => Some((MemoryPolicy { max_heavy, ..MemoryPolicy::from_snapshot(snap, explicit_cap) }, snap.available_bytes)),
                     None => explicit_cap.map(|cap| {
-                        (MemoryPolicy { budget_bytes: cap.max(1), headroom_bytes: 0 }, u64::MAX)
+                        (MemoryPolicy { budget_bytes: cap.max(1), headroom_bytes: 0, max_heavy }, u64::MAX)
                     }),
                 },
                 #[cfg(test)]
@@ -902,9 +925,9 @@ mod mem {
         }
     }
 
-    pub(super) fn active_policy(explicit_cap: Option<u64>) -> Option<PolicySource> {
+    pub(super) fn active_policy(explicit_cap: Option<u64>, max_heavy: usize) -> Option<PolicySource> {
         if explicit_cap.is_some() || system_memory().is_some() {
-            Some(PolicySource::Live { explicit_cap })
+            Some(PolicySource::Live { explicit_cap, max_heavy })
         } else {
             None
         }
@@ -1754,11 +1777,12 @@ mod mem {
     /// stderr: cargo would replay it with the crate's output on every build
     /// that finds the crate fresh.
     pub(super) fn log_wait(session: &Path, crate_name: &str, held: Held) {
-        let (bytes, why) = match held.why {
+        let (limit, why) = match held.why {
             Refusal::Low(available) => (available, "low"),
             Refusal::Budget(budget) => (budget, "budget"),
+            Refusal::Heavy(most) => (most as u64, "heavy"),
         };
-        let line = format!("{SESSION_KIND}\t{crate_name}\t{bytes}\t{}\t{why}\n", held.waited.as_millis());
+        let line = format!("{SESSION_KIND}\t{crate_name}\t{limit}\t{}\t{why}\n", held.waited.as_millis());
         if let Ok(mut f) = File::options().create(!cfg!(windows)).append(true).open(session) {
             let _ = f.write_all(line.as_bytes());
         }
@@ -2579,6 +2603,62 @@ Cached:          8000000 kB
         assert_eq!(large_policy.max_concurrent_heavy(giant), 2);
         assert!(large_policy.can_admit(1, giant, 1, giant, 48 << 30));
         assert!(!large_policy.can_admit(2, giant * 2, 2, giant, 48 << 30));
+        assert_eq!(large_policy.refusal(2, giant * 2, 2, giant, 48 << 30), Some(mem::Refusal::Heavy(2)));
+    }
+
+    #[test]
+    fn max_heavy_crates_is_an_upper_bound_within_the_budget() {
+        use mem::Refusal::{Budget, Heavy, Low};
+        let snap = mem::MemorySnapshot { total_bytes: 64 << 30, available_bytes: 48 << 30 };
+        let policy = |budget: u64, max_heavy| mem::MemoryPolicy { max_heavy, ..mem::MemoryPolicy::from_snapshot(snap, Some(budget)) };
+        let est = 2u64 << 30;
+        // Why the next crate waits when `n` like it run.
+        let next = |p: &mem::MemoryPolicy, n: usize| p.refusal(n, n as u64 * est, n, est, 48 << 30);
+
+        let four = policy(32 << 30, 4);
+        assert_eq!([next(&four, 2), next(&four, 3), next(&four, 4)], [None, None, Some(Heavy(4))]);
+        let one = policy(32 << 30, 1);
+        assert_eq!([next(&one, 0), next(&one, 1)], [None, Some(Heavy(1))]);
+
+        // 7 GiB have room for three of them, whatever the limit.
+        let small = policy(7 << 30, 4);
+        assert_eq!([next(&small, 2), next(&small, 3)], [None, Some(Budget(7 << 30))]);
+        // From 35% of the budget, one at a time, and the budget is why.
+        assert_eq!(policy(5 << 30, 4).refusal(1, est, 1, est, 48 << 30), Some(Budget(5 << 30)));
+        assert_eq!(policy(5 << 30, 1).refusal(1, est, 1, est, 48 << 30), Some(Budget(5 << 30)));
+        // Low memory comes first.
+        assert_eq!(four.refusal(2, 2 * est, 2, est, 4 << 30), Some(Low(4 << 30)));
+    }
+
+    #[test]
+    fn max_heavy_crates_parses_positive_numbers_only() {
+        assert_eq!([mem::parse_max_heavy("1"), mem::parse_max_heavy(" 6 ")], [Some(1), Some(6)]);
+        for bad in ["", "0", "-1", "1.5", "all", "4G"] {
+            assert_eq!(mem::parse_max_heavy(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn max_heavy_crates_counts_the_jobs_of_the_table_and_is_logged() {
+        use mem::ReserveOutcome::{Denied, Reserved};
+        let dir = crate::store::test_dir("scheduler-mem-max-heavy");
+        fs::create_dir_all(&dir).unwrap();
+        let policy = mem::MemoryPolicy { budget_bytes: 32 << 30, headroom_bytes: 0, max_heavy: 3 };
+        let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
+        let reserve = |est: u64| mem::try_reserve(&dir, &src, est).unwrap();
+        let running: Vec<_> = (0..3).map(|_| reserve(3 << 30)).collect();
+        assert!(running.iter().all(|r| matches!(r, Reserved(_))), "{running:?}");
+        let Denied(why) = reserve(3 << 30) else { panic!("a fourth heavy crate was admitted") };
+        assert_eq!(why, mem::Refusal::Heavy(3));
+        // A small crate is not held back.
+        assert!(matches!(reserve(256 << 20), Reserved(_)));
+
+        let session = dir.join("session");
+        fs::write(&session, "").unwrap();
+        mem::log_wait(&session, "demo", mem::Held { waited: Duration::from_millis(1500), why });
+        assert_eq!(fs::read_to_string(&session).unwrap(), "memwait\tdemo\t3\t1500\theavy\n");
+        drop(running);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2611,7 +2691,7 @@ Cached:          8000000 kB
     fn memory_reservations_gate_concurrent_jobs_and_clean_dead_entries() {
         let dir = crate::store::test_dir("scheduler-mem-gate");
         let build = Build::start(&dir, 4, 4).unwrap();
-        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
 
         // 4 threads each need 600 MiB under a 1 GiB budget => peak concurrency must be 1.
@@ -2659,7 +2739,7 @@ Cached:          8000000 kB
         let build = Build::start(&root, 2, 2).unwrap();
         let scheduler = build.scheduler().kept_open().unwrap();
         let permit = scheduler.acquire().unwrap();
-        let policy = mem::MemoryPolicy { budget_bytes: 2048 << 20, headroom_bytes: 256 << 20 };
+        let policy = mem::MemoryPolicy { budget_bytes: 2048 << 20, headroom_bytes: 256 << 20, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
         let reserved = mem::try_reserve(&root, &src, 256 << 20).unwrap();
         assert!(matches!(reserved, mem::ReserveOutcome::Reserved(_)));
@@ -2725,7 +2805,7 @@ Cached:          8000000 kB
     fn mem_lock_contention_does_not_hang_reserve_or_drop() {
         let dir = crate::store::test_dir("scheduler-mem-lock-timeout");
         fs::create_dir_all(&dir).unwrap();
-        let policy = mem::MemoryPolicy { budget_bytes: 2048 << 20, headroom_bytes: 256 << 20 };
+        let policy = mem::MemoryPolicy { budget_bytes: 2048 << 20, headroom_bytes: 256 << 20, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
 
         // Acquire a real reservation first with short lock timeouts.
@@ -2782,7 +2862,7 @@ Cached:          8000000 kB
     #[test]
     fn a_job_waits_for_a_busy_mem_lock_and_goes_past_only_one_a_holder_keeps() {
         let dir = crate::store::test_dir("scheduler-mem-busy-lock");
-        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let (acquire, stuck) = (Duration::from_millis(20), Duration::from_millis(300));
         let external = open(&dir.join("mem.lock")).unwrap();
@@ -2821,7 +2901,7 @@ Cached:          8000000 kB
         use mem::Look::{Claim, Full, Quick};
         use mem::ReserveOutcome::{Busy, Denied, Reserved};
         let dir = crate::store::test_dir("scheduler-mem-quick-look");
-        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(50);
         let reserve = |est: u64, claim: &mut Option<MemoryReservation>, look| mem::try_reserve_as(&dir, &src, est << 20, claim, look, t, t).unwrap();
@@ -2856,7 +2936,7 @@ Cached:          8000000 kB
             true,
             Some(JobProfile::new("demo", "dev")),
             256 << 20,
-            Some(mem::PolicySource::Live { explicit_cap: Some(4 << 30) }),
+            Some(mem::PolicySource::Live { explicit_cap: Some(4 << 30), max_heavy: mem::DEFAULT_MAX_HEAVY }),
             true,
             None,
         );
@@ -2896,7 +2976,7 @@ Cached:          8000000 kB
         let dir = crate::store::test_dir("scheduler-memory-first");
         let build = Build::start(&dir, 2, 2).unwrap();
         let sched = build.scheduler();
-        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
 
         // Hold 1 CPU slot + 800 MiB memory reservation: a 2nd 800 MiB job
@@ -2991,7 +3071,7 @@ Cached:          8000000 kB
         let dir = crate::store::test_dir("scheduler-mem-no-slot");
         let build = Build::start(&dir, 2, 2).unwrap();
         let sched = build.scheduler();
-        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1024 << 20, headroom_bytes: 256 << 20, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: 4096 << 20 };
         let (p1, m1, held) = sched.acquire_with_memory_policy(800 << 20, Some(src)).unwrap();
         assert!(held.is_none());
@@ -3026,7 +3106,7 @@ Cached:          8000000 kB
         use mem::ReserveOutcome::{Denied, Reserved};
         let dir = crate::store::test_dir("scheduler-mem-starving");
         fs::create_dir_all(&dir).unwrap();
-        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(500);
         let reserve = |est: u64, claim: &mut Option<MemoryReservation>, starving| {
@@ -3108,7 +3188,7 @@ Cached:          8000000 kB
         let dir = crate::store::test_dir("scheduler-mem-old-forge-claims");
         fs::create_dir_all(&dir).unwrap();
         let state = dir.join("mem-state.tsv");
-        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(500);
         // An older forge shares the scheduler, and looks before every look of ours.
@@ -3181,7 +3261,7 @@ Cached:          8000000 kB
         let dir = crate::store::test_dir("scheduler-mem-quiet-wait");
         fs::create_dir_all(&dir).unwrap();
         let (state, active_dir) = (dir.join("mem-state.tsv"), dir.join("mem-active"));
-        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let t = Duration::from_millis(500);
         let reserve = |claim: &mut Option<MemoryReservation>, starving| {
@@ -3230,7 +3310,7 @@ Cached:          8000000 kB
         // Four of these 250 MiB jobs fit in the budget at once, and 48 want
         // to run: most of them wait past `STARVING` and claim their place.
         let (jobs, fit, run) = (48, 4, Duration::from_millis(400));
-        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0 };
+        let policy = mem::MemoryPolicy { budget_bytes: 1000 << 20, headroom_bytes: 0, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let src = mem::PolicySource::Fixed { policy, live_available: u64::MAX };
         let (active, peak, bypassed) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         let started = Instant::now();
@@ -3266,7 +3346,7 @@ Cached:          8000000 kB
         let build = Build::start(&dir, 4, 4).unwrap();
         let session = dir.join("session");
         fs::write(&session, "").unwrap();
-        let policy = mem::MemoryPolicy { budget_bytes: 8 << 30, headroom_bytes: 1 << 30 };
+        let policy = mem::MemoryPolicy { budget_bytes: 8 << 30, headroom_bytes: 1 << 30, max_heavy: mem::DEFAULT_MAX_HEAVY };
         let plenty = Some(mem::PolicySource::Fixed { policy, live_available: 16 << 30 });
         let job = || Some(JobProfile::new("demo", "dev"));
         let leases: Vec<Lease> = [(plenty, true), (plenty, true), (None, false), (None, false)]

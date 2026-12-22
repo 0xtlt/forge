@@ -4000,21 +4000,28 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
+/// The scheduler's `memwait` lines: the limit, the wait in ms, and which limit.
+fn memory_waits(text: &str) -> impl Iterator<Item = (u64, u64, &str)> {
+    text.lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        let (Some(scheduler::MEMORY_WAIT), Some(_), Some(limit), Some(wait), Some(why), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        Some((limit.parse().ok()?, wait.parse().ok()?, why))
+    })
+}
+
 /// Once per build: the scheduler held compilations back for memory (its
 /// `memwait` lines), why, and how to turn that off. Silent parallelism
 /// drops read as a slow machine. Sizes are in GiB, the unit of
-/// `FORGE_MAX_MEMORY` (`8G` is 8 GiB).
+/// `FORGE_MAX_MEMORY` (`8G` is 8 GiB). [`heavy_note`] has the ones that
+/// waited for another heavy crate.
 fn memory_note(text: &str) -> Option<String> {
     use crate::size::human;
     let (mut units, mut ms, mut low, mut budget) = (0u64, 0u64, None::<u64>, None::<u64>);
-    for line in text.lines() {
-        let mut fields = line.split('\t');
-        let (Some(kind), Some(_), Some(bytes), Some(wait), Some(why), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let (true, Ok(bytes), Ok(wait)) = (kind == scheduler::MEMORY_WAIT, bytes.parse::<u64>(), wait.parse::<u64>()) else { continue };
+    for (bytes, wait, why) in memory_waits(text).filter(|&(_, _, why)| why != "heavy") {
         units += 1;
         ms += wait;
         match why {
@@ -4039,6 +4046,23 @@ fn memory_note(text: &str) -> Option<String> {
         )),
         (None, None) => None,
     }
+}
+
+/// Once per build: heavy crates waited for each other though the budget had
+/// room for them, so `FORGE_MAX_MEMORY` would not help.
+fn heavy_note(text: &str) -> Option<String> {
+    let (mut units, mut ms, mut limit) = (0u64, 0u64, None);
+    for (most, wait, _) in memory_waits(text).filter(|&(_, _, why)| why == "heavy") {
+        units += 1;
+        ms += wait;
+        limit = Some(most);
+    }
+    let secs = ms as f64 / 1000.0;
+    limit.map(|limit| {
+        format!(
+            "forge: note: {units} rustc waited {secs:.1} s in all for other heavy crates (2 GiB or more): at most {limit} compile at once. FORGE_MAX_HEAVY_CRATES sets how many, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
+        )
+    })
 }
 
 fn s3_note(text: &str) -> Option<String> {
@@ -9023,6 +9047,12 @@ fn run_cargo_traced(
     {
         eprintln!("{note}");
     }
+    if !parsed.quiet
+        && !run
+        && let Some(note) = heavy_note(&log)
+    {
+        eprintln!("{note}");
+    }
     if let Some(ref ns) = noop_state
         && inject_json
     {
@@ -11403,7 +11433,7 @@ mod tests {
             ("__FORGE_FRESH_PROFILE", "1"),
             ("FORGE_THREADS", "4"),
             ("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("FORGE_SCHEDULER", "0"), ("FORGE_SCHEDULER_MEM", "0"),
-            ("FORGE_MAX_MEMORY", "4G"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
+            ("FORGE_MAX_MEMORY", "4G"), ("FORGE_MAX_HEAVY_CRATES", "4"), ("FORGE_SINGLE_FLIGHT", "0"), ("FORGE_CODEGEN_THREADS", "2"),
             // Timings, and the file they go to: cargo must not compile
             // everything again because they are on (#1347).
             ("FORGE_TIME", "1"), ("__FORGE_TIME_LOG", "/tmp/forge-session-0/time.log"),
@@ -13890,6 +13920,17 @@ mod tests {
             memory_note(&log).as_deref(),
             Some(
                 "forge: note: memory ran low (2.0 GiB available) and the scheduler's memory budget (8.0 GiB) was full, so fewer rustc ran at once: 3 waited 5.3 s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
+            )
+        );
+        // Heavy crates that waited for each other have a note of their own.
+        assert_eq!(heavy_note(&log), None);
+        let heavy = "memwait\te\t2\t1500\theavy\nmemwait\tf\t2\t1000\theavy\n";
+        assert_eq!(memory_note(heavy), None);
+        assert_eq!(memory_note(&format!("{heavy}{log}")), memory_note(&log));
+        assert_eq!(
+            heavy_note(&format!("{log}{heavy}")).as_deref(),
+            Some(
+                "forge: note: 2 rustc waited 2.5 s in all for other heavy crates (2 GiB or more): at most 2 compile at once. FORGE_MAX_HEAVY_CRATES sets how many, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
             )
         );
         // The store's summary does not count them.

@@ -2490,7 +2490,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // compiles does not depend on it).
     const NOT: &[&str] =
         &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
-          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
+          "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_MAX_HEAVY_CRATES", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
           // Read by the programs `FORGE_PGO_GEN` builds, when they exit.
           PGO_GEN_OUT_ENV,
@@ -16632,6 +16632,7 @@ mod tests {
         assert!(!tracks_env("FORGE_OFFLINE"));
         assert!(!tracks_env("FORGE_SINGLE_FLIGHT"));
         assert!(!tracks_env("FORGE_MAX_MEMORY"));
+        assert!(!tracks_env("FORGE_MAX_HEAVY_CRATES"));
         assert!(!tracks_env("FORGE_SCHEDULER_MEM"));
         assert!(!tracks_env(crate::timings::ENV));
         // What rustc no longer sees cannot have been in the key.

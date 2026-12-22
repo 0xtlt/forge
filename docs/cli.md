@@ -590,6 +590,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_SCHEDULER=0` | Do not share the CPU budget with other builds on the machine |
 | `FORGE_SCHEDULER_MEM=0` | Disable memory-aware concurrency gating (fewer rustc at once while memory is low; a build that it held back ends with a note) and per-crate RSS weight tracking |
 | `FORGE_MAX_MEMORY` | Override the scheduler's memory budget across concurrent builds (e.g. `8G`, `4096M`, `1.5GiB`) |
+| `FORGE_MAX_HEAVY_CRATES` | Most heavy crates (estimated peak of 2 GiB or more) that compile at once across concurrent builds (default `2`). An upper bound: they must still fit in the memory budget, and a crate that needs 35% of the budget or more still waits for the other heavy ones |
 | `FORGE_SINGLE_FLIGHT=0` | Disable cross-worktree single-flight deduplication of concurrent identical compiles |
 | `FORGE_NO_JOBSERVER_THREADS=1` | One backend thread per rustc under a pipe or Windows named-semaphore jobserver |
 | `FORGE_HOST_MACROS=0` | Same as `--no-host-macros` (also `false`, `no`, `off`); any other non-empty value is `--host-macros`. A command-line flag wins |

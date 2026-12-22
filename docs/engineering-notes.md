@@ -586,12 +586,14 @@ running jobs (each crate's last peak RSS) must fit in the RAM less a headroom
 of 15%. While less than the headroom is available, a job is admitted while it
 and the running ones, at their estimates, fit above a floor of 5%: the number
 of rustc falls with the memory left instead of dropping to one, and one runs
-below the floor. On macOS, the file cache counts as available, also the part
-a build keeps active. A job that memory holds back takes no CPU slot, and one
-that waited 3 s goes before the jobs that came after it. A build in which
-memory held a rustc back for a second or more ends with a note (not with
-`--quiet`). `FORGE_SCHEDULER_MEM=0` turns it off, `FORGE_MAX_MEMORY` sets the
-budget.
+below the floor. Within the budget, at most two crates with an estimate of
+2 GiB or more run at once (`FORGE_MAX_HEAVY_CRATES` sets how many); one that
+needs 35% of the budget or more waits for the other heavy ones. On macOS, the
+file cache counts as available, also the part a build keeps active. A job that
+memory holds back takes no CPU slot, and one that waited 3 s goes before the
+jobs that came after it. A build in which memory held a rustc back for a
+second or more ends with a note (not with `--quiet`). `FORGE_SCHEDULER_MEM=0`
+turns it off, `FORGE_MAX_MEMORY` sets the budget.
 
 **Threads inside rustc.** Under a pipe jobserver (the one of plain cargo
 with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`) the
