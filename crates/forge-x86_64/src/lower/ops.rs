@@ -432,10 +432,36 @@ impl<'a> Lower<'a> {
         else {
             return false;
         };
+        // For a wide mask changing one bit, use a qword BTR/BTS/BTC
+        // rather than materializing the mask in a register. Keep the full
+        // access width: a byte store followed by a qword load can incur a
+        // costly store-forwarding stall. The bit index is always <64, so
+        // the memory operand cannot address a neighboring qword.
+        let bit_update = if ty == Type::I64
+            && self.imm(rhs).is_none()
+            && matches!(*f.inst(load), InstData::Load { flags, .. } if flags.contains(MemFlags::NOTRAP))
+            && matches!(*f.inst(store), InstData::Store { flags, .. } if flags.contains(MemFlags::NOTRAP))
+        {
+            self.iconst(rhs).and_then(|k| {
+                let (op, changed) = match op {
+                    AluOp::And => (BitMemOp::Reset, !k),
+                    AluOp::Or => (BitMemOp::Set, k),
+                    AluOp::Xor => (BitMemOp::Complement, k),
+                    _ => return None,
+                };
+                changed.is_power_of_two().then(|| (op, changed.trailing_zeros() as u8))
+            })
+        } else {
+            None
+        };
         self.fuse(update);
         self.fuse(load);
         self.consume(from);
-        if let Some(imm) = self.imm(rhs) {
+        if let Some((op, bit)) = bit_update {
+            self.consume(rhs);
+            let mem = self.amode(addr, i64::from(offset), store);
+            self.emit(MInst::BitMemImm { op, mem, bit });
+        } else if let Some(imm) = self.imm(rhs) {
             self.consume(rhs);
             let mem = self.amode(addr, offset as i64, store);
             self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm, locked: false });
@@ -4875,6 +4901,37 @@ pub(crate) fn palignr_self_dword_rotation(op: SseOp, imm: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_single_bit_memory_updates_use_qword_bit_instructions() {
+        for (op, bit_op) in [("band", BitMemOp::Reset), ("bor", BitMemOp::Set), ("bxor", BitMemOp::Complement)] {
+            for bit in [0, 30, 31, 32, 47, 63] {
+                for (load_flags, store_flags, expect) in [("notrap ", "notrap ", true), ("", "notrap ", false), ("notrap ", "", false), ("notrap volatile ", "notrap ", false), ("notrap ", "notrap volatile ", false)] {
+                    let mask = 1u64 << bit;
+                    let mask = if op == "band" { !mask } else { mask };
+                    let src = format!("func @update(ptr) export {{\nblock0(p: ptr):\n  old = load.i64 {load_flags}p+8\n  k = iconst.i64 {}\n  new = {op} old, k\n  store {store_flags}new, p+8\n  return\n}}", mask as i64);
+                    let m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{src}: {e}"));
+                    let mut ctx = super::super::LowerCtx::default();
+                    let func = m.defined_funcs().next().unwrap().1;
+                    Lower { f: func, decls: &m.decls, c: &mut ctx, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+                    let got = ctx.insts.iter().find_map(|i| match i {
+                        MInst::BitMemImm { op, bit, mem: AMode::Base { disp: 8, .. } } => Some((*op, *bit)),
+                        _ => None,
+                    });
+                    let wide = mask as i64 != mask as i32 as i64;
+                    assert_eq!(got, (wide && expect).then_some((bit_op, bit)), "{src}\n{:?}", ctx.insts);
+                }
+            }
+        }
+        for (op, mask) in [("band", -51539607553i64), ("bor", 1099511627777), ("bxor", 280379760050176)] {
+            let src = format!("func @update(ptr) export {{\nblock0(p: ptr):\n  old = load.i64 notrap p\n  k = iconst.i64 {mask}\n  new = {op} old, k\n  store notrap new, p\n  return\n}}");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let mut ctx = super::super::LowerCtx::default();
+            let func = m.defined_funcs().next().unwrap().1;
+            Lower { f: func, decls: &m.decls, c: &mut ctx, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!ctx.insts.iter().any(|i| matches!(i, MInst::BitMemImm { .. })));
+        }
+    }
 
     #[test]
     fn branches_on_flags_from_unlocked_memory_increment_and_decrement() {
