@@ -1619,9 +1619,39 @@ pub fn has_hot_pgo(f: &Function) -> bool {
     f.pgo_entry_count.is_some_and(|c| c > 0) && !f.pgo_block_counts.is_empty()
 }
 
+/// What a block of count `c` sends along its edges to `b`: all of it with one
+/// successor; otherwise what its successors with a known count and no other
+/// predecessor do not take, shared evenly among its other edges. (Every
+/// predecessor's whole count would double a chain of new diamonds at each
+/// join: inlined code without a profile of its own got counts many times
+/// its caller's.)
+fn edge_share(f: &Function, cfg: &Cfg, p: Block, b: Block, c: u64) -> u64 {
+    let succs = cfg.succs(p);
+    if succs.len() <= 1 {
+        return c;
+    }
+    let mut taken = 0u64;
+    let mut open = 0u64;
+    let mut to_b = 0u64;
+    for &s in succs {
+        let k = f.pgo_block_counts[s.index()];
+        if s != b && k != PGO_COUNT_UNKNOWN && cfg.preds(s).len() == 1 {
+            taken = taken.saturating_add(k);
+        } else {
+            open += 1;
+            to_b += u64::from(s == b);
+        }
+    }
+    if open == 0 {
+        return 0;
+    }
+    ((u128::from(c.saturating_sub(taken)) * u128::from(to_b)) / u128::from(open)) as u64
+}
+
 /// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
 /// or equal to [`PGO_COUNT_UNKNOWN`]) from their CFG neighbors using Kirchhoff's
-/// `min(sum_preds, sum_succs)` bound, without overwriting any existing known count
+/// `min(sum_preds, sum_succs)` bound (a predecessor with several successors counting
+/// for its share, see [`edge_share`]), without overwriting any existing known count
 /// (including genuine profiled `0` counts). Unknown blocks marked cold are
 /// assigned `0` before propagation. Any blocks still unknown afterwards, such as
 /// unreachable or disconnected newly created loops, fall back to the function entry
@@ -1698,7 +1728,7 @@ pub fn repair_block_counts(f: &mut Function) {
                 for &p in preds {
                     let c = f.pgo_block_counts[p.index()];
                     if c != PGO_COUNT_UNKNOWN {
-                        pred_sum = pred_sum.saturating_add(c).min(PGO_COUNT_MAX);
+                        pred_sum = pred_sum.saturating_add(edge_share(f, &cfg, p, b, c)).min(PGO_COUNT_MAX);
                         pred_any = true;
                     } else {
                         pred_all = false;
@@ -2562,6 +2592,51 @@ block5:
     }
 
     #[test]
+    fn repair_block_counts_shares_a_branch_among_its_edges() {
+        // Twelve tests in a row, each either returning or going on, all
+        // without a count of their own (as inlined code without a profile):
+        // each join gets the share of each way in, so no block runs more
+        // often than the function.
+        let n = 12usize;
+        let mut ir = String::from("func @tests(i64) -> i64 export {\nblock0(x: i64):\n  jump block1\n");
+        for k in 1..=n {
+            ir.push_str(&format!(
+                "block{k}:\n  m{k} = iconst.i64 {k}\n  a{k} = band x, m{k}\n  brif a{k}, block{}, block{}\nblock{}:\n  return m{k}\n",
+                100 + k,
+                k + 1,
+                100 + k
+            ));
+        }
+        ir.push_str(&format!("block{}:\n  return x\n}}\n", n + 1));
+        let mut m = parse_module(&ir).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
+        f.pgo_block_counts[f.layout[0].index()] = 1000;
+        repair_block_counts(f);
+        assert!(f.pgo_block_counts.iter().all(|&c| c <= 1000), "{:?}", f.pgo_block_counts);
+        // Diamonds: both sides join again.
+        let mut ir = String::from("func @joins(i64) -> i64 export {\nblock0(x: i64):\n  jump block1\n");
+        for k in 0..n {
+            let (j, l, r, next) = (1 + 3 * k, 2 + 3 * k, 3 + 3 * k, 4 + 3 * k);
+            ir.push_str(&format!(
+                "block{j}:\n  m{k} = iconst.i64 {k}\n  a{k} = band x, m{k}\n  brif a{k}, block{l}, block{r}\nblock{l}:\n  jump block{next}\nblock{r}:\n  jump block{next}\n"
+            ));
+        }
+        ir.push_str(&format!("block{}:\n  return x\n}}\n", 1 + 3 * n));
+        let mut m = parse_module(&ir).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
+        f.pgo_block_counts[f.layout[0].index()] = 1000;
+        repair_block_counts(f);
+        assert!(f.pgo_block_counts.iter().all(|&c| c <= 1000), "{:?}", f.pgo_block_counts);
+        assert_eq!(f.pgo_block_counts[f.layout.last().unwrap().index()], 1000);
+    }
+
+    #[test]
     fn repair_block_counts_waits_for_all_preds_before_assigning_zero() {
         // Layout places `block2` (merge, unknown) BEFORE `block3` (hot synth, unknown),
         // while `block1` (cold, 0) is already known. `block2` must NOT be poisoned with 0
@@ -2702,7 +2777,8 @@ block3:
         // predecessor is the last link of that chain: in layout order the
         // chain resolves one block per round and the round cap leaves
         // `blockM` with the 500 of its other predecessor instead of the
-        // Kirchhoff bound 1000 + 500.
+        // 500 + 500 of both (`blockC` takes 500 of `block0`'s 1000, the
+        // chain the rest).
         let n = 250usize;
         let mut ir = String::from(
             "func @long_chain(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, blockC\nblockM(r: i64):\n  return r\n",
@@ -2726,7 +2802,7 @@ block3:
         repair_block_counts(f);
         assert_eq!(
             f.pgo_block_counts[bm.index()],
-            1500,
+            1000,
             "merge block must get both predecessor flows, not a partial 500"
         );
 
