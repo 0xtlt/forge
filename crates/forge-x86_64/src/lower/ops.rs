@@ -2105,7 +2105,15 @@ impl<'a> Lower<'a> {
                 let rn = self.reg(a);
                 if let Some(k) = self.iconst(count) {
                     self.consume(count);
-                    self.shift_imm(op, ty, rd, rn, (k % u64::from(bits)) as u8);
+                    // A truncated, in-range slice cannot observe bits
+                    // rotated in from the low end. The native emitter can
+                    // choose RORX when the input register stays live.
+                    let sh = if op == BinaryOp::Ushr && self.c.rotate_truncated.contains(f.first_result(inst).index()) {
+                        BinaryOp::Rotr
+                    } else {
+                        op
+                    };
+                    self.shift_imm(sh, ty, rd, rn, (k % u64::from(bits)) as u8);
                 } else {
                     let rm = self.reg(count);
                     self.binary_rrr(op, ty, rd, rn, rm)?;
@@ -5845,6 +5853,82 @@ block1(v6: i64, v7: i64):
                     assert_eq!(got, flags.split(',').any(|f| f == feature), "{ir}: {:?}", c.insts);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bmi2_rotates_only_observable_truncated_shift_fields() {
+        for (src_ty, field_ty, n, live, extra, signed, expected) in [
+            ("i64", "i16", 16, true, "", false, true),
+            ("i64", "i16", 48, true, "", false, true), // upper endpoint
+            ("i64", "i8", 56, true, "", true, true),
+            ("i32", "i8", 8, true, "", false, true),
+            ("i32", "i16", 16, true, "", true, true),
+            ("i64", "i16", 16, false, "", false, false), // source dead
+            ("i64", "i16", 56, true, "", false, false), // rotated-in bits observable
+            ("i64", "i16", 0, true, "", false, false),
+            ("i64", "i16", 80, true, "", false, false), // normalized count still uses SHR
+            ("i64", "i16", 15, true, "", false, false), // not byte aligned
+            ("i64", "i16", 16, true, "  t = iadd e, s\n", false, false), // full-width shift use
+            ("i64", "i8", 56, true, "  u = trunc.i16 s\n  w = uext.i64 u\n  t = iadd e, w\n", false, false), // wider use
+            ("i64", "i8", 16, true, "  u = trunc.i16 s\n  w = uext.i64 u\n  t = iadd e, w\n", false, true), // two safe truncs
+        ] {
+            for bmi2 in [false, true] {
+                let extend = if signed { "sext" } else { "uext" };
+                let value = if extra.is_empty() { "e" } else { "t" };
+                let tail = if live { format!("  r = iadd {value}, x\n  return r") } else { format!("  return {value}") };
+                let ir = format!(r#"
+func @f({src_ty}) -> {src_ty} export {{
+block0(x: {src_ty}):
+  k = iconst.{src_ty} {n}
+  s = ushr x, k
+  a = trunc.{field_ty} s
+  e = {extend}.{src_ty} a
+{extra}{tail}
+}}
+"#);
+                let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+                forge_ir::verify::verify_module(&m).unwrap();
+                let (_, f) = m.defined_funcs().next().unwrap();
+                let mut c = super::super::LowerCtx::default();
+                c.set_features(crate::X86Features::from_names(if bmi2 { ["bmi2"] } else { [""] }), false, false);
+                Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+                assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Ror, .. })), bmi2 && expected, "{ir}: {:?}", c.insts);
+                if signed {
+                    assert!(c.insts.iter().any(|i| matches!(i, MInst::Ext { signed: true, .. })), "{ir}: {:?}", c.insts);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bmi2_truncated_shift_rejects_full_width_edge_use_and_size_mode() {
+        let ir = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, cond: i64):
+  k = iconst.i64 16
+  s = ushr x, k
+  brif cond, block1, block2
+block1:
+  a = trunc.i16 s
+  e = uext.i64 a
+  r = iadd e, x
+  return r
+block2:
+  return s
+}
+"#;
+        for (edge, size, expected) in [(false, OptSize::None, true), (true, OptSize::None, false), (false, OptSize::Size, false)] {
+            let ir = if edge { ir.to_string() } else { ir.replace("  return s", "  a2 = trunc.i16 s\n  e2 = uext.i64 a2\n  return e2") };
+            let mut m = forge_ir::parse::parse_module(&ir).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            f.opt_size = size;
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            c.set_features(crate::X86Features::from_names(["bmi2"]), false, false);
+            Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { op: ShOp::Ror, .. })), expected, "{ir}: {:?}", c.insts);
         }
     }
 
