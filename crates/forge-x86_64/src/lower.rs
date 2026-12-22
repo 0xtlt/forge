@@ -3511,6 +3511,45 @@ impl<'a> Lower<'a> {
 
     /// `ucomis` for `a cc b`; returns the condition.
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
+        // `abs(x) < +inf` is exactly the IEEE finiteness predicate. Dropping
+        // the sign bit (by doubling modulo 2^32) and comparing against
+        // the doubled first infinite encoding rejects both infinities and
+        // every NaN payload.
+        // This avoids materializing the absolute-value mask and infinity
+        // constant. PEXTRD is available with AVX2.
+        if self.c.avx2 && let Some(u) = user {
+            let pair = match cc {
+                FloatCC::Lt => Some((a, b)),
+                FloatCC::Gt => Some((b, a)),
+                _ => None,
+            };
+            if let Some((abs, inf)) = pair
+                && let Some(d) = self.fusable(abs, u)
+                && let InstData::Unary { op: UnaryOp::Fabs, ty, arg } = *self.f.inst(d)
+                // A computed floating result can have a long dependency
+                // chain ending here; keep it in the FP domain. The integer
+                // classification pays for itself on incoming/loaded data.
+                && (matches!(self.f.value_def(self.f.resolve(arg)), ValueDef::Param(_, _))
+                    || matches!(self.f.value_inst_data(arg), Some(InstData::Load { .. })))
+                && let Some((bits, _)) = self.fconst_bits(inf)
+                && matches!((ty, bits), (Type::F32, 0x7f80_0000) | (Type::F64, 0x7ff0_0000_0000_0000))
+            {
+                self.fuse(d);
+                self.consume(inf);
+                let x = self.reg(arg);
+                let hi = self.new_int();
+                if ty == Type::F64 {
+                    self.emit(MInst::VExtr { size: 2, rd: hi, rn: x, lane: 1 });
+                } else {
+                    self.emit(MInst::XmmToGpr { sz: Sz::L, rd: hi, rn: x });
+                }
+                let signless = self.new_int();
+                self.emit(MInst::Alu { op: AluOp::Add, sz: Sz::L, flags: false, rd: signless, rn: hi, rm: hi });
+                let bound = if ty == Type::F64 { 0xffe0_0000u32 } else { 0xff00_0000u32 };
+                self.emit(MInst::CmpImm { sz: Sz::L, rn: signless, imm: bound as i32 });
+                return Cc::B;
+            }
+        }
         // `x == x` / `x != x` only test for NaN (`PF`): one `jnp`/`jp` or
         // `setnp`/`setp` instead of the two-flag `FEq`/`FNe` sequences.
         let cc = if self.f.resolve(a) == self.f.resolve(b) {
