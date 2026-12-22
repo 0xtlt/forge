@@ -1091,6 +1091,8 @@ struct Plan {
     psadbw_widen: bool,
     /// Targeting x86-64 (SSE2..AVX2; no native 64-bit arithmetic right shift).
     x86_64: bool,
+    /// O3 speed mode may pack independent ordered sum/square chains.
+    pack_ordered_pair: bool,
     /// Targeting AArch64 (gates multi-group pointer-IV promotion).
     aarch64: bool,
     /// See [`Target::dot_sad`].
@@ -3100,6 +3102,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             widen: vec![None; params_len],
             psadbw_widen: false,
             x86_64: false,
+            pack_ordered_pair: false,
             aarch64: target.aarch64,
             dot_sad: false,
         });
@@ -4036,6 +4039,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         widen,
         psadbw_widen,
         x86_64,
+        pack_ordered_pair: target.wide_uf && x86_64 && f.opt_size == OptSize::None,
         aarch64: target.aarch64,
         dot_sad: target.dot_sad,
     };
@@ -4608,6 +4612,7 @@ fn analyze_grouped(
         widen,
         psadbw_widen: false,
         x86_64: false,
+        pack_ordered_pair: false,
         aarch64: target.aarch64,
         dot_sad: false,
     };
@@ -6180,6 +6185,33 @@ fn vector_loop(
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
     let vf = plan.vf();
     let vw = vf * uf;
+    // The independent ordered sum and sum-of-squares chains over one
+    // stream can occupy the two lanes of a single f64x2 accumulator.
+    // Each packed add advances each source chain by exactly one element;
+    // unlike a horizontal reduction, the original evaluation order and
+    // operand orientation (including NaN/signed-zero behavior) stay intact.
+    let ordered_pair = (|| {
+        if !plan.pack_ordered_pair || plan.vec_bits != 256 || vf != 4 || plan.group != 1
+            || plan.body.iter().any(|&i| f.inst(i).writes_memory()) {
+            return None;
+        }
+        let mut reds = SmallVec::<[(usize, Value, bool); 2]>::new();
+        for (k, p) in plan.params.iter().enumerate() {
+            match *p {
+                ParamKind::Ind { .. } | ParamKind::Same => {}
+                ParamKind::OrderedFpRed { op: BinaryOp::Fadd, x, upd, acc_lhs }
+                    if f.value_type(upd) == Type::F64 => reds.push((k, f.resolve(x), acc_lhs)),
+                _ => return None,
+            }
+        }
+        let [(k, x, lhs), (j, y, rhs)] = *reds.as_slice() else { return None };
+        let squares = |a, b| {
+            matches!(f.value_inst_data(b), Some(&InstData::Binary { op: BinaryOp::Fmul, args: [p, q] })
+                if f.resolve(p) == a && f.resolve(q) == a)
+                && matches!(f.value_inst_data(a), Some(InstData::Load { ty: Type::F64, .. }))
+        };
+        (lhs == rhs && (squares(x, y) || squares(y, x))).then_some((k, j, x, y, lhs))
+    })();
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
     // With an incoming wider tier, both its guard and its middle block
     // enter this guard and supply the current scalar induction/reduction.
@@ -6218,6 +6250,7 @@ fn vector_loop(
     // accumulating instruction.)
     let nacc = |k: usize| -> u32 {
         match plan.params[k] {
+            ParamKind::OrderedFpRed { .. } if ordered_pair.is_some_and(|(_, j, ..)| k == j) => 0,
             ParamKind::OrderedFpRed { .. } => 1,
             ParamKind::Red { .. } if plan.widen[k].is_none() && uf as usize == MAX_UF => uf / 2,
             ParamKind::ZeroRed { .. } if uf as usize == MAX_UF => uf / 2,
@@ -6249,7 +6282,11 @@ fn vector_loop(
                 }
             }
             ParamKind::OrderedFpRed { .. } => {
-                vacc[k][0] = f.append_block_param(vb, ptys[k]);
+                if ordered_pair.is_some_and(|(_, j, ..)| k == j) {
+                    continue;
+                }
+                let ty = if ordered_pair.is_some_and(|(i, ..)| i == k) { Type::V128 } else { ptys[k] };
+                vacc[k][0] = f.append_block_param(vb, ty);
             }
             ParamKind::Same => {}
         }
@@ -6933,6 +6970,33 @@ fn vector_loop(
                 acc_init[k] = [z; MAX_UF];
             }
             ParamKind::OrderedFpRed { op, x, upd, acc_lhs } => {
+                if let Some((i, j, a, b, lhs)) = ordered_pair {
+                    if k == j {
+                        continue;
+                    }
+                    if k == i {
+                        let shape = VecShape::F64x2;
+                        let mut acc = vacc[i][0];
+                        for u in 0..uf {
+                            let va = em.vec(f, a, u);
+                            let vb = em.vec(f, b, u);
+                            for hi in [false, true] {
+                                let va = push(f, &mut em.vb_insts, InstData::VHalf { hi, arg: va }, Type::V128);
+                                let vb = push(f, &mut em.vb_insts, InstData::VHalf { hi, arg: vb }, Type::V128);
+                                for idx in [lane_shuffle([0, 2]), lane_shuffle([1, 3])] {
+                                    let pair = push(f, &mut em.vb_insts, InstData::Shuffle { args: [va, vb], idx }, Type::V128);
+                                    let args = if lhs { [acc, pair] } else { [pair, acc] };
+                                    acc = push(f, &mut em.vb_insts, InstData::VBinary { op: BinaryOp::Fadd, shape, args }, Type::V128);
+                                }
+                            }
+                        }
+                        vacc_next[i][0] = acc;
+                        let lo = push(f, &mut em.vph_insts, InstData::Splat { shape, arg: em.gparams[i] }, Type::V128);
+                        acc_init[i][0] = push(f, &mut em.vph_insts,
+                            InstData::InsertLane { shape, lane: 1, args: [lo, em.gparams[j]] }, Type::V128);
+                        continue;
+                    }
+                }
                 let t = lane_ty_of(f, upd);
                 let shape = plan.shape_for(t);
                 let mut acc = vacc[k][0];
@@ -7595,7 +7659,16 @@ fn vector_loop(
                 };
                 final_args.push(fin);
             }
-            ParamKind::OrderedFpRed { .. } => final_args.push(vacc_next[k][0]),
+            ParamKind::OrderedFpRed { .. } => {
+                if let Some((i, j, ..)) = ordered_pair && (k == i || k == j) {
+                    let v = push(f, &mut mid_insts,
+                        InstData::ExtractLane { shape: VecShape::F64x2, lane: u8::from(k == j), arg: vacc_next[i][0] },
+                        Type::F64);
+                    final_args.push(v);
+                } else {
+                    final_args.push(vacc_next[k][0]);
+                }
+            }
         }
     }
     let dest = f.block_call(rest, &final_args);
@@ -12088,6 +12161,99 @@ block0(na: i64, nb: i64, init_bits: i32):
                         .unwrap_or_else(|e| panic!("init={init_bits:#x} na={na} nb={nb}: {e}"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shared_sum_and_square_pack_independent_ordered_accumulators() {
+        let values: Vec<f64> = (0..96)
+            .map(|i| match i % 8 {
+                0 => 1e16,
+                1 => 1.,
+                2 => -1e16,
+                3 => -0.,
+                4 => f64::from_bits(1),
+                5 => -0.25,
+                6 if i > 48 => f64::from_bits(0x7ff8_0000_0000_1234),
+                7 if i > 60 => f64::INFINITY,
+                _ => 0.5,
+            }).collect();
+        let data = f64_bytes_data(&values);
+        let src = format!(r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64, f64, f64, i8) -> f64 export target_features "avx2" {{
+block0(p: i64, n: i64, a: f64, b: f64, which: i8):
+  z = iconst.i64 0
+  jump block1(z, a, b)
+block1(i: i64, s: f64, q: f64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  ptr = iadd p, off
+  x = load.f64 notrap ptr
+  sq = fmul x, x
+  s2 = fadd s, x
+  q2 = fadd q, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, s2, q2)
+block3:
+  r = select which, s, q
+  return r
+}}
+func @drive(i64, i64, i64, i8) -> i64 export {{
+block0(n: i64, a: i64, b: i64, which: i8):
+  p = symbol_addr @mem
+  a0 = bitcast.f64 a
+  b0 = bitcast.f64 b
+  result = call @kernel(p, n, a0, b0, which)
+  bits = bitcast.i64 result
+  return bits
+}}
+"#);
+        let packed = |m: &Module| {
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. }))
+        };
+        for variant in [src.clone(), src.replace("fadd s, x", "fadd x, s").replace("fadd q, sq", "fadd sq, q")] {
+            let (orig, opt, changed) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
+            assert!(changed && packed(&opt), "{variant}");
+            let drive = orig.decls.func_by_name("drive").unwrap();
+            for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 49, 55, 63, 95, 96] {
+                for &(a, b) in &[(0u64, 0u64), (1 << 63, 1 << 63), (1 << 63, 0), (0x7ff8_0000_0000_5678, 0)] {
+                    for which in [0, 1] {
+                        let args = [Val::i64(n), Val::i64(a as i64), Val::i64(b as i64), Val::i8(which)];
+                        check_refines(&run_outcome(&orig, drive, &args, 100_000), &run_outcome(&opt, drive, &args, 100_000))
+                            .unwrap_or_else(|e| panic!("n={n}, which={which}: {e}"));
+                    }
+                }
+            }
+        }
+        for variant in [
+            src.replace("fadd q, sq", "fadd sq, q"),
+            src.replace("fadd q, sq", "fsub q, sq"),
+            src.replace("sq = fmul x, x", "two = fconst.f64 0x4000000000000000\n  sq = fmul x, two"),
+        ] {
+            let (_, opt, _) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
+            assert!(!packed(&opt), "{variant}");
+        }
+        let generic = src.replace(" target_features \"avx2\"", "");
+        let (_, opt, _) = vectorize_kernel_flags(&generic, crate::OptLevel::O3, false, true);
+        assert!(!packed(&opt));
+        let (_, opt, _) = vectorize_kernel_flags(&src, crate::OptLevel::O2, false, true);
+        assert!(!packed(&opt));
+        for size in [OptSize::Size, OptSize::MinSize] {
+            let mut opt = parse_module(&src).unwrap();
+            opt.decls.x86_64 = true;
+            let id = opt.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &opt.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = opt.bodies[id.index()].as_mut().unwrap();
+            f.opt_size = size;
+            crate::run_pass("loop_vectorize", f, &cx);
+            verify_module(&opt).unwrap();
+            assert!(!packed(&opt));
         }
     }
 
