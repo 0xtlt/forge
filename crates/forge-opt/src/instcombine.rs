@@ -2457,6 +2457,16 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             Some(n) if n <= MAX_MEMOP_INLINE => {
                 if expand_memop(c, kind, dst, src, n as u64) { Act::Delete } else { Act::Keep }
             }
+            Some(_) if kind == MemOpKind::Move => {
+                // Inlining can expose distinct stack slots. Let memcpyopt
+                // build the source directly in the destination when it dies.
+                match (c.def(dst), c.def(src)) {
+                    (Some(InstData::StackAddr { slot: d, .. }), Some(InstData::StackAddr { slot: s, .. })) if d != s => {
+                        Act::Rewrite(InstData::MemOp { kind: MemOpKind::Copy, args: [dst, src, len] })
+                    }
+                    _ => Act::Keep,
+                }
+            }
             _ => Act::Keep,
         },
         InstData::Brif { cond, then_dest, else_dest } => {

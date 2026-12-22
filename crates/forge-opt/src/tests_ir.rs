@@ -2180,6 +2180,33 @@ block0(v0: i64):
 }
 
 #[test]
+fn large_memmove_becomes_a_copy_only_between_distinct_slots() {
+    let src = r#"
+func @shift(i8) -> i8 export {
+  ss0 = slot 128 align 1
+  ss1 = slot 129 align 1
+block0(x: i8):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  c = stack_addr ss1+1
+  n = iconst.i64 128
+  memset a, x, n
+  memmove b, a, n
+  memmove c, b, n
+  v = load.i8 b+128
+  return v
+}
+"#;
+    let m = passes(src, &["instcombine"]);
+    let t = text(&m, "shift");
+    assert_has(&t, "memcpy v2, v1, v4");
+    assert_has(&t, "memmove v3, v2, v4");
+    let runs = [("shift", vec![Val::i8(42)])];
+    check_runs(src, &m, &runs);
+    let _ = opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
 fn dse_keeps_store_read_by_overlapping_memmove() {
     // Regression (fuzz seed 609042): the memmove reads the stored bytes
     // before overwriting part of them.

@@ -224,7 +224,7 @@ pub mod after {
 
 #[test]
 fn black_box_reloads_the_aggregate_even_when_unused() {
-    use forge_ir::{InstData, MemFlags};
+    use forge_ir::{InstData, MemFlags, MemOpKind};
 
     let Some(plugin) = plugin() else { return };
     let dir = scratch("black-box-aggregate");
@@ -240,6 +240,18 @@ pub fn used() -> u64 {
 #[unsafe(no_mangle)]
 pub fn unused(x: u8) {
     std::hint::black_box([x; 15]);
+}
+#[unsafe(no_mangle)]
+pub fn large() -> u8 {
+    std::hint::black_box([11u8; 65536])[1234]
+}
+#[unsafe(no_mangle)]
+pub fn large_equal(x: u8) -> bool {
+    std::hint::black_box([x; 65536])[1234] == x
+}
+#[unsafe(no_mangle)]
+pub fn large_unused(x: u8) {
+    std::hint::black_box([x; 65536]);
 }
 "#,
     )
@@ -277,6 +289,39 @@ pub fn unused(x: u8) {
             }
         }
         assert_eq!(bytes, size, "{name}");
+    }
+    for name in ["large", "large_equal", "large_unused"] {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let mut initialized = false;
+        let mut reloaded = false;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::MemOp {
+                    kind: MemOpKind::Set,
+                    ..
+                } => initialized = true,
+                InstData::MemOp {
+                    kind: MemOpKind::Move,
+                    args: [_, src, _],
+                } => {
+                    reloaded = matches!(
+                        f.value_inst_data(src),
+                        Some(InstData::Load { flags, .. }) if flags.contains(MemFlags::VOLATILE)
+                    );
+                }
+                InstData::Return { args } if name != "large_unused" => {
+                    assert!(
+                        f.iconst_value(f.list(args)[0]).is_none(),
+                        "folded through black_box:\n{f}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            initialized && reloaded,
+            "{name}: lost the input or its opaque reload:\n{f}"
+        );
     }
 }
 
