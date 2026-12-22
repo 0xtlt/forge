@@ -227,6 +227,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "field_cursor", run: bump::field::run },
     Pass { name: "sink", run: sink::run },
     Pass { name: "late_sink", run: late_sink::run },
+    Pass { name: "return_const_sink", run: late_sink::return_constants },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "reassoc", run: reassoc::run },
     Pass { name: "tre", run: tre::run },
@@ -384,7 +385,7 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" | "addr_sink" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" | "addr_sink" | "return_const_sink" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
@@ -760,6 +761,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "addr_sink",
             "layout",
             "late_sink",
+            "return_const_sink",
             "compact",
         ],
     }
