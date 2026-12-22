@@ -2430,13 +2430,35 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let tiny = if level >= OptLevel::O1 { tiny_callees(m) } else { Vec::new() };
     let any_tiny = tiny.iter().any(|t| t.is_some());
     // Hot sites take the bodies the first round made (see `HotRound`).
-    let (late_hot, very) = if level >= OptLevel::O2 { pgo_late_hot() } else { (HotRound { limit: 0, depth: 0, caller_max: 0 }, true) };
-    let late_snapshot = hot_snapshot(m, late_hot.limit);
-    let late_cutoff = if late_snapshot.is_empty() {
-        u64::MAX
+    // Whole-program PGO knows both the actual hot sites and the remaining
+    // call sites. Let a single-use local helper move into a repeatedly
+    // executed caller after the recursive-family scheduling restrictions of
+    // the first round no longer apply. Keep the broader tuning rounds opt-in.
+    let automatic_hot = level == OptLevel::O3
+        && size == 0
+        && m.decls.whole_program
+        && m.decls.target_arch() == Some(TargetArch::X86_64)
+        && std::env::var_os("FORGE_PGO_LATE_HOT").is_none()
+        && m.bodies.iter().flatten().any(crate::pgo::has_hot_pgo);
+    let (late_hot, very) = if automatic_hot {
+        (HotRound { limit: 2000, depth: 0, caller_max: MAX_CALLER_SIZE }, false)
+    } else if level >= OptLevel::O2 {
+        pgo_late_hot()
     } else {
-        let (hot, very_hot) = compute_pgo_cutoffs(m);
-        if very { very_hot } else { hot }
+        (HotRound { limit: 0, depth: 0, caller_max: 0 }, true)
+    };
+    let (late_snapshot, late_cutoff) = if automatic_hot {
+        let (hot, _) = compute_pgo_cutoffs(m);
+        (single_hot_snapshot(m, late_hot.limit, hot), hot)
+    } else {
+        let snapshot = hot_snapshot(m, late_hot.limit);
+        let cutoff = if snapshot.is_empty() {
+            u64::MAX
+        } else {
+            let (hot, very_hot) = compute_pgo_cutoffs(m);
+            if very { very_hot } else { hot }
+        };
+        (snapshot, cutoff)
     };
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
@@ -2468,6 +2490,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             clean = 0;
         }
         if !late_snapshot.is_empty()
+            && (!automatic_hot || (lv == OptLevel::O3 && fsize == 0))
             && crate::pgo::has_hot_pgo(f)
             && inline_calls_of(f, fid, decls, late_hot.depth, true, false, Some(late_hot.caller_max), Some(late_cutoff), &|g, _| {
                 if g != fid { late_snapshot.get(g.index()).and_then(Option::as_ref) } else { None }
@@ -2709,6 +2732,55 @@ fn hot_snapshot(m: &Module, limit: usize) -> Vec<Option<Function>> {
             hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| b.clone())
         })
         .collect()
+}
+
+/// Limit automatic late inlining to one remaining direct site of a local
+/// non-address-taken callee, where the profiled site runs at least four
+/// times per caller invocation. This targets repeatedly paid helper call
+/// and frame setup overhead without making multiple copies or growing a
+/// caller that is hot only because it is invoked often from elsewhere.
+fn single_hot_snapshot(m: &Module, limit: usize, cutoff: u64) -> Vec<Option<Function>> {
+    let nf = m.decls.funcs.len();
+    let mut sites = vec![0u32; nf];
+    let mut frequent = BitSet::new(nf);
+    for (i, b) in m.bodies.iter().enumerate() {
+        let Some(f) = b else { continue };
+        let entry = f.pgo_entry_count.filter(|&c| c > 0 && c != crate::pgo::PGO_COUNT_UNKNOWN);
+        for (block, inst) in f.layout_insts() {
+            match *f.inst(inst) {
+                InstData::Call { callee, .. } => {
+                    let k = callee.index();
+                    sites[k] = sites[k].saturating_add(1);
+                    if k != i && f.opt_size == OptSize::None
+                        && let Some(entry) = entry
+                        && let Some(&count) = f.pgo_block_counts.get(block.index())
+                        && count != crate::pgo::PGO_COUNT_UNKNOWN
+                        && count >= cutoff
+                        && count >= entry.saturating_mul(4)
+                    {
+                        frequent.insert(k);
+                    }
+                }
+                InstData::SymbolAddr { sym: Symbol::Func(g), .. } => sites[g.index()] = u32::MAX,
+                _ => {}
+            }
+        }
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                sites[g.index()] = u32::MAX;
+            }
+        }
+    }
+    let snapshot: Vec<_> = m.bodies.iter().enumerate().map(|(i, b)| {
+        if sites[i] != 1 || !frequent.contains(i) || m.decls.funcs[i].linkage != Linkage::Local {
+            return None;
+        }
+        let b = b.as_ref()?;
+        hot_body_ok(FuncId::new(i), b, callee_cost(b, &m.decls, 0, &[]), limit, &m.decls).then(|| b.clone())
+    }).collect();
+    if snapshot.iter().any(Option::is_some) { snapshot } else { Vec::new() }
 }
 
 /// The functions the first round finishes before it starts `fid`: its
@@ -15445,6 +15517,60 @@ block0(x: i64):
         let f = m.bodies[m.decls.func_by_name(name).unwrap().index()].as_mut().unwrap();
         f.pgo_entry_count = Some(count);
         f.pgo_block_counts = vec![count; f.blocks.len()];
+    }
+
+    #[test]
+    fn automatic_hot_snapshot_requires_one_repeated_known_local_site() {
+        let src = r#"
+func @repeat(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @once(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @shared(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @taken(i64) -> i64 local {
+block0(x: i64):
+  return x
+}
+func @never(i64) -> i64 local noinline {
+block0(x: i64):
+  return x
+}
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  a = call @once(x)
+  fp = symbol_addr @taken
+  jump block1(a)
+block1(v: i64):
+  b = call @repeat(v)
+  c = call @shared(b)
+  d = call @taken(c)
+  e = call @never(d)
+  jump block2(e)
+block2(v2: i64):
+  f = call @shared(v2)
+  return f
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        for name in ["repeat", "once", "shared", "taken", "never", "caller"] {
+            profile(&mut m, name, 100);
+        }
+        let caller = m.decls.func_by_name("caller").unwrap();
+        let f = m.bodies[caller.index()].as_mut().unwrap();
+        f.pgo_block_counts[1] = 1000;
+        let snap = single_hot_snapshot(&m, 2000, 100);
+        let selected = |name| snap[m.decls.func_by_name(name).unwrap().index()].is_some();
+        assert!(selected("repeat"));
+        for n in ["once", "shared", "taken", "never"] {
+            assert!(!selected(n), "{n}");
+        }
     }
 
     const HOT_ROUNDS: [(&str, &str); 4] = [
