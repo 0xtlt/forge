@@ -1396,6 +1396,25 @@ fn constant_trip_count(f: &Function, entries: &[(Inst, u32)], iv: usize, step: i
     u64::try_from(trips).ok()
 }
 
+/// An unsigned unit-step remainder loop starting at `bound & mask` can
+/// execute at most `!mask` (within its integer width) scalar iterations:
+/// `bound - (bound & mask) = bound & !mask`. No signed or bottom-tested
+/// loop uses this fact. This lets us decline a vector plan whose narrowest
+/// vector iteration cannot execute, even though the bound is not constant.
+fn masked_tail_max_trips(f: &Function, entries: &[(Inst, u32)], iv: usize, bound: Value) -> Option<u128> {
+    let [(t, e)] = entries else { return None };
+    let start = f.resolve(*f.list(edge(f, *t, *e as usize).args).get(iv)?);
+    let bound = f.resolve(bound);
+    let ty = f.value_type(bound);
+    if !ty.is_int() || f.value_type(start) != ty {
+        return None;
+    }
+    let InstData::Binary { op: BinaryOp::Band, args: [a, b] } = *f.value_inst_data(start)? else { return None };
+    let k = if f.resolve(a) == bound { b } else if f.resolve(b) == bound { a } else { return None };
+    let (kt, bits) = iconst_of(f, f.resolve(k))?;
+    (kt == ty).then(|| mask(ty, !bits))
+}
+
 struct Analyzer<'a> {
     f: &'a Function,
     h: Block,
@@ -3639,6 +3658,14 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         128
     };
     let vf = vec_bits / w;
+    // A manually unrolled dot product often finishes with a loop over the
+    // last 0..3 elements. Constructing an AVX2 vector loop for this tail
+    // cannot pay off: even the one-vector remainder never executes.
+    if avx2 && !bottom && cc == IntCC::Ult && step == 1
+        && masked_tail_max_trips(f, &entries, iv, bound).is_some_and(|t| t < u128::from(vf))
+    {
+        return None;
+    }
     let vec_bytes = vec_bits / 8;
     // Keep the smaller body when Wasm has several widened accumulators.
     let many_wasm_accumulators = f.ptr_32 && nred >= 3 && kinds.values().any(|&kind| kind == Kind::PackedDwords);
@@ -11734,6 +11761,53 @@ block0(skip: i64, n: i64):
             // Elsewhere, eight.
             let (_, other) = o3(&fold_kernel(Type::I32, op, 0));
             assert_eq!(kernel_loads(&other, Type::I32), (9, 1), "{op}");
+        }
+    }
+
+    #[test]
+    fn avx2_does_not_vectorize_a_masked_tail_shorter_than_one_vector() {
+        let data = fold_data(Type::I64, &(0..80).map(|i| (f64::from(i) * 0.25 - 5.0).to_bits()).collect::<Vec<_>>());
+        for (mask, changed) in [(-4_i64, false), (-64, true)] {
+            let source = format!(r#"
+data @mem local rodata align 16 = "{data}"
+func @kernel(i64, i64) -> f64 export target_features "avx2" {{
+block0(p: i64, n: i64):
+  m = iconst.i64 {mask}
+  tail = band n, m
+  z = fconst.f64 0x0
+  jump block1(tail, z)
+block1(i: i64, acc: f64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  ptr = iadd p, off
+  x = load.f64 notrap ptr
+  prod = fmul x, x
+  next = fadd acc, prod
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, next)
+block3:
+  return acc
+}}
+func @drive(i64) -> f64 export {{
+block0(n: i64):
+  p = symbol_addr @mem
+  r = call @kernel(p, n)
+  return r
+}}
+"#);
+            let (orig, opt, did_change) = vectorize_kernel_flags(&source, crate::OptLevel::O3, false, true);
+            assert_eq!(did_change, changed, "{source}");
+            let kernel = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert_eq!(kernel.layout_insts().any(|(_, i)| matches!(kernel.inst(i), InstData::Load { ty: Type::V256, .. })), changed, "{kernel}");
+            let drive = orig.decls.func_by_name("drive").unwrap();
+            for n in 0..=70 {
+                let args = [Val::i64(n)];
+                check_refines(&run_outcome(&orig, drive, &args, 100_000), &run_outcome(&opt, drive, &args, 100_000)).unwrap();
+            }
         }
     }
 
