@@ -104,6 +104,7 @@ use crate::util::*;
 
 mod conditional;
 mod narrow;
+mod ramp;
 
 /// Largest loop body (header + body instructions) considered.
 const MAX_BODY: usize = 96;
@@ -142,6 +143,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     {
         changed |= crate::run_pass("instcombine", f, cx);
         changed |= crate::run_pass("dce", f, cx);
+    }
+    if cx.decls.x86_64 {
+        changed |= ramp::run(f, has_avx2(f, cx));
     }
     let (vectorized, counted) = vectorize_loops(f, target_of(f, cx));
     // A vector loop with a known trip count (`for i in 0..64` over a block)
