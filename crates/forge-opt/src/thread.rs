@@ -1994,6 +1994,150 @@ fn mask_test(f: &Function, cond: Value) -> Option<(Value, u128, bool)> {
     f.value_type(x).is_int().then_some((x, k, nonzero))
 }
 
+/// Combine two adjacent, mixed-polarity masked tests of the same word
+/// when the profile shows both tests have genuinely uncertain outcomes.
+pub fn hot_mask_pairs(f: &mut Function, cx: &PassCtx) -> bool {
+    if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64
+        || f.opt_size.level() != 0 || !crate::pgo::has_hot_pgo(f)
+        || f.layout.len() < 4
+    {
+        return false;
+    }
+    let Some(head) = f.entry_block() else { return false };
+    if f.blocks[head.index()].cold {
+        return false;
+    }
+    let Some(term) = f.terminator(head) else { return false };
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { return false };
+    let Some((x, m1, nz1)) = mask_test(f, cond) else { return false };
+    // A load feeding AND then CMP adds a dependent instruction to the
+    // branch's critical path. With a strongly biased input this can lose
+    // to the two original tests, even if training predicted both branches
+    // poorly. Limit fusion to register-fed predicates in the entry block:
+    // the first four ordinary integer args are register-passed on both
+    // SysV and Win64. Check the cheap shape before building CFG/use data.
+    let ValueDef::Param(source, index) = f.value_def(x) else { return false };
+    let index = usize::from(index);
+    if source != head || index >= 4
+        || !f.sig.params.get(..=index).is_some_and(|params| params.iter().all(|p| {
+            p.purpose == ArgPurpose::Normal && matches!(p.ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        }))
+        || f.block_insts(head).iter().any(|&i| i != term && !matches!(f.inst(i),
+            InstData::Iconst { .. } | InstData::Binary { op: BinaryOp::Band, .. } | InstData::Icmp { .. }))
+    {
+        return false;
+    }
+    let count = |b: Block| {
+        f.pgo_block_counts.get(b.index()).copied().filter(|&n| n != crate::pgo::PGO_COUNT_UNKNOWN)
+    };
+    let Some(n) = count(head).filter(|&n| n > 0) else { return false };
+    // The word must die at its two tests, avoiding a destructive mask's
+    // extra register copy when the original value stays live.
+    if use_counts(f)[x.index()] != 2 {
+        return false;
+    }
+    let ana = analyses(f);
+    let cfg = &ana.cfg;
+    let mut plan = None;
+    for (mid, miss, truth1) in [(then_dest, else_dest, true), (else_dest, then_dest, false)] {
+        let b = mid.block;
+        if b == head || miss.block == head || b == miss.block
+            || !mid.args.is_empty() || !f.block_params(b).is_empty()
+            || cfg.preds(b) != [head] || f.blocks[b.index()].cold
+        {
+            continue;
+        }
+        let Some(k) = count(b) else { continue };
+        // Two predictable TEST/Jcc pairs can macro-fuse. The
+        // longer AND/CMP dependency only pays for itself when
+        // eliminating an uncertain branch. Require balanced outcomes
+        // on both tests, based on single-predecessor destinations.
+        let uncertain = |taken: u64, total: u64| total > 0
+            && u128::from(taken) * 4 >= u128::from(total)
+            && u128::from(taken) * 4 <= u128::from(total) * 3;
+        if !uncertain(k, n) {
+            continue;
+        }
+        let Some(t2) = f.terminator(b) else { continue };
+        let InstData::Brif { cond: c2, then_dest: a2, else_dest: b2 } = *f.inst(t2) else { continue };
+        let Some((y, m2, nz2)) = mask_test(f, c2) else { continue };
+        if x != y || m1 == 0 || m2 == 0 || m1 & m2 != 0
+            || (m1 | m2) > i32::MAX as u128
+        {
+            continue;
+        }
+        let same_miss = |edge: BlockCall| edge.block == miss.block
+            && f.list(edge.args) == f.list(miss.args);
+        let (hit, truth2) = if same_miss(b2) { (a2, true) }
+            else if same_miss(a2) { (b2, false) }
+            else { continue };
+        if hit.block == head || hit.block == b || hit.block == miss.block {
+            continue;
+        }
+        if cfg.preds(hit.block) != [b] || !count(hit.block).is_some_and(|h| uncertain(h, k)) {
+            continue;
+        }
+        let want1 = nz1 == truth1;
+        let want2 = nz2 == truth2;
+        if want1 == want2 || (want1 && !m1.is_power_of_two()) || (want2 && !m2.is_power_of_two()) {
+            continue;
+        }
+        // Nothing except the comparisons (and their constants) may
+        // execute in the skipped block. Reject all local live-outs.
+        let local = f.block_insts(b);
+        if local.iter().any(|&i| i != t2 && !matches!(f.inst(i),
+            InstData::Iconst { .. } | InstData::Binary { op: BinaryOp::Band, .. } | InstData::Icmp { .. }))
+        {
+            continue;
+        }
+        let is_local = |v: Value| f.value_inst(f.resolve(v)).is_some_and(|i| local.contains(&i));
+        if f.list(hit.args).iter().chain(f.list(miss.args)).any(|&v| is_local(v)) {
+            continue;
+        }
+        let mut external_nonconst = false;
+        for &other in &f.layout {
+            if other == b { continue; }
+            for &i in f.block_insts(other) {
+                f.for_each_arg(i, |v| {
+                    if let Some(def) = f.value_inst(f.resolve(v))
+                        && local.contains(&def) && !matches!(f.inst(def), InstData::Iconst { .. })
+                    {
+                        external_nonconst = true;
+                    }
+                });
+            }
+        }
+        if external_nonconst { continue; }
+        let expected = if want1 { m1 } else { m2 };
+        plan = Some((b, m1 | m2, expected, hit, miss));
+        break;
+    }
+    let Some((mid, mask, expected, hit, miss)) = plan else { return false };
+    lift_constants(f, mid, head);
+    let ty = f.value_type(x);
+    let (ki, kv) = make_const(f, ty, mask).unwrap();
+    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [x, kv] }, ty);
+    let (ei, ev) = make_const(f, ty, expected).unwrap();
+    let (ci, cv) = make1(f, InstData::Icmp { cc: IntCC::Eq, args: [av, ev] }, Type::I8);
+    let pos = f.blocks[head.index()].insts.len() - 1;
+    f.blocks[head.index()].insts.splice(pos..pos, [ki, ai, ei, ci]);
+    f.insts[term.index()] = InstData::Brif { cond: cv, then_dest: hit, else_dest: miss };
+    pipe_fast_mark_cfg_dirty();
+    remove_unreachable_blocks(f);
+    if !f.emit_order.is_empty() {
+        let mut live = BitSet::new(f.blocks.len());
+        for &block in &f.layout {
+            live.insert(block.index());
+        }
+        // Placement already decided the relative order of the original
+        // hot and cold paths. Removing the intermediate test must not
+        // flip the original fallthrough or invalidate the block order.
+        f.emit_order.retain(|b| live.contains(b.index()));
+    }
+    crate::dce::dce(f);
+    true
+}
+
 /// Fold an in-place branch or select after late transforms have exposed a redundant
 /// path test. Unlike jump threading, the block may have side effects and
 /// local definitions: only the predicate user is replaced, so side effects still execute.
@@ -3391,6 +3535,113 @@ mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn hot_mask_pairs_refines_all_bytes_and_respects_profile() {
+        for (m1, m2, want_first, want_second, reach, hit, folds) in [
+            (64, 1, true, false, 500, 250, true),
+            (64, 3, true, false, 250, 63, true),
+            (3, 64, false, true, 750, 562, true),
+            (3, 64, true, false, 500, 250, false), // nonzero multi-bit
+            (64, 65, true, false, 500, 250, false), // overlapping
+            (64, 1, true, false, 249, 125, false),
+            (64, 1, true, false, 751, 376, false),
+            (64, 1, true, false, 500, 124, false),
+            (64, 1, true, false, 500, 376, false),
+            (64, 1, true, false, 950, 475, false),
+            (64, 1, true, false, crate::pgo::PGO_COUNT_UNKNOWN, 250, false),
+            (64, 1, true, false, 500, crate::pgo::PGO_COUNT_UNKNOWN, false),
+            (64, 1, false, false, 500, 250, false),
+        ] {
+            let (a, b) = if want_first { ("block1", "block3") } else { ("block3", "block1") };
+            let (c, d) = if want_second { ("block2", "block3") } else { ("block3", "block2") };
+            let src = format!(r#"
+func @f(i8) -> i8 export {{
+block0(x: i8):
+  m0 = iconst.i8 {m1}
+  flag0 = band x, m0
+  brif flag0, {a}, {b}
+block1:
+  m1 = iconst.i8 {m2}
+  flag1 = band x, m1
+  brif flag1, {c}, {d}
+block2:
+  yes = iconst.i8 7
+  return yes
+block3:
+  no = iconst.i8 3
+  return no
+}}
+"#);
+            let before = parse_module(&src).unwrap();
+            let mut m = before.clone();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            f.pgo_block_counts = vec![0; f.blocks.len()];
+            // Textual block order can differ from IDs assigned on forward
+            // references; counts are indexed by the actual Block::index().
+            for (&block, count) in f.layout.iter().zip([1000, reach, hit, 1000u64.saturating_sub(hit)]) {
+                f.pgo_block_counts[block.index()] = count;
+            }
+            // Preserve the original branch-chain order chosen by layout.
+            // Unknown-count negative cases retain their sentinels.
+            if reach != crate::pgo::PGO_COUNT_UNKNOWN && hit != crate::pgo::PGO_COUNT_UNKNOWN {
+                crate::layout::layout(f, Some(cx.decls));
+            }
+            let old_order = f.emit_order.clone();
+            assert_eq!(hot_mask_pairs(f, &cx), folds, "{f}");
+            if folds {
+                assert_eq!(f.emit_order, old_order.into_iter().filter(|b| f.layout.contains(b)).collect::<Vec<_>>());
+            }
+            verify_module(&m).unwrap();
+            for x in 0..=255u8 {
+                let args = [Val::i8(x as i8)];
+                check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_memory_fed_or_live_flags_and_stack_arguments() {
+        let body = r#"
+  k0 = iconst.i8 64
+  q0 = band x, k0
+  brif q0, block1, block3
+block1:
+  k1 = iconst.i8 1
+  q1 = band x, k1
+  brif q1, block3, block2
+block2:
+  HIT
+block3:
+  no = iconst.i8 3
+  return no
+}
+"#;
+        for (sig, entry, hit) in [
+            ("i64", "block0(p: i64):\n  x = load.i8 notrap p", "yes = iconst.i8 7\n  return yes"),
+            ("i8", "block0(x: i8):", "return x"),
+            ("i64, i64, i64, i64, i8", "block0(a: i64, b: i64, c: i64, d: i64, x: i8):", "yes = iconst.i8 7\n  return yes"),
+        ] {
+            let src = format!("func @f({sig}) -> i8 export {{\n{entry}{}", body.replace("HIT", hit));
+            let mut m = parse_module(&src).unwrap();
+            m.decls.x86_64 = true;
+            let id = m.decls.func_by_name("f").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(1000);
+            f.pgo_block_counts = vec![0; f.blocks.len()];
+            for (&block, count) in f.layout.iter().zip([1000, 500, 250, 750]) {
+                f.pgo_block_counts[block.index()] = count;
+            }
+            crate::layout::layout(f, Some(cx.decls));
+            assert!(!hot_mask_pairs(f, &cx), "{f}");
+            verify_module(&m).unwrap();
+        }
+    }
 
     #[test]
     fn late_path_folds_mask_implications_without_dropping_computations() {
