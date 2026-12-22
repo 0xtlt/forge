@@ -1864,6 +1864,9 @@ impl<'a> Lower<'a> {
                     // A constant with other uses is materialized anyway and stays an `and` (3 bytes).
                     // n = 63 keeps its form. The shifts set CF unlike `and`, so comparisons needing CF/OF keep their own flags.
                     // Uses are counted on the constant, through its `nonnull` / `trunc` aliases.
+                    // When `x` is read again later in the block (the tag in its top bits), the shifts
+                    // (which overwrite their register) need a copy of it first: `movabs t, mask; and t, x`
+                    // is then one instruction fewer for two more bytes, and off the shift chain.
                     if op == BinaryOp::Band
                         && ty == Type::I64
                         && c > u32::MAX as u64
@@ -1872,9 +1875,14 @@ impl<'a> Lower<'a> {
                         && self.const_root(b).is_some_and(|k| self.c.non_mask_uses[k.index()] == 0 && self.c.mask_uses[k.index()] <= if self.c.opt_size { 2 } else { 1 })
                     {
                         self.consume(b);
-                        let amt = c.leading_zeros() as u8;
                         let rn = self.reg(a);
                         let t = self.new_int();
+                        if !self.c.opt_size && self.c.uses[self.f.resolve(a).index()] > 1 && self.used_later_in_block(a, inst) {
+                            self.emit(MInst::MovImm { sz: Sz::Q, rd: t, value: c });
+                            self.emit(MInst::Alu { op: AluOp::And, sz: Sz::Q, flags: false, rd, rn: t, rm: rn });
+                            return Ok(());
+                        }
+                        let amt = c.leading_zeros() as u8;
                         self.emit(MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: t, rn, amt });
                         self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn: t, amt });
                         return Ok(());

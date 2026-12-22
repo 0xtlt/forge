@@ -1,6 +1,8 @@
 //! `x & (2^n - 1)` for 32 < n < 63 (a mask no immediate holds) is
 //! `shl; shr` when the constant's only use is such a mask (or at most
 //! two such masks when optimizing for size): NaN-boxed pointers' 48-bit payloads.
+//! When `x` has other uses (the shifts would need a copy of it), it is
+//! `movabs t, m; and t, x` instead.
 //! Other widths (63 included), masks that are not low bits, a reused constant
 //! in speed mode or a constant with other uses keep
 //! `movabs; and`; flag readers after the mask see its result. Every case
@@ -100,6 +102,17 @@ fn run(name: &str, funcs: &Runs) {
 /// One `band x, m` (and nothing else of `m`).
 fn one_mask(m: u64) -> CompiledFunction {
     compile(&format!("func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n r = band x, m\n return r\n}}\n", m as i64))
+}
+
+/// `band x, m` where `x` lives on: the tag in the top bits is read too.
+#[test]
+fn a_source_that_lives_on_gets_movabs_and() {
+    let f = compile("func @f(i64, i64) -> i64 export {\nblock0(x: i64, y: i64):\n m = iconst.i64 281474976710655\n p = band x, m\n k = iconst.i64 48\n t = ushr x, k\n r = iadd p, t\n return r\n}\n");
+    assert_eq!((shifts(&f, 16), movabs(&f)), ((0, 0), 1), "movabs; and: {:02x?}", f.code);
+    // No copy of `x` (`mov r64, r64`: REX.W 89/8B with a register ModRM).
+    let copies = f.code.windows(3).filter(|w| w[0] & 0xf8 == 0x48 && (w[1] == 0x89 || w[1] == 0x8b) && w[2] >= 0xc0).count();
+    assert_eq!(copies, 0, "{:02x?}", f.code);
+    run("lives-on", &vec![(f, probes().into_iter().map(|x| (x, 0, (x & mask(48)).wrapping_add(x >> 48))).collect())]);
 }
 
 #[test]

@@ -2102,6 +2102,22 @@ impl<'a> Lower<'a> {
         *u = u.saturating_sub(1);
     }
 
+    /// `v` is read again after `inst` in `inst`'s block.
+    fn used_later_in_block(&self, v: Value, inst: Inst) -> bool {
+        let v = self.f.resolve(v);
+        let b = self.c.inst_block[inst.index()];
+        if b == NONE {
+            return false;
+        }
+        let insts = self.f.block_insts(Block::new(b as usize));
+        let Some(at) = insts.iter().position(|&i| i == inst) else { return false };
+        insts[at + 1..].iter().any(|&i| {
+            let mut used = false;
+            self.f.for_each_arg(i, |a| used |= self.f.resolve(a) == v);
+            used
+        })
+    }
+
     /// If `v` is defined by an instruction that may be folded into `user`
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
