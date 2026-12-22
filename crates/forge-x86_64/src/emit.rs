@@ -125,6 +125,9 @@ pub struct EmitCtx {
     /// loop header (`NONE` otherwise).
     loop_header_of: Vec<u32>,
     label_falls_in: Vec<bool>,
+    /// IR block of the code that falls into each block label (`NONE` when
+    /// nothing does or the code has no IR block).
+    label_fall_pred: Vec<u32>,
     fixups: Vec<Fixup>,
     relocs: Vec<Reloc>,
     code: Vec<u8>,
@@ -431,6 +434,7 @@ struct Emitter<'a> {
     /// Natural loop index for each emitted loop header label (`NONE` otherwise).
     loop_header_of: &'a mut [u32],
     label_falls_in: &'a mut [bool],
+    label_fall_pred: &'a mut [u32],
     /// Innermost natural loop for each IR block (`NONE` outside loops).
     loop_of: &'a [u32],
     /// Enclosing parent loop for each natural loop (`NONE` for outermost).
@@ -1041,6 +1045,8 @@ fn emit_once(
     ec.loop_header_of.resize(total_labels, NONE);
     ec.label_falls_in.clear();
     ec.label_falls_in.resize(total_labels, false);
+    ec.label_fall_pred.clear();
+    ec.label_fall_pred.resize(total_labels, NONE);
     let mut em = Emitter {
         seh_record: &mut ec.seh_record,
         prologue_end: &mut ec.prologue_end,
@@ -1093,6 +1099,7 @@ fn emit_once(
         in_pre_prologue: false,
         loop_header_of: &mut ec.loop_header_of,
         label_falls_in: &mut ec.label_falls_in,
+        label_fall_pred: &mut ec.label_fall_pred,
         loop_of: &lc.loop_of,
         loop_parent: &lc.loop_parent,
         u64tof_stubs: Vec::new(),
@@ -1569,6 +1576,23 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let hdr_cnt = lc.loop_pgo.get(loop_id as usize).copied().unwrap_or(0);
         hdr_cnt >= 16 || (hdr_cnt >= 4 && hdr_cnt >= entry_cnt.saturating_mul(2))
     };
+    // With a profile, a header that the code before it falls into is not
+    // padded unless that entry is cold next to the header (at most a fifth
+    // of its count, LLVM's `alignBlocks` rule): the padding runs on every
+    // entry, and a loop entered that way that turns only a few times a visit
+    // retires more NOPs than the alignment saves (the count of the block
+    // that falls in bounds the count of its edge into the header).
+    let hot_fall_in = |lbl: u32, loop_id: u32| -> bool {
+        if lc.pgo_entry_count.is_none() || !ec.label_falls_in.get(lbl as usize).copied().unwrap_or(false) {
+            return false;
+        }
+        let pred = ec.label_fall_pred.get(lbl as usize).copied().unwrap_or(NONE);
+        let count = |b: u32| lc.pgo_block_counts.get(b as usize).copied().filter(|&c| c != u64::MAX);
+        let (Some(pred_cnt), Some(&hdr_cnt)) = (if pred == NONE { None } else { count(pred) }, lc.loop_pgo.get(loop_id as usize)) else {
+            return false;
+        };
+        hdr_cnt != u64::MAX && pred_cnt.saturating_mul(5) > hdr_cnt
+    };
     struct LoopHeader {
         target: u32,
         end: u32,
@@ -1583,7 +1607,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         }
         let lbl = ec.forward[fx.label as usize];
         let loop_id = ec.loop_header_of[lbl as usize];
-        if loop_id == NONE || !block_in_loop(lc, fx.src_block, loop_id) || !pgo_hot_loop(loop_id) {
+        if loop_id == NONE || !block_in_loop(lc, fx.src_block, loop_id) || !pgo_hot_loop(loop_id) || hot_fall_in(lbl, loop_id) {
             continue;
         }
         let target = ec.label_off[lbl as usize];
@@ -4529,6 +4553,9 @@ fn emit_body(
         let block_start = em.code.len() as u32;
         let falls_in = !em.no_fallthrough();
         em.label_falls_in[mb.id as usize] = falls_in;
+        if falls_in {
+            em.label_fall_pred[mb.id as usize] = prev_fallthrough_ir_block;
+        }
         label_off[mb.id as usize] = block_start;
         em.bound[mb.id as usize] = block_start;
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
@@ -8866,6 +8893,7 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         in_pre_prologue: false,
         loop_header_of: &mut [],
         label_falls_in: &mut [],
+        label_fall_pred: &mut [],
         loop_of: &[],
         loop_parent: &[],
         u64tof_stubs: Vec::new(),
@@ -9977,6 +10005,49 @@ mod tests {
         assert!(run(Some(100), 1000, false) >= 16);
         assert_eq!(run(None, 0, true), 0);
         assert_eq!(run(Some(100), 1000, true), 0);
+    }
+
+    /// With a profile, a header the code before it falls into is padded
+    /// only when that entry is cold next to the header (a fifth of its
+    /// count at most): the padding runs on every entry.
+    #[test]
+    fn align_loops_pgo_skips_hot_fallthrough_entries() {
+        // IR block 1 falls into the loop header (IR block 0, the loop).
+        let run = |pred_cnt: u64, loop_cnt: u64, falls_in: bool| -> usize {
+            let mut lc = LowerCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0, NONE];
+            lc.pgo_entry_count = Some(pred_cnt);
+            lc.loop_pgo = vec![loop_cnt];
+            lc.pgo_block_counts = vec![loop_cnt, pred_cnt];
+            let mut ec = EmitCtx {
+                forward: vec![0, 1],
+                loop_header_of: vec![NONE, 0],
+                label_falls_in: vec![false, falls_in],
+                label_fall_pred: vec![NONE, if falls_in { 1 } else { NONE }],
+                label_off: vec![0, 5],
+                code: vec![0x90; 16],
+                fixups: vec![Fixup {
+                    at: 10,
+                    label: 1,
+                    target: NONE,
+                    jt_base: NONE,
+                    ord: 0,
+                    src_block: 0,
+                    kind: FixKind::Rel8,
+                    fuse_len: 0,
+                }],
+                ..Default::default()
+            };
+            align_loops(&lc, &mut ec, &mut [], 0);
+            ec.code.len()
+        };
+        // Two trips a visit, entered by falling in: no padding.
+        assert_eq!(run(1000, 2000, true), 16);
+        // Ten trips a visit: the entry is cold next to the header.
+        assert!(run(1000, 10_000, true) > 16);
+        // Entered by a jump: the padding never runs on entry.
+        assert!(run(1000, 2000, false) > 16);
     }
 
     #[test]
