@@ -1624,7 +1624,8 @@ pub fn has_hot_pgo(f: &Function) -> bool {
 /// predecessor do not take, shared evenly among its other edges. (Every
 /// predecessor's whole count would double a chain of new diamonds at each
 /// join: inlined code without a profile of its own got counts many times
-/// its caller's.)
+/// its caller's.) Known counts that take more than `c` are stale, and `c`
+/// is shared evenly among all edges instead.
 fn edge_share(f: &Function, cfg: &Cfg, p: Block, b: Block, c: u64) -> u64 {
     let succs = cfg.succs(p);
     if succs.len() <= 1 {
@@ -1642,10 +1643,13 @@ fn edge_share(f: &Function, cfg: &Cfg, p: Block, b: Block, c: u64) -> u64 {
             to_b += u64::from(s == b);
         }
     }
+    if taken > c {
+        return c / succs.len() as u64;
+    }
     if open == 0 {
         return 0;
     }
-    ((u128::from(c.saturating_sub(taken)) * u128::from(to_b)) / u128::from(open)) as u64
+    ((u128::from(c - taken) * u128::from(to_b)) / u128::from(open)) as u64
 }
 
 /// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
@@ -2634,6 +2638,60 @@ block5:
         repair_block_counts(f);
         assert!(f.pgo_block_counts.iter().all(|&c| c <= 1000), "{:?}", f.pgo_block_counts);
         assert_eq!(f.pgo_block_counts[f.layout.last().unwrap().index()], 1000);
+    }
+
+    /// Runs `repair_block_counts` on the single function of `ir` with the
+    /// given counts per layout position (`None` unknown) and returns the
+    /// counts in layout order.
+    fn repaired_in_layout(ir: &str, known: &[Option<u64>]) -> Vec<u64> {
+        let mut m = parse_module(ir).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        f.pgo_entry_count = Some(known[0].unwrap());
+        f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
+        for (&b, &k) in f.layout.iter().zip(known) {
+            f.pgo_block_counts[b.index()] = k.unwrap_or(PGO_COUNT_UNKNOWN);
+        }
+        repair_block_counts(f);
+        f.layout.iter().map(|b| f.pgo_block_counts[b.index()]).collect()
+    }
+
+    #[test]
+    fn repair_block_counts_edge_share_known_sibling_and_stale_counts() {
+        let ir = "func @f(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, block2\nblock1:\n  v1 = iconst.i64 1\n  return v1\nblock2:\n  v2 = iconst.i64 2\n  return v2\n}\n";
+        // The known side takes its 300; the new block gets the rest.
+        assert_eq!(repaired_in_layout(ir, &[Some(1000), Some(300), None]), [1000, 300, 700]);
+        // A known side that takes more than the branch runs is stale: the new
+        // block gets half, not nothing.
+        assert_eq!(repaired_in_layout(ir, &[Some(1000), Some(1500), None]), [1000, 1500, 500]);
+        assert_eq!(repaired_in_layout(ir, &[Some(1000), Some(1000), None]), [1000, 1000, 0]);
+        // A known side with another way in does not say what it takes from here.
+        let ir = "func @f(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, block3\nblock1:\n  brif c, block2, block3\nblock2:\n  v2 = iconst.i64 2\n  return v2\nblock3:\n  v3 = iconst.i64 3\n  return v3\n}\n";
+        assert_eq!(repaired_in_layout(ir, &[Some(1000), None, None, Some(900)]), [1000, 500, 250, 900]);
+    }
+
+    #[test]
+    fn repair_block_counts_edge_share_merged_edges() {
+        // Both arms of a brif to one block are one edge: it gets everything.
+        let ir = "func @f(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, block1\nblock1:\n  v1 = iconst.i64 1\n  return v1\n}\n";
+        assert_eq!(repaired_in_layout(ir, &[Some(1000), None]), [1000, 1000]);
+        // Several switch cases to one block are one edge too; the known
+        // single-entry case takes its 100 and the two others share the rest.
+        let ir = "func @f(i64) -> i64 export {\nblock0(t: i64):\n  switch t, block3 [0: block1, 1: block1, 2: block2, 3: block1]\nblock1:\n  v1 = iconst.i64 1\n  return v1\nblock2:\n  v2 = iconst.i64 2\n  return v2\nblock3:\n  v3 = iconst.i64 3\n  return v3\n}\n";
+        assert_eq!(repaired_in_layout(ir, &[Some(1000), None, Some(100), None]), [1000, 450, 100, 450]);
+    }
+
+    #[test]
+    fn repair_block_counts_edge_share_new_loops_and_unreachable() {
+        // A new loop (header, latch, self-looping inner block) and an
+        // unreachable new block: every count stays at most the entry's,
+        // resolves, and is the same on a second run.
+        let ir = "func @f(i8) -> i64 export {\nblock0(c: i8):\n  jump block1\nblock1:\n  brif c, block2, block4\nblock2:\n  brif c, block2, block3\nblock3:\n  jump block1\nblock4:\n  v4 = iconst.i64 4\n  return v4\nblock5:\n  jump block4\n}\n";
+        let known = [Some(1000), None, None, None, None, None];
+        let first = repaired_in_layout(ir, &known);
+        assert_eq!(first, repaired_in_layout(ir, &known));
+        assert!(first.iter().all(|&c| c <= 1000), "{first:?}");
+        assert_eq!(first[1], 1000);
     }
 
     #[test]
