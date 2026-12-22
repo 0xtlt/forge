@@ -3989,8 +3989,36 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
     if cands.len() < 2 {
         return;
     }
-    // (Shared tails first in their run: they are kept.)
-    cands.sort_unstable_by_key(|c| (c.0, c.2, c.3 < tails_from));
+    // The old first-equivalent choice followed machine-block allocation
+    // order, not the chosen layout. In a profiled function a hot edge could
+    // be redirected to a distant cold duplicate, losing a fallthrough and
+    // requiring a long jump back to the hot text. Prefer a warm copy and
+    // one that already falls into the resolved target. The owning IR
+    // block's count is an upper bound on edge traffic, not an exact edge
+    // count; use it only to break remaining ties.
+    let placement = (lc.has_emit_order && lc.pgo_entry_count.is_some_and(|c| c > 0)
+        && !lc.pgo_block_counts.is_empty()).then(|| {
+        let mut info = vec![(false, NONE, 0u64); n];
+        let mut next = NONE;
+        for &li in lc.emit_seq.iter().rev() {
+            let mb = &lc.mblocks[li as usize];
+            if li != 0 && ec.forward[mb.id as usize] != mb.id {
+                continue;
+            }
+            let count = lc.pgo_block_counts.get(mb.ir_block as usize).copied()
+                .filter(|&c| c != u64::MAX).unwrap_or(0);
+            info[mb.id as usize] = (mb.cold, next, count);
+            next = mb.id;
+        }
+        info
+    });
+    // Shared tails first in their run: they are kept, because a preceding
+    // block falls into the tail. On a profile, avoid merging warm edges
+    // into a cold shared tail (below), and prefer warm adjacent copies.
+    cands.sort_unstable_by_key(|c| {
+        let (cold, next, count) = placement.as_ref().map_or((false, c.0, 0), |p| p[c.3 as usize]);
+        (c.0, c.2, c.3 < tails_from, cold, next != c.0, std::cmp::Reverse(count))
+    });
     let same = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
         a.0 == b.0
             && a.2 == b.2
@@ -4011,7 +4039,13 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         if cands[i].3 >= tails_from {
             continue;
         }
-        if let Some(keep) = (j..i).find(|&k| direct[cands[k].3 as usize] == NONE && same(&cands[k], &cands[i])) {
+        if let Some(keep) = (j..i).find(|&k| {
+            let from = cands[i].3 as usize;
+            let to = cands[k].3 as usize;
+            direct[to] == NONE
+                && placement.as_ref().is_none_or(|p| p[from].0 || !p[to].0)
+                && same(&cands[k], &cands[i])
+        }) {
             direct[cands[i].3 as usize] = cands[keep].3;
             merged = true;
         }
@@ -9447,6 +9481,62 @@ mod tests {
         let test_q_rdi = MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) };
         let non_writing = [test_l, test_q_rdi, set(Cc::E)];
         assert_eq!(optimize(&non_writing, &[]), non_writing);
+    }
+
+    #[test]
+    fn profiled_edge_move_forwarding_keeps_warm_fallthrough() {
+        // Allocation order gives cold edge 1 the first equivalent move.
+        // Emission order is entry -> warm edge 2 -> join -> cold edge 1.
+        let build = |cold: bool, shared_tail: bool, profiled: bool| {
+            let mut lc = LowerCtx::default();
+            lc.insts = vec![
+                MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
+                MInst::Jump { target: 3 },
+                MInst::Jump { target: 3 },
+                MInst::Ret { info: 0 },
+            ];
+            lc.mblocks = (0..4).map(|id| MBlock {
+                id,
+                ir_block: id,
+                start: id,
+                end: id + 1,
+                cold: id == 1 && cold,
+                ..Default::default()
+            }).collect();
+            lc.num_mblock_ids = 4;
+            lc.emit_seq = vec![0, 2, 3, 1];
+            lc.has_emit_order = true;
+            if profiled {
+                lc.pgo_entry_count = Some(1000);
+                lc.pgo_block_counts = vec![1000, 10, 990, 1000];
+            }
+            let mut ec = EmitCtx { tails_from: NONE, ..Default::default() };
+            if shared_tail {
+                // Give the cold candidate the first shared-tail id. The
+                // actual block order stays unchanged.
+                lc.mblocks[1].id = 4;
+                lc.insts[0] = MInst::CondBr { cc: Cc::E, taken: 4, not_taken: 2 };
+                lc.num_mblock_ids = 5;
+                ec.tails_from = 4;
+            }
+            ec.ra_out.edits = vec![
+                forge_codegen::Edit { gap: 1, from: Loc::Reg(RAX), to: Loc::Reg(RBX), class: RegClass::Int },
+                forge_codegen::Edit { gap: 2, from: Loc::Reg(RAX), to: Loc::Reg(RBX), class: RegClass::Int },
+            ];
+            compute_forwarding(&lc, &mut ec);
+            ec.forward
+        };
+        // Cold/warm selection, and adjacency preference even when both
+        // copies are warm. Both paths execute identical allocator edits.
+        assert_eq!(build(true, false, true), [0, 2, 2, 3]);
+        assert_eq!(build(false, false, true), [0, 2, 2, 3]);
+        // An existing shared tail must be kept, but must not become the
+        // representative of a warm edge through an out-of-line cold block.
+        let shared = build(true, true, true);
+        assert_eq!(shared[2], 2);
+        assert_eq!(shared[4], 4);
+        let no_pgo = build(true, false, false);
+        assert_eq!(no_pgo[1], no_pgo[2]);
     }
 
     #[test]
