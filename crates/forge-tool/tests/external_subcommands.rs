@@ -228,7 +228,39 @@ fn forge_nextest_and_alias_work_with_custom_bin_name() {
 }
 
 #[test]
-fn no_llvm_fallback_refuses_external_subcommand_bypass_via_global_flags_or_tool_override() {
+fn global_cargo_flags_before_an_external_subcommand_keep_its_builds_on_forge() {
+    let (dir, ws, plugin_dir, fake_backend, rustc_shim, calls) = make_sandbox("globals");
+    let log = dir.join("plugin.log");
+    common::write_executable(
+        &plugin_dir.join("cargo-ndk"),
+        &format!("#!/bin/sh\necho \"args=$*\" >> {log:?}\nexec \"$CARGO\" build --no-store --offline\n"),
+    );
+    let run = |args: &[&str]| {
+        let _ = fs::remove_dir_all(ws.join("target"));
+        let _ = fs::remove_file(&calls);
+        let _ = fs::remove_file(&log);
+        let out = clean_forge_cmd(Path::new(FORGE), &ws, &plugin_dir, &fake_backend, &rustc_shim, &dir).args(args).output().unwrap();
+        (out.status, String::from_utf8_lossy(&out.stderr).into_owned(), fs::read_to_string(&calls).unwrap_or_default())
+    };
+
+    for globals in [&["--offline"][..], &["--locked", "-v"], &["--config", "net.offline=true"], &["--color=never"]] {
+        let (status, stderr, compiled) = run(&[globals, &["ndk", "build"]].concat());
+        assert!(status.success(), "{globals:?}:\n{stderr}");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "args=ndk build\n", "{globals:?}: Cargo does not pass its flags on");
+        assert!(compiled.contains("demo forge "), "{globals:?} must build through Forge:\n{compiled}\n{stderr}");
+    }
+
+    // Cargo refuses a flag it cannot read before it starts the subcommand.
+    let (status, stderr, _) = run(&["--config", "garbage", "ndk", "build"]);
+    let started = log.exists();
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(status.code(), Some(101), "{stderr}");
+    assert!(stderr.contains("--config argument `garbage`"), "expected Cargo's own message:\n{stderr}");
+    assert!(!started, "the subcommand must not start");
+}
+
+#[test]
+fn no_llvm_fallback_refuses_external_subcommand_bypass_via_forge_flags_or_tool_override() {
     let (dir, ws, plugin_dir, fake_backend, rustc_shim, calls) = make_sandbox("bypass");
 
     common::write_executable(
@@ -242,15 +274,15 @@ fn no_llvm_fallback_refuses_external_subcommand_bypass_via_global_flags_or_tool_
          RUSTC_WRAPPER='' exec \"$CARGO\" build --no-store --offline\n",
     );
 
-    // 1. Global Cargo flag before `ndk` cannot be dispatched directly and would
-    // fall through to plain cargo: refuse under `FORGE_NO_LLVM_FALLBACK=1`.
+    // 1. A flag of Forge's builds before `ndk` cannot be dispatched directly and
+    // would fall through to plain cargo: refuse under `FORGE_NO_LLVM_FALLBACK=1`.
     let out1 = clean_forge_cmd(Path::new(FORGE), &ws, &plugin_dir, &fake_backend, &rustc_shim, &dir)
-        .args(["--offline", "ndk", "-t", "arm64-v8a", "build"])
+        .args(["--no-store", "ndk", "-t", "arm64-v8a", "build"])
         .env("FORGE_NO_LLVM_FALLBACK", "1")
         .output()
         .unwrap();
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
-    assert!(!out1.status.success(), "expected refusal when global flag would bypass Forge:\n{stderr1}");
+    assert!(!out1.status.success(), "expected refusal when a flag would bypass Forge:\n{stderr1}");
     assert!(
         stderr1.contains("external subcommand `ndk` would run through plain cargo and bypass Forge")
             && stderr1.contains("--no-llvm-fallback forbids that"),

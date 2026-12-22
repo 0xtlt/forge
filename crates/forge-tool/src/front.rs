@@ -4564,8 +4564,14 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         {
             let tc_bin = resolve_tc_bin(ext.toolchain.or(parsed.toolchain.as_deref()));
             if let Some(plugin) = find_external_subcommand(ext.subcommand, &cargo_bin, tc_bin.as_deref()) {
+                if let Err(code) = check_cargo_globals(&cargo_bin, &ext) {
+                    return code;
+                }
                 let mut cmd = Command::new(plugin);
                 cmd.args(ext.args).env("CARGO", forge_exe).env(ENV_FROM_PLUGIN, "1");
+                if let Some(dir) = ext.directory {
+                    cmd.current_dir(dir);
+                }
                 if !from_plugin() {
                     for &(var, snapshot, _) in PLUGIN_TOOL_VARS {
                         match std::env::var_os(var) {
@@ -4616,7 +4622,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
             eprintln!(
                 "{}",
                 refused_error(&format!(
-                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move global cargo flags after `{sub}`)"
+                    "external subcommand `{sub}` would run through plain cargo and bypass Forge (move the flags before `{sub}` after it)"
                 ))
             );
             return 101;
@@ -4660,15 +4666,22 @@ struct DirectExternal<'a> {
     no_llvm_fallback: bool,
     host_macros: Option<bool>,
     explain_misses: bool,
+    /// Cargo's global options before `subcommand`, without Forge's own.
+    globals: Vec<&'a str>,
+    /// `-C <dir>`: Cargo changes to it before it starts the subcommand.
+    directory: Option<&'a str>,
 }
 
-/// Parses `[+toolchain] [-q|--quiet|--no-llvm-fallback|--host-macros|--no-host-macros|--explain-misses]... <subcmd> [args...]`
-/// when `<subcmd>` is a candidate third-party Cargo subcommand that can be
-/// launched directly with `CARGO=<forge>` without altering any argument after
-/// `<subcmd>`.
+/// Parses `[+toolchain] [global options]... <subcmd> [args...]` when `<subcmd>`
+/// is a candidate third-party Cargo subcommand that can be launched directly
+/// with `CARGO=<forge>` without altering any argument after `<subcmd>`.
 ///
-/// Returns `None` when global Cargo options such as `-C`, `--config`, or `-Z`
-/// precede `<subcmd>`, so those continue through `cargo`.
+/// Cargo reads its global options (`--offline`, `--config`, `-Z`, ...) itself
+/// and does not pass them on to the subcommand; only `-C` has an effect on it.
+/// They are kept in `globals` for [`check_cargo_globals`].
+///
+/// Returns `None` for an option that is neither Forge's nor one of those, so
+/// that Cargo reports it (or answers it, such as `--list`).
 fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     let mut i = 0;
     let toolchain = if let Some(tc) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
@@ -4680,9 +4693,34 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     let mut no_llvm_fallback = false;
     let mut host_macros = None;
     let mut explain_misses = false;
+    let mut globals = Vec::new();
+    let mut directory = None;
     while let Some(arg) = args.get(i).map(String::as_str) {
         match arg {
-            "-q" | "--quiet" => i += 1,
+            "--quiet" | "--verbose" | "--offline" | "--locked" | "--frozen" => {
+                globals.push(arg);
+                i += 1;
+            }
+            // `-q`, `-v`, `-vv`, `-qv`
+            a if a.strip_prefix('-').is_some_and(|f| !f.is_empty() && f.chars().all(|c| matches!(c, 'q' | 'v'))) => {
+                globals.push(arg);
+                i += 1;
+            }
+            "--color" | "--config" | "-C" | "-Z" => {
+                let value = args.get(i + 1)?;
+                if arg == "-C" {
+                    directory = Some(value.as_str());
+                }
+                globals.extend([arg, value.as_str()]);
+                i += 2;
+            }
+            a if ["--color=", "--config=", "-C", "-Z"].iter().any(|flag| a.starts_with(flag)) => {
+                if let Some(dir) = a.strip_prefix("-C") {
+                    directory = Some(dir.strip_prefix('=').unwrap_or(dir));
+                }
+                globals.push(arg);
+                i += 1;
+            }
             "--no-llvm-fallback" => {
                 no_llvm_fallback = true;
                 i += 1;
@@ -4711,11 +4749,35 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
                     no_llvm_fallback,
                     host_macros,
                     explain_misses,
+                    globals,
+                    directory,
                 });
             }
         }
     }
     None
+}
+
+/// Has Cargo check the global options it would have read before starting the
+/// subcommand itself: `cargo <options> version` needs no project, and refuses a
+/// bad `--config`, an unknown `-Z` or `-C` on a stable toolchain with the
+/// message `cargo <options> <subcmd>` gives. `Err` is the exit code to leave
+/// with, the message already on stderr.
+fn check_cargo_globals(cargo_bin: &Path, ext: &DirectExternal) -> Result<(), i32> {
+    // One `-q` or `-v` alone is always valid: do not start Cargo for it.
+    if matches!(ext.globals[..], [] | ["-q" | "--quiet" | "-v" | "--verbose"]) {
+        return Ok(());
+    }
+    let mut cmd = Command::new(cargo_bin);
+    if let Some(tc) = ext.toolchain {
+        cmd.arg(format!("+{tc}"));
+    }
+    cmd.args(&ext.globals).arg("version").stdout(Stdio::null());
+    clear_plugin_env(&mut cmd);
+    match finish(crate::child::status(&mut cmd)) {
+        0 => Ok(()),
+        code => Err(code),
+    }
 }
 
 /// Locates `cargo-<subcommand>` using Cargo's external subcommand search order:
@@ -14253,6 +14315,8 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec![],
+                directory: None,
             })
         );
 
@@ -14266,6 +14330,8 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec![],
+                directory: None,
             })
         );
 
@@ -14279,6 +14345,8 @@ mod tests {
                 no_llvm_fallback: false,
                 host_macros: None,
                 explain_misses: false,
+                globals: vec!["-q"],
+                directory: None,
             })
         );
 
@@ -14292,6 +14360,8 @@ mod tests {
                 no_llvm_fallback: true,
                 host_macros: Some(false),
                 explain_misses: true,
+                globals: vec![],
+                directory: None,
             })
         );
 
@@ -14299,12 +14369,27 @@ mod tests {
         for builtin in ["build", "check", "test", "clippy", "clean", "metadata", "tree", "add", "rm", "remove", "help"] {
             assert_eq!(direct_external_subcommand(&argv(&[builtin])), None, "{builtin}");
         }
-        // Global Cargo flags before the subcommand stay on Cargo's own parser.
+        // Cargo's global options are kept for Cargo to check; `-C` also moves the subcommand.
+        for (prefixed, globals, directory) in [
+            (&["--offline", "nextest", "run"][..], &["--offline"][..], None),
+            (&["--locked", "-vv", "nextest", "run"], &["--locked", "-vv"], None),
+            (&["--config", "foo=1", "nextest", "run"], &["--config", "foo=1"], None),
+            (&["--config=foo=1", "--color", "never", "nextest", "run"], &["--config=foo=1", "--color", "never"], None),
+            (&["-Zunstable-options", "-C", "sub", "nextest", "run"], &["-Zunstable-options", "-C", "sub"], Some("sub")),
+            (&["-Z", "unstable-options", "-Csub", "nextest", "run"], &["-Z", "unstable-options", "-Csub"], Some("sub")),
+            (&["--no-llvm-fallback", "--frozen", "nextest", "run"], &["--frozen"], None),
+        ] {
+            let args = argv(prefixed);
+            let ext = direct_external_subcommand(&args).unwrap_or_else(|| panic!("{prefixed:?}"));
+            assert_eq!((ext.subcommand, ext.args), ("nextest", &args[args.len() - 2..]), "{prefixed:?}");
+            assert_eq!((&ext.globals[..], ext.directory), (globals, directory), "{prefixed:?}");
+        }
+        // Anything else before the subcommand stays on Cargo's own parser.
         for prefixed in [
-            &["--config", "foo=bar", "nextest", "run"][..],
-            &["-C", "sub", "nextest", "run"],
-            &["--offline", "nextest", "run"],
-            &["--llvm", "nextest", "run"],
+            &["--llvm", "nextest", "run"][..],
+            &["--list", "nextest"],
+            &["--bogus", "nextest"],
+            &["--config"],
             &["+", "nextest"],
         ] {
             assert_eq!(direct_external_subcommand(&argv(prefixed)), None, "{prefixed:?}");
