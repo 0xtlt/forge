@@ -4516,11 +4516,13 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
     trace.enter(FrontSpan::ArgsAndAlias);
     let (mut parsed, is_plain_alias, expanded_external) = match expand_alias_outcome(args) {
         AliasExpansion::Build(p) => (*p, true, None),
-        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded), false, Some(expanded)),
+        AliasExpansion::External(expanded) => (parse_cargo_args(&expanded.args), false, Some(expanded)),
         AliasExpansion::Plain => (parse_cargo_args(args), true, None),
         AliasExpansion::None => (parse_cargo_args(args), false, None),
     };
-    let effective_args = expanded_external.as_deref().unwrap_or(args);
+    let (effective_args, alias_starts) = expanded_external
+        .as_ref()
+        .map_or((args, &[][..]), |e| (&e.args[..], &e.alias_starts[..]));
     if parsed.toolchain.is_none() {
         parsed.toolchain = plugin_explicit_toolchain();
     }
@@ -4559,13 +4561,12 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         };
         if !builtin
             && !is_plain_alias
-            && let Some(ext) = direct_external_subcommand(effective_args)
+            && let Some(ext) = direct_external_subcommand(effective_args, alias_starts)
             && let Ok(forge_exe) = std::env::current_exe()
         {
             let tc_bin = resolve_tc_bin(ext.toolchain.or(parsed.toolchain.as_deref()));
             if let Some(plugin) = find_external_subcommand(ext.subcommand, &cargo_bin, tc_bin.as_deref()) {
-                let alias_args = expanded_external.is_some().then_some(args);
-                if let Err(code) = check_cargo_globals(&cargo_bin, &ext, alias_args) {
+                if let Err(code) = check_cargo_globals(&cargo_bin, &ext) {
                     return code;
                 }
                 let mut cmd = Command::new(plugin);
@@ -4667,9 +4668,10 @@ struct DirectExternal<'a> {
     no_llvm_fallback: bool,
     host_macros: Option<bool>,
     explain_misses: bool,
-    /// Cargo's global options before `subcommand`, without Forge's own.
+    /// Cargo parses the command line and each alias separately.
     globals: Vec<&'a str>,
-    /// `-C <dir>`: Cargo changes to it before it starts the subcommand.
+    alias_globals: Vec<Vec<&'a str>>,
+    /// Only a command-line `-C` changes the directory before alias expansion.
     directory: Option<&'a str>,
 }
 
@@ -4679,11 +4681,14 @@ struct DirectExternal<'a> {
 ///
 /// Cargo reads its global options (`--offline`, `--config`, `-Z`, ...) itself
 /// and does not pass them on to the subcommand; only `-C` has an effect on it.
-/// They are kept in `globals` for [`check_cargo_globals`].
+/// Keep each parse separate for [`check_cargo_globals`].
 ///
 /// Returns `None` for an option that is neither Forge's nor one of those, so
 /// that Cargo reports it (or answers it, such as `--list`).
-fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
+fn direct_external_subcommand<'a>(
+    args: &'a [String],
+    mut alias_starts: &[usize],
+) -> Option<DirectExternal<'a>> {
     let mut i = 0;
     let toolchain = if let Some(tc) = args.first().and_then(|a| a.strip_prefix('+')).filter(|t| !t.is_empty()) {
         i = 1;
@@ -4694,9 +4699,17 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     let mut no_llvm_fallback = false;
     let mut host_macros = None;
     let mut explain_misses = false;
-    let mut globals = Vec::new();
+    let mut typed = Vec::new();
+    let mut alias_globals = Vec::with_capacity(alias_starts.len());
     let mut directory = None;
     while let Some(arg) = args.get(i).map(String::as_str) {
+        // An alias with no options has the same start as the next one.
+        while alias_starts.first() == Some(&i) {
+            alias_globals.push(Vec::new());
+            alias_starts = &alias_starts[1..];
+        }
+        let command_line = alias_globals.is_empty();
+        let globals = alias_globals.last_mut().unwrap_or(&mut typed);
         match arg {
             "--quiet" | "--verbose" | "--offline" | "--locked" | "--frozen" => {
                 globals.push(arg);
@@ -4714,14 +4727,14 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
                 if arg == "-Z" && value == "help" {
                     return None;
                 }
-                if arg == "-C" {
+                if arg == "-C" && command_line {
                     directory = Some(value.as_str());
                 }
                 globals.extend([arg, value.as_str()]);
                 i += 2;
             }
             a if ["--color=", "--config=", "-C", "-Z"].iter().any(|flag| a.starts_with(flag)) => {
-                if let Some(dir) = a.strip_prefix("-C") {
+                if command_line && let Some(dir) = a.strip_prefix("-C") {
                     directory = Some(dir.strip_prefix('=').unwrap_or(dir));
                 }
                 globals.push(arg);
@@ -4755,7 +4768,8 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
                     no_llvm_fallback,
                     host_macros,
                     explain_misses,
-                    globals,
+                    globals: typed,
+                    alias_globals,
                     directory,
                 });
             }
@@ -4764,44 +4778,61 @@ fn direct_external_subcommand(args: &[String]) -> Option<DirectExternal<'_>> {
     None
 }
 
-impl DirectExternal<'_> {
-    /// Cargo parses the command line and the alias separately, so a flag
-    /// such as `--offline` may occur once in each. Expansion preserves the
-    /// typed globals as a prefix, excluding Forge's own flags from both.
-    fn global_groups(&self, alias_args: Option<&[String]>) -> [&[&str]; 2] {
-        let typed_len = alias_args
-            .and_then(direct_external_subcommand)
-            .map_or(self.globals.len(), |typed| typed.globals.len());
-        let (typed, alias) = self.globals.split_at(typed_len);
-        [typed, alias]
-    }
-}
-
-/// Has Cargo check the global options it would have read before starting the
-/// subcommand itself: `cargo <options> version` needs no project, and refuses a
-/// bad `--config`, an unknown `-Z` or `-C` on a stable toolchain with the
-/// message `cargo <options> <subcmd>` gives. `Err` is the exit code to leave
-/// with, the message already on stderr.
-fn check_cargo_globals(
-    cargo_bin: &Path,
-    ext: &DirectExternal,
-    alias_args: Option<&[String]>,
-) -> Result<(), i32> {
-    for globals in ext.global_groups(alias_args) {
-        // One `-q` or `-v` alone is always valid: do not start Cargo for it.
-        if matches!(globals, [] | ["-q" | "--quiet" | "-v" | "--verbose"]) {
-            continue;
-        }
+/// Ask Cargo to check each set of global options before starting a plugin.
+/// `version` applies the options without needing a project. `--help` only
+/// checks their syntax, as Cargo does for intermediate alias expansions.
+fn check_cargo_globals(cargo_bin: &Path, ext: &DirectExternal) -> Result<(), i32> {
+    let check = |globals: &[&str], dir: Option<&str>, action: &str, verbosity: Option<&str>| {
         let mut cmd = Command::new(cargo_bin);
         if let Some(tc) = ext.toolchain {
             cmd.arg(format!("+{tc}"));
         }
-        cmd.args(globals).arg("version").stdout(Stdio::null());
-        clear_plugin_env(&mut cmd);
-        let code = finish(crate::child::status(&mut cmd));
-        if code != 0 {
-            return Err(code);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
         }
+        cmd.args(globals)
+            .arg(action)
+            .args(verbosity)
+            .stdout(Stdio::null());
+        clear_plugin_env(&mut cmd);
+        match finish(crate::child::status(&mut cmd)) {
+            0 => Ok(()),
+            code => Err(code),
+        }
+    };
+
+    // A single quiet or verbose flag on its own needs no Cargo process.
+    let trivial = |flags: &[&str]| matches!(flags, [] | ["-q" | "--quiet" | "-v" | "--verbose"]);
+    if !trivial(&ext.globals) {
+        check(&ext.globals, None, "version", None)?;
+    }
+    let Some((last, intermediate)) = ext.alias_globals.split_last() else {
+        return Ok(());
+    };
+    for flags in intermediate {
+        if !trivial(flags) {
+            check(flags, ext.directory, "--help", None)?;
+        }
+    }
+
+    // Cargo parses an alias's -C (including duplicate checks) but never
+    // changes directory a second time.
+    let mut flags = Cow::Borrowed(last);
+    if let Some(i) = flags.iter().position(|a| a.starts_with("-C")) {
+        check(&flags, ext.directory, "--help", None)?;
+        let len = if flags[i] == "-C" { 2 } else { 1 };
+        flags.to_mut().drain(i..i + len);
+    }
+    // Cargo combines verbosity from the command line and final alias only.
+    // Put the typed flag after `version` so Cargo accepts -q on both sides
+    // but still diagnoses a conflict between -q and -v in either order.
+    let verbosity = ext
+        .globals
+        .iter()
+        .copied()
+        .find(|a| matches!(*a, "-q" | "--quiet" | "--verbose") || a.starts_with("-v"));
+    if !trivial(&flags) || (!flags.is_empty() && verbosity.is_some()) {
+        check(&flags, ext.directory, "version", verbosity)?;
     }
     Ok(())
 }
@@ -4930,6 +4961,13 @@ fn scan_raw_head(args: &[String]) -> Option<RawHead> {
 }
 
 #[derive(Debug)]
+struct ExternalAlias {
+    args: Vec<String>,
+    /// Positions where each alias replaced its name in `args`.
+    alias_starts: Vec<usize>,
+}
+
+#[derive(Debug)]
 enum AliasExpansion {
     /// The subcommand is not a Cargo alias (or is a built-in command).
     None,
@@ -4938,7 +4976,7 @@ enum AliasExpansion {
     /// The subcommand is a Cargo alias expanding to a third-party external
     /// subcommand (not a built-in, cycle, or empty alias), carrying the
     /// expanded command line for direct plugin dispatch with `CARGO=<forge>`.
-    External(Vec<String>),
+    External(ExternalAlias),
     /// The subcommand is a Cargo alias that stays on plain Cargo (plain built-in,
     /// cycle, or empty). External plugin dispatch must not shadow it.
     Plain,
@@ -4946,7 +4984,7 @@ enum AliasExpansion {
 
 fn expand_alias_outcome_with(
     args: &[String],
-    mut lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>,
+    mut lookup: impl FnMut(&str) -> Option<Vec<String>>,
 ) -> AliasExpansion {
     let Some(mut head) = scan_raw_head(args) else {
         return AliasExpansion::None;
@@ -4957,17 +4995,21 @@ fn expand_alias_outcome_with(
     }
     let mut expanded = args.to_vec();
     let mut seen = HashSet::new();
-    let mut matched_any = false;
+    let mut alias_starts = Vec::new();
     // Aliases may name aliases; stop immediately on cycles and cap depth defensively.
     for _ in 0..16 {
         let name = expanded[head.subcommand_at].clone();
         if !seen.insert(name.clone()) {
-            return if matched_any { AliasExpansion::Plain } else { AliasExpansion::None };
+            return AliasExpansion::Plain;
         }
-        let Some(words) = lookup(&head, &name) else {
-            return if matched_any { AliasExpansion::External(expanded) } else { AliasExpansion::None };
+        let Some(words) = lookup(&name) else {
+            return if alias_starts.is_empty() {
+                AliasExpansion::None
+            } else {
+                AliasExpansion::External(ExternalAlias { args: expanded, alias_starts })
+            };
         };
-        matched_any = true;
+        alias_starts.push(head.subcommand_at);
         if words.is_empty() {
             return AliasExpansion::Plain;
         }
@@ -4984,11 +5026,14 @@ fn expand_alias_outcome_with(
             return AliasExpansion::Plain;
         }
     }
-    if matched_any { AliasExpansion::Plain } else { AliasExpansion::None }
+    AliasExpansion::Plain
 }
 
 #[cfg(test)]
-fn expand_alias_with(args: &[String], lookup: impl FnMut(&RawHead, &str) -> Option<Vec<String>>) -> Option<CargoArgs> {
+fn expand_alias_with(
+    args: &[String],
+    lookup: impl FnMut(&str) -> Option<Vec<String>>,
+) -> Option<CargoArgs> {
     match expand_alias_outcome_with(args, lookup) {
         AliasExpansion::Build(parsed) => Some(*parsed),
         AliasExpansion::None | AliasExpansion::External(_) | AliasExpansion::Plain => None,
@@ -5013,21 +5058,18 @@ fn expand_alias_outcome(args: &[String]) -> AliasExpansion {
     if initial.config_args.overrides.is_empty() && !in_env && !cargo_config_mentions_from(&dir, &["alias", "include"]) {
         return AliasExpansion::None;
     }
-    let mut cached_dir = initial.config_args.directory.clone();
-    let Ok(mut tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
+    // Cargo loads the alias table before expansion. Options introduced by
+    // an alias (in particular -C) cannot change where the next one is found.
+    let Ok(tc) = find_toolchain_in(initial.toolchain.as_deref(), &dir) else {
         return AliasExpansion::None;
     };
-    let Ok(mut place) = ConfigPlace::from_config(&initial.config_args) else {
+    let Ok(place) = ConfigPlace::from_config(&initial.config_args) else {
         return AliasExpansion::None;
     };
-    expand_alias_outcome_with(args, |head, name| {
-        if head.config_args.directory != cached_dir {
-            cached_dir = head.config_args.directory.clone();
-            let dir = invocation_dir_from(cached_dir.as_deref());
-            tc = find_toolchain_in(head.toolchain.as_deref(), &dir).ok()?;
-            place = ConfigPlace::from_config(&head.config_args).ok()?;
-        }
-        match query_config(&tc, &head.config_args, &place, &format!("alias.{name}")).ok()?? {
+    expand_alias_outcome_with(args, |name| {
+        let value =
+            query_config(&tc, &initial.config_args, &place, &format!("alias.{name}")).ok()??;
+        match value {
             Json::Str(s) => Some(s.split_whitespace().map(str::to_string).collect()),
             Json::Arr(items) => items
                 .into_iter()
@@ -14237,7 +14279,7 @@ mod tests {
             ("br", vec!["build", "--release"]),
         ]);
         let expand = |items: &[&str]| {
-            expand_alias_with(&argv(items), |_, name| {
+            expand_alias_with(&argv(items), |name| {
                 aliases.get(name).map(|words| argv(words))
             })
         };
@@ -14295,7 +14337,7 @@ mod tests {
 
         // 2-cycle stops after querying each alias once.
         let mut calls = 0;
-        let out = expand_alias_with(&argv(&["aa"]), |_, name| {
+        let out = expand_alias_with(&argv(&["aa"]), |name| {
             calls += 1;
             match name {
                 "aa" => Some(argv(&["bb"])),
@@ -14308,7 +14350,7 @@ mod tests {
 
         // Self-cycle stops after a single lookup.
         let mut calls = 0;
-        let out = expand_alias_with(&argv(&["looped"]), |_, name| {
+        let out = expand_alias_with(&argv(&["looped"]), |name| {
             calls += 1;
             (name == "looped").then(|| argv(&["looped"]))
         });
@@ -14318,7 +14360,7 @@ mod tests {
         // Empty alias must not promote the next user argument into a build command.
         for next in ["run", "build"] {
             let mut calls = 0;
-            let out = expand_alias_with(&argv(&["empty", next]), |_, name| {
+            let out = expand_alias_with(&argv(&["empty", next]), |name| {
                 calls += 1;
                 (name == "empty").then(Vec::new)
             });
@@ -14333,7 +14375,7 @@ mod tests {
 
         let a = argv(&["customprep", "run", "--check", "--llvm", "--", "--all-targets"]);
         assert_eq!(
-            direct_external_subcommand(&a),
+            direct_external_subcommand(&a, &[]),
             Some(DirectExternal {
                 subcommand: "customprep",
                 toolchain: None,
@@ -14342,13 +14384,14 @@ mod tests {
                 host_macros: None,
                 explain_misses: false,
                 globals: vec![],
+                alias_globals: vec![],
                 directory: None,
             })
         );
 
         let b = argv(&["+nightly-2026-11-13", "nextest", "run", "--no-capture"]);
         assert_eq!(
-            direct_external_subcommand(&b),
+            direct_external_subcommand(&b, &[]),
             Some(DirectExternal {
                 subcommand: "nextest",
                 toolchain: Some("nightly-2026-11-13"),
@@ -14357,13 +14400,14 @@ mod tests {
                 host_macros: None,
                 explain_misses: false,
                 globals: vec![],
+                alias_globals: vec![],
                 directory: None,
             })
         );
 
         let c = argv(&["-q", "expand", "--lib"]);
         assert_eq!(
-            direct_external_subcommand(&c),
+            direct_external_subcommand(&c, &[]),
             Some(DirectExternal {
                 subcommand: "expand",
                 toolchain: None,
@@ -14372,13 +14416,14 @@ mod tests {
                 host_macros: None,
                 explain_misses: false,
                 globals: vec!["-q"],
+                alias_globals: vec![],
                 directory: None,
             })
         );
 
         let d = argv(&["--no-llvm-fallback", "--no-host-macros", "--explain-misses", "ndk", "-t", "arm64-v8a", "build"]);
         assert_eq!(
-            direct_external_subcommand(&d),
+            direct_external_subcommand(&d, &[]),
             Some(DirectExternal {
                 subcommand: "ndk",
                 toolchain: None,
@@ -14387,13 +14432,14 @@ mod tests {
                 host_macros: Some(false),
                 explain_misses: true,
                 globals: vec![],
+                alias_globals: vec![],
                 directory: None,
             })
         );
 
         // Cargo built-ins (both compiling and plain) are never treated as third-party subcommands.
         for builtin in ["build", "check", "test", "clippy", "clean", "metadata", "tree", "add", "rm", "remove", "help"] {
-            assert_eq!(direct_external_subcommand(&argv(&[builtin])), None, "{builtin}");
+            assert_eq!(direct_external_subcommand(&argv(&[builtin]), &[]), None, "{builtin}");
         }
         // Cargo's global options are kept for Cargo to check; `-C` also moves the subcommand.
         for (prefixed, globals, directory) in [
@@ -14434,7 +14480,7 @@ mod tests {
             ),
         ] {
             let args = argv(prefixed);
-            let ext = direct_external_subcommand(&args).unwrap_or_else(|| panic!("{prefixed:?}"));
+            let ext = direct_external_subcommand(&args, &[]).unwrap_or_else(|| panic!("{prefixed:?}"));
             assert_eq!(
                 (ext.subcommand, ext.args),
                 ("nextest", &args[args.len() - 2..]),
@@ -14454,7 +14500,7 @@ mod tests {
             &["--config"],
             &["+", "nextest"],
         ] {
-            assert_eq!(direct_external_subcommand(&argv(prefixed)), None, "{prefixed:?}");
+            assert_eq!(direct_external_subcommand(&argv(prefixed), &[]), None, "{prefixed:?}");
         }
     }
 
@@ -14462,16 +14508,22 @@ mod tests {
     fn external_subcommand_keeps_alias_globals_separate() {
         let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         for flag in ["-q", "--offline"] {
-            let args = argv(&[flag, "q"]);
-            let AliasExpansion::External(expanded) = expand_alias_outcome_with(&args, |_, name| {
-                (name == "q").then(|| argv(&[flag, "probe"]))
+            let args = argv(&["--no-llvm-fallback", flag, "outer"]);
+            let AliasExpansion::External(expanded) = expand_alias_outcome_with(&args, |name| match name {
+                "outer" => Some(argv(&[flag, "middle"])),
+                "middle" => Some(argv(&["inner"])),
+                "inner" => Some(argv(&["--host-macros", flag, "probe"])),
+                _ => None,
             }) else {
                 panic!("expected an alias to probe");
             };
-            let ext = direct_external_subcommand(&expanded).unwrap();
-            assert_eq!(ext.global_groups(Some(&args)), [&[flag][..], &[flag]]);
-            // Without an alias both flags must still reach a single Cargo parser.
-            assert_eq!(ext.global_groups(None), [&[flag, flag][..], &[]]);
+            let ext = direct_external_subcommand(&expanded.args, &expanded.alias_starts).unwrap();
+            assert_eq!(ext.globals, [flag]);
+            assert_eq!(ext.alias_globals, [vec![flag], vec![], vec![flag]]);
+            // Without aliases all flags must still reach a single Cargo parser.
+            let ext = direct_external_subcommand(&expanded.args, &[]).unwrap();
+            assert_eq!(ext.globals, [flag, flag, flag]);
+            assert!(ext.alias_globals.is_empty());
         }
     }
 
@@ -14480,9 +14532,9 @@ mod tests {
         let argv = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         for help in [&["-Zhelp"][..], &["-Z", "help"], &["-Z=help"]] {
             let args = argv(&[help, &["probe"]].concat());
-            assert_eq!(direct_external_subcommand(&args), None, "{help:?}");
+            assert_eq!(direct_external_subcommand(&args, &[]), None, "{help:?}");
             let args = argv(&[&["probe"][..], help].concat());
-            assert_eq!(direct_external_subcommand(&args).unwrap().args, args);
+            assert_eq!(direct_external_subcommand(&args, &[]).unwrap().args, args);
         }
     }
 
@@ -14551,7 +14603,7 @@ mod tests {
             ("loop_b", vec!["loop_a"]),
         ]);
         let eval = |items: &[&str]| {
-            expand_alias_outcome_with(&argv(items), |_, name| {
+            expand_alias_outcome_with(&argv(items), |name| {
                 aliases.get(name).map(|words| argv(words))
             })
         };
@@ -14562,7 +14614,7 @@ mod tests {
         assert!(matches!(
             eval(&["android", "--release"]),
             AliasExpansion::External(ref expanded)
-                if expanded == &argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
+                if expanded.args == argv(&["ndk", "-t", "arm64-v8a", "build", "--release"])
         ));
         assert!(matches!(eval(&["customprep", "run"]), AliasExpansion::None));
     }
