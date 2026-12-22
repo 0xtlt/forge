@@ -150,6 +150,10 @@ pub struct LowerCtx {
     /// Uses through a register alias (`nonnull`, `trunc`) are the constant's.
     mask_uses: Vec<u32>,
     non_mask_uses: Vec<u32>,
+    /// Per value: the block (`last_read_block`) and 1 + the position in it of
+    /// its last reader, filled for one block at a time on demand.
+    last_read: Vec<(u32, u32)>,
+    last_read_block: u32,
     /// The `iconst` each value is through value aliases (`ValueDef::Alias`)
     /// and register aliases (`nonnull`, `trunc`), or NONE: `iconst_root` of
     /// every value, found in one linear pass before lowering
@@ -790,6 +794,9 @@ impl<'a> Lower<'a> {
         c.mask_uses.resize(nv, 0);
         c.non_mask_uses.clear();
         c.non_mask_uses.resize(nv, 0);
+        c.last_read.clear();
+        c.last_read.resize(nv, (NONE, 0));
+        c.last_read_block = NONE;
         c.fprop.clear();
         c.param_zext.clear();
         c.alias.clear();
@@ -2102,20 +2109,24 @@ impl<'a> Lower<'a> {
         *u = u.saturating_sub(1);
     }
 
-    /// `v` is read again after `inst` in `inst`'s block.
-    fn used_later_in_block(&self, v: Value, inst: Inst) -> bool {
-        let v = self.f.resolve(v);
-        let b = self.c.inst_block[inst.index()];
-        if b == NONE {
+    /// `v` is read again after `inst`, the instruction being lowered, in its block.
+    fn used_later_in_block(&mut self, v: Value, inst: Inst) -> bool {
+        let f = self.f;
+        let b = self.cur_block;
+        let insts = f.block_insts(Block::new(b as usize));
+        let at = self.cur_pos;
+        if insts.get(at) != Some(&inst) {
             return false;
         }
-        let insts = self.f.block_insts(Block::new(b as usize));
-        let Some(at) = insts.iter().position(|&i| i == inst) else { return false };
-        insts[at + 1..].iter().any(|&i| {
-            let mut used = false;
-            self.f.for_each_arg(i, |a| used |= self.f.resolve(a) == v);
-            used
-        })
+        if self.c.last_read_block != b {
+            self.c.last_read_block = b;
+            for (k, &i) in insts.iter().enumerate() {
+                let last_read = &mut self.c.last_read;
+                f.for_each_arg(i, |a| last_read[f.resolve(a).index()] = (b, k as u32 + 1));
+            }
+        }
+        let (rb, k) = self.c.last_read[f.resolve(v).index()];
+        rb == b && k as usize > at + 1
     }
 
     /// If `v` is defined by an instruction that may be folded into `user`

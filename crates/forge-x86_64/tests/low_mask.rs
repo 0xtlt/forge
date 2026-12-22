@@ -115,6 +115,59 @@ fn a_source_that_lives_on_gets_movabs_and() {
     run("lives-on", &vec![(f, probes().into_iter().map(|x| (x, 0, (x & mask(48)).wrapping_add(x >> 48))).collect())]);
 }
 
+/// `x` read again later in the block by a block argument, a `select` after a compare of the mask, or a `brif`
+/// argument after a zero test of it, at each width: `movabs; and`, whose flags are those of a `test` of the result.
+#[test]
+fn sources_read_again_by_any_later_instruction_get_movabs_and() {
+    let mut runs: Runs = vec![];
+    for n in [33, 47, 48, 56, 62] {
+        let m = mask(n);
+        let jump = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n p = band x, m\n brif y, block1(p, x), block2\nblock2:\n jump block1(y, y)\nblock1(a: i64, b: i64):\n r = bxor a, b\n return r\n}}\n",
+            m as i64
+        ));
+        let select = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n a = band x, m\n c = icmp ult a, y\n r = select c, a, x\n return r\n}}\n",
+            m as i64
+        ));
+        let brif = compile(&format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n a = band x, m\n z = iconst.i64 0\n c = icmp eq a, z\n brif c, block1(x), block2(a)\nblock1(u: i64):\n return u\nblock2(v: i64):\n k = iconst.i64 1\n w = iadd v, k\n return w\n}}\n",
+            m as i64
+        ));
+        for (f, what) in [(&jump, "jump"), (&select, "select"), (&brif, "brif")] {
+            assert_eq!((shifts(f, (64 - n) as u8), movabs(f)), ((0, 0), 1), "{n} bits, {what}: movabs; and, {:02x?}", f.code);
+        }
+        let p = probes();
+        runs.push((jump, p.iter().flat_map(|&x| [(x, 0, 0), (x, 1, (x & m) ^ x)]).collect()));
+        runs.push((select, p.iter().flat_map(|&x| p.iter().map(move |&y| (x, y, if x & m < y { x & m } else { x }))).collect()));
+        runs.push((brif, p.iter().map(|&x| (x, 0, if x & m == 0 { x } else { (x & m) + 1 })).collect()));
+    }
+    run("read-again", &runs);
+}
+
+/// `x` read only before the mask, only in another block, or with the function optimized for size: `shl; shr`.
+#[test]
+fn sources_not_read_again_in_the_block_keep_shifts() {
+    let m = mask(48);
+    let before = compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n k = iconst.i64 48\n t = ushr x, k\n m = iconst.i64 {}\n p = band x, m\n r = iadd p, t\n return r\n}}\n",
+        m as i64
+    ));
+    let elsewhere = compile(&format!(
+        "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n m = iconst.i64 {}\n p = band x, m\n brif y, block1, block2\nblock1:\n r = bxor p, x\n return r\nblock2:\n return p\n}}\n",
+        m as i64
+    ));
+    let size = compile("func @f(i64, i64) -> i64 export {\n opt_size s\nblock0(x: i64, y: i64):\n m = iconst.i64 281474976710655\n p = band x, m\n k = iconst.i64 48\n t = ushr x, k\n r = iadd p, t\n return r\n}\n");
+    for (f, what) in [(&before, "read before"), (&elsewhere, "read in another block"), (&size, "size mode")] {
+        assert_eq!((shifts(f, 16), movabs(f)), ((1, 1), 0), "{what}: shl; shr, {:02x?}", f.code);
+    }
+    let p = probes();
+    let cb = p.iter().map(|&x| (x, 0, (x & m).wrapping_add(x >> 48))).collect();
+    let ce = p.iter().flat_map(|&x| [(x, 0, x & m), (x, 1, (x & m) ^ x)]).collect();
+    let cs = p.iter().map(|&x| (x, 0, (x & m).wrapping_add(x >> 48))).collect();
+    run("not-read-again", &vec![(before, cb), (elsewhere, ce), (size, cs)]);
+}
+
 #[test]
 fn masks_of_every_width() {
     let mut runs: Runs = vec![];
