@@ -1308,23 +1308,25 @@ impl<'a> Lower<'a> {
             }
         }
         let main_of = |id: u32| if id < norder { id } else { edge_to.get(id as usize).copied().unwrap_or(NONE) };
-        let count = |id: u32| c.pgo_block_counts.get(c.order[id as usize].index()).copied().unwrap_or(0);
-        // How often `b` takes the edge to `x` rather than to `y` (IR block
-        // ids): exact into a block with one way in, the rest of `b`'s count
-        // when that is the other side, otherwise in proportion.
+        // A count the profile has: not past its end, not `u64::MAX` (unknown).
+        let known = |b: Block| c.pgo_block_counts.get(b.index()).copied().filter(|&n| n != u64::MAX);
+        // How often `b` takes the edge to `x` rather than to `y` (the only
+        // two ways out of `b`; mblock ids of IR blocks): exact into a block
+        // with one way in, the rest of `b`'s count when that is the other
+        // side, otherwise in proportion. None when a count is unknown.
         let edge_count = |b: Block, x: u32, y: u32| {
-            let cb = c.pgo_block_counts.get(b.index()).copied().unwrap_or(0);
-            let single = |id: u32| c.in_edges[c.order[id as usize].index()] == 1;
-            if single(x) {
-                count(x).min(cb)
-            } else if single(y) {
-                cb.saturating_sub(count(y))
+            let (bx, by) = (c.order[x as usize], c.order[y as usize]);
+            let cb = known(b)?;
+            Some(if c.in_edges[bx.index()] == 1 {
+                known(bx)?.min(cb)
+            } else if c.in_edges[by.index()] == 1 {
+                cb.saturating_sub(known(by)?)
             } else {
-                let (cx, cy) = (count(x), count(y));
-                if cx + cy == 0 { 0 } else { ((cb as u128 * cx as u128) / (cx as u128 + cy as u128)) as u64 }
-            }
+                let (cx, cy) = (u128::from(known(bx)?), u128::from(known(by)?));
+                (u128::from(cb) * cx).checked_div(cx + cy).unwrap_or(0) as u64
+            })
         };
-        let pgo = !c.pgo_block_counts.is_empty();
+        let pgo = c.pgo_entry_count.is_some_and(|n| n > 0) && !c.pgo_block_counts.is_empty();
         let mut waiting: Vec<u32> = Vec::new();
         let exits = |b: Block, t: Block| {
             let l = c.loop_of.get(b.index()).copied().unwrap_or(NONE);
@@ -1374,7 +1376,7 @@ impl<'a> Lower<'a> {
                         if main_of(other) != next || t == NONE || t == next {
                             return false;
                         }
-                        edge_count(b, t, next) < edge_count(b, next, t)
+                        matches!((edge_count(b, t, next), edge_count(b, next, t)), (Some(cold), Some(hot)) if cold < hot)
                     });
                 if far_forward && !f.blocks[b.index()].cold {
                     deferred.push(j as u32);
@@ -1393,7 +1395,12 @@ impl<'a> Lower<'a> {
             if !waiting.is_empty() {
                 let mb = &c.mblocks[last];
                 let ends = c.insts[mb.start as usize..mb.end as usize].split_last().is_some_and(|(end, body)| match *end {
-                    MInst::Ret { .. } | MInst::Trap { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } => true,
+                    MInst::Ret { .. }
+                    | MInst::Trap { .. }
+                    | MInst::TailCall { .. }
+                    | MInst::TailCallInd { .. }
+                    | MInst::TailCallIndMem { .. }
+                    | MInst::JumpTable { .. } => true,
                     MInst::Jump { target } => target != next && body.iter().any(|mi| mi.copy_regs().is_none() && !matches!(mi, MInst::Cmov { .. })),
                     _ => false,
                 });
@@ -4306,8 +4313,9 @@ mod tests {
     use super::*;
 
     /// Where each block goes in `emit_seq`: (IR block of the block, or of the
-    /// block an edge block leaves, and whether it is an edge block).
-    fn emission(ir: &str, counts: Option<&[u64]>) -> Vec<(u32, bool)> {
+    /// block an edge block leaves, and the IR block an edge block goes to,
+    /// `NONE` for a block of its own).
+    fn emission(ir: &str, counts: Option<&[u64]>) -> Vec<(u32, u32)> {
         let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         let (_, f) = module.defined_funcs().next().unwrap();
@@ -4320,7 +4328,23 @@ mod tests {
         let mut c = LowerCtx::default();
         Lower { f: &f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
         let norder = c.order.len() as u32;
-        c.emit_seq.iter().map(|&li| (c.mblocks[li as usize].ir_block, c.mblocks[li as usize].id >= norder)).collect()
+        let seq = c.emit_seq.iter().map(|&li| {
+            let mb = &c.mblocks[li as usize];
+            let to = match c.insts[mb.end as usize - 1] {
+                MInst::Jump { target } if mb.id >= norder && target < norder => c.order[target as usize].index() as u32,
+                _ => NONE,
+            };
+            (mb.ir_block, to)
+        });
+        seq.collect()
+    }
+
+    fn edge(seq: &[(u32, u32)], from: u32, to: u32) -> usize {
+        seq.iter().position(|&e| e == (from, to)).unwrap_or_else(|| panic!("{from} -> {to}: {seq:?}"))
+    }
+
+    fn main(seq: &[(u32, u32)], b: u32) -> usize {
+        seq.iter().position(|&e| e == (b, NONE)).unwrap_or_else(|| panic!("{b}: {seq:?}"))
     }
 
     #[test]
@@ -4340,22 +4364,58 @@ block3:
 block2(v: i64):
   return v
 }";
-        let edge = |seq: &[(u32, bool)], from: u32| seq.iter().position(|&e| e == (from, true)).unwrap();
-        let main = |seq: &[(u32, bool)], b: u32| seq.iter().position(|&e| e == (b, false)).unwrap();
         // block2 is the rare way out of both: its edge blocks go after the
         // return of block3, and each branch falls into the next block.
         let seq = emission(ir, Some(&[1000, 990, 100, 900]));
         assert_eq!(main(&seq, 1), main(&seq, 0) + 1, "{seq:?}");
         assert_eq!(main(&seq, 3), main(&seq, 1) + 1, "{seq:?}");
-        assert!(edge(&seq, 0) > main(&seq, 3) && edge(&seq, 1) > main(&seq, 3), "{seq:?}");
-        assert!(edge(&seq, 0) < main(&seq, 2) && edge(&seq, 1) < main(&seq, 2), "{seq:?}");
+        assert!(edge(&seq, 0, 2) > main(&seq, 3) && edge(&seq, 1, 2) > main(&seq, 3), "{seq:?}");
+        assert!(edge(&seq, 0, 2) < main(&seq, 2) && edge(&seq, 1, 2) < main(&seq, 2), "{seq:?}");
         // block2 is the common way out of block0: its edge block stays
         // after the branch.
         let seq = emission(ir, Some(&[1000, 100, 910, 90]));
-        assert_eq!(edge(&seq, 0), main(&seq, 0) + 1, "{seq:?}");
-        // Without a profile, every edge block follows its branch.
-        let seq = emission(ir, None);
-        assert_eq!(edge(&seq, 0), main(&seq, 0) + 1, "{seq:?}");
-        assert_eq!(edge(&seq, 1), main(&seq, 1) + 1, "{seq:?}");
+        assert_eq!(edge(&seq, 0, 2), main(&seq, 0) + 1, "{seq:?}");
+        // Without a profile, or with one that never ran the function, every
+        // edge block follows its branch.
+        for counts in [None, Some(&[0, 0, 0, 0][..])] {
+            let seq = emission(ir, counts);
+            assert_eq!(edge(&seq, 0, 2), main(&seq, 0) + 1, "{seq:?}");
+            assert_eq!(edge(&seq, 1, 2), main(&seq, 1) + 1, "{seq:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_count_keeps_the_edge_block_after_its_branch() {
+        // block1 goes to block2 or to the next block, block3: both have
+        // another way in, so the split of block1's count is in proportion.
+        let ir = "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  c = icmp eq x, y
+  brif c, block1(y), block2(x)
+block1(a: i64):
+  c1 = icmp ult a, x
+  brif c1, block2(a), block3(a)
+block3(w: i64):
+  return w
+block2(v: i64):
+  c2 = icmp ult v, y
+  brif c2, block3(v), block4
+block4:
+  return y
+}";
+        let seq = emission(ir, Some(&[1000, 990, 10, 980, 5]));
+        assert_eq!(edge(&seq, 1, 3), main(&seq, 1) + 1, "{seq:?}");
+        assert!(edge(&seq, 1, 2) > edge(&seq, 1, 3) + 1, "{seq:?}");
+        // `u64::MAX` is a block the profile has no count for (as is one past
+        // its end), and the sum of the two targets' counts must not wrap.
+        let unknown = u64::MAX;
+        for counts in [&[1000, 990, unknown, 980, 5][..], &[1000, unknown, 10, 980, 5], &[1000, 990, 10]] {
+            let seq = emission(ir, Some(counts));
+            assert_eq!(edge(&seq, 1, 2), main(&seq, 1) + 1, "{counts:?}: {seq:?}");
+        }
+        // Counts near the top of the range: the proportion is in 128 bits.
+        let big = u64::MAX - 2;
+        let seq = emission(ir, Some(&[big, big, big / 2, big, 5]));
+        assert!(edge(&seq, 1, 2) > main(&seq, 1) + 2, "{seq:?}");
     }
 }

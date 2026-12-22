@@ -20,11 +20,20 @@ use forge_codegen::{CompiledFunction, Triple};
 /// The first function of `ir`, with the block order the optimizer's layout
 /// would give it (the order of the text): the edge moves need the loops.
 fn compile(ir: &str) -> CompiledFunction {
+    compile_profiled(ir, None)
+}
+
+/// `compile`, with the profile's count for each block when there is one.
+fn compile_profiled(ir: &str, counts: Option<&[u64]>) -> CompiledFunction {
     let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
     let (_, body) = module.defined_funcs().next().unwrap();
     let mut body = body.clone();
     body.emit_order = body.layout.clone();
+    if let Some(counts) = counts {
+        body.pgo_entry_count = Some(counts[0]);
+        body.pgo_block_counts = counts.to_vec();
+    }
     let isa = forge_x86_64::isa(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
     let f = isa.compile_function(&module.decls, &body, &mut Default::default()).unwrap_or_else(|e| panic!("{e:?}\n{ir}"));
     assert!(f.relocs.is_empty());
@@ -258,4 +267,59 @@ fn an_unsigned_compare_with_the_sign_bit_is_a_test() {
     assert_eq!(carry.code, [0x31, 0xc0, 0x85, 0xff, 0x0f, ns, 0xc0, 0x48, 0x01, 0xf0, 0xc3]);
     all.push((carry, Run::Values(pairs().map(|(x, y)| (x, y, y.wrapping_add(u64::from((x as u32) < 0x8000_0000)))).collect())));
     run("sign", &all);
+}
+
+/// 0: x < y ? 1 : 2(x, y)    1: t = x + y; t < 7 ? 2(y, t) : 3
+/// 2(a, b): a - b    3: t * x, or with `split`: t == x ? t * x : t ^ y
+fn edges(split: bool, counts: Option<&[u64]>) -> CompiledFunction {
+    let three = if split {
+        " c3 = icmp eq t, x\n brif c3, block4, block5\nblock4:\n m = imul t, x\n return m\nblock5:\n e = bxor t, y\n return e\n"
+    } else {
+        " m = imul t, x\n return m\n"
+    };
+    compile_profiled(
+        &format!(
+            "func @f(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n c = icmp ult x, y\n brif c, block1, block2(x, y)\n\
+             block1:\n t = iadd x, y\n k = iconst.i64 7\n c1 = icmp ult t, k\n brif c1, block2(y, t), block3\n\
+             block3:\n{three}block2(a: i64, b: i64):\n d = isub a, b\n return d\n}}\n"
+        ),
+        counts,
+    )
+}
+
+#[test]
+fn with_a_profile_the_colder_edge_block_goes_after_a_return() {
+    // mov rdi, rsi; mov rsi, rax: the moves of the edge from block1 to
+    // block2, rare by the profile. Without one they follow the branch and
+    // block3 is a jump away; with it, block3 comes right after the branch
+    // and the moves after its return, from where they fall into block2 or
+    // jump to it.
+    let (moves, imul) = ([0x48, 0x89, 0xf7, 0x48, 0x89, 0xc6], [0x48, 0x0f, 0xaf, 0xc7]);
+    let mut all = Vec::new();
+    for split in [false, true] {
+        let counts: &[u64] = if split { &[1000, 990, 20, 980, 500, 480] } else { &[1000, 990, 20, 980] };
+        let plain = edges(split, None);
+        let profiled = edges(split, Some(counts));
+        assert!(at(&plain.code, &moves) < at(&plain.code, &imul), "{:02x?}", plain.code);
+        assert!(at(&profiled.code, &moves) > at(&profiled.code, &imul), "{:02x?}", profiled.code);
+        assert_eq!(count(&plain.code, &[JMP]), 1, "{:02x?}", plain.code);
+        assert_eq!(count(&profiled.code, &[JMP]), usize::from(split), "{:02x?}", profiled.code);
+        let model = move |x: u64, y: u64| {
+            if x >= y {
+                return x.wrapping_sub(y);
+            }
+            let t = x.wrapping_add(y);
+            if t < 7 {
+                y.wrapping_sub(t)
+            } else if !split || t == x {
+                t.wrapping_mul(x)
+            } else {
+                t ^ y
+            }
+        };
+        let cases = || Run::Values(pairs().chain([(0, 3), (1, 2), (0, 1 << 40)]).map(|(x, y)| (x, y, model(x, y))).collect());
+        all.push((plain, cases()));
+        all.push((profiled, cases()));
+    }
+    run("cold-edges", &all);
 }
