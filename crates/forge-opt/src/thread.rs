@@ -3643,6 +3643,72 @@ block3:
         }
     }
 
+    fn check_hot_mask_pairs_skipped_block(edit: impl FnOnce(&str) -> String, folds: bool) {
+        // The control case satisfies the ABI, use-count, profile, mask,
+        // dominance, and edge-argument requirements. Each variant changes
+        // only one of the skipped-block safety requirements.
+        let src = r#"
+func @f(i8, i8, i8, i64) -> i8 export {
+block0(x: i8, yes: i8, no: i8, p: i64):
+  k0 = iconst.i8 64
+  q0 = band x, k0
+  brif q0, block1, block3(no)
+block1:
+  k1 = iconst.i8 1
+  q1 = band x, k1
+  brif q1, block3(no), block2(yes)
+block2(result: i8):
+  return result
+block3(miss: i8):
+  return miss
+}
+"#;
+        let mut m = parse_module(&edit(src)).unwrap();
+        verify_module(&m).unwrap();
+        m.decls.x86_64 = true;
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![0; f.blocks.len()];
+        for (&block, count) in f.layout.iter().zip([1000, 500, 250, 750]) {
+            f.pgo_block_counts[block.index()] = count;
+        }
+        let old_layout = f.layout.clone();
+        assert_eq!(hot_mask_pairs(f, &cx), folds, "{f}");
+        if !folds {
+            assert_eq!(f.layout, old_layout, "{f}");
+        }
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn hot_mask_pairs_fuses_safe_skipped_block_with_args() {
+        check_hot_mask_pairs_skipped_block(str::to_string, true);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_side_effect_in_skipped_block() {
+        check_hot_mask_pairs_skipped_block(|src| src.replace("  brif q1,", "  store volatile q1, p\n  brif q1,"), false);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_different_miss_args() {
+        check_hot_mask_pairs_skipped_block(|src| src.replace("block3(no), block2(yes)", "block3(yes), block2(yes)"), false);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_nonconstant_live_out() {
+        check_hot_mask_pairs_skipped_block(|src| src.replace("return result", "return q1"), false);
+    }
+
+    #[test]
+    fn hot_mask_pairs_rejects_local_hit_arg() {
+        // A local constant would otherwise be movable, but the hit
+        // edge must not directly reference a value in the skipped block.
+        check_hot_mask_pairs_skipped_block(|src| src.replace("block2(yes)", "block2(k1)"), false);
+    }
+
     #[test]
     fn late_path_folds_mask_implications_without_dropping_computations() {
         for (guard_mask, query_mask, invert, folds) in [
