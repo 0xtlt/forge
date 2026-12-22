@@ -3826,7 +3826,9 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
             // (`fold_addr`). As `x + (W + 8)` every field needs its own
             // 64-bit constant (`movabs` on x86-64, `movz`+`movk` on AArch64)
             // and its own register, and CSE no longer sees the shared sum.
-            let wide_ok = !c.f.ptr_32;
+            // A sum only this addition reads is merged: there is nothing to
+            // share, and its one access lowers the same either way.
+            let wide_ok = !c.f.ptr_32 && !c.single_use(a);
             let keeps_wide = |k1: u128| {
                 wide_ok
                     && ty == Type::I64
@@ -10833,6 +10835,54 @@ block0(h: i32):
             assert!(ir.contains(&format!("+{off}\n")), "{name}: {off} in the access's displacement:\n{ir}");
         }
         verify_module(&m).unwrap();
+    }
+
+    /// Where `(x + k1) + k` still becomes `x + (k1 + k)`: `k1` fits a
+    /// signed 32-bit displacement, `k` does not, nothing else reads `x + k1`
+    /// (a recurrence `x' = (x + W) + 8` keeps one addition per trip), or
+    /// pointers are 32 bits. Kept apart or merged, the sum wraps to the same
+    /// value.
+    #[test]
+    fn add_const_wide_base_boundaries() {
+        use forge_interp::check_refines;
+
+        for (head, k1, k, shared, kept) in [
+            ("", 0x8000_0000_i64, 8_i64, true, true),
+            ("", -0x8000_0001, -8, true, true),
+            ("", i64::MAX - 3, 8, true, true),
+            ("", i64::MIN, -1, true, true),
+            ("", 0x8000_0000, i64::from(i32::MIN), true, true),
+            ("", 0x8000_0000, 8, false, false),
+            ("", 0x7fff_ffff, 8, true, false),
+            ("", i64::from(i32::MIN), -1, true, false),
+            ("", 0x8000_0000, 0x8000_0000, true, false),
+            ("ptr32\n", 0x8000_0000, 8, true, false),
+        ] {
+            let ret = if shared { "r = bxor q, p\n  return r" } else { "return q" };
+            let src = format!(
+                "{head}func @f(i64) -> i64 export {{\nblock0(o: i64):\n  w = iconst.i64 {k1}\n  p = iadd o, w\n  e = iconst.i64 {k}\n  q = iadd p, e\n  {ret}\n}}\n"
+            );
+            let orig = parse_module(&src).unwrap();
+            verify_module(&orig).unwrap();
+            let mut m = orig.clone();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            crate::run_passes(&["instcombine", "dce"], f, &cx);
+            assert!(!crate::run_pass("instcombine", f, &cx), "{src}: must reach fixpoint:\n{f}");
+            let has = |v: i64| f.layout_insts().any(|(_, i)| f.inst_results(i).any(|r| f.iconst_value(r) == Some(v)));
+            let adds = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })).count();
+            if kept {
+                assert!(adds == 2 && has(k1) && has(k) && !has(k1.wrapping_add(k)), "{src}: o + k1 kept:\n{f}");
+            } else {
+                assert!(has(k1.wrapping_add(k)), "{src}: merged:\n{f}");
+            }
+            for o in [0u64, 8, 0x7fff_ffff, u64::MAX, i64::MIN as u64, (k1 as u64).wrapping_neg()] {
+                let args = [Val::u64(o)];
+                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+            }
+            verify_module(&m).unwrap();
+        }
     }
 
     /// `isub` still cancels `p` around a large constant that stays inner:
