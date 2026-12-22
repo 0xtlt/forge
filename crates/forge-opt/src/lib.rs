@@ -56,6 +56,7 @@ pub mod eqprop;
 pub mod fnattr;
 pub mod fold;
 mod flag_pairs;
+mod packed_flags;
 pub mod ifconv;
 pub mod inline;
 pub mod ipcp;
@@ -239,6 +240,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "bit_const_diamond", run: ifconv::bit_const_diamond },
     Pass { name: "late_path_tests", run: thread::late_path_tests },
     Pass { name: "flag_pairs", run: flag_pairs::run },
+    Pass { name: "packed_flags", run: packed_flags::run },
     Pass { name: "length_thread", run: length_thread::run },
 ];
 
@@ -388,6 +390,7 @@ impl Requirement {
             // blocks to merge.
             "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" | "bit_const_diamond" | "late_path_tests"
             | "flag_pairs" => Self::ThreeBlocks,
+            "packed_flags" => Self::MultipleBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
             // Loop-only passes: skipped immediately on acyclic functions.
@@ -752,6 +755,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "bit_const_diamond",
             "late_path_tests",
             "flag_pairs",
+            "packed_flags",
             "length_thread",
             "addr_sink",
             "layout",
