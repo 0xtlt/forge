@@ -284,6 +284,7 @@ enum Byte {
 /// goes.
 pub fn join_bytes(f: &mut Function) -> bool {
     let mut changed = false;
+    let mut partial_or = Vec::new();
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         // Backward: the last `or` of a chain has all the bytes.
@@ -294,7 +295,12 @@ pub fn join_bytes(f: &mut Function) -> bool {
             if !matches!(ty, Type::I16 | Type::I32 | Type::I64) {
                 continue;
             }
-            let Some((source, swapped)) = find_source(f, b, k, ty) else { continue };
+            let Some((source, swapped)) = find_source(f, b, k, ty) else {
+                if loaded_halves(f, or).is_some() {
+                    partial_or.push(or);
+                }
+                continue;
+            };
             let mut at = k;
             let mut v = match source {
                 Source::Value(v) => v,
@@ -320,7 +326,158 @@ pub fn join_bytes(f: &mut Function) -> bool {
     if changed {
         resolve_aliases(f);
     }
-    changed
+    join_loaded_halves(f, &partial_or) | changed
+}
+
+/// A single-use chain joining two adjacent narrow loads. This also covers
+/// a pointer-sized result whose upper bytes are zero (e.g. two u16 fields
+/// assembled into a usize jump target).
+struct LoadedHalves {
+    loads: [Inst; 2],
+    chain: [Inst; 4],
+    addr: Value,
+    offset: i32,
+    ty: Type,
+    wide: Type,
+    flags: MemFlags,
+}
+
+fn loaded_halves(f: &Function, or: Inst) -> Option<LoadedHalves> {
+    let InstData::Binary { op: BinaryOp::Bor, args: [a, b] } = *f.inst(or) else { return None };
+    let ty = f.value_type(f.first_result(or));
+    if !matches!(ty, Type::I16 | Type::I32 | Type::I64) {
+        return None;
+    }
+    let ext_load = |v: Value| {
+        let ext = f.value_inst(f.resolve(v))?;
+        let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(ext) else { return None };
+        let ld = f.value_inst(f.resolve(arg))?;
+        let InstData::Load { ty, flags, addr, offset } = *f.inst(ld) else { return None };
+        if !matches!(ty, Type::I8 | Type::I16) || !flags.contains(MemFlags::NOTRAP) || flags.contains(MemFlags::VOLATILE) {
+            return None;
+        }
+        Some((ext, ld, ty, flags, f.resolve(addr), offset))
+    };
+    for (lo, hi) in [(a, b), (b, a)] {
+        let Some(shift) = f.value_inst(f.resolve(hi)) else { continue };
+        let InstData::Binary { op: BinaryOp::Ishl, args: [x, n] } = *f.inst(shift) else { continue };
+        let Some((le, ll, half, lf, addr, offset)) = ext_load(lo) else { continue };
+        let Some((he, hl, high_ty, hf, high_addr, high_off)) = ext_load(x) else { continue };
+        let wide = if half == Type::I8 { Type::I16 } else { Type::I32 };
+        let amount = iconst_of(f, f.resolve(n)).or_else(|| {
+            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.value_inst_data(f.resolve(n))? else { return None };
+            iconst_of(f, f.resolve(arg))
+        }).map(|(_, k)| k);
+        if ll == hl || half != high_ty || addr != high_addr
+            || offset.checked_add(half.bytes() as i32) != Some(high_off)
+            || amount != Some(u128::from(half.bits())) || ty.bits() < wide.bits()
+        {
+            continue;
+        }
+        return Some(LoadedHalves {
+            loads: [ll, hl],
+            chain: [le, he, shift, or],
+            addr, offset, ty, wide, flags: lf.common(hf).widened(),
+        });
+    }
+    None
+}
+
+/// Read the packed word at the original snapshot, not at its later use.
+/// Both original loads have to be in the same block and cannot fault;
+/// there is no store, call, synchronization or volatile access between
+/// them. Every component has exactly one use, so joining can never add
+/// a load or make the source address live across a call.
+fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
+    if candidates.is_empty() {
+        return false;
+    }
+    // The ordinary byte join may have rewritten operands since collection.
+    let pairs: Vec<_> = candidates.iter().filter_map(|&i| loaded_halves(f, i)).collect();
+    if pairs.is_empty() {
+        return false;
+    }
+    let uses = use_counts(f);
+    // A partially assembled word may become part of a wider byte join once
+    // the surrounding bounds checks or address expressions simplify. Do
+    // not replace its byte provenance with a new, intermediate narrow load.
+    let mut assembly_inputs = vec![false; f.values.len()];
+    for (_, i) in f.layout_insts() {
+        match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Bor | BinaryOp::Band | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, args } => {
+                for v in args {
+                    assembly_inputs[f.resolve(v).index()] = true;
+                }
+            }
+            InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc | UnaryOp::Bswap, arg, .. } => {
+                assembly_inputs[f.resolve(arg).index()] = true;
+            }
+            _ => {}
+        }
+    }
+    let ni = f.insts.len();
+    let mut positions = vec![(Block::INVALID, 0); ni];
+    for &b in &f.layout {
+        for (pos, &i) in f.block_insts(b).iter().enumerate() {
+            positions[i.index()] = (b, pos);
+        }
+    }
+    let mut removed = vec![false; ni];
+    let mut inserts: Vec<(Block, usize, SmallVec<[Inst; 2]>)> = Vec::new();
+    for pair in pairs {
+        let [ll, hl] = pair.loads;
+        // The OR result may have any number of uses; every input and
+        // intermediate must be exclusive to this reconstruction.
+        let mut inputs = pair.loads.into_iter().chain(pair.chain[..3].iter().copied());
+        let out = f.resolve(f.first_result(pair.chain[3])).index();
+        if inputs.any(|i| removed[i.index()] || uses[f.resolve(f.first_result(i)).index()] != 1)
+            || removed[pair.chain[3].index()] || uses[out] == 0 || assembly_inputs[out]
+        {
+            continue;
+        }
+        let (b, lo) = positions[ll.index()];
+        let (b2, hi) = positions[hl.index()];
+        if b == Block::INVALID || b != b2 || lo.abs_diff(hi) > BYTES_WINDOW {
+            continue;
+        }
+        let first = lo.min(hi);
+        let last = lo.max(hi);
+        if f.block_insts(b)[first + 1..last].iter().any(|&i| {
+            let d = f.inst(i);
+            !((d.is_pure() && !matches!(d, InstData::TlsAddr { .. }))
+                || matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)))
+        }) {
+            continue;
+        }
+        let (ld, mut value) = make1(f, InstData::Load { ty: pair.wide, flags: pair.flags, addr: pair.addr, offset: pair.offset }, pair.wide);
+        let first_load = f.block_insts(b)[first];
+        f.copy_loc(first_load, ld);
+        let mut new = smallvec::smallvec![ld];
+        if pair.ty != pair.wide {
+            let (ext, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: pair.ty, arg: value }, pair.ty);
+            f.copy_loc(first_load, ext);
+            new.push(ext);
+            value = v;
+        }
+        let old = pair.chain[3];
+        f.replace_uses(f.first_result(old), value);
+        for i in pair.loads.into_iter().chain(pair.chain) {
+            removed[i.index()] = true;
+        }
+        inserts.push((b, first, new));
+    }
+    if inserts.is_empty() {
+        return false;
+    }
+    inserts.sort_unstable_by_key(|&(b, pos, _)| (b, std::cmp::Reverse(pos)));
+    for (b, pos, insts) in inserts {
+        f.blocks[b.index()].insts.splice(pos..pos, insts);
+    }
+    for &b in &f.layout {
+        f.blocks[b.index()].insts.retain(|i| !removed.get(i.index()).copied().unwrap_or(false));
+    }
+    resolve_aliases(f);
+    true
 }
 
 /// Where all the bytes of an integer come from.
@@ -686,6 +843,157 @@ block0:
                 let outcome = run_outcome(m, driver, &[], 1000);
                 assert_eq!(outcome.result.as_ref().unwrap()[0].bits as u64, value, "{source}");
             }
+        }
+    }
+
+    #[test]
+    fn narrow_halves_keep_the_snapshot_before_a_mutating_call() {
+        let source = r#"
+func @mutate(i64) local {
+block0(p: i64):
+  x = iconst.i32 0
+  store x, p+12
+  return
+}
+func @read(i64) -> i64 local {
+block0(p: i64):
+  lo = load.i16 notrap aligned p+12
+  hi = load.i16 notrap aligned p+14
+  call @mutate(p)
+  jump block1
+block1:
+  a = uext.i64 lo
+  b = uext.i64 hi
+  sh = iconst.i64 16
+  h = ishl b, sh
+  r = bor a, h
+  return r
+}
+func @drive() -> i64 export {
+  ss0 = slot 16 align 16
+block0:
+  p = stack_addr ss0
+  x = iconst.i32 305419896
+  store x, p+12
+  r = call @read(p)
+  return r
+}
+"#;
+        let original = parse_module(source).unwrap();
+        verify_module(&original).unwrap();
+        let mut optimized = original.clone();
+        let id = optimized.decls.func_by_name("read").unwrap();
+        let f = optimized.bodies[id.index()].as_mut().unwrap();
+        assert!(join_bytes(f));
+        let body = f.block_insts(f.entry_block().unwrap());
+        assert!(matches!(*f.inst(body[0]), InstData::Load { ty: Type::I32, offset: 12, flags, .. }
+            if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::ALIGNED)));
+        assert!(matches!(*f.inst(body[1]), InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, .. }));
+        assert!(matches!(*f.inst(body[2]), InstData::Call { .. }));
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+        verify_module(&optimized).unwrap();
+        let d = original.decls.func_by_name("drive").unwrap();
+        for m in [&original, &optimized] {
+            assert_eq!(run_outcome(m, d, &[], 1000).result.unwrap()[0].bits, 305419896);
+        }
+    }
+
+    #[test]
+    fn narrow_halves_with_high_zeros_and_reversed_load_order() {
+        for (half, wide, shift, hi_off) in [("i8", Type::I16, 8, 1), ("i16", Type::I32, 16, 2)] {
+            for swapped in [false, true] {
+                let loads = if swapped {
+                    format!("hi = load.{half} notrap p+{hi_off}\n  lo = load.{half} notrap p")
+                } else {
+                    format!("lo = load.{half} notrap p\n  hi = load.{half} notrap p+{hi_off}")
+                };
+                let src = format!("func @f(i64) -> i64 export {{
+block0(p: i64):
+  {loads}
+  a = uext.i64 lo
+  b = uext.i64 hi
+  s = iconst.i32 {shift}
+  k = uext.i64 s
+  h = ishl b, k
+  r = bor h, a
+  return r
+}}");
+                let mut m = parse_module(&src).unwrap();
+                verify_module(&m).unwrap();
+                let f = m.bodies.iter_mut().flatten().next().unwrap();
+                assert!(join_bytes(f), "{src}");
+                let ld = f.block_insts(f.entry_block().unwrap())[0];
+                assert!(matches!(*f.inst(ld), InstData::Load { ty, offset: 0, .. } if ty == wide), "{src}");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+                verify_module(&m).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_halves_leave_intermediate_byte_assembly_available() {
+        for tail in [
+            "c = load.i8 notrap q\n  ec = uext.i32 c\n  s16 = iconst.i32 16\n  hc = ishl ec, s16\n  r = bor pair, hc",
+            "s = iconst.i32 8\n  r = ishl pair, s",
+            "m = iconst.i32 255\n  r = band pair, m",
+        ] {
+            let src = format!("func @f(i64, i64) -> i32 export {{
+block0(p: i64, q: i64):
+  lo = load.i8 notrap p
+  hi = load.i8 notrap p+1
+  a = uext.i32 lo
+  b = uext.i32 hi
+  s8 = iconst.i32 8
+  h = ishl b, s8
+  pair = bor a, h
+  {tail}
+  return r
+}}");
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert!(!join_bytes(f), "{src}");
+        }
+    }
+
+    #[test]
+    fn narrow_halves_reject_observable_changes_and_shared_inputs() {
+        let base = r#"
+func @f(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  lo = load.i16 notrap aligned p
+  GAP
+  hi = load.i16 notrap aligned p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  sh = iconst.i64 16
+  h = ishl b, sh
+  r = bor a, h
+  TAIL
+}
+"#;
+        for (gap, tail, lo, hi, should) in [
+            ("", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", true),
+            ("z = iconst.i16 1\n  store z, p+2", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("fence acquire", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("ignored = atomic_load.i16 acquire p", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("ignored = load.i16 notrap volatile p", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("", "return r", "load.i16 volatile notrap p", "load.i16 notrap aligned p+2", false),
+            ("", "return r", "load.i16 aligned p", "load.i16 notrap aligned p+2", false),
+            ("", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+4", false),
+            ("", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned q+2", false),
+            ("", "out = bxor r, a\n  return out", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("", "out = bxor r, b\n  return out", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("", "out = bxor r, h\n  return out", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+            ("jump block1\nblock1:", "return r", "load.i16 notrap aligned p", "load.i16 notrap aligned p+2", false),
+        ] {
+            let src = base.replace("load.i16 notrap aligned p+2", "HIGH").replace("load.i16 notrap aligned p", lo)
+                .replace("HIGH", hi).replace("GAP", gap).replace("TAIL", tail);
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert_eq!(join_bytes(f), should, "{src}");
+            verify_module(&m).unwrap();
         }
     }
 
