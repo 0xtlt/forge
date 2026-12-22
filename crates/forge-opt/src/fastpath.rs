@@ -951,13 +951,24 @@ fn plan_restart(f: &Function, decls: &ModuleDecls, win64: bool) -> Result<Plan, 
 
 /// The copy of a restart split: the whole function under its new name. Its
 /// profile is the original's, but for the entries that stay in the first
-/// half: the kept blocks run for the leaving entries only.
+/// half: it is entered by the leaving entries only (those that do not
+/// return from a kept block; at most what the targets count), and the kept
+/// blocks run for them only.
 fn restart_half(f: &Function, p: &Plan, name: &str) -> Function {
     let mut g = f.clone();
     g.name = name.to_string();
     g.emit_order.clear();
     if let Some(e) = f.pgo_entry_count.filter(|&c| c > 0 && c != crate::pgo::PGO_COUNT_UNKNOWN) {
-        let slow: u64 = p.targets.iter().map(|&t| f.pgo_block_counts[t.index()]).fold(0, u64::saturating_add);
+        let entered: u64 = p.targets.iter().map(|&t| f.pgo_block_counts[t.index()]).fold(0, u64::saturating_add);
+        let stayed: u64 = f
+            .layout
+            .iter()
+            .filter(|&&b| !p.rest.contains(b.index()) && matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Return { .. })))
+            .map(|&b| f.pgo_block_counts[b.index()])
+            .filter(|&c| c != crate::pgo::PGO_COUNT_UNKNOWN)
+            .fold(0, u64::saturating_add);
+        let slow = entered.min(e.saturating_sub(stayed));
+        g.pgo_entry_count = Some(slow);
         for (b, c) in g.pgo_block_counts.iter_mut().enumerate() {
             if !p.rest.contains(b) && *c != crate::pgo::PGO_COUNT_UNKNOWN {
                 *c = (u128::from(*c) * u128::from(slow) / u128::from(e)) as u64;
@@ -1649,6 +1660,114 @@ block2:
         // Only a tail call on the slow side: no frame to save.
         assert!(m.decls.func_by_name("look_tail.slow").is_none(), "{m}");
         let _ = orig;
+    }
+
+    /// The restart split of [`profiled_read_only_fast_path_restarts_in_a_full_copy`]
+    /// under one change each. The kept part runs twice on the slow way, so
+    /// it may only read: an atomic or volatile load, a fence or a use of a
+    /// stack slot keeps it from being kept. The copy is entered with the
+    /// function's own arguments in their registers: a by-value or 128-bit
+    /// argument, a seventh integer one, a variadic or Win64 function, or
+    /// another target keeps the function whole; a struct-return pointer is
+    /// handed on as it came.
+    #[test]
+    fn restart_split_refusals_and_sret() {
+        let body = |name: &str, params: &str, own: &str, extra: &str, cc: &str| {
+            format!(
+                r#"
+func @{name}({params}) -> i64 {cc} export {{
+  ss0 = slot 8 align 8
+block0({own}):
+  s = stack_addr ss0
+  {extra}
+  a = load.i64 notrap aligned p
+  b = load.i64 notrap aligned p+8
+  c = load.i64 notrap aligned p+16
+  d = load.i64 notrap aligned p+24
+  e = load.i64 notrap aligned p+32
+  f = load.i64 notrap aligned p+40
+  g = load.i64 notrap aligned p+48
+  t = icmp eq a, k
+  brif t, block1, block2(s)
+block1:
+  return b
+block2(q: i64):
+  store notrap aligned stack c, q
+  r = call @work(a, b, c, d, e, f, g, q)
+  r2 = iadd r, a
+  return r2
+}}
+"#
+            )
+        };
+        let pk = "i64, i64";
+        let own = "p: i64, k: i64";
+        let cases: &[(&str, &str, &str, &str, &str, bool)] = &[
+            ("ok", pk, own, "", "", true),
+            ("sret", "i64 sret, i64, i64", "x: i64, p: i64, k: i64", "", "", true),
+            ("atomic", pk, own, "z = atomic_load.i64 relaxed p", "", false),
+            ("volatile", pk, own, "z = load.i64 volatile p+56", "", false),
+            ("fence", pk, own, "fence acquire", "", false),
+            ("slot", pk, own, "z = load.i64 notrap aligned stack s", "", false),
+            ("byval", "i64 byval 64 8, i64", own, "", "", false),
+            ("wide", "i64, i64, i128", "p: i64, k: i64, w: i128", "", "", false),
+            ("seven", "i64, i64, i64, i64, i64, i64, i64", "p: i64, k: i64, x2: i64, x3: i64, x4: i64, x5: i64, x6: i64", "", "", false),
+            ("varargs", "i64, i64, ...", own, "", "", false),
+            ("win64", pk, own, "", "win64cc", false),
+            ("clash", pk, own, "", "", false),
+        ];
+        let mut src = String::from("decl @work(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 import\ndecl @clash.slow(i64) -> i64 import\n");
+        for &(name, params, own, extra, cc, _) in cases {
+            src += &body(name, params, own, extra, cc);
+        }
+        let build = |x86_64: bool| {
+            let mut m = forge_ir::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            m.decls.x86_64 = x86_64;
+            for &(name, ..) in cases {
+                let id = m.decls.func_by_name(name).unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                f.pgo_entry_count = Some(10_000);
+                f.pgo_block_counts = vec![10_000, 9_000, 1_000];
+            }
+            run_with(&mut m, OptLevel::O3, Budget { cost: 8, shared: 8 }, false, true);
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+            m
+        };
+        let m = build(true);
+        for &(name, .., split) in cases {
+            let slow = if name == "clash" { None } else { m.decls.func_by_name(&format!("{name}.slow")) };
+            assert_eq!(slow.is_some(), split, "{name}:\n{m}");
+            let Some(slow) = slow else { continue };
+            let id = m.decls.func_by_name(name).unwrap();
+            assert_eq!(m.decls.func(slow).sig, m.decls.func(id).sig, "{name}");
+            assert_eq!(m.decls.func(slow).linkage, Linkage::Local, "{name}");
+            // The copy is called with the function's own arguments, unchanged.
+            let fast = m.bodies[id.index()].as_ref().unwrap();
+            let own = fast.block_params(fast.entry_block().unwrap()).to_vec();
+            let calls: Vec<Vec<Value>> = fast
+                .layout_insts()
+                .filter_map(|(_, i)| match *fast.inst(i) {
+                    InstData::Call { callee, args } if callee == slow => Some(fast.list(args).iter().map(|&v| fast.resolve(v)).collect()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, [own], "{name}:\n{m}");
+            // The copy is entered by the 1000 entries that leave, and its kept
+            // block runs for them only.
+            let g = m.bodies[slow.index()].as_ref().unwrap();
+            assert_eq!(g.pgo_entry_count, Some(1_000), "{name}:\n{m}");
+            let ge = g.entry_block().unwrap();
+            assert_eq!(g.pgo_block_counts[ge.index()], 1_000, "{name}:\n{m}");
+        }
+        assert!(m.decls.func_by_name("clash.slow").is_some_and(|c| m.bodies[c.index()].is_none()));
+        // Off x86-64 the values fit in the registers: plain splits, no restart
+        // (that of `seven` hands over seven values, in a signature like its own).
+        let m = build(false);
+        for &(name, ..) in cases.iter().filter(|c| !matches!(c.0, "clash" | "seven")) {
+            let id = m.decls.func_by_name(name).unwrap();
+            let slow = m.decls.func_by_name(&format!("{name}.slow"));
+            assert!(slow.is_none_or(|s| m.decls.func(s).sig != m.decls.func(id).sig), "{name}:\n{m}");
+        }
     }
 
     #[test]
