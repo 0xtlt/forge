@@ -241,6 +241,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "bit_const_diamond", run: ifconv::bit_const_diamond },
     Pass { name: "late_path_tests", run: thread::late_path_tests },
     Pass { name: "flag_pairs", run: flag_pairs::run },
+    Pass { name: "hot_mask_pairs", run: thread::hot_mask_pairs },
     Pass { name: "packed_flags", run: packed_flags::run },
     Pass { name: "length_thread", run: length_thread::run },
 ];
@@ -390,7 +391,7 @@ impl Requirement {
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
             "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" | "bit_const_diamond" | "late_path_tests"
-            | "flag_pairs" => Self::ThreeBlocks,
+            | "flag_pairs" | "hot_mask_pairs" => Self::ThreeBlocks,
             "packed_flags" => Self::MultipleBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
@@ -760,6 +761,10 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "length_thread",
             "addr_sink",
             "layout",
+            // Fuse only after the original profiled CFG has chosen its
+            // branch orientation. The pass removes a block but preserves
+            // the existing order of all surviving blocks.
+            "hot_mask_pairs",
             "late_sink",
             "return_const_sink",
             "compact",
