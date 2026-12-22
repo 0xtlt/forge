@@ -6896,6 +6896,70 @@ block0(p: i64, acc: i64):
     }
 
     #[test]
+    fn integer_lane_extracts_keep_zero_extension_through_joins() {
+        for (shape, ty, size) in [("i8x16", "i8", 0), ("i16x8", "i16", 1), ("i32x4", "i32", 2)] {
+            for features in ["sse2", "sse4.1", "avx2"] {
+                if features == "sse2" && size != 1 {
+                    continue;
+                }
+                let direct = format!(r#"
+func @f(v128) -> i64 export target_features "{features}" {{
+block0(v: v128):
+  a = extractlane.{shape} v, 1
+  b = uext.i64 a
+  return b
+}}
+"#);
+                let c = lower_ir(&direct);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::VExtr { size: s, .. } if *s == size)), "{direct}");
+                assert!(!c.insts.iter().any(|i| matches!(i, MInst::Ext { .. })), "{direct}: {:?}", c.insts);
+                // Explicit unsigned widening shares the original vreg,
+                // rather than creating a new register and moving into it.
+                assert!(c.alias.iter().any(|&a| a != super::super::NONE), "{direct}");
+                let multi = format!(r#"
+func @f(v128, i64) -> i64 export target_features "{features}" {{
+block0(v: v128, acc: i64):
+  a = extractlane.{shape} v, 1
+  b = uext.i64 a
+  s = iadd acc, b
+  z = iconst.i64 0
+  r = select a, s, z
+  return r
+}}
+"#);
+                let c = lower_ir(&multi);
+                assert!(!c.insts.iter().any(|i| matches!(i, MInst::Ext { .. })), "{multi}: {:?}", c.insts);
+                assert!(c.alias.iter().any(|&a| a != super::super::NONE), "{multi}");
+                let join = format!(r#"
+func @f(v128, i32, {ty}) -> i64 export target_features "{features}" {{
+block0(v: v128, cond: i32, raw: {ty}):
+  a = extractlane.{shape} v, 1
+  brif cond, block1, block2
+block1:
+  b = extractlane.{shape} v, 2
+  jump block3(b)
+block2:
+  jump block3(a)
+block3(x: {ty}):
+  r = uext.i64 x
+  return r
+}}
+"#);
+                let c = lower_ir(&join);
+                assert!(!c.insts.iter().any(|i| matches!(i, MInst::Ext { .. })), "{join}: {:?}", c.insts);
+                // One incoming operand has unconstrained high bits. The
+                // join must not inherit a zero-extension fact from the other.
+                let mixed = join.replace("jump block3(b)", "jump block3(raw)");
+                let c = lower_ir(&mixed);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::Ext { signed: false, .. })), "{mixed}: {:?}", c.insts);
+                let signed = join.replace("uext.i64", "sext.i64");
+                let c = lower_ir(&signed);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::Ext { signed: true, .. })), "{signed}: {:?}", c.insts);
+            }
+        }
+    }
+
+    #[test]
     fn multi_use_odd_shift_mul_defers_shift_into_sib() {
         let c = lower_ir(
             "func @f(i64, i64) -> i32 export {
