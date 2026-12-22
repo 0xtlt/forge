@@ -1183,8 +1183,8 @@ fn reachable_predecessor_counts(f: &mut Function, entry: Block, npreds: &mut Vec
 
 /// A jumping predecessor whose terminator is replaced by an exit no longer
 /// executes that shared exit. Keep the remaining block's profile consistent.
-/// The source count is unknown if a preceding forwarding rewrite bypassed
-/// any of its incoming edges.
+/// A preceding forwarding rewrite makes a positive source count unknown
+/// if it bypasses any of its incoming edges.
 fn subtract_duplicated_exit_count(f: &mut Function, source: Block, dest: Block) {
     use crate::pgo::PGO_COUNT_UNKNOWN;
     let counts = &mut f.pgo_block_counts;
@@ -1247,9 +1247,13 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                         subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
                         let l = f.make_list(&buf);
                         // The forwarded block no longer receives this edge.
-                        // Its old count cannot be used for a subsequent exit
-                        // duplication, including in a later CFG cleanup round.
-                        if let Some(count) = f.pgo_block_counts.get_mut(bc.block.index()) {
+                        // Its old positive count cannot be used for subsequent
+                        // exit duplication, including in a later cleanup round.
+                        // A known zero stays zero: removing an incoming edge
+                        // cannot make a never-executed block hot.
+                        if let Some(count) = f.pgo_block_counts.get_mut(bc.block.index())
+                            && *count != 0
+                        {
                             *count = crate::pgo::PGO_COUNT_UNKNOWN;
                         }
                         sc.npreds[bc.block.index()] -= 1;
@@ -2498,6 +2502,56 @@ block3:
         assert!(thread_and_merge(f, &mut alias_bloom));
         assert_eq!(f.pgo_block_counts[blocks[4].index()], 95);
         verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn bypassed_forwarder_preserves_known_zero_count() {
+        let mut src = String::from(r#"
+func @f(i32, i32) export {
+block0(c1: i32, c2: i32):
+  brif c1, block1, block12
+"#);
+        // More forwarding blocks than the per-edge hop budget. The
+        // entry edge therefore still reaches block10, while the other
+        // incoming edge from block12 is forwarded past it.
+        for i in 1..=10 {
+            src.push_str(&format!("block{i}:\n  jump block{}\n", i + 1));
+        }
+        src.push_str(r#"
+block12:
+  brif c2, block10, block11
+block11:
+  return
+}
+"#);
+        for (forwarder_count, expected) in [
+            (0, 0),
+            (60, crate::pgo::PGO_COUNT_UNKNOWN),
+            (crate::pgo::PGO_COUNT_UNKNOWN, crate::pgo::PGO_COUNT_UNKNOWN),
+        ] {
+            let mut m = parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let blocks = f.layout.clone();
+            f.pgo_entry_count = Some(100);
+            f.pgo_block_counts = vec![forwarder_count; f.blocks.len()];
+            f.pgo_block_counts[blocks[0].index()] = 100;
+            f.pgo_block_counts[blocks[11].index()] = if forwarder_count == 60 { 40 } else { 100 };
+            f.pgo_block_counts[blocks[12].index()] = 100;
+            let remaining = blocks[10];
+            let mut alias_bloom = 0;
+            assert!(thread_and_merge(f, &mut alias_bloom));
+            assert!(f.layout.contains(&remaining));
+            let cfg = forge_ir::analysis::Cfg::compute(f);
+            assert!(cfg.preds(remaining).contains(&blocks[0]));
+            assert_eq!(f.pgo_block_counts[remaining.index()], expected);
+            if forwarder_count == 0 {
+                assert_eq!(f.pgo_block_counts[blocks[12].index()], 100);
+                crate::pgo::repair_block_counts(f);
+                assert_eq!(f.pgo_block_counts[remaining.index()], 0);
+                assert_eq!(f.pgo_block_counts[blocks[12].index()], 100);
+            }
+            verify_module(&m).unwrap();
+        }
     }
 
     #[test]
