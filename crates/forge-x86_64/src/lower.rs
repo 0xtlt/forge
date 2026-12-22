@@ -1157,12 +1157,17 @@ impl<'a> Lower<'a> {
         // Multi-use narrow integer loads already zero-extend to 64 bits via
         // `movzbl`/`movzwl`/`movl` and cannot fuse into a single `uext`.
         // Alias their `uext` directly to the load's vreg to avoid a copy.
+        // Integer lane extracts also define the entire GPR (PEXTRB/W/D
+        // or MOVD), and can always share the register with a zero extension.
         for &b in &f.layout {
             for &inst in f.block_insts(b) {
                 if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(inst) {
                     let ra = f.resolve(arg);
-                    if c.uses[ra.index()] > 1
-                        && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32)
+                    if (c.uses[ra.index()] > 1
+                        && matches!(f.value_inst_data(ra), Some(InstData::Load { ty, .. }) if ty.is_int() && ty.bits() <= 32))
+                        || (f.value_type(ra).is_int()
+                            && f.value_type(ra).bits() <= 32
+                            && matches!(f.value_inst_data(ra), Some(InstData::ExtractLane { .. })))
                     {
                         let r = f.first_result(inst);
                         if c.alias[r.index()] == NONE {
@@ -2151,6 +2156,9 @@ impl<'a> Lower<'a> {
         match self.f.value_def(v) {
             ValueDef::Result(i, n) => match self.f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_int(),
+                // PEXTRB/W/D and MOVD write the entire 32-bit GPR,
+                // zeroing its unused bits and the high half.
+                InstData::ExtractLane { .. } => ty.is_int(),
                 InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::VBitmask { .. } => true,
                 InstData::Unary { op: UnaryOp::Ctz | UnaryOp::Clz | UnaryOp::Popcnt, .. } => true,
                 // Each instruction selecting these i32 operations writes a
