@@ -588,10 +588,21 @@ and the running ones, at their estimates, fit above a floor of 5%: the number
 of rustc falls with the memory left instead of dropping to one, and one runs
 below the floor. On macOS, the file cache counts as available, also the part
 a build keeps active. A job that memory holds back takes no CPU slot, and one
-that waited 3 s goes before the jobs that came after it. A build in which
-memory held a rustc back for a second or more ends with a note (not with
-`--quiet`). `FORGE_SCHEDULER_MEM=0` turns it off, `FORGE_MAX_MEMORY` sets the
-budget.
+that waited 3 s goes before the jobs that came after it. `FORGE_MAX_MEMORY`
+sets the budget. `FORGE_SCHEDULER_MEM=0` turns memory gating off.
+
+A crate estimated at 2 GiB or more is heavy. A crate estimated at 35% of the
+budget or more is also heavy and waits for other heavy crates to finish.
+Otherwise, the limit starts at two heavy crates at once. To raise it,
+Forge counts how many fit at the larger of 12 GiB and twice the largest
+heavy estimate, including the incoming one. For this calculation it caps
+the budget at detected RAM less headroom. Without a memory reading the
+limit stays at one or two. The first job can always start. Each additional
+job must fit the budget alongside all existing reservations.
+
+At the end of a build, Forge reports waits of a second or more. It totals
+waits for each heavy-crate limit separately from low memory and a full
+budget. `--quiet` and `forge run` suppress these notes.
 
 **Threads inside rustc.** Under a pipe jobserver (the one of plain cargo
 with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`) the

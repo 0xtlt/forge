@@ -4000,30 +4000,51 @@ fn exdev_note(text: &str) -> Option<String> {
     ))
 }
 
+fn show_build_summary(parsed: &CargoArgs) -> bool {
+    !parsed.quiet && !matches!(parsed.subcommand.as_deref(), Some("run" | "r"))
+}
+
 /// Once per build: the scheduler held compilations back for memory (its
 /// `memwait` lines), why, and how to turn that off. Silent parallelism
 /// drops read as a slow machine. Sizes are in GiB, the unit of
 /// `FORGE_MAX_MEMORY` (`8G` is 8 GiB).
-fn memory_note(text: &str) -> Option<String> {
+fn memory_notes(text: &str) -> Vec<String> {
     use crate::size::human;
     let (mut units, mut ms, mut low, mut budget) = (0u64, 0u64, None::<u64>, None::<u64>);
+    let mut heavy = BTreeMap::<u64, (u64, u64)>::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
-        let (Some(kind), Some(_), Some(bytes), Some(wait), Some(why), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        if fields.next() != Some(scheduler::MEMORY_WAIT) {
+            continue;
+        }
+        let (Some(_), Some(value), Some(wait), Some(why), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        let (true, Ok(bytes), Ok(wait)) = (kind == scheduler::MEMORY_WAIT, bytes.parse::<u64>(), wait.parse::<u64>()) else { continue };
-        units += 1;
-        ms += wait;
+        let (Ok(value), Ok(wait)) = (value.parse::<u64>(), wait.parse::<u64>()) else {
+            continue;
+        };
         match why {
-            "low" => low = Some(low.map_or(bytes, |b| b.min(bytes))),
-            _ => budget = Some(bytes),
+            "low" => low = Some(low.map_or(value, |b| b.min(value))),
+            "budget" => budget = Some(value),
+            "heavy" if value > 0 => {
+                let (count, total) = heavy.entry(value).or_default();
+                *count += 1;
+                *total = total.saturating_add(wait);
+                continue;
+            }
+            _ => continue,
         }
+        units += 1;
+        ms = ms.saturating_add(wait);
     }
     let secs = ms as f64 / 1000.0;
-    match (low, budget) {
+    let pressure = match (low, budget) {
         (Some(available), Some(budget)) => Some(format!(
             "forge: note: memory ran low ({} available) and the scheduler's memory budget ({}) was full, so fewer rustc ran at once: {units} waited {secs:.1} s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off",
             human(available),
@@ -4038,7 +4059,15 @@ fn memory_note(text: &str) -> Option<String> {
             human(budget)
         )),
         (None, None) => None,
+    };
+    let mut notes: Vec<_> = pressure.into_iter().collect();
+    for (limit, (count, total)) in heavy {
+        let secs = total as f64 / 1000.0;
+        notes.push(format!(
+            "forge: note: {count} rustc waited {secs:.1} s in all because the scheduler limited heavy crates to {limit} at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
+        ));
     }
+    notes
 }
 
 fn s3_note(text: &str) -> Option<String> {
@@ -8979,7 +9008,7 @@ fn run_cargo_traced(
             refresh_plain_cargo_scan_cache(&profile_dir);
         }
     }
-    let run = matches!(parsed.subcommand.as_deref(), Some("run" | "r"));
+    let show_summary = show_build_summary(parsed);
     if std::env::var_os("FORGE_VERBOSE").is_some() {
         // One line per rustc invocation: hit / miss, crate, bytes, ms, detail.
         for line in log.lines() {
@@ -8988,10 +9017,7 @@ fn run_cargo_traced(
             eprintln!("forge:   {}", line.replace('\t', " "));
         }
     }
-    if !parsed.quiet
-        && !run
-        && let Some(s) = summarize(&log)
-    {
+    if show_summary && let Some(s) = summarize(&log) {
         eprintln!("{s}");
     }
     // Asked for: even with `--quiet` or `run`.
@@ -9005,23 +9031,16 @@ fn run_cargo_traced(
     {
         eprintln!("{packs}");
     }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = exdev_note(&log)
-    {
-        eprintln!("{note}");
-    }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = s3_note(&log)
-    {
-        eprintln!("{note}");
-    }
-    if !parsed.quiet
-        && !run
-        && let Some(note) = memory_note(&log)
-    {
-        eprintln!("{note}");
+    if show_summary {
+        if let Some(note) = exdev_note(&log) {
+            eprintln!("{note}");
+        }
+        if let Some(note) = s3_note(&log) {
+            eprintln!("{note}");
+        }
+        for note in memory_notes(&log) {
+            eprintln!("{note}");
+        }
     }
     if let Some(ref ns) = noop_state
         && inject_json
@@ -13867,33 +13886,66 @@ mod tests {
 
     #[test]
     fn memory_note_says_once_why_rustc_waited_and_how_to_turn_it_off() {
-        assert_eq!(memory_note(""), None);
-        assert_eq!(memory_note("hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n"), None);
+        assert!(memory_notes("").is_empty());
+        let invalid = "hit\tfoo\t1024\t10\tcloned\nmemwait\tbad\tx\t1\tlow\nmemwait\tshort\t1\t2\n";
+        assert!(memory_notes(invalid).is_empty());
         let log = "memwait\ta\t3221225472\t1500\tlow\nmiss\tb\t0\t5\tstored\nmemwait\tc\t2147483648\t2500\tlow\n";
         assert_eq!(
-            memory_note(log).as_deref(),
-            Some(
+            memory_notes(log),
+            [
                 "forge: note: memory ran low (2.0 GiB available), so fewer rustc ran at once: 2 waited 4.0 s for it in all. FORGE_SCHEDULER_MEM=0 turns the memory limit off"
-            )
+            ]
         );
         // `FORGE_MAX_MEMORY=8G` reads back as 8 GiB.
         let budget = "memwait\td\t8589934592\t1300\tbudget\n";
         assert_eq!(
-            memory_note(budget).as_deref(),
-            Some(
+            memory_notes(budget),
+            [
                 "forge: note: 1 rustc waited 1.3 s in all to fit the scheduler's memory budget (8.0 GiB). FORGE_MAX_MEMORY sets it, FORGE_SCHEDULER_MEM=0 turns the limit off"
-            )
+            ]
         );
         // Both: the note names both limits.
         let log = format!("{log}{budget}");
         assert_eq!(
-            memory_note(&log).as_deref(),
-            Some(
+            memory_notes(&log),
+            [
                 "forge: note: memory ran low (2.0 GiB available) and the scheduler's memory budget (8.0 GiB) was full, so fewer rustc ran at once: 3 waited 5.3 s in all. FORGE_MAX_MEMORY sets the budget, FORGE_SCHEDULER_MEM=0 turns the memory limit off"
-            )
+            ]
         );
         // The store's summary does not count them.
         assert!(summarize(&log).is_some_and(|s| s.contains("1 compiled")), "{:?}", summarize(&log));
+    }
+
+    #[test]
+    fn heavy_waits_are_totaled_by_limit_and_excluded_from_memory_pressure() {
+        let heavy =
+            "memwait\ta\t5\t1100\theavy\nmemwait\tb\t1\t1000\theavy\nmemwait\tc\t5\t2300\theavy\n";
+        let notes = memory_notes(heavy);
+        assert_eq!(
+            notes,
+            [
+                "forge: note: 1 rustc waited 1.0 s in all because the scheduler limited heavy crates to 1 at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+                "forge: note: 2 rustc waited 3.4 s in all because the scheduler limited heavy crates to 5 at a time. FORGE_SCHEDULER_MEM=0 turns the memory limit off",
+            ]
+        );
+        let budget = "memwait\td\t8589934592\t1300\tbudget\n";
+        let low = "memwait\te\t2147483648\t2500\tlow\n";
+        for pressure in [budget.to_owned(), format!("{low}{budget}")] {
+            let mixed = memory_notes(&format!("{heavy}{pressure}"));
+            assert_eq!(mixed[..1], memory_notes(&pressure));
+            assert_eq!(mixed[1..], notes);
+        }
+        assert!(
+            memory_notes("memwait\tf\t0\t1000\theavy\nmemwait\tg\t1\t1000\tunknown\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn build_summary_is_silent_for_quiet_and_run() {
+        assert!(show_build_summary(&parse("build")));
+        for command in ["build --quiet", "-q build", "run", "r"] {
+            assert!(!show_build_summary(&parse(command)), "{command}");
+        }
     }
 
     #[test]
