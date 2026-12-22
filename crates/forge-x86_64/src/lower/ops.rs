@@ -6938,6 +6938,51 @@ block2:
     }
 
     #[test]
+    fn finite_compare_uses_ieee_exponent_without_float_constants() {
+        let lower = |ir: &str| {
+            let module = forge_ir::parse::parse_module(ir).unwrap();
+            forge_ir::verify::verify_module(&module).unwrap();
+            let (_, f) = module.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            c.set_features(crate::X86Features::from_names(if ir.contains("avx2") { ["avx2"] } else { [""] }), false, false);
+            Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c
+        };
+        for (ty, inf, limit) in [("f32", "0x7f800000", 0xff00_0000u32), ("f64", "0x7ff0000000000000", 0xffe0_0000u32)] {
+            for (cc, args) in [("lt", "abs, inf"), ("gt", "inf, abs")] {
+                for branch in [false, true] {
+                    let ret = if branch { "brif cmp, block1, block2\nblock1:\n  yes = iconst.i8 1\n  return yes\nblock2:\n  no = iconst.i8 0\n  return no" } else { "return cmp" };
+                    let src = format!(r#"func @f({ty}) -> i8 export target_features "avx2" {{
+block0(x: {ty}):
+  abs = fabs.{ty} x
+  inf = fconst.{ty} {inf}
+  cmp = fcmp {cc} {args}
+  {ret}
+}}
+"#);
+                    let lowered = lower(&src);
+                    assert!(lowered.insts.iter().any(|i| matches!(i, MInst::CmpImm { sz: Sz::L, imm, .. } if *imm == limit as i32)), "{src}: {:?}", lowered.insts);
+                    assert!(!lowered.insts.iter().any(|i| matches!(i, MInst::FCmp { .. } | MInst::FCmpMem { .. } | MInst::FConst { .. })), "{src}: {:?}", lowered.insts);
+                    if ty == "f64" { assert!(lowered.insts.iter().any(|i| matches!(i, MInst::VExtr { size: 2, lane: 1, .. })), "{src}"); }
+                    else { assert!(lowered.insts.iter().any(|i| matches!(i, MInst::XmmToGpr { sz: Sz::L, .. })), "{src}"); }
+                }
+            }
+        }
+        let src = r#"func @f(f64) -> i8 export target_features "avx2" {
+block0(x: f64):
+  abs = fabs.f64 x
+  inf = fconst.f64 0x7ff0000000000000
+  cmp = fcmp lt abs, inf
+  return cmp
+}
+"#;
+        for neg in [src.replace(" target_features \"avx2\"", ""), src.replace("fcmp lt", "fcmp le"), src.replace("0x7ff0000000000000", "0x7fefffffffffffff"), src.replace("-> i8 export", "-> i8, f64 export").replace("return cmp", "return cmp, abs"), src.replace("  abs = fabs.f64 x", "  sum = fadd x, x\n  abs = fabs.f64 sum")] {
+            let lowered = lower(&neg);
+            assert!(lowered.insts.iter().any(|i| matches!(i, MInst::FCmp { .. } | MInst::FCmpMem { .. })), "{neg}: {:?}", lowered.insts);
+        }
+    }
+
+    #[test]
     fn scalar_float_integer_bitcast_stores_use_source_register_class() {
         for (src, dst, expected) in [
             ("f32", "i32", StoreOp::F32),
