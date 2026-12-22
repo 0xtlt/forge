@@ -2508,6 +2508,74 @@ fn scaled_mul_3_5_9_times_pow2_lowers_to_lea_without_imul() {
 }
 
 #[test]
+fn live_stride16_preserves_existing_scaled_base_in_both_orders() {
+    // A deferred scale such as a*24 is represented by a*3 until its SIB
+    // user supplies the final *8. The stride-16 arm must not consume that
+    // partial value as a plain base. Also prefer the existing SIB fold
+    // for a directly encodable scale on the other operand.
+    let edges = [0, 1, 2, 3, 7, 15, u64::MAX, u64::MAX - 1, 1 << 63, (1 << 63) - 1, (1 << 60) - 1, 1 << 60];
+    let mut compiled = Vec::new();
+    for k in [6u64, 10, 12, 18, 20, 24, 36, 40, 72, 2, 4, 8] {
+        for reverse in [false, true] {
+            let operands = if reverse { "stride, scaled" } else { "scaled, stride" };
+            for shift_stride in [false, true] {
+                let stride = if shift_stride { "s = iconst.i64 4\n  stride = ishl b, s" } else { "s = iconst.i64 16\n  stride = imul b, s" };
+                let base = if k.is_power_of_two() {
+                    format!("c = iconst.i64 {}\n  scaled = ishl a, c", k.trailing_zeros())
+                } else {
+                    format!("c = iconst.i64 {k}\n  scaled = imul a, c")
+                };
+                let f = compile(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+block0(a: i64, b: i64):
+  {base}
+  {stride}
+  sum = iadd {operands}
+  r = bxor sum, b
+  return r
+}}"
+                ));
+                let mut values = Vec::new();
+                for a in edges {
+                    for b in edges {
+                        values.push((a, b, a.wrapping_mul(k).wrapping_add(b.wrapping_mul(16)) ^ b));
+                    }
+                }
+                compiled.push((f, Run::Values(values)));
+
+                // The same sum can feed a real memory address. Initialize
+                // the entire private stack slot, then write a distinct
+                // marker at the expected unaligned address for a=b=1.
+                let mut stores = String::new();
+                for off in (0..128).step_by(8) {
+                    writeln!(stores, "  store zero, p+{off}").unwrap();
+                }
+                let mem = compile(&format!(
+                    "func @f(i64, i64) -> i64 export {{
+  ss0 = slot 128 align 16
+block0(a: i64, b: i64):
+  p = stack_addr ss0
+  zero = iconst.i64 0
+  mark = iconst.i64 81985529216486895
+{stores}  store mark, p+{}
+  {base}
+  {stride}
+  sum = iadd {operands}
+  q = iadd p, sum
+  v = load.i64 q+3
+  r = bxor v, b
+  return r
+}}", k + 16 + 3
+                ));
+                compiled.push((mem, Run::Values(vec![(1, 1, 0x0123_4567_89ab_cdef ^ 1)])));
+            }
+        }
+    }
+    let cases: Vec<_> = compiled.iter().map(|(f, run)| (f, run.clone())).collect();
+    run("stride16-scaled-base", &cases);
+}
+
+#[test]
 fn deferred_scale_mul_rmw_and_add_with_carry_preserve_shift() {
     // `*p += idx * 12` (both operand orders) and `*p += idx * 20` must not lose
     // the deferred shift when `store_update` checks read-modify-write folding.
