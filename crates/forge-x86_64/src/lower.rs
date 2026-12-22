@@ -170,6 +170,9 @@ pub struct LowerCtx {
     slot_narrow_mask: Vec<u64>,
     /// Payload masks that can read a rotate emitted by their sole predecessor.
     rotated_payloads: rustc_hash::FxHashMap<Inst, Reg>,
+    /// Logical right shifts whose consumers observe only a low truncated
+    /// field. Their low bits can be produced by a non-destructive RORX.
+    rotate_truncated: BitSet,
     // per block
     in_edges: Vec<u32>,
     last_pred: Vec<Block>,
@@ -803,6 +806,7 @@ impl<'a> Lower<'a> {
         c.slot_narrow_mask.clear();
         c.slot_narrow_mask.resize(f.slots.len(), 0);
         c.rotated_payloads.clear();
+        c.rotate_truncated.reset(if c.features.bmi2 && !c.fast && f.opt_size == OptSize::None { nv } else { 0 });
         c.in_edges.clear();
         c.in_edges.resize(nb, 0);
         c.last_pred.clear();
@@ -1161,6 +1165,18 @@ impl<'a> Lower<'a> {
         // or MOVD), and can always share the register with a zero extension.
         for &b in &f.layout {
             for &inst in f.block_insts(b) {
+                if c.features.bmi2 && !c.fast && !c.opt_size
+                    && let InstData::Unary { op: UnaryOp::Trunc, ty, arg } = *f.inst(inst)
+                    && ty.is_int()
+                    && let Some(InstData::Binary { op: BinaryOp::Ushr, args: [raw, amt] }) = f.value_inst_data(arg)
+                    && c.uses[f.resolve(*raw).index()] > 1
+                    && matches!(f.value_type(*raw), Type::I32 | Type::I64)
+                    && let Some(n) = const_val(*amt)
+                    && n > 0 && n % 8 == 0 && n < u64::from(f.value_type(*raw).bits())
+                    && n + u64::from(ty.bits()) <= u64::from(f.value_type(*raw).bits())
+                {
+                    c.rotate_truncated.insert(f.resolve(arg).index());
+                }
                 if let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(inst) {
                     let ra = f.resolve(arg);
                     if (c.uses[ra.index()] > 1
@@ -1175,6 +1191,31 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+            }
+        }
+        // A candidate may have additional users (including block arguments).
+        // Inspect the original IR, not the lowering-adjusted use counts, so
+        // no full-width use or too-wide truncation can see rotated-in bits.
+        if !c.rotate_truncated.is_empty() {
+            for (_, inst) in f.layout_insts() {
+                let narrow = match *f.inst(inst) {
+                    InstData::Unary { op: UnaryOp::Trunc, ty, arg } if ty.is_int() => {
+                        let v = f.resolve(arg);
+                        if c.rotate_truncated.contains(v.index())
+                            && let Some(InstData::Binary { args: [raw, amt], .. }) = f.value_inst_data(v)
+                            && const_val(*amt).is_some_and(|n| n + u64::from(ty.bits()) <= u64::from(f.value_type(*raw).bits()))
+                        {
+                            Some(v)
+                        } else { None }
+                    }
+                    _ => None,
+                };
+                f.for_each_arg(inst, |arg| {
+                    let v = f.resolve(arg);
+                    if Some(v) != narrow && c.rotate_truncated.contains(v.index()) {
+                        c.rotate_truncated.remove(v.index());
+                    }
+                });
             }
         }
         for v in &f.values {
