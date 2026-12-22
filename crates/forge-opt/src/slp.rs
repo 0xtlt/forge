@@ -62,7 +62,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let aarch64 = cx.decls.aarch64 && !cx.decls.x86_64 && !f.ptr_32;
     let mut touched = SmallVec::<[Block; 4]>::new();
     let has_avx2 = avx2(cx, f);
-    let mut changed = has_avx2 && pack_strict_dots(f);
+    let reduce_at_root = cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
+    let mut changed = has_avx2 && pack_strict_dots(f, reduce_at_root);
     let packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, Some(&mut touched));
     changed |= packed;
     if packed {
@@ -209,13 +210,17 @@ fn avx2(cx: &PassCtx, f: &Function) -> bool {
 
 // Four independent strict sums of products are already parallel: carry
 // them in one YMM, without changing the order within or between lanes.
-fn pack_strict_dots(f: &mut Function) -> bool {
+fn pack_strict_dots(f: &mut Function, reduce_at_root: bool) -> bool {
     if !f.layout.iter().any(|&b| f.block_params(b).windows(4).any(|p| p.iter().all(|&v| f.value_type(v) == Type::F64))) {
         return false;
     }
     let mut changed = false;
     for (h, b) in crate::vectorize::two_block_loops(f) {
-        changed |= pack_strict_dot_loop(f, h, b);
+        // One or two four-lane groups normally fit across the tail without
+        // spilling. Keep the packed accumulators live through the epilogue
+        // only for high-pressure loops such as a fused three-way dot.
+        let many_accumulators = f.block_params(h).iter().filter(|&&p| f.value_type(p) == Type::F64).count() >= 12;
+        changed |= pack_strict_dot_loop(f, h, b, reduce_at_root && many_accumulators);
     }
     changed
 }
@@ -247,7 +252,7 @@ fn strict_dot_addr(f: &Function, body: &FxHashSet<Inst>, addr: Value, off: i32) 
     Some((terms, off))
 }
 
-fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
+fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block, reduce_at_root: bool) -> bool {
     if !f.block_params(b).is_empty() || f.block_params(h).len() < 4 {
         return false;
     }
@@ -340,7 +345,36 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
         }
     }
     let mut packed_loads = FxHashMap::default();
-    for (k, lhs, loads, _) in groups {
+    for (k, lhs, loads, adds) in groups {
+        // The usual four-accumulator dot ends with (p0+p1)+(p2+p3).
+        // Match exclusive lane uses and retain the same parenthesization
+        // at the original horizontal sum, carrying the packed accumulator
+        // through the scalar epilogue instead of four extracted lanes.
+        let pair_sum = |a: usize, b: usize| {
+            let outside = |j: usize| {
+                let mut it = users.get(&params[k + j])?.iter().copied().filter(|&i| i != adds[j]);
+                let i = it.next()?;
+                it.next().is_none().then_some(i)
+            };
+            let i = outside(a)?;
+            if outside(b)? != i { return None; }
+            match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Fadd, args } if args.map(|v| f.resolve(v)) == [params[k + a], params[k + b]] => Some(f.first_result(i)),
+                _ => None,
+            }
+        };
+        let horizontal = (|| {
+            if !reduce_at_root { return None; }
+            let a = pair_sum(0, 1)?;
+            let b = pair_sum(2, 3)?;
+            let [i] = users.get(&a)?.as_slice() else { return None };
+            if users.get(&b)?.as_slice() != [*i] { return None; }
+            if !dom.dominates(exit.block, block_of[i.index()]) { return None; }
+            match *f.inst(*i) {
+                InstData::Binary { op: BinaryOp::Fadd, args } if args.map(|v| f.resolve(v)) == [a, b] => Some(*i),
+                _ => None,
+            }
+        })();
         let acc = f.append_block_param(h, Type::V256);
         let mut code = Vec::new();
         let mut push = |f: &mut Function, d, ty| { let (i, v) = make1(f, d, ty); code.push(i); v };
@@ -385,6 +419,32 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
             let end = f.end_insert_pos(p);
             f.blocks[p.index()].insts.splice(end..end, is);
             append_edge_args(f, t, e, &[v]);
+        }
+        if let Some(root_inst) = horizontal {
+            let root = f.first_result(root_inst);
+            let root_block = block_of[root_inst.index()];
+            let root_pos = f.block_insts(root_block).iter().position(|&i| i == root_inst).expect("matched root is in layout");
+            let mut reduce = Vec::new();
+            let sums = [false, true].map(|hi| {
+                let (i, half) = make1(f, InstData::VHalf { hi, arg: acc }, Type::V128);
+                reduce.push(i);
+                let (i, sum) = make1(f, InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, arg: half }, Type::F64);
+                reduce.push(i);
+                sum
+            });
+            let (i, sum) = make1(f, InstData::Binary { op: BinaryOp::Fadd, args: sums }, Type::F64);
+            reduce.push(i);
+            for &i in users.get(&root).into_iter().flatten() {
+                let mut old = SmallVec::<[Value; 2]>::new();
+                f.for_each_arg(i, |v| {
+                    if f.resolve(v) == root {
+                        old.push(v);
+                    }
+                });
+                f.map_args(i, |v| if old.contains(&v) { sum } else { v });
+            }
+            f.blocks[root_block.index()].insts.splice(root_pos..root_pos, reduce);
+            continue;
         }
         let mut extract = Vec::new();
         let mut replacement = FxHashMap::default();
@@ -4671,6 +4731,82 @@ block0(a: i64, b: i64, n: i64):
                 assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })), "{f}");
                 assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Vconst { bits: [0, 0] })), "{f}");
             }
+        }
+    }
+
+
+    #[test]
+    fn strict_dot_horizontal_reduction_stays_after_scalar_tail() {
+        let src = format!(r#"func @dot(i64, i64, i64) -> f64 export target_features "avx2" {{
+block0(aa: i64, bb: i64, n: i64):
+  z = fconst.f64 0x0000000000000000
+  off = iconst.i64 0
+  jump block1(off, z, z, z, z)
+{}  return sum
+}}
+"#, strict_dot_loop().replace("block3:\n  s01", r#"block3:
+  jump block4(off)
+block4(t: i64):
+  tail_more = icmp ult t, n
+  brif tail_more, block5, block6
+block5:
+  one = iconst.i64 1
+  next = iadd t, one
+  jump block4(next)
+block6:
+  s01"#));
+        let pack = |src: &str, reduce_at_root: bool| {
+            let mut m = parse_module(src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert!(super::pack_strict_dot_loop(f, Block::new(1), Block::new(2), reduce_at_root), "{f}");
+            verify_module(&m).unwrap();
+            m
+        };
+        let m = pack(&src, true);
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let reduces: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. })).map(|(b, _)| b).collect();
+        assert_eq!(reduces, [Block::new(6), Block::new(6)], "{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        let fallback = pack(&src, false);
+        let f = fallback.bodies.iter().flatten().next().unwrap();
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        // A single four-lane group does not meet the production pressure gate.
+        let mut low_pressure = parse_module(&src).unwrap();
+        let f = low_pressure.bodies.iter_mut().flatten().next().unwrap();
+        assert!(super::pack_strict_dots(f, true));
+        assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        // Three independent groups using separate recurrence and result trees.
+        let mut high = src.replace("off, z, z, z, z)", &format!("off, z, z, z, z{})", ", z".repeat(8)));
+        let extra_params = (4..12).map(|j| format!(", p{j}: f64")).collect::<String>();
+        high = high.replace("p3: f64)", &format!("p3: f64{extra_params})"));
+        let updates = (4..12).map(|j| format!("  r{j} = fadd p{j}, m{}\n", j % 4)).collect::<String>();
+        high = high.replace("  step =", &format!("{updates}  step ="));
+        let extra_args = (4..12).map(|j| format!(", r{j}")).collect::<String>();
+        high = high.replace("j, r0, r1, r2, r3)", &format!("j, r0, r1, r2, r3{extra_args})"));
+        high = high.replace("  return sum", r#"  s45 = fadd p4, p5
+  s67 = fadd p6, p7
+  sum2 = fadd s45, s67
+  s89 = fadd p8, p9
+  s1011 = fadd p10, p11
+  sum3 = fadd s89, s1011
+  t01 = fadd sum, sum2
+  t012 = fadd t01, sum3
+  return t012"#);
+        let mut high_pressure = parse_module(&high).unwrap();
+        let f = high_pressure.bodies.iter_mut().flatten().next().unwrap();
+        assert!(super::pack_strict_dots(f, true), "{f}");
+        let reduces: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. })).map(|(b, _)| b).collect();
+        assert_eq!(reduces, [Block::new(6); 6], "{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        verify_module(&high_pressure).unwrap();
+        for changed in [
+            src.replace("fadd p0, p1", "fadd p1, p0"),
+            src.replace("return sum", "extra = fadd sum, p1\n  return extra"),
+            src.replace("return sum", "extra = fadd sum, s01\n  return extra"),
+        ] {
+            let m = pack(&changed, true);
+            let f = m.bodies.iter().flatten().next().unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
         }
     }
 
