@@ -3236,6 +3236,7 @@ fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::AluMemImm { mem, .. }
+        | MInst::BitMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
@@ -6785,6 +6786,12 @@ impl Emitter<'_> {
                     self.grp1_mi(op as u8, sz, m, imm);
                 }
             }
+            MInst::BitMemImm { op, mem, bit } => {
+                debug_assert!(bit < 64);
+                let m = self.amode(mem);
+                enc::rm(self.code, 0, true, 0x0fba, op as u8, m, false);
+                self.b(bit);
+            }
             MInst::AluMemReg { sz, op, mem, rs } => {
                 let m = self.amode(mem);
                 self.grp1_mr(op as u8, sz, m, h(rs));
@@ -9037,6 +9044,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn qword_memory_bit_update_encodings_preserve_full_width() {
+        let mem = AMode::Base { base: rr(RDI), disp: 0 };
+        for (op, modrm) in [(BitMemOp::Set, 0x2f), (BitMemOp::Reset, 0x37), (BitMemOp::Complement, 0x3f)] {
+            let mi = MInst::BitMemImm { op, mem, bit: 63 };
+            assert_eq!(encode_inst(&mi, false).unwrap(), [0x48, 0x0f, 0xba, modrm, 63]);
+            assert!(!mi.keeps_flags());
+            assert!(!mi.reads_flags());
+        }
+        let indexed = AMode::Index { base: rr(R12), index: rr(R13), shift: 3, disp: 8 };
+        let mi = MInst::BitMemImm { op: BitMemOp::Reset, mem: indexed, bit: 34 };
+        assert_eq!(encode_inst(&mi, false).unwrap(), [0x4b, 0x0f, 0xba, 0x74, 0xec, 8, 34]);
     }
 
     #[test]

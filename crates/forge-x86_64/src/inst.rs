@@ -166,6 +166,15 @@ impl AluOp {
     }
 }
 
+/// Opcode extension for the immediate memory bit update (0F BA /n).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum BitMemOp {
+    Set = 5,
+    Reset = 6,
+    Complement = 7,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum UnOp {
     Neg,
@@ -694,6 +703,9 @@ pub enum MInst {
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
     /// [mem] = [mem] op imm, optionally with a LOCK prefix.
     AluMemImm { sz: Sz, op: AluOp, mem: AMode, imm: i32, locked: bool },
+    /// Full qword single-bit update: BTR/BTS/BTC with an immediate bit
+    /// index. Does not expose the carry flag to subsequent instructions.
+    BitMemImm { op: BitMemOp, mem: AMode, bit: u8 },
     /// [mem] = [mem] op rs
     AluMemReg { sz: Sz, op: AluOp, mem: AMode, rs: Reg },
     /// rd = [mem] * imm (`sz` L or Q)
@@ -1202,7 +1214,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
-            MInst::AluMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemImm { mem, .. } | MInst::BitMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::AluMemReg { rs, mem, .. } => {
                 v(rs, Use);
                 amode(mem, &mut v);
