@@ -360,9 +360,24 @@ fn pack_strict_dot_loop(f: &mut Function, h: Block, b: Block) -> bool {
             let mut is = Vec::new();
             let [lo, hi] = [0, 2].map(|off| {
                 let shape = VecShape::F64x2;
-                let (i, v) = make1(f, InstData::Splat { shape, arg: args[off] }, Type::V128);
-                let (j, r) = make1(f, InstData::InsertLane { shape, lane: 1, args: [v, args[off + 1]] }, Type::V128);
-                is.extend([i, j]);
+                let a = f.resolve(args[off]);
+                let b = f.resolve(args[off + 1]);
+                // Build constant halves directly. This pass runs after the
+                // final instcombine, so splat/insert chains would otherwise
+                // survive into lowering. Preserve each scalar's exact bits,
+                // including the sign of zero and NaN payloads.
+                if let (Some((Type::F64, lo)), Some((Type::F64, hi))) = (const_of(f, a), const_of(f, b)) {
+                    let (i, v) = make1(f, InstData::Vconst { bits: [lo as u64, hi as u64] }, Type::V128);
+                    is.push(i);
+                    return v;
+                }
+                let (i, v) = make1(f, InstData::Splat { shape, arg: a }, Type::V128);
+                is.push(i);
+                if a == b {
+                    return v;
+                }
+                let (j, r) = make1(f, InstData::InsertLane { shape, lane: 1, args: [v, b] }, Type::V128);
+                is.push(j);
                 r
             });
             let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
@@ -4652,7 +4667,42 @@ block0(a: i64, b: i64, n: i64):
                 assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i),
                     InstData::VBinary { op: actual, shape: VecShape::F64x4, .. } if *actual == op)), enabled, "{f}");
             }
+            if enabled {
+                assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })), "{f}");
+                assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Vconst { bits: [0, 0] })), "{f}");
+            }
         }
+    }
+
+    #[test]
+    fn strict_dot_constant_initializers_keep_lane_bits() {
+        // The zero-trip path observes the initial values, and the -0.0 /
+        // payload bits of the packed halves must survive exactly.
+        let src = format!(r#"func @dot(i64, i64, i64) -> f64 export target_features "avx2" {{
+block0(a: i64, b: i64, n: i64):
+  off = iconst.i64 0
+  z = fconst.f64 0x0000000000000000
+  nz = fconst.f64 0x8000000000000000
+  q = fconst.f64 0x7ff8000000001234
+  one = fconst.f64 0x3ff0000000000000
+  aa = iadd a, n
+  bb = iadd b, n
+  jump block1(off, z, nz, q, one)
+{}  return sum
+}}
+"#, strict_dot_loop());
+        let (orig, m, _) = run_slp_target(&src, true, false);
+        let id = m.decls.func_by_name("dot").unwrap();
+        let f = m.body(id).unwrap();
+        let consts: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+            InstData::Vconst { bits } => Some(bits),
+            _ => None,
+        }).collect();
+        assert!(consts.contains(&[0, 0x8000_0000_0000_0000]), "{f}");
+        assert!(consts.contains(&[0x7ff8_0000_0000_1234, 0x3ff0_0000_0000_0000]), "{f}");
+        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Splat { .. } | InstData::InsertLane { .. })), "{f}");
+        let args = [Val::i64(0), Val::i64(0), Val::i64(0)];
+        check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
     }
 
     #[test]
