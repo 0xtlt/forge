@@ -1202,6 +1202,49 @@ records). Packs larger than `(incr_max_size / 4).clamp(16 MiB, 128 MiB)` or
 sessions over 256 MiB raw / 4096 files are skipped without affecting normal
 unit storage.
 
+Set `FORGE_STORE_INCR_CHUNKS=1` to write `forge-incr\t3` records for
+eligible portable sessions. The default writer still emits V2. The switch
+does not enable caching in CI, override a zero budget or change a unit key.
+Readers accept V1, V2 and V3 regardless of the switch. Older builds can
+discard V3 records and chunks during verification or collection. Use a
+separate store when testing alongside an older build.
+
+V3 splits the canonical uncompressed `FINCR002` stream into blocks of at
+most 1 MiB. A file of 1 MiB or more starts on a fresh block so a size change
+in a preceding file cannot shift its boundaries. A byte insertion within a
+large file can still change all subsequent blocks in that file. Each distinct
+block is compressed at zstd level 1 in a private temporary file and linked
+without replacement to `v2/incr-packs/<ab>/<blake3>.chunk`. After leak
+scanning, the writer publishes the blocks under shared `v2/incr.lock`,
+verifies any existing blocks and atomically replaces the record last.
+A filesystem without hard links skips this optional write. Interrupted
+publication can leave unreferenced blocks for the next sweep.
+
+The V3 record holds the stream digest, distinct compressed bytes, raw bytes,
+file count and ordered block IDs. Its limit is 256 KiB. Admission allows up
+to 1 GiB raw and 4096 files, with the same per-pack compressed budget as V2
+applied to distinct blocks in the session, including previously stored ones.
+A large incompressible file can still exceed that budget. Restore accepts
+one zstd frame per block (at most 2 MiB encoded and 1 MiB decoded), checks
+each block digest and the full stream, and installs the staged directory
+only after successful verification. Any failure leaves the next build free
+to start cold. The incremental sweep and full collection both charge each
+shared object once and release it after its final reference disappears.
+
+To compare storage and restore time on synthetic data, run
+
+```sh
+cargo test --locked -p forge-tool --bin forge store::chunks::tests:: -- --include-ignored --nocapture --test-threads=1
+```
+
+The comparison makes eight versions of one deterministic 8 MiB file,
+flipping a byte in a different block for each version. It reports compressed
+file lengths plus record lengths and the median of 24 verified restores into
+fresh directories with a warm filesystem cache. Output comparison and
+cleanup are outside the timer. A separate case restores a 257 MiB zero-filled
+file and compares digests. These cases measure reuse and restore overhead
+under controlled conditions. They do not predict savings on a given crate.
+
 On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
 from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes
 only a small pointer under `<incremental>/.forge-pending/<crate>-<extra>.ptr`,
@@ -1212,11 +1255,11 @@ LRU mtime again, and degrading gracefully if a pack is missing or damaged). A
 dedicated incremental-only LRU sweep (`v2/incr.lock`, throttled by `v2/incr.gc`
 to 30 s inline and also run after builds) evicts oldest `v2/incr/` records down
 to 85% of `store.incr_max_size` (default 384 MiB) and unlinks unreferenced
-`.zst` packs without ever touching `v2/units/` or `v2/blobs/`. `forge store
+`.zst` packs and `.chunk` blocks without touching `v2/units/` or `v2/blobs/`. `forge store
 verify` audits `v2/incr-packs/` and `v2/incr/` independently via streaming zstd
 + BLAKE3 decode and quarantines only damaged incremental packs/records while
 leaving compiled units intact; `forge store gc` acquires `v2/gc.lock` then
-`v2/incr.lock`, enforces `incr_max_size`, sheds optional V2 incremental packs
+`v2/incr.lock`, enforces `incr_max_size`, sheds optional incremental packs
 before evicting compiled units when `store.max_size` is tight, and sweeps
 orphan records and packs.
 When `CARGO_TARGET_DIR` lies outside the workspace, and always on Windows,

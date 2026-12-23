@@ -2489,7 +2489,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", store::CHUNKS_ENV, "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
           // Read by the programs `FORGE_PGO_GEN` builds, when they exit.
@@ -8252,7 +8252,11 @@ fn collect_incremental_session_for_store(
     leaks: &SessionLeakScanner,
 ) -> Result<store::StagedIncrementalPack, String> {
     const UNREADABLE: &str = "the session cannot be read";
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) -> Result<(), &'static str> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        out: &mut Vec<(String, PathBuf, u64)>,
+    ) -> Result<(), &'static str> {
         for entry in fs::read_dir(dir).map_err(|_| UNREADABLE)? {
             let entry = entry.map_err(|_| UNREADABLE)?;
             let name = entry.file_name().into_string().map_err(|_| UNREADABLE)?;
@@ -8265,6 +8269,9 @@ fn collect_incremental_session_for_store(
             if md.is_dir() {
                 walk(&path, &rel, out)?;
             } else if md.is_file() {
+                if out.len() >= store::MAX_INCR_FILES as usize {
+                    return Err("the session has too many files");
+                }
                 out.push((rel, path, md.len()));
             } else {
                 // Symlinks, sockets, FIFOs, etc. are never stored.
@@ -8280,12 +8287,13 @@ fn collect_incremental_session_for_store(
     if raw_files.is_empty() {
         return Err("rustc left an empty session".to_owned());
     }
-    if raw_files.len() > store::MAX_INCR_FILES as usize {
-        return Err(format!("the session has {} files, over the limit of {}", raw_files.len(), store::MAX_INCR_FILES));
-    }
     let total_bytes = raw_files.iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
-    if total_bytes > store::MAX_INCREMENTAL_SESSION_BYTES {
-        let (size, limit) = (crate::size::human(total_bytes), crate::size::human(store::MAX_INCREMENTAL_SESSION_BYTES));
+    let session_limit = store::incremental_session_limit();
+    if total_bytes > session_limit {
+        let (size, limit) = (
+            crate::size::human(total_bytes),
+            crate::size::human(session_limit),
+        );
         return Err(format!("the session has {size}, over the limit of {limit}"));
     }
     raw_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -19799,6 +19807,7 @@ mod tests {
     #[test]
     fn forge_store_incremental_opt_in_parsing_and_key_exclusion() {
         assert!(!tracks_env("FORGE_STORE_INCREMENTAL"));
+        assert!(!tracks_env(store::CHUNKS_ENV));
         assert!(!tracks_env("FORGE_STORE_INCR_MAX_SIZE"));
         for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", " true "] {
             assert!(parse_bool_opt_in(on), "expected opt-in for {on:?}");
@@ -20430,6 +20439,51 @@ mod tests {
         assert!(!real_incr.join(crate_dir).join("s-3000-4000-fedcba").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_chunk_opt_in_and_cold_fallback() {
+        // Use a subprocess so parallel tests keep the default V2 writer.
+        if std::env::var(store::CHUNKS_ENV).as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "wrapper::tests::incremental_chunk_opt_in_and_cold_fallback",
+                ])
+                .env(store::CHUNKS_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let f = Fixture::new("incr-chunks");
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let source = f.dir.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("dep-graph.bin"), b"synthetic").unwrap();
+        let leaks = SessionLeakScanner::new(std::iter::empty(), cfg!(windows));
+        let staged = collect_incremental_session_for_store(
+            &store,
+            "demo-1abc",
+            "s-1-2-abc",
+            &source,
+            store::DEFAULT_INCR_MAX_BYTES,
+            &leaks,
+        )
+        .unwrap();
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
+        assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+        let session = store.read_incremental(&k1, &k2).unwrap();
+        assert!(matches!(session.payload, store::IncrementalPayload::V3(..)));
+        let target = f.dir.join("target-incr");
+        stage_pending_incremental(&store, &target, "demo", &k1, &k2);
+        assert!(pending_ptr_path(&target, "demo").unwrap().is_file());
+        fs::remove_dir_all(f.ctx.store_root.join("v2/incr-packs")).unwrap();
+        assert!(!materialize_pending_incremental(&store, &target, "demo"));
+        assert!(!store::has_finalized_incremental_session(
+            &target.join("demo-1abc")
+        ));
+        assert!(!pending_ptr_path(&target, "demo").unwrap().exists());
     }
 
     #[test]
