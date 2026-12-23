@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::{CRASH_SIGNALS, Exit, FreshIncrementalDir, Unit, level2_key, rendered_key};
+use super::{FreshIncrementalDir, Unit, level2_key, rendered_key};
 use crate::store::{self, IncrementalSession, Store};
 use crate::{front, hash};
 
@@ -94,7 +94,8 @@ pub(crate) fn seed(store: &Store, from: &Path, to: &Path) -> usize {
 ///
 /// So an edited crate restores, but not its dependents once it was rebuilt
 /// with other contents: their K1 is new and names no snapshot. Returns the
-/// reference used, for [`forget_after_crash`].
+/// reference used. The seed marker stays until a build succeeds, so the
+/// caller drops the reference if rustc crashes: the next build starts cold.
 pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> Option<PathBuf> {
     let profile = fresh.real_incr_dir.parent()?;
     if !unit.complete
@@ -154,14 +155,4 @@ pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> Option<Pa
         return None;
     }
     None
-}
-
-/// rustc ran from the snapshot of `reference`. If it crashed (a panic exits
-/// with 101), the snapshot may be why, and the seed marker stays until a
-/// build succeeds: drop this checkout's reference, so that the next build
-/// starts cold instead of crashing again. An ordinary error keeps it.
-pub(super) fn forget_after_crash(reference: &Path, exit: Exit) {
-    if exit.code == Some(101) || exit.signal.is_some_and(|s| CRASH_SIGNALS.contains(&s)) {
-        let _ = fs::remove_file(reference);
-    }
 }

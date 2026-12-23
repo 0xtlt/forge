@@ -36,14 +36,19 @@ fn with_forge(scenario: impl FnOnce(Option<&Path>)) {
 const FLAGS: &str = "-Zquery-dep-graph --cfg=proof -Ccodegen-units=16";
 
 fn build(f: &Fixture, tree: &str, plugin: Option<&Path>) -> Command {
-    let mut cmd = f.command(env!("CARGO_BIN_EXE_forge"), tree);
-    cmd.args(["build", "--offline", "-j1"]);
+    let mut cmd = default_build(f, tree);
     match plugin {
         // A unit that went to LLVM would prove nothing about Forge.
         Some(plugin) => cmd.arg("--no-llvm-fallback").env("FORGE_BACKEND", plugin),
         None => cmd.arg("--llvm").env_remove("FORGE_BACKEND"),
     };
-    cmd.env("FORGE_CARGO", env!("CARGO"))
+    cmd
+}
+
+fn default_build(f: &Fixture, tree: &str) -> Command {
+    let mut cmd = f.command(env!("CARGO_BIN_EXE_forge"), tree);
+    cmd.args(["build", "--offline", "-j1"])
+        .env("FORGE_CARGO", env!("CARGO"))
         .env("FORGE_VERBOSE", "1")
         .env("FORGE_NATIVE_CACHE", "0")
         .env("FORGE_STORE_INCREMENTAL", "1")
@@ -228,68 +233,365 @@ fn edited_crate_and_dependents(name: &str, plugin: Option<&Path>) {
     );
 }
 
-#[test]
-fn a_snapshot_that_crashes_rustc_is_used_once_llvm() {
-    with_llvm(|plugin| crashing_snapshot("crash-llvm", plugin));
+/// The compiler in front of the real one, for `member`. It notes what
+/// generates the code of each rustc it runs: `llvm`, `forge`, or `forge+llvm`
+/// (the plugin told to use LLVM). The files next to it change what it does.
+struct Front<'a> {
+    f: &'a Fixture,
+    plugin: Option<&'a Path>,
+    /// Leave out `--no-llvm-fallback`: what `forge build` does by itself.
+    fallback: bool,
 }
 
-#[test]
-fn a_snapshot_that_crashes_rustc_is_used_once_forge() {
-    with_forge(|plugin| crashing_snapshot("crash-forge", plugin));
-}
-
-/// The store only proves that a pack is what was stored. Here rustc's own
-/// session was already bad: the compiler in front of the real one damages
-/// the query cache it just wrote, and the real rustc panics when it loads it.
-fn crashing_snapshot(name: &str, plugin: Option<&Path>) {
-    let f = Fixture::new(name);
-    let (shim, poison) = (f.dir.join("bin/rustc"), f.dir.join("poison"));
-    common::write_executable(
-        &shim,
-        &format!(
-            r#"#!/bin/sh
-[ -e {poison:?} ] || exec {rustc:?} "$@"
-{rustc:?} "$@" || exit
-for arg; do case $arg in incremental=*) dir=${{arg#incremental=}} ;; esac; done
+impl<'a> Front<'a> {
+    fn new(f: &'a Fixture, plugin: Option<&'a Path>, fallback: bool) -> Self {
+        let script = r#"#!/bin/sh
+case " $* " in *" --crate-name member "*) ;; *) exec RUSTC "$@" ;; esac
+case " $* " in *codegen-backend=*) by=forge ;; *) by=llvm ;; esac
+[ "${__FORGE_LLVM_CODEGEN:-0}" = 1 ] && by=forge+llvm
+echo $by >> DIR/calls
+# The plugin fails by itself: a panic, or something it does not support.
+if [ $by = forge ] && [ -e DIR/panic ]; then export FORGE_TEST_PANIC=member; fi
+if [ $by = forge ] && [ -e DIR/unsupported ]; then
+    echo '{"$message_type":"diagnostic","message":"forge failed to compile member: unsupported","code":null,"level":"error","spans":[],"children":[],"rendered":"error: unsupported"}' >&2
+    exit 1
+fi
+[ -e DIR/poison ] || exec RUSTC "$@"
+# The store only proves that a pack is what was stored. This session is bad
+# from the start: the real rustc panics when it loads the query cache.
+RUSTC "$@" || exit
+for arg; do case $arg in incremental=*) dir=${arg#incremental=} ;; esac; done
 [ -n "$dir" ] || exit 0
 # The position of the footer, before the 13 bytes that end the file.
 find "$dir" -name query-cache.bin | while read -r file; do
     size=$(wc -c < "$file")
     printf '\377\377\377\377\377\377\377\377' | dd of="$file" bs=1 seek=$((size - 21)) conv=notrunc 2>/dev/null
 done
-"#,
-            rustc = rustc(),
-        ),
-    );
-    let build = |tree: &str| {
-        let mut cmd = build(&f, tree, plugin);
-        cmd.env("FORGE_RUSTC", &shim);
-        cmd
-    };
-    fs::write(&poison, "").unwrap();
-    let log = run(&mut build("main"));
-    assert!(pack(&log, "member", " stored"), "{log}");
-    fs::remove_file(&poison).unwrap();
+"#;
+        let dir = f.dir.join("bin");
+        common::write_executable(
+            &dir.join("rustc"),
+            &script
+                .replace("RUSTC", &format!("{:?}", rustc()))
+                .replace("DIR", &dir.display().to_string()),
+        );
+        Front {
+            f,
+            plugin,
+            fallback,
+        }
+    }
 
-    write(
-        f.dir.join("two/member/src/lib.rs"),
-        "pub fn v() -> i32 { 2 }",
+    fn set(&self, what: &str, on: bool) {
+        let file = self.f.dir.join("bin").join(what);
+        if on {
+            fs::write(file, "").unwrap();
+        } else {
+            fs::remove_file(file).unwrap();
+        }
+    }
+
+    fn build(&self, tree: &str) -> Command {
+        let _ = fs::remove_file(self.f.dir.join("bin/calls"));
+        let mut cmd = if self.fallback {
+            default_build(self.f, tree)
+        } else {
+            build(self.f, tree, self.plugin)
+        };
+        if let Some(plugin) = self.plugin {
+            cmd.env("FORGE_BACKEND", plugin);
+        }
+        cmd.env("FORGE_RUSTC", self.f.dir.join("bin/rustc"));
+        cmd
+    }
+
+    /// What generated the code of `member` in the last build, run by run.
+    fn calls(&self) -> Vec<String> {
+        let text = fs::read_to_string(self.f.dir.join("bin/calls")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// The store of a build of `main` whose session of `member` is bad.
+    fn poisoned_main(&self) {
+        self.set("poison", true);
+        let log = run(&mut self.build("main"));
+        assert!(pack(&log, "member", " stored"), "{log}");
+        self.set("poison", false);
+    }
+
+    fn seed(&self, tree: &str) {
+        let (ok, line) = self.f.seed(tree, &[]);
+        assert!(ok && !line.contains(", 0 snapshot"), "{line}");
+    }
+
+    fn value(&self, tree: &str, value: i32) {
+        let source = self.f.dir.join(tree).join("member/src/lib.rs");
+        write(source, &format!("pub fn v() -> i32 {{ {value} }}"));
+    }
+
+    /// The build that meets the bad session. The crash is said, by rustc or
+    /// in Forge's warning, and nothing is remembered of it.
+    fn crashes(&self, tree: &str) {
+        let mut cmd = self.build(tree);
+        let log = if self.fallback {
+            run(&mut cmd)
+        } else {
+            fail(&mut cmd)
+        };
+        assert!(restored(&log), "{log}");
+        assert!(log.contains("MemDecoder exhausted"), "{log}");
+        assert!(
+            log.contains("rustc crashed on `member` with an incremental session restored"),
+            "{log}"
+        );
+        assert!(!log.contains("the Forge backend panicked"), "{log}");
+        assert_eq!(log.contains("using LLVM"), self.fallback, "{log}");
+        // The report of rustc once, and nothing run again behind it but the
+        // fallback the warning is about.
+        let shown = log.matches("the compiler unexpectedly panicked").count();
+        assert_eq!(shown, usize::from(!self.fallback), "{log}");
+        let expected: &[&str] = match (self.plugin, self.fallback) {
+            (None, _) => &["llvm"],
+            (_, false) => &["forge"],
+            (_, true) => &["forge", "forge+llvm"],
+        };
+        assert_eq!(self.calls(), expected, "{log}");
+        assert_eq!(llvm_only(self.f), [""; 0], "{log}");
+    }
+
+    /// The backend asked for compiles `member`, at once and without the
+    /// store's session.
+    fn compiles(&self, tree: &str, expected: i32) {
+        let log = run(&mut self.build(tree));
+        assert!(log.contains("miss member ") && !restored(&log), "{log}");
+        assert!(
+            !log.contains("forge: warning") && !log.contains("rustc crashed"),
+            "{log}"
+        );
+        assert_eq!(
+            self.calls(),
+            [if self.plugin.is_some() {
+                "forge"
+            } else {
+                "llvm"
+            }],
+            "{log}"
+        );
+        assert_eq!(llvm_only(self.f), [""; 0], "{log}");
+        check(self.f, tree, expected);
+    }
+}
+
+/// What the store remembers as LLVM's: `<crate>: <reason>`.
+fn llvm_only(f: &Fixture) -> Vec<String> {
+    let dir = f.dir.join("forge-home/store/v2/llvm-only");
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().len() == 64)
+        .map(|entry| fs::read_to_string(entry.path()).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_snapshot_that_crashes_rustc_is_used_once_llvm() {
+    with_llvm(|plugin| crashing_snapshot("crash-llvm", plugin, false));
+}
+
+#[test]
+fn a_snapshot_that_crashes_rustc_is_used_once_forge() {
+    with_forge(|plugin| crashing_snapshot("crash-forge", plugin, false));
+}
+
+#[test]
+fn a_snapshot_that_crashes_rustc_is_used_once_forge_or_llvm() {
+    with_forge(|plugin| crashing_snapshot("crash-default", plugin, true));
+}
+
+fn crashing_snapshot(name: &str, plugin: Option<&Path>, fallback: bool) {
+    let f = Fixture::new(name);
+    git(
+        &f.dir.join("main"),
+        &["worktree", "add", "-q", "-b", "three", "../three"],
     );
-    let (ok, line) = f.seed("two", &[]);
-    assert!(ok && !line.contains(", 0 snapshot"), "{line}");
-    // The crash is shown, and nothing is run again behind it.
-    let log = fail(&mut build("two"));
-    assert!(restored(&log), "{log}");
-    assert_eq!(
-        log.matches("the compiler unexpectedly panicked").count(),
-        1,
-        "{log}"
-    );
-    assert!(f.dir.join("two/target/debug/.forge-seeded").is_file());
-    // The next build does not take the same snapshot.
-    let log = run(&mut build("two"));
-    assert!(log.contains("miss member ") && !restored(&log), "{log}");
-    check(&f, "two", 42);
+    let front = Front::new(&f, plugin, fallback);
+    front.poisoned_main();
+    front.value("two", 2);
+    front.seed("two");
+    front.crashes("two");
+    if fallback {
+        check(&f, "two", 42);
+        front.value("two", 3);
+        front.compiles("two", 43);
+    } else {
+        assert!(f.dir.join("two/target/debug/.forge-seeded").is_file());
+        front.compiles("two", 42);
+    }
+    // `main` still names the snapshot, so another worktree meets it, once.
+    front.value("three", 4);
+    front.seed("three");
+    front.crashes("three");
+    front.value("three", 5);
+    front.compiles("three", 45);
+}
+
+#[test]
+fn a_session_restored_after_a_hit_that_crashes_rustc_is_used_once_llvm() {
+    with_llvm(|plugin| crashing_lazy_session("crash-lazy-llvm", plugin, false));
+}
+
+#[test]
+fn a_session_restored_after_a_hit_that_crashes_rustc_is_used_once_forge() {
+    with_forge(|plugin| crashing_lazy_session("crash-lazy-forge", plugin, false));
+}
+
+#[test]
+fn a_session_restored_after_a_hit_that_crashes_rustc_is_used_once_forge_or_llvm() {
+    with_forge(|plugin| crashing_lazy_session("crash-lazy-default", plugin, true));
+}
+
+/// The first build of the seeded worktree hits the store, and its first edit
+/// loads the session.
+fn crashing_lazy_session(name: &str, plugin: Option<&Path>, fallback: bool) {
+    let f = Fixture::new(name);
+    let front = Front::new(&f, plugin, fallback);
+    front.poisoned_main();
+    front.seed("two");
+    let log = run(&mut front.build("two"));
+    assert!(log.contains("hit member ") && !restored(&log), "{log}");
+    front.value("two", 2);
+    front.crashes("two");
+    front.value("two", 3);
+    front.compiles("two", 43);
+}
+
+/// The bad session crashes rustc before macro expansion is over. With a
+/// proc-macro of Forge's to load, rustc is run again before that one is
+/// blamed, as Forge says. The second run must not get the session too.
+#[cfg(any(target_os = "macos", target_env = "gnu"))]
+#[test]
+fn a_restored_session_that_crashes_rustc_does_not_blame_a_proc_macro() {
+    with_forge(|plugin| {
+        for lazy in [false, true] {
+            let f = Fixture::new(&format!("crash-macro-{lazy}"));
+            for tree in ["main", "two"] {
+                let root = f.dir.join(tree);
+                write(
+                    root.join("mac/Cargo.toml"),
+                    "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+                );
+                write(
+                    root.join("mac/src/lib.rs"),
+                    "#[proc_macro]\npub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }",
+                );
+                write(
+                    root.join("member/Cargo.toml"),
+                    "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n",
+                );
+                write(
+                    root.join("member/src/lib.rs"),
+                    "pub fn v() -> i32 { mac::id!(1) }",
+                );
+            }
+            let front = Front::new(&f, plugin, true);
+            front.poisoned_main();
+            front.seed("two");
+            if lazy {
+                let log = run(&mut front.build("two"));
+                assert!(log.contains("hit member ") && !restored(&log), "{log}");
+            }
+            write(
+                f.dir.join("two/member/src/lib.rs"),
+                "pub fn v() -> i32 { mac::id!(2) }",
+            );
+            let log = run(&mut front.build("two"));
+            assert!(restored(&log) && log.contains("nothing is blamed"), "{log}");
+            assert!(!log.contains("forge: warning"), "{log}");
+            assert_eq!(front.calls(), ["forge", "forge"], "{log}");
+            assert_eq!(llvm_only(&f), [""; 0], "{log}");
+            check(&f, "two", 42);
+        }
+    });
+}
+
+/// With a good snapshot, what fails is the source or the backend.
+#[test]
+fn a_restored_snapshot_does_not_hide_whose_failure_it_is() {
+    with_forge(|plugin| {
+        let f = Fixture::new("blame");
+        git(
+            &f.dir.join("main"),
+            &["worktree", "add", "-q", "-b", "three", "../three"],
+        );
+        let front = Front::new(&f, plugin, true);
+        let log = run(&mut front.build("main"));
+        assert!(pack(&log, "member", " stored"), "{log}");
+
+        // An error of the crate: said once, and the snapshot stays.
+        write(
+            f.dir.join("two/member/src/lib.rs"),
+            "pub fn v() -> i32 { \"no\" }",
+        );
+        front.seed("two");
+        for _ in 0..2 {
+            let log = fail(&mut front.build("two"));
+            assert!(restored(&log) && !log.contains("rustc crashed"), "{log}");
+            assert_eq!(log.matches("error[E0308]").count(), 1, "{log}");
+            assert_eq!(front.calls(), ["forge"], "{log}");
+            assert_eq!(llvm_only(&f), [""; 0], "{log}");
+        }
+
+        // The plugin panics. On a restored session that proves nothing yet;
+        // on the next compile, without one, it does.
+        front.set("panic", true);
+        front.value("two", 2);
+        let log = run(&mut front.build("two"));
+        assert!(
+            restored(&log)
+                && log.contains("rustc crashed on `member`")
+                && log.contains("FORGE_TEST_PANIC"),
+            "{log}"
+        );
+        assert_eq!(front.calls(), ["forge", "forge+llvm"], "{log}");
+        assert_eq!(llvm_only(&f), [""; 0], "{log}");
+        front.value("two", 3);
+        let log = run(&mut front.build("two"));
+        assert!(
+            !restored(&log) && log.contains("the Forge backend panicked on `member`"),
+            "{log}"
+        );
+        assert_eq!(front.calls(), ["forge", "forge+llvm"], "{log}");
+        let known = llvm_only(&f);
+        assert!(
+            known.len() == 1 && known[0].starts_with("member: the backend panicked at "),
+            "{known:?}"
+        );
+        front.value("two", 4);
+        run(&mut front.build("two"));
+        assert_eq!(front.calls(), ["llvm"]);
+        check(&f, "two", 44);
+        front.set("panic", false);
+
+        // What the backend says it does not support is no crash: remembered
+        // at once, restored session or not.
+        fs::remove_dir_all(f.dir.join("forge-home/store/v2/llvm-only")).unwrap();
+        front.set("unsupported", true);
+        front.value("three", 5);
+        front.seed("three");
+        let log = run(&mut front.build("three"));
+        assert!(
+            restored(&log) && log.contains("the Forge backend cannot compile `member` yet"),
+            "{log}"
+        );
+        assert_eq!(front.calls(), ["forge", "forge+llvm"], "{log}");
+        assert_eq!(
+            llvm_only(&f),
+            ["member: forge failed to compile member: unsupported\n"],
+            "{log}"
+        );
+        check(&f, "three", 45);
+    });
 }
 
 #[test]

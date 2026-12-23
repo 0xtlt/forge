@@ -6871,6 +6871,37 @@ fn backend_failure_reason(code: Option<i32>, stderr: &[u8]) -> Option<String> {
     Some(reason.replace(['\t', '\n', '\\'], " "))
 }
 
+/// How the reason starts when rustc crashed on a session the store restored
+/// ([`restored_crash`]). It never gets into an LLVM-only marker.
+pub const RESTORED_REASON: &str = "on a restored incremental session, rustc ";
+
+/// The session log's kind for such a crash when it failed the build.
+pub(crate) const RESTORED_CRASH: &str = "restored-crash";
+
+/// How rustc, started from a session the store restored, crashed: `None` if
+/// it did not. The store proves that a session is the one that was stored,
+/// not that rustc can use it, so the crash is no evidence against the
+/// backend or a proc-macro: nothing is remembered of it, and the unit's next
+/// compile, without the session, tells.
+fn restored_crash(exit: Exit, stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let crashed = exit.code == Some(101)
+        || exit.signal.is_some_and(|s| CRASH_SIGNALS.contains(&s))
+        || text.contains("internal compiler error")
+        || text.contains("the compiler unexpectedly panicked");
+    crashed.then(|| {
+        let how = panic_message(&text).map_or_else(|| how_it_died(exit), |p| format!("panicked at {p}"));
+        format!("{RESTORED_REASON}{how}").replace(['\t', '\n', '\\'], " ")
+    })
+}
+
+/// Drops what the store restored for this checkout alone: the reference to a
+/// snapshot (a file), or the unit's directory in cargo's incremental one,
+/// which had no session before the restore. The store keeps its pack.
+fn forget_restored(path: &Path) {
+    let _ = if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+}
+
 /// How the recorded reason of a fallback starts when a proc-macro compiled
 /// by Forge is to blame (`FORGE_HOST_MACROS`) ...
 pub const HOST_REASON: &str = "as a proc-macro compiled by Forge, it ";
@@ -7517,6 +7548,10 @@ struct Rerun<'a> {
 /// cargo again for a backend failure) and cargo gets what was held back.
 /// Returns whether the retry compiled the unit. Nothing here runs for a
 /// unit that compiles.
+///
+/// `restored`: rustc crashed on a session the store restored
+/// ([`restored_crash`]). LLVM still compiles the unit in this build, from
+/// nothing, but no marker is written and no proc-macro is blamed.
 #[allow(clippy::too_many_arguments)]
 fn after_failure(
     ctx: &Ctx,
@@ -7527,18 +7562,21 @@ fn after_failure(
     held: Option<&Held>,
     started: SystemTime,
     retry: Option<&Rerun<'_>>,
+    restored: Option<&str>,
 ) -> bool {
     let mut shown = false;
     if let (Some(rerun), Some(marker)) = (retry, marker)
         // LLVM cannot link a unit whose libraries left their native code
         // to the link: the front-end runs cargo again with whole libraries.
         && !inv.llvm_link_needs_whole_libraries(true)
-        && !host_may_be_to_blame(ctx, inv, exit, stderr, started)
-        && let Some(reason) = backend_failure_reason(exit.code, stderr)
+        && (restored.is_some() || !host_may_be_to_blame(ctx, inv, exit, stderr, started))
+        && let Some(reason) = restored.map(str::to_owned).or_else(|| backend_failure_reason(exit.code, stderr))
     {
         // Before the retry, as without it: the next builds, and the other
         // units of this one, give the unit to LLVM without trying Forge.
-        let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
+        if restored.is_none() {
+            let _ = marker_store(ctx).write_file(marker, format!("{}: {reason}\n", inv.crate_name).as_bytes());
+        }
         let all_told = Held { from: stderr.len(), passed: Vec::new() };
         let held_back = held.unwrap_or(&all_told);
         match retry_with_llvm(inv, rerun, stderr, held_back) {
@@ -7558,7 +7596,10 @@ fn after_failure(
     if !shown {
         release_held(stderr, held);
     }
-    note_failure(ctx, inv, marker, exit, stderr, started);
+    match restored {
+        Some(reason) => session_log(ctx, RESTORED_CRASH, inv, 0, 0, reason),
+        None => note_failure(ctx, inv, marker, exit, stderr, started),
+    }
     false
 }
 
@@ -8144,37 +8185,33 @@ fn stage_pending_incremental(store: &Store, incr_dir: &Path, stem: &str, k1: &st
 /// On a warm incremental edit, consume `.forge-pending/<stem>.ptr` right before
 /// invoking `rustc` and materialize the cached session from `v2/incr/`.
 /// Never clobbers an existing local finalized session and degrades gracefully
-/// if any optional incremental pack or blob is missing or damaged.
-fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> bool {
-    let Some(ptr_path) = pending_ptr_path(incr_dir, stem) else {
-        return false;
-    };
+/// if any optional incremental pack or blob is missing or damaged. Returns
+/// the crate's directory if it now holds the cached session.
+fn materialize_pending_incremental(store: &Store, incr_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let ptr_path = pending_ptr_path(incr_dir, stem)?;
     let mut text = String::new();
     let read_ok = store::open_regular(&ptr_path)
         .and_then(|f| f.take(4096).read_to_string(&mut text))
         .is_ok();
     if !read_ok {
-        return false;
+        return None;
     }
     let _ = fs::remove_file(&ptr_path);
     let _ = fs::remove_dir(incr_dir.join(PENDING_INCR_DIR));
-    let Some(ptr) = parse_pending_incremental_ptr(&text) else {
-        return false;
-    };
-    if store::has_finalized_incremental_session(&incr_dir.join(&ptr.crate_dir)) {
-        return false;
+    let ptr = parse_pending_incremental_ptr(&text)?;
+    let crate_dir = incr_dir.join(&ptr.crate_dir);
+    if store::has_finalized_incremental_session(&crate_dir) {
+        return None;
     }
-    let Some(session) = store.read_incremental(&ptr.k1, &ptr.k2) else {
-        return false;
-    };
+    let session = store.read_incremental(&ptr.k1, &ptr.k2)?;
     if session.crate_dir != ptr.crate_dir {
-        return false;
+        return None;
     }
     let restored = store.restore_incremental_session(&session, incr_dir).unwrap_or(false);
     if restored {
         store.touch(&store.incr_path(&ptr.k1, &ptr.k2));
     }
-    restored
+    restored.then_some(crate_dir)
 }
 
 /// The name of the incremental directories Forge gives rustc in cargo's
@@ -9079,11 +9116,15 @@ impl Unit<'_> {
                 pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
             }
         };
+        // What to drop if rustc crashes on the session the store restored
+        // for it ([`forget_restored`]).
+        let mut restored = None;
         if self.incr.materialize_pending
             && let Some(real_dir) = self.incr.cargo_dir
         {
             let restoring = Instant::now();
-            if materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem()) {
+            restored = materialize_pending_incremental(self.store, real_dir, &self.inv.output_stem());
+            if restored.is_some() {
                 session_log(self.ctx, PACK_EVENT, self.inv, 0, restoring.elapsed().as_millis() as u64, PACK_RESTORED);
             }
         }
@@ -9096,15 +9137,13 @@ impl Unit<'_> {
             None
         };
         #[cfg(unix)]
-        let mut snapshot_used = None;
-        #[cfg(unix)]
         if why_not.is_none()
             && self.incr.store_session
             && let Some(fresh) = &fresh_incr
         {
             let restoring = Instant::now();
-            snapshot_used = snapshot::restore(self, fresh);
-            if snapshot_used.is_some() {
+            restored = snapshot::restore(self, fresh);
+            if restored.is_some() {
                 session_log(
                     self.ctx,
                     PACK_EVENT,
@@ -9141,9 +9180,12 @@ impl Unit<'_> {
             &before_line,
             &after_line,
         );
-        #[cfg(unix)]
-        if let (Some(reference), Ok((exit, ..))) = (&snapshot_used, &run) {
-            snapshot::forget_after_crash(reference, *exit);
+        let mut crashed_on_restored = None;
+        if let (Some(path), Ok((exit, stderr, _))) = (&restored, &run) {
+            crashed_on_restored = restored_crash(*exit, stderr);
+            if crashed_on_restored.is_some() {
+                forget_restored(path);
+            }
         }
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
@@ -9160,6 +9202,8 @@ impl Unit<'_> {
             if let Some(fresh) = &fresh_incr {
                 let _ = fresh.reset();
             }
+            // This one starts from nothing: how it fails counts.
+            crashed_on_restored = None;
             run = run_rustc(
                 compiler,
                 args,
@@ -9241,7 +9285,7 @@ impl Unit<'_> {
             }
             if !linker_handled {
                 let retry = self.inline_retry.then_some(&rerun);
-                if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry) {
+                if !after_failure(self.ctx, self.inv, self.llvm_only_marker, exit, &stderr_all, forward.held.as_ref(), started, retry, crashed_on_restored.as_deref()) {
                     return (UnitResult { code: exit.code.unwrap_or(1), backend: initial_backend }, store::InflightOutcome::Failed);
                 }
                 retried = true;
@@ -9273,7 +9317,11 @@ impl Unit<'_> {
         }
         if retried {
             record_rlib_graph_for_unit(self.ctx, self.inv);
-            session_log(self.ctx, "miss", self.inv, 0, ms, "compiled with LLVM: the Forge backend failed");
+            session_log(self.ctx, "miss", self.inv, 0, ms, if crashed_on_restored.is_some() {
+                "compiled with LLVM: rustc crashed on a restored session"
+            } else {
+                "compiled with LLVM: the Forge backend failed"
+            });
             return (UnitResult { code: 0, backend: UnitBackend::Llvm }, store::InflightOutcome::Unshareable);
         }
         if linker_retried {
@@ -11344,7 +11392,7 @@ fn run_unit(
                     }
                 }
                 let retry = inline_retry.then_some(&rerun);
-                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry) {
+                if after_failure(ctx, inv, marker, exit, &stderr, forward.held.as_ref(), started, retry, None) {
                     record_rlib_graph_for_unit(ctx, inv);
                     UnitResult { code: 0, backend: UnitBackend::Llvm }
                 } else {
@@ -13136,6 +13184,46 @@ mod tests {
         let mac = c.f.cmdline().replace("-C panic=abort ", "").replace("--crate-type lib", "--crate-type proc-macro");
         let mac = parse_invocation(&mac).unwrap();
         assert!(mac.host_code(&host) && retries_inline(&c.f.ctx, &mac, true) && !retries_inline(&host, &mac, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_on_a_restored_session_is_held_against_nobody() {
+        const ICE: &[u8] = b"thread 'rustc' (7) panicked at compiler/a.rs:1:2:\nMemDecoder exhausted\nerror: the compiler unexpectedly panicked. this is a bug.\n";
+        let ice = Exit { code: Some(101), signal: None };
+        let reason = restored_crash(ice, ICE).unwrap();
+        assert_eq!(reason, format!("{RESTORED_REASON}panicked at compiler/a.rs:1:2: MemDecoder exhausted"));
+        assert_eq!(restored_crash(Exit { code: None, signal: Some(libc::SIGSEGV) }, b"").unwrap(), format!("{RESTORED_REASON}was killed by signal {}", libc::SIGSEGV));
+        // An error, what the backend does not support, somebody's Ctrl-C.
+        let error = Exit { code: Some(1), signal: None };
+        assert_eq!(restored_crash(error, b"error[E0308]: mismatched types\n"), None);
+        assert_eq!(restored_crash(error, UNSUPPORTED.as_bytes()), None);
+        assert_eq!(restored_crash(Exit { code: None, signal: Some(libc::SIGINT) }, b""), None);
+
+        // A crate that loads a proc-macro of Forge's, and crashed before
+        // macro expansion was over. Without an inline retry, too.
+        let mut c = RetryCase::new("restored-crash");
+        c.f.ctx.host_macros = true;
+        let mac = host_cmdline(&c.f, "mac", "proc-macro", &[]);
+        let mac = parse_invocation(&mac).unwrap();
+        host_unit(&c.f, &mac);
+        let user = format!(
+            "{} --extern mac={}/release/build/mac/out/libmac-1.{}",
+            c.f.cmdline().replace("--crate-name foo", "--crate-name user"),
+            c.f.paths.target_dir,
+            std::env::consts::DLL_EXTENSION
+        );
+        let user = parse_invocation(&user).unwrap();
+        assert_eq!(host_macros_in_reach(&user).len(), 1);
+        let marker = llvm_only_marker(&c.f.ctx, &user);
+        let fails = |restored: Option<&str>| after_failure(&c.f.ctx, &user, Some(&marker), ice, ICE, None, SystemTime::now(), None, restored);
+        assert!(!fails(Some(&reason)));
+        assert_eq!(c.log(), format!("{RESTORED_CRASH}\tuser\t0\t0\t{reason}\n"));
+        assert!(!marker.exists() && !llvm_only_marker(&c.f.ctx, &mac).exists());
+        assert!(!host_state(&c.f.ctx, &user, "pending").exists());
+        // The same crash on nothing restored: the proc-macro is a suspect.
+        assert!(!fails(None));
+        assert!(llvm_only_marker(&c.f.ctx, &mac).exists());
     }
 
     #[cfg(unix)]
@@ -20531,7 +20619,7 @@ mod tests {
         assert!(ptr_path.is_file(), "expected lazy pending pointer at {}", ptr_path.display());
 
         // 2. Warm edit consumes pointer and materializes the finalized session + sibling .lock.
-        assert!(materialize_pending_incremental(&store, &incr_dir, &inv.output_stem()));
+        assert_eq!(materialize_pending_incremental(&store, &incr_dir, &inv.output_stem()), Some(incr_dir.join("foo-1abc")));
         assert!(!ptr_path.exists(), "pointer must be consumed on warm edit");
         assert!(store::has_finalized_incremental_session(&incr_dir.join("foo-1abc")));
         assert!(incr_dir.join("foo-1abc/s-1000-2000.lock").is_file());
@@ -20558,7 +20646,7 @@ mod tests {
         };
         assert!(unit2.restore(&k1, &bad_manifest_path, &m).unwrap());
         assert_eq!(fs::read(&rlib).unwrap(), b"good-rlib");
-        assert!(!materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()));
+        assert_eq!(materialize_pending_incremental(&store, &incr_dir2, &inv.output_stem()), None);
         assert!(!store::has_finalized_incremental_session(&incr_dir2.join("foo-missing")));
 
         // 4. V2 solid-zstd pack lazy restore touches v2/incr/ mtime on BOTH HIT and Edit 1.
@@ -20595,7 +20683,7 @@ mod tests {
 
         // Backdate again before Edit 1 materialization and verify materialize refreshes mtime too.
         fs::File::options().write(true).open(&v2_incr_record).unwrap().set_modified(old_time).unwrap();
-        assert!(materialize_pending_incremental(&store, &incr_dir3, &inv.output_stem()));
+        assert_eq!(materialize_pending_incremental(&store, &incr_dir3, &inv.output_stem()), Some(incr_dir3.join("foo-v2")));
         let edit_mtime = fs::metadata(&v2_incr_record).unwrap().modified().unwrap();
         assert!(edit_mtime > old_time, "Edit 1 materialization must refresh v2/incr/ LRU mtime");
         assert_eq!(

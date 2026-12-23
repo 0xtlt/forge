@@ -1228,11 +1228,30 @@ artifact differs from the one they were stored with.
 `.forge-seeded` stays until a build succeeds, so a build that stops on an
 error in a crate restores the snapshot again once it is fixed. The checks
 above do not prove that rustc can use a session that was bad when it was
-stored. If rustc crashes after a restore (exit code 101, or the signal of a
-crash), Forge shows the crash and removes this checkout's reference: the
-next build compiles that crate cold. With the Forge backend and LLVM
-fallback allowed, such a crash still counts as the backend's, and LLVM
-compiles the crate.
+stored. If rustc crashes after a restore (exit code 101, the signal of a
+crash, or an internal compiler error), Forge drops what it restored for this
+checkout: the reference, or the crate's directory in `incremental` when the
+session came lazily after a hit (below). The next compile of the crate starts
+without it.
+
+Such a crash is not evidence against the backend or a proc-macro, so it
+writes no LLVM-only marker. With LLVM fallback allowed, LLVM compiles the
+crate in that build, and the warning says so. The crate's next compile uses
+Forge again. If the backend was at fault it fails then, with no session to
+suspect, and the marker is written. With `--llvm` or `--no-llvm-fallback`
+the build fails on the crash, as does one of host code that Forge compiles,
+which has no fallback within the build. An unsupported construct is not a
+crash: it is remembered at once. Only the compile that restored the session
+is judged this way. A crash in a later one, on a session rustc wrote itself
+from the restored one, counts as the backend's.
+
+The store keeps the pack, and the source checkout its reference. Each new
+worktree seeded from there can meet the same bad session once. A note in the
+store would stop that, but the crash alone does not say whether the session,
+the edited source or the backend caused it, and a wrong note would take a
+good snapshot from every worktree. Only a later compile without the session
+could tell, and after a fallback that compile is a warm edit, which computes
+no store key to match the session with.
 
 On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
 from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes
