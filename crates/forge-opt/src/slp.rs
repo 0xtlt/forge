@@ -4801,12 +4801,133 @@ block6:
         verify_module(&high_pressure).unwrap();
         for changed in [
             src.replace("fadd p0, p1", "fadd p1, p0"),
+            // Crossed pairs round differently.
+            src.replace("fadd p0, p1", "fadd p0, p2").replace("fadd p2, p3", "fadd p1, p3"),
             src.replace("return sum", "extra = fadd sum, p1\n  return extra"),
             src.replace("return sum", "extra = fadd sum, s01\n  return extra"),
         ] {
             let m = pack(&changed, true);
             let f = m.bodies.iter().flatten().next().unwrap();
             assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
+        }
+    }
+
+    #[test]
+    fn strict_dots_across_the_scalar_tail_keep_every_value() {
+        // Three fused dots of 0 to 13 elements, two trips of an outer loop
+        // that starts lane 0 of each at the sum before. `direct`: the outer
+        // latch enters the inner header itself.
+        let source = |direct: bool| {
+            let join = |n: usize, item: &dyn Fn(usize) -> String| (0..n).map(item).collect::<Vec<_>>().join(", ");
+            let mut s = String::from(r#"func @dot3(i64, i64, i64, i64) -> f64, f64, f64 export target_features "avx2" {
+block0(a: i64, b: i64, c: i64, n: i64):
+  off = iconst.i64 0
+  z = fconst.f64 0x8000000000000000
+  mask = iconst.i64 -32
+  m = band n, mask
+  jump block1(off, z, z, z)
+block1(first: i64, u0: f64, u1: f64, u2: f64):
+  jump block2(off, first, u0, z, z, z, u1, z, z, z, u2, z, z, z)
+"#);
+            s += &format!("block2(i: i64, row: i64, {}):\n", join(12, &|k| format!("p{k}: f64")));
+            s += "  keep = icmp ult i, m\n  brif keep, block3, block4\nblock3:\n  a0 = iadd a, i\n  b0 = iadd b, i\n  c0 = iadd c, i\n";
+            for l in 0..4 {
+                for (x, base) in [("x", "a0"), ("y", "b0"), ("w", "c0")] {
+                    s += &format!("  {x}{l} = load.f64 notrap {base}+{}\n", 8 * l);
+                }
+            }
+            for k in 0..12 {
+                let (x, y) = [("x", "y"), ("x", "w"), ("y", "w")][k / 4];
+                s += &format!("  m{k} = fmul {x}{l}, {y}{l}\n  s{k} = fadd p{k}, m{k}\n", l = k % 4);
+            }
+            s += &format!("  step = iconst.i64 32\n  j = iadd i, step\n  jump block2(j, row, {})\n", join(12, &|k| format!("s{k}")));
+            s += r#"block4:
+  jump block5(m, z, z, z)
+block5(t: i64, q0: f64, q1: f64, q2: f64):
+  more = icmp ult t, n
+  brif more, block6, block7
+block6:
+  at = iadd a, t
+  bt = iadd b, t
+  ct = iadd c, t
+  xt = load.f64 notrap at
+  yt = load.f64 notrap bt
+  wt = load.f64 notrap ct
+  h0 = fmul xt, yt
+  h1 = fmul xt, wt
+  h2 = fmul yt, wt
+  o0 = fadd q0, h0
+  o1 = fadd q1, h1
+  o2 = fadd q2, h2
+  eight = iconst.i64 8
+  tn = iadd t, eight
+  jump block5(tn, o0, o1, o2)
+block7:
+"#;
+            for g in 0..3 {
+                let k = 4 * g;
+                s += &format!("  lo{g} = fadd p{k}, p{}\n  hi{g} = fadd p{}, p{}\n", k + 1, k + 2, k + 3);
+                s += &format!("  d{g} = fadd lo{g}, hi{g}\n  r{g} = fadd d{g}, q{g}\n");
+            }
+            let latch = if direct { "block2(off, next, r0, z, z, z, r1, z, z, z, r2, z, z, z)" } else { "block1(next, r0, r1, r2)" };
+            s += "  one = iconst.i64 1\n  next = iadd row, one\n  two = iconst.i64 2\n  again = icmp ult next, two\n";
+            s + &format!("  brif again, {latch}, block8\nblock8:\n  return r0, r1, r2\n}}\n")
+        };
+        // Rounding tells every other order of the lanes apart.
+        const INPUT: [f64; 7] = [0.1, -0.7, 1.3, 1e3 / 7.0, -1.9, 0.3, 11.7];
+        let mut cases: Vec<[Vec<f64>; 3]> = Vec::new();
+        for len in 0..=13 {
+            let finite = [0, 3, 5].map(|s| (0..len).map(|k| INPUT[(k + s) % 7]).collect::<Vec<_>>());
+            for pos in 0..len {
+                for (arg, x) in [(0, f64::NAN), (1, f64::INFINITY)] {
+                    let mut case = finite.clone();
+                    case[arg][pos] = x;
+                    cases.push(case);
+                }
+            }
+            cases.push(finite);
+            cases.push([-0.0, 1.0, 1.0].map(|x| vec![x; len]));
+        }
+        let run = |m: &forge_ir::Module, case: &[Vec<f64>; 3]| {
+            let mut it = forge_interp::Interpreter::new(m);
+            let mut args = Vec::new();
+            for xs in case {
+                // Allocations of the exact size: a load past the end traps.
+                let p = it.mem.malloc(8 * xs.len() as u64).unwrap();
+                for (k, x) in xs.iter().enumerate() {
+                    it.mem.write_uint(p + 8 * k as u64, 8, x.to_bits().into()).unwrap();
+                }
+                args.push(Val::ptr(p));
+            }
+            args.push(Val::u64(8 * case[0].len() as u64));
+            let sums = it.call("dot3", &args).unwrap();
+            // Not the payload of a NaN, which Rust leaves open.
+            sums.iter().map(|v| Some(v.as_u64()).filter(|&x| !f64::from_bits(x).is_nan())).collect::<Vec<_>>()
+        };
+        for direct in [false, true] {
+            let orig = parse_module(&source(direct)).unwrap();
+            verify_module(&orig).unwrap();
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let mut m = orig.clone();
+                m.decls.x86_64 = true;
+                let decls = m.decls.clone();
+                let cx = crate::PassCtx { decls: &decls, level, attrs: None };
+                let f = m.bodies.iter_mut().flatten().next().unwrap();
+                assert!(crate::run_pass("slp", f, &cx), "{f}");
+                crate::run_pass("dce", f, &cx);
+                // Three packed accumulators replace the twelve scalar ones.
+                let head: Vec<_> = f.block_params(Block::new(2)).iter().map(|&p| f.value_type(p)).collect();
+                assert_eq!(head, [Type::I64, Type::I64, Type::V256, Type::V256, Type::V256], "{f}");
+                // Only O3 keeps them packed up to the sums after the tail.
+                let halves: Vec<_> =
+                    f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::VHalf { .. })).map(|(b, _)| b).collect();
+                assert_eq!(!halves.is_empty(), level == crate::OptLevel::O3, "{f}");
+                assert!(halves.iter().all(|&b| b == Block::new(7)), "{f}");
+                verify_module(&m).unwrap();
+                for case in &cases {
+                    assert_eq!(run(&orig, case), run(&m, case), "{level:?}, direct {direct}, {case:?}");
+                }
+            }
         }
     }
 
