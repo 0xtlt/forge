@@ -1877,10 +1877,33 @@ impl<'a> Lower<'a> {
         self.new_vreg(RegClass::Vector)
     }
 
+    /// Converts scalar `f16` in `rn` to `f32` in `rd`.
+    /// Uses hardware F16C `vcvtph2ps xmm, xmm` when `+f16c` is enabled (no
+    /// GPR clobbers), otherwise falls back to the software `F16Cvt` routine.
+    pub(super) fn emit_f16_to_f32(&mut self, rd: Reg, rn: Reg) {
+        if self.c.f16c {
+            self.emit(MInst::VUn { op: sse::VCVTPH2PS, rd, rn });
+        } else {
+            self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn });
+        }
+    }
+
     pub(super) fn promote_f16(&mut self, rn: Reg) -> Reg {
         let rd = self.new_float();
-        self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn });
+        self.emit_f16_to_f32(rd, rn);
         rd
+    }
+
+    /// Converts scalar `f32` in `rn` to `f16` in `rd` (round-to-nearest-even).
+    /// Uses hardware F16C `vcvtps2ph xmm, xmm, 0` when `+f16c` is enabled
+    /// (immediate `0x00` guarantees round-to-nearest-even regardless of MXCSR,
+    /// with no GPR clobbers), otherwise falls back to software `F16Cvt`.
+    pub(super) fn emit_f32_to_f16(&mut self, rd: Reg, rn: Reg) {
+        if self.c.f16c {
+            self.emit(MInst::Vcvtps2ph { wide: false, rd, rn, imm: 0 });
+        } else {
+            self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn });
+        }
     }
 
     /// A scratch stack slot of the lowering; returns its slot number.

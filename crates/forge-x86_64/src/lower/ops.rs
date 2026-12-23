@@ -1482,7 +1482,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::U64ToF { fsz: fs, rd: dst, rn });
                 }
                 if half {
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
+                    self.emit_f32_to_f16(rd, dst);
                 }
             }
             _ => {
@@ -1627,7 +1627,7 @@ impl<'a> Lower<'a> {
                     let src = self.promote_f16(rn);
                     let t = self.new_float();
                     self.emit(MInst::VUn { op: sse::SQRTSS, rd: t, rn: src });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let o = if ty == Type::F32 { sse::SQRTSS } else { sse::SQRTSD };
                     self.emit(MInst::VUn { op: o, rd, rn });
@@ -1644,7 +1644,7 @@ impl<'a> Lower<'a> {
                     let src = self.promote_f16(rn);
                     let t = self.new_float();
                     self.emit(MInst::VUnImm { op: sse::ROUNDSS, rd: t, rn: src, imm });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let o = if ty == Type::F32 { sse::ROUNDSS } else { sse::ROUNDSD };
                     self.emit(MInst::VUnImm { op: o, rd, rn, imm });
@@ -1655,7 +1655,7 @@ impl<'a> Lower<'a> {
                     let src = self.promote_f16(rn);
                     let t = self.new_float();
                     self.emit(MInst::FRoundAway { sz: FSz::S, rd: t, rn: src });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     self.emit(MInst::FRoundAway { sz: fsz(ty), rd, rn });
                 }
@@ -1684,7 +1684,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::IntToF { isz: if fb == 32 { Sz::Q } else { Sz::L }, fsz: fs, rd: dst, rn: t });
                 }
                 if half {
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
+                    self.emit_f32_to_f16(rd, dst);
                 }
             }
             UnaryOp::FToSSat | UnaryOp::FToUSat => {
@@ -1713,7 +1713,7 @@ impl<'a> Lower<'a> {
                 }
             }
             UnaryOp::FPromote => match (aty, ty) {
-                (Type::F16, Type::F32) => self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn }),
+                (Type::F16, Type::F32) => self.emit_f16_to_f32(rd, rn),
                 (Type::F16, Type::F64) => {
                     let s = self.promote_f16(rn);
                     self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn: s });
@@ -1721,7 +1721,7 @@ impl<'a> Lower<'a> {
                 _ => self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn }),
             },
             UnaryOp::FDemote => match (aty, ty) {
-                (Type::F32, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn }),
+                (Type::F32, Type::F16) => self.emit_f32_to_f16(rd, rn),
                 (Type::F64, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::DToH, rd, rn }),
                 _ => self.emit(MInst::VUn { op: sse::CVTSD2SS, rd, rn }),
             },
@@ -2146,7 +2146,7 @@ impl<'a> Lower<'a> {
                         _ => sse::DIVSS,
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd: t, rn: pa, rm: pb });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let s = ty == Type::F32;
                     let o = match op {
@@ -2213,7 +2213,7 @@ impl<'a> Lower<'a> {
                         let t = self.new_float();
                         let o = if max { sse::MAXSS } else { sse::MINSS };
                         self.emit(MInst::VAlu { op: o, comm, rd: t, rn: la, rm: lb });
-                        self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                        self.emit_f32_to_f16(rd, t);
                     } else {
                         let o = match (ty == Type::F32, max) {
                             (true, false) => sse::MINSS,
@@ -2780,7 +2780,7 @@ impl<'a> Lower<'a> {
                         _ => sse::DIVSS,
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd: t, rn: a, rm: b });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let s = ty == Type::F32;
                     let o = match op {
@@ -2798,7 +2798,7 @@ impl<'a> Lower<'a> {
                     let b = self.promote_f16(rm);
                     let t = self.new_float();
                     self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, any_zero: self.decls.unordered_float_zeros, sz: FSz::S, rd: t, rn: a, rm: b });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, any_zero: self.decls.unordered_float_zeros, sz: fsz(ty), rd, rn, rm });
                 }
@@ -6441,6 +6441,155 @@ block0(x: {ty}):
                 assert_eq!(found, [(width == 256, round)], "{i:?}");
             }
         }
+    }
+
+    #[test]
+    fn scalar_f16_conversions_use_hardware_f16c_without_gpr_clobbers() {
+        let lower_with = |ir: &str, f16c: bool, avx2_fma: bool| {
+            let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let (_, f) = module.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx {
+                avx: f16c || avx2_fma,
+                avx2: avx2_fma,
+                fma: avx2_fma,
+                f16c,
+                ..Default::default()
+            };
+            Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            (c.insts, c.call_infos)
+        };
+
+        let cases = [
+            (
+                "promote_f32",
+                "func @f(f16) -> f32 export {\nblock0(x: f16):\n  r = fpromote.f32 x\n  return r\n}",
+                1usize,
+                0usize,
+            ),
+            (
+                "promote_f64",
+                "func @f(f16) -> f64 export {\nblock0(x: f16):\n  r = fpromote.f64 x\n  return r\n}",
+                1,
+                0,
+            ),
+            (
+                "demote_f32",
+                "func @f(f32) -> f16 export {\nblock0(x: f32):\n  r = fdemote.f16 x\n  return r\n}",
+                0,
+                1,
+            ),
+            (
+                "fadd_f16",
+                "func @f(f16, f16) -> f16 export {\nblock0(a: f16, b: f16):\n  r = fadd a, b\n  return r\n}",
+                2,
+                1,
+            ),
+            (
+                "fmul_f16",
+                "func @f(f16, f16) -> f16 export {\nblock0(a: f16, b: f16):\n  r = fmul a, b\n  return r\n}",
+                2,
+                1,
+            ),
+            (
+                "sqrt_f16",
+                "func @f(f16) -> f16 export {\nblock0(x: f16):\n  r = sqrt.f16 x\n  return r\n}",
+                1,
+                1,
+            ),
+            (
+                "floor_f16",
+                "func @f(f16) -> f16 export {\nblock0(x: f16):\n  r = floor.f16 x\n  return r\n}",
+                1,
+                1,
+            ),
+            (
+                "round_f16",
+                "func @f(f16) -> f16 export {\nblock0(x: f16):\n  r = round.f16 x\n  return r\n}",
+                1,
+                1,
+            ),
+            (
+                "fmin_f16",
+                "func @f(f16, f16) -> f16 export {\nblock0(a: f16, b: f16):\n  r = fmin a, b\n  return r\n}",
+                2,
+                1,
+            ),
+            (
+                "fcmp_f16",
+                "func @f(f16, f16) -> i8 export {\nblock0(a: f16, b: f16):\n  r = fcmp lt a, b\n  return r\n}",
+                2,
+                0,
+            ),
+            (
+                "stof_f16",
+                "func @f(i32) -> f16 export {\nblock0(x: i32):\n  r = stof.f16 x\n  return r\n}",
+                0,
+                1,
+            ),
+            (
+                "ftos_sat_f16",
+                "func @f(f16) -> i32 export {\nblock0(x: f16):\n  r = ftos_sat.i32 x\n  return r\n}",
+                1,
+                0,
+            ),
+        ];
+
+        for (name, ir, want_up, want_down) in cases {
+            let (hw, hw_infos) = lower_with(ir, true, false);
+            assert_eq!(
+                hw.iter().filter(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. })).count(),
+                want_up,
+                "{name} (+f16c): expected {want_up} vcvtph2ps: {hw:?}"
+            );
+            assert_eq!(
+                hw.iter().filter(|i| matches!(i, MInst::Vcvtps2ph { wide: false, imm: 0, .. })).count(),
+                want_down,
+                "{name} (+f16c): expected {want_down} vcvtps2ph: {hw:?}"
+            );
+            assert!(
+                !hw.iter().any(|i| matches!(i, MInst::F16Cvt { .. })),
+                "{name} (+f16c): must not emit software F16Cvt: {hw:?}"
+            );
+            for mi in &hw {
+                if matches!(mi, MInst::VUn { op: sse::VCVTPH2PS, .. } | MInst::Vcvtps2ph { .. }) {
+                    assert!(mi.clobbers(&hw_infos).is_none(), "{name}: F16C inst must have no clobbers: {mi:?}");
+                    assert!(mi.keeps_flags(), "{name}: F16C inst must preserve flags: {mi:?}");
+                }
+            }
+
+            // Without f16c (both baseline and avx2+fma), keep the software F16Cvt path.
+            for avx2_fma in [false, true] {
+                let (sw, _) = lower_with(ir, false, avx2_fma);
+                assert_eq!(
+                    sw.iter().filter(|i| matches!(i, MInst::F16Cvt { kind: F16CvtKind::HToS, .. })).count(),
+                    want_up,
+                    "{name} (-f16c, avx2_fma={avx2_fma}): expected {want_up} software HToS: {sw:?}"
+                );
+                assert_eq!(
+                    sw.iter().filter(|i| matches!(i, MInst::F16Cvt { kind: F16CvtKind::SToH, .. })).count(),
+                    want_down,
+                    "{name} (-f16c, avx2_fma={avx2_fma}): expected {want_down} software SToH: {sw:?}"
+                );
+                assert!(
+                    !sw.iter().any(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. } | MInst::Vcvtps2ph { .. })),
+                    "{name} (-f16c, avx2_fma={avx2_fma}): must not emit F16C instructions: {sw:?}"
+                );
+            }
+        }
+
+        // f64 -> f16 (DToH) must stay software even with +f16c to avoid double rounding.
+        let d2h_ir = "func @f(f64) -> f16 export {\nblock0(x: f64):\n  r = fdemote.f16 x\n  return r\n}";
+        let (d2h_hw, _) = lower_with(d2h_ir, true, true);
+        assert_eq!(
+            d2h_hw.iter().filter(|i| matches!(i, MInst::F16Cvt { kind: F16CvtKind::DToH, .. })).count(),
+            1,
+            "DToH must stay software under +f16c: {d2h_hw:?}"
+        );
+        assert!(
+            !d2h_hw.iter().any(|i| matches!(i, MInst::Vcvtps2ph { .. })),
+            "DToH must not lower through vcvtps2ph: {d2h_hw:?}"
+        );
     }
 
     #[test]

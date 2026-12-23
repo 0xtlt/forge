@@ -4116,6 +4116,7 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VexAluImm256 { rd, .. }
         | MInst::VexUn256 { rd, .. }
         | MInst::VexUnImm256 { rd, .. }
+        | MInst::VUn { rd, .. }
         | MInst::Vcvtps2ph { rd, .. }
         | MInst::VexShiftImm256 { rd, .. }
         | MInst::VexBlendv256 { rd, .. }
@@ -5174,6 +5175,7 @@ impl Emitter<'_> {
             enc::vex_rr(self.code, map, pp, w, false, opc, reg, vvvv, rm);
             return;
         }
+        assert!(op != sse::VCVTPH2PS, "vcvtph2ps has no legacy SSE encoding (requires AVX/F16C)");
         enc::rr(self.code, op.pfx(), false, op.opc(), reg, rm, 0);
     }
     /// Non-destructive 3-operand VEX.128 reg-reg (`op reg, vvvv, rm`).
@@ -5192,6 +5194,7 @@ impl Emitter<'_> {
             };
             return enc::vex_rm(self.code, map, pp, w, false, opc, reg, vvvv, m);
         }
+        assert!(op != sse::VCVTPH2PS, "vcvtph2ps has no legacy SSE encoding (requires AVX/F16C)");
         enc::rm(self.code, op.pfx(), false, op.opc(), reg, m, false)
     }
     /// Non-destructive 3-operand VEX.128 reg-mem (`op reg, vvvv, [m]`).
