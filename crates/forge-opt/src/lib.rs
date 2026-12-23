@@ -1661,7 +1661,8 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
                 forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
             }
         }
-        // Apple arm64 already turns these bit steps into a single hardware CRC.
+        // Apple arm64 already turns these bit steps into a single hardware CRC;
+        // on Linux AArch64, `crc::run` skips functions with hardware CRC enabled.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
             let t0 = timing.then(Instant::now);
             crc::run(module, level);

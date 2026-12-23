@@ -14969,6 +14969,65 @@ block0(v0: i64):
         assert!(text.contains("call @work"), "{text}");
     }
 
+    #[test]
+    fn aarch64_session_target_features_preserve_intra_crate_inlining() {
+        let src = r#"
+func @dep_baseline(i64) -> i64 local inlinehint {
+block0(x: i64):
+  k = iconst.i64 3
+  r = iadd x, k
+  return r
+}
+
+func @sess_helper(i64) -> i64 local inlinehint target_features "crc,dotprod,fp16,lse" {
+block0(x: i64):
+  k = iconst.i64 5
+  r = imul x, k
+  return r
+}
+
+func @sha3_helper(i64) -> i64 local alwaysinline target_features "crc,dotprod,fp16,lse,sha3" explicit_target_features {
+block0(x: i64):
+  k = iconst.i64 7
+  r = bxor x, k
+  return r
+}
+
+func @sess_caller(i64) -> i64 export target_features "crc,dotprod,fp16,lse" {
+block0(x: i64):
+  a = call @dep_baseline(x)
+  b = call @sess_helper(a)
+  c = call @sha3_helper(b)
+  return c
+}
+
+func @sha3_caller(i64) -> i64 export target_features "crc,dotprod,fp16,lse,sha3" explicit_target_features {
+block0(x: i64):
+  a = call @sess_helper(x)
+  b = call @sha3_helper(a)
+  return b
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut opt,
+                level,
+                None,
+                "aarch64-unknown-linux-gnu",
+                InlinePolicy::Default,
+            );
+            verify_module(&opt).unwrap();
+            assert!(!calls(&opt, "sess_caller", "dep_baseline"), "baseline dep should inline into session caller at {level:?}:\n{opt}");
+            assert!(!calls(&opt, "sess_caller", "sess_helper"), "intra-crate session helper should inline at {level:?}:\n{opt}");
+            assert!(calls(&opt, "sess_caller", "sha3_helper"), "sha3 helper must NOT inline into session-only caller at {level:?}:\n{opt}");
+            assert!(!calls(&opt, "sha3_caller", "sess_helper"), "session helper should inline into sha3 caller at {level:?}:\n{opt}");
+            assert!(!calls(&opt, "sha3_caller", "sha3_helper"), "sha3 helper should inline into sha3 caller at {level:?}:\n{opt}");
+        }
+    }
+
     /// At O3 on native targets, a compact small-stack `#[inline]` helper
     /// called in separate non-rare blocks of a loop gets `REPEAT_MAX + 2`
     /// copies (covering repeated `str::find(char)` / `SplitInternal::next`
