@@ -4,7 +4,7 @@
 
 use crate::store::{self, human};
 use crate::{front, trust::Writers};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{self, ErrorKind};
@@ -506,6 +506,89 @@ struct Session {
     used: SystemTime,
     digest: [u8; 32],
     files: BTreeMap<std::ffi::OsString, Id>,
+    /// Objects with other names, and how many of those.
+    linked: BTreeMap<Id, u64>,
+    /// Those other names, once [`KeptObjects`] has found them all.
+    outputs: BTreeSet<PathBuf>,
+}
+
+/// The objects rustc keeps next to a unit's other outputs, by inode. It does
+/// so where debuggers read the debug info there and not in the linked file:
+/// always on macOS, whose dev profile has `split-debuginfo=unpacked`. The
+/// session's object is a hard link to the kept one.
+#[derive(Default)]
+struct KeptObjects(HashMap<Id, BTreeSet<PathBuf>>);
+
+impl KeptObjects {
+    /// `deps`, `examples` and Cargo's newer `build/<package>/<hash>/out`.
+    fn list(profile: &Path) -> io::Result<Self> {
+        let mut dirs = Vec::new();
+        for name in ["deps", "examples"] {
+            let dir = profile.join(name);
+            if real_dir(&dir)? {
+                dirs.push(dir);
+            }
+        }
+        let build = profile.join("build");
+        if real_dir(&build)? {
+            for package in directories(&build)? {
+                for unit in directories(&package)? {
+                    let out = unit.join("out");
+                    if real_dir(&out)? {
+                        dirs.push(out);
+                    }
+                }
+            }
+        }
+        let mut kept = Self::default();
+        for dir in dirs {
+            for entry in entries(&dir)? {
+                let entry = entry?;
+                if entry.file_name().as_bytes().ends_with(b".rcgu.o")
+                    && let Some(md) = present(&entry.path(), entry.metadata())?
+                    && md.is_file()
+                    && md.nlink() > 1
+                {
+                    kept.0.entry(id(&md)).or_default().insert(entry.path());
+                }
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The other names of a session's objects. An object can have several:
+    /// rustc links a reused one again under a new name. A name that is not
+    /// found can be another session's, or anything else: then the object is
+    /// not this session's to account for.
+    fn names(&self, session: &Session) -> io::Result<BTreeSet<PathBuf>> {
+        let mut names = BTreeSet::new();
+        for (key, &others) in &session.linked {
+            let mut found = 0;
+            for path in self.0.get(key).into_iter().flatten() {
+                if present(path, fs::symlink_metadata(path))?.is_some_and(|md| id(&md) == *key) {
+                    found += 1;
+                    names.insert(path.clone());
+                }
+            }
+            if found != others {
+                return Err(invalid(&format!(
+                    "an object has {others} other links, {found} of them kept Cargo outputs"
+                )));
+            }
+        }
+        Ok(names)
+    }
+}
+
+fn directories(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in entries(path)? {
+        let entry = entry?;
+        if present(&entry.path(), entry.file_type())?.is_some_and(|t| t.is_dir()) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
@@ -548,6 +631,7 @@ fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
     let mut exclusive_blocks = 0u64;
     let mut metadata_links = None;
     let mut files = BTreeMap::new();
+    let mut linked = BTreeMap::new();
     let mut entries = fs::read_dir(source)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -557,15 +641,17 @@ fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
         if metadata {
             metadata_links = Some(child.nlink());
         }
-        if !child.is_file()
-            || !owned(&child)
-            || child.dev() != md.dev()
-            || !(child.nlink() == 1 || metadata && child.nlink() == 2)
-        {
+        if !child.is_file() || !owned(&child) || child.dev() != md.dev() {
             return Err(invalid("unexpected session entry"));
         }
         if child.nlink() == 1 {
             exclusive_blocks = exclusive_blocks.saturating_add(child.blocks());
+        } else if Path::new(&name).extension() == Some(OsStr::new("o")) {
+            // The caller has to find every other name. The change time below
+            // voids the receipt when a name comes or goes.
+            linked.insert(id(&child), child.nlink() - 1);
+        } else if !(metadata && child.nlink() == 2) {
+            return Err(invalid("a session file has unexpected hard links"));
         }
         hash.update(name.as_bytes());
         hash.update(&[0]);
@@ -603,6 +689,8 @@ fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
         used,
         digest: *hash.finalize().as_bytes(),
         files,
+        linked,
+        outputs: BTreeSet::new(),
     })
 }
 
@@ -844,10 +932,13 @@ fn unlink(parent: &File, name: &OsStr, flags: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// `kept` lists the profile's kept objects, once for all of its sessions and
+/// only when one of them needs it. A planned session brings its own list.
 fn session(
     path: &Path,
     expected: Option<&Session>,
     locks: &[(PathBuf, File)],
+    kept: &mut Option<KeptObjects>,
 ) -> io::Result<Session> {
     let name = lock_name(path).ok_or_else(|| invalid("not finalized"))?;
     let crate_dir = path.parent().ok_or_else(|| invalid("no crate"))?;
@@ -860,9 +951,19 @@ fn session(
     let leaf = path.file_name().unwrap();
     let dir = open_at(&parent, leaf, libc::O_DIRECTORY)?;
     let digest = read_receipt(&dir).ok_or_else(|| invalid("missing receipt"))?;
-    let snapshot = inspect(path, path, &dir)?;
+    let mut snapshot = inspect(path, path, &dir)?;
     if digest != snapshot.digest || snapshot.used > SystemTime::now() {
-        return Err(invalid("unverified session"));
+        return Err(invalid("changed since its receipt"));
+    }
+    if !snapshot.linked.is_empty() {
+        if kept.is_none() {
+            let profile = path
+                .ancestors()
+                .nth(3)
+                .ok_or_else(|| invalid("invalid profile"))?;
+            *kept = Some(KeptObjects::list(profile)?);
+        }
+        snapshot.outputs = kept.as_ref().unwrap().names(&snapshot)?;
     }
     if let Some(expected) = expected {
         if locks.is_empty()
@@ -897,6 +998,18 @@ struct Workspace {
     root: PathBuf,
     usage: Usage,
     sessions: Vec<Session>,
+    /// Why sessions are protected: how many, and one of them.
+    protected: BTreeMap<String, (u64, PathBuf)>,
+}
+
+impl Workspace {
+    fn protect(&mut self, path: &Path, reason: String) {
+        let (count, _) = self
+            .protected
+            .entry(reason)
+            .or_insert_with(|| (0, path.into()));
+        *count += 1;
+    }
 }
 
 fn scan(root: &Path, seen: &mut Seen) -> io::Result<Workspace> {
@@ -904,6 +1017,7 @@ fn scan(root: &Path, seen: &mut Seen) -> io::Result<Workspace> {
         root: root.into(),
         usage: Usage::default(),
         sessions: Vec::new(),
+        protected: BTreeMap::new(),
     };
     for profile in profiles(&root.join("target"))? {
         let incr = profile.join("incremental");
@@ -919,6 +1033,7 @@ fn scan(root: &Path, seen: &mut Seen) -> io::Result<Workspace> {
                 continue;
             }
         };
+        let mut kept = None;
         for entry in entries(&incr)? {
             let entry = entry?;
             if !present(&entry.path(), entry.file_type())?.is_some_and(|t| t.is_dir())
@@ -928,10 +1043,12 @@ fn scan(root: &Path, seen: &mut Seen) -> io::Result<Workspace> {
             }
             for child in entries(&entry.path())? {
                 let child = child?;
-                if present(&child.path(), child.file_type())?.is_some_and(|t| t.is_dir())
-                    && let Ok(s) = session(&child.path(), None, &held)
-                {
-                    ws.sessions.push(s);
+                let path = child.path();
+                if present(&path, child.file_type())?.is_some_and(|t| t.is_dir()) {
+                    match session(&path, None, &held, &mut kept) {
+                        Ok(s) => ws.sessions.push(s),
+                        Err(e) => ws.protect(&path, e.to_string()),
+                    }
                 }
             }
         }
@@ -948,11 +1065,16 @@ fn scan_all(roots: BTreeSet<PathBuf>, seen: &mut Seen) -> io::Result<Vec<Workspa
     // If both links are in scope, removing one cannot save the logical bytes.
     // Wait until every root has been measured before trusting either session.
     for ws in &mut workspaces {
-        ws.sessions.retain(|s| {
-            !s.files
-                .get(OsStr::new("metadata.rmeta"))
-                .is_some_and(|id| seen.repeated.contains(id))
-        });
+        let (shared, sessions): (Vec<_>, _) =
+            std::mem::take(&mut ws.sessions).into_iter().partition(|s| {
+                s.files
+                    .get(OsStr::new("metadata.rmeta"))
+                    .is_some_and(|id| seen.repeated.contains(id))
+            });
+        ws.sessions = sessions;
+        for s in shared {
+            ws.protect(&s.path, "its metadata is also counted elsewhere".into());
+        }
     }
     Ok(workspaces)
 }
@@ -1004,7 +1126,15 @@ fn reclaim(root: &Path, expected: &Session) -> io::Result<()> {
         return Err(invalid("external target"));
     }
     let locks = cargo_locks(root, profile)?;
-    session(&expected.path, Some(expected), &locks).map(|_| ())
+    // Look only where the scan found the kept objects. A name that appeared
+    // since then is missing from the count, and protects the session.
+    let mut kept = KeptObjects::default();
+    for path in &expected.outputs {
+        if let Some(md) = present(path, fs::symlink_metadata(path))? {
+            kept.0.entry(id(&md)).or_default().insert(path.clone());
+        }
+    }
+    session(&expected.path, Some(expected), &locks, &mut Some(kept)).map(|_| ())
 }
 
 /// One doctor at a time per workspace. Two would find each other's short
@@ -1077,6 +1207,12 @@ fn doctor(opts: Options) -> io::Result<()> {
             human(eligible),
             human(ws.usage.logical.saturating_sub(eligible))
         );
+        for (reason, (count, path)) in &ws.protected {
+            println!(
+                "  protected, {reason}: {count}, for example {}",
+                path.display()
+            );
+        }
     }
     enforce(&workspaces, &opts, stores)
 }
@@ -1164,6 +1300,14 @@ mod tests {
         (temp, root, path)
     }
 
+    fn check(
+        path: &Path,
+        expected: Option<&Session>,
+        locks: &[(PathBuf, File)],
+    ) -> io::Result<Session> {
+        session(path, expected, locks, &mut None)
+    }
+
     fn publish(root: &Path, path: &Path) {
         let tmp = path.with_file_name(".forge-incr-tmp-test");
         fs::rename(path, &tmp).unwrap();
@@ -1181,10 +1325,10 @@ mod tests {
         fs::hard_link(&metadata, &output).unwrap();
         publish(&root, &path);
         let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
-        let plan = session(&path, None, &locks).unwrap();
+        let plan = check(&path, None, &locks).unwrap();
         assert_eq!(plan.bytes, 8192 + 128);
         assert_eq!(plan.exclusive_blocks, data.metadata().unwrap().blocks());
-        session(&path, Some(&plan), &locks).unwrap();
+        check(&path, Some(&plan), &locks).unwrap();
         assert!(!path.exists());
         assert_eq!(fs::read(output).unwrap(), [1; 8192]);
     }
@@ -1198,16 +1342,16 @@ mod tests {
         fs::hard_link(&metadata, &output).unwrap();
         publish(&root, &path);
         let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
-        let plan = session(&path, None, &locks).unwrap();
+        let plan = check(&path, None, &locks).unwrap();
         fs::remove_file(&output).unwrap();
         fs::write(&output, "replacement").unwrap();
-        assert!(session(&path, Some(&plan), &locks).is_err());
-        let next = session(&path, None, &locks).unwrap();
+        assert!(check(&path, Some(&plan), &locks).is_err());
+        let next = check(&path, None, &locks).unwrap();
         assert_eq!(
             next.exclusive_blocks,
             plan.exclusive_blocks + metadata.metadata().unwrap().blocks()
         );
-        session(&path, Some(&next), &locks).unwrap();
+        check(&path, Some(&next), &locks).unwrap();
         assert_eq!(fs::read_to_string(output).unwrap(), "replacement");
     }
 
@@ -1252,6 +1396,117 @@ mod tests {
                     .sessions
                     .is_empty()
             );
+        }
+    }
+
+    /// What rustc leaves on macOS, in Cargo's old and new layouts. The third
+    /// name is that of an object that a warm build reused.
+    #[test]
+    fn objects_kept_for_debuggers_survive_their_session() {
+        let (_temp, root, path) = fixture();
+        let profile = root.join("target/debug");
+        let object = path.join("cgu.o");
+        fs::write(&object, [1; 8192]).unwrap();
+        let outputs = [
+            profile.join("deps/demo-123.cgu.abc.rcgu.o"),
+            profile.join("examples/demo-123.cgu.abc.rcgu.o"),
+            profile.join("build/demo/123/out/demo.cgu.def.rcgu.o"),
+        ];
+        for output in &outputs {
+            fs::create_dir_all(output.parent().unwrap()).unwrap();
+            fs::hard_link(&object, output).unwrap();
+        }
+        publish(&root, &path);
+        let ws = scan(&root, &mut Seen::default()).unwrap();
+        assert!(ws.protected.is_empty(), "{:?}", ws.protected);
+        let [plan] = &ws.sessions[..] else { panic!() };
+        assert_eq!(plan.outputs, BTreeSet::from(outputs.clone()));
+        assert_eq!(plan.bytes, 8192 + 128);
+        assert_eq!(
+            plan.exclusive_blocks,
+            path.join("dep-graph.bin").metadata().unwrap().blocks()
+        );
+        reclaim(&root, plan).unwrap();
+        assert!(!path.exists());
+        for output in outputs {
+            assert_eq!(fs::read(output).unwrap(), [1; 8192]);
+        }
+    }
+
+    #[test]
+    fn a_link_that_is_no_kept_object_protects_the_session() {
+        // One name is a kept object in each case, the other is not.
+        for other in [
+            "alias.rcgu.o",
+            "target/debug/demo.cgu.abc.rcgu.o",
+            "target/debug/deps/alias.o",
+            "target/debug/build/demo/out/demo.cgu.abc.rcgu.o",
+            "target/release/deps/demo.cgu.abc.rcgu.o",
+            "target/debug/incremental/demo-123/s-xyz-456-def/cgu.o",
+        ] {
+            let (_temp, root, path) = fixture();
+            let object = path.join("cgu.o");
+            fs::write(&object, [1; 1024]).unwrap();
+            for name in ["target/debug/deps/demo.cgu.abc.rcgu.o", other] {
+                let name = root.join(name);
+                fs::create_dir_all(name.parent().unwrap()).unwrap();
+                fs::hard_link(&object, name).unwrap();
+            }
+            publish(&root, &path);
+            let ws = scan(&root, &mut Seen::default()).unwrap();
+            assert!(ws.sessions.is_empty(), "{other}");
+            let reason = "an object has 2 other links, 1 of them kept Cargo outputs";
+            assert_eq!(ws.protected[reason], (1, path), "{other}");
+        }
+        // Only objects are kept. A linked directory is not searched.
+        for (file, deps) in [("dep-graph.bin", true), ("cgu.o", false)] {
+            let (_temp, root, path) = fixture();
+            let file = path.join(file);
+            fs::write(&file, [1; 1024]).unwrap();
+            let elsewhere = root.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::hard_link(&file, elsewhere.join("demo.cgu.abc.rcgu.o")).unwrap();
+            let dir = root.join("target/debug/deps");
+            if deps {
+                fs::rename(&elsewhere, dir).unwrap();
+            } else {
+                symlink(&elsewhere, dir).unwrap();
+            }
+            publish(&root, &path);
+            let ws = scan(&root, &mut Seen::default()).unwrap();
+            assert!(ws.sessions.is_empty(), "{file:?}");
+        }
+    }
+
+    #[test]
+    fn a_kept_object_that_changes_after_planning_blocks_reclamation() {
+        let output = Path::new("target/debug/deps/demo.cgu.abc.rcgu.o");
+        let change: [fn(&Path, &Path); 3] = [
+            |output, _| fs::remove_file(output).unwrap(),
+            |output, root| fs::rename(output, root.join("alias")).unwrap(),
+            |output, root| fs::hard_link(output, root.join("alias")).unwrap(),
+        ];
+        for change in change {
+            let (_temp, root, path) = fixture();
+            let object = path.join("cgu.o");
+            let output = root.join(output);
+            fs::write(&object, [1; 1024]).unwrap();
+            fs::create_dir(output.parent().unwrap()).unwrap();
+            fs::hard_link(&object, &output).unwrap();
+            publish(&root, &path);
+            let ws = scan(&root, &mut Seen::default()).unwrap();
+            assert_eq!(ws.sessions.len(), 1);
+            // Kernels stamp files with a clock that ticks every few ms.
+            std::thread::sleep(Duration::from_millis(20));
+            change(&output, &root);
+            assert!(reclaim(&root, &ws.sessions[0]).is_err());
+            assert!(
+                scan(&root, &mut Seen::default())
+                    .unwrap()
+                    .sessions
+                    .is_empty()
+            );
+            assert_eq!(fs::read(&object).unwrap(), [1; 1024]);
         }
     }
 
@@ -1345,8 +1600,11 @@ mod tests {
                     metadata_links: None,
                     files: BTreeMap::new(),
                     digest: [0; 32],
+                    linked: BTreeMap::new(),
+                    outputs: BTreeSet::new(),
                 })
                 .collect(),
+            protected: BTreeMap::new(),
         };
         let workspaces = [ws(&[9, 5, 7]), ws(&[1, 8])];
         let mut opts = Options::default();
@@ -1493,13 +1751,13 @@ mod tests {
         fs::remove_dir(&unknown).unwrap();
 
         let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
-        let planned = session(&path, None, &locks).unwrap();
+        let planned = check(&path, None, &locks).unwrap();
         let held = File::open(&lock).unwrap();
         held.lock().unwrap();
-        assert!(session(&path, Some(&planned), &locks).is_err());
+        assert!(check(&path, Some(&planned), &locks).is_err());
         assert!(path.join("dep-graph.bin").exists());
         drop(held);
-        session(&path, Some(&planned), &locks).unwrap();
+        check(&path, Some(&planned), &locks).unwrap();
         assert!(!path.exists());
         assert_eq!(
             fs::read_to_string(working.join("dep-graph.bin")).unwrap(),
@@ -1546,11 +1804,11 @@ mod tests {
         assert_eq!(count(), 0);
         drop(held);
         let locks = cargo_locks(&root, &profile).unwrap();
-        let planned = session(&path, None, &locks).unwrap();
+        let planned = check(&path, None, &locks).unwrap();
         // Keep the old inode alive: its number must not be reused.
         fs::rename(&artifact, root.join("saved")).unwrap();
         fs::write(&artifact, []).unwrap();
-        assert!(session(&path, Some(&planned), &locks).is_err());
+        assert!(check(&path, Some(&planned), &locks).is_err());
         drop(locks);
         assert_eq!(count(), 1);
         fs::hard_link(&artifact, root.join("alias")).unwrap();
@@ -1570,10 +1828,10 @@ mod tests {
         publish(&root, &path);
         let profile = root.join("target/debug");
         let locks = cargo_locks(&root, &profile).unwrap();
-        let original = session(&path, None, &locks).unwrap();
+        let original = check(&path, None, &locks).unwrap();
         let working = path.with_file_name("s-def-123-working");
         fs::create_dir(&working).unwrap();
-        assert!(session(&path, Some(&original), &locks).is_err());
+        assert!(check(&path, Some(&original), &locks).is_err());
         fs::remove_dir(&working).unwrap();
         for lock in [
             profile.join(".cargo-build-lock"),
@@ -1582,7 +1840,7 @@ mod tests {
             let backup = lock.with_extension("saved");
             fs::rename(&lock, &backup).unwrap();
             fs::write(&lock, []).unwrap();
-            assert!(session(&path, Some(&original), &locks).is_err());
+            assert!(check(&path, Some(&original), &locks).is_err());
             fs::rename(backup, &lock).unwrap();
         }
         assert_eq!(fs::read(path.join("dep-graph.bin")).unwrap(), [7; 128]);
@@ -1599,13 +1857,13 @@ mod tests {
                 .is_empty()
         );
         publish(&root, &path);
-        let original = session(&path, None, &[]).unwrap();
+        let original = check(&path, None, &[]).unwrap();
         let copy = path.with_file_name("s-xyz-456-def");
         fs::create_dir(&copy).unwrap();
         fs::write(copy.with_file_name("s-xyz-456.lock"), []).unwrap();
         fs::copy(path.join("dep-graph.bin"), copy.join("dep-graph.bin")).unwrap();
         assert!(write_receipt(&directory(&copy).unwrap(), &original.digest));
-        assert!(session(&copy, None, &[]).is_err());
+        assert!(check(&copy, None, &[]).is_err());
         let extra = path.join("unexpected.txt");
         fs::write(&extra, "keep me").unwrap();
         assert!(
@@ -1622,21 +1880,21 @@ mod tests {
         let (_temp, root, path) = fixture();
         publish(&root, &path);
         let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
-        let original = session(&path, None, &locks).unwrap();
+        let original = check(&path, None, &locks).unwrap();
         let sibling = path.with_file_name("saved");
         fs::rename(&path, &sibling).unwrap();
         symlink(&sibling, &path).unwrap();
-        assert!(session(&path, Some(&original), &locks).is_err());
+        assert!(check(&path, Some(&original), &locks).is_err());
         fs::remove_file(&path).unwrap();
         fs::rename(&sibling, &path).unwrap();
         let file = path.join("dep-graph.bin");
         fs::rename(&file, &sibling).unwrap();
         fs::write(&file, [9; 128]).unwrap();
-        assert!(session(&path, Some(&original), &locks).is_err());
+        assert!(check(&path, Some(&original), &locks).is_err());
         assert_eq!(fs::read(&file).unwrap(), [9; 128]);
         fs::remove_file(&file).unwrap();
         symlink(&sibling, &file).unwrap();
-        assert!(session(&path, Some(&original), &locks).is_err());
+        assert!(check(&path, Some(&original), &locks).is_err());
         assert_eq!(fs::read(&sibling).unwrap(), [7; 128]);
     }
 
@@ -1674,7 +1932,7 @@ mod tests {
         assert_eq!(roots(&opts(false).roots).unwrap().len(), 1);
         doctor(opts(false)).unwrap();
         assert!(path.is_dir());
-        let planned = session(&path, None, &[]).unwrap();
+        let planned = check(&path, None, &[]).unwrap();
         let held = File::open(root.join("target/debug/.cargo-lock")).unwrap();
         held.lock().unwrap();
         assert!(reclaim(&root, &planned).is_err());

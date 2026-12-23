@@ -500,7 +500,8 @@ clones can share blocks and snapshots can retain them. Available space is
 the filesystem's current headroom and can repeat across rows on the same
 volume. The removal estimate excludes blocks with other hard links. For
 example, removing a session's `metadata.rmeta` leaves the linked crate
-output intact. If both links appear in the measured trees, the session
+output intact, and so does removing an object that rustc keeps. If both links
+of the metadata appear in the measured trees, the session
 stays protected to avoid claiming the same bytes twice. A busy profile
 is measured on a best-effort basis. Vanished entries, symbolic links and
 special files can be skipped.
@@ -529,9 +530,13 @@ session. Check-only compilations skip code generation. For those, the wrapper
 requires a new session linked to the newly emitted metadata for that unit.
 
 The doctor rechecks the receipt, Cargo profile locks and rustc session lock
-before removing individual files. It leaves lock files in place. The only
-two-link file allowed is the session's `metadata.rmeta`. Sessions without
-proof stay protected, and can keep a budget unmet:
+before removing individual files. It leaves lock files in place. Only two
+kinds of files can have other hard links. `metadata.rmeta` can have one. An
+object can have those that rustc keeps next to the crate's outputs, as it does
+on macOS for debuggers (`split-debuginfo = "unpacked"`). The doctor must find
+every one of them there, and leaves them in place. Sessions without proof stay
+protected, and can keep a budget unmet. The report groups them by reason, with
+one example each:
 
 - Old unmarked sessions, direct rustc builds, check-only binaries without
   linked metadata, and filesystems without extended attribute support.

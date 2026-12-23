@@ -25,7 +25,9 @@ const CI_VARS: &[&str] = &[
     "BITBUCKET_BUILD_NUMBER",
 ];
 
-struct Fixture(PathBuf);
+/// The directory, and whether to keep objects on Linux as rustc does on macOS
+/// ([`Fixture::keep_objects`]).
+struct Fixture(PathBuf, bool);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -40,7 +42,7 @@ impl Fixture {
             .unwrap()
             .join(format!("forge-cache-doctor-{tag}-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let fixture = Self(dir);
+        let fixture = Self(dir, false);
         fs::create_dir_all(fixture.0.join("demo/src")).unwrap();
         fs::write(
             fixture.0.join("Cargo.toml"),
@@ -58,6 +60,20 @@ impl Fixture {
         )
         .unwrap();
         fixture
+    }
+
+    /// With `split-debuginfo=unpacked`, the default of the dev profile on
+    /// macOS, rustc keeps a unit's objects next to its outputs, and those in
+    /// the session are hard links to them. On Linux only this flag does that.
+    fn keep_objects(&mut self) {
+        let manifest = self.0.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(
+            manifest,
+            text + "[profile.dev]\nsplit-debuginfo='unpacked'\n",
+        )
+        .unwrap();
+        self.1 = cfg!(target_os = "linux");
     }
 
     fn command(&self) -> Command {
@@ -80,6 +96,10 @@ impl Fixture {
             .env("CARGO_NET_OFFLINE", "true")
             .env("CARGO_BUILD_JOBS", "1")
             .env("FORGE_SCHEDULER", "0");
+        if self.1 {
+            cmd.env("RUSTFLAGS", "-Zsplit-dwarf-kind=single")
+                .env("RUSTC_BOOTSTRAP", "1");
+        }
         cmd
     }
 
@@ -388,32 +408,59 @@ fn unmet_budget_fails_only_on_apply_and_preserves_unverified_files() {
     assert_eq!(fs::read(data).unwrap(), b"preserve me");
 }
 
+/// The names of the objects in the sessions, and their hard links.
+fn object_links(root: &Path) -> Vec<(PathBuf, u64)> {
+    sessions(root)
+        .into_values()
+        .flat_map(BTreeMap::into_keys)
+        .filter(|path| path.extension().is_some_and(|e| e == "o"))
+        .map(|path| (path.clone(), fs::metadata(path).unwrap().nlink()))
+        .collect()
+}
+
 #[test]
 fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     let Some(plugin) = plugin() else { return };
-    let f = Fixture::new("real");
+    library_outputs_survive_cleanup(&Fixture::new("real"), &plugin, cfg!(target_os = "macos"));
+}
+
+#[test]
+fn real_objects_kept_for_debuggers_survive_cleanup() {
+    let Some(plugin) = plugin() else { return };
+    let mut f = Fixture::new("objects");
+    f.keep_objects();
+    library_outputs_survive_cleanup(&f, &plugin, true);
+}
+
+/// `kept`: does rustc keep the objects that the sessions link?
+fn library_outputs_survive_cleanup(f: &Fixture, plugin: &Path, kept: bool) {
     fs::write(
         f.0.join("demo/src/main.rs"),
         "fn main(){println!(\"{}\",demo::answer());}",
     )
     .unwrap();
-    f.run(&["build"], &plugin);
-    f.expect_sessions(2, 2, &plugin);
+    f.run(&["build"], plugin);
+    let objects = object_links(&f.0);
+    assert!(
+        objects.len() >= 2 && objects.iter().all(|(_, n)| *n == 1 + u64::from(kept)),
+        "{objects:?}"
+    );
+    f.expect_sessions(2, 2, plugin);
     fs::write(
         f.0.join("demo/src/lib.rs"),
         "pub fn answer() -> u32 { 123 }",
     )
     .unwrap();
-    f.run(&["build"], &plugin);
+    f.run(&["build"], plugin);
     // The executable's object is reused. With rustc 1.99 its two sessions
     // share that file, so neither is proven to be the only owner. Neither is
     // the library's previous session, whose files rustc linked and unlinked.
     let keeps_previous = keeps_previous_session();
     let (verified, protected) = if keeps_previous { (1, 3) } else { (2, 0) };
-    f.expect_sessions(verified, verified + protected, &plugin);
-    f.run(&["check", "--lib"], &plugin);
+    f.expect_sessions(verified, verified + protected, plugin);
+    f.run(&["check", "--lib"], plugin);
     let verified = verified + 1;
-    f.expect_sessions(verified, verified + protected, &plugin);
+    f.expect_sessions(verified, verified + protected, plugin);
     fn links(root: &Path, outputs: &mut Vec<(PathBuf, Vec<u8>)>) {
         for entry in fs::read_dir(root).unwrap() {
             let entry = entry.unwrap();
@@ -422,8 +469,8 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
             if md.is_dir() && entry.file_name() != "incremental" {
                 links(&path, outputs);
             } else if md.is_file()
-                && md.nlink() == 2
-                && path.extension().is_some_and(|e| e == "rmeta")
+                && md.nlink() >= 2
+                && path.extension().is_some_and(|e| e == "rmeta" || e == "o")
             {
                 outputs.push((path.clone(), fs::read(path).unwrap()));
             }
@@ -431,7 +478,14 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     }
     let mut outputs = Vec::new();
     links(&f.0.join("target/debug"), &mut outputs);
-    assert!(outputs.len() >= 2);
+    let count = |extension: &str| {
+        outputs
+            .iter()
+            .filter(|(path, _)| path.extension().unwrap() == extension)
+            .count()
+    };
+    assert!(count("rmeta") >= 2);
+    assert_eq!(count("o") >= 2, kept);
     let before = sessions(&f.0);
     let apply = ["cache", "doctor", "--max-size=0", "--apply"];
     if keeps_previous {
@@ -439,12 +493,12 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("budget unmet"));
     } else {
-        f.run(&apply, &plugin);
+        f.run(&apply, plugin);
     }
     for (path, bytes) in outputs {
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
-    f.expect_sessions(0, protected, &plugin);
+    f.expect_sessions(0, protected, plugin);
     for (session, files) in sessions(&f.0) {
         assert_eq!(files, before[&session], "{session:?}");
     }
@@ -453,7 +507,7 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
         "pub fn answer() -> u32 { 4567 }",
     )
     .unwrap();
-    f.run(&["build"], &plugin);
+    f.run(&["build"], plugin);
     let out = Command::new(f.0.join("target/debug/demo"))
         .output()
         .unwrap();
@@ -463,11 +517,11 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     fs::write(f.0.join("demo/src/lib.rs"), "pub fn answer() -> u32 { 89 }").unwrap();
     // The build creates the artifact lock and must not void the receipt of
     // the check before it.
-    f.run(&["check", "--lib"], &plugin);
-    f.expect_sessions(1, 1, &plugin);
-    f.run(&["build"], &plugin);
-    f.expect_sessions(3, 3, &plugin);
-    f.run(&apply, &plugin);
+    f.run(&["check", "--lib"], plugin);
+    f.expect_sessions(1, 1, plugin);
+    f.run(&["build"], plugin);
+    f.expect_sessions(3, 3, plugin);
+    f.run(&apply, plugin);
     assert!(sessions(&f.0).is_empty());
 }
 
