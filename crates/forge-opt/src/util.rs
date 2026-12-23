@@ -335,6 +335,29 @@ pub fn inst_const_bits(d: &InstData) -> Option<(Type, u128)> {
     }
 }
 
+/// [`known_nonzero`] for a fold that makes a use of `v` run where it did
+/// not: true only if `v` is nonzero wherever it is computed. A `nonnull` is
+/// no proof of that. It is pure, so `licm`, `hoist` and `jump_thread` move
+/// it above the check that guards it, and `cse` reuses the moved value;
+/// only its operand counts. Neither is a sum that a load's `bool` range
+/// keeps from wrapping, for the same reason.
+pub fn nonzero_anywhere(f: &Function, decls: &ModuleDecls, v: Value) -> bool {
+    fn go(f: &Function, decls: &ModuleDecls, v: Value, d: u32) -> bool {
+        let v = f.resolve(v);
+        if let ValueDef::Param(b, idx) = f.values[v.index()].def {
+            return f.entry_block() == Some(b) && f.deref_args.iter().chain(&f.ro_args).any(|&(i, _)| i == u32::from(idx));
+        }
+        match f.value_inst_data(v) {
+            Some(&InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Uext | UnaryOp::Sext, arg, .. }) => d < 4 && go(f, decls, arg, d + 1),
+            Some(&InstData::Select { args: [a, b], .. }) => d < 4 && go(f, decls, a, d + 1) && go(f, decls, b, d + 1),
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [a, b] }) => d < 4 && (go(f, decls, a, d + 1) || go(f, decls, b, d + 1)),
+            Some(InstData::Iconst { .. } | InstData::StackAddr { .. } | InstData::TlsAddr { .. } | InstData::SymbolAddr { .. }) => known_nonzero(f, decls, v),
+            _ => false,
+        }
+    }
+    go(f, decls, v, 0)
+}
+
 /// True if `v` is provably nonzero (`nonnull` markers, stack/symbol
 /// addresses with strong references, nonzero constants, and selects/extensions of those).
 pub fn known_nonzero(f: &Function, decls: &ModuleDecls, v: Value) -> bool {

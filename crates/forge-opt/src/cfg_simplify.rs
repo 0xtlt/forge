@@ -811,8 +811,10 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> b
                     facts.invalidate();
                     changed = true;
                 } else if let Some(cx) = cx
+                    && let Some((nz, zero)) = implied_zero_test(f, cx.decls, b, cond, then_dest, else_dest)
+                    // Last: the first call walks the whole function.
                     && let Some(fa) = facts.get(f)
-                    && let Some((nz, zero)) = implied_zero_test(f, cx.decls, &fa.preds, b, cond, then_dest, else_dest)
+                    && fa.preds.get(nz.block.index()) == Some(&1)
                 {
                     // The zero edge is one of the comparison's now.
                     fa.preds[zero.index()] -= 1;
@@ -890,12 +892,11 @@ fn fold_branches_inner(f: &mut Function, cx: Option<&PassCtx>, traps: bool) -> b
 /// `nz` must hold only the comparison (and constants), so that running it
 /// when `x` is zero does nothing more than pick the same destination. The
 /// comparison then also runs when `x` is zero, so `y` must be nonzero
-/// there too: a `nonnull` it relies on is only sure where it was emitted,
-/// and `licm` hoists it out of a guarded block of a loop, so it must not
-/// be of `x`, nor outside a loop around this block (a loop around `nz`
-/// is one around this block: `nz` is entered only from here).
-/// Returns the edge to take and the zero block.
-fn implied_zero_test(f: &Function, decls: &ModuleDecls, preds: &[u32], b: Block, cond: Value, then_dest: BlockCall, else_dest: BlockCall) -> Option<(BlockCall, Block)> {
+/// there too ([`nonzero_anywhere`]): a `nonnull` proves nothing, wherever
+/// it is now, because it may have been emitted below this test.
+/// Returns the edge to take and the zero block; the caller checks that
+/// `nz` has no other predecessor.
+fn implied_zero_test(f: &Function, decls: &ModuleDecls, b: Block, cond: Value, then_dest: BlockCall, else_dest: BlockCall) -> Option<(BlockCall, Block)> {
     let is_zero = |k: Value| iconst_of(f, f.resolve(k)).is_some_and(|(_, c)| c == 0);
     let (x, nz, zero) = match f.value_inst_data(f.resolve(cond)) {
         Some(&InstData::Icmp { cc: IntCC::Eq, args: [a, k] }) if is_zero(k) => (a, else_dest, then_dest),
@@ -906,7 +907,6 @@ fn implied_zero_test(f: &Function, decls: &ModuleDecls, preds: &[u32], b: Block,
     if nz.block == zero.block
         || nz.block == b
         || !f.list(nz.args).is_empty()
-        || preds.get(nz.block.index()) != Some(&1)
         || !f.value_type(x).is_int()
         || (f.blocks[nz.block.index()].cold && !f.blocks[b.index()].cold)
     {
@@ -926,43 +926,8 @@ fn implied_zero_test(f: &Function, decls: &ModuleDecls, preds: &[u32], b: Block,
     let y = if p == x { q } else if q == x { p } else { return None };
     let ok = body.iter().all(|&i| f.inst_results(i).next().is_some_and(|r| f.resolve(r) == c2) || matches!(f.insts[i.index()], InstData::Iconst { .. }))
         && same_args(f, &unequal, &zero)
-        && known_nonzero(f, decls, y)
-        && nonnulls_hold(f, x, b, y, 0);
+        && nonzero_anywhere(f, decls, y);
     ok.then_some((nz, zero.block))
-}
-
-/// Every `nonnull` that [`known_nonzero`] may rely on for `v` also holds
-/// on entry to `b` (see [`implied_zero_test`]).
-fn nonnulls_hold(f: &Function, x: Value, b: Block, v: Value, d: u32) -> bool {
-    let v = f.resolve(v);
-    let ValueDef::Result(i, _) = f.value_def(v) else { return true };
-    match *f.inst(i) {
-        InstData::Unary { op: UnaryOp::NonNull, arg, .. } => {
-            let Some(&home) = f.layout.iter().find(|&&blk| f.block_insts(blk).contains(&i)) else { return false };
-            f.resolve(arg) != x && (home == b || !cycles_around(f, b, home))
-        }
-        InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } => d >= 4 || nonnulls_hold(f, x, b, arg, d + 1),
-        InstData::Select { args: [p, q], .. } | InstData::Binary { op: BinaryOp::Bor, args: [p, q] } => {
-            d >= 4 || (nonnulls_hold(f, x, b, p, d + 1) && nonnulls_hold(f, x, b, q, d + 1))
-        }
-        _ => true,
-    }
-}
-
-/// `b` can reach itself without passing through `avoid`.
-fn cycles_around(f: &Function, b: Block, avoid: Block) -> bool {
-    let mut seen = vec![false; f.blocks.len()];
-    let mut stack: SmallVec<[Block; 16]> = f.successors(b).into_iter().collect();
-    while let Some(s) = stack.pop() {
-        if s == b {
-            return true;
-        }
-        if s == avoid || std::mem::replace(&mut seen[s.index()], true) {
-            continue;
-        }
-        stack.extend(f.successors(s));
-    }
-    false
 }
 
 /// When a dense `i8` switch (`cases.len() >= 8`, non-size opt) sends its
@@ -2253,8 +2218,9 @@ block2(result: i8):
 
     /// Runs [`fold_branches_inner`] (after `licm` when asked) on `@f(x, h)`
     /// and checks it refines the original; returns whether the block at
-    /// layout position `b` now jumps. Without `licm`, a `nonnull` of `h`
-    /// runs on every path, so `h == 0` is undefined.
+    /// layout position `b` now jumps. `h == 0` is undefined when `h` is
+    /// declared nonzero (`deref_args 1 0`), and without `licm` when a
+    /// `nonnull` of it runs on every path.
     fn fold_zero_test(src: &str, licm: bool, b: usize) -> bool {
         let orig = parse_module(src).unwrap();
         let mut m = orig.clone();
@@ -2267,7 +2233,7 @@ block2(result: i8):
         fold_branches_inner(f, Some(&cx), false);
         let jumps = matches!(f.insts[f.terminator(f.layout[b]).unwrap().index()], InstData::Jump { .. });
         verify_module(&m).unwrap();
-        let ub_h0 = !licm && src.contains("nonnull.i32 h");
+        let ub_h0 = src.contains("deref_args 1 0") || (!licm && src.contains("nonnull.i32 h"));
         for (x, h) in [(0u128, 0u128), (0, 3), (5, 0), (5, 5), (9, 3)] {
             if ub_h0 && h == 0 {
                 continue;
@@ -2281,8 +2247,9 @@ block2(result: i8):
     #[test]
     fn a_zero_test_before_an_equality_with_a_nonzero_value_goes() {
         // `opt == Some(p)` with a 0 niche: `opt != 0 && opt == p`.
-        let src = |pre: &str, at_test: &str, test: &str, cmp: &str| format!(r#"
+        let src = |facts: &str, pre: &str, at_test: &str, test: &str, cmp: &str| format!(r#"
 func @f(i32, i32) -> i32 export {{
+{facts}
 block0(x: i32, h: i32):
   z = iconst.i32 0
   {pre}
@@ -2317,7 +2284,12 @@ block4:
             ("y = iconst.i32 5", "", ne, "c = icmp eq x, y\n  brif c, block4, block4", false),
             ("y = iconst.i32 5", "", ne, "c = icmp eq x, y\n  brif c, block3, block4", false),
         ] {
-            assert_eq!(fold_zero_test(&src(pre, at_test, test, cmp), false, 1), folded, "{pre} | {at_test} | {test} | {cmp}");
+            // `h` nonzero for the whole call is a proof; a `nonnull` of it is
+            // not, wherever it stands (see `nonzero_anywhere`).
+            for (facts, sure) in [("  deref_args 1 0", true), ("", false)] {
+                let folded = folded && (sure || !(pre.contains("nonnull") || at_test.contains("nonnull")));
+                assert_eq!(fold_zero_test(&src(facts, pre, at_test, test, cmp), false, 1), folded, "{facts} | {pre} | {at_test} | {test} | {cmp}");
+            }
         }
     }
 
@@ -2359,8 +2331,9 @@ block4:
     fn a_zero_test_stays_for_a_nonnull_licm_hoisted_out_of_its_guard() {
         // `y` is only sure when `x != 0`; `licm` moves it (and the
         // comparison) to the preheader, where the fold must not trust it.
-        let src = |header: &str, at_test: &str, guarded: &str| format!(r#"
+        let src = |facts: &str, header: &str, at_test: &str, guarded: &str| format!(r#"
 func @f(i32, i32) -> i32 export {{
+{facts}
 block0(x: i32, h: i32):
   zero = iconst.i32 0
   jump block1(zero)
@@ -2387,10 +2360,12 @@ block5:
   return k
 }}
 "#);
-        assert!(!fold_zero_test(&src("", "", "y = nonnull.i32 h"), true, 2));
-        // Emitted in the loop above the test: sure on every trip.
-        assert!(fold_zero_test(&src("y = nonnull.i32 h", "", ""), false, 2));
-        assert!(fold_zero_test(&src("", "y = nonnull.i32 h", ""), false, 2));
+        let y = "y = nonnull.i32 h";
+        for (header, at_test, guarded, licm) in [("", "", y, true), (y, "", "", false), ("", y, "", false)] {
+            assert!(!fold_zero_test(&src("", header, at_test, guarded), licm, 2));
+            // Sure on every trip, and wherever `licm` puts the marker.
+            assert!(fold_zero_test(&src("  deref_args 1 0", header, at_test, guarded), licm, 2));
+        }
     }
 
     #[test]
@@ -2417,6 +2392,148 @@ block3:
         f.pgo_block_counts = vec![100, 30, 75, 25];
         assert!(fold_branches_inner(f, Some(&cx), false));
         assert_eq!(f.pgo_block_counts, vec![100, 100, 75, 25], "{f}");
+    }
+
+    /// A `nonnull` proves nothing where it stands: it is pure, and passes
+    /// move it above the check that guards it. Runs `passes`, then the O3
+    /// pipeline, on a call of `@f` that is defined because that check fails
+    /// (`None`: it ends in `trap 7`).
+    fn defined_with_a_zero_handle(src: &str, passes: &[&str], args: &[u128], want: Option<u128>) {
+        let orig = parse_module(src).unwrap();
+        let id = orig.decls.func_by_name("f").unwrap();
+        let args: Vec<Val> = args.iter().map(|&a| Val::new(Type::I32, a)).collect();
+        let before = run_outcome(&orig, id, &args, 1000);
+        assert_eq!(before.result, want.map(|k| vec![Val::new(Type::I32, k)]).ok_or(forge_interp::Trap::User(7)));
+        let mut m = orig.clone();
+        m.decls.x86_64 = true;
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O3, attrs: None };
+        for p in passes {
+            crate::run_pass(p, m.bodies[id.index()].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+        }
+        check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap_or_else(|e| panic!("{passes:?}: {e}\n{m}"));
+        let mut m = orig.clone();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap_or_else(|e| panic!("O3: {e}\n{m}"));
+    }
+
+    /// `y` is only built on trips where `x != 0`.
+    const GUARDED_LOOP: &str = r#"
+func @f(i32, i32, i32, i32) -> i32 export {
+block0(x: i32, h: i32, w: i32, t: i32):
+  zero = iconst.i32 0
+  jump block1(zero, zero)
+block1(i: i32, n: i32):
+  k = TRIPS
+  c = icmp ult i, k
+  brif c, block2, block7
+block2:
+  brif x, block3, block5
+block3:
+  y = nonnull.i32 h
+  e = icmp eq x, y
+  brif e, block4, block5
+block4:
+  one = iconst.i32 1
+  a = iadd n, one
+  jump block6(a)
+block5:
+  ten = iconst.i32 10
+  b = iadd n, ten
+  jump block6(b)
+block6(m: i32):
+  s = iconst.i32 1
+  i2 = iadd i, s
+  jump block1(i2, m)
+block7:
+  EXIT
+}
+"#;
+
+    #[test]
+    fn a_zero_test_stays_for_a_hoisted_nonnull_once_its_loop_is_unrolled() {
+        // One trip: the preheader even merges into the block of the test.
+        for trips in [1u128, 3] {
+            let src = GUARDED_LOOP.replace("TRIPS", &format!("iconst.i32 {trips}")).replace("EXIT", "return n");
+            defined_with_a_zero_handle(&src, &["licm", "unroll"], &[0, 0, 0, 0], Some(10 * trips));
+        }
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_hoisted_nonnull_reused_after_the_loop() {
+        let exit = "brif w, block8, block10\nblock8:\n  y2 = nonnull.i32 h\n  e2 = icmp eq w, y2\n  brif e2, block9, block10\nblock9:\n  k9 = iconst.i32 1000\n  return k9\nblock10:\n  return n";
+        let src = GUARDED_LOOP.replace("TRIPS", "bor t, zero").replace("EXIT", exit);
+        defined_with_a_zero_handle(&src, &["licm", "cse", "cfg_simplify"], &[0, 0, 0, 2], Some(20));
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_nonnull_hoisted_over_a_call_that_may_not_return() {
+        let src = r#"
+func @chk(i32) local noinline {
+block0(v: i32):
+  brif v, block1, block2
+block1:
+  return
+block2:
+  trap 7
+}
+func @f(i32, i32) -> i32 export {
+block0(x: i32, h: i32):
+  brif x, block1, block3
+block1:
+  y = nonnull.i32 h
+  e = icmp eq x, y
+  brif e, block2, block3
+block2:
+  k = iconst.i32 1000
+  return k
+block3:
+  call @chk(h)
+  y2 = nonnull.i32 h
+  k3 = iconst.i32 3
+  r = imul y2, k3
+  return r
+}
+"#;
+        defined_with_a_zero_handle(src, &["hoist", "cfg_simplify"], &[0, 5], Some(15));
+        defined_with_a_zero_handle(src, &["hoist", "cfg_simplify"], &[0, 0], None);
+    }
+
+    #[test]
+    fn a_zero_test_stays_for_a_nonnull_moved_by_a_range_check_merge() {
+        let src = r#"
+decl @tick(i32) import
+func @f(i32, i32, i32) -> i32 export {
+block0(x: i32, h: i32, w: i32):
+  z = iconst.i32 0
+  a = icmp sge w, z
+  brif a, block1, block3
+block1:
+  y = nonnull.i32 h
+  m = iconst.i32 255
+  b = band y, m
+  c = icmp slt w, b
+  brif c, block2, block3
+block2:
+  k = iconst.i32 500
+  return k
+block3:
+  call @tick(x)
+  brif x, block4, block6
+block4:
+  y2 = nonnull.i32 h
+  e = icmp eq x, y2
+  brif e, block5, block6
+block5:
+  k5 = iconst.i32 1000
+  return k5
+block6:
+  k6 = iconst.i32 6
+  return k6
+}
+"#;
+        defined_with_a_zero_handle(src, &["jump_thread", "cse", "cfg_simplify"], &[0, 0, 0xffff_ffff], Some(6));
     }
 
     #[test]

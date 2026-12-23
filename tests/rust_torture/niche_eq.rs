@@ -155,6 +155,24 @@ fn looped_read(opts: &[Option<Handle>], raw: &u32) -> u32 {
     n
 }
 
+/// As above with a length the optimizer knows: the loop is unrolled, and
+/// no cycle is left around the test.
+#[inline(never)]
+fn looped_read_array(opts: &[Option<Handle>; 4], raw: &u32) -> u32 {
+    let mut n = 0u32;
+    for &opt in opts {
+        if let Some(o) = opt {
+            let p = unsafe { *(raw as *const u32 as *const Handle) };
+            if o == p {
+                n = n.wrapping_mul(3).wrapping_add(1);
+                continue;
+            }
+        }
+        n = n.wrapping_mul(5).wrapping_add(2);
+    }
+    n
+}
+
 static CELLS: [u64; 4] = [0, 7, 7, 9];
 
 fn main() {
@@ -234,6 +252,8 @@ fn main() {
     h.add(looped_read(bb(&nones), bb(&0)) as u128);
     h.add(looped_read(bb(&some), bb(&4)) as u128);
     h.add(looped_read(bb(&some), bb(&5)) as u128);
+    h.add(looped_read_array(bb(&[None; 4]), bb(&0)) as u128);
+    h.add(looped_read_array(bb(&some), bb(&4)) as u128);
     let pnones = [None::<NonNull<u8>>; 5];
     h.add(looped_ptr(bb(&pnones), bb(std::ptr::null_mut())) as u128);
     let base = CELLS.as_ptr() as *mut u8;

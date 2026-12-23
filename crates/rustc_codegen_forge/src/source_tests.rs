@@ -6355,3 +6355,87 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A `Handle` read only when the option is `Some`: `raw` may hold zero when
+/// every option is `None`. `licm` moves the read and its `nonnull` out of
+/// the loop, which `unroll` then removes, so nothing around the comparison
+/// shows that the zero test is still needed.
+#[test]
+fn a_guarded_nonzero_read_in_an_unrolled_loop_keeps_its_zero_test() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("guarded-nonzero-read");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::hint::black_box as bb;
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Handle(NonZeroU32);
+
+#[inline(never)]
+fn looped_read_array(opts: &[Option<Handle>; 4], raw: &u32) -> u32 {
+    let mut n = 0u32;
+    for &opt in opts {
+        if let Some(o) = opt {
+            let p = unsafe { *(raw as *const u32 as *const Handle) };
+            if o == p {
+                n = n.wrapping_mul(3).wrapping_add(1);
+                continue;
+            }
+        }
+        n = n.wrapping_mul(5).wrapping_add(2);
+    }
+    n
+}
+
+fn main() {
+    let h = |x| NonZeroU32::new(x).map(Handle);
+    println!("{}", looped_read_array(bb(&[None; 4]), bb(&0)));
+    println!("{}", looped_read_array(bb(&[None, h(4), None, h(9)]), bb(&4)));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).lines().collect::<Vec<_>>(), ["312", "187"], "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `opt == Some(p)` for a `NonZero` argument `p` is one comparison: `p` is
+/// nonzero for the whole call, so `opt == 0` already fails it.
+#[test]
+fn an_option_equality_with_a_nonzero_argument_is_one_comparison() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("option-equality");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Handle(NonZeroU32);
+
+#[unsafe(no_mangle)]
+pub fn option_equality(opt: Option<Handle>, p: Handle, f: fn(u32) -> u32) -> u32 {
+    if opt == Some(p) { f(1) } else { f(2) }
+}
+"#).unwrap();
+    for level in ["2", "3"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "option_equality")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", &format!("-Copt-level={level}"), "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        let ir = ir.split("func @option_equality(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert_eq!((ir.matches("brif ").count(), ir.matches("icmp ").count()), (1, 1), "O{level}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
