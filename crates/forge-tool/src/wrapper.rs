@@ -8328,7 +8328,10 @@ fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &st
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
         let _ = opts.open(&lock_path);
     }
-    let _ = fs::rename(session_path, dest_crate.join(session_dir));
+    let dest = dest_crate.join(session_dir);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::cache_disk::record_install(session_path, &dest);
+    let _ = fs::rename(session_path, dest);
 }
 
 fn expand_rel_out_dir_in_artifact(line: &[u8], rel: &str, abs: &str) -> Option<Vec<u8>> {

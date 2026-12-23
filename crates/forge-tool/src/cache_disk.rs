@@ -1,0 +1,1075 @@
+//! Local incremental sessions are independent of the shared store's pack LRU.
+//! Only the wrapper's successful publications carry a receipt. A directory
+//! name, Cargo.toml, Git worktree record or store hit alone grants no authority.
+
+use crate::store::{self, human};
+use crate::{front, trust::Writers};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
+
+const HELP: &str = "usage: forge cache doctor [--workspace DIR]... [--max-size N[K|M|G]]
+                          [--workspace-max-size N[K|M|G]] [--dry-run | --apply]
+
+Inspect the current Cargo workspace or the specified workspace roots.
+--max-size limits logical incremental bytes across the selected workspaces.
+--workspace-max-size limits each workspace first. Both limits default to off.
+Only --apply with an explicit limit removes eligible Forge sessions.
+Shared stores and stale Git worktrees are always report-only.";
+
+#[derive(Default)]
+struct Options {
+    roots: Vec<PathBuf>,
+    global: Option<u64>,
+    each: Option<u64>,
+    apply: bool,
+}
+
+fn parse(args: &[String]) -> Option<Options> {
+    let (cmd, args) = args.split_first()?;
+    if cmd != "doctor" {
+        return None;
+    }
+    let mut opts = Options::default();
+    let mut mode = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--apply" | "--dry-run" if mode.is_none() => mode = Some(arg == "--apply"),
+            "--workspace" => {
+                let root = args.next()?;
+                if root.is_empty() || root.starts_with('-') {
+                    return None;
+                }
+                opts.roots.push(root.into());
+            }
+            "--max-size" if opts.global.is_none() => {
+                opts.global = Some(store::parse_size(args.next()?)?)
+            }
+            "--workspace-max-size" if opts.each.is_none() => {
+                opts.each = Some(store::parse_size(args.next()?)?)
+            }
+            _ => return None,
+        }
+    }
+    opts.apply = mode.unwrap_or(false);
+    (!opts.apply || opts.global.is_some() || opts.each.is_some()).then_some(opts)
+}
+
+pub fn cmd(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return 0;
+    }
+    let Some(opts) = parse(args) else {
+        eprintln!("{HELP}");
+        return 2;
+    };
+    match doctor(opts) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("forge cache doctor: {e}");
+            1
+        }
+    }
+}
+
+type Id = (u64, u64);
+fn id(md: &Metadata) -> Id {
+    (md.dev(), md.ino())
+}
+
+#[derive(Default, Debug)]
+struct Usage {
+    logical: u64,
+    allocated: u64,
+    skipped: u64,
+}
+
+// Deduplicate hard links across the entire invocation. st_blocks can include
+// shared CoW extents, and says nothing about space pinned by snapshots.
+fn measure(dir: &Path, depth: u8, seen: &mut HashSet<Id>, usage: &mut Usage) -> io::Result<()> {
+    let root = fs::symlink_metadata(dir)?;
+    if !root.is_dir() {
+        return Err(invalid("expected a real cache directory"));
+    }
+    if !seen.insert(id(&root)) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let md = entry.metadata()?;
+        if md.is_dir() && depth > 0 {
+            measure(&entry.path(), depth - 1, seen, usage)?;
+        } else if md.is_file() {
+            if md.nlink() == 1 || seen.insert(id(&md)) {
+                usage.logical = usage.logical.saturating_add(md.len());
+                usage.allocated = usage
+                    .allocated
+                    .saturating_add(md.blocks().saturating_mul(512));
+            }
+        } else {
+            usage.skipped += 1;
+        }
+    }
+    Ok(())
+}
+
+fn available(path: &Path) -> Option<u64> {
+    let parent = path.ancestors().find(|p| p.exists())?;
+    let name = CString::new(parent.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: name is terminated and stat is writable, initialized on success.
+    let stat = unsafe {
+        if libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    u64::try_from(u128::from(stat.f_bavail) * u128::from(stat.f_frsize)).ok()
+}
+
+fn report(label: &str, path: &Path, usage: &Usage) {
+    println!(
+        "{label} {}: {} logical, {} allocated (estimate), {} available, {} skipped entries",
+        path.display(),
+        human(usage.logical),
+        human(usage.allocated),
+        available(path)
+            .map(human)
+            .unwrap_or_else(|| "unknown".into()),
+        usage.skipped
+    );
+}
+
+// Git's list is diagnostic only. Never use a path from it as a scan or GC root.
+fn stale_worktrees(data: &[u8]) -> Vec<PathBuf> {
+    let mut path = None;
+    let mut stale = Vec::new();
+    for field in data.split(|&b| b == 0) {
+        if let Some(name) = field.strip_prefix(b"worktree ") {
+            path = Some(PathBuf::from(OsStr::from_bytes(name)));
+        } else if field.is_empty() {
+            path = None;
+        } else if (field == b"prunable" || field.starts_with(b"prunable "))
+            && let Some(p) = path.take()
+        {
+            stale.push(p);
+        }
+    }
+    stale
+}
+
+fn worktrees(root: &Path) -> Vec<PathBuf> {
+    let mut git = Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        git.env_remove(var);
+    }
+    match git
+        .current_dir(root)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+    {
+        Ok(out) if out.status.success() => stale_worktrees(&out.stdout),
+        _ => {
+            println!("{}: Git worktree status unavailable", root.display());
+            Vec::new()
+        }
+    }
+}
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::other(reason)
+}
+
+fn real_dir(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() => Ok(true),
+        Ok(_) => Err(invalid(&format!(
+            "{} is linked or not a directory",
+            path.display()
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_target(root: &Path) -> io::Result<()> {
+    if [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some_and(|s| !s.is_empty()))
+        || front::cargo_config_sets_target_or_build_dir(root)
+    {
+        return Err(invalid(
+            "external or uncertain Cargo target/build directory",
+        ));
+    }
+    Ok(())
+}
+
+fn roots(paths: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
+    let mut roots = BTreeSet::new();
+    if paths.is_empty() {
+        let cwd = std::env::current_dir()?;
+        check_target(&cwd)?;
+        roots.insert(front::workspace_root(&cwd).ok_or_else(|| invalid("no Cargo workspace"))?);
+    }
+    for path in paths {
+        let abs = std::path::absolute(path)?;
+        if path.components().any(|c| c == Component::ParentDir) || abs.canonicalize()? != abs {
+            return Err(invalid("use a real workspace root without links or '..'"));
+        }
+        roots.insert(abs);
+    }
+    for root in &roots {
+        let manifest = root.join("Cargo.toml");
+        if !fs::symlink_metadata(&manifest)?.is_file()
+            || !front::read_manifest(root)
+                .is_some_and(|d| d.contains_key("workspace") || d.contains_key("package"))
+        {
+            return Err(invalid(&format!("invalid workspace {}", root.display())));
+        }
+        check_target(root)?;
+        real_dir(&root.join("target"))?;
+    }
+    Ok(roots)
+}
+
+fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut result = Vec::new();
+    if real_dir(target)? {
+        for entry in fs::read_dir(target)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            if real_dir(&dir.join("incremental"))? {
+                result.push(dir);
+                continue;
+            }
+            for child in fs::read_dir(dir)? {
+                let child = child?;
+                if child.file_type()?.is_dir() && real_dir(&child.path().join("incremental"))? {
+                    result.push(child.path());
+                }
+            }
+        }
+    }
+    result.sort();
+    Ok(result)
+}
+
+// All mutations use single components relative to pinned directories. Never
+// re-resolve a path from the report for recursive removal.
+fn component(name: &OsStr) -> io::Result<CString> {
+    if name.is_empty() || name == "." || name == ".." || name.as_bytes().contains(&b'/') {
+        return Err(invalid("invalid path component"));
+    }
+    CString::new(name.as_bytes()).map_err(io::Error::other)
+}
+
+fn open_at(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
+    let name = component(name)?;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: parent stays open, name is terminated, no O_CREAT.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn owned(md: &Metadata) -> bool {
+    let writers = Writers::current();
+    md.uid() == writers.euid && !writers.others_can_write(md.mode(), md.gid())
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    let mut dir = File::open("/")?;
+    for part in path
+        .strip_prefix("/")
+        .map_err(io::Error::other)?
+        .components()
+    {
+        let Component::Normal(name) = part else {
+            return Err(invalid("invalid directory"));
+        };
+        dir = open_at(&dir, name, libc::O_DIRECTORY)?;
+        let md = dir.metadata()?;
+        let writers = Writers::current();
+        if !writers.owner(path, md.uid())
+            || (writers.others_can_write(md.mode(), md.gid()) && md.mode() & 0o1000 == 0)
+        {
+            return Err(invalid("untrusted directory"));
+        }
+    }
+    Ok(dir)
+}
+
+fn lock(parent: &File, name: &str) -> io::Result<File> {
+    let file = open_at(parent, OsStr::new(name), libc::O_RDWR)?;
+    let md = file.metadata()?;
+    if !md.is_file() || md.nlink() != 1 || !owned(&md) {
+        return Err(invalid("unsafe lock"));
+    }
+    file.try_lock().map_err(io::Error::from)?;
+    // On Linux flock and POSIX byte-range locks are independent. Require
+    // both, from offset zero to EOF. macOS already arbitrates between them.
+    #[cfg(target_os = "linux")]
+    // SAFETY: file is an open, writable descriptor at offset zero.
+    if unsafe { libc::lockf(file.as_raw_fd(), libc::F_TLOCK, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+const CARGO_LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+fn cargo_locks(root: &Path, profile: &Path) -> io::Result<Vec<(PathBuf, File)>> {
+    let mut held = Vec::new();
+    let mut build_lock = false;
+    for path in profile.ancestors().take_while(|p| *p != root) {
+        let dir = directory(path)?;
+        if !owned(&dir.metadata()?) {
+            return Err(invalid("unsafe target"));
+        }
+        for name in CARGO_LOCKS {
+            match lock(&dir, name) {
+                Ok(file) => {
+                    build_lock |= path == profile && name != ".cargo-artifact-lock";
+                    held.push((path.join(name), file));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if !build_lock {
+        return Err(invalid("missing Cargo profile lock"));
+    }
+    Ok(held)
+}
+
+fn lock_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let fields = name.strip_prefix("s-")?.split('-').collect::<Vec<_>>();
+    if fields.len() != 3
+        || fields.iter().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    store::incremental_session_lock_name(name)
+}
+
+const ATTR: &std::ffi::CStr = c"user.forge.session.v1";
+
+// An xattr stays outside rustc's input files and disappears with the session.
+// A copied receipt is useless: it binds the path, directory and child inodes.
+// Filesystems without xattrs support reporting only.
+fn receipt(dir: &File, digest: &[u8; 32], create: bool) -> bool {
+    let fd = dir.as_raw_fd();
+    let attr = ATTR.as_ptr();
+    let mut buf = [0u8; 32];
+    // SAFETY: fd is borrowed, attr is terminated, both buffers have 32 bytes.
+    unsafe {
+        if create {
+            #[cfg(target_os = "linux")]
+            let rc = libc::fsetxattr(fd, attr, digest.as_ptr().cast(), 32, libc::XATTR_CREATE);
+            #[cfg(target_os = "macos")]
+            let rc = libc::fsetxattr(fd, attr, digest.as_ptr().cast(), 32, 0, libc::XATTR_CREATE);
+            rc == 0
+        } else {
+            #[cfg(target_os = "linux")]
+            let len = libc::fgetxattr(fd, attr, buf.as_mut_ptr().cast(), 32);
+            #[cfg(target_os = "macos")]
+            let len = libc::fgetxattr(fd, attr, buf.as_mut_ptr().cast(), 32, 0, 0);
+            len == 32 && &buf == digest
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Session {
+    path: PathBuf,
+    bytes: u64,
+    used: SystemTime,
+    digest: [u8; 32],
+    files: BTreeMap<std::ffi::OsString, Id>,
+}
+
+fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
+    let md = dir.metadata()?;
+    if !owned(&md) || id(&fs::symlink_metadata(source)?) != id(&md) {
+        return Err(invalid("untrusted or replaced session"));
+    }
+    let mut hash = blake3::Hasher::new_derive_key("forge local incremental receipt v1");
+    hash.update(path.as_os_str().as_bytes());
+    hash.update(&md.dev().to_le_bytes());
+    hash.update(&md.ino().to_le_bytes());
+    let lock = lock_name(path).ok_or_else(|| invalid("invalid session name"))?;
+    let sibling = fs::symlink_metadata(path.with_file_name(lock))?;
+    if !owned(&sibling) || !sibling.is_file() || sibling.nlink() != 1 || sibling.dev() != md.dev() {
+        return Err(invalid("invalid session lock"));
+    }
+    hash.update(&sibling.ino().to_le_bytes());
+    let profile = path
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| invalid("invalid profile"))?;
+    for name in CARGO_LOCKS {
+        match fs::symlink_metadata(profile.join(name)) {
+            Ok(lock) if owned(&lock) && lock.is_file() && lock.nlink() == 1 => {
+                hash.update(name.as_bytes());
+                hash.update(&lock.dev().to_le_bytes());
+                hash.update(&lock.ino().to_le_bytes());
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Err(invalid("invalid Cargo lock")),
+        }
+    }
+    let mut used = md.modified()?;
+    let mut bytes = 0u64;
+    let mut files = BTreeMap::new();
+    let mut entries = fs::read_dir(source)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let child = entry.metadata()?;
+        if !child.is_file() || !owned(&child) || child.nlink() != 1 || child.dev() != md.dev() {
+            return Err(invalid("unexpected session entry"));
+        }
+        let name = entry.file_name();
+        hash.update(name.as_bytes());
+        hash.update(&[0]);
+        for n in [
+            child.ino(),
+            child.len(),
+            child.ctime() as u64,
+            child.ctime_nsec() as u64,
+        ] {
+            hash.update(&n.to_le_bytes());
+        }
+        used = used.max(child.modified()?).max(child.accessed()?);
+        bytes = bytes
+            .checked_add(child.len())
+            .ok_or_else(|| invalid("size overflow"))?;
+        files.insert(name, id(&child));
+    }
+    if !files.contains_key(OsStr::new("dep-graph.bin")) || bytes == 0 {
+        return Err(invalid("incomplete session"));
+    }
+    Ok(Session {
+        path: path.into(),
+        bytes,
+        used,
+        digest: *hash.finalize().as_bytes(),
+        files,
+    })
+}
+
+/// Stamp only the staging inode, immediately before publication. A racing
+/// replacement at the destination must never acquire a Forge receipt.
+pub fn record_install(source: &Path, path: &Path) {
+    let Some(root) = std::env::var_os("__FORGE_WORKSPACE_ROOT") else {
+        return;
+    };
+    record_at(Path::new(&root), source, path);
+}
+
+fn record_at(root: &Path, source: &Path, path: &Path) {
+    let Ok(source) = std::path::absolute(source) else {
+        return;
+    };
+    let Ok(path) = std::path::absolute(path) else {
+        return;
+    };
+    let Ok(relative) = path.strip_prefix(root.join("target")) else {
+        return;
+    };
+    if !matches!(relative.components().count(), 4 | 5)
+        || relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || relative.ancestors().nth(2).and_then(Path::file_name) != Some(OsStr::new("incremental"))
+        || !source.starts_with(root.join("target"))
+        || lock_name(&path).is_none()
+    {
+        return;
+    }
+    if let Ok(dir) = directory(&source)
+        && let Ok(session) = inspect(&source, &path, &dir)
+    {
+        receipt(&dir, &session.digest, true);
+    }
+}
+
+fn unchanged(parent: &File, name: &OsStr, expected: Id, flags: i32) -> io::Result<()> {
+    if id(&open_at(parent, name, flags)?.metadata()?) != expected {
+        return Err(invalid("replaced entry"));
+    }
+    Ok(())
+}
+
+fn unlink(parent: &File, name: &OsStr, flags: i32) -> io::Result<()> {
+    let name = component(name)?;
+    // SAFETY: parent is held open, name is one terminated component.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn session(
+    path: &Path,
+    expected: Option<&Session>,
+    locks: &[(PathBuf, File)],
+) -> io::Result<Session> {
+    let name = lock_name(path).ok_or_else(|| invalid("not finalized"))?;
+    let crate_dir = path.parent().ok_or_else(|| invalid("no crate"))?;
+    let parent = directory(crate_dir)?;
+    if !owned(&parent.metadata()?) {
+        return Err(invalid("untrusted crate"));
+    }
+    let guard = lock(&parent, &name)?;
+    for entry in fs::read_dir(crate_dir)? {
+        if entry?.file_name().as_bytes().ends_with(b"-working") {
+            return Err(invalid("working session"));
+        }
+    }
+    let leaf = path.file_name().unwrap();
+    let dir = open_at(&parent, leaf, libc::O_DIRECTORY)?;
+    let snapshot = inspect(path, path, &dir)?;
+    if !receipt(&dir, &snapshot.digest, false) || snapshot.used > SystemTime::now() {
+        return Err(invalid("unverified session"));
+    }
+    if let Some(expected) = expected {
+        if locks.is_empty()
+            || expected != &snapshot
+            || id(&directory(crate_dir)?.metadata()?) != id(&parent.metadata()?)
+        {
+            return Err(invalid("session changed since inspection"));
+        }
+        for (path, file) in locks {
+            if id(&fs::symlink_metadata(path)?) != id(&file.metadata()?) {
+                return Err(invalid("Cargo lock replaced"));
+            }
+        }
+        // Do not reopen this file: closing any descriptor for the same
+        // inode releases the process's POSIX locks on Linux.
+        if id(&fs::symlink_metadata(crate_dir.join(&name))?) != id(&guard.metadata()?) {
+            return Err(invalid("session lock replaced"));
+        }
+        unchanged(&parent, leaf, id(&dir.metadata()?), libc::O_DIRECTORY)?;
+        for (name, &key) in &snapshot.files {
+            unchanged(&dir, name, key, libc::O_RDONLY)?;
+            unlink(&dir, name, 0)?;
+        }
+        unchanged(&parent, leaf, id(&dir.metadata()?), libc::O_DIRECTORY)?;
+        unlink(&parent, leaf, libc::AT_REMOVEDIR)?;
+        // Leave the sibling lock in place. A waiter may have it open already.
+    }
+    Ok(snapshot)
+}
+
+struct Workspace {
+    root: PathBuf,
+    usage: Usage,
+    sessions: Vec<Session>,
+}
+
+fn scan(root: &Path, seen: &mut HashSet<Id>) -> io::Result<Workspace> {
+    let mut ws = Workspace {
+        root: root.into(),
+        usage: Usage::default(),
+        sessions: Vec::new(),
+    };
+    for profile in profiles(&root.join("target"))? {
+        let incr = profile.join("incremental");
+        measure(&incr, 4, seen, &mut ws.usage)?;
+        let held = match cargo_locks(root, &profile) {
+            Ok(held) => held,
+            Err(e) => {
+                println!(
+                    "protected {} (busy or uncertain Cargo locks: {e})",
+                    profile.display()
+                );
+                continue;
+            }
+        };
+        for entry in fs::read_dir(&incr)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_name().as_bytes().starts_with(b".") {
+                continue;
+            }
+            for child in fs::read_dir(entry.path())? {
+                let child = child?;
+                if child.file_type()?.is_dir()
+                    && let Ok(s) = session(&child.path(), None, &held)
+                {
+                    ws.sessions.push(s);
+                }
+            }
+        }
+    }
+    Ok(ws)
+}
+
+fn plan(workspaces: &[Workspace], opts: &Options) -> Vec<(usize, usize)> {
+    let mut remaining: Vec<u64> = workspaces.iter().map(|w| w.usage.logical).collect();
+    let mut total: u128 = remaining.iter().copied().map(u128::from).sum();
+    let mut candidates: Vec<_> = workspaces
+        .iter()
+        .enumerate()
+        .flat_map(|(i, ws)| (0..ws.sessions.len()).map(move |j| (i, j)))
+        .collect();
+    candidates.sort_by_key(|&(i, j)| {
+        let s = &workspaces[i].sessions[j];
+        (s.used, &s.path)
+    });
+    let mut selected = Vec::new();
+    // Satisfy local excess first so it counts toward the global target.
+    for local in [true, false] {
+        candidates.retain(|&(i, j)| {
+            let over = if local {
+                opts.each.is_some_and(|n| remaining[i] > n)
+            } else {
+                opts.global.is_some_and(|n| total > u128::from(n))
+            };
+            if over {
+                let bytes = workspaces[i].sessions[j].bytes;
+                remaining[i] = remaining[i].saturating_sub(bytes);
+                total = total.saturating_sub(u128::from(bytes));
+                selected.push((i, j));
+            }
+            !over
+        });
+    }
+    selected
+}
+
+fn reclaim(root: &Path, expected: &Session) -> io::Result<()> {
+    check_target(root)?;
+    let profile = expected
+        .path
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| invalid("invalid profile"))?;
+    let relative = profile
+        .strip_prefix(root.join("target"))
+        .map_err(io::Error::other)?;
+    if !matches!(relative.components().count(), 1 | 2) {
+        return Err(invalid("external target"));
+    }
+    let locks = cargo_locks(root, profile)?;
+    session(&expected.path, Some(expected), &locks).map(|_| ())
+}
+
+fn doctor(opts: Options) -> io::Result<()> {
+    let roots = roots(&opts.roots)?;
+    let mut stores = BTreeSet::new();
+    let mut stale = BTreeSet::new();
+    for root in &roots {
+        let path = std::path::absolute(store::Store::resolve_root(root).path)?;
+        if roots
+            .iter()
+            .any(|r| path.starts_with(r.join("target")) || r.starts_with(&path))
+        {
+            return Err(invalid("shared store overlaps workspace or target"));
+        }
+        stores.insert(path);
+        stale.extend(worktrees(root));
+    }
+    for path in stale {
+        println!("stale Git worktree (prunable): {}", path.display());
+    }
+    let mut seen = HashSet::new();
+    for path in stores {
+        let mut usage = Usage::default();
+        if real_dir(&path)? {
+            if path.canonicalize()? != path {
+                return Err(invalid("linked shared store path"));
+            }
+            measure(&path, 16, &mut seen, &mut usage)?;
+        }
+        report("shared store", &path, &usage);
+    }
+    let mut workspaces = Vec::new();
+    for root in roots {
+        let ws = scan(&root, &mut seen)?;
+        report("workspace incremental", &root, &ws.usage);
+        let eligible: u64 = ws.sessions.iter().map(|s| s.bytes).sum();
+        println!(
+            "  {} verified inactive sessions ({}), {} protected",
+            ws.sessions.len(),
+            human(eligible),
+            human(ws.usage.logical.saturating_sub(eligible))
+        );
+        workspaces.push(ws);
+    }
+    let limit = |n: Option<u64>| n.map(human).unwrap_or_else(|| "off".into());
+    println!(
+        "logical budgets: global {}, per workspace {}",
+        limit(opts.global),
+        limit(opts.each)
+    );
+    let selected = plan(&workspaces, &opts);
+    let mut remaining: Vec<_> = workspaces.iter().map(|w| w.usage.logical).collect();
+    let mut changed = 0u64;
+    let mode = if opts.apply { "apply" } else { "dry-run" };
+    for (i, j) in selected {
+        let ws = &workspaces[i];
+        let s = &ws.sessions[j];
+        if opts.apply
+            && let Err(e) = reclaim(&ws.root, s)
+        {
+            eprintln!("protected {}: {e}", s.path.display());
+            continue;
+        }
+        println!("{mode}: {} {}", human(s.bytes), s.path.display());
+        remaining[i] = remaining[i].saturating_sub(s.bytes);
+        changed = changed.saturating_add(s.bytes);
+    }
+    let total = remaining.iter().copied().fold(0u64, u64::saturating_add);
+    println!(
+        "{mode}: {} logical selected, {} remaining",
+        human(changed),
+        human(total)
+    );
+    if opts.global.is_some_and(|n| total > n)
+        || opts.each.is_some_and(|n| remaining.iter().any(|&v| v > n))
+    {
+        println!("budget unmet: protected data remains");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::private_tmp::PrivateDir;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn fixture() -> (PrivateDir, PathBuf, PathBuf) {
+        let temp = PrivateDir::new("disk-budget").unwrap();
+        let root = temp.path().canonicalize().unwrap().join("demo");
+        let profile = root.join("target/debug");
+        let path = profile.join("incremental/demo-123/s-abc-123-def");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        for name in CARGO_LOCKS {
+            fs::write(profile.join(name), []).unwrap();
+        }
+        fs::write(path.with_file_name("s-abc-123.lock"), []).unwrap();
+        fs::write(path.join("dep-graph.bin"), [7; 128]).unwrap();
+        (temp, root, path)
+    }
+
+    fn publish(root: &Path, path: &Path) {
+        let tmp = path.with_file_name(".forge-incr-tmp-test");
+        fs::rename(path, &tmp).unwrap();
+        record_at(root, &tmp, path);
+        fs::rename(tmp, path).unwrap();
+    }
+
+    #[test]
+    fn budgets_require_explicit_valid_options() {
+        let options = |args: &str| {
+            parse(
+                &args
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for bad in [
+            "doctor --apply",
+            "doctor --max-size -1",
+            "doctor --workspace --apply",
+            "doctor --max-size 0 --apply --dry-run",
+            "doctor --max-size 2 --max-size 0",
+            "doctor --workspace-max-size 0 --aply",
+            "clean --apply",
+        ] {
+            assert!(options(bad).is_none(), "{bad}");
+        }
+        let opts =
+            options("doctor --workspace one --workspace two --workspace-max-size 1M --max-size 2G")
+                .unwrap();
+        assert_eq!(opts.roots.len(), 2);
+        assert_eq!(
+            (opts.each, opts.global, opts.apply),
+            (Some(1_000_000), Some(2_000_000_000), false)
+        );
+        assert!(options("doctor --max-size 0 --apply").unwrap().apply);
+    }
+
+    #[test]
+    fn local_then_global_lru_counts_each_session_once() {
+        let ws = |ages: &[u64]| Workspace {
+            root: PathBuf::new(),
+            usage: Usage {
+                logical: ages.len() as u64 * 10,
+                ..Usage::default()
+            },
+            sessions: ages
+                .iter()
+                .map(|&n| Session {
+                    path: n.to_string().into(),
+                    used: UNIX_EPOCH + Duration::from_secs(n),
+                    bytes: 10,
+                    files: BTreeMap::new(),
+                    digest: [0; 32],
+                })
+                .collect(),
+        };
+        let workspaces = [ws(&[9, 5, 7]), ws(&[1, 8])];
+        let mut opts = Options::default();
+        assert!(plan(&workspaces, &opts).is_empty());
+        opts.each = Some(20);
+        assert_eq!(plan(&workspaces, &opts), [(0, 1)]);
+        opts.global = Some(40);
+        assert_eq!(plan(&workspaces, &opts), [(0, 1)]);
+        opts.global = Some(25);
+        assert_eq!(plan(&workspaces, &opts), [(0, 1), (1, 0), (0, 2)]);
+        opts.each = None;
+        opts.global = Some(40);
+        assert_eq!(plan(&workspaces, &opts), [(1, 0)]);
+    }
+
+    #[test]
+    fn hard_links_count_once_and_symlinks_are_never_followed() {
+        let (_temp, root, path) = fixture();
+        let shared = root.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::hard_link(path.join("dep-graph.bin"), shared.join("blob")).unwrap();
+        symlink(&shared, path.join("link")).unwrap();
+        let mut seen = HashSet::new();
+        let mut usage = Usage::default();
+        measure(&shared, 3, &mut seen, &mut usage).unwrap();
+        assert_eq!(usage.logical, 128);
+        let ws = scan(&root, &mut seen).unwrap();
+        assert_eq!((ws.usage.logical, ws.usage.skipped), (0, 1));
+        assert!(ws.sessions.is_empty());
+        assert!(available(&root).is_some());
+    }
+
+    #[test]
+    fn git_paths_are_nul_delimited_and_only_prunable_entries_are_stale() {
+        let list = b"worktree /one\0HEAD abc\0\0worktree /old\ncheckout\0prunable missing gitdir\0\0worktree /two\0locked reason\0\0";
+        assert_eq!(stale_worktrees(list), [PathBuf::from("/old\ncheckout")]);
+    }
+
+    #[test]
+    fn links_and_invalid_components_are_refused() {
+        let (temp, root, path) = fixture();
+        for bad in ["..", ".", "", "abc/def", "/tmp", "a\0b"] {
+            assert!(component(OsStr::new(bad)).is_err());
+        }
+        for bad in [
+            "s-abc-123-working",
+            "s-abc--def",
+            "s-abc-123.lock",
+            "s-abc-a-more-abc",
+        ] {
+            assert!(lock_name(Path::new(bad)).is_none());
+        }
+        let link = temp.path().join("alias");
+        symlink(&root, &link).unwrap();
+        assert!(roots(&[link]).is_err());
+        assert!(roots(&[root.join("target/..")]).is_err());
+        assert!(roots(&[root.join("missing")]).is_err());
+        let target = root.join("target");
+        let outside = root.join("outside");
+        fs::rename(&target, &outside).unwrap();
+        symlink(&outside, &target).unwrap();
+        assert!(scan(&root, &mut HashSet::new()).is_err());
+        assert!(directory(&path).is_err());
+    }
+
+    #[test]
+    fn unverified_or_active_sessions_are_protected() {
+        let (_temp, root, path) = fixture();
+        let scan_here = || scan(&root, &mut HashSet::new()).unwrap().sessions;
+        assert!(scan_here().is_empty());
+        publish(&root, &path);
+        let initial = scan_here();
+        assert_eq!(initial.len(), 1);
+        let working = path.with_file_name("s-xyz-456-working");
+        fs::create_dir(&working).unwrap();
+        assert!(scan_here().is_empty());
+        fs::remove_dir(&working).unwrap();
+        let profile = root.join("target/debug");
+        for lock in [
+            profile.join(".cargo-lock"),
+            profile.join(".cargo-build-lock"),
+            profile.join(".cargo-artifact-lock"),
+            root.join("target/.cargo-lock"),
+            path.with_file_name("s-abc-123.lock"),
+        ] {
+            let held = File::create(&lock).unwrap();
+            held.lock().unwrap();
+            assert!(scan_here().is_empty(), "{}", lock.display());
+            drop(held);
+            assert_eq!(scan_here().len(), 1);
+        }
+        fs::remove_file(profile.join(".cargo-lock")).unwrap();
+        fs::remove_file(profile.join(".cargo-build-lock")).unwrap();
+        assert!(scan_here().is_empty());
+        assert!(path.join("dep-graph.bin").exists());
+    }
+
+    #[test]
+    fn replaced_lock_or_working_session_after_planning_blocks_reclamation() {
+        let (_temp, root, path) = fixture();
+        publish(&root, &path);
+        let profile = root.join("target/debug");
+        let locks = cargo_locks(&root, &profile).unwrap();
+        let original = session(&path, None, &locks).unwrap();
+        let working = path.with_file_name("s-def-123-working");
+        fs::create_dir(&working).unwrap();
+        assert!(session(&path, Some(&original), &locks).is_err());
+        fs::remove_dir(&working).unwrap();
+        for lock in [
+            profile.join(".cargo-build-lock"),
+            path.with_file_name("s-abc-123.lock"),
+        ] {
+            let backup = lock.with_extension("saved");
+            fs::rename(&lock, &backup).unwrap();
+            fs::write(&lock, []).unwrap();
+            assert!(session(&path, Some(&original), &locks).is_err());
+            fs::rename(backup, &lock).unwrap();
+        }
+        assert_eq!(fs::read(path.join("dep-graph.bin")).unwrap(), [7; 128]);
+    }
+
+    #[test]
+    fn external_targets_and_copied_receipts_never_qualify() {
+        let (_temp, root, path) = fixture();
+        publish(&root.join("other"), &path);
+        assert!(
+            scan(&root, &mut HashSet::new())
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        publish(&root, &path);
+        let original = session(&path, None, &[]).unwrap();
+        let copy = path.with_file_name("s-xyz-456-def");
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.with_file_name("s-xyz-456.lock"), []).unwrap();
+        fs::copy(path.join("dep-graph.bin"), copy.join("dep-graph.bin")).unwrap();
+        assert!(receipt(&directory(&copy).unwrap(), &original.digest, true));
+        assert!(session(&copy, None, &[]).is_err());
+        let extra = path.join("unexpected.txt");
+        fs::write(&extra, "keep me").unwrap();
+        assert!(
+            scan(&root, &mut HashSet::new())
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(extra).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn replacement_and_symlink_races_after_planning_preserve_data() {
+        let (_temp, root, path) = fixture();
+        publish(&root, &path);
+        let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
+        let original = session(&path, None, &locks).unwrap();
+        let sibling = path.with_file_name("saved");
+        fs::rename(&path, &sibling).unwrap();
+        symlink(&sibling, &path).unwrap();
+        assert!(session(&path, Some(&original), &locks).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&sibling, &path).unwrap();
+        let file = path.join("dep-graph.bin");
+        fs::rename(&file, &sibling).unwrap();
+        fs::write(&file, [9; 128]).unwrap();
+        assert!(session(&path, Some(&original), &locks).is_err());
+        assert_eq!(fs::read(&file).unwrap(), [9; 128]);
+        fs::remove_file(&file).unwrap();
+        symlink(&sibling, &file).unwrap();
+        assert!(session(&path, Some(&original), &locks).is_err());
+        assert_eq!(fs::read(&sibling).unwrap(), [7; 128]);
+    }
+
+    #[test]
+    fn doctor_dry_run_and_apply_are_isolated() {
+        // Keep Cargo and Forge config resolution in a separate process with
+        // empty homes, even when the caller uses a shared target directory.
+        if std::env::var_os("FORGE_TEST_CACHE_DISK_CHILD").is_none() {
+            let temp = PrivateDir::new("disk-env").unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cache_disk::tests::doctor_dry_run_and_apply_are_isolated",
+                ])
+                .env("FORGE_TEST_CACHE_DISK_CHILD", "1")
+                .env("FORGE_HOME", temp.path().join("forge"))
+                .env("CARGO_HOME", temp.path().join("cargo"))
+                .env_remove("FORGE_STORE")
+                .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_TARGET_DIR")
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (_temp, root, path) = fixture();
+        publish(&root, &path);
+        let opts = |apply| Options {
+            roots: vec![root.clone(), root.clone()],
+            global: Some(0),
+            apply,
+            ..Options::default()
+        };
+        assert_eq!(roots(&opts(false).roots).unwrap().len(), 1);
+        doctor(opts(false)).unwrap();
+        assert!(path.is_dir());
+        let planned = session(&path, None, &[]).unwrap();
+        let held = File::open(root.join("target/debug/.cargo-lock")).unwrap();
+        held.lock().unwrap();
+        assert!(reclaim(&root, &planned).is_err());
+        drop(held);
+        fs::create_dir(root.join(".cargo")).unwrap();
+        let config = root.join(".cargo/config.toml");
+        fs::write(&config, "[build]\ntarget-dir='elsewhere'").unwrap();
+        assert!(doctor(opts(true)).is_err());
+        assert!(path.is_dir());
+        fs::write(&config, "[build]\nbuild-dir='elsewhere'").unwrap();
+        assert!(doctor(opts(true)).is_err());
+        fs::write(&config, "[invalid").unwrap();
+        assert!(doctor(opts(true)).is_err());
+        fs::remove_file(config).unwrap();
+        doctor(opts(true)).unwrap();
+        assert!(!path.exists());
+        assert!(path.with_file_name("s-abc-123.lock").is_file());
+    }
+}

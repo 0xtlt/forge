@@ -469,6 +469,50 @@ forge build
 
 Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies are taken. Workspace crates and path dependencies are always rebuilt. `--force` replaces an existing target directory. Unix only.
 
+## `forge cache doctor`
+
+On Linux and macOS, inspect the current Cargo workspace or pass one or more
+workspace roots. Use the same roots for the preview and the cleanup.
+
+```sh
+forge cache doctor
+forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-max-size 5G
+forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-max-size 5G --apply
+```
+
+The report separates local `target/[<triple>/]<profile>/incremental` trees
+from the shared stores selected by Forge's usual project and environment
+settings. It also lists Git worktrees marked prunable. A worktree record
+never authorizes scanning or deleting its contents. Use real workspace
+paths without symlinks or `..`. The doctor refuses configured Cargo target
+or build directories, linked targets and uncertain configuration.
+
+**Reading the numbers.** Logical bytes come from file lengths. Hard links
+count once across the report, with shared stores counted first. Allocated
+bytes estimate physical use from filesystem block counts. Copy-on-write
+clones can share blocks and snapshots can retain them. Available space is
+the filesystem's current headroom and can repeat across rows on the same
+volume. Skipped entries include links and special files.
+
+**Choosing a budget.** Both limits are off by default and apply only to this
+invocation. Sizes use bytes or decimal K, M and G. A zero limit selects all
+eligible sessions. The doctor first plans enough removals for each workspace
+to meet `--workspace-max-size`, then applies `--max-size` across the selected
+workspaces. Each pass takes the least recently used sessions first, using
+the latest session modification or file access/modification time. Access
+time is approximate on filesystems that defer or disable updates. The
+default is a dry run. Only `--apply` with a limit can delete anything.
+
+**What stays protected.** Forge records an extended attribute on the staged
+directory when installing a fresh or restored session. The receipt binds
+the destination, session and lock identities and file metadata. Existing
+unmarked sessions, sessions written directly by rustc, working directories,
+hard-linked files and filesystems without receipt support remain report-only.
+The doctor rechecks the receipt, Cargo profile locks and rustc session lock
+before removing individual files. It leaves lock files in place. Protected
+bytes can keep usage above a limit. No build automatically enforces these
+limits. Use [`forge store gc`](#forge-store) for the separate shared store.
+
 ## `forge du`
 
 ```sh
