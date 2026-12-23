@@ -1,29 +1,49 @@
 //! Exercise the real Cargo / rustc path, with no registry or network.
-use super::{Fixture, git, write};
+//! Each scenario runs with LLVM, and with the plugin `FORGE_BACKEND` names.
+use super::{Fixture, common, git, write};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn nightly() -> bool {
+fn rustc() -> PathBuf {
     let compiler = Path::new(env!("CARGO")).with_file_name("rustc");
-    let out = Command::new(if compiler.is_file() {
+    if compiler.is_file() {
         compiler
     } else {
         "rustc".into()
-    })
-    .arg("-vV")
-    .output()
-    .unwrap();
+    }
+}
+
+/// Run `scenario` with LLVM on a nightly. Portable sessions need one.
+fn with_llvm(scenario: impl FnOnce(Option<&Path>)) {
+    let out = Command::new(rustc()).arg("-vV").output().unwrap();
     let version = String::from_utf8_lossy(&out.stdout);
-    version.contains("nightly") || version.contains("dev")
+    if version.contains("nightly") || version.contains("dev") {
+        scenario(None);
+    }
+}
+
+/// Run `scenario` with the Forge backend. CI names the plugin.
+fn with_forge(scenario: impl FnOnce(Option<&Path>)) {
+    let Some(plugin) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) else {
+        eprintln!("skipped: FORGE_BACKEND names no plugin");
+        return;
+    };
+    assert!(plugin.is_file(), "FORGE_BACKEND: {}", plugin.display());
+    scenario(Some(&plugin));
 }
 
 const FLAGS: &str = "-Zquery-dep-graph --cfg=proof -Ccodegen-units=16";
 
-fn build(f: &Fixture, tree: &str) -> Command {
+fn build(f: &Fixture, tree: &str, plugin: Option<&Path>) -> Command {
     let mut cmd = f.command(env!("CARGO_BIN_EXE_forge"), tree);
-    cmd.args(["build", "--llvm", "--offline", "-j1"])
-        .env("FORGE_CARGO", env!("CARGO"))
+    cmd.args(["build", "--offline", "-j1"]);
+    match plugin {
+        // A unit that went to LLVM would prove nothing about Forge.
+        Some(plugin) => cmd.arg("--no-llvm-fallback").env("FORGE_BACKEND", plugin),
+        None => cmd.arg("--llvm").env_remove("FORGE_BACKEND"),
+    };
+    cmd.env("FORGE_CARGO", env!("CARGO"))
         .env("FORGE_VERBOSE", "1")
         .env("FORGE_NATIVE_CACHE", "0")
         .env("FORGE_STORE_INCREMENTAL", "1")
@@ -38,9 +58,20 @@ fn run(cmd: &mut Command) -> String {
     log
 }
 
-fn restored(log: &str) -> bool {
+fn fail(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{log}");
+    log
+}
+
+fn pack(log: &str, name: &str, fate: &str) -> bool {
     log.lines()
-        .any(|line| line.contains("incr-pack member ") && line.ends_with(" restored"))
+        .any(|line| line.contains(&format!("incr-pack {name} ")) && line.ends_with(fate))
+}
+
+fn restored(log: &str) -> bool {
+    pack(log, "member", " restored")
 }
 
 fn edit(f: &Fixture, tree: &str, value: u32, proof: bool) {
@@ -78,58 +109,204 @@ fn check(f: &Fixture, tree: &str, expected: i32) {
 }
 
 #[test]
-fn divergent_first_builds_reuse_one_snapshot_with_private_writers() {
-    if !nightly() {
-        return;
-    }
-    let f = Fixture::new("divergent");
+fn divergent_first_builds_reuse_one_snapshot_with_private_writers_llvm() {
+    with_llvm(|plugin| divergent_first_builds("divergent-llvm", plugin));
+}
+
+#[test]
+fn divergent_first_builds_reuse_one_snapshot_with_private_writers_forge() {
+    with_forge(|plugin| divergent_first_builds("divergent-forge", plugin));
+}
+
+fn divergent_first_builds(name: &str, plugin: Option<&Path>) {
+    let f = Fixture::new(name);
     git(
         &f.dir.join("main"),
         &["worktree", "add", "-q", "-b", "three", "../three"],
     );
     edit(&f, "main", 1, false);
-    let log = run(&mut build(&f, "main"));
-    assert!(
-        log.contains("incr-pack member ") && log.contains(" stored"),
-        "{log}"
-    );
+    let log = run(&mut build(&f, "main", plugin));
+    assert!(pack(&log, "member", " stored"), "{log}");
     for (tree, value) in [("two", 2), ("three", 3)] {
         edit(&f, tree, value, true);
         let (ok, line) = f.seed(tree, &[]);
         assert!(ok && !line.contains(", 0 snapshot"), "{line}\n{log}");
         assert!(!f.dir.join(tree).join("target/debug/incremental").exists());
     }
+    // An error in the crate is reported once and keeps the snapshot for the
+    // build that fixes it.
+    let source = f.dir.join("two/member/src/lib.rs");
+    let good = fs::read_to_string(&source).unwrap();
+    fs::write(&source, format!("{good}pub fn bad() -> i32 {{ \"no\" }}\n")).unwrap();
+    let log = fail(&mut build(&f, "two", plugin));
+    assert!(restored(&log), "{log}");
+    assert_eq!(log.matches("error[E0308]").count(), 1, "{log}");
+    fs::write(&source, good).unwrap();
     std::thread::scope(|scope| {
         for (tree, expected) in [("two", 42), ("three", 43)] {
             let f = &f;
             scope.spawn(move || {
-                let log = run(&mut build(f, tree));
+                let log = run(&mut build(f, tree, plugin));
                 assert!(restored(&log) && log.contains("miss member "), "{log}");
                 check(f, tree, expected);
             });
         }
     });
     edit(&f, "two", 4, false);
-    run(&mut build(&f, "two"));
+    run(&mut build(&f, "two", plugin));
     check(&f, "two", 44);
     check(&f, "three", 43);
     check(&f, "main", 41);
+
+    // The assertion is live with this backend: the same sources fail it
+    // without a session.
+    fs::remove_dir_all(f.dir.join("three/target")).unwrap();
+    let log = fail(build(&f, "three", plugin).env("FORGE_HOME", f.dir.join("cold-home")));
+    assert!(!restored(&log) && log.contains("member-stable"), "{log}");
+}
+
+/// Make the existing workspace dependency-free. The only possible reason
+/// for a successful seed is then a portable session.
+fn dependency_free(f: &Fixture, members: &str) {
+    for tree in ["main", "two"] {
+        write(
+            f.dir.join(tree).join("Cargo.toml"),
+            &format!("[workspace]\nmembers = [{members}]\nresolver = \"2\"\n"),
+        );
+    }
 }
 
 #[test]
-fn snapshot_only_seed_falls_back_on_changed_inputs_or_damage() {
-    if !nightly() {
-        return;
+fn an_edit_restores_its_crate_and_not_its_dependents_llvm() {
+    with_llvm(|plugin| edited_crate_and_dependents("scope-llvm", plugin));
+}
+
+#[test]
+fn an_edit_restores_its_crate_and_not_its_dependents_forge() {
+    with_forge(|plugin| edited_crate_and_dependents("scope-forge", plugin));
+}
+
+fn edited_crate_and_dependents(name: &str, plugin: Option<&Path>) {
+    let f = Fixture::new(name);
+    dependency_free(&f, "\"member\", \"mid\"");
+    for tree in ["main", "two"] {
+        let mid = f.dir.join(tree).join("mid");
+        write(
+            mid.join("Cargo.toml"),
+            "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmember = { path = \"../member\" }\n",
+        );
+        write(mid.join("src/lib.rs"), "pub fn m() -> i32 { member::v() }");
     }
-    let f = Fixture::new("snapshot-only");
-    // Make the existing workspace dependency-free. The only possible
-    // reason for a successful seed is a portable session.
+    let log = run(&mut build(&f, "main", plugin));
+    for name in ["member", "mid"] {
+        assert!(pack(&log, name, " stored"), "{name}: {log}");
+    }
+    let seed = || {
+        let (ok, line) = f.seed("two", &["--force"]);
+        assert!(ok && line.contains("2 snapshot"), "{line}\n{log}");
+    };
+    // The key of `mid` has the contents of `member`.
+    let member = f.dir.join("two/member/src/lib.rs");
+    let original = fs::read_to_string(&member).unwrap();
+    fs::write(&member, "pub fn v() -> i32 { 2 }").unwrap();
+    seed();
+    let log = run(&mut build(&f, "two", plugin));
+    assert!(restored(&log) && log.contains("miss mid "), "{log}");
+    assert!(!pack(&log, "mid", " restored"), "{log}");
+
+    // With `member` as it was, `mid` starts from its own snapshot.
+    fs::write(&member, original).unwrap();
+    write(
+        f.dir.join("two/mid/src/lib.rs"),
+        "pub fn m() -> i32 { member::v() + 1 }",
+    );
+    seed();
+    let log = run(&mut build(&f, "two", plugin));
+    assert!(
+        log.contains("hit member ") && pack(&log, "mid", " restored"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_snapshot_that_crashes_rustc_is_used_once_llvm() {
+    with_llvm(|plugin| crashing_snapshot("crash-llvm", plugin));
+}
+
+#[test]
+fn a_snapshot_that_crashes_rustc_is_used_once_forge() {
+    with_forge(|plugin| crashing_snapshot("crash-forge", plugin));
+}
+
+/// The store only proves that a pack is what was stored. Here rustc's own
+/// session was already bad: the compiler in front of the real one damages
+/// the query cache it just wrote, and the real rustc panics when it loads it.
+fn crashing_snapshot(name: &str, plugin: Option<&Path>) {
+    let f = Fixture::new(name);
+    let (shim, poison) = (f.dir.join("bin/rustc"), f.dir.join("poison"));
+    common::write_executable(
+        &shim,
+        &format!(
+            r#"#!/bin/sh
+[ -e {poison:?} ] || exec {rustc:?} "$@"
+{rustc:?} "$@" || exit
+for arg; do case $arg in incremental=*) dir=${{arg#incremental=}} ;; esac; done
+[ -n "$dir" ] || exit 0
+# The position of the footer, before the 13 bytes that end the file.
+find "$dir" -name query-cache.bin | while read -r file; do
+    size=$(wc -c < "$file")
+    printf '\377\377\377\377\377\377\377\377' | dd of="$file" bs=1 seek=$((size - 21)) conv=notrunc 2>/dev/null
+done
+"#,
+            rustc = rustc(),
+        ),
+    );
+    let build = |tree: &str| {
+        let mut cmd = build(&f, tree, plugin);
+        cmd.env("FORGE_RUSTC", &shim);
+        cmd
+    };
+    fs::write(&poison, "").unwrap();
+    let log = run(&mut build("main"));
+    assert!(pack(&log, "member", " stored"), "{log}");
+    fs::remove_file(&poison).unwrap();
+
+    write(
+        f.dir.join("two/member/src/lib.rs"),
+        "pub fn v() -> i32 { 2 }",
+    );
+    let (ok, line) = f.seed("two", &[]);
+    assert!(ok && !line.contains(", 0 snapshot"), "{line}");
+    // The crash is shown, and nothing is run again behind it.
+    let log = fail(&mut build("two"));
+    assert!(restored(&log), "{log}");
+    assert_eq!(
+        log.matches("the compiler unexpectedly panicked").count(),
+        1,
+        "{log}"
+    );
+    assert!(f.dir.join("two/target/debug/.forge-seeded").is_file());
+    // The next build does not take the same snapshot.
+    let log = run(&mut build("two"));
+    assert!(log.contains("miss member ") && !restored(&log), "{log}");
+    check(&f, "two", 42);
+}
+
+#[test]
+fn snapshot_only_seed_falls_back_on_changed_inputs_or_damage_llvm() {
+    with_llvm(|plugin| changed_inputs_or_damage("snapshot-only-llvm", plugin));
+}
+
+#[test]
+fn snapshot_only_seed_falls_back_on_changed_inputs_or_damage_forge() {
+    with_forge(|plugin| changed_inputs_or_damage("snapshot-only-forge", plugin));
+}
+
+fn changed_inputs_or_damage(name: &str, plugin: Option<&Path>) {
+    let f = Fixture::new(name);
+    dependency_free(&f, "\"member\"");
     for tree in ["main", "two"] {
         let root = f.dir.join(tree);
-        write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
-        );
         write(
             root.join("member/Cargo.toml"),
             "[package]\nname = \"member\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[features]\nextra = []\n",
@@ -140,7 +317,7 @@ fn snapshot_only_seed_falls_back_on_changed_inputs_or_damage() {
         );
     }
     let compile = |tree: &str| {
-        let mut cmd = build(&f, tree);
+        let mut cmd = build(&f, tree, plugin);
         cmd.env("SNAPSHOT_INPUT", "same");
         cmd
     };

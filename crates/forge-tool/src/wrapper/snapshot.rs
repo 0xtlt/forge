@@ -2,9 +2,9 @@
 //! a small reference, never a path to a live incremental directory.
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{FreshIncrementalDir, Unit, level2_key, rendered_key};
+use super::{CRASH_SIGNALS, Exit, FreshIncrementalDir, Unit, level2_key, rendered_key};
 use crate::store::{self, IncrementalSession, Store};
 use crate::{front, hash};
 
@@ -88,22 +88,22 @@ pub(crate) fn seed(store: &Store, from: &Path, to: &Path) -> usize {
 }
 
 /// Only a seeded cold miss reaches here, after the normal artifact lookup.
-/// K1 covers compiler, backend, arguments, dependency identities and build
+/// K1 covers compiler, backend, arguments, dependency contents and build
 /// scripts. Keep the environment and paths from K2, but allow edits to
 /// workspace sources. rustc will check its graph against the new sources.
-pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> bool {
-    let Some(profile) = fresh.real_incr_dir.parent() else {
-        return false;
-    };
+///
+/// So an edited crate restores, but not its dependents once it was rebuilt
+/// with other contents: their K1 is new and names no snapshot. Returns the
+/// reference used, for [`forget_after_crash`].
+pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> Option<PathBuf> {
+    let profile = fresh.real_incr_dir.parent()?;
     if !unit.complete
         || unit.guarded
         || !fs::symlink_metadata(profile.join(front::SEEDED_MARKER)).is_ok_and(|m| m.is_file())
     {
-        return false;
+        return None;
     }
-    let Some(ws) = &unit.paths.workspace else {
-        return false;
-    };
+    let ws = unit.paths.workspace.as_ref()?;
     let dir = profile.join(DIR);
     for key in [&unit.k1, &rendered_key(&unit.k1, unit.inv)] {
         let Some((k2, session)) = read(unit.store, &dir, key) else {
@@ -139,7 +139,7 @@ pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> bool {
             })
             || unit.revalidate_watches(None).is_err()
         {
-            return false;
+            return None;
         }
         // The store verifies the stream in staging before publishing into
         // this invocation's fresh private directory. No local writer sees it.
@@ -149,9 +149,19 @@ pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> bool {
             .unwrap_or(false)
         {
             unit.store.touch(&unit.store.incr_path(key, &k2));
-            return true;
+            return Some(dir.join(key));
         }
-        return false;
+        return None;
     }
-    false
+    None
+}
+
+/// rustc ran from the snapshot of `reference`. If it crashed (a panic exits
+/// with 101), the snapshot may be why, and the seed marker stays until a
+/// build succeeds: drop this checkout's reference, so that the next build
+/// starts cold instead of crashing again. An ordinary error keeps it.
+pub(super) fn forget_after_crash(reference: &Path, exit: Exit) {
+    if exit.code == Some(101) || exit.signal.is_some_and(|s| CRASH_SIGNALS.contains(&s)) {
+        let _ = fs::remove_file(reference);
+    }
 }

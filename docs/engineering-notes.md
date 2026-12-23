@@ -1221,6 +1221,19 @@ rustc on its own sources and publishes its own results in the usual way.
 Eviction, corruption, an incompatible key or disabled pack caching leaves
 the compile cold. References do not pin store entries.
 
+Dependencies are in that key by content. An edit in the first crate of a
+chain restores that crate, and its dependents compile cold once its new
+artifact differs from the one they were stored with.
+
+`.forge-seeded` stays until a build succeeds, so a build that stops on an
+error in a crate restores the snapshot again once it is fixed. The checks
+above do not prove that rustc can use a session that was bad when it was
+stored. If rustc crashes after a restore (exit code 101, or the signal of a
+crash), Forge shows the crash and removes this checkout's reference: the
+next build compiles that crate cold. With the Forge backend and LLVM
+fallback allowed, such a crash still counts as the backend's, and LLVM
+compiles the crate.
+
 On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
 from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes
 only a small pointer under `<incremental>/.forge-pending/<crate>-<extra>.ptr`,

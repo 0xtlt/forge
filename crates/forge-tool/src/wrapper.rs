@@ -9096,12 +9096,15 @@ impl Unit<'_> {
             None
         };
         #[cfg(unix)]
+        let mut snapshot_used = None;
+        #[cfg(unix)]
         if why_not.is_none()
             && self.incr.store_session
             && let Some(fresh) = &fresh_incr
         {
             let restoring = Instant::now();
-            if snapshot::restore(self, fresh) {
+            snapshot_used = snapshot::restore(self, fresh);
+            if snapshot_used.is_some() {
                 session_log(
                     self.ctx,
                     PACK_EVENT,
@@ -9138,6 +9141,10 @@ impl Unit<'_> {
             &before_line,
             &after_line,
         );
+        #[cfg(unix)]
+        if let (Some(reference), Ok((exit, ..))) = (&snapshot_used, &run) {
+            snapshot::forget_after_crash(reference, *exit);
+        }
         if let Ok((exit, stderr, _)) = &run
             && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
         {
