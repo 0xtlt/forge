@@ -4413,9 +4413,7 @@ fn emit_body(
         em.in_pre_prologue = true;
         for (ppos, pb) in plan.pre_blocks.iter().enumerate() {
             let mb = &lc.mblocks[pb.orig_li];
-            let block_start = em.code.len() as u32;
-            label_off[pb.emit_label as usize] = block_start;
-            em.bound[pb.emit_label as usize] = block_start;
+            em.bind_block(pb.emit_label, label_off);
             em.cold = mb.cold;
             em.cur_src_block = if mb.cold || mb.sunk { NONE } else { mb.ir_block };
             if dbg {
@@ -4453,9 +4451,7 @@ fn emit_body(
             }
         }
         em.in_pre_prologue = false;
-        let pro_at = em.code.len() as u32;
-        label_off[plan.prologue_label as usize] = pro_at;
-        em.bound[plan.prologue_label as usize] = pro_at;
+        em.bind_block(plan.prologue_label, label_off);
         em.prologue();
         em.xscratch_mask = None;
         em.compress_mask = None;
@@ -4526,11 +4522,9 @@ fn emit_body(
             em.bound[mb.id as usize] = em.epilogue_at;
             continue;
         }
-        let block_start = em.code.len() as u32;
         let falls_in = !em.no_fallthrough();
         em.label_falls_in[mb.id as usize] = falls_in;
-        label_off[mb.id as usize] = block_start;
-        em.bound[mb.id as usize] = block_start;
+        let block_start = em.bind_block(mb.id, label_off);
         if !mb.cold && !mb.sunk && mb.ir_block != NONE && !seen_loop.is_empty() {
             let mut l = lc.loop_of.get(mb.ir_block as usize).copied().unwrap_or(NONE);
             while l != NONE {
@@ -4923,10 +4917,20 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
 impl Emitter<'_> {
     // ------------------------------------------------------- primitives
 
+    /// Binding a label here opens a new path, even if the block emits no
+    /// bytes. Its successor must then accept fallthrough from that label.
+    fn bind_block(&mut self, label: u32, label_off: &mut [u32]) -> u32 {
+        let at = self.pos();
+        label_off[label as usize] = at;
+        self.bound[label as usize] = at;
+        self.dead_end = NONE;
+        at
+    }
+
+    /// The last instruction stops control flow and no block starts after it.
     #[inline]
-    /// The instruction emitted last never continues to the next one.
     fn no_fallthrough(&self) -> bool {
-        self.dead_end == self.code.len() as u32
+        self.dead_end == self.pos()
     }
 
     /// A line-table row at the call being emitted.

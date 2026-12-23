@@ -1170,7 +1170,7 @@ by `forge worktree seed`, marked with `.forge-seeded` until the first build
 succeeds), the wrapper drops Cargo's `-C incremental` flag;
 cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
 build would compile everything again). Outside CI (when no standard CI
-environment variable is set and `incr_max_size > 0`), portable solid-zstd
+environment variable is set and `incr_max_size > 0`), portable zstd
 incremental session caching is ON by default for eligible workspace crates on
 nightly toolchains or when Forge's plugin already sets `RUSTC_BOOTSTRAP=1`
 (respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm` builds never enable
@@ -1194,13 +1194,108 @@ output directory or the session's own, as spelled or canonical, keeps the
 session local, as does a directory that cannot be resolved; on Windows in any case, with either slash, with escaped
 backslashes and in UTF-16), the finalized session is streamed outside all locks through
 BLAKE3 and zstd level 1 into a deterministic `FINCR002` pack in `v2/tmp/`, then
-published under a non-blocking shared `v2/incr.lock` to
-`v2/incr-packs/<ab>/<pack_blake3>.zst` with a `forge-incr\t2` record under
-`v2/incr/<ab>/<k1>/<k2>` (leaving `v2/units/` manifests and `v2/blobs/`
-unchanged, while retaining read compatibility with legacy `forge-incr\t1`
-records). Packs larger than `(incr_max_size / 4).clamp(16 MiB, 128 MiB)` or
-sessions over 256 MiB raw / 4096 files are skipped without affecting normal
-unit storage.
+published under a non-blocking shared `v2/incr.lock`. The record lives under
+`v2/incr/<ab>/<k1>/<k2>`. The unit keys, manifests and blobs are unchanged.
+Readers accept legacy V1 records as well as solid V2 and block-based V3.
+Both writers enforce the same 4096-file limit and compressed budget of
+`(incr_max_size / 4).clamp(16 MiB, 128 MiB)`.
+
+Rust sessions compress about 3:1, so a session above 256 MiB often cannot fit
+the default 96 MiB. When the raw size exceeds twice the compressed limit (and
+32 MiB), Forge first compresses 128 probes of 64 KiB spread over the input and
+projects the total. It refuses the session before encoding if the projection
+exceeds the limit by more than 1/8. On real sessions the projection ran from
+4% below to 15% above the final size, mostly above, because a probe compresses
+a little worse than a full block. If two probes hold the same data, or a file
+cannot be read, the encoder decides instead. So a session up to about 15% over
+the limit can still cost a full encoding, a few in a thousand of those that
+barely fit are refused, and highly compressible or repetitive sessions up to
+1 GiB can still be stored. The projection never admits anything. The exact
+limit applies during encoding as before.
+
+Forge then chooses one encoder before streaming the session.
+
+- Below 4 MiB raw, or with no full 1 MiB file block to sample, use a solid
+  V2 pack at `v2/incr-packs/<ab>/<pack_blake3>.zst`.
+- From 4 through 256 MiB, inspect at most eight record headers under the
+  same K1. If none is V3, seed shared blocks with this session. This can
+  cost a little extra on the first write and can repeat after eviction.
+- When a seed exists, sample up to four evenly spaced full blocks from
+  large files, reading at most a quarter of the input. Choose V3 if a
+  sampled block already exists or repeats in the sample. Otherwise use V2.
+  A readable regular file counts whatever its length or content, so an empty
+  or truncated block still leads to V3 and gets repaired. Sampling can miss
+  reuse. It never replaces leak scanning or verification.
+- Above 256 MiB and through 1 GiB only V3 is eligible, even if all files
+  are small. Skip larger sessions without affecting compiled unit storage.
+
+Before choosing V3, try a private hard link in the store. If links are
+unavailable, use V2 within its raw limit. If a link fails during publication,
+or an existing block can neither be used nor repaired (permission denied,
+device error, not a regular file), rebuild V2 from the verified staged frames
+outside the incremental lock and recheck the compressed limit. Each session
+that shares such a block pays for this second encoding until the entry is
+fixed or removed. Skip sessions too large for this fallback. Failures that
+say nothing about the entry, such as lock contention, a full disk or too many
+open files, skip the session and a later build tries again.
+
+If V3 exceeds the compressed limit during encoding or publication, Forge
+skips the session even when V2 would fit. This can happen when an existing
+block takes more space than its staged replacement. The next build may
+start cold, and the same inputs can lead to the same decision again.
+
+A writer that finds a damaged regular block verifies its own staged frame
+against the block ID. Under shared `incr.lock` it takes `incr-repair.lock`
+for a second check and atomically replaces the block if still damaged.
+Existing readers can finish on the old file or start cold. The writer
+leaves links and unreadable entries alone. A mutating `store verify` holds
+exclusive `incr.lock` during its incremental audit so it cannot quarantine
+a concurrent repair. Builds do not wait for that audit. One that finishes
+meanwhile skips storing its session, and one that needs a session starts cold
+after two seconds. The audit lists the units before it takes the lock, so it
+can still quarantine the record of a session published in between.
+
+V3 splits the canonical uncompressed `FINCR002` stream into blocks of at
+most 1 MiB. A file of 1 MiB or more starts on a fresh block so a size change
+in a preceding file cannot shift its boundaries. A byte insertion within a
+large file can still change all subsequent blocks in that file. Each distinct
+block is compressed at zstd level 1 in a private temporary file and linked
+without replacement to `v2/incr-packs/<ab>/<blake3>.chunk`. After leak
+scanning, the writer publishes the blocks under shared `v2/incr.lock`,
+verifies any existing blocks and atomically replaces the record last.
+Interrupted publication can leave unreferenced blocks for the next sweep.
+
+The V3 record holds the stream digest, distinct compressed bytes at
+publication, raw bytes, file count and ordered block IDs. Its limit is 256
+KiB. Admission allows up to 1 GiB raw and 4096 files, with the same
+per-pack compressed budget as V2 applied to distinct blocks in the session,
+including previously stored ones. A large incompressible file can still
+exceed that budget. Restore accepts one zstd frame per block (at most 2 MiB
+encoded and 1 MiB decoded), checks each block digest and the full stream,
+and installs the staged directory only after successful verification. Any
+failure leaves the next build free to start cold.
+
+A repair by a Forge with another zstd version or level can change the
+length of a frame, so restore does not compare the total in the record. It
+stops after 128 MiB of distinct compressed bytes instead. Older sessions
+stay restorable unless longer frames push them over that limit.
+
+The incremental sweep and full collection both charge each shared object
+once and release it after its final reference disappears.
+
+To compare storage and restore time on synthetic data, run
+
+```sh
+cargo test --locked -p forge-tool --bin forge store::chunks::tests:: -- --include-ignored --nocapture --test-threads=1
+```
+
+The comparison makes eight versions of one deterministic 8 MiB file,
+flipping a byte in a different block for each version. It reports compressed
+file lengths plus record lengths and the median of 24 verified restores into
+fresh directories with a warm filesystem cache. Output comparison and
+cleanup are outside the timer. A separate case restores a 257 MiB zero-filled
+file and compares digests. These cases measure reuse and restore overhead
+under controlled conditions. They do not predict savings on a given crate.
 
 On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
 from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes
@@ -1212,11 +1307,11 @@ LRU mtime again, and degrading gracefully if a pack is missing or damaged). A
 dedicated incremental-only LRU sweep (`v2/incr.lock`, throttled by `v2/incr.gc`
 to 30 s inline and also run after builds) evicts oldest `v2/incr/` records down
 to 85% of `store.incr_max_size` (default 384 MiB) and unlinks unreferenced
-`.zst` packs without ever touching `v2/units/` or `v2/blobs/`. `forge store
+`.zst` packs and `.chunk` blocks without touching `v2/units/` or `v2/blobs/`. `forge store
 verify` audits `v2/incr-packs/` and `v2/incr/` independently via streaming zstd
 + BLAKE3 decode and quarantines only damaged incremental packs/records while
 leaving compiled units intact; `forge store gc` acquires `v2/gc.lock` then
-`v2/incr.lock`, enforces `incr_max_size`, sheds optional V2 incremental packs
+`v2/incr.lock`, enforces `incr_max_size`, sheds optional incremental packs
 before evicting compiled units when `store.max_size` is tight, and sweeps
 orphan records and packs.
 When `CARGO_TARGET_DIR` lies outside the workspace, and always on Windows,

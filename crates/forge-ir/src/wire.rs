@@ -27,6 +27,14 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Forge IR binary data")
 }
 
+#[cold]
+fn budget_exceeded(required: usize, limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Forge IR decode budget exceeded: {required} bytes required, limit {limit} bytes"),
+    )
+}
+
 /// Index of each symbol in a function's own symbol table (see
 /// [`Writer::positional`]).
 pub(crate) type SymbolPositions = rustc_hash::FxHashMap<Symbol, u32>;
@@ -190,17 +198,27 @@ impl<const COUNT: bool> Writer<'_, COUNT> {
 
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
-    allocation_left: usize,
+    allocated: usize,
+    budget: usize,
 }
 
-// Limit decoded allocations for one index/body and eager reservation per table.
+// Fixed budget for one body and baseline for the wire index. Keep eager
+// reservations small even when decoding a large index.
 pub(crate) const MAX_DECODE_BYTES: usize = 512 << 20;
 const MAX_INITIAL_RESERVE: usize = 1 << 20;
 
 impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self { data, allocation_left: MAX_DECODE_BYTES }
+        Self::with_budget(data, MAX_DECODE_BYTES)
+    }
+
+    pub(crate) fn with_budget(data: &'a [u8], budget: usize) -> Self {
+        Self {
+            data,
+            allocated: 0,
+            budget,
+        }
     }
 
     #[inline]
@@ -322,25 +340,26 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
-    fn len_min(&mut self, min_item_bytes: usize) -> io::Result<usize> {
+    fn charged_len<T>(&mut self, min_item_bytes: usize) -> io::Result<usize> {
         let n = self.varu32()? as usize;
+        let bytes = n
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(invalid)?;
+        let total = self.allocated.checked_add(bytes).ok_or_else(invalid)?;
+        if total > self.budget {
+            return Err(budget_exceeded(total, self.budget));
+        }
         if n > self.data.len() / min_item_bytes {
             return Err(invalid());
         }
+        self.allocated = total;
         Ok(n)
     }
 
     #[inline]
-    fn charge(&mut self, bytes: usize) -> io::Result<()> {
-        self.allocation_left = self.allocation_left.checked_sub(bytes).ok_or_else(invalid)?;
-        Ok(())
-    }
-
-    #[inline]
     fn collection_len<T>(&mut self, min_item_bytes: usize) -> io::Result<(usize, usize)> {
-        let n = self.len_min(min_item_bytes)?;
+        let n = self.charged_len::<T>(min_item_bytes)?;
         let item_size = std::mem::size_of::<T>();
-        self.charge(n.checked_mul(item_size).ok_or_else(invalid)?)?;
         Ok((n, n.min(MAX_INITIAL_RESERVE / item_size.max(1))))
     }
 
@@ -352,15 +371,13 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
-        let n = self.len_min(1)?;
-        self.charge(n)?;
+        let n = self.charged_len::<u8>(1)?;
         Ok(self.take(n)?.to_vec())
     }
 
     #[inline]
     pub(crate) fn string(&mut self) -> io::Result<String> {
-        let n = self.len_min(1)?;
-        self.charge(n)?;
+        let n = self.charged_len::<u8>(1)?;
         let s = std::str::from_utf8(self.take(n)?).map_err(|_| invalid())?;
         Ok(s.to_owned())
     }

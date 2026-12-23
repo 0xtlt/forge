@@ -425,6 +425,16 @@ impl CodegenBackend for ForgeCodegenBackend {
         if let Some(llvm) = &self.llvm {
             return llvm.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(session) = incr_comp_session {
+            // The `-working` directory rustc finalizes. Before 1.100 it is
+            // also where the previous session's files were linked.
+            #[cfg(forge_rustc_1_100)]
+            let working = &session.new_session_directory;
+            #[cfg(not(forge_rustc_1_100))]
+            let working = &session.session_directory;
+            unit_report::incremental(working);
+        }
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()

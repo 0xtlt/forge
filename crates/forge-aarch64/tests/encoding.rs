@@ -924,6 +924,43 @@ fn restores(w: u32) -> bool {
 }
 
 #[test]
+fn empty_branch_target_keeps_its_fallthrough_exit() {
+    use forge_codegen::{CodegenContext, Triple};
+
+    // Forwarding block3 makes both arms of block2 fall through to block4.
+    // For p = 0 the entry branch still lands at the start of block2.
+    let ir = r#"
+func @f(i32) export {
+block0(p: i32):
+  brif p, block1, block2
+block1:
+  return
+block2:
+  brif p, block3, block4
+block3:
+  jump block4
+block4:
+  return
+}
+"#;
+    let isa = forge_aarch64::isa(Triple::parse("aarch64-apple-darwin").unwrap());
+    let traps = ir.replace("return", "trap 1");
+    for (src, exit) in [(ir, RET), (traps.as_str(), enc_brk(1))] {
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        for fast in [false, true] {
+            let mut ctx = CodegenContext::new();
+            ctx.fast = fast;
+            let cf = isa.compile_function(&m.decls, f, &mut ctx).unwrap();
+            let words = code_words(&cf.code);
+            let expected = [enc_cbz(false, Size::W, 0, 8), exit, exit];
+            assert_eq!(words, expected, "fast={fast}: {words:08x?}");
+        }
+    }
+}
+
+#[test]
 fn many_hot_returns_share_the_first_epilogue() {
     for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
         let code = code_words(&compile_one(triple, MANY_RETURNS, "pick").code);

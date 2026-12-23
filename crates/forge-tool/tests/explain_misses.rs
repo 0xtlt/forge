@@ -375,8 +375,16 @@ fn main() {
     assert!(stderr3.contains("3 units from the store") && stderr3.contains(" 1 compiled (1 added to the store)"), "{stderr3}");
     assert!(stderr3.contains("probe/sub.rs changed"), "{stderr3}");
 
+    // Forge stores nothing that depends on a watched file which changed less
+    // than 20 ms before rustc started: a later edit could leave the same
+    // timestamp. A fast machine gets there sooner, so wait after each edit.
+    let edit_watched = |text: &str| {
+        fs::write(root.join("watched/item.txt"), text).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
     // 4. Editing a watched directory still invalidates the main library crate.
-    fs::write(root.join("watched/item.txt"), "v2\n").unwrap();
+    edit_watched("v2\n");
     let stderr4 = s.forge(
         &root,
         &["build", "--explain-misses"],
@@ -389,7 +397,7 @@ fn main() {
     // transcript still exists on disk) still hits the store for the probe.
     let stderr5_init = s.forge(&root, &["build", "--explain-misses"], &[("CARGO_TARGET_DIR", t5.to_str().unwrap())]);
     assert!(stderr5_init.contains("2 units from the store") && stderr5_init.contains(" 1 compiled"), "{stderr5_init}");
-    fs::write(root.join("watched/item.txt"), "v3\n").unwrap();
+    edit_watched("v3\n");
     let stderr5 = s.forge(&root, &["build", "--explain-misses"], &[("CARGO_TARGET_DIR", t5.to_str().unwrap())]);
     assert!(stderr5.contains("1 unit from the store") && stderr5.contains(" 1 compiled"), "{stderr5}");
     assert!(!stderr5.contains("untracked build input"), "{stderr5}");

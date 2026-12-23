@@ -1494,6 +1494,178 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
 
 #[test]
 #[cfg(unix)]
+fn automatic_chunks_repair_and_restore_across_checkouts() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    if !portable_sessions_available() || std::env::var_os("FORGE_BACKEND").is_some() {
+        return;
+    }
+    let sandbox = Sandbox::new("repair-incremental");
+    let store = sandbox.0.join("home/store");
+    let edit = |root: &Path, revision: u8| {
+        fs::write(
+            root.join("crates/big/src/a.rs"),
+            format!("#[inline(never)] pub fn fa(x: u32) -> u32 {{ x + {revision} }}\n"),
+        )
+        .unwrap();
+    };
+    // Keep one large object stable across revisions. Its blocks are all
+    // different, so only blocks already in the store favor sharing.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let data: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(1 << 20)
+    .flatten()
+    .collect();
+    let checkout = |name: &str, revision| {
+        let root = sandbox.0.join(name);
+        write_multi_mod(&root);
+        fs::write(root.join("crates/big/src/data.bin"), &data).unwrap();
+        fs::write(
+            root.join("crates/big/src/b.rs"),
+            "#[used]\npub static DATA: [u8; 8 << 20] = *include_bytes!(\"data.bin\");\n",
+        )
+        .unwrap();
+        edit(&root, revision);
+        root
+    };
+    let build = |root: &Path| {
+        let out = sandbox.forge(root, &["build", "-p", "big"], &[]);
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        assert!(!log.contains("completely ignoring cache"), "{log}");
+        log
+    };
+    let block_ids = |record: &str| -> BTreeSet<String> {
+        record
+            .lines()
+            .filter_map(|line| line.strip_prefix("chunk\t"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let block_path = |id: &str| {
+        store
+            .join("v2/incr-packs")
+            .join(&id[..2])
+            .join(format!("{id}.chunk"))
+    };
+    // The block where the data ends and other content begins can differ
+    // between builds. So a revision need not have every block of the earlier
+    // ones. Follow each revision's own list.
+    let mut revisions: Vec<BTreeSet<String>> = Vec::new();
+    // Damaged blocks and their original frames.
+    let mut damaged = BTreeMap::new();
+    for revision in 1..=3 {
+        let root = checkout(&format!("cold-{revision}"), revision);
+        let log = build(&root);
+        assert_eq!(pack_fates(&log), [("big".into(), "stored".into())], "{log}");
+        let records = collect_store_incr_records(&store);
+        assert_eq!(records.len(), usize::from(revision), "{log}");
+        assert!(
+            records.iter().all(|r| r.starts_with("forge-incr\t3\n")),
+            "{log}"
+        );
+        let added = records
+            .iter()
+            .map(|r| block_ids(r))
+            .find(|ids| !revisions.contains(ids))
+            .unwrap();
+        revisions.push(added);
+        if revision == 2 {
+            // Only copies of the data have blocks this large once compressed.
+            for id in revisions[0].intersection(&revisions[1]) {
+                let frame = fs::read(block_path(id)).unwrap();
+                if frame.len() > 1 << 20 {
+                    fs::write(block_path(id), []).unwrap();
+                    damaged.insert(id.clone(), frame);
+                }
+            }
+            assert!(damaged.len() >= 6, "{:?}", damaged.keys());
+        }
+    }
+    // The third revision repaired exactly the damaged blocks it contains.
+    let mut repaired = Vec::new();
+    for (id, frame) in &damaged {
+        let block = block_path(id);
+        let now = fs::read(&block).unwrap();
+        if revisions[2].contains(id) {
+            assert!(now == *frame, "{id} is not repaired");
+            repaired.push(block);
+        } else {
+            assert!(now.is_empty(), "{id} changed");
+            // Nothing could repair it. The first revision still needs it.
+            fs::write(&block, frame).unwrap();
+        }
+    }
+    assert!(repaired.len() >= 6, "{repaired:?}");
+
+    // Both the original record and a later revision must still warm a
+    // different checkout on the first edit, without running store verify.
+    for revision in [1, 3] {
+        let root = checkout(&format!("hit-{revision}"), revision);
+        let log = build(&root);
+        assert!(log.contains("forge:   hit big "), "{log}");
+        let incr = root.join("target/debug/incremental");
+        assert_eq!(pending_ptrs_under(&incr).len(), 1, "{log}");
+        edit(&root, revision + 10);
+        let log = build(&root);
+        assert_eq!(
+            pack_fates(&log),
+            [("big".into(), "restored".into())],
+            "{log}"
+        );
+        assert!(pending_ptrs_under(&incr).is_empty());
+        assert_eq!(finalized_sessions_under(&incr).len(), 1);
+    }
+
+    // A block nobody may read stays as it is. New revisions use solid packs
+    // and still warm another checkout. Take a block with nothing but the
+    // data, since one at its edge can be absent from a later revision.
+    let blocked = repaired
+        .iter()
+        .find(|block| {
+            let raw = zstd::stream::decode_all(fs::read(block).unwrap().as_slice()).unwrap();
+            data.windows(16)
+                .position(|w| w == &raw[..16])
+                .is_some_and(|at| data[at..].starts_with(&raw))
+        })
+        .unwrap();
+    fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(blocked).is_ok() {
+        return; // root
+    }
+    let known = collect_store_incr_records(&store).len();
+    for revision in [21, 22] {
+        let log = build(&checkout(&format!("cold-{revision}"), revision));
+        assert_eq!(pack_fates(&log), [("big".into(), "stored".into())], "{log}");
+    }
+    let records = collect_store_incr_records(&store);
+    assert_eq!(records.len(), known + 2);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.starts_with("forge-incr\t2\n"))
+            .count(),
+        2
+    );
+    assert_eq!(blocked.metadata().unwrap().permissions().mode() & 0o777, 0);
+    let root = checkout("hit-22", 22);
+    build(&root);
+    edit(&root, 32);
+    let log = build(&root);
+    assert_eq!(
+        pack_fates(&log),
+        [("big".into(), "restored".into())],
+        "{log}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
 fn portable_incremental_warm_first_edit_across_worktrees() {
     let default_rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let is_nightly = default_rustc_vv.contains("nightly") || default_rustc_vv.contains("dev");
