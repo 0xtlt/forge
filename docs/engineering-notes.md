@@ -1170,7 +1170,7 @@ by `forge worktree seed`, marked with `.forge-seeded` until the first build
 succeeds), the wrapper drops Cargo's `-C incremental` flag;
 cargo is not told (`CARGO_INCREMENTAL=0` is in its fingerprints: the second
 build would compile everything again). Outside CI (when no standard CI
-environment variable is set and `incr_max_size > 0`), portable solid-zstd
+environment variable is set and `incr_max_size > 0`), portable zstd
 incremental session caching is ON by default for eligible workspace crates on
 nightly toolchains or when Forge's plugin already sets `RUSTC_BOOTSTRAP=1`
 (respecting `RUSTC_BOOTSTRAP=-1`; ordinary stable `--llvm` builds never enable
@@ -1194,20 +1194,31 @@ output directory or the session's own, as spelled or canonical, keeps the
 session local, as does a directory that cannot be resolved; on Windows in any case, with either slash, with escaped
 backslashes and in UTF-16), the finalized session is streamed outside all locks through
 BLAKE3 and zstd level 1 into a deterministic `FINCR002` pack in `v2/tmp/`, then
-published under a non-blocking shared `v2/incr.lock` to
-`v2/incr-packs/<ab>/<pack_blake3>.zst` with a `forge-incr\t2` record under
-`v2/incr/<ab>/<k1>/<k2>` (leaving `v2/units/` manifests and `v2/blobs/`
-unchanged, while retaining read compatibility with legacy `forge-incr\t1`
-records). Packs larger than `(incr_max_size / 4).clamp(16 MiB, 128 MiB)` or
-sessions over 256 MiB raw / 4096 files are skipped without affecting normal
-unit storage.
+published under a non-blocking shared `v2/incr.lock`. The record lives under
+`v2/incr/<ab>/<k1>/<k2>`. The unit keys, manifests and blobs are unchanged.
+Readers accept legacy V1 records as well as solid V2 and block-based V3.
+Both writers enforce the same 4096-file limit and compressed budget of
+`(incr_max_size / 4).clamp(16 MiB, 128 MiB)`.
 
-Set `FORGE_STORE_INCR_CHUNKS=1` to write `forge-incr\t3` records for
-eligible portable sessions. The default writer still emits V2. The switch
-does not enable caching in CI, override a zero budget or change a unit key.
-Readers accept V1, V2 and V3 regardless of the switch. Older builds can
-discard V3 records and chunks during verification or collection. Use a
-separate store when testing alongside an older build.
+Forge chooses one encoder before streaming the session.
+
+- Below 4 MiB raw, or with no full 1 MiB file block to sample, use a solid
+  V2 pack at `v2/incr-packs/<ab>/<pack_blake3>.zst`.
+- From 4 through 256 MiB, inspect at most eight record headers under the
+  same K1. If none is V3, seed shared blocks with this session. This can
+  cost a little extra on the first write and can repeat after eviction.
+- When a seed exists, sample up to four evenly spaced full blocks from
+  large files, reading at most a quarter of the input. Choose V3 if a
+  sampled block already exists or repeats in the sample. Otherwise use V2.
+  Sampling can miss reuse. It never replaces leak scanning or verification.
+- Above 256 MiB and through 1 GiB only V3 is eligible, even if all files
+  are small. Skip larger sessions without affecting compiled unit storage.
+
+Before choosing V3, try a private hard link in the store. If links are
+unavailable, use V2 within its raw limit. If a link fails during publication,
+rebuild V2 from the verified staged frames outside the incremental lock and
+recheck the compressed limit. Skip sessions too large for this fallback.
+Corrupt existing blocks fail verification and are never silently adopted.
 
 V3 splits the canonical uncompressed `FINCR002` stream into blocks of at
 most 1 MiB. A file of 1 MiB or more starts on a fresh block so a size change
@@ -1217,8 +1228,7 @@ block is compressed at zstd level 1 in a private temporary file and linked
 without replacement to `v2/incr-packs/<ab>/<blake3>.chunk`. After leak
 scanning, the writer publishes the blocks under shared `v2/incr.lock`,
 verifies any existing blocks and atomically replaces the record last.
-A filesystem without hard links skips this optional write. Interrupted
-publication can leave unreferenced blocks for the next sweep.
+Interrupted publication can leave unreferenced blocks for the next sweep.
 
 The V3 record holds the stream digest, distinct compressed bytes, raw bytes,
 file count and ordered block IDs. Its limit is 256 KiB. Admission allows up

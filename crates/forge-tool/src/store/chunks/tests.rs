@@ -34,7 +34,7 @@ impl Fixture {
                 CRATE,
                 SESSION,
                 &[(FILE.into(), src.into(), src.metadata().unwrap().len())],
-                (16 << 20, chunked),
+                (16 << 20, PackFormat::Forced(chunked)),
                 0,
                 |_| false,
             )
@@ -163,7 +163,7 @@ fn staging_limits_leaks_and_busy_gc_leave_no_objects() {
                 CRATE,
                 SESSION,
                 &[(FILE.into(), src.clone(), size)],
-                (limit, true),
+                (limit, PackFormat::Forced(true)),
                 needle,
                 |data| needle == 4 && data.windows(4).any(|s| s == b"leak"),
             )
@@ -184,7 +184,7 @@ fn staging_limits_leaks_and_busy_gc_leave_no_objects() {
         CRATE,
         SESSION,
         &[(FILE.into(), src.clone(), len)],
-        (1, true),
+        (1, PackFormat::Forced(true)),
         0,
         |_| false,
     );
@@ -298,14 +298,39 @@ fn above_solid_cap() {
     let input = [(FILE.into(), src.clone(), size)];
     assert_eq!(
         f.store
-            .stage_pack(CRATE, SESSION, &input, (16 << 20, false), 0, |_| false)
+            .stage_pack(
+                CRATE,
+                SESSION,
+                &input,
+                (16 << 20, PackFormat::Forced(false)),
+                0,
+                |_| false
+            )
             .unwrap()
             .err(),
         Some(PackRefusal::TooLarge)
     );
     let key = "a".repeat(64);
-    let staged = f.stage(&src, true);
-    assert!(f.store.write_incremental_pack(&key, &f.k2, staged).unwrap());
+    let stage = || {
+        f.store
+            .stage_incremental_pack(&key, CRATE, SESSION, &input, 16 << 20, 0, |_| false)
+            .unwrap()
+            .unwrap()
+    };
+    let blocked = stage();
+    let shard = block_shard(&f, &blocked);
+    assert!(
+        !f.store
+            .write_incremental_pack(&key, &f.k2, blocked)
+            .unwrap()
+    );
+    assert!(f.store.read_incremental(&key, &f.k2).is_none());
+    fs::remove_file(shard).unwrap();
+    assert!(
+        f.store
+            .write_incremental_pack(&key, &f.k2, stage())
+            .unwrap()
+    );
     let session = f.store.read_incremental(&key, &f.k2).unwrap();
     assert_eq!(f.store.incr_pack_entries().count(), 2);
     let dst = f.dir.join("out");
@@ -424,7 +449,14 @@ fn changing_an_earlier_file_does_not_shift_large_payloads() {
         ];
         let staged = f
             .store
-            .stage_pack(CRATE, SESSION, &files, (16 << 20, true), 0, |_| false)
+            .stage_pack(
+                CRATE,
+                SESSION,
+                &files,
+                (16 << 20, PackFormat::Forced(true)),
+                0,
+                |_| false,
+            )
             .unwrap()
             .unwrap();
         assert!(
@@ -446,4 +478,108 @@ fn changing_an_earlier_file_does_not_shift_large_payloads() {
     assert_eq!(gc.sessions_removed, 2);
     assert_eq!(gc.packs_removed, 2);
     assert_eq!(gc.bytes_left, 0);
+}
+
+#[test]
+fn automatic_selection_seeds_shares_and_returns_to_solid() {
+    let f = Fixture::new("chunk-auto");
+    let store = &f.store;
+    let key = "a".repeat(64);
+    let src = f.dir.join("input");
+    let publish = |rev: u8, data: &[u8]| {
+        fs::write(&src, data).unwrap();
+        let k2 = format!("{rev:064x}");
+        let files = [(FILE.into(), src.clone(), data.len() as u64)];
+        let staged = store
+            .stage_incremental_pack(&key, CRATE, SESSION, &files, 16 << 20, 0, |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(store.write_incremental_pack(&key, &k2, staged).unwrap());
+        let session = store.read_incremental(&key, &k2).unwrap();
+        let dst = f.dir.join(rev.to_string());
+        assert!(store.restore_incremental_session(&session, &dst).unwrap());
+        assert_eq!(
+            fs::read(dst.join(CRATE).join(SESSION).join(FILE)).unwrap(),
+            data
+        );
+        session.payload
+    };
+    let mut data = incompressible_bytes(8 * BLOCK, 93);
+    assert!(matches!(
+        publish(0, &data[..BLOCK]),
+        IncrementalPayload::V2(_)
+    ));
+    assert!(matches!(publish(1, &data), IncrementalPayload::V3(..)));
+    let before = store.status().incr_bytes;
+    data[0] ^= 1;
+    assert!(matches!(publish(2, &data), IncrementalPayload::V3(..)));
+    assert!(store.status().incr_bytes - before < 2 * BLOCK as u64);
+    data.rotate_right(1);
+    assert!(matches!(publish(3, &data), IncrementalPayload::V2(_)));
+    assert!(matches!(
+        publish(4, &incompressible_bytes(8 * BLOCK, 94)),
+        IncrementalPayload::V2(_)
+    ));
+    data.rotate_left(1);
+    assert!(matches!(publish(5, &data), IncrementalPayload::V3(..)));
+    assert_eq!(fs::read_dir(store.root.join("tmp")).unwrap().count(), 0);
+}
+
+// Make a particular chunk shard unusable *after* successful staging.
+// A probe alone cannot guarantee publication will work.
+fn block_shard(f: &Fixture, staged: &StagedIncrementalPack) -> PathBuf {
+    let StagedData::Chunked(data) = &staged.data else {
+        panic!()
+    };
+    let id = data
+        .order
+        .iter()
+        .find(|id| id[..2] != staged.pack.sha[..2])
+        .unwrap();
+    let shard = path(&f.store, id).parent().unwrap().to_owned();
+    fs::create_dir_all(shard.parent().unwrap()).unwrap();
+    fs::write(&shard, b"blocked").unwrap();
+    shard
+}
+
+#[test]
+fn late_link_failure_uses_scanned_bytes_and_rechecks_solid_budget() {
+    let f = Fixture::new("chunk-fallback");
+    let key = "a".repeat(64);
+    let src = f.dir.join("input");
+    let data = incompressible_bytes(BLOCK, 20).repeat(4);
+    fs::write(&src, &data).unwrap();
+    let files = [(FILE.into(), src.clone(), data.len() as u64)];
+    let stage = |limit| {
+        f.store
+            .stage_incremental_pack(&key, CRATE, SESSION, &files, limit, 0, |_| false)
+            .unwrap()
+            .unwrap()
+    };
+    let capped = stage(2 << 20);
+    let staged = stage(16 << 20);
+    let shard = block_shard(&f, &staged);
+    fs::write(src, b"changed after leak scan").unwrap();
+    assert!(
+        f.store
+            .write_incremental_pack(&key, &f.k2, capped)
+            .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
+    );
+    assert!(f.store.read_incremental(&key, &f.k2).is_none());
+    assert!(f.store.write_incremental_pack(&key, &f.k2, staged).unwrap());
+    fs::remove_file(shard).unwrap();
+    let session = f.store.read_incremental(&key, &f.k2).unwrap();
+    assert!(matches!(session.payload, IncrementalPayload::V2(_)));
+    let dst = f.dir.join("out");
+    assert!(f.store.restore_incremental_session(&session, &dst).unwrap());
+    assert_eq!(
+        fs::read(dst.join(CRATE).join(SESSION).join(FILE)).unwrap(),
+        data
+    );
+    f.store
+        .gc_incremental(DEFAULT_INCR_MAX_BYTES)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.store.incr_pack_entries().count(), 1);
+    assert_eq!(fs::read_dir(f.store.root.join("tmp")).unwrap().count(), 0);
 }

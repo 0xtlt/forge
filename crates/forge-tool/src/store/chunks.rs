@@ -20,10 +20,97 @@ fn path(store: &Store, id: &str) -> PathBuf {
     store.incr_pack_path(id).with_extension("chunk")
 }
 
+// Only use metadata to predict savings. A hit can disappear or be corrupt:
+// the encoder stages its own bytes and publish verifies any winning object.
+pub(super) fn select(store: &Store, k1: &str, raw: u64, files: &[(&str, &Path, u64)]) -> bool {
+    if raw < 4 * BLOCK as u64 || !valid_blob_id(k1) {
+        return false;
+    }
+    if raw <= MAX_INCREMENTAL_SESSION_BYTES {
+        let blocks: u64 = files.iter().map(|(_, _, len)| len / BLOCK as u64).sum();
+        if blocks == 0 || (has_seed(store, k1) && !sample_hits(store, files, blocks, raw)) {
+            return false;
+        }
+    }
+    links_available(store).is_ok()
+}
+
+// Look at a bounded number of headers, never the entire store. Re-seed
+// after eviction or a run of solid packs so future edits can share again.
+fn has_seed(store: &Store, k1: &str) -> bool {
+    let dir = store.incr_dir(k1);
+    if store.check_dirs(&dir).is_err() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.take(8).flatten().any(|entry| {
+        let mut header = [0; INCR_RECORD_HEADER_V3.len()];
+        entry.file_name().to_str().is_some_and(valid_blob_id)
+            && open_regular(&entry.path())
+                .and_then(|mut file| file.read_exact(&mut header))
+                .is_ok()
+            && header == INCR_RECORD_HEADER_V3.as_bytes()
+    })
+}
+
+// Only full blocks in independently aligned payloads have known offsets.
+// Sample evenly spaced midpoints, reading at most 4 MiB or 1/4 of the input.
+fn sample_hits(store: &Store, files: &[(&str, &Path, u64)], blocks: u64, raw: u64) -> bool {
+    let count = blocks.min(4).min(raw / (4 * BLOCK as u64));
+    let mut buf = vec![0; BLOCK];
+    let mut seen = std::collections::HashSet::new();
+    let mut start = 0;
+    let mut i = 0;
+    for &(_, file, len) in files {
+        let end = start + len / BLOCK as u64;
+        while i < count {
+            let index = (2 * i + 1) * blocks / (2 * count);
+            if index >= end {
+                break;
+            }
+            i += 1;
+            let offset = (index - start) * BLOCK as u64;
+            if open_regular(file)
+                .and_then(|mut f| {
+                    f.seek(io::SeekFrom::Start(offset))?;
+                    f.read_exact(&mut buf)
+                })
+                .is_err()
+            {
+                continue;
+            }
+            let id = hash::hex_of(&buf);
+            let dest = path(store, &id);
+            if !seen.insert(id)
+                || (store.check_parent(&dest).is_ok()
+                    && fs::symlink_metadata(dest)
+                        .is_ok_and(|m| m.is_file() && (1..=MAX_ENCODED).contains(&m.len())))
+            {
+                return true;
+            }
+        }
+        start = end;
+    }
+    false
+}
+
+fn links_available(store: &Store) -> io::Result<()> {
+    let src = store.tmp_path();
+    store.with_store_parent(&src, || create_private_file(&src))?;
+    let src = TempFileGuard::new(src);
+    let dst = store.tmp_path();
+    fs::hard_link(&src.path, &dst)?;
+    drop(TempFileGuard::new(dst));
+    Ok(())
+}
+
 /// Stage each distinct block once. No object is visible before the entire
 /// session has passed leak scanning and admission.
 pub(super) struct Staged {
     limit: u64,
+    stream_bytes: u64,
     order: Vec<String>,
     files: HashMap<String, TempFileGuard>,
     pub(super) bytes: u64,
@@ -42,6 +129,7 @@ impl<'a> Encoder<'a> {
             buf: Vec::with_capacity(BLOCK),
             staged: Staged {
                 limit: limit.min(MAX_COMPRESSED),
+                stream_bytes: 0,
                 order: Vec::new(),
                 files: HashMap::new(),
                 bytes: 0,
@@ -50,6 +138,7 @@ impl<'a> Encoder<'a> {
     }
 
     pub(super) fn push(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        self.staged.stream_bytes += bytes.len() as u64;
         while !bytes.is_empty() {
             let n = bytes.len().min(BLOCK - self.buf.len());
             self.buf.extend_from_slice(&bytes[..n]);
@@ -104,24 +193,54 @@ impl Staged {
     /// racing publisher may win. Validate its bytes before committing a
     /// reference. Never overwrite an existing object in place.
     pub(super) fn publish(
-        self,
+        &self,
         store: &Store,
         pack: &mut IncrementalPack,
-    ) -> io::Result<Vec<String>> {
+    ) -> io::Result<Option<Vec<String>>> {
         let mut bytes = 0;
-        for (id, tmp) in self.files {
-            let dest = path(store, &id);
+        for (id, tmp) in &self.files {
+            let dest = path(store, id);
             bytes += match store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest)) {
                 Ok(()) => fs::metadata(&tmp.path)?.len(),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_block(&dest, &id)?.1,
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_block(&dest, id)?.1,
+                Err(_) => return Ok(None),
             };
         }
         if bytes > self.limit {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         pack.compressed_bytes = bytes;
-        Ok(self.order)
+        Ok(Some(self.order.clone()))
+    }
+
+    // Only on a late link failure. The original source may have changed
+    // since leak scanning. Use the private frames, including repeated IDs,
+    // and enforce the budget again for the single solid stream.
+    pub(super) fn solid(
+        &self,
+        store: &Store,
+        pack: &mut IncrementalPack,
+    ) -> io::Result<TempFileGuard> {
+        let tmp = store.tmp_path();
+        let file = store.with_store_parent(&tmp, || create_private_file(&tmp))?;
+        let guard = TempFileGuard::new(tmp);
+        let mut encoder =
+            zstd::stream::write::Encoder::new(io::BufWriter::new(file), INCR_ZSTD_LEVEL)?;
+        encoder.set_pledged_src_size(Some(self.stream_bytes))?;
+        for id in &self.order {
+            let (raw, _) = read_block(&self.files[id].path, id)?;
+            encoder.write_all(&raw)?;
+            if encoder.get_ref().get_ref().metadata()?.len() > self.limit {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+        }
+        let mut writer = encoder.finish()?;
+        writer.flush()?;
+        pack.compressed_bytes = writer.get_ref().metadata()?.len();
+        if pack.compressed_bytes > self.limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(guard)
     }
 }
 

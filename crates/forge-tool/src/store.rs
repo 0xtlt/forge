@@ -5,7 +5,7 @@
 //! <store>/v2/units/ab/<K1>/<K2>         manifest of one compiled unit
 //! <store>/v2/incr/ab/<K1>/<K2>          optional portable incremental session record (mtime = LRU)
 //! <store>/v2/incr-packs/ab/<pack>.zst   solid zstd-compressed workspace incremental session pack
-//! <store>/v2/incr-packs/ab/<id>.chunk   opt-in, independently compressed incremental block
+//! <store>/v2/incr-packs/ab/<id>.chunk   independently compressed incremental block
 //! <store>/v2/incr.lock                  dedicated lock for incremental packs and incremental LRU gc
 //! <store>/v2/incr.gc                    when the last opportunistic incremental LRU sweep ran
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
@@ -1271,23 +1271,9 @@ pub const COLD_BLOB_AGE: Duration = Duration::from_secs(24 * 3600);
 /// `FORGE_STORE_INCR_MAX_SIZE=0` to disable incremental pack caching.
 pub const DEFAULT_INCR_MAX_BYTES: u64 = 384 << 20;
 
-/// Maximum uncompressed raw file bytes of a single workspace incremental
-/// session accepted for caching or restore (256 MiB).
-pub const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
-
-pub(crate) const CHUNKS_ENV: &str = "FORGE_STORE_INCR_CHUNKS";
-
-fn chunk_writes_enabled() -> bool {
-    std::env::var(CHUNKS_ENV).as_deref() == Ok("1")
-}
-
-pub(crate) fn incremental_session_limit() -> u64 {
-    if chunk_writes_enabled() {
-        chunks::RAW_LIMIT
-    } else {
-        MAX_INCREMENTAL_SESSION_BYTES
-    }
-}
+/// Solid V2 packs have a smaller decode limit than block-based V3 packs.
+const MAX_INCREMENTAL_SESSION_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_INCREMENTAL_RAW_BYTES: u64 = chunks::RAW_LIMIT;
 
 /// Maximum number of files permitted inside one `FINCR002` incremental pack.
 pub const MAX_INCR_FILES: u32 = 4096;
@@ -1860,7 +1846,7 @@ pub struct IncrementalPack {
 pub enum IncrementalPayload {
     /// Legacy `forge-incr\t1`: individual per-file blobs in `v2/blobs/`.
     V1(Vec<IncrementalFile>),
-    /// Default `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
+    /// Solid `forge-incr\t2`: single solid-zstd pack in `v2/incr-packs/`.
     V2(IncrementalPack),
     /// Ordered BLAKE3 block IDs. Compressed bytes count distinct blocks.
     V3(IncrementalPack, Vec<String>),
@@ -1886,6 +1872,12 @@ pub struct StagedIncrementalPack {
     pub crate_dir: String,
     pub session_dir: String,
     pub pack: IncrementalPack,
+}
+
+enum PackFormat<'a> {
+    Auto(&'a str),
+    #[cfg(test)]
+    Forced(bool),
 }
 
 enum StagedData {
@@ -6114,8 +6106,10 @@ impl Store {
     /// Returns a [`PackRefusal`] (and deletes the temporary file) if any file
     /// leaks a forbidden path (`has_leak`), exceeds size/file-count caps,
     /// changes size concurrently, or compresses larger than `max_pack_bytes`.
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_incremental_pack(
         &self,
+        k1: &str,
         crate_dir: &str,
         session_dir: &str,
         files: &[(String, PathBuf, u64)],
@@ -6123,7 +6117,7 @@ impl Store {
         max_needle_len: usize,
         has_leak: impl Fn(&[u8]) -> bool,
     ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
-        let limits = (max_pack_bytes, chunk_writes_enabled());
+        let limits = (max_pack_bytes, PackFormat::Auto(k1));
         match self.stage_pack(
             crate_dir,
             session_dir,
@@ -6142,15 +6136,10 @@ impl Store {
         crate_dir: &str,
         session_dir: &str,
         files: &[(String, PathBuf, u64)],
-        (max_pack_bytes, chunked): (u64, bool),
+        (max_pack_bytes, format): (u64, PackFormat<'_>),
         max_needle_len: usize,
         has_leak: impl Fn(&[u8]) -> bool,
     ) -> io::Result<Result<StagedIncrementalPack, PackRefusal>> {
-        let raw_limit = if chunked {
-            chunks::RAW_LIMIT
-        } else {
-            MAX_INCREMENTAL_SESSION_BYTES
-        };
         if max_pack_bytes == 0
             || !valid_single_component(crate_dir)
             || !valid_single_component(session_dir)
@@ -6173,7 +6162,7 @@ impl Store {
             let Some(next_raw) = raw_bytes.checked_add(*size) else {
                 return Ok(Err(PackRefusal::TooLarge));
             };
-            if next_raw > raw_limit {
+            if next_raw > chunks::RAW_LIMIT {
                 return Ok(Err(PackRefusal::TooLarge));
             }
             raw_bytes = next_raw;
@@ -6192,6 +6181,15 @@ impl Store {
         sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
         if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
             return Ok(Err(PackRefusal::Unusable));
+        }
+
+        let chunked = match format {
+            PackFormat::Auto(k1) => chunks::select(self, k1, raw_bytes, &sorted),
+            #[cfg(test)]
+            PackFormat::Forced(chunked) => chunked,
+        };
+        if !chunked && raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
+            return Ok(Err(PackRefusal::TooLarge));
         }
 
         enum Encoder<'a> {
@@ -6245,7 +6243,7 @@ impl Store {
             };
             // Large files take longer to scan. Refuse an in-place rewrite
             // even when the file's length happens to stay the same.
-            let before = if chunked { FileIdentity::from_file(&src) } else { None };
+            let before = FileIdentity::from_file(&src);
             let mut read_total: u64 = 0;
             let mut carry: usize = 0;
             loop {
@@ -6316,37 +6314,28 @@ impl Store {
         if !valid_blob_id(k1) || !valid_blob_id(k2) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad incremental store key"));
         }
-        let Some(_incr_lock) = self.incr_lock(false, false)? else {
+        let Some(mut lock) = self.incr_lock(false, false)? else {
             return Ok(false);
         };
+        // A successful probe is only a hint. A specific shard can reject
+        // links too. Rebuild from the scanned bytes outside incr.lock.
         let payload = match staged.data {
-            StagedData::Chunked(data) => {
-                let ids = data.publish(self, &mut staged.pack)?;
-                IncrementalPayload::V3(staged.pack, ids)
-            }
-            StagedData::Solid(mut tmp) => {
-                let pack_dest = self.incr_pack_path(&staged.pack.sha);
-                match self.with_store_parent(&pack_dest, || fs::hard_link(&tmp.path, &pack_dest)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        // Content-addressed dedup: keep an existing non-empty regular
-                        // pack without touching it (avoids Windows sharing conflicts).
-                        if !fs::symlink_metadata(&pack_dest)
-                            .is_ok_and(|md| md.is_file() && md.len() > 0)
-                        {
-                            self.with_store_parent(&pack_dest, || {
-                                fs::rename(&tmp.path, &pack_dest)
-                            })?;
-                            tmp.disarm();
-                        }
+            StagedData::Chunked(data) => match data.publish(self, &mut staged.pack)? {
+                Some(ids) => IncrementalPayload::V3(staged.pack, ids),
+                None => {
+                    drop(lock);
+                    if staged.pack.raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
+                        return Ok(false);
                     }
-                    Err(_) => {
-                        self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
-                        tmp.disarm();
-                    }
+                    let tmp = data.solid(self, &mut staged.pack)?;
+                    let Some(reacquired) = self.incr_lock(false, false)? else {
+                        return Ok(false);
+                    };
+                    lock = reacquired;
+                    self.publish_solid(tmp, staged.pack)?
                 }
-                IncrementalPayload::V2(staged.pack)
-            }
+            },
+            StagedData::Solid(tmp) => self.publish_solid(tmp, staged.pack)?,
         };
         let session = IncrementalSession {
             crate_dir: staged.crate_dir,
@@ -6354,7 +6343,32 @@ impl Store {
             payload,
         };
         self.write_incremental(k1, k2, &session)?;
+        drop(lock);
         Ok(true)
+    }
+
+    fn publish_solid(
+        &self,
+        mut tmp: TempFileGuard,
+        pack: IncrementalPack,
+    ) -> io::Result<IncrementalPayload> {
+        let pack_dest = self.incr_pack_path(&pack.sha);
+        match self.with_store_parent(&pack_dest, || fs::hard_link(&tmp.path, &pack_dest)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Content-addressed dedup: keep an existing non-empty regular
+                // pack without touching it (avoids Windows sharing conflicts).
+                if !fs::symlink_metadata(&pack_dest).is_ok_and(|md| md.is_file() && md.len() > 0) {
+                    self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
+                    tmp.disarm();
+                }
+            }
+            Err(_) => {
+                self.with_store_parent(&pack_dest, || fs::rename(&tmp.path, &pack_dest))?;
+                tmp.disarm();
+            }
+        }
+        Ok(IncrementalPayload::V2(pack))
     }
 
     pub fn write_incremental(&self, k1: &str, k2: &str, session: &IncrementalSession) -> io::Result<()> {
@@ -8448,7 +8462,7 @@ pub struct Status {
     /// in `blobs` and `blob_bytes`.
     pub compressed_blobs: u64,
     pub compressed_blob_bytes: u64,
-    /// Cached workspace incremental sessions (`v2/incr/`) and solid-zstd pack
+    /// Cached workspace incremental sessions (`v2/incr/`) and zstd pack
     /// bytes (`v2/incr-packs/`).
     pub incr_sessions: u64,
     pub incr_bytes: u64,
@@ -13808,6 +13822,7 @@ mod tests {
         put(&store, &dir, &k1, &k2, "demo", b"compiled-rlib-bytes");
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "demo-1abc",
                 "s-1000-2000-abcdef",
                 &files,
@@ -13833,6 +13848,7 @@ mod tests {
         let reversed: Vec<_> = files.iter().rev().cloned().collect();
         let staged_dup = store
             .stage_incremental_pack(
+                &k1,
                 "demo-1abc",
                 "s-1000-2000-abcdef",
                 &reversed,
@@ -13886,7 +13902,7 @@ mod tests {
         // 2. Non-blocking write_incremental_pack skips silently when exclusive incr.lock is held.
         let excl = store.incr_lock(true, true).unwrap().unwrap();
         let staged_blocked = store
-            .stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
+            .stage_incremental_pack(&k1, "demo-1abc", "s-1000-2000-abcdef", &files, 16 << 20, 0, |_| false)
             .unwrap()
             .unwrap();
         let StagedData::Solid(tmp) = &staged_blocked.data else {
@@ -13910,7 +13926,12 @@ mod tests {
         drop(excl);
 
         // 3. Per-pack cap rejection cleans up temp file and says so.
-        let refusal = store.stage_incremental_pack("demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| false).unwrap().err();
+        let refusal = store
+            .stage_incremental_pack(&k1, "demo-1abc", "s-1000-2000-abcdef", &files, 1, 0, |_| {
+                false
+            })
+            .unwrap()
+            .err();
         assert_eq!(refusal, Some(PackRefusal::TooLarge));
 
         // 4. Leak detection across 256 KiB chunk boundaries rejects staging,
@@ -13923,6 +13944,7 @@ mod tests {
         assert_eq!(
             store
                 .stage_incremental_pack(
+                    &k1,
                     "demo-1abc",
                     "s-1000-2000-abcdef",
                     &[("big.bin".into(), big_file.clone(), big_bytes.len() as u64)],
@@ -13944,6 +13966,7 @@ mod tests {
         assert_eq!(
             store
                 .stage_incremental_pack(
+                    &k1,
                     "demo-1abc",
                     "s-1000-2000-abcdef",
                     &[("big.bin".into(), big_file, long_bytes.len() as u64)],
@@ -14120,6 +14143,7 @@ mod tests {
             fs::write(&f, &payload).unwrap();
             let staged = store
                 .stage_incremental_pack(
+                    &k1,
                     &format!("crate{idx}-1abc"),
                     "s-1000-2000-abcdef",
                     &[("dep-graph.bin".into(), f, payload.len() as u64)],
@@ -14236,6 +14260,7 @@ mod tests {
         let stage = |name: &str, src: &Path, len: u64| {
             store
                 .stage_incremental_pack(
+                    &k1_a,
                     name,
                     "s-1000-2000-abcdef",
                     &[("dep-graph.bin".into(), src.to_path_buf(), len)],

@@ -529,7 +529,7 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Whether bounded solid-zstd workspace incremental session caching
+/// Whether bounded workspace incremental session caching
 /// (`v2/incr-packs/`) is enabled given `incr_max_size` and env lookup `var`.
 ///
 /// - Explicit `FORGE_STORE_INCREMENTAL=1|true|yes|on`: enabled (even in CI),
@@ -2489,7 +2489,7 @@ pub(super) fn tracks_env(name: &str) -> bool {
     // flag it becomes), and how many threads the plugin uses (what it
     // compiles does not depend on it).
     const NOT: &[&str] =
-        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", store::CHUNKS_ENV, "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
+        &["FORGE_STORE", "FORGE_STORE_NO_CLONE", "FORGE_STORE_LINK_MODE", "FORGE_STORE_INCREMENTAL", "FORGE_STORE_INCR_MAX_SIZE", "FORGE_HOME", "FORGE_BACKEND", "FORGE_CARGO", "FORGE_RUSTC", "FORGE_THREADS", "FORGE_VERBOSE", "FORGE_KEY_TRACE", "FORGE_NO_PROBE_CACHE", "FORGE_NATIVE_CACHE", "FORGE_HOST_MACROS",
           "FORGE_POWER", "FORGE_JOBS", "FORGE_SCHEDULER", "FORGE_SCHEDULER_MEM", "FORGE_MAX_MEMORY", "FORGE_SINGLE_FLIGHT", "FORGE_CODEGEN_THREADS", "FORGE_RELOCATE_WORKSPACE", "FORGE_NO_LLD", "FORGE_LINKER", "FORGE_DEV_DYLIB",
           "FORGE_NO_LLVM_FALLBACK", "FORGE_STORE_VERIFY", "FORGE_ALLOW_UNTRUSTED_BACKEND", "FORGE_CGU_CACHE",
           // Read by the programs `FORGE_PGO_GEN` builds, when they exit.
@@ -8245,6 +8245,7 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
 /// stored, for [`PACK_EVENT`].
 fn collect_incremental_session_for_store(
     store: &Store,
+    k1: &str,
     crate_dir: &str,
     session_dir: &str,
     session_path: &Path,
@@ -8288,7 +8289,7 @@ fn collect_incremental_session_for_store(
         return Err("rustc left an empty session".to_owned());
     }
     let total_bytes = raw_files.iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
-    let session_limit = store::incremental_session_limit();
+    let session_limit = store::MAX_INCREMENTAL_RAW_BYTES;
     if total_bytes > session_limit {
         let (size, limit) = (
             crate::size::human(total_bytes),
@@ -8299,13 +8300,21 @@ fn collect_incremental_session_for_store(
     raw_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let leaked = std::cell::RefCell::new(None);
-    let staged = store.stage_incremental_pack(crate_dir, session_dir, &raw_files, max_pack_bytes, leaks.max_len(), |data| {
-        let found = leaks.find(data);
-        if let Some(root) = found {
-            *leaked.borrow_mut() = Some(root.to_owned());
-        }
-        found.is_some()
-    });
+    let staged = store.stage_incremental_pack(
+        k1,
+        crate_dir,
+        session_dir,
+        &raw_files,
+        max_pack_bytes,
+        leaks.max_len(),
+        |data| {
+            let found = leaks.find(data);
+            if let Some(root) = found {
+                *leaked.borrow_mut() = Some(root.to_owned());
+            }
+            found.is_some()
+        },
+    );
     match staged {
         Ok(Ok(pack)) => Ok(pack),
         Ok(Err(store::PackRefusal::Leak)) => Err(format!("the session names {}", leaked.take().unwrap_or_default())),
@@ -9466,7 +9475,8 @@ impl Unit<'_> {
             let pack = match &located_session {
                 Some((crate_dir, session_dir, session_path)) => match SessionLeakScanner::for_unit(self.paths, &fresh.tmp) {
                     Some(leaks) => {
-                        collect_incremental_session_for_store(self.store, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
+                        let key = self.stored_under(&String::from_utf8_lossy(&stderr_all));
+                        collect_incremental_session_for_store(self.store, &key, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
                     }
                     None => Err("a directory the session may name cannot be resolved".to_owned()),
                 },
@@ -9707,7 +9717,7 @@ impl Unit<'_> {
         } else {
             Method::Clone
         };
-        // Optional solid-zstd portable incremental pack staged outside all
+        // Optional portable incremental pack staged outside all
         // locks and published under non-blocking shared `v2/incr.lock` (fixed
         // lock order: `v2/gc.lock` -> `v2/incr.lock`) BEFORE publishing
         // `v2/units/<ab>/<key>/<k2>`. If incremental GC holds exclusive
@@ -19807,7 +19817,6 @@ mod tests {
     #[test]
     fn forge_store_incremental_opt_in_parsing_and_key_exclusion() {
         assert!(!tracks_env("FORGE_STORE_INCREMENTAL"));
-        assert!(!tracks_env(store::CHUNKS_ENV));
         assert!(!tracks_env("FORGE_STORE_INCR_MAX_SIZE"));
         for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 ", " true "] {
             assert!(parse_bool_opt_in(on), "expected opt-in for {on:?}");
@@ -20397,7 +20406,15 @@ mod tests {
         let store = Store::open(&dir.join("store")).unwrap();
         let collect = |budget: u64, roots: &[&str]| {
             let leaks = SessionLeakScanner::new(roots.iter().map(|r| r.to_string()), cfg!(windows));
-            collect_incremental_session_for_store(&store, &found_crate, &found_session, &found_path, budget, &leaks)
+            collect_incremental_session_for_store(
+                &store,
+                &"1".repeat(64),
+                &found_crate,
+                &found_session,
+                &found_path,
+                budget,
+                &leaks,
+            )
         };
         let budget = store::DEFAULT_INCR_MAX_BYTES;
         let captured = collect(budget, &["/ext/target", "/ws"]).unwrap();
@@ -20418,8 +20435,16 @@ mod tests {
             fs::write(file, clean).unwrap();
         }
         // So do the limits on a session and on a pack.
-        fs::File::options().write(true).open(&cache).unwrap().set_len(store::MAX_INCREMENTAL_SESSION_BYTES + 1).unwrap();
-        assert_eq!(collect(budget, &[]).err().as_deref(), Some("the session has 256.0 MiB, over the limit of 256.0 MiB"));
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_len(store::MAX_INCREMENTAL_RAW_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            collect(budget, &[]).err().as_deref(),
+            Some("the session has 1.0 GiB, over the limit of 1.0 GiB")
+        );
         fs::write(&cache, b"clean-query-cache").unwrap();
         assert!(collect(budget, &[]).is_ok());
         assert!(collect(0, &[]).is_err());
@@ -20442,28 +20467,17 @@ mod tests {
     }
 
     #[test]
-    fn incremental_chunk_opt_in_and_cold_fallback() {
-        // Use a subprocess so parallel tests keep the default V2 writer.
-        if std::env::var(store::CHUNKS_ENV).as_deref() != Ok("1") {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "wrapper::tests::incremental_chunk_opt_in_and_cold_fallback",
-                ])
-                .env(store::CHUNKS_ENV, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
+    fn incremental_automatic_chunks_and_cold_fallback() {
         let f = Fixture::new("incr-chunks");
         let store = Store::open(&f.ctx.store_root).unwrap();
         let source = f.dir.join("source");
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("dep-graph.bin"), b"synthetic").unwrap();
+        fs::write(source.join("dep-graph.bin"), vec![7; 8 << 20]).unwrap();
         let leaks = SessionLeakScanner::new(std::iter::empty(), cfg!(windows));
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
         let staged = collect_incremental_session_for_store(
             &store,
+            &k1,
             "demo-1abc",
             "s-1-2-abc",
             &source,
@@ -20471,7 +20485,6 @@ mod tests {
             &leaks,
         )
         .unwrap();
-        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
         assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
         let session = store.read_incremental(&k1, &k2).unwrap();
         assert!(matches!(session.payload, store::IncrementalPayload::V3(..)));
@@ -20580,6 +20593,7 @@ mod tests {
         fs::write(&src_file, b"v2-solid-zstd-dep-graph-data").unwrap();
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "foo-v2",
                 "s-2000-3000-abcdef",
                 &[("dep-graph.bin".into(), src_file, 28)],
