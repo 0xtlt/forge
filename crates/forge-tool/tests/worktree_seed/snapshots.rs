@@ -1,11 +1,31 @@
 //! Exercise the real Cargo / rustc path, with no registry or network.
 //! Each scenario runs with LLVM, and with the plugin `FORGE_BACKEND` names.
+//! `FORGE_TOOLCHAIN` is the toolchain of that plugin when it is not the one
+//! that runs the tests (`1.99.1`, say). Then a missing plugin is an error.
 use super::{Fixture, common, git, write};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+/// The toolchain `FORGE_TOOLCHAIN` names, and its rustc. `None` for the one
+/// that runs the tests: CI names that one everywhere else.
+static OTHER: LazyLock<Option<(String, PathBuf)>> = LazyLock::new(|| {
+    let name = std::env::var("FORGE_TOOLCHAIN").ok().filter(|name| !name.is_empty())?;
+    let out = Command::new("rustup")
+        .args(["which", "rustc", "--toolchain", &name])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "no rustc of {name}");
+    let rustc = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    let own = Path::new(env!("CARGO")).with_file_name("rustc");
+    (rustc.canonicalize().unwrap() != own.canonicalize().unwrap_or(own)).then_some((name, rustc))
+});
 
 fn rustc() -> PathBuf {
+    if let Some((_, rustc)) = &*OTHER {
+        return rustc.clone();
+    }
     let compiler = Path::new(env!("CARGO")).with_file_name("rustc");
     if compiler.is_file() {
         compiler
@@ -14,11 +34,20 @@ fn rustc() -> PathBuf {
     }
 }
 
-/// Run `scenario` with LLVM on a nightly. Portable sessions need one.
-fn with_llvm(scenario: impl FnOnce(Option<&Path>)) {
+/// The sessions of what LLVM compiles are portable on a nightly only.
+fn llvm_sessions() -> bool {
     let out = Command::new(rustc()).arg("-vV").output().unwrap();
     let version = String::from_utf8_lossy(&out.stdout);
-    if version.contains("nightly") || version.contains("dev") {
+    let portable = version.contains("nightly") || version.contains("dev");
+    if !portable {
+        eprintln!("skipped: on a stable rustc, LLVM's sessions are not portable");
+    }
+    portable
+}
+
+/// Run `scenario` with LLVM.
+fn with_llvm(scenario: impl FnOnce(Option<&Path>)) {
+    if llvm_sessions() {
         scenario(None);
     }
 }
@@ -26,6 +55,7 @@ fn with_llvm(scenario: impl FnOnce(Option<&Path>)) {
 /// Run `scenario` with the Forge backend. CI names the plugin.
 fn with_forge(scenario: impl FnOnce(Option<&Path>)) {
     let Some(plugin) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from) else {
+        assert_eq!(*OTHER, None, "no FORGE_BACKEND for FORGE_TOOLCHAIN");
         eprintln!("skipped: FORGE_BACKEND names no plugin");
         return;
     };
@@ -46,9 +76,20 @@ fn build(f: &Fixture, tree: &str, plugin: Option<&Path>) -> Command {
 }
 
 fn default_build(f: &Fixture, tree: &str) -> Command {
+    forge(f, tree, "build")
+}
+
+fn forge(f: &Fixture, tree: &str, verb: &str) -> Command {
     let mut cmd = f.command(env!("CARGO_BIN_EXE_forge"), tree);
-    cmd.args(["build", "--offline", "-j1"])
-        .env("FORGE_CARGO", env!("CARGO"))
+    if let Some((name, _)) = &*OTHER {
+        // Cargo asks rustc about the target with these flags, too.
+        cmd.arg(format!("+{name}"))
+            .env_remove("FORGE_CARGO")
+            .env("RUSTC_BOOTSTRAP", "1");
+    } else {
+        cmd.env("FORGE_CARGO", env!("CARGO"));
+    }
+    cmd.args([verb, "--offline", "-j1"])
         .env("FORGE_VERBOSE", "1")
         .env("FORGE_NATIVE_CACHE", "0")
         .env("FORGE_STORE_INCREMENTAL", "1")
@@ -168,6 +209,103 @@ fn divergent_first_builds(name: &str, plugin: Option<&Path>) {
     fs::remove_dir_all(f.dir.join("three/target")).unwrap();
     let log = fail(build(&f, "three", plugin).env("FORGE_HOME", f.dir.join("cold-home")));
     assert!(!restored(&log) && log.contains("member-stable"), "{log}");
+}
+
+#[test]
+fn the_next_edit_starts_from_the_session_of_the_restored_build_llvm() {
+    with_llvm(|plugin| next_edit("next-llvm", plugin));
+}
+
+#[test]
+fn the_next_edit_starts_from_the_session_of_the_restored_build_forge() {
+    with_forge(|plugin| next_edit("next-forge", plugin));
+}
+
+/// The build that restores a session leaves its own, here and in the store.
+/// rustc 1.99 keeps the restored one next to it. Only the new one has the
+/// module `added`, so rustc says which of them an edit started from.
+fn next_edit(name: &str, plugin: Option<&Path>) {
+    for lazy in [false, true] {
+        let f = Fixture::new(&format!("{name}-{lazy}"));
+        git(
+            &f.dir.join("main"),
+            &["worktree", "add", "-q", "-b", "three", "../three"],
+        );
+        // Each on its line: a function that moves is another one to rustc.
+        let source = |tree: &str, value: i32, added: bool, reused: &[&str]| {
+            let reused: String = reused
+                .iter()
+                .map(|module| {
+                    format!("#![rustc_partition_reused(module=\"member-{module}\", cfg=\"proof\")] ")
+                })
+                .collect();
+            let (module, call) = if added {
+                (
+                    "pub mod added { #[inline(never)] pub fn zero() -> i32 { 0 } }\n",
+                    " + added::zero()",
+                )
+            } else {
+                ("", "")
+            };
+            write(
+                f.dir.join(tree).join("member/src/lib.rs"),
+                &format!(
+                    "#![feature(rustc_attrs)]\n#![allow(internal_features)]\n{reused}\n\
+                     pub mod stable {{ #[inline(never)] pub fn identity(v: i32) -> i32 {{ v }} }}\n{module}\
+                     pub fn v() -> i32 {{ stable::identity({value}){call} }}\n"
+                ),
+            );
+        };
+        let seed = |tree: &str, args: &[&str]| {
+            let (ok, line) = f.seed(tree, args);
+            assert!(ok && !line.contains(", 0 snapshot"), "{line}");
+        };
+        source("main", 1, false, &[]);
+        let log = run(&mut build(&f, "main", plugin));
+        assert!(pack(&log, "member", " stored"), "{log}");
+
+        if lazy {
+            // The first build hits the store, the first edit restores.
+            source("two", 1, false, &[]);
+            seed("two", &[]);
+            let log = run(&mut build(&f, "two", plugin));
+            assert!(log.contains("hit member ") && !restored(&log), "{log}");
+        }
+        source("two", 2, true, &["stable"]);
+        if !lazy {
+            seed("two", &[]);
+        }
+        let log = run(&mut build(&f, "two", plugin));
+        assert!(restored(&log) && log.contains("miss member "), "{log}");
+        // An edit after a hit is a warm one. Its session stays here.
+        assert_eq!(pack(&log, "member", " stored"), !lazy, "{log}");
+        check(&f, "two", 42);
+
+        source("two", 3, true, &["stable", "added"]);
+        let log = run(&mut build(&f, "two", plugin));
+        assert!(!restored(&log) && log.contains("miss member "), "{log}");
+        check(&f, "two", 43);
+        if lazy {
+            continue;
+        }
+
+        // The store has the new session too: it seeds another checkout.
+        source("three", 4, true, &["stable", "added"]);
+        seed("three", &["../two"]);
+        let log = run(&mut build(&f, "three", plugin));
+        assert!(restored(&log), "{log}");
+        check(&f, "three", 44);
+        // The session of `main` does not do for these modules.
+        source("three", 5, true, &["stable", "added"]);
+        seed("three", &["--force"]);
+        let log = fail(&mut build(&f, "three", plugin));
+        assert!(
+            restored(&log)
+                && log.contains("CGU-reuse for `member-added` is")
+                && !log.contains("CGU-reuse for `member-stable` is"),
+            "{log}"
+        );
+    }
 }
 
 /// `forge cache doctor --apply` with a budget of zero in `tree`: how many
@@ -639,6 +777,81 @@ fn a_session_restored_after_a_hit_that_crashes_rustc_is_used_once_forge_or_llvm(
     with_forge(|plugin| crashing_lazy_session("crash-lazy-default", plugin, true));
 }
 
+/// rustc compiled the crate, and a warning quotes what it would say of its own
+/// crash. The session and the only run count, where LLVM could take over
+/// (`member`) and where rustc would run again (`top`).
+#[test]
+fn a_warning_that_quotes_a_crash_is_none() {
+    const QUOTE: &str =
+        "#[deprecated(note = \"internal compiler error\")]\nfn old() {}\npub fn quote() { old() }\n";
+    with_forge(|plugin| {
+        for (top, lazy) in [(false, false), (false, true), (true, false), (true, true)] {
+            let f = Fixture::new(&format!("quote-{top}-{lazy}"));
+            let linked = top.then(|| Linked::new(&f, plugin, true, false));
+            let member = (!top).then(|| Front::new(&f, plugin, true));
+            let front = linked.as_ref().map_or_else(|| member.as_ref().unwrap(), |l| &l.front);
+            let edit = |value: i32, more: &str| match &linked {
+                Some(linked) => linked.source("two", value, more),
+                None => write(
+                    f.dir.join("two/member/src/lib.rs"),
+                    &format!("pub fn v() -> i32 {{ {value} }}\n{more}"),
+                ),
+            };
+            let verify = |value: i32| match &linked {
+                Some(linked) => linked.check("two", value),
+                None => check(&f, "two", 40 + value),
+            };
+            let log = run(&mut front.build("main"));
+            assert!(pack(&log, front.name, " stored"), "{log}");
+            front.stage("two", lazy);
+            edit(2, QUOTE);
+            let log = run(&mut front.build("two"));
+            assert!(front.restored(&log), "{log}");
+            assert_eq!(log.matches("internal compiler error").count(), 1, "{log}");
+            assert_eq!(front.calls(), ["forge"], "{log}");
+            assert!(!log.contains("rustc crashed"), "{log}");
+            assert_eq!(pack(&log, front.name, " stored"), !lazy, "{log}");
+            verify(2);
+            let profile = if top { "release" } else { "debug" };
+            let sessions = fs::read_dir(f.dir.join("two/target").join(profile).join("incremental"))
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{}-", front.name)))
+                .flat_map(|e| fs::read_dir(e.path()).unwrap())
+                .filter(|e| e.as_ref().unwrap().path().is_dir())
+                .count();
+            assert!(sessions >= 1, "{log}");
+            edit(3, "");
+            front.compiled("two");
+            verify(3);
+        }
+    });
+}
+
+/// A check takes neither a seeded snapshot nor what a hit left for the next
+/// edit: both are still there for the build after it.
+#[test]
+fn a_check_restores_no_session() {
+    with_forge(|plugin| {
+        for lazy in [false, true] {
+            let f = Fixture::new(&format!("check-{lazy}"));
+            let front = Front::new(&f, plugin, true);
+            front.poisoned_main();
+            front.stage("two", lazy);
+            for value in [2, 3] {
+                front.value("two", value);
+                let log = run(forge(&f, "two", "check")
+                    .env("FORGE_BACKEND", plugin.unwrap())
+                    .env("FORGE_RUSTC", f.dir.join("bin/rustc")));
+                assert!(log.contains("miss member "), "{log}");
+                assert!(!restored(&log) && !log.contains("rustc crashed"), "{log}");
+            }
+            front.crashes("two");
+            check(&f, "two", 43);
+        }
+    });
+}
+
 /// The first build of the seeded worktree hits the store, and its first edit
 /// loads the session.
 fn crashing_lazy_session(name: &str, plugin: Option<&Path>, fallback: bool) {
@@ -692,6 +905,9 @@ fn a_crash_after_the_metadata_takes_one_cargo_run() {
 /// session, or its late crash, does not fail a build that allows LLVM.
 #[test]
 fn a_session_of_an_llvm_only_crate_that_crashes_rustc_is_used_once() {
+    if !llvm_sessions() {
+        return;
+    }
     with_forge(|plugin| {
         for (how, lazy) in [
             ("poison", false),
@@ -1100,6 +1316,9 @@ fn a_proc_macro_whose_session_crashes_rustc_is_compiled_again() {
 #[cfg(any(target_os = "macos", target_env = "gnu"))]
 #[test]
 fn a_proc_macro_of_llvm_whose_session_crashes_rustc_is_compiled_again() {
+    if !llvm_sessions() {
+        return;
+    }
     with_forge(|plugin| {
         for (fallback, lazy) in [(true, false), (true, true), (false, false), (false, true)] {
             let f = with_macro(&format!("crash-llvm-macro-{fallback}-{lazy}"));

@@ -6915,17 +6915,21 @@ struct RestoredCrash {
 }
 
 /// How rustc, started from a session the store restored, crashed: `None` if
-/// it did not. The store proves that a session is the one that was stored,
-/// not that rustc can use it, so the crash is no evidence against the
-/// backend or a proc-macro: nothing is remembered of it, and the unit's next
-/// compile, without the session, tells. That is a later build's, or the same
-/// call's ([`Unit::runs_again_without_session`]).
+/// it did not. A rustc that compiled the unit did not crash, whatever it
+/// printed: a warning can quote the crate's own text.
+///
+/// The store proves that a session is the one that was stored, not that rustc
+/// can use it, so the crash is no evidence against the backend or a
+/// proc-macro: nothing is remembered of it, and the unit's next compile,
+/// without the session, tells. That is a later build's, or the same call's
+/// ([`Unit::runs_again_without_session`]).
 fn restored_crash(exit: Exit, stderr: &[u8]) -> Option<RestoredCrash> {
     let text = String::from_utf8_lossy(stderr);
-    let crashed = exit.code == Some(101)
-        || exit.signal.is_some_and(|s| CRASH_SIGNALS.contains(&s))
-        || text.contains("internal compiler error")
-        || text.contains("the compiler unexpectedly panicked");
+    let crashed = exit.code != Some(0)
+        && (exit.code == Some(101)
+            || exit.signal.is_some_and(|s| CRASH_SIGNALS.contains(&s))
+            || text.contains("internal compiler error")
+            || text.contains("the compiler unexpectedly panicked"));
     crashed.then(|| {
         let how = panic_message(&text).map_or_else(|| how_it_died(exit), |p| format!("panicked at {p}"));
         RestoredCrash { reason: format!("{RESTORED_REASON}{how}").replace(['\t', '\n', '\\'], " "), kept: false }
@@ -8293,6 +8297,9 @@ impl Drop for FreshIncrementalDir {
     }
 }
 
+/// The one session rustc finished in `fresh_tmp`. With several, nothing says
+/// which is this compile's: none is taken. [`drop_restored_session`] removes
+/// the only other one expected there.
 fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
     let mut crate_dirs = Vec::new();
     for entry in fs::read_dir(fresh_tmp).ok()? {
@@ -8319,6 +8326,18 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
     }
     let (session_dir, session_path) = sessions.pop()?;
     Some((crate_dir, session_dir, session_path))
+}
+
+/// Removes the session that the store restored to this call's private
+/// directory ([`snapshot::restore`]), once rustc is done with it. Since 1.100
+/// rustc removes it by itself. 1.99 links its files into the new session and
+/// keeps both. Those links must go before the new one gets its receipt
+/// (`cache_disk::record_install`), which has to be the only owner of its files.
+/// Only the directory that was restored: if it cannot be removed, or if there
+/// is another one, [`locate_finalized_session`] takes none.
+#[cfg(unix)]
+fn drop_restored_session(restored: &Path) {
+    let _ = fs::remove_dir_all(restored);
 }
 
 /// Compresses and BLAKE3-hashes a finalized workspace incremental session into
@@ -9216,6 +9235,9 @@ impl Unit<'_> {
         // What to drop if rustc crashes on the session the store restored
         // for it ([`forget_restored`]).
         let mut restored = None;
+        // The session itself, if it is in this call's private directory.
+        #[cfg(unix)]
+        let mut restored_session = None;
         if self.incr.materialize_pending
             && let Some(real_dir) = self.incr.cargo_dir
         {
@@ -9239,8 +9261,9 @@ impl Unit<'_> {
             && let Some(fresh) = &fresh_incr
         {
             let restoring = Instant::now();
-            restored = snapshot::restore(self, fresh);
-            if restored.is_some() {
+            if let Some((reference, session)) = snapshot::restore(self, fresh) {
+                restored = Some(reference);
+                restored_session = Some(session);
                 session_log(
                     self.ctx,
                     PACK_EVENT,
@@ -9269,17 +9292,16 @@ impl Unit<'_> {
             hold_metadata: restored.is_some() && self.survives_restored_crash(),
             ..Forward::default()
         };
-        // After a restore: the session it brought is not this compile's.
+        // A check restores no session (see `can_warm`), so running rustc again
+        // without one changes nothing here.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let check_session_before = || {
-            if !self.inv.is_check() || self.ctx.no_store || user_asks_incremental() {
-                return None;
-            }
-            let incr = cargo_incremental_dir(args, self.inv.out_dir)?;
-            crate::cache_disk::CheckSession::before(&incr, self.inv.crate_name, self.inv.out_dir, &self.inv.output_stem())
+        let check_session = if !self.inv.is_check() || self.ctx.no_store || user_asks_incremental() {
+            None
+        } else {
+            cargo_incremental_dir(args, self.inv.out_dir).and_then(|incr| {
+                crate::cache_disk::CheckSession::before(&incr, self.inv.crate_name, self.inv.out_dir, &self.inv.output_stem())
+            })
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let mut check_session = check_session_before();
         let mut run = run_rustc(
             compiler,
             args,
@@ -9321,11 +9343,6 @@ impl Unit<'_> {
                     *forward.seen.entry(line).or_default() += 1;
                 }
                 remove_partial_outputs(self.inv);
-                // The next session can get the inode of the one just removed.
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                {
-                    check_session = check_session_before();
-                }
                 // The second run has no such session: cargo gets its
                 // metadata as it comes.
                 forward.hold_metadata = false;
@@ -9511,6 +9528,10 @@ impl Unit<'_> {
             && snap.detect_mutations()
         {
             why_not = Some("proc-macro wrote untracked side-effect files");
+        }
+        #[cfg(unix)]
+        if let Some(session) = &restored_session {
+            drop_restored_session(session);
         }
         let located_session = fresh_incr.as_ref().and_then(|fresh| locate_finalized_session(&fresh.tmp));
         if let Some(reason) = why_not && skip_outputs {
@@ -13356,6 +13377,11 @@ mod tests {
         assert_eq!(restored_crash(error, b"error[E0308]: mismatched types\n"), None);
         assert_eq!(restored_crash(error, UNSUPPORTED.as_bytes()), None);
         assert_eq!(restored_crash(Exit { code: None, signal: Some(libc::SIGINT) }, b""), None);
+        // The unit compiled, whatever its warnings say.
+        for text in [&b"warning: use of deprecated function `old`: internal compiler error\n"[..], ICE] {
+            assert_eq!(restored_crash(Exit { code: Some(0), signal: None }, text), None);
+            assert!(restored_crash(error, text).is_some());
+        }
 
         // A crate that loads a proc-macro of Forge's, and crashed before
         // macro expansion was over. Without an inline retry, too.
@@ -20798,6 +20824,49 @@ mod tests {
         install_fresh_session(&real_incr, crate_dir, "s-3000-4000-fedcba", &second_path);
         assert!(!real_incr.join(crate_dir).join("s-3000-4000-fedcba").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// rustc 1.99 leaves the session it started from next to the new one, and
+    /// the files both have are the same.
+    #[cfg(unix)]
+    #[test]
+    fn only_the_restored_session_is_dropped_before_the_new_one_is_located() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = store::test_dir("drop-restored");
+        let krate = dir.join("foo-1abc");
+        let session = |name: &str| {
+            let path = krate.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("dep-graph.bin"), name).unwrap();
+            path
+        };
+        let restored = session("s-1-2-old");
+        fs::write(restored.join("a.o"), b"object").unwrap();
+        let new = session("s-3-4-new");
+        fs::hard_link(restored.join("a.o"), new.join("a.o")).unwrap();
+        // Nothing says which one is this compile's.
+        assert!(locate_finalized_session(&dir).is_none());
+        drop_restored_session(&restored);
+        let (_, name, path) = locate_finalized_session(&dir).unwrap();
+        assert_eq!((name.as_str(), &path), ("s-3-4-new", &new));
+        assert_eq!(fs::read(new.join("a.o")).unwrap(), b"object");
+        assert_eq!(fs::metadata(new.join("a.o")).unwrap().nlink(), 1);
+        // rustc removed it already.
+        drop_restored_session(&restored);
+        assert!(locate_finalized_session(&dir).is_some());
+
+        // A third one is not explained by the restore.
+        let restored = session("s-1-2-old");
+        let other = session("s-5-6-other");
+        drop_restored_session(&restored);
+        assert!(new.is_dir() && other.is_dir());
+        assert!(locate_finalized_session(&dir).is_none());
+
+        // rustc finished none: the restored one is not taken for it.
+        fs::remove_dir_all(&krate).unwrap();
+        drop_restored_session(&session("s-1-2-old"));
+        assert!(locate_finalized_session(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

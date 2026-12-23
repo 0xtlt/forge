@@ -1316,6 +1316,12 @@ rustc on its own sources and publishes its own results in the usual way.
 Eviction, corruption, an incompatible key or disabled pack caching leaves
 the compile cold. References do not pin store entries.
 
+rustc 1.99 links the restored session's files into the new one and leaves both
+in that directory; since 1.100 it removes the restored one. When rustc
+succeeds, Forge removes exactly the directory it restored before it looks for
+the new session, to store and to install. With any other number of sessions
+than one left, it takes none.
+
 Dependencies are in that key by content. An edit in the first crate of a
 chain restores that crate, and its dependents compile cold once its new
 artifact differs from the one they were stored with.
@@ -1323,8 +1329,8 @@ artifact differs from the one they were stored with.
 `.forge-seeded` stays until a build succeeds, so a build that stops on an
 error in a crate restores the snapshot again once it is fixed. The checks
 above do not prove that rustc can use a session that was bad when it was
-stored. If rustc crashes after a restore (exit code 101, the signal of a
-crash, or an internal compiler error), Forge drops what it restored for this
+stored. If rustc fails after a restore with a crash (exit code 101, the signal
+of a crash, or an internal compiler error), Forge drops what it restored for this
 checkout: the reference, or the crate's directory in `incremental` when the
 session came lazily after a hit (below). The next compile of the crate starts
 without it. A hit in between brings it back: when the sources are again what

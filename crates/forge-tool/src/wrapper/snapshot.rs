@@ -94,9 +94,11 @@ pub(crate) fn seed(store: &Store, from: &Path, to: &Path) -> usize {
 ///
 /// So an edited crate restores, but not its dependents once it was rebuilt
 /// with other contents: their K1 is new and names no snapshot. Returns the
-/// reference used. The seed marker stays until a build succeeds, so the
-/// caller drops the reference if rustc crashes: the next build starts cold.
-pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> Option<PathBuf> {
+/// reference used and the session in `fresh`. The seed marker stays until a
+/// build succeeds, so the caller drops the reference if rustc crashes: the next
+/// build starts cold. The session is not what rustc makes of it, and rustc may
+/// leave it there: the caller drops it before it looks for the new one.
+pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> Option<(PathBuf, PathBuf)> {
     let profile = fresh.real_incr_dir.parent()?;
     if !unit.complete
         || unit.guarded
@@ -150,7 +152,8 @@ pub(super) fn restore(unit: &Unit<'_>, fresh: &FreshIncrementalDir) -> Option<Pa
             .unwrap_or(false)
         {
             unit.store.touch(&unit.store.incr_path(key, &k2));
-            return Some(dir.join(key));
+            let restored = fresh.tmp.join(&session.crate_dir).join(&session.session_dir);
+            return Some((dir.join(key), restored));
         }
         return None;
     }
