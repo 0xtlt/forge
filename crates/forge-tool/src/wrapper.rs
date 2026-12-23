@@ -4695,7 +4695,7 @@ fn key_with_items(
     let shared;
     let ctx = match &ctx.installation {
         Some(installation) => {
-            shared = Ctx { rustc_id: installation.id(), installation: None, ..ctx.clone() };
+            shared = Ctx { rustc_id: installation.id(inv.is_link()), installation: None, ..ctx.clone() };
             &shared
         }
         None => ctx,

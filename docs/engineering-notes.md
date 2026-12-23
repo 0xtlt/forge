@@ -1097,10 +1097,16 @@ The path stays in the key, and nothing is shared, when:
 * the installation is not a directory of rustup's `toolchains`, has a symbolic
   link in it, or its `rustc` is a script, a proxy or a program that runs the
   compiler of another installation;
+* its name is not spelled as on disk (`+STABLE` on macOS): rustc writes the
+  name on disk in what it links, and a search for the other would miss it;
 * the source of the standard library is installed (`rust-src`): rustc writes
   its path in most outputs;
-* one has a component for the host that the other does not (`rustc-dev`,
-  `llvm-tools`), since rustc could load it;
+* one has a component for the host that the other does not (`rustc-dev`),
+  since rustc could load it. `llvm-tools`, which `forge setup` installs, only
+  counts for links: rustc puts its directory first in the linker's `PATH`, and
+  the `rust-objcopy` that strips on macOS does not start without its libLLVM
+  in Rust 1.99.1 and 1.100.1, so the same program is stripped with it and not
+  without. For a library, rustc runs nothing from that directory;
 * the unit is for another target, clippy's, or of `-Zbuild-std`, or it is
   compiled with `--sysroot`, a wrapper, or a loader variable that brings other
   libraries into rustc (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, ...).
@@ -1109,12 +1115,28 @@ An output or a message that names the installation's directory keeps its unit
 there: the manifest then holds the path, which no other installation matches.
 So do links where a search would not find it (PDBs, and debug sections
 outside macOS). On macOS that is every program, build script and proc-macro
-linked with a debug map, so the crates that use a proc-macro are shared in
-release builds and not in dev builds. On Linux, links given the bundled
-linker have its path in their key. After a miss, a unit is also looked up
-under the key with the path, where earlier versions stored it. With a remote
-cache that is two more requests per unit, until eight units in a row are not
-there.
+linked with a debug map. On Linux, links given the bundled linker have its path
+in their key.
+
+The key of a crate that uses a proc-macro holds the key and the digest of the
+proc-macro's file. In one local store, an identical installation takes the
+proc-macro itself, so what uses it follows. The remote cache has no linked
+files: each machine links the proc-macro, and what uses it is shared if the
+bytes are the same. Without debug information (release builds by default) they
+were, on macOS, in the tests with Rust 1.99.1, 1.100.1 and a nightly: Forge
+links such a proc-macro without debug notes. With it, they name the
+installation and never are. The first machine with a given name then compiles
+those crates again, and uploads them for the next one with that name.
+
+After a miss, a unit is also looked up under the key with the path, where
+earlier versions stored it. It keeps that key, and so do the units compiled
+against it: they are not shared with an installation of another name until they
+are compiled without it. With a remote cache that is two more requests per
+unit, until eight units in a row are not there. The count is for the whole
+build, so eight new or edited crates at its start leave the older units
+unused, in every build where that happens. The remote cache also has one
+manifest per key: two installations that share a key, but whose library names
+its installation, replace each other's (a miss, never a wrong unit).
 
 Next to each output file, the wrapper leaves an id: the hash of the unit's
 key and of the file's content. Dependents hash that id, so a key covers

@@ -11,6 +11,13 @@
 //! * everything rustc reads for host code: `lib/rustlib/<host>` (the
 //!   standard library, `rust-lld`, `rust-objcopy`) and `lib/rustlib/etc`.
 //!
+//! `forge setup` adds the `llvm-tools` component, which a plain rustup
+//! installation does not have. It counts for the units that are linked: rustc
+//! puts the directory of these tools first in the linker's `PATH`, and its own
+//! `rust-objcopy` can load the component's libLLVM. For a library rustc starts
+//! no program of that directory, so the component does not count
+//! ([`Installation::id`]).
+//!
 //! The front-end does it once per installation. `$FORGE_HOME/cache` keeps
 //! the digest of each file with its identity (inode, size, times), and later
 //! builds only look at those. A unit is stored under the shared identity when
@@ -26,7 +33,8 @@
 //!
 //! In doubt, there is no shared identity and the path stays in the key: not
 //! a rustup installation, a launcher or a proxy, a linked toolchain, a
-//! symbolic link anywhere in it, a file that cannot be read.
+//! symbolic link anywhere in it, a file that cannot be read, a name that is
+//! not spelled as on disk.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -42,6 +50,15 @@ use crate::wrapper::parallel_map;
 const HEADER: &str = "forge toolchain contents 1";
 /// More files than any installation has: not one.
 const MAX_FILES: usize = 10_000;
+
+/// The programs of the `llvm-tools` component, in `lib/rustlib/<host>/bin`.
+/// rustc runs none of them by name, unlike `rust-lld`, `gcc-ld`,
+/// `rust-objcopy`, `wasm-component-ld` and `llvm-bitcode-linker`. A program
+/// that is not listed only keeps installations apart.
+const LLVM_TOOLS: [&str; 15] = [
+    "llc", "llubi", "llvm-ar", "llvm-as", "llvm-cov", "llvm-dis", "llvm-link", "llvm-nm", "llvm-objcopy", "llvm-objdump", "llvm-profdata",
+    "llvm-readobj", "llvm-size", "llvm-strip", "opt",
+];
 
 struct File {
     /// Below the root, with `/`.
@@ -108,6 +125,12 @@ fn scan(root: &Path, host: &str) -> Option<Vec<(String, FileIdentity)>> {
     // `rust-src` and `rustc-dev`: sources whose path rustc writes in its
     // outputs.
     if ["src", "rustc-src"].iter().any(|dir| fs::symlink_metadata(root.join("lib/rustlib").join(dir)).is_ok()) {
+        return None;
+    }
+    // Where case does not matter, `STABLE` opens `stable`, and rustc writes
+    // the name on disk in its outputs: `named_in` would look for another one.
+    let name = root.file_name()?;
+    if !fs::read_dir(root.parent()?).ok()?.flatten().any(|entry| entry.file_name() == name) {
         return None;
     }
     // The parents of the root may be links; what is in it may not.
@@ -235,16 +258,29 @@ impl Installation {
         self.files.len() == found.len() && self.files.iter().zip(found).all(|(f, (rel, id))| f.rel == *rel && f.stamp == id.stamp_string())
     }
 
-    /// The identity all installations with these contents have.
-    pub(crate) fn id(&self) -> String {
+    /// The identity all installations with these contents have, for a unit
+    /// that is linked or for a library.
+    pub(crate) fn id(&self, link: bool) -> String {
         let mut h = Hasher::derive_key("forge store v2 rustc contents id");
         h.field(&self.version);
         h.field(&self.host);
-        for f in &self.files {
+        for f in self.files.iter().filter(|f| link || !self.of_llvm_tools(f)) {
             h.field(&f.rel);
             h.field(&f.sha);
         }
         h.hex()
+    }
+
+    /// Is this file of the `llvm-tools` component? By its name: rustup's
+    /// manifests prove nothing. The component's libLLVM is a copy of rustc's.
+    fn of_llvm_tools(&self, file: &File) -> bool {
+        let Some(rel) = file.rel.strip_prefix("lib/rustlib/").and_then(|rel| rel.strip_prefix(self.host.as_str())) else { return false };
+        if let Some(name) = rel.strip_prefix("/bin/") {
+            return LLVM_TOOLS.contains(&name.strip_suffix(std::env::consts::EXE_SUFFIX).unwrap_or(name));
+        }
+        rel.strip_prefix("/lib/").is_some_and(|name| {
+            name.starts_with("libLLVM") && self.files.iter().any(|own| own.rel.strip_prefix("lib/") == Some(name) && own.sha == file.sha)
+        })
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -327,34 +363,80 @@ mod tests {
     fn the_identity_is_what_the_files_contain_not_where_they_are() {
         let dir = store::test_dir("toolchain-id");
         let (a, b) = (installation(&dir, "stable"), installation(&dir, "1.100.1"));
-        let id = read(&a).unwrap().id();
-        assert_eq!(id, read(&b).unwrap().id());
+        let id = read(&a).unwrap().id(true);
+        assert_eq!(id, read(&b).unwrap().id(true));
         // Neither cargo, nor another target, nor rustup's own files.
         for rel in ["bin/cargo", "lib/rustlib/wasm32-unknown-unknown/lib/libstd-2.rlib", "lib/rustlib/components"] {
             fs::write(b.join(rel), "other").unwrap();
         }
-        assert_eq!(id, read(&b).unwrap().id());
+        assert_eq!(id, read(&b).unwrap().id(true));
         // Any file rustc can read, whatever `rustc -vV` prints.
         let rustc = format!("bin/rustc{}", std::env::consts::EXE_SUFFIX);
         let std = format!("lib/rustlib/{HOST}/lib/libstd-1.rlib");
         for rel in [rustc.as_str(), "lib/librustc_driver-1.dylib", "lib/libLLVM.dylib", &std, "lib/rustlib/etc/gdb_load_rust_pretty_printers.py"] {
             let old = fs::read(b.join(rel)).unwrap();
             fs::write(b.join(rel), "modified").unwrap();
-            assert_ne!(id, read(&b).unwrap().id(), "{rel}");
+            assert_ne!(id, read(&b).unwrap().id(true), "{rel}");
             fs::write(b.join(rel), old).unwrap();
-            assert_eq!(id, read(&b).unwrap().id(), "{rel}");
+            assert_eq!(id, read(&b).unwrap().id(true), "{rel}");
         }
         // Added.
         let extra = b.join(format!("lib/rustlib/{HOST}/lib/libextra.rlib"));
         fs::write(&extra, "").unwrap();
-        assert_ne!(id, read(&b).unwrap().id());
+        assert_ne!(id, read(&b).unwrap().id(true));
         fs::remove_file(&extra).unwrap();
-        assert_eq!(id, read(&b).unwrap().id());
+        assert_eq!(id, read(&b).unwrap().id(true));
         // With the sources of the standard library, none.
         let known = read(&b).unwrap();
         fs::create_dir_all(b.join("lib/rustlib/src/rust")).unwrap();
         assert!(read(&b).is_none());
         assert!(!known.unchanged());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `llvm-tools` on one side only: the same identity for libraries, not
+    /// for what is linked.
+    #[test]
+    fn llvm_tools_only_count_for_links() {
+        let dir = store::test_dir("toolchain-llvm-tools");
+        let (plain, setup) = (installation(&dir, "stable"), installation(&dir, "1.100.1"));
+        let ids = |root: &Path| read(root).map(|i| (i.id(false), i.id(true))).unwrap();
+        let (library, linked) = ids(&plain);
+        assert_eq!(library, linked);
+        let host = setup.join(format!("lib/rustlib/{HOST}"));
+        fs::create_dir_all(host.join("bin/gcc-ld")).unwrap();
+        for tool in LLVM_TOOLS {
+            fs::write(host.join(format!("bin/{tool}{}", std::env::consts::EXE_SUFFIX)), tool).unwrap();
+        }
+        let llvm = host.join("lib/libLLVM.dylib");
+        fs::copy(setup.join("lib/libLLVM.dylib"), &llvm).unwrap();
+        assert_eq!(ids(&setup).0, library);
+        assert_ne!(ids(&setup).1, linked);
+        // A libLLVM that is not rustc's.
+        fs::write(&llvm, "other").unwrap();
+        assert_ne!(ids(&setup).0, library);
+        fs::remove_file(&llvm).unwrap();
+        // What rustc runs or has not, and programs that are not known.
+        for file in ["lib/libLLVM-2.dylib", "bin/rust-lld", "bin/rust-objcopy", "bin/llvm-bitcode-linker", "bin/gcc-ld/llc", "bin/llvm-new"] {
+            assert_eq!(ids(&setup).0, library);
+            fs::write(host.join(file), "").unwrap();
+            assert_ne!(ids(&setup).0, library, "{file}");
+            fs::remove_file(host.join(file)).unwrap();
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Where case does not matter, an installation only has an identity under
+    /// its name on disk: the one rustc writes in what it links.
+    #[test]
+    fn another_spelling_of_the_name_has_no_identity() {
+        let dir = store::test_dir("toolchain-case");
+        let root = installation(&dir, "stable");
+        assert!(read(&root).is_some());
+        assert!(read(&root.with_file_name("STABLE")).is_none());
+        // The names above it are not looked for in outputs.
+        let above = dir.join("TOOLCHAINS/stable");
+        assert_eq!(read(&above).is_some(), above.exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -388,7 +470,7 @@ mod tests {
         assert!(read(&dir.join("toolchains/linked")).is_none());
         // Its parents may be links.
         symlink(dir.join("toolchains"), dir.join("elsewhere")).unwrap();
-        assert_eq!(read(&dir.join("elsewhere/stable")).unwrap().id(), read(&root).unwrap().id());
+        assert_eq!(read(&dir.join("elsewhere/stable")).unwrap().id(true), read(&root).unwrap().id(true));
         symlink(dir.join("nowhere"), root.join("lib/libz.dylib")).unwrap();
         assert!(read(&root).is_none());
         fs::remove_file(root.join("lib/libz.dylib")).unwrap();
@@ -407,7 +489,7 @@ mod tests {
         let record = dir.join("record");
         fs::write(&record, &text).unwrap();
         let back = Installation::read(&record).unwrap();
-        assert_eq!(back.id(), known.id());
+        assert_eq!((back.id(true), back.id(false)), (known.id(true), known.id(false)));
         assert_eq!((back.root(), &back.version), (known.root(), &known.version));
         assert!(back.unchanged());
         for cut in [0, 10, text.len() / 2, text.len() - 1] {

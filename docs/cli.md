@@ -368,7 +368,12 @@ Forge can layer an S3-compatible bucket behind the local L1 store (AWS S3, Cloud
 - **Manifest keying (`k1`).** Remote unit manifests are keyed by `k1` (`<prefix>/v2/units/<aa>/<k1>.json.zst`), so last writer wins across branches with identical `k1` (same flags and dependencies) and different `k2` (different source files); a mismatched `k2` is rejected on fetch and compiles locally.
 - **Compile-time `env!()` / `option_env!()`.** Values read at compile time via `env!()` or `option_env!()` are recorded in unit manifests and embedded in `.rlib` metadata uploaded to the shared bucket.
 - **Required IAM permissions.** All principals (both read-only and read-write) require `s3:ListBucket` in addition to `s3:GetObject` (and `s3:PutObject` for writers) so nonexistent keys return HTTP `404` rather than `403`. Run `forge store s3 check` to probe both the bucket and a missing key.
-- **Rust installations.** Two machines share units if their Rust installations have the same files, whatever their names (`stable`, `1.100.1`) and directories. The path of an installation with `rust-src`, or that is not rustup's, stays in the key ([details](engineering-notes.md)).
+- **Rust installations.** Two machines whose rustup installations have the same files can share libraries, whatever the names of the installations (`stable`, `1.100.1`). Not everything is shared:
+  - An installation with `rust-src` shares nothing with one that has another path, nor does one that is not rustup's. `llvm-tools` on one side only (`forge setup` installs it) does not keep libraries apart.
+  - Each machine links its own proc-macros. A crate that uses one, and the crates above it, are shared only if both machines wrote the same proc-macro. On macOS that is not so when the proc-macro has debug information, which names the installation.
+  - Units uploaded by earlier versions only serve the same path of rustc, and what is compiled on top of them stays under that path. A build stops looking for them after eight units in a row that S3 does not have under the earlier keys, and then compiles even those it has.
+
+  See the [engineering notes](engineering-notes.md) for what is compared.
 - **Offline mode.** `--offline`, `--frozen`, `CARGO_NET_OFFLINE=true`, and `FORGE_OFFLINE=1` disable S3 remote cache access cleanly.
 
 Configure under `[store.s3]` in `$FORGE_HOME/config.toml` (never put credentials in `config.toml`; pass them via environment variables or the standard AWS credential chain):

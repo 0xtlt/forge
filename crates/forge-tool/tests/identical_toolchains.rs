@@ -63,17 +63,23 @@ impl Sandbox {
         cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_STORE", self.0.join(store)).env("CARGO_TARGET_DIR", self.0.join("target"));
         cmd.env("FORGE_NATIVE_CACHE", "0").env("CARGO_NET_OFFLINE", "true").env("RUSTFLAGS", "");
         // Incremental libraries have random names of objects in them.
-        cmd.env("CARGO_INCREMENTAL", "0");
+        cmd.env("CARGO_INCREMENTAL", "0").env("FORGE_VERBOSE", "1");
         for (name, value) in env {
             // Not set, for an empty value.
             if value.is_empty() { cmd.env_remove(name) } else { cmd.env(name, value) };
         }
         let out = cmd.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
+        fs::write(self.0.join("log"), &*stderr).unwrap();
         assert!(out.status.success(), "{stderr}");
         let line = stderr.lines().find(|l| l.contains("from the store")).unwrap_or_else(|| panic!("{stderr}"));
         let before = |what: &str| line[..line.find(what).unwrap()].split_whitespace().next_back().unwrap().parse().unwrap();
         (before(" unit"), before(" compiled"))
+    }
+
+    /// Does the last build say `what` of a unit, on one line?
+    fn says(&self, what: &[&str]) -> bool {
+        fs::read_to_string(self.0.join("log")).unwrap().lines().any(|line| what.iter().all(|w| line.contains(w)))
     }
 
     /// What the last build wrote for the libraries, by name.
@@ -219,9 +225,16 @@ fn a_program_that_names_its_installation_stays_with_it() {
     assert_eq!(s.build(stable, "store", &[]), (0, 4));
     assert_eq!(s.build(numeric, "store", &[]), (3, 1));
     assert!(!contains(&fs::read(&program).unwrap(), "stable-test"));
-    assert_eq!(s.build(numeric, "store", &[]), (4, 0));
+    // Each finds its own. Not on Windows, where a program with debug
+    // information is never stored: its PDB names the linked files in the
+    // target directory. The path of rustc has no part in it (see the end).
+    let own = |units: (usize, usize)| {
+        assert_eq!(units, if cfg!(windows) { (3, 1) } else { (4, 0) }, "{}", fs::read_to_string(s.0.join("log")).unwrap());
+        assert_eq!(s.says(&["miss both ", "output embeds the target directory"]), cfg!(windows));
+    };
+    own(s.build(numeric, "store", &[]));
     assert!(!contains(&fs::read(&program).unwrap(), "stable-test"));
-    assert_eq!(s.build(stable, "store", &[]), (4, 0));
+    own(s.build(stable, "store", &[]));
 
     let stripped = [("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_DEV_STRIP", "debuginfo")];
     assert_eq!(s.build(stable, "store", &stripped), (0, 4));
@@ -232,6 +245,109 @@ fn a_program_that_names_its_installation_stays_with_it() {
     // linker as an argument.
     assert!(reused == 4 || !cfg!(target_os = "macos"));
     assert_eq!(Command::new(&program).output().unwrap().stdout, b"1\n");
+
+    // The same with the path of rustc in the keys, as for every installation
+    // before units were shared.
+    let src = libstd(numeric).ancestors().nth(3).unwrap().join("src/rust/library/std/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("lib.rs"), "").unwrap();
+    assert_eq!(s.build(numeric, "store", &[]), (0, 4));
+    own(s.build(numeric, "store", &[]));
+}
+
+/// `STABLE` opens the directory `stable` where case does not matter, and
+/// rustc writes the name on disk in what it links, not the one it was started
+/// under.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_program_built_under_another_case_of_the_name_stays_with_its_installation() {
+    let s = Sandbox::new("case");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], false) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+    let upper = stable.with_file_name("STABLE-test");
+    if !upper.exists() {
+        eprintln!("skipped: a case-sensitive file system");
+        return;
+    }
+    fs::write(s.0.join("project/both/src/main.rs"), "fn main() { println!(\"{}\", both::run()); }\n").unwrap();
+    let program = || fs::read(s.0.join("target/debug/both")).unwrap();
+    // The debug map only names the objects of the standard library.
+    let profile = [("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_DEV_STRIP", "none")];
+    assert_eq!(s.build(&upper, "store", &profile), (0, 4));
+    assert!(contains(&program(), "stable-test") && !contains(&program(), "STABLE-test"));
+    let units = s.build(numeric, "store", &profile);
+    assert!(!contains(&program(), "stable-test"), "the program of another installation");
+    // Nothing is shared under that name: its path is in the keys.
+    assert_eq!(units, (0, 4));
+    assert_eq!(s.build(&upper, "store", &profile), (4, 0));
+    // Under the name on disk, the libraries are.
+    assert_eq!(s.build(stable, "store", &profile), (3, 1));
+}
+
+/// `forge setup` installs `llvm-tools`, a plain rustup installation does not
+/// have it. rustc runs none of it for a library, which is shared. A link can
+/// find it (rustc puts it in the linker's `PATH`), and is not.
+#[test]
+fn llvm_tools_on_one_side_keep_only_links_apart() {
+    let s = Sandbox::new("llvm-tools");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], true) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [plain, setup] = &roots[..] else { unreachable!() };
+    let used = s.0.join("used");
+    let host_lib = libstd(setup).parent().unwrap().to_owned();
+    let bin = host_lib.with_file_name("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["llc", "llvm-ar", "llvm-nm", "llvm-objcopy", "llvm-strip", "opt"] {
+        let tool = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&tool, format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", used.display())).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    for file in fs::read_dir(setup.join("lib")).unwrap().flatten().filter(|f| f.file_name().to_str().unwrap().starts_with("libLLVM")) {
+        fs::copy(file.path(), host_lib.join(file.file_name())).unwrap();
+    }
+    fs::write(s.0.join("project/both/src/main.rs"), "fn main() { println!(\"{}\", both::run()); }\n").unwrap();
+
+    // Without debug information, two identical installations would share the
+    // program too (on macOS).
+    let stripped = [("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_DEV_STRIP", "debuginfo")];
+    for profile in [&[][..], &stripped] {
+        let _ = fs::remove_dir_all(s.0.join("store"));
+        assert_eq!(s.build(setup, "alone", profile), (0, 4));
+        let expected = s.libraries();
+        assert_eq!(s.build(plain, "store", profile), (0, 4));
+        assert_eq!(s.build(setup, "store", profile), (3, 1));
+        assert!(s.libraries() == expected);
+        assert_eq!(s.build(plain, "alone", profile), (3, 1));
+        assert!(s.libraries() == expected);
+    }
+    assert!(!used.exists(), "rustc ran {}", fs::read_to_string(&used).unwrap());
+}
+
+/// An installation updated while a build runs: what is compiled from then on
+/// is not stored.
+#[test]
+fn an_installation_that_changes_during_a_build_stores_nothing_more() {
+    let s = Sandbox::new("update");
+    let Some(roots) = install(&s.0, &["stable-test"], true) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let extra = libstd(&roots[0]).with_file_name("libextra-0.rlib");
+    fs::write(s.0.join("project/both/build.rs"), "fn main() { if let Some(file) = std::env::var_os(\"UPDATED\") { std::fs::write(file, \"\").unwrap(); } }\n").unwrap();
+    assert_eq!(s.build(&roots[0], "store", &[("UPDATED", extra.to_str().unwrap())]), (0, 4));
+    // `both` is compiled after its build script has run.
+    assert!(s.says(&["miss both ", "the toolchain changed during the build"]));
+    fs::remove_file(&extra).unwrap();
+    s.build(&roots[0], "store", &[]);
+    assert!(s.says(&["miss both ", "stored"]));
+    s.build(&roots[0], "store", &[]);
+    assert!(s.says(&["hit both "]));
 }
 
 /// A unit stored under the path of an installation (by an earlier Forge, or
