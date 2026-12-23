@@ -9532,7 +9532,12 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
+        mut outputs: Vec<(
+            PathBuf,
+            Output,
+            Option<store::HashedBytes>,
+            Option<fs::Metadata>,
+        )>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -9725,11 +9730,13 @@ impl Unit<'_> {
         let mut wrote_incr_pack = false;
         if let Some(staged) = pending_incremental.take() {
             let bytes = staged.pack.compressed_bytes;
-            wrote_incr_pack = self.store.write_incremental_pack(&key, &k2, staged).unwrap_or(false);
-            if wrote_incr_pack {
-                session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
-            } else {
-                log_pack_skipped(self.ctx, self.inv, "the store could not take the pack (it may be collecting packs)");
+            match self.store.write_incremental_pack(&key, &k2, staged) {
+                Ok(true) => {
+                    wrote_incr_pack = true;
+                    session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
+                }
+                Ok(false) => log_pack_skipped(self.ctx, self.inv, "the incremental store lock is busy"),
+                Err(e) => log_pack_skipped(self.ctx, self.inv, &format!("cannot publish incremental pack: {e}")),
             }
         }
         let m = Manifest {

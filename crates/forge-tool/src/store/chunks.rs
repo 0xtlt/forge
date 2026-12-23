@@ -202,7 +202,10 @@ impl Staged {
             let dest = path(store, id);
             bytes += match store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest)) {
                 Ok(()) => fs::metadata(&tmp.path)?.len(),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_block(&dest, id)?.1,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    reuse_or_repair(store, &dest, id, &tmp.path)?
+                }
+                Err(e) if pack.raw_bytes > MAX_INCREMENTAL_SESSION_BYTES => return Err(e),
                 Err(_) => return Ok(None),
             };
         }
@@ -221,6 +224,9 @@ impl Staged {
         store: &Store,
         pack: &mut IncrementalPack,
     ) -> io::Result<TempFileGuard> {
+        if pack.raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         let tmp = store.tmp_path();
         let file = store.with_store_parent(&tmp, || create_private_file(&tmp))?;
         let guard = TempFileGuard::new(tmp);
@@ -244,9 +250,16 @@ impl Staged {
     }
 }
 
-/// A single zstd frame, bounded on both sides even if the file grows during
-/// the read. Reject extra frames, trailing garbage and oversized windows.
-pub(super) fn read_block(path: &Path, id: &str) -> io::Result<(Vec<u8>, u64)> {
+/// Keep the exact frame that was verified. Reopening its path for a repair
+/// could publish different bytes, and moving it would break solid fallback.
+struct VerifiedBlock {
+    raw: Vec<u8>,
+    encoded: Vec<u8>,
+}
+
+/// None means a regular file was read successfully but its contents were
+/// invalid. An open, metadata or read error never authorizes replacement.
+fn inspect(path: &Path, id: &str) -> io::Result<Option<VerifiedBlock>> {
     #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid());
@@ -254,22 +267,69 @@ pub(super) fn read_block(path: &Path, id: &str) -> io::Result<(Vec<u8>, u64)> {
     let file = open_regular(path)?;
     let len = file.metadata()?.len();
     if !(1..=MAX_ENCODED).contains(&len) {
-        return Err(invalid());
+        return Ok(None);
     }
     let mut encoded = Vec::with_capacity(len as usize + 1);
     file.take(len + 1).read_to_end(&mut encoded)?;
-    if encoded.len() as u64 != len
-        || zstd::zstd_safe::find_frame_compressed_size(&encoded).ok() != Some(encoded.len())
-    {
-        return Err(invalid());
+    if encoded.len() as u64 != len {
+        return Err(io::Error::other("incremental chunk changed while reading"));
+    }
+    if zstd::zstd_safe::find_frame_compressed_size(&encoded).ok() != Some(encoded.len()) {
+        return Ok(None);
     }
     let mut decoder = zstd::bulk::Decompressor::new()?;
     decoder.window_log_max(BLOCK.ilog2())?;
-    let raw = decoder.decompress(&encoded, BLOCK).map_err(|_| invalid())?;
+    let Ok(raw) = decoder.decompress(&encoded, BLOCK) else {
+        return Ok(None);
+    };
     if raw.is_empty() || hash::hex_of(&raw) != id {
-        return Err(invalid());
+        return Ok(None);
     }
-    Ok((raw, len))
+    Ok(Some(VerifiedBlock { raw, encoded }))
+}
+
+/// The caller holds shared incr.lock, which excludes both collectors.
+/// Serialize only repairs and recheck after waiting for another writer.
+/// Readers may still have the damaged inode open, so replace it atomically.
+fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::Result<u64> {
+    if let Some(block) = inspect(dest, id)? {
+        return Ok(block.encoded.len() as u64);
+    }
+    store.check_parent(staged)?;
+    let replacement = inspect(staged, id)?.ok_or_else(invalid)?;
+    let lock = store.open_control_file("incr-repair.lock")?;
+    let Some(_repair) = try_lock_bounded(lock, Duration::from_secs(2))? else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "incremental chunk repair is busy",
+        ));
+    };
+    store.check_parent(dest)?;
+    if let Some(block) = inspect(dest, id)? {
+        return Ok(block.encoded.len() as u64);
+    }
+    store.write_file(dest, &replacement.encoded)?;
+    Ok(replacement.encoded.len() as u64)
+}
+
+// A collector can unlink an object after a read-only audit lists its shard.
+// Only inventory tolerates disappearance. A live record still needs every ID.
+pub(super) fn audit_entry(entry: &fs::DirEntry, id: &str) -> io::Result<()> {
+    let checked = entry.file_type().and_then(|kind| {
+        if !kind.is_file() {
+            return Err(invalid());
+        }
+        read_block(&entry.path(), id).map(|_| ())
+    });
+    match checked {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn read_block(path: &Path, id: &str) -> io::Result<(Vec<u8>, u64)> {
+    let block = inspect(path, id)?.ok_or_else(invalid)?;
+    Ok((block.raw, block.encoded.len() as u64))
 }
 
 struct Reader<'a> {

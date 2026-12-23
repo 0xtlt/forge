@@ -134,14 +134,8 @@ fn rejects_bad_records_and_frames_without_installing_partial_files() {
         fs::write(&last, bad).unwrap();
         f.assert_cold(&session);
     }
-    // A publisher cannot silently adopt or overwrite an invalid existing block.
-    let staged = f.stage(&f.dir.join("input"), true);
-    assert!(
-        store
-            .write_incremental_pack(&"b".repeat(64), &f.k2, staged)
-            .is_err()
-    );
-    assert!(store.read_incremental(&"b".repeat(64), &f.k2).is_none());
+    // Explicit verification still quarantines damaged objects if no later
+    // publication has repaired them.
     assert!(store.verify(false).quarantined >= 2);
     assert!(store.read_incremental(&key, &f.k2).is_none());
     assert_eq!(store.manifests(&key).count(), 1);
@@ -266,6 +260,9 @@ fn concurrent_publish_and_restore_see_complete_sessions() {
     let bytes = incompressible_bytes(2 * BLOCK, 71);
     fs::write(&src, &bytes).unwrap();
     let key = "a".repeat(64);
+    // Race on both missing blocks and an existing, truncated one.
+    let broken = path(&f.store, &hash::hex_of(&bytes[BLOCK..]));
+    f.store.write_file(&broken, b"truncated").unwrap();
     let barrier = std::sync::Barrier::new(4);
     std::thread::scope(|scope| {
         for i in 0..4 {
@@ -320,9 +317,9 @@ fn above_solid_cap() {
     let blocked = stage();
     let shard = block_shard(&f, &blocked);
     assert!(
-        !f.store
+        f.store
             .write_incremental_pack(&key, &f.k2, blocked)
-            .unwrap()
+            .is_err()
     );
     assert!(f.store.read_incremental(&key, &f.k2).is_none());
     fs::remove_file(shard).unwrap();
@@ -582,4 +579,163 @@ fn late_link_failure_uses_scanned_bytes_and_rechecks_solid_budget() {
         .unwrap();
     assert_eq!(f.store.incr_pack_entries().count(), 1);
     assert_eq!(fs::read_dir(f.store.root.join("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn automatic_publish_repairs_shared_damage_and_preserves_older_sessions() {
+    let f = Fixture::new("chunk-repair");
+    let store = &f.store;
+    let key = "a".repeat(64);
+    let src = f.dir.join("input");
+    let mut bytes = incompressible_bytes(4 * BLOCK, 73);
+    let shared = path(store, &hash::hex_of(&bytes[3 * BLOCK..]));
+    let mut restored = 0;
+    for rev in 0..=8u8 {
+        let k2 = format!("{rev:064x}");
+        put_bytes_unit(store, &key, &k2, "demo", b"compiled");
+        bytes[0] = rev;
+        fs::write(&src, &bytes).unwrap();
+        let files = [(FILE.into(), src.clone(), bytes.len() as u64)];
+        let staged = store
+            .stage_incremental_pack(&key, CRATE, SESSION, &files, 16 << 20, 0, |_| false)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(staged.data, StagedData::Chunked(_)));
+        let written = store.write_incremental_pack(&key, &k2, staged);
+        store
+            .gc_incremental(DEFAULT_INCR_MAX_BYTES)
+            .unwrap()
+            .unwrap();
+        store
+            .gc(&GcOpts {
+                older_than: None,
+                max_bytes: None,
+                all: false,
+            })
+            .unwrap();
+        if written.is_ok_and(|ok| ok) {
+            let session = store.read_incremental(&key, &k2).unwrap();
+            assert!(matches!(session.payload, IncrementalPayload::V3(..)));
+            let dst = f.dir.join(format!("out-{rev}"));
+            assert!(store.restore_incremental_session(&session, &dst).unwrap());
+            assert_eq!(
+                fs::read(dst.join(CRATE).join(SESSION).join(FILE)).unwrap(),
+                bytes
+            );
+            restored += u8::from(rev != 0);
+        }
+        if rev == 0 {
+            fs::write(&shared, []).unwrap();
+        }
+    }
+    assert_eq!(restored, 8, "later revisions stored and restored");
+    let original = store.read_incremental(&key, &"0".repeat(64)).unwrap();
+    let dst = f.dir.join("original");
+    assert!(store.restore_incremental_session(&original, &dst).unwrap());
+    bytes[0] = 0;
+    assert_eq!(
+        fs::read(dst.join(CRATE).join(SESSION).join(FILE)).unwrap(),
+        bytes
+    );
+    assert!(store.verify(true).problems.is_empty());
+}
+
+#[test]
+fn repair_needs_verified_staged_bytes_and_leaves_valid_blocks_alone() {
+    let f = Fixture::new("repair-validation");
+    let store = &f.store;
+    let key = "a".repeat(64);
+    let next = "b".repeat(64);
+    let data = incompressible_bytes(2 * BLOCK, 13);
+    let session = f.publish(&key, &data, true);
+    let id = hash::hex_of(&data[BLOCK..]);
+    let dest = path(store, &id);
+    let original = fs::read(&dest).unwrap();
+    let src = f.dir.join("input");
+    let stage = || f.stage(&src, true);
+    let bad = stage();
+    let StagedData::Chunked(temp) = &bad.data else {
+        panic!()
+    };
+    fs::write(
+        &temp.files[&id].path,
+        zstd::bulk::compress(b"wrong content", 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(&dest, b"broken").unwrap();
+    assert!(store.write_incremental_pack(&key, &next, bad).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"broken");
+    assert!(store.read_incremental(&key, &next).is_none());
+    for corrupt in [
+        original[..original.len() / 2].to_vec(),
+        zstd::bulk::compress(b"wrong content", 1).unwrap(),
+        vec![0; MAX_ENCODED as usize + 1],
+    ] {
+        fs::write(&dest, &corrupt).unwrap();
+        let other = f.dir.join("old-inode");
+        fs::hard_link(&dest, &other).unwrap();
+        assert!(store.write_incremental_pack(&key, &next, stage()).unwrap());
+        assert_eq!(fs::read(&other).unwrap(), corrupt);
+        fs::remove_file(other).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+    }
+    let identity = FileIdentity::from_path(&dest);
+    assert!(store.write_incremental_pack(&key, &next, stage()).unwrap());
+    assert_eq!(FileIdentity::from_path(&dest), identity);
+    assert!(
+        store
+            .restore_incremental_session(&session, &f.dir.join("restored"))
+            .unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_does_not_replace_links_or_unreadable_blocks() {
+    let f = Fixture::new("repair-io");
+    let store = &f.store;
+    let key = "a".repeat(64);
+    let next = "b".repeat(64);
+    let data = incompressible_bytes(BLOCK, 77);
+    put_bytes_unit(store, &key, &f.k2, "demo", b"compiled");
+    f.publish(&key, &data, true);
+    let dest = path(store, &hash::hex_of(&data));
+    let publish = || store.write_incremental_pack(&key, &next, f.stage(&f.dir.join("input"), true));
+    if !running_as_root() {
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(publish().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
+        let report = store.verify(false);
+        assert_eq!(report.quarantined, 0, "{report:?}");
+        assert!(report.not_moved > 0);
+        assert!(store.read_incremental(&key, &f.k2).is_some());
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let other = f.dir.join("other");
+    fs::rename(&dest, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &dest).unwrap();
+    assert!(publish().is_err());
+    assert!(dest.is_symlink());
+    assert!(store.read_incremental(&key, &next).is_none());
+    assert_eq!(read_block(&other, &hash::hex_of(&data)).unwrap().0, data);
+}
+
+#[test]
+fn inventory_tolerates_a_collected_entry_but_live_records_need_every_block() {
+    let f = Fixture::new("repair-audit");
+    let store = &f.store;
+    let key = "a".repeat(64);
+    put_bytes_unit(store, &key, &f.k2, "demo", b"compiled");
+    let session = f.publish(&key, b"synthetic", true);
+    let IncrementalPayload::V3(_, ids) = &session.payload else {
+        panic!()
+    };
+    let entry = store.incr_pack_entries().next().unwrap();
+    // Interleave inventory, collection and verification deterministically.
+    store.gc_incremental(0).unwrap().unwrap();
+    assert!(!entry.path().exists());
+    audit_entry(&entry, &ids[0]).unwrap();
+    store.write_incremental(&key, &f.k2, &session).unwrap();
+    let audit = store.verify(true);
+    assert_eq!(audit.problems.len(), 1, "{audit:?}");
+    assert!(audit.problems[0].contains("missing or damaged incremental chunks"));
 }

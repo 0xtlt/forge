@@ -1218,7 +1218,13 @@ Before choosing V3, try a private hard link in the store. If links are
 unavailable, use V2 within its raw limit. If a link fails during publication,
 rebuild V2 from the verified staged frames outside the incremental lock and
 recheck the compressed limit. Skip sessions too large for this fallback.
-Corrupt existing blocks fail verification and are never silently adopted.
+A writer that finds a damaged regular block verifies its own staged frame
+against the block ID. Under shared `incr.lock` it takes `incr-repair.lock`
+for a second check and atomically replaces the block if still damaged.
+Existing readers can finish on the old file or start cold. The writer
+leaves links and unreadable entries alone. A mutating `store verify` holds
+exclusive `incr.lock` during its incremental audit so it cannot quarantine
+a concurrent repair.
 
 V3 splits the canonical uncompressed `FINCR002` stream into blocks of at
 most 1 MiB. A file of 1 MiB or more starts on a fresh block so a size change

@@ -7,6 +7,7 @@
 //! <store>/v2/incr-packs/ab/<pack>.zst   solid zstd-compressed workspace incremental session pack
 //! <store>/v2/incr-packs/ab/<id>.chunk   independently compressed incremental block
 //! <store>/v2/incr.lock                  dedicated lock for incremental packs and incremental LRU gc
+//! <store>/v2/incr-repair.lock           serializes replacement of damaged blocks under incr.lock
 //! <store>/v2/incr.gc                    when the last opportunistic incremental LRU sweep ran
 //! <store>/v2/inflight/ab/<K1>.lock      in-flight single-flight compilation lock
 //! <store>/v2/keys/<blake3(pkg)>/<K1>    opt-in: what went into K1 (see `explain.rs`)
@@ -6324,9 +6325,6 @@ impl Store {
                 Some(ids) => IncrementalPayload::V3(staged.pack, ids),
                 None => {
                     drop(lock);
-                    if staged.pack.raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
-                        return Ok(false);
-                    }
                     let tmp = data.solid(self, &mut staged.pack)?;
                     let Some(reacquired) = self.incr_lock(false, false)? else {
                         return Ok(false);
@@ -6685,6 +6683,19 @@ impl Store {
                 }
             }
         }
+        // A mutating audit must not quarantine a replacement installed
+        // between verification and rename. Read-only audits create no locks.
+        let _audit = if !dry_run && is_real_dir(&self.root.join("incr-packs")) {
+            match self.incr_lock(true, true) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    unreadable(&mut report, &self.root.join("incr.lock"), &e);
+                    return report;
+                }
+            }
+        } else {
+            None
+        };
         // Audit `v2/incr-packs/<ab>/<sha>.zst` via streaming zstd + BLAKE3
         // decode independently so damaged packs quarantine ONLY themselves and
         // their `v2/incr/` records, leaving compiled units intact.
@@ -6694,10 +6705,16 @@ impl Store {
                 let path = entry.path();
                 let name = entry.file_name().into_string().unwrap_or_default();
                 if let Some(id) = name.strip_suffix(chunks::SUFFIX) {
-                    if !valid_blob_id(id) || !id.starts_with(&shard) || !entry.file_type().is_ok_and(|t| t.is_file())
-                        || chunks::read_block(&path, id).is_err()
-                    {
-                        flag(&mut report, &path, "invalid incremental chunk");
+                    if !valid_blob_id(id) || !id.starts_with(&shard) {
+                        flag(&mut report, &path, "invalid incremental chunk name");
+                        continue;
+                    }
+                    match chunks::audit_entry(&entry, id) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            flag(&mut report, &path, "invalid incremental chunk");
+                        }
+                        Err(e) => unreadable(&mut report, &path, &e),
                     }
                     continue;
                 }
@@ -6773,8 +6790,14 @@ impl Store {
                             }
                         }
                         IncrementalPayload::V3(pack, ids) => {
-                            if chunks::decode(self, pack, ids, PackSink::VerifyOnly).is_err() {
-                                flag(&mut report, &path, "missing or damaged incremental chunks");
+                            if let Err(e) = chunks::decode(self, pack, ids, PackSink::VerifyOnly) {
+                                match e.kind() {
+                                    io::ErrorKind::NotFound if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                                    io::ErrorKind::InvalidData | io::ErrorKind::NotFound => {
+                                        flag(&mut report, &path, "missing or damaged incremental chunks");
+                                    }
+                                    _ => unreadable(&mut report, &path, &e),
+                                }
                             }
                         }
                         IncrementalPayload::V2(pack) => {
@@ -7830,7 +7853,7 @@ impl Store {
                 unit.incr = None;
             }
         }
-// Enforce `incr_max_bytes` LRU eviction on incremental packs BEFORE
+        // Enforce `incr_max_bytes` LRU eviction on incremental packs BEFORE
         // considering compiled unit eviction.
         let mut pack_refs = PackRefs::default();
         for inc in kept.iter().filter_map(|u| u.incr.as_ref()) {

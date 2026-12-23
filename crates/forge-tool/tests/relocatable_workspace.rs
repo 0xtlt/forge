@@ -1494,6 +1494,84 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
 
 #[test]
 #[cfg(unix)]
+fn automatic_chunks_repair_and_restore_across_checkouts() {
+    if !portable_sessions_available() || std::env::var_os("FORGE_BACKEND").is_some() {
+        return;
+    }
+    let sandbox = Sandbox::new("repair-incremental");
+    let store = sandbox.0.join("home/store");
+    let edit = |root: &Path, revision: u8| {
+        fs::write(
+            root.join("crates/big/src/a.rs"),
+            format!("#[inline(never)] pub fn fa(x: u32) -> u32 {{ x + {revision} }}\n"),
+        )
+        .unwrap();
+    };
+    let checkout = |name: &str, revision| {
+        let root = sandbox.0.join(name);
+        write_multi_mod(&root);
+        // Keep one large object stable across revisions. Multiple aligned
+        // samples hit the same full block even if its stored frame is empty.
+        fs::write(
+            root.join("crates/big/src/b.rs"),
+            "#[used]\npub static DATA: [u8; 12 << 20] = [17; 12 << 20];\n",
+        )
+        .unwrap();
+        edit(&root, revision);
+        root
+    };
+    let build = |root: &Path| {
+        let out = sandbox.forge(root, &["build", "-p", "big"], &[]);
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        assert!(!log.contains("completely ignoring cache"), "{log}");
+        log
+    };
+    let id = blake3::hash(&vec![17; 1 << 20]).to_hex().to_string();
+    let shared = store
+        .join("v2/incr-packs")
+        .join(&id[..2])
+        .join(format!("{id}.chunk"));
+    for revision in 1..=3 {
+        let root = checkout(&format!("cold-{revision}"), revision);
+        let log = build(&root);
+        assert_eq!(pack_fates(&log), [("big".into(), "stored".into())], "{log}");
+        let records = collect_store_incr_records(&store);
+        assert_eq!(records.len(), usize::from(revision), "{log}");
+        assert!(
+            records
+                .iter()
+                .all(|r| r.starts_with("forge-incr\t3\n") && r.contains(&format!("chunk\t{id}\n"))),
+            "{log}"
+        );
+        assert!(shared.metadata().unwrap().len() > 0);
+        if revision == 1 {
+            fs::write(&shared, []).unwrap();
+        }
+    }
+
+    // Both the original record and a later revision must still warm a
+    // different checkout on the first edit, without running store verify.
+    for revision in [1, 3] {
+        let root = checkout(&format!("hit-{revision}"), revision);
+        let log = build(&root);
+        assert!(log.contains("forge:   hit big "), "{log}");
+        let incr = root.join("target/debug/incremental");
+        assert_eq!(pending_ptrs_under(&incr).len(), 1, "{log}");
+        edit(&root, revision + 10);
+        let log = build(&root);
+        assert_eq!(
+            pack_fates(&log),
+            [("big".into(), "restored".into())],
+            "{log}"
+        );
+        assert!(pending_ptrs_under(&incr).is_empty());
+        assert_eq!(finalized_sessions_under(&incr).len(), 1);
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn portable_incremental_warm_first_edit_across_worktrees() {
     let default_rustc_vv = Command::new("rustc").arg("-vV").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let is_nightly = default_rustc_vv.contains("nightly") || default_rustc_vv.contains("dev");
