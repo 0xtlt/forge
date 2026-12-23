@@ -12150,7 +12150,13 @@ block0(x: i64, y: i64):
 /// store then overwrites with the old value.
 #[test]
 fn dse_keeps_a_store_back_across_an_acquire_load_or_fence() {
-    for barrier in ["a = atomic_load.i8 acquire q", "a = atomic_load.i8 seqcst q", "fence acquire"] {
+    for barrier in [
+        "a = atomic_load.i8 acquire q",
+        "a = atomic_load.i8 seqcst q",
+        "fence acquire",
+        "fence singlethread acquire",
+        "fence singlethread seqcst",
+    ] {
         let src = format!(r#"
 func @f(i64, i64) export {{
 block0(p: i64, q: i64):
@@ -17269,4 +17275,82 @@ fn alwaysinline_member_of_cycle_still_inlines() {
     let b = text(&m, "b");
     assert_not(&b, "call @a");
     assert_has(&b, "imul");
+}
+
+#[test]
+fn compiler_fence_blocks_cse_dse_dce_and_merge_funcs() {
+    // 1. CSE must not forward/deduplicate loads across a compiler fence, and
+    //    DCE must not remove the compiler fence.
+    let cse_src = r#"
+func @f(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  store x, p
+  fence singlethread seqcst
+  v1 = load.i64 p
+  fence singlethread seqcst
+  v2 = load.i64 p
+  r = iadd v1, v2
+  return r
+}
+"#;
+    let m = passes(cse_src, &["cse", "dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "fence singlethread seqcst"), 2, "{t}");
+    assert_eq!(count(&t, "load.i64"), 2, "{t}");
+
+    // 2. DSE must not delete an escaped store overwritten after a compiler fence.
+    let dse_src = r#"
+func @f(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  fence singlethread release
+  store b, p
+  return
+}
+"#;
+    let m = passes(dse_src, &["dse", "dce"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "store "), 2, "{t}");
+    assert_has(&t, "fence singlethread release");
+
+    // 3. Full O3 pipeline preserves the compiler fence and both loads/stores.
+    let mut o3 = parse(cse_src);
+    optimize_module(&mut o3, OptLevel::O3);
+    verify_module(&o3).unwrap();
+    let t = text(&o3, "f");
+    assert_eq!(count(&t, "fence singlethread seqcst"), 2, "{t}");
+    assert_eq!(count(&t, "load.i64"), 2, "{t}");
+
+    // 4. `merge_funcs` must not merge a hardware fence function with a
+    //    singlethread compiler fence function.
+    let merge_src = r#"
+func @hw(i64, i64) -> i64 local {
+block0(p: i64, x: i64):
+  store x, p
+  fence seqcst
+  v = load.i64 p
+  return v
+}
+func @sw(i64, i64) -> i64 local {
+block0(p: i64, x: i64):
+  store x, p
+  fence singlethread seqcst
+  v = load.i64 p
+  return v
+}
+func @entry(i64, i64) -> i64 export {
+block0(p: i64, x: i64):
+  a = call @hw(p, x)
+  b = call @sw(p, x)
+  r = iadd a, b
+  return r
+}
+"#;
+    let mut mm = parse(merge_src);
+    mm.decls.whole_program = true;
+    crate::merge_funcs::run(&mut mm);
+    verify_module(&mm).unwrap();
+    let entry = text(&mm, "entry");
+    assert_has(&entry, "call @hw(");
+    assert_has(&entry, "call @sw(");
 }

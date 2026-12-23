@@ -6487,3 +6487,107 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compiler_fence_lowers_to_singlethread_fence_without_hardware_barrier() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("compiler-fence");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use core::sync::atomic::{compiler_fence, fence, Ordering};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_seqcst(p: *mut u64) -> u64 {
+    unsafe {
+        let a = p.read();
+        compiler_fence(Ordering::SeqCst);
+        let b = p.read();
+        a.wrapping_add(b)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_acquire() -> u64 {
+    compiler_fence(Ordering::Acquire);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_release() -> u64 {
+    compiler_fence(Ordering::Release);
+    2
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_acqrel() -> u64 {
+    compiler_fence(Ordering::AcqRel);
+    3
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cf_hw_seqcst() -> u64 {
+    fence(Ordering::SeqCst);
+    4
+}
+"#).unwrap();
+    let obj = dir.join("probe.o");
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "cf_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(&obj).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let body_of = |name: &str| {
+        ir.split(&format!("func @{name}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in IR:\n{ir}"))
+            .split("\n}")
+            .next()
+            .unwrap()
+    };
+    let cf_ir = body_of("cf_seqcst");
+    assert!(cf_ir.contains("fence singlethread seqcst"), "expected singlethread seqcst in IR:\n{cf_ir}");
+    assert_eq!(cf_ir.matches("load.i64").count(), 2, "compiler_fence must prevent CSE of loads:\n{cf_ir}");
+    for (name, order) in [
+        ("cf_acquire", "acquire"),
+        ("cf_release", "release"),
+        ("cf_acqrel", "acqrel"),
+    ] {
+        let b = body_of(name);
+        assert!(b.contains(&format!("fence singlethread {order}")), "{name}: expected singlethread {order} in IR:\n{b}");
+    }
+    let hw_ir = body_of("cf_hw_seqcst");
+    assert!(hw_ir.contains("fence seqcst") && !hw_ir.contains("fence singlethread"), "expected hardware fence in IR:\n{hw_ir}");
+
+    if let Some(objdump) = find_llvm_objdump() {
+        let dis = Command::new(&objdump).args(["-d"]).arg(&obj).output().unwrap();
+        assert!(dis.status.success(), "{}", String::from_utf8_lossy(&dis.stderr));
+        let asm = String::from_utf8_lossy(&dis.stdout).to_ascii_lowercase();
+        let mut funcs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut cur: Option<String> = None;
+        for line in asm.lines() {
+            if let Some(name) = line.trim_end().strip_suffix(">:").and_then(|l| l.split_once('<')).map(|(_, n)| n) {
+                cur = Some(name.trim_start_matches('_').to_owned());
+            } else if let Some(ref name) = cur {
+                let entry = funcs.entry(name.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            }
+        }
+        for name in ["cf_seqcst", "cf_acquire", "cf_release", "cf_acqrel"] {
+            let body = funcs.get(name).unwrap_or_else(|| panic!("missing {name} in disasm:\n{asm}"));
+            assert!(
+                !body.contains("mfence") && !body.contains("lock") && !body.contains("dmb"),
+                "{name} must not emit a hardware fence:\n{body}"
+            );
+        }
+        let hw_body = funcs.get("cf_hw_seqcst").unwrap_or_else(|| panic!("missing cf_hw_seqcst in disasm:\n{asm}"));
+        assert!(
+            hw_body.contains("lock") || hw_body.contains("mfence") || hw_body.contains("dmb"),
+            "cf_hw_seqcst must emit a hardware fence:\n{hw_body}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

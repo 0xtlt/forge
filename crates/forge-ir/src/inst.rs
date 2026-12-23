@@ -878,7 +878,11 @@ pub enum InstData {
     AtomicRmw { op: AtomicRmwOp, ty: Type, order: AtomicOrdering, addr: Value, value: Value },
     /// Returns the old value (success iff old == expected).
     AtomicCas { ty: Type, order: AtomicOrdering, addr: Value, expected: Value, replacement: Value },
-    Fence { order: AtomicOrdering },
+    /// Memory ordering fence. When `singlethread` is true (Rust's
+    /// `core::sync::atomic::compiler_fence`), it prevents compiler reordering
+    /// of memory operations across this point without emitting a hardware
+    /// fence instruction.
+    Fence { order: AtomicOrdering, singlethread: bool },
 
     // ---- 128-bit vectors: every vector value is `v128`; `shape` says how
     // ---- the instruction views its lanes (see [`VecShape`]).

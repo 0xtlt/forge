@@ -1010,8 +1010,8 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             w.varu32(expected.0);
             w.varu32(replacement.0);
         }
-        InstData::Fence { order } => {
-            w.u8(21);
+        InstData::Fence { order, singlethread } => {
+            w.u8(if singlethread { 45 } else { 21 });
             w.u8(enc_ordering(order));
         }
         InstData::Vconst { bits } => {
@@ -1173,7 +1173,7 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
             expected: Value(r.varu32()?),
             replacement: Value(r.varu32()?),
         },
-        21 => InstData::Fence { order: dec_ordering(r.u8()?)? },
+        21 => InstData::Fence { order: dec_ordering(r.u8()?)?, singlethread: false },
         22 => InstData::Vconst { bits: [r.u64()?, r.u64()?] },
         23 => InstData::Splat { shape: dec_vecshape(r.u8()?)?, arg: Value(r.varu32()?) },
         24 => InstData::ExtractLane { shape: dec_vecshape(r.u8()?)?, lane: r.u8()?, arg: Value(r.varu32()?) },
@@ -1202,6 +1202,7 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
         43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
         44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
+        45 => InstData::Fence { order: dec_ordering(r.u8()?)?, singlethread: true },
         _ => return Err(invalid()),
     })
 }
