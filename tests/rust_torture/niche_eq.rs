@@ -173,6 +173,47 @@ fn looped_read_array(opts: &[Option<Handle>; 4], raw: &u32) -> u32 {
     n
 }
 
+struct Out {
+    tag: u32,
+    a: u32,
+    b: u32,
+}
+
+/// Same code as [`merged_b_ptr`], for a `p` that is never null: the two
+/// share one body, which must keep the null test. On wasm32 the result is
+/// returned in registers after that, and the test and the comparison, no
+/// longer separated by a store, are simplified again.
+#[cold]
+fn merged_a_ref(x: *const u32, p: &u32) -> Out {
+    let p = p as *const u32;
+    let mut o = Out { tag: 0, a: 0, b: 0 };
+    if !x.is_null() {
+        o.tag = 1;
+        if x == p {
+            return o;
+        }
+    }
+    o.tag = 2;
+    o.a = 3;
+    o.b = 5;
+    o
+}
+
+#[cold]
+fn merged_b_ptr(x: *const u32, p: *const u32) -> Out {
+    let mut o = Out { tag: 0, a: 0, b: 0 };
+    if !x.is_null() {
+        o.tag = 1;
+        if x == p {
+            return o;
+        }
+    }
+    o.tag = 2;
+    o.a = 3;
+    o.b = 5;
+    o
+}
+
 static CELLS: [u64; 4] = [0, 7, 7, 9];
 
 fn main() {
@@ -259,5 +300,18 @@ fn main() {
     let base = CELLS.as_ptr() as *mut u8;
     let ps = [None, NonNull::new(base), None, NonNull::new(base.wrapping_add(8))];
     h.add(looped_ptr(bb(&ps), bb(base)) as u128);
+    drop(h);
+
+    let mut h = Hash::new("merged");
+    let (v, w) = (bb(7u32), bb(9u32));
+    let null = std::ptr::null::<u32>();
+    for x in [null, &v, &w] {
+        let Out { tag, a, b } = merged_a_ref(bb(x), bb(&v));
+        h.add((tag * 100 + a * 10 + b) as u128);
+        for p in [null, &v] {
+            let Out { tag, a, b } = merged_b_ptr(bb(x), bb(p));
+            h.add((tag * 100 + a * 10 + b) as u128);
+        }
+    }
     drop(h);
 }

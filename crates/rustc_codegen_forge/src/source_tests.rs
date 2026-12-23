@@ -6439,3 +6439,51 @@ pub fn option_equality(opt: Option<Handle>, p: Handle, f: fn(u32) -> u32) -> u32
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two functions with the same code share one body, but not what rustc
+/// promises about the arguments of one of them: a copy between two `&mut`
+/// may move both words at once, a copy between `&Cell`s that overlap may
+/// not.
+#[test]
+fn a_copy_between_cells_does_not_inherit_noalias_from_a_merge() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("merged-copy");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![forbid(unsafe_code)]
+use std::cell::Cell;
+use std::hint::black_box as bb;
+
+// (The merge keeps the body whose name comes first.)
+#[cold]
+fn copy_a_mut(dst: &mut [u64; 2], src: &mut [u64; 2]) {
+    dst[0] = src[0];
+    dst[1] = src[1];
+}
+
+#[cold]
+fn copy_b_ref(dst: &[Cell<u64>; 2], src: &[Cell<u64>; 2]) {
+    dst[0].set(src[0].get());
+    dst[1].set(src[1].get());
+}
+
+fn main() {
+    let (mut a, mut b) = ([0u64; 2], [5u64, 6]);
+    copy_a_mut(bb(&mut a), bb(&mut b));
+    let m = [Cell::new(1u64), Cell::new(2), Cell::new(3)];
+    copy_b_ref(bb(m[1..].try_into().unwrap()), bb(m[..2].try_into().unwrap()));
+    println!("{a:?} {:?}", m.map(Cell::into_inner));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3", "s"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "[5, 6] [1, 1, 1]", "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
