@@ -5548,6 +5548,8 @@ impl Store {
             }
         }
         let final_dir = crate_path.join(&session.session_dir);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::cache_disk::record_install(&staging.path, &final_dir);
         match retry_denied(|| cfg!(windows) && !final_dir.exists(), || fs::rename(&staging.path, &final_dir)) {
             Ok(()) => {
                 staging.published = true;
