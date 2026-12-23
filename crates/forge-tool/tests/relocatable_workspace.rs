@@ -3,7 +3,7 @@
 //!
 //! Compiles with LLVM, or with the plugin `FORGE_BACKEND` names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1508,22 +1508,22 @@ fn automatic_chunks_repair_and_restore_across_checkouts() {
         )
         .unwrap();
     };
+    // Keep one large object stable across revisions. Its blocks are all
+    // different, so only blocks already in the store favor sharing.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let data: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .take(1 << 20)
+    .flatten()
+    .collect();
     let checkout = |name: &str, revision| {
         let root = sandbox.0.join(name);
         write_multi_mod(&root);
-        // Keep one large object stable across revisions. Its blocks are all
-        // different, so only blocks already in the store favor sharing.
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let data: Vec<u8> = std::iter::repeat_with(|| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()
-        })
-        .take(1 << 20)
-        .flatten()
-        .collect();
-        fs::write(root.join("crates/big/src/data.bin"), data).unwrap();
+        fs::write(root.join("crates/big/src/data.bin"), &data).unwrap();
         fs::write(
             root.join("crates/big/src/b.rs"),
             "#[used]\npub static DATA: [u8; 8 << 20] = *include_bytes!(\"data.bin\");\n",
@@ -1539,26 +1539,25 @@ fn automatic_chunks_repair_and_restore_across_checkouts() {
         assert!(!log.contains("completely ignoring cache"), "{log}");
         log
     };
-    // Only copies of that data have blocks this large once compressed. Some
-    // session files shift between revisions, so keep the common blocks.
-    let common_large_blocks = || -> Vec<PathBuf> {
-        let records = collect_store_incr_records(&store);
-        let ids: BTreeSet<_> = records[0]
+    let block_ids = |record: &str| -> BTreeSet<String> {
+        record
             .lines()
-            .filter(|line| line.starts_with("chunk\t") && records[1].contains(line))
-            .map(|line| &line[6..])
-            .collect();
-        ids.into_iter()
-            .map(|id| {
-                store
-                    .join("v2/incr-packs")
-                    .join(&id[..2])
-                    .join(format!("{id}.chunk"))
-            })
-            .filter(|p| p.metadata().unwrap().len() > 1 << 20)
+            .filter_map(|line| line.strip_prefix("chunk\t"))
+            .map(str::to_owned)
             .collect()
     };
-    let mut shared = Vec::new();
+    let block_path = |id: &str| {
+        store
+            .join("v2/incr-packs")
+            .join(&id[..2])
+            .join(format!("{id}.chunk"))
+    };
+    // The block where the data ends and other content begins can differ
+    // between builds. So a revision need not have every block of the earlier
+    // ones. Follow each revision's own list.
+    let mut revisions: Vec<BTreeSet<String>> = Vec::new();
+    // Damaged blocks and their original frames.
+    let mut damaged = BTreeMap::new();
     for revision in 1..=3 {
         let root = checkout(&format!("cold-{revision}"), revision);
         let log = build(&root);
@@ -1569,17 +1568,39 @@ fn automatic_chunks_repair_and_restore_across_checkouts() {
             records.iter().all(|r| r.starts_with("forge-incr\t3\n")),
             "{log}"
         );
+        let added = records
+            .iter()
+            .map(|r| block_ids(r))
+            .find(|ids| !revisions.contains(ids))
+            .unwrap();
+        revisions.push(added);
         if revision == 2 {
-            shared = common_large_blocks();
-            assert!(shared.len() >= 6, "{shared:?}");
-            for block in &shared {
-                fs::write(block, []).unwrap();
+            // Only copies of the data have blocks this large once compressed.
+            for id in revisions[0].intersection(&revisions[1]) {
+                let frame = fs::read(block_path(id)).unwrap();
+                if frame.len() > 1 << 20 {
+                    fs::write(block_path(id), []).unwrap();
+                    damaged.insert(id.clone(), frame);
+                }
             }
+            assert!(damaged.len() >= 6, "{:?}", damaged.keys());
         }
     }
-    for block in &shared {
-        assert!(block.metadata().unwrap().len() > 1 << 20, "{block:?}");
+    // The third revision repaired exactly the damaged blocks it contains.
+    let mut repaired = Vec::new();
+    for (id, frame) in &damaged {
+        let block = block_path(id);
+        let now = fs::read(&block).unwrap();
+        if revisions[2].contains(id) {
+            assert!(now == *frame, "{id} is not repaired");
+            repaired.push(block);
+        } else {
+            assert!(now.is_empty(), "{id} changed");
+            // Nothing could repair it. The first revision still needs it.
+            fs::write(&block, frame).unwrap();
+        }
     }
+    assert!(repaired.len() >= 6, "{repaired:?}");
 
     // Both the original record and a later revision must still warm a
     // different checkout on the first edit, without running store verify.
@@ -1601,8 +1622,17 @@ fn automatic_chunks_repair_and_restore_across_checkouts() {
     }
 
     // A block nobody may read stays as it is. New revisions use solid packs
-    // and still warm another checkout.
-    let blocked = &shared[0];
+    // and still warm another checkout. Take a block with nothing but the
+    // data, since one at its edge can be absent from a later revision.
+    let blocked = repaired
+        .iter()
+        .find(|block| {
+            let raw = zstd::stream::decode_all(fs::read(block).unwrap().as_slice()).unwrap();
+            data.windows(16)
+                .position(|w| w == &raw[..16])
+                .is_some_and(|at| data[at..].starts_with(&raw))
+        })
+        .unwrap();
     fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::read(blocked).is_ok() {
         return; // root
