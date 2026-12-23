@@ -108,6 +108,11 @@ of going before the branch when what they write is dead on its other side;
 `FORGE_X86_EDGE_HOIST_RELOADS=0` keeps only the reloads of spilled values
 there; empty or `0` leaves the first on; see
 `crates/forge-x86_64/src/emit/edge_hoist.rs`),
+`FORGE_X86_NO_EDGE_DEDUP=1` (x86-64: when edge moves go before a branch,
+the branch's other side keeps its own moves that repeat them, instead of
+dropping those whose register or slot still holds the value when that side
+is entered from the branch only; empty or `0` leaves it on; see
+`drop_repeated_moves` in `crates/forge-x86_64/src/emit/edge_hoist.rs`),
 `FORGE_X86_NO_TAIL_MERGE=1` (x86-64: blocks that end with the same
 instructions and allocator moves before a jump to the same block, a return
 or a trap each keep their copy, instead of jumping to one; empty or `0`
