@@ -1489,6 +1489,7 @@ impl MInst {
                 | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }
                 | MInst::VexUnMem256 { .. }
+                | MInst::VUn { .. }
                 | MInst::VUnMem { .. }
                 | MInst::VexUnImm256 { .. }
                 | MInst::Vcvtps2ph { .. }
