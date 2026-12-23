@@ -5359,6 +5359,30 @@ fn try_native_a64<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[S
         _ => None,
     };
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.layout_of(fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx)));
+    // Scalar reciprocal estimates and refinement steps have distinct encodings
+    // from the vector forms. Preserve the hardware rounding and special cases.
+    if matches!(base, "frecpe" | "frsqrte" | "frecps" | "frsqrts") {
+        let (ty, suffix, size) = match scalar_ty(fx, ret.layout()) {
+            Some(Type::F32) => (Type::F32, "f32", 0u32),
+            Some(Type::F64) => (Type::F64, "f64", 1 << 22),
+            _ => return false,
+        };
+        let (word, fields, arity) = match base {
+            "frecpe" => (0x5EA1_D800, "Dn", 1),
+            "frsqrte" => (0x7EA1_D800, "Dn", 1),
+            "frecps" => (0x5E20_FC00, "Dnm", 2),
+            "frsqrts" => (0x5EA0_FC00, "Dnm", 2),
+            _ => unreachable!(),
+        };
+        if args.len() != arity || (0..arity).any(|i| scalar_ty(fx, arg_ty(fx, i)) != Some(ty)) {
+            return false;
+        }
+        let vals: Vec<_> = args.iter().map(|a| codegen_operand(fx, &a.node).load_scalar(fx)).collect();
+        let name = format!("__forge_a64_raw_{:08x}_{fields}_{}", word | size, suffix.repeat(arity + 1));
+        let r = fx.lib_call(&name, &[ty, ty][..arity], &[ty], &vals)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return true;
+    }
     if base == "xar" {
         if !has_a64_feature(fx, "sha3")
             || args.len() != 3
