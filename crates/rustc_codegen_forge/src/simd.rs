@@ -482,10 +482,10 @@ pub(crate) fn v256_allowed() -> bool {
 /// Whether the current x86-64 function enables AVX (or a feature implying AVX).
 pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
+        && fx.target_features().any(|f| {
             matches!(
-                f.as_str(),
-                "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+                f,
+                "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
             )
         })
 }
@@ -493,15 +493,15 @@ pub(crate) fn fn_has_avx(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// Whether the current x86-64 function enables AVX2 (or a feature implying AVX2).
 pub(crate) fn fn_has_avx2(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx2" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx2" | "avxvnni" | "vaes" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq")
         })
 }
 
 /// Whether the current x86-64 function enables VPCLMULQDQ, the 256-bit
 /// `VEX`-encoded carry-less multiply (the feature implies AVX, not AVX2).
 pub(crate) fn fn_has_vpclmulqdq(fx: &FunctionCx<'_, '_, '_>) -> bool {
-    is_x86_64(fx) && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "vpclmulqdq")
+    is_x86_64(fx) && fx.target_features().any(|f| f == "vpclmulqdq")
 }
 
 /// Whether the current function may emit `Type::V256` IR instructions.
@@ -528,8 +528,8 @@ pub(crate) fn v512_allowed() -> bool {
 /// AVX-512 feature implies it).
 pub(crate) fn fn_has_avx512f(fx: &FunctionCx<'_, '_, '_>) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| {
-            matches!(f.as_str(), "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi")
+        && fx.target_features().any(|f| {
+            matches!(f, "avx512f" | "avx512vl" | "avx512bw" | "avx512dq" | "avx512ifma" | "avx512cd" | "avx512vbmi" | "avx512vpopcntdq" | "avx512bf16")
         })
 }
 
@@ -731,14 +731,36 @@ fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
 
 pub(crate) fn has_x86_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     is_x86_64(fx)
-        && fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+        && fx.target_features().any(|f| f == feat)
+}
+
+/// AVX512CD may be requested explicitly for VPLZCNT while remaining out
+/// of cfg/CPUID advertisement: the rest of the family is not lowered.
+pub(crate) fn x86_cd_cli(sess: &rustc_session::Session) -> bool {
+    let features = &sess.opts.cg.target_feature;
+    if sess.target.arch != rustc_target::spec::Arch::X86_64 || !features.contains("+avx512cd") {
+        return false;
+    }
+    let implied = |feature: &str| {
+        sess.target.rust_target_features().iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    let needs = crate::implied_closure("avx512cd", &implied);
+    features.split(',').map(str::trim).fold(false, |enabled, token| {
+        if token == "+avx512cd" {
+            true
+        } else if let Some(off) = token.strip_prefix('-') {
+            enabled && !needs.contains(&off)
+        } else {
+            enabled
+        }
+    })
 }
 
 fn is_aarch64(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
 }
 
-fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
+pub(crate) fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     if !is_aarch64(fx) {
         return false;
     }
@@ -756,7 +778,7 @@ fn has_a64_feature(fx: &FunctionCx<'_, '_, '_>, feat: &str) -> bool {
     }) {
         return cli;
     }
-    fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == feat)
+    fx.tcx.sess.internal_target_features.iter().any(|f| f.as_str() == feat)
 }
 
 fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -766,7 +788,7 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
 fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
         || fx.mcx.module.decls.wasm_simd()
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128")
+        || fx.target_features().any(|f| f == "simd128")
 }
 
 /// Whether the function may use relaxed SIMD: the crate's target features
@@ -774,7 +796,7 @@ fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
 /// own `#[target_feature(enable = "relaxed-simd")]`.
 fn wasm_relaxed_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::RELAXED_SIMD)
-        || fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "relaxed-simd")
+        || fx.target_features().any(|f| f == "relaxed-simd")
 }
 
 fn wasm_supports_vbinary(op: BinaryOp, shape: VecShape) -> bool {
@@ -3152,6 +3174,13 @@ fn try_vector_intrinsic<'tcx>(
         }
         "simd_cast" | "simd_as" => {
             let (Some(vt), Some(rt)) = (vec_ty(fx, arg_ty(fx, 0)), vec_ty(fx, ret_ty)) else { return false };
+            if is_aarch64(fx) && vt.shape == VecShape::F32x4 && vt.bytes == 8 && rt.shape == VecShape::F64x2 && rt.bytes == 16 {
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let v = fx.lib_call("__forge_a64_raw_0e617800_Dn_v128v128", &[Type::V128], &[Type::V128], &[a])[0];
+                store_v(fx, ret, v, rt);
+                return true;
+            }
             if rt.count == vt.count
                 && !vt.shape.is_float()
                 && !rt.shape.is_float()
@@ -7130,9 +7159,31 @@ fn codegen_x86_vnni<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     ret: CPlace<'tcx>,
 ) -> bool {
-    let Some((op, _)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
+    let Some((op, width)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
         return false;
     };
+    if op == "busd" && has_x86_feature(fx, "avxvnni") {
+        let native = match width {
+            "128" => Some(("__forge_x86_vpdpbusd_128", Type::V128)),
+            "256" if v256_enabled(fx) => Some(("__forge_x86_vpdpbusd_256", Type::V256)),
+            _ => None,
+        };
+        if let Some((name, vty)) = native {
+            let inputs = [0, 1, 2].map(|i| {
+                let v = codegen_operand(fx, &args[i].node);
+                if vty == Type::V256 {
+                    load_v256(fx, v)
+                } else if let Some(val) = v.try_scalar() && fx.bcx.ty(val) == vty {
+                    val
+                } else {
+                    mem(fx, v).load(fx, vty, MemFlags::default())
+                }
+            });
+            let r = fx.lib_call(name, &[vty; 3], &[vty], &inputs)[0];
+            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            return true;
+        }
+    }
     let f = op.as_bytes();
     let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
     let (a_signed, b_signed) = (f[1] == b's', f[2] == b's');
@@ -7351,6 +7402,9 @@ fn codegen_x86_avx512_bf16<'tcx>(
     }
     if !x86_bf16_form(form) {
         return false;
+    }
+    if form == "dpbf16ps.512" && avx512::codegen_dpbf16_native(fx, args, ret) {
+        return true;
     }
     let op = if form.starts_with("dpbf16ps.") {
         Bf16Op::DotProduct
@@ -8533,9 +8587,11 @@ fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
         return None;
     }
     let width = |p: &str| rest.strip_prefix(p).is_some_and(|w| matches!(w, "128" | "256" | "512"));
-    let native = width("avx512.vpmadd52l.uq.")
+    let native = rest == "avx512.mask.compress.store.d.512"
+        || width("avx512.vpmadd52l.uq.")
         || width("avx512.vpmadd52h.uq.")
-        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512")
+        || matches!(rest, "avx512.vpdpbusd.128" | "avx512.vpdpbusd.256" | "avx2.vpdpbusd.128" | "avx2.vpdpbusd.256")
+        || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512" | "avx512bf16.dpbf16ps.512")
         || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
     let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
         || rest.strip_prefix("avx512bf16.").is_some_and(x86_bf16_form)
@@ -8626,6 +8682,27 @@ fn codegen_x86_intrinsic_call<'tcx>(
     if let Some(width) = rest.strip_prefix("avx512.vpmadd52h.uq.") {
         codegen_x86_madd52(fx, true, width, args, ret);
         return;
+    }
+    // The AVX2 gather intrinsic takes an immediate byte scale.
+    // Keep the branch-per-lane model for every other gather form, for
+    // unsupported scales, and when native V256 emission is disabled.
+    if rest == "avx2.gather.d.d.256" && v256_avx2_enabled(fx) {
+        // stdarch casts the const generic from i32 to i8 in MIR, so it
+        // often arrives in an IR temporary rather than as a MIR constant.
+        let scale = op(fx, 4).load_scalar(fx);
+        if let Some(scale @ (1 | 2 | 4 | 8)) = const_int_operand(fx.bcx.func, scale) {
+            let base = op(fx, 1).load_scalar(fx);
+            let (src, idx, mask) = (op(fx, 0), op(fx, 2), op(fx, 3));
+            let (src, idx, mask) = (load_v256(fx, src), load_v256(fx, idx), load_v256(fx, mask));
+            let v = fx.lib_call(
+                &format!("__forge_x86_vpgatherdd_256_{}", scale.trailing_zeros()),
+                &[Type::PTR, Type::V256, Type::V256, Type::V256],
+                &[Type::V256],
+                &[base, src, idx, mask],
+            )[0];
+            store_v256(fx, ret, v);
+            return;
+        }
     }
     // AVX-512 F16C conversions under a mask (tier 2, exact).
     if avx512::codegen_x86_avx512_f16c(fx, rest, args, ret, span) {
@@ -11105,6 +11182,8 @@ mod x86_avx512_tier_tests {
 
         for (name, tier) in [
             ("avx512.vpmadd52l.uq.512", X86Tier::Native),
+            ("avx512bf16.dpbf16ps.512", X86Tier::Native),
+            ("avx512bf16.dpbf16ps.256", X86Tier::Exact),
             ("avx512.vpmadd52h.uq.128", X86Tier::Native),
             ("pclmulqdq.512", X86Tier::Native),
             ("avx512.max.ps.512", X86Tier::Native),
@@ -11133,7 +11212,7 @@ mod x86_avx512_tier_tests {
             ("avx512.mask.vcvtps2ph.256", X86Tier::Exact),
             ("avx512.mask.rndscale.ss", X86Tier::Exact),
             ("avx512.mask.rndscale.sd", X86Tier::Exact),
-            ("avx512.mask.compress.store.d.512", X86Tier::Exact),
+            ("avx512.mask.compress.store.d.512", X86Tier::Native),
             ("avx512.mask.expand.load.ps.256", X86Tier::Exact),
             ("avx512.mask.pmovs.db.mem.512", X86Tier::Exact),
             ("avx512.fpclass.ps.512", X86Tier::Exact),
@@ -11147,8 +11226,10 @@ mod x86_avx512_tier_tests {
             ("avx512.cvtsi2sd64", X86Tier::Exact),
             ("avx512.mask.max.ss.round", X86Tier::Exact),
             ("avx512.dbpsadbw.512", X86Tier::Exact),
+            ("avx512.vpdpbusd.128", X86Tier::Native),
+            ("avx512.vpdpbusd.256", X86Tier::Native),
             ("avx512.vpdpbusd.512", X86Tier::Exact),
-            ("avx2.vpdpbusd.256", X86Tier::Exact),
+            ("avx2.vpdpbusd.256", X86Tier::Native),
             ("vgf2p8affineqb.512", X86Tier::Exact),
             ("aesni.aesenc.512", X86Tier::Exact),
             ("avx512.conflict.d.512", X86Tier::Fatal),
@@ -11165,8 +11246,8 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 183;
-    const TIER2: usize = 289;
+    const TIER1: usize = 187;
+    const TIER2: usize = 285;
     const TIER3: usize = 289;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.

@@ -666,11 +666,13 @@ impl FunctionCache {
         // (arch-dependent target-feature implications). Bit 2: whole-program
         // visibility mode. Bit 3: unordered zeros in `fmin` and `fmax`.
         // Bit 4: the module records where each body comes from (`home`).
+        // Bit 5: the target has dot products (the vectorizer uses them).
         let flags2 = (d.x86_64 as u8)
             | ((d.aarch64 as u8) << 1)
             | ((d.whole_program as u8) << 2)
             | ((d.unordered_float_zeros as u8) << 3)
-            | ((!d.home.is_empty() as u8) << 4);
+            | ((!d.home.is_empty() as u8) << 4)
+            | ((d.dot_product as u8) << 5);
         // Every wasm feature (`simd128` is also bit 5 of the flags): a body
         // optimized for one set is not another set's.
         common.update(&[flags, flags2, d.wasm_features.bits()]);
@@ -742,7 +744,7 @@ impl FunctionCache {
         fid: FuncId,
         f: &Function,
         decls: &ModuleDecls,
-        state: u64,
+        state: u128,
         facts: Option<CalleeFacts<'_>>,
     ) -> Option<BodyKey> {
         if f.insts.len() < self.min_insts || f.pgo_entry_count.is_some() || !f.pgo_block_counts.is_empty() {
@@ -1514,7 +1516,7 @@ mod tests {
         // on the same body: each must give the body another key, or the body
         // recorded above is restored for a module it was not optimized for.
         type Flip = (&'static str, fn(&mut Module));
-        let flips: [Flip; 12] = [
+        let flips: [Flip; 13] = [
             ("unwind", |m| m.decls.unwind = true),
             ("unreachable_traps", |m| m.decls.unreachable_traps = true),
             ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
@@ -1526,6 +1528,7 @@ mod tests {
             ("msvc_eh", |m| m.decls.msvc_eh = true),
             ("x86_64", |m| m.decls.x86_64 = true),
             ("aarch64", |m| m.decls.aarch64 = true),
+            ("dot_product", |m| m.decls.dot_product = true),
             ("home", |m| m.decls.home = vec![0; m.decls.funcs.len()]),
         ];
         for (name, flip) in flips {
@@ -1817,7 +1820,7 @@ mod tests {
         let dir = scratch("reachable");
         let path = dir.join("unit.bodies");
         let (base, fid) = reach_module(0, 0, false);
-        let key = |m: &Module, state: u64, facts: Option<CalleeFacts<'_>>| {
+        let key = |m: &Module, state: u128, facts: Option<CalleeFacts<'_>>| {
             with_body_cache(Some(path.clone()), || {
                 let c = FunctionCache::open(m, "bodies", || 3u8).unwrap();
                 c.key_with_state(fid, m.body(fid).unwrap(), &m.decls, state, facts).unwrap().digest()

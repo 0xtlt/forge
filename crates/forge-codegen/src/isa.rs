@@ -715,6 +715,11 @@ pub trait TargetIsa: Send + Sync {
     fn cache_features(&self) -> Option<u64> {
         None
     }
+    /// Whether bytes summed into 32-bit lanes take one instruction (AArch64
+    /// `udot`). The optimizer reads it as `ModuleDecls::dot_product`.
+    fn dot_product(&self) -> bool {
+        false
+    }
     fn pointer_bytes(&self) -> u32 {
         8
     }

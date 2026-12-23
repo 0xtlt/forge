@@ -166,6 +166,15 @@ impl AluOp {
     }
 }
 
+/// Opcode extension for the immediate memory bit update (0F BA /n).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum BitMemOp {
+    Set = 5,
+    Reset = 6,
+    Complement = 7,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum UnOp {
     Neg,
@@ -195,11 +204,21 @@ pub enum BitOp {
     /// Index of the highest set bit of a nonzero input.
     Bsr,
     Popcnt,
+    Lzcnt,
+    Tzcnt,
+    Blsi,
+    Blsr,
 }
 
 /// BMI1 / BMI2 three-operand VEX GPR instructions.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BmiOp {
+    /// Non-destructive shifts; the count is in rm and flags are preserved.
+    Shlx,
+    Shrx,
+    Sarx,
+    /// rd = !rn & rm.
+    Andn,
     /// `bextr rd, rn, rm` (`RMV`: `rn` = src, `rm` = control; modifies flags).
     Bextr,
     /// `bzhi rd, rn, rm` (`RMV`: `rn` = src, `rm` = index; modifies flags).
@@ -662,6 +681,12 @@ pub enum FmaKind {
     Pd256,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PermuteSrc {
+    Reg(Reg),
+    Mem(AMode),
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MInst {
     // ---------------------------------------------------------- integer
@@ -678,6 +703,9 @@ pub enum MInst {
     AluMem { op: AluOp, sz: Sz, rd: Reg, rn: Reg, mem: AMode },
     /// [mem] = [mem] op imm, optionally with a LOCK prefix.
     AluMemImm { sz: Sz, op: AluOp, mem: AMode, imm: i32, locked: bool },
+    /// Full qword single-bit update: BTR/BTS/BTC with an immediate bit
+    /// index. Does not expose the carry flag to subsequent instructions.
+    BitMemImm { op: BitMemOp, mem: AMode, bit: u8 },
     /// [mem] = [mem] op rs
     AluMemReg { sz: Sz, op: AluOp, mem: AMode, rs: Reg },
     /// rd = [mem] * imm (`sz` L or Q)
@@ -698,6 +726,8 @@ pub enum MInst {
     /// CF = bit rm (modulo the width) of rn. Only a carry condition may
     /// consume this test.
     Bt { sz: Sz, rn: Reg, rm: Reg },
+    /// rd = rn | (1 << (rm modulo width)); sets CF, other flags undefined.
+    Bts { sz: Sz, rd: Reg, rn: Reg, rm: Reg },
     Un { op: UnOp, sz: Sz, rd: Reg, rn: Reg },
     /// rd = rn shifted by `cl` (rcx is an implicit use).
     Shift { op: ShOp, sz: Sz, rd: Reg, rn: Reg },
@@ -780,6 +810,10 @@ pub enum MInst {
     VexShiftImm256 { op: SseOp, ext: u8, rd: Reg, rn: Reg, amt: u8 },
     /// 256-bit non-destructive VEX 4-operand `is4` blend (`vpblendvb`): `rd = op(rn, rm, mask)`.
     VexBlendv256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
+    /// Copy src to rd (early def), copy mask to reserved vector scratch,
+    /// then gather with signed dword indices. The hardware overwrites the
+    /// destination and the mask scratch.
+    VexGatherD256 { rd: Reg, src: Reg, idx: Reg, mask: Reg, base: Reg, shift: u8 },
     /// 256-bit VEX movemask to 32-bit GPR (`vpmovmskb`, `vmovmskps`, `vmovmskpd`).
     VexMovmsk256 { op: SseOp, rd: Reg, rn: Reg },
     /// 256-bit AVX `vptest rn, rm` followed by `setcc rd; movzx rd, dl` (modifies flags).
@@ -809,14 +843,20 @@ pub enum MInst {
     /// the `EVEX.vvvv` source. A form without `vvvv` ignores `rn`, which
     /// the lowering sets to `rm`.
     Evex { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// A three-operand EVEX instruction with a full-width r/m source.
+    EvexBinMem { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, mem: AMode },
     /// An `EVEX` instruction that also reads its destination
     /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
     /// when the allocator can (the emitter copies `ra` otherwise).
     EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
-    /// `vpternlog` with its third input read from memory:
-    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
-    /// when the allocator can.
-    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, imm: u8 },
+    /// A unary EVEX operation with one full-width memory operand.
+    EvexUnMem { op: &'static EvexOp, ll: VecLen, rd: Reg, mem: AMode },
+    /// An EVEX operation that reads its destination and a memory operand:
+    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s register when the
+    /// allocator can (`rb`'s if `vpternlog` can swap the inputs).
+    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, bcst: bool, imm: u8 },
+    /// Full-width zero-masked byte permute with a known mask.
+    VpermbZeroConst { rd: Reg, index: Reg, source: PermuteSrc, mask: u64 },
     /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
     /// each lane of `rd` all ones where `k1` is set and zero elsewhere:
     /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
@@ -841,6 +881,8 @@ pub enum MInst {
     EvexMaskStore { op: &'static EvexOp, ll: VecLen, kw: KWidth, k: Reg, rs: Reg, mem: AMode },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
+    /// VEX VPDPBUSD, whose destination is also the accumulator.
+    Vpdpbusd { wide: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// SSE op with unaligned memory operand: rd = op([mem]).
@@ -1021,7 +1063,7 @@ impl MInst {
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bts { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -1064,6 +1106,19 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use);
                 v(mask, Use)
+            }
+            MInst::VexGatherD256 { rd, src, idx, mask, base, .. } => {
+                v(rd, EarlyDef);
+                v(src, Use);
+                v(idx, Use);
+                v(mask, Use);
+                v(base, Use);
+            }
+            MInst::Vpdpbusd { rd, acc, rn, rm, .. } => {
+                v(rd, Def);
+                v(acc, Use);
+                v(rn, Use);
+                v(rm, Use);
             }
             MInst::Fma { rd, ra, rb, rc, .. } => {
                 v(rd, Def);
@@ -1131,6 +1186,23 @@ impl MInst {
                 v(rn, Use);
                 amode(mem, &mut v)
             }
+            MInst::VpermbZeroConst { rd, index, source, .. } => {
+                v(rd, Def);
+                v(index, Use);
+                match source {
+                    PermuteSrc::Reg(r) => v(r, Use),
+                    PermuteSrc::Mem(mem) => amode(mem, &mut v),
+                }
+            }
+            MInst::EvexUnMem { rd, mem, .. } => {
+                v(rd, Def);
+                amode(mem, &mut v)
+            }
+            MInst::EvexBinMem { rd, rn, mem, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                amode(mem, &mut v);
+            }
             MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
                 v(rd, Def);
                 v(ra, Use);
@@ -1142,7 +1214,7 @@ impl MInst {
                 v(rm, Use)
             }
             MInst::CmpImm { rn, .. } | MInst::TestImm { rn, .. } | MInst::BtImm { rn, .. } => v(rn, Use),
-            MInst::AluMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
+            MInst::AluMemImm { mem, .. } | MInst::BitMemImm { mem, .. } | MInst::TestMemImm { mem, .. } | MInst::CmpMemImm { mem, .. } | MInst::StoreImm { mem, .. } | MInst::Prefetch { mem, .. } => amode(mem, &mut v),
             MInst::AluMemReg { rs, mem, .. } => {
                 v(rs, Use);
                 amode(mem, &mut v);
@@ -1296,6 +1368,7 @@ impl MInst {
         matches!(
             self,
             MInst::Alu { .. }
+                | MInst::Bts { .. }
                 | MInst::AluImm { .. }
                 | MInst::AluMem { .. }
                 | MInst::Crc32 { .. }
@@ -1315,6 +1388,7 @@ impl MInst {
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
+                | MInst::Vpdpbusd { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::EvexK { mode: KMode::Merge, .. }
@@ -1335,7 +1409,7 @@ impl MInst {
             // when `rd` holds the first table. (`vpmadd52*` reads a
             // different operand from its destination.)
             MInst::EvexTern { op, .. } => is_ternlog(op) || fma213(op).is_some() || permt2(op).is_some(),
-            MInst::EvexTernMem { .. } => true,
+            MInst::EvexTernMem { op, .. } => is_ternlog(op),
             _ => false,
         }
     }
@@ -1396,8 +1470,11 @@ impl MInst {
                 | MInst::VConst256 { .. }
                 | MInst::VConst512 { .. }
                 | MInst::Evex { .. }
+                | MInst::EvexBinMem { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
+                | MInst::VpermbZeroConst { .. }
+                | MInst::EvexUnMem { .. }
                 | MInst::EvexCmpVec { .. }
                 | MInst::EvexToGpr { .. }
                 | MInst::EvexK { .. }
@@ -1422,14 +1499,16 @@ impl MInst {
                 | MInst::VexBroadcastMem { .. }
                 | MInst::VexBroadcastSym { .. }
                 | MInst::VexMaskLoad { .. }
+                | MInst::VexGatherD256 { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
+                | MInst::Vpdpbusd { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }
                 | MInst::GprToXmm { .. }
                 | MInst::XmmToGpr { .. }
-                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext, .. }
+                | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext | BmiOp::Shlx | BmiOp::Shrx | BmiOp::Sarx, .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
         )

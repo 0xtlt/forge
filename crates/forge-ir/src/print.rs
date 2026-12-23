@@ -363,6 +363,9 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
         if f.blocks[b.index()].cold {
             out.push_str(" cold");
         }
+        if f.blocks[b.index()].aside {
+            out.push_str(" aside");
+        }
         out.push('\n');
         for &inst in f.block_insts(b) {
             if !f.locs.is_empty() {

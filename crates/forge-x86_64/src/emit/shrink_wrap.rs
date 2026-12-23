@@ -12,7 +12,7 @@
 use forge_codegen::{Edit, Loc, OperandKind, PReg, PRegSet, Reg};
 
 use super::{Frame, NONE};
-use crate::inst::{AMode, AluOp, CallInfo, MInst, Sz};
+use crate::inst::{AMode, AluOp, CallInfo, MInst, PermuteSrc, Sz};
 use crate::lower::LowerCtx;
 use crate::regs::{self, RBP, RSP};
 
@@ -144,6 +144,7 @@ fn rewrite_pre_inst(
         | MInst::Trap { .. } => return false,
         MInst::AluMem { mem, .. }
         | MInst::AluMemImm { mem, .. }
+        | MInst::BitMemImm { mem, .. }
         | MInst::AluMemReg { mem, .. }
         | MInst::ImulMemImm { mem, .. }
         | MInst::CmpMemImm { mem, .. }
@@ -164,7 +165,10 @@ fn rewrite_pre_inst(
         | MInst::VexBroadcastMem { mem, .. }
         | MInst::VexMaskLoad { mem, .. }
         | MInst::VexMaskStore { mem, .. }
+        | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
         | MInst::EvexTernMem { mem, .. }
+        | MInst::EvexUnMem { mem, .. }
+        | MInst::EvexBinMem { mem, .. }
         | MInst::EvexMaskLoad { mem, .. }
         | MInst::EvexMaskStore { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
@@ -586,6 +590,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Trap { .. } => return false,
             MInst::AluMem { mem, .. }
             | MInst::AluMemImm { mem, .. }
+            | MInst::BitMemImm { mem, .. }
             | MInst::AluMemReg { mem, .. }
             | MInst::ImulMemImm { mem, .. }
             | MInst::CmpMemImm { mem, .. }
@@ -606,7 +611,10 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::VexBroadcastMem { mem, .. }
             | MInst::VexMaskLoad { mem, .. }
             | MInst::VexMaskStore { mem, .. }
+            | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
             | MInst::EvexTernMem { mem, .. }
+            | MInst::EvexUnMem { mem, .. }
+            | MInst::EvexBinMem { mem, .. }
             | MInst::EvexMaskLoad { mem, .. }
             | MInst::EvexMaskStore { mem, .. }
             | MInst::LockCmpxchg { mem, .. }
@@ -701,6 +709,7 @@ pub(super) fn plan(
                 | MInst::Ret { .. } => return None,
                 MInst::AluMem { mem, .. }
                 | MInst::AluMemImm { mem, .. }
+                | MInst::BitMemImm { mem, .. }
                 | MInst::AluMemReg { mem, .. }
                 | MInst::ImulMemImm { mem, .. }
                 | MInst::CmpMemImm { mem, .. }
@@ -721,7 +730,10 @@ pub(super) fn plan(
                 | MInst::VexBroadcastMem { mem, .. }
                 | MInst::VexMaskLoad { mem, .. }
                 | MInst::VexMaskStore { mem, .. }
+                | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
                 | MInst::EvexTernMem { mem, .. }
+                | MInst::EvexUnMem { mem, .. }
+                | MInst::EvexBinMem { mem, .. }
                 | MInst::EvexMaskLoad { mem, .. }
                 | MInst::EvexMaskStore { mem, .. }
                 | MInst::LockCmpxchg { mem, .. }

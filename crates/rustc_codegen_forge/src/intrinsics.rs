@@ -751,6 +751,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let zero = fx.bcx.iconst(Type::I8, 0);
                 fx.bcx.store(MemFlags::VOLATILE, zero, slot, 0);
                 ret.write_cvalue(fx, a);
+            } else if matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                && layout.size.bytes() > volatile::INLINE_BYTES
+            {
+                // Make the result itself the barrier slot. A distinct input
+                // slot can be built in place by memcpyopt if it dies here.
+                // A projected or indirect input could overlap the result.
+                let (src, _) = a.force_stack(fx);
+                let src = src.get_addr(fx);
+                let dst = ret.to_ptr().get_addr(fx);
+                let len = fx.bcx.iconst(fx.ptr_ty(), layout.size.bytes() as i64);
+                fx.bcx.memop(MemOpKind::Move, dst, src, len);
+                // Reload through an opaque pointer so no value can be
+                // forwarded across the barrier. At run time it names dst
+                // itself, so this must be memmove, never memcpy.
+                let opaque = opaque_pointer(fx, dst);
+                fx.bcx.memop(MemOpKind::Move, dst, opaque, len);
             } else {
                 let use_v128 = matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() > 0
@@ -1062,12 +1078,15 @@ fn escape_and_reload<'tcx>(
             // Through a pointer that is itself opaque: it may name `tmp` or
             // any other memory.
             let a = ptr.get_addr(fx);
-            let slot = fx.create_stack_slot(8, 8).get_addr(fx);
-            fx.bcx.store(MemFlags::VOLATILE, a, slot, 0);
-            let p = fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0);
-            CValue::by_ref(Pointer::new(p), layout)
+            CValue::by_ref(Pointer::new(opaque_pointer(fx, a)), layout)
         }
     }
+}
+
+fn opaque_pointer(fx: &mut FunctionCx<'_, '_, '_>, addr: Value) -> Value {
+    let slot = fx.create_stack_slot(8, 8).get_addr(fx);
+    fx.bcx.store(MemFlags::VOLATILE, addr, slot, 0);
+    fx.bcx.load(fx.ptr_ty(), MemFlags::VOLATILE, slot, 0)
 }
 
 fn atomic_ty<'tcx>(

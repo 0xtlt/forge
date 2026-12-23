@@ -48,6 +48,73 @@ fn rosetta_target() -> bool {
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
 }
 
+/// A niche-producing unsafe constructor promises a nonzero result using a
+/// MIR assume; its following switch must not need another null check. The
+/// checked constructor still has a real zero case.
+#[test]
+fn niche_constructor_assume_elides_only_redundant_switch() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("niche-assume");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[inline(always)]
+unsafe fn nth(first: NonZeroU32, index: u32) -> NonZeroU32 {
+    unsafe { NonZeroU32::new_unchecked(first.get().wrapping_add((index & 4095) * 2)) }
+}
+
+#[inline(always)]
+unsafe fn lookup(first: Option<NonZeroU32>, slot: u32) -> Option<NonZeroU32> {
+    Some(unsafe { nth(first?, slot) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_unchecked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = (unsafe { lookup(Some(first), slot) }) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn niche_checked(base: *const NonZeroU32, slot: u32, arena: *const u32) -> u32 {
+    let first = unsafe { base.add((slot >> 12) as usize).read() };
+    let Some(h) = NonZeroU32::new(first.get().wrapping_add((slot & 4095) * 2)) else { return 0 };
+    unsafe { arena.add(h.get() as usize * 2 + 2).read() }
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "niche_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let unchecked = ir.split("func @niche_unchecked(").nth(1).unwrap().split("\n}").next().unwrap();
+    let checked = ir.split("func @niche_checked(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!unchecked.contains("switch ") && !unchecked.contains("brif "), "{unchecked}");
+    assert!(checked.contains("switch ") || checked.contains("brif "), "{checked}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Check actual rustc target-cpu and function-feature propagation, not just
+/// the machine instruction encoder. The script also runs a scalar oracle when
+/// the host supports BMI1/BMI2/LZCNT.
+#[test]
+fn scalar_bmi_codegen_and_native_fallback() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let out = Command::new("sh")
+        .arg(workspace_root().join("tests/run_scalar_bmi.sh"))
+        .env("PLUGIN", plugin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 /// C-variadic definitions and calls (`tests/interop/c_variadic.rs`) behave
 /// like LLVM's, against C, with a System V x86-64 `va_list` (natively, or
 /// under Rosetta 2) and with the pointer list of Apple arm64.
@@ -157,7 +224,7 @@ pub mod after {
 
 #[test]
 fn black_box_reloads_the_aggregate_even_when_unused() {
-    use forge_ir::{InstData, MemFlags};
+    use forge_ir::{InstData, MemFlags, MemOpKind};
 
     let Some(plugin) = plugin() else { return };
     let dir = scratch("black-box-aggregate");
@@ -173,6 +240,18 @@ pub fn used() -> u64 {
 #[unsafe(no_mangle)]
 pub fn unused(x: u8) {
     std::hint::black_box([x; 15]);
+}
+#[unsafe(no_mangle)]
+pub fn large() -> u8 {
+    std::hint::black_box([11u8; 65536])[1234]
+}
+#[unsafe(no_mangle)]
+pub fn large_equal(x: u8) -> bool {
+    std::hint::black_box([x; 65536])[1234] == x
+}
+#[unsafe(no_mangle)]
+pub fn large_unused(x: u8) {
+    std::hint::black_box([x; 65536]);
 }
 "#,
     )
@@ -211,6 +290,39 @@ pub fn unused(x: u8) {
         }
         assert_eq!(bytes, size, "{name}");
     }
+    for name in ["large", "large_equal", "large_unused"] {
+        let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+        let mut initialized = false;
+        let mut reloaded = false;
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::MemOp {
+                    kind: MemOpKind::Set,
+                    ..
+                } => initialized = true,
+                InstData::MemOp {
+                    kind: MemOpKind::Move,
+                    args: [_, src, _],
+                } => {
+                    reloaded = matches!(
+                        f.value_inst_data(src),
+                        Some(InstData::Load { flags, .. }) if flags.contains(MemFlags::VOLATILE)
+                    );
+                }
+                InstData::Return { args } if name != "large_unused" => {
+                    assert!(
+                        f.iconst_value(f.list(args)[0]).is_none(),
+                        "folded through black_box:\n{f}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            initialized && reloaded,
+            "{name}: lost the input or its opaque reload:\n{f}"
+        );
+    }
 }
 
 fn target_has_std(target: &str) -> bool {
@@ -221,6 +333,52 @@ fn target_has_std(target: &str) -> bool {
         .filter(|o| o.status.success())
         .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
         .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libstd-")))
+}
+
+/// Inspect rustc's final command without requiring Zig, LLD or an Apple SDK.
+#[test]
+fn macho_executable_linker_flags() {
+    let Some(plugin) = plugin() else { return };
+    let Some(target) = ["aarch64-apple-darwin", "x86_64-apple-darwin"].into_iter().find(|t| target_has_std(t)) else { return };
+    let dir = scratch("macho-linker");
+    let src = dir.join("main.rs");
+    std::fs::write(&src, "fn main() {}").unwrap();
+    let drivers = ["gcc-15", "clang-21", "aarch64-apple-darwin-clang", "x86_64-apple-darwin-gcc-15"];
+    let other = ["zigcc-aarch64-apple-darwin-aeba.sh", "zig-cc", "cargo-zigbuild", "ld64.lld", "rust-lld"];
+    for linker in ["cc"].into_iter().chain(drivers).chain(other) {
+        std::os::unix::fs::symlink("/usr/bin/true", dir.join(linker)).unwrap();
+    }
+    let flags = |linker: &str, extra: &[&str], export: &str, keep: &str| {
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--target", target, "--print", "link-args"])
+            .arg(format!("-Clinker={}", dir.join(linker).display()))
+            .args(extra)
+            .env("SDKROOT", &dir)
+            .env("FORGE_EXPORT_RUST_SYMBOLS", export)
+            .env("FORGE_KEEP_LOCAL_LABELS", keep)
+            .arg(&src).arg("-o").arg(dir.join("app"))
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let args = String::from_utf8_lossy(&out.stdout);
+        assert!(args.contains("-dead_strip"), "{args}");
+        (args.contains("-unexported_symbol"), args.contains("-non_global_symbols_strip_list"))
+    };
+    let native = cfg!(target_os = "macos");
+    assert_eq!(flags("cc", &[], "0", "0"), (native, native));
+    assert_eq!(flags("cc", &[], "1", "0"), (false, native));
+    assert_eq!(flags("cc", &[], "0", "1"), (native, false));
+    assert_eq!(flags("cc", &[], "1", "1"), (false, false));
+    for driver in drivers {
+        assert_eq!(flags(driver, &[], "0", "0"), (native, native), "{driver}");
+    }
+    for linker in other {
+        assert_eq!(flags(linker, &[], "0", "0"), (false, false), "{linker}");
+    }
+    assert_eq!(flags("clang-21", &["-Clink-arg=-fuse-ld=/opt/ld64.lld"], "0", "0"), (false, false));
+    assert_eq!(flags("cc", &["-Clink-arg=-fuse-ld=lld"], "0", "0"), (false, false));
+    assert_eq!(flags("cc", &["-Clinker-flavor=ld64.lld"], "0", "0"), (false, false));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn find_llvm_objdump() -> Option<PathBuf> {
@@ -238,6 +396,67 @@ fn find_llvm_objdump() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// CSE shares the bumps' TLS operand. The unrolled loop's shared early exit
+/// must still name COUNTER directly, even with multiple incoming edges.
+#[test]
+fn x86_64_inline_tls_asm_survives_o3_loop_unrolling() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget};
+
+    let Some(plugin) = plugin() else { return };
+    let target = "x86_64-unknown-linux-gnu";
+    if !has_target_core(target) {
+        eprintln!("skipped: {target} libcore unavailable");
+        return;
+    }
+    let dir = scratch("x86-inline-tls");
+    std::fs::write(dir.join("scan.rs"), r#"
+#![no_std]
+#![feature(thread_local)]
+#[thread_local]
+#[unsafe(no_mangle)]
+pub static mut COUNTER: u64 = 0;
+
+#[inline(always)]
+fn bump() {
+    unsafe { core::arch::asm!("inc qword ptr fs:[{}@tpoff]", sym COUNTER) }
+}
+
+#[unsafe(no_mangle)]
+pub fn scan(v: &[u8; 4], w: &[u8; 4]) {
+    for i in 0..4 {
+        if v[i] != 0 {
+            bump();
+            if w[i] != 0 {
+                bump();
+                return;
+            }
+        }
+    }
+}
+"#).unwrap();
+    let out = rustc()
+        .current_dir(&dir)
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--target", target, "--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--crate-type=lib", "--emit=obj", "scan.rs"])
+        .output()
+        .unwrap();
+    let bytes = std::fs::read(dir.join("scan.o"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = bytes.unwrap();
+    let obj = object::File::parse(&*bytes).unwrap();
+    let text = obj.section_by_name(".text.scan").unwrap();
+    let mut bumps = 0;
+    for (_, r) in text.relocations() {
+        assert_eq!(r.flags(), RelocationFlags::Elf { r_type: object::elf::R_X86_64_TPOFF32 });
+        let RelocationTarget::Symbol(idx) = r.target() else { panic!("missing TLS symbol") };
+        assert_eq!(obj.symbol_by_index(idx).unwrap().name().unwrap(), "COUNTER");
+        assert_eq!(r.addend(), 0);
+        bumps += 1;
+    }
+    assert!(bumps >= 2, "expected both inline increments");
 }
 
 #[test]
@@ -897,6 +1116,121 @@ pub fn vec3_array(a: [f32; 3]) -> f32 {
         assert!(!asm.contains("v128"), "default wasm32 object must not contain v128:\n{asm}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exercise the backend directly without a target libcore.
+fn darwin_global_asm(name: &str) -> Option<(PathBuf, Command)> {
+    let plugin = plugin()?;
+    if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: clang unavailable");
+        return None;
+    }
+    let dir = scratch(name);
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, rustc_attrs)]
+#![allow(internal_features)]
+#![no_core]
+#[rustc_builtin_macro]
+macro_rules! global_asm { () => {} }
+global_asm!("nop");
+"#).unwrap();
+    let mut cmd = rustc();
+    cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--target=aarch64-apple-darwin", "--crate-type=lib"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env("MACOSX_DEPLOYMENT_TARGET", "13.0")
+        .env_remove("CC_aarch64-apple-darwin")
+        .env_remove("CFLAGS_aarch64-apple-darwin")
+        .env("TARGET_CC", "missing-cc")
+        .env("CC", "missing-cc");
+    Some((dir, cmd))
+}
+
+#[test]
+fn darwin_global_asm_uses_the_rust_targets_cc() {
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-global-asm-cc") else { return };
+    for (target_cc, cc) in [("clang", "missing-cc"), ("", "clang -v")] {
+        let out = cmd.env("CC_aarch64_apple_darwin", target_cc)
+            .env("CC", cc).env_remove("TARGET_CC").output().unwrap();
+        assert!(out.status.success(), "target CC={target_cc:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn darwin_wrapped_cc_assembles_and_combines_objects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((dir, mut cmd)) = darwin_global_asm("darwin-wrapped-cc") else { return };
+    let script = |path: &Path, body: &str| {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let compiler = dir.join("My Tools/clang");
+    std::fs::create_dir(compiler.parent().unwrap()).unwrap();
+    script(&compiler, r#"exec clang "$@""#);
+    let out = cmd.env("CC_aarch64_apple_darwin", &compiler).output().unwrap();
+    assert!(out.status.success(), "compiler path: {}", String::from_utf8_lossy(&out.stderr));
+
+    script(&dir.join("ccache"), "echo \"$@\" >> \"$CC_LOG\"\nexec \"$@\"");
+    let log = dir.join("cc.log");
+    cmd.env("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()))
+        .env("CC_LOG", &log)
+        .env("CC_aarch64_apple_darwin", format!("ccache \"{}\"", compiler.display()))
+        .env("CFLAGS_aarch64_apple_darwin", "--target=arm64-apple-macosx14.0.0")
+        .env("CFLAGS_arm64-apple-macosx13.0.0", "--target=invalid");
+    // Combining Mach-O objects also needs the Darwin linker.
+    if cfg!(target_os = "macos") {
+        cmd.arg("--emit=obj");
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "wrapped compiler: {}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("-target arm64-apple-macosx14.0.0 -c "), "{calls}");
+    if cfg!(target_os = "macos") {
+        assert!(calls.contains("-target arm64-apple-macosx14.0.0 -nostdlib -Wl,-r,"), "{calls}");
+        assert!(dir.join("lib.o").is_file());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unlike global_asm!, a naked function is assembled after the CGUs are linked.
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_merged_cgus_keep_the_rust_assembly_target() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("darwin-merged-asm");
+    let src = dir.join("lib.rs");
+    std::fs::write(&src, r#"
+pub mod first {
+    #[unsafe(naked)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn entry() { core::arch::naked_asm!("ret"); }
+}
+pub mod second {
+    #[unsafe(no_mangle)]
+    pub fn value() -> u32 { 42 }
+}
+"#).unwrap();
+    let arch = std::env::consts::ARCH;
+    let out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-O", "-Ccodegen-units=2"])
+        .arg("--out-dir").arg(&dir)
+        .arg(&src)
+        .env_remove("FORGE_NO_CRATE_OPT")
+        .env("FORGE_TIME", "1")
+        .env_remove("__FORGE_TIME_LOG")
+        .env_remove(format!("CC_{arch}-apple-darwin"))
+        .env(format!("CC_{arch}_apple_darwin"), "clang")
+        .env("CC", "missing-cc")
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("linked 2 CGUs"), "{stderr}");
 }
 
 /// Each CGU owns both its local entry point and the data that points to
@@ -2368,6 +2702,49 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Rust's masked AVX2 dword gather uses the native pseudo-op for every
+/// legal scale. The same source also exercises the lane-wise fallback.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_avx2_gather_dd_is_native_and_preserves_masked_lanes() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("x86-avx2-gather-dd");
+    let src = workspace_root().join("tests/interop/avx2_gather_dd.rs");
+    for native in [true, false] {
+        let compile = |emit: &str, out: &Path| {
+            let output = rustc()
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .env("FORGE_NO_V256", if native { "0" } else { "1" })
+                .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1"])
+                .arg(format!("--emit={emit}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(out)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "native={native}, {emit}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        let ir = dir.join("gather.ll");
+        compile("llvm-ir", &ir);
+        let ir = std::fs::read_to_string(&ir).unwrap();
+        for shift in 0..4 {
+            assert_eq!(ir.contains(&format!("call @__forge_x86_vpgatherdd_256_{shift}(")), native, "scale shift {shift}");
+        }
+
+        let exe = dir.join(format!("gather{native}{}", std::env::consts::EXE_SUFFIX));
+        compile("link", &exe);
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success(), "native={native}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if stdout.trim() == "no avx2" {
+            eprintln!("skipped gather execution: CPU does not advertise AVX2");
+        } else {
+            assert_eq!(stdout.trim(), "gather checks passed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The F16C conversions (#1556) are one instruction each in a function with
 /// the feature, from `#[target_feature]` or from the target CPU: no helper
 /// call, no lane copies and no stack slot. Without the feature a cast keeps
@@ -3458,6 +3835,9 @@ pub unsafe extern "C" fn test_dbpsadbw(out: *mut u16) {
             ])
             .arg(&obj)
             .arg(&src)
+            // The IR interpreter exercises exact models, not backend
+            // machine pseudo-ops. Native compression is tested separately.
+            .env("FORGE_NO_V512", if cpu == "x86-64-v4" && opt == "0" { "1" } else { "0" })
             .output()
             .unwrap();
         assert!(
@@ -3646,6 +4026,43 @@ pub unsafe extern "C" fn use_getexp(v: __m512) -> __m512 {
         String::from_utf8_lossy(&retry.stderr)
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A change to the backend's CPU defaults can leave a green asm_target_features
+/// node with the previous session's fingerprint (#1650). Ordinary functions
+/// should never need that query, including generic instances from std.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn incremental_target_features_do_not_query_asm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("incr-features");
+    let src = dir.join("lib.rs");
+    for revision in [1, 2] {
+        std::fs::write(&src, format!(r#"
+static INIT: std::sync::Once = std::sync::Once::new();
+
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "dotprod"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+pub unsafe fn run() -> u32 {{
+    INIT.call_once(|| std::hint::black_box(()));
+    {revision}
+}}
+"#)).unwrap();
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "-Ccodegen-units=1", "-Zincremental-verify-ich", "-Zincremental-info"])
+            .arg(format!("-Cincremental={}", dir.join("incr").display()))
+            .arg("--out-dir")
+            .arg(&dir)
+            .arg(&src)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "revision {revision}: {stderr}");
+        assert!(stderr.contains("codegen_fn_attrs"), "missing incremental statistics: {stderr}");
+        assert!(!stderr.contains("asm_target_features"), "unexpected asm query: {stderr}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5549,4 +5966,392 @@ fn main() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn x86_fractional_power_of_two_remainder_vectorizes() {
+    use object::{Object, ObjectSymbol};
+    let Some(plugin) = plugin() else { return };
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return;
+    }
+
+    let dir = scratch("fractional-power-of-two-remainder");
+    let src = dir.join("phase.rs");
+    let obj = dir.join("phase.o");
+    for (feat, ty, rhs, want_libcall) in [
+        ("+avx2", "f32", "0.25", false),
+        ("+avx2", "f64", "-0.000030517578125", false),
+        ("-avx2", "f32", "0.25", true),
+        ("+avx2", "f32", "0.3", true),
+        ("+avx2", "f32", "0.0000152587890625", true),
+        ("+avx2", "f32", "divisor", true),
+    ] {
+        std::fs::write(
+            &src,
+            format!(
+                r#"#![no_std]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase(src: *const {ty}, dst: *mut {ty}, n: usize, _divisor: {ty}) {{
+    for i in 0..n {{
+        unsafe {{ dst.add(i).write(src.add(i).read() % {}); }}
+    }}
+}}
+"#,
+                if rhs == "divisor" { "_divisor" } else { rhs }
+            ),
+        )
+        .unwrap();
+        let output = rustc()
+            .args(["--edition=2024", "--crate-type=lib", "--emit=obj", "-Copt-level=3", "-Cpanic=abort"])
+            .arg(format!("-Ctarget-feature={feat}"))
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let has_libcall = file.symbols().any(|s| s.is_undefined() && s.name().is_ok_and(|n| matches!(n, "fmodf" | "fmod")));
+        assert_eq!(has_libcall, want_libcall, "{feat}, {ty} % {rhs}");
+        if !want_libcall && let Some(objdump) = find_llvm_objdump() {
+            let output = Command::new(objdump).arg("-d").arg(&obj).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let op = if ty == "f32" { "vroundps" } else { "vroundpd" };
+            assert!(listing.contains(op), "expected {op} for {ty} % {rhs}:\n{listing}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The actual stdarch memory-store intrinsic selects the native dword opcode
+/// and writes exactly popcount(mask) contiguous lanes, even beside a guard page.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn x86_avx512_compress_store_uses_native_dword_op() {
+    let Some(plugin) = plugin() else { return };
+    let Some(objdump) = find_llvm_objdump() else { return };
+    let src = workspace_root().join("tests/interop/avx512_compress_store.rs");
+    let dir = scratch("x86-avx512-compress-store");
+    for fallback in [false, true] {
+        let bin = dir.join(if fallback { "fallback" } else { "native" });
+        let out = rustc()
+            .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-Ctarget-feature=+popcnt"])
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(&src).arg("-o").arg(&bin)
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_NO_V512", if fallback { "1" } else { "0" })
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(&objdump).arg("-d").arg(&bin).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let asm = String::from_utf8_lossy(&out.stdout);
+        let (_, body) = asm.split_once("<compress_block>:").expect("compress_block symbol");
+        let body = body.split("\n\n").next().unwrap();
+        assert_eq!(body.contains("vpcompressd"), !fallback, "{body}");
+        if !fallback {
+            let (_, positive) = asm.split_once("<compress_positive>:").expect("compress_positive symbol");
+            let positive = positive.split("\n\n").next().unwrap();
+            assert!(positive.contains("vpcompressd") && positive.contains("popcnt"), "{positive}");
+            assert_eq!(positive.matches("kmovw").count(), 1, "{positive}");
+            assert!(!positive.contains("movzx"), "{positive}");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("popcnt") {
+            let out = Command::new(&bin).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn aarch64_fractional_power_of_two_remainder_vectorizes() {
+    use object::{Object, ObjectSymbol};
+    let Some(plugin) = plugin() else { return };
+    let target = if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "aarch64-unknown-linux-gnu" };
+    let has_core = rustc()
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| std::fs::read_dir(String::from_utf8_lossy(&o.stdout).trim()).ok())
+        .is_some_and(|d| d.filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with("libcore-")));
+    if !has_core {
+        eprintln!("skipped: no {target} standard library");
+        return;
+    }
+    let dir = scratch("aarch64-fractional-power-of-two-remainder");
+    let src = dir.join("phase.rs");
+    let obj = dir.join("phase.o");
+    for (ty, rhs, want_libcall) in [
+        ("f32", "0.25", false),
+        ("f64", "-0.000030517578125", false),
+        ("f32", "0.3", true),
+        ("f32", "0.0000152587890625", true),
+        ("f32", "_divisor", true),
+    ] {
+        std::fs::write(
+            &src,
+            format!(
+                r#"#![no_std]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase(src: *const {ty}, dst: *mut {ty}, n: usize, _divisor: {ty}) {{
+    for i in 0..n {{
+        unsafe {{ dst.add(i).write(src.add(i).read() % {rhs}); }}
+    }}
+}}
+"#,
+            ),
+        )
+        .unwrap();
+        let output = rustc()
+            .args(["--target", target, "--edition=2024", "--crate-type=lib", "--emit=obj", "-Copt-level=3", "-Cpanic=abort"])
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&obj).unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let has_libcall = file.symbols().any(|s| s.is_undefined()
+            && s.name().is_ok_and(|n| matches!(n, "fmodf" | "fmod" | "_fmodf" | "_fmod")));
+        assert_eq!(has_libcall, want_libcall, "{ty} % {rhs}");
+        if !want_libcall
+            && let Some(objdump) = find_llvm_objdump()
+            && objdump.file_name().is_some_and(|n| n.to_string_lossy().starts_with("llvm-objdump"))
+        {
+            let output = Command::new(objdump).arg("-d").arg(&obj).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8_lossy(&output.stdout);
+            let shape = if ty == "f32" { ".4s" } else { ".2d" };
+            assert!(
+                listing.lines().any(|line| line.contains("frintz") && line.contains(shape)),
+                "expected packed frintz{shape} for {ty} % {rhs}:\n{listing}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn aarch64_fractional_power_of_two_remainder_matches_fmod() {
+    let Some(plugin) = plugin() else { return };
+    if !cfg!(target_arch = "aarch64") {
+        return;
+    }
+    let dir = scratch("aarch64-fractional-power-of-two-remainder-exec");
+    let src = dir.join("rem_values.rs");
+    let bin = dir.join("rem_values");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box;
+
+unsafe extern "C" {
+    fn fmodf(x: f32, y: f32) -> f32;
+    fn fmod(x: f64, y: f64) -> f64;
+}
+
+#[inline(never)]
+fn rem_f32_pos_quarter(src: &[f32], dst: &mut [f32]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % 0.25f32;
+    }
+}
+
+#[inline(never)]
+fn rem_f32_neg_pow15(src: &[f32], dst: &mut [f32]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % -0.000030517578125f32;
+    }
+}
+
+#[inline(never)]
+fn rem_f64_pos_quarter(src: &[f64], dst: &mut [f64]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % 0.25f64;
+    }
+}
+
+#[inline(never)]
+fn rem_f64_neg_pow15(src: &[f64], dst: &mut [f64]) {
+    for (o, &x) in dst.iter_mut().zip(src.iter()) {
+        *o = x % -0.000030517578125f64;
+    }
+}
+
+fn check_f32(label: &str, d: f32, k: u32, f: fn(&[f32], &mut [f32])) {
+    let d_abs = d.abs();
+    let boundary = f32::from_bits(((127 + 23 - k) << 23) as u32);
+    let inputs: [f32; 29] = [
+        0.0,
+        -0.0,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        f32::from_bits(0x0040_0000),
+        -f32::from_bits(0x0040_0000),
+        f32::from_bits(0x007f_ffff),
+        -f32::from_bits(0x007f_ffff),
+        d_abs * 0.5,
+        -d_abs * 0.5,
+        d_abs.next_down(),
+        -d_abs.next_down(),
+        d_abs,
+        -d_abs,
+        d_abs.next_up(),
+        -d_abs.next_up(),
+        1.375,
+        -1.375,
+        boundary.next_down(),
+        -boundary.next_down(),
+        boundary,
+        -boundary,
+        boundary.next_up(),
+        -boundary.next_up(),
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::from_bits(0x7fc0_0001),
+    ];
+    let mut all = inputs.to_vec();
+    all.push(f32::from_bits(0xffc0_0042));
+    all.push(f32::from_bits(0x7f80_0001));
+    let mut out = vec![0.0f32; all.len()];
+    black_box(f)(black_box(&all), black_box(&mut out));
+    for (i, (&x, &got)) in all.iter().zip(out.iter()).enumerate() {
+        let want = unsafe { fmodf(black_box(x), black_box(d)) };
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label}[{i}] x={x:#x}: got={got:#x} expected NaN", x = x.to_bits(), got = got.to_bits());
+            assert_ne!(got.to_bits() & 0x0040_0000, 0, "{label}[{i}] expected quiet NaN, got={:#x}", got.to_bits());
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{label}[{i}] x={x:?} ({:#010x}) d={d:?}: got={got:?} ({:#010x}) want={want:?} ({:#010x})",
+                x.to_bits(),
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    // Also exercise the single-element scalar tail path.
+    for (i, &x) in all.iter().enumerate() {
+        let mut single = [0.0f32; 1];
+        black_box(f)(black_box(&[x]), black_box(&mut single));
+        let want = unsafe { fmodf(black_box(x), black_box(d)) };
+        let got = single[0];
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label} scalar[{i}]");
+            assert_ne!(got.to_bits() & 0x0040_0000, 0, "{label} scalar[{i}] quiet NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label} scalar[{i}] x={x:?}");
+        }
+    }
+}
+
+fn check_f64(label: &str, d: f64, k: u64, f: fn(&[f64], &mut [f64])) {
+    let d_abs = d.abs();
+    let boundary = f64::from_bits((1023 + 52 - k) << 52);
+    let inputs: [f64; 29] = [
+        0.0,
+        -0.0,
+        f64::from_bits(1),
+        -f64::from_bits(1),
+        f64::from_bits(0x0008_0000_0000_0000),
+        -f64::from_bits(0x0008_0000_0000_0000),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        -f64::from_bits(0x000f_ffff_ffff_ffff),
+        d_abs * 0.5,
+        -d_abs * 0.5,
+        d_abs.next_down(),
+        -d_abs.next_down(),
+        d_abs,
+        -d_abs,
+        d_abs.next_up(),
+        -d_abs.next_up(),
+        1.375,
+        -1.375,
+        boundary.next_down(),
+        -boundary.next_down(),
+        boundary,
+        -boundary,
+        boundary.next_up(),
+        -boundary.next_up(),
+        f64::MAX,
+        -f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+    ];
+    let mut all = inputs.to_vec();
+    all.push(f64::from_bits(0xfff8_0000_0000_0042));
+    all.push(f64::from_bits(0x7ff0_0000_0000_0001));
+    let mut out = vec![0.0f64; all.len()];
+    black_box(f)(black_box(&all), black_box(&mut out));
+    for (i, (&x, &got)) in all.iter().zip(out.iter()).enumerate() {
+        let want = unsafe { fmod(black_box(x), black_box(d)) };
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label}[{i}] x={:#x}: got={:#x} expected NaN", x.to_bits(), got.to_bits());
+            assert_ne!(got.to_bits() & 0x0008_0000_0000_0000, 0, "{label}[{i}] expected quiet NaN, got={:#x}", got.to_bits());
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{label}[{i}] x={x:?} ({:#018x}) d={d:?}: got={got:?} ({:#018x}) want={want:?} ({:#018x})",
+                x.to_bits(),
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    for (i, &x) in all.iter().enumerate() {
+        let mut single = [0.0f64; 1];
+        black_box(f)(black_box(&[x]), black_box(&mut single));
+        let want = unsafe { fmod(black_box(x), black_box(d)) };
+        let got = single[0];
+        if want.is_nan() {
+            assert!(got.is_nan(), "{label} scalar[{i}]");
+            assert_ne!(got.to_bits() & 0x0008_0000_0000_0000, 0, "{label} scalar[{i}] quiet NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "{label} scalar[{i}] x={x:?}");
+        }
+    }
+}
+
+fn main() {
+    check_f32("f32 % 2^-2", 0.25, 2, rem_f32_pos_quarter);
+    check_f32("f32 % -2^-15", -0.000030517578125, 15, rem_f32_neg_pow15);
+    check_f64("f64 % 2^-2", 0.25, 2, rem_f64_pos_quarter);
+    check_f64("f64 % -2^-15", -0.000030517578125, 15, rem_f64_neg_pow15);
+}
+"#,
+    )
+    .unwrap();
+    let output = rustc()
+        .args(["--edition=2024", "--crate-type=bin", "-Copt-level=3"])
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(&src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let run = Command::new(&bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

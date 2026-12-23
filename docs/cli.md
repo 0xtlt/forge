@@ -16,7 +16,7 @@
 | `test`, `bench` | Forge backend (`panic=unwind`, so harnesses catch panics), store, parallel frontend |
 | `check`, `clippy` | Store and parallel frontend (no machine code is generated) |
 | `doc`, `rustdoc`, `fix`, `package`, `publish` | Store and parallel frontend (rustdoc's own work is not cached) |
-| third-party `cargo-*` subcommands (e.g. `forge nextest`, `forge expand`, `forge sqlx prepare`) | Launched directly with `CARGO` pointed at `forge` so nested Cargo builds use Forge (Cargo built-ins and `[alias]` entries take precedence, and plugins that override `RUSTC` / `RUSTC_WRAPPER` / `RUSTDOC` pass through to plain `cargo`) |
+| third-party `cargo-*` subcommands (e.g. `forge nextest`, `forge expand`, `forge sqlx prepare`) | Launched directly with `CARGO` pointed at `forge` so nested Cargo builds use Forge, also after global Cargo flags (`forge --offline nextest run`), which Cargo checks and does not pass on (Cargo built-ins and `[alias]` entries take precedence, and plugins that override `RUSTC` / `RUSTC_WRAPPER` / `RUSTDOC` pass through to plain `cargo`) |
 | everything else: `clean`, `fmt`, `metadata`, `tree`, `add`, `update`, `new`, `vendor`, plain aliases | Passed to `cargo` unchanged |
 
 Every flag goes to Cargo as given. `forge +toolchain build` works the same way as Cargo's `+toolchain`.
@@ -347,7 +347,7 @@ Leading `~/` expands against the user's home directory, and relative paths in `$
 | `forge store config unset [--project [DIR]]` | Remove the global or per-project store override |
 | `forge store config set --max-size N[K\|M\|G]` | Set `[store] max_size`: after a build that compiled anything, a store (or C/C++ object cache) above that size is collected in the background down to 90% of it, in `forge store gc --max-size` order (incremental packs first, then final links, then least recently used first), at most once every 5 minutes; the legacy `v1/` directories are reclaimed then too, as by `forge store gc`, whatever the size. The collection never waits for a build, and a build never waits for it: a unit compiled while a collection runs is not stored |
 | `forge store config unset --max-size` | Remove `[store] max_size` |
-| `forge store config set incr-max-size N[K\|M\|G]` | Set `[store] incr_max_size`: LRU budget for solid-zstd workspace incremental packs in `v2/incr-packs/` (default: 384 MiB; `0` disables incremental pack caching). Packs above the budget are LRU-evicted down to 85% without evicting compiled units in `v2/units/` or `v2/blobs/` |
+| `forge store config set incr-max-size N[K\|M\|G]` | Set `[store] incr_max_size`: LRU budget for zstd workspace incremental packs in `v2/incr-packs/` (default: 384 MiB; `0` disables incremental pack caching). Packs above the budget are LRU-evicted down to 85% without evicting compiled units in `v2/units/` or `v2/blobs/` |
 | `forge store config get incr-max-size` | Print the active incremental session pack LRU budget and its source (`env`, `config`, or `default`) |
 | `forge store config unset incr-max-size` | Reset `[store] incr_max_size` to the default (384 MiB) |
 | `forge store s3 check` | Verify `[store.s3]` / `FORGE_STORE_S3_*` config, credentials, bucket connectivity, and missing-key `404` behavior (`s3:ListBucket`) |
@@ -469,6 +469,94 @@ forge build
 
 Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies are taken. Workspace crates and path dependencies are always rebuilt. `--force` replaces an existing target directory. Unix only.
 
+## `forge cache doctor`
+
+On Linux and macOS, inspect the current Cargo workspace or pass one or more
+workspace roots. Use the same roots for the preview and the cleanup.
+
+```sh
+forge cache doctor
+forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-max-size 5G
+forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-max-size 5G --apply
+```
+
+The report separates local `target/[<triple>/]<profile>/incremental` trees
+from the shared stores selected by Forge's usual project and environment
+settings. It also lists Git worktrees marked prunable. A worktree record
+never authorizes scanning or deleting its contents. The doctor asks Cargo
+which workspace a directory belongs to, so in an excluded package it inspects
+that package and not the workspace around it. When Cargo cannot tell, for
+example for a package that its workspace neither lists nor excludes, the
+doctor stops. It also stops when it finds no installed toolchain to ask, or
+when `FORGE_CARGO` or `FORGE_RUSTC` does not work. It never installs one, nor
+missing components or targets, whatever the version of rustup. Use real
+workspace roots without symlinks or `..`. A member
+crate is rejected as an explicit root. The doctor resolves links to report-only stores, but refuses configured
+Cargo target or build directories, linked targets and uncertain configuration.
+Other `forge cache` commands still go to Cargo plugins.
+
+**Reading the numbers.** Logical bytes come from file lengths. Hard links
+count once across the report, with shared stores counted first. Allocated
+bytes estimate physical use from filesystem block counts. Copy-on-write
+clones can share blocks and snapshots can retain them. Available space is
+the filesystem's current headroom and can repeat across rows on the same
+volume. The removal estimate excludes blocks with other hard links. For
+example, removing a session's `metadata.rmeta` leaves the linked crate
+output intact, and so does removing an object that rustc keeps. If both links
+of the metadata appear in the measured trees, the session
+stays protected to avoid claiming the same bytes twice. A busy profile
+is measured on a best-effort basis. Vanished entries, symbolic links and
+special files can be skipped.
+
+**Choosing a budget.** Both limits are off by default and apply only to this
+invocation. Sizes use bytes or decimal K, M and G. A zero limit selects all
+eligible sessions. The doctor first plans enough removals for each workspace
+to meet `--workspace-max-size`, then applies `--max-size` across the selected
+workspaces. Each pass takes the least recently used sessions first, using
+the latest session modification or file access/modification time. The
+doctor ignores access times on `metadata.rmeta` because verification reads
+that file. Access times can be approximate or disabled. The
+default is a dry run. Every value can follow a space or an equals sign
+(`--max-size=8G`, `--workspace=demo`). Only `--apply` with a limit can delete
+anything. It exits unsuccessfully when protected data keeps usage above a
+limit. Doctors that run at the same time on one workspace take turns. One
+that has waited for 30 seconds goes on, and can report the other's locks as
+a busy profile. Before `--apply` reports an unmet budget it measures again,
+so data that something else removed in the meantime does not count.
+
+**Session ownership.** Forge records an extended attribute when installing
+a fresh or restored session. On a warm edit, the matching Forge backend
+reports the directory identity while rustc holds its working lock. After
+successful compilation the wrapper verifies that identity on the finalized
+session. Check-only compilations skip code generation. For those, the wrapper
+requires a new session linked to the newly emitted metadata for that unit.
+
+The doctor rechecks the receipt, Cargo profile locks and rustc session lock
+before removing individual files. It leaves lock files in place. Only two
+kinds of files can have other hard links. `metadata.rmeta` can have one. An
+object can have those that rustc keeps next to the crate's outputs, as it does
+on macOS for debuggers (`split-debuginfo = "unpacked"`). The doctor must find
+every one of them there, and leaves them in place. Sessions without proof stay
+protected, and can keep a budget unmet. The report groups them by reason, with
+one example each:
+
+- Old unmarked sessions, direct rustc builds, check-only binaries without
+  linked metadata, and filesystems without extended attribute support.
+- Sessions of an excluded package. The doctor reports them, but builds do not
+  mark them yet.
+- The unfinished `-working` session that a failed compile leaves behind. rustc
+  removes it after a later successful compile of the same crate, once it is
+  10 seconds old. Until then it does not protect the crate's other sessions,
+  provided its rustc lock is free. A lock that is held or missing protects them
+  all.
+- Most sessions after warm builds with Rust 1.99. It keeps the previous
+  session and links its files into the next one, so neither is the only owner.
+  Removing one of them would also invalidate the other's record. Rust 1.100
+  and later do not link sessions.
+
+No build automatically enforces these limits. Use
+[`forge store gc`](#forge-store) for the separate shared store.
+
 ## `forge du`
 
 ```sh
@@ -491,13 +579,13 @@ Any other form (`forge install <crate>`, `--git`, ...) is Cargo's own `install`,
 forge setup                    # the plugin it finds, or else this release's backend from GitHub
 forge setup --backend PATH...  # these plugins (never downloads)
 forge setup --download         # this release's backend from GitHub, even if a plugin is installed
-forge setup --version v0.2.0   # that release's backend (`nightly` for the nightly release)
+forge setup --version v0.2.0   # that release's backend (`nightly` for the latest nightly)
 forge setup --no-download      # never download (also --offline, or FORGE_OFFLINE=1)
 ```
 
 Installs one or more plugins and the `forge` binary under `~/.forge` (or `FORGE_HOME`) and records the rustc toolchain each plugin was built for. Additional plugins for other toolchains are stored under `~/.forge/backend/<toolchain>/`. It refuses to install a plugin that other users could replace, unless `FORGE_ALLOW_UNTRUSTED_BACKEND=1` is set.
 
-Without `--backend`, it installs the plugin built next to `forge`, the ones in its release's `backend/` directory, or the ones already in `~/.forge`. When there is none, as after a tool manager (`mise`, `ubi`, ...) installed the `forge` binary alone, it downloads the backend of the release `forge` was built from (`forge --forge-version`). That is the archive `install.sh` downloads, `forge-<tag>-<target>.tar.gz`. Before downloading the archive, `forge setup` checks the release's OpenSSH signature of `SHA256SUMS.txt` (`SHA256SUMS.txt.sig`, made with the key in [`keys/allowed_signers`](../keys/allowed_signers), see [SECURITY.md](../SECURITY.md)), then checks the archive against the SHA-256 that file lists. It refuses a release without a good signature. The rolling `nightly` release is not signed, so only its SHA-256 is checked, and a nightly `forge` only takes the backend of the nightly built from its own commit. If the rustc toolchain of the primary plugin is missing, `forge setup` installs it with rustup, as `install.sh` does. The archive is unpacked in a private directory of `FORGE_HOME` that is removed afterwards. Only its plugins and `manifest.json` are installed, never its `forge`. A build from source (the `dev` channel) has no release to match: build the plugin, or name a release with `--version`. `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
+Without `--backend`, it installs the plugin built next to `forge`, the ones in its release's `backend/` directory, or the ones already in `~/.forge`. When there is none, as after a tool manager (`mise`, `ubi`, ...) installed the `forge` binary alone, it downloads the backend of the release `forge` was built from (`forge --forge-version`). That is the archive `install.sh` downloads, `forge-<tag>-<target>.tar.gz`. Before downloading the archive, `forge setup` checks the release's OpenSSH signature of `SHA256SUMS.txt` (`SHA256SUMS.txt.sig`, made with the key in [`keys/allowed_signers`](../keys/allowed_signers), see [SECURITY.md](../SECURITY.md)), then checks the archive against the SHA-256 that file lists. It refuses a release without a good signature. Nightly releases are unsigned, so only their SHA-256 is checked, and a nightly `forge` only takes the backend of the nightly built from its own commit. If the rustc toolchain of the primary plugin is missing, `forge setup` installs it with rustup, as `install.sh` does. The archive is unpacked in a private directory of `FORGE_HOME` that is removed afterwards. Only its plugins and `manifest.json` are installed, never its `forge`. A build from source (the `dev` channel) has no release to match: build the plugin, or name a release with `--version`. `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
 
 ## `forge doctor`
 
@@ -508,7 +596,7 @@ Checks the installation and prints one `pass`, `warn` or `FAIL` line per check, 
 ```sh
 forge self-update                    # the latest stable release
 forge self-update --version v0.1.0   # that release (`0.1.0` works too)
-forge self-update --nightly          # the rolling `nightly` pre-release, built from `main` every day
+forge self-update --nightly          # latest nightly pre-release from `main`
 forge self-update --check            # installed vs available version; changes nothing
 forge self-update --force            # reinstall even if that version is installed
 forge --version                      # Forge's version, then the version of the cargo it wraps
@@ -516,6 +604,8 @@ forge --forge-version                # Forge's version, commit, release channel,
 ```
 
 Downloads `forge-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` from the GitHub release with `curl`, refuses the archive unless its SHA-256 matches, unpacks it with `tar` inside `FORGE_HOME` (default `~/.forge`), runs the new `forge setup` in the staging directory, then installs the binary, bundled plugins and their generated toolchain markers by atomic renames. A setup failure leaves the installed files in place. If a rename fails, Forge restores the earlier files and reports where any backups that could not be restored were kept. A build running at that moment sees the old file or the new one, never half of one. Upgrading from `v0.1.2` installs the new `forge` binary and the primary `1.100.1` stable plugin in the first pass (`v0.1.2` only installs the top-level plugin before deleting its staging directory); run `forge self-update --force` (or `install.sh`) once afterward if you also want the additional bundled plugins (`1.99.1` and `nightly-2026-11-13`). From `v0.1.3` onward, `forge self-update` installs all bundled plugins in a single pass. Prebuilt releases exist for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (glibc) and, experimentally, `x86_64-pc-windows-msvc`. On Windows a running `forge.exe` or loaded backend cannot be overwritten, so the old files are renamed into `forge-update-backup-*` first; a backup directory that is still in use is removed by a later update after a day. `FORGE_REPO` (default `0xtlt/forge`) points at another repository.
+
+`--nightly` selects the newest published `nightly-YYYY-MM-DD` prerelease. Same-day builds can add a suffix such as `-a1b2c3d4`. Publication time breaks ties. If there are no dated nightlies, Forge uses the legacy `nightly` prerelease. Pin a specific build with `--version nightly-YYYY-MM-DD` or its full suffixed tag. The installers follow the same rules. Scheduled builds are paused. Manual runs skip unchanged `main` unless forced.
 
 The stable channel compares release tags, the nightly channel compares the commit in the release's `manifest.json`. A build from source reports the `dev` channel, so `forge self-update` always replaces it. When `FORGE_OFFLINE=1` is set, `forge self-update` exits with an error without making any network requests.
 
@@ -602,7 +692,7 @@ Individual flags always override `FORGE_TURBO`. For example, `FORGE_TURBO=true F
 | `FORGE_STORE_VERIFY=1` | Quarantine and report store entries that fail verification during builds |
 | `FORGE_STORE_LINK_MODE` | `auto` (default), `hardlink`, or `copy`. On Unix filesystems without reflinks (such as Linux `ext4`), `auto` falls back for non-root users to read-only `0444` hardlinks for `.rlib` archives and `.forge-lto` sidecars (safe with plain `cargo` and `rust-analyzer`, while build scripts, proc-macros, binaries, and `.rmeta` stay writable copies). Explicit `FORGE_STORE_LINK_MODE=hardlink` additionally opts into `0555` hardlinks for build-script executables (`build_script_*`) and proc-macro shared libraries (`.so`/`.dylib`) on initial ingest and fresh-profile restores whose dependencies are no newer than the cached blob (intended for pure-`forge` worktrees/CI; falls back to `0755` copies when a transitive dependency ran a `build.rs` in the current worktree or during incremental/partial rebuilds; final user binaries, test binaries, `cdylib`/`dylib`, and `.rmeta` files are always copied). Switching back from `hardlink` to `auto` leaves existing `0555` links in the worktree, so plain `cargo` may still hit permission errors on them until `forge` recompiles those outputs or `cargo clean` is run |
 | `FORGE_STORE_S3_*` | Configure or override the S3-compatible remote L2 build cache (`BUCKET`, `REGION`, `ENDPOINT`, `PREFIX`, `PATH_STYLE`, `READ_ONLY`, `ALLOW_HTTP`, `TIMEOUT_SECS`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`); excluded from cache keys and stripped from child `rustc` / `rustdoc` environments |
-| `FORGE_STORE_INCREMENTAL` | Outside CI, portable solid-zstd incremental session caching (`v2/incr/` and `v2/incr-packs/`, bounded by `store.incr_max_size` = 384 MiB default) is ON by default for eligible workspace crates on nightly or Forge plugin builds, and OFF by default in CI. `0`/`false`/`no`/`off` disables both local warming and session pack caching everywhere; `1`/`true`/`yes`/`on` enables it even in CI (unless `incr_max_size` is `0`). Registry dependencies never enter `v2/incr/` or `v2/incr-packs/`. A `CARGO_TARGET_DIR` outside the workspace is fine, on Unix and Windows (MSVC targets). Sessions that name the checkout or the target directory stay local, as do those of crates with a build script and, for MSVC with LLVM, of crates with debug info; `FORGE_VERBOSE=1` and `forge timings` say which crates and why. While warming is active, warm edits keep workspace debug paths relative to `.` (resolving zero-config from the workspace root in LLDB, GDB, CodeLLDB, and `dsymutil`; set `FORGE_STORE_INCREMENTAL=0` to revert to unmapped absolute paths). Respects `RUSTC_BOOTSTRAP=-1`; never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`. |
+| `FORGE_STORE_INCREMENTAL` | Outside CI, portable zstd incremental session caching (`v2/incr/` and `v2/incr-packs/`, bounded by `store.incr_max_size` = 384 MiB default) is ON by default for eligible workspace crates on nightly or Forge plugin builds, and OFF by default in CI. `0`/`false`/`no`/`off` disables both local warming and session pack caching everywhere; `1`/`true`/`yes`/`on` enables it even in CI (unless `incr_max_size` is `0`). Forge automatically selects a solid pack or shared 1 MiB blocks based on session size, likely reuse and hard-link support. The raw limits are 256 MiB for solid packs and 1 GiB for blocks. Both share the same compressed budget. Registry dependencies never enter `v2/incr/` or `v2/incr-packs/`. A `CARGO_TARGET_DIR` outside the workspace is fine, on Unix and Windows (MSVC targets). Sessions that name the checkout or the target directory stay local, as do those of crates with a build script and, for MSVC with LLVM, of crates with debug info; `FORGE_VERBOSE=1` and `forge timings` say which crates and why. While warming is active, warm edits keep workspace debug paths relative to `.` (resolving zero-config from the workspace root in LLDB, GDB, CodeLLDB, and `dsymutil`; set `FORGE_STORE_INCREMENTAL=0` to revert to unmapped absolute paths). Respects `RUSTC_BOOTSTRAP=-1`; never enables `RUSTC_BOOTSTRAP=1` on stable `--llvm`. |
 | `FORGE_STORE_INCR_MAX_SIZE` | Override `[store] incr_max_size` LRU budget for `v2/incr-packs/` (e.g. `512M`, `1G`, or `0` to disable pack caching; default 384 MiB). Excluded from cache keys |
 | `FORGE_ALLOW_UNTRUSTED_BACKEND=1` | Load a plugin that other users could have replaced (with a warning) |
 | `FORGE_EXPERIMENTAL_WINDOWS=1` | Enable the x64 Windows targets and hosts |

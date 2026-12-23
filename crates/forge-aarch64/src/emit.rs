@@ -344,8 +344,7 @@ struct Emitter<'a> {
     hot_returns: u32,
     /// Offset of the first block that only traps, or NONE.
     trap_at: u32,
-    /// Code offset that only a branch reaches (after a call that does not
-    /// return), or NONE.
+    /// End of a non-returning call or jump table, or NONE.
     dead_end: u32,
     call_sites: &'a mut Vec<(u32, u32, bool)>,
     block_cold: &'a mut Vec<(u32, u8)>,
@@ -4028,10 +4027,13 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecRR { rd, .. }
         | MInst::VecReduce { rd, .. }
         | MInst::VecShiftImm { rd, .. }
+        | MInst::VecShiftAccum { rd, .. }
+        | MInst::VecLogicImm { rd, .. }
         | MInst::VecExt { rd, .. }
         | MInst::VecDupGpr { rd, .. }
         | MInst::VecDupElem { rd, .. }
         | MInst::VecFmulElem { rd, .. }
+        | MInst::VecMulElem { rd, .. }
         | MInst::VecUmov { rd, .. }
         | MInst::VecInsGpr { rd, .. }
         | MInst::VecInsElem { rd, .. }
@@ -5773,6 +5775,7 @@ fn emit_body(
             owner[li] = at;
         }
     }
+    let mut falls_in = true;
     let mut prev_fallthrough_ir_block = NONE;
     for (pos, &li) in post_live.iter().enumerate() {
         let mb = &lc.mblocks[li];
@@ -5791,7 +5794,7 @@ fn emit_body(
         {
             if em.trap_at == NONE {
                 em.trap_at = em.code.len() as u32;
-            } else if !em.long_branches && em.no_fallthrough() {
+            } else if !em.long_branches && !falls_in {
                 label_off[mb.id as usize] = em.trap_at;
                 em.bound[mb.id as usize] = em.trap_at;
                 em.last_cmp = None;
@@ -5807,7 +5810,7 @@ fn emit_body(
             && !(ek < edits.len() && edits[ek].gap <= mb.start)
             && em.epilogue_at != NONE
             && !em.long_branches
-            && em.no_fallthrough()
+            && !falls_in
         {
             label_off[mb.id as usize] = em.epilogue_at;
             em.bound[mb.id as usize] = em.epilogue_at;
@@ -5816,7 +5819,6 @@ fn emit_body(
             continue;
         }
         let block_start = em.code.len() as u32;
-        let falls_in = !em.no_fallthrough();
         label_off[mb.id as usize] = block_start;
         em.cold = lc.cold_ids.get(mb.id as usize).copied().unwrap_or(false);
         let is_main = (mb.id as usize) < lc.order.len();
@@ -6238,7 +6240,11 @@ fn emit_body(
                 }
             }
         }
-        if em.code.len() as u32 > block_start {
+        // An empty block can still be a branch target. It falls through
+        // even when the instruction before its label ends control flow.
+        let end = em.pos();
+        falls_in = end == block_start || (end != em.dead_end && !starts_run(em.code, end));
+        if end > block_start {
             prev_fallthrough_ir_block = ir_block;
             if !em.cold && is_main && !seen_loop.is_empty() {
                 let mut l = lc.loop_of.get(ir_block as usize).copied().unwrap_or(NONE);
@@ -6305,7 +6311,7 @@ fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> 
             | MInst::MovFromFpu { rd, .. } | MInst::FpuToInt { rd, .. }
             | MInst::VecGetHi { rd, .. } | MInst::VecUmov { rd, .. } => (rd.to_preg() == src).then_some(rd),
             MInst::LoadAcquire { rt, .. } => (rt.to_preg() == src).then_some(rt),
-            MInst::LoadPair { op: LoadOp::U32 | LoadOp::X64, rd1, rd2, .. } => {
+            MInst::LoadPair { op: LoadOp::U32 | LoadOp::S32 | LoadOp::X64, rd1, rd2, .. } => {
                 if rd1.to_preg() == src && rd2.to_preg() != src && rd2.to_preg() != dst {
                     Some(rd1)
                 } else if rd2.to_preg() == src && rd1.to_preg() != src && rd1.to_preg() != dst {
@@ -6340,7 +6346,7 @@ fn copyable_result_for(mi: &mut MInst, src: PReg, dst: PReg, kind: CopyKind) -> 
             | MInst::MovToFpu { rd, .. }
             | MInst::VecRRR { rd, .. } | MInst::VecRR { rd, .. } | MInst::VecReduce { rd, .. }
             | MInst::VecShiftImm { rd, .. } | MInst::VecExt { rd, .. } | MInst::VecDupGpr { rd, .. }
-            | MInst::VecDupElem { rd, .. } | MInst::VecFmulElem { rd, .. } | MInst::VecMull { rd, .. }
+            | MInst::VecDupElem { rd, .. } | MInst::VecFmulElem { rd, .. } | MInst::VecMulElem { rd, .. } | MInst::VecMull { rd, .. }
             | MInst::VecEorMul { rd, .. } | MInst::VecLoadConst { rd, .. } | MInst::VecLd1r { rd, .. }
             | MInst::VecLane0 { rd, .. } | MInst::VecAddv { rd, .. } | MInst::VecCnt { rd, .. }
             | MInst::VMov { rd, .. } | MInst::Load { rd, .. } => (rd.to_preg() == src).then_some(rd),
@@ -7056,6 +7062,33 @@ fn base_increment(mi: MInst) -> Option<(Reg, i32)> {
     (rd == rn && imm != 0).then_some((rn, if op == AluOp::Add { i32::from(imm) } else { -i32::from(imm) }))
 }
 
+/// Keep the load extension through both offset and writeback addressing.
+#[derive(Clone, Copy)]
+enum PairOp {
+    Load(LoadOp),
+    Store(StoreOp),
+}
+
+impl PairOp {
+    fn fp(self) -> bool {
+        matches!(self, Self::Load(LoadOp::F32 | LoadOp::F64 | LoadOp::Q128)
+            | Self::Store(StoreOp::F32 | StoreOp::F64 | StoreOp::Q128))
+    }
+
+    fn log2(self) -> u32 {
+        match self {
+            Self::Load(op) => op.log2(),
+            Self::Store(op) => op.log2(),
+        }
+    }
+
+    fn encode(self, mode: u32, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
+        let word = enc_pair(matches!(self, Self::Load(_)), self.fp(), self.log2(), mode, rt, rt2, rn, off);
+        // LDPSW has the same 4-byte scale as LDP W, but uses opc = 01.
+        if matches!(self, Self::Load(LoadOp::S32)) { word | (1 << 30) } else { word }
+    }
+}
+
 /// The access that also adds `bump` to its base. `bumped`: its offset is
 /// from the new base.
 fn writeback_word(access: MInst, base: Reg, bumped: bool, bump: i32) -> Option<u32> {
@@ -7076,9 +7109,9 @@ fn writeback_word(access: MInst, base: Reg, bumped: bool, bump: i32) -> Option<u
         MInst::Store { op, rt, .. } if rt != base && (-256..256).contains(&bump) =>
             Some(enc_ldst_simm9(ldst_base_store(op), h(rt), h(base), bump) | mode << 10),
         MInst::LoadPair { op, rd1, rd2, .. } if rd1 != rd2 && rd1 != base && rd2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
-            Some(enc_pair(true, is_fpr(rd1.to_preg()), op.log2(), mode, h(rd1), h(rd2), h(base), bump)),
+            Some(PairOp::Load(op).encode(mode, h(rd1), h(rd2), h(base), bump)),
         MInst::StorePair { op, rt1, rt2, .. } if rt1 != base && rt2 != base && pair_fits(i64::from(bump), 1 << op.log2()) =>
-            Some(enc_pair(false, is_fpr(rt1.to_preg()), op.log2(), mode, h(rt1), h(rt2), h(base), bump)),
+            Some(PairOp::Store(op).encode(mode, h(rt1), h(rt2), h(base), bump)),
         _ => None,
     }
 }
@@ -7484,26 +7517,6 @@ impl Emitter<'_> {
     #[inline]
     fn pos(&self) -> u32 {
         self.code.len() as u32
-    }
-
-    /// The instruction emitted last never continues to the next one: `b`,
-    /// `br`, `ret`, `brk`, or a call that does not return. (Not the `b` of
-    /// a long conditional branch, `b.cc +8; b far`: the conditional one
-    /// continues after it.)
-    fn no_fallthrough(&self) -> bool {
-        let n = self.code.len();
-        if n < 4 {
-            return false;
-        }
-        if self.dead_end == n as u32 {
-            return true;
-        }
-        let word = |p: usize| u32::from_le_bytes([self.code[p], self.code[p + 1], self.code[p + 2], self.code[p + 3]]);
-        let w = word(n - 4);
-        if w & 0xfc00_0000 == 0x1400_0000 {
-            return !(n >= 8 && is_hop(word(n - 8)));
-        }
-        w & 0xffff_fc1f == 0xd61f_0000 || w == RET || w & 0xffe0_001f == 0xd420_0000
     }
 
     fn branch(&mut self, word: u32, label: u32, kind: FixKind) {
@@ -8369,8 +8382,9 @@ impl Emitter<'_> {
 
     /// ldp/stp of two 4-, 8- or 16-byte registers at `m` and `m + size`; two
     /// single accesses when the offset is not a scaled 7-bit immediate.
-    #[allow(clippy::too_many_arguments)]
-    fn mem_pair(&mut self, load: bool, base_word: u32, log2: u32, fp: bool, r1: u32, r2: u32, m: AMode) -> R<()> {
+    fn mem_pair(&mut self, op: PairOp, r1: u32, r2: u32, m: AMode) -> R<()> {
+        let fp = op.fp();
+        let log2 = op.log2();
         let (base, off) = match m {
             AMode::RegOff { rn, off } => (hw(rn.to_preg()), off),
             AMode::Slot { slot, off } => (31, self.slot_off[slot as usize] as i64 + off),
@@ -8379,7 +8393,7 @@ impl Emitter<'_> {
             _ => return err("internal: register-offset load/store pair"),
         };
         let size = 1i64 << log2;
-        let pair = |rn, disp| enc_pair(load, fp, log2, 2, r1, r2, rn, disp);
+        let pair = |rn, disp| op.encode(2, r1, r2, rn, disp);
         if off % size == 0 && (-64 * size..64 * size).contains(&off) {
             self.put(pair(base, off as i32));
             return Ok(());
@@ -8424,8 +8438,12 @@ impl Emitter<'_> {
                 }
             }
         }
+        let base_word = match op {
+            PairOp::Load(op) => ldst_base_load(op),
+            PairOp::Store(op) => ldst_base_store(op),
+        };
         // A load overwriting the base register goes last.
-        if load && r1 == base && !fp {
+        if matches!(op, PairOp::Load(_)) && r1 == base && !fp {
             self.access(base_word, log2, r2, base, off + size)?;
             self.access(base_word, log2, r1, base, off)
         } else {
@@ -8527,10 +8545,10 @@ impl Emitter<'_> {
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
             MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
             MInst::LoadPair { op, rd1, rd2, mem } => {
-                self.mem_pair(true, ldst_base_load(op), op.log2(), !matches!(op, LoadOp::X64 | LoadOp::U32), h(rd1), h(rd2), mem)?
+                self.mem_pair(PairOp::Load(op), h(rd1), h(rd2), mem)?
             }
             MInst::StorePair { op, rt1, rt2, mem } => {
-                self.mem_pair(false, ldst_base_store(op), op.log2(), !matches!(op, StoreOp::X64 | StoreOp::W32), h(rt1), h(rt2), mem)?
+                self.mem_pair(PairOp::Store(op), h(rt1), h(rt2), mem)?
             }
             MInst::FpuRR { op, sz, rd, rn } => self.put(enc_fpu_rr(op, sz, h(rd), h(rn))),
             MInst::FpuRRR { op, sz, rd, rn, rm } => self.put(enc_fpu_rrr(op, sz, h(rd), h(rn), h(rm))),
@@ -8552,10 +8570,33 @@ impl Emitter<'_> {
             MInst::VecRR { op, size, rd, rn } => self.put(enc_vec_rr(op, size, h(rd), h(rn))),
             MInst::VecReduce { op, size, rd, rn } => self.put(enc_vec_reduce(op, size, h(rd), h(rn))),
             MInst::VecShiftImm { op, size, rd, rn, amt } => self.put(enc_vec_shift_imm(op, size, h(rd), h(rn), amt)),
+            MInst::VecShiftAccum { signed, size, rd, acc, rn, amt } => {
+                let (d, a, n) = (h(rd), h(acc), h(rn));
+                if d == a {
+                    self.put(enc_vec_shift_acc(signed, size, d, n, amt));
+                } else if d == n {
+                    // Preserve the distinct accumulator when the destination
+                    // overlaps the shifted source: shift in place, then add.
+                    let op = if signed { VecShiftOp::Sshr } else { VecShiftOp::Ushr };
+                    self.put(enc_vec_shift_imm(op, size, d, n, amt));
+                    self.put(enc_vec_rrr(VecOp3::Add, size, d, d, a));
+                } else {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_vec_shift_acc(signed, size, d, n, amt));
+                }
+            }
+            MInst::VecLogicImm { bic, cmode, imm, rd, rn } => {
+                let (d, n) = (h(rd), h(rn));
+                if d != n {
+                    self.put(enc_vmov16b(d, n));
+                }
+                self.put(enc_vec_modimm(d, u8::from(bic), cmode, imm));
+            }
             MInst::VecExt { rd, rn, rm, imm } => self.put(enc_vec_ext(h(rd), h(rn), h(rm), imm)),
             MInst::VecDupGpr { size, rd, rn } => self.put(enc_dup_gpr(size, h(rd), h(rn))),
             MInst::VecDupElem { size, rd, rn, lane, scalar } => self.put(enc_dup_elem(size, h(rd), h(rn), lane, scalar)),
             MInst::VecFmulElem { size, rd, rn, rm, lane, scalar } => self.put(enc_fmul_elem(size, h(rd), h(rn), h(rm), lane, scalar)),
+            MInst::VecMulElem { rd, rn, rm, lane } => self.put(enc_mul_elem_s(h(rd), h(rn), h(rm), lane)),
             MInst::VecUmov { size, rd, rn, lane } => self.put(enc_umov(size, h(rd), h(rn), lane)),
             MInst::VecInsGpr { size, rd, rn, rm, lane } => {
                 self.vmov(rd.to_preg(), rn.to_preg());
@@ -8612,7 +8653,8 @@ impl Emitter<'_> {
                     // rd holds an operand: the sum on its own, then the accumulator.
                     let addlp = if signed { VecOp2::Saddlp } else { VecOp2::Uaddlp };
                     match op {
-                        VecAccOp::Umlal | VecAccOp::Smlal => self.put(enc_vec_mull(signed, size, hi, d, n, m)),
+                        VecAccOp::Umlal | VecAccOp::Smlal | VecAccOp::Umlsl | VecAccOp::Smlsl =>
+                            self.put(enc_vec_mull(signed, size, hi, d, n, m)),
                         VecAccOp::Uadalp | VecAccOp::Sadalp => self.put(enc_vec_rr(addlp, size, d, n)),
                         VecAccOp::Udot | VecAccOp::Sdot => {
                             self.put(enc_vec_rr(addlp, 0, d, n));
@@ -8620,13 +8662,18 @@ impl Emitter<'_> {
                         }
                     }
                     let wide = if matches!(op, VecAccOp::Udot | VecAccOp::Sdot) { 2 } else { size + 1 };
-                    self.put(enc_vec_rrr(VecOp3::Add, wide, d, d, a));
+                    if matches!(op, VecAccOp::Umlsl | VecAccOp::Smlsl) {
+                        self.put(enc_vec_rrr(VecOp3::Sub, wide, d, a, d));
+                    } else {
+                        self.put(enc_vec_rrr(VecOp3::Add, wide, d, d, a));
+                    }
                 } else {
                     if d != a {
                         self.put(enc_vmov16b(d, a));
                     }
                     self.put(match op {
                         VecAccOp::Umlal | VecAccOp::Smlal => enc_vec_mlal(signed, size, hi, d, n, m),
+                        VecAccOp::Umlsl | VecAccOp::Smlsl => enc_vec_mlsl(signed, size, hi, d, n, m),
                         VecAccOp::Uadalp | VecAccOp::Sadalp => enc_vec_adalp(signed, size, d, n),
                         VecAccOp::Udot | VecAccOp::Sdot => enc_vec_dot(signed, d, n, m),
                     });
@@ -8651,6 +8698,27 @@ impl Emitter<'_> {
                 }
             }
             MInst::VecLdSt { word, rn, first } => self.put(word | (h(rn) << 5) | u32::from(first)),
+            MInst::Neon { enc, rd, rn, rm, acc } => {
+                let (d, n, m) = (h(rd), h(rn), rm.map_or(0, h));
+                let op = enc | (n << 5) | (m << 16);
+                let Some(a) = acc.map(h) else { self.put(op | d); return Ok(()); };
+                if d == a {
+                    self.put(op | d);
+                } else if d != n && (rm.is_none() || d != m) {
+                    self.put(enc_vmov16b(d, a));
+                    self.put(op | d);
+                } else {
+                    // Same preservation strategy as VecDotMmla: rd is a
+                    // source, so execute in the accumulator register, then
+                    // copy the result and restore the original accumulator.
+                    self.put(enc_umov(3, 16, a, 0));
+                    self.put(enc_umov(3, 17, a, 1));
+                    self.put(op | a);
+                    self.put(enc_vmov16b(d, a));
+                    self.put(enc_ins_gpr(3, a, 16, 0));
+                    self.put(enc_ins_gpr(3, a, 17, 1));
+                }
+            }
             MInst::Raw { enc, regs, shifts, n, tied, .. } => {
                 if tied != 0 {
                     let (d, s) = (h(regs[0]), h(regs[n as usize]));
@@ -9119,7 +9187,7 @@ impl Emitter<'_> {
                             Place::Reg(rn) => AMode::RegOff { rn, off: o },
                             Place::Slot { slot, off } => AMode::Slot { slot, off: i64::from(off) + o },
                         };
-                        self.mem_pair(false, ldst_base_store(StoreOp::X64), 3, false, src, src, mem)?;
+                        self.mem_pair(PairOp::Store(StoreOp::X64), src, src, mem)?;
                     } else {
                         self.store(sop(lg), src, dst, dst_off + o)?;
                     }
@@ -10010,6 +10078,23 @@ mod post_alloc_tests {
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    #[test]
+    fn signed_pair_preserves_sign_extension_across_addressing_modes() {
+        let load = |off| MInst::LoadPair {
+            op: LoadOp::S32, rd1: xr(8), rd2: xr(9), mem: AMode::RegOff { rn: xr(0), off },
+        };
+        let bump = add_x(0, 8);
+        let ret = MInst::Ret { info: 0 };
+        let emit = |insts: &[MInst]| emit_blocks(&build_blocks(&[insts])).0;
+        // ldpsw x8, x9, [x0], #8
+        assert_eq!(emit(&[load(0), bump, ret]), [0x68c1_2408, RET]);
+        // ldpsw x8, x9, [x0, #8]!
+        assert_eq!(emit(&[load(8), bump, ret]), [0x69c1_2408, RET]);
+        assert_eq!(emit(&[bump, load(0), ret]), [0x69c1_2408, RET]);
+        // Just beyond the pair's range, both scalar loads must still be LDRSW.
+        assert_eq!(emit(&[load(256), ret]), [0xb981_0008, 0xb981_0409, RET]);
     }
 
     #[test]

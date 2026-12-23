@@ -93,10 +93,20 @@ fn constant_and_shifted_operands_multiply_without_scalar_code() {
 
 #[test]
 fn full_64_bit_multiply_is_not_narrowed() {
-    for (ty, features, body) in [("v128", "", "  r = vimul.i64x2 a, b"), ("v256", "avx2", "  r = vimul.i64x4 a, b")] {
+    for (ty, features, body) in [("v128", "", "  r = vimul.i64x2 a, b"), ("v256", "avx", "  r = vimul.i64x4 a, b")] {
         let code = compile(ty, features, body);
         // Two `imul r64, r64` for each 128 bits, lane by lane.
         let imul = code.windows(3).filter(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]).count();
         assert_eq!(imul, if ty == "v128" { 2 } else { 4 }, "{code:02x?}");
     }
+}
+
+#[test]
+fn avx2_full_64_bit_multiply_encodes_packed_cross_products() {
+    let code = compile("v256", "avx2", "  r = vimul.i64x4 a, b");
+    // The high bits are not assumed zero: one VPMULLD for the cross
+    // products as well as the low-by-low VPMULUDQ.
+    assert!(code.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0x40), "{code:02x?}");
+    assert!(code.windows(3).any(|w| w[0] == 0xc5 && w[2] == 0xf4), "{code:02x?}");
+    assert!(!code.windows(3).any(|w| w[0] & 0xf8 == 0x48 && w[1..] == [0x0f, 0xaf]), "{code:02x?}");
 }

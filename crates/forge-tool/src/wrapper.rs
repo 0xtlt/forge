@@ -529,7 +529,7 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Whether bounded solid-zstd workspace incremental session caching
+/// Whether bounded workspace incremental session caching
 /// (`v2/incr-packs/`) is enabled given `incr_max_size` and env lookup `var`.
 ///
 /// - Explicit `FORGE_STORE_INCREMENTAL=1|true|yes|on`: enabled (even in CI),
@@ -6381,7 +6381,7 @@ pub fn run_rustdoc(rustdoc: &OsStr, mut args: Vec<OsString>) -> i32 {
 ///
 /// The executable's `strip` stays: it also drops from the string table
 /// the names the linker removed from the symbol table. A build script or
-/// a proc-macro is not shipped: its linker is told not to write the debug
+/// a proc-macro is not shipped: the C driver is told not to write the debug
 /// notes (`-S`), which is the part of stripping that matters there (they
 /// name object files by their path, and would keep the output out of the
 /// store).
@@ -6425,7 +6425,7 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
     if !mac {
         return None;
     }
-    if host_only && strips {
+    if host_only && strips && macos_c_driver(inv).is_some() {
         extra.push("-Cstrip=none".to_string());
         extra.push("-Clink-arg=-Wl,-S".to_string());
     }
@@ -6436,6 +6436,41 @@ fn link_step(ctx: &Ctx, inv: &Invocation, args: &[String], extra: &mut Vec<Strin
         extra.push(format!("-Clinker={cc}"));
     }
     sdk.filter(|_| std::env::var_os("SDKROOT").is_none())
+}
+
+/// The driver that accepts `-Wl,` arguments. Darwin defaults to a C driver
+/// even for unfamiliar wrappers. Selecting LLD behind it does not change
+/// the calling convention. A direct linker takes raw arguments instead.
+fn macos_c_driver<'a>(inv: &Invocation<'a>) -> Option<&'a str> {
+    if !cfg!(target_os = "macos") || !inv.effective_target().contains("-apple-") {
+        return None;
+    }
+    let (mut linker, mut flavor) = ("cc", None);
+    for (key, value) in codegen_options(inv.hashed.iter().copied()) {
+        match key.as_ref() {
+            "linker" => linker = value.unwrap_or_default(),
+            "linker-flavor" => flavor = value,
+            _ => {}
+        }
+    }
+    let path = Path::new(linker);
+    let name = path.file_name()?.to_str()?;
+    // An explicit flavor overrides rustc's inference from the executable stem.
+    if let Some(flavor) = flavor {
+        return matches!(flavor, "darwin-cc" | "darwin-lld-cc" | "gcc").then_some(name);
+    }
+    // Include ld64 and ld64.lld (both have stem ld64) when named directly.
+    let stem = forge::unversioned_linker_name(path.file_stem()?.to_str()?);
+    let direct = matches!(stem, "ld" | "ld64" | "lld" | "rust-lld" | "lld-link" | "link" | "llvm-bitcode-linker")
+        || stem.ends_with("-ld");
+    (!direct).then_some(name)
+}
+
+/// rustc loads a proc-macro by path. A fixed install name keeps the target
+/// directory out of the dylib and lets other checkouts reuse it.
+fn macos_install_name(inv: &Invocation, no_store: bool) -> Option<String> {
+    (inv.crate_types.contains(&"proc-macro") && !no_store && macos_c_driver(inv).is_some())
+        .then(|| format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()))
 }
 
 /// Choose the macOS linker `-Wl,-oso_prefix` flag and optional K1 cache-key
@@ -6468,12 +6503,8 @@ fn macos_oso_prefix(
     cwd: &Path,
     rel_out_str: Option<&str>,
 ) -> Option<(String, Option<String>)> {
-    if !cfg!(target_os = "macos")
-        || no_store
-        || inv.uncacheable.is_some()
-        || !inv.is_link()
-        || !inv.target.is_none_or(|t| t.contains("-apple-"))
-    {
+    // Apple ld and LLD accept -oso_prefix, but Zig rejects it.
+    if no_store || inv.uncacheable.is_some() || !inv.is_link() || forge::is_zig_driver(macos_c_driver(inv)?) {
         return None;
     }
     let t = target_dir?;
@@ -8214,6 +8245,7 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
 /// stored, for [`PACK_EVENT`].
 fn collect_incremental_session_for_store(
     store: &Store,
+    k1: &str,
     crate_dir: &str,
     session_dir: &str,
     session_path: &Path,
@@ -8221,7 +8253,11 @@ fn collect_incremental_session_for_store(
     leaks: &SessionLeakScanner,
 ) -> Result<store::StagedIncrementalPack, String> {
     const UNREADABLE: &str = "the session cannot be read";
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) -> Result<(), &'static str> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        out: &mut Vec<(String, PathBuf, u64)>,
+    ) -> Result<(), &'static str> {
         for entry in fs::read_dir(dir).map_err(|_| UNREADABLE)? {
             let entry = entry.map_err(|_| UNREADABLE)?;
             let name = entry.file_name().into_string().map_err(|_| UNREADABLE)?;
@@ -8234,6 +8270,9 @@ fn collect_incremental_session_for_store(
             if md.is_dir() {
                 walk(&path, &rel, out)?;
             } else if md.is_file() {
+                if out.len() >= store::MAX_INCR_FILES as usize {
+                    return Err("the session has too many files");
+                }
                 out.push((rel, path, md.len()));
             } else {
                 // Symlinks, sockets, FIFOs, etc. are never stored.
@@ -8249,24 +8288,33 @@ fn collect_incremental_session_for_store(
     if raw_files.is_empty() {
         return Err("rustc left an empty session".to_owned());
     }
-    if raw_files.len() > store::MAX_INCR_FILES as usize {
-        return Err(format!("the session has {} files, over the limit of {}", raw_files.len(), store::MAX_INCR_FILES));
-    }
     let total_bytes = raw_files.iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
-    if total_bytes > store::MAX_INCREMENTAL_SESSION_BYTES {
-        let (size, limit) = (crate::size::human(total_bytes), crate::size::human(store::MAX_INCREMENTAL_SESSION_BYTES));
+    let session_limit = store::MAX_INCREMENTAL_RAW_BYTES;
+    if total_bytes > session_limit {
+        let (size, limit) = (
+            crate::size::human(total_bytes),
+            crate::size::human(session_limit),
+        );
         return Err(format!("the session has {size}, over the limit of {limit}"));
     }
     raw_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let leaked = std::cell::RefCell::new(None);
-    let staged = store.stage_incremental_pack(crate_dir, session_dir, &raw_files, max_pack_bytes, leaks.max_len(), |data| {
-        let found = leaks.find(data);
-        if let Some(root) = found {
-            *leaked.borrow_mut() = Some(root.to_owned());
-        }
-        found.is_some()
-    });
+    let staged = store.stage_incremental_pack(
+        k1,
+        crate_dir,
+        session_dir,
+        &raw_files,
+        max_pack_bytes,
+        leaks.max_len(),
+        |data| {
+            let found = leaks.find(data);
+            if let Some(root) = found {
+                *leaked.borrow_mut() = Some(root.to_owned());
+            }
+            found.is_some()
+        },
+    );
     match staged {
         Ok(Ok(pack)) => Ok(pack),
         Ok(Err(store::PackRefusal::Leak)) => Err(format!("the session names {}", leaked.take().unwrap_or_default())),
@@ -8297,7 +8345,10 @@ fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &st
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
         let _ = opts.open(&lock_path);
     }
-    let _ = fs::rename(session_path, dest_crate.join(session_dir));
+    let dest = dest_crate.join(session_dir);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::cache_disk::record_install(session_path, &dest);
+    let _ = fs::rename(session_path, dest);
 }
 
 fn expand_rel_out_dir_in_artifact(line: &[u8], rel: &str, abs: &str) -> Option<Vec<u8>> {
@@ -8420,6 +8471,8 @@ struct UnitReport {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ReportOutcome {
     guard: GuardVerdict,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    incremental: Option<crate::cache_disk::WorkingSession>,
     /// `(source, module)` of each module whose optimized object and IR
     /// came from the backend's records (`store` or `local`).
     reused: Vec<(String, String)>,
@@ -8508,6 +8561,16 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
                 }
                 _ => strange = true,
             }
+        } else if let Some(rest) = line.strip_prefix("incremental ") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if out.incremental.is_none()
+                && let Some(session) = crate::cache_disk::WorkingSession::parse(rest, token)
+            {
+                out.incremental = Some(session);
+                continue;
+            }
+            let _ = rest;
+            strange = true;
         } else if line == armed && was_first {
         } else if line == clean {
             cleans += 1;
@@ -8516,6 +8579,10 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
         }
     }
     let armed_first = text.lines().next() == Some(armed.as_str());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !armed_first || strange {
+        out.incremental = None;
+    }
     out.guard = match dylib {
         Some(path) => GuardVerdict::DylibLoaded(path),
         None if armed_first && cleans == 1 && !strange => GuardVerdict::Clean,
@@ -9070,6 +9137,14 @@ impl Unit<'_> {
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
         let mut forward = Forward { hold_failure: self.inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(), ..Forward::default() };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let check_session = if self.inv.is_check() && !self.ctx.no_store && !user_asks_incremental() {
+            cargo_incremental_dir(args, self.inv.out_dir).and_then(|incr| {
+                crate::cache_disk::CheckSession::before(&incr, self.inv.crate_name, self.inv.out_dir, &self.inv.output_stem())
+            })
+        } else {
+            None
+        };
         let mut run = run_rustc(
             compiler,
             args,
@@ -9218,6 +9293,14 @@ impl Unit<'_> {
             return (UnitResult { code: 0, backend: initial_backend }, store::InflightOutcome::Unshareable);
         }
         let report = self.report.map(UnitReport::read).unwrap_or_default();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if fresh_incr.is_none() {
+            if let (Some(witness), Some(incr)) = (&report.incremental, self.incr.cargo_dir) {
+                witness.record(incr, self.inv.crate_name);
+            } else if let Some(check) = check_session {
+                check.record();
+            }
+        }
         for (source, module) in &report.reused {
             session_log(self.ctx, BACKEND_REUSE_EVENT, self.inv, 0, 0, &format!("{source} {module}"));
         }
@@ -9427,7 +9510,8 @@ impl Unit<'_> {
             let pack = match &located_session {
                 Some((crate_dir, session_dir, session_path)) => match SessionLeakScanner::for_unit(self.paths, &fresh.tmp) {
                     Some(leaks) => {
-                        collect_incremental_session_for_store(self.store, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
+                        let key = self.stored_under(&String::from_utf8_lossy(&stderr_all));
+                        collect_incremental_session_for_store(self.store, &key, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
                     }
                     None => Err("a directory the session may name cannot be resolved".to_owned()),
                 },
@@ -9483,7 +9567,12 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
+        mut outputs: Vec<(
+            PathBuf,
+            Output,
+            Option<store::HashedBytes>,
+            Option<fs::Metadata>,
+        )>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -9668,7 +9757,7 @@ impl Unit<'_> {
         } else {
             Method::Clone
         };
-        // Optional solid-zstd portable incremental pack staged outside all
+        // Optional portable incremental pack staged outside all
         // locks and published under non-blocking shared `v2/incr.lock` (fixed
         // lock order: `v2/gc.lock` -> `v2/incr.lock`) BEFORE publishing
         // `v2/units/<ab>/<key>/<k2>`. If incremental GC holds exclusive
@@ -9676,11 +9765,13 @@ impl Unit<'_> {
         let mut wrote_incr_pack = false;
         if let Some(staged) = pending_incremental.take() {
             let bytes = staged.pack.compressed_bytes;
-            wrote_incr_pack = self.store.write_incremental_pack(&key, &k2, staged).unwrap_or(false);
-            if wrote_incr_pack {
-                session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
-            } else {
-                log_pack_skipped(self.ctx, self.inv, "the store could not take the pack (it may be collecting packs)");
+            match self.store.write_incremental_pack(&key, &k2, staged) {
+                Ok(true) => {
+                    wrote_incr_pack = true;
+                    session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
+                }
+                Ok(false) => log_pack_skipped(self.ctx, self.inv, "the incremental store lock is busy"),
+                Err(e) => log_pack_skipped(self.ctx, self.inv, &format!("cannot publish incremental pack: {e}")),
             }
         }
         let m = Manifest {
@@ -11070,12 +11161,7 @@ fn run_unit(
     {
         extra.push(format!("--remap-path-prefix={src}=/rustc/{commit}"));
     }
-    // A dylib records its own path as its install name. rustc loads a
-    // proc-macro by path and nothing links against it, so give it a fixed
-    // name: the same proc-macro is then byte-identical in every project.
-    if inv.crate_types.contains(&"proc-macro") && cfg!(target_os = "macos") && !ctx.no_store {
-        extra.push(format!("-Clink-arg=-Wl,-install_name,@rpath/lib{}.dylib", inv.output_stem()));
-    }
+    extra.extend(macos_install_name(inv, ctx.no_store));
     // The standard library (`-Zbuild-std`; cargo marks its crates) at -O2
     // when Forge compiles it: what stays in its objects is mostly cold
     // (the backtrace symbolizer), and Forge's -O3 inlining makes that 7%
@@ -18279,6 +18365,9 @@ mod tests {
         assert_eq!(step(&f, &bin), ("-Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &script), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
         assert_eq!(step(&f, &mac), ("-Cstrip=none -Clink-arg=-Wl,-S -Clinker=/tools/cc".to_string(), sdk.clone()));
+        // A direct linker rejects the driver's `-Wl,-S`. Keep Cargo's strip setting.
+        assert_eq!(step(&f, &(script.clone() + " -Clinker=rust-lld")), (String::new(), sdk.clone()));
+        assert_eq!(step(&f, &(mac.clone() + " -Clinker-flavor=ld64.lld")), (String::new(), sdk.clone()));
         // The user's linker stays, and so does another target's.
         assert_eq!(step(&f, &(bin.clone() + " -C linker=/my/ld")), (String::new(), sdk.clone()));
         assert_eq!(step(&f, &(bin.clone() + " --target aarch64-unknown-linux-gnu")), (String::new(), None));
@@ -20102,6 +20191,48 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
+    fn macos_proc_macro_flags_follow_the_driver() {
+        let f = Fixture::new("macos-proc-macro-flags");
+        let mac = f.cmdline().replace("--crate-type lib", "--crate-type proc-macro");
+        let check = |option: &str, driver: bool, oso: bool| {
+            let a = args(&format!("{mac} -C strip=debuginfo {option}"));
+            let inv = Invocation::parse(a.iter().map(String::as_str)).unwrap();
+            let mut extra = Vec::new();
+            link_step(&f.ctx, &inv, &a, &mut extra);
+            let strip = if driver { "-Cstrip=none -Clink-arg=-Wl,-S" } else { "" };
+            assert_eq!(extra.join(" "), strip, "{option}");
+            let install = driver.then_some("-Clink-arg=-Wl,-install_name,@rpath/libfoo-abc.dylib");
+            assert_eq!(macos_install_name(&inv, false).as_deref(), install, "{option}");
+            assert_eq!(macos_install_name(&inv, true), None, "{option}");
+            let prefix = macos_oso_prefix(&inv, false, Some(&f.paths.target_dir), None, &f.dir, None);
+            assert_eq!(prefix, oso.then(|| ("-Clink-arg=-Wl,-oso_prefix,.".into(), None)), "{option}");
+        };
+        for option in [
+            "", "-Clinker=gcc-15", "-Clinker=clang-21", "-Clinker=aarch64-apple-darwin-clang",
+            "-Clinker=zig -C linker=/usr/bin/clang", "-Clinker-flavor=darwin-lld-cc",
+            "--codegen=linker_features=+lld", "-Clink-arg=-fuse-ld=lld",
+            "-Clink-arg=-fuse-ld=/opt/ld64.lld", "-C link_args=--ld-path=/opt/ld64.lld",
+            "-Zpre-link-arg=-fuse-ld=lld", "-Clinker-flavor=ld -Clinker-flavor=gcc",
+        ] {
+            check(option, true, true);
+        }
+        for option in [
+            "-Clinker=/tmp/zigcc-aarch64-apple-darwin-aeba.sh", "-C linker=zig",
+            "-Clinker=zig-cc", "-Clinker=zig_cc.sh", "-Clinker=cargo-zigbuild",
+        ] {
+            check(option, true, false);
+        }
+        for option in [
+            "-Clinker=/usr/bin/ld", "-Clinker=rust-lld", "-Clinker=ld64.lld", "-Clinker=lld",
+            "-Clinker=aarch64-apple-darwin-ld", "-Clinker=ld-21", "-Clinker=clang -Clinker-flavor=ld64.lld",
+            "-Clinker-flavor=darwin-lld", "-Clinker-flavor=gcc -Clinker-flavor=ld",
+        ] {
+            check(option, false, false);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
     fn macos_oso_prefix_keeps_target_dir_for_in_workspace_links_and_omits_warm() {
         let dir = std::env::temp_dir().join(format!("forge-macos-oso-prefix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -20317,7 +20448,15 @@ mod tests {
         let store = Store::open(&dir.join("store")).unwrap();
         let collect = |budget: u64, roots: &[&str]| {
             let leaks = SessionLeakScanner::new(roots.iter().map(|r| r.to_string()), cfg!(windows));
-            collect_incremental_session_for_store(&store, &found_crate, &found_session, &found_path, budget, &leaks)
+            collect_incremental_session_for_store(
+                &store,
+                &"1".repeat(64),
+                &found_crate,
+                &found_session,
+                &found_path,
+                budget,
+                &leaks,
+            )
         };
         let budget = store::DEFAULT_INCR_MAX_BYTES;
         let captured = collect(budget, &["/ext/target", "/ws"]).unwrap();
@@ -20338,8 +20477,16 @@ mod tests {
             fs::write(file, clean).unwrap();
         }
         // So do the limits on a session and on a pack.
-        fs::File::options().write(true).open(&cache).unwrap().set_len(store::MAX_INCREMENTAL_SESSION_BYTES + 1).unwrap();
-        assert_eq!(collect(budget, &[]).err().as_deref(), Some("the session has 256.0 MiB, over the limit of 256.0 MiB"));
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_len(store::MAX_INCREMENTAL_RAW_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            collect(budget, &[]).err().as_deref(),
+            Some("the session has 1.0 GiB, over the limit of 1.0 GiB")
+        );
         fs::write(&cache, b"clean-query-cache").unwrap();
         assert!(collect(budget, &[]).is_ok());
         assert!(collect(0, &[]).is_err());
@@ -20359,6 +20506,39 @@ mod tests {
         assert!(!real_incr.join(crate_dir).join("s-3000-4000-fedcba").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_automatic_chunks_and_cold_fallback() {
+        let f = Fixture::new("incr-chunks");
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let source = f.dir.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("dep-graph.bin"), vec![7; 8 << 20]).unwrap();
+        let leaks = SessionLeakScanner::new(std::iter::empty(), cfg!(windows));
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
+        let staged = collect_incremental_session_for_store(
+            &store,
+            &k1,
+            "demo-1abc",
+            "s-1-2-abc",
+            &source,
+            store::DEFAULT_INCR_MAX_BYTES,
+            &leaks,
+        )
+        .unwrap();
+        assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+        let session = store.read_incremental(&k1, &k2).unwrap();
+        assert!(matches!(session.payload, store::IncrementalPayload::V3(..)));
+        let target = f.dir.join("target-incr");
+        stage_pending_incremental(&store, &target, "demo", &k1, &k2);
+        assert!(pending_ptr_path(&target, "demo").unwrap().is_file());
+        fs::remove_dir_all(f.ctx.store_root.join("v2/incr-packs")).unwrap();
+        assert!(!materialize_pending_incremental(&store, &target, "demo"));
+        assert!(!store::has_finalized_incremental_session(
+            &target.join("demo-1abc")
+        ));
+        assert!(!pending_ptr_path(&target, "demo").unwrap().exists());
     }
 
     #[test]
@@ -20455,6 +20635,7 @@ mod tests {
         fs::write(&src_file, b"v2-solid-zstd-dep-graph-data").unwrap();
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "foo-v2",
                 "s-2000-3000-abcdef",
                 &[("dep-graph.bin".into(), src_file, 28)],
@@ -20699,6 +20880,21 @@ mod tests {
         let both = parse(format!("armed {t}\nreuse library local app.x-cgu.0\nreuse library store dep.y-cgu.0\nclean {t}\n"));
         assert_eq!(both.guard, GuardVerdict::Clean);
         assert_eq!(both.reused, [("local".to_owned(), "app.x-cgu.0".to_owned()), ("store".to_owned(), "dep.y-cgu.0".to_owned())]);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let session = format!("incremental {t} 1 2 demo-123 s-abc-123");
+            let valid = parse(format!("armed {t}\n{session}\nclean {t}\n"));
+            assert_eq!(valid.guard, GuardVerdict::Clean);
+            assert!(valid.incremental.is_some());
+            for text in [
+                format!("{session}\n"),
+                format!("armed {other}\n{session}\n"),
+                format!("armed {t}\n{session}\n{session}\n"),
+                format!("armed {t}\nincremental {other} 1 2 demo-123 s-abc-123\n"),
+            ] {
+                assert!(parse(text).incremental.is_none());
+            }
+        }
         // A dylib query vetoes wherever it is, and a `clean` cannot undo it.
         for text in [format!("armed {t}\ndylib\t/d/libm.so\nclean {t}\n"), format!("armed {t}\nclean {t}\ndylib\t/d/libm.so\n"), "dylib\t/d/libm.so\n".to_owned()] {
             assert_eq!(parse(text).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()));

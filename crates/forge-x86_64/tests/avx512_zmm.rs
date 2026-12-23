@@ -93,7 +93,7 @@ fn disasm(tag: &str, cf: &CompiledFunction) -> Option<Vec<Line>> {
         return None;
     }
     let out = Command::new(objdump)
-        .args(["-d", "--x86-asm-syntax=intel", "--mattr=+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512ifma,+vpclmulqdq"])
+        .args(["-d", "--x86-asm-syntax=intel", "--mattr=+avx512f,+avx512vl,+avx512bw,+avx512dq,+avx512ifma,+avx512bf16,+vpclmulqdq"])
         .arg(&o)
         .output()
         .expect("llvm-objdump ran a moment ago");
@@ -1454,4 +1454,108 @@ fn global_avx512_upper_xmm_pressure_encodes_cleanly() {
             }
         }
     }
+}
+
+#[test]
+fn packed_float_to_byte_saturation_selects_exact_evex_sequence() {
+    let ir = r#"func @quantize(i64, i64) export target_features "avx512f,avx512vl" {
+block0(p: i64, q: i64):
+  x = load.v128 notrap p
+  cast = vftou_sat.i32x4 x
+  cap = vconst 0x000000ff000000ff, 0x000000ff000000ff
+  clipped = vumin.i32x4 cast, cap
+  zero = vconst 0, 0
+  packed = shuffle clipped, zero, [0, 4, 8, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16]
+  store packed, q
+  return
+}
+"#;
+    let has_pack = |code: &[u8]| {
+        code.windows(6).any(|w| w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xf7 == 0 && w[4] == 0x11)
+    };
+    let code = ok(SYSV, ir);
+    assert!(has_pack(&code.code), "expected EVEX VPMOVUSDB: {:02x?}", code.code);
+    assert!(code.code.windows(6).any(|w| w[0] == 0x62 && w[1] & 7 == 1 && w[2] & 0x83 == 0 && w[3] & 0xf7 == 0 && w[4] == 0x78),
+            "expected EVEX VCVTTPS2UDQ: {:02x?}", code.code);
+    for bad in [
+        ir.replace("avx512f,avx512vl", "avx512f"),
+        ir.replace("0x000000ff000000ff", "0x0000007f0000007f"),
+        ir.replace("[0, 4, 8, 12,", "[0, 8, 4, 12,"),
+        ir.replace("  store packed, q", "  store clipped, q+16
+  store packed, q"),
+        ir.replace("  store packed, q", "  store cast, q+16
+  store packed, q"),
+        ir.replace("zero = vconst 0, 0", "zero = vconst 1, 0"),
+    ] {
+        assert!(!has_pack(&ok(SYSV, &bad).code), "{bad}");
+    }
+}
+
+#[test]
+fn bf16_dot_needs_bf16_and_folds_only_the_last_source_load() {
+    let ir = r#"decl @__forge_x86_vdpbf16ps_512(v512, v512, v512) -> v512 import
+func @dot(i64, i64, v512, v512) -> v512 export target_features "avx512bf16" {
+block0(p: i64, q: i64, acc: v512, a: v512):
+  b = load.v512 q+64
+  r = call @__forge_x86_vdpbf16ps_512(acc, a, b)
+  store r, p
+  return r
+}
+"#;
+    let cf = ok(SYSV, ir);
+    let bf16 = |code: &[u8]| {
+        let ops: Vec<u8> = code.windows(6).filter_map(|w| {
+            (w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xe7 == 0x40 && w[4] == 0x52).then_some(w[5])
+        }).collect();
+        assert_eq!(ops.len(), 1, "{code:02x?}");
+        ops[0]
+    };
+    assert_eq!(bf16(&cf.code) >> 6, 1, "64-byte displacement uses disp8*N");
+    expect("bf16-dot", &cf, &[("vdpbf16ps", "zmmword ptr")]);
+    let bcst = ir.replace("b = load.v512 q+64", "pair = load.i32 q+4\n  b = splat.i32x16 pair");
+    let cf = ok(SYSV, &bcst);
+    assert!(cf.code.windows(7).any(|w| {
+        w[0] == 0x62 && w[1] & 7 == 2 && w[2] & 0x83 == 2 && w[3] & 0xf7 == 0x50 && w[4] == 0x52
+            && w[5] >> 6 == 1 && w[6] == 1
+    }), "broadcasts only four bytes through disp8*N: {:02x?}", cf.code);
+    let but_store = bcst.replace("r = call", "store a, q+4\n  r = call");
+    assert_eq!(bf16(&ok(SYSV, &but_store).code) >> 6, 3, "do not sink a broadcast read across a store");
+
+    for ir in [
+        ir.replace(" b = load.v512 q+64", " b = load.v512 volatile q+64"),
+        ir.replace(" b = load.v512 q+64", " b = load.v512 q+64\n  store a, q+64"),
+        ir.replace("(acc, a, b)", "(acc, b, a)"),
+    ] {
+        let cf = ok(SYSV, &ir);
+        assert_eq!(bf16(&cf.code) >> 6, 3, "do not reorder factors or memory effects: {ir}");
+    }
+    for (from, to) in [("avx512bf16", "avx512f,avx512vl"), ("avx512bf16", "avx2")] {
+        assert!(matches!(compile(SYSV, &ir.replace(from, to)), Err(CodegenError::Unsupported(_))), "{to} must not select BF16");
+    }
+}
+
+#[test]
+fn bf16_dot_keeps_the_accumulator_in_its_register() {
+    let ir = r#"decl @__forge_x86_vdpbf16ps_512(v512, v512, v512) -> v512 import
+func @dot_loop(i64, i64, v512, v512) -> v512 export target_features "avx512bf16" {
+block0(p: i64, n: i64, a: v512, seed: v512):
+  jump block1(p, n, seed)
+block1(q: i64, m: i64, acc: v512):
+  b = load.v512 q
+  r = call @__forge_x86_vdpbf16ps_512(acc, a, b)
+  step = iconst.i64 64
+  one = iconst.i64 -1
+  zero = iconst.i64 0
+  q2 = iadd q, step
+  m2 = iadd m, one
+  c = icmp ne m2, zero
+  brif c, block1(q2, m2, r), block2
+block2:
+  return r
+}
+"#;
+    let cf = ok(SYSV, ir);
+    let Some(lines) = expect("bf16-dot-loop", &cf, &[("vdpbf16ps", "zmmword ptr")]) else { return };
+    let body = loop_body(&lines);
+    assert!(!body.iter().any(is_reg_move), "bf16 dot loop should keep a tied accumulator:\n{}", listing(&lines));
 }

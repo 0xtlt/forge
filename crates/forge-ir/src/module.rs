@@ -329,6 +329,7 @@ fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'
         "pclmulqdq" => &["sse2"],
         "avx" => &["sse4.2"],
         "avx2" => &["avx"],
+        "avxvnni" => &["avx2"],
         "fma" => &["avx"],
         "f16c" => &["avx"],
         "vaes" => &["avx2", "aes"],
@@ -831,6 +832,10 @@ pub struct ModuleDecls {
     /// implications such as `aes -> neon` and `sm4 -> neon`).
     #[serde(skip)]
     pub aarch64: bool,
+    /// The backend sums bytes into 32-bit lanes in one instruction (AArch64
+    /// DotProd). Set from the target by the driver, off otherwise.
+    #[serde(skip)]
+    pub dot_product: bool,
     /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
     /// backend runs handler and cleanup code as separate funclets
     /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
