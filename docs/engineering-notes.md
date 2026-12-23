@@ -1232,7 +1232,15 @@ stored. If rustc crashes after a restore (exit code 101, the signal of a
 crash, or an internal compiler error), Forge drops what it restored for this
 checkout: the reference, or the crate's directory in `incremental` when the
 session came lazily after a hit (below). The next compile of the crate starts
-without it.
+without it. A hit in between brings it back: when the sources are again what
+the store has, the hit records the reference and stages the session as any
+hit does, and the edit after it can crash once more.
+
+What it restored may resist removal (a read-only `.forge-snapshots`). A
+snapshot was extracted to a directory of that call, which is emptied, so a
+build that can go on does, and its success removes `.forge-seeded`: nothing is
+restored from the reference after that. A build that fails says that the next
+one can crash again.
 
 Such a crash is not evidence against the backend or a proc-macro, so it
 writes no LLVM-only marker. With LLVM fallback allowed, LLVM compiles the
@@ -1242,16 +1250,23 @@ suspect, and the marker is written.
 
 LLVM cannot always take over within the wrapper's call. In a release build,
 Forge leaves the native code of the libraries to the link of the executable
-or `cdylib`, and LLVM cannot link those. A proc-macro, build script or host
-library that Forge compiles has no inline fallback either. There, the wrapper
-runs the same rustc command once more, with Forge and an empty incremental
-directory, and a note says so. That second run counts like any compile that
-restored nothing: its outputs and session are kept as usual, an error of the
-crate is shown, and a backend failure writes the marker and has the front-end
-run cargo again with LLVM. The wrapper does not do this when it cannot remove the
-session, or once cargo has the crate's metadata, which its dependents may be
-reading (only a host library can have come that far): the build fails and the
-next one starts without the session.
+or `cdylib`, and LLVM cannot link those. A proc-macro or host library that
+Forge compiles has no inline fallback either. And LLVM may be the one that
+crashed: on a proc-macro with `--no-host-macros`, or on a crate with an LLVM-only
+marker. There, the wrapper runs the same rustc command once more, with the
+same backend and an empty incremental directory, and a note says so. That
+second run counts like any compile that restored nothing: its outputs and
+session are kept as usual, an error of the crate is shown, and a backend
+failure writes the marker and has the front-end run cargo again with LLVM.
+
+Both happen within one cargo run, wherever rustc crashed. Cargo starts the
+dependents of a crate on the metadata that rustc announces before it
+generates code, and a session that crashes rustc later may have given it
+other metadata than the compile that replaces it. So for the one compile
+that restored a session, the wrapper passes the announcement on when rustc has
+succeeded. A crash leaves nothing that cargo or a dependent has seen, except
+warnings, which are not repeated. The price is that the dependents of a
+restored crate wait for its code generation, in that build only.
 
 With `--llvm` or `--no-llvm-fallback` the build fails on the crash. An
 unsupported construct is not a crash: it is remembered at once. Only the

@@ -8374,6 +8374,11 @@ fn run_cargo_traced(
     if strict {
         cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
     }
+    // Not in the configuration ids: it changes no output.
+    cmd.env_remove("__FORGE_LLVM_ASKED");
+    if parsed.llvm {
+        cmd.env("__FORGE_LLVM_ASKED", "1");
+    }
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
@@ -9115,6 +9120,9 @@ fn run_cargo_traced(
         let f: Vec<&str> = line.split('\t').collect();
         let then = match f[0] {
             crate::wrapper::RESTORED_CRASH => "the next build compiles it without that session",
+            crate::wrapper::RESTORED_KEPT => {
+                "that session could not be removed from this target directory, and the next build may crash on it again: check the directory's permissions"
+            }
             crate::wrapper::RESTORED_RETRY => "rustc was run again without that session",
             _ => continue,
         };
