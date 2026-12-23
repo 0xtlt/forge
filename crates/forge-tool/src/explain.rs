@@ -7,6 +7,9 @@
 //! dependency, an environment variable), each as a digest of what was
 //! hashed. Only settings show their value (`-C opt-level`, `--target`, a
 //! feature); paths, linker arguments and environment variables never do.
+//! rustc's own item also carries a digest of its `rustc -vV` output, which
+//! is not a key input: rustc's path is in the key too, and this tells a new
+//! path from a new version.
 //! Without the option, no key is hashed again and no record is written.
 //!
 //! Such a build also compares each unit it compiles with the stored units
@@ -71,7 +74,8 @@ pub(crate) struct Item {
     pub key: String,
     /// What was hashed for it.
     pub digest: String,
-    /// The value, for settings only.
+    /// The value, for settings only. For rustc, a digest of its `rustc -vV`
+    /// output ([`rustc_change`]), empty when not known.
     pub shown: String,
 }
 
@@ -145,6 +149,18 @@ pub(crate) struct Change {
     pub what: Vec<String>,
 }
 
+/// The dimension and name of rustc's item.
+pub(crate) const RUSTC: (&str, &str) = ("toolchain", "rustc");
+
+/// What to say of two rustcs with different identities (`rustc -vV` output,
+/// path, and whether it is a toolchain's own binary or a launcher), given
+/// digests of what `rustc -vV` printed. Equal digests leave the path or the
+/// launcher, but do not prove that the compilers are the same. A record
+/// from before these digests has none.
+fn rustc_change(now: &[&str], stored: &[&str]) -> &'static str {
+    if !now.is_empty() && now == stored { "rustc path or launcher changed (`rustc -vV` output is the same)" } else { "rustc changed" }
+}
+
 /// How `now` differs from `stored`, by dimension, in the order of `now`'s
 /// key. Items with the same key (`-C link-arg`s, `--crate-type`s) count
 /// as one.
@@ -180,6 +196,7 @@ pub(crate) fn diff(now: &KeyRecord, stored: &KeyRecord) -> Vec<Change> {
         match b.iter().find(|(id, _)| id == &(*dim, *key)) {
             None => add(dim, format!("added {}", label(key, shown))),
             Some((_, (old, _))) if old == digests => {}
+            Some((_, (_, old_shown))) if (*dim, *key) == RUSTC => add(dim, rustc_change(shown, old_shown).to_owned()),
             Some((_, (_, old_shown))) if !shown.is_empty() && !old_shown.is_empty() && old_shown != shown => {
                 add(dim, format!("{key}: {} → {}", old_shown.join(","), shown.join(",")));
             }
@@ -505,6 +522,28 @@ mod tests {
                 Change { dim: "codegen flags".into(), what: vec!["removed -C target-cpu=native".into()] },
             ]
         );
+    }
+
+    /// Only two equal digests of `rustc -vV` say that the path or launcher
+    /// changed. Records without one, in either position, still read as before.
+    #[test]
+    fn another_rustc_path_is_told_apart_from_another_rustc_version() {
+        let rustc = |id: &str, version: &str| {
+            let mut items = base();
+            items[0] = item("toolchain", "rustc", id, version);
+            // As read back from the store.
+            KeyRecord::parse(&record(items).to_text()).unwrap()
+        };
+        let changed = |now: &KeyRecord, stored: &KeyRecord| diff(now, stored).into_iter().map(|c| (c.dim, c.what)).collect::<Vec<_>>();
+        let says = |what: &str| vec![("toolchain".to_owned(), vec![what.to_owned()])];
+        let now = rustc("t1", "v1");
+        assert_eq!(changed(&now, &rustc("t2", "v1")), says("rustc path or launcher changed (`rustc -vV` output is the same)"));
+        assert_eq!(changed(&now, &rustc("t2", "v2")), says("rustc changed"));
+        assert_eq!(changed(&now, &rustc("t2", "")), says("rustc changed"));
+        assert_eq!(changed(&rustc("t2", ""), &now), says("rustc changed"));
+        assert_eq!(changed(&rustc("t2", ""), &rustc("t1", "")), says("rustc changed"));
+        // The digest alone is no difference: it is not in the key.
+        assert_eq!(changed(&now, &rustc("t1", "")), vec![]);
     }
 
     #[test]
