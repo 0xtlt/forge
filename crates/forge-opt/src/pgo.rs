@@ -15,7 +15,7 @@ use forge_ir::pgo::{
 use forge_ir::{
     AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall, DataId, DataKind, DataReloc, FuncId,
     Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind, Module, OptSize,
-    Signature, SwitchData, Symbol, Type, Value,
+    PgoTrust, Signature, SwitchData, Symbol, Type, Value,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -1630,15 +1630,21 @@ pub fn has_hot_pgo(f: &Function) -> bool {
 /// among all edges instead.
 ///
 /// The share is rounded up: a count of 0 says that a block never runs, which
-/// only the profile knows.
-fn edge_share(known: &[u64], cfg: &Cfg, c: u64, to: impl Iterator<Item = Block>) -> u64 {
+/// only the profile knows. So known counts that take all of `c` leave 0 only
+/// if they and `c` (of the given `trust`) are exact. Also returns how far the
+/// share can be trusted.
+fn edge_share(f: &Function, known: &[u64], cfg: &Cfg, c: u64, mut trust: PgoTrust, to: impl Iterator<Item = Block>) -> (u64, PgoTrust) {
     let (mut edges, mut open, mut taken) = (0u64, 0u64, 0u64);
     let mut limits: SmallVec<[u64; 8]> = SmallVec::new();
     for s in to {
         edges += 1;
         match known[s.index()] {
             PGO_COUNT_UNKNOWN => open += 1,
-            k if cfg.preds(s).len() == 1 => taken = taken.saturating_add(k),
+            0 => {}
+            k if cfg.preds(s).len() == 1 => {
+                taken = taken.saturating_add(k);
+                trust = trust.max(f.blocks[s.index()].pgo_trust);
+            }
             k => {
                 open += 1;
                 limits.push(k);
@@ -1646,8 +1652,12 @@ fn edge_share(known: &[u64], cfg: &Cfg, c: u64, to: impl Iterator<Item = Block>)
         }
     }
     let Some(mut rest) = c.checked_sub(taken) else {
-        return c.div_ceil(edges);
+        return (c.div_ceil(edges), PgoTrust::Guess);
     };
+    let least = u64::from(c > 0 && trust != PgoTrust::Exact);
+    if open > 1 {
+        trust = PgoTrust::Guess;
+    }
     limits.sort_unstable();
     for k in limits {
         if k >= rest.div_ceil(open) {
@@ -1656,20 +1666,21 @@ fn edge_share(known: &[u64], cfg: &Cfg, c: u64, to: impl Iterator<Item = Block>)
         rest -= k;
         open -= 1;
     }
-    rest.div_ceil(open)
+    (rest.div_ceil(open).max(least), trust)
 }
 
 /// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
 /// or equal to [`PGO_COUNT_UNKNOWN`]) from their CFG neighbors using Kirchhoff's
 /// `min(sum_preds, sum_succs)` bound (a predecessor with several successors counting
-/// for its share, see [`edge_share`]), without overwriting any existing known count
-/// (including genuine profiled `0` counts). The count of a new loop is how often it
-/// is entered, as nothing says how often it repeats: all of that reaches the edges
-/// that stay in the loop, and all of it the edges that leave. No block gets more
-/// than its immediate dominator, which runs before it. Unknown blocks marked cold are
-/// assigned `0` before propagation. Any blocks still unknown afterwards, such as
-/// unreachable or disconnected newly created loops, fall back to the function entry
-/// count clamped to [`PGO_COUNT_MAX`].
+/// for its share, see [`edge_share`]), without overwriting any existing count
+/// (including genuine profiled `0` counts). An existing count that is a
+/// [`PgoTrust::Guess`] stays, but is no more known than those of the new blocks.
+/// The count of a new loop is how often it is entered, as nothing says how often it
+/// repeats: all of that reaches the edges that stay in the loop, and all of it the
+/// edges that leave. No block gets more than its immediate dominator, which runs
+/// before it. Unknown blocks marked cold are assigned `0` before propagation. Any
+/// blocks still unknown afterwards, such as unreachable or disconnected newly created
+/// loops, fall back to the function entry count clamped to [`PGO_COUNT_MAX`].
 pub fn repair_block_counts(f: &mut Function) {
     if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() || f.layout.is_empty() {
         return;
@@ -1697,7 +1708,12 @@ pub fn repair_block_counts(f: &mut Function) {
         }
     }
 
-    let known = f.pgo_block_counts.clone();
+    let mut known = f.pgo_block_counts.clone();
+    for (k, b) in known.iter_mut().zip(&f.blocks) {
+        if *k != 0 && b.pgo_trust == PgoTrust::Guess {
+            *k = PGO_COUNT_UNKNOWN;
+        }
+    }
 
     // Iterate to fill chains of newly synthesized blocks from known predecessors & successors:
     // 1. Strict pass: resolve blocks whose predecessors are ALL known so a cold predecessor
@@ -1742,7 +1758,7 @@ pub fn repair_block_counts(f: &mut Function) {
     }
     // The share of the edges of a block that leave its new loop (or that are
     // not in one), and of those that stay in it. It is the same for all of them.
-    let mut shares = vec![[PGO_COUNT_UNKNOWN; 2]; nb];
+    let mut shares = vec![[(PGO_COUNT_UNKNOWN, PgoTrust::Exact); 2]; nb];
     let max_iters = f.layout.len().clamp(8, 64);
     let mut propagate = |f: &mut Function, allow_partial_nonzero: bool, allow_partial_any: bool| {
         for _ in 0..max_iters {
@@ -1755,7 +1771,7 @@ pub fn repair_block_counts(f: &mut Function) {
                 }
                 let preds = cfg.preds(b);
                 let succs = cfg.succs(b);
-                let mut pred_sum = 0u64;
+                let (mut pred_sum, mut trust) = (0u64, PgoTrust::Exact);
                 let mut pred_any = false;
                 let mut pred_all = !preds.is_empty();
                 for &p in preds {
@@ -1764,14 +1780,15 @@ pub fn repair_block_counts(f: &mut Function) {
                         let l = new_loop(p);
                         let stays = |s: Block| l.is_some_and(|l| in_loop(l, s));
                         let share = &mut shares[p.index()][usize::from(stays(b))];
-                        if *share == PGO_COUNT_UNKNOWN {
+                        if share.0 == PGO_COUNT_UNKNOWN {
                             let to = cfg.succs(p).iter().copied().filter(|&s| stays(s) == stays(b));
                             // `c` leaves the iterations of a new loop out: known
                             // counts that take all of it are no proof of a 0.
-                            let least = u64::from(l.is_some() && c > 0);
-                            *share = edge_share(&known, &cfg, c, to).max(least);
+                            let of_c = if l.is_some() { PgoTrust::Guess } else { f.blocks[p.index()].pgo_trust };
+                            *share = edge_share(f, &known, &cfg, c, of_c, to);
                         }
-                        pred_sum = pred_sum.saturating_add(*share).min(PGO_COUNT_MAX);
+                        pred_sum = pred_sum.saturating_add(share.0).min(PGO_COUNT_MAX);
+                        trust = trust.max(share.1);
                         pred_any = true;
                     } else {
                         pred_all = false;
@@ -1812,6 +1829,7 @@ pub fn repair_block_counts(f: &mut Function) {
                         v = v.min(f.pgo_block_counts[d.index()].max(1));
                     }
                     f.pgo_block_counts[bi] = v.min(PGO_COUNT_MAX);
+                    f.blocks[bi].pgo_trust = if pred_all && v == pred_sum { trust } else { PgoTrust::Guess };
                     progress = true;
                 } else {
                     remaining = true;
@@ -1827,9 +1845,10 @@ pub fn repair_block_counts(f: &mut Function) {
     propagate(f, true, true);
     // Any still-unknown block (e.g., unreachable or disconnected newly-created loop) falls back cleanly.
     let fallback = f.pgo_entry_count.unwrap_or(0).min(PGO_COUNT_MAX);
-    for c in &mut f.pgo_block_counts {
+    for (c, b) in f.pgo_block_counts.iter_mut().zip(&mut f.blocks) {
         if *c == PGO_COUNT_UNKNOWN {
             *c = fallback;
+            b.pgo_trust = PgoTrust::Guess;
         }
     }
 }
@@ -2884,6 +2903,180 @@ block3:
                 }
             }
             assert!(vector_blocks > 0, "the loop is not vectorized");
+        }
+    }
+
+    /// `@caller`, which ran `entry` times, with `@callee` inlined. `profile`
+    /// is what the profile has on the blocks of `@callee` (first its entry).
+    fn inlined(callee: &str, entry: u64, profile: Option<&[u64]>) -> Function {
+        let ir = format!(
+            "func @callee(i8) -> i64 local {{\nblock0(c: i8):\n{callee}}}\nfunc @caller(i8) -> i64 export {{\nblock0(c: i8):\n  r = call @callee(c)\n  return r\n}}\n"
+        );
+        let m = parse_module(&ir).unwrap();
+        verify_module(&m).unwrap();
+        let body = |name: &str| m.body(m.decls.func_by_name(name).unwrap()).unwrap().clone();
+        let (mut callee, mut f) = (body("callee"), body("caller"));
+        if let Some(counts) = profile {
+            callee.pgo_entry_count = Some(counts[0]);
+            callee.pgo_block_counts = vec![0; callee.blocks.len()];
+            for (b, &count) in callee.layout.iter().zip(counts) {
+                callee.pgo_block_counts[b.index()] = count;
+            }
+        }
+        f.pgo_entry_count = Some(entry);
+        f.pgo_block_counts = vec![entry];
+        let b = f.layout[0];
+        let call = f.block_insts(b)[0];
+        let (blocks, cont) = crate::inline::inline_call(&mut f, b, 0, call, &callee);
+        f.layout = std::iter::once(b).chain(blocks).chain([cont]).collect();
+        f
+    }
+
+    /// Puts a new loop behind a new guard on the edge between the blocks at
+    /// two places of the layout, as the vectorizer does. Returns both.
+    fn guard_edge(f: &mut Function, from: usize, to: usize) -> [Block; 2] {
+        let (from, to) = (f.layout[from], f.layout[to]);
+        let cond = f.block_params(f.layout[0])[0];
+        let (guard, body) = (f.append_block(), f.append_block());
+        for b in [guard, body] {
+            let (then_dest, else_dest) = (f.block_call(body, &[]), f.block_call(to, &[]));
+            let t = f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
+            f.append_inst(b, t);
+        }
+        let t = f.terminator(from).unwrap();
+        f.for_each_dest_mut(t, |bc| {
+            if bc.block == to {
+                bc.block = guard;
+            }
+        });
+        [guard, body]
+    }
+
+    #[test]
+    fn repair_block_counts_guesses_of_the_inliner_prove_no_zero() {
+        // The caller is in the profile, the callee is not (new or edited since
+        // the training run): each of its blocks gets the count of the call.
+        // They do not add up, so what they leave of a count says nothing. A
+        // loop, then a branch; layout: caller, block0 to block5, the rest.
+        let callee = "  jump block1\nblock1:\n  brif c, block2, block3\nblock2:\n  jump block1\nblock3:\n  brif c, block4, block5\nblock4:\n  jump block5\nblock5:\n  v = iconst.i64 1\n  return v\n";
+        for entry in [1u64, 2, 3, 1000, 1_000_000] {
+            let mut f = inlined(callee, entry, None);
+            let [after_loop, body] = guard_edge(&mut f, 2, 4);
+            repair_block_counts(&mut f);
+            let count = |f: &Function, b: Block| f.pgo_block_counts[b.index()];
+            // All that enters the loop leaves it.
+            assert_eq!([count(&f, after_loop), count(&f, body)], [entry, entry.div_ceil(2)]);
+            // What a repair filled in is no more known to the next one.
+            let [arm, body] = guard_edge(&mut f, 4, 6);
+            repair_block_counts(&mut f);
+            assert_eq!([count(&f, arm), count(&f, body)], [entry.div_ceil(2), entry.div_ceil(4)]);
+            assert!(f.pgo_block_counts.iter().all(|&c| c > 0 && c <= entry), "{:?}", f.pgo_block_counts);
+        }
+        // One estimate of a branch entered once takes nothing from the other.
+        let mut m = parse_module("func @f(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, block2\nblock1:\n  jump block3\nblock2:\n  jump block3\nblock3:\n  v = iconst.i64 1\n  return v\n}\n").unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        (f.pgo_entry_count, f.pgo_block_counts) = (Some(1), vec![1, PGO_COUNT_UNKNOWN, PGO_COUNT_UNKNOWN, 1]);
+        repair_block_counts(f);
+        guard_edge(f, 0, 2);
+        repair_block_counts(f);
+        assert_eq!(f.pgo_block_counts, [1; 6]);
+    }
+
+    #[test]
+    fn repair_block_counts_scaled_counts_prove_a_zero_only_if_exact() {
+        // Two ways that join; the new blocks are on the second.
+        let callee = "  brif c, block1, block2\nblock1:\n  jump block3\nblock2:\n  jump block3\nblock3:\n  v = iconst.i64 1\n  return v\n";
+        let new_blocks = |entry: u64, profile: [u64; 4]| {
+            let mut f = inlined(callee, entry, Some(&profile));
+            let new = guard_edge(&mut f, 1, 3);
+            repair_block_counts(&mut f);
+            new.map(|b| f.pgo_block_counts[b.index()])
+        };
+        // The profile of the callee has every run on the first way: no other
+        // block of the second one can have run, at this call or at any.
+        assert_eq!(new_blocks(1000, [1000, 1000, 0, 1000]), [0, 0]);
+        assert_eq!(new_blocks(500, [1000, 1000, 0, 1000]), [0, 0]);
+        // It has some on the second way, but this call has a small part of
+        // them, and both sides round to the same count: not 0, and not much.
+        assert_eq!(new_blocks(1, [1000, 999, 1, 1000]), [1, 1]);
+        assert_eq!(new_blocks(100, [1000, 700, 300, 1000]), [30, 15]);
+        assert_eq!(new_blocks(700, [999, 998, 1, 999]), [1, 1]);
+    }
+
+    /// The blocks of `m` that are cold or have a count of 0 although a call
+    /// of `@f(p, n, k)`, with `n` words at `p`, runs them. (The interpreter
+    /// stops at a trap put in the place of each.)
+    fn cold_blocks_that_run(m: &Module, n: u64, k: i8) -> Vec<String> {
+        let call = |m: &Module| {
+            let mut i = forge_interp::Interpreter::new(m);
+            let p = i.mem.malloc(4 * n).unwrap();
+            for w in 0..n {
+                i.mem.write_uint(p + 4 * w, 4, u128::from(w * 7)).unwrap();
+            }
+            i.call("f", &[forge_interp::Val::ptr(p), forge_interp::Val::u64(n), forge_interp::Val::i8(k)])
+        };
+        call(m).unwrap();
+        let mut ran = Vec::new();
+        for (id, f) in m.defined_funcs() {
+            let name = &m.decls.func(id).name;
+            for &b in &f.layout {
+                let zero = f.pgo_block_counts.get(b.index()) == Some(&0);
+                if !zero && !f.blocks[b.index()].cold && !name.contains(".cold.") {
+                    continue;
+                }
+                let mut stop = m.clone();
+                let g = stop.bodies[id.index()].as_mut().unwrap();
+                let trap = g.make_inst(InstData::Trap { code: forge_ir::TrapCode(77) }, &[]);
+                g.blocks[b.index()].insts = vec![trap];
+                if matches!(call(&stop), Err(forge_interp::Trap::User(77))) {
+                    let vector = f.block_insts(b).iter().any(|&i| f.inst_results(i).any(|v| f.value_type(v).is_vector()));
+                    ran.push(format!("{b} of {name}{}", if vector { " (vector code)" } else { "" }));
+                }
+            }
+        }
+        ran
+    }
+
+    #[test]
+    fn loops_inlined_without_a_profile_stay_warm() {
+        // From the inliner to the end of the pipeline: the profile has the
+        // caller, but not the callee. `@chain` has three loops in a row,
+        // `@arms` one on each side of a branch, the last of a fixed length.
+        let each = |n: &str, h: usize, next: &str, op: &str| {
+            let (b, x) = (h + 1, h + 2);
+            format!(
+                "block{h}(i{h}: i64):\n  c{h} = icmp ult i{h}, {n}\n  brif c{h}, block{b}, block{x}\nblock{b}:\n  two{h} = iconst.i64 2\n  o{h} = ishl i{h}, two{h}\n  a{h} = iadd p, o{h}\n  x{h} = load.i32 a{h}\n  k{h} = iconst.i32 {b}\n  y{h} = {op} x{h}, k{h}\n  store y{h}, a{h}\n  one{h} = iconst.i64 1\n  j{h} = iadd i{h}, one{h}\n  jump block{h}(j{h})\nblock{x}:\n{next}"
+            )
+        };
+        let chain = format!(
+            "  z = iconst.i64 0\n  jump block1(z)\n{}{}{}",
+            each("n", 1, "  jump block4(z)\n", "imul"),
+            each("n", 4, "  jump block7(z)\n", "bxor"),
+            each("n", 7, "  return\n", "iadd")
+        );
+        let arms = format!(
+            "  z = iconst.i64 0\n  m = iconst.i64 64\n  brif k, block1(z), block4(z)\n{}{}block7:\n  return\n",
+            each("n", 1, "  jump block7\n", "imul"),
+            each("m", 4, "  jump block7\n", "iadd")
+        );
+        for (name, callee) in [("chain", &chain), ("arms", &arms)] {
+            let ir = format!(
+                "func @callee(i64, i64, i8) local {{\nblock0(p: i64, n: i64, k: i8):\n{callee}}}\nfunc @f(i64, i64, i8) export {{\nblock0(p: i64, n: i64, k: i8):\n  call @callee(p, n, k)\n  return\n}}\n"
+            );
+            for entry in [1u64, 3, 1000] {
+                let mut m = parse_module(&ir).unwrap();
+                verify_module(&m).unwrap();
+                let f = m.decls.func_by_name("f").unwrap();
+                let f = m.bodies[f.index()].as_mut().unwrap();
+                (f.pgo_entry_count, f.pgo_block_counts) = (Some(entry), vec![entry]);
+                crate::optimize_module_hooked_for_target(&mut m, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default);
+                verify_module(&m).unwrap();
+                let vector = m.defined_funcs().any(|(_, f)| f.values.iter().any(|v| v.ty.is_vector()));
+                assert!(vector, "no loop of {name} is vectorized");
+                for k in [0, 1] {
+                    assert_eq!(cold_blocks_that_run(&m, 100, k), [""; 0], "{name}, entered {entry} times, k = {k}");
+                }
+            }
         }
     }
 

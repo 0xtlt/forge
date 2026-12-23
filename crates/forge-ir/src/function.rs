@@ -40,6 +40,24 @@ pub struct BlockData {
     /// may run often, but its path can afford the branches there and back.
     #[serde(skip)]
     pub aside: bool,
+    /// How far the count of the block in [`Function::pgo_block_counts`] can
+    /// be trusted.
+    #[serde(skip)]
+    pub pgo_trust: PgoTrust,
+}
+
+/// Where a PGO block count comes from, from the best to the worst.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum PgoTrust {
+    /// The profile counted it, or it follows from such counts.
+    #[default]
+    Exact,
+    /// Scaled to one call site of an inlined callee, and rounded.
+    Rounded,
+    /// Nothing counted it (a callee without a profile, a branch or a loop an
+    /// optimization made): it need not add up with the counts around it, and
+    /// leaves out how often a loop repeats.
+    Guess,
 }
 
 // Grow from the values actually read. SmallVec's default deserializer
