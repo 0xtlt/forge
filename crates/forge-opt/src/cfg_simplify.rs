@@ -580,6 +580,7 @@ impl ArmFacts {
         }
         counts[a.index()] = sum;
         counts[b.index()] = 0;
+        f.blocks[a.index()].pgo_trust = f.blocks[a.index()].pgo_trust.max(f.blocks[b.index()].pgo_trust);
     }
 }
 
@@ -1265,6 +1266,7 @@ fn subtract_duplicated_exit_count(f: &mut Function, source: Block, dest: Block) 
     } else {
         to.checked_sub(from).unwrap_or(PGO_COUNT_UNKNOWN)
     };
+    f.blocks[dest.index()].pgo_trust = f.blocks[dest.index()].pgo_trust.max(f.blocks[source.index()].pgo_trust);
 }
 
 fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
@@ -2806,6 +2808,15 @@ block5:
         let (text, counts) = upcast_with_counts(|s| s.replace("block9: cold", "block6:\n  jump block2\nblock9: cold"), &[]);
         assert!(text.contains("block2"), "{text}");
         assert_eq!(counts, [100, 40, 20, 0, 40], "{text}");
+        // A sum with a guess is a guess.
+        let mut m = parse_module(&UPCAST_MATCH.replace("DEFAULT", "block4")).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        (f.pgo_entry_count, f.pgo_block_counts) = (Some(100), vec![100; f.blocks.len()]);
+        let (to, from) = (f.layout[1].index(), f.layout[2].index());
+        f.blocks[from].pgo_trust = PgoTrust::Guess;
+        while fold_branches_inner(f, None, false) {}
+        assert_eq!((f.pgo_block_counts[from], f.blocks[to].pgo_trust), (0, PgoTrust::Guess));
     }
 
     #[test]
@@ -2846,12 +2857,15 @@ block3:
                     for (&b, c) in blocks.iter().zip(initial) {
                         f.pgo_block_counts[b.index()] = c;
                     }
+                    f.blocks[blocks[2].index()].pgo_trust = PgoTrust::Guess;
                 }
                 let mut alias_bloom = 0;
                 assert!(thread_and_merge(f, &mut alias_bloom));
                 assert!(matches!(f.inst(f.terminator(blocks[2]).unwrap()), InstData::Return { .. } | InstData::Trap { .. }));
                 assert!(matches!(f.inst(f.terminator(blocks[3]).unwrap()), InstData::Return { .. } | InstData::Trap { .. }));
                 assert_eq!(f.pgo_block_counts.get(blocks[4].index()).copied(), expected);
+                // What a guess leaves is a guess.
+                assert_eq!(f.blocks[blocks[4].index()].pgo_trust == PgoTrust::Guess, expected.is_some());
                 verify_module(&m).unwrap();
             }
         }

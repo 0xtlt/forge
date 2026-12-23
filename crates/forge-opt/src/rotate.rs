@@ -197,6 +197,7 @@ fn fuse_final_update_guard(f: &mut Function) -> bool {
         if !f.pgo_block_counts.is_empty() {
             f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
             f.pgo_block_counts[latch.index()] = f.pgo_block_counts[update.index()];
+            f.blocks[latch.index()].pgo_trust = f.blocks[update.index()].pgo_trust;
         }
         return true;
     }
@@ -1287,8 +1288,10 @@ block4(out: i32):
             let mut expected = f.pgo_block_counts.clone();
             expected[latch.index()] = update_count;
             assert_eq!(f.pgo_block_counts[update.index()], update_count);
+            f.blocks[update.index()].pgo_trust = PgoTrust::Rounded;
             assert!(fuse_final_update_guard(f));
             assert_eq!(f.pgo_block_counts, expected);
+            assert_eq!(f.blocks[latch.index()].pgo_trust, PgoTrust::Rounded);
             verify_module(&profiled).unwrap();
         }
         let mut partial_profile = orig.clone();

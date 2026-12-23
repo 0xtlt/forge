@@ -18,7 +18,7 @@ use crate::{
     BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, DebugLevel,
     DebugTypeKind, DebugVar, FloatCC,
     FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
-    ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
+    ModuleDecls, OverflowOp, PgoTrust, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
 
@@ -1889,7 +1889,7 @@ pub(crate) fn read_function(
             binsts.push(Inst(id));
             prev = id.wrapping_add(1);
         }
-        blocks.push(BlockData { params, insts: binsts, cold: flags & 1 != 0, aside: flags & 2 != 0 });
+        blocks.push(BlockData { params, insts: binsts, cold: flags & 1 != 0, aside: flags & 2 != 0, pgo_trust: PgoTrust::Exact });
     }
 
     let (n_layout, mut layout) = r.vec(1)?;

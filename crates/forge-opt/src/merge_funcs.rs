@@ -439,6 +439,7 @@ fn merge_pgo_counts(
                     .copied()
                     .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
                 rep.pgo_block_counts[rb] = add_pgo_block_count(a, b);
+                rep.blocks[rb].pgo_trust = rep.blocks[rb].pgo_trust.max(dup.blocks[db].pgo_trust);
             }
         }
         (true, false) => {
@@ -454,6 +455,7 @@ fn merge_pgo_counts(
                         .get(db)
                         .copied()
                         .unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                    rep.blocks[rb].pgo_trust = dup.blocks[db].pgo_trust;
                 }
                 rep.pgo_block_counts = mapped;
             }
@@ -5719,6 +5721,8 @@ block0(x: i64):
                 let fb = m.bodies[b.index()].as_mut().unwrap();
                 fb.pgo_entry_count = Some(300);
                 fb.pgo_block_counts = vec![300, 50, 250];
+                fb.blocks[2].pgo_trust = PgoTrust::Guess;
+                m.bodies[a.index()].as_mut().unwrap().blocks[1].pgo_trust = PgoTrust::Rounded;
             }
             let before = [0, 5, 9].map(|x| eval(&m, x));
             if pre_late {
@@ -5732,6 +5736,8 @@ block0(x: i64):
             let rep = m.body(surviving[0]).unwrap();
             assert_eq!(rep.pgo_entry_count, Some(1000), "pre_late={pre_late}");
             assert_eq!(rep.pgo_block_counts, vec![1000, 650, 350], "pre_late={pre_late}");
+            let trust: Vec<_> = rep.blocks.iter().map(|b| b.pgo_trust).collect();
+            assert_eq!(trust, [PgoTrust::Exact, PgoTrust::Rounded, PgoTrust::Guess], "pre_late={pre_late}");
             assert_eq!([0, 5, 9].map(|x| eval(&m, x)), before);
         }
 
@@ -5826,6 +5832,7 @@ block0(x: i64):
             crate::compact::compact(fb);
             fb.pgo_entry_count = Some(400);
             fb.pgo_block_counts = vec![400, 120, 280];
+            fb.blocks[1].pgo_trust = PgoTrust::Guess;
             merge_direct_duplicates_pre_late(&mut m);
             forge_ir::verify::verify_module(&m).unwrap();
             let rep_id = [a, b].into_iter().find(|&id| m.body(id).is_some()).unwrap();
@@ -5835,6 +5842,9 @@ block0(x: i64):
                 assert_eq!(rep.pgo_block_counts, vec![400, 120, 280]);
             } else {
                 assert_eq!(rep.pgo_block_counts, vec![400, 280, 120]);
+            }
+            for (b, &count) in rep.blocks.iter().zip(&rep.pgo_block_counts) {
+                assert_eq!(b.pgo_trust == PgoTrust::Guess, count == 120);
             }
         }
     }
