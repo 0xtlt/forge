@@ -467,7 +467,9 @@ forge worktree seed               # or: forge worktree seed ../other-checkout
 forge build
 ```
 
-Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies are taken. Workspace crates and path dependencies are always rebuilt. `--force` replaces an existing target directory. Unix only.
+Run in a git worktree that has no target directory yet. It clones the dependencies that another checkout has already built (default: the main worktree), so the first build in the new worktree skips their build scripts. Files are copy-on-write clones on APFS and on Linux filesystems with reflinks, and copies elsewhere. Only registry and git dependencies bring Cargo fingerprints. Cargo checks workspace crates and path dependencies in the new checkout. `--force` replaces an existing target directory. Unix only.
+
+If the source build stored portable incremental sessions, seeding also works for a workspace with no external dependencies. The seed contains small references to the shared store. An unchanged crate can hit the store and defer loading its session until the first edit. A crate edited before the first build can start from a compatible snapshot in a private incremental directory. Set `FORGE_VERBOSE=1` on the build to see `incr-pack` restores. Missing or incompatible snapshots leave the build cold.
 
 ## `forge du`
 

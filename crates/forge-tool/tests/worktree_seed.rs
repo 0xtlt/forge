@@ -313,3 +313,6 @@ fn worktree_seed_first_forge_build_hits_store_and_restores_incremental() {
         .any(|e| e.file_name().to_string_lossy().starts_with("member"));
     assert!(!ptr_still_there, "pending pointer for `member` must be consumed after first edit");
 }
+
+#[path = "worktree_seed/snapshots.rs"]
+mod snapshots;

@@ -730,8 +730,9 @@ Only what Cargo can judge from another directory is taken:
 * Units that do not contain the other checkout's path (`env!("OUT_DIR")` in
   a library, a CMake build directory). The others come from the store or are
   built again. Cargo's record of a build script's `OUT_DIR` is updated.
-* Not `incremental`, final binaries or documentation. rustc does not reuse
-  incremental state from another working directory.
+* Live `incremental` directories, final binaries and documentation stay in
+  the source checkout. Portable session references can seed a profile even
+  when it has no registry or git dependencies.
 
 A target directory that is not empty is left alone without `--force`, and a
 `target` that is a symbolic link always is. The command refuses to run while
@@ -1201,6 +1202,24 @@ unchanged, while retaining read compatibility with legacy `forge-incr\t1`
 records). Packs larger than `(incr_max_size / 4).clamp(16 MiB, 128 MiB)` or
 sessions over 256 MiB raw / 4096 files are skipped without affecting normal
 unit storage.
+
+On Unix a portable store put or hit records a small reference under
+`<profile>/.forge-snapshots/<key>`. It binds the lookup key and source
+revision (K2) to a digest of the session record, including the pack digest.
+Seeding checks these references against the destination store and stages
+them with the profile. It never reads a live rustc session. Warm edits stay
+local, so the snapshot may precede the source checkout's latest edits.
+
+A seeded first build tries the normal output lookup first. On a miss it
+can use a snapshot under the same complete unit key (compiler, backend,
+target, profile settings, features, flags, paths and dependencies). Forge
+checks the recorded manifest against K2, requires matching environment
+inputs and existing source files inside the workspace outside the target,
+and rechecks build script watches. Only then does it verify and extract the
+pack into this invocation's fresh private directory. Each writer runs
+rustc on its own sources and publishes its own results in the usual way.
+Eviction, corruption, an incompatible key or disabled pack caching leaves
+the compile cold. References do not pin store entries.
 
 On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
 from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes

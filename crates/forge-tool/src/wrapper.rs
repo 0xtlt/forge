@@ -110,6 +110,9 @@
 //! proc-macro of Forge's may have caused: that one takes the two builds
 //! above.
 
+#[cfg(unix)]
+pub(crate) mod snapshot;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -8907,6 +8910,10 @@ impl Unit<'_> {
             && let Some(k2) = manifest.file_name().and_then(|s| s.to_str())
         {
             stage_pending_incremental(self.store, incr_dir, &self.inv.output_stem(), key, k2);
+            #[cfg(unix)]
+            if self.complete {
+                snapshot::record(self.store, incr_dir, key, k2);
+            }
         }
         self.store.touch(manifest);
         self.store.log_stat("hit", total_size, m.compile_ms, method);
@@ -9088,6 +9095,23 @@ impl Unit<'_> {
         } else {
             None
         };
+        #[cfg(unix)]
+        if why_not.is_none()
+            && self.incr.store_session
+            && let Some(fresh) = &fresh_incr
+        {
+            let restoring = Instant::now();
+            if snapshot::restore(self, fresh) {
+                session_log(
+                    self.ctx,
+                    PACK_EVENT,
+                    self.inv,
+                    0,
+                    restoring.elapsed().as_millis() as u64,
+                    PACK_RESTORED,
+                );
+            }
+        }
         let mut compile_extra_buf;
         let compile_extra: &[String] = if let Some(fresh) = &fresh_incr {
             compile_extra_buf = Vec::with_capacity(extra.len() + 2);
@@ -9514,7 +9538,12 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
+        mut outputs: Vec<(
+            PathBuf,
+            Output,
+            Option<store::HashedBytes>,
+            Option<fs::Metadata>,
+        )>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -9730,6 +9759,10 @@ impl Unit<'_> {
         self.record_key(&key, &k2, &m);
         drop(_lock);
         if wrote_incr_pack {
+            #[cfg(unix)]
+            if shared && self.complete && let Some(incr_dir) = self.incr.cargo_dir {
+                snapshot::record(self.store, incr_dir, &key, &k2);
+            }
             self.store.maybe_gc_incremental(self.incr.max_bytes);
         }
         self.upload_s3(&key, &k2, &m);
