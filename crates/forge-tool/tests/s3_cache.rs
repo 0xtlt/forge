@@ -1153,8 +1153,8 @@ mod e2e_builds {
         let [stable, numeric, modified] = &roots[..] else { unreachable!() };
         fs::write(installation::libstd(modified).with_file_name("libextra-0.rlib"), "").unwrap();
         let builds = std::cell::Cell::new(0);
-        // A build on a new machine: did it take the crate from S3, and what
-        // did it ask for?
+        // A build on a new machine: did it take the crate from S3, and which
+        // units did it ask for, in order?
         let build = |root: &Path, env: &[(&str, &str)]| {
             builds.set(builds.get() + 1);
             let dir = tmp.path().join(format!("machine-{}", builds.get()));
@@ -1170,23 +1170,45 @@ mod e2e_builds {
             let out = run_build(&home, &dir.join("store"), &dir.join("project"), &dir.join("target"), &cargo, &rustc, &env);
             let text = combined(&out);
             assert!(out.status.success(), "{text}");
-            let unit_gets = server.requests().iter().filter(|r| r.method == "GET" && r.path.contains("/v2/units/")).count();
-            (text.contains("remote S3: 1 hit"), unit_gets)
+            let gets = server.requests().into_iter().filter(|r| r.method == "GET" && r.path.contains("/v2/units/"));
+            let asked: Vec<String> = gets.map(|r| r.path.strip_prefix(&format!("/{TEST_BUCKET}/")).unwrap().to_owned()).collect();
+            (text.contains("remote S3: 1 hit"), asked)
         };
+        // Where the one unit in S3 is among `keys`. A unit has two keys, the
+        // second for one whose compilation printed something: Cargo 1.100
+        // makes rustc report unused dependencies, even none, and 1.99 does not.
+        let stored = |keys: &[String]| {
+            let units: Vec<String> = server.object_keys().into_iter().filter(|key| key.contains("/v2/units/")).collect();
+            assert_eq!(units.len(), 1, "{units:?}");
+            keys.iter().position(|key| *key == units[0]).unwrap_or_else(|| panic!("{units:?} is not one of {keys:?}"))
+        };
+        let distinct = |keys: &[String]| keys.iter().collect::<std::collections::HashSet<_>>().len();
         let read_only = [("FORGE_STORE_S3_READ_ONLY", "true")];
 
-        // Nothing there: two keys as before, and the two of earlier versions.
-        assert_eq!(build(stable, &[]), (false, 4));
-        assert_eq!(build(numeric, &read_only), (true, 2));
-        assert_eq!(build(modified, &read_only), (false, 4));
+        // Nothing there: the two keys of the contents, and the two with the
+        // path, of earlier versions.
+        let (hit, of_stable) = build(stable, &[]);
+        assert_eq!((hit, of_stable.len(), distinct(&of_stable)), (false, 4, 4), "{of_stable:?}");
+        let (contents, path) = of_stable.split_at(2);
+        // The other name asks for the same keys, up to the one that has it.
+        let at = stored(contents);
+        assert_eq!(build(numeric, &read_only), (true, contents[..=at].to_vec()));
+        // Other contents have no key in common with them.
+        let (hit, of_modified) = build(modified, &read_only);
+        assert_eq!((hit, of_modified.len()), (false, 4), "{of_modified:?}");
+        assert_eq!(distinct(&[&of_stable[..], &of_modified].concat()), 8, "{of_stable:?} {of_modified:?}");
 
         // With something else loaded into rustc, the path is in the key, as
         // in earlier versions.
         server.clear_objects();
         let preload = if cfg!(target_os = "macos") { ("DYLD_INSERT_LIBRARIES", "/usr/lib/libSystem.B.dylib") } else { ("LD_PRELOAD", "libc.so.6") };
-        assert_eq!(build(stable, &[preload]), (false, 2));
-        assert_eq!(build(stable, &read_only), (true, 4));
-        assert_eq!(build(numeric, &read_only), (false, 4));
+        assert_eq!(build(stable, &[preload]), (false, path.to_vec()));
+        let at = stored(path);
+        assert_eq!(build(stable, &read_only), (true, of_stable[..=2 + at].to_vec()));
+        // The other name asks for its own path, not for that one.
+        let (hit, of_numeric) = build(numeric, &read_only);
+        assert_eq!((hit, of_numeric.len(), &of_numeric[..2]), (false, 4, contents), "{of_numeric:?}");
+        assert_eq!(distinct(&[&of_stable[..], &of_numeric[2..]].concat()), 6, "{of_stable:?} {of_numeric:?}");
     }
 
     /// A build on a machine of its own (`dir`): no local store, only S3.

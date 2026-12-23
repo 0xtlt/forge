@@ -1099,14 +1099,17 @@ The path stays in the key, and nothing is shared, when:
   compiler of another installation;
 * its name is not spelled as on disk (`+STABLE` on macOS): rustc writes the
   name on disk in what it links, and a search for the other would miss it;
-* the source of the standard library is installed (`rust-src`): rustc writes
-  its path in most outputs;
-* one has a component for the host that the other does not (`rustc-dev`),
-  since rustc could load it. `llvm-tools`, which `forge setup` installs, only
-  counts for links: rustc puts its directory first in the linker's `PATH`, and
-  the `rust-objcopy` that strips on macOS does not start without its libLLVM
-  in Rust 1.99.1 and 1.100.1, so the same program is stripped with it and not
-  without. For a library, rustc runs nothing from that directory;
+* the source of the standard library (`rust-src`) or of the compiler
+  (`rustc-src`, which the `rustc-dev` component installs) is there, even in
+  both: rustc writes its path in outputs;
+* one has a file for the host that the other does not, since rustc could load
+  it. `llvm-tools`, which `forge setup` installs, only counts for links: rustc
+  puts its directory first in the linker's `PATH`, and the `rust-objcopy` that
+  strips on macOS does not start without its libLLVM in Rust 1.99.1 and
+  1.100.1, so the same program is stripped with it and not without. For a
+  library, rustc runs nothing from that directory. A proc-macro is a link:
+  with `llvm-tools` on one side its key differs, and so do those of the crates
+  that use it, even if its bytes are the same;
 * the unit is for another target, clippy's, or of `-Zbuild-std`, or it is
   compiled with `--sysroot`, a wrapper, or a loader variable that brings other
   libraries into rustc (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, ...).
@@ -1122,11 +1125,11 @@ The key of a crate that uses a proc-macro holds the key and the digest of the
 proc-macro's file. In one local store, an identical installation takes the
 proc-macro itself, so what uses it follows. The remote cache has no linked
 files: each machine links the proc-macro, and what uses it is shared if the
-bytes are the same. Without debug information (release builds by default) they
-were, on macOS, in the tests with Rust 1.99.1, 1.100.1 and a nightly: Forge
-links such a proc-macro without debug notes. With it, they name the
-installation and never are. The first machine with a given name then compiles
-those crates again, and uploads them for the next one with that name.
+key and the bytes are the same. Without debug information (release builds by
+default) the bytes were, on macOS, in the tests with Rust 1.99.1, 1.100.1 and
+a nightly: Forge links such a proc-macro without debug notes. With it, they
+name the installation and never are. The first machine with a given name then
+compiles those crates again, and uploads them for the next one with that name.
 
 After a miss, a unit is also looked up under the key with the path, where
 earlier versions stored it. It keeps that key, and so do the units compiled
