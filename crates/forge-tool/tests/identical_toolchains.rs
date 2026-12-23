@@ -43,6 +43,10 @@ impl Sandbox {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
+        // The temporary directory of macOS is behind a link (`/var`): see
+        // `a_program_that_names_the_target_directory_is_not_stored`.
+        #[cfg(unix)]
+        let dir = dir.canonicalize().unwrap();
         Sandbox(dir)
     }
 
@@ -289,6 +293,36 @@ fn a_program_that_names_its_installation_stays_with_it() {
     fs::write(src.join("lib.rs"), "").unwrap();
     assert_eq!(s.build(numeric, "store", &[]), (0, 4));
     own(s.build(numeric, "store", &[]));
+}
+
+/// `/var` and `/tmp` are links on macOS. Given a target directory spelled
+/// that way, rustc names the objects of the program as spelled, and those of
+/// its libraries by the real path. ld removes one prefix from the debug map:
+/// the program still names the directory, and is not stored. By its real
+/// path it does not, and is.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_program_that_names_the_target_directory_is_not_stored() {
+    let s = Sandbox::new("target-link");
+    let Some(roots) = install(&s.0, &["stable-test"], false) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    fs::write(s.0.join("project/both/src/main.rs"), "fn main() { println!(\"{}\", both::run()); }\n").unwrap();
+    let real = s.0.join("target");
+    let real = real.to_str().unwrap();
+    let Some(spelled) = real.strip_prefix("/private").filter(|dir| Path::new(dir).parent().unwrap().exists()) else {
+        eprintln!("skipped: the temporary directory is not behind a link");
+        return;
+    };
+    for (target, store, again) in [(spelled, "spelled-store", (3, 1)), (real, "real-store", (4, 0))] {
+        let build = || s.build(&roots[0], store, &[("CARGO_TARGET_DIR", target)]);
+        assert_eq!(build(), (0, 4));
+        let named = contains(&fs::read(s.0.join("target/debug/both")).unwrap(), real);
+        assert_eq!(named, target == spelled, "{target}");
+        assert_eq!(s.says(&["miss both ", "output embeds the target directory"]), named, "{target}");
+        assert_eq!(build(), again, "{target}");
+    }
 }
 
 /// `STABLE` opens the directory `stable` where case does not matter, and
