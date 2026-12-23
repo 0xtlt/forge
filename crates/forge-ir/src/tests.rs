@@ -2617,3 +2617,65 @@ block0(v0: i32, v1: i32):
     assert!(from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::Call { .. })));
     assert!(!from_def.layout_insts().any(|(_, i)| matches!(from_def.inst(i), InstData::CallIndirect { .. })));
 }
+
+#[test]
+fn compiler_fence_roundtrips_text_wire_and_binary() {
+    assert!(std::mem::size_of::<InstData>() <= 32);
+
+    let mut m = Module::default();
+    let fid = m.decls.declare_func("fences", Signature::new(&[], &[]), Linkage::Export);
+    let mut f = Function::new("fences", Signature::new(&[], &[]));
+    let mut ssa = SsaState::default();
+    {
+        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        for &order in AtomicOrdering::ALL {
+            b.fence(order);
+            b.compiler_fence(order);
+        }
+        b.ret(&[]);
+        b.seal_all_blocks();
+    }
+    m.define_func(fid, f);
+    verify_module(&m).unwrap();
+
+    for &order in AtomicOrdering::ALL {
+        let cf = InstData::Fence { order, singlethread: true };
+        assert!(cf.reads_memory());
+        assert!(cf.writes_memory());
+        assert!(cf.is_sync_barrier());
+        assert!(!cf.is_pure());
+        assert!(!cf.is_removable_if_unused());
+    }
+
+    let text = module_to_string(&m);
+    for &order in AtomicOrdering::ALL {
+        assert!(text.contains(&format!("  fence {}\n", order.name())), "{text}");
+        assert!(text.contains(&format!("  fence singlethread {}\n", order.name())), "{text}");
+    }
+
+    // Text roundtrip.
+    let parsed = parse_module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify_module(&parsed).unwrap();
+    assert_eq!(module_to_string(&parsed), text);
+
+    // Wire (`forge-lto 7`) roundtrip.
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let from_wire = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&from_wire).unwrap();
+    assert_eq!(module_to_string(&from_wire), text);
+
+    // Legacy binary (`forge-lto 3`) roundtrip.
+    let bin = crate::sidecar::encode_binary_module(&m).unwrap();
+    let from_bin = crate::sidecar::decode_binary_module(&bin).unwrap();
+    verify_module(&from_bin).unwrap();
+    assert_eq!(module_to_string(&from_bin), text);
+
+    // Corrupting the ordering byte after tag 45 (`fence singlethread`) must fail wire decoding.
+    let single = parse_module("func @only() export {\nblock0:\n  fence singlethread seqcst\n  return\n}\n").unwrap();
+    let mut bad_wire = crate::sidecar::encode_wire_module(&single).unwrap();
+    let pos = bad_wire.windows(2).position(|w| w == [45, 4]).expect("singlethread seqcst wire bytes");
+    bad_wire[pos + 1] = 99;
+    assert!(crate::sidecar::decode_wire_module(&bad_wire).is_err());
+}

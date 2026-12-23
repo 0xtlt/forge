@@ -3005,6 +3005,81 @@ block0(x: i64, y: i64):
 }
 
 #[test]
+fn compiler_fence_emits_zero_bytes_and_blocks_store_merging() {
+    assert!(forge_x86_64::inst::MInst::CompilerBarrier.keeps_flags());
+    let lock_or_rsp = [0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00];
+    let mfence = [0x0F, 0xAE, 0xF0];
+    let lfence = [0x0F, 0xAE, 0xE8];
+    let sfence = [0x0F, 0xAE, 0xF8];
+
+    // Compiler fences emit zero machine instructions for every ordering (bare `ret` only).
+    for order in ["relaxed", "acquire", "release", "acqrel", "seqcst"] {
+        let f = compile(&format!(
+            "func @f() export {{\nblock0:\n  fence singlethread {order}\n  return\n}}"
+        ));
+        assert_eq!(f.code, [0xC3], "fence singlethread {order}: expected bare ret, got {:02x?}", f.code);
+        assert_eq!(count(&f.code, &lock_or_rsp), 0);
+        assert_eq!(count(&f.code, &mfence), 0);
+        assert_eq!(count(&f.code, &lfence), 0);
+        assert_eq!(count(&f.code, &sfence), 0);
+    }
+
+    // Two adjacent 8-byte zero stores merge into a single 16-byte `movups` (`0F 11`)
+    // without a fence, but a compiler fence between them must block merging.
+    let without = compile(
+        "func @f(i64) export {
+block0(p: i64):
+  z = iconst.i64 0
+  store z, p
+  store z, p+8
+  return
+}",
+    );
+    let with_cf = compile(
+        "func @f(i64) export {
+block0(p: i64):
+  z = iconst.i64 0
+  store z, p
+  fence singlethread seqcst
+  store z, p+8
+  return
+}",
+    );
+    assert!(count(&without.code, &[0x0F, 0x11]) >= 1, "baseline expected movups merge: {:02x?}", without.code);
+    assert_eq!(count(&with_cf.code, &[0x0F, 0x11]), 0, "compiler fence must block zero-store merge: {:02x?}", with_cf.code);
+    assert_eq!(count(&with_cf.code, &lock_or_rsp), 0, "compiler fence must not emit SeqCstFence: {:02x?}", with_cf.code);
+    assert_eq!(count(&with_cf.code, &mfence), 0, "compiler fence must not emit mfence: {:02x?}", with_cf.code);
+
+    // Flags survive across a zero-byte compiler fence without emitting any hardware fence.
+    let cmp_across_cf = compile(
+        "func @f(i64, i64) -> i64 export {
+block0(x: i64, y: i64):
+  a = iconst.i64 11
+  b = iconst.i64 29
+  c = icmp eq x, y
+  s0 = select c, a, b
+  fence singlethread seqcst
+  brif c, block1, block2
+block1:
+  r1 = iadd s0, a
+  return r1
+block2:
+  r2 = iadd s0, b
+  return r2
+}",
+    );
+    assert_eq!(count(&cmp_across_cf.code, &lock_or_rsp), 0, "{:02x?}", cmp_across_cf.code);
+    assert_eq!(count(&cmp_across_cf.code, &mfence), 0, "{:02x?}", cmp_across_cf.code);
+    run(
+        "compiler-fence-flags",
+        &[(
+            &cmp_across_cf,
+            Run::Values(vec![(0, 0, 22), (7, 7, 22), (0, 1, 58), (u64::MAX, 0, 58)]),
+        )],
+    );
+}
+
+#[test]
 fn phase_pinned_multi_line_loop_aligns_to_cache_line() {
     // Find a call-free > 64 B loop body whose conditional backedge triggers
     // JCC-erratum phase pinning (`phase == 16`, `w == 32`) by sweeping the

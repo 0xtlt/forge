@@ -4620,6 +4620,7 @@ fn resolve_jump_chains(direct: &[u32], forward: &mut [u32]) {
 fn elided_copy(mi: &MInst) -> bool {
     mi.copy_regs().is_some_and(|(d, s)| d == s)
         || matches!(mi, MInst::Cmov { rd, rn, rm, .. } if rd == rn && rd == rm)
+        || matches!(mi, MInst::CompilerBarrier)
 }
 
 /// Blocks consisting of a lone jump with no allocator moves are skipped;
@@ -8594,6 +8595,7 @@ impl Emitter<'_> {
             // Uses 8-byte width at [rsp] to match the 8-byte return address (avoiding
             // partial STLF stalls) without relying on a red zone (safe on Linux/macOS/Windows).
             MInst::SeqCstFence => self.code.extend_from_slice(&[0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00]),
+            MInst::CompilerBarrier => {}
             MInst::Mfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
             MInst::Lfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
             MInst::Sfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
@@ -10602,6 +10604,7 @@ mod tests {
             def(base),
             MInst::CallInd { rn: other, info: 0 },
             MInst::SeqCstFence,
+            MInst::CompilerBarrier,
             MInst::Mfence,
             MInst::Lfence,
             MInst::Sfence,

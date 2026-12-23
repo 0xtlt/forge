@@ -1427,8 +1427,9 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             f.make_inst(InstData::AtomicCas { ty, order, addr, expected, replacement }, &[ty])
         }
         "fence" => {
+            let singlethread = p.eat_ident("singlethread");
             let order = order(p)?;
-            f.make_inst(InstData::Fence { order }, &[])
+            f.make_inst(InstData::Fence { order, singlethread }, &[])
         }
         "jump" => {
             let dest = parse_bc(p, f, cx)?;

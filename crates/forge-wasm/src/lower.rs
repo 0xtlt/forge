@@ -944,6 +944,7 @@ impl<'a> LowerCx<'a> {
                         | InstData::AtomicStore { .. }
                         | InstData::AtomicRmw { .. }
                         | InstData::AtomicCas { .. }
+                        | InstData::Fence { .. }
                 ));
                 f.for_each_arg(i, |v| {
                     let v = f.resolve(v);
@@ -1388,6 +1389,7 @@ impl<'a> LowerCx<'a> {
                         | InstData::AtomicStore { .. }
                         | InstData::AtomicRmw { .. }
                         | InstData::AtomicCas { .. }
+                        | InstData::Fence { .. }
                 );
                 clobbers.push(clobbers[clobbers.len() - 1] + u32::from(writes));
             }
@@ -4285,7 +4287,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_atomic_access(op::FE_I32_ATOMIC_RMW_CMPXCHG, form, off);
                 self.emit_local_set(dst.lo);
             }
-            InstData::Fence { .. } if self.atomics => {
+            InstData::Fence { singlethread: false, .. } if self.atomics => {
                 self.emit_fe(op::FE_ATOMIC_FENCE);
                 self.code.push(0x00);
             }
@@ -4307,7 +4309,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_atomic_cas(ty, addr, expected, replacement, res)?;
             }
             InstData::Fence { .. } => {
-                // Single-threaded wasm32: memory fence is a no-op.
+                // Single-threaded wasm32 or compiler-only fence: no Wasm instruction emitted.
             }
             // Slots keep their own linear-memory range: nothing to do.
             InstData::Lifetime { .. } => {}

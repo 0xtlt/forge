@@ -962,6 +962,10 @@ pub enum MInst {
     AtomicRmwLoop { op: RmwOp, sz: Sz, mem: AMode, rs: Reg },
     /// Full memory barrier emitted as `lock or qword ptr [rsp], 0` (clobbers EFLAGS).
     SeqCstFence,
+    /// Zero-byte compiler scheduling barrier: emits no CPU instructions,
+    /// preserves EFLAGS, and prevents machine-level passes from reordering
+    /// memory accesses across it.
+    CompilerBarrier,
     /// Explicit hardware `mfence` instruction (`0F AE F0`).
     Mfence,
     /// Explicit hardware `lfence` instruction (`0F AE E8`).
@@ -1296,6 +1300,7 @@ impl MInst {
                 v(rs, Use)
             }
             MInst::SeqCstFence
+            | MInst::CompilerBarrier
             | MInst::Mfence
             | MInst::Lfence
             | MInst::Sfence
@@ -1460,6 +1465,7 @@ impl MInst {
                 | MInst::Store { .. }
                 | MInst::StoreImm { .. }
                 | MInst::Prefetch { .. }
+                | MInst::CompilerBarrier
                 | MInst::Setcc { .. }
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
