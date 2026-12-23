@@ -34,11 +34,41 @@ fn rustc() -> PathBuf {
     }
 }
 
+/// The cargo of [`rustc`]'s toolchain. A build with another one would test
+/// another layout of the target directory ([`per_unit_dirs`]).
+fn cargo() -> PathBuf {
+    match &*OTHER {
+        Some((_, rustc)) => rustc.with_file_name("cargo"),
+        None => env!("CARGO").into(),
+    }
+}
+
+/// What [`rustc`] says of itself.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    let out = Command::new(rustc()).arg("-vV").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+});
+
+fn nightly() -> bool {
+    VERSION.contains("nightly") || VERSION.contains("dev")
+}
+
+/// Cargo gives each unit a directory of its own since 1.100. Only there can
+/// the libraries of an executable leave their native code to its link, which
+/// LLVM cannot make: rustc runs again instead. With the one `deps` of 1.99,
+/// LLVM takes over a link as it does a library.
+fn per_unit_dirs() -> bool {
+    let minor = VERSION
+        .strip_prefix("rustc 1.")
+        .and_then(|v| v.split('.').next())
+        .and_then(|v| v.parse::<u32>().ok());
+    minor.unwrap_or_else(|| panic!("no rustc version in {:?}", *VERSION)) >= 100
+}
+
 /// The sessions of what LLVM compiles are portable on a nightly only.
 fn llvm_sessions() -> bool {
-    let out = Command::new(rustc()).arg("-vV").output().unwrap();
-    let version = String::from_utf8_lossy(&out.stdout);
-    let portable = version.contains("nightly") || version.contains("dev");
+    let portable = nightly();
     if !portable {
         eprintln!("skipped: on a stable rustc, LLVM's sessions are not portable");
     }
@@ -81,13 +111,12 @@ fn default_build(f: &Fixture, tree: &str) -> Command {
 
 fn forge(f: &Fixture, tree: &str, verb: &str) -> Command {
     let mut cmd = f.command(env!("CARGO_BIN_EXE_forge"), tree);
-    if let Some((name, _)) = &*OTHER {
-        // Cargo asks rustc about the target with these flags, too.
-        cmd.arg(format!("+{name}"))
-            .env_remove("FORGE_CARGO")
-            .env("RUSTC_BOOTSTRAP", "1");
-    } else {
-        cmd.env("FORGE_CARGO", env!("CARGO"));
+    cmd.env("FORGE_CARGO", cargo());
+    if !nightly() {
+        // `FLAGS` are unstable, and cargo asks rustc about the target with
+        // them, too. A stable toolchain may be the one that runs the tests:
+        // scripts/ci/forge.sh takes the one `FORGE_BACKEND` was built for.
+        cmd.env("RUSTC_BOOTSTRAP", "1");
     }
     cmd.args([verb, "--offline", "-j1"])
         .env("FORGE_VERBOSE", "1")
@@ -621,6 +650,18 @@ done
         assert!(!self.fallback || self.reports(tree) == 0, "{log}");
     }
 
+    /// The same crash where rustc could load a proc-macro of Forge's. It is
+    /// run again before that one is blamed, and that run had no session.
+    fn confirmed(&self, log: &str) {
+        assert!(
+            self.restored(log) && log.contains("nothing is blamed"),
+            "{log}"
+        );
+        assert!(!log.contains("forge: warning"), "{log}");
+        assert_eq!(self.calls(), ["forge", "forge"], "{log}");
+        assert_eq!(llvm_only(self.f), [""; 0], "{log}");
+    }
+
     fn reports(&self, tree: &str) -> usize {
         fs::read_dir(self.f.dir.join(tree))
             .unwrap()
@@ -1019,7 +1060,7 @@ impl<'a> Linked<'a> {
             fs::remove_file(root.join("src/main.rs")).unwrap();
         }
         let mut front = Front::of("top", f, plugin, fallback);
-        front.again = true;
+        front.again = per_unit_dirs();
         front.release = true;
         let linked = Linked { front, cdylib };
         for tree in ["main", "two"] {
@@ -1179,7 +1220,8 @@ fn a_reference_that_cannot_be_removed() {
     });
 }
 
-/// The rustc that runs without the session says whose failure it is.
+/// The rustc that runs without the session says whose failure it is. Where
+/// LLVM takes over, a panic of the backend tells at the next compile.
 #[test]
 fn a_release_link_without_its_session_fails_by_itself() {
     with_forge(|plugin| {
@@ -1189,27 +1231,41 @@ fn a_release_link_without_its_session_fails_by_itself() {
             top.source("two", 2, "pub fn bad() -> i32 { \"no\" }");
             let log = fail(&mut front.build("two"));
             assert!(front.restored(&log), "{log}");
-            assert!(
-                log.contains("rustc was run again without that session"),
-                "{log}"
-            );
+            let (said, second) = if front.again {
+                ("rustc was run again without that session", "forge")
+            } else {
+                ("the next build compiles it without that session", "forge+llvm")
+            };
+            assert!(log.contains(said), "{log}");
             assert_eq!(log.matches("error[E0308]").count(), 1, "{log}");
             assert!(!log.contains("the compiler unexpectedly panicked"), "{log}");
-            assert_eq!(front.calls(), ["forge", "forge"], "{log}");
+            assert_eq!(front.calls(), ["forge", second], "{log}");
             assert_eq!(llvm_only(front.f), [""; 0], "{log}");
             top.edit("two", 3);
             front.compiled("two");
             top.check("two", 3);
         });
         linked("panic-link", plugin, true, |top| {
-            // The backend panics without the session too: that counts, and
-            // the front-end runs cargo again with LLVM.
+            // The backend panics without the session too: that counts.
             let front = &top.front;
             front.set("panic", true);
-            let log = run(&mut front.build("two"));
+            let mut log = run(&mut front.build("two"));
             assert!(front.restored(&log), "{log}");
+            let mut value = 2;
+            if front.again {
+                // The front-end runs cargo again with LLVM.
+                assert_eq!(front.calls(), ["forge", "forge", "llvm"], "{log}");
+            } else {
+                assert_eq!(front.calls(), ["forge", "forge+llvm"], "{log}");
+                assert_eq!(llvm_only(front.f), [""; 0], "{log}");
+                top.check("two", value);
+                value = 3;
+                top.edit("two", value);
+                log = run(&mut front.build("two"));
+                assert!(!front.restored(&log), "{log}");
+                assert_eq!(front.calls(), ["forge", "forge+llvm"], "{log}");
+            }
             assert!(log.contains("the Forge backend panicked on `top`"), "{log}");
-            assert_eq!(front.calls(), ["forge", "forge", "llvm"], "{log}");
             let known = llvm_only(front.f);
             assert!(
                 known.len() == 1
@@ -1217,7 +1273,7 @@ fn a_release_link_without_its_session_fails_by_itself() {
                     && known[0].contains("FORGE_TEST_PANIC"),
                 "{known:?}"
             );
-            top.check("two", 2);
+            top.check("two", value);
         });
     });
 }
@@ -1269,10 +1325,7 @@ fn a_restored_session_that_crashes_rustc_does_not_blame_a_proc_macro() {
                 "pub fn v() -> i32 { mac::id!(2) }",
             );
             let log = run(&mut front.build("two"));
-            assert!(restored(&log) && log.contains("nothing is blamed"), "{log}");
-            assert!(!log.contains("forge: warning"), "{log}");
-            assert_eq!(front.calls(), ["forge", "forge"], "{log}");
-            assert_eq!(llvm_only(&f), [""; 0], "{log}");
+            front.confirmed(&log);
             check(&f, "two", 42);
         }
     });
@@ -1301,7 +1354,10 @@ fn a_proc_macro_whose_session_crashes_rustc_is_compiled_again() {
                         "#[proc_macro]\npub fn id(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"{value}\".parse().unwrap() }}"
                     ),
                 );
-                if crashes {
+                if crashes && lazy && !per_unit_dirs() {
+                    // The one `deps` holds the proc-macro of the hit.
+                    front.confirmed(&run(&mut front.build("two")));
+                } else if crashes {
                     front.crashes("two");
                 } else {
                     front.compiled("two");
