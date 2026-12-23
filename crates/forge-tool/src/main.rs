@@ -79,6 +79,7 @@ mod sshsig;
 mod store;
 mod test_runner;
 mod timings;
+mod toolchain_id;
 #[cfg(unix)]
 mod trust;
 mod watch;

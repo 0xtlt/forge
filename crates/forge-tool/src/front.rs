@@ -1789,7 +1789,7 @@ fn tool_file_identity(path: &Path, h: &mut Hasher) -> Option<()> {
 
 /// Atomically writes a small cache file under `$FORGE_HOME/cache` so parallel
 /// builds across worktrees never observe a half-written cache entry.
-fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_cache_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     store::with_private_parent(path, || {
         let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8330,6 +8330,15 @@ fn run_cargo_traced(
 
     let rustc_id = compute_rustc_id(&tc);
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
+    // The same installation under another path (`stable`, `1.100.1`) shares
+    // the units of the store, once its files are known to be the same.
+    let contents = (!parsed.no_store && tc.is_direct_rustc() && tc.name().is_some())
+        .then(|| crate::toolchain_id::identify(&tc.rustc, &tc.version, tc.host()))
+        .flatten();
+    match &contents {
+        Some(record) => cmd.env("__FORGE_RUSTC_CONTENTS", record),
+        None => cmd.env_remove("__FORGE_RUSTC_CONTENTS"),
+    };
     if !tc.is_direct_rustc() {
         let mut vh = Hasher::derive_key("forge store v3 rustc version");
         vh.field(&tc.version);

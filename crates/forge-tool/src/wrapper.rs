@@ -14,7 +14,8 @@
 //!
 //! ## The key
 //!
-//! Level 1 (`K1`), known before compiling: rustc version, backend (plugin
+//! Level 1 (`K1`), known before compiling: rustc (`rustc -vV` and its path,
+//! or the contents of its installation, see `toolchain_id`), backend (plugin
 //! content hash) and whether this unit uses it, the working directory, every
 //! argument (features and cfgs, opt flags, `-C metadata`, RUSTFLAGS, ...),
 //! the environment cargo sets (`CARGO_PKG_*`, ...), the contents of the
@@ -127,6 +128,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
+use crate::toolchain_id::Installation;
 
 #[cfg(not(any(
     all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
@@ -284,7 +286,8 @@ pub struct Ctx {
     pub no_store: bool,
     pub rustc_id: String,
     /// A digest of the `rustc -vV` output, for `--explain-misses` only (empty
-    /// without it). In no key: `rustc_id` already covers that output.
+    /// without it), marked by [`explain::by_contents`] with a `rustc_id` that
+    /// is. In no key: `rustc_id` already covers it.
     pub rustc_version_digest: String,
     /// The Forge plugin, when this build uses it.
     pub backend: Option<String>,
@@ -365,6 +368,12 @@ pub struct Ctx {
     /// Set by the front-end when `FORGE_RELOCATE_WORKSPACE=0` while
     /// `__FORGE_WORKSPACE_ROOT` is still forwarded for `dev_dylib`.
     pub no_relocate: bool,
+    /// The record of what is in rustc's installation (`toolchain_id`), when
+    /// it can share its units with an identical one.
+    pub rustc_contents: Option<PathBuf>,
+    /// That record, for the units it applies to ([`shared_installation`]).
+    /// Their keys hold the identity of the contents instead of `rustc_id`.
+    installation: Option<std::sync::Arc<Installation>>,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -662,6 +671,8 @@ impl Ctx {
                 None => crate::dev_dylib::parse_toggle(var(crate::dev_dylib::ENV_FLAG).as_deref()),
             },
             no_relocate: var(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV).is_some(),
+            rustc_contents: var("__FORGE_RUSTC_CONTENTS").map(PathBuf::from),
+            installation: None,
         })
     }
 }
@@ -1757,6 +1768,24 @@ impl<'a> Invocation<'a> {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
 
+    /// The directories an output of this unit can name: its own, and for a
+    /// link those of its libraries.
+    fn named_dirs(&self) -> Vec<&'a Path> {
+        let libraries = if self.is_link() { self.library_dirs() } else { Vec::new() };
+        std::iter::once(self.out_dir).chain(libraries).collect()
+    }
+
+    /// The directories the linker takes this unit's libraries from. None for
+    /// a unit without: the older layout of Cargo gives it `deps` all the same.
+    fn library_dirs(&self) -> Vec<&'a Path> {
+        let mut dirs: Vec<&Path> = self.externs.iter().filter_map(|e| Path::new(e.path?).parent()).collect();
+        if !dirs.is_empty() {
+            dirs.extend(self.dep_dirs.iter().map(|dir| Path::new(*dir)));
+        }
+        dirs.extend(self.search_dirs.iter().map(|(_, dir)| Path::new(*dir)));
+        dirs
+    }
+
     pub(crate) fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
         // Cargo always sets `CARGO_BIN_NAME` for user `[[bin]]` / `[[example]]`
         // targets and never for `build.rs` build scripts.
@@ -1884,6 +1913,53 @@ fn root_leak_needles(root: &str) -> Vec<Vec<u8>> {
         }
         needles
     }
+}
+
+/// The links on the way from the target directory to each of `dirs`
+/// (`target/debug`), and the directories they lead to.
+fn links_below<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> BTreeMap<&'p Path, PathBuf> {
+    let mut seen = HashSet::new();
+    let mut links = BTreeMap::new();
+    for dir in dirs {
+        // What is above a directory seen before was seen too.
+        for dir in dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir) && seen.insert(*dir)) {
+            if fs::symlink_metadata(dir).is_ok_and(|md| md.is_symlink())
+                && let Ok(real) = dir.canonicalize()
+            {
+                links.insert(dir, strip_verbatim(&real).to_owned());
+            }
+        }
+    }
+    links
+}
+
+/// What an output that names the target directory holds: its path as it is
+/// spelled, or as it resolves. With a link in that path, or below it on the
+/// way to one of `dirs` (`target/debug`), rustc names a program's own objects
+/// by the first and those of its libraries by the second, and ld takes only
+/// one of them out of the debug map of a Mach-O image. (Where a path does not
+/// resolve, rustc keeps the first too.) What ld makes relative is not looked
+/// for: see [`oso_paths_tag`].
+fn target_leak_needles<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> Vec<Vec<u8>> {
+    let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+    let mut names = vec![target_dir.to_owned()];
+    let real = target_dir.canonicalize().map(|real| strip_verbatim(&real).to_owned());
+    for real in real.into_iter().chain(links_below(target_dir, dirs).into_values()) {
+        // `/private/var/x` is found with `/var/x`, and `x/debug` with `x`.
+        if !names.iter().any(|known| contains(&bytes(&real), &bytes(known))) {
+            names.push(real);
+        }
+    }
+    let mut needles = Vec::new();
+    for dir in names {
+        #[cfg(windows)]
+        if let Some(dir) = dir.to_str() {
+            let slash = dir.replace('\\', "/");
+            needles.extend([win_utf16le(dir), win_utf16le(&slash), slash.into_bytes()]);
+        }
+        needles.push(bytes(&dir));
+    }
+    needles
 }
 
 struct WorkspaceLeakScanner {
@@ -4692,6 +4768,16 @@ fn key_with_items(
     uses_forge: bool,
     items: Option<&mut Vec<explain::Item>>,
 ) -> Level1Key {
+    // Installations of rustc with the same contents have the same keys.
+    let shared;
+    let ctx = match &ctx.installation {
+        Some(installation) => {
+            let rustc_version_digest = explain::by_contents(&ctx.rustc_version_digest);
+            shared = Ctx { rustc_id: installation.id(inv.is_link()), rustc_version_digest, installation: None, ..ctx.clone() };
+            &shared
+        }
+        None => ctx,
+    };
     let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
@@ -5032,7 +5118,7 @@ fn explain_env(name: &str, value: &str) -> (&'static str, String, String) {
 /// `f` applied to each of `items` on up to `workers` threads (none of its
 /// own for one), the results in the order of the items. Once `stop` holds
 /// for a result, the items not started yet are left out (None).
-fn parallel_map<T: Send, R: Send>(
+pub(crate) fn parallel_map<T: Send, R: Send>(
     items: Vec<T>,
     workers: usize,
     f: impl Fn(T) -> R + Sync,
@@ -6496,11 +6582,15 @@ fn macos_install_name(inv: &Invocation, no_store: bool) -> Option<String> {
 ///   root (or `cwd` when workspace relocation is off) strip that root (`.`
 ///   when at the root, else `{root}/`), preserving `target/debug/deps/...` so
 ///   `lldb` and `dsymutil` work zero-config from the workspace root. Keying
-///   `forge:oso-rel=<rel>` on unstripped links prevents `target/` vs
+///   `forge:oso-paths=<rel>` on unstripped links prevents `target/` vs
 ///   `target-alt/` or external `CARGO_TARGET_DIR` collisions while sharing
 ///   standard `target/` worktrees and stripped `--release` builds.
 /// - External `CARGO_TARGET_DIR` links strip `target_dir/` so cross-target-dir
 ///   caching stays intact.
+///
+/// The key also has each link the names that stay relative depend on
+/// ([`oso_paths_tag`]): with `target/debug` a link to `out-one`, a program's
+/// own objects are in `target/debug/...`, and its libraries in `out-one/...`.
 ///
 /// Proc-macros are links like the others. One with debug info (a workspace
 /// member, in a dev build) that names its objects by their absolute paths
@@ -6520,31 +6610,31 @@ fn macos_oso_prefix(
     }
     let t = target_dir?;
     let t_canon = fs::canonicalize(t).ok();
+    let key_tag = |rel_target: &str, own: Option<&Path>, stripped: &Path| {
+        (!inv.strips_debuginfo()).then(|| oso_paths_tag(inv, Path::new(t), rel_target, own, stripped, rel_out_str))
+    };
     let in_root = if let Some(ws) = workspace {
         t_canon
             .as_deref()
             .and_then(|tc| tc.strip_prefix(&ws.real).ok())
             .filter(|rel| !rel.as_os_str().is_empty())
             .and_then(|rel| rel.to_str())
-            .map(|rel| (ws.cwd_is_root(cwd), ws.real.as_str(), rel))
+            .map(|rel| (ws.cwd_is_root(cwd), PathBuf::from(&ws.real), rel))
     } else {
-        let cwd_canon = cwd.canonicalize().ok();
-        cwd_canon.as_deref().and_then(|cc| {
-            let rel = t_canon.as_deref()?.strip_prefix(cc).ok()?;
-            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, "", rel))
+        cwd.canonicalize().ok().and_then(|cc| {
+            let rel = t_canon.as_deref()?.strip_prefix(&cc).ok()?;
+            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, cc, rel))
         })
     };
-    if let Some((at_root, root_real, rel_target)) = in_root {
+    if let Some((at_root, root, rel_target)) = in_root {
         let flag = if at_root {
             "-Clink-arg=-Wl,-oso_prefix,.".to_string()
         } else {
-            format!("-Clink-arg=-Wl,-oso_prefix,{root_real}/")
+            format!("-Clink-arg=-Wl,-oso_prefix,{}/", root.display())
         };
-        let key_tag = (!inv.strips_debuginfo()).then(|| {
-            let rel = rel_target.replace('\\', "/");
-            format!("forge:oso-rel={rel}")
-        });
-        return Some((flag, key_tag));
+        let spelled = workspace.map_or(cwd, |ws| Path::new(&ws.spelled));
+        let own = [&root, spelled].into_iter().find_map(|root| Path::new(t).strip_prefix(root).ok());
+        return Some((flag, key_tag(rel_target, own, &root)));
     }
     let oso_dir = if rel_out_str.is_some() {
         t_canon.and_then(|p| p.into_os_string().into_string().ok())
@@ -6552,7 +6642,34 @@ fn macos_oso_prefix(
         None
     };
     let prefix = oso_dir.as_deref().unwrap_or(t);
-    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), None))
+    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), key_tag("", None, Path::new(prefix))))
+}
+
+/// The part of the key for the relative names [`macos_oso_prefix`] leaves in
+/// a debug map. They must lead to the objects of every build with that key,
+/// so it has the links they go through:
+/// - `rel_target`, the real target directory from the `stripped` one, where
+///   it is in the workspace, and the way it is spelled (`own`) if that is
+///   another: the program's own objects are named by it.
+/// - The links below it that lead to a library, and to where in `stripped`.
+///   rustc names a library by its real path. (One outside of `stripped` keeps
+///   an absolute name, and the program is not stored.) The program's own
+///   objects are named that way too when rustc is given a real `--out-dir`.
+///
+/// `forge:oso-rel` had `rel_target` only, or was missing: an older entry can
+/// name another directory than that of the build, and no key finds it now.
+fn oso_paths_tag(inv: &Invocation, target_dir: &Path, rel_target: &str, own: Option<&Path>, stripped: &Path, rel_out: Option<&str>) -> String {
+    let mut tag = format!("forge:oso-paths={rel_target:?}");
+    if let Some(own) = own.filter(|own| *own != Path::new(rel_target)) {
+        tag.push_str(&format!(", {own:?}"));
+    }
+    let own_dir = rel_out.is_some_and(|rel| !inv.out_dir.ends_with(rel)).then_some(inv.out_dir);
+    for (link, real) in links_below(target_dir, inv.library_dirs().into_iter().chain(own_dir)) {
+        if let (Ok(link), Ok(real)) = (link.strip_prefix(target_dir), real.strip_prefix(stripped)) {
+            tag.push_str(&format!(", {link:?} -> {real:?}"));
+        }
+    }
+    tag
 }
 
 /// Where the front-end leaves what `xcrun` answered: the path of the
@@ -8332,6 +8449,16 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
     Some((crate_dir, session_dir, session_path))
 }
 
+/// Does a file of the incremental session name rustc's installation? Yes if
+/// one cannot be read.
+fn session_names(session: &Path, installation: &Installation) -> bool {
+    let Ok(entries) = fs::read_dir(session) else { return true };
+    entries.into_iter().any(|entry| {
+        let Ok(path) = entry.map(|e| e.path()) else { return true };
+        if path.is_dir() { session_names(&path, installation) } else { fs::read(&path).map_or(true, |data| installation.named_in(&data)) }
+    })
+}
+
 /// Removes the session that the store restored to this call's private
 /// directory ([`snapshot::restore`]), once rustc is done with it. Since 1.100
 /// rustc removes it by itself. 1.99 links its files into the new session and
@@ -8726,7 +8853,7 @@ fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool
         && !is_wasm32(inv.effective_target())
 }
 
-impl Unit<'_> {
+impl<'a> Unit<'a> {
     /// The package of this unit, as its key records are filed.
     fn package<'s>(&'s self, parts: &'s KeyParts<'_>) -> &'s str {
         parts.env.get("CARGO_PKG_NAME").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(self.inv.crate_name)
@@ -8810,7 +8937,9 @@ impl Unit<'_> {
             let env_before: HashMap<&str, &Option<String>> = old.env.iter().map(|(k, v)| (k.as_str(), v)).collect();
             for (name, value) in &now.env {
                 if env_before.get(name.as_str()) != Some(&value) {
-                    out.push(format!("env!({name}) changed"));
+                    // Not read by the crate: see `put`.
+                    let bound = name == "__FORGE_SYSROOT";
+                    out.push(if bound { "names the path of another Rust installation".to_owned() } else { format!("env!({name}) changed") });
                 }
             }
             let unread = old.env.iter().filter(|(k, _)| !now.env.iter().any(|(n, _)| n == k));
@@ -9141,12 +9270,7 @@ impl Unit<'_> {
         #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
-        let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
-        #[cfg(windows)]
-        let other_spellings = {
-            let slash = self.paths.target_dir.replace('\\', "/");
-            [win_utf16le(&self.paths.target_dir), win_utf16le(&slash), slash.into_bytes()]
-        };
+        let target_needles = if why_not.is_none() { target_leak_needles(target_dir, self.inv.named_dirs()) } else { Vec::new() };
         let ws_scanner = self.paths.workspace.as_ref().map(Workspace::leak_scanner);
         #[derive(Clone, Copy)]
         enum Leak {
@@ -9155,10 +9279,7 @@ impl Unit<'_> {
             WorkspaceCheckout,
         }
         let check_leaks = |data: &[u8]| -> Option<Leak> {
-            let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
-            #[cfg(windows)]
-            let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
-            if embeds_target {
+            if target_needles.iter().any(|n| contains(data, n)) {
                 Some(Leak::Target)
             } else if let Some(leak) = ws_scanner.as_ref().and_then(|s| s.classify(data)) {
                 match leak {
@@ -9169,7 +9290,12 @@ impl Unit<'_> {
                 None
             }
         };
+        // An output that names the installation of rustc is not the one an
+        // identical installation would write.
+        let installation = self.ctx.installation.as_deref().filter(|_| why_not.is_none());
+        let names_installation = |data: &[u8]| installation.is_some_and(|i| i.named_in(data));
         struct PipelinedMeta {
+            names_installation: bool,
             sha: String,
             size: u64,
             stamp: String,
@@ -9226,6 +9352,7 @@ impl Unit<'_> {
                 note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
                 let Some(stamp) = stamp else { return };
                 let leak = if why_not.is_none() { check_leaks(hashed.bytes()) } else { None };
+                let named = names_installation(hashed.bytes());
                 let sha = hashed.sha().to_owned();
                 let size = hashed.len() as u64;
                 let data = (buffer_outputs
@@ -9233,7 +9360,7 @@ impl Unit<'_> {
                     && why_not.is_none()
                     && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
                     .then_some(hashed);
-                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
+                pipelined.borrow_mut().insert(path, PipelinedMeta { names_installation: named, sha, size, stamp, read_started, leak, data });
             }
         };
         // What to drop if rustc crashes on the session the store restored
@@ -9633,6 +9760,7 @@ impl Unit<'_> {
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
         let mut workspace_leaked = false;
+        let mut installation_named = false;
         let mut record_leak = |leak: Option<Leak>, why_not: &mut Option<&'static str>| match leak {
             Some(Leak::Target) => *why_not = why_not.or(Some("output embeds the target directory")),
             Some(Leak::WorkspaceHard) => *why_not = why_not.or(Some("output embeds the workspace path")),
@@ -9645,6 +9773,7 @@ impl Unit<'_> {
                 && settled_extern_stamp(&path, meta.read_started).as_deref() == Some(meta.stamp.as_str())
             {
                 record_leak(meta.leak, &mut why_not);
+                installation_named |= meta.names_installation;
                 bytes += meta.size;
                 recorded.push(RecordedOutput {
                     path,
@@ -9656,7 +9785,7 @@ impl Unit<'_> {
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>)> {
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>, bool)> {
             let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
             output_hashes.fetch_add(1, Ordering::Relaxed);
             let hashed = store::HashedBytes::new(data);
@@ -9666,22 +9795,23 @@ impl Unit<'_> {
             note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
-            let (leak, kept) = if need_leak_check {
+            let (leak, named, kept) = if need_leak_check {
                 // A compressed IR body can still name the old target directory.
                 // Its content address covers the exact on-disk bytes.
                 if path.extension().is_some_and(|ext| ext == "forge-lto") {
                     let decoded = forge::ir::sidecar::decode(hashed.into_bytes()).ok()?;
-                    (check_leaks(&decoded), None)
+                    (check_leaks(&decoded), names_installation(&decoded), None)
                 } else {
                     let leak = check_leaks(hashed.bytes());
+                    let named = names_installation(hashed.bytes());
                     let kept = (buffer_outputs
                         && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
                         && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
                         .then_some(hashed);
-                    (leak, kept)
+                    (leak, named, kept)
                 }
             } else {
-                (None, None)
+                (None, false, None)
             };
             Some((
                 RecordedOutput {
@@ -9691,11 +9821,13 @@ impl Unit<'_> {
                     expected_md,
                 },
                 leak,
+                named,
             ))
         };
         let workers = pending_outputs.len().min(4);
-        for (rec, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+        for (rec, leak, named) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
             record_leak(leak, &mut why_not);
+            installation_named |= named;
             bytes += rec.output.size;
             recorded.push(rec);
         }
@@ -9726,6 +9858,13 @@ impl Unit<'_> {
         } else {
             None
         };
+        // The session goes where the unit goes.
+        if !installation_named
+            && pending_incremental.is_some()
+            && let (Some(installation), Some((_, _, session))) = (&self.ctx.installation, &located_session)
+        {
+            installation_named = session_names(session, installation);
+        }
         let stored = match why_not {
             Some(reason) => Err(reason),
             None => self.put(
@@ -9736,6 +9875,7 @@ impl Unit<'_> {
                 &stdout_all,
                 prev_hashes,
                 workspace_leaked,
+                installation_named,
                 pending_incremental,
             ),
         };
@@ -9782,6 +9922,7 @@ impl Unit<'_> {
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
+        installation_named: bool,
         mut pending_incremental: Option<store::StagedIncrementalPack>,
     ) -> Result<(Method, bool), &'static str> {
         // Without `forge`'s file to take them (`forge_ir::time`), the
@@ -9861,6 +10002,18 @@ impl Unit<'_> {
             }
         } else if workspace_leaked {
             return Err("output embeds the workspace path");
+        }
+        if let Some(installation) = &self.ctx.installation {
+            // The key says what the front-end found in the installation.
+            if !installation.unchanged() {
+                return Err("the toolchain changed during the build");
+            }
+            if installation_named
+                || may_hide_paths(self.inv)
+                || [stderr, stdout, dep_text.as_bytes()].iter().any(|text| installation.named_in(text))
+            {
+                env.push(("__FORGE_SYSROOT".to_owned(), Some(installation.root().to_str().ok_or("a path that is not UTF-8")?.to_owned())));
+            }
         }
         let k2 = level2_key(&self.k1, &inputs, &env);
         let key = self.stored_under(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?);
@@ -10034,6 +10187,33 @@ impl Unit<'_> {
         } else {
             session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
         }
+    }
+
+    /// [`Unit::try_fetch_s3`] under the key of the unit, then under the one
+    /// that names the path of the installation. The unit keeps the key it is
+    /// found under.
+    fn try_fetch_s3_by_either_key(
+        &mut self,
+        hashes: &mut HashMap<String, Option<HashedInput>>,
+        check_static_link: bool,
+        by_path: Option<&(String, &'a Ctx)>,
+    ) -> bool {
+        if self.try_fetch_s3(hashes, check_static_link) {
+            return true;
+        }
+        let Some((path_key, path_ctx)) = by_path else { return false };
+        let session = self.ctx.session.as_deref();
+        if self.resolve_s3_client().is_none() || !remote_has_path_keys(session, None) {
+            return false;
+        }
+        let shared = (std::mem::replace(&mut self.k1, path_key.clone()), self.ctx);
+        self.ctx = path_ctx;
+        let hit = self.try_fetch_s3(hashes, check_static_link);
+        remote_has_path_keys(session, Some(hit));
+        if !hit {
+            (self.k1, self.ctx) = shared;
+        }
+        hit
     }
 
     /// Queries the S3 remote cache (L2) on a local L1 miss. Downloads only
@@ -11155,6 +11335,58 @@ fn single_flight_enabled() -> bool {
     std::env::var("FORGE_SINGLE_FLIGHT").ok().as_deref() != Some("0")
 }
 
+/// The installation of rustc, if this unit is compiled by it alone and an
+/// identical one would compile it the same way. Host code only: the record
+/// says nothing of the other targets. Not clippy, whose driver has its own
+/// key, a wrapper, another sysroot, or `-Zbuild-std` (its sources are in the
+/// installation).
+fn shared_installation(ctx: &Ctx, inv: &Invocation, compiler: &[String], expanded: &[String], clippy: bool) -> Option<Installation> {
+    let [rustc] = compiler else { return None };
+    if clippy
+        || inv.target.is_some_and(|target| target != ctx.host)
+        || inv.hashed.iter().any(|(flag, _)| *flag == "--sysroot")
+        || is_sysroot_crate(expanded)
+    {
+        return None;
+    }
+    let installation = Installation::read(ctx.rustc_contents.as_deref()?)?;
+    (installation.rustc() == Path::new(rustc) && !installation.loader_overridden(|name| std::env::var_os(name))).then_some(installation)
+}
+
+/// Can the outputs of this unit hold the path of its installation where a
+/// search of their bytes does not find it? Compressed debug sections, and
+/// the pages of a PDB. A Mach-O image has no debug sections, only the paths
+/// of the objects that do. What is not linked never holds the path (see
+/// `toolchain_id`).
+fn may_hide_paths(inv: &Invocation) -> bool {
+    inv.is_link() && (cfg!(windows) || (!cfg!(target_os = "macos") && inv.has_debuginfo()))
+}
+
+/// How many units in a row the remote cache did not have under the keys of
+/// earlier Forge versions before a build stops asking for them.
+const PATH_KEY_MISSES: u64 = 8;
+
+/// See [`PATH_KEY_MISSES`]. `hit` is the last answer; None asks whether to
+/// go on.
+fn remote_has_path_keys(session: Option<&Path>, hit: Option<bool>) -> bool {
+    let Some(file) = session.map(|s| memo_dir(s).join("path-key-misses")) else { return true };
+    match hit {
+        None => fs::metadata(&file).map_or(0, |md| md.len()) < PATH_KEY_MISSES,
+        Some(true) => {
+            let _ = fs::remove_file(&file);
+            true
+        }
+        Some(false) => {
+            let append = || fs::File::options().append(true).create(true).open(&file)?.write_all(b".");
+            if append().is_err() {
+                let _ = file.parent().map(fs::create_dir_all);
+                let _ = append();
+            }
+            false
+        }
+    }
+}
+
 /// Computes the cross-worktree single-flight lock key for a compilation unit.
 ///
 /// For workspace crates, hashes the root source file's bytes (if readable and
@@ -11624,6 +11856,15 @@ fn run_unit(
         why_not = why_not.or(Some("special characters in the target path"));
     }
     let skip_store_work = (why_not.is_some() && !inv.can_be_extern()) || warm_incr_fast;
+    let unit_ctx;
+    let installation = if skip_store_work { None } else { shared_installation(ctx, inv, compiler, expanded, clippy) };
+    let ctx = match installation {
+        Some(installation) => {
+            unit_ctx = Ctx { installation: Some(std::sync::Arc::new(installation)), ..ctx.clone() };
+            &unit_ctx
+        }
+        None => ctx,
+    };
     let mut resolved = None;
     let (mut k1, mut complete, mut build_script) = if skip_store_work {
         (String::new(), false, None)
@@ -11712,7 +11953,8 @@ fn run_unit(
         Some(report) => report.export(),
         None => UnitReport::unexport(),
     }
-    let unit = Unit {
+    let path_ctx = ctx.installation.is_some().then(|| Ctx { installation: None, ..ctx.clone() });
+    let mut unit = Unit {
         llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts,
         report: report.as_ref(), guarded,
     };
@@ -11720,7 +11962,7 @@ fn run_unit(
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
     if why_not.is_none() {
-        let try_restore = |hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
+        let try_restore = |unit: &Unit, hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
             let mut try_key = |key: &str| -> bool {
                 for (path, m) in store.manifests(key) {
                     if let Some(parts) = &unit.key_parts {
@@ -11756,9 +11998,22 @@ fn run_unit(
             try_key(&rkey)
         };
         // Fast path: check local L1 store first with zero lock or network overhead.
-        if try_restore(&mut hashes) {
+        if try_restore(&unit, &mut hashes) {
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
+        }
+        // What earlier Forge versions stored for this installation is under
+        // its path. It is no proof for another one: a unit found there keeps
+        // that key, and so do the ones built on it.
+        let by_path = path_ctx.as_ref().map(|path_ctx| (level1_key(path_ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge).0, path_ctx));
+        if let Some((path_key, path_ctx)) = &by_path {
+            let shared_key = std::mem::replace(&mut unit.k1, path_key.clone());
+            unit.ctx = path_ctx;
+            if try_restore(&unit, &mut hashes) {
+                log_hash_stats(ctx, inv, 0, extern_hashes);
+                return UnitResult { code: 0, backend: initial_backend };
+            }
+            (unit.k1, unit.ctx) = (shared_key, ctx);
         }
         // Cross-worktree single-flight deduplication: acquired BEFORE any
         // scheduler slot so waiting worktrees never hold CPU or memory slots.
@@ -11769,13 +12024,13 @@ fn run_unit(
                     Ok(store::InflightLock::Leader(guard)) => {
                         // Re-check local L1 once after acquiring exclusive lock in
                         // case a previous leader finished right before us.
-                        if try_restore(&mut hashes) {
+                        if try_restore(&unit, &mut hashes) {
                             guard.finish(store::InflightOutcome::Shared);
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
                         // Query L2 S3 remote cache (populates L1 atomically on hit).
-                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                        if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
                             guard.finish(store::InflightOutcome::Shared);
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
@@ -11796,7 +12051,7 @@ fn run_unit(
                             store::WaitResult::Finished(outcome) => {
                                 if outcome != store::InflightOutcome::Failed {
                                     hashes.clear();
-                                    if try_restore(&mut hashes) {
+                                    if try_restore(&unit, &mut hashes) {
                                         log_hash_stats(ctx, inv, 0, extern_hashes);
                                         return UnitResult { code: 0, backend: initial_backend };
                                     }
@@ -11814,7 +12069,7 @@ fn run_unit(
                             }
                             store::WaitResult::LeaderCrashed => {
                                 hashes.clear();
-                                if try_restore(&mut hashes) {
+                                if try_restore(&unit, &mut hashes) {
                                     log_hash_stats(ctx, inv, 0, extern_hashes);
                                     return UnitResult { code: 0, backend: initial_backend };
                                 }
@@ -11829,7 +12084,7 @@ fn run_unit(
                     // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
                     // degrade gracefully without single-flight.
                     Err(_) => {
-                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                        if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
@@ -11837,7 +12092,7 @@ fn run_unit(
                     }
                 }
             }
-        } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
+        } else if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
         }
@@ -12256,6 +12511,8 @@ mod tests {
                     explain: false,
                     dev_dylib: false,
                     no_relocate: false,
+                    rustc_contents: None,
+                    installation: None,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -12283,6 +12540,34 @@ mod tests {
             let forge = inv.uses_forge(&self.ctx);
             level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_target_directory_is_looked_for_by_both_paths() {
+        let f = Fixture::new("target-needles");
+        let root = f.dir.canonicalize().unwrap();
+        let (real, link) = (root.join("real/target"), root.join("link"));
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        let bytes = |path: &Path| path.to_str().unwrap().as_bytes().to_vec();
+        // Nothing more to look for without a link.
+        let needles = |target: &Path| target_leak_needles(target, [target.join("debug/examples"), target.join("debug/deps")].iter().map(PathBuf::as_path));
+        assert_eq!(needles(&real), [bytes(&real)]);
+        let spelled = link.join("target");
+        assert_eq!(needles(&spelled), [bytes(&spelled), bytes(&real)]);
+        let missing = link.join("missing");
+        assert_eq!(needles(&missing), [bytes(&missing)]);
+        // Links below it, on the way to any of the directories.
+        let (debug, deps) = (root.join("elsewhere"), root.join("libraries"));
+        for dir in [&debug, &deps] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&debug, real.join("debug")).unwrap();
+        assert_eq!(needles(&real), [bytes(&real), bytes(&debug)]);
+        std::os::unix::fs::symlink(&deps, debug.join("deps")).unwrap();
+        assert_eq!(needles(&real), [bytes(&real), bytes(&debug), bytes(&deps)]);
+        assert_eq!(needles(&spelled), [bytes(&spelled), bytes(&real), bytes(&debug), bytes(&deps)]);
     }
 
     #[test]
@@ -16538,7 +16823,7 @@ mod tests {
             let started = SystemTime::now() + std::time::Duration::from_secs(5);
             fs::write(&lib, bytes).unwrap();
             let output = Output { rel: "libfoo-abc.rlib".into(), sha: hash::hex_of(bytes), size: bytes.len() as u64, exec: false };
-            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, None)
+            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, false, None)
         };
         let changed = "build script inputs changed during the build";
         let added = nested.join("0043_events.sql");
@@ -20593,32 +20878,32 @@ mod tests {
             target_in.display()
         );
         let debug_bin = parse_invocation(&debug_bin_line).unwrap();
-        // In-workspace target at root: strips `.`, keys `forge:oso-rel=target`.
+        // In-workspace target at root: strips `.`, keys `forge:oso-paths="target"`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
-        // Custom in-workspace target-alt: distinct `forge:oso-rel=target-alt` key.
+        // Custom in-workspace target-alt: a key of its own.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_alt.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target-alt".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target-alt\"".into())))
         );
         // Subdirectory CWD: strips canonical workspace root explicitly.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &subdir, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-rel=target".into())))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-paths=\"target\"".into())))
         );
         // Non-relocated build (workspace=None) with target inside cwd: strips `.`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), None, &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
-        // External CARGO_TARGET_DIR: strips target_dir with no oso-rel key tag.
+        // External CARGO_TARGET_DIR: strips target_dir, and the key does not say which it is.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), Some("forge:oso-paths=\"\"".into())))
         );
-        // Stripped --release link: strips `.` without oso-rel key tag so it shares across external targets.
+        // Stripped --release link: strips `.` without a key tag so it shares across external targets.
         let release_bin_line = format!(
             "--crate-name app --crate-type bin --emit=dep-info,link -C opt-level=3 -C strip=debuginfo --out-dir {}/release/deps src/main.rs",
             target_in.display()
@@ -20655,11 +20940,11 @@ mod tests {
         let proc_macro = parse_invocation(&proc_macro_line).unwrap();
         assert_eq!(
             macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
         assert_eq!(
             macos_oso_prefix(&proc_macro, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), Some("forge:oso-paths=\"\"".into())))
         );
         // Without the store: keeps absolute N_OSO paths.
         assert_eq!(macos_oso_prefix(&proc_macro, true, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
@@ -20673,6 +20958,82 @@ mod tests {
             macos_oso_prefix(&stripped, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
             Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), None))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A debug map has relative names that go through the links below the
+    /// target directory: where they lead to a library is part of the key.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_key_of_a_link_has_the_links_its_debug_map_goes_through() {
+        use std::os::unix::fs::symlink;
+        let dir = store::test_dir("oso-paths").canonicalize().unwrap();
+        let (root, other, outside) = (dir.join("ws"), dir.join("spelled"), dir.join("outside"));
+        let target = root.join("target");
+        for dir in ["target", "out-one", "out-two", "named"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::create_dir_all(outside.join("debug")).unwrap();
+        fs::create_dir_all(outside.join("out")).unwrap();
+        symlink(&root, &other).unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let ws = Workspace { real: root.to_str().unwrap().into(), spelled: other.to_str().unwrap().into(), manifest_dir: root.to_str().unwrap().into() };
+        // A program in `out`, and its library, in one directory of the older
+        // layout of Cargo or each in its own.
+        let line = |target: &Path, out: &str, options: &str| {
+            let t = target.display();
+            format!("--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 {options} --out-dir {t}/debug/{out} src/main.rs").replace("$T", &t.to_string())
+        };
+        let library = "--extern dep=$T/debug/deps/libdep-1.rlib -L dependency=$T/debug/deps";
+        let tag_of = |target: &Path, workspace: Option<&Workspace>, rel_out: Option<&str>, line: &str| {
+            let inv = parse_invocation(line).unwrap();
+            macos_oso_prefix(&inv, false, target.to_str(), workspace, &root, rel_out).unwrap().1
+        };
+        let tag = |target: &Path, options: &str| tag_of(target, Some(&ws), None, &line(target, "examples", options)).unwrap();
+        let debug = |to: &Path| {
+            let _ = fs::remove_file(target.join("debug"));
+            symlink(to, target.join("debug")).unwrap();
+        };
+
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target""#);
+        debug(&root.join("out-one"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+        assert_eq!(tag_of(&target, None, None, &line(&target, "deps", library)).unwrap(), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+        debug(&root.join("out-two"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-two""#);
+        // Without a library, all is named as the target directory is spelled:
+        // the older layout has `-L dependency=` even then.
+        for options in ["", "-L dependency=$T/debug/deps", "--extern proc_macro -L dependency=$T/debug/deps"] {
+            assert_eq!(tag(&target, options), r#"forge:oso-paths="target""#, "{options}");
+        }
+        // Unless rustc is given a directory that is spelled otherwise.
+        let own = line(&target, "deps", "");
+        assert_eq!(tag_of(&target, Some(&ws), Some("target/debug/deps"), &own).unwrap(), r#"forge:oso-paths="target""#);
+        assert_eq!(tag_of(&target, Some(&ws), Some("out-two/deps"), &own).unwrap(), r#"forge:oso-paths="target", "debug" -> "out-two""#);
+        // A native library, and one that is only searched for.
+        for options in ["-L native=$T/debug/build/x/out", "--extern dep=/other/libdep.rlib -L dependency=$T/debug/deps"] {
+            assert_eq!(tag(&target, options), r#"forge:oso-paths="target", "debug" -> "out-two""#, "{options}");
+        }
+        // Links to only some of the directories, and one through another.
+        symlink(root.join("named"), root.join("out-two/deps")).unwrap();
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-two", "debug/deps" -> "named""#);
+        // Not in the workspace: the name stays absolute, and the program is
+        // not stored (`target_leak_needles`).
+        debug(&outside.join("out"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target""#);
+        // Without debug information there is no debug map.
+        debug(&root.join("out-one"));
+        assert_eq!(tag_of(&target, Some(&ws), None, &line(&target, "deps", &format!("-C strip=debuginfo {library}"))), None);
+
+        // The target directory itself through a link in the workspace.
+        assert_eq!(tag(&root.join("link"), library), r#"forge:oso-paths="target", "link", "debug" -> "out-one""#);
+        assert_eq!(tag(&other.join("target"), library), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+
+        // One outside of the workspace, with a link in it.
+        assert_eq!(tag(&outside, library), r#"forge:oso-paths="""#);
+        fs::remove_dir(outside.join("debug")).unwrap();
+        symlink(outside.join("out"), outside.join("debug")).unwrap();
+        assert_eq!(tag(&outside, library), r#"forge:oso-paths="", "debug" -> "out""#);
         let _ = fs::remove_dir_all(&dir);
     }
 

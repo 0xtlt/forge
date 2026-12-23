@@ -1059,8 +1059,8 @@ keeps its own, and switching compiles nothing either.
 **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:
 
-* rustc (`rustc -vV` and its path), the plugin's content hash, and whether
-  this unit uses it;
+* rustc (the contents of its installation, or `rustc -vV` and its path: see
+  below), the plugin's content hash, and whether this unit uses it;
 * every argument: crate name, source path (registry crates: name and
   version), edition, crate type, `--cfg` (features), opt level, debug info,
   panic strategy, target, cargo's `-C metadata`, RUSTFLAGS;
@@ -1090,6 +1090,63 @@ output:
   looked up. These are only known after a compilation (from its dep-info),
   so each stored unit keeps the list, and a lookup re-hashes those files.
 
+**One release installed twice** (`stable` and `1.100.1`, or two machines that
+name it differently) shares units when the files are the same. What `rustc
+-vV` prints, the name and rustup's manifests do not prove it, so the
+front-end hashes the installation: `bin/rustc`, the libraries in `lib`, and
+all of `lib/rustlib/<host>` and `lib/rustlib/etc`. It does so once: a record
+in `$FORGE_HOME/cache` keeps each digest with the file's inode, size and
+times, and later builds only look at those. They are looked at again before a
+unit is stored, so an installation updated during a build stores nothing.
+The path stays in the key, and nothing is shared, when:
+
+* the installation is not a directory of rustup's `toolchains`, has a symbolic
+  link in it, or its `rustc` is a script, a proxy or a program that runs the
+  compiler of another installation;
+* its name is not spelled as on disk (`+STABLE` on macOS): rustc writes the
+  name on disk in what it links, and a search for the other would miss it;
+* the source of the standard library (`rust-src`) or of the compiler
+  (`rustc-src`, which the `rustc-dev` component installs) is there, even in
+  both: rustc writes its path in outputs;
+* one has a file for the host that the other does not, since rustc could load
+  it. `llvm-tools`, which `forge setup` installs, only counts for links: rustc
+  puts its directory first in the linker's `PATH`, and the `rust-objcopy` that
+  strips on macOS does not start without its libLLVM in Rust 1.99.1 and
+  1.100.1, so the same program is stripped with it and not without. For a
+  library, rustc runs nothing from that directory. A proc-macro is a link:
+  with `llvm-tools` on one side its key differs, and so do those of the crates
+  that use it, even if its bytes are the same;
+* the unit is for another target, clippy's, or of `-Zbuild-std`, or it is
+  compiled with `--sysroot`, a wrapper, or a loader variable that brings other
+  libraries into rustc (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, ...).
+
+An output or a message that names the installation's directory keeps its unit
+there: the manifest then holds the path, which no other installation matches.
+So do links where a search would not find it (PDBs, and debug sections
+outside macOS). On macOS that is every program, build script and proc-macro
+linked with a debug map. On Linux, links given the bundled linker have its path
+in their key.
+
+The key of a crate that uses a proc-macro holds the key and the digest of the
+proc-macro's file. In one local store, an identical installation takes the
+proc-macro itself, so what uses it follows. The remote cache has no linked
+files: each machine links the proc-macro, and what uses it is shared if the
+key and the bytes are the same. Without debug information (release builds by
+default) the bytes were, on macOS, in the tests with Rust 1.99.1, 1.100.1 and
+a nightly: Forge links such a proc-macro without debug notes. With it, they
+name the installation and never are. The first machine with a given name then
+compiles those crates again, and uploads them for the next one with that name.
+
+After a miss, a unit is also looked up under the key with the path, where
+earlier versions stored it. It keeps that key, and so do the units compiled
+against it: they are not shared with an installation of another name until they
+are compiled without it. With a remote cache that is two more requests per
+unit, until eight units in a row are not there. The count is for the whole
+build, so eight new or edited crates at its start leave the older units
+unused, in every build where that happens. The remote cache also has one
+manifest per key: two installations that share a key, but whose library names
+its installation, replace each other's (a miss, never a wrong unit).
+
 Next to each output file, the wrapper leaves an id: the hash of the unit's
 key and of the file's content. Dependents hash that id, so a key covers
 the whole dependency graph below it, object code included; that is what
@@ -1101,7 +1158,14 @@ stored.
 Not stored at all: incremental compilations that generate code (dev builds
 of workspace crates), and any output that embeds the project's target directory (a
 binary with debug info, a workspace crate including generated code). They
-are simply compiled, as with cargo. Paths inside the target directory are
+are simply compiled, as with cargo. The directory is looked for as it is
+spelled and as it resolves: on macOS, a program with debug info built through
+a linked `CARGO_TARGET_DIR` (or a linked `debug` in it) names the real one. If
+that is in the workspace, ld makes the name relative (`out-one/...`, with
+`target/debug` a link to `out-one`), and the program is stored. The key of a
+program with debug info therefore has the links its debug map goes through:
+another destination compiles it again, and the libraries are shared all the
+same. Paths inside the target directory are
 replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
