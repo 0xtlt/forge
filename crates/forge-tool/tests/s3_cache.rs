@@ -2,6 +2,9 @@
 
 #[cfg(unix)]
 mod common;
+#[cfg(unix)]
+#[path = "common/installation.rs"]
+mod installation;
 
 use std::collections::HashMap;
 use std::fs;
@@ -1128,6 +1131,57 @@ mod e2e_builds {
         let c = build("c", &explained);
         assert_eq!(count_lines(&compile_log), 1, "not taken from S3");
         assert_eq!(records(&c), 1);
+    }
+
+    /// Two machines have one release under two names (issue #1771): what one
+    /// uploads serves the other if the files of the installations are the
+    /// same. What an earlier Forge uploaded, under the path of rustc, still
+    /// serves that path.
+    #[test]
+    fn identical_installations_share_the_remote_cache() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new("installations");
+        let Some(roots) = installation::install(tmp.path(), &["stable-test", "1.0.0-test", "modified-test"], true) else {
+            eprintln!("skipped: not a toolchain of rustup's");
+            return;
+        };
+        let [stable, numeric, modified] = &roots[..] else { unreachable!() };
+        fs::write(installation::libstd(modified).with_file_name("libextra-0.rlib"), "").unwrap();
+        let builds = std::cell::Cell::new(0);
+        // A build on a new machine: did it take the crate from S3, and what
+        // did it ask for?
+        let build = |root: &Path, env: &[(&str, &str)]| {
+            builds.set(builds.get() + 1);
+            let dir = tmp.path().join(format!("machine-{}", builds.get()));
+            let home = dir.join("home");
+            write_trusted_config(
+                &home,
+                &format!("[store.s3]\nbucket = \"{TEST_BUCKET}\"\nregion = \"us-east-1\"\nendpoint = \"{}\"\nprefix = \"{TEST_PREFIX}\"\n", server.endpoint()),
+            );
+            create_demo_crate(&dir.join("project"), "pub fn value() -> u32 { 1 }\n");
+            server.clear_requests();
+            let env = [&[("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID), ("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET)], env].concat();
+            let (cargo, rustc) = (installation::tool(root, "cargo"), installation::tool(root, "rustc"));
+            let out = run_build(&home, &dir.join("store"), &dir.join("project"), &dir.join("target"), &cargo, &rustc, &env);
+            let text = combined(&out);
+            assert!(out.status.success(), "{text}");
+            let unit_gets = server.requests().iter().filter(|r| r.method == "GET" && r.path.contains("/v2/units/")).count();
+            (text.contains("remote S3: 1 hit"), unit_gets)
+        };
+        let read_only = [("FORGE_STORE_S3_READ_ONLY", "true")];
+
+        // Nothing there: two keys as before, and the two of earlier versions.
+        assert_eq!(build(stable, &[]), (false, 4));
+        assert_eq!(build(numeric, &read_only), (true, 2));
+        assert_eq!(build(modified, &read_only), (false, 4));
+
+        // With something else loaded into rustc, the path is in the key, as
+        // in earlier versions.
+        server.clear_objects();
+        let preload = if cfg!(target_os = "macos") { ("DYLD_INSERT_LIBRARIES", "/usr/lib/libSystem.B.dylib") } else { ("LD_PRELOAD", "libc.so.6") };
+        assert_eq!(build(stable, &[preload]), (false, 2));
+        assert_eq!(build(stable, &read_only), (true, 4));
+        assert_eq!(build(numeric, &read_only), (false, 4));
     }
 
     #[test]

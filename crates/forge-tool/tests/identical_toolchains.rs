@@ -1,0 +1,259 @@
+//! One release of Rust installed twice (`stable` and `1.100.1`): the units
+//! of one installation serve the other when their files are the same, and
+//! only then. What `rustc -vV` prints, names and manifests prove nothing
+//! (issue #1771).
+//!
+//! Compiles with LLVM, with copies of the toolchain the tests run with.
+
+#[path = "common/installation.rs"]
+mod installation;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use installation::{install, libstd, tool};
+
+/// `math` has no code of the standard library, `text` instantiates some, and
+/// `both` is built on them.
+const FILES: &[(&str, &str)] = &[
+    ("Cargo.toml", "[workspace]\nmembers = [\"math\", \"text\", \"both\"]\nresolver = \"2\"\n"),
+    ("math/Cargo.toml", "[package]\nname = \"math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("math/src/lib.rs", "pub fn other(x: u32) -> u32 { x ^ 1 }\n"),
+    ("text/Cargo.toml", "[package]\nname = \"text\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    ("text/src/lib.rs", "pub fn sorted(mut v: Vec<String>) -> Vec<String> { v.sort(); v.insert(0, String::new()); v }\n"),
+    ("both/Cargo.toml", "[package]\nname = \"both\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmath = { path = \"../math\" }\ntext = { path = \"../text\" }\n"),
+    ("both/src/lib.rs", "pub fn run() -> usize { text::sorted(vec![]).len() + math::other(1) as usize }\n"),
+];
+
+struct Sandbox(PathBuf);
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Sandbox {
+        let dir = std::env::temp_dir().join(format!("forge-identical-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (file, text) in FILES {
+            let path = dir.join("project").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        Sandbox(dir)
+    }
+
+    /// Builds the project from nothing with the toolchain at `root`: how
+    /// many units came from `store`, and how many were compiled.
+    fn build(&self, root: &Path, store: &str, env: &[(&str, &str)]) -> (usize, usize) {
+        let _ = fs::remove_dir_all(self.0.join("target"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+        for (name, _) in std::env::vars_os() {
+            let name = name.to_string_lossy().into_owned();
+            let ours = ["CARGO", "RUST", "FORGE_", "__FORGE_", "SOURCE_DATE_EPOCH", "LD_", "DYLD_"].iter().any(|p| name.starts_with(p));
+            if ours && !matches!(name.as_str(), "CARGO_HOME" | "RUSTUP_HOME") {
+                cmd.env_remove(name);
+            }
+        }
+        cmd.args(["build", "--llvm"]).current_dir(self.0.join("project"));
+        cmd.env("FORGE_CARGO", tool(root, "cargo")).env("FORGE_RUSTC", tool(root, "rustc"));
+        cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_STORE", self.0.join(store)).env("CARGO_TARGET_DIR", self.0.join("target"));
+        cmd.env("FORGE_NATIVE_CACHE", "0").env("CARGO_NET_OFFLINE", "true").env("RUSTFLAGS", "");
+        // Incremental libraries have random names of objects in them.
+        cmd.env("CARGO_INCREMENTAL", "0");
+        for (name, value) in env {
+            // Not set, for an empty value.
+            if value.is_empty() { cmd.env_remove(name) } else { cmd.env(name, value) };
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let line = stderr.lines().find(|l| l.contains("from the store")).unwrap_or_else(|| panic!("{stderr}"));
+        let before = |what: &str| line[..line.find(what).unwrap()].split_whitespace().next_back().unwrap().parse().unwrap();
+        (before(" unit"), before(" compiled"))
+    }
+
+    /// What the last build wrote for the libraries, by name.
+    fn libraries(&self) -> Vec<(String, Vec<u8>)> {
+        // Where they are depends on the version of Cargo; `.forge-ids` has
+        // records of the same names.
+        let mut out = Vec::new();
+        let mut dirs = vec![self.0.join("target/debug")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.file_name().into_string().unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.extend((name != ".forge-ids").then(|| entry.path()));
+                } else if name.contains('-') && (name.ends_with(".rlib") || name.ends_with(".rmeta")) {
+                    out.push((name, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        assert_eq!(out.len(), 6, "{:?}", out.iter().map(|(name, _)| name).collect::<Vec<_>>());
+        out
+    }
+}
+
+fn contains(data: &[u8], needle: &str) -> bool {
+    memchr::memmem::find(data, needle.as_bytes()).is_some()
+}
+
+/// Replaces `old` by `new` (of the same length) in the file, whose size and
+/// modification time stay the same.
+fn patch(path: &Path, old: &str, new: &str) {
+    assert_eq!(old.len(), new.len());
+    let time = fs::metadata(path).unwrap().modified().unwrap();
+    let mut data = fs::read(path).unwrap();
+    let at = memchr::memmem::find(&data, old.as_bytes()).unwrap_or_else(|| panic!("no {old:?} in {}", path.display()));
+    data[at..at + old.len()].copy_from_slice(new.as_bytes());
+    // A new file: the old one may be a link to another installation's.
+    fs::remove_file(path).unwrap();
+    fs::write(path, data).unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+}
+
+#[test]
+fn installations_with_the_same_files_share_units_and_modified_ones_do_not() {
+    let s = Sandbox::new("same");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], false) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+
+    // What each installation writes on its own is the same.
+    assert_eq!(s.build(stable, "store", &[]), (0, 3));
+    let expected = s.libraries();
+    assert_eq!(s.build(numeric, "other-store", &[]), (0, 3));
+    assert!(s.libraries() == expected, "the outputs depend on the installation");
+    // So one takes the units of the other, in both directions.
+    assert_eq!(s.build(numeric, "store", &[]), (3, 0));
+    assert!(s.libraries() == expected);
+    assert_eq!(s.build(stable, "other-store", &[]), (3, 0));
+
+    // Incremental units too, as `forge build` makes them by default.
+    let incremental = ("CARGO_INCREMENTAL", "");
+    assert_eq!(s.build(stable, "incremental-store", &[incremental]), (0, 3));
+    assert_eq!(s.build(numeric, "incremental-store", &[incremental]), (3, 0));
+
+    // Another standard library in the same release, of the same size and
+    // time: nothing is shared, and the modified installation has its own.
+    let std = libstd(numeric);
+    patch(&std, "/rustc/", "/RUSTC/");
+    assert_eq!(s.build(numeric, "store", &[]), (0, 3));
+    assert_eq!(s.build(numeric, "store", &[]), (3, 0));
+    assert_eq!(s.build(stable, "store", &[]), (3, 0));
+    patch(&std, "/RUSTC/", "/rustc/");
+    assert_eq!(s.build(numeric, "store", &[]), (3, 0));
+    // A component more.
+    let extra = std.with_file_name("libextra-0.rlib");
+    fs::write(&extra, "").unwrap();
+    assert_eq!(s.build(numeric, "other-store", &[]), (0, 3));
+    fs::remove_file(&extra).unwrap();
+
+    // `--sysroot` names other files than those of the installation.
+    let flags = format!("--sysroot={}", stable.display());
+    assert_eq!(s.build(stable, "sysroot-store", &[("RUSTFLAGS", &flags)]), (0, 3));
+    assert_eq!(s.build(numeric, "sysroot-store", &[("RUSTFLAGS", &flags)]), (0, 3));
+
+    #[cfg(unix)]
+    {
+        // A script that starts the same rustc, where rustc should be.
+        let rustc = tool(numeric, "rustc");
+        let moved = numeric.join("bin/rustc-moved");
+        fs::rename(&rustc, &moved).unwrap();
+        for (target, store) in [(&moved, "own-script-store"), (&tool(stable, "rustc"), "script-store")] {
+            fs::write(&rustc, format!("#!/bin/sh\nexec '{}' \"$@\"\n", target.display())).unwrap();
+            fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            assert_eq!(s.build(stable, store, &[]), (0, 3));
+            assert_eq!(s.build(numeric, store, &[]), (0, 3));
+        }
+        fs::rename(&moved, &rustc).unwrap();
+        assert_eq!(s.build(numeric, "store", &[]), (3, 0));
+        // A link to an installation (`rustup toolchain link`).
+        let linked = s.0.join("toolchains/linked-test");
+        std::os::unix::fs::symlink(numeric, &linked).unwrap();
+        assert_eq!(s.build(&linked, "store", &[]), (0, 3));
+    }
+}
+
+/// With the sources of the standard library installed, rustc writes their
+/// path into the code it instantiates (panic locations): nothing is shared,
+/// as before.
+#[test]
+fn installations_with_sources_keep_their_units() {
+    let s = Sandbox::new("sources");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], true) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+    assert_eq!(s.build(stable, "store", &[]), (0, 3));
+    for (root, name) in [(stable, "stable-test"), (numeric, "1.0.0-test")] {
+        let src = root.join("lib/rustlib/src/rust/library/std/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("lib.rs"), "").unwrap();
+        assert_eq!(s.build(root, "store", &[]), (0, 3));
+        assert!(s.libraries().iter().any(|(_, data)| contains(data, name)));
+    }
+    assert_eq!(s.build(stable, "store", &[]), (3, 0));
+    assert_eq!(s.build(numeric, "store", &[]), (3, 0));
+}
+
+/// The debug information of a program says where the standard library is: the
+/// program is for its installation. Without, it can be for both.
+#[test]
+fn a_program_that_names_its_installation_stays_with_it() {
+    let s = Sandbox::new("program");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], true) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+    fs::write(s.0.join("project/both/src/main.rs"), "fn main() { println!(\"{}\", both::run()); }\n").unwrap();
+    let program = s.0.join("target/debug").join(format!("both{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(s.build(stable, "store", &[]), (0, 4));
+    assert_eq!(s.build(numeric, "store", &[]), (3, 1));
+    assert!(!contains(&fs::read(&program).unwrap(), "stable-test"));
+    assert_eq!(s.build(numeric, "store", &[]), (4, 0));
+    assert!(!contains(&fs::read(&program).unwrap(), "stable-test"));
+    assert_eq!(s.build(stable, "store", &[]), (4, 0));
+
+    let stripped = [("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_DEV_STRIP", "debuginfo")];
+    assert_eq!(s.build(stable, "store", &stripped), (0, 4));
+    assert!(!contains(&fs::read(&program).unwrap(), "stable-test"));
+    let (reused, compiled) = s.build(numeric, "store", &stripped);
+    assert!(reused >= 3 && reused + compiled == 4, "{reused} reused, {compiled} compiled");
+    // Elsewhere the link can name the installation: a PDB, or the bundled
+    // linker as an argument.
+    assert!(reused == 4 || !cfg!(target_os = "macos"));
+    assert_eq!(Command::new(&program).output().unwrap().stdout, b"1\n");
+}
+
+/// A unit stored under the path of an installation (by an earlier Forge, or
+/// while something else was loaded into rustc) still serves it, and no other.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn units_stored_under_the_path_of_an_installation_only_serve_it() {
+    let s = Sandbox::new("path");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], true) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+    let preload = if cfg!(target_os = "macos") { ("DYLD_INSERT_LIBRARIES", "/usr/lib/libSystem.B.dylib") } else { ("LD_PRELOAD", "libc.so.6") };
+    assert_eq!(s.build(stable, "store", &[preload]), (0, 3));
+    let expected = s.libraries();
+    assert_eq!(s.build(numeric, "store", &[]), (0, 3));
+    // Its own units are found first, and then those under its path.
+    assert_eq!(s.build(stable, "store", &[]), (3, 0));
+    let _ = fs::remove_dir_all(s.0.join("store"));
+    assert_eq!(s.build(stable, "store", &[preload]), (0, 3));
+    assert_eq!(s.build(stable, "store", &[]), (3, 0));
+    assert!(s.libraries() == expected);
+    assert_eq!(s.build(numeric, "store", &[]), (0, 3));
+}

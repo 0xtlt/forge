@@ -14,7 +14,8 @@
 //!
 //! ## The key
 //!
-//! Level 1 (`K1`), known before compiling: rustc version, backend (plugin
+//! Level 1 (`K1`), known before compiling: rustc (`rustc -vV` and its path,
+//! or the contents of its installation, see `toolchain_id`), backend (plugin
 //! content hash) and whether this unit uses it, the working directory, every
 //! argument (features and cfgs, opt flags, `-C metadata`, RUSTFLAGS, ...),
 //! the environment cargo sets (`CARGO_PKG_*`, ...), the contents of the
@@ -124,6 +125,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::explain;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Method, Output, Store};
+use crate::toolchain_id::Installation;
 
 #[cfg(not(any(
     all(windows, target_arch = "x86_64", any(target_env = "gnu", target_env = "msvc")),
@@ -356,6 +358,12 @@ pub struct Ctx {
     /// Set by the front-end when `FORGE_RELOCATE_WORKSPACE=0` while
     /// `__FORGE_WORKSPACE_ROOT` is still forwarded for `dev_dylib`.
     pub no_relocate: bool,
+    /// The record of what is in rustc's installation (`toolchain_id`), when
+    /// it can share its units with an identical one.
+    pub rustc_contents: Option<PathBuf>,
+    /// That record, for the units it applies to ([`shared_installation`]).
+    /// Their keys hold the identity of the contents instead of `rustc_id`.
+    installation: Option<std::sync::Arc<Installation>>,
 }
 
 /// How `FORGE_NO_LLD=1` controls Linux GNU linker selection in the wrapper.
@@ -651,6 +659,8 @@ impl Ctx {
                 None => crate::dev_dylib::parse_toggle(var(crate::dev_dylib::ENV_FLAG).as_deref()),
             },
             no_relocate: var(crate::dev_dylib::INTERNAL_NO_RELOCATE_ENV).is_some(),
+            rustc_contents: var("__FORGE_RUSTC_CONTENTS").map(PathBuf::from),
+            installation: None,
         })
     }
 }
@@ -4681,6 +4691,15 @@ fn key_with_items(
     uses_forge: bool,
     items: Option<&mut Vec<explain::Item>>,
 ) -> Level1Key {
+    // Installations of rustc with the same contents have the same keys.
+    let shared;
+    let ctx = match &ctx.installation {
+        Some(installation) => {
+            shared = Ctx { rustc_id: installation.id(), installation: None, ..ctx.clone() };
+            &shared
+        }
+        None => ctx,
+    };
     let mut h = Hasher::derive_key("forge store v2 unit");
     let mut complete = true;
     let mut uncacheable = None;
@@ -5021,7 +5040,7 @@ fn explain_env(name: &str, value: &str) -> (&'static str, String, String) {
 /// `f` applied to each of `items` on up to `workers` threads (none of its
 /// own for one), the results in the order of the items. Once `stop` holds
 /// for a result, the items not started yet are left out (None).
-fn parallel_map<T: Send, R: Send>(
+pub(crate) fn parallel_map<T: Send, R: Send>(
     items: Vec<T>,
     workers: usize,
     f: impl Fn(T) -> R + Sync,
@@ -8240,6 +8259,16 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
     Some((crate_dir, session_dir, session_path))
 }
 
+/// Does a file of the incremental session name rustc's installation? Yes if
+/// one cannot be read.
+fn session_names(session: &Path, installation: &Installation) -> bool {
+    let Ok(entries) = fs::read_dir(session) else { return true };
+    entries.into_iter().any(|entry| {
+        let Ok(path) = entry.map(|e| e.path()) else { return true };
+        if path.is_dir() { session_names(&path, installation) } else { fs::read(&path).map_or(true, |data| installation.named_in(&data)) }
+    })
+}
+
 /// Compresses and BLAKE3-hashes a finalized workspace incremental session into
 /// `<store>/v2/tmp/` completely OUTSIDE all locks. `Err`: why it cannot be
 /// stored, for [`PACK_EVENT`].
@@ -8622,7 +8651,7 @@ fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool
         && !is_wasm32(inv.effective_target())
 }
 
-impl Unit<'_> {
+impl<'a> Unit<'a> {
     /// The package of this unit, as its key records are filed.
     fn package<'s>(&'s self, parts: &'s KeyParts<'_>) -> &'s str {
         parts.env.get("CARGO_PKG_NAME").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(self.inv.crate_name)
@@ -8706,7 +8735,9 @@ impl Unit<'_> {
             let env_before: HashMap<&str, &Option<String>> = old.env.iter().map(|(k, v)| (k.as_str(), v)).collect();
             for (name, value) in &now.env {
                 if env_before.get(name.as_str()) != Some(&value) {
-                    out.push(format!("env!({name}) changed"));
+                    // Not read by the crate: see `put`.
+                    let bound = name == "__FORGE_SYSROOT";
+                    out.push(if bound { "names the path of another Rust installation".to_owned() } else { format!("env!({name}) changed") });
                 }
             }
             let unread = old.env.iter().filter(|(k, _)| !now.env.iter().any(|(n, _)| n == k));
@@ -9041,7 +9072,12 @@ impl Unit<'_> {
                 None
             }
         };
+        // An output that names the installation of rustc is not the one an
+        // identical installation would write.
+        let installation = self.ctx.installation.as_deref().filter(|_| why_not.is_none());
+        let names_installation = |data: &[u8]| installation.is_some_and(|i| i.named_in(data));
         struct PipelinedMeta {
+            names_installation: bool,
             sha: String,
             size: u64,
             stamp: String,
@@ -9098,6 +9134,7 @@ impl Unit<'_> {
                 note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
                 let Some(stamp) = stamp else { return };
                 let leak = if why_not.is_none() { check_leaks(hashed.bytes()) } else { None };
+                let named = names_installation(hashed.bytes());
                 let sha = hashed.sha().to_owned();
                 let size = hashed.len() as u64;
                 let data = (buffer_outputs
@@ -9105,7 +9142,7 @@ impl Unit<'_> {
                     && why_not.is_none()
                     && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
                     .then_some(hashed);
-                pipelined.borrow_mut().insert(path, PipelinedMeta { sha, size, stamp, read_started, leak, data });
+                pipelined.borrow_mut().insert(path, PipelinedMeta { names_installation: named, sha, size, stamp, read_started, leak, data });
             }
         };
         if self.incr.materialize_pending
@@ -9428,6 +9465,7 @@ impl Unit<'_> {
         let mut pipelined = pipelined.into_inner();
         let need_leak_check = why_not.is_none();
         let mut workspace_leaked = false;
+        let mut installation_named = false;
         let mut record_leak = |leak: Option<Leak>, why_not: &mut Option<&'static str>| match leak {
             Some(Leak::Target) => *why_not = why_not.or(Some("output embeds the target directory")),
             Some(Leak::WorkspaceHard) => *why_not = why_not.or(Some("output embeds the workspace path")),
@@ -9440,6 +9478,7 @@ impl Unit<'_> {
                 && settled_extern_stamp(&path, meta.read_started).as_deref() == Some(meta.stamp.as_str())
             {
                 record_leak(meta.leak, &mut why_not);
+                installation_named |= meta.names_installation;
                 bytes += meta.size;
                 recorded.push(RecordedOutput {
                     path,
@@ -9451,7 +9490,7 @@ impl Unit<'_> {
             }
             pending_outputs.push((rel, path, exec));
         }
-        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>)> {
+        let process_output = |(rel, path, exec): (String, PathBuf, bool)| -> Option<(RecordedOutput, Option<Leak>, bool)> {
             let (data, stamp, expected_md) = read_with_stamp_and_metadata(&path).ok()?;
             output_hashes.fetch_add(1, Ordering::Relaxed);
             let hashed = store::HashedBytes::new(data);
@@ -9461,22 +9500,23 @@ impl Unit<'_> {
             note_impure_provenance(&path, self.inv, Some(hashed.bytes()));
             let size = hashed.len() as u64;
             let sha = hashed.sha().to_owned();
-            let (leak, kept) = if need_leak_check {
+            let (leak, named, kept) = if need_leak_check {
                 // A compressed IR body can still name the old target directory.
                 // Its content address covers the exact on-disk bytes.
                 if path.extension().is_some_and(|ext| ext == "forge-lto") {
                     let decoded = forge::ir::sidecar::decode(hashed.into_bytes()).ok()?;
-                    (check_leaks(&decoded), None)
+                    (check_leaks(&decoded), names_installation(&decoded), None)
                 } else {
                     let leak = check_leaks(hashed.bytes());
+                    let named = names_installation(hashed.bytes());
                     let kept = (buffer_outputs
                         && hashed.len() <= MAX_BUFFERED_INGEST_BYTES
                         && !matches!(leak, Some(Leak::Target | Leak::WorkspaceHard)))
                         .then_some(hashed);
-                    (leak, kept)
+                    (leak, named, kept)
                 }
             } else {
-                (None, None)
+                (None, false, None)
             };
             Some((
                 RecordedOutput {
@@ -9486,11 +9526,13 @@ impl Unit<'_> {
                     expected_md,
                 },
                 leak,
+                named,
             ))
         };
         let workers = pending_outputs.len().min(4);
-        for (rec, leak) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
+        for (rec, leak, named) in parallel_map(pending_outputs, workers, process_output, |_| false).into_iter().flatten().flatten() {
             record_leak(leak, &mut why_not);
+            installation_named |= named;
             bytes += rec.output.size;
             recorded.push(rec);
         }
@@ -9521,6 +9563,13 @@ impl Unit<'_> {
         } else {
             None
         };
+        // The session goes where the unit goes.
+        if !installation_named
+            && pending_incremental.is_some()
+            && let (Some(installation), Some((_, _, session))) = (&self.ctx.installation, &located_session)
+        {
+            installation_named = session_names(session, installation);
+        }
         let stored = match why_not {
             Some(reason) => Err(reason),
             None => self.put(
@@ -9531,6 +9580,7 @@ impl Unit<'_> {
                 &stdout_all,
                 prev_hashes,
                 workspace_leaked,
+                installation_named,
                 pending_incremental,
             ),
         };
@@ -9577,6 +9627,7 @@ impl Unit<'_> {
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
         workspace_leaked: bool,
+        installation_named: bool,
         mut pending_incremental: Option<store::StagedIncrementalPack>,
     ) -> Result<(Method, bool), &'static str> {
         // Without `forge`'s file to take them (`forge_ir::time`), the
@@ -9656,6 +9707,18 @@ impl Unit<'_> {
             }
         } else if workspace_leaked {
             return Err("output embeds the workspace path");
+        }
+        if let Some(installation) = &self.ctx.installation {
+            // The key says what the front-end found in the installation.
+            if !installation.unchanged() {
+                return Err("the toolchain changed during the build");
+            }
+            if installation_named
+                || may_hide_paths(self.inv)
+                || [stderr, stdout, dep_text.as_bytes()].iter().any(|text| installation.named_in(text))
+            {
+                env.push(("__FORGE_SYSROOT".to_owned(), Some(installation.root().to_str().ok_or("a path that is not UTF-8")?.to_owned())));
+            }
         }
         let k2 = level2_key(&self.k1, &inputs, &env);
         let key = self.stored_under(std::str::from_utf8(stderr).map_err(|_| "non-UTF-8 diagnostics")?);
@@ -9825,6 +9888,33 @@ impl Unit<'_> {
         } else {
             session_log(self.ctx, "s3-err", self.inv, 0, 0, &detail);
         }
+    }
+
+    /// [`Unit::try_fetch_s3`] under the key of the unit, then under the one
+    /// that names the path of the installation. The unit keeps the key it is
+    /// found under.
+    fn try_fetch_s3_by_either_key(
+        &mut self,
+        hashes: &mut HashMap<String, Option<HashedInput>>,
+        check_static_link: bool,
+        by_path: Option<&(String, &'a Ctx)>,
+    ) -> bool {
+        if self.try_fetch_s3(hashes, check_static_link) {
+            return true;
+        }
+        let Some((path_key, path_ctx)) = by_path else { return false };
+        let session = self.ctx.session.as_deref();
+        if self.resolve_s3_client().is_none() || !remote_has_path_keys(session, None) {
+            return false;
+        }
+        let shared = (std::mem::replace(&mut self.k1, path_key.clone()), self.ctx);
+        self.ctx = path_ctx;
+        let hit = self.try_fetch_s3(hashes, check_static_link);
+        remote_has_path_keys(session, Some(hit));
+        if !hit {
+            (self.k1, self.ctx) = shared;
+        }
+        hit
     }
 
     /// Queries the S3 remote cache (L2) on a local L1 miss. Downloads only
@@ -10946,6 +11036,58 @@ fn single_flight_enabled() -> bool {
     std::env::var("FORGE_SINGLE_FLIGHT").ok().as_deref() != Some("0")
 }
 
+/// The installation of rustc, if this unit is compiled by it alone and an
+/// identical one would compile it the same way. Host code only: the record
+/// says nothing of the other targets. Not clippy, whose driver has its own
+/// key, a wrapper, another sysroot, or `-Zbuild-std` (its sources are in the
+/// installation).
+fn shared_installation(ctx: &Ctx, inv: &Invocation, compiler: &[String], expanded: &[String], clippy: bool) -> Option<Installation> {
+    let [rustc] = compiler else { return None };
+    if clippy
+        || inv.target.is_some_and(|target| target != ctx.host)
+        || inv.hashed.iter().any(|(flag, _)| *flag == "--sysroot")
+        || is_sysroot_crate(expanded)
+    {
+        return None;
+    }
+    let installation = Installation::read(ctx.rustc_contents.as_deref()?)?;
+    (installation.rustc() == Path::new(rustc) && !installation.loader_overridden(|name| std::env::var_os(name))).then_some(installation)
+}
+
+/// Can the outputs of this unit hold the path of its installation where a
+/// search of their bytes does not find it? Compressed debug sections, and
+/// the pages of a PDB. A Mach-O image has no debug sections, only the paths
+/// of the objects that do. What is not linked never holds the path (see
+/// `toolchain_id`).
+fn may_hide_paths(inv: &Invocation) -> bool {
+    inv.is_link() && (cfg!(windows) || (!cfg!(target_os = "macos") && inv.has_debuginfo()))
+}
+
+/// How many units in a row the remote cache did not have under the keys of
+/// earlier Forge versions before a build stops asking for them.
+const PATH_KEY_MISSES: u64 = 8;
+
+/// See [`PATH_KEY_MISSES`]. `hit` is the last answer; None asks whether to
+/// go on.
+fn remote_has_path_keys(session: Option<&Path>, hit: Option<bool>) -> bool {
+    let Some(file) = session.map(|s| memo_dir(s).join("path-key-misses")) else { return true };
+    match hit {
+        None => fs::metadata(&file).map_or(0, |md| md.len()) < PATH_KEY_MISSES,
+        Some(true) => {
+            let _ = fs::remove_file(&file);
+            true
+        }
+        Some(false) => {
+            let append = || fs::File::options().append(true).create(true).open(&file)?.write_all(b".");
+            if append().is_err() {
+                let _ = file.parent().map(fs::create_dir_all);
+                let _ = append();
+            }
+            false
+        }
+    }
+}
+
 /// Computes the cross-worktree single-flight lock key for a compilation unit.
 ///
 /// For workspace crates, hashes the root source file's bytes (if readable and
@@ -11415,6 +11557,15 @@ fn run_unit(
         why_not = why_not.or(Some("special characters in the target path"));
     }
     let skip_store_work = (why_not.is_some() && !inv.can_be_extern()) || warm_incr_fast;
+    let unit_ctx;
+    let installation = if skip_store_work { None } else { shared_installation(ctx, inv, compiler, expanded, clippy) };
+    let ctx = match installation {
+        Some(installation) => {
+            unit_ctx = Ctx { installation: Some(std::sync::Arc::new(installation)), ..ctx.clone() };
+            &unit_ctx
+        }
+        None => ctx,
+    };
     let mut resolved = None;
     let (mut k1, mut complete, mut build_script) = if skip_store_work {
         (String::new(), false, None)
@@ -11503,7 +11654,8 @@ fn run_unit(
         Some(report) => report.export(),
         None => UnitReport::unexport(),
     }
-    let unit = Unit {
+    let path_ctx = ctx.installation.is_some().then(|| Ctx { installation: None, ..ctx.clone() });
+    let mut unit = Unit {
         llvm_only_marker: marker, uses_forge, inline_retry, ctx, inv, paths: &paths, store: &store, k1, complete, build_script, sdkroot, clippy, incr, key_parts,
         report: report.as_ref(), guarded,
     };
@@ -11511,7 +11663,7 @@ fn run_unit(
     let mut hashes = HashMap::new();
     let compiler_cmd = resolved.as_deref().unwrap_or(compiler);
     if why_not.is_none() {
-        let try_restore = |hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
+        let try_restore = |unit: &Unit, hashes: &mut HashMap<String, Option<HashedInput>>| -> bool {
             let mut try_key = |key: &str| -> bool {
                 for (path, m) in store.manifests(key) {
                     if let Some(parts) = &unit.key_parts {
@@ -11547,9 +11699,22 @@ fn run_unit(
             try_key(&rkey)
         };
         // Fast path: check local L1 store first with zero lock or network overhead.
-        if try_restore(&mut hashes) {
+        if try_restore(&unit, &mut hashes) {
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
+        }
+        // What earlier Forge versions stored for this installation is under
+        // its path. It is no proof for another one: a unit found there keeps
+        // that key, and so do the ones built on it.
+        let by_path = path_ctx.as_ref().map(|path_ctx| (level1_key(path_ctx, inv, &cwd, &paths, &env, &hashed_extra, uses_forge).0, path_ctx));
+        if let Some((path_key, path_ctx)) = &by_path {
+            let shared_key = std::mem::replace(&mut unit.k1, path_key.clone());
+            unit.ctx = path_ctx;
+            if try_restore(&unit, &mut hashes) {
+                log_hash_stats(ctx, inv, 0, extern_hashes);
+                return UnitResult { code: 0, backend: initial_backend };
+            }
+            (unit.k1, unit.ctx) = (shared_key, ctx);
         }
         // Cross-worktree single-flight deduplication: acquired BEFORE any
         // scheduler slot so waiting worktrees never hold CPU or memory slots.
@@ -11560,13 +11725,13 @@ fn run_unit(
                     Ok(store::InflightLock::Leader(guard)) => {
                         // Re-check local L1 once after acquiring exclusive lock in
                         // case a previous leader finished right before us.
-                        if try_restore(&mut hashes) {
+                        if try_restore(&unit, &mut hashes) {
                             guard.finish(store::InflightOutcome::Shared);
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
                         // Query L2 S3 remote cache (populates L1 atomically on hit).
-                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                        if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
                             guard.finish(store::InflightOutcome::Shared);
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
@@ -11587,7 +11752,7 @@ fn run_unit(
                             store::WaitResult::Finished(outcome) => {
                                 if outcome != store::InflightOutcome::Failed {
                                     hashes.clear();
-                                    if try_restore(&mut hashes) {
+                                    if try_restore(&unit, &mut hashes) {
                                         log_hash_stats(ctx, inv, 0, extern_hashes);
                                         return UnitResult { code: 0, backend: initial_backend };
                                     }
@@ -11605,7 +11770,7 @@ fn run_unit(
                             }
                             store::WaitResult::LeaderCrashed => {
                                 hashes.clear();
-                                if try_restore(&mut hashes) {
+                                if try_restore(&unit, &mut hashes) {
                                     log_hash_stats(ctx, inv, 0, extern_hashes);
                                     return UnitResult { code: 0, backend: initial_backend };
                                 }
@@ -11620,7 +11785,7 @@ fn run_unit(
                     // Unsupported filesystem (ENOLCK / EOPNOTSUPP) or lock error:
                     // degrade gracefully without single-flight.
                     Err(_) => {
-                        if unit.try_fetch_s3(&mut hashes, check_static_link) {
+                        if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
                             log_hash_stats(ctx, inv, 0, extern_hashes);
                             return UnitResult { code: 0, backend: initial_backend };
                         }
@@ -11628,7 +11793,7 @@ fn run_unit(
                     }
                 }
             }
-        } else if unit.try_fetch_s3(&mut hashes, check_static_link) {
+        } else if unit.try_fetch_s3_by_either_key(&mut hashes, check_static_link, by_path.as_ref()) {
             log_hash_stats(ctx, inv, 0, extern_hashes);
             return UnitResult { code: 0, backend: initial_backend };
         }
@@ -12045,6 +12210,8 @@ mod tests {
                     explain: false,
                     dev_dylib: false,
                     no_relocate: false,
+                    rustc_contents: None,
+                    installation: None,
                 },
                 paths: Paths { out_dir: format!("{t}/release/deps"), target_dir: t, build_out: None, workspace: None, unmap_workspace: None },
                 env: BTreeMap::from([("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string())]),
@@ -16201,7 +16368,7 @@ mod tests {
             let started = SystemTime::now() + std::time::Duration::from_secs(5);
             fs::write(&lib, bytes).unwrap();
             let output = Output { rel: "libfoo-abc.rlib".into(), sha: hash::hex_of(bytes), size: bytes.len() as u64, exec: false };
-            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, None)
+            unit.put(started, 1, vec![(lib.clone(), output, None, None)], b"", b"", &HashMap::new(), false, false, None)
         };
         let changed = "build script inputs changed during the build";
         let added = nested.join("0043_events.sql");

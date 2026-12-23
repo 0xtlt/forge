@@ -1053,8 +1053,8 @@ keeps its own, and switching compiles nothing either.
 **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:
 
-* rustc (`rustc -vV` and its path), the plugin's content hash, and whether
-  this unit uses it;
+* rustc (the contents of its installation, or `rustc -vV` and its path: see
+  below), the plugin's content hash, and whether this unit uses it;
 * every argument: crate name, source path (registry crates: name and
   version), edition, crate type, `--cfg` (features), opt level, debug info,
   panic strategy, target, cargo's `-C metadata`, RUSTFLAGS;
@@ -1083,6 +1083,38 @@ output:
 * the hash of every source file rustc read and every `env!` variable it
   looked up. These are only known after a compilation (from its dep-info),
   so each stored unit keeps the list, and a lookup re-hashes those files.
+
+**One release installed twice** (`stable` and `1.100.1`, or two machines that
+name it differently) shares units when the files are the same. What `rustc
+-vV` prints, the name and rustup's manifests do not prove it, so the
+front-end hashes the installation: `bin/rustc`, the libraries in `lib`, and
+all of `lib/rustlib/<host>` and `lib/rustlib/etc`. It does so once: a record
+in `$FORGE_HOME/cache` keeps each digest with the file's inode, size and
+times, and later builds only look at those. They are looked at again before a
+unit is stored, so an installation updated during a build stores nothing.
+The path stays in the key, and nothing is shared, when:
+
+* the installation is not a directory of rustup's `toolchains`, has a symbolic
+  link in it, or its `rustc` is a script, a proxy or a program that runs the
+  compiler of another installation;
+* the source of the standard library is installed (`rust-src`): rustc writes
+  its path in most outputs;
+* one has a component for the host that the other does not (`rustc-dev`,
+  `llvm-tools`), since rustc could load it;
+* the unit is for another target, clippy's, or of `-Zbuild-std`, or it is
+  compiled with `--sysroot`, a wrapper, or a loader variable that brings other
+  libraries into rustc (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, ...).
+
+An output or a message that names the installation's directory keeps its unit
+there: the manifest then holds the path, which no other installation matches.
+So do links where a search would not find it (PDBs, and debug sections
+outside macOS). On macOS that is every program, build script and proc-macro
+linked with a debug map, so the crates that use a proc-macro are shared in
+release builds and not in dev builds. On Linux, links given the bundled
+linker have its path in their key. After a miss, a unit is also looked up
+under the key with the path, where earlier versions stored it. With a remote
+cache that is two more requests per unit, until eight units in a row are not
+there.
 
 Next to each output file, the wrapper leaves an id: the hash of the unit's
 key and of the file's content. Dependents hash that id, so a key covers
