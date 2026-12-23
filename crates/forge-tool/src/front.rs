@@ -8920,8 +8920,10 @@ fn run_cargo_traced(
             cmd.env_remove("FORGE_EXPLAIN_MISSES");
             if explain_misses(parsed) {
                 cmd.env("__FORGE_EXPLAIN", "1");
+                cmd.env("__FORGE_EXPLAIN_RUSTC_VERSION", &hash::hex_of(tc.version.as_bytes())[..16]);
             } else {
                 cmd.env_remove("__FORGE_EXPLAIN");
+                cmd.env_remove("__FORGE_EXPLAIN_RUSTC_VERSION");
             }
         }
         Err(e) => emit_note(&mut replay_notes, parsed.quiet, &format!("cannot find my own path ({e}): building without the store or the Forge backend")),

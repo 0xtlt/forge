@@ -280,6 +280,9 @@ pub struct Ctx {
     pub store_root: PathBuf,
     pub no_store: bool,
     pub rustc_id: String,
+    /// A digest of the `rustc -vV` output, for `--explain-misses` only (empty
+    /// without it). In no key: `rustc_id` already covers that output.
+    pub rustc_version_digest: String,
     /// The Forge plugin, when this build uses it.
     pub backend: Option<String>,
     pub backend_id: String,
@@ -609,6 +612,7 @@ impl Ctx {
             store_root: PathBuf::from(var("__FORGE_STORE")?),
             no_store: var("__FORGE_NO_STORE").is_some(),
             rustc_id: var("__FORGE_RUSTC_ID")?,
+            rustc_version_digest: var("__FORGE_EXPLAIN_RUSTC_VERSION").unwrap_or_default(),
             backend: (!bootstrap_disabled).then(|| var("__FORGE_BACKEND")).flatten(),
             backend_id: if bootstrap_disabled { "llvm".into() } else { var("__FORGE_BACKEND_ID").unwrap_or_else(|| "llvm".into()) },
             unwind: var("__FORGE_UNWIND").is_some(),
@@ -4707,7 +4711,7 @@ fn key_with_items(
     };
     let named = |dim, key: &str| (dim, key.to_owned(), String::new());
     let section = || ("", String::new(), String::new());
-    input(&h, &|| named("toolchain", "rustc"));
+    input(&h, &|| (explain::RUSTC.0, explain::RUSTC.1.into(), ctx.rustc_version_digest.clone()));
     h.field(&ctx.rustc_id);
     // The plugin only matters to the units it compiles; the others (host
     // code, checks, tests) are shared with LLVM-only builds.
@@ -12021,6 +12025,7 @@ mod tests {
                     store_root: dir.join("store"),
                     no_store: false,
                     rustc_id: "rustc 1.0".into(),
+                    rustc_version_digest: String::new(),
                     backend: Some("/plugin.dylib".into()),
                     backend_id: "plugin-hash-1".into(),
                     threads: None,
@@ -15077,6 +15082,19 @@ mod tests {
         f.env.insert("CARGO_PKG_VERSION".into(), "1.2.3".into());
         f.ctx.rustc_id = "rustc 1.1".into();
         assert_eq!(changed(&items_of(&f, &base)), one("toolchain", "rustc changed"));
+        // What `rustc -vV` printed is in the record, and not in the key.
+        let key = f.key_of(&base);
+        f.ctx.rustc_version_digest = "vv-1".into();
+        assert_eq!(f.key_of(&base), key);
+        let known = items_of(&f, &base);
+        // `before` does not have it, as records of older versions.
+        assert_eq!(changed(&known), one("toolchain", "rustc changed"));
+        f.ctx.rustc_id = "rustc 1.1 elsewhere".into();
+        assert_ne!(f.key_of(&base), key);
+        let of_known = |now: &explain::KeyRecord| explain::diff(now, &known).into_iter().map(|c| (c.dim, c.what)).collect::<Vec<_>>();
+        assert_eq!(of_known(&items_of(&f, &base)), one("toolchain", "rustc path or launcher changed (`rustc -vV` output is the same)"));
+        f.ctx.rustc_version_digest = "vv-2".into();
+        assert_eq!(of_known(&items_of(&f, &base)), one("toolchain", "rustc changed"));
         // Values are shown for settings, never for what may be a path or a secret.
         let leaky = [
             "-C link-arg=/home/me/secret.ld",
