@@ -3,7 +3,7 @@
 //!
 //! Compiles with LLVM, or with the plugin `FORGE_BACKEND` names.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -1495,6 +1495,7 @@ fn run_portable_incremental_e2e(label: &str, forge_cargo: Option<&str>, check_ru
 #[test]
 #[cfg(unix)]
 fn automatic_chunks_repair_and_restore_across_checkouts() {
+    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
     if !portable_sessions_available() || std::env::var_os("FORGE_BACKEND").is_some() {
         return;
