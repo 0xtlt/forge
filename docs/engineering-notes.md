@@ -1268,8 +1268,13 @@ succeeded. A crash leaves nothing that cargo or a dependent has seen, except
 warnings, which are not repeated. The price is that the dependents of a
 restored crate wait for its code generation, in that build only.
 
-With `--llvm` or `--no-llvm-fallback` the build fails on the crash. An
-unsupported construct is not a crash: it is remembered at once. Only the
+With `--llvm`, the crash fails the build. With `--no-llvm-fallback`, a
+confirmation run is still possible when the crate loads a Forge-built proc
+macro and rustc crashes before macro expansion finishes. The wrapper retries
+once with Forge and no restored session. If that succeeds, the build
+continues without marking the crate as LLVM-only. Otherwise the build fails.
+
+An unsupported construct is not a crash: it is remembered at once. Only the
 compile that restored the session is judged this way. A crash in a later one,
 on a session rustc wrote itself from the restored one, counts as the
 backend's.
