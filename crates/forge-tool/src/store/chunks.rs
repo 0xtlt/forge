@@ -117,7 +117,6 @@ pub(super) fn far_over_budget(files: &[(&str, &Path, u64)], raw: u64, limit: u64
     let Ok(projected) = project(files, raw) else {
         return false;
     };
-    // The margin exceeds the largest error measured on real sessions (6%).
     projected.is_some_and(|bytes| bytes > limit + limit / MARGIN)
 }
 
