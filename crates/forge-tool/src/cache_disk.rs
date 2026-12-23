@@ -6,19 +6,20 @@ use crate::store::{self, human};
 use crate::{front, trust::Writers};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{CString, OsStr};
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const HELP: &str = "usage: forge cache doctor [--workspace DIR]... [--max-size N[K|M|G]]
                           [--workspace-max-size N[K|M|G]] [--dry-run | --apply]
 
 Inspect the current Cargo workspace or the specified workspace roots.
+Every value can also follow an equals sign, as in --workspace=DIR.
 --max-size limits logical incremental bytes across the selected workspaces.
 --workspace-max-size limits each workspace first. Both limits default to off.
 Only --apply with an explicit limit removes eligible Forge sessions.
@@ -42,14 +43,21 @@ fn parse(args: &[String]) -> Option<Options> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let (flag, inline) = match arg.split_once('=') {
-            Some((flag @ ("--max-size" | "--workspace-max-size"), value)) => (flag, Some(value)),
+            Some((flag @ ("--workspace" | "--max-size" | "--workspace-max-size"), value)) => {
+                (flag, Some(value))
+            }
             _ => (arg.as_str(), None),
         };
         match flag {
             "--apply" | "--dry-run" if mode.is_none() => mode = Some(arg == "--apply"),
             "--workspace" => {
-                let root = args.next()?;
-                if root.is_empty() || root.starts_with('-') {
+                // A separate value that looks like an option is a missing
+                // value. `--workspace=-dir` cannot be mistaken for one.
+                let root = match inline {
+                    Some(root) => root,
+                    None => args.next().filter(|root| !root.starts_with('-'))?,
+                };
+                if root.is_empty() {
                     return None;
                 }
                 opts.roots.push(root.into());
@@ -80,6 +88,10 @@ pub fn cmd(args: &[String]) -> i32 {
         eprintln!("{HELP}");
         return 2;
     };
+    // Finding the project's Cargo can go through rustup, which would download
+    // a missing toolchain. A report must not do that.
+    // SAFETY: nothing has started a thread yet.
+    unsafe { std::env::set_var("RUSTUP_AUTO_INSTALL", "0") };
     match doctor(opts) {
         Ok(()) => 0,
         Err(e) => {
@@ -123,7 +135,7 @@ fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEnt
         .filter_map(|entry| present(path, entry).transpose()))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     inodes: HashSet<Id>,
     repeated: HashSet<Id>,
@@ -269,28 +281,35 @@ fn check_target(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Only Cargo knows about excluded packages, `package.workspace` and members
+// that a manifest forgot. A guess could report or clean another workspace.
+fn workspace_root(dir: &Path) -> io::Result<PathBuf> {
+    front::cargo_workspace_root(dir).map_err(|e| {
+        invalid(&format!(
+            "cannot determine the Cargo workspace of {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
 fn roots(paths: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
     let mut roots = BTreeSet::new();
     if paths.is_empty() {
         let cwd = std::env::current_dir()?;
         check_target(&cwd)?;
-        roots.insert(front::workspace_root(&cwd).ok_or_else(|| invalid("no Cargo workspace"))?);
+        roots.insert(workspace_root(&cwd)?);
     }
     for path in paths {
         let abs = std::path::absolute(path)?;
         if path.components().any(|c| c == Component::ParentDir) || abs.canonicalize()? != abs {
             return Err(invalid("use a real workspace root without links or '..'"));
         }
-        if front::workspace_root(&abs).as_ref() != Some(&abs)
-            || front::read_manifest(&abs).is_some_and(|doc| {
-                doc.get("package")
-                    .and_then(|p| p.get("workspace"))
-                    .is_some()
-            })
-        {
+        let root = workspace_root(&abs)?;
+        if root != abs {
             return Err(invalid(&format!(
-                "{} is not a workspace root; pass its workspace instead",
-                abs.display()
+                "{} is not a workspace root; its workspace is {}",
+                abs.display(),
+                root.display()
             )));
         }
         roots.insert(abs);
@@ -788,6 +807,27 @@ fn record_finalized(path: &Path, key: Id, metadata: Option<Id>) {
     record_verified(Path::new(&root), path, path, Some(key), metadata);
 }
 
+/// rustc locks a session before it creates the `-working` directory, and
+/// until it exits. It collects those whose lock is free. Use the same proof
+/// to tell a session that a failed compile left behind from an active one.
+/// It has no receipt and is never removed here, but it cannot be using a
+/// finalized session. Keep the returned locks while relying on that.
+fn abandoned_sessions(parent: &File, crate_dir: &Path) -> io::Result<Vec<File>> {
+    let mut held = Vec::new();
+    for entry in fs::read_dir(crate_dir)? {
+        let name = entry?.file_name();
+        let Some(prefix) = name.as_bytes().strip_suffix(b"-working") else {
+            continue;
+        };
+        let file = std::str::from_utf8(prefix)
+            .ok()
+            .and_then(|prefix| lock_name(Path::new(&format!("{prefix}-a"))))
+            .ok_or_else(|| invalid("unknown working session"))?;
+        held.push(lock(parent, &file).map_err(|_| invalid("working session"))?);
+    }
+    Ok(held)
+}
+
 fn unchanged(parent: &File, name: &OsStr, expected: Id, flags: i32) -> io::Result<()> {
     if id(&open_at(parent, name, flags)?.metadata()?) != expected {
         return Err(invalid("replaced entry"));
@@ -816,11 +856,7 @@ fn session(
         return Err(invalid("untrusted crate"));
     }
     let guard = lock(&parent, &name)?;
-    for entry in fs::read_dir(crate_dir)? {
-        if entry?.file_name().as_bytes().ends_with(b"-working") {
-            return Err(invalid("working session"));
-        }
-    }
+    let _abandoned = abandoned_sessions(&parent, crate_dir)?;
     let leaf = path.file_name().unwrap();
     let dir = open_at(&parent, leaf, libc::O_DIRECTORY)?;
     let digest = read_receipt(&dir).ok_or_else(|| invalid("missing receipt"))?;
@@ -971,6 +1007,33 @@ fn reclaim(root: &Path, expected: &Session) -> io::Result<()> {
     session(&expected.path, Some(expected), &locks).map(|_| ())
 }
 
+/// One doctor at a time per workspace. Two would find each other's short
+/// Cargo locks, and call the data busy or a budget unmet. This only orders
+/// them: every removal still needs Cargo's and rustc's locks. So it is safe
+/// to go on when the target cannot be locked, or after waiting too long.
+fn take_turns(roots: &BTreeSet<PathBuf>, patience: Duration) -> Vec<File> {
+    let deadline = Instant::now() + patience;
+    let mut waiting = false;
+    let mut held = Vec::new();
+    for root in roots {
+        let Ok(target) = directory(&root.join("target")) else {
+            continue;
+        };
+        while let Err(TryLockError::WouldBlock) = target.try_lock() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if !waiting {
+                eprintln!("waiting for another forge cache doctor");
+                waiting = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        held.push(target);
+    }
+    held
+}
+
 fn doctor(opts: Options) -> io::Result<()> {
     let roots = roots(&opts.roots)?;
     let mut stores = BTreeSet::new();
@@ -1002,6 +1065,8 @@ fn doctor(opts: Options) -> io::Result<()> {
         }
         report("shared store", &path, &usage);
     }
+    let stores = seen.clone();
+    let _turn = take_turns(&roots, Duration::from_secs(30));
     let workspaces = scan_all(roots, &mut seen)?;
     for ws in &workspaces {
         report("workspace incremental", &ws.root, &ws.usage);
@@ -1013,24 +1078,32 @@ fn doctor(opts: Options) -> io::Result<()> {
             human(ws.usage.logical.saturating_sub(eligible))
         );
     }
+    enforce(&workspaces, &opts, stores)
+}
+
+/// `stores` holds the files already counted for the shared stores.
+fn enforce(workspaces: &[Workspace], opts: &Options, mut stores: Seen) -> io::Result<()> {
     let limit = |n: Option<u64>| n.map(human).unwrap_or_else(|| "off".into());
     println!(
         "logical budgets: global {}, per workspace {}",
         limit(opts.global),
         limit(opts.each)
     );
-    let selected = plan(&workspaces, &opts);
     let mut remaining: Vec<_> = workspaces.iter().map(|w| w.usage.logical).collect();
     let mut changed = 0u64;
     let mut blocks = 0u64;
     let mode = if opts.apply { "apply" } else { "dry-run" };
-    for (i, j) in selected {
+    for (i, j) in plan(workspaces, opts) {
         let ws = &workspaces[i];
         let s = &ws.sessions[j];
         if opts.apply
             && let Err(e) = reclaim(&ws.root, s)
         {
-            eprintln!("protected {}: {e}", s.path.display());
+            let state = match s.path.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => "already gone",
+                _ => "protected",
+            };
+            eprintln!("{state} {}: {e}", s.path.display());
             continue;
         }
         println!("{mode}: {} {}", human(s.bytes), s.path.display());
@@ -1038,16 +1111,29 @@ fn doctor(opts: Options) -> io::Result<()> {
         changed = changed.saturating_add(s.bytes);
         blocks = blocks.saturating_add(s.exclusive_blocks);
     }
-    let total = remaining.iter().copied().fold(0u64, u64::saturating_add);
+    let unmet = |sizes: &[u64]| {
+        opts.global
+            .is_some_and(|n| sizes.iter().copied().fold(0, u64::saturating_add) > n)
+            || opts.each.is_some_and(|n| sizes.iter().any(|&v| v > n))
+    };
+    if opts.apply && unmet(&remaining) {
+        // Cargo, rustc or another doctor can remove data after the scan.
+        // Only what is left now can keep the budget from being met.
+        for (ws, size) in workspaces.iter().zip(&mut remaining) {
+            let mut usage = Usage::default();
+            for profile in profiles(&ws.root.join("target"))? {
+                measure(&profile.join("incremental"), 4, &mut stores, &mut usage)?;
+            }
+            *size = usage.logical;
+        }
+    }
     println!(
         "{mode}: {} logical selected, {} allocated without other links (estimate), {} logical remaining",
         human(changed),
         human(blocks.saturating_mul(512)),
-        human(total)
+        human(remaining.iter().copied().fold(0, u64::saturating_add))
     );
-    if opts.global.is_some_and(|n| total > n)
-        || opts.each.is_some_and(|n| remaining.iter().any(|&v| v > n))
-    {
+    if unmet(&remaining) {
         if opts.apply {
             return Err(invalid("budget unmet: protected data remains"));
         }
@@ -1061,7 +1147,7 @@ mod tests {
     use super::*;
     use crate::private_tmp::PrivateDir;
     use std::os::unix::fs::symlink;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
 
     fn fixture() -> (PrivateDir, PathBuf, PathBuf) {
         let temp = PrivateDir::new("disk-budget").unwrap();
@@ -1210,6 +1296,8 @@ mod tests {
             "doctor --apply",
             "doctor --max-size -1",
             "doctor --workspace --apply",
+            "doctor --workspace= --max-size 0",
+            "doctor --workspace",
             "doctor --max-size 0 --apply --dry-run",
             "doctor --max-size 2 --max-size 0",
             "doctor --workspace-max-size 0 --aply",
@@ -1220,7 +1308,13 @@ mod tests {
         let opts =
             options("doctor --workspace one --workspace two --workspace-max-size 1M --max-size 2G")
                 .unwrap();
-        assert_eq!(opts.roots.len(), 2);
+        assert_eq!(opts.roots, [Path::new("one"), Path::new("two")]);
+        let inline =
+            options("doctor --workspace=one --workspace=a=b --workspace=-c --apply --max-size=0");
+        assert_eq!(
+            inline.unwrap().roots,
+            [Path::new("one"), Path::new("a=b"), Path::new("-c")]
+        );
         assert_eq!(
             (opts.each, opts.global, opts.apply),
             (Some(1_000_000), Some(2_000_000_000), false)
@@ -1365,6 +1459,73 @@ mod tests {
         fs::remove_file(profile.join(".cargo-lock")).unwrap();
         fs::remove_file(profile.join(".cargo-build-lock")).unwrap();
         assert!(scan_here().is_empty());
+        assert!(path.join("dep-graph.bin").exists());
+    }
+
+    #[test]
+    fn a_working_session_with_a_free_lock_is_kept_but_blocks_no_other() {
+        let (_temp, root, path) = fixture();
+        publish(&root, &path);
+        let count = || scan(&root, &mut Seen::default()).unwrap().sessions.len();
+        let working = path.with_file_name("s-xyz-456-working");
+        let lock = path.with_file_name("s-xyz-456.lock");
+        fs::create_dir(&working).unwrap();
+        fs::write(working.join("dep-graph.bin"), "partial").unwrap();
+        // No lock file: nothing proves that rustc is done with it.
+        assert_eq!(count(), 0);
+        fs::write(&lock, []).unwrap();
+        assert_eq!(count(), 1);
+        let held = File::open(&lock).unwrap();
+        held.lock().unwrap();
+        assert_eq!(count(), 0);
+        drop(held);
+        fs::hard_link(&lock, root.join("alias")).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_file(root.join("alias")).unwrap();
+        // The lock of the finalized session cannot also vouch for another.
+        let same = path.with_file_name("s-abc-123-working");
+        fs::create_dir(&same).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_dir(&same).unwrap();
+        let unknown = path.with_file_name("other-working");
+        fs::create_dir(&unknown).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_dir(&unknown).unwrap();
+
+        let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
+        let planned = session(&path, None, &locks).unwrap();
+        let held = File::open(&lock).unwrap();
+        held.lock().unwrap();
+        assert!(session(&path, Some(&planned), &locks).is_err());
+        assert!(path.join("dep-graph.bin").exists());
+        drop(held);
+        session(&path, Some(&planned), &locks).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_to_string(working.join("dep-graph.bin")).unwrap(),
+            "partial"
+        );
+        assert!(lock.is_file());
+    }
+
+    #[test]
+    fn data_removed_after_the_scan_does_not_leave_a_budget_unmet() {
+        let (_temp, root, path) = fixture();
+        publish(&root, &path);
+        let opts = Options {
+            global: Some(0),
+            each: Some(0),
+            apply: true,
+            ..Options::default()
+        };
+        let workspaces = [scan(&root, &mut Seen::default()).unwrap()];
+        assert_eq!(workspaces[0].sessions.len(), 1);
+        fs::remove_dir_all(&path).unwrap();
+        enforce(&workspaces, &opts, Seen::default()).unwrap();
+        // What is left still counts, whoever wrote it and whenever.
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("dep-graph.bin"), "new").unwrap();
+        assert!(enforce(&workspaces, &opts, Seen::default()).is_err());
         assert!(path.join("dep-graph.bin").exists());
     }
 
@@ -1530,7 +1691,17 @@ mod tests {
         fs::write(&config, "[invalid").unwrap();
         assert!(doctor(opts(true)).is_err());
         fs::remove_file(config).unwrap();
+        // Another doctor has its turn, and holds a Cargo lock for a moment.
+        // Wait for it instead of calling the profile busy.
+        let turn = take_turns(&BTreeSet::from([root.clone()]), Duration::ZERO);
+        let held = File::open(root.join("target/debug/.cargo-lock")).unwrap();
+        held.lock().unwrap();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop((held, turn));
+        });
         doctor(opts(true)).unwrap();
+        other.join().unwrap();
         assert!(!path.exists());
         assert!(path.with_file_name("s-abc-123.lock").is_file());
     }

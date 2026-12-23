@@ -8,7 +8,22 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// What makes Forge or Cargo act as in CI (`CI_VARS` in `power.rs`). There
+/// Forge keeps no incremental session of a cold build, and the doctor has
+/// nothing to verify.
+const CI_VARS: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "BUILDKITE",
+    "CIRCLECI",
+    "JENKINS_URL",
+    "TF_BUILD",
+    "TRAVIS",
+    "BITBUCKET_BUILD_NUMBER",
+];
 
 struct Fixture(PathBuf);
 
@@ -54,7 +69,7 @@ impl Fixture {
                 || key.starts_with("__FORGE_")
                 || key.starts_with("RUSTC")
                 || key.ends_with("RUSTFLAGS")
-                || key == "CI"
+                || CI_VARS.contains(&&*key)
             {
                 cmd.env_remove(name);
             }
@@ -69,6 +84,12 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str], plugin: &Path) -> String {
+        let (ok, stdout) = self.try_run(args, plugin);
+        assert!(ok, "forge {args:?} failed");
+        stdout
+    }
+
+    fn try_run(&self, args: &[&str], plugin: &Path) -> (bool, String) {
         let out = self
             .command()
             .args(toolchain().filter(|_| args[0] != "cache"))
@@ -76,19 +97,74 @@ impl Fixture {
             .env("FORGE_BACKEND", plugin)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {} {}",
+        // The harness shows this only when the test fails.
+        eprintln!(
+            "$ forge {}\n{}{}",
+            args.join(" "),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        String::from_utf8(out.stdout).unwrap()
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// Previews a budget of zero, and expects `verified` removable sessions
+    /// among the `total` on disk.
+    fn expect_sessions(&self, verified: usize, total: usize, plugin: &Path) {
+        let report = self.run(&["cache", "doctor", "--max-size=0"], plugin);
+        let found = sessions(&self.0);
+        assert!(
+            report.contains(&format!("{verified} verified inactive sessions"))
+                && found.len() == total,
+            "expected {verified} verified of {total} sessions, found {:#?}\n{report}",
+            found.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// `forge cache doctor` with `args` in `dir`, without a plugin.
+    fn doctor(&self, dir: &str, args: &[&str]) -> (bool, String) {
+        let out = self
+            .command()
+            .current_dir(self.0.join(dir))
+            .args(["cache", "doctor"])
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (out.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    /// Another package, with one file in its incremental directory.
+    fn package(&self, dir: &str, manifest: &str) -> PathBuf {
+        let root = self.0.join(dir);
+        let name = root.file_name().unwrap().to_str().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n{manifest}"),
+        )
+        .unwrap();
+        let incr = root.join("target/debug/incremental");
+        fs::create_dir_all(&incr).unwrap();
+        fs::write(incr.join("unverified"), "preserve me").unwrap();
+        root
     }
 }
 
 fn toolchain() -> Option<String> {
     let name = std::env::var("FORGE_TOOLCHAIN").ok()?;
     (!name.is_empty()).then(|| format!("+{name}"))
+}
+
+/// The plugin to build with. Without one, the tests of real builds do nothing.
+fn plugin() -> Option<PathBuf> {
+    let Some(plugin) = std::env::var_os("FORGE_BACKEND").filter(|p| !p.is_empty()) else {
+        eprintln!("requires a matching FORGE_BACKEND");
+        return None;
+    };
+    let plugin = PathBuf::from(plugin);
+    assert!(plugin.is_file(), "FORGE_BACKEND: no plugin at {plugin:?}");
+    Some(plugin)
 }
 
 /// rustc 1.99 links the previous session's files into the next one and keeps
@@ -109,11 +185,12 @@ fn keeps_previous_session() -> bool {
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
-/// Each finalized session of the debug profile, with its files.
+/// Each session, finalized or not, of the debug profile, with its files.
 fn sessions(root: &Path) -> BTreeMap<PathBuf, Files> {
     let list = |dir: &Path| {
         fs::read_dir(dir)
-            .unwrap()
+            .into_iter()
+            .flatten()
             .map(|e| e.unwrap().path())
             .collect::<Vec<_>>()
     };
@@ -175,6 +252,117 @@ fn explicit_roots_store_links_and_cargo_plugin() {
 }
 
 #[test]
+fn the_workspace_is_the_one_cargo_builds() {
+    let f = Fixture::new("workspace");
+    fs::write(
+        f.0.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['demo']\nexclude=['excluded']\n",
+    )
+    .unwrap();
+    let excluded = f.package("excluded", "");
+    let forgotten = f.package("forgotten", "");
+    let elsewhere = f.package("excluded/elsewhere", "workspace='../../demo'\n");
+    fs::create_dir_all(f.0.join("target/debug/incremental")).unwrap();
+    let parent = f.0.join("target/debug/incremental/unverified");
+    fs::write(&parent, "parent").unwrap();
+    let measured = |root: &Path| format!("workspace incremental {}: ", root.display());
+
+    // Cargo builds an excluded package in its own target directory.
+    for (dir, args) in [
+        ("excluded", &[][..]),
+        ("excluded/src", &[]),
+        (".", &["--workspace", "excluded"]),
+        (".", &["--workspace=excluded"]),
+    ] {
+        let (ok, text) = f.doctor(dir, args);
+        assert!(
+            ok && text.contains(&measured(&excluded)),
+            "{dir} {args:?}: {text}"
+        );
+        assert!(!text.contains(&measured(&f.0)), "{dir} {args:?}: {text}");
+    }
+    for dir in [".", "demo", "demo/src"] {
+        let (ok, text) = f.doctor(dir, &[]);
+        assert!(ok && text.contains(&measured(&f.0)), "{dir}: {text}");
+    }
+    let absolute = format!("--workspace={}", excluded.display());
+    let (ok, text) = f.doctor(".", &["--workspace=.", &absolute]);
+    assert!(
+        ok && text.contains(&measured(&f.0)) && text.contains(&measured(&excluded)),
+        "{text}"
+    );
+
+    // A member is not a root. Neither Cargo nor the doctor accepts a package
+    // that a manifest forgot, or one whose workspace is not a workspace.
+    for args in [&["--workspace", "demo"][..], &["--workspace=demo"]] {
+        let (ok, text) = f.doctor(".", args);
+        assert!(!ok && text.contains("is not a workspace root"), "{text}");
+        assert!(
+            text.contains(&format!("its workspace is {}\n", f.0.display())),
+            "{text}"
+        );
+    }
+    for dir in ["forgotten", "excluded/elsewhere"] {
+        let (ok, text) = f.doctor(dir, &["--max-size=0", "--apply"]);
+        assert!(
+            !ok && text.contains("cannot determine the Cargo workspace"),
+            "{dir}: {text}"
+        );
+        assert!(!text.contains("workspace incremental"), "{dir}: {text}");
+    }
+    let (ok, text) = f.doctor("excluded", &["--max-size=0", "--apply"]);
+    assert!(!ok && text.contains("budget unmet"), "{text}");
+    assert_eq!(fs::read_to_string(parent).unwrap(), "parent");
+    for root in [excluded, forgotten, elsewhere] {
+        let data = root.join("target/debug/incremental/unverified");
+        assert_eq!(fs::read_to_string(data).unwrap(), "preserve me");
+    }
+}
+
+/// rustup downloads a missing toolchain unless told not to.
+#[test]
+fn a_missing_toolchain_is_refused_and_not_installed() {
+    let f = Fixture::new("toolchain");
+    let bin = f.0.join("bin");
+    let log = f.0.join("rustup.log");
+    fs::create_dir(&bin).unwrap();
+    fs::write(
+        bin.join("rustup"),
+        "#!/bin/sh\necho \"auto-install=$RUSTUP_AUTO_INSTALL\" >> \"$RUSTUP_LOG\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("rustup"), fs::Permissions::from_mode(0o755)).unwrap();
+    for proxy in ["rustc", "cargo"] {
+        symlink("rustup", bin.join(proxy)).unwrap();
+    }
+    fs::write(
+        f.0.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel='1.60.0'\n",
+    )
+    .unwrap();
+    let out = f
+        .command()
+        .args(["cache", "doctor"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("RUSTUP_HOME", f.0.join("rustup"))
+        .env("RUSTUP_LOG", &log)
+        .env("RUSTUP_AUTO_INSTALL", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    assert!(
+        !out.status.success() && text.contains("must be installed first"),
+        "{text}"
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.lines().all(|call| call == "auto-install=0"),
+        "{calls}"
+    );
+}
+
+#[test]
 fn unmet_budget_fails_only_on_apply_and_preserves_unverified_files() {
     let f = Fixture::new("protected");
     let incr = f.0.join("target/debug/incremental");
@@ -202,50 +390,30 @@ fn unmet_budget_fails_only_on_apply_and_preserves_unverified_files() {
 
 #[test]
 fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
-    let Some(plugin) = std::env::var_os("FORGE_BACKEND")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-    else {
-        eprintln!("requires a matching FORGE_BACKEND");
-        return;
-    };
-    assert!(plugin.is_file(), "FORGE_BACKEND: no plugin at {plugin:?}");
+    let Some(plugin) = plugin() else { return };
     let f = Fixture::new("real");
     fs::write(
         f.0.join("demo/src/main.rs"),
         "fn main(){println!(\"{}\",demo::answer());}",
     )
     .unwrap();
-    let preview = ["cache", "doctor", "--max-size=0"];
     f.run(&["build"], &plugin);
-    assert!(
-        f.run(&preview, &plugin)
-            .contains("2 verified inactive sessions")
-    );
+    f.expect_sessions(2, 2, &plugin);
     fs::write(
         f.0.join("demo/src/lib.rs"),
         "pub fn answer() -> u32 { 123 }",
     )
     .unwrap();
     f.run(&["build"], &plugin);
-    let warm = f.run(&preview, &plugin);
     // The executable's object is reused. With rustc 1.99 its two sessions
     // share that file, so neither is proven to be the only owner. Neither is
     // the library's previous session, whose files rustc linked and unlinked.
     let keeps_previous = keeps_previous_session();
     let (verified, protected) = if keeps_previous { (1, 3) } else { (2, 0) };
-    assert!(
-        warm.contains(&format!("{verified} verified inactive sessions")),
-        "{warm}"
-    );
-    assert_eq!(sessions(&f.0).len(), verified + protected);
+    f.expect_sessions(verified, verified + protected, &plugin);
     f.run(&["check", "--lib"], &plugin);
-    let checked = f.run(&preview, &plugin);
     let verified = verified + 1;
-    assert!(
-        checked.contains(&format!("{verified} verified inactive sessions")),
-        "{checked}"
-    );
+    f.expect_sessions(verified, verified + protected, &plugin);
     fn links(root: &Path, outputs: &mut Vec<(PathBuf, Vec<u8>)>) {
         for entry in fs::read_dir(root).unwrap() {
             let entry = entry.unwrap();
@@ -265,7 +433,6 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     links(&f.0.join("target/debug"), &mut outputs);
     assert!(outputs.len() >= 2);
     let before = sessions(&f.0);
-    assert_eq!(before.len(), verified + protected);
     let apply = ["cache", "doctor", "--max-size=0", "--apply"];
     if keeps_previous {
         let out = f.command().args(apply).output().unwrap();
@@ -277,15 +444,10 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     for (path, bytes) in outputs {
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
-    let after = sessions(&f.0);
-    assert_eq!(after.len(), protected);
-    for (session, files) in after {
+    f.expect_sessions(0, protected, &plugin);
+    for (session, files) in sessions(&f.0) {
         assert_eq!(files, before[&session], "{session:?}");
     }
-    assert!(
-        f.run(&preview, &plugin)
-            .contains("0 verified inactive sessions")
-    );
     fs::write(
         f.0.join("demo/src/lib.rs"),
         "pub fn answer() -> u32 { 4567 }",
@@ -302,15 +464,63 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     // The build creates the artifact lock and must not void the receipt of
     // the check before it.
     f.run(&["check", "--lib"], &plugin);
-    let checked = f.run(&preview, &plugin);
-    assert!(
-        checked.contains("1 verified inactive sessions"),
-        "{checked}"
-    );
+    f.expect_sessions(1, 1, &plugin);
     f.run(&["build"], &plugin);
-    let built = f.run(&preview, &plugin);
-    assert!(built.contains("3 verified inactive sessions"), "{built}");
-    assert_eq!(sessions(&f.0).len(), 3);
+    f.expect_sessions(3, 3, &plugin);
     f.run(&apply, &plugin);
     assert!(sessions(&f.0).is_empty());
+}
+
+#[test]
+fn real_applies_keep_other_workspaces_and_unfinished_sessions() {
+    let Some(plugin) = plugin() else { return };
+    let f = Fixture::new("apply");
+    fs::write(
+        f.0.join("Cargo.toml"),
+        "[workspace]\nresolver='2'\nmembers=['demo']\nexclude=['excluded']\n",
+    )
+    .unwrap();
+    f.package("excluded", "");
+    let apply = ["--max-size=0", "--apply"];
+    f.run(&["build"], &plugin);
+    f.expect_sessions(1, 1, &plugin);
+    let before = sessions(&f.0);
+    let (ok, text) = f.doctor("excluded", &apply);
+    assert!(!ok && text.contains("budget unmet"), "{text}");
+    assert_eq!(sessions(&f.0), before, "{text}");
+
+    // Whichever runs last finds the budget met.
+    let doctors: Vec<_> = (0..4)
+        .map(|_| {
+            f.command()
+                .args(["cache", "doctor"])
+                .args(apply)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for doctor in doctors {
+        let out = doctor.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(sessions(&f.0).is_empty());
+
+    // rustc leaves its `-working` directory behind when a compile fails. The
+    // session of the next one is verified, and does not depend on it.
+    let lib = f.0.join("demo/src/lib.rs");
+    fs::remove_dir_all(f.0.join("target")).unwrap();
+    fs::write(&lib, "pub fn answer() -> u32 { \"no\" }").unwrap();
+    assert!(!f.try_run(&["check"], &plugin).0);
+    f.expect_sessions(0, 1, &plugin);
+    let failed = sessions(&f.0);
+    let working = failed.keys().next().unwrap();
+    assert!(working.to_str().unwrap().ends_with("-working"));
+    fs::write(&lib, "pub fn answer() -> u32 { 7 }").unwrap();
+    f.run(&["check"], &plugin);
+    f.expect_sessions(1, 2, &plugin);
+    let (ok, text) = f.doctor(".", &apply);
+    assert!(!ok && text.contains("budget unmet"), "{text}");
+    assert_eq!(sessions(&f.0), failed, "{text}");
 }

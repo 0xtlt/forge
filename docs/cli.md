@@ -483,9 +483,13 @@ forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-m
 The report separates local `target/[<triple>/]<profile>/incremental` trees
 from the shared stores selected by Forge's usual project and environment
 settings. It also lists Git worktrees marked prunable. A worktree record
-never authorizes scanning or deleting its contents. Use real workspace
-roots without symlinks or `..`. A member crate is rejected as an explicit
-root. The doctor resolves links to report-only stores, but refuses configured
+never authorizes scanning or deleting its contents. The doctor asks Cargo
+which workspace a directory belongs to, so in an excluded package it inspects
+that package and not the workspace around it. When Cargo cannot tell, for
+example for a package that its workspace neither lists nor excludes, the
+doctor stops. It also stops when the toolchain that the project names is not
+installed, and does not install it. Use real workspace roots without symlinks or `..`. A member
+crate is rejected as an explicit root. The doctor resolves links to report-only stores, but refuses configured
 Cargo target or build directories, linked targets and uncertain configuration.
 Other `forge cache` commands still go to Cargo plugins.
 
@@ -509,9 +513,13 @@ workspaces. Each pass takes the least recently used sessions first, using
 the latest session modification or file access/modification time. The
 doctor ignores access times on `metadata.rmeta` because verification reads
 that file. Access times can be approximate or disabled. The
-default is a dry run. Both `--max-size=8G` and `--max-size 8G` work.
-Only `--apply` with a limit can delete anything. It exits unsuccessfully
-when protected data keeps usage above a limit.
+default is a dry run. Every value can follow a space or an equals sign
+(`--max-size=8G`, `--workspace=demo`). Only `--apply` with a limit can delete
+anything. It exits unsuccessfully when protected data keeps usage above a
+limit. Doctors that run at the same time on one workspace take turns. One
+that has waited for 30 seconds goes on, and can report the other's locks as
+a busy profile. Before `--apply` reports an unmet budget it measures again,
+so data that something else removed in the meantime does not count.
 
 **Session ownership.** Forge records an extended attribute when installing
 a fresh or restored session. On a warm edit, the matching Forge backend
@@ -521,16 +529,26 @@ session. Check-only compilations skip code generation. For those, the wrapper
 requires a new session linked to the newly emitted metadata for that unit.
 
 The doctor rechecks the receipt, Cargo profile locks and rustc session lock
-before removing individual files. It leaves lock files in place. Sessions
-without proof stay protected, including old unmarked sessions, direct rustc
-builds, check-only binaries without linked metadata and filesystems without
-extended attribute support. The only two-link file allowed is the session's
-`metadata.rmeta`. Rust 1.99 keeps the previous session and links its files into
-the next one. Sessions that share or shared files this way stay protected,
-so after warm builds with 1.99 often no session is eligible and a budget
-stays unmet. Rust 1.100 and later do not link sessions. No build automatically
-enforces these limits. Use [`forge store gc`](#forge-store) for the separate
-shared store.
+before removing individual files. It leaves lock files in place. The only
+two-link file allowed is the session's `metadata.rmeta`. Sessions without
+proof stay protected, and can keep a budget unmet:
+
+- Old unmarked sessions, direct rustc builds, check-only binaries without
+  linked metadata, and filesystems without extended attribute support.
+- Sessions of an excluded package. The doctor reports them, but builds do not
+  mark them yet.
+- The unfinished `-working` session that a failed compile leaves behind. rustc
+  removes it after a later successful compile of the same crate, once it is
+  10 seconds old. Until then it does not protect the crate's other sessions,
+  provided its rustc lock is free. A lock that is held or missing protects them
+  all.
+- Most sessions after warm builds with Rust 1.99. It keeps the previous
+  session and links its files into the next one, so neither is the only owner.
+  Removing one of them would also invalidate the other's record. Rust 1.100
+  and later do not link sessions.
+
+No build automatically enforces these limits. Use
+[`forge store gc`](#forge-store) for the separate shared store.
 
 ## `forge du`
 

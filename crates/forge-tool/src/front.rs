@@ -858,6 +858,27 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
     nearest?.canonicalize().ok()
 }
 
+/// The root of the workspace Cargo builds the package at or above `dir` in,
+/// canonical. [`workspace_root`] knows neither `exclude` nor
+/// `package.workspace`: use this where a root that is too high up would do
+/// harm. `Err` when Cargo finds none, or an inconsistent one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn cargo_workspace_root(dir: &Path) -> Result<PathBuf, String> {
+    let tc = find_toolchain_in(None, dir)
+        .map_err(|e| format!("{e}; a toolchain that the project names must be installed first"))?;
+    let mut query = Command::new(&tc.cargo);
+    query.current_dir(dir).args(["locate-project", "--workspace", "--message-format", "plain"]);
+    let out = crate::child::output(&mut query).map_err(|e| format!("cargo locate-project: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let manifest = String::from_utf8(out.stdout).map_err(|e| format!("cargo locate-project: {e}"))?;
+    Path::new(manifest.trim_end_matches('\n'))
+        .parent()
+        .and_then(|root| root.canonicalize().ok())
+        .ok_or_else(|| format!("cargo locate-project: unexpected answer {manifest:?}"))
+}
+
 #[cfg(not(test))]
 fn env_var_os(name: &str) -> Option<OsString> {
     std::env::var_os(name)
