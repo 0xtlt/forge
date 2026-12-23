@@ -1068,6 +1068,182 @@ block0(i: i64, j: i64):
     }
 }
 
+fn four_block_wide_base(base: i64, call: bool) -> String {
+    let call_line = if call { "  call @observe(i)\n" } else { "" };
+    format!(
+        r#"decl @observe(i64) import
+func @sum(i64) -> i64 export {{
+block0(i: i64):
+  zero = iconst.i64 0
+  three = iconst.i64 3
+  jump block1(zero)
+block1(acc1: i64):
+  base = iconst.i64 {base}
+  x = ishl i, three
+  p = iadd base, x
+  a = load.i64 p
+  s = bxor acc1, a
+  jump block2(s)
+block2(acc2: i64):
+  base2 = iconst.i64 {base}
+  x2 = ishl i, three
+  p2 = iadd base2, x2
+  b = load.i64 p2-8
+  s2 = bxor acc2, b
+{call_line}  jump block3(s2)
+block3(acc3: i64):
+  base3 = iconst.i64 {base}
+  x3 = ishl i, three
+  p3 = iadd base3, x3
+  c = load.i64 p3-16
+  s3 = bxor acc3, c
+  jump block4(s3)
+block4(acc4: i64):
+  base4 = iconst.i64 {base}
+  x4 = ishl i, three
+  p4 = iadd base4, x4
+  d = load.i64 p4
+  s4 = bxor acc4, d
+  return s4
+}}
+"#
+    )
+}
+
+#[test]
+fn shared_wide_base_is_materialized_once_across_blocks() {
+    let base = 70373039144960; // 0x4001_0000_0000
+    let base_mov = |code: &[u32]| code.iter().filter(|&&w| w & !31 == 0xd2c8_0020).count();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
+        let src = four_block_wide_base(base, false);
+        let code = code_words(&compile_one(triple, &src, "sum").code);
+        assert_eq!(base_mov(&code), 1, "{triple}: {code:08x?}");
+        // Zero-offset accesses use the shared base directly with a scaled
+        // index; field accesses use a shifted ADD plus a displacement.
+        assert!(code.iter().any(|&w| w & 0xffe0_fc00 == 0xf860_7800), "{triple}: {code:08x?}");
+        assert_eq!(code.iter().filter(|&&w| w & 0xffe0_0c00 == 0x8b00_0c00).count(), 2, "{triple}: {code:08x?}");
+
+        // A call between blocks does not duplicate the constant.
+        let called = four_block_wide_base(base, true);
+        let code = code_words(&compile_one(triple, &called, "sum").code);
+        assert!(base_mov(&code) <= 2, "{triple}: {code:08x?}");
+    }
+}
+
+fn hoisted_index_wide_base_ir() -> String {
+    r#"func @sum(i64) -> i64 export {
+block0(i: i64):
+  zero = iconst.i64 0
+  three = iconst.i64 3
+  x = ishl i, three
+  jump block1(zero)
+block1(acc1: i64):
+  base = iconst.i64 70373039144960
+  p = iadd base, x
+  a = load.i64 p
+  s = bxor acc1, a
+  jump block2(s)
+block2(acc2: i64):
+  base2 = iconst.i64 70373039144960
+  p2 = iadd base2, x
+  b = load.i64 p2
+  s2 = bxor acc2, b
+  jump block3(s2)
+block3(acc3: i64):
+  base3 = iconst.i64 70373039144960
+  p3 = iadd base3, x
+  c = load.i64 p3-8
+  s3 = bxor acc3, c
+  jump block4(s3)
+block4(acc4: i64):
+  base4 = iconst.i64 70373039144960
+  p4 = iadd base4, x
+  d = load.i64 p4
+  s4 = bxor acc4, d
+  jump block5(s4)
+block5(acc5: i64):
+  base5 = iconst.i64 70373039145008
+  p5 = iadd base5, x
+  e = load.i64 p5
+  s5 = bxor acc5, e
+  return s5
+}
+"#
+    .to_string()
+}
+
+#[test]
+fn shared_wide_base_serves_a_hoisted_index_in_other_blocks() {
+    let base_mov = |code: &[u32]| code.iter().filter(|&&w| w & !31 == 0xd2c8_0020).count();
+    let src = hoisted_index_wide_base_ir();
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
+        let code = code_words(&compile_one(triple, &src, "sum").code);
+        assert_eq!(base_mov(&code), 1, "{triple}: {code:08x?}");
+        assert!(code.iter().any(|&w| w & 0xffe0_fc00 == 0xf860_6800), "{triple}: {code:08x?}");
+        assert_eq!(code.iter().filter(|&&w| w & !31 == 0xf2c8_0020).count(), 0, "{triple}: {code:08x?}");
+    }
+}
+
+fn four_block_add(base: i64) -> String {
+    format!(
+        r#"func @sum(i64) -> i64 export {{
+block0(i: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(acc1: i64):
+  base = iconst.i64 {base}
+  s = iadd acc1, base
+  jump block2(s)
+block2(acc2: i64):
+  base2 = iconst.i64 {base}
+  s2 = iadd acc2, base2
+  jump block3(s2)
+block3(acc3: i64):
+  base3 = iconst.i64 {base}
+  s3 = iadd acc3, base3
+  jump block4(s3)
+block4(acc4: i64):
+  base4 = iconst.i64 {base}
+  s4 = iadd acc4, base4
+  return s4
+}}
+"#
+    )
+}
+
+#[test]
+fn shared_wide_base_needs_repeated_use_and_serves_arithmetic() {
+    let base_mov = |code: &[u32]| code.iter().filter(|&&w| w & !31 == 0xd2c8_0020).count();
+    let two = r#"func @sum(i64) -> i64 export {
+block0(i: i64):
+  three = iconst.i64 3
+  jump block1
+block1:
+  base = iconst.i64 70373039144960
+  x = ishl i, three
+  p = iadd base, x
+  a = load.i64 p
+  jump block2(a)
+block2(acc2: i64):
+  base2 = iconst.i64 70373039144960
+  x2 = ishl i, three
+  p2 = iadd base2, x2
+  b = load.i64 p2
+  s = bxor acc2, b
+  return s
+}
+"#;
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"] {
+        let code = code_words(&compile_one(triple, two, "sum").code);
+        assert!(base_mov(&code) >= 2, "{triple}: {code:08x?}");
+
+        // A wide base used in four blocks of non-address arithmetic is shared.
+        let wide = four_block_add(70373039144960);
+        let code = code_words(&compile_one(triple, &wide, "sum").code);
+        assert_eq!(code.iter().filter(|&&w| w & !31 == 0xd2c8_0020).count(), 1, "{triple}: {code:08x?}");
+    }
+}
+
 #[test]
 fn wide_indexed_displacement_limits() {
     let load = |base: i64, offset: i32| {
