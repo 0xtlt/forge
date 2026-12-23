@@ -525,8 +525,12 @@ before removing individual files. It leaves lock files in place. Sessions
 without proof stay protected, including old unmarked sessions, direct rustc
 builds, check-only binaries without linked metadata and filesystems without
 extended attribute support. The only two-link file allowed is the session's
-`metadata.rmeta`. No build automatically enforces these limits. Use
-[`forge store gc`](#forge-store) for the separate shared store.
+`metadata.rmeta`. Rust 1.99 keeps the previous session and links its files into
+the next one. Sessions that share or shared files this way stay protected,
+so after warm builds with 1.99 often no session is eligible and a budget
+stays unmet. Rust 1.100 and later do not link sessions. No build automatically
+enforces these limits. Use [`forge store gc`](#forge-store) for the separate
+shared store.
 
 ## `forge du`
 

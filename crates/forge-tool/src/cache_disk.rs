@@ -511,9 +511,14 @@ fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
     for name in CARGO_LOCKS {
         match fs::symlink_metadata(profile.join(name)) {
             Ok(lock) if owned(&lock) && lock.is_file() && lock.nlink() == 1 => {
-                hash.update(name.as_bytes());
-                hash.update(&lock.dev().to_le_bytes());
-                hash.update(&lock.ino().to_le_bytes());
+                // The first build after a check creates the artifact lock.
+                // It guards the outputs, not this session, and any removal
+                // still has to hold it when it exists.
+                if name != ".cargo-artifact-lock" {
+                    hash.update(name.as_bytes());
+                    hash.update(&lock.dev().to_le_bytes());
+                    hash.update(&lock.ino().to_le_bytes());
+                }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             _ => return Err(invalid("invalid Cargo lock")),
@@ -1360,6 +1365,41 @@ mod tests {
         fs::remove_file(profile.join(".cargo-lock")).unwrap();
         fs::remove_file(profile.join(".cargo-build-lock")).unwrap();
         assert!(scan_here().is_empty());
+        assert!(path.join("dep-graph.bin").exists());
+    }
+
+    #[test]
+    fn an_artifact_lock_created_after_a_check_keeps_the_receipt() {
+        let (_temp, root, path) = fixture();
+        let profile = root.join("target/debug");
+        let artifact = profile.join(".cargo-artifact-lock");
+        let count = || scan(&root, &mut Seen::default()).unwrap().sessions.len();
+        fs::remove_file(&artifact).unwrap();
+        publish(&root, &path);
+        assert_eq!(count(), 1);
+        fs::write(&artifact, []).unwrap();
+        assert_eq!(count(), 1);
+        // It still has to be free, stay the same file and have one link.
+        let held = File::open(&artifact).unwrap();
+        held.lock().unwrap();
+        assert_eq!(count(), 0);
+        drop(held);
+        let locks = cargo_locks(&root, &profile).unwrap();
+        let planned = session(&path, None, &locks).unwrap();
+        // Keep the old inode alive: its number must not be reused.
+        fs::rename(&artifact, root.join("saved")).unwrap();
+        fs::write(&artifact, []).unwrap();
+        assert!(session(&path, Some(&planned), &locks).is_err());
+        drop(locks);
+        assert_eq!(count(), 1);
+        fs::hard_link(&artifact, root.join("alias")).unwrap();
+        assert_eq!(count(), 0);
+        fs::remove_file(root.join("alias")).unwrap();
+        // A replaced build lock voids the receipt.
+        let build = profile.join(".cargo-build-lock");
+        fs::rename(&build, root.join("saved-build")).unwrap();
+        fs::write(&build, []).unwrap();
+        assert_eq!(count(), 0);
         assert!(path.join("dep-graph.bin").exists());
     }
 

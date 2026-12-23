@@ -1,7 +1,10 @@
 //! Exercise rustc's real output links and working-to-finalized rename.
-//! Set FORGE_BACKEND to the plugin built from the same tree for build tests.
+//! Set FORGE_BACKEND to the plugin built from the same tree for build tests,
+//! and FORGE_TOOLCHAIN to the toolchain it was built with when that is not
+//! the default one (`1.99.1`, say).
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -68,6 +71,7 @@ impl Fixture {
     fn run(&self, args: &[&str], plugin: &Path) -> String {
         let out = self
             .command()
+            .args(toolchain().filter(|_| args[0] != "cache"))
             .args(args)
             .env("FORGE_BACKEND", plugin)
             .output()
@@ -80,6 +84,51 @@ impl Fixture {
         );
         String::from_utf8(out.stdout).unwrap()
     }
+}
+
+fn toolchain() -> Option<String> {
+    let name = std::env::var("FORGE_TOOLCHAIN").ok()?;
+    (!name.is_empty()).then(|| format!("+{name}"))
+}
+
+/// rustc 1.99 links the previous session's files into the next one and keeps
+/// both. Since 1.100 it reads the previous session in place, then removes it.
+fn keeps_previous_session() -> bool {
+    let out = Command::new("rustc")
+        .args(toolchain())
+        .arg("--version")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let minor = text
+        .strip_prefix("rustc 1.")
+        .and_then(|v| v.split('.').next())
+        .and_then(|v| v.parse::<u32>().ok());
+    minor.unwrap_or_else(|| panic!("no rustc version in {text:?}")) < 100
+}
+
+type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+/// Each finalized session of the debug profile, with its files.
+fn sessions(root: &Path) -> BTreeMap<PathBuf, Files> {
+    let list = |dir: &Path| {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+    list(&root.join("target/debug/incremental"))
+        .iter()
+        .flat_map(|krate| list(krate))
+        .filter(|p| p.is_dir())
+        .map(|session| {
+            let files = list(&session)
+                .into_iter()
+                .map(|p| (p.clone(), fs::read(p).unwrap()))
+                .collect();
+            (session, files)
+        })
+        .collect()
 }
 
 #[test]
@@ -154,12 +203,13 @@ fn unmet_budget_fails_only_on_apply_and_preserves_unverified_files() {
 #[test]
 fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     let Some(plugin) = std::env::var_os("FORGE_BACKEND")
-        .and_then(|p| PathBuf::from(p).canonicalize().ok())
-        .filter(|p| p.is_file())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
     else {
         eprintln!("requires a matching FORGE_BACKEND");
         return;
     };
+    assert!(plugin.is_file(), "FORGE_BACKEND: no plugin at {plugin:?}");
     let f = Fixture::new("real");
     fs::write(
         f.0.join("demo/src/main.rs"),
@@ -179,11 +229,21 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     .unwrap();
     f.run(&["build"], &plugin);
     let warm = f.run(&preview, &plugin);
-    assert!(warm.contains("2 verified inactive sessions"), "{warm}");
+    // The executable's object is reused. With rustc 1.99 its two sessions
+    // share that file, so neither is proven to be the only owner. Neither is
+    // the library's previous session, whose files rustc linked and unlinked.
+    let keeps_previous = keeps_previous_session();
+    let (verified, protected) = if keeps_previous { (1, 3) } else { (2, 0) };
+    assert!(
+        warm.contains(&format!("{verified} verified inactive sessions")),
+        "{warm}"
+    );
+    assert_eq!(sessions(&f.0).len(), verified + protected);
     f.run(&["check", "--lib"], &plugin);
     let checked = f.run(&preview, &plugin);
+    let verified = verified + 1;
     assert!(
-        checked.contains("3 verified inactive sessions"),
+        checked.contains(&format!("{verified} verified inactive sessions")),
         "{checked}"
     );
     fn links(root: &Path, outputs: &mut Vec<(PathBuf, Vec<u8>)>) {
@@ -204,9 +264,23 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
     let mut outputs = Vec::new();
     links(&f.0.join("target/debug"), &mut outputs);
     assert!(outputs.len() >= 2);
-    f.run(&["cache", "doctor", "--max-size=0", "--apply"], &plugin);
+    let before = sessions(&f.0);
+    assert_eq!(before.len(), verified + protected);
+    let apply = ["cache", "doctor", "--max-size=0", "--apply"];
+    if keeps_previous {
+        let out = f.command().args(apply).output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("budget unmet"));
+    } else {
+        f.run(&apply, &plugin);
+    }
     for (path, bytes) in outputs {
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    let after = sessions(&f.0);
+    assert_eq!(after.len(), protected);
+    for (session, files) in after {
+        assert_eq!(files, before[&session], "{session:?}");
     }
     assert!(
         f.run(&preview, &plugin)
@@ -222,4 +296,21 @@ fn real_library_outputs_survive_cold_warm_and_check_cleanup() {
         .output()
         .unwrap();
     assert_eq!(out.stdout, b"4567\n");
+    // Without a previous session, every toolchain can meet the budget.
+    fs::remove_dir_all(f.0.join("target")).unwrap();
+    fs::write(f.0.join("demo/src/lib.rs"), "pub fn answer() -> u32 { 89 }").unwrap();
+    // The build creates the artifact lock and must not void the receipt of
+    // the check before it.
+    f.run(&["check", "--lib"], &plugin);
+    let checked = f.run(&preview, &plugin);
+    assert!(
+        checked.contains("1 verified inactive sessions"),
+        "{checked}"
+    );
+    f.run(&["build"], &plugin);
+    let built = f.run(&preview, &plugin);
+    assert!(built.contains("3 verified inactive sessions"), "{built}");
+    assert_eq!(sessions(&f.0).len(), 3);
+    f.run(&apply, &plugin);
+    assert!(sessions(&f.0).is_empty());
 }
