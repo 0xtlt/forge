@@ -290,11 +290,17 @@ impl<'a> Lower<'a> {
                 let rnew = self.reg(replacement);
                 self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn, lse: self.lse });
             }
-            InstData::Fence { order } => match order {
-                AtomicOrdering::Relaxed => {}
-                AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
-                _ => self.emit(MInst::Fence { ld: false }),
-            },
+            InstData::Fence { order, singlethread } => {
+                if singlethread {
+                    self.emit(MInst::CompilerBarrier);
+                } else {
+                    match order {
+                        AtomicOrdering::Relaxed => {}
+                        AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
+                        _ => self.emit(MInst::Fence { ld: false }),
+                    }
+                }
+            }
             // Used by the frame layout (stack slot coloring) only.
             InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }

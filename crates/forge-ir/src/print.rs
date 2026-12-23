@@ -518,7 +518,8 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             r(expected),
             r(replacement)
         ),
-        InstData::Fence { order } => write!(out, "fence {}", order.name()),
+        InstData::Fence { order, singlethread: false } => write!(out, "fence {}", order.name()),
+        InstData::Fence { order, singlethread: true } => write!(out, "fence singlethread {}", order.name()),
         InstData::Vconst { bits } => write!(out, "vconst {:#x}, {:#x}", bits[0], bits[1]),
         InstData::Splat { shape, arg } => write!(out, "splat.{shape} {}", r(arg)),
         InstData::ExtractLane { shape, lane, arg } => write!(out, "extractlane.{shape} {}, {lane}", r(arg)),

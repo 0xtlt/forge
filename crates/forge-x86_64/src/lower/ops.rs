@@ -297,9 +297,11 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::LockCmpxchg { sz: nat_sz(ty), mem, rnew });
                 self.emit(MInst::Mov { rd, rm: rr(RAX) });
             }
-            InstData::Fence { order } => {
-                if order == AtomicOrdering::SeqCst {
+            InstData::Fence { order, singlethread } => {
+                if !singlethread && order == AtomicOrdering::SeqCst {
                     self.emit(MInst::SeqCstFence);
+                } else if singlethread || order != AtomicOrdering::Relaxed {
+                    self.emit(MInst::CompilerBarrier);
                 }
             }
             // Used by the frame layout (stack slot coloring) only.
@@ -5425,6 +5427,26 @@ block1(v6: i64, v7: i64):
         Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
         assert_eq!(c.insts.iter().filter(|&&i| i == MInst::SeqCstFence).count(), 1, "{:?}", c.insts);
         assert!(!c.insts.contains(&MInst::Mfence), "{:?}", c.insts);
+    }
+
+    #[test]
+    fn compiler_fence_lowers_to_compiler_barrier_without_hardware_fence() {
+        for &order in forge_ir::AtomicOrdering::ALL {
+            let decls = ModuleDecls::default();
+            let mut f = Function::new("test_compiler_fence", Signature::new(&[], &[]));
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            b.compiler_fence(order);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert_eq!(c.insts.iter().filter(|&&i| i == MInst::CompilerBarrier).count(), 1, "{order:?}: {:?}", c.insts);
+            assert!(!c.insts.contains(&MInst::SeqCstFence), "{order:?}: {:?}", c.insts);
+            assert!(!c.insts.contains(&MInst::Mfence), "{order:?}: {:?}", c.insts);
+        }
     }
 
     #[test]

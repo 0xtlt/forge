@@ -1001,6 +1001,8 @@ block4:
             ("v2 = atomic_load.i8 seqcst v1", false),
             ("fence acquire", false),
             ("fence seqcst", false),
+            ("fence singlethread acquire", false),
+            ("fence singlethread seqcst", false),
             ("v2 = atomic_load.i8 relaxed v1", true),
             ("", true),
         ] {
@@ -1037,6 +1039,8 @@ block2:
         for (barrier, hoisted) in [
             ("v2 = atomic_load.i8 acquire v1", false),
             ("fence acquire", false),
+            ("fence singlethread acquire", false),
+            ("fence singlethread seqcst", false),
             ("", true),
         ] {
             let src = format!(r#"

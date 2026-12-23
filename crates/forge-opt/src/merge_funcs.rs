@@ -307,7 +307,7 @@ fn coarse_inst_hash(f: &Function, i: Inst, is_cand: &[bool]) -> u64 {
         InstData::AtomicStore { order, .. } => order.hash(&mut h),
         InstData::AtomicRmw { op, ty, order, .. } => (op, ty, order).hash(&mut h),
         InstData::AtomicCas { ty, order, .. } => (ty, order).hash(&mut h),
-        InstData::Fence { order } => order.hash(&mut h),
+        InstData::Fence { order, singlethread } => (order, singlethread).hash(&mut h),
         InstData::Vconst { bits } => bits.hash(&mut h),
         InstData::Splat { shape, .. } | InstData::VBitmask { shape, .. } => shape.hash(&mut h),
         InstData::ExtractLane { shape, lane, .. } | InstData::InsertLane { shape, lane, .. } => {
