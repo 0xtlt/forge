@@ -6708,6 +6708,7 @@ impl Store {
         // decode independently so damaged packs quarantine ONLY themselves and
         // their `v2/incr/` records, leaving compiled units intact.
         let mut good_packs: HashMap<String, (u64, u64, u32)> = HashMap::new();
+        let mut chunk_auditor = chunks::Auditor::default();
         for (shard, entries) in self.shards("incr-packs", &mut report, &mut flag, &unreadable) {
             for entry in entries {
                 let path = entry.path();
@@ -6717,7 +6718,7 @@ impl Store {
                         flag(&mut report, &path, "invalid incremental chunk name");
                         continue;
                     }
-                    match chunks::audit_entry(&entry, id) {
+                    match chunk_auditor.audit_entry(&entry, id) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                             flag(&mut report, &path, "invalid incremental chunk");
