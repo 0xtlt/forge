@@ -1063,6 +1063,79 @@ fn forward_reloads_with_preds(
     out.edits = kept;
 }
 
+/// Maximum `blocks * ceil(spill_slots / 64)` words per bit matrix in
+/// [`sink_spill_stores_with`]; larger functions skip spill-store sinking.
+const MAX_SINK_WORDS: usize = 1 << 18;
+/// Maximum backward liveness fixpoint rounds in [`sink_spill_stores_with`].
+const MAX_SINK_ROUNDS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct SinkLimits {
+    max_words: usize,
+    max_rounds: usize,
+}
+
+/// Spill stores sunk to the front of target blocks during one pass of
+/// [`sink_spill_stores_with_limits`].
+///
+/// Within each source block, stores are visited back-to-front; pushing in
+/// visit order and reversing when draining or prepending reproduces the
+/// exact `insert(0, ...)` order in `O(K)` time instead of `O(K^2)`.
+struct SunkFronts {
+    nb: usize,
+    forward: Vec<Vec<Edit>>,
+    backward: Vec<Vec<Edit>>,
+    sunk_backward: bool,
+}
+
+impl SunkFronts {
+    fn new(nb: usize) -> Self {
+        Self { nb, forward: Vec::new(), backward: Vec::new(), sunk_backward: false }
+    }
+
+    fn push(&mut self, from_block: usize, target: usize, edit: Edit) {
+        debug_assert!(matches!(edit.to, Loc::Stack(_)));
+        if target < from_block {
+            if self.backward.len() < self.nb {
+                self.backward.resize(self.nb, Vec::new());
+            }
+            self.backward[target].push(edit);
+            self.sunk_backward = true;
+        } else {
+            if self.forward.len() < self.nb {
+                self.forward.resize(self.nb, Vec::new());
+            }
+            self.forward[target].push(edit);
+        }
+    }
+
+    fn has_forward(&self, block: usize) -> bool {
+        self.forward.get(block).is_some_and(|fr| !fr.is_empty())
+    }
+
+    fn drain_forward_into(&mut self, block: usize, out: &mut Vec<Edit>) {
+        if let Some(fr) = self.forward.get_mut(block) {
+            out.extend(fr.drain(..).rev());
+        }
+    }
+
+    fn any_sunk(&self, block: usize, pred: impl Fn(&[Edit]) -> bool) -> bool {
+        self.forward.get(block).is_some_and(|fr| pred(fr))
+            || self.backward.get(block).is_some_and(|fr| pred(fr))
+    }
+
+    fn prepend_backward_into(self, next_edits: &mut [Vec<Edit>]) -> bool {
+        for (ti, mut bf) in self.backward.into_iter().enumerate() {
+            if !bf.is_empty() {
+                bf.reverse();
+                bf.append(&mut next_edits[ti]);
+                next_edits[ti] = bf;
+            }
+        }
+        self.sunk_backward
+    }
+}
+
 /// Spill stores nothing reads, and stores only some ways out of their
 /// block read.
 ///
@@ -1083,24 +1156,49 @@ fn forward_reloads_with_preds(
 /// it can move on. A successor only takes a store when it has code of its
 /// own (an empty edge block would stop being a conditional branch
 /// straight to its target), and a store that makes an `stp` with its
-/// neighbour stays.
+/// neighbour stays. Functions whose block-by-slot bit matrix exceeds
+/// [`MAX_SINK_WORDS`] or whose backward liveness does not settle within
+/// [`MAX_SINK_ROUNDS`] skip sinking rather than acting on partial liveness.
 #[cfg(test)]
 fn sink_spill_stores(f: &RaFunc, env: &RegEnv, out: &mut RaOutput) {
     sink_spill_stores_with(f, env, &[], true, out);
 }
 
 fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pairs: bool, out: &mut RaOutput) {
+    sink_spill_stores_with_limits(
+        f,
+        env,
+        block_weight,
+        has_pairs,
+        SinkLimits { max_words: MAX_SINK_WORDS, max_rounds: MAX_SINK_ROUNDS },
+        out,
+    );
+}
+
+fn sink_spill_stores_with_limits(
+    f: &RaFunc,
+    env: &RegEnv,
+    block_weight: &[u32],
+    has_pairs: bool,
+    limits: SinkLimits,
+    out: &mut RaOutput,
+) {
     let nslots = out.num_spill_slots as usize;
-    if nslots == 0 || !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
+    let nb = f.blocks.len();
+    if nslots == 0 || nb == 0 || limits.max_rounds == 0 {
         return;
     }
-    let nb = f.blocks.len();
-    let ranges = block_edits(f, &out.edits);
-    let orig_edits = std::mem::take(&mut out.edits);
-    let mut block_edits_vec: Vec<Vec<Edit>> = (0..nb)
-        .map(|b| orig_edits[ranges[b].0 as usize..ranges[b].1 as usize].to_vec())
-        .collect();
     let w = nslots.div_ceil(64);
+    if nb.saturating_mul(w) > limits.max_words {
+        return;
+    }
+    if !out.edits.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
+        return;
+    }
+    let ranges = block_edits(f, &out.edits);
+    let mut block_edits_vec: Vec<Vec<Edit>> = (0..nb)
+        .map(|b| out.edits[ranges[b].0 as usize..ranges[b].1 as usize].to_vec())
+        .collect();
     let units = |s: u32, c: RegClass| (s as usize..(s + env.slot_units(c)) as usize).filter(move |&u| u < nslots);
     let get = |set: &[u64], u: usize| set[u / 64] >> (u % 64) & 1 != 0;
 
@@ -1149,6 +1247,7 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
         }
     };
 
+    let mut applied_any = false;
     for _round in 0..2 {
         live_in.fill(0);
         defs.fill(0);
@@ -1178,7 +1277,8 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                 }
             }
         }
-        loop {
+        let mut settled = false;
+        for _ in 0..limits.max_rounds {
             let mut changed = false;
             for b in (0..nb).rev() {
                 live_out(&mut live, &live_in, b);
@@ -1189,22 +1289,25 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                 }
             }
             if !changed || !has_back {
+                settled = true;
                 break;
             }
         }
+        // Incomplete backward liveness under-approximates `live_in` and could
+        // drop a live spill store; bail out without applying this round.
+        if !settled {
+            break;
+        }
 
-        let mut fronts: Vec<Vec<Edit>> = Vec::new();
+        let mut fronts = SunkFronts::new(nb);
         let mut next_edits: Vec<Vec<Edit>> = vec![Vec::new(); nb];
         let mut list: Vec<Edit> = Vec::new();
         let mut keep: Vec<bool> = Vec::new();
         let mut touched = vec![0u64; w];
-        let mut sunk_backward = false;
 
         for (b, blk) in f.blocks.iter().enumerate() {
             list.clear();
-            if let Some(fr) = fronts.get_mut(b) {
-                list.append(fr);
-            }
+            fronts.drain_forward_into(b, &mut list);
             list.extend_from_slice(&block_edits_vec[b]);
             if !list.iter().any(|e| matches!(e.to, Loc::Stack(_))) {
                 next_edits[b].append(&mut list);
@@ -1245,7 +1348,7 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                             let tb = &f.blocks[t as usize];
                             tb.inst_end - tb.inst_start > 1
                                 || !block_edits_vec[t as usize].is_empty()
-                                || fronts.get(t as usize).is_some_and(|fr| !fr.is_empty())
+                                || fronts.has_forward(t as usize)
                         };
                         let takes = |t: u32| t != 0 && t as usize != b && npred[t as usize] == 1 && own_code(t);
                         let bw = block_weight.get(b).copied().unwrap_or(1);
@@ -1268,8 +1371,8 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                 return false;
                             }
                             let edit_writes_r = |ed: &Edit| matches!(ed.to, Loc::Reg(q) if q == r);
+                            // Sunk fronts only ever contain stack stores (never register writes).
                             !block_edits_vec[mi].iter().any(edit_writes_r)
-                                && !fronts.get(mi).is_some_and(|fr| fr.iter().any(edit_writes_r))
                         };
                         // Check whether starting from single-pred block `start`, a
                         // chain of up to 8 single-pred blocks (weight <= bw,
@@ -1321,7 +1424,7 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                 && npred[ui] == 1
                                 && ub.inst_end - ub.inst_start <= 1
                                 && block_edits_vec[ui].is_empty()
-                                && !fronts.get(ui).is_some_and(|fr| !fr.is_empty())
+                                && !fronts.has_forward(ui)
                                 && !has_invoke[ui]
                                 && inst_written[ui].is_empty()
                                 && f.block_succs(ui).len() == 1
@@ -1441,7 +1544,7 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                 let has_w = |eds: &[Edit]| {
                                     eds.iter().any(|ed| matches!(ed.to, Loc::Stack(st) if overlaps_s(st, ed.class)))
                                 };
-                                fronts.get(ui).is_some_and(|fr| has_w(fr)) || (ui < b && has_w(&next_edits[ui]))
+                                fronts.any_sunk(ui, has_w) || (ui < b && has_w(&next_edits[ui]))
                             };
                             let target_restores_r = |t: u32| -> bool {
                                 let ti = t as usize;
@@ -1580,31 +1683,15 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                     keep[k] = false;
                                     for &t in succs.iter().filter(|&&t| reads(t)) {
                                         let ti = t as usize;
-                                        if ti < b {
-                                            next_edits[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
-                                            sunk_backward = true;
-                                        } else {
-                                            if fronts.len() < nb {
-                                                fronts.resize(nb, Vec::new());
-                                            }
-                                            // Before the moves of the edge, in the order the stores had.
-                                            fronts[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
-                                        }
+                                        // Before the moves of the edge, in the order the stores had.
+                                        fronts.push(b, ti, Edit { gap: f.blocks[ti].inst_start, ..e });
                                     }
                                     continue;
                                 }
                                 if let Some(t) = diamond_target(r) {
                                     keep[k] = false;
                                     let ti = t as usize;
-                                    if ti < b {
-                                        next_edits[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
-                                        sunk_backward = true;
-                                    } else {
-                                        if fronts.len() < nb {
-                                            fronts.resize(nb, Vec::new());
-                                        }
-                                        fronts[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
-                                    }
+                                    fronts.push(b, ti, Edit { gap: f.blocks[ti].inst_start, ..e });
                                     continue;
                                 }
                             }
@@ -1612,15 +1699,7 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
                                 keep[k] = false;
                                 for t in targets {
                                     let ti = t as usize;
-                                    if ti < b {
-                                        next_edits[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
-                                        sunk_backward = true;
-                                    } else {
-                                        if fronts.len() < nb {
-                                            fronts.resize(nb, Vec::new());
-                                        }
-                                        fronts[ti].insert(0, Edit { gap: f.blocks[ti].inst_start, ..e });
-                                    }
+                                    fronts.push(b, ti, Edit { gap: f.blocks[ti].inst_start, ..e });
                                 }
                                 for x in units(s, e.class) {
                                     live[x / 64] &= !(1 << (x % 64));
@@ -1661,10 +1740,16 @@ fn sink_spill_stores_with(f: &RaFunc, env: &RegEnv, block_weight: &[u32], has_pa
             }
             next_edits[b].extend(list.iter().zip(&keep).filter(|(_, k)| **k).map(|(e, _)| *e));
         }
+        let sunk_backward = fronts.prepend_backward_into(&mut next_edits);
         block_edits_vec = next_edits;
+        applied_any = true;
         if !sunk_backward {
             break;
         }
+    }
+
+    if !applied_any {
+        return;
     }
 
     let total: usize = block_edits_vec.iter().map(Vec::len).sum();
