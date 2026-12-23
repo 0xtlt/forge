@@ -1295,6 +1295,46 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::UNIX_EPOCH;
 
+    /// Whether this is the process that runs `test` and nothing else. The
+    /// caller returns if not: the test has then passed in such a process.
+    ///
+    /// The doctor closes its locks without unlocking them. A child that
+    /// another thread starts shares them until its `exec`, so a lock released
+    /// here can still be busy. The doctor has no such thread, but this process
+    /// has those of the other tests. Use this in every test that needs a lock
+    /// to be free again.
+    ///
+    /// The homes are empty, and no variable moves the target directory.
+    fn alone<T: Fn()>(test: T) -> bool {
+        const CHILD: &str = "FORGE_TEST_CACHE_DISK_CHILD";
+        let name = std::any::type_name_of_val(&test);
+        let name = name.split_once("::").unwrap().1;
+        if std::env::var_os(CHILD).is_some_and(|child| child == name) {
+            return true;
+        }
+        let temp = PrivateDir::new("disk-env").unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, name)
+            .env("FORGE_HOME", temp.path().join("forge"))
+            .env("CARGO_HOME", temp.path().join("cargo"))
+            .env_remove("FORGE_STORE")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        // A name that matches no test also succeeds.
+        assert!(
+            out.status.success() && said.contains("test result: ok. 1 passed;"),
+            "{name}: {}\n{said}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     fn fixture() -> (PrivateDir, PathBuf, PathBuf) {
         let temp = PrivateDir::new("disk-budget").unwrap();
         let root = temp.path().canonicalize().unwrap().join("demo");
@@ -1327,6 +1367,9 @@ mod tests {
 
     #[test]
     fn linked_metadata_survives_cleanup_without_inflating_the_estimate() {
+        if !alone(linked_metadata_survives_cleanup_without_inflating_the_estimate) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let data = path.join("dep-graph.bin");
         let metadata = path.join("metadata.rmeta");
@@ -1345,6 +1388,9 @@ mod tests {
 
     #[test]
     fn output_replacement_changes_the_estimate_and_invalidates_the_old_plan() {
+        if !alone(output_replacement_changes_the_estimate_and_invalidates_the_old_plan) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let metadata = path.join("metadata.rmeta");
         let output = root.join("libdemo.rmeta");
@@ -1367,6 +1413,9 @@ mod tests {
 
     #[test]
     fn metadata_timestamp_rewind_is_allowed_but_content_changes_are_not() {
+        if !alone(metadata_timestamp_rewind_is_allowed_but_content_changes_are_not) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let metadata = path.join("metadata.rmeta");
         fs::write(&metadata, b"before").unwrap();
@@ -1413,6 +1462,9 @@ mod tests {
     /// name is that of an object that a warm build reused.
     #[test]
     fn objects_kept_for_debuggers_survive_their_session() {
+        if !alone(objects_kept_for_debuggers_survive_their_session) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let profile = root.join("target/debug");
         let object = path.join("cgu.o");
@@ -1502,6 +1554,9 @@ mod tests {
     /// has a unit's outputs.
     #[test]
     fn a_file_that_a_build_script_calls_out_does_not_protect_the_sessions() {
+        if !alone(a_file_that_a_build_script_calls_out_does_not_protect_the_sessions) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let output = keep_object(&root, &path);
         let out = root.join("target/debug/build/demo-123/out/out");
@@ -1548,6 +1603,9 @@ mod tests {
 
     #[test]
     fn a_failed_search_for_kept_objects_protects_the_sessions_and_runs_once() {
+        if !alone(a_failed_search_for_kept_objects_protects_the_sessions_and_runs_once) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let profile = root.join("target/debug");
         keep_object(&root, &path);
@@ -1588,6 +1646,9 @@ mod tests {
 
     #[test]
     fn a_kept_object_that_changes_after_planning_blocks_reclamation() {
+        if !alone(a_kept_object_that_changes_after_planning_blocks_reclamation) {
+            return;
+        }
         let output = Path::new("target/debug/deps/demo.cgu.abc.rcgu.o");
         let change: [fn(&Path, &Path); 3] = [
             |output, _| fs::remove_file(output).unwrap(),
@@ -1798,6 +1859,9 @@ mod tests {
 
     #[test]
     fn unverified_or_active_sessions_are_protected() {
+        if !alone(unverified_or_active_sessions_are_protected) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let scan_here = || scan(&root, &mut Seen::default()).unwrap().sessions;
         assert!(scan_here().is_empty());
@@ -1830,6 +1894,9 @@ mod tests {
 
     #[test]
     fn a_working_session_with_a_free_lock_is_kept_but_blocks_no_other() {
+        if !alone(a_working_session_with_a_free_lock_is_kept_but_blocks_no_other) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         publish(&root, &path);
         let count = || scan(&root, &mut Seen::default()).unwrap().sessions.len();
@@ -1876,6 +1943,9 @@ mod tests {
 
     #[test]
     fn data_removed_after_the_scan_does_not_leave_a_budget_unmet() {
+        if !alone(data_removed_after_the_scan_does_not_leave_a_budget_unmet) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         publish(&root, &path);
         let opts = Options {
@@ -1897,6 +1967,9 @@ mod tests {
 
     #[test]
     fn an_artifact_lock_created_after_a_check_keeps_the_receipt() {
+        if !alone(an_artifact_lock_created_after_a_check_keeps_the_receipt) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         let profile = root.join("target/debug");
         let artifact = profile.join(".cargo-artifact-lock");
@@ -1932,6 +2005,9 @@ mod tests {
 
     #[test]
     fn replaced_lock_or_working_session_after_planning_blocks_reclamation() {
+        if !alone(replaced_lock_or_working_session_after_planning_blocks_reclamation) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         publish(&root, &path);
         let profile = root.join("target/debug");
@@ -1956,6 +2032,9 @@ mod tests {
 
     #[test]
     fn external_targets_and_copied_receipts_never_qualify() {
+        if !alone(external_targets_and_copied_receipts_never_qualify) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         publish(&root.join("other"), &path);
         assert!(
@@ -1985,6 +2064,9 @@ mod tests {
 
     #[test]
     fn replacement_and_symlink_races_after_planning_preserve_data() {
+        if !alone(replacement_and_symlink_races_after_planning_preserve_data) {
+            return;
+        }
         let (_temp, root, path) = fixture();
         publish(&root, &path);
         let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
@@ -2008,25 +2090,7 @@ mod tests {
 
     #[test]
     fn doctor_dry_run_and_apply_are_isolated() {
-        // Keep Cargo and Forge config resolution in a separate process with
-        // empty homes, even when the caller uses a shared target directory.
-        if std::env::var_os("FORGE_TEST_CACHE_DISK_CHILD").is_none() {
-            let temp = PrivateDir::new("disk-env").unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "cache_disk::tests::doctor_dry_run_and_apply_are_isolated",
-                ])
-                .env("FORGE_TEST_CACHE_DISK_CHILD", "1")
-                .env("FORGE_HOME", temp.path().join("forge"))
-                .env("CARGO_HOME", temp.path().join("cargo"))
-                .env_remove("FORGE_STORE")
-                .env_remove("CARGO_TARGET_DIR")
-                .env_remove("CARGO_BUILD_TARGET_DIR")
-                .env_remove("CARGO_BUILD_BUILD_DIR")
-                .status()
-                .unwrap();
-            assert!(status.success());
+        if !alone(doctor_dry_run_and_apply_are_isolated) {
             return;
         }
         let (_temp, root, path) = fixture();
