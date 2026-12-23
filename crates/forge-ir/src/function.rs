@@ -205,7 +205,8 @@ pub struct Function {
     /// Entry params (by index) pointing to memory that stays dereferenceable
     /// for this many bytes while the function runs (`&T` and `&mut T`
     /// arguments, values passed by reference, the return slot): a load from
-    /// it cannot fault wherever it is placed.
+    /// it cannot fault wherever it is placed. An entry also says that the
+    /// param is never zero; 0 bytes says only that (a `NonZero*` argument).
     pub deref_args: Vec<(u32, u32)>,
     /// Preferred order to emit blocks in (set by block layout; empty means
     /// `layout`). `layout` stays the order code generation works in.

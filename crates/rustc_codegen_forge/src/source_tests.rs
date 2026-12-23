@@ -6355,3 +6355,135 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A `Handle` read only when the option is `Some`: `raw` may hold zero when
+/// every option is `None`. `licm` moves the read and its `nonnull` out of
+/// the loop, which `unroll` then removes, so nothing around the comparison
+/// shows that the zero test is still needed.
+#[test]
+fn a_guarded_nonzero_read_in_an_unrolled_loop_keeps_its_zero_test() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("guarded-nonzero-read");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::hint::black_box as bb;
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Handle(NonZeroU32);
+
+#[inline(never)]
+fn looped_read_array(opts: &[Option<Handle>; 4], raw: &u32) -> u32 {
+    let mut n = 0u32;
+    for &opt in opts {
+        if let Some(o) = opt {
+            let p = unsafe { *(raw as *const u32 as *const Handle) };
+            if o == p {
+                n = n.wrapping_mul(3).wrapping_add(1);
+                continue;
+            }
+        }
+        n = n.wrapping_mul(5).wrapping_add(2);
+    }
+    n
+}
+
+fn main() {
+    let h = |x| NonZeroU32::new(x).map(Handle);
+    println!("{}", looped_read_array(bb(&[None; 4]), bb(&0)));
+    println!("{}", looped_read_array(bb(&[None, h(4), None, h(9)]), bb(&4)));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).lines().collect::<Vec<_>>(), ["312", "187"], "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `opt == Some(p)` for a `NonZero` argument `p` is one comparison: `p` is
+/// nonzero for the whole call, so `opt == 0` already fails it.
+#[test]
+fn an_option_equality_with_a_nonzero_argument_is_one_comparison() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("option-equality");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+use std::num::NonZeroU32;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Handle(NonZeroU32);
+
+#[unsafe(no_mangle)]
+pub fn option_equality(opt: Option<Handle>, p: Handle, f: fn(u32) -> u32) -> u32 {
+    if opt == Some(p) { f(1) } else { f(2) }
+}
+"#).unwrap();
+    for level in ["2", "3"] {
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", "option_equality")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "--crate-type=lib", &format!("-Copt-level={level}"), "--emit=obj", "-o"])
+            .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        let ir = ir.split("func @option_equality(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert_eq!((ir.matches("brif ").count(), ir.matches("icmp ").count()), (1, 1), "O{level}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two functions with the same code share one body, but not what rustc
+/// promises about the arguments of one of them: a copy between two `&mut`
+/// may move both words at once, a copy between `&Cell`s that overlap may
+/// not.
+#[test]
+fn a_copy_between_cells_does_not_inherit_noalias_from_a_merge() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("merged-copy");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![forbid(unsafe_code)]
+use std::cell::Cell;
+use std::hint::black_box as bb;
+
+// (The merge keeps the body whose name comes first.)
+#[cold]
+fn copy_a_mut(dst: &mut [u64; 2], src: &mut [u64; 2]) {
+    dst[0] = src[0];
+    dst[1] = src[1];
+}
+
+#[cold]
+fn copy_b_ref(dst: &[Cell<u64>; 2], src: &[Cell<u64>; 2]) {
+    dst[0].set(src[0].get());
+    dst[1].set(src[1].get());
+}
+
+fn main() {
+    let (mut a, mut b) = ([0u64; 2], [5u64, 6]);
+    copy_a_mut(bb(&mut a), bb(&mut b));
+    let m = [Cell::new(1u64), Cell::new(2), Cell::new(3)];
+    copy_b_ref(bb(m[1..].try_into().unwrap()), bb(m[..2].try_into().unwrap()));
+    println!("{a:?} {:?}", m.map(Cell::into_inner));
+}
+"#).unwrap();
+    for level in ["0", "1", "2", "3", "s"] {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe).arg(&src).output().unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "[5, 6] [1, 1, 1]", "O{level}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

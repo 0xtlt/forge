@@ -1293,6 +1293,29 @@ fn mark_pointer_params<'tcx>(
             }
         }
     });
+    // An argument that the prelude marks `nonnull` (`NonZero*`, `Box`, ..) is
+    // nonzero for the whole call. Record it now: once passes have moved such
+    // markers above guards, their place proves nothing. (Only as far as every
+    // call gets: a marker below something that may not return is no promise.)
+    use forge_ir::{InstData, ValueDef};
+    let nonzero: smallvec::SmallVec<[u32; 4]> = func
+        .block_insts(entry)
+        .iter()
+        .map(|&i| func.inst(i))
+        .take_while(|d| d.is_removable_if_unused() || matches!(d, InstData::Store { flags, .. } if !flags.contains(MemFlags::VOLATILE)))
+        .filter_map(|d| match *d {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => match func.value_def(arg) {
+                ValueDef::Param(b, idx) if b == entry => Some(u32::from(idx)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for idx in nonzero {
+        if !func.deref_args.iter().any(|&(k, _)| k == idx) {
+            func.deref_args.push((idx, 0));
+        }
+    }
 }
 
 /// Returns true when `def_id`'s optimized MIR is small (`<= 32` blocks) and
