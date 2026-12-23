@@ -3039,6 +3039,41 @@ block0(p: ptr, seed: {ty}):
     }
 
     #[test]
+    fn signed_dword_to_double_folds_only_a_load_that_can_move() {
+        let load = "  l = load.i64 p+8\n";
+        let volatile = "  l = load.i64 volatile p+8\n";
+        let insert = "  v = insertlane.i64x2 z, l, 0\n";
+        let write = "  store q, p+8\n";
+        let mut wrong = Vec::new();
+        for (name, source, after, folded) in [
+            ("memory", [load, insert, ""], "", true),
+            ("volatile", [volatile, insert, ""], "", false),
+            ("write before the insert", [load, write, insert], "", false),
+            ("write after the insert", [load, insert, write], "", false),
+            ("shared load", [load, insert, ""], "  store l, q+16\n", false),
+            ("shared insert", [load, insert, ""], "  store v, q+16\n", false),
+        ] {
+            for features in ["sse2", "avx"] {
+                let insts = lower(&format!(
+                    "func @f(i64, i64) export target_features \"{features}\" {{\nblock0(p: i64, q: i64):\n  z = vconst 0, 0\n{}  \
+                     w = shuffle v, z, [0, 1, 2, 3, 16, 16, 16, 16, 4, 5, 6, 7, 16, 16, 16, 16]\n  k = vconst 0x80000000, 0x80000000\n  \
+                     x = vbxor.i64x2 w, k\n  y = visub.i64x2 x, k\n  r = vstof.f64x2 y\n  store r, q\n{after}  return\n}}\n",
+                    source.concat()
+                ));
+                let memory = n(&insts, |i| matches!(i, MInst::VUnMem { op: sse::CVTDQ2PD, mem: AMode::Base { disp: 8, .. }, .. }));
+                let register = n(&insts, |i| matches!(i, MInst::VUn { op: sse::CVTDQ2PD, .. }));
+                // A load that does not fold is still there, once.
+                let loads = n(&insts, |i| matches!(i, MInst::Load { .. }));
+                let want = if folded { (1, 0, 0) } else { (0, 1, 1) };
+                if (memory, register, loads) != want {
+                    wrong.push(format!("{features}, {name}: {memory} from memory, {register} from a register, {loads} loads"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
     fn signed_dword_compare_mask_widening_duplicates_dwords() {
         for source in ["a", "m"] {
             let insts = f128(&format!(
