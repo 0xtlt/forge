@@ -524,7 +524,9 @@ struct Session {
 struct KeptObjects(HashMap<Id, BTreeSet<PathBuf>>);
 
 impl KeptObjects {
-    /// `deps`, `examples` and Cargo's newer `build/<package>/<hash>/out`.
+    /// `deps`, `examples` and Cargo's newer `build/<package>/<hash>/out`. In
+    /// the older layout that is `build/<package>-<hash>/out/out`: whatever a
+    /// build script calls `out`. Only a real directory there is searched.
     fn list(profile: &Path) -> io::Result<Self> {
         let mut dirs = Vec::new();
         for name in ["deps", "examples"] {
@@ -538,7 +540,7 @@ impl KeptObjects {
             for package in directories(&build)? {
                 for unit in directories(&package)? {
                     let out = unit.join("out");
-                    if real_dir(&out)? {
+                    if present(&out, fs::symlink_metadata(&out))?.is_some_and(|md| md.is_dir()) {
                         dirs.push(out);
                     }
                 }
@@ -936,13 +938,14 @@ fn unlink(parent: &File, name: &OsStr, flags: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// `kept` lists the profile's kept objects, once for all of its sessions and
-/// only when one of them needs it. A planned session brings its own list.
+/// `kept` lists the profile's kept objects, or says why it cannot, once for
+/// all of its sessions and only when one of them needs it. A planned session
+/// brings its own list.
 fn session(
     path: &Path,
     expected: Option<&Session>,
     locks: &[(PathBuf, File)],
-    kept: &mut Option<KeptObjects>,
+    kept: &mut Option<Result<KeptObjects, String>>,
 ) -> io::Result<Session> {
     let name = lock_name(path).ok_or_else(|| invalid("not finalized"))?;
     let crate_dir = path.parent().ok_or_else(|| invalid("no crate"))?;
@@ -965,9 +968,12 @@ fn session(
                 .ancestors()
                 .nth(3)
                 .ok_or_else(|| invalid("invalid profile"))?;
-            *kept = Some(KeptObjects::list(profile)?);
+            *kept = Some(KeptObjects::list(profile).map_err(|e| e.to_string()));
         }
-        snapshot.outputs = kept.as_ref().unwrap().names(&snapshot)?;
+        snapshot.outputs = match kept.as_ref().unwrap() {
+            Ok(kept) => kept.names(&snapshot)?,
+            Err(reason) => return Err(invalid(reason)),
+        };
     }
     if let Some(expected) = expected {
         if locks.is_empty()
@@ -1138,7 +1144,7 @@ fn reclaim(root: &Path, expected: &Session) -> io::Result<()> {
             kept.0.entry(id(&md)).or_default().insert(path.clone());
         }
     }
-    session(&expected.path, Some(expected), &locks, &mut Some(kept)).map(|_| ())
+    session(&expected.path, Some(expected), &locks, &mut Some(Ok(kept))).map(|_| ())
 }
 
 /// One doctor at a time per workspace. Two would find each other's short
@@ -1286,7 +1292,7 @@ fn enforce(workspaces: &[Workspace], opts: &Options, mut stores: Seen) -> io::Re
 mod tests {
     use super::*;
     use crate::private_tmp::PrivateDir;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::UNIX_EPOCH;
 
     fn fixture() -> (PrivateDir, PathBuf, PathBuf) {
@@ -1480,6 +1486,104 @@ mod tests {
             let ws = scan(&root, &mut Seen::default()).unwrap();
             assert!(ws.sessions.is_empty(), "{file:?}");
         }
+    }
+
+    /// An object of the session, which rustc also keeps in `deps`.
+    fn keep_object(root: &Path, path: &Path) -> PathBuf {
+        let object = path.join("cgu.o");
+        let output = root.join("target/debug/deps/demo.cgu.abc.rcgu.o");
+        fs::write(&object, [1; 1024]).unwrap();
+        fs::create_dir(output.parent().unwrap()).unwrap();
+        fs::hard_link(&object, &output).unwrap();
+        output
+    }
+
+    /// Cargo's older layout has a build script's own files where the newer one
+    /// has a unit's outputs.
+    #[test]
+    fn a_file_that_a_build_script_calls_out_does_not_protect_the_sessions() {
+        let (_temp, root, path) = fixture();
+        let output = keep_object(&root, &path);
+        let out = root.join("target/debug/build/demo-123/out/out");
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(&out, "generated").unwrap();
+        publish(&root, &path);
+        let ws = scan(&root, &mut Seen::default()).unwrap();
+        assert!(ws.protected.is_empty(), "{:?}", ws.protected);
+        let [plan] = &ws.sessions[..] else { panic!() };
+        reclaim(&root, plan).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(output).unwrap(), [1; 1024]);
+        assert_eq!(fs::read_to_string(out).unwrap(), "generated");
+    }
+
+    #[test]
+    fn a_link_that_a_build_script_calls_out_is_not_followed() {
+        let (_temp, root, path) = fixture();
+        let output = keep_object(&root, &path);
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("file"), "keep me").unwrap();
+        let hidden = elsewhere.join("demo.cgu.def.rcgu.o");
+        fs::hard_link(&output, &hidden).unwrap();
+        let profile = root.join("target/debug");
+        let out = profile.join("build/demo-123/out/out");
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let key = id(&output.metadata().unwrap());
+        let found = HashMap::from([(key, BTreeSet::from([output]))]);
+        let file = elsewhere.join("file");
+        for target in [Path::new("nowhere"), Path::new("out"), &file, &elsewhere] {
+            let _ = fs::remove_file(&out);
+            symlink(target, &out).unwrap();
+            assert_eq!(KeptObjects::list(&profile).unwrap().0, found, "{target:?}");
+        }
+        // The name behind the last link is not counted, so it protects.
+        publish(&root, &path);
+        let ws = scan(&root, &mut Seen::default()).unwrap();
+        assert!(ws.sessions.is_empty());
+        let reason = "an object has 2 other links, 1 of them kept Cargo outputs";
+        assert_eq!(ws.protected[reason], (1, path));
+        assert!(hidden.is_file() && out.is_symlink());
+    }
+
+    #[test]
+    fn a_failed_search_for_kept_objects_protects_the_sessions_and_runs_once() {
+        let (_temp, root, path) = fixture();
+        let profile = root.join("target/debug");
+        keep_object(&root, &path);
+        publish(&root, &path);
+
+        // The directories that Cargo makes itself have to be real ones.
+        let build = profile.join("build");
+        fs::write(&build, "no directory").unwrap();
+        let reason = format!("{} is linked or not a directory", build.display());
+        let ws = scan(&root, &mut Seen::default()).unwrap();
+        assert!(ws.sessions.is_empty());
+        assert_eq!(ws.protected[&reason], (1, path.clone()));
+
+        // The profile's other sessions get the same answer without a search.
+        let mut kept = None;
+        let mut again = || session(&path, None, &[], &mut kept).map_err(|e| e.to_string());
+        assert_eq!(again().unwrap_err(), reason);
+        fs::remove_file(&build).unwrap();
+        assert_eq!(again().unwrap_err(), reason);
+        assert_eq!(check(&path, None, &[]).unwrap().path, path);
+
+        // A directory that cannot be searched can hide a name.
+        let unit = build.join("demo-123/out");
+        fs::create_dir_all(unit.join("out")).unwrap();
+        for dir in [unit.join("out"), unit] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let readable = fs::read_dir(&dir).is_ok();
+            let found = KeptObjects::list(&profile);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            // Nothing stops root.
+            if !readable {
+                let reason = found.err().unwrap().to_string();
+                assert!(reason.contains(dir.to_str().unwrap()), "{reason}");
+            }
+        }
+        assert_eq!(KeptObjects::list(&profile).unwrap().0.len(), 1);
     }
 
     #[test]

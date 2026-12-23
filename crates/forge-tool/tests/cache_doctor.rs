@@ -562,6 +562,45 @@ fn library_outputs_survive_cleanup(f: &Fixture, plugin: &Path, kept: bool) {
     assert!(sessions(&f.0).is_empty());
 }
 
+/// Cargo before the `build/<package>/<hash>/out` layout has the script's file
+/// at `build/demo-<hash>/out/out`, where the newer one has directories.
+#[test]
+fn real_kept_objects_are_found_beside_a_build_script_output_named_out() {
+    let Some(plugin) = plugin() else { return };
+    let mut f = Fixture::new("script");
+    f.keep_objects();
+    fs::write(
+        f.0.join("demo/build.rs"),
+        "fn main() {
+            let dir = std::env::var_os(\"OUT_DIR\").unwrap();
+            std::fs::write(std::path::Path::new(&dir).join(\"out\"), \"generated\").unwrap();
+        }",
+    )
+    .unwrap();
+    fs::write(
+        f.0.join("demo/src/lib.rs"),
+        "pub fn text() -> &'static str { include_str!(concat!(env!(\"OUT_DIR\"), \"/out\")) }",
+    )
+    .unwrap();
+    f.run(&["build"], &plugin);
+    assert!(object_links(&f.0).iter().any(|(_, links)| *links > 1));
+    f.expect_sessions(2, 2, &plugin);
+    f.run(&["cache", "doctor", "--max-size=0", "--apply"], &plugin);
+    assert!(sessions(&f.0).is_empty());
+    fn generated(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| match entry.file_type().unwrap() {
+                t if t.is_dir() => generated(&entry.path()),
+                _ if entry.file_name() != "out" => 0,
+                _ => usize::from(fs::read(entry.path()).unwrap() == b"generated"),
+            })
+            .sum()
+    }
+    assert_eq!(generated(&f.0.join("target/debug/build")), 1);
+}
+
 #[test]
 fn real_applies_keep_other_workspaces_and_unfinished_sessions() {
     let Some(plugin) = plugin() else { return };
