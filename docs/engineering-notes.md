@@ -1238,6 +1238,12 @@ that shares such a block pays for this second encoding until the entry is
 fixed or removed. Skip sessions too large for this fallback. Failures that
 say nothing about the entry, such as lock contention, a full disk or too many
 open files, skip the session and a later build tries again.
+
+If V3 exceeds the compressed limit during encoding or publication, Forge
+skips the session even when V2 would fit. This can happen when an existing
+block takes more space than its staged replacement. The next build may
+start cold, and the same inputs can lead to the same decision again.
+
 A writer that finds a damaged regular block verifies its own staged frame
 against the block ID. Under shared `incr.lock` it takes `incr-repair.lock`
 for a second check and atomically replaces the block if still damaged.
