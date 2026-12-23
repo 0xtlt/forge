@@ -529,7 +529,7 @@ fn parse_bool_opt_in(v: &str) -> bool {
         || v.eq_ignore_ascii_case("on")
 }
 
-/// Whether bounded solid-zstd workspace incremental session caching
+/// Whether bounded workspace incremental session caching
 /// (`v2/incr-packs/`) is enabled given `incr_max_size` and env lookup `var`.
 ///
 /// - Explicit `FORGE_STORE_INCREMENTAL=1|true|yes|on`: enabled (even in CI),
@@ -8245,6 +8245,7 @@ fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf
 /// stored, for [`PACK_EVENT`].
 fn collect_incremental_session_for_store(
     store: &Store,
+    k1: &str,
     crate_dir: &str,
     session_dir: &str,
     session_path: &Path,
@@ -8252,7 +8253,11 @@ fn collect_incremental_session_for_store(
     leaks: &SessionLeakScanner,
 ) -> Result<store::StagedIncrementalPack, String> {
     const UNREADABLE: &str = "the session cannot be read";
-    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) -> Result<(), &'static str> {
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        out: &mut Vec<(String, PathBuf, u64)>,
+    ) -> Result<(), &'static str> {
         for entry in fs::read_dir(dir).map_err(|_| UNREADABLE)? {
             let entry = entry.map_err(|_| UNREADABLE)?;
             let name = entry.file_name().into_string().map_err(|_| UNREADABLE)?;
@@ -8265,6 +8270,9 @@ fn collect_incremental_session_for_store(
             if md.is_dir() {
                 walk(&path, &rel, out)?;
             } else if md.is_file() {
+                if out.len() >= store::MAX_INCR_FILES as usize {
+                    return Err("the session has too many files");
+                }
                 out.push((rel, path, md.len()));
             } else {
                 // Symlinks, sockets, FIFOs, etc. are never stored.
@@ -8280,24 +8288,33 @@ fn collect_incremental_session_for_store(
     if raw_files.is_empty() {
         return Err("rustc left an empty session".to_owned());
     }
-    if raw_files.len() > store::MAX_INCR_FILES as usize {
-        return Err(format!("the session has {} files, over the limit of {}", raw_files.len(), store::MAX_INCR_FILES));
-    }
     let total_bytes = raw_files.iter().fold(0u64, |sum, (_, _, size)| sum.saturating_add(*size));
-    if total_bytes > store::MAX_INCREMENTAL_SESSION_BYTES {
-        let (size, limit) = (crate::size::human(total_bytes), crate::size::human(store::MAX_INCREMENTAL_SESSION_BYTES));
+    let session_limit = store::MAX_INCREMENTAL_RAW_BYTES;
+    if total_bytes > session_limit {
+        let (size, limit) = (
+            crate::size::human(total_bytes),
+            crate::size::human(session_limit),
+        );
         return Err(format!("the session has {size}, over the limit of {limit}"));
     }
     raw_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let leaked = std::cell::RefCell::new(None);
-    let staged = store.stage_incremental_pack(crate_dir, session_dir, &raw_files, max_pack_bytes, leaks.max_len(), |data| {
-        let found = leaks.find(data);
-        if let Some(root) = found {
-            *leaked.borrow_mut() = Some(root.to_owned());
-        }
-        found.is_some()
-    });
+    let staged = store.stage_incremental_pack(
+        k1,
+        crate_dir,
+        session_dir,
+        &raw_files,
+        max_pack_bytes,
+        leaks.max_len(),
+        |data| {
+            let found = leaks.find(data);
+            if let Some(root) = found {
+                *leaked.borrow_mut() = Some(root.to_owned());
+            }
+            found.is_some()
+        },
+    );
     match staged {
         Ok(Ok(pack)) => Ok(pack),
         Ok(Err(store::PackRefusal::Leak)) => Err(format!("the session names {}", leaked.take().unwrap_or_default())),
@@ -9458,7 +9475,8 @@ impl Unit<'_> {
             let pack = match &located_session {
                 Some((crate_dir, session_dir, session_path)) => match SessionLeakScanner::for_unit(self.paths, &fresh.tmp) {
                     Some(leaks) => {
-                        collect_incremental_session_for_store(self.store, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
+                        let key = self.stored_under(&String::from_utf8_lossy(&stderr_all));
+                        collect_incremental_session_for_store(self.store, &key, crate_dir, session_dir, session_path, self.incr.max_bytes, &leaks)
                     }
                     None => Err("a directory the session may name cannot be resolved".to_owned()),
                 },
@@ -9514,7 +9532,12 @@ impl Unit<'_> {
         &self,
         started: SystemTime,
         ms: u64,
-        mut outputs: Vec<(PathBuf, Output, Option<store::HashedBytes>, Option<fs::Metadata>)>,
+        mut outputs: Vec<(
+            PathBuf,
+            Output,
+            Option<store::HashedBytes>,
+            Option<fs::Metadata>,
+        )>,
         stderr: &[u8],
         stdout: &[u8],
         prev_hashes: &HashMap<String, Option<HashedInput>>,
@@ -9699,7 +9722,7 @@ impl Unit<'_> {
         } else {
             Method::Clone
         };
-        // Optional solid-zstd portable incremental pack staged outside all
+        // Optional portable incremental pack staged outside all
         // locks and published under non-blocking shared `v2/incr.lock` (fixed
         // lock order: `v2/gc.lock` -> `v2/incr.lock`) BEFORE publishing
         // `v2/units/<ab>/<key>/<k2>`. If incremental GC holds exclusive
@@ -9707,11 +9730,13 @@ impl Unit<'_> {
         let mut wrote_incr_pack = false;
         if let Some(staged) = pending_incremental.take() {
             let bytes = staged.pack.compressed_bytes;
-            wrote_incr_pack = self.store.write_incremental_pack(&key, &k2, staged).unwrap_or(false);
-            if wrote_incr_pack {
-                session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
-            } else {
-                log_pack_skipped(self.ctx, self.inv, "the store could not take the pack (it may be collecting packs)");
+            match self.store.write_incremental_pack(&key, &k2, staged) {
+                Ok(true) => {
+                    wrote_incr_pack = true;
+                    session_log(self.ctx, PACK_EVENT, self.inv, bytes, 0, PACK_STORED);
+                }
+                Ok(false) => log_pack_skipped(self.ctx, self.inv, "the incremental store lock is busy"),
+                Err(e) => log_pack_skipped(self.ctx, self.inv, &format!("cannot publish incremental pack: {e}")),
             }
         }
         let m = Manifest {
@@ -20388,7 +20413,15 @@ mod tests {
         let store = Store::open(&dir.join("store")).unwrap();
         let collect = |budget: u64, roots: &[&str]| {
             let leaks = SessionLeakScanner::new(roots.iter().map(|r| r.to_string()), cfg!(windows));
-            collect_incremental_session_for_store(&store, &found_crate, &found_session, &found_path, budget, &leaks)
+            collect_incremental_session_for_store(
+                &store,
+                &"1".repeat(64),
+                &found_crate,
+                &found_session,
+                &found_path,
+                budget,
+                &leaks,
+            )
         };
         let budget = store::DEFAULT_INCR_MAX_BYTES;
         let captured = collect(budget, &["/ext/target", "/ws"]).unwrap();
@@ -20409,8 +20442,16 @@ mod tests {
             fs::write(file, clean).unwrap();
         }
         // So do the limits on a session and on a pack.
-        fs::File::options().write(true).open(&cache).unwrap().set_len(store::MAX_INCREMENTAL_SESSION_BYTES + 1).unwrap();
-        assert_eq!(collect(budget, &[]).err().as_deref(), Some("the session has 256.0 MiB, over the limit of 256.0 MiB"));
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_len(store::MAX_INCREMENTAL_RAW_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            collect(budget, &[]).err().as_deref(),
+            Some("the session has 1.0 GiB, over the limit of 1.0 GiB")
+        );
         fs::write(&cache, b"clean-query-cache").unwrap();
         assert!(collect(budget, &[]).is_ok());
         assert!(collect(0, &[]).is_err());
@@ -20430,6 +20471,39 @@ mod tests {
         assert!(!real_incr.join(crate_dir).join("s-3000-4000-fedcba").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_automatic_chunks_and_cold_fallback() {
+        let f = Fixture::new("incr-chunks");
+        let store = Store::open(&f.ctx.store_root).unwrap();
+        let source = f.dir.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("dep-graph.bin"), vec![7; 8 << 20]).unwrap();
+        let leaks = SessionLeakScanner::new(std::iter::empty(), cfg!(windows));
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
+        let staged = collect_incremental_session_for_store(
+            &store,
+            &k1,
+            "demo-1abc",
+            "s-1-2-abc",
+            &source,
+            store::DEFAULT_INCR_MAX_BYTES,
+            &leaks,
+        )
+        .unwrap();
+        assert!(store.write_incremental_pack(&k1, &k2, staged).unwrap());
+        let session = store.read_incremental(&k1, &k2).unwrap();
+        assert!(matches!(session.payload, store::IncrementalPayload::V3(..)));
+        let target = f.dir.join("target-incr");
+        stage_pending_incremental(&store, &target, "demo", &k1, &k2);
+        assert!(pending_ptr_path(&target, "demo").unwrap().is_file());
+        fs::remove_dir_all(f.ctx.store_root.join("v2/incr-packs")).unwrap();
+        assert!(!materialize_pending_incremental(&store, &target, "demo"));
+        assert!(!store::has_finalized_incremental_session(
+            &target.join("demo-1abc")
+        ));
+        assert!(!pending_ptr_path(&target, "demo").unwrap().exists());
     }
 
     #[test]
@@ -20526,6 +20600,7 @@ mod tests {
         fs::write(&src_file, b"v2-solid-zstd-dep-graph-data").unwrap();
         let staged = store
             .stage_incremental_pack(
+                &k1,
                 "foo-v2",
                 "s-2000-3000-abcdef",
                 &[("dep-graph.bin".into(), src_file, 28)],
