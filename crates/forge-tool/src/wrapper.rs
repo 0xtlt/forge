@@ -1768,6 +1768,24 @@ impl<'a> Invocation<'a> {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
 
+    /// The directories an output of this unit can name: its own, and for a
+    /// link those of its libraries.
+    fn named_dirs(&self) -> Vec<&'a Path> {
+        let libraries = if self.is_link() { self.library_dirs() } else { Vec::new() };
+        std::iter::once(self.out_dir).chain(libraries).collect()
+    }
+
+    /// The directories the linker takes this unit's libraries from. None for
+    /// a unit without: the older layout of Cargo gives it `deps` all the same.
+    fn library_dirs(&self) -> Vec<&'a Path> {
+        let mut dirs: Vec<&Path> = self.externs.iter().filter_map(|e| Path::new(e.path?).parent()).collect();
+        if !dirs.is_empty() {
+            dirs.extend(self.dep_dirs.iter().map(|dir| Path::new(*dir)));
+        }
+        dirs.extend(self.search_dirs.iter().map(|(_, dir)| Path::new(*dir)));
+        dirs
+    }
+
     pub(crate) fn is_build_script(&self, has_cargo_bin_name: bool) -> bool {
         // Cargo always sets `CARGO_BIN_NAME` for user `[[bin]]` / `[[example]]`
         // targets and never for `build.rs` build scripts.
@@ -1897,26 +1915,43 @@ fn root_leak_needles(root: &str) -> Vec<Vec<u8>> {
     }
 }
 
+/// The links on the way from the target directory to each of `dirs`
+/// (`target/debug`), and the directories they lead to.
+fn links_below<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> BTreeMap<&'p Path, PathBuf> {
+    let mut seen = HashSet::new();
+    let mut links = BTreeMap::new();
+    for dir in dirs {
+        // What is above a directory seen before was seen too.
+        for dir in dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir) && seen.insert(*dir)) {
+            if fs::symlink_metadata(dir).is_ok_and(|md| md.is_symlink())
+                && let Ok(real) = dir.canonicalize()
+            {
+                links.insert(dir, strip_verbatim(&real).to_owned());
+            }
+        }
+    }
+    links
+}
+
 /// What an output that names the target directory holds: its path as it is
 /// spelled, or as it resolves. With a link in that path, or below it on the
-/// way to `out_dir` (`target/debug`), rustc names a program's own objects by
-/// the first and those of its libraries by the second, and ld takes only one
-/// of them out of the debug map of a Mach-O image. (Where a path does not
-/// resolve, rustc keeps the first too.)
-fn target_leak_needles(target_dir: &Path, out_dir: &Path) -> Vec<Vec<u8>> {
+/// way to one of `dirs` (`target/debug`), rustc names a program's own objects
+/// by the first and those of its libraries by the second, and ld takes only
+/// one of them out of the debug map of a Mach-O image. (Where a path does not
+/// resolve, rustc keeps the first too.) What ld makes relative is not looked
+/// for: see [`oso_paths_tag`].
+fn target_leak_needles<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> Vec<Vec<u8>> {
     let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
-    let mut dirs = vec![target_dir.to_owned()];
-    let below: Vec<&Path> = out_dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir)).collect();
-    for dir in std::iter::once(target_dir).chain(below.into_iter().rev()) {
-        let Ok(real) = dir.canonicalize() else { continue };
-        let real = strip_verbatim(&real);
+    let mut names = vec![target_dir.to_owned()];
+    let real = target_dir.canonicalize().map(|real| strip_verbatim(&real).to_owned());
+    for real in real.into_iter().chain(links_below(target_dir, dirs).into_values()) {
         // `/private/var/x` is found with `/var/x`, and `x/debug` with `x`.
-        if !dirs.iter().any(|known| contains(&bytes(real), &bytes(known))) {
-            dirs.push(real.to_owned());
+        if !names.iter().any(|known| contains(&bytes(&real), &bytes(known))) {
+            names.push(real);
         }
     }
     let mut needles = Vec::new();
-    for dir in dirs {
+    for dir in names {
         #[cfg(windows)]
         if let Some(dir) = dir.to_str() {
             let slash = dir.replace('\\', "/");
@@ -6547,11 +6582,15 @@ fn macos_install_name(inv: &Invocation, no_store: bool) -> Option<String> {
 ///   root (or `cwd` when workspace relocation is off) strip that root (`.`
 ///   when at the root, else `{root}/`), preserving `target/debug/deps/...` so
 ///   `lldb` and `dsymutil` work zero-config from the workspace root. Keying
-///   `forge:oso-rel=<rel>` on unstripped links prevents `target/` vs
+///   `forge:oso-paths=<rel>` on unstripped links prevents `target/` vs
 ///   `target-alt/` or external `CARGO_TARGET_DIR` collisions while sharing
 ///   standard `target/` worktrees and stripped `--release` builds.
 /// - External `CARGO_TARGET_DIR` links strip `target_dir/` so cross-target-dir
 ///   caching stays intact.
+///
+/// The key also has each link the names that stay relative depend on
+/// ([`oso_paths_tag`]): with `target/debug` a link to `out-one`, a program's
+/// own objects are in `target/debug/...`, and its libraries in `out-one/...`.
 ///
 /// Proc-macros are links like the others. One with debug info (a workspace
 /// member, in a dev build) that names its objects by their absolute paths
@@ -6571,31 +6610,31 @@ fn macos_oso_prefix(
     }
     let t = target_dir?;
     let t_canon = fs::canonicalize(t).ok();
+    let key_tag = |rel_target: &str, own: Option<&Path>, stripped: &Path| {
+        (!inv.strips_debuginfo()).then(|| oso_paths_tag(inv, Path::new(t), rel_target, own, stripped, rel_out_str))
+    };
     let in_root = if let Some(ws) = workspace {
         t_canon
             .as_deref()
             .and_then(|tc| tc.strip_prefix(&ws.real).ok())
             .filter(|rel| !rel.as_os_str().is_empty())
             .and_then(|rel| rel.to_str())
-            .map(|rel| (ws.cwd_is_root(cwd), ws.real.as_str(), rel))
+            .map(|rel| (ws.cwd_is_root(cwd), PathBuf::from(&ws.real), rel))
     } else {
-        let cwd_canon = cwd.canonicalize().ok();
-        cwd_canon.as_deref().and_then(|cc| {
-            let rel = t_canon.as_deref()?.strip_prefix(cc).ok()?;
-            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, "", rel))
+        cwd.canonicalize().ok().and_then(|cc| {
+            let rel = t_canon.as_deref()?.strip_prefix(&cc).ok()?;
+            (!rel.as_os_str().is_empty()).then_some(rel)?.to_str().map(|rel| (true, cc, rel))
         })
     };
-    if let Some((at_root, root_real, rel_target)) = in_root {
+    if let Some((at_root, root, rel_target)) = in_root {
         let flag = if at_root {
             "-Clink-arg=-Wl,-oso_prefix,.".to_string()
         } else {
-            format!("-Clink-arg=-Wl,-oso_prefix,{root_real}/")
+            format!("-Clink-arg=-Wl,-oso_prefix,{}/", root.display())
         };
-        let key_tag = (!inv.strips_debuginfo()).then(|| {
-            let rel = rel_target.replace('\\', "/");
-            format!("forge:oso-rel={rel}")
-        });
-        return Some((flag, key_tag));
+        let spelled = workspace.map_or(cwd, |ws| Path::new(&ws.spelled));
+        let own = [&root, spelled].into_iter().find_map(|root| Path::new(t).strip_prefix(root).ok());
+        return Some((flag, key_tag(rel_target, own, &root)));
     }
     let oso_dir = if rel_out_str.is_some() {
         t_canon.and_then(|p| p.into_os_string().into_string().ok())
@@ -6603,7 +6642,34 @@ fn macos_oso_prefix(
         None
     };
     let prefix = oso_dir.as_deref().unwrap_or(t);
-    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), None))
+    Some((format!("-Clink-arg=-Wl,-oso_prefix,{prefix}/"), key_tag("", None, Path::new(prefix))))
+}
+
+/// The part of the key for the relative names [`macos_oso_prefix`] leaves in
+/// a debug map. They must lead to the objects of every build with that key,
+/// so it has the links they go through:
+/// - `rel_target`, the real target directory from the `stripped` one, where
+///   it is in the workspace, and the way it is spelled (`own`) if that is
+///   another: the program's own objects are named by it.
+/// - The links below it that lead to a library, and to where in `stripped`.
+///   rustc names a library by its real path. (One outside of `stripped` keeps
+///   an absolute name, and the program is not stored.) The program's own
+///   objects are named that way too when rustc is given a real `--out-dir`.
+///
+/// `forge:oso-rel` had `rel_target` only, or was missing: an older entry can
+/// name another directory than that of the build, and no key finds it now.
+fn oso_paths_tag(inv: &Invocation, target_dir: &Path, rel_target: &str, own: Option<&Path>, stripped: &Path, rel_out: Option<&str>) -> String {
+    let mut tag = format!("forge:oso-paths={rel_target:?}");
+    if let Some(own) = own.filter(|own| *own != Path::new(rel_target)) {
+        tag.push_str(&format!(", {own:?}"));
+    }
+    let own_dir = rel_out.is_some_and(|rel| !inv.out_dir.ends_with(rel)).then_some(inv.out_dir);
+    for (link, real) in links_below(target_dir, inv.library_dirs().into_iter().chain(own_dir)) {
+        if let (Ok(link), Ok(real)) = (link.strip_prefix(target_dir), real.strip_prefix(stripped)) {
+            tag.push_str(&format!(", {link:?} -> {real:?}"));
+        }
+    }
+    tag
 }
 
 /// Where the front-end leaves what `xcrun` answered: the path of the
@@ -9204,7 +9270,7 @@ impl<'a> Unit<'a> {
         #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
-        let target_needles = if why_not.is_none() { target_leak_needles(target_dir, self.inv.out_dir) } else { Vec::new() };
+        let target_needles = if why_not.is_none() { target_leak_needles(target_dir, self.inv.named_dirs()) } else { Vec::new() };
         let ws_scanner = self.paths.workspace.as_ref().map(Workspace::leak_scanner);
         #[derive(Clone, Copy)]
         enum Leak {
@@ -12486,17 +12552,22 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
         let bytes = |path: &Path| path.to_str().unwrap().as_bytes().to_vec();
         // Nothing more to look for without a link.
-        assert_eq!(target_leak_needles(&real, &real.join("debug/deps")), [bytes(&real)]);
+        let needles = |target: &Path| target_leak_needles(target, [target.join("debug/examples"), target.join("debug/deps")].iter().map(PathBuf::as_path));
+        assert_eq!(needles(&real), [bytes(&real)]);
         let spelled = link.join("target");
-        assert_eq!(target_leak_needles(&spelled, &spelled.join("debug/deps")), [bytes(&spelled), bytes(&real)]);
+        assert_eq!(needles(&spelled), [bytes(&spelled), bytes(&real)]);
         let missing = link.join("missing");
-        assert_eq!(target_leak_needles(&missing, &missing.join("debug/deps")), [bytes(&missing)]);
-        // A link below it.
-        let debug = root.join("elsewhere");
-        fs::create_dir_all(debug.join("deps")).unwrap();
+        assert_eq!(needles(&missing), [bytes(&missing)]);
+        // Links below it, on the way to any of the directories.
+        let (debug, deps) = (root.join("elsewhere"), root.join("libraries"));
+        for dir in [&debug, &deps] {
+            fs::create_dir_all(dir).unwrap();
+        }
         std::os::unix::fs::symlink(&debug, real.join("debug")).unwrap();
-        assert_eq!(target_leak_needles(&real, &real.join("debug/deps")), [bytes(&real), bytes(&debug)]);
-        assert_eq!(target_leak_needles(&spelled, &spelled.join("debug/deps")), [bytes(&spelled), bytes(&real), bytes(&debug)]);
+        assert_eq!(needles(&real), [bytes(&real), bytes(&debug)]);
+        std::os::unix::fs::symlink(&deps, debug.join("deps")).unwrap();
+        assert_eq!(needles(&real), [bytes(&real), bytes(&debug), bytes(&deps)]);
+        assert_eq!(needles(&spelled), [bytes(&spelled), bytes(&real), bytes(&debug), bytes(&deps)]);
     }
 
     #[test]
@@ -20807,32 +20878,32 @@ mod tests {
             target_in.display()
         );
         let debug_bin = parse_invocation(&debug_bin_line).unwrap();
-        // In-workspace target at root: strips `.`, keys `forge:oso-rel=target`.
+        // In-workspace target at root: strips `.`, keys `forge:oso-paths="target"`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
-        // Custom in-workspace target-alt: distinct `forge:oso-rel=target-alt` key.
+        // Custom in-workspace target-alt: a key of its own.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_alt.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target-alt".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target-alt\"".into())))
         );
         // Subdirectory CWD: strips canonical workspace root explicitly.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), Some(&ws), &subdir, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-rel=target".into())))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", ws.real), Some("forge:oso-paths=\"target\"".into())))
         );
         // Non-relocated build (workspace=None) with target inside cwd: strips `.`.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_in.to_str().unwrap()), None, &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
-        // External CARGO_TARGET_DIR: strips target_dir with no oso-rel key tag.
+        // External CARGO_TARGET_DIR: strips target_dir, and the key does not say which it is.
         assert_eq!(
             macos_oso_prefix(&debug_bin, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), Some("forge:oso-paths=\"\"".into())))
         );
-        // Stripped --release link: strips `.` without oso-rel key tag so it shares across external targets.
+        // Stripped --release link: strips `.` without a key tag so it shares across external targets.
         let release_bin_line = format!(
             "--crate-name app --crate-type bin --emit=dep-info,link -C opt-level=3 -C strip=debuginfo --out-dir {}/release/deps src/main.rs",
             target_in.display()
@@ -20869,11 +20940,11 @@ mod tests {
         let proc_macro = parse_invocation(&proc_macro_line).unwrap();
         assert_eq!(
             macos_oso_prefix(&proc_macro, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-rel=target".into())))
+            Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), Some("forge:oso-paths=\"target\"".into())))
         );
         assert_eq!(
             macos_oso_prefix(&proc_macro, false, Some(target_out.to_str().unwrap()), Some(&ws), &ws_real, None),
-            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), None))
+            Some((format!("-Clink-arg=-Wl,-oso_prefix,{}/", target_out.display()), Some("forge:oso-paths=\"\"".into())))
         );
         // Without the store: keeps absolute N_OSO paths.
         assert_eq!(macos_oso_prefix(&proc_macro, true, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None), None);
@@ -20887,6 +20958,82 @@ mod tests {
             macos_oso_prefix(&stripped, false, Some(target_in.to_str().unwrap()), Some(&ws), &ws_real, None),
             Some(("-Clink-arg=-Wl,-oso_prefix,.".into(), None))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A debug map has relative names that go through the links below the
+    /// target directory: where they lead to a library is part of the key.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_key_of_a_link_has_the_links_its_debug_map_goes_through() {
+        use std::os::unix::fs::symlink;
+        let dir = store::test_dir("oso-paths").canonicalize().unwrap();
+        let (root, other, outside) = (dir.join("ws"), dir.join("spelled"), dir.join("outside"));
+        let target = root.join("target");
+        for dir in ["target", "out-one", "out-two", "named"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::create_dir_all(outside.join("debug")).unwrap();
+        fs::create_dir_all(outside.join("out")).unwrap();
+        symlink(&root, &other).unwrap();
+        symlink("target", root.join("link")).unwrap();
+        let ws = Workspace { real: root.to_str().unwrap().into(), spelled: other.to_str().unwrap().into(), manifest_dir: root.to_str().unwrap().into() };
+        // A program in `out`, and its library, in one directory of the older
+        // layout of Cargo or each in its own.
+        let line = |target: &Path, out: &str, options: &str| {
+            let t = target.display();
+            format!("--crate-name app --crate-type bin --emit=dep-info,link -C debuginfo=2 {options} --out-dir {t}/debug/{out} src/main.rs").replace("$T", &t.to_string())
+        };
+        let library = "--extern dep=$T/debug/deps/libdep-1.rlib -L dependency=$T/debug/deps";
+        let tag_of = |target: &Path, workspace: Option<&Workspace>, rel_out: Option<&str>, line: &str| {
+            let inv = parse_invocation(line).unwrap();
+            macos_oso_prefix(&inv, false, target.to_str(), workspace, &root, rel_out).unwrap().1
+        };
+        let tag = |target: &Path, options: &str| tag_of(target, Some(&ws), None, &line(target, "examples", options)).unwrap();
+        let debug = |to: &Path| {
+            let _ = fs::remove_file(target.join("debug"));
+            symlink(to, target.join("debug")).unwrap();
+        };
+
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target""#);
+        debug(&root.join("out-one"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+        assert_eq!(tag_of(&target, None, None, &line(&target, "deps", library)).unwrap(), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+        debug(&root.join("out-two"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-two""#);
+        // Without a library, all is named as the target directory is spelled:
+        // the older layout has `-L dependency=` even then.
+        for options in ["", "-L dependency=$T/debug/deps", "--extern proc_macro -L dependency=$T/debug/deps"] {
+            assert_eq!(tag(&target, options), r#"forge:oso-paths="target""#, "{options}");
+        }
+        // Unless rustc is given a directory that is spelled otherwise.
+        let own = line(&target, "deps", "");
+        assert_eq!(tag_of(&target, Some(&ws), Some("target/debug/deps"), &own).unwrap(), r#"forge:oso-paths="target""#);
+        assert_eq!(tag_of(&target, Some(&ws), Some("out-two/deps"), &own).unwrap(), r#"forge:oso-paths="target", "debug" -> "out-two""#);
+        // A native library, and one that is only searched for.
+        for options in ["-L native=$T/debug/build/x/out", "--extern dep=/other/libdep.rlib -L dependency=$T/debug/deps"] {
+            assert_eq!(tag(&target, options), r#"forge:oso-paths="target", "debug" -> "out-two""#, "{options}");
+        }
+        // Links to only some of the directories, and one through another.
+        symlink(root.join("named"), root.join("out-two/deps")).unwrap();
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target", "debug" -> "out-two", "debug/deps" -> "named""#);
+        // Not in the workspace: the name stays absolute, and the program is
+        // not stored (`target_leak_needles`).
+        debug(&outside.join("out"));
+        assert_eq!(tag(&target, library), r#"forge:oso-paths="target""#);
+        // Without debug information there is no debug map.
+        debug(&root.join("out-one"));
+        assert_eq!(tag_of(&target, Some(&ws), None, &line(&target, "deps", &format!("-C strip=debuginfo {library}"))), None);
+
+        // The target directory itself through a link in the workspace.
+        assert_eq!(tag(&root.join("link"), library), r#"forge:oso-paths="target", "link", "debug" -> "out-one""#);
+        assert_eq!(tag(&other.join("target"), library), r#"forge:oso-paths="target", "debug" -> "out-one""#);
+
+        // One outside of the workspace, with a link in it.
+        assert_eq!(tag(&outside, library), r#"forge:oso-paths="""#);
+        fs::remove_dir(outside.join("debug")).unwrap();
+        symlink(outside.join("out"), outside.join("debug")).unwrap();
+        assert_eq!(tag(&outside, library), r#"forge:oso-paths="", "debug" -> "out""#);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -53,6 +53,10 @@ impl Sandbox {
     /// Builds the project from nothing with the toolchain at `root`: how
     /// many units came from `store`, and how many were compiled.
     fn build(&self, root: &Path, store: &str, env: &[(&str, &str)]) -> (usize, usize) {
+        self.cargo(&["build"], root, store, env)
+    }
+
+    fn cargo(&self, args: &[&str], root: &Path, store: &str, env: &[(&str, &str)]) -> (usize, usize) {
         let _ = fs::remove_dir_all(self.0.join("target"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
         for (name, _) in std::env::vars_os() {
@@ -62,7 +66,7 @@ impl Sandbox {
                 cmd.env_remove(name);
             }
         }
-        cmd.args(["build", "--llvm"]).current_dir(self.0.join("project"));
+        cmd.args(args).arg("--llvm").current_dir(self.0.join("project"));
         cmd.env("FORGE_CARGO", tool(root, "cargo")).env("FORGE_RUSTC", tool(root, "rustc"));
         cmd.env("FORGE_HOME", self.0.join("home")).env("FORGE_STORE", self.0.join(store)).env("CARGO_TARGET_DIR", self.0.join("target"));
         cmd.env("FORGE_NATIVE_CACHE", "0").env("CARGO_NET_OFFLINE", "true").env("RUSTFLAGS", "");
@@ -79,6 +83,27 @@ impl Sandbox {
         let line = stderr.lines().find(|l| l.contains("from the store")).unwrap_or_else(|| panic!("{stderr}"));
         let before = |what: &str| line[..line.find(what).unwrap()].split_whitespace().next_back().unwrap().parse().unwrap();
         (before(" unit"), before(" compiled"))
+    }
+
+    /// Adds two programs, `both` and one without the standard library, `bare`:
+    /// five units in all.
+    #[cfg(target_os = "macos")]
+    fn add_programs(&self) {
+        for (file, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"math\", \"text\", \"both\", \"bare\"]\nresolver = \"2\"\n[profile.dev]\npanic = \"abort\"\n[profile.release]\npanic = \"abort\"\n"),
+            ("math/src/lib.rs", "#![no_std]\n#[inline(never)]\npub fn other(x: u32) -> u32 { x ^ 1 }\n"),
+            ("both/src/main.rs", "fn main() { println!(\"{}\", both::run()); }\n"),
+            ("bare/Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmath = { path = \"../math\" }\n"),
+            (
+                "bare/src/main.rs",
+                "#![no_std]\n#![no_main]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n\
+                 #[link(name = \"System\")]\nextern \"C\" {}\n#[no_mangle]\npub extern \"C\" fn main() -> i32 { math::other(1) as i32 }\n",
+            ),
+        ] {
+            let path = self.0.join("project").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
     }
 
     /// Does the last build say `what` of a unit, on one line?
@@ -337,27 +362,12 @@ fn a_program_built_through_a_target_link_does_not_serve_another_directory() {
         return;
     };
     let [stable, numeric] = &roots[..] else { unreachable!() };
-    let project = s.0.join("project");
-    for (file, text) in [
-        ("Cargo.toml", "[workspace]\nmembers = [\"math\", \"text\", \"both\", \"bare\"]\nresolver = \"2\"\n[profile.dev]\npanic = \"abort\"\n"),
-        ("math/src/lib.rs", "#![no_std]\n#[inline(never)]\npub fn other(x: u32) -> u32 { x ^ 1 }\n"),
-        ("both/src/main.rs", "fn main() { println!(\"{}\", both::run()); }\n"),
-        ("bare/Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmath = { path = \"../math\" }\n"),
-        (
-            "bare/src/main.rs",
-            "#![no_std]\n#![no_main]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n\
-             #[link(name = \"System\")]\nextern \"C\" {}\n#[no_mangle]\npub extern \"C\" fn main() -> i32 { math::other(1) as i32 }\n",
-        ),
-    ] {
-        fs::create_dir_all(project.join(file).parent().unwrap()).unwrap();
-        fs::write(project.join(file), text).unwrap();
-    }
+    s.add_programs();
     for name in ["one", "two"] {
         fs::create_dir(s.0.join(format!("real-{name}"))).unwrap();
         std::os::unix::fs::symlink(s.0.join(format!("real-{name}")), s.0.join(format!("link-{name}"))).unwrap();
     }
-    // Five units: `math`, `text`, `both` and its program, and `bare`. The
-    // build starts from nothing.
+    // The build starts from nothing.
     let build = |root: &Path, target: &str, store: &str| {
         let dir = s.0.join(target).canonicalize().unwrap();
         for entry in fs::read_dir(&dir).unwrap().flatten() {
@@ -410,6 +420,108 @@ fn a_program_built_through_a_target_link_does_not_serve_another_directory() {
     assert_eq!(build(numeric, "real-two", "real-store"), (5, 0));
     assert_eq!(build(numeric, "link-two", "real-store"), (5, 0));
     assert!(named("link-two").is_empty());
+}
+
+/// Where a link below the target directory leads into the workspace (or into
+/// the target directory, outside of it), ld makes the names of the libraries
+/// relative as well: `out-one/...`. No absolute path tells that the program
+/// is for that directory only. Its debug map has to name the objects of its
+/// own build, whichever installation compiled it: dsymutil reads them.
+#[test]
+#[cfg(target_os = "macos")]
+fn dsymutil_finds_the_objects_of_a_program_built_through_a_link_below_the_target_directory() {
+    use std::os::unix::fs::symlink;
+    let s = Sandbox::new("relative-link");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], false) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+    s.add_programs();
+    let project = s.0.join("project");
+    // The relative names are from `dir`.
+    let check_programs = |dir: &Path, built: &Path, debug: bool, what: &str| {
+        assert!(Command::new(built.join("bare")).status().unwrap().success());
+        assert_eq!(Command::new(built.join("both")).output().unwrap().stdout, b"1\n");
+        for name in ["bare", "both"] {
+            let symbols = s.0.join("symbols");
+            let _ = fs::remove_dir_all(&symbols);
+            let out = Command::new("dsymutil").arg(built.join(name)).arg("-o").arg(&symbols).current_dir(dir).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{what}: {stderr}");
+            if debug {
+                assert!(!stderr.contains("warning:"), "{what}: {stderr}");
+                // The library's line table comes from its object.
+                let data = fs::read(symbols.join("Contents/Resources/DWARF").join(name)).unwrap();
+                assert!(contains(&data, "math/src/lib.rs"), "{what}: {name}");
+            }
+        }
+    };
+
+    let debug1 = ("CARGO_PROFILE_RELEASE_DEBUG", "1");
+    let outside = s.0.join("outside");
+    for (target, dir) in [(project.join("target"), &project), (outside.clone(), &outside)] {
+        for (profile, env) in [("debug", &[][..]), ("release", &[debug1]), ("release", &[])] {
+            let store = format!("{}-{profile}-{}", target.file_name().unwrap().to_str().unwrap(), env.len());
+            let args = if profile == "release" { &["build", "--release"][..] } else { &["build"] };
+            let debug = profile == "debug" || !env.is_empty();
+            let env = [env, &[("CARGO_TARGET_DIR", target.to_str().unwrap())]].concat();
+            // Nothing is left of the build before, not even its directory.
+            let build = |root: &Path, to: Option<&str>| {
+                for old in [&target, &dir.join("out-one"), &dir.join("out-two")] {
+                    let _ = fs::remove_dir_all(old);
+                }
+                let built = target.join(profile);
+                fs::create_dir_all(&target).unwrap();
+                fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55").unwrap();
+                if let Some(to) = to {
+                    fs::create_dir_all(dir.join(to)).unwrap();
+                    symlink(dir.join(to), &built).unwrap();
+                }
+                let units = s.cargo(args, root, &store, &env);
+                check_programs(dir, &built, debug, &format!("{} -> {to:?}, {units:?}", built.display()));
+                units
+            };
+            if !debug {
+                // No debug map: all is for any directory and installation.
+                assert_eq!(build(stable, Some("out-one")), (0, 5));
+                for (root, to) in [(numeric, Some("out-two")), (stable, Some("out-two")), (numeric, None)] {
+                    assert_eq!(build(root, to), (5, 0), "{store}: {to:?}");
+                }
+                continue;
+            }
+            // The libraries are, and the programs are for the directory they
+            // name; `both` for its installation too.
+            for (root, to, units) in [
+                (stable, Some("out-one"), (0, 5)),
+                (numeric, Some("out-two"), (3, 2)),
+                (stable, Some("out-two"), (4, 1)),
+                (stable, Some("out-one"), (5, 0)),
+                (numeric, Some("out-one"), (4, 1)),
+                (stable, None, (3, 2)),
+                (numeric, None, (4, 1)),
+                (numeric, Some("out-two"), (5, 0)),
+            ] {
+                assert_eq!(build(root, to), units, "{store}: {to:?}");
+            }
+        }
+    }
+
+    // The target directory itself, through links in the workspace: the own
+    // objects of the program are named by the link.
+    let real = project.join("real");
+    for (root, name, units) in [(stable, "link-one", (0, 5)), (stable, "link-two", (3, 2)), (numeric, "link-one", (4, 1))] {
+        for old in ["link-one", "link-two"] {
+            let _ = fs::remove_file(project.join(old));
+        }
+        let _ = fs::remove_dir_all(&real);
+        fs::create_dir(&real).unwrap();
+        let target = project.join(name);
+        symlink(&real, &target).unwrap();
+        let built = s.build(root, "link-store", &[("CARGO_TARGET_DIR", target.to_str().unwrap())]);
+        check_programs(&project, &target.join("debug"), true, &format!("{name}, {built:?}"));
+        assert_eq!(built, units, "{name}");
+    }
 }
 
 /// `STABLE` opens the directory `stable` where case does not matter, and
