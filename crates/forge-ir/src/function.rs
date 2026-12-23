@@ -56,7 +56,7 @@ pub enum PgoTrust {
     Rounded,
     /// Nothing counted it (a callee without a profile, a branch or a loop an
     /// optimization made): it need not add up with the counts around it, and
-    /// leaves out how often a loop repeats.
+    /// how often a loop repeats is left out or assumed.
     Guess,
 }
 

@@ -1612,6 +1612,10 @@ pub fn apply_and_order(module: &mut Module, profile: &PgoProfile) -> (PgoApplySt
 pub const PGO_COUNT_UNKNOWN: u64 = u64::MAX;
 /// Maximum valid reconstructed block count (reserves [`PGO_COUNT_UNKNOWN`]).
 pub const PGO_COUNT_MAX: u64 = u64::MAX - 1;
+/// How often a loop repeats each time it is entered, when nothing counted it:
+/// what the register allocator takes for every loop without a profile
+/// (`RegAllocator::find_loops` in forge-codegen).
+const UNCOUNTED_LOOP_TURNS: u64 = 4;
 
 /// Returns true if `f` has valid PGO block counts for a hot (executed) function.
 #[inline]
@@ -1675,8 +1679,9 @@ fn edge_share(f: &Function, known: &[u64], cfg: &Cfg, c: u64, mut trust: PgoTrus
 /// for its share, see [`edge_share`]), without overwriting any existing count
 /// (including genuine profiled `0` counts). An existing count that is a
 /// [`PgoTrust::Guess`] stays, but is no more known than those of the new blocks.
-/// The count of a new loop is how often it is entered, as nothing says how often it
-/// repeats: all of that reaches the edges that stay in the loop, and all of it the
+/// Nothing says how often a new loop repeats, unless the pass that made it left a
+/// guess in its header: it gets [`UNCOUNTED_LOOP_TURNS`] for each time it is entered.
+/// All of its count reaches the edges that stay in the loop, and what entered it the
 /// edges that leave. No block gets more than its immediate dominator, which runs
 /// before it. Unknown blocks marked cold are assigned `0` before propagation. Any
 /// blocks still unknown afterwards, such as unreachable or disconnected newly created
@@ -1756,6 +1761,22 @@ pub fn repair_block_counts(f: &mut Function) {
             }
         }
     }
+    // The counts in a new loop have its turns: to know how often control gets
+    // from `d` to `b`, look before the outermost new loop that `b` is not in.
+    let mut before = vec![None; li.loops.len()];
+    let before_loops = |before: &[Option<Block>], d: Block, b: Block| {
+        std::iter::successors(li.block_loop[d.index()], |&l| li.loops[l as usize].parent)
+            .take_while(|&l| !in_loop(l, b))
+            .filter(|&l| new_loops[l as usize])
+            .last()
+            .and_then(|l| before[l as usize])
+            .unwrap_or(d)
+    };
+    for &h in &order {
+        if let Some(l) = new_loop(h).filter(|&l| li.loops[l as usize].header == h) {
+            before[l as usize] = dt.idom(h).map(|d| before_loops(&before, d, h));
+        }
+    }
     // The share of the edges of a block that leave its new loop (or that are
     // not in one), and of those that stay in it. It is the same for all of them.
     let mut shares = vec![[(PGO_COUNT_UNKNOWN, PgoTrust::Exact); 2]; nb];
@@ -1769,12 +1790,16 @@ pub fn repair_block_counts(f: &mut Function) {
                 if f.pgo_block_counts[bi] != PGO_COUNT_UNKNOWN {
                     continue;
                 }
+                let header_of = li.block_loop[bi].filter(|&l| li.loops[l as usize].header == b);
+                let new_header_of = header_of.filter(|&l| new_loops[l as usize]);
+                let turns = if new_header_of.is_some() { UNCOUNTED_LOOP_TURNS } else { 1 };
                 let preds = cfg.preds(b);
                 let succs = cfg.succs(b);
                 let (mut pred_sum, mut trust) = (0u64, PgoTrust::Exact);
                 let mut pred_any = false;
                 let mut pred_all = !preds.is_empty();
-                for &p in preds {
+                // The turns of a new loop stand for the ways back to its header.
+                for &p in preds.iter().filter(|&&p| new_header_of.is_none_or(|l| !in_loop(l, p))) {
                     let c = f.pgo_block_counts[p.index()];
                     if c != PGO_COUNT_UNKNOWN {
                         let l = new_loop(p);
@@ -1782,18 +1807,20 @@ pub fn repair_block_counts(f: &mut Function) {
                         let share = &mut shares[p.index()][usize::from(stays(b))];
                         if share.0 == PGO_COUNT_UNKNOWN {
                             let to = cfg.succs(p).iter().copied().filter(|&s| stays(s) == stays(b));
-                            // `c` leaves the iterations of a new loop out: known
-                            // counts that take all of it are no proof of a 0.
+                            // The turns of a new loop are not counted: known
+                            // counts that take all of `c` are no proof of a 0.
                             let of_c = if l.is_some() { PgoTrust::Guess } else { f.blocks[p.index()].pgo_trust };
                             *share = edge_share(f, &known, &cfg, c, of_c, to);
                         }
-                        pred_sum = pred_sum.saturating_add(share.0).min(PGO_COUNT_MAX);
+                        let most = f.pgo_block_counts[before_loops(&before, p, b).index()].max(1);
+                        pred_sum = pred_sum.saturating_add(share.0.min(most)).min(PGO_COUNT_MAX);
                         trust = trust.max(share.1);
                         pred_any = true;
                     } else {
                         pred_all = false;
                     }
                 }
+                pred_sum = pred_sum.saturating_mul(turns).min(PGO_COUNT_MAX);
                 let pred_bound = if pred_all
                     || (pred_any && ((allow_partial_nonzero && pred_sum > 0) || allow_partial_any))
                 {
@@ -1824,12 +1851,12 @@ pub fn repair_block_counts(f: &mut Function) {
                 };
                 if let Some(mut v) = est {
                     // Iterations the profile counted are not in the dominator's count.
-                    let counted_header = li.block_loop[bi].is_some_and(|l| li.loops[l as usize].header == b && !new_loops[l as usize]);
-                    if let Some(d) = dt.idom(b).filter(|_| !counted_header) {
-                        v = v.min(f.pgo_block_counts[d.index()].max(1));
+                    if let Some(d) = dt.idom(b).filter(|_| header_of.is_none() || new_header_of.is_some()) {
+                        v = v.min(f.pgo_block_counts[before_loops(&before, d, b).index()].max(1).saturating_mul(turns));
                     }
                     f.pgo_block_counts[bi] = v.min(PGO_COUNT_MAX);
-                    f.blocks[bi].pgo_trust = if pred_all && v == pred_sum { trust } else { PgoTrust::Guess };
+                    let sure = pred_all && v == pred_sum && new_header_of.is_none();
+                    f.blocks[bi].pgo_trust = if sure { trust } else { PgoTrust::Guess };
                     progress = true;
                 } else {
                     remaining = true;
@@ -2747,14 +2774,13 @@ block5:
     #[test]
     fn repair_block_counts_edge_share_new_loops_and_unreachable() {
         // A new loop (header, latch, self-looping inner block) and an
-        // unreachable new block: every count stays at most the entry's,
-        // resolves, and is the same on a second run.
+        // unreachable new block: every count resolves, and is the same on a
+        // second run. Each loop has four turns, but passes on what entered it.
         let ir = "func @f(i8) -> i64 export {\nblock0(c: i8):\n  jump block1\nblock1:\n  brif c, block2, block4\nblock2:\n  brif c, block2, block3\nblock3:\n  jump block1\nblock4:\n  v4 = iconst.i64 4\n  return v4\nblock5:\n  jump block4\n}\n";
         let known = [Some(1000), None, None, None, None, None];
         let first = repaired_in_layout(ir, &known);
         assert_eq!(first, repaired_in_layout(ir, &known));
-        assert!(first.iter().all(|&c| c <= 1000), "{first:?}");
-        assert_eq!(first[1], 1000);
+        assert_eq!(first, [1000, 4000, 16_000, 4000, 1000, 1000]);
     }
 
     #[test]
@@ -2807,11 +2833,12 @@ block5:
                 let mut known = vec![None; guards + 6];
                 (known[0], known[guards + 4], known[guards + 5]) = (Some(entry), Some(100_000), Some(entry));
                 let counts = repaired_in_layout(&ir, &known);
-                // Half of what reaches a guard passes it, but never nothing;
-                // the preheader, the vector loop and what follows agree.
+                // Half of what reaches a guard passes it, but never nothing.
+                // All of it leaves the vector loop, which repeats.
                 let mut want = vec![entry];
                 want.extend((0..guards).map(|g| entry.div_ceil(1 << g)));
-                want.extend([entry.div_ceil(1 << guards); 3]);
+                let enters = entry.div_ceil(1 << guards);
+                want.extend([enters, 4 * enters, enters]);
                 want.extend([100_000, entry]);
                 assert_eq!(counts, want, "{guards} guards, entered {entry} times");
             }
@@ -2821,7 +2848,8 @@ block5:
     #[test]
     fn repair_block_counts_new_loops_pass_all_they_get_on() {
         // Five new loops in a row, which test at the bottom, at the top, or at
-        // the top with a second way out: what enters a loop leaves it.
+        // the top with a second way out: what enters a loop leaves it, and
+        // its own blocks run four times that, as without a profile.
         for shape in 0..3 {
             let mut ir = String::from("func @f(i8) -> i64 export {\nblock0(c: i8):\n  jump block1\n");
             for k in 0..5 {
@@ -2836,7 +2864,10 @@ block5:
             for entry in [1u64, 1000] {
                 let mut known = [None; 12];
                 known[0] = Some(entry);
-                assert_eq!(repaired_in_layout(&ir, &known), [entry; 12], "shape {shape}, entered {entry} times");
+                let want: Vec<u64> = (0..12)
+                    .map(|b| if b % 2 == 0 && b > 0 || shape > 0 && b % 2 == 1 && b < 11 { 4 * entry } else { entry })
+                    .collect();
+                assert_eq!(repaired_in_layout(&ir, &known), want, "shape {shape}, entered {entry} times");
             }
         }
         // The iterations of a loop the profile knows are shared like any other
@@ -2906,6 +2937,53 @@ block3:
         }
     }
 
+    /// The counts of the vector loops of `m` (blocks with vector code that go
+    /// back to themselves), from the most to the least.
+    fn vector_loop_counts(m: &Module) -> Vec<u64> {
+        let mut counts: Vec<u64> = m
+            .defined_funcs()
+            .flat_map(|(_, f)| f.layout.iter().map(move |&b| (f, b)))
+            .filter(|&(f, b)| {
+                let mut again = false;
+                f.for_each_dest(f.terminator(b).unwrap(), |bc| again |= bc.block == b);
+                again && f.block_insts(b).iter().any(|&i| f.inst_results(i).any(|v| f.value_type(v).is_vector()))
+            })
+            .map(|(f, b)| f.pgo_block_counts[b.index()])
+            .collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts
+    }
+
+    #[test]
+    fn vector_loops_get_the_iterations_the_profile_counted() {
+        // The register allocator serves the blocks with the highest counts
+        // first, so a vector loop must not get less than the code around it.
+        // `o[i] = x[i] * 3` and a sum of `x`, both for `n` words.
+        let ir = |setup: &str, body: &str, params: &str, args: &str| {
+            format!(
+                "func @f(i64, i64, i64) -> i32 export {{\nblock0(o: i64, x: i64, n: i64):\n  z = iconst.i64 0\n  s0 = iconst.i32 0\n  jump block1({setup})\nblock1({params}):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  two = iconst.i64 2\n  d = ishl i, two\n  a = iadd x, d\n  v = load.i32 a\n{body}  one = iconst.i64 1\n  j = iadd i, one\n  jump block1({args})\nblock3:\n  return {}\n}}\n",
+                if params.contains("s:") { "s" } else { "s0" }
+            )
+        };
+        let store = ir("z", "  k = iconst.i32 3\n  w = imul v, k\n  b = iadd o, d\n  store w, b\n", "i: i64", "j");
+        let sum = ir("z, s0", "  s1 = iadd s, v\n", "i: i64, s: i32", "j, s1");
+        let counts = |ir: &str, triple: &str, entry: u64, turns: u64| {
+            let mut m = parse_module(ir).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            f.pgo_entry_count = Some(entry);
+            f.pgo_block_counts = vec![entry, entry * (turns + 1), entry * turns, entry];
+            crate::optimize_module_hooked_for_target(&mut m, crate::OptLevel::O3, None, triple, crate::InlinePolicy::Default);
+            verify_module(&m).unwrap();
+            vector_loop_counts(&m)
+        };
+        for (entry, turns) in [(1, 1000), (1000, 1000), (1000, 2)] {
+            // Eight words a trip.
+            assert_eq!(counts(&store, "x86_64-unknown-linux-gnu", entry, turns), [entry * turns / 8], "{entry} x {turns}");
+        }
+        // 32 words a trip, then up to 7 trips of 4 words: nothing counted those.
+        assert_eq!(counts(&sum, "aarch64-unknown-linux-gnu", 1000, 1000), [1000 * 1000 / 32, 2000]);
+    }
+
     /// `@caller`, which ran `entry` times, with `@callee` inlined. `profile`
     /// is what the profile has on the blocks of `@callee` (first its entry).
     fn inlined(callee: &str, entry: u64, profile: Option<&[u64]>) -> Function {
@@ -2965,12 +3043,12 @@ block3:
             repair_block_counts(&mut f);
             let count = |f: &Function, b: Block| f.pgo_block_counts[b.index()];
             // All that enters the loop leaves it.
-            assert_eq!([count(&f, after_loop), count(&f, body)], [entry, entry.div_ceil(2)]);
+            assert_eq!([count(&f, after_loop), count(&f, body)], [entry, 4 * entry.div_ceil(2)]);
             // What a repair filled in is no more known to the next one.
             let [arm, body] = guard_edge(&mut f, 4, 6);
             repair_block_counts(&mut f);
-            assert_eq!([count(&f, arm), count(&f, body)], [entry.div_ceil(2), entry.div_ceil(4)]);
-            assert!(f.pgo_block_counts.iter().all(|&c| c > 0 && c <= entry), "{:?}", f.pgo_block_counts);
+            assert_eq!([count(&f, arm), count(&f, body)], [entry.div_ceil(2), 4 * entry.div_ceil(4)]);
+            assert!(f.pgo_block_counts.iter().all(|&c| c > 0), "{:?}", f.pgo_block_counts);
         }
         // One estimate of a branch entered once takes nothing from the other.
         let mut m = parse_module("func @f(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, block2\nblock1:\n  jump block3\nblock2:\n  jump block3\nblock3:\n  v = iconst.i64 1\n  return v\n}\n").unwrap();
@@ -2979,7 +3057,7 @@ block3:
         repair_block_counts(f);
         guard_edge(f, 0, 2);
         repair_block_counts(f);
-        assert_eq!(f.pgo_block_counts, [1; 6]);
+        assert_eq!(f.pgo_block_counts, [1, 1, 1, 1, 1, 4]);
     }
 
     #[test]
@@ -2998,9 +3076,9 @@ block3:
         assert_eq!(new_blocks(500, [1000, 1000, 0, 1000]), [0, 0]);
         // It has some on the second way, but this call has a small part of
         // them, and both sides round to the same count: not 0, and not much.
-        assert_eq!(new_blocks(1, [1000, 999, 1, 1000]), [1, 1]);
-        assert_eq!(new_blocks(100, [1000, 700, 300, 1000]), [30, 15]);
-        assert_eq!(new_blocks(700, [999, 998, 1, 999]), [1, 1]);
+        assert_eq!(new_blocks(1, [1000, 999, 1, 1000]), [1, 4]);
+        assert_eq!(new_blocks(100, [1000, 700, 300, 1000]), [30, 4 * 15]);
+        assert_eq!(new_blocks(700, [999, 998, 1, 999]), [1, 4]);
     }
 
     /// The blocks of `m` that are cold or have a count of 0 although a call
@@ -3073,6 +3151,9 @@ block3:
                 verify_module(&m).unwrap();
                 let vector = m.defined_funcs().any(|(_, f)| f.values.iter().any(|v| v.ty.is_vector()));
                 assert!(vector, "no loop of {name} is vectorized");
+                // Nothing counted their turns, but they run more than once.
+                let counts = vector_loop_counts(&m);
+                assert!(!counts.is_empty() && counts.iter().all(|&c| c >= entry), "{name}, entered {entry} times: {counts:?}");
                 for k in [0, 1] {
                     assert_eq!(cold_blocks_that_run(&m, 100, k), [""; 0], "{name}, entered {entry} times, k = {k}");
                 }
