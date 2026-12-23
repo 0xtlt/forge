@@ -9107,17 +9107,22 @@ fn run_cargo_traced(
             errors.push(error);
         }
     }
-    // Such a crash failed the build. rustc said how; this says that the
-    // same command is worth running again.
+    // Such a crash failed the build, and rustc said how: this says that the
+    // same command is worth running again. Or the wrapper ran rustc again
+    // without the session, and this is all that is said of the crash.
     let mut crashed: Vec<&str> = Vec::new();
     for line in log.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        if f[0] == crate::wrapper::RESTORED_CRASH
-            && f.len() > 4
+        let then = match f[0] {
+            crate::wrapper::RESTORED_CRASH => "the next build compiles it without that session",
+            crate::wrapper::RESTORED_RETRY => "rustc was run again without that session",
+            _ => continue,
+        };
+        if f.len() > 4
             && !crashed.contains(&f[1])
             && let Some(what) = restored_crash(f[1], f[4])
         {
-            eprintln!("forge: note: {what}: the next build compiles it without that session");
+            eprintln!("forge: note: {what}: {then}");
             crashed.push(f[1]);
         }
     }

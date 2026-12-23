@@ -233,7 +233,7 @@ fn edited_crate_and_dependents(name: &str, plugin: Option<&Path>) {
     );
 }
 
-/// The compiler in front of the real one, for `member`. It notes what
+/// The compiler in front of the real one, for one crate. It notes what
 /// generates the code of each rustc it runs: `llvm`, `forge`, or `forge+llvm`
 /// (the plugin told to use LLVM). The files next to it change what it does.
 struct Front<'a> {
@@ -241,17 +241,29 @@ struct Front<'a> {
     plugin: Option<&'a Path>,
     /// Leave out `--no-llvm-fallback`: what `forge build` does by itself.
     fallback: bool,
+    /// The crate.
+    name: &'a str,
+    /// LLVM cannot take over within the unit: it would link libraries that
+    /// left their native code to the link (or the unit is host code).
+    /// rustc runs again without the session instead.
+    again: bool,
+    /// Build the release profile, with the flags cargo gives it.
+    release: bool,
 }
 
 impl<'a> Front<'a> {
     fn new(f: &'a Fixture, plugin: Option<&'a Path>, fallback: bool) -> Self {
+        Self::of("member", f, plugin, fallback)
+    }
+
+    fn of(name: &'a str, f: &'a Fixture, plugin: Option<&'a Path>, fallback: bool) -> Self {
         let script = r#"#!/bin/sh
-case " $* " in *" --crate-name member "*) ;; *) exec RUSTC "$@" ;; esac
+case " $* " in *" --crate-name NAME "*) ;; *) exec RUSTC "$@" ;; esac
 case " $* " in *codegen-backend=*) by=forge ;; *) by=llvm ;; esac
 [ "${__FORGE_LLVM_CODEGEN:-0}" = 1 ] && by=forge+llvm
 echo $by >> DIR/calls
 # The plugin fails by itself: a panic, or something it does not support.
-if [ $by = forge ] && [ -e DIR/panic ]; then export FORGE_TEST_PANIC=member; fi
+if [ $by = forge ] && [ -e DIR/panic ]; then export FORGE_TEST_PANIC=NAME; fi
 if [ $by = forge ] && [ -e DIR/unsupported ]; then
     echo '{"$message_type":"diagnostic","message":"forge failed to compile member: unsupported","code":null,"level":"error","spans":[],"children":[],"rendered":"error: unsupported"}' >&2
     exit 1
@@ -273,12 +285,16 @@ done
             &dir.join("rustc"),
             &script
                 .replace("RUSTC", &format!("{:?}", rustc()))
-                .replace("DIR", &dir.display().to_string()),
+                .replace("DIR", &dir.display().to_string())
+                .replace("NAME", name),
         );
         Front {
             f,
             plugin,
             fallback,
+            name,
+            again: false,
+            release: false,
         }
     }
 
@@ -301,21 +317,28 @@ done
         if let Some(plugin) = self.plugin {
             cmd.env("FORGE_BACKEND", plugin);
         }
+        if self.release {
+            cmd.arg("--release").env_remove("RUSTFLAGS");
+        }
         cmd.env("FORGE_RUSTC", self.f.dir.join("bin/rustc"));
         cmd
     }
 
-    /// What generated the code of `member` in the last build, run by run.
+    /// What generated the code of the crate in the last build, run by run.
     fn calls(&self) -> Vec<String> {
         let text = fs::read_to_string(self.f.dir.join("bin/calls")).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
     }
 
-    /// The store of a build of `main` whose session of `member` is bad.
+    fn restored(&self, log: &str) -> bool {
+        pack(log, self.name, " restored")
+    }
+
+    /// The store of a build of `main` whose session of the crate is bad.
     fn poisoned_main(&self) {
         self.set("poison", true);
         let log = run(&mut self.build("main"));
-        assert!(pack(&log, "member", " stored"), "{log}");
+        assert!(pack(&log, self.name, " stored"), "{log}");
         self.set("poison", false);
     }
 
@@ -330,7 +353,7 @@ done
     }
 
     /// The build that meets the bad session. The crash is said, by rustc or
-    /// in Forge's warning, and nothing is remembered of it.
+    /// by Forge, and nothing is remembered of it.
     fn crashes(&self, tree: &str) {
         let mut cmd = self.build(tree);
         let log = if self.fallback {
@@ -338,32 +361,52 @@ done
         } else {
             fail(&mut cmd)
         };
-        assert!(restored(&log), "{log}");
+        assert!(self.restored(&log), "{log}");
         assert!(log.contains("MemDecoder exhausted"), "{log}");
-        assert!(
-            log.contains("rustc crashed on `member` with an incremental session restored"),
+        let said = format!(
+            "rustc crashed on `{}` with an incremental session restored",
+            self.name
+        );
+        assert_eq!(log.matches(&said).count(), 1, "{log}");
+        assert!(!log.contains("the Forge backend panicked"), "{log}");
+        let (again, llvm) = (self.fallback && self.again, self.fallback && !self.again);
+        assert_eq!(log.contains("using LLVM"), llvm, "{log}");
+        assert_eq!(
+            log.contains("rustc was run again without that session"),
+            again,
             "{log}"
         );
-        assert!(!log.contains("the Forge backend panicked"), "{log}");
-        assert_eq!(log.contains("using LLVM"), self.fallback, "{log}");
-        // The report of rustc once, and nothing run again behind it but the
-        // fallback the warning is about.
+        // The report of rustc once, if the build failed on it, and nothing
+        // run again but what Forge says.
         let shown = log.matches("the compiler unexpectedly panicked").count();
         assert_eq!(shown, usize::from(!self.fallback), "{log}");
         let expected: &[&str] = match (self.plugin, self.fallback) {
             (None, _) => &["llvm"],
             (_, false) => &["forge"],
+            (_, true) if again => &["forge", "forge"],
             (_, true) => &["forge", "forge+llvm"],
         };
         assert_eq!(self.calls(), expected, "{log}");
         assert_eq!(llvm_only(self.f), [""; 0], "{log}");
+        // rustc's report file is only of use to who sees the crash.
+        let reports = fs::read_dir(self.f.dir.join(tree))
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("rustc-ice-")
+            })
+            .count();
+        assert!(!self.fallback || reports == 0, "{log}");
     }
 
-    /// The backend asked for compiles `member`, at once and without the
+    /// The backend asked for compiles the crate, at once and without the
     /// store's session.
-    fn compiles(&self, tree: &str, expected: i32) {
+    fn compiled(&self, tree: &str) {
         let log = run(&mut self.build(tree));
-        assert!(log.contains("miss member ") && !restored(&log), "{log}");
+        assert!(
+            log.contains(&format!("miss {} ", self.name)) && !self.restored(&log),
+            "{log}"
+        );
         assert!(
             !log.contains("forge: warning") && !log.contains("rustc crashed"),
             "{log}"
@@ -378,6 +421,10 @@ done
             "{log}"
         );
         assert_eq!(llvm_only(self.f), [""; 0], "{log}");
+    }
+
+    fn compiles(&self, tree: &str, expected: i32) {
+        self.compiled(tree);
         check(self.f, tree, expected);
     }
 }
@@ -466,6 +513,223 @@ fn crashing_lazy_session(name: &str, plugin: Option<&Path>, fallback: bool) {
     front.compiles("two", 43);
 }
 
+/// `top`, an executable or a C library that links `member`, in a release
+/// profile with sessions. Forge leaves the native code of `member` to that
+/// link, so LLVM cannot take the unit over within the call.
+struct Linked<'a> {
+    front: Front<'a>,
+    cdylib: bool,
+}
+
+impl<'a> Linked<'a> {
+    fn new(f: &'a Fixture, plugin: Option<&'a Path>, fallback: bool, cdylib: bool) -> Self {
+        let lib = if cdylib {
+            "[lib]\ncrate-type = [\"cdylib\"]\n"
+        } else {
+            ""
+        };
+        for tree in ["main", "two"] {
+            let root = f.dir.join(tree);
+            write(
+                root.join("Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"top\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{lib}[workspace]\nmembers = [\"member\"]\n\
+                     [dependencies]\nmember = {{ path = \"member\" }}\n[profile.release]\nincremental = true\n"
+                ),
+            );
+            write(
+                root.join("member/src/lib.rs"),
+                "pub fn v(n: i32) -> i32 { n + 40 }",
+            );
+            fs::remove_file(root.join("src/main.rs")).unwrap();
+        }
+        let mut front = Front::of("top", f, plugin, fallback);
+        front.again = true;
+        front.release = true;
+        let linked = Linked { front, cdylib };
+        for tree in ["main", "two"] {
+            linked.edit(tree, 1);
+        }
+        linked
+    }
+
+    fn root(&self, tree: &str) -> PathBuf {
+        self.front.f.dir.join(tree)
+    }
+
+    /// `value` is what the executable prints, and is in the library's data.
+    fn source(&self, tree: &str, value: i32, more: &str) {
+        let (file, code) = if self.cdylib {
+            (
+                "src/lib.rs",
+                format!(
+                    "#[no_mangle] pub static MARK: [u8; 13] = *b\"mark-{value:08}\";\n\
+                     #[no_mangle] pub extern \"C\" fn top() -> i32 {{ member::v({value}) }}"
+                ),
+            )
+        } else {
+            (
+                "src/main.rs",
+                format!("fn main() {{ println!(\"{{}}\", member::v({value})); }}"),
+            )
+        };
+        write(self.root(tree).join(file), &format!("{code}\n{more}"));
+    }
+
+    fn edit(&self, tree: &str, value: i32) {
+        self.source(tree, value, "");
+    }
+
+    /// The artifact comes from these sources and no others.
+    fn check(&self, tree: &str, value: i32) {
+        let dir = self.root(tree).join("target/release");
+        if self.cdylib {
+            let name = format!("libtop{}", std::env::consts::DLL_SUFFIX);
+            let bytes = fs::read(dir.join(name)).unwrap();
+            let marks: Vec<&[u8]> = bytes
+                .windows(13)
+                .filter(|w| w.starts_with(b"mark-0"))
+                .collect();
+            let expected = format!("mark-{value:08}");
+            assert!(
+                !marks.is_empty() && marks.iter().all(|m| *m == expected.as_bytes()),
+                "{expected}: {marks:?}"
+            );
+        } else {
+            let out = Command::new(dir.join("top")).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("{}\n", value + 40)
+            );
+        }
+    }
+}
+
+/// Each kind of linked crate, its session restored on the first build of the
+/// seeded worktree or, `lazy`, on the first edit after a hit.
+fn linked(name: &str, plugin: Option<&Path>, fallback: bool, scenario: impl Fn(&Linked<'_>)) {
+    for (kind, cdylib) in [("bin", false), ("cdylib", true)] {
+        for (when, lazy) in [("seeded", false), ("lazy", true)] {
+            eprintln!("{kind} {when}");
+            let f = Fixture::new(&format!("{name}-{kind}-{when}"));
+            let top = Linked::new(&f, plugin, fallback, cdylib);
+            top.front.poisoned_main();
+            if !lazy {
+                top.edit("two", 2);
+            }
+            top.front.seed("two");
+            if lazy {
+                let log = run(&mut top.front.build("two"));
+                assert!(
+                    log.contains("hit top ") && !top.front.restored(&log),
+                    "{log}"
+                );
+                top.edit("two", 2);
+            }
+            scenario(&top);
+        }
+    }
+}
+
+#[test]
+fn a_release_link_whose_session_crashes_rustc_llvm() {
+    with_llvm(|plugin| crashing_link("crash-link-llvm", plugin, false));
+}
+
+#[test]
+fn a_release_link_whose_session_crashes_rustc_forge() {
+    with_forge(|plugin| crashing_link("crash-link-forge", plugin, false));
+}
+
+#[test]
+fn a_release_link_whose_session_crashes_rustc_forge_or_llvm() {
+    with_forge(|plugin| crashing_link("crash-link-default", plugin, true));
+}
+
+fn crashing_link(name: &str, plugin: Option<&Path>, fallback: bool) {
+    linked(name, plugin, fallback, |top| {
+        top.front.crashes("two");
+        if !fallback {
+            // Failed once, as the note says.
+            top.front.compiled("two");
+        }
+        top.check("two", 2);
+        // The rustc that ran without the session left a good one.
+        top.edit("two", 3);
+        top.front.compiled("two");
+        top.check("two", 3);
+    });
+}
+
+/// The rustc that runs without the session says whose failure it is.
+#[test]
+fn a_release_link_without_its_session_fails_by_itself() {
+    with_forge(|plugin| {
+        linked("blame-link", plugin, true, |top| {
+            let front = &top.front;
+            // An error of the crate behind the crash: said once.
+            top.source("two", 2, "pub fn bad() -> i32 { \"no\" }");
+            let log = fail(&mut front.build("two"));
+            assert!(front.restored(&log), "{log}");
+            assert!(
+                log.contains("rustc was run again without that session"),
+                "{log}"
+            );
+            assert_eq!(log.matches("error[E0308]").count(), 1, "{log}");
+            assert!(!log.contains("the compiler unexpectedly panicked"), "{log}");
+            assert_eq!(front.calls(), ["forge", "forge"], "{log}");
+            assert_eq!(llvm_only(front.f), [""; 0], "{log}");
+            top.edit("two", 3);
+            front.compiled("two");
+            top.check("two", 3);
+        });
+        linked("panic-link", plugin, true, |top| {
+            // The backend panics without the session too: that counts, and
+            // the front-end runs cargo again with LLVM.
+            let front = &top.front;
+            front.set("panic", true);
+            let log = run(&mut front.build("two"));
+            assert!(front.restored(&log), "{log}");
+            assert!(log.contains("the Forge backend panicked on `top`"), "{log}");
+            assert_eq!(front.calls(), ["forge", "forge", "llvm"], "{log}");
+            let known = llvm_only(front.f);
+            assert!(
+                known.len() == 1
+                    && known[0].starts_with("top: the backend panicked at ")
+                    && known[0].contains("FORGE_TEST_PANIC"),
+                "{known:?}"
+            );
+            top.check("two", 2);
+        });
+    });
+}
+
+/// `member` uses the proc-macro `mac` of the workspace.
+#[cfg(any(target_os = "macos", target_env = "gnu"))]
+fn with_macro(name: &str) -> Fixture {
+    let f = Fixture::new(name);
+    for tree in ["main", "two"] {
+        let root = f.dir.join(tree);
+        write(
+            root.join("mac/Cargo.toml"),
+            "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+        );
+        write(
+            root.join("mac/src/lib.rs"),
+            "#[proc_macro]\npub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }",
+        );
+        write(
+            root.join("member/Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n",
+        );
+        write(
+            root.join("member/src/lib.rs"),
+            "pub fn v() -> i32 { mac::id!(1) }",
+        );
+    }
+    f
+}
+
 /// The bad session crashes rustc before macro expansion is over. With a
 /// proc-macro of Forge's to load, rustc is run again before that one is
 /// blamed, as Forge says. The second run must not get the session too.
@@ -474,26 +738,7 @@ fn crashing_lazy_session(name: &str, plugin: Option<&Path>, fallback: bool) {
 fn a_restored_session_that_crashes_rustc_does_not_blame_a_proc_macro() {
     with_forge(|plugin| {
         for lazy in [false, true] {
-            let f = Fixture::new(&format!("crash-macro-{lazy}"));
-            for tree in ["main", "two"] {
-                let root = f.dir.join(tree);
-                write(
-                    root.join("mac/Cargo.toml"),
-                    "[package]\nname = \"mac\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
-                );
-                write(
-                    root.join("mac/src/lib.rs"),
-                    "#[proc_macro]\npub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }",
-                );
-                write(
-                    root.join("member/Cargo.toml"),
-                    "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmac = { path = \"../mac\" }\n",
-                );
-                write(
-                    root.join("member/src/lib.rs"),
-                    "pub fn v() -> i32 { mac::id!(1) }",
-                );
-            }
+            let f = with_macro(&format!("crash-macro-{lazy}"));
             let front = Front::new(&f, plugin, true);
             front.poisoned_main();
             front.seed("two");
@@ -511,6 +756,40 @@ fn a_restored_session_that_crashes_rustc_does_not_blame_a_proc_macro() {
             assert_eq!(front.calls(), ["forge", "forge"], "{log}");
             assert_eq!(llvm_only(&f), [""; 0], "{log}");
             check(&f, "two", 42);
+        }
+    });
+}
+
+/// The session is the proc-macro's own. LLVM does not take host code over
+/// within the call either.
+#[cfg(any(target_os = "macos", target_env = "gnu"))]
+#[test]
+fn a_proc_macro_whose_session_crashes_rustc_is_compiled_again() {
+    with_forge(|plugin| {
+        for lazy in [false, true] {
+            let f = with_macro(&format!("crash-own-macro-{lazy}"));
+            let mut front = Front::of("mac", &f, plugin, true);
+            front.again = true;
+            front.poisoned_main();
+            front.seed("two");
+            if lazy {
+                let log = run(&mut front.build("two"));
+                assert!(log.contains("hit mac ") && !front.restored(&log), "{log}");
+            }
+            for (value, crashes) in [(2, true), (3, false)] {
+                write(
+                    f.dir.join("two/mac/src/lib.rs"),
+                    &format!(
+                        "#[proc_macro]\npub fn id(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"{value}\".parse().unwrap() }}"
+                    ),
+                );
+                if crashes {
+                    front.crashes("two");
+                } else {
+                    front.compiled("two");
+                }
+                check(&f, "two", 40 + value);
+            }
         }
     });
 }

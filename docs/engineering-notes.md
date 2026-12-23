@@ -1238,12 +1238,26 @@ Such a crash is not evidence against the backend or a proc-macro, so it
 writes no LLVM-only marker. With LLVM fallback allowed, LLVM compiles the
 crate in that build, and the warning says so. The crate's next compile uses
 Forge again. If the backend was at fault it fails then, with no session to
-suspect, and the marker is written. With `--llvm` or `--no-llvm-fallback`
-the build fails on the crash, as does one of host code that Forge compiles,
-which has no fallback within the build. An unsupported construct is not a
-crash: it is remembered at once. Only the compile that restored the session
-is judged this way. A crash in a later one, on a session rustc wrote itself
-from the restored one, counts as the backend's.
+suspect, and the marker is written.
+
+LLVM cannot always take over within the wrapper's call. In a release build,
+Forge leaves the native code of the libraries to the link of the executable
+or `cdylib`, and LLVM cannot link those. A proc-macro, build script or host
+library that Forge compiles has no inline fallback either. There, the wrapper
+runs the same rustc command once more, with Forge and an empty incremental
+directory, and a note says so. That second run counts like any compile that
+restored nothing: its outputs and session are kept as usual, an error of the
+crate is shown, and a backend failure writes the marker and has the front-end
+run cargo again with LLVM. The wrapper does not do this when it cannot remove the
+session, or once cargo has the crate's metadata, which its dependents may be
+reading (only a host library can have come that far): the build fails and the
+next one starts without the session.
+
+With `--llvm` or `--no-llvm-fallback` the build fails on the crash. An
+unsupported construct is not a crash: it is remembered at once. Only the
+compile that restored the session is judged this way. A crash in a later one,
+on a session rustc wrote itself from the restored one, counts as the
+backend's.
 
 The store keeps the pack, and the source checkout its reference. Each new
 worktree seeded from there can meet the same bad session once. A note in the

@@ -6878,11 +6878,16 @@ pub const RESTORED_REASON: &str = "on a restored incremental session, rustc ";
 /// The session log's kind for such a crash when it failed the build.
 pub(crate) const RESTORED_CRASH: &str = "restored-crash";
 
+/// The session log's kind for such a crash when the wrapper ran rustc again
+/// without the session ([`Unit::runs_again_without_session`]).
+pub(crate) const RESTORED_RETRY: &str = "restored-retry";
+
 /// How rustc, started from a session the store restored, crashed: `None` if
 /// it did not. The store proves that a session is the one that was stored,
 /// not that rustc can use it, so the crash is no evidence against the
 /// backend or a proc-macro: nothing is remembered of it, and the unit's next
-/// compile, without the session, tells.
+/// compile, without the session, tells. That is a later build's, or the same
+/// call's ([`Unit::runs_again_without_session`]).
 fn restored_crash(exit: Exit, stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let crashed = exit.code == Some(101)
@@ -6898,8 +6903,10 @@ fn restored_crash(exit: Exit, stderr: &[u8]) -> Option<String> {
 /// Drops what the store restored for this checkout alone: the reference to a
 /// snapshot (a file), or the unit's directory in cargo's incremental one,
 /// which had no session before the restore. The store keeps its pack.
-fn forget_restored(path: &Path) {
+/// Returns whether it is gone.
+fn forget_restored(path: &Path) -> bool {
     let _ = if fs::symlink_metadata(path).is_ok_and(|md| md.is_dir()) { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 /// How the recorded reason of a fallback starts when a proc-macro compiled
@@ -7550,8 +7557,10 @@ struct Rerun<'a> {
 /// unit that compiles.
 ///
 /// `restored`: rustc crashed on a session the store restored
-/// ([`restored_crash`]). LLVM still compiles the unit in this build, from
-/// nothing, but no marker is written and no proc-macro is blamed.
+/// ([`restored_crash`]), and was not run again without it
+/// ([`Unit::runs_again_without_session`]). LLVM still compiles the unit in
+/// this build, from nothing, but no marker is written and no proc-macro is
+/// blamed.
 #[allow(clippy::too_many_arguments)]
 fn after_failure(
     ctx: &Ctx,
@@ -8974,6 +8983,25 @@ impl Unit<'_> {
         self.compile_with_outcome(compiler, args, extra, why_not, prev_hashes, None, None).0.code
     }
 
+    /// rustc crashed on a session the store restored, which is gone now: is
+    /// it run once more, with the same backend? Only where LLVM may take over
+    /// from Forge and [`after_failure`] cannot have it do so in this call: a
+    /// unit whose libraries left their native code to the link, and host
+    /// code. The front-end does not run cargo again for such a crash, so the
+    /// build would fail on it. With `--no-llvm-fallback` or `--llvm` it does,
+    /// and says so. Not once cargo has the metadata: the crates that depend
+    /// on this one may be reading the file.
+    fn runs_again_without_session(&self, stderr: &[u8], held: Option<&Held>) -> bool {
+        let announced = match held {
+            Some(held) => held.told(stderr).any(announces_metadata),
+            None => stderr.split_inclusive(|&b| b == b'\n').any(announces_metadata),
+        };
+        self.uses_forge
+            && !refuses_llvm(self.ctx, self.inv)
+            && (!self.inline_retry || self.inv.llvm_link_needs_whole_libraries(true))
+            && !announced
+    }
+
     /// Runs rustc, stores outputs when shareable, and reports exit status,
     /// producing backend, and single-flight outcome (`Shared`, `Unshareable`,
     /// or `Failed`).
@@ -9166,7 +9194,11 @@ impl Unit<'_> {
         };
         let bootstrap = self.uses_forge && self.ctx.rustc_bootstrap;
         let job = self.inv.job_profile();
-        let mut forward = Forward { hold_failure: self.inline_retry || linker_fallback.is_some() || dev_dylib_fallback.is_some(), ..Forward::default() };
+        let first_stderr: Vec<u8>;
+        let mut forward = Forward {
+            hold_failure: self.inline_retry || restored.is_some() || linker_fallback.is_some() || dev_dylib_fallback.is_some(),
+            ..Forward::default()
+        };
         let mut run = run_rustc(
             compiler,
             args,
@@ -9180,17 +9212,30 @@ impl Unit<'_> {
             &before_line,
             &after_line,
         );
+        let confirm = run.as_ref().is_ok_and(|(exit, stderr, _)| crash_to_confirm(self.ctx, self.inv, *exit, stderr, started));
+        let mut again = confirm;
         let mut crashed_on_restored = None;
         if let (Some(path), Ok((exit, stderr, _))) = (&restored, &run) {
             crashed_on_restored = restored_crash(*exit, stderr);
             if crashed_on_restored.is_some() {
-                forget_restored(path);
+                // A session that cannot be removed would crash rustc again,
+                // and that one would count.
+                let gone = forget_restored(path) && fresh_incr.as_ref().is_none_or(|fresh| fresh.reset().is_ok());
+                again = gone && (confirm || self.runs_again_without_session(stderr, forward.held.as_ref()));
             }
         }
-        if let Ok((exit, stderr, _)) = &run
-            && crash_to_confirm(self.ctx, self.inv, *exit, stderr, started)
-        {
+        if again && let Ok((exit, stderr, _)) = &run {
             let first = *exit;
+            let first_report = crashed_on_restored.as_ref().and_then(|_| ice_report(stderr));
+            if crashed_on_restored.is_some() {
+                // Cargo does not get twice what it got before the crash.
+                first_stderr = stderr.clone();
+                let held = forward.held.take().unwrap_or(Held { from: first_stderr.len(), passed: Vec::new() });
+                for line in held.told(&first_stderr) {
+                    *forward.seen.entry(line).or_default() += 1;
+                }
+                remove_partial_outputs(self.inv);
+            }
             if let Some(report) = self.report {
                 report.reset();
             }
@@ -9203,7 +9248,7 @@ impl Unit<'_> {
                 let _ = fresh.reset();
             }
             // This one starts from nothing: how it fails counts.
-            crashed_on_restored = None;
+            let restored_reason = crashed_on_restored.take();
             run = run_rustc(
                 compiler,
                 args,
@@ -9217,7 +9262,13 @@ impl Unit<'_> {
                 &before_line,
                 &after_line,
             );
-            if run.as_ref().is_ok_and(|r| r.0.code == Some(0)) {
+            let compiled = run.as_ref().is_ok_and(|r| r.0.code == Some(0));
+            if compiled && let Some(report) = first_report {
+                let _ = fs::remove_file(report);
+            }
+            if let Some(reason) = restored_reason.filter(|_| !confirm) {
+                session_log(self.ctx, RESTORED_RETRY, self.inv, 0, 0, &reason);
+            } else if compiled {
                 session_log(self.ctx, "hostretry", self.inv, 0, 0, &how_it_died(first));
             }
         }
@@ -13224,6 +13275,40 @@ mod tests {
         // The same crash on nothing restored: the proc-macro is a suspect.
         assert!(!fails(None));
         assert!(llvm_only_marker(&c.f.ctx, &mac).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rustc_runs_again_without_a_session_only_where_llvm_cannot_take_over() {
+        let mut c = RetryCase::new("restored-again");
+        c.f.ctx.host_macros = true;
+        let strict = Ctx { no_llvm_fallback: true, ..c.f.ctx.clone() };
+        let (lib, mac) = (c.f.cmdline(), host_cmdline(&c.f, "mac", "proc-macro", &[]));
+        let (lib, mac) = (parse_invocation(&lib).unwrap(), parse_invocation(&mac).unwrap());
+        let store = Store::new(&c.f.ctx.store_root);
+        let again = |ctx: &Ctx, inv: &Invocation, uses_forge: bool, stderr: &[u8], held: Option<&Held>| {
+            let unit = Unit {
+                llvm_only_marker: None, uses_forge, inline_retry: retries_inline(ctx, inv, uses_forge), build_script: None, ctx, inv,
+                paths: &c.f.paths, store: &store, k1: String::new(), complete: true, sdkroot: None, clippy: false,
+                incr: IncrementalPlan::default(), key_parts: None, report: None, guarded: false,
+            };
+            unit.runs_again_without_session(stderr, held)
+        };
+        let crash = b"error: the compiler unexpectedly panicked\n";
+        assert!(again(&c.f.ctx, &mac, true, crash, None));
+        assert!(!again(&c.f.ctx, &lib, true, crash, None), "LLVM compiles it inline");
+        assert!(!again(&strict, &mac, true, crash, None));
+        assert!(!again(&c.f.ctx, &mac, false, crash, None), "LLVM's own crash");
+        // Cargo has the metadata: from before the failure, or passed on
+        // from behind it.
+        let metadata = b"{\"$message_type\":\"artifact\",\"artifact\":\"libmac.rmeta\",\"emit\":\"metadata\"}\n";
+        let before = [&metadata[..], crash].concat();
+        assert!(!again(&c.f.ctx, &mac, true, &before, None));
+        assert!(!again(&c.f.ctx, &mac, true, &before, Some(&Held { from: metadata.len(), passed: Vec::new() })));
+        let behind = [&crash[..], metadata].concat();
+        let passed = std::iter::once(crash.len()..behind.len()).collect();
+        assert!(!again(&c.f.ctx, &mac, true, &behind, Some(&Held { from: 0, passed })));
+        assert!(again(&c.f.ctx, &mac, true, crash, Some(&Held::default())));
     }
 
     #[cfg(unix)]
