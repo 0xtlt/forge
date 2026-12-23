@@ -1897,6 +1897,36 @@ fn root_leak_needles(root: &str) -> Vec<Vec<u8>> {
     }
 }
 
+/// What an output that names the target directory holds: its path as it is
+/// spelled, or as it resolves. With a link in that path, or below it on the
+/// way to `out_dir` (`target/debug`), rustc names a program's own objects by
+/// the first and those of its libraries by the second, and ld takes only one
+/// of them out of the debug map of a Mach-O image. (Where a path does not
+/// resolve, rustc keeps the first too.)
+fn target_leak_needles(target_dir: &Path, out_dir: &Path) -> Vec<Vec<u8>> {
+    let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+    let mut dirs = vec![target_dir.to_owned()];
+    let below: Vec<&Path> = out_dir.ancestors().take_while(|dir| *dir != target_dir && dir.starts_with(target_dir)).collect();
+    for dir in std::iter::once(target_dir).chain(below.into_iter().rev()) {
+        let Ok(real) = dir.canonicalize() else { continue };
+        let real = strip_verbatim(&real);
+        // `/private/var/x` is found with `/var/x`, and `x/debug` with `x`.
+        if !dirs.iter().any(|known| contains(&bytes(real), &bytes(known))) {
+            dirs.push(real.to_owned());
+        }
+    }
+    let mut needles = Vec::new();
+    for dir in dirs {
+        #[cfg(windows)]
+        if let Some(dir) = dir.to_str() {
+            let slash = dir.replace('\\', "/");
+            needles.extend([win_utf16le(dir), win_utf16le(&slash), slash.into_bytes()]);
+        }
+        needles.push(bytes(&dir));
+    }
+    needles
+}
+
 struct WorkspaceLeakScanner {
     hard: Vec<Vec<u8>>,
     checkout: Vec<Vec<u8>>,
@@ -9174,12 +9204,7 @@ impl<'a> Unit<'a> {
         #[cfg(not(any(windows, target_os = "linux")))]
         let before = None;
         let clock = Instant::now();
-        let needle = memchr::memmem::Finder::new(self.paths.target_dir.as_bytes());
-        #[cfg(windows)]
-        let other_spellings = {
-            let slash = self.paths.target_dir.replace('\\', "/");
-            [win_utf16le(&self.paths.target_dir), win_utf16le(&slash), slash.into_bytes()]
-        };
+        let target_needles = if why_not.is_none() { target_leak_needles(target_dir, self.inv.out_dir) } else { Vec::new() };
         let ws_scanner = self.paths.workspace.as_ref().map(Workspace::leak_scanner);
         #[derive(Clone, Copy)]
         enum Leak {
@@ -9188,10 +9213,7 @@ impl<'a> Unit<'a> {
             WorkspaceCheckout,
         }
         let check_leaks = |data: &[u8]| -> Option<Leak> {
-            let embeds_target = !self.paths.target_dir.is_empty() && needle.find(data).is_some();
-            #[cfg(windows)]
-            let embeds_target = embeds_target || other_spellings.iter().any(|n| contains(data, n));
-            if embeds_target {
+            if target_needles.iter().any(|n| contains(data, n)) {
                 Some(Leak::Target)
             } else if let Some(leak) = ws_scanner.as_ref().and_then(|s| s.classify(data)) {
                 match leak {
@@ -12452,6 +12474,29 @@ mod tests {
             let forge = inv.uses_forge(&self.ctx);
             level1_key(&self.ctx, &inv, "/reg/foo-1.2.3", &self.paths, &self.env, &[], forge).0
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_target_directory_is_looked_for_by_both_paths() {
+        let f = Fixture::new("target-needles");
+        let root = f.dir.canonicalize().unwrap();
+        let (real, link) = (root.join("real/target"), root.join("link"));
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+        let bytes = |path: &Path| path.to_str().unwrap().as_bytes().to_vec();
+        // Nothing more to look for without a link.
+        assert_eq!(target_leak_needles(&real, &real.join("debug/deps")), [bytes(&real)]);
+        let spelled = link.join("target");
+        assert_eq!(target_leak_needles(&spelled, &spelled.join("debug/deps")), [bytes(&spelled), bytes(&real)]);
+        let missing = link.join("missing");
+        assert_eq!(target_leak_needles(&missing, &missing.join("debug/deps")), [bytes(&missing)]);
+        // A link below it.
+        let debug = root.join("elsewhere");
+        fs::create_dir_all(debug.join("deps")).unwrap();
+        std::os::unix::fs::symlink(&debug, real.join("debug")).unwrap();
+        assert_eq!(target_leak_needles(&real, &real.join("debug/deps")), [bytes(&real), bytes(&debug)]);
+        assert_eq!(target_leak_needles(&spelled, &spelled.join("debug/deps")), [bytes(&spelled), bytes(&real), bytes(&debug)]);
     }
 
     #[test]

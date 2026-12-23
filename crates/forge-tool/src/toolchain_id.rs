@@ -261,7 +261,9 @@ impl Installation {
     /// The identity all installations with these contents have, for a unit
     /// that is linked or for a library.
     pub(crate) fn id(&self, link: bool) -> String {
-        let mut h = Hasher::derive_key("forge store v2 rustc contents id");
+        // 2: a program stored under the first could name the target directory
+        // of another installation's build.
+        let mut h = Hasher::derive_key("forge store v2 rustc contents id 2");
         h.field(&self.version);
         h.field(&self.host);
         for f in self.files.iter().filter(|f| link || !self.of_llvm_tools(f)) {

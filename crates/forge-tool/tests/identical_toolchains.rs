@@ -325,6 +325,93 @@ fn a_program_that_names_the_target_directory_is_not_stored() {
     }
 }
 
+/// The same through links of any other name. A `no_std` program does not name
+/// its installation, so an identical one could take it, and with it a debug
+/// map for the target directory of the first.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_program_built_through_a_target_link_does_not_serve_another_directory() {
+    let s = Sandbox::new("renamed-link");
+    let Some(roots) = install(&s.0, &["stable-test", "1.0.0-test"], false) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let [stable, numeric] = &roots[..] else { unreachable!() };
+    let project = s.0.join("project");
+    for (file, text) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"math\", \"text\", \"both\", \"bare\"]\nresolver = \"2\"\n[profile.dev]\npanic = \"abort\"\n"),
+        ("math/src/lib.rs", "#![no_std]\n#[inline(never)]\npub fn other(x: u32) -> u32 { x ^ 1 }\n"),
+        ("both/src/main.rs", "fn main() { println!(\"{}\", both::run()); }\n"),
+        ("bare/Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmath = { path = \"../math\" }\n"),
+        (
+            "bare/src/main.rs",
+            "#![no_std]\n#![no_main]\n#[panic_handler]\nfn panic(_: &core::panic::PanicInfo) -> ! { loop {} }\n\
+             #[link(name = \"System\")]\nextern \"C\" {}\n#[no_mangle]\npub extern \"C\" fn main() -> i32 { math::other(1) as i32 }\n",
+        ),
+    ] {
+        fs::create_dir_all(project.join(file).parent().unwrap()).unwrap();
+        fs::write(project.join(file), text).unwrap();
+    }
+    for name in ["one", "two"] {
+        fs::create_dir(s.0.join(format!("real-{name}"))).unwrap();
+        std::os::unix::fs::symlink(s.0.join(format!("real-{name}")), s.0.join(format!("link-{name}"))).unwrap();
+    }
+    // Five units: `math`, `text`, `both` and its program, and `bare`. The
+    // build starts from nothing.
+    let build = |root: &Path, target: &str, store: &str| {
+        let dir = s.0.join(target).canonicalize().unwrap();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            if entry.path().is_dir() { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) }.unwrap();
+        }
+        let units = s.build(root, store, &[("CARGO_TARGET_DIR", s.0.join(target).to_str().unwrap())]);
+        assert!(Command::new(dir.join("debug/bare")).status().unwrap().success());
+        assert_eq!(Command::new(dir.join("debug/both")).output().unwrap().stdout, b"1\n");
+        units
+    };
+    // The target directories the programs name, by either path.
+    let named = |target: &str| {
+        let programs = ["bare", "both"].map(|name| fs::read(s.0.join(target).join("debug").join(name)).unwrap());
+        ["real-one", "link-one", "real-two", "link-two"]
+            .into_iter()
+            .filter(|dir| programs.iter().any(|data| contains(data, s.0.join(dir).to_str().unwrap())))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(build(stable, "link-one", "store"), (0, 5));
+    assert_eq!(named("link-one"), ["real-one"]);
+    // The other installation, and the same one, through another link. The
+    // libraries are shared all the same.
+    for root in [numeric, stable] {
+        let units = build(root, "link-two", "store");
+        assert_eq!(named("link-two"), ["real-two"], "{units:?}");
+        assert_eq!(units, (3, 2));
+        for name in ["bare", "both"] {
+            assert!(s.says(&[&format!("miss {name} "), "output embeds the target directory"]), "{name}");
+        }
+    }
+
+    // The link can be below the target directory.
+    for (root, name, units) in [(stable, "one", (0, 5)), (numeric, "two", (3, 2))] {
+        let (target, debug) = (s.0.join(format!("below-{name}")), s.0.join(format!("real-{name}/debug")));
+        let _ = fs::remove_dir_all(&debug);
+        fs::create_dir_all(&debug).unwrap();
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&debug, target.join("debug")).unwrap();
+        assert_eq!(s.build(root, "below-store", &[("CARGO_TARGET_DIR", target.to_str().unwrap())]), units);
+        assert_eq!(named(&format!("below-{name}")), [format!("real-{name}")]);
+    }
+
+    // By the real paths the programs name neither, and are stored: `bare`
+    // for both installations, also for one that builds through a link.
+    assert_eq!(build(stable, "real-one", "real-store"), (0, 5));
+    assert!(named("real-one").is_empty());
+    assert_eq!(build(numeric, "real-two", "real-store"), (4, 1));
+    assert!(named("real-two").is_empty());
+    assert_eq!(build(numeric, "real-two", "real-store"), (5, 0));
+    assert_eq!(build(numeric, "link-two", "real-store"), (5, 0));
+    assert!(named("link-two").is_empty());
+}
+
 /// `STABLE` opens the directory `stable` where case does not matter, and
 /// rustc writes the name on disk in what it links, not the one it was started
 /// under.

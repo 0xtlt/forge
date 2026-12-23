@@ -1158,7 +1158,9 @@ stored.
 Not stored at all: incremental compilations that generate code (dev builds
 of workspace crates), and any output that embeds the project's target directory (a
 binary with debug info, a workspace crate including generated code). They
-are simply compiled, as with cargo. Paths inside the target directory are
+are simply compiled, as with cargo. The directory is looked for as it is
+spelled and as it resolves: on macOS, a program with debug info built through
+a linked `CARGO_TARGET_DIR` (or a linked `debug` in it) names the real one. Paths inside the target directory are
 replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
