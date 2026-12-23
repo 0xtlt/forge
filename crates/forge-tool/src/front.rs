@@ -864,7 +864,18 @@ pub(crate) fn workspace_root(start: &Path) -> Option<PathBuf> {
 /// harm. `Err` when Cargo finds none, or an inconsistent one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn cargo_workspace_root(dir: &Path) -> Result<PathBuf, String> {
+    // Asked for an installed toolchain, rustup before 1.28 also downloads the
+    // components and targets that the project's file lists, and fails when it
+    // cannot. This question does not need them.
+    let installed = || {
+        if std::env::var_os("RUSTUP_TOOLCHAIN").is_some_and(|name| !name.is_empty()) {
+            return None;
+        }
+        let (_, name) = project_toolchain(dir)?;
+        toolchain_dirs(&rustup_home(), &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Project))
+    };
     let tc = find_toolchain_in(None, dir)
+        .or_else(|e| installed().ok_or(e))
         .map_err(|e| format!("{e}; a toolchain that the project names must be installed first"))?;
     let mut query = Command::new(&tc.cargo);
     query.current_dir(dir).args(["locate-project", "--workspace", "--message-format", "plain"]);

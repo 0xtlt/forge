@@ -339,47 +339,84 @@ fn the_workspace_is_the_one_cargo_builds() {
     }
 }
 
-/// rustup downloads a missing toolchain unless told not to.
+/// rustup downloads a missing toolchain unless told not to. Versions before
+/// 1.28 cannot be told: they download whenever their server answers. They do
+/// so too for an installed toolchain that lacks a target of the project's.
 #[test]
 fn a_missing_toolchain_is_refused_and_not_installed() {
     let f = Fixture::new("toolchain");
     let bin = f.0.join("bin");
     let log = f.0.join("rustup.log");
-    fs::create_dir(&bin).unwrap();
-    fs::write(
+    let toolchain = f.0.join("rustup/toolchains/1.60.0");
+    let script = |path: PathBuf, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(
         bin.join("rustup"),
-        "#!/bin/sh\necho \"auto-install=$RUSTUP_AUTO_INSTALL\" >> \"$RUSTUP_LOG\"\nexit 1\n",
-    )
-    .unwrap();
-    fs::set_permissions(bin.join("rustup"), fs::Permissions::from_mode(0o755)).unwrap();
+        r#"echo "auto-install=$RUSTUP_AUTO_INSTALL server=$RUSTUP_DIST_SERVER" >> "$RUSTUP_LOG"
+case "$RUSTUP_VERSION $RUSTUP_AUTO_INSTALL $RUSTUP_DIST_SERVER" in
+  "1.29 0 "* | "1.27 "?" file:///dev/null/"*) echo "error: not installed" >&2; exit 1 ;;
+esac
+echo installed >> "$RUSTUP_LOG"
+"#,
+    );
     for proxy in ["rustc", "cargo"] {
         symlink("rustup", bin.join(proxy)).unwrap();
     }
     fs::write(
         f.0.join("rust-toolchain.toml"),
-        "[toolchain]\nchannel='1.60.0'\n",
+        "[toolchain]\nchannel='1.60.0'\ntargets=['wasm32-unknown-unknown']\n",
     )
     .unwrap();
-    let out = f
-        .command()
-        .args(["cache", "doctor"])
-        .env_remove("RUSTUP_TOOLCHAIN")
-        .env("RUSTUP_HOME", f.0.join("rustup"))
-        .env("RUSTUP_LOG", &log)
-        .env("RUSTUP_AUTO_INSTALL", "1")
-        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .output()
-        .unwrap();
-    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-    assert!(
-        !out.status.success() && text.contains("must be installed first"),
-        "{text}"
+    let doctor = |version: &str, name: &str| {
+        let _ = fs::remove_file(&log);
+        let out = f
+            .command()
+            .args(["cache", "doctor"])
+            .env("RUSTUP_TOOLCHAIN", name)
+            .env("RUSTUP_HOME", f.0.join("rustup"))
+            .env("RUSTUP_LOG", &log)
+            .env("RUSTUP_VERSION", version)
+            .env("RUSTUP_AUTO_INSTALL", "1")
+            .env("RUSTUP_DIST_SERVER", "https://static.rust-lang.org")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(!calls.is_empty(), "rustup was not asked");
+        for call in calls.lines() {
+            assert_eq!(call, "auto-install=0 server=file:///dev/null/no-installs");
+        }
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (out.status.success(), text)
+    };
+    for version in ["1.27", "1.29"] {
+        for name in ["", "1.60.0"] {
+            let (ok, text) = doctor(version, name);
+            assert!(!ok && text.contains("must be installed first"), "{text}");
+        }
+    }
+
+    // Installed, without the target.
+    script(
+        toolchain.join("bin/rustc"),
+        "echo 'rustc 1.60.0'\necho 'host: any'\n",
     );
-    let calls = fs::read_to_string(&log).unwrap();
-    assert!(
-        calls.lines().all(|call| call == "auto-install=0"),
-        "{calls}"
+    script(
+        toolchain.join("bin/cargo"),
+        &format!(
+            "case $1 in -vV) echo 'cargo 1.60.0' ;; *) echo '{}' ;; esac\n",
+            f.0.join("Cargo.toml").display()
+        ),
     );
+    let (ok, text) = doctor("1.27", "");
+    let measured = format!("workspace incremental {}: ", f.0.display());
+    assert!(ok && text.contains(&measured), "{text}");
+    // Another one is asked for, and it is missing.
+    let (ok, text) = doctor("1.27", "1.61.0");
+    assert!(!ok && text.contains("must be installed first"), "{text}");
 }
 
 #[test]

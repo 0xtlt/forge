@@ -89,9 +89,13 @@ pub fn cmd(args: &[String]) -> i32 {
         return 2;
     };
     // Finding the project's Cargo can go through rustup, which would download
-    // a missing toolchain. A report must not do that.
+    // a missing toolchain. A report must not do that. Versions before 1.28
+    // ignore the first variable, so leave them nowhere to download from.
     // SAFETY: nothing has started a thread yet.
-    unsafe { std::env::set_var("RUSTUP_AUTO_INSTALL", "0") };
+    unsafe {
+        std::env::set_var("RUSTUP_AUTO_INSTALL", "0");
+        std::env::set_var("RUSTUP_DIST_SERVER", "file:///dev/null/no-installs");
+    }
     match doctor(opts) {
         Ok(()) => 0,
         Err(e) => {
