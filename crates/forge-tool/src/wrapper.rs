@@ -20784,7 +20784,7 @@ mod tests {
         stage_pending_incremental(&store, &target, "demo", &k1, &k2);
         assert!(pending_ptr_path(&target, "demo").unwrap().is_file());
         fs::remove_dir_all(f.ctx.store_root.join("v2/incr-packs")).unwrap();
-        assert!(!materialize_pending_incremental(&store, &target, "demo"));
+        assert!(materialize_pending_incremental(&store, &target, "demo").is_none());
         assert!(!store::has_finalized_incremental_session(
             &target.join("demo-1abc")
         ));
