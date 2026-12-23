@@ -561,7 +561,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         if edge_hoist::enabled()
             && lc.has_emit_order
             && !lc.loop_of.is_empty()
-            && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads()) > 0
+            && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads(), env, &ec.remat_def) > 0
         {
             compute_forwarding(lc, ec);
         }
