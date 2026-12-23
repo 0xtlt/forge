@@ -54,6 +54,41 @@ impl Fixture {
         self.store.read_incremental(k1, &self.k2).unwrap()
     }
 
+    // One session per revision under the same K1. Staging must select V3.
+    fn publish_auto(&self, rev: u8, data: &[u8]) -> io::Result<bool> {
+        let (k1, k2) = Self::auto_key(rev);
+        put_bytes_unit(&self.store, &k1, &k2, "demo", b"compiled");
+        let src = self.dir.join("input");
+        fs::write(&src, data).unwrap();
+        let files = [(FILE.into(), src, data.len() as u64)];
+        let staged = self
+            .store
+            .stage_incremental_pack(&k1, CRATE, SESSION, &files, 16 << 20, 0, |_| false)?
+            .unwrap();
+        assert!(matches!(staged.data, StagedData::Chunked(_)));
+        self.store.write_incremental_pack(&k1, &k2, staged)
+    }
+
+    fn auto_key(rev: u8) -> (String, String) {
+        ("a".repeat(64), format!("{rev:064x}"))
+    }
+
+    fn read_auto(&self, rev: u8) -> Option<IncrementalSession> {
+        let (k1, k2) = Self::auto_key(rev);
+        self.store.read_incremental(&k1, &k2)
+    }
+
+    fn assert_restores(&self, session: &IncrementalSession, data: &[u8]) {
+        let dst = self.dir.join("restored");
+        assert!(
+            self.store
+                .restore_incremental_session(session, &dst)
+                .unwrap()
+        );
+        assert!(fs::read(dst.join(CRATE).join(SESSION).join(FILE)).unwrap() == data);
+        fs::remove_dir_all(dst).unwrap();
+    }
+
     fn assert_cold(&self, session: &IncrementalSession) {
         let dst = self.dir.join("bad");
         assert!(
@@ -104,7 +139,7 @@ fn rejects_bad_records_and_frames_without_installing_partial_files() {
     assert!(read_incremental_text(&oversized).is_err());
     let mut wrong_size = session.clone();
     if let IncrementalPayload::V3(meta, _) = &mut wrong_size.payload {
-        meta.compressed_bytes += 1;
+        meta.raw_bytes += 1;
     }
     f.assert_cold(&wrong_size);
     let mut reordered = session.clone();
@@ -323,6 +358,17 @@ fn above_solid_cap() {
     );
     assert!(f.store.read_incremental(&key, &f.k2).is_none());
     fs::remove_file(shard).unwrap();
+    // Too large for a solid pack, so an unusable block means no session.
+    let zeros = path(&f.store, &hash::hex_of(&vec![0; BLOCK]));
+    let _ = fs::remove_file(&zeros);
+    fs::create_dir_all(&zeros).unwrap();
+    assert!(
+        f.store
+            .write_incremental_pack(&key, &f.k2, stage())
+            .is_err()
+    );
+    assert!(f.store.read_incremental(&key, &f.k2).is_none());
+    fs::remove_dir(zeros).unwrap();
     assert!(
         f.store
             .write_incremental_pack(&key, &f.k2, stage())
@@ -689,34 +735,239 @@ fn repair_needs_verified_staged_bytes_and_leaves_valid_blocks_alone() {
     );
 }
 
+#[test]
+fn repairs_with_another_encoded_length_keep_older_sessions() {
+    // Text whose encoded length depends on the level, in both directions.
+    let block = |seed: usize| -> Vec<u8> {
+        (0..BLOCK)
+            .map(|i| b"the quick brown fox jumps"[(i * i / 7 + i / 90 + seed) % 25])
+            .collect()
+    };
+    for level in [19, -7] {
+        let f = Fixture::new("repair-length");
+        let store = &f.store;
+        let revision = |rev: u8| [block(usize::from(rev)), block(7), block(9)].concat();
+        let old = revision(0);
+        for raw in old.chunks(BLOCK) {
+            let frame = zstd::bulk::compress(raw, level).unwrap();
+            store
+                .write_file(&path(store, &hash::hex_of(raw)), &frame)
+                .unwrap();
+        }
+        let publish = |rev: u8| {
+            let key = format!("{rev:064x}");
+            put_bytes_unit(store, &key, &f.k2, "demo", b"compiled");
+            f.publish(&key, &revision(rev), true)
+        };
+        let first = publish(0);
+        let shared = path(store, &hash::hex_of(&old[BLOCK..2 * BLOCK]));
+        let before = shared.metadata().unwrap().len();
+        fs::write(&shared, []).unwrap();
+        f.assert_cold(&first);
+        let second = publish(1);
+        let after = shared.metadata().unwrap().len();
+        assert!(if level > 1 {
+            after > before
+        } else {
+            after < before
+        });
+
+        f.assert_restores(&first, &old);
+        f.assert_restores(&second, &revision(1));
+        assert!(store.verify(true).problems.is_empty());
+
+        // The new record and both collectors use the current lengths.
+        let IncrementalPayload::V3(pack, ids) = &second.payload else {
+            panic!()
+        };
+        let len = |id: &String| path(store, id).metadata().unwrap().len();
+        let distinct: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(
+            pack.compressed_bytes,
+            distinct.into_iter().map(len).sum::<u64>()
+        );
+        let disk = store.status().incr_bytes;
+        let report = store.gc_incremental(disk).unwrap().unwrap();
+        assert_eq!((report.sessions_kept, report.bytes_left), (2, disk));
+        let report = store.gc_incremental(disk - 1).unwrap().unwrap();
+        assert!(report.sessions_removed > 0);
+        assert_eq!(report.bytes_left, store.status().incr_bytes);
+    }
+}
+
+#[test]
+fn reads_stop_at_the_compressed_budget_whatever_the_record_says() {
+    let f = Fixture::new("read-budget");
+    let data = incompressible_bytes(2 * BLOCK, 5);
+    let session = f.publish(&"a".repeat(64), &[&data[..], &data[..]].concat(), true);
+    let IncrementalPayload::V3(pack, ids) = &session.payload else {
+        panic!()
+    };
+    // Each distinct block is charged once, at its length on disk.
+    let read = |budget| {
+        let mut reader = Reader {
+            store: &f.store,
+            ids: ids.iter(),
+            seen: Default::default(),
+            budget,
+            block: io::Cursor::default(),
+        };
+        io::copy(&mut reader, &mut io::sink())
+    };
+    assert!(read(pack.compressed_bytes).unwrap() > 4 * BLOCK as u64);
+    assert!(read(pack.compressed_bytes - 1).is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+}
+
+#[test]
+fn sampling_selects_shared_blocks_whatever_their_damage() {
+    for damage in [
+        vec![],
+        b"x".to_vec(),
+        incompressible_bytes(BLOCK, 3),
+        vec![0; MAX_ENCODED as usize + 1],
+    ] {
+        let f = Fixture::new("sample-damage");
+        let old = incompressible_bytes(8 * BLOCK, 31);
+        assert!(f.publish_auto(0, &old).unwrap());
+        for raw in old[BLOCK..].chunks(BLOCK) {
+            fs::write(path(&f.store, &hash::hex_of(raw)), &damage).unwrap();
+        }
+        let mut new = old.clone();
+        new[0] ^= 1;
+        assert!(f.publish_auto(1, &new).unwrap());
+        let session = f.read_auto(1).unwrap();
+        assert!(matches!(session.payload, IncrementalPayload::V3(..)));
+        f.assert_restores(&session, &new);
+        f.assert_restores(&f.read_auto(0).unwrap(), &old);
+        assert!(f.store.verify(true).problems.is_empty());
+    }
+}
+
+// Never replace what cannot be read, and still store the session.
 #[cfg(unix)]
 #[test]
-fn publication_does_not_replace_links_or_unreadable_blocks() {
-    let f = Fixture::new("repair-io");
-    let store = &f.store;
-    let key = "a".repeat(64);
-    let next = "b".repeat(64);
-    let data = incompressible_bytes(BLOCK, 77);
-    put_bytes_unit(store, &key, &f.k2, "demo", b"compiled");
-    f.publish(&key, &data, true);
-    let dest = path(store, &hash::hex_of(&data));
-    let publish = || store.write_incremental_pack(&key, &next, f.stage(&f.dir.join("input"), true));
-    if !running_as_root() {
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(publish().is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied));
-        let report = store.verify(false);
-        assert_eq!(report.quarantined, 0, "{report:?}");
-        assert!(report.not_moved > 0);
-        assert!(store.read_incremental(&key, &f.k2).is_some());
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+fn unusable_blocks_fall_back_to_solid_packs_and_stay_untouched() {
+    for kind in ["unreadable", "link", "directory"] {
+        if kind == "unreadable" && running_as_root() {
+            continue;
+        }
+        let f = Fixture::new("repair-unusable");
+        let store = &f.store;
+        let mut data = incompressible_bytes(8 * BLOCK, 77);
+        assert!(f.publish_auto(0, &data).unwrap());
+        // The sampler looks at blocks 2 and 6. It misses this one, so only
+        // publication can find out.
+        let dest = path(store, &hash::hex_of(&data[4 * BLOCK..5 * BLOCK]));
+        let good = fs::read(&dest).unwrap();
+        let other = f.dir.join("other");
+        match kind {
+            "unreadable" => fs::set_permissions(&dest, fs::Permissions::from_mode(0o000)).unwrap(),
+            _ => {
+                fs::rename(&dest, &other).unwrap();
+                if kind == "link" {
+                    std::os::unix::fs::symlink(&other, &dest).unwrap();
+                } else {
+                    fs::create_dir(&dest).unwrap();
+                }
+            }
+        }
+        let identity = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.ino(), m.mode(), m.len(), m.mtime_nsec())
+        };
+        let before = identity(&dest);
+        let first = f.read_auto(0).unwrap();
+        f.assert_cold(&first);
+        for rev in 1..=5 {
+            data[0] = data[0].wrapping_add(1);
+            // An identical direct pack must work with the fallback's.
+            let solid = (rev == 1).then(|| {
+                let key = "b".repeat(64);
+                put_bytes_unit(store, &key, &f.k2, "demo", b"compiled");
+                f.publish(&key, &data, false)
+            });
+            assert!(f.publish_auto(rev, &data).unwrap(), "{kind} {rev}");
+            let session = f.read_auto(rev).unwrap();
+            assert!(matches!(session.payload, IncrementalPayload::V2(_)));
+            f.assert_restores(&session, &data);
+            if let Some(solid) = solid {
+                f.assert_restores(&solid, &data);
+            }
+            assert_eq!(identity(&dest), before, "{kind} {rev}");
+        }
+        assert_eq!(fs::read_dir(store.root.join("tmp")).unwrap().count(), 0);
+        match kind {
+            "unreadable" => {
+                let report = store.verify(false);
+                assert_eq!(report.quarantined, 0, "{report:?}");
+                assert!(report.not_moved > 0);
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            "link" => {
+                fs::remove_file(&dest).unwrap();
+                fs::rename(&other, &dest).unwrap();
+            }
+            _ => {
+                fs::remove_dir(&dest).unwrap();
+                fs::rename(&other, &dest).unwrap();
+            }
+        }
+        // Usable again. The older session comes back and sharing resumes.
+        assert_eq!(fs::read(&dest).unwrap(), good);
+        data[0] = data[0].wrapping_sub(5);
+        f.assert_restores(&first, &data);
+        data[0] = data[0].wrapping_add(6);
+        assert!(f.publish_auto(6, &data).unwrap());
+        assert!(matches!(
+            f.read_auto(6).unwrap().payload,
+            IncrementalPayload::V3(..)
+        ));
     }
-    let other = f.dir.join("other");
-    fs::rename(&dest, &other).unwrap();
-    std::os::unix::fs::symlink(&other, &dest).unwrap();
-    assert!(publish().is_err());
-    assert!(dest.is_symlink());
-    assert!(store.read_incremental(&key, &next).is_none());
-    assert_eq!(read_block(&other, &hash::hex_of(&data)).unwrap().0, data);
+}
+
+#[test]
+fn transient_failures_skip_one_session_without_a_fallback() {
+    let f = Fixture::new("repair-transient");
+    let store = &f.store;
+    let mut data = incompressible_bytes(4 * BLOCK, 57);
+    assert!(f.publish_auto(0, &data).unwrap());
+    let dest = path(store, &hash::hex_of(&data[3 * BLOCK..]));
+    fs::write(&dest, b"broken").unwrap();
+    data[0] ^= 1;
+    let busy = store.open_control_file("incr-repair.lock").unwrap();
+    busy.lock().unwrap();
+    assert!(
+        f.publish_auto(1, &data)
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(fs::read(&dest).unwrap(), b"broken");
+    assert!(f.read_auto(1).is_none());
+    busy.unlock().unwrap();
+    assert!(f.publish_auto(1, &data).unwrap());
+    let session = f.read_auto(1).unwrap();
+    assert!(matches!(session.payload, IncrementalPayload::V3(..)));
+    f.assert_restores(&session, &data);
+
+    let persists = |e: io::Error| may_persist(&dest, &e);
+    assert!(persists(io::ErrorKind::PermissionDenied.into()));
+    for kind in [
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::StorageFull,
+        io::ErrorKind::OutOfMemory,
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::Other,
+    ] {
+        assert!(!persists(kind.into()), "{kind:?}");
+    }
+    #[cfg(unix)]
+    {
+        assert!(persists(io::Error::from_raw_os_error(libc::EIO)));
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOSPC] {
+            assert!(!persists(io::Error::from_raw_os_error(errno)), "{errno}");
+        }
+    }
 }
 
 #[test]

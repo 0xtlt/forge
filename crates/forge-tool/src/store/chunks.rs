@@ -20,8 +20,10 @@ fn path(store: &Store, id: &str) -> PathBuf {
     store.incr_pack_path(id).with_extension("chunk")
 }
 
-// Only use metadata to predict savings. A hit can disappear or be corrupt:
-// the encoder stages its own bytes and publish verifies any winning object.
+// A hit only predicts savings. It can disappear or be damaged, even empty:
+// the encoder stages its own bytes and publish verifies or repairs any
+// existing object. Do not judge content here, or damage would steer every
+// later session to a solid pack and never be repaired.
 pub(super) fn select(store: &Store, k1: &str, raw: u64, files: &[(&str, &Path, u64)]) -> bool {
     if raw < 4 * BLOCK as u64 || !valid_blob_id(k1) {
         return false;
@@ -83,10 +85,7 @@ fn sample_hits(store: &Store, files: &[(&str, &Path, u64)], blocks: u64, raw: u6
             }
             let id = hash::hex_of(&buf);
             let dest = path(store, &id);
-            if !seen.insert(id)
-                || (store.check_parent(&dest).is_ok()
-                    && fs::symlink_metadata(dest)
-                        .is_ok_and(|m| m.is_file() && (1..=MAX_ENCODED).contains(&m.len())))
+            if !seen.insert(id) || (store.check_parent(&dest).is_ok() && open_block(&dest).is_ok())
             {
                 return true;
             }
@@ -191,7 +190,8 @@ impl<'a> Encoder<'a> {
 impl Staged {
     /// Link complete files without replacement under shared incr.lock. A
     /// racing publisher may win. Validate its bytes before committing a
-    /// reference. Never overwrite an existing object in place.
+    /// reference. Never overwrite an existing object in place. None asks for
+    /// a solid pack, which needs neither this link nor an unusable block.
     pub(super) fn publish(
         &self,
         store: &Store,
@@ -200,14 +200,22 @@ impl Staged {
         let mut bytes = 0;
         for (id, tmp) in &self.files {
             let dest = path(store, id);
-            bytes += match store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest)) {
-                Ok(()) => fs::metadata(&tmp.path)?.len(),
+            let linked = store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest));
+            let stored = match linked {
+                Ok(()) => Ok(fs::metadata(&tmp.path)?.len()),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    reuse_or_repair(store, &dest, id, &tmp.path)?
+                    match reuse_or_repair(store, &dest, id, &tmp.path) {
+                        Err(e) if !may_persist(&dest, &e) => return Err(e),
+                        result => result,
+                    }
                 }
+                Err(e) => Err(e),
+            };
+            match stored {
+                Ok(len) => bytes += len,
                 Err(e) if pack.raw_bytes > MAX_INCREMENTAL_SESSION_BYTES => return Err(e),
                 Err(_) => return Ok(None),
-            };
+            }
         }
         if bytes > self.limit {
             return Err(io::ErrorKind::FileTooLarge.into());
@@ -216,9 +224,9 @@ impl Staged {
         Ok(Some(self.order.clone()))
     }
 
-    // Only on a late link failure. The original source may have changed
-    // since leak scanning. Use the private frames, including repeated IDs,
-    // and enforce the budget again for the single solid stream.
+    // Only when a block cannot be linked or used. The original source may
+    // have changed since leak scanning. Use the private frames, including
+    // repeated IDs, and enforce the budget again for the single solid stream.
     pub(super) fn solid(
         &self,
         store: &Store,
@@ -257,14 +265,19 @@ struct VerifiedBlock {
     encoded: Vec<u8>,
 }
 
-/// None means a regular file was read successfully but its contents were
-/// invalid. An open, metadata or read error never authorizes replacement.
-fn inspect(path: &Path, id: &str) -> io::Result<Option<VerifiedBlock>> {
+/// Never follows a link, whatever the platform.
+fn open_block(path: &Path) -> io::Result<fs::File> {
     #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid());
     }
-    let file = open_regular(path)?;
+    open_regular(path)
+}
+
+/// None means a regular file was read successfully but its contents were
+/// invalid. An open, metadata or read error never authorizes replacement.
+fn inspect(path: &Path, id: &str) -> io::Result<Option<VerifiedBlock>> {
+    let file = open_block(path)?;
     let len = file.metadata()?.len();
     if !(1..=MAX_ENCODED).contains(&len) {
         return Ok(None);
@@ -312,6 +325,20 @@ fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::R
     Ok(replacement.encoded.len() as u64)
 }
 
+/// Would the next build likely meet this error on `dest` again? Then a
+/// solid pack stores the session and the entry stays as it is. Lock
+/// contention, a full disk or a lack of descriptors or memory say nothing
+/// about the entry. Skip those sessions, and a later build tries again.
+/// A device error can be either, and storing a solid pack is safe for both.
+fn may_persist(dest: &Path, e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::EIO) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::PermissionDenied
+        || fs::symlink_metadata(dest).is_ok_and(|m| !m.is_file())
+}
+
 // A collector can unlink an object after a read-only audit lists its shard.
 // Only inventory tolerates disappearance. A live record still needs every ID.
 pub(super) fn audit_entry(entry: &fs::DirEntry, id: &str) -> io::Result<()> {
@@ -332,11 +359,14 @@ fn read_block(path: &Path, id: &str) -> io::Result<(Vec<u8>, u64)> {
     Ok((block.raw, block.encoded.len() as u64))
 }
 
+/// Block and stream digests decide whether the content is right. A repair
+/// can leave a frame of another length (zstd version or level), so the total
+/// in the record is not compared. The bytes read stay under a fixed budget.
 struct Reader<'a> {
     store: &'a Store,
     ids: std::slice::Iter<'a, String>,
     seen: std::collections::HashSet<&'a str>,
-    remaining: u64,
+    budget: u64,
     block: io::Cursor<Vec<u8>>,
 }
 
@@ -350,17 +380,13 @@ impl Read for Reader<'_> {
             return Ok(n);
         }
         let Some(id) = self.ids.next() else {
-            return if self.remaining == 0 {
-                Ok(0)
-            } else {
-                Err(invalid())
-            };
+            return Ok(0);
         };
         let src = path(self.store, id);
         self.store.check_parent(&src)?;
         let (raw, len) = read_block(&src, id)?;
         if self.seen.insert(id) {
-            self.remaining = self.remaining.checked_sub(len).ok_or_else(invalid)?;
+            self.budget = self.budget.checked_sub(len).ok_or_else(invalid)?;
         }
         self.block = io::Cursor::new(raw);
         self.block.read(buf)
@@ -377,7 +403,7 @@ pub(super) fn decode(
         store,
         ids: ids.iter(),
         seen: Default::default(),
-        remaining: pack.compressed_bytes,
+        budget: MAX_COMPRESSED,
         block: io::Cursor::default(),
     };
     extract_incremental_stream(

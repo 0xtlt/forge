@@ -1835,7 +1835,8 @@ pub struct IncrementalFile {
 pub struct IncrementalPack {
     /// BLAKE3 hex digest of the deterministic uncompressed `FINCR002` stream.
     pub sha: String,
-    /// Compressed bytes of this pack’s distinct objects.
+    /// Compressed bytes of this pack’s distinct objects when it was stored.
+    /// Repairing a V3 block can change its length. Collectors use the files.
     pub compressed_bytes: u64,
     /// Sum of uncompressed file payload bytes inside the pack.
     pub raw_bytes: u64,
@@ -6319,7 +6320,8 @@ impl Store {
             return Ok(false);
         };
         // A successful probe is only a hint. A specific shard can reject
-        // links too. Rebuild from the scanned bytes outside incr.lock.
+        // links too, or hold a block we may neither read nor replace.
+        // Rebuild from the scanned bytes outside incr.lock.
         let payload = match staged.data {
             StagedData::Chunked(data) => match data.publish(self, &mut staged.pack)? {
                 Some(ids) => IncrementalPayload::V3(staged.pack, ids),

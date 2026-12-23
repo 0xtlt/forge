@@ -1210,14 +1210,21 @@ Forge chooses one encoder before streaming the session.
 - When a seed exists, sample up to four evenly spaced full blocks from
   large files, reading at most a quarter of the input. Choose V3 if a
   sampled block already exists or repeats in the sample. Otherwise use V2.
-  Sampling can miss reuse. It never replaces leak scanning or verification.
+  A readable regular file counts whatever its length or content, so an empty
+  or truncated block still leads to V3 and gets repaired. Sampling can miss
+  reuse. It never replaces leak scanning or verification.
 - Above 256 MiB and through 1 GiB only V3 is eligible, even if all files
   are small. Skip larger sessions without affecting compiled unit storage.
 
 Before choosing V3, try a private hard link in the store. If links are
 unavailable, use V2 within its raw limit. If a link fails during publication,
-rebuild V2 from the verified staged frames outside the incremental lock and
-recheck the compressed limit. Skip sessions too large for this fallback.
+or an existing block can neither be used nor repaired (permission denied,
+device error, not a regular file), rebuild V2 from the verified staged frames
+outside the incremental lock and recheck the compressed limit. Each session
+that shares such a block pays for this second encoding until the entry is
+fixed or removed. Skip sessions too large for this fallback. Failures that
+say nothing about the entry, such as lock contention, a full disk or too many
+open files, skip the session and a later build tries again.
 A writer that finds a damaged regular block verifies its own staged frame
 against the block ID. Under shared `incr.lock` it takes `incr-repair.lock`
 for a second check and atomically replaces the block if still damaged.
@@ -1236,16 +1243,23 @@ scanning, the writer publishes the blocks under shared `v2/incr.lock`,
 verifies any existing blocks and atomically replaces the record last.
 Interrupted publication can leave unreferenced blocks for the next sweep.
 
-The V3 record holds the stream digest, distinct compressed bytes, raw bytes,
-file count and ordered block IDs. Its limit is 256 KiB. Admission allows up
-to 1 GiB raw and 4096 files, with the same per-pack compressed budget as V2
-applied to distinct blocks in the session, including previously stored ones.
-A large incompressible file can still exceed that budget. Restore accepts
-one zstd frame per block (at most 2 MiB encoded and 1 MiB decoded), checks
-each block digest and the full stream, and installs the staged directory
-only after successful verification. Any failure leaves the next build free
-to start cold. The incremental sweep and full collection both charge each
-shared object once and release it after its final reference disappears.
+The V3 record holds the stream digest, distinct compressed bytes at
+publication, raw bytes, file count and ordered block IDs. Its limit is 256
+KiB. Admission allows up to 1 GiB raw and 4096 files, with the same
+per-pack compressed budget as V2 applied to distinct blocks in the session,
+including previously stored ones. A large incompressible file can still
+exceed that budget. Restore accepts one zstd frame per block (at most 2 MiB
+encoded and 1 MiB decoded), checks each block digest and the full stream,
+and installs the staged directory only after successful verification. Any
+failure leaves the next build free to start cold.
+
+A repair by a Forge with another zstd version or level can change the
+length of a frame, so restore does not compare the total in the record. It
+stops after 128 MiB of distinct compressed bytes instead. Older sessions
+stay restorable unless longer frames push them over that limit.
+
+The incremental sweep and full collection both charge each shared object
+once and release it after its final reference disappears.
 
 To compare storage and restore time on synthetic data, run
 
