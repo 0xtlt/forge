@@ -1204,11 +1204,14 @@ Rust sessions compress about 3:1, so a session above 256 MiB often cannot fit
 the default 96 MiB. When the raw size exceeds twice the compressed limit (and
 32 MiB), Forge first compresses 128 probes of 64 KiB spread over the input and
 projects the total. It refuses the session before encoding if the projection
-exceeds the limit by more than 1/16. If two probes hold the same data, or a
-file cannot be read, the encoder decides instead. So a session that ends just
-over the limit still costs a full encoding, and highly compressible or
-repetitive sessions up to 1 GiB can still be stored. The projection never
-admits anything. The exact limit applies during encoding as before.
+exceeds the limit by more than 1/8. On real sessions the projection ran from
+4% below to 15% above the final size, mostly above, because a probe compresses
+a little worse than a full block. If two probes hold the same data, or a file
+cannot be read, the encoder decides instead. So a session up to about 15% over
+the limit can still cost a full encoding, a few in a thousand of those that
+barely fit are refused, and highly compressible or repetitive sessions up to
+1 GiB can still be stored. The projection never admits anything. The exact
+limit applies during encoding as before.
 
 Forge then chooses one encoder before streaming the session.
 
@@ -1241,7 +1244,10 @@ for a second check and atomically replaces the block if still damaged.
 Existing readers can finish on the old file or start cold. The writer
 leaves links and unreadable entries alone. A mutating `store verify` holds
 exclusive `incr.lock` during its incremental audit so it cannot quarantine
-a concurrent repair.
+a concurrent repair. Builds do not wait for that audit. One that finishes
+meanwhile skips storing its session, and one that needs a session starts cold
+after two seconds. The audit lists the units before it takes the lock, so it
+can still quarantine the record of a session published in between.
 
 V3 splits the canonical uncompressed `FINCR002` stream into blocks of at
 most 1 MiB. A file of 1 MiB or more starts on a fresh block so a size change

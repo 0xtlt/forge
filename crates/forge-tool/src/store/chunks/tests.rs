@@ -387,6 +387,70 @@ fn far_oversized_sessions_are_refused_before_encoding() {
 }
 
 #[test]
+fn a_session_that_fits_is_encoded_despite_a_high_projection() {
+    let f = Fixture::new("projection-margin");
+    // Each part of a block is mostly zeros. The rest starts with a run found
+    // in all parts of the block, and no single probe sees it twice. So the
+    // projection is about 10% too high, like the worst on real sessions.
+    let mut data = incompressible_bytes(40 * BLOCK, 13);
+    for block in data.chunks_mut(BLOCK) {
+        let run = block[..2600].to_vec();
+        for part in block.chunks_mut(PROBE) {
+            part[..run.len()].copy_from_slice(&run);
+            part[24 << 10..].fill(0);
+        }
+    }
+    let src = f.dir.join("session");
+    fs::write(&src, &data).unwrap();
+    let raw = data.len() as u64;
+    let files = [(FILE.to_string(), src.clone(), raw)];
+    let projected = project(&[(FILE, src.as_path(), raw)], raw)
+        .unwrap()
+        .unwrap();
+    let key = "a".repeat(64);
+    // Whether it would share blocks, or the refusal. Then the bytes encoded.
+    let stage = |limit| {
+        let scanned = std::cell::Cell::new(0);
+        let staged = f
+            .store
+            .stage_incremental_pack(&key, CRATE, SESSION, &files, limit, 0, |bytes| {
+                scanned.set(scanned.get() + bytes.len() as u64);
+                false
+            })
+            .unwrap();
+        let kind = staged.map(|s| matches!(s.data, StagedData::Chunked(_)));
+        (kind, scanned.get())
+    };
+    // Shared blocks first. A seed without common blocks then selects V2.
+    for chunked in [true, false] {
+        if !chunked {
+            f.publish(&key, &incompressible_bytes(4 * BLOCK, 14), true);
+        }
+        let unlimited = (u64::MAX, PackFormat::Forced(chunked));
+        let exact = f
+            .store
+            .stage_pack(CRATE, SESSION, &files, unlimited, 0, |_| false)
+            .unwrap()
+            .unwrap()
+            .pack
+            .compressed_bytes;
+        assert!(
+            (108..112).contains(&(projected * 100 / exact)),
+            "{projected} {exact}"
+        );
+        assert!(raw > 2 * exact, "too small to be probed");
+        // It just fits, whatever the projection says.
+        assert_eq!(stage(exact), (Ok(chunked), raw));
+        // One byte less, and the encoder still enforces the limit.
+        let (refused, encoded) = stage(exact - 1);
+        assert_eq!(refused, Err(PackRefusal::TooLarge));
+        assert!(encoded > 0);
+        // A session clearly over the limit costs no encoding.
+        assert_eq!(stage(exact * 4 / 5), (Err(PackRefusal::TooLarge), 0));
+    }
+}
+
+#[test]
 fn projection_reads_small_files_as_one_stream() {
     let f = Fixture::new("projection-small");
     let data = incompressible_bytes(40 * BLOCK, 12);
