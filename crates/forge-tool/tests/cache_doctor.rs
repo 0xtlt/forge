@@ -419,6 +419,110 @@ echo installed >> "$RUSTUP_LOG"
     assert!(!ok && text.contains("must be installed first"), "{text}");
 }
 
+/// FORGE_CARGO and FORGE_RUSTC win over the project's toolchain, installed or
+/// not. One that does not work is an error, as in a build.
+#[test]
+fn a_broken_tool_from_the_environment_is_not_replaced() {
+    let f = Fixture::new("named-tools");
+    let script = |path: &str, text: &str| {
+        let path = f.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Each cargo says in the log which one ran.
+    for dir in ["rustup/toolchains/1.60.0/bin", "own"] {
+        script(
+            &format!("{dir}/rustc"),
+            "echo 'rustc 1.60.0'\necho 'host: any'\n",
+        );
+        let root = f.0.join("Cargo.toml");
+        script(
+            &format!("{dir}/cargo"),
+            &format!(
+                "case $1 in -vV) echo 'cargo 1.60.0' ;; *) echo {dir} >> \"$LOG\"; echo '{}' ;; esac\n",
+                root.display()
+            ),
+        );
+    }
+    script("broken/cargo", "exit 1\n");
+    script("broken/rustc", "exit 1\n");
+    script("no-rustc/cargo", "echo 'cargo 1.60.0'\n");
+    // rustup before 1.28 fails when it cannot download what the file lists.
+    script("bin/rustup", "echo 'error: no server' >&2; exit 1\n");
+    for proxy in ["rustc", "cargo"] {
+        symlink("rustup", f.0.join("bin").join(proxy)).unwrap();
+    }
+    fs::create_dir(f.0.join("lone")).unwrap();
+    symlink("../bin/rustup", f.0.join("lone/cargo")).unwrap();
+    fs::write(
+        f.0.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel='1.60.0'\ntargets=['wasm32-unknown-unknown']\n",
+    )
+    .unwrap();
+    let log = f.0.join("cargo.log");
+    let doctor = |tools: &[(&str, &str)]| {
+        let _ = fs::remove_file(&log);
+        let out = f
+            .command()
+            .args(["cache", "doctor"])
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("RUSTUP_HOME", f.0.join("rustup"))
+            .env("LOG", &log)
+            .env("PATH", format!("{}:/usr/bin:/bin", f.0.join("bin").display()))
+            .envs(tools.iter().map(|(name, tool)| {
+                let bare = tool.is_empty() || !tool.contains('/');
+                (name, if bare { tool.into() } else { f.0.join(tool) })
+            }))
+            .output()
+            .unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        let ran = fs::read_to_string(&log).unwrap_or_default();
+        (out.status.success(), text, ran)
+    };
+    let measured = format!("workspace incremental {}: ", f.0.display());
+    for tools in [
+        &[("FORGE_CARGO", "missing/cargo")][..],
+        &[("FORGE_CARGO", "broken/cargo")],
+        &[("FORGE_CARGO", "no-rustc/cargo")],
+        // A proxy, without the rustc that belongs to it.
+        &[("FORGE_CARGO", "lone/cargo")],
+        &[("FORGE_CARGO", "no-such-cargo")],
+        &[("FORGE_CARGO", "")],
+        &[("FORGE_RUSTC", "missing/rustc")],
+        &[("FORGE_RUSTC", "broken/rustc")],
+        &[("FORGE_CARGO", "own/cargo"), ("FORGE_RUSTC", "broken/rustc")],
+        &[("FORGE_CARGO", "broken/cargo"), ("FORGE_RUSTC", "own/rustc")],
+        &[("FORGE_CARGO", "bin/cargo"), ("FORGE_RUSTC", "broken/rustc")],
+        &[("FORGE_CARGO", "broken/cargo"), ("FORGE_RUSTC", "bin/rustc")],
+        // Not a proxy: there is no rustup.
+        &[("FORGE_CARGO", "missing/rustup")],
+    ] {
+        let (ok, text, ran) = doctor(tools);
+        assert!(!ok && !text.contains(&measured), "{tools:?}: {text}");
+        assert!(
+            text.contains("FORGE_CARGO / FORGE_RUSTC do not point to a working toolchain"),
+            "{tools:?}: {text}"
+        );
+        // Installing the project's toolchain would not help.
+        assert!(!text.contains("must be installed first"), "{tools:?}: {text}");
+        assert_eq!(ran, "", "{tools:?}");
+    }
+    for (tools, cargo) in [
+        (&[("FORGE_CARGO", "own/cargo")][..], "own\n"),
+        (&[("FORGE_RUSTC", "own/rustc")], "own\n"),
+        // rustup's proxies stand for the toolchain that the project names.
+        (&[], "rustup/toolchains/1.60.0/bin\n"),
+        (&[("FORGE_CARGO", "bin/cargo")], "rustup/toolchains/1.60.0/bin\n"),
+        (&[("FORGE_RUSTC", "bin/rustc")], "rustup/toolchains/1.60.0/bin\n"),
+        (&[("FORGE_CARGO", "cargo")], "rustup/toolchains/1.60.0/bin\n"),
+    ] {
+        let (ok, text, ran) = doctor(tools);
+        assert!(ok && text.contains(&measured), "{tools:?}: {text}");
+        assert_eq!(ran, cargo, "{tools:?}");
+    }
+}
+
 #[test]
 fn unmet_budget_fails_only_on_apply_and_preserves_unverified_files() {
     let f = Fixture::new("protected");

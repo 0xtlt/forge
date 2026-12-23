@@ -874,9 +874,18 @@ pub(crate) fn cargo_workspace_root(dir: &Path) -> Result<PathBuf, String> {
         let (_, name) = project_toolchain(dir)?;
         toolchain_dirs(&rustup_home(), &name).iter().find_map(|dir| Toolchain::in_dir(dir, Source::Project))
     };
-    let tc = find_toolchain_in(None, dir)
-        .or_else(|e| installed().ok_or(e))
-        .map_err(|e| format!("{e}; a toolchain that the project names must be installed first"))?;
+    // Tools that the user names are used as given, or not at all: a broken one
+    // is not replaced. rustup's own proxies ask rustup, like no name at all.
+    let cargo = std::env::var_os("FORGE_CARGO").map(PathBuf::from);
+    let rustc = std::env::var_os("FORGE_RUSTC").map(PathBuf::from);
+    let rustc = rustc.or_else(|| Some(cargo.as_ref()?.with_file_name("rustc")));
+    let named = cargo.iter().chain(&rustc).any(|tool| !resolve_tool(tool.as_os_str()).is_some_and(|tool| is_rustup_proxy(&tool)));
+    let tc = find_toolchain_in(None, dir).or_else(|e| {
+        if named {
+            return Err(e);
+        }
+        installed().ok_or_else(|| format!("{e}; a toolchain that the project names must be installed first"))
+    })?;
     let mut query = Command::new(&tc.cargo);
     query.current_dir(dir).args(["locate-project", "--workspace", "--message-format", "plain"]);
     let out = crate::child::output(&mut query).map_err(|e| format!("cargo locate-project: {e}"))?;

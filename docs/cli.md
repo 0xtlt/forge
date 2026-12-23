@@ -487,9 +487,10 @@ never authorizes scanning or deleting its contents. The doctor asks Cargo
 which workspace a directory belongs to, so in an excluded package it inspects
 that package and not the workspace around it. When Cargo cannot tell, for
 example for a package that its workspace neither lists nor excludes, the
-doctor stops. It also stops when it finds no installed toolchain to ask. It
-never installs one, nor missing components or targets, whatever the version of
-rustup. Use real workspace roots without symlinks or `..`. A member
+doctor stops. It also stops when it finds no installed toolchain to ask, or
+when `FORGE_CARGO` or `FORGE_RUSTC` does not work. It never installs one, nor
+missing components or targets, whatever the version of rustup. Use real
+workspace roots without symlinks or `..`. A member
 crate is rejected as an explicit root. The doctor resolves links to report-only stores, but refuses configured
 Cargo target or build directories, linked targets and uncertain configuration.
 Other `forge cache` commands still go to Cargo plugins.
