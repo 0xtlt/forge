@@ -3924,6 +3924,9 @@ fn fallback_warning(krate: &str, reason: &str, earlier: bool) -> String {
     if let Some(mac) = reason.strip_prefix(crate::wrapper::HOST_LIB_REASON) {
         return format!("forge: warning: `{krate}` (a host library of the proc-macro {mac}) is compiled with LLVM");
     }
+    if let Some(what) = restored_crash(krate, reason) {
+        return format!("forge: warning: {what}: using LLVM for that crate in this build only, and continuing");
+    }
     let what = backend_failure(krate, reason);
     if earlier {
         format!("forge: warning: {what} in an earlier build: `{krate}` is compiled with LLVM")
@@ -4137,6 +4140,13 @@ fn s3_note(text: &str) -> Option<String> {
             "forge: warning: remote S3 cache error ({reason}); fell back to local compilation"
         ))
     }
+}
+
+/// rustc crashed on `krate` with a session the store restored: said without
+/// naming the backend, which that does not incriminate.
+fn restored_crash(krate: &str, reason: &str) -> Option<String> {
+    let how = reason.strip_prefix(crate::wrapper::RESTORED_REASON)?;
+    Some(format!("rustc crashed on `{krate}` with an incremental session restored from the store (it {how})"))
 }
 
 /// What the Forge backend did on `krate`: it panicked, or does not support
@@ -8405,6 +8415,11 @@ fn run_cargo_traced(
     if strict {
         cmd.env("__FORGE_NO_LLVM_FALLBACK", "1");
     }
+    // Not in the configuration ids: it changes no output.
+    cmd.env_remove("__FORGE_LLVM_ASKED");
+    if parsed.llvm {
+        cmd.env("__FORGE_LLVM_ASKED", "1");
+    }
     // The store, the compiler and the plugin whose host code can go back
     // to LLVM during the build (`wrapper::host_generation`).
     let mut host_state = None;
@@ -9138,6 +9153,28 @@ fn run_cargo_traced(
         if !errors.contains(&error) {
             eprintln!("{error}");
             errors.push(error);
+        }
+    }
+    // Such a crash failed the build, and rustc said how: this says that the
+    // same command is worth running again. Or the wrapper ran rustc again
+    // without the session, and this is all that is said of the crash.
+    let mut crashed: Vec<&str> = Vec::new();
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let then = match f[0] {
+            crate::wrapper::RESTORED_CRASH => "the next build compiles it without that session",
+            crate::wrapper::RESTORED_KEPT => {
+                "that session could not be removed from this target directory, and the next build may crash on it again: check the directory's permissions"
+            }
+            crate::wrapper::RESTORED_RETRY => "rustc was run again without that session",
+            _ => continue,
+        };
+        if f.len() > 4
+            && !crashed.contains(&f[1])
+            && let Some(what) = restored_crash(f[1], f[4])
+        {
+            eprintln!("forge: note: {what}: {then}");
+            crashed.push(f[1]);
         }
     }
     // What `--host-macros` saw and did not act on (see `wrapper.rs`, "Host
@@ -12411,6 +12448,12 @@ mod tests {
             fallback_warning("mac", &reason, false),
             "forge: warning: the proc-macro `mac`, compiled by the Forge backend, could not be loaded by rustc (can't find crate for `mac`, compiling `app`): \
              using LLVM for it and for the host libraries it links, and continuing the build"
+        );
+        let crash = format!("{}panicked at a.rs:1:2: boom", crate::wrapper::RESTORED_REASON);
+        assert_eq!(
+            fallback_warning("crc", &crash, false),
+            "forge: warning: rustc crashed on `crc` with an incremental session restored from the store (it panicked at a.rs:1:2: boom): \
+             using LLVM for that crate in this build only, and continuing"
         );
         assert!(fallback_warning("mac", &reason, true).ends_with("in an earlier build: `mac` and the host libraries it links are compiled with LLVM"));
     }
