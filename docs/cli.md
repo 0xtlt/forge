@@ -484,34 +484,49 @@ The report separates local `target/[<triple>/]<profile>/incremental` trees
 from the shared stores selected by Forge's usual project and environment
 settings. It also lists Git worktrees marked prunable. A worktree record
 never authorizes scanning or deleting its contents. Use real workspace
-paths without symlinks or `..`. The doctor refuses configured Cargo target
-or build directories, linked targets and uncertain configuration.
+roots without symlinks or `..`. A member crate is rejected as an explicit
+root. The doctor resolves links to report-only stores, but refuses configured
+Cargo target or build directories, linked targets and uncertain configuration.
+Other `forge cache` commands still go to Cargo plugins.
 
 **Reading the numbers.** Logical bytes come from file lengths. Hard links
 count once across the report, with shared stores counted first. Allocated
 bytes estimate physical use from filesystem block counts. Copy-on-write
 clones can share blocks and snapshots can retain them. Available space is
 the filesystem's current headroom and can repeat across rows on the same
-volume. Skipped entries include links and special files.
+volume. The removal estimate excludes blocks with other hard links. For
+example, removing a session's `metadata.rmeta` leaves the linked crate
+output intact. If both links appear in the measured trees, the session
+stays protected to avoid claiming the same bytes twice. A busy profile
+is measured on a best-effort basis. Vanished entries, symbolic links and
+special files can be skipped.
 
 **Choosing a budget.** Both limits are off by default and apply only to this
 invocation. Sizes use bytes or decimal K, M and G. A zero limit selects all
 eligible sessions. The doctor first plans enough removals for each workspace
 to meet `--workspace-max-size`, then applies `--max-size` across the selected
 workspaces. Each pass takes the least recently used sessions first, using
-the latest session modification or file access/modification time. Access
-time is approximate on filesystems that defer or disable updates. The
-default is a dry run. Only `--apply` with a limit can delete anything.
+the latest session modification or file access/modification time. The
+doctor ignores access times on `metadata.rmeta` because verification reads
+that file. Access times can be approximate or disabled. The
+default is a dry run. Both `--max-size=8G` and `--max-size 8G` work.
+Only `--apply` with a limit can delete anything. It exits unsuccessfully
+when protected data keeps usage above a limit.
 
-**What stays protected.** Forge records an extended attribute on the staged
-directory when installing a fresh or restored session. The receipt binds
-the destination, session and lock identities and file metadata. Existing
-unmarked sessions, sessions written directly by rustc, working directories,
-hard-linked files and filesystems without receipt support remain report-only.
+**Session ownership.** Forge records an extended attribute when installing
+a fresh or restored session. On a warm edit, the matching Forge backend
+reports the directory identity while rustc holds its working lock. After
+successful compilation the wrapper verifies that identity on the finalized
+session. Check-only compilations skip code generation. For those, the wrapper
+requires a new session linked to the newly emitted metadata for that unit.
+
 The doctor rechecks the receipt, Cargo profile locks and rustc session lock
-before removing individual files. It leaves lock files in place. Protected
-bytes can keep usage above a limit. No build automatically enforces these
-limits. Use [`forge store gc`](#forge-store) for the separate shared store.
+before removing individual files. It leaves lock files in place. Sessions
+without proof stay protected, including old unmarked sessions, direct rustc
+builds, check-only binaries without linked metadata and filesystems without
+extended attribute support. The only two-link file allowed is the session's
+`metadata.rmeta`. No build automatically enforces these limits. Use
+[`forge store gc`](#forge-store) for the separate shared store.
 
 ## `forge du`
 

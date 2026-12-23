@@ -927,7 +927,7 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
 /// The commands Forge answers itself rather than passing to cargo, so that
 /// `forge help CMD` is `forge CMD --help` for them.
 const FORGE_COMMANDS: &[&str] = &[
-    "store", "cache", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
+    "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
     "bloat", "timings", "watch", "docker",
 ];
 
@@ -1087,9 +1087,9 @@ fn main() -> ExitCode {
         Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some("cache") => return child_exit_code(cache_disk::cmd(&rest[1..])),
+        Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => return child_exit_code(cache_disk::cmd(&rest[1..])),
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        Some("cache") => {
+        Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => {
             eprintln!("forge: `forge cache doctor` is only available on Linux and macOS");
             return ExitCode::FAILURE;
         }

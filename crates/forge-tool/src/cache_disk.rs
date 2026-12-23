@@ -41,7 +41,11 @@ fn parse(args: &[String]) -> Option<Options> {
     let mut mode = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag @ ("--max-size" | "--workspace-max-size"), value)) => (flag, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        match flag {
             "--apply" | "--dry-run" if mode.is_none() => mode = Some(arg == "--apply"),
             "--workspace" => {
                 let root = args.next()?;
@@ -51,10 +55,14 @@ fn parse(args: &[String]) -> Option<Options> {
                 opts.roots.push(root.into());
             }
             "--max-size" if opts.global.is_none() => {
-                opts.global = Some(store::parse_size(args.next()?)?)
+                opts.global = Some(store::parse_size(
+                    inline.or_else(|| args.next().map(String::as_str))?,
+                )?)
             }
             "--workspace-max-size" if opts.each.is_none() => {
-                opts.each = Some(store::parse_size(args.next()?)?)
+                opts.each = Some(store::parse_size(
+                    inline.or_else(|| args.next().map(String::as_str))?,
+                )?)
             }
             _ => return None,
         }
@@ -93,23 +101,59 @@ struct Usage {
     skipped: u64,
 }
 
+fn at(path: &Path, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+}
+
+// The shared store can be collected while reporting, and a busy profile is
+// deliberately measured without blocking the build. Missing entries are a
+// normal race. All other failures must identify the path.
+fn present<T>(path: &Path, result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(at(path, e)),
+    }
+}
+
+fn entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>> + '_> {
+    Ok(present(path, fs::read_dir(path))?
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| present(path, entry).transpose()))
+}
+
+#[derive(Default)]
+struct Seen {
+    inodes: HashSet<Id>,
+    repeated: HashSet<Id>,
+}
+
 // Deduplicate hard links across the entire invocation. st_blocks can include
 // shared CoW extents, and says nothing about space pinned by snapshots.
-fn measure(dir: &Path, depth: u8, seen: &mut HashSet<Id>, usage: &mut Usage) -> io::Result<()> {
-    let root = fs::symlink_metadata(dir)?;
+fn measure(dir: &Path, depth: u8, seen: &mut Seen, usage: &mut Usage) -> io::Result<()> {
+    let Some(root) = present(dir, fs::symlink_metadata(dir))? else {
+        usage.skipped += 1;
+        return Ok(());
+    };
     if !root.is_dir() {
-        return Err(invalid("expected a real cache directory"));
+        return Err(at(dir, invalid("expected a real cache directory")));
     }
-    if !seen.insert(id(&root)) {
+    if !seen.inodes.insert(id(&root)) {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)? {
+    for entry in entries(dir)? {
         let entry = entry?;
-        let md = entry.metadata()?;
+        let Some(md) = present(&entry.path(), entry.metadata())? else {
+            usage.skipped += 1;
+            continue;
+        };
         if md.is_dir() && depth > 0 {
             measure(&entry.path(), depth - 1, seen, usage)?;
         } else if md.is_file() {
-            if md.nlink() == 1 || seen.insert(id(&md)) {
+            if md.nlink() > 1 && !seen.inodes.insert(id(&md)) {
+                seen.repeated.insert(id(&md));
+            } else {
                 usage.logical = usage.logical.saturating_add(md.len());
                 usage.allocated = usage
                     .allocated
@@ -204,7 +248,7 @@ fn real_dir(path: &Path) -> io::Result<bool> {
             path.display()
         ))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+        Err(e) => Err(at(path, e)),
     }
 }
 
@@ -237,6 +281,18 @@ fn roots(paths: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
         if path.components().any(|c| c == Component::ParentDir) || abs.canonicalize()? != abs {
             return Err(invalid("use a real workspace root without links or '..'"));
         }
+        if front::workspace_root(&abs).as_ref() != Some(&abs)
+            || front::read_manifest(&abs).is_some_and(|doc| {
+                doc.get("package")
+                    .and_then(|p| p.get("workspace"))
+                    .is_some()
+            })
+        {
+            return Err(invalid(&format!(
+                "{} is not a workspace root; pass its workspace instead",
+                abs.display()
+            )));
+        }
         roots.insert(abs);
     }
     for root in &roots {
@@ -256,9 +312,9 @@ fn roots(paths: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
 fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
     let mut result = Vec::new();
     if real_dir(target)? {
-        for entry in fs::read_dir(target)? {
+        for entry in entries(target)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+            if !present(&entry.path(), entry.file_type())?.is_some_and(|t| t.is_dir()) {
                 continue;
             }
             let dir = entry.path();
@@ -266,9 +322,11 @@ fn profiles(target: &Path) -> io::Result<Vec<PathBuf>> {
                 result.push(dir);
                 continue;
             }
-            for child in fs::read_dir(dir)? {
+            for child in entries(&dir)? {
                 let child = child?;
-                if child.file_type()?.is_dir() && real_dir(&child.path().join("incremental"))? {
+                if present(&child.path(), child.file_type())?.is_some_and(|t| t.is_dir())
+                    && real_dir(&child.path().join("incremental"))?
+                {
                     result.push(child.path());
                 }
             }
@@ -306,6 +364,7 @@ fn owned(md: &Metadata) -> bool {
 
 fn directory(path: &Path) -> io::Result<File> {
     let mut dir = File::open("/")?;
+    let mut current = PathBuf::from("/");
     for part in path
         .strip_prefix("/")
         .map_err(io::Error::other)?
@@ -317,7 +376,8 @@ fn directory(path: &Path) -> io::Result<File> {
         dir = open_at(&dir, name, libc::O_DIRECTORY)?;
         let md = dir.metadata()?;
         let writers = Writers::current();
-        if !writers.owner(path, md.uid())
+        current.push(name);
+        if !writers.owner(&current, md.uid())
             || (writers.others_can_write(md.mode(), md.gid()) && md.mode() & 0o1000 == 0)
         {
             return Err(invalid("untrusted directory"));
@@ -391,25 +451,30 @@ const ATTR: &std::ffi::CStr = c"user.forge.session.v1";
 // An xattr stays outside rustc's input files and disappears with the session.
 // A copied receipt is useless: it binds the path, directory and child inodes.
 // Filesystems without xattrs support reporting only.
-fn receipt(dir: &File, digest: &[u8; 32], create: bool) -> bool {
+fn write_receipt(dir: &File, digest: &[u8; 32]) -> bool {
+    let fd = dir.as_raw_fd();
+    let attr = ATTR.as_ptr();
+    // SAFETY: fd is borrowed, attr is terminated, digest has 32 bytes.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let rc = libc::fsetxattr(fd, attr, digest.as_ptr().cast(), 32, libc::XATTR_CREATE);
+        #[cfg(target_os = "macos")]
+        let rc = libc::fsetxattr(fd, attr, digest.as_ptr().cast(), 32, 0, libc::XATTR_CREATE);
+        rc == 0
+    }
+}
+
+fn read_receipt(dir: &File) -> Option<[u8; 32]> {
     let fd = dir.as_raw_fd();
     let attr = ATTR.as_ptr();
     let mut buf = [0u8; 32];
-    // SAFETY: fd is borrowed, attr is terminated, both buffers have 32 bytes.
+    // SAFETY: fd is borrowed, attr is terminated, buf has 32 writable bytes.
     unsafe {
-        if create {
-            #[cfg(target_os = "linux")]
-            let rc = libc::fsetxattr(fd, attr, digest.as_ptr().cast(), 32, libc::XATTR_CREATE);
-            #[cfg(target_os = "macos")]
-            let rc = libc::fsetxattr(fd, attr, digest.as_ptr().cast(), 32, 0, libc::XATTR_CREATE);
-            rc == 0
-        } else {
-            #[cfg(target_os = "linux")]
-            let len = libc::fgetxattr(fd, attr, buf.as_mut_ptr().cast(), 32);
-            #[cfg(target_os = "macos")]
-            let len = libc::fgetxattr(fd, attr, buf.as_mut_ptr().cast(), 32, 0, 0);
-            len == 32 && &buf == digest
-        }
+        #[cfg(target_os = "linux")]
+        let len = libc::fgetxattr(fd, attr, buf.as_mut_ptr().cast(), 32);
+        #[cfg(target_os = "macos")]
+        let len = libc::fgetxattr(fd, attr, buf.as_mut_ptr().cast(), 32, 0, 0);
+        (len == 32).then_some(buf)
     }
 }
 
@@ -417,6 +482,8 @@ fn receipt(dir: &File, digest: &[u8; 32], create: bool) -> bool {
 struct Session {
     path: PathBuf,
     bytes: u64,
+    exclusive_blocks: u64,
+    metadata_links: Option<u64>,
     used: SystemTime,
     digest: [u8; 32],
     files: BTreeMap<std::ffi::OsString, Id>,
@@ -454,26 +521,48 @@ fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
     }
     let mut used = md.modified()?;
     let mut bytes = 0u64;
+    let mut exclusive_blocks = 0u64;
+    let mut metadata_links = None;
     let mut files = BTreeMap::new();
     let mut entries = fs::read_dir(source)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let child = entry.metadata()?;
-        if !child.is_file() || !owned(&child) || child.nlink() != 1 || child.dev() != md.dev() {
+        let name = entry.file_name();
+        let metadata = name == "metadata.rmeta";
+        if metadata {
+            metadata_links = Some(child.nlink());
+        }
+        if !child.is_file()
+            || !owned(&child)
+            || child.dev() != md.dev()
+            || !(child.nlink() == 1 || metadata && child.nlink() == 2)
+        {
             return Err(invalid("unexpected session entry"));
         }
-        let name = entry.file_name();
+        if child.nlink() == 1 {
+            exclusive_blocks = exclusive_blocks.saturating_add(child.blocks());
+        }
         hash.update(name.as_bytes());
         hash.update(&[0]);
-        for n in [
-            child.ino(),
-            child.len(),
-            child.ctime() as u64,
-            child.ctime_nsec() as u64,
-        ] {
-            hash.update(&n.to_le_bytes());
+        hash.update(&child.ino().to_le_bytes());
+        hash.update(&child.len().to_le_bytes());
+        used = used.max(child.modified()?);
+        if metadata {
+            // Cargo rewinds the linked output's mtime after check, and
+            // replacing that output changes ctime. Bind the actual bytes
+            // instead. Our own verification must not refresh LRU via atime.
+            let file = open_at(dir, &name, libc::O_RDONLY)?;
+            let opened = file.metadata()?;
+            if !opened.is_file() || id(&opened) != id(&child) {
+                return Err(invalid("metadata replaced"));
+            }
+            hash.update_reader(file)?;
+        } else {
+            hash.update(&child.ctime().to_le_bytes());
+            hash.update(&child.ctime_nsec().to_le_bytes());
+            used = used.max(child.accessed()?);
         }
-        used = used.max(child.modified()?).max(child.accessed()?);
         bytes = bytes
             .checked_add(child.len())
             .ok_or_else(|| invalid("size overflow"))?;
@@ -485,6 +574,8 @@ fn inspect(source: &Path, path: &Path, dir: &File) -> io::Result<Session> {
     Ok(Session {
         path: path.into(),
         bytes,
+        exclusive_blocks,
+        metadata_links,
         used,
         digest: *hash.finalize().as_bytes(),
         files,
@@ -501,6 +592,10 @@ pub fn record_install(source: &Path, path: &Path) {
 }
 
 fn record_at(root: &Path, source: &Path, path: &Path) {
+    record_verified(root, source, path, None, None);
+}
+
+fn record_verified(root: &Path, source: &Path, path: &Path, key: Option<Id>, metadata: Option<Id>) {
     let Ok(source) = std::path::absolute(source) else {
         return;
     };
@@ -521,10 +616,171 @@ fn record_at(root: &Path, source: &Path, path: &Path) {
         return;
     }
     if let Ok(dir) = directory(&source)
+        && key.is_none_or(|k| dir.metadata().is_ok_and(|md| id(&md) == k))
         && let Ok(session) = inspect(&source, &path, &dir)
+        && metadata.is_none_or(|k| session.files.get(OsStr::new("metadata.rmeta")) == Some(&k))
     {
-        receipt(&dir, &session.digest, true);
+        write_receipt(&dir, &session.digest);
     }
+}
+
+/// A token-matched backend report identifies exactly the working directory
+/// rustc locked. Finalization changes its suffix but preserves the inode.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorkingSession {
+    key: Id,
+    krate: String,
+    prefix: String,
+}
+
+impl WorkingSession {
+    pub fn parse(line: &str, token: &str) -> Option<Self> {
+        let mut words = line.split(' ');
+        if words.next()? != token {
+            return None;
+        }
+        let key = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+        let krate = words.next()?;
+        let prefix = words.next()?;
+        if words.next().is_some()
+            || !store::valid_single_component(krate)
+            || !store::valid_single_component(prefix)
+            || lock_name(Path::new(&format!("{prefix}-a"))).is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            key,
+            krate: krate.into(),
+            prefix: prefix.into(),
+        })
+    }
+
+    pub fn record(&self, incr: &Path, name: &str) {
+        if self.krate.rsplit_once('-').is_none_or(|(k, _)| k != name) {
+            return;
+        }
+        let parent = incr.join(&self.krate);
+        let Ok(parent) = std::path::absolute(parent) else {
+            return;
+        };
+        let Ok(dir) = directory(&parent) else { return };
+        let lockfile = format!("{}.lock", self.prefix);
+        let Ok(_guard) = lock(&dir, &lockfile) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(&parent) else {
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return };
+            let path = entry.path();
+            if lock_name(&path).as_deref() == Some(lockfile.as_str()) {
+                record_finalized(&path, self.key, None);
+            }
+        }
+    }
+}
+
+/// Check builds skip join_codegen. Accept only a *new* directory whose
+/// metadata is the other link to this invocation's new Cargo output.
+pub(crate) struct CheckSession {
+    incr: PathBuf,
+    name: String,
+    output: PathBuf,
+    previous: HashSet<Id>,
+    old_output: Option<Id>,
+}
+
+impl CheckSession {
+    pub fn before(incr: &Path, name: &str, out: &Path, stem: &str) -> Option<Self> {
+        let incr = std::path::absolute(incr).ok()?;
+        let relative = out.strip_prefix(incr.parent()?).ok()?;
+        let parts = relative.components().collect::<Vec<_>>();
+        let supported = relative == Path::new("deps")
+            || matches!(parts.as_slice(), [Component::Normal(build), Component::Normal(_), Component::Normal(_), Component::Normal(leaf)] if *build == "build" && *leaf == "out");
+        if !store::valid_single_component(stem) || !supported {
+            return None;
+        }
+        directory(out).ok()?;
+        let output = out.join(format!("lib{stem}.rmeta"));
+        let old_output = match output.symlink_metadata() {
+            Ok(md) if md.is_file() => Some(id(&md)),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            _ => return None,
+        };
+        let mut check = Self {
+            incr,
+            name: name.into(),
+            output,
+            previous: HashSet::new(),
+            old_output,
+        };
+        check.previous = check.sessions()?.into_values().collect();
+        Some(check)
+    }
+
+    fn sessions(&self) -> Option<BTreeMap<PathBuf, Id>> {
+        let mut found = BTreeMap::new();
+        if !real_dir(&self.incr).ok()? {
+            return Some(found);
+        }
+        directory(&self.incr).ok()?;
+        for entry in fs::read_dir(&self.incr).ok()? {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir()
+                || entry
+                    .file_name()
+                    .to_str()?
+                    .rsplit_once('-')
+                    .is_none_or(|(k, _)| k != self.name)
+            {
+                continue;
+            }
+            for child in fs::read_dir(entry.path()).ok()? {
+                let child = child.ok()?;
+                let md = child.metadata().ok()?;
+                if md.is_dir() {
+                    found.insert(child.path(), id(&md));
+                }
+            }
+        }
+        Some(found)
+    }
+
+    pub fn record(self) {
+        let Ok(md) = self.output.symlink_metadata() else {
+            return;
+        };
+        if !md.is_file() || !owned(&md) || md.nlink() != 2 || Some(id(&md)) == self.old_output {
+            return;
+        }
+        let Some(sessions) = self.sessions() else {
+            return;
+        };
+        for (path, key) in sessions {
+            if self.previous.contains(&key) {
+                continue;
+            }
+            let Some(name) = lock_name(&path) else {
+                continue;
+            };
+            let Ok(dir) = directory(path.parent().unwrap()) else {
+                continue;
+            };
+            let Ok(_guard) = lock(&dir, &name) else {
+                continue;
+            };
+            record_finalized(&path, key, Some(id(&md)));
+        }
+    }
+}
+
+fn record_finalized(path: &Path, key: Id, metadata: Option<Id>) {
+    let Some(root) = std::env::var_os("__FORGE_WORKSPACE_ROOT") else {
+        return;
+    };
+    record_verified(Path::new(&root), path, path, Some(key), metadata);
 }
 
 fn unchanged(parent: &File, name: &OsStr, expected: Id, flags: i32) -> io::Result<()> {
@@ -562,8 +818,9 @@ fn session(
     }
     let leaf = path.file_name().unwrap();
     let dir = open_at(&parent, leaf, libc::O_DIRECTORY)?;
+    let digest = read_receipt(&dir).ok_or_else(|| invalid("missing receipt"))?;
     let snapshot = inspect(path, path, &dir)?;
-    if !receipt(&dir, &snapshot.digest, false) || snapshot.used > SystemTime::now() {
+    if digest != snapshot.digest || snapshot.used > SystemTime::now() {
         return Err(invalid("unverified session"));
     }
     if let Some(expected) = expected {
@@ -601,7 +858,7 @@ struct Workspace {
     sessions: Vec<Session>,
 }
 
-fn scan(root: &Path, seen: &mut HashSet<Id>) -> io::Result<Workspace> {
+fn scan(root: &Path, seen: &mut Seen) -> io::Result<Workspace> {
     let mut ws = Workspace {
         root: root.into(),
         usage: Usage::default(),
@@ -609,8 +866,9 @@ fn scan(root: &Path, seen: &mut HashSet<Id>) -> io::Result<Workspace> {
     };
     for profile in profiles(&root.join("target"))? {
         let incr = profile.join("incremental");
+        let locks = cargo_locks(root, &profile);
         measure(&incr, 4, seen, &mut ws.usage)?;
-        let held = match cargo_locks(root, &profile) {
+        let held = match locks {
             Ok(held) => held,
             Err(e) => {
                 println!(
@@ -620,14 +878,16 @@ fn scan(root: &Path, seen: &mut HashSet<Id>) -> io::Result<Workspace> {
                 continue;
             }
         };
-        for entry in fs::read_dir(&incr)? {
+        for entry in entries(&incr)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() || entry.file_name().as_bytes().starts_with(b".") {
+            if !present(&entry.path(), entry.file_type())?.is_some_and(|t| t.is_dir())
+                || entry.file_name().as_bytes().starts_with(b".")
+            {
                 continue;
             }
-            for child in fs::read_dir(entry.path())? {
+            for child in entries(&entry.path())? {
                 let child = child?;
-                if child.file_type()?.is_dir()
+                if present(&child.path(), child.file_type())?.is_some_and(|t| t.is_dir())
                     && let Ok(s) = session(&child.path(), None, &held)
                 {
                     ws.sessions.push(s);
@@ -636,6 +896,24 @@ fn scan(root: &Path, seen: &mut HashSet<Id>) -> io::Result<Workspace> {
         }
     }
     Ok(ws)
+}
+
+fn scan_all(roots: BTreeSet<PathBuf>, seen: &mut Seen) -> io::Result<Vec<Workspace>> {
+    let mut workspaces = roots
+        .into_iter()
+        .map(|root| scan(&root, seen))
+        .collect::<io::Result<Vec<_>>>()?;
+    // The usual second link is a Cargo output outside the measured trees.
+    // If both links are in scope, removing one cannot save the logical bytes.
+    // Wait until every root has been measured before trusting either session.
+    for ws in &mut workspaces {
+        ws.sessions.retain(|s| {
+            !s.files
+                .get(OsStr::new("metadata.rmeta"))
+                .is_some_and(|id| seen.repeated.contains(id))
+        });
+    }
+    Ok(workspaces)
 }
 
 fn plan(workspaces: &[Workspace], opts: &Options) -> Vec<(usize, usize)> {
@@ -693,7 +971,12 @@ fn doctor(opts: Options) -> io::Result<()> {
     let mut stores = BTreeSet::new();
     let mut stale = BTreeSet::new();
     for root in &roots {
-        let path = std::path::absolute(store::Store::resolve_root(root).path)?;
+        let configured = std::path::absolute(store::Store::resolve_root(root).path)?;
+        let path = match configured.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == ErrorKind::NotFound && !configured.is_symlink() => configured,
+            Err(e) => return Err(at(&configured, e)),
+        };
         if roots
             .iter()
             .any(|r| path.starts_with(r.join("target")) || r.starts_with(&path))
@@ -706,21 +989,17 @@ fn doctor(opts: Options) -> io::Result<()> {
     for path in stale {
         println!("stale Git worktree (prunable): {}", path.display());
     }
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     for path in stores {
         let mut usage = Usage::default();
         if real_dir(&path)? {
-            if path.canonicalize()? != path {
-                return Err(invalid("linked shared store path"));
-            }
             measure(&path, 16, &mut seen, &mut usage)?;
         }
         report("shared store", &path, &usage);
     }
-    let mut workspaces = Vec::new();
-    for root in roots {
-        let ws = scan(&root, &mut seen)?;
-        report("workspace incremental", &root, &ws.usage);
+    let workspaces = scan_all(roots, &mut seen)?;
+    for ws in &workspaces {
+        report("workspace incremental", &ws.root, &ws.usage);
         let eligible: u64 = ws.sessions.iter().map(|s| s.bytes).sum();
         println!(
             "  {} verified inactive sessions ({}), {} protected",
@@ -728,7 +1007,6 @@ fn doctor(opts: Options) -> io::Result<()> {
             human(eligible),
             human(ws.usage.logical.saturating_sub(eligible))
         );
-        workspaces.push(ws);
     }
     let limit = |n: Option<u64>| n.map(human).unwrap_or_else(|| "off".into());
     println!(
@@ -739,6 +1017,7 @@ fn doctor(opts: Options) -> io::Result<()> {
     let selected = plan(&workspaces, &opts);
     let mut remaining: Vec<_> = workspaces.iter().map(|w| w.usage.logical).collect();
     let mut changed = 0u64;
+    let mut blocks = 0u64;
     let mode = if opts.apply { "apply" } else { "dry-run" };
     for (i, j) in selected {
         let ws = &workspaces[i];
@@ -752,16 +1031,21 @@ fn doctor(opts: Options) -> io::Result<()> {
         println!("{mode}: {} {}", human(s.bytes), s.path.display());
         remaining[i] = remaining[i].saturating_sub(s.bytes);
         changed = changed.saturating_add(s.bytes);
+        blocks = blocks.saturating_add(s.exclusive_blocks);
     }
     let total = remaining.iter().copied().fold(0u64, u64::saturating_add);
     println!(
-        "{mode}: {} logical selected, {} remaining",
+        "{mode}: {} logical selected, {} allocated without other links (estimate), {} logical remaining",
         human(changed),
+        human(blocks.saturating_mul(512)),
         human(total)
     );
     if opts.global.is_some_and(|n| total > n)
         || opts.each.is_some_and(|n| remaining.iter().any(|&v| v > n))
     {
+        if opts.apply {
+            return Err(invalid("budget unmet: protected data remains"));
+        }
         println!("budget unmet: protected data remains");
     }
     Ok(())
@@ -797,6 +1081,117 @@ mod tests {
     }
 
     #[test]
+    fn linked_metadata_survives_cleanup_without_inflating_the_estimate() {
+        let (_temp, root, path) = fixture();
+        let data = path.join("dep-graph.bin");
+        let metadata = path.join("metadata.rmeta");
+        let output = root.join("libdemo.rmeta");
+        fs::write(&metadata, [1; 8192]).unwrap();
+        fs::hard_link(&metadata, &output).unwrap();
+        publish(&root, &path);
+        let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
+        let plan = session(&path, None, &locks).unwrap();
+        assert_eq!(plan.bytes, 8192 + 128);
+        assert_eq!(plan.exclusive_blocks, data.metadata().unwrap().blocks());
+        session(&path, Some(&plan), &locks).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(output).unwrap(), [1; 8192]);
+    }
+
+    #[test]
+    fn output_replacement_changes_the_estimate_and_invalidates_the_old_plan() {
+        let (_temp, root, path) = fixture();
+        let metadata = path.join("metadata.rmeta");
+        let output = root.join("libdemo.rmeta");
+        fs::write(&metadata, [1; 8192]).unwrap();
+        fs::hard_link(&metadata, &output).unwrap();
+        publish(&root, &path);
+        let locks = cargo_locks(&root, &root.join("target/debug")).unwrap();
+        let plan = session(&path, None, &locks).unwrap();
+        fs::remove_file(&output).unwrap();
+        fs::write(&output, "replacement").unwrap();
+        assert!(session(&path, Some(&plan), &locks).is_err());
+        let next = session(&path, None, &locks).unwrap();
+        assert_eq!(
+            next.exclusive_blocks,
+            plan.exclusive_blocks + metadata.metadata().unwrap().blocks()
+        );
+        session(&path, Some(&next), &locks).unwrap();
+        assert_eq!(fs::read_to_string(output).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn metadata_timestamp_rewind_is_allowed_but_content_changes_are_not() {
+        let (_temp, root, path) = fixture();
+        let metadata = path.join("metadata.rmeta");
+        fs::write(&metadata, b"before").unwrap();
+        publish(&root, &path);
+        File::open(&metadata)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(scan(&root, &mut Seen::default()).unwrap().sessions.len(), 1);
+        fs::write(&metadata, b"edited").unwrap();
+        File::open(&metadata)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        assert!(
+            scan(&root, &mut Seen::default())
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn other_hard_links_and_extra_metadata_links_remain_protected() {
+        for name in ["metadata.rmeta", "object.o"] {
+            let (_temp, root, path) = fixture();
+            let file = path.join(name);
+            fs::write(&file, [1; 1024]).unwrap();
+            fs::hard_link(&file, root.join("alias")).unwrap();
+            if name == "metadata.rmeta" {
+                fs::hard_link(&file, root.join("extra")).unwrap();
+            }
+            publish(&root, &path);
+            assert!(
+                scan(&root, &mut Seen::default())
+                    .unwrap()
+                    .sessions
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn session_reports_must_match_the_invocation_and_stay_under_the_profile() {
+        for bad in [
+            "wrong 1 2 demo-123 s-abc-123",
+            "token 1 2 ../demo s-abc-123",
+            "token 1 2 demo-123 ../s-abc-123",
+            "token 1 2 demo-123 s-abc-123 extra",
+            "token 1 2 demo-123 s-abc-123-working",
+            "token bad 2 demo-123 s-abc-123",
+        ] {
+            assert!(WorkingSession::parse(bad, "token").is_none());
+        }
+        let good = WorkingSession::parse("token 1 2 demo-123 s-abc-123", "token").unwrap();
+        assert_eq!(good.key, (1, 2));
+    }
+
+    #[test]
+    fn missing_entries_are_skipped_and_other_errors_name_the_path() {
+        let (_temp, root, path) = fixture();
+        let mut usage = Usage::default();
+        measure(&path.join("vanished"), 4, &mut Seen::default(), &mut usage).unwrap();
+        assert_eq!(usage.skipped, 1);
+        let bad = root.join("Cargo.toml").join("bad");
+        let err = measure(&bad, 4, &mut Seen::default(), &mut usage).unwrap_err();
+        assert!(err.to_string().contains(bad.to_str().unwrap()));
+    }
+
+    #[test]
     fn budgets_require_explicit_valid_options() {
         let options = |args: &str| {
             parse(
@@ -826,6 +1221,11 @@ mod tests {
             (Some(1_000_000), Some(2_000_000_000), false)
         );
         assert!(options("doctor --max-size 0 --apply").unwrap().apply);
+        let limits = options("doctor --max-size=5G --workspace-max-size=2M").unwrap();
+        assert_eq!(
+            (limits.global, limits.each),
+            (Some(5_000_000_000), Some(2_000_000))
+        );
     }
 
     #[test]
@@ -842,6 +1242,8 @@ mod tests {
                     path: n.to_string().into(),
                     used: UNIX_EPOCH + Duration::from_secs(n),
                     bytes: 10,
+                    exclusive_blocks: 1,
+                    metadata_links: None,
                     files: BTreeMap::new(),
                     digest: [0; 32],
                 })
@@ -862,13 +1264,31 @@ mod tests {
     }
 
     #[test]
+    fn metadata_already_counted_in_the_store_cannot_pay_for_a_budget() {
+        let (_temp, root, path) = fixture();
+        let shared = root.join("shared");
+        fs::create_dir(&shared).unwrap();
+        let metadata = path.join("metadata.rmeta");
+        fs::write(&metadata, [1; 8192]).unwrap();
+        fs::hard_link(metadata, shared.join("blob")).unwrap();
+        publish(&root, &path);
+        let mut seen = Seen::default();
+        let mut usage = Usage::default();
+        measure(&shared, 3, &mut seen, &mut usage).unwrap();
+        let ws = scan_all(BTreeSet::from([root]), &mut seen).unwrap();
+        assert_eq!(usage.logical, 8192);
+        assert_eq!(ws[0].usage.logical, 128);
+        assert!(ws[0].sessions.is_empty());
+    }
+
+    #[test]
     fn hard_links_count_once_and_symlinks_are_never_followed() {
         let (_temp, root, path) = fixture();
         let shared = root.join("shared");
         fs::create_dir(&shared).unwrap();
         fs::hard_link(path.join("dep-graph.bin"), shared.join("blob")).unwrap();
         symlink(&shared, path.join("link")).unwrap();
-        let mut seen = HashSet::new();
+        let mut seen = Seen::default();
         let mut usage = Usage::default();
         measure(&shared, 3, &mut seen, &mut usage).unwrap();
         assert_eq!(usage.logical, 128);
@@ -907,14 +1327,14 @@ mod tests {
         let outside = root.join("outside");
         fs::rename(&target, &outside).unwrap();
         symlink(&outside, &target).unwrap();
-        assert!(scan(&root, &mut HashSet::new()).is_err());
+        assert!(scan(&root, &mut Seen::default()).is_err());
         assert!(directory(&path).is_err());
     }
 
     #[test]
     fn unverified_or_active_sessions_are_protected() {
         let (_temp, root, path) = fixture();
-        let scan_here = || scan(&root, &mut HashSet::new()).unwrap().sessions;
+        let scan_here = || scan(&root, &mut Seen::default()).unwrap().sessions;
         assert!(scan_here().is_empty());
         publish(&root, &path);
         let initial = scan_here();
@@ -972,7 +1392,7 @@ mod tests {
         let (_temp, root, path) = fixture();
         publish(&root.join("other"), &path);
         assert!(
-            scan(&root, &mut HashSet::new())
+            scan(&root, &mut Seen::default())
                 .unwrap()
                 .sessions
                 .is_empty()
@@ -983,12 +1403,12 @@ mod tests {
         fs::create_dir(&copy).unwrap();
         fs::write(copy.with_file_name("s-xyz-456.lock"), []).unwrap();
         fs::copy(path.join("dep-graph.bin"), copy.join("dep-graph.bin")).unwrap();
-        assert!(receipt(&directory(&copy).unwrap(), &original.digest, true));
+        assert!(write_receipt(&directory(&copy).unwrap(), &original.digest));
         assert!(session(&copy, None, &[]).is_err());
         let extra = path.join("unexpected.txt");
         fs::write(&extra, "keep me").unwrap();
         assert!(
-            scan(&root, &mut HashSet::new())
+            scan(&root, &mut Seen::default())
                 .unwrap()
                 .sessions
                 .is_empty()
@@ -1057,6 +1477,8 @@ mod tests {
         let held = File::open(root.join("target/debug/.cargo-lock")).unwrap();
         held.lock().unwrap();
         assert!(reclaim(&root, &planned).is_err());
+        assert!(doctor(opts(true)).is_err());
+        assert!(path.exists());
         drop(held);
         fs::create_dir(root.join(".cargo")).unwrap();
         let config = root.join(".cargo/config.toml");
