@@ -945,13 +945,16 @@ pub(crate) fn check_body_stack_heights(
     false
 }
 
-/// Compute `(height_before, frame_base_before, unreachable_before)` for each
-/// instruction in a decoded `WInst` stream. Returns `None` if invalid.
+/// `(height_before, frame_base_before, unreachable_before)` of an instruction.
+type InstHeight = (usize, usize, bool);
+
+/// Compute the [`InstHeight`] of each instruction in a decoded `WInst` stream.
+/// Returns `None` if invalid.
 fn compute_inst_heights(
     instrs: &[WInst],
     func_arities: &[FuncArity],
     result_count: usize,
-) -> Option<Vec<(usize, usize, bool)>> {
+) -> Option<Vec<InstHeight>> {
     let mut frames: Vec<StackFrame> = vec![StackFrame {
         kind: StackFrameKind::Func,
         start_arity: 0,
@@ -1749,22 +1752,104 @@ fn adjust_escaping_branches(instrs: &mut [WInst], start: usize, end: usize, delt
     }
 }
 
-/// True if any branch inside `instrs[start..end]` targets the frame right
-/// outside `start` (depth == inner nesting depth).
-fn has_branch_to_enclosing(instrs: &[WInst], start: usize, end: usize) -> bool {
-    let mut inner = 0u32;
-    for inst in &instrs[start..end] {
+/// Half-open replacement `instrs[start..end] -> replacement` applied in a
+/// single O(N) rebuild by [`apply_edits`].
+///
+/// - `start == end` inserts `replacement` immediately before `instrs[start]`
+///   (or at the end when `start == instrs.len()`).
+/// - `replacement.is_empty()` deletes `instrs[start..end]`.
+struct Edit {
+    start: usize,
+    end: usize,
+    replacement: SmallVec<[WInst; 2]>,
+}
+
+/// Apply a set of non-overlapping range edits to `instrs` in a single O(N) pass.
+///
+/// Sorting by `(start, end)` orders edits ending at `k` (`[a, k)`) before pure
+/// insertions at `k` (`[k, k)`), and pure insertions at `k` before edits
+/// starting at `k` (`[k, b)` with `b > k`).
+fn apply_edits(instrs: &mut Vec<WInst>, edits: &mut [Edit]) {
+    if edits.is_empty() {
+        return;
+    }
+    edits.sort_by_key(|e| (e.start, e.end));
+    let n = instrs.len();
+    let mut removed = 0usize;
+    let mut added = 0usize;
+    for edit in edits.iter() {
+        removed += edit.end - edit.start;
+        added += edit.replacement.len();
+    }
+    let mut out = Vec::with_capacity(n.saturating_sub(removed) + added);
+    let mut cursor = 0usize;
+    for edit in edits.iter_mut() {
+        debug_assert!(edit.start <= edit.end && edit.end <= n);
+        debug_assert!(edit.start >= cursor, "overlapping edits in apply_edits");
+        for slot in &mut instrs[cursor..edit.start] {
+            out.push(std::mem::replace(slot, WInst::Nop));
+        }
+        out.extend(edit.replacement.drain(..));
+        cursor = edit.end;
+    }
+    for slot in &mut instrs[cursor..n] {
+        out.push(std::mem::replace(slot, WInst::Nop));
+    }
+    *instrs = out;
+}
+
+/// Remove every instruction with `removed[i] == true` (and optionally any
+/// `WInst::Nop`) in a single O(N) pass, remapping every surviving branch depth
+/// to account for removed enclosing `block`/`loop`/`if` frames.
+fn rebuild_removing_marked(instrs: &mut Vec<WInst>, removed: &[bool], drop_nops: bool) {
+    let n = instrs.len();
+    debug_assert_eq!(removed.len(), n);
+    let mut stack_kept_prefix: Vec<u32> = Vec::with_capacity(32);
+    stack_kept_prefix.push(0);
+    let mut out = Vec::with_capacity(n);
+
+    let remap_depth = |kept: &[u32], d: u32| -> u32 {
+        let depth = kept.len() - 1;
+        let du = d as usize;
+        if du < depth {
+            let target_k = depth - 1 - du;
+            kept[depth] - kept[target_k + 1]
+        } else {
+            (du - depth) as u32 + kept[depth]
+        }
+    };
+
+    for (i, slot) in instrs.iter_mut().enumerate() {
+        let inst = std::mem::replace(slot, WInst::Nop);
+        let is_removed = removed[i];
         match inst {
-            WInst::Block(_) | WInst::Loop(_) | WInst::If(_) => inner += 1,
-            WInst::End => inner -= 1,
-            WInst::Br(d) | WInst::BrIf(d) if *d == inner => return true,
-            WInst::BrTable(targets, def) if *def == inner || targets.contains(&inner) => {
-                return true;
+            WInst::Block(_) | WInst::Loop(_) | WInst::If(_) => {
+                let prev = *stack_kept_prefix.last().unwrap();
+                stack_kept_prefix.push(prev + u32::from(!is_removed));
+                if !is_removed {
+                    out.push(inst);
+                }
             }
-            _ => {}
+            WInst::End => {
+                stack_kept_prefix.pop();
+                if !is_removed {
+                    out.push(inst);
+                }
+            }
+            _ if is_removed || (drop_nops && matches!(inst, WInst::Nop)) => {}
+            WInst::Br(d) => out.push(WInst::Br(remap_depth(&stack_kept_prefix, d))),
+            WInst::BrIf(d) => out.push(WInst::BrIf(remap_depth(&stack_kept_prefix, d))),
+            WInst::BrTable(mut targets, def) => {
+                for d in &mut targets {
+                    *d = remap_depth(&stack_kept_prefix, *d);
+                }
+                let new_def = remap_depth(&stack_kept_prefix, def);
+                out.push(WInst::BrTable(targets, new_def));
+            }
+            other => out.push(other),
         }
     }
-    false
+    *instrs = out;
 }
 
 /// Check if straight-line slice `slice` is stack-self-contained with net delta
@@ -2459,7 +2544,12 @@ fn pass_stackify(instrs: &mut Vec<WInst>, func_arities: &[FuncArity]) -> bool {
         }
     };
     let n = instrs.len();
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut last_edit_end = 0usize;
     for i in 1..n {
+        if i <= last_edit_end {
+            continue;
+        }
         let WInst::LocalSet(x) = instrs[i] else { continue };
         // Find the shortest pure non-trapping gap `instrs[i+1..i+1+gap_len]`
         // (gap_len in 1..=4) immediately followed by `local.get x`.
@@ -2494,13 +2584,14 @@ fn pass_stackify(instrs: &mut Vec<WInst>, func_arities: &[FuncArity]) -> bool {
             }
         }
 
-        // Walk backwards from `i - 1` to find a self-contained 0 -> +1 expression `E`.
+        // Walk backwards from `i - 1` to find a self-contained 0 -> +1 expression `E`
+        // that does not overlap any earlier batched rewrite (`cur >= last_edit_end`).
         let mut cur = i;
         let mut need: isize = 1;
         let mut ok = true;
         let mut steps = 0usize;
         while need > 0 {
-            if cur == 0 || steps > 64 {
+            if cur <= last_edit_end || steps > 64 {
                 ok = false;
                 break;
             }
@@ -2509,7 +2600,7 @@ fn pass_stackify(instrs: &mut Vec<WInst>, func_arities: &[FuncArity]) -> bool {
             match &instrs[cur] {
                 WInst::End => {
                     let open = ctl.open_of[cur];
-                    if open == usize::MAX {
+                    if open == usize::MAX || open < last_edit_end {
                         ok = false;
                         break;
                     }
@@ -2555,19 +2646,30 @@ fn pass_stackify(instrs: &mut Vec<WInst>, func_arities: &[FuncArity]) -> bool {
             continue;
         }
         let start = cur;
-        let only_get = gets.get(&x).copied().unwrap_or(0) == 1;
-        let pushes: SmallVec<[WInst; 4]> = instrs[i + 1..i + 1 + gap_len].iter().cloned().collect();
-        let expr: Vec<WInst> = instrs[start..i].to_vec();
-        let mut rep = Vec::with_capacity(pushes.len() + expr.len() + 1);
-        rep.extend(pushes);
-        rep.extend(expr);
+        let end = i + gap_len + 2;
+        let only_get = match gets.get_mut(&x) {
+            Some(g) => {
+                let is_only = *g == 1;
+                *g = g.saturating_sub(1);
+                is_only
+            }
+            None => true,
+        };
+        let mut rep: SmallVec<[WInst; 2]> =
+            SmallVec::with_capacity(gap_len + (i - start) + usize::from(!only_get));
+        rep.extend(instrs[i + 1..i + 1 + gap_len].iter().cloned());
+        rep.extend(instrs[start..i].iter().cloned());
         if !only_get {
             rep.push(WInst::LocalTee(x));
         }
-        instrs.splice(start..=i + gap_len + 1, rep);
-        return true;
+        edits.push(Edit { start, end, replacement: rep });
+        last_edit_end = end;
     }
-    false
+    if edits.is_empty() {
+        return false;
+    }
+    apply_edits(instrs, &mut edits);
+    true
 }
 
 /// Pass 3: Control-flow cleanups:
@@ -2579,9 +2681,11 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
     let Some(ctl) = build_ctl_map(instrs) else { return false };
     let n = instrs.len();
 
-    // 3a. Unused void `block ... end` elimination.
+    // Mark every control frame targeted by at least one branch (`used[open]`).
+    // Because 3a, 3a2, 3a3, and 3b each return immediately upon modifying
+    // `instrs`, `used` remains exact for 3a3 and 3c whenever they are reached.
+    let mut used = vec![false; n];
     {
-        let mut used = vec![false; n];
         let mut stack: Vec<usize> = Vec::new();
         for (i, inst) in instrs.iter().enumerate() {
             match inst {
@@ -2604,28 +2708,34 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                 _ => {}
             }
         }
-        // Remove unused `block`s inside-out in a single pass.
+    }
+
+    // 3a. Unused void `block ... end` elimination (O(N) even for deeply nested blocks).
+    {
+        let mut removed = vec![false; n];
         let mut any_removed = false;
         for i in (0..n).rev() {
             if let WInst::Block(bt) = instrs[i]
                 && !used[i]
             {
                 let end_i = ctl.end_of[i];
+                let prev_removed = end_i > i + 1 && removed[end_i - 1];
                 let safe_typed = bt == BlockTy::Void
                     || end_i == i + 1
-                    || (!matches!(instrs[end_i - 1], WInst::Nop) && !is_unconditional_exit(&instrs[end_i - 1]))
+                    || (!prev_removed
+                        && !matches!(instrs[end_i - 1], WInst::Nop)
+                        && !is_unconditional_exit(&instrs[end_i - 1]))
                     || end_i + 1 == n
                     || matches!(instrs[end_i + 1], WInst::End | WInst::Else);
                 if safe_typed {
-                    adjust_escaping_branches(instrs, i + 1, end_i, -1);
-                    instrs[end_i] = WInst::Nop;
-                    instrs[i] = WInst::Nop;
+                    removed[i] = true;
+                    removed[end_i] = true;
                     any_removed = true;
                 }
             }
         }
         if any_removed {
-            instrs.retain(|w| !matches!(w, WInst::Nop));
+            rebuild_removing_marked(instrs, &removed, true);
             return true;
         }
     }
@@ -2672,38 +2782,55 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         }
     }
 
-    // 3a3. Constant-condition `if` folding: `i32.const k; if ... [else ...] end`.
+    // 3a3. Batched constant-condition `if` folding: `i32.const k; if ... [else ...] end`.
     {
-        for i in (1..n).rev() {
+        let mut removed = vec![false; n];
+        let mut any_folded = false;
+        let mut i = 1;
+        while i < n {
+            if removed[i] {
+                i += 1;
+                continue;
+            }
             if let (WInst::I32Const(c), WInst::If(bt)) = (&instrs[i - 1], &instrs[i]) {
                 let end_i = ctl.end_of[i];
                 let else_i = ctl.else_of[i];
                 if else_i == usize::MAX {
                     if *c == 0 && *bt == BlockTy::Void {
-                        instrs.drain(i - 1..=end_i);
-                        return true;
-                    } else if *c != 0 && !has_branch_to_enclosing(instrs, i + 1, end_i) {
-                        adjust_escaping_branches(instrs, i + 1, end_i, -1);
-                        instrs.remove(end_i);
-                        instrs.drain(i - 1..=i);
-                        return true;
+                        removed[i - 1..=end_i].fill(true);
+                        any_folded = true;
+                        i = end_i + 1;
+                        continue;
+                    } else if *c != 0 && !used[i] {
+                        removed[i - 1] = true;
+                        removed[i] = true;
+                        removed[end_i] = true;
+                        any_folded = true;
+                        i += 1;
+                        continue;
                     }
-                } else if !has_branch_to_enclosing(instrs, i + 1, else_i)
-                    && !has_branch_to_enclosing(instrs, else_i + 1, end_i)
-                {
+                } else if !used[i] {
                     if *c != 0 {
-                        adjust_escaping_branches(instrs, i + 1, else_i, -1);
-                        instrs.drain(else_i..=end_i);
-                        instrs.drain(i - 1..=i);
-                        return true;
+                        removed[i - 1] = true;
+                        removed[i] = true;
+                        removed[else_i..=end_i].fill(true);
+                        any_folded = true;
+                        i += 1;
+                        continue;
                     } else {
-                        adjust_escaping_branches(instrs, else_i + 1, end_i, -1);
-                        instrs.remove(end_i);
-                        instrs.drain(i - 1..=else_i);
-                        return true;
+                        removed[i - 1..=else_i].fill(true);
+                        removed[end_i] = true;
+                        any_folded = true;
+                        i = else_i + 1;
+                        continue;
                     }
                 }
             }
+            i += 1;
+        }
+        if any_folded {
+            rebuild_removing_marked(instrs, &removed, false);
+            return true;
         }
     }
 
@@ -2799,44 +2926,63 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         }
     }
 
-    // 3c. `if` simplifications & tail-merging (walk inside-out so nested `if`s collapse completely).
-    // Only snapshot the open control stack at `If(Void)` instructions (not every instruction),
-    // and compute stack heights lazily only when a tail-merging candidate actually matches.
-    let mut if_entries: Vec<(usize, SmallVec<[usize; 16]>)> = Vec::new();
-    {
-        let mut st: SmallVec<[usize; 16]> = SmallVec::new();
-        for (i, inst) in instrs.iter().enumerate() {
-            if matches!(*inst, WInst::If(BlockTy::Void)) {
-                if_entries.push((i, st.clone()));
-            }
-            match inst {
-                WInst::Block(_) | WInst::Loop(_) | WInst::If(_) => st.push(i),
-                WInst::End => {
-                    st.pop();
-                }
-                _ => {}
-            }
-        }
-    }
-    if if_entries.is_empty() {
-        return false;
-    }
-    let mut heights_cache: Option<Option<Vec<(usize, usize, bool)>>> = None;
+    // 3c. Batched `if` simplifications & tail-merging.
+    // Walk backwards so nested `if`s are visited inside-out while maintaining the
+    // live enclosing control stack `st` in O(1) space per open frame. Because `i`
+    // strictly decreases and every accepted rewrite starts strictly after all
+    // future candidates' `i`, a candidate `[c, d]` conflicts with a previously
+    // accepted rewrite iff `d >= min_claimed_start`.
+    let mut st: Vec<usize> = Vec::with_capacity(32);
+    let mut heights_cache: Option<Option<Vec<InstHeight>>> = None;
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut adjust_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut min_claimed_start = usize::MAX;
 
-    for &(i, ref st) in if_entries.iter().rev() {
+    for i in (0..n).rev() {
+        match instrs[i] {
+            WInst::End => {
+                st.push(ctl.open_of[i]);
+                continue;
+            }
+            WInst::Block(_) | WInst::Loop(_) => {
+                st.pop();
+                continue;
+            }
+            WInst::If(bt) => {
+                st.pop();
+                if bt != BlockTy::Void {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+
         let end_i = ctl.end_of[i];
         let else_i = ctl.else_of[i];
+        if end_i >= min_claimed_start {
+            continue;
+        }
 
         // Empty `if; end` -> `drop`.
         if else_i == usize::MAX && end_i == i + 1 {
-            instrs.splice(i..=end_i, [WInst::Drop]);
-            return true;
+            edits.push(Edit {
+                start: i,
+                end: end_i + 1,
+                replacement: SmallVec::from_elem(WInst::Drop, 1),
+            });
+            min_claimed_start = i;
+            continue;
         }
 
         // Empty `else` (`if; <A>; else; end`) -> `if; <A>; end`.
         if else_i != usize::MAX && else_i + 1 == end_i {
-            instrs.remove(else_i);
-            return true;
+            edits.push(Edit {
+                start: else_i,
+                end: else_i + 1,
+                replacement: SmallVec::new(),
+            });
+            min_claimed_start = i;
+            continue;
         }
 
         // `if; br d; end` -> `br_if (d - 1)` (only when target is NOT an `if`).
@@ -2847,8 +2993,13 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         {
             let target_d = (d - 1) as usize;
             if target_d < st.len() && !matches!(instrs[st[st.len() - 1 - target_d]], WInst::If(_)) {
-                instrs.splice(i..=end_i, [WInst::BrIf(d - 1)]);
-                return true;
+                edits.push(Edit {
+                    start: i,
+                    end: end_i + 1,
+                    replacement: SmallVec::from_elem(WInst::BrIf(d - 1), 1),
+                });
+                min_claimed_start = i;
+                continue;
             }
         }
 
@@ -2859,8 +3010,13 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
             && matches!(instrs[i + 1], WInst::Return)
         {
             let func_depth = st.len() as u32;
-            instrs.splice(i..=end_i, [WInst::BrIf(func_depth)]);
-            return true;
+            edits.push(Edit {
+                start: i,
+                end: end_i + 1,
+                replacement: SmallVec::from_elem(WInst::BrIf(func_depth), 1),
+            });
+            min_claimed_start = i;
+            continue;
         }
 
         // No-`else` `if` tail-merging:
@@ -2892,7 +3048,7 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                 while k < n && !is_control(&instrs[k]) {
                     k += 1;
                 }
-                if k < n && instrs[k] == want_out {
+                if k < n && k < min_claimed_start && instrs[k] == want_out {
                     let tail_after = &instrs[end_i + 1..k];
                     let len_t = tail_after.len();
                     let body_len = (end_i - 1) - (i + 1);
@@ -2908,8 +3064,13 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                             })
                     {
                         // Remove `<T>; <exit_in>` from the end of the `if` body.
-                        instrs.drain(end_i - 1 - len_t..end_i);
-                        return true;
+                        edits.push(Edit {
+                            start: end_i - 1 - len_t,
+                            end: end_i,
+                            replacement: SmallVec::new(),
+                        });
+                        min_claimed_start = i;
+                        continue;
                     }
                 }
             }
@@ -2923,8 +3084,8 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         if else_i != usize::MAX
             && else_i > i + 1
             && end_i > else_i + 1
-            && !has_branch_to_enclosing(instrs, i + 1, else_i)
-            && !has_branch_to_enclosing(instrs, else_i + 1, end_i)
+            && !used[i]
+            && end_i + 1 < min_claimed_start
         {
             let exit_a = &instrs[else_i - 1];
             let exit_b = &instrs[end_i - 1];
@@ -2958,34 +3119,63 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                         max_match += 1;
                     }
                     // Pick the longest suffix length `len_t <= max_match` that is stack-balanced
-                    // and leaves both `if`/`else` arms stack-balanced at their frame base.
+                    // and leaves both `if`/`else` arms stack-balanced at their frame base in O(max_match).
                     let mut best_t = None;
-                    for len_t in (0..=max_match).rev() {
-                        let tail = &instrs[end_i - 1 - len_t..end_i - 1];
-                        if is_stack_balanced(tail, func_arities, arity)
-                            && heights_cache
-                                .get_or_insert_with(|| compute_inst_heights(instrs, func_arities, func_results))
-                                .as_ref()
-                                .is_some_and(|hs| {
-                                    let (ha, ba, ua) = hs[else_i - 1 - len_t];
-                                    let (hb, bb, ub) = hs[end_i - 1 - len_t];
-                                    (ua || ha == ba) && (ub || hb == bb)
-                                })
+                    let mut delta: isize = 0;
+                    let mut min_margin: isize = 0;
+                    let check_arm_heights = |len_t: usize,
+                                             cache: &mut Option<Option<Vec<InstHeight>>>|
+                     -> bool {
+                        cache
+                            .get_or_insert_with(|| compute_inst_heights(instrs, func_arities, func_results))
+                            .as_ref()
+                            .is_some_and(|hs| {
+                                let (ha, ba, ua) = hs[else_i - 1 - len_t];
+                                let (hb, bb, ub) = hs[end_i - 1 - len_t];
+                                (ua || ha == ba) && (ub || hb == bb)
+                            })
+                    };
+                    if arity == 0 && check_arm_heights(0, &mut heights_cache) {
+                        best_t = Some(0);
+                    }
+                    for len_t in 1..=max_match {
+                        let Some((pops, pushes)) =
+                            straight_line_effect(&instrs[end_i - 1 - len_t], func_arities)
+                        else {
+                            break;
+                        };
+                        let step = pushes as isize - pops as isize;
+                        min_margin = (-(pops as isize)).min(step + min_margin);
+                        delta += step;
+                        if delta == arity as isize
+                            && min_margin >= 0
+                            && check_arm_heights(len_t, &mut heights_cache)
                         {
                             best_t = Some(len_t);
-                            break;
                         }
                     }
                     if let Some(len_t) = best_t {
-                        let tail: Vec<WInst> = instrs[end_i - 1 - len_t..end_i - 1].to_vec();
-                        // Remove `<T>; <exit>` from `else` arm, insert after `end`, then remove from `then` arm.
-                        instrs.splice(end_i - 1 - len_t..end_i, []);
-                        let new_end = end_i - (len_t + 1);
-                        let mut hoisted = tail;
+                        let mut hoisted: SmallVec<[WInst; 2]> = SmallVec::with_capacity(len_t + 1);
+                        hoisted.extend(instrs[end_i - 1 - len_t..end_i - 1].iter().cloned());
                         hoisted.push(out_exit);
-                        instrs.splice(new_end + 1..new_end + 1, hoisted);
-                        instrs.drain(else_i - 1 - len_t..else_i);
-                        return true;
+                        // Remove `<T>; <exit>` from both arms and insert `<T>; <out_exit>` after `end`.
+                        edits.push(Edit {
+                            start: else_i - 1 - len_t,
+                            end: else_i,
+                            replacement: SmallVec::new(),
+                        });
+                        edits.push(Edit {
+                            start: end_i - 1 - len_t,
+                            end: end_i,
+                            replacement: SmallVec::new(),
+                        });
+                        edits.push(Edit {
+                            start: end_i + 1,
+                            end: end_i + 1,
+                            replacement: hoisted,
+                        });
+                        min_claimed_start = i;
+                        continue;
                     }
                 }
             }
@@ -2996,7 +3186,8 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
         if else_i == usize::MAX
             && end_i > i + 1
             && is_unconditional_exit(&instrs[end_i - 1])
-            && !has_branch_to_enclosing(instrs, i + 1, end_i)
+            && !used[i]
+            && end_i + 1 < min_claimed_start
         {
             // Target 1: `br d` right after `end_i` targeting a void non-`if` block/loop.
             if end_i + 1 < n
@@ -3017,16 +3208,29 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                     false
                 };
                 if inv.as_ref().is_some_and(|v| v.len() <= 1) || body_ends_fallthrough {
-                    adjust_escaping_branches(instrs, i + 1, end_i, -1);
-                    // Remove `end_i` and `br d`.
-                    instrs.drain(end_i..=end_i + 1);
+                    adjust_ranges.push((i + 1, end_i));
+                    edits.push(Edit {
+                        start: end_i,
+                        end: end_i + 2,
+                        replacement: SmallVec::new(),
+                    });
                     if let Some(mut rep) = inv {
                         rep.push(WInst::BrIf(d));
-                        instrs.splice(i - 1..=i, rep);
+                        edits.push(Edit {
+                            start: i - 1,
+                            end: i + 1,
+                            replacement: rep,
+                        });
+                        min_claimed_start = i - 1;
                     } else {
-                        instrs.splice(i..=i, [WInst::Plain(op::I32_EQZ), WInst::BrIf(d)]);
+                        edits.push(Edit {
+                            start: i,
+                            end: i + 1,
+                            replacement: SmallVec::from_buf([WInst::Plain(op::I32_EQZ), WInst::BrIf(d)]),
+                        });
+                        min_claimed_start = i;
                     }
-                    return true;
+                    continue;
                 }
             }
             // Target 2: `end_i + 1` is the `end` of an enclosing void `block` (NOT `if`).
@@ -3037,17 +3241,37 @@ fn pass_control_flow(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], func_r
                 && let Some(mut rep) = i.checked_sub(1).and_then(|p| inverse_cmp_inst(&instrs[p]))
                 && rep.len() <= 1
             {
-                adjust_escaping_branches(instrs, i + 1, end_i, -1);
-                instrs.remove(end_i);
+                adjust_ranges.push((i + 1, end_i));
+                edits.push(Edit {
+                    start: end_i,
+                    end: end_i + 1,
+                    replacement: SmallVec::new(),
+                });
                 rep.push(WInst::BrIf(0));
-                instrs.splice(i - 1..=i, rep);
-                return true;
+                edits.push(Edit {
+                    start: i - 1,
+                    end: i + 1,
+                    replacement: rep,
+                });
+                min_claimed_start = i - 1;
+                continue;
             }
         }
     }
 
-    false
+    if edits.is_empty() {
+        return false;
+    }
+    for (start, end) in adjust_ranges {
+        adjust_escaping_branches(instrs, start, end, -1);
+    }
+    apply_edits(instrs, &mut edits);
+    true
 }
+
+/// `(start, end, orig_depths)`: escaping branches in `start..end` gain one
+/// level, except the `br` sites in `orig_depths`, restored to `(pos, depth)`.
+type BranchAdjust = (usize, usize, Vec<(usize, u32)>);
 
 /// Pass 4: Block-level stack-closed suffix factoring (tail merging).
 ///
@@ -3096,13 +3320,18 @@ fn pass_factor_block_suffixes(instrs: &mut Vec<WInst>, func_arities: &[FuncArity
         }
     }
 
-    // Check void blocks from innermost to outermost.
+    // Check void blocks from innermost to outermost, batching all non-overlapping
+    // factorable blocks into a single O(N) rebuild.
     let mut block_opens: Vec<usize> = brs_to.keys().copied().collect();
     block_opens.sort_unstable_by(|a, b| b.cmp(a));
 
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut branch_adjusts: Vec<BranchAdjust> = Vec::new();
+    let mut min_claimed_start = usize::MAX;
+
     for b_open in block_opens {
         let b_end = ctl.end_of[b_open];
-        if b_end <= b_open + 2 {
+        if b_end <= b_open + 2 || b_end >= min_claimed_start {
             continue;
         }
         let end_is_exit = is_unconditional_exit(&instrs[b_end - 1]);
@@ -3138,22 +3367,23 @@ fn pass_factor_block_suffixes(instrs: &mut Vec<WInst>, func_arities: &[FuncArity
         let mut counts: rustc_hash::FxHashMap<&[WInst], (usize, usize, bool)> = rustc_hash::FxHashMap::default();
         for &(s, pos, is_ft) in &site_ranges {
             let max_l = (pos - s).min(32);
-            let mut h_back: isize = 0;
+            let mut delta: isize = 0;
+            let mut min_margin: isize = 0;
             for l in 1..=max_l {
                 let Some((pops, pushes)) = straight_line_effect(&instrs[pos - l], func_arities) else {
                     break;
                 };
-                h_back = h_back - pushes as isize + pops as isize;
-                if l >= 2 && h_back == 0 {
+                let step = pushes as isize - pops as isize;
+                min_margin = (-(pops as isize)).min(step + min_margin);
+                delta += step;
+                if l >= 2 && delta == 0 && min_margin >= 0 {
                     let cand = &instrs[pos - l..pos];
-                    if is_stack_balanced(cand, func_arities, 0) {
-                        let e = counts.entry(cand).or_insert((0, 0, false));
-                        e.0 += 1;
-                        if e.1 == 0 {
-                            e.1 = cand.iter().map(encoded_inst_len).sum();
-                        }
-                        e.2 |= is_ft;
+                    let e = counts.entry(cand).or_insert((0, 0, false));
+                    e.0 += 1;
+                    if e.1 == 0 {
+                        e.1 = cand.iter().map(encoded_inst_len).sum();
                     }
+                    e.2 |= is_ft;
                 }
             }
         }
@@ -3191,9 +3421,8 @@ fn pass_factor_block_suffixes(instrs: &mut Vec<WInst>, func_arities: &[FuncArity
         }
         matched_sites.sort_unstable_by_key(|&(pos, _)| pos);
 
-        // 1. Shift ALL branches inside `b_open+1..b_end` targeting `B` or outside by +1
-        //    to account for the new inner `block S_block` inserted at `b_open + 1`.
-        //    Restore matched `br` sites back to their original depth so they target `S_block`.
+        // 1. Record branch-depth adjustment for `b_open+1..b_end` (+1 for the new
+        //    inner `block S_block`), restoring matched `br` sites so they target `S_block`.
         let mut orig_depths: Vec<(usize, u32)> = Vec::new();
         for &(pos, is_ft) in &matched_sites {
             if !is_ft {
@@ -3201,31 +3430,47 @@ fn pass_factor_block_suffixes(instrs: &mut Vec<WInst>, func_arities: &[FuncArity
                 orig_depths.push((pos, d));
             }
         }
-        adjust_escaping_branches(instrs, b_open + 1, b_end, 1);
-        for (pos, orig_d) in orig_depths {
-            instrs[pos] = WInst::Br(orig_d);
-        }
+        branch_adjusts.push((b_open + 1, b_end, orig_depths));
 
-        // 2. Insert `[br 1;] end; <suffix>` right before `b_end`.
-        let mut tail = Vec::with_capacity(2 + slen);
+        // 2. Queue O(N) edits: insert `block (void)` at `b_open + 1`, delete `<suffix>`
+        //    from each matched site, and insert `[br 1;] end; <suffix>` before `b_end`.
+        edits.push(Edit {
+            start: b_open + 1,
+            end: b_open + 1,
+            replacement: SmallVec::from_elem(WInst::Block(BlockTy::Void), 1),
+        });
+        for &(pos, _) in &matched_sites {
+            edits.push(Edit {
+                start: pos - slen,
+                end: pos,
+                replacement: SmallVec::new(),
+            });
+        }
+        let mut tail: SmallVec<[WInst; 2]> = SmallVec::with_capacity(2 + slen);
         if needs_br1 {
             tail.push(WInst::Br(1));
         }
         tail.push(WInst::End);
         tail.extend(suffix);
-        instrs.splice(b_end..b_end, tail);
-
-        // 3. Remove `<suffix>` from each matched site (back-to-front so indices stay valid).
-        for &(pos, _) in matched_sites.iter().rev() {
-            instrs.drain(pos - slen..pos);
-        }
-
-        // 4. Insert `block (void)` right after `b_open`.
-        instrs.insert(b_open + 1, WInst::Block(BlockTy::Void));
-        return true;
+        edits.push(Edit {
+            start: b_end,
+            end: b_end,
+            replacement: tail,
+        });
+        min_claimed_start = b_open;
     }
 
-    false
+    if edits.is_empty() {
+        return false;
+    }
+    for (start, end, orig_depths) in branch_adjusts {
+        adjust_escaping_branches(instrs, start, end, 1);
+        for (pos, orig_d) in orig_depths {
+            instrs[pos] = WInst::Br(orig_d);
+        }
+    }
+    apply_edits(instrs, &mut edits);
+    true
 }
 
 /// Pass 4b: Function-level cold panic-tail (`...; unreachable`) factoring.
@@ -3274,20 +3519,21 @@ fn pass_factor_panic_tails(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], 
     let mut counts: rustc_hash::FxHashMap<&[WInst], (usize, usize)> = rustc_hash::FxHashMap::default();
     for &(s, pos, _) in &sites {
         let max_l = (pos - s).min(24);
-        let mut h_back: isize = 0;
+        let mut delta: isize = 0;
+        let mut min_margin: isize = 0;
         for l in 1..=max_l {
             let Some((pops, pushes)) = straight_line_effect(&instrs[pos - l], func_arities) else {
                 break;
             };
-            h_back = h_back - pushes as isize + pops as isize;
-            if l >= 2 && h_back == 0 {
+            let step = pushes as isize - pops as isize;
+            min_margin = (-(pops as isize)).min(step + min_margin);
+            delta += step;
+            if l >= 2 && delta == 0 && min_margin >= 0 {
                 let cand = &instrs[pos - l..pos];
-                if is_stack_balanced(cand, func_arities, 0) {
-                    let e = counts.entry(cand).or_insert((0, 0));
-                    e.0 += 1;
-                    if e.1 == 0 {
-                        e.1 = cand.iter().map(encoded_inst_len).sum::<usize>() + 1; // +1 for `unreachable`
-                    }
+                let e = counts.entry(cand).or_insert((0, 0));
+                e.0 += 1;
+                if e.1 == 0 {
+                    e.1 = cand.iter().map(encoded_inst_len).sum::<usize>() + 1; // +1 for `unreachable`
                 }
             }
         }
@@ -3321,20 +3567,34 @@ fn pass_factor_panic_tails(instrs: &mut Vec<WInst>, func_arities: &[FuncArity], 
     // Shift any existing branches that target the function label by +1.
     adjust_escaping_branches(instrs, 0, n, 1);
 
-    // Replace each matched `<suffix>; unreachable` (back-to-front) with `br d`
-    // targeting the new outer void block.
-    for &(pos, d) in matched.iter().rev() {
-        instrs.splice(pos - slen..=pos, [WInst::Br(d)]);
+    // Rebuild once in O(N): wrap in `block (void)`, replace every matched
+    // `<suffix>; unreachable` with `br d`, and append `[return] end; <suffix>; unreachable`.
+    let mut edits: Vec<Edit> = Vec::with_capacity(matched.len() + 2);
+    edits.push(Edit {
+        start: 0,
+        end: 0,
+        replacement: SmallVec::from_elem(WInst::Block(BlockTy::Void), 1),
+    });
+    for &(pos, d) in &matched {
+        edits.push(Edit {
+            start: pos - slen,
+            end: pos + 1,
+            replacement: SmallVec::from_elem(WInst::Br(d), 1),
+        });
     }
-
-    // Wrap the body in `block (void) ... [return] end; <suffix>; unreachable`.
-    instrs.insert(0, WInst::Block(BlockTy::Void));
+    let mut tail: SmallVec<[WInst; 2]> = SmallVec::with_capacity(slen + 3);
     if needs_ret {
-        instrs.push(WInst::Return);
+        tail.push(WInst::Return);
     }
-    instrs.push(WInst::End);
-    instrs.extend(suffix);
-    instrs.push(WInst::Unreachable);
+    tail.push(WInst::End);
+    tail.extend(suffix);
+    tail.push(WInst::Unreachable);
+    edits.push(Edit {
+        start: n,
+        end: n,
+        replacement: tail,
+    });
+    apply_edits(instrs, &mut edits);
     true
 }
 
@@ -4253,10 +4513,15 @@ fn pass_cse_base_offsets(
         if positions.len() < 3 {
             continue;
         }
+        let mut dominated_any = vec![false; positions.len()];
         for (a_idx, (anchor, anc_scope)) in positions.iter().enumerate() {
+            if dominated_any[a_idx] {
+                continue;
+            }
             let mut dom: Vec<usize> = Vec::new();
-            for (pos, pos_scope) in &positions[a_idx + 1..] {
+            for (rel_j, (pos, pos_scope)) in positions[a_idx + 1..].iter().enumerate() {
                 if pos_scope.starts_with(anc_scope.as_slice()) {
+                    dominated_any[a_idx + 1 + rel_j] = true;
                     dom.push(*pos);
                 }
             }
@@ -5387,5 +5652,644 @@ mod tests {
         );
         let end_pos = no_br_to_if.iter().position(|w| matches!(w, WInst::End)).unwrap();
         assert_eq!(&no_br_to_if[end_pos + 1..end_pos + 3], &[WInst::I32Const(7), WInst::Return]);
+    }
+
+    #[test]
+    fn peephole_stackify_batched_and_overlapping_edge_cases() {
+        let params = [ValType::I32, ValType::I32];
+        let results = [ValType::I32];
+        // Locals: 2 = shared temp (3 sites, no other reads), 3 = live temp (2 sites + trailing read),
+        // 4..36 = 32 single-use temps.
+        let locals = vec![ValType::I32; 34];
+        let mut instrs = Vec::new();
+        for k in 0..32u32 {
+            let t = 4 + k;
+            instrs.extend([
+                WInst::LocalGet(0),
+                WInst::I32Const(k as i32),
+                WInst::Plain(op::I32_ADD),
+                WInst::LocalSet(t),
+                WInst::LocalGet(1),
+                WInst::LocalGet(t),
+                WInst::Plain(op::I32_SUB),
+                WInst::Drop,
+            ]);
+        }
+        for j in 0..3i32 {
+            instrs.extend([
+                WInst::LocalGet(0),
+                WInst::I32Const(100 + j),
+                WInst::Plain(op::I32_MUL),
+                WInst::LocalSet(2),
+                WInst::LocalGet(1),
+                WInst::LocalGet(2),
+                WInst::Plain(op::I32_SUB),
+                WInst::Drop,
+            ]);
+        }
+        for j in 0..2i32 {
+            instrs.extend([
+                WInst::LocalGet(0),
+                WInst::I32Const(200 + j),
+                WInst::Plain(op::I32_XOR),
+                WInst::LocalSet(3),
+                WInst::LocalGet(1),
+                WInst::LocalGet(3),
+                WInst::Plain(op::I32_SUB),
+                WInst::Drop,
+            ]);
+        }
+        instrs.push(WInst::LocalGet(3));
+
+        assert!(pass_stackify(&mut instrs, &[]));
+        assert!(
+            !pass_stackify(&mut instrs, &[]),
+            "all 37 independent stackify sites must rewrite in a single pass"
+        );
+        assert!(!instrs.iter().any(|w| matches!(w, WInst::LocalSet(_))));
+        assert_eq!(instrs.iter().filter(|w| **w == WInst::LocalTee(2)).count(), 2);
+        assert_eq!(instrs.iter().filter(|w| **w == WInst::LocalGet(2)).count(), 0);
+        assert_eq!(instrs.iter().filter(|w| **w == WInst::LocalTee(3)).count(), 2);
+        assert_eq!(instrs.iter().filter(|w| **w == WInst::LocalGet(3)).count(), 1);
+        assert!(!instrs.iter().any(|w| matches!(*w, WInst::LocalGet(x) | WInst::LocalTee(x) if x >= 4)));
+        let encoded = encode_body(&locals, &instrs);
+        assert!(validate_rewritten_body(&encoded, &params, &results, &[], &[]));
+        assert!(check_body_stack_heights(&encoded, 1, &[], &[], true));
+
+        // Overlapping dependent chain: second site's E2 overlaps first site, so pass 1
+        // rewrites only site 1 and pass 2 rewrites site 2 cleanly.
+        let mut chain = vec![
+            WInst::LocalGet(0),
+            WInst::I32Const(1),
+            WInst::Plain(op::I32_ADD),
+            WInst::LocalSet(2),
+            WInst::LocalGet(1),
+            WInst::LocalGet(2),
+            WInst::Plain(op::I32_SUB),
+            WInst::LocalSet(3),
+            WInst::I32Const(9),
+            WInst::LocalGet(3),
+            WInst::Plain(op::I32_SUB),
+        ];
+        assert!(pass_stackify(&mut chain, &[]));
+        assert!(pass_stackify(&mut chain, &[]));
+        assert!(!pass_stackify(&mut chain, &[]));
+        assert_eq!(
+            chain,
+            vec![
+                WInst::I32Const(9),
+                WInst::LocalGet(1),
+                WInst::LocalGet(0),
+                WInst::I32Const(1),
+                WInst::Plain(op::I32_ADD),
+                WInst::Plain(op::I32_SUB),
+                WInst::Plain(op::I32_SUB),
+            ]
+        );
+
+        // Adjacent back-to-back independent sites (`end1 == start2`): both rewrite in 1 pass.
+        let mut adjacent = vec![
+            WInst::LocalGet(0),
+            WInst::I32Const(1),
+            WInst::Plain(op::I32_ADD),
+            WInst::LocalSet(2),
+            WInst::LocalGet(1),
+            WInst::LocalGet(2),
+            WInst::LocalGet(0),
+            WInst::I32Const(2),
+            WInst::Plain(op::I32_ADD),
+            WInst::LocalSet(3),
+            WInst::LocalGet(1),
+            WInst::LocalGet(3),
+            WInst::Plain(op::I32_SUB),
+            WInst::Drop,
+            WInst::Plain(op::I32_SUB),
+        ];
+        assert!(pass_stackify(&mut adjacent, &[]));
+        assert!(
+            !pass_stackify(&mut adjacent, &[]),
+            "adjacent disjoint sites with end1 == start2 must both fire in one pass"
+        );
+        let adj_body = encode_body(&[ValType::I32, ValType::I32], &adjacent);
+        assert!(validate_rewritten_body(&adj_body, &params, &results, &[], &[]));
+
+        // Soundness: do not hoist `local.get 1` past a `block (result i32)` that writes local 1.
+        let mut forbidden_blk = vec![
+            WInst::Block(BlockTy::Val(ValType::I32)),
+            WInst::I32Const(5),
+            WInst::LocalTee(1),
+            WInst::End,
+            WInst::LocalSet(2),
+            WInst::LocalGet(1),
+            WInst::LocalGet(2),
+            WInst::Plain(op::I32_SUB),
+        ];
+        assert!(!pass_stackify(&mut forbidden_blk, &[]));
+    }
+
+    #[test]
+    fn peephole_control_flow_batched_rewrites_and_edge_cases() {
+        // 1. Deeply nested unused void blocks (3a): all 20 removed in 1 pass with exact branch remapping.
+        let mut nested_unused = Vec::new();
+        nested_unused.push(WInst::Block(BlockTy::Void)); // kept (used)
+        for _ in 0..20 {
+            nested_unused.push(WInst::Block(BlockTy::Void));
+        }
+        nested_unused.extend([
+            WInst::LocalGet(0),
+            WInst::BrIf(20),
+            WInst::LocalGet(1),
+            WInst::BrTable(SmallVec::from_slice(&[20, 21]), 20),
+        ]);
+        for _ in 0..21 {
+            nested_unused.push(WInst::End);
+        }
+        assert!(pass_control_flow(&mut nested_unused, &[], 0));
+        assert!(
+            !pass_control_flow(&mut nested_unused, &[], 0),
+            "all 20 nested unused blocks must collapse in one pass"
+        );
+        assert_eq!(
+            nested_unused,
+            vec![
+                WInst::Block(BlockTy::Void),
+                WInst::LocalGet(0),
+                WInst::BrIf(0),
+                WInst::LocalGet(1),
+                WInst::BrTable(SmallVec::from_slice(&[0, 1]), 0),
+                WInst::End,
+            ]
+        );
+        let b1 = encode_body(&[], &nested_unused);
+        assert!(validate_rewritten_body(&b1, &[ValType::I32, ValType::I32], &[], &[], &[]));
+        assert!(check_body_stack_heights(&b1, 0, &[], &[], true));
+
+        // 2. Batched constant-condition `if` folding (3a3), including nested constant `if`
+        //    and preserving an `if` that has a branch to itself.
+        let mut const_ifs = vec![
+            WInst::Block(BlockTy::Void),
+            // Fold 1: const 0; if (void) -> deleted
+            WInst::I32Const(0),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(99),
+            WInst::Drop,
+            WInst::End,
+            // Fold 2: const 1; if (void) with escaping br_if -> unwrapped & remapped
+            WInst::I32Const(1),
+            WInst::If(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(1),
+            WInst::End,
+            // Fold 3: const 1; if (result i32) ... else ... -> then kept
+            WInst::I32Const(1),
+            WInst::If(BlockTy::Val(ValType::I32)),
+            WInst::I32Const(10),
+            WInst::Else,
+            WInst::I32Const(20),
+            WInst::End,
+            WInst::Drop,
+            // Fold 4: const 0; if (result i32) ... else <nested const 1; if> ... -> both folded in 1 pass
+            WInst::I32Const(0),
+            WInst::If(BlockTy::Val(ValType::I32)),
+            WInst::I32Const(30),
+            WInst::Else,
+            WInst::I32Const(1),
+            WInst::If(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(2),
+            WInst::End,
+            WInst::I32Const(40),
+            WInst::End,
+            WInst::Drop,
+            // Preserved: const 1; if (void) with `br_if 0` targeting the `if` itself
+            WInst::I32Const(1),
+            WInst::If(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            WInst::End,
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            WInst::End,
+            WInst::I32Const(7),
+        ];
+        assert!(pass_control_flow(&mut const_ifs, &[], 1));
+        assert_eq!(const_ifs.iter().filter(|w| matches!(w, WInst::If(_))).count(), 1);
+        assert!(!const_ifs.contains(&WInst::I32Const(99)));
+        assert!(!const_ifs.contains(&WInst::I32Const(20)));
+        assert!(!const_ifs.contains(&WInst::I32Const(30)));
+        assert!(const_ifs.contains(&WInst::I32Const(10)));
+        assert!(const_ifs.contains(&WInst::I32Const(40)));
+        let b2 = encode_body(&[], &const_ifs);
+        assert!(validate_rewritten_body(&b2, &[ValType::I32], &[ValType::I32], &[], &[]));
+        assert!(check_body_stack_heights(&b2, 1, &[], &[], true));
+
+        // 3. Batched 3c `if` simplifications, tail-merges, and generalized `if -> br_if`
+        //    (including Target 1/2 deferred `adjust_ranges` visited BEFORE with-else `heights_cache`).
+        let arities = [FuncArity { params: 0, results: 0 }];
+        let mut cf_mix = vec![
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            // 3c-1: empty if; end -> drop
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::End,
+            // 3c-2: empty else -> delete else
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::Call(0),
+            WInst::Else,
+            WInst::End,
+            // 3c-3: if; br 1; end -> br_if 0
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::Br(1),
+            WInst::End,
+            // 3c-4: if; return; end (void func) -> br_if func_depth (1)
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::Return,
+            WInst::End,
+            // 3c-6: with-else tail-merge (uses lazy `heights_cache`; Br(2) targets outer block
+            // so 3b fallthrough does not trigger before 3c)
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            WInst::LocalGet(1),
+            WInst::If(BlockTy::Void),
+            WInst::Call(0),
+            WInst::I32Const(5),
+            WInst::Drop,
+            WInst::Br(2),
+            WInst::Else,
+            WInst::I32Const(5),
+            WInst::Drop,
+            WInst::Br(2),
+            WInst::End,
+            WInst::End,
+            // 3c-5: no-else tail-merge (`Br(1)` targets outer block, not fallthrough)
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            WInst::LocalGet(1),
+            WInst::If(BlockTy::Void),
+            WInst::Call(0),
+            WInst::I32Const(6),
+            WInst::Drop,
+            WInst::Br(2),
+            WInst::End,
+            WInst::I32Const(6),
+            WInst::Drop,
+            WInst::Br(1),
+            WInst::End,
+            // 3c-7 Target 1: `cmp; if; <exiting>; end; br 1` (visited BEFORE 3c-6 in reverse scan!)
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            WInst::LocalGet(0),
+            WInst::LocalGet(1),
+            WInst::Plain(op::I32_EQ),
+            WInst::If(BlockTy::Void),
+            WInst::Call(0),
+            WInst::Br(1),
+            WInst::End,
+            WInst::Br(1),
+            WInst::End,
+            // 3c-7 Target 2: `cmp; if; <exiting>; end; end`
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::BrIf(0),
+            WInst::LocalGet(0),
+            WInst::LocalGet(1),
+            WInst::Plain(op::I32_LT_S),
+            WInst::If(BlockTy::Void),
+            WInst::Call(0),
+            WInst::Return,
+            WInst::End,
+            WInst::End,
+            WInst::End,
+        ];
+        assert!(pass_control_flow(&mut cf_mix, &arities, 0));
+        // All 8 disjoint 3c sites fired in 1 pass:
+        // - 3c-1, 3c-3, 3c-4, 3c-7 T1, 3c-7 T2 removed their `if`s (5 fewer `if`s; 3 remain: 3c-2, 3c-5, 3c-6)
+        assert_eq!(cf_mix.iter().filter(|w| matches!(w, WInst::If(_))).count(), 3);
+        // - 3c-2 removed its empty `else`; only 3c-6's `else` remains
+        assert_eq!(cf_mix.iter().filter(|w| matches!(w, WInst::Else)).count(), 1);
+        // - 3c-7 inverted I32_EQ -> I32_NE and I32_LT_S -> I32_GE_S
+        assert!(cf_mix.contains(&WInst::Plain(op::I32_NE)));
+        assert!(cf_mix.contains(&WInst::Plain(op::I32_GE_S)));
+        // - 3c-5 and 3c-6 eliminated the duplicated `I32Const(5)` and `I32Const(6)` tails
+        assert_eq!(cf_mix.iter().filter(|w| **w == WInst::I32Const(5)).count(), 1);
+        assert_eq!(cf_mix.iter().filter(|w| **w == WInst::I32Const(6)).count(), 1);
+        let b3 = encode_body(&[], &cf_mix);
+        assert!(validate_rewritten_body(&b3, &[ValType::I32, ValType::I32], &[], &[], &arities));
+        assert!(check_body_stack_heights(&b3, 0, &[], &arities, true));
+        crate::shrink::check_no_branch_to_if(&b3).expect("check_no_branch_to_if");
+
+        // 4. Nested overlapping 3c `if`s defer cleanly across passes.
+        let mut nested_if = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::LocalGet(1),
+            WInst::If(BlockTy::Void),
+            WInst::End,
+            WInst::Else,
+            WInst::End,
+        ];
+        assert!(pass_control_flow(&mut nested_if, &[], 0)); // inner `if; end` -> `drop`
+        assert!(pass_control_flow(&mut nested_if, &[], 0)); // outer empty `else` removed
+        assert!(!pass_control_flow(&mut nested_if, &[], 0));
+        let b4 = encode_body(&[], &nested_if);
+        assert!(validate_rewritten_body(&b4, &[ValType::I32, ValType::I32], &[], &[], &[]));
+    }
+
+    #[test]
+    fn peephole_factor_block_suffixes_and_panic_tails_batched_edge_cases() {
+        let arities = [
+            FuncArity { params: 1, results: 1 }, // f0: caller
+            FuncArity { params: 2, results: 0 }, // f1: helper/panic(a, b)
+            FuncArity { params: 0, results: 0 }, // f2: side_effect()
+        ];
+
+        // 1. Two disjoint void blocks factored in a single `pass_factor_block_suffixes` call:
+        //    - Block A: fallthrough matches suffix (`needs_br1 == false`) + escaping `br` to outer block (+1 shifted).
+        //    - Block B: non-matching fallthrough (`needs_br1 == true`) with 2 matching `br` sites.
+        let mut blk_instrs = vec![
+            WInst::Block(BlockTy::Void), // outer block
+            // Block A
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(10000),
+            WInst::I32Const(20000),
+            WInst::Call(1),
+            WInst::Br(1),
+            WInst::End,
+            WInst::LocalGet(0),
+            WInst::I32Const(1),
+            WInst::Plain(op::I32_EQ),
+            WInst::If(BlockTy::Void),
+            WInst::Br(2), // targets outer block -> must become Br(3)
+            WInst::End,
+            // Fallthrough matching suffix right before Block A's `End`
+            WInst::I32Const(10000),
+            WInst::I32Const(20000),
+            WInst::Call(1),
+            WInst::End,
+            // Block B (adjacent right after Block A's `End`)
+            WInst::Block(BlockTy::Void),
+            WInst::LocalGet(0),
+            WInst::I32Const(2),
+            WInst::Plain(op::I32_EQ),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(30000),
+            WInst::I32Const(40000),
+            WInst::Call(1),
+            WInst::Br(1),
+            WInst::End,
+            WInst::LocalGet(0),
+            WInst::I32Const(3),
+            WInst::Plain(op::I32_EQ),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(30000),
+            WInst::I32Const(40000),
+            WInst::Call(1),
+            WInst::Br(1),
+            WInst::End,
+            WInst::Call(2),
+            WInst::End,
+            WInst::End,
+            WInst::LocalGet(0),
+        ];
+        assert!(pass_factor_block_suffixes(&mut blk_instrs, &arities));
+        // Both suffixes factored in ONE call: 4 `Call(1)` -> 2 `Call(1)`.
+        assert_eq!(blk_instrs.iter().filter(|w| **w == WInst::Call(1)).count(), 2);
+        // Escaping `Br(2)` to outer block shifted to `Br(3)`.
+        assert!(blk_instrs.contains(&WInst::Br(3)));
+        let blk_body = encode_body(&[], &blk_instrs);
+        assert!(validate_rewritten_body(&blk_body, &[ValType::I32], &[ValType::I32], &[], &arities));
+        assert!(check_body_stack_heights(&blk_body, 1, &[], &arities, true));
+        crate::shrink::check_no_branch_to_if(&blk_body).expect("check_no_branch_to_if");
+
+        // 2. `pass_factor_panic_tails` with `needs_ret == true`, escaping `br` to function label,
+        //    and 8 duplicated panic tails across multiple nesting depths.
+        let mut panic_ret = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(42),
+            WInst::Br(1), // targets function label -> must shift to Br(2)
+            WInst::End,
+        ];
+        for k in 0..8i32 {
+            panic_ret.extend([
+                WInst::LocalGet(0),
+                WInst::I32Const(k),
+                WInst::Plain(op::I32_EQ),
+                WInst::If(BlockTy::Void),
+                WInst::I32Const(10000),
+                WInst::I32Const(200),
+                WInst::Call(1),
+                WInst::Unreachable,
+                WInst::End,
+            ]);
+        }
+        panic_ret.push(WInst::LocalGet(0));
+        assert!(pass_factor_panic_tails(&mut panic_ret, &arities, 1));
+        assert_eq!(panic_ret.iter().filter(|w| **w == WInst::Call(1)).count(), 1);
+        assert!(panic_ret.contains(&WInst::Br(2)));
+        assert!(panic_ret.contains(&WInst::Return));
+        let pr_body = encode_body(&[], &panic_ret);
+        assert!(validate_rewritten_body(&pr_body, &[ValType::I32], &[ValType::I32], &[], &arities));
+        assert!(check_body_stack_heights(&pr_body, 1, &[], &arities, true));
+        crate::shrink::check_no_branch_to_if(&pr_body).expect("check_no_branch_to_if");
+
+        // 3. `pass_factor_panic_tails` with `needs_ret == false` and a matched site ending at `n - 1`.
+        let mut panic_end = vec![
+            WInst::LocalGet(0),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(10000),
+            WInst::I32Const(200),
+            WInst::Call(1),
+            WInst::Unreachable,
+            WInst::End,
+            WInst::LocalGet(0),
+            WInst::I32Const(1),
+            WInst::Plain(op::I32_EQ),
+            WInst::If(BlockTy::Void),
+            WInst::I32Const(10000),
+            WInst::I32Const(200),
+            WInst::Call(1),
+            WInst::Unreachable,
+            WInst::End,
+            WInst::I32Const(10000),
+            WInst::I32Const(200),
+            WInst::Call(1),
+            WInst::Unreachable,
+        ];
+        assert!(pass_factor_panic_tails(&mut panic_end, &arities, 1));
+        assert_eq!(panic_end.iter().filter(|w| **w == WInst::Call(1)).count(), 1);
+        assert!(!panic_end.contains(&WInst::Return));
+        let pe_body = encode_body(&[], &panic_end);
+        assert!(validate_rewritten_body(&pe_body, &[ValType::I32], &[ValType::I32], &[], &arities));
+        assert!(check_body_stack_heights(&pe_body, 1, &[], &arities, true));
+        crate::shrink::check_no_branch_to_if(&pe_body).expect("check_no_branch_to_if");
+    }
+
+    #[test]
+    fn peephole_large_function_linear_scaling() {
+        let params = [ValType::I32, ValType::I32];
+        let results = [ValType::I32];
+        let locals = vec![ValType::I32; 4];
+        let arities = [
+            FuncArity { params: 2, results: 1 }, // f0: self
+            FuncArity { params: 2, results: 0 }, // f1: sink/panic(a, b)
+        ];
+
+        let mut instrs = Vec::with_capacity(16_000);
+
+        // 1. 400 independent stackifiable temp sequences (~3,200 instrs).
+        for k in 0..400i32 {
+            instrs.extend([
+                WInst::LocalGet(0),
+                WInst::I32Const(k),
+                WInst::Plain(op::I32_ADD),
+                WInst::LocalSet(2),
+                WInst::LocalGet(1),
+                WInst::LocalGet(2),
+                WInst::Plain(op::I32_SUB),
+                WInst::Drop,
+            ]);
+        }
+
+        // 2. 100-deep nested unused void block tower with an escaping branch to an outer used block
+        //    plus 200 sibling unused blocks (~600 instrs).
+        instrs.push(WInst::Block(BlockTy::Void));
+        for _ in 0..100 {
+            instrs.push(WInst::Block(BlockTy::Void));
+        }
+        instrs.extend([WInst::LocalGet(0), WInst::BrIf(100)]);
+        for _ in 0..101 {
+            instrs.push(WInst::End);
+        }
+        for k in 0..200i32 {
+            instrs.extend([
+                WInst::Block(BlockTy::Void),
+                WInst::LocalGet(0),
+                WInst::I32Const(k),
+                WInst::Call(1),
+                WInst::End,
+            ]);
+        }
+
+        // 3. 300 constant-condition `if`s + 200 empty `if; end` + 200 `if; br; end` (~3,400 instrs).
+        for k in 0..150i32 {
+            instrs.extend([
+                WInst::I32Const(0),
+                WInst::If(BlockTy::Void),
+                WInst::I32Const(k),
+                WInst::I32Const(k + 1),
+                WInst::Call(1),
+                WInst::End,
+                WInst::I32Const(1),
+                WInst::If(BlockTy::Void),
+                WInst::LocalGet(0),
+                WInst::I32Const(k),
+                WInst::Call(1),
+                WInst::Else,
+                WInst::I32Const(999),
+                WInst::Drop,
+                WInst::End,
+            ]);
+        }
+        for _ in 0..200 {
+            instrs.extend([WInst::LocalGet(0), WInst::If(BlockTy::Void), WInst::End]);
+        }
+        instrs.push(WInst::Block(BlockTy::Void));
+        for _ in 0..200 {
+            instrs.extend([WInst::LocalGet(1), WInst::If(BlockTy::Void), WInst::Br(1), WInst::End]);
+        }
+        instrs.push(WInst::End);
+
+        // 4. 3 disjoint void blocks each with 80 `br` sites sharing a factorable suffix (~2,400 instrs).
+        for b in 0..3i32 {
+            instrs.push(WInst::Block(BlockTy::Void));
+            for k in 0..80i32 {
+                instrs.extend([
+                    WInst::LocalGet(0),
+                    WInst::I32Const(1000 * b + k),
+                    WInst::Plain(op::I32_EQ),
+                    WInst::If(BlockTy::Void),
+                    WInst::I32Const(10_000 + b),
+                    WInst::I32Const(20_000 + b),
+                    WInst::Call(1),
+                    WInst::Br(1),
+                    WInst::End,
+                ]);
+            }
+            instrs.extend([
+                WInst::I32Const(10_000 + b),
+                WInst::I32Const(20_000 + b),
+                WInst::Call(1),
+                WInst::End,
+            ]);
+        }
+
+        // 5. 200 duplicated panic-tail sites (~1,800 instrs).
+        for k in 0..200i32 {
+            instrs.extend([
+                WInst::LocalGet(1),
+                WInst::I32Const(k),
+                WInst::Plain(op::I32_EQ),
+                WInst::If(BlockTy::Void),
+                WInst::I32Const(99_999),
+                WInst::I32Const(42),
+                WInst::Call(1),
+                WInst::Unreachable,
+                WInst::End,
+            ]);
+        }
+
+        instrs.push(WInst::LocalGet(0));
+        assert!(instrs.len() > 11_000, "expected >11k instructions, got {}", instrs.len());
+
+        let raw_body = encode_body(&locals, &instrs);
+        assert!(check_body_stack_heights(&raw_body, 1, &[], &arities, true));
+
+        let started = std::time::Instant::now();
+        let opt_body = optimize_body(&raw_body, &params, &results, &[], &arities)
+            .expect("large function should optimize");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "optimize_body took {elapsed:?} on {}-instruction body (expected linear time)",
+            instrs.len()
+        );
+        assert!(
+            opt_body.len() * 2 < raw_body.len(),
+            "expected >50% size reduction: raw={}B opt={}B",
+            raw_body.len(),
+            opt_body.len()
+        );
+        assert!(validate_rewritten_body(&opt_body, &params, &results, &[], &arities));
+        assert!(check_body_stack_heights(&opt_body, 1, &[], &arities, true));
+        crate::shrink::check_no_branch_to_if(&opt_body).expect("check_no_branch_to_if");
+        assert!(
+            optimize_body(&opt_body, &params, &results, &[], &arities).is_none(),
+            "optimize_body must be idempotent on the large function"
+        );
+
+        let (_, opt_instrs) = decode_body(&opt_body, &[]).unwrap();
+        // All 400 stackifiable temps eliminated (no local.set 2 left).
+        assert!(!opt_instrs.iter().any(|w| matches!(w, WInst::LocalSet(2))));
+        // All 200 duplicated panic tails factored down to a single `unreachable`.
+        assert_eq!(opt_instrs.iter().filter(|w| **w == WInst::Unreachable).count(), 1);
+        // 200 + 150 unique calls + 3 factored block-suffix calls + 1 factored panic call = 354
+        // (down from 943 calls originally).
+        assert_eq!(opt_instrs.iter().filter(|w| **w == WInst::Call(1)).count(), 354);
+        // All 1,140 `if` instructions (constant, empty, br-only, factored suffix, factored panic) collapsed.
+        assert_eq!(opt_instrs.iter().filter(|w| matches!(w, WInst::If(_))).count(), 0);
+        // All 200 `if; br 1; end` (plus factored suffix/panic branches) folded into `br_if 0`.
+        assert!(opt_instrs.iter().filter(|w| **w == WInst::BrIf(0)).count() >= 200);
     }
 }
