@@ -286,7 +286,8 @@ pub struct Ctx {
     pub no_store: bool,
     pub rustc_id: String,
     /// A digest of the `rustc -vV` output, for `--explain-misses` only (empty
-    /// without it). In no key: `rustc_id` already covers that output.
+    /// without it), marked by [`explain::by_contents`] with a `rustc_id` that
+    /// is. In no key: `rustc_id` already covers it.
     pub rustc_version_digest: String,
     /// The Forge plugin, when this build uses it.
     pub backend: Option<String>,
@@ -4706,7 +4707,8 @@ fn key_with_items(
     let shared;
     let ctx = match &ctx.installation {
         Some(installation) => {
-            shared = Ctx { rustc_id: installation.id(inv.is_link()), installation: None, ..ctx.clone() };
+            let rustc_version_digest = explain::by_contents(&ctx.rustc_version_digest);
+            shared = Ctx { rustc_id: installation.id(inv.is_link()), rustc_version_digest, installation: None, ..ctx.clone() };
             &shared
         }
         None => ctx,

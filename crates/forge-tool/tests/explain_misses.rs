@@ -181,10 +181,11 @@ fn misses_are_explained_by_the_input_that_differs() {
     }
 }
 
-/// The path of rustc is in every key, so the same toolchain under another
-/// path misses. The explanation says that the path or launcher changed, not
-/// that rustc did, and never that the compilers are the same. It shows no
-/// path. (The two aliases are links to the toolchain of the tests.)
+/// The path of rustc is in the key when its installation is not one of
+/// rustup's, so the same toolchain under another path misses. The explanation
+/// says that the path or launcher changed, not that rustc did, and never that
+/// the compilers are the same. It shows no path. (The two aliases are links to
+/// the toolchain of the tests.)
 #[test]
 fn another_path_to_rustc_is_told_apart_from_another_rustc_version() {
     let s = Sandbox::new("rustc-path");

@@ -8,8 +8,9 @@
 //! hashed. Only settings show their value (`-C opt-level`, `--target`, a
 //! feature); paths, linker arguments and environment variables never do.
 //! rustc's own item also carries a digest of its `rustc -vV` output, which
-//! is not a key input: rustc's path is in the key too, and this tells a new
-//! path from a new version.
+//! is not a key input, and whether the key holds the contents of rustc's
+//! installation or its path: this tells other files or a new path from a new
+//! version.
 //! Without the option, no key is hashed again and no record is written.
 //!
 //! Such a build also compares each unit it compiles with the stored units
@@ -75,7 +76,8 @@ pub(crate) struct Item {
     /// What was hashed for it.
     pub digest: String,
     /// The value, for settings only. For rustc, a digest of its `rustc -vV`
-    /// output ([`rustc_change`]), empty when not known.
+    /// output and the kind of its identity ([`rustc_change`]), empty when not
+    /// known.
     pub shown: String,
 }
 
@@ -152,13 +154,30 @@ pub(crate) struct Change {
 /// The dimension and name of rustc's item.
 pub(crate) const RUSTC: (&str, &str) = ("toolchain", "rustc");
 
-/// What to say of two rustcs with different identities (`rustc -vV` output,
-/// path, and whether it is a toolchain's own binary or a launcher), given
-/// digests of what `rustc -vV` printed. Equal digests leave the path or the
-/// launcher, but do not prove that the compilers are the same. A record
+/// Ends what is shown of a rustc whose identity is what its installation
+/// contains (`toolchain_id`), not its path.
+const BY_CONTENTS: &str = " contents";
+
+/// What to show of such a rustc, given the digest of its `rustc -vV` output.
+pub(crate) fn by_contents(version_digest: &str) -> String {
+    if version_digest.is_empty() { String::new() } else { format!("{version_digest}{BY_CONTENTS}") }
+}
+
+/// What to say of two rustcs with different identities, given digests of what
+/// `rustc -vV` printed. Each identity is that output with either the contents
+/// of the installation or rustc's path (and whether it is a toolchain's own
+/// binary or a launcher). Equal digests leave that second part, but do not
+/// prove that the compilers are the same. One of each kind can be the same
+/// rustc: with a component more, or another library loaded into it. A record
 /// from before these digests has none.
 fn rustc_change(now: &[&str], stored: &[&str]) -> &'static str {
-    if !now.is_empty() && now == stored { "rustc path or launcher changed (`rustc -vV` output is the same)" } else { "rustc changed" }
+    let (&[now], &[stored]) = (now, stored) else { return "rustc changed" };
+    match (now.strip_suffix(BY_CONTENTS), stored.strip_suffix(BY_CONTENTS)) {
+        (a, b) if a.unwrap_or(now) != b.unwrap_or(stored) => "rustc changed",
+        (Some(_), Some(_)) => "files of rustc's installation changed (`rustc -vV` output is the same)",
+        (None, None) => "rustc path or launcher changed (`rustc -vV` output is the same)",
+        _ => "rustc's installation, path or environment may have changed (`rustc -vV` output is the same)",
+    }
 }
 
 /// How `now` differs from `stored`, by dimension, in the order of `now`'s
@@ -542,6 +561,17 @@ mod tests {
         assert_eq!(changed(&now, &rustc("t2", "")), says("rustc changed"));
         assert_eq!(changed(&rustc("t2", ""), &now), says("rustc changed"));
         assert_eq!(changed(&rustc("t2", ""), &rustc("t1", "")), says("rustc changed"));
+        // The contents of the installation in the key, not its path.
+        let contents = |id: &str, version: &str| rustc(id, &by_contents(version));
+        let files = contents("t1", "v1");
+        assert_eq!(changed(&files, &contents("t2", "v1")), says("files of rustc's installation changed (`rustc -vV` output is the same)"));
+        for (a, b) in [(&files, &rustc("t2", "v1")), (&rustc("t2", "v1"), &files)] {
+            assert_eq!(changed(a, b), says("rustc's installation, path or environment may have changed (`rustc -vV` output is the same)"));
+        }
+        for other in [contents("t2", "v2"), rustc("t2", "v2"), contents("t2", ""), rustc("t2", "")] {
+            assert_eq!(changed(&files, &other), says("rustc changed"));
+            assert_eq!(changed(&other, &files), says("rustc changed"));
+        }
         // The digest alone is no difference: it is not in the key.
         assert_eq!(changed(&now, &rustc("t1", "")), vec![]);
     }

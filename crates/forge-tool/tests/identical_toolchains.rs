@@ -187,6 +187,42 @@ fn installations_with_the_same_files_share_units_and_modified_ones_do_not() {
     }
 }
 
+/// `--explain-misses` does not say that rustc moved when it is the files at
+/// the same path that changed. Whether its path is in the key can change too.
+#[test]
+fn a_modified_installation_is_not_said_to_have_moved() {
+    let s = Sandbox::new("explain");
+    let Some(roots) = install(&s.0, &["stable-test"], false) else {
+        eprintln!("skipped: not a toolchain of rustup's");
+        return;
+    };
+    let build = || s.build(&roots[0], "store", &[("FORGE_EXPLAIN_MISSES", "1")]);
+    let says = |what: &str| {
+        let line = format!(" 3  toolchain: {what} (`rustc -vV` output is the same)");
+        assert!(s.says(&[&line]), "{line}: {}", fs::read_to_string(s.0.join("log")).unwrap());
+    };
+    assert_eq!(build(), (0, 3));
+    let std = libstd(&roots[0]);
+    patch(&std, "/rustc/", "/RUSTC/");
+    assert_eq!(build(), (0, 3));
+    says("files of rustc's installation changed");
+    assert!(!s.says(&["rustc path"]));
+    patch(&std, "/RUSTC/", "/rustc/");
+    assert_eq!(build(), (3, 0));
+    let extra = std.with_file_name("libextra-0.rlib");
+    fs::write(&extra, "").unwrap();
+    assert_eq!(build(), (0, 3));
+    says("files of rustc's installation changed");
+    fs::remove_file(&extra).unwrap();
+    // With `rust-src`, the path is in the key again: all that is known is
+    // that the two keys do not identify rustc the same way.
+    let src = std.ancestors().nth(3).unwrap().join("src/rust/library/std/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("lib.rs"), "").unwrap();
+    assert_eq!(build(), (0, 3));
+    says("rustc's installation, path or environment may have changed");
+}
+
 /// With the sources of the standard library installed, rustc writes their
 /// path into the code it instantiates (panic locations): nothing is shared,
 /// as before.
