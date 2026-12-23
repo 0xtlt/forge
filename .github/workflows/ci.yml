@@ -458,10 +458,10 @@ jobs:
           scripts/ci/forge.sh test --release --locked -p rustc_codegen_forge --lib --target-dir target-plugin -- lto:: source_tests::per_cgu_body_cache source_tests::whole_program_cache_verify driver::verify_mismatch
           sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
 
-      - name: Run the edit loop fingerprint, inline LLVM fallback, FORGE_TIME, incremental config invalidation, PGO, worktree seed and zero config macro caching tests with the release backend
+      - name: Run the edit loop fingerprint, inline LLVM fallback, FORGE_TIME, incremental config invalidation, PGO, worktree seed, zero config macro caching and cache doctor tests with the release backend
         env:
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
-        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test edit_loop_fingerprint --test inline_llvm_fallback --test forge_time --test incremental_config_invalidation --test pgo_host_code --test worktree_seed --test zero_config_macro_caching --target-dir target-plugin
+        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test edit_loop_fingerprint --test inline_llvm_fallback --test forge_time --test incremental_config_invalidation --test pgo_host_code --test worktree_seed --test zero_config_macro_caching --test cache_doctor --target-dir target-plugin
 
       - name: Run deferred rlib stub end-to-end tests on Linux
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
@@ -602,6 +602,14 @@ jobs:
           (cd "$FORGE_HOME" && PATH="$FORGE_HOME/bin:$PATH" "$FORGE_HOME/bin/forge" doctor)
           (cd bench/realworld && "$FORGE_HOME/bin/forge" "+${{ matrix.stable_version }}" build --release --no-store)
           bench/realworld/target/release/realworld >/dev/null
+
+      # rustc 1.99 links the previous incremental session into the next one,
+      # 1.100 does not: what the doctor may remove needs real builds on each.
+      - name: Cache doctor on stable ${{ matrix.stable_version }}
+        env:
+          FORGE_TOOLCHAIN: ${{ matrix.stable_version }}
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin-stable/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --release --locked -p forge-tool --test cache_doctor --target-dir target-plugin
 
       # `-Zthreads` on stable: only the units Forge compiles (they have
       # RUSTC_BOOTSTRAP=1 for the backend already), never `--llvm`'s.

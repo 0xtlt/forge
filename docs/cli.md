@@ -479,6 +479,94 @@ After a failed build, the next build compiles the crate without the removed sess
 
 A snapshot only serves a crate whose own sources changed. Its key covers everything else, including the contents of the crates it depends on. If `app` uses `mid` and `mid` uses `a`, an edit in `a` before the first build lets `a` start from its snapshot. The rebuilt `a` normally has other contents, even for a change in one function body, so `mid` and `app` compile cold in that build. Later edits in a checkout use that checkout's own sessions. They stay there: another worktree starts from the sessions of the last portable build, not from the latest edits.
 
+## `forge cache doctor`
+
+On Linux and macOS, inspect the current Cargo workspace or pass one or more
+workspace roots. Use the same roots for the preview and the cleanup.
+
+```sh
+forge cache doctor
+forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-max-size 5G
+forge cache doctor --workspace demo --workspace next --max-size 8G --workspace-max-size 5G --apply
+```
+
+The report separates local `target/[<triple>/]<profile>/incremental` trees
+from the shared stores selected by Forge's usual project and environment
+settings. It also lists Git worktrees marked prunable. A worktree record
+never authorizes scanning or deleting its contents. The doctor asks Cargo
+which workspace a directory belongs to, so in an excluded package it inspects
+that package and not the workspace around it. When Cargo cannot tell, for
+example for a package that its workspace neither lists nor excludes, the
+doctor stops. It also stops when it finds no installed toolchain to ask, or
+when `FORGE_CARGO` or `FORGE_RUSTC` does not work. It never installs one, nor
+missing components or targets, whatever the version of rustup. Use real
+workspace roots without symlinks or `..`. A member
+crate is rejected as an explicit root. The doctor resolves links to report-only stores, but refuses configured
+Cargo target or build directories, linked targets and uncertain configuration.
+Other `forge cache` commands still go to Cargo plugins.
+
+**Reading the numbers.** Logical bytes come from file lengths. Hard links
+count once across the report, with shared stores counted first. Allocated
+bytes estimate physical use from filesystem block counts. Copy-on-write
+clones can share blocks and snapshots can retain them. Available space is
+the filesystem's current headroom and can repeat across rows on the same
+volume. The removal estimate excludes blocks with other hard links. For
+example, removing a session's `metadata.rmeta` leaves the linked crate
+output intact, and so does removing an object that rustc keeps. If both links
+of the metadata appear in the measured trees, the session
+stays protected to avoid claiming the same bytes twice. A busy profile
+is measured on a best-effort basis. Vanished entries, symbolic links and
+special files can be skipped.
+
+**Choosing a budget.** Both limits are off by default and apply only to this
+invocation. Sizes use bytes or decimal K, M and G. A zero limit selects all
+eligible sessions. The doctor first plans enough removals for each workspace
+to meet `--workspace-max-size`, then applies `--max-size` across the selected
+workspaces. Each pass takes the least recently used sessions first, using
+the latest session modification or file access/modification time. The
+doctor ignores access times on `metadata.rmeta` because verification reads
+that file. Access times can be approximate or disabled. The
+default is a dry run. Every value can follow a space or an equals sign
+(`--max-size=8G`, `--workspace=demo`). Only `--apply` with a limit can delete
+anything. It exits unsuccessfully when protected data keeps usage above a
+limit. Doctors that run at the same time on one workspace take turns. One
+that has waited for 30 seconds goes on, and can report the other's locks as
+a busy profile. Before `--apply` reports an unmet budget it measures again,
+so data that something else removed in the meantime does not count.
+
+**Session ownership.** Forge records an extended attribute when installing
+a fresh or restored session. On a warm edit, the matching Forge backend
+reports the directory identity while rustc holds its working lock. After
+successful compilation the wrapper verifies that identity on the finalized
+session. Check-only compilations skip code generation. For those, the wrapper
+requires a new session linked to the newly emitted metadata for that unit.
+
+The doctor rechecks the receipt, Cargo profile locks and rustc session lock
+before removing individual files. It leaves lock files in place. Only two
+kinds of files can have other hard links. `metadata.rmeta` can have one. An
+object can have those that rustc keeps next to the crate's outputs, as it does
+on macOS for debuggers (`split-debuginfo = "unpacked"`). The doctor must find
+every one of them there, and leaves them in place. Sessions without proof stay
+protected, and can keep a budget unmet. The report groups them by reason, with
+one example each:
+
+- Old unmarked sessions, direct rustc builds, check-only binaries without
+  linked metadata, and filesystems without extended attribute support.
+- Sessions of an excluded package. The doctor reports them, but builds do not
+  mark them yet.
+- The unfinished `-working` session that a failed compile leaves behind. rustc
+  removes it after a later successful compile of the same crate, once it is
+  10 seconds old. Until then it does not protect the crate's other sessions,
+  provided its rustc lock is free. A lock that is held or missing protects them
+  all.
+- Most sessions after warm builds with Rust 1.99. It keeps the previous
+  session and links its files into the next one, so neither is the only owner.
+  Removing one of them would also invalidate the other's record. Rust 1.100
+  and later do not link sessions.
+
+No build automatically enforces these limits. Use
+[`forge store gc`](#forge-store) for the separate shared store.
+
 ## `forge du`
 
 ```sh

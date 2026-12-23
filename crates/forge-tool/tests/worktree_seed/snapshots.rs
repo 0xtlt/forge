@@ -170,6 +170,71 @@ fn divergent_first_builds(name: &str, plugin: Option<&Path>) {
     assert!(!restored(&log) && log.contains("member-stable"), "{log}");
 }
 
+/// `forge cache doctor --apply` with a budget of zero in `tree`: how many
+/// finalized sessions there were, all of which it must remove.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn evict(f: &Fixture, tree: &str) -> usize {
+    let sessions = || {
+        let list = |dir: &Path| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
+        list(&f.dir.join(tree).join("target/debug/incremental"))
+            .iter()
+            .flat_map(|krate| list(krate))
+            .count()
+    };
+    let before = sessions();
+    let out = f
+        .command(env!("CARGO_BIN_EXE_forge"), tree)
+        .args(["cache", "doctor", "--max-size=0", "--apply"])
+        .env("FORGE_CARGO", env!("CARGO"))
+        .output()
+        .unwrap();
+    let report = [out.stdout, out.stderr].concat();
+    let report = String::from_utf8_lossy(&report);
+    assert!(out.status.success(), "{report}");
+    assert_eq!(sessions(), 0, "{report}");
+    before
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_doctor_evicts_restored_sessions_and_no_snapshot_llvm() {
+    with_llvm(|plugin| evicted_sessions("doctor-llvm", plugin));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_doctor_evicts_restored_sessions_and_no_snapshot_forge() {
+    with_forge(|plugin| evicted_sessions("doctor-forge", plugin));
+}
+
+/// The doctor frees local sessions. A snapshot is in the store: it still
+/// seeds a worktree when the checkout it is from has no session left. What a
+/// build made of it is as removable as any other session.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn evicted_sessions(name: &str, plugin: Option<&Path>) {
+    let f = Fixture::new(name);
+    edit(&f, "main", 1, false);
+    let log = run(&mut build(&f, "main", plugin));
+    assert!(pack(&log, "member", " stored"), "{log}");
+    // `app` and `member`.
+    assert_eq!(evict(&f, "main"), 2, "{log}");
+
+    edit(&f, "two", 2, true);
+    let (ok, line) = f.seed("two", &[]);
+    assert!(ok && !line.contains(", 0 snapshot"), "{line}");
+    let log = run(&mut build(&f, "two", plugin));
+    assert!(restored(&log), "{log}");
+    check(&f, "two", 42);
+    assert_eq!(evict(&f, "two"), 2, "{log}");
+
+    // Neither checkout needs what was removed.
+    for (tree, value) in [("main", 3), ("two", 4)] {
+        edit(&f, tree, value, false);
+        run(&mut build(&f, tree, plugin));
+        check(&f, tree, 40 + value as i32);
+    }
+}
+
 /// Make the existing workspace dependency-free. The only possible reason
 /// for a successful seed is then a portable session.
 fn dependency_free(f: &Fixture, members: &str) {

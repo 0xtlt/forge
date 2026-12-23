@@ -8426,7 +8426,10 @@ fn install_fresh_session(real_incr_dir: &Path, crate_dir: &str, session_dir: &st
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o644);
         let _ = opts.open(&lock_path);
     }
-    let _ = fs::rename(session_path, dest_crate.join(session_dir));
+    let dest = dest_crate.join(session_dir);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::cache_disk::record_install(session_path, &dest);
+    let _ = fs::rename(session_path, dest);
 }
 
 fn expand_rel_out_dir_in_artifact(line: &[u8], rel: &str, abs: &str) -> Option<Vec<u8>> {
@@ -8549,6 +8552,8 @@ struct UnitReport {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ReportOutcome {
     guard: GuardVerdict,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    incremental: Option<crate::cache_disk::WorkingSession>,
     /// `(source, module)` of each module whose optimized object and IR
     /// came from the backend's records (`store` or `local`).
     reused: Vec<(String, String)>,
@@ -8637,6 +8642,16 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
                 }
                 _ => strange = true,
             }
+        } else if let Some(rest) = line.strip_prefix("incremental ") {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if out.incremental.is_none()
+                && let Some(session) = crate::cache_disk::WorkingSession::parse(rest, token)
+            {
+                out.incremental = Some(session);
+                continue;
+            }
+            let _ = rest;
+            strange = true;
         } else if line == armed && was_first {
         } else if line == clean {
             cleans += 1;
@@ -8645,6 +8660,10 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
         }
     }
     let armed_first = text.lines().next() == Some(armed.as_str());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !armed_first || strange {
+        out.incremental = None;
+    }
     out.guard = match dylib {
         Some(path) => GuardVerdict::DylibLoaded(path),
         None if armed_first && cleans == 1 && !strange => GuardVerdict::Clean,
@@ -9250,6 +9269,17 @@ impl Unit<'_> {
             hold_metadata: restored.is_some() && self.survives_restored_crash(),
             ..Forward::default()
         };
+        // After a restore: the session it brought is not this compile's.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let check_session_before = || {
+            if !self.inv.is_check() || self.ctx.no_store || user_asks_incremental() {
+                return None;
+            }
+            let incr = cargo_incremental_dir(args, self.inv.out_dir)?;
+            crate::cache_disk::CheckSession::before(&incr, self.inv.crate_name, self.inv.out_dir, &self.inv.output_stem())
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut check_session = check_session_before();
         let mut run = run_rustc(
             compiler,
             args,
@@ -9291,6 +9321,11 @@ impl Unit<'_> {
                     *forward.seen.entry(line).or_default() += 1;
                 }
                 remove_partial_outputs(self.inv);
+                // The next session can get the inode of the one just removed.
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    check_session = check_session_before();
+                }
                 // The second run has no such session: cargo gets its
                 // metadata as it comes.
                 forward.hold_metadata = false;
@@ -9438,6 +9473,14 @@ impl Unit<'_> {
             return (UnitResult { code: 0, backend: initial_backend }, store::InflightOutcome::Unshareable);
         }
         let report = self.report.map(UnitReport::read).unwrap_or_default();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if fresh_incr.is_none() {
+            if let (Some(witness), Some(incr)) = (&report.incremental, self.incr.cargo_dir) {
+                witness.record(incr, self.inv.crate_name);
+            } else if let Some(check) = check_session {
+                check.record();
+            }
+        }
         for (source, module) in &report.reused {
             session_log(self.ctx, BACKEND_REUSE_EVENT, self.inv, 0, 0, &format!("{source} {module}"));
         }
@@ -21130,6 +21173,21 @@ mod tests {
         let both = parse(format!("armed {t}\nreuse library local app.x-cgu.0\nreuse library store dep.y-cgu.0\nclean {t}\n"));
         assert_eq!(both.guard, GuardVerdict::Clean);
         assert_eq!(both.reused, [("local".to_owned(), "app.x-cgu.0".to_owned()), ("store".to_owned(), "dep.y-cgu.0".to_owned())]);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let session = format!("incremental {t} 1 2 demo-123 s-abc-123");
+            let valid = parse(format!("armed {t}\n{session}\nclean {t}\n"));
+            assert_eq!(valid.guard, GuardVerdict::Clean);
+            assert!(valid.incremental.is_some());
+            for text in [
+                format!("{session}\n"),
+                format!("armed {other}\n{session}\n"),
+                format!("armed {t}\n{session}\n{session}\n"),
+                format!("armed {t}\nincremental {other} 1 2 demo-123 s-abc-123\n"),
+            ] {
+                assert!(parse(text).incremental.is_none());
+            }
+        }
         // A dylib query vetoes wherever it is, and a `clean` cannot undo it.
         for text in [format!("armed {t}\ndylib\t/d/libm.so\nclean {t}\n"), format!("armed {t}\nclean {t}\ndylib\t/d/libm.so\n"), "dylib\t/d/libm.so\n".to_owned()] {
             assert_eq!(parse(text).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()));
