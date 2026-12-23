@@ -748,6 +748,84 @@ block0(v0: i128, v1: i128):
     assert_has(&t, "umulhi");
 }
 
+/// i128 division by every kind of constant the frontend keeps as an IR
+/// operation (those that fit a sign-extended `iconst`): huge unsigned
+/// divisors, negative powers of two, -1, and signed magic divisors.
+#[test]
+fn i128_division_by_iconst_divisors_matches_the_interpreter() {
+    let src = r#"
+func @u(i128) -> i128, i128, i128, i128, i128, i128, i128, i128, i128, i128 export {
+block0(x: i128):
+  k0 = iconst.i128 -16
+  q0 = udiv x, k0
+  r0 = urem x, k0
+  k1 = iconst.i128 -1
+  q1 = udiv x, k1
+  r1 = urem x, k1
+  k2 = iconst.i128 -9223372036854775808
+  q2 = udiv x, k2
+  r2 = urem x, k2
+  k3 = iconst.i128 9223372036854775807
+  q3 = udiv x, k3
+  r3 = urem x, k3
+  k4 = iconst.i128 3
+  q4 = udiv x, k4
+  r4 = urem x, k4
+  return q0, r0, q1, r1, q2, r2, q3, r3, q4, r4
+}
+func @s(i128) -> i128, i128, i128, i128, i128, i128, i128, i128, i128, i128, i128, i128 export {
+block0(x: i128):
+  k0 = iconst.i128 -2
+  q0 = sdiv x, k0
+  r0 = srem x, k0
+  k1 = iconst.i128 2
+  q1 = sdiv x, k1
+  r1 = srem x, k1
+  k2 = iconst.i128 -3
+  q2 = sdiv x, k2
+  r2 = srem x, k2
+  k3 = iconst.i128 -9223372036854775808
+  q3 = sdiv x, k3
+  r3 = srem x, k3
+  k4 = iconst.i128 7
+  q4 = sdiv x, k4
+  r4 = srem x, k4
+  k5 = iconst.i128 1
+  q5 = sdiv x, k5
+  r5 = srem x, k5
+  return q0, r0, q1, r1, q2, r2, q3, r3, q4, r4, q5, r5
+}
+"#;
+    let xs = [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        -3,
+        15,
+        -16,
+        i64::MIN as i128,
+        i64::MIN as i128 - 1,
+        i64::MAX as i128,
+        u64::MAX as i128,
+        1 << 64,
+        -(1 << 64) - 1,
+        i128::MIN,
+        i128::MIN + 1,
+        i128::MAX,
+        i128::MAX - 15,
+        123456789012345678901234567890,
+        -98765432109876543210987654321,
+    ];
+    let runs: Vec<_> = xs.iter().flat_map(|&x| [("u", vec![Val::i128(x)]), ("s", vec![Val::i128(x)])]).collect();
+    let m = opt(src, OptLevel::O2, &runs);
+    let t = text(&m, "u");
+    assert_not(&t, "= udiv ");
+    assert_not(&t, "= urem ");
+}
+
 #[test]
 fn licm_hoists_invariant_computation() {
     let src = r#"

@@ -6355,3 +6355,53 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// An i128 division by a divisor that fits a sign-extended 64-bit `iconst`
+/// stays an IR operation for instcombine and legalization. Other constant
+/// divisors (`1 << 64`, `i128::MIN`) and variable ones are helper calls.
+#[test]
+fn i128_division_by_an_iconst_divisor_stays_an_ir_operation() {
+    let Some(plugin) = plugin() else { return };
+    let targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin"];
+    let dir = scratch("i128-const-div");
+    let src = dir.join("divs.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)] pub fn udiv10(a: u128) -> u128 { a / 10 }
+#[unsafe(no_mangle)] pub fn urem_max(a: u128) -> u128 { const K: u128 = u128::MAX - 1; a % K }
+#[unsafe(no_mangle)] pub fn sdiv_neg2(a: i128) -> i128 { a / -2 }
+#[unsafe(no_mangle)] pub fn srem_i64_min(a: i128) -> i128 { const K: i128 = i64::MIN as i128; a % K }
+#[unsafe(no_mangle)] pub fn udiv_2_64(a: u128) -> u128 { const K: u128 = 1 << 64; a / K }
+#[unsafe(no_mangle)] pub fn srem_i128_min(a: i128) -> i128 { a % i128::MIN }
+#[unsafe(no_mangle)] pub fn udiv_var(a: u128, b: u128) -> u128 { a / b }
+"#).unwrap();
+    let expect = [
+        ("udiv10", "= udiv "),
+        ("urem_max", "= urem "),
+        ("sdiv_neg2", "= sdiv "),
+        ("srem_i64_min", "= srem "),
+        ("udiv_2_64", "call @__udivti3("),
+        ("srem_i128_min", "call @__modti3("),
+        ("udiv_var", "call @__udivti3("),
+    ];
+    for target in targets.into_iter().filter(|t| target_has_std(t)) {
+        let ll = dir.join(format!("{target}.ll"));
+        let out = rustc()
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-type=lib", "-Copt-level=0", "--emit=llvm-ir", "--target", target, "-o"])
+            .arg(&ll)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{target}: {}", String::from_utf8_lossy(&out.stderr));
+        let text = std::fs::read_to_string(&ll).unwrap();
+        for (name, want) in expect {
+            let start = text.find(&format!("func @{name}(")).unwrap_or_else(|| panic!("{target}: no {name} in {text}"));
+            let body = &text[start..start + text[start..].find("\n}\n").unwrap()];
+            assert!(body.contains(want), "{target}: {name} lacks `{want}`:\n{body}");
+            let ops = ["= udiv ", "= sdiv ", "= urem ", "= srem "].iter().filter(|op| body.contains(**op)).count();
+            let calls = ["@__udivti3(", "@__divti3(", "@__umodti3(", "@__modti3("].iter().filter(|c| body.contains(**c)).count();
+            assert_eq!(ops + calls, 1, "{target}: {name}:\n{body}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

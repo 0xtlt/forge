@@ -1520,6 +1520,39 @@ block2:
     }
 
     #[test]
+    fn division_by_a_constant_calls_the_helper_with_the_sign_extended_divisor() {
+        for (op, lc) in [("udiv", LibCall::Udivti3), ("sdiv", LibCall::Divti3), ("urem", LibCall::Umodti3), ("srem", LibCall::Modti3)] {
+            for k in [10i64, -1, -2, -16, i64::MIN] {
+                let f = legalized(&format!(
+                    "
+func @f(i128) -> i128 export {{
+block0(x: i128):
+  k = iconst.i128 {k}
+  q = {op} x, k
+  return q
+}}
+"
+                ));
+                let call = f
+                    .layout_insts()
+                    .find_map(|(_, i)| match *f.inst(i) {
+                        InstData::Call { callee, args } if func_id_libcall(callee) == Some(lc) => Some((i, args)),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{op} by {k}: no {lc:?} call\n{f}"));
+                let args = f.list(call.1);
+                assert_eq!(args.len(), 4, "{op} by {k}\n{f}");
+                let entry = f.block_params(f.layout[0]);
+                assert_eq!(&args[..2], entry, "{op} by {k}\n{f}");
+                assert_eq!(f.iconst_value(args[2]), Some(k), "{op} by {k}\n{f}");
+                assert_eq!(f.iconst_value(args[3]), Some(k >> 63), "{op} by {k}\n{f}");
+                let results: Vec<Value> = f.inst_results(call.0).collect();
+                assert_eq!(returned(&f), &results[..], "{op} by {k}\n{f}");
+            }
+        }
+    }
+
+    #[test]
     fn a_constant_and_its_sign_word_are_recognized() {
         // The halves of a constant `i128` that fits in a signed word.
         let old = Function::default();
