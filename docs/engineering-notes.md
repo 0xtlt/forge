@@ -1200,7 +1200,17 @@ Readers accept legacy V1 records as well as solid V2 and block-based V3.
 Both writers enforce the same 4096-file limit and compressed budget of
 `(incr_max_size / 4).clamp(16 MiB, 128 MiB)`.
 
-Forge chooses one encoder before streaming the session.
+Rust sessions compress about 3:1, so a session above 256 MiB often cannot fit
+the default 96 MiB. When the raw size exceeds twice the compressed limit (and
+32 MiB), Forge first compresses 128 probes of 64 KiB spread over the input and
+projects the total. It refuses the session before encoding if the projection
+exceeds the limit by more than 1/16. If two probes hold the same data, or a
+file cannot be read, the encoder decides instead. So a session that ends just
+over the limit still costs a full encoding, and highly compressible or
+repetitive sessions up to 1 GiB can still be stored. The projection never
+admits anything. The exact limit applies during encoding as before.
+
+Forge then chooses one encoder before streaming the session.
 
 - Below 4 MiB raw, or with no full 1 MiB file block to sample, use a solid
   V2 pack at `v2/incr-packs/<ab>/<pack_blake3>.zst`.

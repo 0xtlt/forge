@@ -6108,6 +6108,7 @@ impl Store {
     /// Returns a [`PackRefusal`] (and deletes the temporary file) if any file
     /// leaks a forbidden path (`has_leak`), exceeds size/file-count caps,
     /// changes size concurrently, or compresses larger than `max_pack_bytes`.
+    /// A session projected to end far above that is refused before encoding.
     #[allow(clippy::too_many_arguments)]
     pub fn stage_incremental_pack(
         &self,
@@ -6186,6 +6187,9 @@ impl Store {
         }
 
         let chunked = match format {
+            PackFormat::Auto(_) if chunks::far_over_budget(&sorted, raw_bytes, max_pack_bytes) => {
+                return Ok(Err(PackRefusal::TooLarge));
+            }
             PackFormat::Auto(k1) => chunks::select(self, k1, raw_bytes, &sorted),
             #[cfg(test)]
             PackFormat::Forced(chunked) => chunked,

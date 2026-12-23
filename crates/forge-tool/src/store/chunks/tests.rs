@@ -321,6 +321,92 @@ fn concurrent_publish_and_restore_see_complete_sessions() {
 }
 
 #[test]
+fn far_oversized_sessions_are_refused_before_encoding() {
+    let f = Fixture::new("chunk-projection");
+    let src = f.dir.join("input");
+    let limit = 16 << 20;
+    let key = "a".repeat(64);
+    // The refusal and how many bytes the encoder scanned before it.
+    let stage = |size: u64| {
+        let scanned = std::cell::Cell::new(0);
+        let files = [(FILE.into(), src.clone(), size)];
+        let staged = f
+            .store
+            .stage_incremental_pack(&key, CRATE, SESSION, &files, limit, 0, |data| {
+                scanned.set(scanned.get() + data.len());
+                false
+            })
+            .unwrap();
+        (staged, scanned.get())
+    };
+    let random = incompressible_bytes(40 * BLOCK, 11);
+    let size = random.len() as u64;
+    let mixed = |blocks: usize| {
+        // Spread the incompressible blocks over the file.
+        let mut data = vec![0; random.len()];
+        for i in 0..blocks {
+            let at = i * 40 / blocks * BLOCK;
+            data[at..at + BLOCK].copy_from_slice(&random[at..at + BLOCK]);
+        }
+        data
+    };
+
+    // Far over the limit, whether or not everything is incompressible.
+    for data in [random.clone(), mixed(24)] {
+        fs::write(&src, &data).unwrap();
+        let (staged, scanned) = stage(size);
+        assert_eq!(staged.err(), Some(PackRefusal::TooLarge));
+        assert_eq!(scanned, 0);
+    }
+    assert!(fs::read_dir(f.store.root.join("tmp")).map_or(true, |mut d| d.next().is_none()));
+
+    // Under the limit: mostly zeros, then few blocks repeated many times.
+    for data in [mixed(12), mixed(1), random[..5 * BLOCK].repeat(8)] {
+        fs::write(&src, &data).unwrap();
+        let (staged, scanned) = stage(size);
+        assert_eq!(scanned, data.len());
+        assert!(
+            f.store
+                .write_incremental_pack(&key, &f.k2, staged.ok().unwrap())
+                .unwrap()
+        );
+        f.assert_restores(&f.store.read_incremental(&key, &f.k2).unwrap(), &data);
+    }
+
+    // Slightly over: the encoder decides, and still enforces the limit.
+    fs::write(&src, mixed(16)).unwrap();
+    let (staged, scanned) = stage(size);
+    assert_eq!(staged.err(), Some(PackRefusal::TooLarge));
+    assert!(scanned > 0);
+    // So does it for a session that shrank or disappeared.
+    fs::write(&src, &random[..BLOCK]).unwrap();
+    assert_eq!(stage(size).0.err(), Some(PackRefusal::Unusable));
+    fs::remove_file(&src).unwrap();
+    assert_eq!(stage(size).0.err(), Some(PackRefusal::Unusable));
+    assert_eq!(fs::read_dir(f.store.root.join("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn projection_reads_small_files_as_one_stream() {
+    let f = Fixture::new("projection-small");
+    let data = incompressible_bytes(40 * BLOCK, 12);
+    let mut paths = Vec::new();
+    // Many files smaller than one probe, some of them empty.
+    for (i, part) in data.chunks(20_011).enumerate() {
+        let path = f.dir.join(format!("{i:05}"));
+        fs::write(&path, if i % 2 == 0 { part } else { &[] }).unwrap();
+        paths.push(path);
+    }
+    let files: Vec<_> = paths
+        .iter()
+        .map(|p| ("", p.as_path(), p.metadata().unwrap().len()))
+        .collect();
+    let raw: u64 = files.iter().map(|f| f.2).sum();
+    let projected = project(&files, raw).unwrap().unwrap();
+    assert!(projected.abs_diff(raw) < raw / 50, "{projected} {raw}");
+}
+
+#[test]
 #[ignore = "writes and verifies a 257 MiB synthetic file"]
 fn above_solid_cap() {
     let f = Fixture::new("chunk-large");

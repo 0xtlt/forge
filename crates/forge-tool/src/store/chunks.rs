@@ -95,6 +95,81 @@ fn sample_hits(store: &Store, files: &[(&str, &Path, u64)], blocks: u64, raw: u6
     false
 }
 
+const PROBES: u64 = 128;
+const PROBE: usize = 64 << 10;
+
+/// Is this session so far over `limit` that encoding it would be wasted?
+/// Compress 8 MiB spread over the input, at most a quarter of it, and
+/// project the total. This only ever skips an optional write. Sessions close
+/// to the limit, those that share blocks with themselves and those that
+/// cannot be read go to the encoder, which enforces the exact limit.
+pub(super) fn far_over_budget(files: &[(&str, &Path, u64)], raw: u64, limit: u64) -> bool {
+    // Rust sessions compress about 3:1. Do not probe those likely to fit.
+    if raw <= limit.saturating_mul(2) || raw < 4 * PROBES * PROBE as u64 {
+        return false;
+    }
+    let Ok(projected) = project(files, raw) else {
+        return false;
+    };
+    // The margin exceeds the largest error measured on real sessions (6%).
+    projected.is_some_and(|bytes| bytes > limit + limit / 16)
+}
+
+// None if probes repeat. V3 stores equal blocks once, so the total could be
+// much smaller than any projection.
+fn project(files: &[(&str, &Path, u64)], raw: u64) -> io::Result<Option<u64>> {
+    let mut encoder = zstd::bulk::Compressor::new(INCR_ZSTD_LEVEL)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut buf = Vec::with_capacity(PROBE);
+    let (mut read, mut encoded) = (0, 0);
+    let mut rest = files;
+    let mut start = 0;
+    let stride = raw / PROBES;
+    for i in 0..PROBES {
+        // One probe per stride, at a varying place so that no periodic
+        // layout can hide between them, and never the same bytes twice.
+        let jitter = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        let at = i * stride + (((stride - PROBE as u64) * jitter) >> 32);
+        while let Some((&(_, _, len), next)) = rest.split_first()
+            && at >= start + len
+        {
+            start += len;
+            rest = next;
+        }
+        let mut offset = at - start;
+        // Blocks start at multiples of BLOCK in a large file. Use the same
+        // few places in each so that probes of equal blocks can be equal.
+        if rest.first().is_some_and(|f| f.2 >= BLOCK as u64) {
+            offset -= offset % PROBE as u64;
+        }
+        buf.clear();
+        for &(_, file, len) in rest {
+            let want = (len - offset).min((PROBE - buf.len()) as u64);
+            if want != 0 {
+                let mut file = open_regular(file)?;
+                file.seek(io::SeekFrom::Start(offset))?;
+                if file.take(want).read_to_end(&mut buf)? as u64 != want {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            offset = 0;
+            if buf.len() == PROBE {
+                break;
+            }
+        }
+        let len = encoder.compress(&buf)?.len();
+        // Repeated runs of zeros cost nothing and say nothing.
+        if len > PROBE / 16 && !seen.insert(blake3::hash(&buf)) {
+            return Ok(None);
+        }
+        read += buf.len() as u64;
+        encoded += len as u64;
+    }
+    Ok(Some(
+        (encoded as u128 * raw as u128 / read.max(1) as u128) as u64,
+    ))
+}
+
 fn links_available(store: &Store) -> io::Result<()> {
     let src = store.tmp_path();
     store.with_store_parent(&src, || create_private_file(&src))?;
