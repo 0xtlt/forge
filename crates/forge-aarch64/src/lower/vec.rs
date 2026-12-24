@@ -455,6 +455,27 @@ impl<'a> Lower<'a> {
     fn lower_insert(&mut self, inst: Inst, shape: VecShape, lane: u8, v: Value, x: Value, res: Value) {
         let rd = self.vreg(res);
         let size = esize(shape);
+        // A scalar SIMD load zeroes the remaining bits of the register.
+        // Partial vectorizer loads use exactly this zero-base insertion.
+        if lane == 0
+            && shape.bits() == 128
+            && self.vconst_bits(v) == Some(0)
+            && let Some(d) = self.fusable(x, inst)
+            && let InstData::Load { ty, addr, offset, .. } = *self.f.inst(d)
+            && ty == shape.lane_ty()
+            && let Some(op) = match ty {
+                Type::I16 => Some(LoadOp::F16),
+                Type::I32 => Some(LoadOp::F32),
+                Type::I64 => Some(LoadOp::F64),
+                _ => None,
+            }
+        {
+            self.fuse(d);
+            self.consume(v);
+            let mem = self.amode(addr, offset as i64, ty.bytes(), d);
+            self.emit(MInst::Load { op, rd, mem });
+            return;
+        }
         // The lane comes from another vector's lane of the same width.
         if let Some(d) = self.fusable(x, inst)
             && let InstData::ExtractLane { shape: s2, lane: l2, arg: w } = *self.f.inst(d)
@@ -1537,11 +1558,25 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecRRR { op: sop, size, rd, rn, rm: m });
             return;
         }
-        let mask = self.vec_const_reg(splat_bits(lb, lb as u64 - 1));
+        let modulo_mask = splat_bits(lb, lb as u64 - 1);
+        // A bitwise AND with a constant that clears every out-of-range
+        // count bit already implements the modulo reduction.
+        let bounded = match self.f.value_inst_data(self.f.resolve(b)) {
+            Some(InstData::VBinary { op: BinaryOp::Band, args, .. }) => {
+                args.iter().any(|&v| self.vconst_bits(v).is_some_and(|bits| bits & !modulo_mask == 0))
+            }
+            _ => false,
+        };
+        let mask = (!bounded).then(|| self.vec_const_reg(modulo_mask));
         let rn = self.reg(a);
         let rb = self.reg(b);
-        let t = self.new_vreg(RegClass::Vector);
-        self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: t, rn: rb, rm: mask });
+        let t = if let Some(mask) = mask {
+            let t = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: t, rn: rb, rm: mask });
+            t
+        } else {
+            rb
+        };
         let amt = if op == BinaryOp::Ishl {
             t
         } else {
