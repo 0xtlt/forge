@@ -598,3 +598,55 @@ block3:
     assert_eq!(movzx_count, 1, "expected only one `movzx` (for load.i8), got {movzx_count}: {:02x?}", cf_zext_i8.code);
     run_bytes_cases("last_byte_i8", &cf_zext_i8, &[(b"", 0), (b"\x01\x7f\xff", 0xff), (b"\x80", 0x80)]);
 }
+
+/// A loop with two exits keeps its values in the registers they come back in,
+/// whichever way its tests are written: no copies, and no jump over them, on
+/// the way back.
+#[test]
+fn loop_with_two_exits_has_no_copies_on_its_back_edge() {
+    let again = "block3(i1, zr1, zi1, tr1, ti1)";
+    for (count, limit) in [
+        ("slt i1, k\n  brif go, block4, block5".to_string(), format!("le s, lim\n  brif small, {again}, block5")),
+        ("sge i1, k\n  brif go, block5, block4".to_string(), format!("gt s, lim\n  brif small, block5, {again}")),
+    ] {
+        let cf = compile(&format!(
+            r#"
+func @orbit(f64, f64, f64, i32) -> f64 export {{
+block0(cr: f64, ci: f64, lim: f64, n: i32):
+  z = fconst.f64 0
+  c0 = iconst.i32 0
+  jump block1(c0, z)
+block1(y: i32, acc: f64):
+  more = icmp slt y, n
+  brif more, block2, block6
+block2:
+  jump block3(c0, z, z, z, z)
+block3(i: i32, zr: f64, zi: f64, tr: f64, ti: f64):
+  a = fadd zr, zr
+  b = fmul a, zi
+  zi1 = fadd b, ci
+  d = fsub tr, ti
+  zr1 = fadd d, cr
+  tr1 = fmul zr1, zr1
+  ti1 = fmul zi1, zi1
+  one = iconst.i32 1
+  i1 = iadd i, one
+  s = fadd tr1, ti1
+  k = iconst.i32 50
+  go = icmp {count}
+block4:
+  small = fcmp {limit}
+block5:
+  acc1 = fadd acc, s
+  y1 = iadd y, one
+  jump block1(y1, acc1)
+block6:
+  return acc
+}}
+"#
+        ));
+        // `ucomisd xmm, xmm`, then `jae` or `jbe` back to the start of the loop.
+        let closes = |w: &[u8]| w[..2] == [0x0f, 0x2e] && w[2] >= 0xc0 && matches!(w[3], 0x73 | 0x76) && w[4] >= 0x80;
+        assert!(cf.code.windows(5).any(closes), "expected a copy-free back edge: {:02x?}", cf.code);
+    }
+}

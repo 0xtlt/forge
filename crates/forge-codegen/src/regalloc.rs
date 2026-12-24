@@ -3717,7 +3717,8 @@ impl RegAllocator {
     /// Otherwise, splits each loop's base weight across non-cold non-exit
     /// branches in topological order over intra-loop DAG edges so shallower
     /// branches outrank deeper nested arms (for example in cascading if/else
-    /// chains like UTF-8 or varint decoding).
+    /// chains like UTF-8 or varint decoding). An exit takes no share, see
+    /// [`Self::count_staying_succs`].
     fn compute_copy_weights(&mut self, f: &RaFunc) {
         let nb = f.blocks.len();
         self.copy_weight.clear();
@@ -3758,6 +3759,7 @@ impl RegAllocator {
             }
         }
 
+        let n_stay = self.count_staying_succs(f);
         self.copy_weight.resize(nb, 0);
         let mut queue = std::mem::take(&mut self.tmp_blocks);
         queue.clear();
@@ -3773,17 +3775,9 @@ impl RegAllocator {
             head += 1;
             let fb = self.copy_weight[b];
             let bl = &f.blocks[b];
-            let bw_b = self.block_weight[b];
             let start = bl.succ_start as usize;
             let end = (bl.succ_start + bl.succ_len) as usize;
-            let mut n_stay = 0u32;
-            for &succ in &f.succs[start..end] {
-                let s = succ as usize;
-                if !f.is_block_cold(s) && self.block_weight[s] >= bw_b {
-                    n_stay += 1;
-                }
-            }
-            let share = fb.checked_div(n_stay).map_or(0, |q| q.max(1));
+            let share = fb.checked_div(n_stay[b]).map_or(0, |q| q.max(1));
             for (off, &succ) in f.succs[start..end].iter().enumerate() {
                 let s = succ as usize;
                 if is_dag_edge(b, start + off, s) {
@@ -3801,6 +3795,64 @@ impl RegAllocator {
                 *w = cap_of(b);
             }
         }
+    }
+
+    /// Per block: how many of its edges share its frequency in
+    /// [`Self::compute_copy_weights`]. In a loop these are the edges that can
+    /// come back to its header. The place of a block does not tell: the edge
+    /// block of an exit, or a whole path that returns, is laid out among the
+    /// blocks of the loop it leaves.
+    ///
+    /// Goes through the blocks backwards, so that all but the edges to a
+    /// block above know which loops their target comes back to. Loops nest by
+    /// position: of two loops around a block, the inner one has the higher
+    /// header. Loops are kept as header + 1, and 0 is no loop.
+    fn count_staying_succs(&self, f: &RaFunc) -> Vec<u32> {
+        let nb = f.blocks.len();
+        let mut n_stay = vec![0u32; nb];
+        // Per block, the innermost loop it can come back to.
+        let mut inner = vec![0u32; nb];
+        // Per loop header, the next loop out that its blocks come back to.
+        let mut outer = vec![0u32; nb];
+        for b in (0..nb).rev() {
+            if f.is_block_cold(b) {
+                continue;
+            }
+            let bl = &f.blocks[b];
+            for k in bl.succ_start as usize..(bl.succ_start + bl.succ_len) as usize {
+                let s = f.succs[k] as usize;
+                if f.is_block_cold(s) {
+                    continue;
+                }
+                let mut t = if s > b {
+                    inner[s]
+                } else if self.has_loops && self.loop_edge[k] {
+                    s as u32 + 1
+                } else {
+                    self.loop_inner[s].wrapping_add(1)
+                };
+                // The edge enters the loops that start below it.
+                while t > b as u32 + 1 {
+                    t = outer[t as usize - 1];
+                }
+                let (mut hi, mut lo) = (inner[b].max(t), inner[b].min(t));
+                if t > inner[b] {
+                    inner[b] = t;
+                    n_stay[b] = 0;
+                }
+                if t == inner[b] && self.block_weight[s] >= self.block_weight[b] {
+                    n_stay[b] += 1;
+                }
+                // What comes back to both loops makes the outer one hold the
+                // inner one.
+                while lo != 0 && lo != hi {
+                    let o = &mut outer[hi as usize - 1];
+                    (hi, lo) = ((*o).max(lo), (*o).min(lo));
+                    *o = hi;
+                }
+            }
+        }
+        n_stay
     }
 
     /// Indexes `copy_edges` per vreg, weighted by block (loop depth and branch frequency).
@@ -9355,6 +9407,66 @@ mod hotness_eviction_tests {
         );
         let b2_copies = out.edits.iter().filter(|e| e.gap == b2_gap).count();
         assert_eq!(b2_copies, 0, "fast-path edge B2 should have zero copy edits: {:?}", out.edits);
+    }
+
+    /// The copy weights of a function that is only control flow, given the
+    /// successors of each block.
+    fn copy_weights(blocks: &[&[u32]]) -> Vec<u32> {
+        let mut f = RaFunc::default();
+        for succs in blocks {
+            f.begin_block();
+            inst(&mut f, &[]);
+            for &s in *succs {
+                f.add_succ(s);
+            }
+        }
+        let mut ra = RegAllocator::new();
+        ra.run(&f, &int_env(4), &mut RaOutput::default()).unwrap();
+        ra.copy_weight
+    }
+
+    #[test]
+    fn loop_exits_take_no_share_of_the_frequency() {
+        // The edge blocks of the exits (3 and 5, or 4) are laid out in the loop.
+        let two_exits = copy_weights(&[&[1], &[2, 3], &[4, 5], &[6], &[6], &[1], &[]]);
+        assert_eq!(two_exits[1..6], [256; 5]);
+        let other_order = copy_weights(&[&[1], &[2, 3], &[6], &[4, 5], &[1], &[6], &[]]);
+        assert_eq!(other_order[1..5], [256; 4]);
+        // An exit that is a path of its own (3 and 4), with a branch in it.
+        let returns = copy_weights(&[&[1], &[2, 5], &[3, 4], &[], &[], &[1]]);
+        assert_eq!(returns[1..], [256, 256, 128, 128, 256]);
+        // Branches that stay (2 and 4) still share the frequency, exit or not.
+        let split = copy_weights(&[&[1], &[2, 3, 4], &[5], &[6], &[5], &[1], &[]]);
+        assert_eq!(split[1..6], [256, 128, 128, 128, 256]);
+        // So does one (4) that is laid out below the block it goes on with.
+        let below = copy_weights(&[&[1], &[2, 4], &[3], &[5], &[3], &[6, 7], &[1], &[]]);
+        assert_eq!(below[1..7], [256, 128, 256, 128, 256, 256]);
+    }
+
+    #[test]
+    fn exits_of_nested_loops_take_no_share_of_the_frequency() {
+        // Out of the inner loop (3 to 7) by an edge block (5) that goes on
+        // with the outer one (1 to 8).
+        let to_outer = copy_weights(&[&[1], &[2, 9], &[3], &[4, 5], &[6, 7], &[1], &[8], &[3], &[1], &[]]);
+        assert_eq!(to_outer[1..9], [256, 256, 4096, 4096, 4096, 4096, 4096, 256]);
+        // The loop at 3 is on a path that leaves the outer one (1 to 6).
+        let last_loop = copy_weights(&[&[1], &[2, 6], &[3], &[4, 5], &[3], &[], &[1]]);
+        assert_eq!([last_loop[1], last_loop[2], last_loop[6]], [256; 3]);
+        // The same, but the outer loop goes on after the loop at 3.
+        let inner_loop = copy_weights(&[&[1], &[2, 6], &[3], &[4, 5], &[3], &[1], &[1]]);
+        assert_eq!([inner_loop[1], inner_loop[2], inner_loop[6]], [256, 128, 128]);
+        // The loop at 3 (to 9) goes on with the outer one (1 to 10) from the
+        // loop at 5 in it only, and returns otherwise.
+        let from_innermost = copy_weights(&[
+            &[1], &[2, 10], &[3], &[4, 11], &[5], &[6, 7], &[1], &[8, 9], &[5], &[3], &[1], &[],
+        ]);
+        assert_eq!([from_innermost[1], from_innermost[2], from_innermost[10]], [256, 128, 128]);
+        // The loop at 6 goes on with both loops around it: the exit (4) of the
+        // one at 3 (to 10) still leaves that one.
+        let to_both = copy_weights(&[
+            &[1], &[2, 11], &[3], &[4, 5], &[1], &[6], &[7, 8], &[1], &[9, 10], &[6], &[3], &[1],
+        ]);
+        assert_eq!([to_both[3], to_both[5]], [4096; 2]);
     }
 }
 
