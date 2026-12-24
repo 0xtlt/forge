@@ -2464,7 +2464,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     };
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
-    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v3", level as u8 | size << 4));
+    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v4", level as u8 | size << 4));
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = pipeline_threads(bodies.len(), total);

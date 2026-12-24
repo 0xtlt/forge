@@ -324,6 +324,10 @@ fn defer_loaded_halves() -> bool {
 /// synchronizes between the first of them and the `or`, where the wide load
 /// goes.
 pub fn join_bytes(f: &mut Function) -> bool {
+    join_bytes_with_ctx(f, None)
+}
+
+pub(crate) fn join_bytes_with_ctx(f: &mut Function, cx: Option<&crate::PassCtx>) -> bool {
     let mut changed = false;
     let mut partial_or = Vec::new();
     for bi in 0..f.layout.len() {
@@ -367,7 +371,7 @@ pub fn join_bytes(f: &mut Function) -> bool {
     if changed {
         resolve_aliases(f);
     }
-    join_loaded_halves(f, &partial_or) | changed
+    join_loaded_halves(f, &partial_or, cx) | changed
 }
 
 /// A single-use chain joining two adjacent narrow loads. This also covers
@@ -424,91 +428,172 @@ fn loaded_halves(f: &Function, or: Inst) -> Option<LoadedHalves> {
     None
 }
 
-/// A widened read may no longer forward from a recent narrow store, even
-/// when the transformation is otherwise legal. Consider all paths into
-/// the read, including a loop's backedge from after the read.
-struct NarrowStores {
-    sites: Vec<(Block, Inst, usize)>,
-    cfg: Option<std::rc::Rc<Analyses>>,
+/// A widened read may no longer forward from a recent partial store.
+/// The possibility is not limited to *narrower* stores: a shifted
+/// same-width or larger store can also overlap only part of the read.
+/// Non-inlined calls and bulk memory operations can write such stores.
+#[derive(Clone, Copy)]
+enum ForwardingWrite {
+    Range(crate::alias::Loc, bool),
+    Call,
+    Unknown,
 }
 
-fn narrow_store(f: &Function, i: Inst) -> Option<crate::alias::Loc> {
-    let (addr, offset, ty) = match *f.inst(i) {
-        InstData::Store { addr, offset, value, .. } => (addr, i64::from(offset), f.value_type(value)),
-        InstData::AtomicStore { addr, value, .. } => (addr, 0, f.value_type(value)),
-        InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => (addr, 0, ty),
-        _ => return None,
+fn may_issue_store(d: &InstData) -> bool {
+    d.writes_memory() && !matches!(d, InstData::Lifetime { .. } | InstData::Fence { .. })
+}
+
+fn forwarding_write(f: &Function, i: Inst) -> Option<ForwardingWrite> {
+    let (addr, offset, size, exact_forward) = match *f.inst(i) {
+        InstData::Store { addr, offset, value, flags } => (
+            addr, i64::from(offset), u64::from(f.value_type(value).bytes()),
+            flags.contains(MemFlags::ALIGNED) && !flags.contains(MemFlags::VOLATILE),
+        ),
+        InstData::AtomicStore { addr, value, .. } => (addr, 0, u64::from(f.value_type(value).bytes()), false),
+        InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => (addr, 0, u64::from(ty.bytes()), false),
+        InstData::MemOp { args: [dst, _, len], .. } => (
+            dst, 0, iconst_of(f, f.resolve(len)).and_then(|(_, n)| u64::try_from(n).ok()).unwrap_or(u64::MAX), false,
+        ),
+        InstData::Call { .. } | InstData::CallIndirect { .. } => return Some(ForwardingWrite::Call),
+        // Lifetime markers, fences and the invoke terminator do not
+        // themselves issue a store; the accompanying call is tracked.
+        // Treat any future unclassified write conservatively.
+        _ => return may_issue_store(f.inst(i)).then_some(ForwardingWrite::Unknown),
     };
-    (ty.bytes() < 4).then(|| crate::alias::loc(f, addr, offset, u64::from(ty.bytes())))
+    (size != 0).then(|| ForwardingWrite::Range(crate::alias::loc(f, addr, offset, size), exact_forward))
 }
 
-impl NarrowStores {
-    fn new(f: &Function, sites: Vec<(Block, Inst, usize)>) -> Self {
-        let cfg = (!sites.is_empty() && sites.len() <= Self::LIMIT).then(|| analyses(f));
-        Self { sites, cfg }
-    }
+struct ReachingWrites {
+    sites: Vec<(Inst, usize)>,
+    ranges: Vec<(usize, usize)>,
+    cfg: Option<std::rc::Rc<Analyses>>,
+    alias: Option<crate::alias::AliasInfo>,
+}
 
+impl ReachingWrites {
     const LIMIT: usize = 256;
 
-    /// Only prove disjoint constant ranges across a backedge for a base
-    /// whose address cannot change between iterations. A loop-carried
-    /// pointer may otherwise make two different offsets alias dynamically.
-    fn may_alias(f: &Function, a: &crate::alias::Loc, b: &crate::alias::Loc, same_execution: bool) -> bool {
-        use crate::alias::Base::*;
-        if a.base == b.base {
-            let stable = match a.base {
-                Unknown => false,
-                Val(v) => matches!(f.value_def(v), ValueDef::Param(block, _) if Some(block) == f.entry_block()),
-                _ => true,
-            };
-            return if stable || same_execution && a.base != Unknown { a.overlaps(b, f.ptr_32) } else { true };
-        }
-        !matches!((a.base, b.base),
-            (Slot(_), Slot(_) | Sym(_) | Tls(_)) | (Sym(_) | Tls(_), Slot(_)) | (Sym(_), Sym(_)) | (Tls(_), Tls(_)))
+    fn alias_info(&mut self, f: &Function, cx: &crate::PassCtx) -> &crate::alias::AliasInfo {
+        self.alias.get_or_insert_with(|| crate::alias::AliasInfo::compute_cx(f, cx))
     }
 
-    fn reaches(&self, f: &Function, b: Block, first: usize, pair: &LoadedHalves) -> bool {
-        // Bound work on functions with a large number of stores. If
-        // aliasing cannot be assessed cheaply, preserve the narrow loads.
-        if self.sites.len() > Self::LIMIT {
-            return true;
+    /// An address derived from an entry parameter or a fixed object
+    /// denotes the same base across iterations. Loop-carried SSA bases
+    /// can denote different addresses on the preceding iteration.
+    fn stable(f: &Function, base: crate::alias::Base) -> bool {
+        use crate::alias::Base::*;
+        match base {
+            Unknown => false,
+            Val(v) => matches!(f.value_def(v), ValueDef::Param(block, _) if Some(block) == f.entry_block()),
+            _ => true,
         }
-        let Some(ana) = &self.cfg else { return false };
-        let load = crate::alias::loc(f, pair.addr, i64::from(pair.offset), u64::from(pair.wide.bytes()));
-        let mut risk = BitSet::new(f.blocks.len());
-        for &(block, i, pos) in &self.sites {
-            let Some(store) = narrow_store(f, i) else { continue };
-            if store.size >= load.size {
-                continue;
-            }
-            if block == b && pos < first && Self::may_alias(f, &store, &load, true) {
+    }
+
+    fn range_conflicts(&mut self, f: &Function, cx: Option<&crate::PassCtx>,
+        store: &crate::alias::Loc, load: &crate::alias::Loc, exact_forward: bool, same_execution: bool,
+    ) -> bool {
+        use crate::alias::Base::*;
+        if store.base == load.base {
+            if store.base == Unknown || !same_execution && !Self::stable(f, store.base) {
                 return true;
             }
-            if Self::may_alias(f, &store, &load, false) {
-                risk.insert(block.index());
+            // An identical naturally aligned ordinary store can forward
+            // to the combined load. Do not assume this of partially
+            // overlapping or possibly split larger/unaligned writes.
+            if exact_forward && store.off == load.off && store.size == load.size {
+                return false;
             }
+            return store.overlaps(load, f.ptr_32);
         }
-        if risk.is_empty() {
+        if matches!((store.base, load.base),
+            (Slot(_), Slot(_) | Sym(_) | Tls(_)) | (Sym(_) | Tls(_), Slot(_)) | (Sym(_), Sym(_)) | (Tls(_), Tls(_)))
+        {
             return false;
         }
-        // Do not mark b visited initially: a predecessor path returning to
-        // b includes its entire previous iteration, not just the prefix.
+        // The general alias proof is valid for the same dynamic
+        // execution, or for two invariant bases across a CFG edge.
+        if let Some(cx) = cx
+            && (same_execution || Self::stable(f, store.base) && Self::stable(f, load.base))
+        {
+            return self.alias_info(f, cx).may_alias(store, load);
+        }
+        true
+    }
+
+    fn call_conflicts(&mut self, f: &Function, cx: Option<&crate::PassCtx>, i: Inst,
+        load: &crate::alias::Loc, same_execution: bool,
+    ) -> bool {
+        let Some(cx) = cx else { return true };
+        // A no-write summary is independent of the current dynamic
+        // pointer value, even across an iteration or an indirect path.
+        if let InstData::Call { callee, .. } = *f.inst(i)
+            && (crate::fnattr::summary_of(cx, callee).is_some_and(|s| s.no_write)
+                || crate::util::is_pure_backend_intrinsic(cx.decls.func(callee)))
+        {
+            return false;
+        }
+        // Reuse the compiler's call/readonly/capture proof for an
+        // address in the same execution or a stable base. An unknown
+        // loop-carried address must not borrow the next iteration's facts.
+        if same_execution || Self::stable(f, load.base) {
+            return self.alias_info(f, cx).call_may_write(f, cx, i, load);
+        }
+        true
+    }
+
+    fn block_conflicts(&mut self, f: &Function, cx: Option<&crate::PassCtx>, block: Block,
+        before: Option<usize>, load: &crate::alias::Loc, budget: &mut usize,
+    ) -> bool {
+        let (start, end) = self.ranges[block.index()];
+        for idx in start..end {
+            let (i, pos) = self.sites[idx];
+            if before.is_some_and(|first| pos >= first) {
+                break;
+            }
+            if *budget == 0 {
+                return true;
+            }
+            *budget -= 1;
+            let same_execution = before.is_some();
+            let conflicts = match forwarding_write(f, i) {
+                Some(ForwardingWrite::Range(store, exact_forward)) => self.range_conflicts(f, cx, &store, load, exact_forward, same_execution),
+                Some(ForwardingWrite::Call) => self.call_conflicts(f, cx, i, load, same_execution),
+                Some(ForwardingWrite::Unknown) => true,
+                None => false,
+            };
+            if conflicts {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reaches(&mut self, f: &Function, cx: Option<&crate::PassCtx>, b: Block, first: usize, pair: &LoadedHalves) -> bool {
+        let Some(ana) = self.cfg.clone() else { return false };
+        let load = crate::alias::loc(f, pair.addr, i64::from(pair.offset), u64::from(pair.wide.bytes()));
+        let mut budget = Self::LIMIT;
+        if self.block_conflicts(f, cx, b, Some(first), &load, &mut budget) {
+            return true;
+        }
+        // Walk backwards from the actual snapshot, not from the OR.
+        // A call after it in an acyclic block cannot cause forwarding
+        // trouble; a backedge can reach the entire preceding iteration.
+        // Do not mark b visited initially, to include its suffix on a loop.
         let cfg = &ana.cfg;
         let mut seen = BitSet::new(f.blocks.len());
         let mut pending: SmallVec<[Block; 8]> = SmallVec::new();
-        let Some(mut budget) = Self::LIMIT.checked_sub(cfg.preds(b).len()) else { return true };
+        let Some(left) = budget.checked_sub(cfg.preds(b).len()) else { return true };
+        budget = left;
         pending.extend_from_slice(cfg.preds(b));
         while let Some(pred) = pending.pop() {
             if !seen.insert(pred.index()) {
                 continue;
             }
-            if risk.contains(pred.index()) {
+            if self.block_conflicts(f, cx, pred, None, &load, &mut budget) {
                 return true;
             }
-            if cfg.preds(pred).len() > budget {
-                return true;
-            }
-            budget -= cfg.preds(pred).len();
+            let Some(left) = budget.checked_sub(cfg.preds(pred).len()) else { return true };
+            budget = left;
             pending.extend_from_slice(cfg.preds(pred));
         }
         false
@@ -520,7 +605,7 @@ impl NarrowStores {
 /// there is no store, call, synchronization or volatile access between
 /// them. Every component has exactly one use, so joining can never add
 /// a load or make the source address live across a call.
-fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
+fn join_loaded_halves(f: &mut Function, candidates: &[Inst], cx: Option<&crate::PassCtx>) -> bool {
     if candidates.is_empty() {
         return false;
     }
@@ -549,18 +634,22 @@ fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
     }
     let ni = f.insts.len();
     let mut positions = vec![(Block::INVALID, 0); ni];
-    let mut narrow_sites = Vec::new();
+    let mut sites = Vec::new();
+    let mut ranges = vec![(0, 0); f.blocks.len()];
     for &b in &f.layout {
+        let start = sites.len();
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             positions[i.index()] = (b, pos);
-            if narrow_sites.len() <= NarrowStores::LIMIT && narrow_store(f, i).is_some() {
-                narrow_sites.push((b, i, pos));
+            if may_issue_store(f.inst(i)) {
+                sites.push((i, pos));
             }
         }
+        ranges[b.index()] = (start, sites.len());
     }
-    let narrow_stores = NarrowStores::new(f, narrow_sites);
+    let cfg = (!sites.is_empty()).then(|| analyses(f));
+    let mut writes = ReachingWrites { sites, ranges, cfg, alias: None };
     let mut removed = vec![false; ni];
-    let mut inserts: Vec<(Block, usize, SmallVec<[Inst; 2]>)> = Vec::new();
+    let mut plans = Vec::new();
     for pair in pairs {
         let [ll, hl] = pair.loads;
         // The OR result may have any number of uses; every input and
@@ -579,7 +668,7 @@ fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
         }
         let first = lo.min(hi);
         let last = lo.max(hi);
-        if narrow_stores.reaches(f, b, first, &pair) {
+        if writes.reaches(f, cx, b, first, &pair) {
             continue;
         }
         if f.block_insts(b)[first + 1..last].iter().any(|&i| {
@@ -589,6 +678,19 @@ fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
         }) {
             continue;
         }
+        for i in pair.loads.into_iter().chain(pair.chain) {
+            removed[i.index()] = true;
+        }
+        plans.push((pair, b, first));
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    // All alias/readonly decisions above were made on the original IR.
+    // Do not query those facts after replacing uses with new values.
+    drop(writes);
+    let mut inserts: Vec<(Block, usize, SmallVec<[Inst; 2]>)> = Vec::new();
+    for (pair, b, first) in plans {
         let (ld, mut value) = make1(f, InstData::Load { ty: pair.wide, flags: pair.flags, addr: pair.addr, offset: pair.offset }, pair.wide);
         let first_load = f.block_insts(b)[first];
         f.copy_loc(first_load, ld);
@@ -601,13 +703,7 @@ fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
         }
         let old = pair.chain[3];
         f.replace_uses(f.first_result(old), value);
-        for i in pair.loads.into_iter().chain(pair.chain) {
-            removed[i.index()] = true;
-        }
         inserts.push((b, first, new));
-    }
-    if inserts.is_empty() {
-        return false;
     }
     inserts.sort_unstable_by_key(|&(b, pos, _)| (b, std::cmp::Reverse(pos)));
     for (b, pos, insts) in inserts {
@@ -1254,6 +1350,258 @@ block0(p: i64):
         let f = m.body(m.decls.func_by_name("read").unwrap()).unwrap();
         assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })).count(), 1);
         assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I16, .. })));
+    }
+
+    #[test]
+    fn narrow_halves_reject_partially_overlapping_writes_of_any_width() {
+        let src = r#"
+func @f(i64, i64, i32, i64, i16, i8) -> i64 export {
+block0(p: i64, q: i64, x: i32, y: i64, h: i16, b: i8):
+  WRITE
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  c = uext.i64 hi
+  sh = iconst.i64 16
+  t = ishl c, sh
+  r = bor a, t
+  return r
+}
+"#;
+        for (write, should_join) in [
+            ("store x, p+2", false),
+            ("store x, p-2", false),
+            ("store y, p+2", false),
+            ("store x, q", false),
+            ("store x, p", false),
+            ("store aligned x, p", true),
+            ("store x, p+4", true),
+            ("store h, p+4", true),
+            ("atomic_store relaxed x, q", false),
+            ("old = atomic_rmw.i32 add relaxed q, x", false),
+            ("old = atomic_cas.i32 seqcst q, x, x", false),
+            ("n = iconst.i64 2\n  memcpy p, q, n", false),
+            ("n = iconst.i64 2\n  memmove p, q, n", false),
+            ("n = iconst.i64 2\n  memset p, b, n", false),
+            ("n = iconst.i64 0\n  memset p, b, n", true),
+            ("k = iconst.i64 4\n  d = iadd p, k\n  n = iconst.i64 2\n  memset d, b, n", true),
+            ("memset p, b, y", false),
+        ] {
+            let text = src.replace("WRITE", write);
+            let mut m = parse_module(&text).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert_eq!(join_bytes(f), should_join, "{text}");
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn narrow_halves_guard_calls_reaching_the_snapshot() {
+        let helper = r#"
+func @write(i64) local noinline {
+block0(q: i64):
+  x = iconst.i16 17
+  store x, q
+  return
+}
+"#;
+        let read = "lo = load.i16 notrap p\n  hi = load.i16 notrap p+2\n  a = uext.i64 lo\n  b = uext.i64 hi\n  s = iconst.i64 16\n  h = ishl b, s\n  r = bor a, h";
+        let before = format!("{helper}func @f(i64, i64) -> i64 export {{\nblock0(p: i64, q: i64):\n  call @write(q)\n  {read}\n  return r\n}}");
+        let after = format!("{helper}func @f(i64, i64) -> i64 export {{\nblock0(p: i64, q: i64):\n  {read}\n  call @write(q)\n  return r\n}}");
+        let branch = format!("{helper}func @f(i64, i64, i8) -> i64 export {{\nblock0(p: i64, q: i64,c: i8):\n  brif c, block1, block2\nblock1:\n  call @write(q)\n  jump block2\nblock2:\n  {read}\n  return r\n}}");
+        let looped = format!("{helper}func @f(i64, i64, i64) -> i64 export {{\nblock0(p: i64,q: i64,n: i64):\n  one = iconst.i64 1\n  jump block1(n)\nblock1(i: i64):\n  {read}\n  call @write(q)\n  j = isub i, one\n  brif j, block1(j), block2\nblock2:\n  return r\n}}");
+        let indirect_before = format!("func @f(i64, i64, i64) -> i64 export {{\n  sig0 = (i64) -> i64\nblock0(p: i64,q: i64,addr: i64):\n  x = call_indirect sig0, addr(q)\n  {read}\n  return r\n}}");
+        let indirect_after = format!("func @f(i64, i64, i64) -> i64 export {{\n  sig0 = (i64) -> i64\nblock0(p: i64,q: i64,addr: i64):\n  {read}\n  x = call_indirect sig0, addr(q)\n  return r\n}}");
+        for (text, should_join) in [(&before, false), (&after, true), (&branch, false), (&looped, false),
+            (&indirect_before, false), (&indirect_after, true)]
+        {
+            let mut m = parse_module(text).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            assert_eq!(join_bytes(f), should_join, "{text}");
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn narrow_halves_guard_noninlined_writes_at_o3() {
+        let template = r#"
+func @write(i64) local noinline {
+block0(q: i64):
+  x = iconst.i16 17
+  store x, q
+  SECOND
+  return
+}
+func @caller(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  BEFORE
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  sh = iconst.i64 16
+  h = ishl b, sh
+  r = bor a, h
+  AFTER
+  return r
+}
+func @drive() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  bits = iconst.i32 305419896
+  store bits, p
+  r = call @caller(p, p)
+  return r
+}
+"#;
+        for both in [false, true] {
+            for call_before in [true, false] {
+                let text = template.replace("SECOND", if both { "store x, q+2" } else { "" })
+                    .replace("BEFORE", if call_before { "call @write(q)" } else { "" })
+                    .replace("AFTER", if call_before { "" } else { "call @write(q)" });
+                let original = parse_module(&text).unwrap();
+                verify_module(&original).unwrap();
+                let mut m = original.clone();
+                crate::optimize_module(&mut m, crate::OptLevel::O3);
+                verify_module(&m).unwrap();
+                let f = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+                let ir = forge_ir::print::function_to_string(f, None);
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { .. })).count(), 1, "{text}\n{ir}");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32,.. })).count(), usize::from(!call_before), "{text}\n{ir}");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I16,.. })).count(), if call_before { 2 } else { 0 }, "{text}\n{ir}");
+                let driver = original.decls.func_by_name("drive").unwrap();
+                let writes_before_reads = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+                    InstData::Call { .. } => Some(true),
+                    InstData::Load { .. } => Some(false),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(writes_before_reads, call_before, "{ir}");
+                let before = run_outcome(&original, driver, &[], 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(&m, m.decls.func_by_name("drive").unwrap(), &[], 1000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_halves_allow_proven_nonwriting_calls() {
+        let text = r#"
+func @observe(i64) -> i16 local noinline {
+block0(q: i64):
+  x = load.i16 notrap q
+  return x
+}
+func @caller(i64, i64) -> i64 export {
+block0(p: i64, q: i64):
+  x = call @observe(q)
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  sh = iconst.i64 16
+  h = ishl b, sh
+  r = bor a, h
+  e = uext.i64 x
+  result = bxor r, e
+  return result
+}
+"#;
+        let mut m = parse_module(text).unwrap();
+        verify_module(&m).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+        let ir = forge_ir::print::function_to_string(f, None);
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { .. })).count(), 1, "{ir}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32,.. })).count(), 1, "{ir}");
+    }
+
+    #[test]
+    fn narrow_halves_use_readonly_call_facts_for_private_slots() {
+        let text = r#"
+func @observe_and_write(i64, i64) -> i16 local noinline {
+block0(p: i64, q: i64):
+  x = load.i16 notrap p
+  store x, q
+  return x
+}
+func @caller(i64, i32) -> i64 export {
+  ss0 = slot 8 align 8
+block0(q: i64, bits: i32):
+  p = stack_addr ss0
+  store aligned bits, p
+  x = call @observe_and_write(p, q)
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  sh = iconst.i64 16
+  h = ishl b, sh
+  r = bor a, h
+  e = uext.i64 x
+  result = bxor r, e
+  return result
+}
+"#;
+        let mut m = parse_module(text).unwrap();
+        verify_module(&m).unwrap();
+        let summaries = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let callee = m.decls.func_by_name("observe_and_write").unwrap();
+        let summary = summaries.get(callee).unwrap();
+        assert!(!summary.no_write && summary.arg_readonly(0));
+        let id = m.decls.func_by_name("caller").unwrap();
+        let cx = crate::PassCtx {
+            decls: &m.decls, level: crate::OptLevel::O3,
+            attrs: Some(crate::fnattr::AttrView { table: &summaries, hidden: None }),
+        };
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        assert!(join_bytes_with_ctx(f, Some(&cx)), "{}", forge_ir::print::function_to_string(f, None));
+        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32,.. })));
+        verify_module(&m).unwrap();
+    }
+
+    #[test]
+    fn narrow_halves_o3_unknown_alias_wide_store_stays_narrow() {
+        let text = r#"
+func @caller(i64, i64, i32) -> i64 export {
+block0(p: i64, q: i64, x: i32):
+  store x, q+2
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  sh = iconst.i64 16
+  h = ishl b, sh
+  r = bor a, h
+  return r
+}
+func @drive() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  bits = iconst.i64 305419896
+  store bits, p
+  x = iconst.i32 65555
+  r = call @caller(p, p, x)
+  return r
+}
+"#;
+        let original = parse_module(text).unwrap();
+        verify_module(&original).unwrap();
+        let mut m = original.clone();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+        let ir = forge_ir::print::function_to_string(f, None);
+        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32,.. })), "{ir}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I16,.. })).count(), 2, "{ir}");
+        let before = run_outcome(&original, original.decls.func_by_name("drive").unwrap(), &[], 1000);
+        assert!(before.result.is_ok());
+        check_refines(&before, &run_outcome(&m, m.decls.func_by_name("drive").unwrap(), &[], 1000)).unwrap();
     }
 
     #[test]

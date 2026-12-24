@@ -906,7 +906,7 @@ pub(crate) fn options() -> &'static Options {
                 ),
                 reads_attrs: matches!(
                     name,
-                    "cse" | "memcpyopt" | "dse" | "heap2stack" | "heapfwd" | "licm"
+                    "cse" | "memcpyopt" | "dse" | "heap2stack" | "heapfwd" | "licm" | "instcombine"
                         | "append_copy" | "rewalk" | "slp" | "tagphi" | "loop_vectorize" | "cfg_simplify"
                 ),
                 cfg_preserving: matches!(
