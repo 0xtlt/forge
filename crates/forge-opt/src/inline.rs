@@ -300,7 +300,9 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
                         (c, c)
                     }
                 },
-                InstData::VSelect { args: [m, a, b] } => {
+                InstData::Fma { args: [m, a, b] }
+                | InstData::VFma { args: [m, a, b], .. }
+                | InstData::VSelect { args: [m, a, b] } => {
                     let c = konst(m) && konst(a) && konst(b);
                     (c, c)
                 }
@@ -952,6 +954,7 @@ fn makes_lane_vector(b: &Function) -> bool {
             d,
             InstData::VUnary { .. }
                 | InstData::VBinary { .. }
+                | InstData::VFma { .. }
                 | InstData::VIcmp { .. }
                 | InstData::VFcmp { .. }
                 | InstData::VSelect { .. }
@@ -6744,7 +6747,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::VReduce { arg, .. }
         | InstData::VBitmask { arg, .. }
         | InstData::VHalf { arg, .. } => *arg = mv(*arg),
-        InstData::VSelect { args } => {
+        InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);
             }

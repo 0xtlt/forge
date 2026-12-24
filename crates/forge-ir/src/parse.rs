@@ -1100,7 +1100,7 @@ fn fix_inferred_types(f: &mut Function) {
             let want = match f.insts[i] {
                 InstData::Binary { args, .. } | InstData::Overflow { args, .. } => f.value_type(args[0]),
                 InstData::Select { args, .. } => f.value_type(args[0]),
-                InstData::VSelect { args } => f.value_type(args[0]),
+                InstData::Fma { args } | InstData::VSelect { args } => f.value_type(args[0]),
                 _ => continue,
             };
             let r = f.first_result(inst);
@@ -1184,6 +1184,14 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 comma!();
                 let lane = lane_u8(p)?;
                 f.make_inst(InstData::InsertLane { shape, lane, args: [a, b] }, &[vty])
+            }
+            "vfma" => {
+                let a = val!();
+                comma!();
+                let b = val!();
+                comma!();
+                let c = val!();
+                f.make_inst(InstData::VFma { shape, args: [a, b, c] }, &[vty])
             }
             "vicmp" | "vfcmp" => {
                 let s = p.ident()?;
@@ -1315,6 +1323,18 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let b = val!();
             let ty = f.value_type(a);
             f.make_inst(InstData::Select { cond: c, args: [a, b] }, &[ty])
+        }
+        "fma" => {
+            if suffix.is_some() {
+                return p.err(format!("{opname}: fma takes no type suffix"));
+            }
+            let a = val!();
+            comma!();
+            let b = val!();
+            comma!();
+            let c = val!();
+            let ty = f.value_type(a);
+            f.make_inst(InstData::Fma { args: [a, b, c] }, &[ty])
         }
         "load" => {
             let ty = suffix_ty(p)?;

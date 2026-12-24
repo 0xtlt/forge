@@ -28,6 +28,7 @@ impl<'a> Lower<'a> {
             }
             InstData::Unary { op, ty, arg } => self.lower_unary(inst, op, ty, arg)?,
             InstData::Binary { op, args } => self.lower_binary(inst, op, args[0], args[1])?,
+            InstData::Fma { args } => self.lower_fma(inst, args)?,
             InstData::Overflow { op, args } => self.lower_overflow(inst, op, args[0], args[1]),
             InstData::Icmp { cc, args } => {
                 let rd = self.vreg(f.first_result(inst));
@@ -283,6 +284,7 @@ impl<'a> Lower<'a> {
             | InstData::InsertLane { .. }
             | InstData::VUnary { .. }
             | InstData::VBinary { .. }
+            | InstData::VFma { .. }
             | InstData::VIcmp { .. }
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
@@ -306,6 +308,52 @@ impl<'a> Lower<'a> {
 
     fn cset(&mut self, rd: Reg, c: Cond) {
         self.emit(MInst::CSel { op: CselOp::Csinc, sz: Size::W, cond: c.invert(), rd, rn: zr(), rm: zr() });
+    }
+
+    /// Lowers scalar `fma(a, b, c) = a * b + c` to `fmadd`/`fmsub`/`fnmadd`/`fnmsub`,
+    /// fusing single-use `fneg` operands into the instruction opcode.
+    fn lower_fma(&mut self, inst: Inst, args: [Value; 3]) -> R<()> {
+        let ftype_bit = match self.ty(args[0]) {
+            Type::F32 => 0u32,
+            Type::F64 => 1 << 22,
+            ty => return unsupported(format!("scalar fma of {ty}")),
+        };
+        let (mut a, mut b, mut c) = (args[0], args[1], args[2]);
+        let mut neg_prod = false;
+        let mut neg_acc = false;
+        let strip_fneg = |me: &mut Self, v: Value| -> Option<Value> {
+            let d = me.fusable(v, inst)?;
+            let InstData::Unary { op: UnaryOp::Fneg, arg, .. } = *me.f.inst(d) else { return None };
+            me.fuse(d);
+            Some(arg)
+        };
+        if let Some(inner) = strip_fneg(self, a) {
+            a = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_fneg(self, b) {
+            b = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_fneg(self, c) {
+            c = inner;
+            neg_acc = true;
+        }
+        // FMADD:  +c + a*b  (o1=0, o0=0)
+        // FMSUB:  +c - a*b  (o1=0, o0=1)
+        // FNMSUB: -c + a*b  (o1=1, o0=1)
+        // FNMADD: -c - a*b  (o1=1, o0=0)
+        let op_bits = match (neg_prod, neg_acc) {
+            (false, false) => 0,
+            (true, false) => 1 << 15,
+            (false, true) => (1 << 21) | (1 << 15),
+            (true, true) => 1 << 21,
+        };
+        let enc = 0x1F00_0000 | ftype_bit | op_bits;
+        let rd = self.vreg(self.f.first_result(inst));
+        let regs = [rd, self.reg(a), self.reg(b), self.reg(c)];
+        self.emit(MInst::Raw { enc, regs, shifts: [0, 5, 16, 10], n: 4, ndef: 1, tied: 0 });
+        Ok(())
     }
 
     /// Whether the address of a symbol with this linkage is loaded from the

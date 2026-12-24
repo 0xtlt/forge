@@ -834,6 +834,8 @@ pub enum InstData {
     Fconst { ty: Type, bits: u64 },
     Unary { op: UnaryOp, ty: Type, arg: Value },
     Binary { op: BinaryOp, args: [Value; 2] },
+    /// Fused multiply-add (`f32`/`f64`): `args[0] * args[1] + args[2]`, rounded once.
+    Fma { args: [Value; 3] },
     /// Two results: `(value, overflow flag: i8)`.
     Overflow { op: OverflowOp, args: [Value; 2] },
     /// Result is i8 0/1.
@@ -894,6 +896,8 @@ pub enum InstData {
     VUnary { op: UnaryOp, shape: VecShape, arg: Value },
     /// Lane-wise binary op.
     VBinary { op: BinaryOp, shape: VecShape, args: [Value; 2] },
+    /// Lane-wise fused multiply-add (float shapes): `args[0] * args[1] + args[2]`, rounded once.
+    VFma { shape: VecShape, args: [Value; 3] },
     /// Lane-wise integer compare: each lane is all ones if true, zero if false.
     VIcmp { cc: IntCC, shape: VecShape, args: [Value; 2] },
     /// Lane-wise float compare (same `FloatCC` meaning as `fcmp`): all ones / zero.
@@ -962,6 +966,7 @@ impl InstData {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::Unary { .. }
+            | InstData::Fma { .. }
             | InstData::Overflow { .. }
             | InstData::Icmp { .. }
             | InstData::Fcmp { .. }
@@ -975,6 +980,7 @@ impl InstData {
             | InstData::InsertLane { .. }
             | InstData::VUnary { .. }
             | InstData::VBinary { .. }
+            | InstData::VFma { .. }
             | InstData::VIcmp { .. }
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
@@ -1065,6 +1071,7 @@ impl InstData {
             InstData::Fconst { .. } => "fconst",
             InstData::Unary { op, .. } => op.name(),
             InstData::Binary { op, .. } => op.name(),
+            InstData::Fma { .. } => "fma",
             InstData::Overflow { op, .. } => op.name(),
             InstData::Icmp { .. } => "icmp",
             InstData::Fcmp { .. } => "fcmp",
@@ -1090,6 +1097,7 @@ impl InstData {
             InstData::InsertLane { .. } => "insertlane",
             InstData::VUnary { .. } => "vunary",
             InstData::VBinary { .. } => "vbinary",
+            InstData::VFma { .. } => "vfma",
             InstData::VIcmp { .. } => "vicmp",
             InstData::VFcmp { .. } => "vfcmp",
             InstData::VSelect { .. } => "vselect",
@@ -1148,6 +1156,66 @@ block0(p: i64):
             let s = a16.shifted(delta);
             assert!(!s.contains(MemFlags::ALIGN16), "delta={delta} must clear ALIGN16");
             assert!(s.contains(MemFlags::NOTRAP) && s.contains(MemFlags::ALIGNED));
+        }
+    }
+
+    #[test]
+    fn fma_and_vfma_roundtrip_wire_and_verify() {
+        assert!(std::mem::size_of::<crate::InstData>() <= 32);
+        let ir = r#"func @fma_all(f32, f32, f32, f64, f64, f64, v128, v128, v128, v256, v256, v256, v512, v512, v512) -> f32, f64, v128, v256, v512 export {
+block0(a32: f32, b32: f32, c32: f32, a64: f64, b64: f64, c64: f64, x128: v128, y128: v128, z128: v128, x256: v256, y256: v256, z256: v256, x512: v512, y512: v512, z512: v512):
+  r32 = fma a32, b32, c32
+  r64 = fma a64, b64, c64
+  v1 = vfma.f32x4 x128, y128, z128
+  v2 = vfma.f64x2 v1, y128, z128
+  w1 = vfma.f32x8 x256, y256, z256
+  w2 = vfma.f64x4 w1, y256, z256
+  q1 = vfma.f32x16 x512, y512, z512
+  q2 = vfma.f64x8 q1, y512, z512
+  return r32, r64, v2, w2, q2
+}
+"#;
+        let m = crate::parse::parse_module(ir).unwrap();
+        crate::verify::verify_module(&m).unwrap();
+        let printed = m.to_string();
+        for pat in ["fma ", "vfma.f32x4 ", "vfma.f64x2 ", "vfma.f32x8 ", "vfma.f64x4 ", "vfma.f32x16 ", "vfma.f64x8 "] {
+            assert!(printed.contains(pat), "printed IR missing `{pat}`:\n{printed}");
+        }
+        let m2 = crate::parse::parse_module(&printed).unwrap();
+        crate::verify::verify_module(&m2).unwrap();
+
+        let f = m.bodies[0].as_ref().unwrap();
+        let mut bytes = Vec::new();
+        crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), f, true);
+        let (g, _) = crate::wire::read_function(&mut crate::wire::Reader::new(&bytes), None).unwrap();
+        crate::verify::verify_function(&g, Some(&m.decls)).unwrap();
+        assert_eq!(f.to_string(), g.to_string());
+
+        // `uses_v256` / `uses_v512` / `vector_widths` recognize `VFma`.
+        for (shape, vty, want256, want512) in [
+            ("f32x4", "v128", false, false),
+            ("f32x8", "v256", true, false),
+            ("f64x8", "v512", false, true),
+        ] {
+            let s = format!(
+                "func @w({vty}, {vty}, {vty}) -> {vty} export {{\nblock0(a: {vty}, b: {vty}, c: {vty}):\n  r = vfma.{shape} a, b, c\n  return r\n}}\n"
+            );
+            let mv = crate::parse::parse_module(&s).unwrap();
+            let fv = mv.bodies[0].as_ref().unwrap();
+            assert_eq!((fv.uses_v256(), fv.uses_v512()), (want256, want512), "{shape}");
+            assert_eq!(fv.vector_widths(), (want256, want512), "{shape}");
+        }
+
+        // Verifier rejects invalid operand types and integer vector shapes.
+        for bad in [
+            "func @b(i32, i32, i32) -> i32 export {\nblock0(a: i32, b: i32, c: i32):\n  r = fma a, b, c\n  return r\n}\n",
+            "func @b(f16, f16, f16) -> f16 export {\nblock0(a: f16, b: f16, c: f16):\n  r = fma a, b, c\n  return r\n}\n",
+            "func @b(f32, f64, f32) -> f32 export {\nblock0(a: f32, b: f64, c: f32):\n  r = fma a, b, c\n  return r\n}\n",
+            "func @b(v128, v128, v128) -> v128 export {\nblock0(a: v128, b: v128, c: v128):\n  r = vfma.i32x4 a, b, c\n  return r\n}\n",
+            "func @b(v128, v128, v256) -> v128 export {\nblock0(a: v128, b: v128, c: v256):\n  r = vfma.f32x4 a, b, c\n  return r\n}\n",
+        ] {
+            let mb = crate::parse::parse_module(bad).unwrap();
+            assert!(crate::verify::verify_module(&mb).is_err(), "expected verify error for:\n{bad}");
         }
     }
 }

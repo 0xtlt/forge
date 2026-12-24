@@ -40,6 +40,15 @@ impl<'a> Lower<'a> {
             }
             InstData::Unary { op, ty, arg } => self.lower_unary(inst, op, ty, arg)?,
             InstData::Binary { op, args } => self.lower_binary(inst, op, args[0], args[1])?,
+            InstData::Fma { args } => {
+                let kind = match self.ty(args[0]) {
+                    Type::F32 => FmaKind::Ss,
+                    Type::F64 => FmaKind::Sd,
+                    ty => return unsupported(format!("scalar fma of {ty}")),
+                };
+                let rd = self.vreg(f.first_result(inst));
+                self.lower_fma3(inst, FmaOp::Fmadd, kind, rd, args)?;
+            }
             InstData::Overflow { op, args } => {
                 let flag = f.result(inst, 1);
                 let flag_used = self.c.uses[flag.index()] > 0;
@@ -310,6 +319,7 @@ impl<'a> Lower<'a> {
             | InstData::InsertLane { .. }
             | InstData::VUnary { .. }
             | InstData::VBinary { .. }
+            | InstData::VFma { .. }
             | InstData::VIcmp { .. }
             | InstData::VFcmp { .. }
             | InstData::VSelect { .. }
@@ -401,6 +411,67 @@ impl<'a> Lower<'a> {
         let mem = self.amode(addr, i64::from(offset), store);
         self.emit(MInst::AluMemImm { sz: nat_sz(ty), op, mem, imm: 1, locked: false });
         Some(if test == IntCC::Eq { Cc::E } else { Cc::Ne })
+    }
+
+    /// Lowers a scalar or 128/256-bit FMA3 instruction, checking `+fma` and
+    /// fusing single-use `fneg`/`vfneg` inputs on `Fmadd` into
+    /// `vfmsub`/`vfnmadd`/`vfnmsub`.
+    pub(super) fn lower_fma3(
+        &mut self,
+        inst: Inst,
+        mut op: FmaOp,
+        kind: FmaKind,
+        rd: Reg,
+        args: [Value; 3],
+    ) -> R<()> {
+        if !self.c.fma {
+            return unsupported("FMA3 instructions require the `fma` target feature on x86-64");
+        }
+        let (mut a, mut b, mut c) = (args[0], args[1], args[2]);
+        if op == FmaOp::Fmadd {
+            let expected_shape = match kind {
+                FmaKind::Ps128 => Some(VecShape::F32x4),
+                FmaKind::Pd128 => Some(VecShape::F64x2),
+                FmaKind::Ps256 => Some(VecShape::F32x8),
+                FmaKind::Pd256 => Some(VecShape::F64x4),
+                FmaKind::Ss | FmaKind::Sd => None,
+            };
+            let strip_fneg = |me: &mut Self, v: Value| -> Option<Value> {
+                let d = me.fusable(v, inst)?;
+                let inner = match *me.f.inst(d) {
+                    InstData::Unary { op: UnaryOp::Fneg, arg, .. } if expected_shape.is_none() => arg,
+                    InstData::VUnary { op: UnaryOp::Fneg, shape, arg } if expected_shape == Some(shape) => arg,
+                    _ => return None,
+                };
+                me.fuse(d);
+                Some(inner)
+            };
+            let mut neg_prod = false;
+            let mut neg_acc = false;
+            if let Some(inner) = strip_fneg(self, a) {
+                a = inner;
+                neg_prod = !neg_prod;
+            }
+            if let Some(inner) = strip_fneg(self, b) {
+                b = inner;
+                neg_prod = !neg_prod;
+            }
+            if let Some(inner) = strip_fneg(self, c) {
+                c = inner;
+                neg_acc = true;
+            }
+            op = match (neg_prod, neg_acc) {
+                (false, false) => FmaOp::Fmadd,
+                (false, true) => FmaOp::Fmsub,
+                (true, false) => FmaOp::Fnmadd,
+                (true, true) => FmaOp::Fnmsub,
+            };
+        }
+        let ra = self.reg(a);
+        let rb = self.reg(b);
+        let rc = self.reg(c);
+        self.emit(MInst::Fma { op, kind, rd, ra, rb, rc });
+        Ok(())
     }
 
     fn store_update(&mut self, store: Inst, value: Value, addr: Value, offset: i32) -> bool {
@@ -4100,7 +4171,7 @@ impl<'a> Lower<'a> {
                 if !self.c.fma {
                     return unsupported("FMA3 instructions require the `fma` target feature on x86-64");
                 }
-                let (mut op, kind, ty) = match spec.name {
+                let (op, kind, ty) = match spec.name {
                     "vfmadd_ss" => (FmaOp::Fmadd, FmaKind::Ss, Type::F32),
                     "vfmadd_sd" => (FmaOp::Fmadd, FmaKind::Sd, Type::F64),
                     "vfmsub_ss" => (FmaOp::Fmsub, FmaKind::Ss, Type::F32),
@@ -4143,52 +4214,8 @@ impl<'a> Lower<'a> {
                 {
                     return unsupported("FMA3 intrinsic signature");
                 }
-                let (mut a, mut b, mut c) = (args[0], args[1], args[2]);
-                // Fuse single-use `fneg` on inputs of `vfmadd_*` into `vfmsub`/`vfnmadd`/`vfnmsub`.
-                if op == FmaOp::Fmadd {
-                    let expected_shape = match kind {
-                        FmaKind::Ps128 => Some(VecShape::F32x4),
-                        FmaKind::Pd128 => Some(VecShape::F64x2),
-                        FmaKind::Ps256 => Some(VecShape::F32x8),
-                        FmaKind::Pd256 => Some(VecShape::F64x4),
-                        FmaKind::Ss | FmaKind::Sd => None,
-                    };
-                    let strip_fneg = |me: &mut Self, v: Value| -> Option<Value> {
-                        let d = me.fusable(v, inst)?;
-                        let inner = match *me.f.inst(d) {
-                            InstData::Unary { op: UnaryOp::Fneg, arg, .. } if expected_shape.is_none() => arg,
-                            InstData::VUnary { op: UnaryOp::Fneg, shape, arg } if expected_shape == Some(shape) => arg,
-                            _ => return None,
-                        };
-                        me.fuse(d);
-                        Some(inner)
-                    };
-                    let mut neg_prod = false;
-                    let mut neg_acc = false;
-                    if let Some(inner) = strip_fneg(self, a) {
-                        a = inner;
-                        neg_prod = !neg_prod;
-                    }
-                    if let Some(inner) = strip_fneg(self, b) {
-                        b = inner;
-                        neg_prod = !neg_prod;
-                    }
-                    if let Some(inner) = strip_fneg(self, c) {
-                        c = inner;
-                        neg_acc = true;
-                    }
-                    op = match (neg_prod, neg_acc) {
-                        (false, false) => FmaOp::Fmadd,
-                        (false, true) => FmaOp::Fmsub,
-                        (true, false) => FmaOp::Fnmadd,
-                        (true, true) => FmaOp::Fnmsub,
-                    };
-                }
                 let rd = self.vreg(self.f.first_result(inst));
-                let ra = self.reg(a);
-                let rb = self.reg(b);
-                let rc = self.reg(c);
-                self.emit(MInst::Fma { op, kind, rd, ra, rb, rc });
+                self.lower_fma3(inst, op, kind, rd, [args[0], args[1], args[2]])?;
             }
             K::AvxFloatBinary256 => {
                 if !self.c.avx {

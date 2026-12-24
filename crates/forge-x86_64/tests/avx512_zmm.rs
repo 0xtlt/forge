@@ -1559,3 +1559,25 @@ block2:
     let body = loop_body(&lines);
     assert!(!body.iter().any(is_reg_move), "bf16 dot loop should keep a tied accumulator:\n{}", listing(&lines));
 }
+
+#[test]
+fn ir_vfma_512_lowers_to_evex_vfmadd_and_fuses_vfneg() {
+    for (tag, shape, body, want) in [
+        ("vfma-f32x16", "f32x16", "  r = vfma.f32x16 a, b, c", "vfmadd213ps"),
+        ("vfma-f64x8", "f64x8", "  r = vfma.f64x8 a, b, c", "vfmadd213pd"),
+        ("vfmsub-f32x16", "f32x16", "  nc = vfneg.f32x16 c\n  r = vfma.f32x16 a, b, nc", "vfmsub213ps"),
+        ("vfnmadd-f64x8", "f64x8", "  na = vfneg.f64x8 a\n  r = vfma.f64x8 na, b, c", "vfnmadd213pd"),
+        ("vfnmsub-f32x16", "f32x16", "  nb = vfneg.f32x16 b\n  nc = vfneg.f32x16 c\n  r = vfma.f32x16 a, nb, nc", "vfnmsub213ps"),
+    ] {
+        let ir = format!(
+            "func @f(v512, v512, v512) -> v512 export {F} {{\nblock0(a: v512, b: v512, c: v512):\n{body}\n  return r\n}}\n"
+        );
+        let cf = ok(SYSV, &ir);
+        expect(tag, &cf, &[(want, "zmm")]);
+        let bad = ir.replace(F, "target_features \"avx2,fma\"");
+        assert!(
+            matches!(compile(SYSV, &bad), Err(CodegenError::Unsupported(_))),
+            "{shape} must require avx512f"
+        );
+    }
+}

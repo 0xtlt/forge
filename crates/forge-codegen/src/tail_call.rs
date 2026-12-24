@@ -311,7 +311,9 @@ pub fn stack_addr_escapes_to_tail_call(
                             }
                         }
                     }
-                    InstData::VSelect { args: [m, a, b] } => {
+                    InstData::Fma { args: [m, a, b] }
+                    | InstData::VFma { args: [m, a, b], .. }
+                    | InstData::VSelect { args: [m, a, b] } => {
                         if is_tainted(&tainted, m) || is_tainted(&tainted, a) || is_tainted(&tainted, b) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {

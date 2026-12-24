@@ -290,6 +290,23 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     })
 }
 
+/// Folds a single-rounded fused multiply-add `a * b + c` for `f32`/`f64`.
+/// Returns `None` when the result is NaN because invalid-operation NaN signs
+/// and multi-NaN payload selection are target-dependent.
+pub fn fma(ty: Type, a: u128, b: u128, c: u128) -> Option<u128> {
+    match ty {
+        Type::F32 => {
+            let r = f32b(a).mul_add(f32b(b), f32b(c));
+            (!r.is_nan()).then_some(r.to_bits() as u128)
+        }
+        Type::F64 => {
+            let r = f64b(a).mul_add(f64b(b), f64b(c));
+            (!r.is_nan()).then_some(r.to_bits() as u128)
+        }
+        _ => None,
+    }
+}
+
 /// `(value, overflowed)`.
 pub fn overflow(op: OverflowOp, ty: Type, a: u128, b: u128) -> (u128, bool) {
     use OverflowOp::*;
@@ -493,6 +510,11 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> Option<u128> 
         });
     }
     lanewise(shape, |i| binary(op, shape.lane_ty(), lane(shape, a, i), lane(shape, b, i)))
+}
+
+pub fn vfma(shape: VecShape, a: u128, b: u128, c: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
+    lanewise(shape, |i| fma(shape.lane_ty(), lane(shape, a, i), lane(shape, b, i), lane(shape, c, i)))
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
