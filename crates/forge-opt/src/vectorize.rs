@@ -12412,26 +12412,50 @@ block0(n: i64, a: i64, b: i64, which: i8):
             let (_, opt, _) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
             assert!(!packed(&opt), "{variant}");
         }
-        // One aggregate latch count cannot be copied to both exclusive
-        // vector versions. Their counts remain unknown independently.
-        let mut profiled = parse_module(&src).unwrap();
-        profiled.decls.x86_64 = true;
-        let id = profiled.decls.func_by_name("kernel").unwrap();
-        let cx = PassCtx { decls: &profiled.decls, level: crate::OptLevel::O3, attrs: None };
-        let f = profiled.bodies[id.index()].as_mut().unwrap();
-        let orig_blocks = f.blocks.len();
-        f.pgo_block_counts = vec![320; orig_blocks];
-        assert!(crate::run_pass("loop_vectorize", f, &cx));
-        let vector_bodies: Vec<_> = f.layout.iter().copied().filter(|&block| {
-            block.index() >= orig_blocks
-                && f.block_insts(block).iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. }))
-        }).collect();
-        assert_eq!(vector_bodies.len(), 2);
-        for block in vector_bodies {
-            assert_eq!(f.pgo_block_counts.get(block.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN),
-                crate::pgo::PGO_COUNT_UNKNOWN, "exclusive tiers must not copy the aggregate latch count");
+        // The aggregate latch count is a guess for the long path only.
+        // A genuinely zero count survives, while guessed source counts
+        // are not evidence from which to invent a vector-loop count.
+        for variant in [&src, &bottom_tested] {
+            for (turns, trust, expected) in [
+                (320, PgoTrust::Exact, 40),
+                (0, PgoTrust::Exact, 0),
+                (320, PgoTrust::Guess, crate::pgo::PGO_COUNT_UNKNOWN),
+            ] {
+                let mut profiled = parse_module(variant).unwrap();
+                profiled.decls.x86_64 = true;
+                let id = profiled.decls.func_by_name("kernel").unwrap();
+                let cx = PassCtx { decls: &profiled.decls, level: crate::OptLevel::O3, attrs: None };
+                let f = profiled.bodies[id.index()].as_mut().unwrap();
+                let orig_blocks = f.blocks.len();
+                f.pgo_block_counts = vec![turns; orig_blocks];
+                for block in &mut f.blocks {
+                    block.pgo_trust = trust;
+                }
+                assert!(crate::run_pass("loop_vectorize", f, &cx));
+                let vector_bodies: Vec<_> = f.layout.iter().copied().filter(|&block| {
+                    block.index() >= orig_blocks
+                        && f.block_insts(block).iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. }))
+                }).collect();
+                assert_eq!(vector_bodies.len(), 2);
+                let mut packed_bodies = 0;
+                for block in vector_bodies {
+                    let packed = f.block_insts(block).iter().any(|&i| matches!(*f.inst(i),
+                        InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. }));
+                    packed_bodies += usize::from(packed);
+                    let count = f.pgo_block_counts.get(block.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN);
+                    if packed {
+                        assert_eq!(count, expected, "packed loop must retain the counted iterations as an estimate");
+                        if expected != crate::pgo::PGO_COUNT_UNKNOWN {
+                            assert_eq!(f.blocks[block.index()].pgo_trust, PgoTrust::Guess);
+                        }
+                    } else {
+                        assert_eq!(count, crate::pgo::PGO_COUNT_UNKNOWN, "short tier must not duplicate the aggregate latch count");
+                    }
+                }
+                assert_eq!(packed_bodies, 1);
+                verify_module(&profiled).unwrap();
+            }
         }
-        verify_module(&profiled).unwrap();
         let generic = src.replace(" target_features \"avx2\"", "");
         let (_, opt, _) = vectorize_kernel_flags(&generic, crate::OptLevel::O3, false, true);
         assert!(!packed(&opt));
@@ -12447,6 +12471,93 @@ block0(n: i64, a: i64, b: i64, which: i8):
             crate::run_pass("loop_vectorize", f, &cx);
             verify_module(&opt).unwrap();
             assert!(!packed(&opt));
+        }
+    }
+
+    #[test]
+    fn ordered_sum_square_vector_versions_preserve_pgo_loop_counts() {
+        let src = r#"
+func @kernel(i64, i64, f64, f64, i8) -> f64 export target_features "avx2" {
+block0(p: i64, n: i64, a: f64, b: f64, which: i8):
+  z = iconst.i64 0
+  jump block1(z, a, b)
+block1(i: i64, s: f64, q: f64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  ptr = iadd p, off
+  x = load.f64 notrap ptr
+  sq = fmul x, x
+  s2 = fadd s, x
+  q2 = fadd q, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, s2, q2)
+block3:
+  r = select which, s, q
+  return r
+}
+"#;
+        let bottom_tested = src
+            .replace(
+                "  jump block1(z, a, b)\nblock1(i: i64, s: f64, q: f64):\n  go = icmp ult i, n\n  brif go, block2, block3\nblock2:",
+                "  empty = icmp eq n, z\n  brif empty, block3(a, b), block1(z, a, b)\nblock1(i: i64, s: f64, q: f64):",
+            )
+            .replace(
+                "  jump block1(i2, s2, q2)\nblock3:\n  r = select which, s, q",
+                "  done = icmp eq n, i2\n  brif done, block3(s2, q2), block1(i2, s2, q2)\nblock3(s_exit: f64, q_exit: f64):\n  r = select which, s_exit, q_exit",
+            );
+        assert_ne!(src, bottom_tested);
+        let entry = 1000;
+        let turns = 500_000;
+        for (variant, counts) in [
+            (src, vec![entry, turns + entry, turns, entry]),
+            (&bottom_tested, vec![entry, turns, entry]),
+        ] {
+            let mut m = parse_module(variant).unwrap();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.pgo_entry_count = Some(entry);
+            assert_eq!(f.layout.len(), counts.len());
+            // Forward references need not allocate block IDs in layout order.
+            f.pgo_block_counts = vec![0; f.blocks.len()];
+            for (&block, count) in f.layout.iter().zip(counts) {
+                f.pgo_block_counts[block.index()] = count;
+            }
+            crate::optimize_module_hooked_for_target(
+                &mut m, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default,
+            );
+            verify_module(&m).unwrap();
+            let f = m.body(id).unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                InstData::Icmp { cc: IntCC::Uge, args: [_, limit] }
+                    if iconst_of(f, limit).is_some_and(|(_, n)| n == 8 * ORDERED_PAIR_MIN_GROUPS)
+            )), "profitability guard lost after PGO repair: {f}");
+            let mut packed = Vec::new();
+            let mut short = Vec::new();
+            for &block in &f.layout {
+                let mut backedge = false;
+                f.for_each_dest(f.terminator(block).unwrap(), |bc| backedge |= bc.block == block);
+                if !backedge || !f.block_insts(block).iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. })) {
+                    continue;
+                }
+                let count = f.pgo_block_counts[block.index()];
+                assert!(!f.blocks[block.index()].cold, "vector loop must remain hot");
+                if f.block_insts(block).iter().any(|&i| matches!(*f.inst(i),
+                    InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. })) {
+                    packed.push(count);
+                    assert_eq!(f.blocks[block.index()].pgo_trust, PgoTrust::Guess);
+                } else {
+                    short.push(count);
+                }
+            }
+            assert_eq!(packed, [turns / 8], "long vector loop must retain the repaired estimate");
+            assert_eq!(short.len(), 1);
+            // Repair can guess a few iterations for the short path per entry,
+            // but it must not get another copy of the long loop's count.
+            assert!((1..=entry * 4).contains(&short[0]), "unexpected repaired short loop count: {short:?}");
         }
     }
 
