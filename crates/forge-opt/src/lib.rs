@@ -214,6 +214,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_fill", run: loop_fill::run },
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
+    Pass { name: "two_way_switches", run: cfg_simplify::two_way_switches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "countdown", run: countdown::run },
     Pass { name: "promote", run: promote::run },
@@ -386,7 +387,7 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" | "addr_sink" | "return_const_sink" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "two_way_switches" | "length_thread" | "addr_sink" | "return_const_sink" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
@@ -581,6 +582,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "eqprop",
             "jump_thread",
+            // Not before threading, which needs what the edges of a switch say.
+            "two_way_switches",
             "dce",
             "cfg_simplify",
             "loop_idiom",
@@ -599,6 +602,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         ],
         OptLevel::O2 => &[
             "ro_args",
+            // Inlining and the threading after it no longer need what the edges of a switch say.
+            "two_way_switches",
             "licm",
             "coiv",
             "modiv",
@@ -668,6 +673,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         ],
         OptLevel::O3 => &[
             "ro_args",
+            // Inlining and the threading after it no longer need what the edges of a switch say.
+            "two_way_switches",
             "licm",
             "coiv",
             "modiv",
