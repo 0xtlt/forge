@@ -90,7 +90,7 @@ fn direct_qword_minmax_matches_forge_interp_natively() {
             continue;
         }
         for op in ["smin", "smax", "umin", "umax"] {
-            let mut ir = format!(
+            let ir = format!(
                 r#"
 data @a local data align 32 zero 32
 data @b local data align 32 zero 32
@@ -156,7 +156,6 @@ block0(a0: i64, a1: i64, a2: i64, a3: i64, b0: i64, b1: i64, b2: i64, b3: i64):
                     }
                 }
             }
-            ir.clear();
         }
     }
 }

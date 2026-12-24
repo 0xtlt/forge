@@ -2030,7 +2030,6 @@ fn avx2_v256_ok(
                     _ => false,
                 }
             }
-            InstData::Select { cond, args: [a, b] } if match_usub_sat(f, cond, a, b).is_some() => true,
             InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Load { .. } => true,
             _ => true,
         }

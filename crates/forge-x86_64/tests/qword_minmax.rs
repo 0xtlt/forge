@@ -14,7 +14,6 @@ use forge_codegen::{CodegenContext, CompiledFunction, TargetIsa, Triple};
 use forge_x86_64::X64Isa;
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
-const HOST: &str = if cfg!(windows) { "x86_64-pc-windows-msvc" } else { LINUX };
 
 fn compile_for(triple: &str, ir: &str) -> CompiledFunction {
     let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("IR parse failed: {e}\n{ir}"));
@@ -109,6 +108,8 @@ fn qword_minmax_codegen_has_zero_stack_spills_across_all_tiers() {
 mod exec {
     use super::*;
 
+    const HOST: &str = if cfg!(windows) { "x86_64-pc-windows-msvc" } else { LINUX };
+
     type BinFn = unsafe extern "C" fn(*const u64, *const u64, *mut u64);
     type UnFn = unsafe extern "C" fn(*const u64, *mut u64);
     type RedFn = unsafe extern "C" fn(*const u64) -> u64;
@@ -130,7 +131,7 @@ mod exec {
         u64::MAX,
     ];
 
-    const UTOF_CASES: [u64; 24] = [
+    const UTOF_CASES: [u64; 26] = [
         0,
         1,
         2,
@@ -151,9 +152,15 @@ mod exec {
         (1u64 << 53) + 3,
         i64::MAX as u64,
         1u64 << 63,
+        // Exact tie-to-even midpoints at 2^63 (1 ULP = 0x800, half-ULP = 0x400):
+        // +0x400 ties down to even 2^63; +0xC00 ties up to even 2^63 + 0x1000.
         (1u64 << 63) + 0x400,
+        (1u64 << 63) + 0xC00,
+        // Near 2^64: u64::MAX - 1024 (2^64 - 0x401) rounds down; u64::MAX - 1023
+        // (2^64 - 0x400) is the exact midpoint that ties up to even 2^64.
         u64::MAX - 2048,
         u64::MAX - 1024,
+        u64::MAX - 1023,
         u64::MAX,
     ];
 
