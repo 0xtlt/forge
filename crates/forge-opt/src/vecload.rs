@@ -383,6 +383,97 @@ fn loaded_halves(f: &Function, or: Inst) -> Option<LoadedHalves> {
     None
 }
 
+/// A widened read may no longer forward from a recent narrow store, even
+/// when the transformation is otherwise legal. Consider all paths into
+/// the read, including a loop's backedge from after the read.
+struct NarrowStores {
+    sites: Vec<(Block, Inst, usize)>,
+    cfg: Option<std::rc::Rc<Analyses>>,
+}
+
+fn narrow_store(f: &Function, i: Inst) -> Option<crate::alias::Loc> {
+    let (addr, offset, ty) = match *f.inst(i) {
+        InstData::Store { addr, offset, value, .. } => (addr, i64::from(offset), f.value_type(value)),
+        InstData::AtomicStore { addr, value, .. } => (addr, 0, f.value_type(value)),
+        InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => (addr, 0, ty),
+        _ => return None,
+    };
+    (ty.bytes() < 4).then(|| crate::alias::loc(f, addr, offset, u64::from(ty.bytes())))
+}
+
+impl NarrowStores {
+    fn new(f: &Function, sites: Vec<(Block, Inst, usize)>) -> Self {
+        let cfg = (!sites.is_empty() && sites.len() <= Self::LIMIT).then(|| analyses(f));
+        Self { sites, cfg }
+    }
+
+    const LIMIT: usize = 256;
+
+    /// Only prove disjoint constant ranges across a backedge for a base
+    /// whose address cannot change between iterations. A loop-carried
+    /// pointer may otherwise make two different offsets alias dynamically.
+    fn may_alias(f: &Function, a: &crate::alias::Loc, b: &crate::alias::Loc, same_execution: bool) -> bool {
+        use crate::alias::Base::*;
+        if a.base == b.base {
+            let stable = match a.base {
+                Unknown => false,
+                Val(v) => matches!(f.value_def(v), ValueDef::Param(block, _) if Some(block) == f.entry_block()),
+                _ => true,
+            };
+            return if stable || same_execution && a.base != Unknown { a.overlaps(b, f.ptr_32) } else { true };
+        }
+        !matches!((a.base, b.base),
+            (Slot(_), Slot(_) | Sym(_) | Tls(_)) | (Sym(_) | Tls(_), Slot(_)) | (Sym(_), Sym(_)) | (Tls(_), Tls(_)))
+    }
+
+    fn reaches(&self, f: &Function, b: Block, first: usize, pair: &LoadedHalves) -> bool {
+        // Bound work on functions with a large number of stores. If
+        // aliasing cannot be assessed cheaply, preserve the narrow loads.
+        if self.sites.len() > Self::LIMIT {
+            return true;
+        }
+        let Some(ana) = &self.cfg else { return false };
+        let load = crate::alias::loc(f, pair.addr, i64::from(pair.offset), u64::from(pair.wide.bytes()));
+        let mut risk = BitSet::new(f.blocks.len());
+        for &(block, i, pos) in &self.sites {
+            let Some(store) = narrow_store(f, i) else { continue };
+            if store.size >= load.size {
+                continue;
+            }
+            if block == b && pos < first && Self::may_alias(f, &store, &load, true) {
+                return true;
+            }
+            if Self::may_alias(f, &store, &load, false) {
+                risk.insert(block.index());
+            }
+        }
+        if risk.is_empty() {
+            return false;
+        }
+        // Do not mark b visited initially: a predecessor path returning to
+        // b includes its entire previous iteration, not just the prefix.
+        let cfg = &ana.cfg;
+        let mut seen = BitSet::new(f.blocks.len());
+        let mut pending: SmallVec<[Block; 8]> = SmallVec::new();
+        let Some(mut budget) = Self::LIMIT.checked_sub(cfg.preds(b).len()) else { return true };
+        pending.extend_from_slice(cfg.preds(b));
+        while let Some(pred) = pending.pop() {
+            if !seen.insert(pred.index()) {
+                continue;
+            }
+            if risk.contains(pred.index()) {
+                return true;
+            }
+            if cfg.preds(pred).len() > budget {
+                return true;
+            }
+            budget -= cfg.preds(pred).len();
+            pending.extend_from_slice(cfg.preds(pred));
+        }
+        false
+    }
+}
+
 /// Read the packed word at the original snapshot, not at its later use.
 /// Both original loads have to be in the same block and cannot fault;
 /// there is no store, call, synchronization or volatile access between
@@ -417,11 +508,16 @@ fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
     }
     let ni = f.insts.len();
     let mut positions = vec![(Block::INVALID, 0); ni];
+    let mut narrow_sites = Vec::new();
     for &b in &f.layout {
         for (pos, &i) in f.block_insts(b).iter().enumerate() {
             positions[i.index()] = (b, pos);
+            if narrow_sites.len() <= NarrowStores::LIMIT && narrow_store(f, i).is_some() {
+                narrow_sites.push((b, i, pos));
+            }
         }
     }
+    let narrow_stores = NarrowStores::new(f, narrow_sites);
     let mut removed = vec![false; ni];
     let mut inserts: Vec<(Block, usize, SmallVec<[Inst; 2]>)> = Vec::new();
     for pair in pairs {
@@ -442,6 +538,9 @@ fn join_loaded_halves(f: &mut Function, candidates: &[Inst]) -> bool {
         }
         let first = lo.min(hi);
         let last = lo.max(hi);
+        if narrow_stores.reaches(f, b, first, &pair) {
+            continue;
+        }
         if f.block_insts(b)[first + 1..last].iter().any(|&i| {
             let d = f.inst(i);
             !((d.is_pure() && !matches!(d, InstData::TlsAddr { .. }))
@@ -927,6 +1026,96 @@ block0(p: i64):
                 assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
                 verify_module(&m).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn narrow_halves_keep_store_forwarding_across_control_flow() {
+        // The branch and backedge stores can reach the widened load even
+        // though there is nothing between the two reads.
+        let read = "lo = load.i16 notrap p\n  hi = load.i16 notrap p+2\n  a = uext.i64 lo\n  b = uext.i64 hi\n  s = iconst.i64 16\n  h = ishl b, s\n  r = bor a, h";
+        let local = format!("func @f(i64, i16) -> i64 export {{\nblock0(p: i64, x: i16):\n  STORE\n  {read}\n  return r\n}}");
+        let branch = format!("func @f(i64, i16, i8) -> i64 export {{\nblock0(p: i64, x: i16, c: i8):\n  brif c, block1, block2\nblock1:\n  STORE\n  jump block2\nblock2:\n  {read}\n  return r\n}}");
+        let looped = format!("func @f(i64, i16, i64) -> i64 export {{\nblock0(p: i64, x: i16, n: i64):\n  one = iconst.i64 1\n  jump block1(n)\nblock1(i: i64):\n  {read}\n  brif i, block2, block3\nblock2:\n  STORE\n  j = isub i, one\n  jump block1(j)\nblock3:\n  return r\n}}");
+        let self_loop = format!("func @f(i64, i16, i64) -> i64 export {{\nblock0(p: i64, x: i16, n: i64):\n  one = iconst.i64 1\n  jump block1(n)\nblock1(i: i64):\n  {read}\n  STORE\n  j = isub i, one\n  brif j, block1(j), block2\nblock2:\n  return r\n}}");
+        let possible_alias = format!("func @f(i64, i64, i16, i8) -> i64 export {{\nblock0(p: i64, q: i64, x: i16, c: i8):\n  brif c, block1, block2\nblock1:\n  STORE\n  jump block2\nblock2:\n  {read}\n  return r\n}}");
+        let successor_only = format!("func @f(i64, i16) -> i64 export {{\nblock0(p: i64, x: i16):\n  {read}\n  jump block1\nblock1:\n  STORE\n  return r\n}}");
+        // On the backedge, p's value changes, so p+4 in the previous
+        // iteration may be the same address as p in the next.
+        let carried = format!("func @f(i64, i16, i64) -> i64 export {{\nblock0(base: i64, x: i16, n: i64):\n  one = iconst.i64 1\n  four = iconst.i64 4\n  jump block1(base, n)\nblock1(p: i64, i: i64):\n  {read}\n  STORE\n  j = isub i, one\n  q = iadd p, four\n  brif j, block1(q, j), block2\nblock2:\n  return r\n}}");
+        for (template, write, should_join) in [
+            (&local, "store x, p", false),
+            (&local, "store volatile x, p+2", false),
+            (&self_loop, "store x, p+2", false),
+            (&self_loop, "store x, p+4", true),
+            (&possible_alias, "store x, q+8", false),
+            (&successor_only, "store x, p+2", true),
+            (&carried, "store x, p+4", false),
+            (&branch, "store x, p+2", false),
+            (&looped, "store x, p\n  store x, p+2", false),
+            (&looped, "store x, p+3", false),
+            (&local, "store x, p+4", true),
+            (&branch, "store x, p+4", true),
+            (&looped, "store x, p+4", true),
+            (&looped, "", true),
+        ] {
+            let src = template.replace("STORE", write);
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            assert_eq!(join_bytes(f), should_join, "{src}");
+            let loads = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Load { ty, .. } => Some(ty),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(loads, if should_join { vec![Type::I32] } else { vec![Type::I16, Type::I16] }, "{src}");
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn narrow_halves_store_forwarding_survives_o3_pipeline() {
+        // Distinct pointer arguments can alias at runtime. Keeping the
+        // store's address different in the IR also prevents value
+        // forwarding from hiding the narrow-load combiner itself.
+        let read = "lo = load.i16 notrap p\n  hi = load.i16 notrap p+2\n  a = uext.i64 lo\n  b = uext.i64 hi\n  s = iconst.i64 16\n  h = ishl b, s\n  r = bor a, h";
+        let branch = format!("func @f(i64, i64, i16, i8) -> i64 export {{\nblock0(p: i64, q: i64, x: i16, c: i8):\n  brif c, block1, block2\nblock1:\n  STORE\n  jump block2\nblock2:\n  {read}\n  return r\n}}");
+        let looped = format!("func @f(i64, i64, i64, i16) -> i64 export {{\nblock0(p: i64, q: i64, n: i64, x: i16):\n  one = iconst.i64 1\n  jump block1(n)\nblock1(i: i64):\n  {read}\n  brif i, block2, block3\nblock2:\n  STORE\n  j = isub i, one\n  jump block1(j)\nblock3:\n  return r\n}}");
+        for (template, write, should_join) in [
+            (&branch, "store x, q", false),
+            (&looped, "xlo = trunc.i16 i\n  store xlo, q\n  store x, q+2", false),
+            (&branch, "", true),
+            (&looped, "", true),
+        ] {
+            let mut src = template.replace("STORE", write);
+            let args = if template == &branch { "p, p, x, c" } else { "p, p, n, x" };
+            src.push_str(&format!(r#"
+func @drive() -> i64 export {{
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  bits = iconst.i32 305419896
+  store bits, p
+  x = iconst.i16 17
+  c = iconst.i8 1
+  n = iconst.i64 3
+  result = call @f({args})
+  return result
+}}
+"#));
+            let original = parse_module(&src).unwrap();
+            verify_module(&original).unwrap();
+            let mut m = original.clone();
+            crate::optimize_module(&mut m, crate::OptLevel::O3);
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name("f").unwrap();
+            let f = m.body(id).unwrap();
+            let wide = f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })).count();
+            assert_eq!(wide != 0, should_join, "{src}\n{}", forge_ir::print::function_to_string(f, None));
+            let driver = original.decls.func_by_name("drive").unwrap();
+            let before = run_outcome(&original, driver, &[], 1000);
+            assert!(before.result.is_ok());
+            check_refines(&before, &run_outcome(&m, m.decls.func_by_name("drive").unwrap(), &[], 1000)).unwrap();
         }
     }
 
