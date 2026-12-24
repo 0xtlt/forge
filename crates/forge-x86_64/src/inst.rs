@@ -508,6 +508,8 @@ pub mod sse {
     pub const PACKSSWB: SseOp = p(0x0F63);
     pub const PACKSSDW: SseOp = p(0x0F6B);
     pub const PACKUSWB: SseOp = p(0x0F67);
+    /// Legacy SSE4.1 variable byte blend (`66 0F 38 10 /r`, implicit `<xmm0>`).
+    pub const PBLENDVB: SseOp = p(0x0F3810);
     pub const VPBLENDVB: SseOp = p(0x0F3A4C);
     pub const PBLENDW: SseOp = p(0x0F3A0E);
     pub const VPBLENDD: SseOp = p(0x0F3A02);
@@ -921,6 +923,13 @@ pub enum MInst {
     /// `ModRM.rm` (`b`, paired with `edx` when `explicit`). Writes the mask to
     /// `xmm0` (`mask`) or the index to `ecx` (`!mask`), and updates flags.
     Pcmpstr { explicit: bool, mask: bool, rn: Reg, rm: Reg, imm: u8 },
+    /// SSE4.1 `pblendvb rd, rm, <xmm0>`: `rd = sign(xmm0) ? rm : rn`
+    /// (`xmm0` is an implicit use).
+    PBlendvb {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
     /// scalar ops; packed ops are used with 16-byte aligned memory).
     VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
@@ -1060,7 +1069,11 @@ impl MInst {
     /// Calls `f` for each register operand, in a fixed order, skipping
     /// physical registers the allocator does not manage. A def that wants
     /// to reuse an input's register comes first, that input second.
-    pub fn visit_operands(&mut self, infos: &[CallInfo], f: &mut impl FnMut(&mut Reg, OperandKind)) {
+    pub fn visit_operands(
+        &mut self,
+        infos: &[CallInfo],
+        f: &mut impl FnMut(&mut Reg, OperandKind),
+    ) {
         use OperandKind::*;
         let mut v = |r: &mut Reg, k: OperandKind| {
             if r.is_virtual() || is_ra_preg(r.to_preg()) {
@@ -1164,7 +1177,7 @@ impl MInst {
                 v(lo, Use);
                 v(hi, Use)
             }
-            MInst::Sha256Rnds2 { rd, rn, rm } => {
+            MInst::Sha256Rnds2 { rd, rn, rm } | MInst::PBlendvb { rd, rn, rm } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use);
@@ -1424,6 +1437,7 @@ impl MInst {
                 | MInst::VAlu { .. }
                 | MInst::VAluImm { .. }
                 | MInst::Sha256Rnds2 { .. }
+                | MInst::PBlendvb { .. }
                 | MInst::VAluMem { .. }
                 | MInst::VAluPool { .. }
                 | MInst::VAluPoolV { wide: false, .. }
@@ -1556,6 +1570,7 @@ impl MInst {
                 | MInst::Bmi { op: BmiOp::Pdep | BmiOp::Pext | BmiOp::Shlx | BmiOp::Shrx | BmiOp::Sarx, .. }
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
+                | MInst::PBlendvb { .. }
         )
     }
 }

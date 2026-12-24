@@ -2623,6 +2623,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::AvxVnni { .. }
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
+        | MInst::PBlendvb { .. }
         | MInst::VAluPool { .. }
         | MInst::VAluPoolV { .. }
         | MInst::VexAluPool256 { .. }
@@ -7412,7 +7413,14 @@ impl Emitter<'_> {
     }
 
     #[allow(clippy::only_used_in_recursion)]
-    fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
+    fn emit_inst(
+        &mut self,
+        mi: &MInst,
+        next: u32,
+        forward: &[u32],
+        jt: &[u32],
+        flags_live: bool,
+    ) -> R<()> {
         let inst_start = self.pos();
         let compress_mask = self.compress_mask.take();
         self.num_insts += 1;
@@ -8252,6 +8260,12 @@ impl Emitter<'_> {
                 };
                 self.sse(op, h(rn), h(rm));
                 self.b(imm);
+            }
+            MInst::PBlendvb { rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
+                    me.sse(sse::PBLENDVB, dst, m);
+                });
             }
             MInst::EvexUnMem { op, ll, rd, mem } => {
                 let m = self.amode(mem);
