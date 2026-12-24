@@ -12476,6 +12476,62 @@ block0(n: i64, a: i64, b: i64, which: i8):
     }
 
     #[test]
+    fn ordered_pair_widened_bound_keeps_scalar_tail_unrolled_once() {
+        let src = r#"
+func @kernel(i64, i32, f64, f64, i8) -> f64 export target_features "avx2" {
+block0(p: i64, n32: i32, a: f64, b: f64, which: i8):
+  n = uext.i64 n32
+  z = iconst.i64 0
+  jump block1(z, a, b)
+block1(i: i64, s: f64, q: f64):
+  go = icmp ne i, n
+  brif go, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl i, three
+  ptr = iadd p, off
+  x = load.f64 notrap ptr
+  sq = fmul x, x
+  s2 = fadd s, x
+  q2 = fadd q, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, s2, q2)
+block3:
+  r = select which, s, q
+  return r
+}
+"#;
+        let bottom_tested = src
+            .replace(
+                "  jump block1(z, a, b)\nblock1(i: i64, s: f64, q: f64):\n  go = icmp ne i, n\n  brif go, block2, block3\nblock2:",
+                "  empty = icmp eq n, z\n  brif empty, block3(a, b), block1(z, a, b)\nblock1(i: i64, s: f64, q: f64):",
+            )
+            .replace(
+                "  jump block1(i2, s2, q2)\nblock3:\n  r = select which, s, q",
+                "  go = icmp ne i2, n\n  brif go, block1(i2, s2, q2), block3(s2, q2)\nblock3(s_exit: f64, q_exit: f64):\n  r = select which, s_exit, q_exit",
+            );
+        assert_ne!(src, bottom_tested);
+        for variant in [src, &bottom_tested] {
+            let mut m = parse_module(variant).unwrap();
+            crate::optimize_module_hooked_for_target(
+                &mut m, crate::OptLevel::O3, None, "x86_64-unknown-linux-gnu", crate::InlinePolicy::Default,
+            );
+            verify_module(&m).unwrap();
+            let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. }
+            )), "packed ordered pair lost after O3: {f}");
+            let scalar_adds: usize = f.layout.iter().copied().filter_map(|b| {
+                let insts = f.block_insts(b);
+                insts.iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::F64, .. }))
+                    .then(|| insts.iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Fadd, .. })).count())
+            }).sum();
+            assert_eq!(scalar_adds, 2, "runroll duplicated the at-most-seven-element scalar tail: {f}");
+        }
+    }
+
+    #[test]
     fn ordered_sum_square_vector_versions_preserve_pgo_loop_counts() {
         let src = r#"
 func @kernel(i64, i64, f64, f64, i8) -> f64 export target_features "avx2" {
