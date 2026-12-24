@@ -29,6 +29,7 @@ struct Evex {
     vpopcntdq: bool,
     bf16: bool,
     cd: bool,
+    gfni: bool,
 }
 
 fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
@@ -44,6 +45,7 @@ fn evex(fx: &FunctionCx<'_, '_, '_>) -> Evex {
         vpopcntdq: f && has_x86_feature(fx, "avx512vpopcntdq"),
         bf16: f && has_x86_feature(fx, "avx512bf16"),
         cd: f && (has_x86_feature(fx, "avx512cd") || x86_cd_cli(fx.tcx.sess)),
+        gfni: f && has_x86_feature(fx, "gfni"),
     }
 }
 
@@ -59,6 +61,7 @@ impl Evex {
             && (!req.avx512vpopcntdq() || self.vpopcntdq)
             && (!req.avx512bf16() || self.bf16)
             && (!req.avx512cd() || self.cd)
+            && (!req.gfni() || self.gfni)
     }
 
     /// The registry name `__forge_x86_<base>_<bits>[_<imm>]` if it exists

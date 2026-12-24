@@ -1,9 +1,10 @@
 // GFNI (`_mm*_gf2p8mul_epi8`, `_mm*_gf2p8affine_epi64_epi8`,
 // `_mm*_gf2p8affineinv_epi64_epi8`) against a scalar model of the SDM
-// pseudo-code. Forge emulates the instructions, so `--emulated` runs them
-// whatever the CPU has (its default build still needs AVX-512F for the `zmm`
-// registers of the 512-bit forms, its `FORGE_NO_V512=1` build nothing);
-// otherwise they only run when the CPU has GFNI.
+// pseudo-code. Forge lowers 128-bit (SSE/VEX), 256-bit (VEX) and 512-bit
+// (EVEX) GFNI natively when the corresponding target features are enabled,
+// so the test only runs when the CPU has GFNI (and AVX for 256-bit);
+// `--emulated` lets the `FORGE_NO_V512=1` build also exercise the 512-bit
+// scalar fallback on GFNI CPUs without AVX-512F.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box};
@@ -85,7 +86,7 @@ mod x86 {
 
     pub fn run() {
         let emulated = std::env::args().any(|a| a == "--emulated");
-        if !emulated && !is_x86_feature_detected!("gfni") {
+        if !is_x86_feature_detected!("gfni") {
             println!("gfni: skipped");
             return;
         }
@@ -102,7 +103,7 @@ mod x86 {
                 assert_eq!(a0[i], affine(x[i], row, 0), "gf2p8affine imm 0 seed {seed} byte {i}");
                 checked += 4;
             }
-            if emulated || is_x86_feature_detected!("avx") {
+            if is_x86_feature_detected!("avx") {
                 let [m, a, ai] = unsafe { run256(&x, &y) };
                 for i in 0..32 {
                     let row = matrix(&y, i / 8);

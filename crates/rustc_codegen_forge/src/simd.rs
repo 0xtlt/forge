@@ -6736,12 +6736,13 @@ const X86_KEPT: &[X86KeptFeature] = &[
     //   (`llvm.x86.rdrand.*`, `llvm.x86.rdseed.*`: the instruction);
     // * ADX: `_addcarryx_u{32,64}` (`llvm.x86.addcarry.*`, as `_addcarry_*`);
     // * GFNI: `vgf2p8mulb`, `vgf2p8affineqb`, `vgf2p8affineinvqb` at 128, 256
-    //   and 512 bits (`codegen_x86_gfni`, exact); the 512-bit and masked forms
-    //   are reached only with AVX-512 F/BW/VL, which the AVX-512 group gates;
+    //   and 512 bits (`codegen_x86_gfni`, native SSE/VEX/EVEX with exact
+    //   fallback); the 512-bit and masked forms are reached only with AVX-512
+    //   F/BW/VL, which the AVX-512 group gates;
     // * VAES: `vaesenc`, `vaesenclast`, `vaesdec`, `vaesdeclast` at 256 and
     //   512 bits (`codegen_x86_aes`: AES-NI per 128-bit lane);
     // * AVX-VNNI: `vpdpbusd[s]`, `vpdpwssd[s]` at 128 and 256 bits
-    //   (`codegen_x86_vnni`, exact).
+    //   (`codegen_x86_vnni`, native VEX with exact fallback).
     kept(1, 0, CpuidReg::Ecx, 13, Some("cmpxchg16b"), X86ExposeGroup::Ext),
     kept(1, 0, CpuidReg::Ecx, 22, Some("movbe"), X86ExposeGroup::Ext),
     kept(1, 0, CpuidReg::Ecx, 30, Some("rdrand"), X86ExposeGroup::Ext),
@@ -7401,6 +7402,38 @@ fn x86_gfni_form(rest: &str) -> bool {
     matches!(op, "vgf2p8mulb" | "vgf2p8affineqb" | "vgf2p8affineinvqb") && matches!(width, "128" | "256" | "512")
 }
 
+/// Selects the native `__forge_x86_vgf2p8*` pseudo-op and register type for a
+/// GFNI intrinsic when the function's target features and width gates allow it.
+/// Returns `None` to fall back to the exact scalar SWAR model (missing `gfni`,
+/// non-constant `imm8` for affine ops, or disabled 256-/512-bit lowering).
+fn x86_gfni_native_op(
+    op_name: &str,
+    width: &str,
+    imm: Option<u8>,
+    has_gfni: bool,
+    v256_ok: bool,
+    v512_ok: bool,
+) -> Option<(String, Type)> {
+    if !has_gfni {
+        return None;
+    }
+    let vty = match width {
+        "128" => Type::V128,
+        "256" if v256_ok => Type::V256,
+        "512" if v512_ok => Type::V512,
+        _ => return None,
+    };
+    let name = match op_name {
+        "vgf2p8mulb" => format!("__forge_x86_vgf2p8mulb_{width}"),
+        "vgf2p8affineqb" | "vgf2p8affineinvqb" => {
+            let imm = imm?;
+            format!("__forge_x86_{op_name}_{width}_{imm}")
+        }
+        _ => return None,
+    };
+    Some((name, vty))
+}
+
 fn codegen_x86_gfni<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     rest: &str,
@@ -7411,25 +7444,52 @@ fn codegen_x86_gfni<'tcx>(
         Mul,
         Affine { inverse: bool },
     }
-    if !x86_gfni_form(rest) {
+    let Some((op_name, width)) = rest.split_once('.').filter(|_| x86_gfni_form(rest)) else {
         return false;
-    }
-    let op = if rest.starts_with("vgf2p8mulb.") {
+    };
+    let op = if op_name == "vgf2p8mulb" {
         GfniOp::Mul
     } else {
-        GfniOp::Affine { inverse: rest.starts_with("vgf2p8affineinvqb.") }
+        GfniOp::Affine { inverse: op_name == "vgf2p8affineinvqb" }
     };
     let (x, y) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
-    let (px, py) = (mem(fx, x), mem(fx, y));
-    let imm = match op {
+    let imm_raw = match op {
         GfniOp::Mul => None,
-        GfniOp::Affine { .. } => {
-            let imm = codegen_operand(fx, &args[2].node).load_scalar(fx);
-            let imm = fx.bcx.int_cast(imm, Type::I64, false);
-            let imm = fx.bcx.band_imm(imm, 0xff);
-            Some(fx.bcx.imul_imm(imm, GF2P8_LOW_BITS))
-        }
+        GfniOp::Affine { .. } => Some(codegen_operand(fx, &args[2].node).load_scalar(fx)),
     };
+    let imm_const = imm_raw.and_then(|v| const_int_operand(fx.bcx.func, v).map(|c| c as u8));
+    if let Some((name, vty)) = x86_gfni_native_op(
+        op_name,
+        width,
+        imm_const,
+        has_x86_feature(fx, "gfni"),
+        v256_enabled(fx),
+        v512_enabled(fx),
+    ) {
+        let load = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>| match vty {
+            Type::V512 => load_v512(fx, v),
+            Type::V256 => load_v256(fx, v),
+            _ => {
+                if let Some(val) = v.try_scalar()
+                    && fx.bcx.ty(val) == vty
+                {
+                    val
+                } else {
+                    mem(fx, v).load(fx, vty, MemFlags::default())
+                }
+            }
+        };
+        let (a, b) = (load(fx, x), load(fx, y));
+        let r = fx.lib_call(&name, &[vty, vty], &[vty], &[a, b])[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return true;
+    }
+    let (px, py) = (mem(fx, x), mem(fx, y));
+    let imm = imm_raw.map(|imm| {
+        let imm = fx.bcx.int_cast(imm, Type::I64, false);
+        let imm = fx.bcx.band_imm(imm, 0xff);
+        fx.bcx.imul_imm(imm, GF2P8_LOW_BITS)
+    });
     let inverses = matches!(op, GfniOp::Affine { inverse: true }).then(|| {
         let name = "__forge_x86_gf2p8_inv";
         let id = match fx.mcx.module.decls.data_by_name(name) {
@@ -7506,6 +7566,25 @@ fn x86_vnni_form(form: &str) -> bool {
         )
 }
 
+/// Selects the native `__forge_x86_vpdp*` VEX AVX-VNNI pseudo-op and vector
+/// type when `avxvnni` (and `v256_ok` for 256-bit) is enabled.
+fn x86_vnni_native_op(op: &str, width: &str, has_avxvnni: bool, v256_ok: bool) -> Option<(&'static str, Type)> {
+    if !has_avxvnni {
+        return None;
+    }
+    match (op, width) {
+        ("busd", "128") => Some(("__forge_x86_vpdpbusd_128", Type::V128)),
+        ("busd", "256") if v256_ok => Some(("__forge_x86_vpdpbusd_256", Type::V256)),
+        ("busds", "128") => Some(("__forge_x86_vpdpbusds_128", Type::V128)),
+        ("busds", "256") if v256_ok => Some(("__forge_x86_vpdpbusds_256", Type::V256)),
+        ("wssd", "128") => Some(("__forge_x86_vpdpwssd_128", Type::V128)),
+        ("wssd", "256") if v256_ok => Some(("__forge_x86_vpdpwssd_256", Type::V256)),
+        ("wssds", "128") => Some(("__forge_x86_vpdpwssds_128", Type::V128)),
+        ("wssds", "256") if v256_ok => Some(("__forge_x86_vpdpwssds_256", Type::V256)),
+        _ => None,
+    }
+}
+
 fn codegen_x86_vnni<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     form: &str,
@@ -7515,27 +7594,20 @@ fn codegen_x86_vnni<'tcx>(
     let Some((op, width)) = form.split_once('.').filter(|_| x86_vnni_form(form)) else {
         return false;
     };
-    if op == "busd" && has_x86_feature(fx, "avxvnni") {
-        let native = match width {
-            "128" => Some(("__forge_x86_vpdpbusd_128", Type::V128)),
-            "256" if v256_enabled(fx) => Some(("__forge_x86_vpdpbusd_256", Type::V256)),
-            _ => None,
-        };
-        if let Some((name, vty)) = native {
-            let inputs = [0, 1, 2].map(|i| {
-                let v = codegen_operand(fx, &args[i].node);
-                if vty == Type::V256 {
-                    load_v256(fx, v)
-                } else if let Some(val) = v.try_scalar() && fx.bcx.ty(val) == vty {
-                    val
-                } else {
-                    mem(fx, v).load(fx, vty, MemFlags::default())
-                }
-            });
-            let r = fx.lib_call(name, &[vty; 3], &[vty], &inputs)[0];
-            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
-            return true;
-        }
+    if let Some((name, vty)) = x86_vnni_native_op(op, width, has_x86_feature(fx, "avxvnni"), v256_enabled(fx)) {
+        let inputs = [0, 1, 2].map(|i| {
+            let v = codegen_operand(fx, &args[i].node);
+            if vty == Type::V256 {
+                load_v256(fx, v)
+            } else if let Some(val) = v.try_scalar() && fx.bcx.ty(val) == vty {
+                val
+            } else {
+                mem(fx, v).load(fx, vty, MemFlags::default())
+            }
+        });
+        let r = fx.lib_call(name, &[vty; 3], &[vty], &inputs)[0];
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return true;
     }
     let f = op.as_bytes();
     let (elem, per) = if f[0] == b'w' { (Type::I16, 2) } else { (Type::I8, 4) };
@@ -8943,7 +9015,12 @@ fn x86_avx512_tier(rest: &str) -> Option<X86Tier> {
     let native = rest == "avx512.mask.compress.store.d.512"
         || width("avx512.vpmadd52l.uq.")
         || width("avx512.vpmadd52h.uq.")
-        || matches!(rest, "avx512.vpdpbusd.128" | "avx512.vpdpbusd.256" | "avx2.vpdpbusd.128" | "avx2.vpdpbusd.256")
+        || rest
+            .strip_prefix("avx512.vpdp")
+            .or_else(|| rest.strip_prefix("avx2.vpdp"))
+            .and_then(|form| form.split_once('.'))
+            .is_some_and(|(op, w)| matches!(op, "busd" | "busds" | "wssd" | "wssds") && matches!(w, "128" | "256"))
+        || x86_gfni_form(rest)
         || matches!(rest, "pclmulqdq.256" | "pclmulqdq.512" | "avx512bf16.dpbf16ps.512")
         || rest.strip_prefix("avx512.").is_some_and(avx512::is_tier1);
     let exact = rest.strip_prefix("avx512.vpdp").or_else(|| rest.strip_prefix("avx2.vpdp")).is_some_and(x86_vnni_form)
@@ -11617,8 +11694,28 @@ mod x86_avx512_tier_tests {
             ("avx512.vpdpbusd.128", X86Tier::Native),
             ("avx512.vpdpbusd.256", X86Tier::Native),
             ("avx512.vpdpbusd.512", X86Tier::Exact),
+            ("avx512.vpdpbusds.128", X86Tier::Native),
+            ("avx512.vpdpbusds.256", X86Tier::Native),
+            ("avx512.vpdpbusds.512", X86Tier::Exact),
+            ("avx512.vpdpwssd.128", X86Tier::Native),
+            ("avx512.vpdpwssd.256", X86Tier::Native),
+            ("avx512.vpdpwssd.512", X86Tier::Exact),
+            ("avx512.vpdpwssds.128", X86Tier::Native),
+            ("avx512.vpdpwssds.256", X86Tier::Native),
+            ("avx512.vpdpwssds.512", X86Tier::Exact),
             ("avx2.vpdpbusd.256", X86Tier::Native),
-            ("vgf2p8affineqb.512", X86Tier::Exact),
+            ("avx2.vpdpbusds.256", X86Tier::Native),
+            ("avx2.vpdpwssd.128", X86Tier::Native),
+            ("avx2.vpdpwssds.256", X86Tier::Native),
+            ("vgf2p8mulb.128", X86Tier::Native),
+            ("vgf2p8mulb.256", X86Tier::Native),
+            ("vgf2p8mulb.512", X86Tier::Native),
+            ("vgf2p8affineqb.128", X86Tier::Native),
+            ("vgf2p8affineqb.256", X86Tier::Native),
+            ("vgf2p8affineqb.512", X86Tier::Native),
+            ("vgf2p8affineinvqb.128", X86Tier::Native),
+            ("vgf2p8affineinvqb.256", X86Tier::Native),
+            ("vgf2p8affineinvqb.512", X86Tier::Native),
             ("aesni.aesenc.512", X86Tier::Exact),
             ("avx512.conflict.d.512", X86Tier::Fatal),
             ("avx512.sitofp.round.v8f16.v8i64", X86Tier::Fatal),
@@ -11634,8 +11731,8 @@ mod x86_avx512_tier_tests {
         }
     }
 
-    const TIER1: usize = 187;
-    const TIER2: usize = 291;
+    const TIER1: usize = 202;
+    const TIER2: usize = 276;
     const TIER3: usize = 283;
     /// Names of the features that stay masked, the 8 AVX-VNNI forms that
     /// `avx512vnni.rs` declares (for AVX512-VNNI too) included.
@@ -11690,6 +11787,67 @@ mod x86_avx512_tier_tests {
         }
         let fixture: std::collections::BTreeSet<String> = link_names().into_iter().map(str::to_owned).collect();
         assert_eq!(found, fixture, "regenerate simd/avx512_link_names.txt");
+    }
+    #[test]
+    fn native_vnni_and_gfni_selection_respects_features_widths_and_const_imm() {
+        use forge_ir::Type;
+        use forge_ir::x86_intrinsic::lookup_x86_intrinsic;
+
+        // AVX-VNNI: all 4 ops at 128/256 when avxvnni is enabled; 256 gated on v256_ok.
+        for op in ["busd", "busds", "wssd", "wssds"] {
+            let (sym128, ty128) = super::x86_vnni_native_op(op, "128", true, false).unwrap();
+            assert_eq!(ty128, Type::V128);
+            assert!(lookup_x86_intrinsic(sym128).is_some(), "`{sym128}` not registered");
+
+            let (sym256, ty256) = super::x86_vnni_native_op(op, "256", true, true).unwrap();
+            assert_eq!(ty256, Type::V256);
+            assert!(lookup_x86_intrinsic(sym256).is_some(), "`{sym256}` not registered");
+
+            // FORGE_NO_V256=1 disables 256-bit native lowering while 128-bit stays native.
+            assert_eq!(super::x86_vnni_native_op(op, "256", true, false), None);
+            // 512-bit AVX512-VNNI stays on the exact fallback.
+            assert_eq!(super::x86_vnni_native_op(op, "512", true, true), None);
+            // Missing avxvnni falls back at all widths.
+            assert_eq!(super::x86_vnni_native_op(op, "128", false, true), None);
+            assert_eq!(super::x86_vnni_native_op(op, "256", false, true), None);
+        }
+        // AVX-VNNI-INT8/INT16 ops stay on exact fallback.
+        for op in ["bssd", "bssds", "bsud", "buud", "wsud", "wusd", "wuud"] {
+            assert_eq!(super::x86_vnni_native_op(op, "128", true, true), None);
+            assert_eq!(super::x86_vnni_native_op(op, "256", true, true), None);
+        }
+
+        // GFNI: 128 (SSE/VEX), 256 (VEX, gated on v256_ok), 512 (EVEX, gated on v512_ok).
+        for (width, vty, v256_ok, v512_ok) in [
+            ("128", Type::V128, false, false),
+            ("256", Type::V256, true, false),
+            ("512", Type::V512, false, true),
+        ] {
+            let (mul_sym, mul_ty) = super::x86_gfni_native_op("vgf2p8mulb", width, None, true, v256_ok, v512_ok).unwrap();
+            assert_eq!(mul_ty, vty);
+            assert!(lookup_x86_intrinsic(&mul_sym).is_some(), "`{mul_sym}` not registered");
+            assert_eq!(super::x86_gfni_native_op("vgf2p8mulb", width, None, false, true, true), None);
+
+            for affine in ["vgf2p8affineqb", "vgf2p8affineinvqb"] {
+                // Constant imm8 selects native lowering.
+                let (sym, ty) = super::x86_gfni_native_op(affine, width, Some(0x63), true, v256_ok, v512_ok).unwrap();
+                assert_eq!(ty, vty);
+                let (_, parsed_imm) = lookup_x86_intrinsic(&sym).unwrap_or_else(|| panic!("`{sym}` not registered"));
+                assert_eq!(parsed_imm, Some(0x63));
+
+                // Non-constant imm8 falls back cleanly to exact scalar model.
+                assert_eq!(super::x86_gfni_native_op(affine, width, None, true, true, true), None);
+                // Missing gfni feature falls back cleanly.
+                assert_eq!(super::x86_gfni_native_op(affine, width, Some(0x63), false, true, true), None);
+            }
+        }
+        // FORGE_NO_V256=1 / missing AVX disables 256-bit GFNI; FORGE_NO_V512=1 / missing AVX-512F disables 512-bit GFNI.
+        for (op, imm) in [("vgf2p8mulb", None), ("vgf2p8affineqb", Some(0x1f)), ("vgf2p8affineinvqb", Some(0xa5))] {
+            assert_eq!(super::x86_gfni_native_op(op, "256", imm, true, false, true), None);
+            assert_eq!(super::x86_gfni_native_op(op, "512", imm, true, true, false), None);
+            // 128-bit GFNI still lowers natively when both V256 and V512 are disabled (legacy SSE).
+            assert!(super::x86_gfni_native_op(op, "128", imm, true, false, false).is_some());
+        }
     }
 }
 
