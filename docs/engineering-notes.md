@@ -2771,7 +2771,8 @@ the copy of the index. The common AVX512F, VL and DQ intrinsics are lowered:
 float/integer and `f32`/`f64` conversions (`_mm512_cvtps_epi32`,
 `_mm512_cvttpd_epu32`, `_mm256_cvtpd_epi64`, `_mm512_cvt_roundepi64_ps`,
 ...) with an exact model, or each 256-bit half with the `VEX` instruction
-when it has one; every gather and scatter lane by lane, a lane the mask
+when it has one; packed `_mm{,256,512}_range_{ps,pd}` with an exact model
+of every control; every gather and scatter lane by lane, a lane the mask
 clears never touching memory (`tests/run_x86_avx512_common.sh`). The
 14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
 instruction, `FORGE_NO_V512=1` included: their results are the CPU's own
