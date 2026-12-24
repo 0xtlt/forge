@@ -675,15 +675,33 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         | sym::fdiv_algebraic
         | sym::frem_algebraic => {
             args!(fx, args => (x, y));
-            let op = match intrinsic {
-                sym::fadd_fast | sym::fadd_algebraic => BinOp::Add,
-                sym::fsub_fast | sym::fsub_algebraic => BinOp::Sub,
-                sym::fmul_fast | sym::fmul_algebraic => BinOp::Mul,
-                sym::fdiv_fast | sym::fdiv_algebraic => BinOp::Div,
-                _ => BinOp::Rem,
+            // Preserve reassociation/contraction semantics for algebraic/fast
+            // add, sub, and mul on native float types (`f16`/`f32`/`f64`); keep
+            // `f128` on its existing libcall path and div/rem on strict lowering.
+            let fast_bop = match intrinsic {
+                sym::fadd_fast | sym::fadd_algebraic => Some(BinaryOp::FaddFast),
+                sym::fsub_fast | sym::fsub_algebraic => Some(BinaryOp::FsubFast),
+                sym::fmul_fast | sym::fmul_algebraic => Some(BinaryOp::FmulFast),
+                _ => None,
             };
-            let r = crate::num::codegen_float_binop(fx, op, x, y);
-            ret.write_cvalue(fx, r);
+            if let Some(bop) = fast_bop
+                && !matches!(x.layout().ty.kind(), ty::Float(ty::FloatTy::F128))
+            {
+                let a = x.load_scalar(fx);
+                let b = y.load_scalar(fx);
+                let v = fx.bcx.binary(bop, a, b);
+                ret.write_cvalue(fx, CValue::by_val(v, x.layout()));
+            } else {
+                let op = match intrinsic {
+                    sym::fadd_fast | sym::fadd_algebraic => BinOp::Add,
+                    sym::fsub_fast | sym::fsub_algebraic => BinOp::Sub,
+                    sym::fmul_fast | sym::fmul_algebraic => BinOp::Mul,
+                    sym::fdiv_fast | sym::fdiv_algebraic => BinOp::Div,
+                    _ => BinOp::Rem,
+                };
+                let r = crate::num::codegen_float_binop(fx, op, x, y);
+                ret.write_cvalue(fx, r);
+            }
         }
         sym::float_to_int_unchecked => {
             args!(fx, args => (f));

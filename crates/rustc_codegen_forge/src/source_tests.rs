@@ -6487,3 +6487,135 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Stable `f32::algebraic_add` / `f32::algebraic_mul` (and `f64`) preserve
+/// reassociation/contraction semantics through Forge IR, vectorize with 4x
+/// multi-accumulator SIMD and FMA (`vfmadd231ps`/`vfmadd231pd` on x86-64
+/// `+avx2,+fma`), while strict IEEE `+` / `*` stay ordered.
+#[test]
+fn algebraic_fp_dot_product_vectorizes_with_multi_accumulators_and_fma() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("algebraic-fp-dot");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f32_alg(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| acc.algebraic_add(x.algebraic_mul(y)))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f64_alg(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).fold(0.0f64, |acc, (&x, &y)| acc.algebraic_add(x.algebraic_mul(y)))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sum_f32_alg(s: &[f32]) -> f32 {
+    s.iter().fold(0.0f32, |acc, &x| acc.algebraic_add(x))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f32_strict(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| acc + x * y)
+}
+
+fn main() {
+    let a32: Vec<f32> = (0..100).map(|i| ((i % 9) as f32) - 4.0).collect();
+    let b32: Vec<f32> = (0..100).map(|i| ((i % 7) as f32) - 3.0).collect();
+    let a64: Vec<f64> = (0..100).map(|i| ((i % 9) as f64) - 4.0).collect();
+    let b64: Vec<f64> = (0..100).map(|i| ((i % 7) as f64) - 3.0).collect();
+    for n in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 100] {
+        let expect_dot32: f32 = a32[..n].iter().zip(&b32[..n]).map(|(&x, &y)| x * y).sum();
+        let expect_dot64: f64 = a64[..n].iter().zip(&b64[..n]).map(|(&x, &y)| x * y).sum();
+        let expect_sum32: f32 = a32[..n].iter().copied().sum();
+        assert_eq!(dot_f32_alg(&a32[..n], &b32[..n]), expect_dot32, "dot_f32_alg n={n}");
+        assert_eq!(dot_f64_alg(&a64[..n], &b64[..n]), expect_dot64, "dot_f64_alg n={n}");
+        assert_eq!(sum_f32_alg(&a32[..n]), expect_sum32, "sum_f32_alg n={n}");
+        assert_eq!(dot_f32_strict(&a32[..n], &b32[..n]), expect_dot32, "dot_f32_strict n={n}");
+    }
+    println!("ok");
+}
+"#).unwrap();
+
+    let obj = dir.join("probe.o");
+    let mut cmd = rustc();
+    cmd.env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "dot_f32_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(&obj);
+    #[cfg(target_arch = "x86_64")]
+    cmd.arg("-Ctarget-feature=+avx2,+fma");
+    let out = cmd.arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let alg_ir = ir.split("func @dot_f32_alg(").nth(1).unwrap().split("\n}").next().unwrap();
+    let strict_ir = ir.split("func @dot_f32_strict(").nth(1).unwrap().split("\n}").next().unwrap();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(alg_ir.contains("vfmul_fast.f32x8"), "expected vfmul_fast.f32x8:\n{alg_ir}");
+        assert!(alg_ir.contains("vfadd_fast.f32x8"), "expected vfadd_fast.f32x8:\n{alg_ir}");
+        assert!(alg_ir.contains("vreduce_fadd_fast.f32x8"), "expected vreduce_fadd_fast.f32x8:\n{alg_ir}");
+        assert!(!alg_ir.contains("extractlane"), "algebraic dot must not extract lanes:\n{alg_ir}");
+        assert!(strict_ir.contains("extractlane"), "strict dot must stay ordered:\n{strict_ir}");
+        assert!(!strict_ir.contains("vreduce_fadd_fast"), "strict dot must not emit vreduce_fadd_fast:\n{strict_ir}");
+
+        if let Ok(od) = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&obj).output()
+            && od.status.success()
+        {
+            let asm = String::from_utf8_lossy(&od.stdout).to_ascii_lowercase();
+            let alg_asm = asm
+                .split("<dot_f32_alg>:")
+                .nth(1)
+                .or_else(|| asm.split("<_dot_f32_alg>:").nth(1))
+                .unwrap()
+                .split("\n\n")
+                .next()
+                .unwrap();
+            let fma_count = alg_asm.matches("vfmadd231ps").count();
+            assert!(fma_count >= 4, "expected >= 4 vfmadd231ps in dot_f32_alg:\n{alg_asm}");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(alg_ir.contains("vfmul_fast.f32x4"), "expected vfmul_fast.f32x4:\n{alg_ir}");
+        assert!(alg_ir.contains("vfadd_fast.f32x4"), "expected vfadd_fast.f32x4:\n{alg_ir}");
+        assert!(alg_ir.contains("vreduce_fadd_fast.f32x4"), "expected vreduce_fadd_fast.f32x4:\n{alg_ir}");
+        assert!(!alg_ir.contains("extractlane"), "algebraic dot must not extract lanes:\n{alg_ir}");
+        assert!(strict_ir.contains("extractlane"), "strict dot must stay ordered:\n{strict_ir}");
+    }
+
+    // Build and run natively when the host supports the requested features.
+    let run_host = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            true
+        }
+    };
+    if run_host {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let mut run_cmd = rustc();
+        run_cmd
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "-o"])
+            .arg(&exe);
+        #[cfg(target_arch = "x86_64")]
+        run_cmd.arg("-Ctarget-feature=+avx2,+fma");
+        let build = run_cmd.arg(&src).output().unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

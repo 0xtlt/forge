@@ -190,6 +190,15 @@ impl<'a> Lower<'a> {
                     assert!(self.vreduce_tree(op, VecShape::I64x4, rd, sum)?);
                     return Ok(());
                 }
+                if op == BinaryOp::FaddFast && matches!(shape, VecShape::F32x16 | VecShape::F64x8) {
+                    let rn = self.reg(arg);
+                    let half = shape.narrower().expect("512-bit shape");
+                    let hi = self.hi256(rn)?;
+                    let sum = self.new_vec();
+                    self.vbinary256(op, half, sum, rn, hi)?;
+                    assert!(self.vreduce_tree(op, half, rd, sum)?);
+                    return Ok(());
+                }
                 // In lane order, as the 128- and 256-bit lowering does
                 // (float addition is not associative): each 128-bit
                 // quarter is extracted once, its lanes one by one.
@@ -526,9 +535,9 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax => Some([&evex::VPMAXSB, &evex::VPMAXSW, &evex::VPMAXSD, &evex::VPMAXSQ][s]),
             BinaryOp::Umin => Some([&evex::VPMINUB, &evex::VPMINUW, &evex::VPMINUD, &evex::VPMINUQ][s]),
             BinaryOp::Umax => Some([&evex::VPMAXUB, &evex::VPMAXUW, &evex::VPMAXUD, &evex::VPMAXUQ][s]),
-            BinaryOp::Fadd => Some(if f32s { &evex::VADDPS } else { &evex::VADDPD }),
-            BinaryOp::Fsub => Some(if f32s { &evex::VSUBPS } else { &evex::VSUBPD }),
-            BinaryOp::Fmul => Some(if f32s { &evex::VMULPS } else { &evex::VMULPD }),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some(if f32s { &evex::VADDPS } else { &evex::VADDPD }),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some(if f32s { &evex::VSUBPS } else { &evex::VSUBPD }),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some(if f32s { &evex::VMULPS } else { &evex::VMULPD }),
             BinaryOp::Fdiv => Some(if f32s { &evex::VDIVPS } else { &evex::VDIVPD }),
             _ => None,
         };

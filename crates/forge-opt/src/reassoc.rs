@@ -88,7 +88,15 @@ fn latency(f: &Function, i: Inst) -> u32 {
     match f.inst(i) {
         InstData::Iconst { .. } | InstData::Fconst { .. } => 0,
         InstData::Binary { op, .. } | InstData::VBinary { op, .. } => match op {
-            BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi | BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul => 3,
+            BinaryOp::Imul
+            | BinaryOp::Smulhi
+            | BinaryOp::Umulhi
+            | BinaryOp::Fadd
+            | BinaryOp::FaddFast
+            | BinaryOp::Fsub
+            | BinaryOp::FsubFast
+            | BinaryOp::Fmul
+            | BinaryOp::FmulFast => 3,
             BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem | BinaryOp::Fdiv => 12,
             _ => 1,
         },

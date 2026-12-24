@@ -755,8 +755,11 @@ fn fold_vbin_shuffles(f: &mut Function) {
             if !matches!(
                 op,
                 BinaryOp::Fadd
+                    | BinaryOp::FaddFast
                     | BinaryOp::Fsub
+                    | BinaryOp::FsubFast
                     | BinaryOp::Fmul
+                    | BinaryOp::FmulFast
                     | BinaryOp::Iadd
                     | BinaryOp::Isub
                     | BinaryOp::Band
@@ -1890,7 +1893,7 @@ impl<'a> Graph<'a> {
 fn vbinary_ok(op: BinaryOp, shape: VecShape, x86_64: bool) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
-        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+        matches!(op, Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv | Fmin | Fmax | Fcopysign)
     } else {
         match op {
             Imul => shape != VecShape::I64x2,
@@ -3045,7 +3048,7 @@ struct StoreSeed {
 fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool, minpos: bool) -> bool {
     let ok = match ty {
         Type::I16 => minpos && op == BinaryOp::Umin,
-        Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
+        Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax),
         Type::I32 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
         Type::I64 => {
             op == BinaryOp::Iadd

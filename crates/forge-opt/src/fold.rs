@@ -157,22 +157,22 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         // default NaN with the sign clear on AArch64 and set on x86, and of
         // two different NaN operands they do not return the same one. Left
         // to run time (the sign is observable: `fcopysign`, `bitcast`).
-        if matches!(op, Fadd | Fsub | Fmul | Fdiv) {
+        if matches!(op, Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv) {
             let (nx, ny, nr) = if ty == Type::F32 {
                 let (x, y) = (f32b(a), f32b(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
             } else {
                 let (x, y) = (f64b(a), f64b(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
@@ -184,9 +184,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         let r = if ty == Type::F32 {
             let (x, y) = (f32b(a), f32b(b));
             (match op {
-                Fadd => x + y,
-                Fsub => x - y,
-                Fmul => x * y,
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
                 Fdiv => x / y,
                 _ => x.copysign(y),
             })
@@ -194,9 +194,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         } else {
             let (x, y) = (f64b(a), f64b(b));
             (match op {
-                Fadd => x + y,
-                Fsub => x - y,
-                Fmul => x * y,
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
                 Fdiv => x / y,
                 _ => x.copysign(y),
             })

@@ -6172,8 +6172,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 && matches!(
                     op,
                     BinaryOp::Fadd
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fsub
+                        | BinaryOp::FsubFast
                         | BinaryOp::Fmul
+                        | BinaryOp::FmulFast
                         | BinaryOp::Iadd
                         | BinaryOp::Isub
                         | BinaryOp::Band

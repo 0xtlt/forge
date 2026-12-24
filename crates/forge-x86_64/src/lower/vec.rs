@@ -311,6 +311,12 @@ impl<'a> Lower<'a> {
                 if op == BinaryOp::Bxor && self.fuse_xor3(inst, shape.bits(), args, rd) {
                     return Ok(());
                 }
+                // Contract algebraic `vfadd_fast`/`vfsub_fast` with a single-use
+                // `vfmul_fast` operand into 128- or 256-bit FMA3 (`vfmadd231*` /
+                // `vfmsub231*` / `vfnmadd231*`) when `+fma` is enabled.
+                if self.try_lower_vec_fma(inst, op, shape, args, rd) {
+                    return Ok(());
+                }
                 if shape.bits() == 256 {
                     // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
                     // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).
@@ -524,10 +530,11 @@ impl<'a> Lower<'a> {
                         return Ok(());
                     }
                 }
-                let fp_comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
-                    && (self.decls.commute_float_nans
-                        || self.is_known_non_nan_vec(args[0], shape)
-                        || self.is_known_non_nan_vec(args[1], shape));
+                let fp_comm = matches!(op, BinaryOp::FaddFast | BinaryOp::FmulFast)
+                    || (matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
+                        && (self.decls.commute_float_nans
+                            || self.is_known_non_nan_vec(args[0], shape)
+                            || self.is_known_non_nan_vec(args[1], shape)));
                 if let Some((o, comm)) = self.native_vbinary128(op, shape, fp_comm) {
                     if let Some(mem) = self.v128_mem_operand(args[1], inst) {
                         let rn = self.reg(args[0]);
@@ -679,24 +686,80 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Contract algebraic `FaddFast`/`FsubFast` with a single-use `FmulFast`
+    /// operand into a single FMA3 instruction when `+fma` is enabled.
+    /// Contraction is gated on BOTH the multiply and the add/sub being
+    /// algebraic/fast (`FmulFast` + `FaddFast`/`FsubFast`), matching Rust's
+    /// `fadd_algebraic`/`fmul_algebraic` semantics so strict IEEE `Fmul`
+    /// rounding is never silently altered.
+    fn try_lower_vec_fma(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> bool {
+        if !self.c.fma {
+            return false;
+        }
+        let kind = match shape {
+            VecShape::F32x4 => FmaKind::Ps128,
+            VecShape::F64x2 => FmaKind::Pd128,
+            VecShape::F32x8 => FmaKind::Ps256,
+            VecShape::F64x4 => FmaKind::Pd256,
+            _ => return false,
+        };
+        // Check `args[1]` first so accumulator-first reductions
+        // `vfadd_fast(acc, vfmul_fast(x, y))` bind `rc = acc` and reuse its
+        // register for `vfmadd231*` with zero copies.
+        let cands: [(Value, Value, FmaOp); 2] = match op {
+            BinaryOp::FaddFast => [(args[1], args[0], FmaOp::Fmadd), (args[0], args[1], FmaOp::Fmadd)],
+            BinaryOp::FsubFast => [(args[1], args[0], FmaOp::Fnmadd), (args[0], args[1], FmaOp::Fmsub)],
+            _ => return false,
+        };
+        for (mul_val, other_val, fma_op) in cands {
+            let Some(d) = self.fusable(mul_val, inst) else { continue };
+            let InstData::VBinary { op: BinaryOp::FmulFast, shape: ms, args: [x, y] } = *self.f.inst(d) else {
+                continue;
+            };
+            if ms != shape {
+                continue;
+            }
+            self.fuse(d);
+            let ra = self.reg(x);
+            let rb = if self.f.resolve(x) == self.f.resolve(y) {
+                self.consume(y);
+                ra
+            } else {
+                self.reg(y)
+            };
+            let rc = self.reg(other_val);
+            self.emit(MInst::Fma { op: fma_op, kind, rd, ra, rb, rc });
+            return true;
+        }
+        false
+    }
+
     /// The reduction of a vector by an associative and commutative operation
-    /// the lanes have natively (wrapping add, integer min and max, and float
-    /// min/max), folded in halves: the high 128 bits onto the low ones, the
-    /// high qword (`pshufd`), the high dword, then shifts within the low dword,
-    /// and lane 0 read once. A byte sum ends in `psadbw`, which adds the eight
-    /// low bytes exactly: its low byte is their wrapping sum. `log2(lanes)`
-    /// vector operations instead of an extract and a scalar operation per
-    /// lane, in one dependency chain. Float min/max use the left-biased
-    /// vector op: a numeric lane always wins, and if every lane is NaN the
-    /// leftmost one (quieted) is returned, matching the ordered scalar fold.
-    /// Returns `false` (and emits nothing) for the other reductions.
+    /// the lanes have natively (wrapping add, integer min and max, algebraic
+    /// `fadd_fast`, and float min/max), folded in halves: the high 128 bits
+    /// onto the low ones, the high qword (`pshufd`), the high dword, then
+    /// shifts within the low dword, and lane 0 read once. A byte sum ends in
+    /// `psadbw`, which adds the eight low bytes exactly: its low byte is their
+    /// wrapping sum. `log2(lanes)` vector operations instead of an extract and
+    /// a scalar operation per lane, in one dependency chain. Float min/max use
+    /// the left-biased vector op: a numeric lane always wins, and if every
+    /// lane is NaN the leftmost one (quieted) is returned, matching the ordered
+    /// scalar fold. Returns `false` (and emits nothing) for the other
+    /// reductions.
     pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
         let native = match op {
             BinaryOp::Iadd => true,
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => {
                 shape.lane_bits() < 64 || self.packed_qword_minmax(op, shape).is_some()
             }
-            BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
+            BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
         if !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
@@ -1100,9 +1163,9 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax if s < 3 => Some(([sse::PMAXSB, sse::PMAXSW, sse::PMAXSD][s], true)),
             BinaryOp::Umin if s < 3 => Some(([sse::PMINUB, sse::PMINUW, sse::PMINUD][s], true)),
             BinaryOp::Umax if s < 3 => Some(([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s], true)),
-            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, fp_comm)),
-            BinaryOp::Fsub => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
-            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, fp_comm)),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, fp_comm)),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some((if f32s { sse::MULPS } else { sse::MULPD }, fp_comm)),
             BinaryOp::Fdiv => Some((if f32s { sse::DIVPS } else { sse::DIVPD }, false)),
             _ => None,
         }
@@ -2376,8 +2439,17 @@ impl<'a> Lower<'a> {
         }
         if let Some(o) = self.native_vbinary256(op, shape) {
             let comm = match op {
-                BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Imul
-                | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
+                BinaryOp::Band
+                | BinaryOp::Bor
+                | BinaryOp::Bxor
+                | BinaryOp::Iadd
+                | BinaryOp::Imul
+                | BinaryOp::Smin
+                | BinaryOp::Smax
+                | BinaryOp::Umin
+                | BinaryOp::Umax
+                | BinaryOp::FaddFast
+                | BinaryOp::FmulFast => true,
                 BinaryOp::Fadd | BinaryOp::Fmul => {
                     self.decls.commute_float_nans
                         || self.is_known_non_nan_vec(args[0], shape)
@@ -2658,9 +2730,9 @@ impl<'a> Lower<'a> {
             BinaryOp::Band => Some(if self.c.avx2 { sse::PAND } else { sse::ANDPS }),
             BinaryOp::Bor => Some(if self.c.avx2 { sse::POR } else { sse::ORPS }),
             BinaryOp::Bxor => Some(if self.c.avx2 { sse::PXOR } else { sse::XORPS }),
-            BinaryOp::Fadd => Some(if f32s { sse::ADDPS } else { sse::ADDPD }),
-            BinaryOp::Fsub => Some(if f32s { sse::SUBPS } else { sse::SUBPD }),
-            BinaryOp::Fmul => Some(if f32s { sse::MULPS } else { sse::MULPD }),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some(if f32s { sse::ADDPS } else { sse::ADDPD }),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some(if f32s { sse::SUBPS } else { sse::SUBPD }),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some(if f32s { sse::MULPS } else { sse::MULPD }),
             BinaryOp::Fdiv => Some(if f32s { sse::DIVPS } else { sse::DIVPD }),
             BinaryOp::Iadd if self.c.avx2 => Some([sse::PADDB, sse::PADDW, sse::PADDD, sse::PADDQ][s]),
             BinaryOp::Isub if self.c.avx2 => Some([sse::PSUBB, sse::PSUBW, sse::PSUBD, sse::PSUBQ][s]),

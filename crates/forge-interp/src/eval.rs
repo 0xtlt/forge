@@ -374,62 +374,62 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
             }
         }
         Swizzle => unreachable!("swizzle is not lane-wise"),
-        Fadd | Fsub | Fmul | Fdiv if x86_nans() => {
+        Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv if x86_nans() => {
             if ty == Type::F16 {
                 let (x, y) = (f16_of(a), f16_of(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 of_f16(x86_nan16(r, x, Some(y)))
             } else if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 of_f32(x86_nan32(r, x, Some(y)))
             } else {
                 let (x, y) = (f64_of(a), f64_of(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 of_f64(x86_nan64(r, x, Some(y)))
             }
         }
         Fmin | Fmax => float_minmax_bits(ty, a, b, op == Fmax),
-        Fadd | Fsub | Fmul | Fdiv | Fcopysign => {
+        Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv | Fcopysign => {
             if ty == Type::F16 {
                 let (x, y) = (f16_of(a), f16_of(b));
                 of_f16(match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     _ => x.copysign(y),
                 })
             } else if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 of_f32(match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     _ => x.copysign(y),
                 })
             } else {
                 let (x, y) = (f64_of(a), f64_of(b));
                 of_f64(match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     _ => x.copysign(y),
                 })
@@ -821,5 +821,37 @@ mod nan_tests {
         // Anything else is left alone.
         assert_eq!(x86_nan64(1.0 + 2.0, 1.0, Some(2.0)), 3.0);
         assert_eq!(x86_nan32(1.0 / 0.0, 1.0, Some(0.0)), f32::INFINITY);
+    }
+
+    #[test]
+    fn algebraic_fp_eval_matches_ieee() {
+        let a32 = 3.5f32.to_bits() as u128;
+        let b32 = (-1.25f32).to_bits() as u128;
+        assert_eq!(binary(BinaryOp::FaddFast, Type::F32, a32, b32), binary(BinaryOp::Fadd, Type::F32, a32, b32));
+        assert_eq!(binary(BinaryOp::FsubFast, Type::F32, a32, b32), binary(BinaryOp::Fsub, Type::F32, a32, b32));
+        assert_eq!(binary(BinaryOp::FmulFast, Type::F32, a32, b32), binary(BinaryOp::Fmul, Type::F32, a32, b32));
+
+        let a64 = 7.25f64.to_bits() as u128;
+        let b64 = 2.5f64.to_bits() as u128;
+        assert_eq!(binary(BinaryOp::FaddFast, Type::F64, a64, b64), binary(BinaryOp::Fadd, Type::F64, a64, b64));
+        assert_eq!(binary(BinaryOp::FsubFast, Type::F64, a64, b64), binary(BinaryOp::Fsub, Type::F64, a64, b64));
+        assert_eq!(binary(BinaryOp::FmulFast, Type::F64, a64, b64), binary(BinaryOp::Fmul, Type::F64, a64, b64));
+
+        // f16 support
+        let (one, two) = (0x3c00u128, 0x4000u128);
+        assert_eq!(binary(BinaryOp::FaddFast, Type::F16, one, one), Ok(two));
+        assert_eq!(binary(BinaryOp::FsubFast, Type::F16, two, one), Ok(one));
+        assert_eq!(binary(BinaryOp::FmulFast, Type::F16, two, two), Ok(0x4400));
+
+        // Vector binary and horizontal reduction
+        let mut va = [0u128; 4];
+        let mut vb = [0u128; 4];
+        for i in 0..8u32 {
+            va = set_lane_wide(VecShape::F32x8, va, i, ((i + 1) as f32).to_bits() as u128);
+            vb = set_lane_wide(VecShape::F32x8, vb, i, (2.0f32).to_bits() as u128);
+        }
+        let prod = vbinary_wide(BinaryOp::FmulFast, VecShape::F32x8, va, vb);
+        let sum = vreduce_wide(BinaryOp::FaddFast, VecShape::F32x8, prod);
+        assert_eq!(sum, (72.0f32).to_bits() as u128);
     }
 }

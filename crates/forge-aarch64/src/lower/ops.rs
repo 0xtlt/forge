@@ -1194,15 +1194,18 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::CSel { op: CselOp::Csel, sz, cond, rd, rn, rm });
             }
             BinaryOp::Fadd
+            | BinaryOp::FaddFast
             | BinaryOp::Fsub
+            | BinaryOp::FsubFast
             | BinaryOp::Fmul
+            | BinaryOp::FmulFast
             | BinaryOp::Fdiv
             | BinaryOp::Fmin
             | BinaryOp::Fmax => {
                 // x * lane 1 of a vector: fmul by element, reading the lane
                 // in place (no `mov d, v[1]`, even when the lane has other
                 // users: the extract dies when all of them fold).
-                if op == BinaryOp::Fmul && ty == Type::F64 {
+                if matches!(op, BinaryOp::Fmul | BinaryOp::FmulFast) && ty == Type::F64 {
                     for (x, s) in [(a, b), (b, a)] {
                         let s = f.resolve(s);
                         if let Some(d) = f.value_inst(s)
@@ -1222,9 +1225,9 @@ impl<'a> Lower<'a> {
                     }
                 }
                 let fop = match op {
-                    BinaryOp::Fadd => FpuOp2::Add,
-                    BinaryOp::Fsub => FpuOp2::Sub,
-                    BinaryOp::Fmul => FpuOp2::Mul,
+                    BinaryOp::Fadd | BinaryOp::FaddFast => FpuOp2::Add,
+                    BinaryOp::Fsub | BinaryOp::FsubFast => FpuOp2::Sub,
+                    BinaryOp::Fmul | BinaryOp::FmulFast => FpuOp2::Mul,
                     BinaryOp::Fdiv => FpuOp2::Div,
                     BinaryOp::Fmin => FpuOp2::MinNm,
                     _ => FpuOp2::MaxNm,

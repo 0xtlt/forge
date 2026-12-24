@@ -500,6 +500,9 @@ fn enc_binary(op: BinaryOp) -> u8 {
         BinaryOp::Sqdmulh => 28,
         BinaryOp::Sqrdmulh => 29,
         BinaryOp::Swizzle => 30,
+        BinaryOp::FaddFast => 31,
+        BinaryOp::FsubFast => 32,
+        BinaryOp::FmulFast => 33,
     }
 }
 
