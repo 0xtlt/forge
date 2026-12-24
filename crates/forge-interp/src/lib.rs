@@ -949,6 +949,9 @@ impl<'m> Interpreter<'m> {
                     InstData::VBinary { op, shape, args } => {
                         set_wide!(0, eval::vbinary_wide(op, shape, get_wide!(args[0]), get_wide!(args[1])))
                     }
+                    InstData::VFma { shape, args } => {
+                        set_wide!(0, eval::vfma_wide(shape, get_wide!(args[0]), get_wide!(args[1]), get_wide!(args[2])))
+                    }
                     InstData::VIcmp { cc, shape, args } => {
                         set_wide!(0, eval::vicmp_wide(cc, shape, get_wide!(args[0]), get_wide!(args[1])))
                     }
@@ -981,6 +984,9 @@ impl<'m> Interpreter<'m> {
                     InstData::Unary { op, ty, arg } => set!(0, eval::unary(op, ty!(arg), ty, get!(arg))),
                     InstData::Binary { op, args } => {
                         set!(0, eval::binary(op, ty!(args[0]), get!(args[0]), get!(args[1]))?)
+                    }
+                    InstData::Fma { args } => {
+                        set!(0, eval::fma(ty!(args[0]), get!(args[0]), get!(args[1]), get!(args[2])))
                     }
                     InstData::Overflow { op, args } => {
                         let (v, o) = eval::overflow(op, ty!(args[0]), get!(args[0]), get!(args[1]));

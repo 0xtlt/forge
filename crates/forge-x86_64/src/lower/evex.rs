@@ -669,37 +669,8 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: idx, rb: a, rc: b, imm: 0 });
             }
             K::EvexFma => {
-                // `a * b + c` as `vfmadd231 rd, a, b` with `rd` starting as
-                // the addend `c`: an accumulator keeps its register. The
-                // emitter turns to `vfmadd213` when `rd` holds `a` or `b`.
-                // A single-use `fneg` of an input is folded into the sign
-                // of the product or the addend (`vfmsub`, `vfnmadd`,
-                // `vfnmsub`), as `_mm512_fmsub_ps` and friends are written.
-                let shape = if s.op.name.ends_with("ps") { VecShape::F32x16 } else { VecShape::F64x8 };
-                let mut neg = [false; 3];
-                let mut vals = [args[0], args[1], args[2]];
-                if ll == VecLen::L512 {
-                    for (v, n) in vals.iter_mut().zip(&mut neg) {
-                        if let Some(d) = self.fusable(*v, inst)
-                            && let InstData::VUnary { op: UnaryOp::Fneg, shape: sh, arg } = *self.f.inst(d)
-                            && sh == shape
-                        {
-                            self.fuse(d);
-                            *v = arg;
-                            *n = true;
-                        }
-                    }
-                }
-                let ps = shape == VecShape::F32x16;
-                let op = match (neg[0] != neg[1], neg[2]) {
-                    (false, false) => s.op,
-                    (false, true) => if ps { &evex::VFMSUB231PS } else { &evex::VFMSUB231PD },
-                    (true, false) => if ps { &evex::VFNMADD231PS } else { &evex::VFNMADD231PD },
-                    (true, true) => if ps { &evex::VFNMSUB231PS } else { &evex::VFNMSUB231PD },
-                };
                 let rd = self.vreg(self.f.first_result(inst));
-                let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
-                self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
+                self.lower_evex_fma(inst, s.op, ll, rd, [args[0], args[1], args[2]]);
             }
             K::EvexDot => {
                 let rd = self.vreg(self.f.first_result(inst));
@@ -808,6 +779,60 @@ impl<'a> Lower<'a> {
             _ => return unsupported(format!("AVX-512 intrinsic `{}`", spec.name)),
         }
         Ok(())
+    }
+
+    /// Lowers a 512-bit (or EVEX) FMA `a * b + c` as `vfmadd231{ps,pd}`,
+    /// folding single-use `vfneg` inputs into `vfmsub`/`vfnmadd`/`vfnmsub`.
+    pub(super) fn lower_evex_fma(
+        &mut self,
+        inst: Inst,
+        base_op: &'static EvexOp,
+        ll: VecLen,
+        rd: Reg,
+        args: [Value; 3],
+    ) {
+        let shape = if base_op.name.ends_with("ps") { VecShape::F32x16 } else { VecShape::F64x8 };
+        let mut neg = [false; 3];
+        let mut vals = args;
+        if ll == VecLen::L512 {
+            for (v, n) in vals.iter_mut().zip(&mut neg) {
+                if let Some(d) = self.fusable(*v, inst)
+                    && let InstData::VUnary { op: UnaryOp::Fneg, shape: sh, arg } = *self.f.inst(d)
+                    && sh == shape
+                {
+                    self.fuse(d);
+                    *v = arg;
+                    *n = true;
+                }
+            }
+        }
+        let ps = shape == VecShape::F32x16;
+        let op = match (neg[0] != neg[1], neg[2]) {
+            (false, false) => base_op,
+            (false, true) => {
+                if ps {
+                    &evex::VFMSUB231PS
+                } else {
+                    &evex::VFMSUB231PD
+                }
+            }
+            (true, false) => {
+                if ps {
+                    &evex::VFNMADD231PS
+                } else {
+                    &evex::VFNMADD231PD
+                }
+            }
+            (true, true) => {
+                if ps {
+                    &evex::VFNMSUB231PS
+                } else {
+                    &evex::VFNMSUB231PD
+                }
+            }
+        };
+        let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
+        self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
     }
 }
 

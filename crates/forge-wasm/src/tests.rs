@@ -8136,3 +8136,17 @@ fn deep_reducible_merge_chain_does_not_stack_overflow() {
         .unwrap();
     assert!(!compiled.code.is_empty());
 }
+
+#[test]
+fn fma_and_vfma_are_unsupported_on_wasm32() {
+    for ir in [
+        "ptr32\nfunc @f(f32, f32, f32) -> f32 export {\nblock0(a: f32, b: f32, c: f32):\n  r = fma a, b, c\n  return r\n}\n",
+        "ptr32\nwasm_simd\nfunc @f(v128, v128, v128) -> v128 export {\nblock0(a: v128, b: v128, c: v128):\n  r = vfma.f32x4 a, b, c\n  return r\n}\n",
+    ] {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let err = crate::lower::compile_function(&m.decls, f).unwrap_err();
+        assert!(matches!(err, forge_codegen::CodegenError::Unsupported(_)), "got {err:?}");
+    }
+}

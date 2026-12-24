@@ -1134,6 +1134,19 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             });
             w.varu32(slot.0);
         }
+        InstData::Fma { args } => {
+            w.u8(46);
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+            w.varu32(args[2].0);
+        }
+        InstData::VFma { shape, args } => {
+            w.u8(47);
+            w.u8(enc_vecshape(shape));
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+            w.varu32(args[2].0);
+        }
     }
 }
 
@@ -1203,6 +1216,11 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
         44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
         45 => InstData::Fence { order: dec_ordering(r.u8()?)?, singlethread: true },
+        46 => InstData::Fma { args: [Value(r.varu32()?), Value(r.varu32()?), Value(r.varu32()?)] },
+        47 => InstData::VFma {
+            shape: dec_vecshape(r.u8()?)?,
+            args: [Value(r.varu32()?), Value(r.varu32()?), Value(r.varu32()?)],
+        },
         _ => return Err(invalid()),
     })
 }

@@ -338,6 +338,7 @@ impl Function {
                 | InstData::InsertLane { shape, .. }
                 | InstData::VUnary { shape, .. }
                 | InstData::VBinary { shape, .. }
+                | InstData::VFma { shape, .. }
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
@@ -362,6 +363,7 @@ impl Function {
                 | InstData::InsertLane { shape, .. }
                 | InstData::VUnary { shape, .. }
                 | InstData::VBinary { shape, .. }
+                | InstData::VFma { shape, .. }
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
@@ -405,6 +407,7 @@ impl Function {
                 | InstData::InsertLane { shape, .. }
                 | InstData::VUnary { shape, .. }
                 | InstData::VBinary { shape, .. }
+                | InstData::VFma { shape, .. }
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
@@ -676,7 +679,9 @@ impl Function {
             | InstData::VReduce { arg, .. }
             | InstData::VBitmask { arg, .. }
             | InstData::VHalf { arg, .. } => f(*arg),
-            InstData::VSelect { args } => args.iter().for_each(|&v| f(v)),
+            InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
+                args.iter().for_each(|&v| f(v))
+            }
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }
@@ -771,7 +776,9 @@ impl Function {
             | InstData::VReduce { arg, .. }
             | InstData::VBitmask { arg, .. }
             | InstData::VHalf { arg, .. } => *arg = f(*arg),
-            InstData::VSelect { args } => args.iter_mut().for_each(|v| *v = f(*v)),
+            InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
+                args.iter_mut().for_each(|v| *v = f(*v))
+            }
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
             | InstData::Icmp { args, .. }

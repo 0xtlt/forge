@@ -1027,6 +1027,7 @@ impl<'a> Lower<'a> {
                 self.f.value_inst_data(src_val),
                 Some(
                     InstData::VBinary { shape: VecShape::F32x4 | VecShape::F64x2, .. }
+                    | InstData::VFma { shape: VecShape::F32x4 | VecShape::F64x2, .. }
                     | InstData::VUnary { shape: VecShape::F32x4 | VecShape::F64x2, .. }
                     | InstData::Splat { shape: VecShape::F32x4 | VecShape::F64x2, .. }
                     | InstData::VFcmp { .. }

@@ -5431,3 +5431,369 @@ fn fuzz_record_loops() {
     }
     assert!(vectorized >= 75, "only {vectorized} of 150 record loops vectorized");
 }
+
+#[test]
+fn vectorize_fma_axpy_horner_and_three_array() {
+    let run_case = |src: &str, arch: &str, level: OptLevel| -> (Module, Module, bool) {
+        let mut orig = parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        match arch {
+            "x86_64" => orig.decls.x86_64 = true,
+            "aarch64" => orig.decls.aarch64 = true,
+            "wasm32" => orig.decls.wasm_features.insert(WasmFeatures::SIMD128),
+            _ => {}
+        }
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        let id = opt.decls.func_by_name("kernel").unwrap();
+        let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+        let changed = {
+            let f = opt.bodies[id.index()].as_mut().unwrap();
+            crate::vectorize::run(f, &cx)
+        };
+        verify_module(&opt).unwrap();
+        (orig, opt, changed)
+    };
+
+    let vfma_shapes = |m: &Module| -> Vec<VecShape> {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        f.layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::VFma { shape, .. } => Some(shape),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. 3-array FMA: out[i] = a[i].mul_add(b[i], c[i]), with single-rounding-sensitive driver.
+    let three_array = |ty: &str, feat: &str, ptr32: bool| -> String {
+        let (pt, sh, hdr) = if ptr32 {
+            ("i32", if ty == "f32" { 2 } else { 3 }, "ptr32\nwasm_simd\n")
+        } else {
+            ("i64", if ty == "f32" { 2 } else { 3 }, "")
+        };
+        let (a_bits, b_bits, c_bits) = if ty == "f32" {
+            let eps = f32::from_bits(0x3580_0000); // 2^-20
+            (
+                format!("{:#x}", (1.0f32 + eps).to_bits()),
+                format!("{:#x}", (1.0f32 - eps).to_bits()),
+                format!("{:#x}", (-1.0f32).to_bits()),
+            )
+        } else {
+            let eps = 2.0f64.powi(-30);
+            (
+                format!("{:#x}", (1.0f64 + eps).to_bits()),
+                format!("{:#x}", (1.0f64 - eps).to_bits()),
+                format!("{:#x}", (-1.0f64).to_bits()),
+            )
+        };
+        format!(
+            r#"{hdr}func @kernel({pt}, {pt}, {pt}, {pt}, {pt}) export{feat} {{
+  noalias_args 0 1 2 3
+block0(a: {pt}, b: {pt}, c: {pt}, out: {pt}, n: {pt}):
+  z = iconst.{pt} 0
+  jump block1(z)
+block1(i: {pt}):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  sh = iconst.{pt} {sh}
+  off = ishl i, sh
+  pa = iadd a, off
+  pb = iadd b, off
+  pc = iadd c, off
+  po = iadd out, off
+  va = load.{ty} notrap pa
+  vb = load.{ty} notrap pb
+  vc = load.{ty} notrap pc
+  vr = fma va, vb, vc
+  store notrap vr, po
+  one = iconst.{pt} 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}}
+
+func @drive({pt}) -> i64 export {{
+  ss0 = slot 512 align 16
+  ss1 = slot 512 align 16
+  ss2 = slot 512 align 16
+  ss3 = slot 512 align 16
+block0(n: {pt}):
+  pa = stack_addr ss0
+  pb = stack_addr ss1
+  pc = stack_addr ss2
+  po = stack_addr ss3
+  z = iconst.{pt} 0
+  jump block1(z)
+block1(i: {pt}):
+  c0 = icmp ult i, n
+  brif c0, block2, block3
+block2:
+  sh = iconst.{pt} {sh}
+  off = ishl i, sh
+  qa = iadd pa, off
+  qb = iadd pb, off
+  qc = iadd pc, off
+  ka = fconst.{ty} {a_bits}
+  kb = fconst.{ty} {b_bits}
+  kc = fconst.{ty} {c_bits}
+  store ka, qa
+  store kb, qb
+  store kc, qc
+  one = iconst.{pt} 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  call @kernel(pa, pb, pc, po, n)
+  acc0 = iconst.i64 0
+  jump block4(z, acc0)
+block4(j: {pt}, acc: i64):
+  c1 = icmp ult j, n
+  brif c1, block5, block6
+block5:
+  sh2 = iconst.{pt} {sh}
+  off2 = ishl j, sh2
+  qo = iadd po, off2
+  rv = load.{ty} qo
+  rb = bitcast.{itype} rv
+  {widen}
+  acc2 = bxor acc, rb64
+  one2 = iconst.{pt} 1
+  nj = iadd j, one2
+  jump block4(nj, acc2)
+block6:
+  return acc
+}}
+"#,
+            itype = if ty == "f32" { "i32" } else { "i64" },
+            widen = if ty == "f32" { "rb64 = uext.i64 rb" } else { "z64 = iconst.i64 0\n  rb64 = bor rb, z64" }
+        )
+    };
+
+    for (ty, s128, s256) in [("f32", VecShape::F32x4, VecShape::F32x8), ("f64", VecShape::F64x2, VecShape::F64x4)] {
+        // x86-64 with +avx2,+fma -> v256 VFma with UF >= 2
+        let src = three_array(ty, " target_features \"avx2,fma\"", false);
+        let (orig, opt, changed) = run_case(&src, "x86_64", OptLevel::O3);
+        assert!(changed, "3-array {ty} +avx2,+fma should vectorize");
+        let shapes = vfma_shapes(&opt);
+        assert!(shapes.len() >= 2 && shapes.iter().all(|&s| s == s256), "{ty} avx2+fma: {shapes:?}");
+        let drive = orig.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 3, 4, 7, 8, 9, 15, 16, 17, 33] {
+            let a = [Val::i64(n)];
+            let b = run_outcome(&orig, drive, &a, 50_000);
+            let o = run_outcome(&opt, drive, &a, 50_000);
+            assert_eq!(b.result, o.result, "3-array {ty} avx2+fma n={n}");
+            check_refines(&b, &o).unwrap();
+        }
+
+        // x86-64 with +fma only (implies +avx) -> v256 VFma
+        let src_fma = three_array(ty, " target_features \"fma\"", false);
+        let (_, opt_fma, changed) = run_case(&src_fma, "x86_64", OptLevel::O3);
+        assert!(changed, "3-array {ty} +fma should vectorize");
+        let shapes_fma = vfma_shapes(&opt_fma);
+        assert!(shapes_fma.len() >= 2 && shapes_fma.iter().all(|&s| s == s256), "{ty} +fma: {shapes_fma:?}");
+
+        // AArch64 baseline -> v128 VFma with UF >= 2
+        let src_arm = three_array(ty, "", false);
+        let (orig_arm, opt_arm, changed) = run_case(&src_arm, "aarch64", OptLevel::O3);
+        assert!(changed, "3-array {ty} aarch64 should vectorize");
+        let shapes_arm = vfma_shapes(&opt_arm);
+        assert!(shapes_arm.len() >= 2 && shapes_arm.iter().all(|&s| s == s128), "{ty} aarch64: {shapes_arm:?}");
+        let drive_arm = orig_arm.decls.func_by_name("drive").unwrap();
+        for n in [0i64, 1, 3, 4, 8, 17] {
+            let a = [Val::i64(n)];
+            let b = run_outcome(&orig_arm, drive_arm, &a, 50_000);
+            let o = run_outcome(&opt_arm, drive_arm, &a, 50_000);
+            assert_eq!(b.result, o.result, "3-array {ty} aarch64 n={n}");
+        }
+
+        // x86-64 with +avx2 ONLY (no +fma) -> MUST NOT vectorize Fma
+        let src_nofma = three_array(ty, " target_features \"avx2\"", false);
+        let (_, opt_nofma, changed) = run_case(&src_nofma, "x86_64", OptLevel::O3);
+        assert!(!changed && vfma_shapes(&opt_nofma).is_empty(), "{ty} without +fma must stay scalar");
+
+        // wasm32 -> MUST NOT vectorize Fma
+        let src_wasm = three_array(ty, "", true);
+        let (_, opt_wasm, changed) = run_case(&src_wasm, "wasm32", OptLevel::O3);
+        assert!(!changed && vfma_shapes(&opt_wasm).is_empty(), "{ty} wasm32 must stay scalar");
+    }
+
+    // 2. AXPY (`y[i] = alpha.mul_add(x[i], y[i])`) and Horner polynomial (`((x*c3 + c2)*x + c1)*x + c0`):
+    // verify `VFma` with multi-iteration interleaving (`UF = 4` on x86-64 O3 v256, `UF = 2` on AArch64 v128).
+    let axpy = r#"
+func @kernel(i64, i64, i64, f32) export target_features "avx2,fma" {
+  noalias_args 0 1
+block0(x: i64, y: i64, n: i64, alpha: f32):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  sh = iconst.i64 2
+  off = ishl i, sh
+  px = iadd x, off
+  py = iadd y, off
+  vx = load.f32 notrap px
+  vy = load.f32 notrap py
+  vr = fma alpha, vx, vy
+  store notrap vr, py
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let max_block_vfma = |m: &Module, want: VecShape| -> usize {
+        let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
+        f.layout
+            .iter()
+            .map(|&b| {
+                f.block_insts(b)
+                    .iter()
+                    .filter(|&&i| matches!(*f.inst(i), InstData::VFma { shape, .. } if shape == want))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+
+    let (_, opt_axpy, changed) = run_case(axpy, "x86_64", OptLevel::O3);
+    assert!(changed);
+    assert_eq!(max_block_vfma(&opt_axpy, VecShape::F32x8), 4, "AXPY on AVX2+FMA O3 should interleave UF=4");
+    assert!(vfma_shapes(&opt_axpy).iter().all(|&s| s == VecShape::F32x8));
+
+    let horner = r#"
+func @kernel(i64, i64, i64, f64, f64, f64, f64) export target_features "avx2,fma" {
+  noalias_args 0 1
+block0(x: i64, y: i64, n: i64, c3: f64, c2: f64, c1: f64, c0: f64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  sh = iconst.i64 3
+  off = ishl i, sh
+  px = iadd x, off
+  py = iadd y, off
+  vx = load.f64 notrap px
+  t1 = fma vx, c3, c2
+  t2 = fma vx, t1, c1
+  t3 = fma vx, t2, c0
+  store notrap t3, py
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let (_, opt_horner, changed) = run_case(horner, "x86_64", OptLevel::O3);
+    assert!(changed);
+    assert_eq!(
+        max_block_vfma(&opt_horner, VecShape::F64x4),
+        12,
+        "Horner (3 FMAs x UF=4) on AVX2+FMA O3 should emit 12 vfma.f64x4 in the main loop"
+    );
+    assert!(vfma_shapes(&opt_horner).iter().all(|&s| s == VecShape::F64x4));
+
+    // AArch64 Horner -> 3 FMAs x UF=2 = 6 vfma.f64x2 in the main loop.
+    let (_, opt_horner_arm, changed) =
+        run_case(&horner.replace(" target_features \"avx2,fma\"", ""), "aarch64", OptLevel::O3);
+    assert!(changed);
+    assert_eq!(
+        max_block_vfma(&opt_horner_arm, VecShape::F64x2),
+        6,
+        "Horner on AArch64 should emit 6 vfma.f64x2 in the main loop"
+    );
+    assert!(vfma_shapes(&opt_horner_arm).iter().all(|&s| s == VecShape::F64x2));
+}
+
+#[test]
+fn vectorize_fma_grouped_and_instcombine_fold() {
+    // Grouped G=2 f64 FMA loop (`out[2*i + k] = a[2*i + k].mul_add(b[2*i + k], c[2*i + k])`).
+    let grouped = r#"
+func @kernel(i64, i64, i64, i64, i64) export target_features "avx2,fma" {
+  noalias_args 0 1 2 3
+block0(a: i64, b: i64, c: i64, out: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  cond = icmp ult i, n
+  brif cond, block2, block3
+block2:
+  sh = iconst.i64 4
+  off = ishl i, sh
+  pa = iadd a, off
+  pb = iadd b, off
+  pc = iadd c, off
+  po = iadd out, off
+  a0 = load.f64 notrap pa
+  a1 = load.f64 notrap pa+8
+  b0 = load.f64 notrap pb
+  b1 = load.f64 notrap pb+8
+  c0 = load.f64 notrap pc
+  c1 = load.f64 notrap pc+8
+  r0 = fma a0, b0, c0
+  r1 = fma a1, b1, c1
+  store notrap r0, po
+  store notrap r1, po+8
+  one = iconst.i64 1
+  ni = iadd i, one
+  jump block1(ni)
+block3:
+  return
+}
+"#;
+    let mut m = parse_module(grouped).unwrap();
+    m.decls.x86_64 = true;
+    verify_module(&m).unwrap();
+    let id = m.decls.func_by_name("kernel").unwrap();
+    let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+    assert!(crate::vectorize::run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+    verify_module(&m).unwrap();
+    let f = m.body(id).unwrap();
+    assert!(
+        f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VFma { shape: VecShape::F64x4, .. })),
+        "grouped FMA loop should emit vfma.f64x4:\n{f}"
+    );
+
+    // instcombine constant folding of scalar `fma` and 128-bit `vfma` preserves single rounding.
+    let eps = f32::from_bits(0x3580_0000); // 2^-20
+    let a = (1.0f32 + eps).to_bits();
+    let b = (1.0f32 - eps).to_bits();
+    let c = (-1.0f32).to_bits();
+    let want = (-f32::from_bits(0x2b80_0000)).to_bits(); // -2^-40
+    let fold_ir = format!(
+        r#"
+func @fold_fma() -> f32, v128 export {{
+block0:
+  a = fconst.f32 {a:#x}
+  b = fconst.f32 {b:#x}
+  c = fconst.f32 {c:#x}
+  s = fma a, b, c
+  va = splat.f32x4 a
+  vb = splat.f32x4 b
+  vc = splat.f32x4 c
+  v = vfma.f32x4 va, vb, vc
+  return s, v
+}}
+"#
+    );
+    let mut mf = parse_module(&fold_ir).unwrap();
+    let fid = mf.decls.func_by_name("fold_fma").unwrap();
+    let cx = PassCtx { decls: &mf.decls, level: OptLevel::O2, attrs: None };
+    assert!(crate::run_pass("instcombine", mf.bodies[fid.index()].as_mut().unwrap(), &cx));
+    verify_module(&mf).unwrap();
+    let ff = mf.body(fid).unwrap();
+    assert!(
+        !ff.layout_insts().any(|(_, i)| matches!(ff.inst(i), InstData::Fma { .. } | InstData::VFma { .. })),
+        "{ff}"
+    );
+    let out = run_outcome(&mf, fid, &[], 1000).result.unwrap();
+    assert_eq!(out[0].bits as u32, want);
+    assert_eq!(out[1].bits as u32, want);
+}

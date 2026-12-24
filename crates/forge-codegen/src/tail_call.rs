@@ -16,12 +16,7 @@ use crate::legalize::func_id_libcall;
 ///
 /// Only called by backends when the function actually has a `StackAddr` /
 /// `VariadicStart` / `ByVal` and `tail_call` already passed all ABI checks.
-pub fn stack_addr_escapes_to_tail_call(
-    f: &Function,
-    decls: &ModuleDecls,
-    tail_block: Block,
-    tail_call: Inst,
-) -> bool {
+pub fn stack_addr_escapes_to_tail_call(f: &Function, decls: &ModuleDecls, tail_block: Block, tail_call: Inst) -> bool {
     if f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
         return true;
     }
@@ -311,7 +306,9 @@ pub fn stack_addr_escapes_to_tail_call(
                             }
                         }
                     }
-                    InstData::VSelect { args: [m, a, b] } => {
+                    InstData::Fma { args: [m, a, b] }
+                    | InstData::VFma { args: [m, a, b], .. }
+                    | InstData::VSelect { args: [m, a, b] } => {
                         if is_tainted(&tainted, m) || is_tainted(&tainted, a) || is_tainted(&tainted, b) {
                             for r in f.inst_results(inst) {
                                 if !tainted[r.index()] {
@@ -505,4 +502,3 @@ block1(arg: i64):
         assert!(check_escapes(ir, "f", None));
     }
 }
-

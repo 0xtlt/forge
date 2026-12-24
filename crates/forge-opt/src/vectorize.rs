@@ -209,7 +209,9 @@ fn target_of(f: &Function, cx: &PassCtx) -> Target {
 fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool, qred_zmm: bool) -> Target {
     let o3 = cx.level == crate::OptLevel::O3;
     let avx2 = has_avx2(f, cx);
-    let x86_64 = cx.decls.x86_64 || avx2;
+    let x86_fma = has_fma(f, cx);
+    let x86_64 = cx.decls.x86_64 || avx2 || x86_fma;
+    let fma = !f.ptr_32 && (!x86_64 || x86_fma);
     // AVX512VL implies AVX512F in this backend and enables EVEX packed qword
     // min/max (`vpminsq`/`vpmaxsq`/`vpminuq`/`vpmaxuq`); FORGE_NO_V512
     // disables EVEX/ZMM lowering altogether.
@@ -225,6 +227,8 @@ fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool, qred_zmm: bool
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
         conditional_stores: o3 && !f.ptr_32 && (x86_64 || cx.decls.aarch64),
         avx2,
+        fma,
+        disable_v256: no_v256(),
         zmm_qword_minmax: evex_qword_minmax && o3 && qred_zmm,
         widen_loads: (x86_64 || cx.decls.wasm_simd()) && o3,
         wide_uf: !f.ptr_32 && o3,
@@ -260,6 +264,21 @@ fn has_avx2(f: &Function, cx: &PassCtx) -> bool {
         })
 }
 
+/// Whether `f`'s declaration enables FMA3 on x86-64 (`+fma`, or any AVX-512 feature).
+fn has_fma(f: &Function, cx: &PassCtx) -> bool {
+    !f.ptr_32
+        && cx
+            .decls
+            .func_by_name(&f.name)
+            .is_some_and(|id| cx.decls.func(id).target_features().iter().any(|t| t == "fma" || t.starts_with("avx512")))
+}
+
+/// Match `rustc_codegen_forge::env_flag` for the `FORGE_NO_V256` rollback switch.
+pub(crate) fn no_v256() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("FORGE_NO_V256").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// Match `rustc_codegen_forge::env_flag` for the `FORGE_NO_V512` rollback switch.
 fn no_v512() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -286,6 +305,10 @@ struct Target {
     x86_64: bool,
     /// Function enables AVX2 (native 256-bit `v256` integer/FP ops and per-lane variable shifts).
     avx2: bool,
+    /// Target supports native vector FMA (`vfma`: baseline AArch64 NEON, x86-64 with `+fma`).
+    fma: bool,
+    /// Suppress 256-bit `v256` vectors on x86-64 (`FORGE_NO_V256`).
+    disable_v256: bool,
     /// Permit the opt-in ZMM tier for a narrow class of qword scans (requires AVX-512VL and `!FORGE_NO_V512`).
     zmm_qword_minmax: bool,
     /// Pairs of unsigned 32-bit loads widen to 64-bit lanes (see the module docs).
@@ -378,14 +401,14 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
             && f.block_insts(v).iter().any(|&i| match *f.inst(i) {
                 InstData::Load { ty, .. } => ty.is_vector(),
                 InstData::Store { value, .. } => f.value_type(value).is_vector(),
-                InstData::VBinary { .. } => true,
+                InstData::VBinary { .. } | InstData::VFma { .. } => true,
                 _ => false,
             })
     })
 }
 
 pub fn loop_vectorize(f: &mut Function) -> bool {
-    vectorize_loops(f, Target::default()).0
+    vectorize_loops(f, Target { fma: !f.ptr_32, ..Target::default() }).0
 }
 
 /// Vectorizes what it can; returns whether it did, and whether one of the
@@ -851,6 +874,8 @@ enum GroupExpr {
     Load { inst0: Inst, flags: MemFlags },
     /// Lane-wise binary op on two grouped expressions.
     Binary { op: BinaryOp, shape: VecShape, lhs: usize, rhs: usize },
+    /// Lane-wise fused multiply-add on three grouped expressions.
+    Fma { shape: VecShape, a: usize, b: usize, c: usize },
     /// Lane-wise unary op (or bitcast/nonnull passthrough).
     Unary { op: UnaryOp, shape: VecShape, arg: usize },
     /// Lane-wise integer compare feeding a select.
@@ -1658,6 +1683,28 @@ impl Analyzer<'_> {
                 self.vec_operand(b, depth)?;
                 Some(Kind::Vec)
             }
+            InstData::Fma { args: [a, b, c] } => {
+                let ka = self.cls(a, depth + 1)?;
+                let kb = self.cls(b, depth + 1)?;
+                let kc = self.cls(c, depth + 1)?;
+                if let (
+                    Kind::Uni { stride: 0, hoist: ha },
+                    Kind::Uni { stride: 0, hoist: hb },
+                    Kind::Uni { stride: 0, hoist: hc },
+                ) = (ka, kb, kc)
+                {
+                    return Some(Kind::Uni { stride: 0, hoist: ha && hb && hc });
+                }
+                if !self.target.fma || !matches!(ty, Type::F32 | Type::F64) {
+                    return None;
+                }
+                Self::shape(ty)?;
+                self.record_width(ty)?;
+                self.vec_operand(a, depth)?;
+                self.vec_operand(b, depth)?;
+                self.vec_operand(c, depth)?;
+                Some(Kind::Vec)
+            }
             InstData::Unary { op, ty: rt, arg } => {
                 if self.target.aarch64 && op == UnaryOp::Trunc
                     && let Some((_, x, y)) = narrow_absdiff(f, arg, rt)
@@ -1910,6 +1957,7 @@ pub fn wasm_simd_ok(d: &InstData) -> bool {
             BinaryOp::Fadd => shape.is_float(),
             _ => false,
         },
+        InstData::VFma { .. } => false,
         _ => true,
     }
 }
@@ -1921,6 +1969,7 @@ fn vector_form(f: &Function, d: &InstData, ty: Type) -> Option<InstData> {
     let shape_of = |t: Type| VecShape::from_lane(t);
     Some(match *d {
         InstData::Binary { op, .. } => InstData::VBinary { op, shape: shape_of(ty)?, args: [z, z] },
+        InstData::Fma { .. } => InstData::VFma { shape: shape_of(ty)?, args: [z, z, z] },
         InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast | UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. } => return None,
         InstData::Unary { op: op @ (UnaryOp::FToSSat | UnaryOp::FToUSat), arg, .. } => {
             let from_int = Type::int(f.value_type(arg).bits())?;
@@ -1946,6 +1995,7 @@ fn wasm_plan_ok(f: &Function, plan: &Plan) -> bool {
         return gp.exprs.iter().all(|e| match *e {
             GroupExpr::Inv(_) | GroupExpr::Load { .. } | GroupExpr::Select { .. } => true,
             GroupExpr::Binary { op, shape, .. } => wasm_simd_ok(&InstData::VBinary { op, shape, args: [z, z] }),
+            GroupExpr::Fma { .. } => false,
             GroupExpr::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast, .. } => true,
             GroupExpr::Unary { op, shape, .. } => wasm_simd_ok(&InstData::VUnary { op, shape, arg: z }),
             GroupExpr::Icmp { cc, shape, .. } => wasm_simd_ok(&InstData::VIcmp { cc, shape, args: [z, z] }),
@@ -2064,7 +2114,11 @@ fn avx2_v256_ok(
                     _ => false,
                 }
             }
-            InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Load { .. } => true,
+            InstData::Fma { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. }
+            | InstData::Select { .. }
+            | InstData::Load { .. } => true,
             _ => true,
         }
     });
@@ -2091,10 +2145,90 @@ fn avx2_v256_ok(
     })
 }
 
+/// Whether every 256-bit vector op in a candidate plan lowers natively on AVX1+FMA
+/// (pure 32/64-bit floating-point ops, no AVX2 integer ops).
+fn avx_float_v256_ok(
+    f: &Function,
+    kinds: &FxHashMap<Value, Kind>,
+    params: &[ParamKind],
+    widen: &[Option<Widen>],
+    max_w: u32,
+) -> bool {
+    if max_w < 32 || kinds.values().any(|&k| k == Kind::PackedDwords) || widen.iter().any(Option::is_some) {
+        return false;
+    }
+    let body_ok = kinds.iter().all(|(&v, k)| {
+        if !matches!(k, Kind::Vec | Kind::Mask(_)) {
+            return true;
+        }
+        let ValueDef::Result(i, _) = f.value_def(v) else { return true };
+        let ty = f.value_type(v);
+        match *f.inst(i) {
+            InstData::Load { ty: lt, .. } => matches!(lt, Type::F32 | Type::F64) && lt.bits() == max_w,
+            InstData::Fma { .. } => matches!(ty, Type::F32 | Type::F64) && ty.bits() == max_w,
+            InstData::Binary { op, .. } => {
+                matches!(ty, Type::F32 | Type::F64)
+                    && ty.bits() == max_w
+                    && matches!(
+                        op,
+                        BinaryOp::Fadd
+                            | BinaryOp::Fsub
+                            | BinaryOp::Fmul
+                            | BinaryOp::Fdiv
+                            | BinaryOp::Fmin
+                            | BinaryOp::Fmax
+                            | BinaryOp::Fcopysign
+                    )
+            }
+            InstData::Unary { op, ty: rt, arg } => {
+                let from = f.value_type(arg);
+                matches!(rt, Type::F32 | Type::F64)
+                    && rt.bits() == max_w
+                    && from == rt
+                    && matches!(
+                        op,
+                        UnaryOp::Fneg
+                            | UnaryOp::Fabs
+                            | UnaryOp::Sqrt
+                            | UnaryOp::Floor
+                            | UnaryOp::Ceil
+                            | UnaryOp::FTrunc
+                            | UnaryOp::Nearest
+                    )
+            }
+            InstData::Fcmp { args: [a, _], .. } => {
+                let ot = f.value_type(a);
+                matches!(ot, Type::F32 | Type::F64) && ot.bits() == max_w
+            }
+            InstData::Select { cond, .. } => {
+                matches!(ty, Type::F32 | Type::F64)
+                    && ty.bits() == max_w
+                    && kinds.get(&f.resolve(cond)) == Some(&Kind::Mask(max_w))
+            }
+            _ => false,
+        }
+    });
+    if !body_ok {
+        return false;
+    }
+    params.iter().all(|pk| match *pk {
+        ParamKind::Red { op, upd, .. } => {
+            matches!(op, BinaryOp::Fmin | BinaryOp::Fmax) && matches!(f.value_type(upd), Type::F32 | Type::F64)
+        }
+        ParamKind::ZeroRed { .. } => false,
+        ParamKind::OrderedFpRed { .. } | ParamKind::Ind { .. } | ParamKind::Same => true,
+    })
+}
+
 /// Whether a grouped plan's ops all lower natively on AVX2 `v256`.
 fn avx2_v256_grouped_ok(exprs: &[GroupExpr], w: u32) -> bool {
     exprs.iter().all(|e| match *e {
-        GroupExpr::Inv(_) | GroupExpr::Load { .. } | GroupExpr::Select { .. } | GroupExpr::Icmp { .. } | GroupExpr::Fcmp { .. } => true,
+        GroupExpr::Inv(_)
+        | GroupExpr::Load { .. }
+        | GroupExpr::Fma { .. }
+        | GroupExpr::Select { .. }
+        | GroupExpr::Icmp { .. }
+        | GroupExpr::Fcmp { .. } => true,
         GroupExpr::Binary { op, shape, .. } => {
             if shape.is_float() {
                 matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fmin | BinaryOp::Fmax | BinaryOp::Fcopysign)
@@ -2121,6 +2255,45 @@ fn avx2_v256_grouped_ok(exprs: &[GroupExpr], w: u32) -> bool {
             _ => false,
         },
     })
+}
+
+/// Whether a grouped plan's ops all lower natively on AVX1+FMA `v256`.
+fn avx_float_v256_grouped_ok(f: &Function, exprs: &[GroupExpr], w: u32) -> bool {
+    w >= 32
+        && exprs.iter().all(|e| match *e {
+            GroupExpr::Inv(_) | GroupExpr::Fma { .. } | GroupExpr::Fcmp { .. } => true,
+            GroupExpr::Load { inst0, .. } => {
+                matches!(*f.inst(inst0), InstData::Load { ty: Type::F32 | Type::F64, .. })
+            }
+            GroupExpr::Select { cond, .. } => matches!(exprs[cond], GroupExpr::Fcmp { .. }),
+            GroupExpr::Binary { op, shape, .. } => {
+                shape.is_float()
+                    && matches!(
+                        op,
+                        BinaryOp::Fadd
+                            | BinaryOp::Fsub
+                            | BinaryOp::Fmul
+                            | BinaryOp::Fdiv
+                            | BinaryOp::Fmin
+                            | BinaryOp::Fmax
+                            | BinaryOp::Fcopysign
+                    )
+            }
+            GroupExpr::Unary { op, shape, .. } => {
+                shape.is_float()
+                    && matches!(
+                        op,
+                        UnaryOp::Fneg
+                            | UnaryOp::Fabs
+                            | UnaryOp::Sqrt
+                            | UnaryOp::Floor
+                            | UnaryOp::Ceil
+                            | UnaryOp::FTrunc
+                            | UnaryOp::Nearest
+                    )
+            }
+            GroupExpr::Icmp { .. } => false,
+        })
 }
 
 /// Result shape of a lane-wise unary op from `from` to `to` lanes.
@@ -3364,6 +3537,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 && match f.value_inst_data(v) {
                     Some(
                         InstData::Binary { .. }
+                            | InstData::Fma { .. }
                             | InstData::Select { .. }
                             | InstData::Icmp { .. }
                             | InstData::Fcmp { .. },
@@ -3677,20 +3851,22 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // large enough to execute at least one 256-bit vector iteration, and the
     // fields of records are not mostly moved around.
     let const_t = constant_trip_count(f, &entries, iv, step, bound, cc);
-    let vec_bits = if avx2
+    let can_v256 = !target.disable_v256
+        && target.x86_64
+        && !f.ptr_32
         && wide_records
         && const_t.is_none_or(|t| t >= (256 / w) as u64)
-        && avx2_v256_ok(f, &kinds, &params, &widen, w)
-    {
-        256
-    } else {
-        128
-    };
+        && if avx2 {
+            avx2_v256_ok(f, &kinds, &params, &widen, w)
+        } else {
+            target.fma && avx_float_v256_ok(f, &kinds, &params, &widen, w)
+        };
+    let vec_bits = if can_v256 { 256 } else { 128 };
     let vf = vec_bits / w;
     // A manually unrolled dot product often finishes with a loop over the
     // last 0..3 elements. Constructing an AVX2 vector loop for this tail
     // cannot pay off: even the one-vector remainder never executes.
-    if avx2 && !bottom && cc == IntCC::Ult && step == 1
+    if (avx2 || vec_bits == 256) && !bottom && cc == IntCC::Ult && step == 1
         && masked_tail_max_trips(f, &entries, iv, bound).is_some_and(|t| t < u128::from(vf))
     {
         return None;
@@ -3749,7 +3925,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             Kind::Vec => matches!(
                 f.value_inst_data(v),
                 Some(InstData::Load { ty: Type::F32 | Type::F64, .. }
-                    | InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. })
+                    | InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. }
+                    | InstData::Fma { .. })
             ),
             _ => false,
         });
@@ -4319,6 +4496,24 @@ fn analyze_grouped(
                     let rhs = self.match_val(&rhs_v, depth + 1)?;
                     GroupExpr::Binary { op, shape, lhs, rhs }
                 }
+                InstData::Fma { .. } => {
+                    if !self.an.target.fma || !matches!(ty, Type::F32 | Type::F64) {
+                        return None;
+                    }
+                    let mut a_v = TupleVals::new();
+                    let mut b_v = TupleVals::new();
+                    let mut c_v = TupleVals::new();
+                    for &fi in &insts {
+                        let InstData::Fma { args: [x, y, z] } = *self.f.inst(fi) else { return None };
+                        a_v.push(x);
+                        b_v.push(y);
+                        c_v.push(z);
+                    }
+                    let a = self.match_val(&a_v, depth + 1)?;
+                    let b = self.match_val(&b_v, depth + 1)?;
+                    let c = self.match_val(&c_v, depth + 1)?;
+                    GroupExpr::Fma { shape, a, b, c }
+                }
                 InstData::Unary { op, ty: rt, arg: a0 } => {
                     let from = self.f.value_type(a0);
                     if from.bits() != self.w {
@@ -4473,10 +4668,16 @@ fn analyze_grouped(
 
     let ParamKind::Ind { step } = params[iv] else { unreachable!() };
     let const_t = constant_trip_count(f, &entries, iv, step, bound, cc);
-    let vec_bits = if target.avx2
-        && avx2_v256_grouped_ok(&exprs, w)
+    let can_v256 = !target.disable_v256
+        && target.x86_64
+        && !f.ptr_32
         && const_t.is_none_or(|t| t >= ((256 / w) / g) as u64)
-    {
+        && if target.avx2 {
+            avx2_v256_grouped_ok(&exprs, w)
+        } else {
+            target.fma && avx_float_v256_grouped_ok(f, &exprs, w)
+        };
+    let vec_bits = if can_v256 {
         256
     } else if g <= 128 / w {
         128
@@ -4488,6 +4689,7 @@ fn analyze_grouped(
             .into_iter()
             .map(|e| match e {
                 GroupExpr::Binary { op, shape, lhs, rhs } => GroupExpr::Binary { op, shape: shape.wider().unwrap(), lhs, rhs },
+                GroupExpr::Fma { shape, a, b, c } => GroupExpr::Fma { shape: shape.wider().unwrap(), a, b, c },
                 GroupExpr::Unary { op, shape, arg } => GroupExpr::Unary { op, shape: shape.wider().unwrap(), arg },
                 GroupExpr::Icmp { cc, shape, lhs, rhs } => GroupExpr::Icmp { cc, shape: shape.wider().unwrap(), lhs, rhs },
                 GroupExpr::Fcmp { cc, shape, lhs, rhs } => GroupExpr::Fcmp { cc, shape: shape.wider().unwrap(), lhs, rhs },
@@ -5694,6 +5896,11 @@ impl Emitter<'_> {
                         push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [va, vb] }, shape.vec_type())
                     }
                 }
+                InstData::Fma { args: [a, b, c] } => {
+                    let shape = self.plan.shape_for(ty);
+                    let (va, vb, vc) = (self.vec(f, a, u), self.vec(f, b, u), self.vec(f, c, u));
+                    push(f, &mut self.vb_insts, InstData::VFma { shape, args: [va, vb, vc] }, shape.vec_type())
+                }
                 InstData::Unary { op, ty: rt, arg } => {
                     let rarg = f.resolve(arg);
                     let from = f.value_type(rarg);
@@ -6659,6 +6866,19 @@ fn vector_loop(
                             f,
                             &mut em.vb_insts,
                             InstData::VBinary { op: *op, shape: *shape, args: [va, vb] },
+                            vty,
+                        );
+                    }
+                    p
+                }
+                GroupExpr::Fma { shape, a, b, c } => {
+                    let mut p = [Value::INVALID; MAX_UF];
+                    for u in 0..uf {
+                        let (va, vb, vc) = (gvecs[*a][u as usize], gvecs[*b][u as usize], gvecs[*c][u as usize]);
+                        p[u as usize] = push(
+                            f,
+                            &mut em.vb_insts,
+                            InstData::VFma { shape: *shape, args: [va, vb, vc] },
                             vty,
                         );
                     }

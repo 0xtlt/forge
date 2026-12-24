@@ -438,6 +438,51 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Result<u128, Trap> {
     })
 }
 
+/// Exact single-rounded `a * b + c` for `f32` or `f64`.
+pub fn fma(ty: Type, a: u128, b: u128, c: u128) -> u128 {
+    if ty == Type::F32 {
+        let (x, y, z) = (f32_of(a), f32_of(b), f32_of(c));
+        let r = x.mul_add(y, z);
+        if x86_nans() {
+            const QUIET: u32 = 0x0040_0000;
+            let r = if !r.is_nan() {
+                r
+            } else if x.is_nan() {
+                f32::from_bits(x.to_bits() | QUIET)
+            } else if y.is_nan() {
+                f32::from_bits(y.to_bits() | QUIET)
+            } else if z.is_nan() {
+                f32::from_bits(z.to_bits() | QUIET)
+            } else {
+                f32::from_bits(0xFFC0_0000)
+            };
+            of_f32(r)
+        } else {
+            of_f32(r)
+        }
+    } else {
+        let (x, y, z) = (f64_of(a), f64_of(b), f64_of(c));
+        let r = x.mul_add(y, z);
+        if x86_nans() {
+            const QUIET: u64 = 0x0008_0000_0000_0000;
+            let r = if !r.is_nan() {
+                r
+            } else if x.is_nan() {
+                f64::from_bits(x.to_bits() | QUIET)
+            } else if y.is_nan() {
+                f64::from_bits(y.to_bits() | QUIET)
+            } else if z.is_nan() {
+                f64::from_bits(z.to_bits() | QUIET)
+            } else {
+                f64::from_bits(0xFFF8_0000_0000_0000)
+            };
+            of_f64(r)
+        } else {
+            of_f64(r)
+        }
+    }
+}
+
 /// Returns `(value, overflow flag)`.
 pub fn overflow(op: OverflowOp, ty: Type, a: u128, b: u128) -> (u128, bool) {
     use OverflowOp::*;
@@ -610,6 +655,11 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
     })
 }
 
+pub fn vfma(shape: VecShape, a: u128, b: u128, c: u128) -> u128 {
+    debug_assert!(shape.bits() == 128);
+    lanewise(shape, |i| fma(shape.lane_ty(), lane(shape, a, i), lane(shape, b, i), lane(shape, c, i)))
+}
+
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
     debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
@@ -694,6 +744,10 @@ pub fn vunary_wide(op: UnaryOp, shape: VecShape, x: [u128; 4]) -> [u128; 4] {
 
 pub fn vbinary_wide(op: BinaryOp, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
     wordwise(shape, |h, w| vbinary(op, h, a[w], b[w]))
+}
+
+pub fn vfma_wide(shape: VecShape, a: [u128; 4], b: [u128; 4], c: [u128; 4]) -> [u128; 4] {
+    wordwise(shape, |h, w| vfma(h, a[w], b[w], c[w]))
 }
 
 pub fn vicmp_wide(cc: IntCC, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
@@ -821,5 +875,79 @@ mod nan_tests {
         // Anything else is left alone.
         assert_eq!(x86_nan64(1.0 + 2.0, 1.0, Some(2.0)), 3.0);
         assert_eq!(x86_nan32(1.0 / 0.0, 1.0, Some(0.0)), f32::INFINITY);
+    }
+
+    #[test]
+    fn fma_and_vfma_single_rounding_accuracy() {
+        // Exact single-rounding test where separate multiply + add loses all low bits:
+        // (1 + 2^-20) * (1 - 2^-20) + (-1) == -2^-40 in f32 (mul+add rounds to 0.0).
+        let a32 = 1.0f32 + f32::from_bits(0x3580_0000); // 1 + 2^-20
+        let b32 = 1.0f32 - f32::from_bits(0x3580_0000); // 1 - 2^-20
+        let c32 = -1.0f32;
+        assert_eq!(a32 * b32 + c32, 0.0f32, "double-rounded f32 must cancel to 0.0");
+        let want32 = -f32::from_bits(0x2b80_0000); // -2^-40
+        assert_eq!(fma(Type::F32, of_f32(a32), of_f32(b32), of_f32(c32)), of_f32(want32));
+
+        // Same for f64: (1 + 2^-30) * (1 - 2^-30) + (-1) == -2^-60 (mul+add cancels to 0.0).
+        let eps64 = 2.0f64.powi(-30);
+        let a64 = 1.0f64 + eps64;
+        let b64 = 1.0f64 - eps64;
+        let c64 = -1.0f64;
+        assert_eq!(a64 * b64 + c64, 0.0f64, "double-rounded f64 must cancel to 0.0");
+        let want64 = -2.0f64.powi(-60);
+        assert_eq!(fma(Type::F64, of_f64(a64), of_f64(b64), of_f64(c64)), of_f64(want64));
+
+        // Vector FMA across 128-, 256-, and 512-bit float shapes.
+        for shape in [VecShape::F32x4, VecShape::F32x8, VecShape::F32x16] {
+            let va = splat_wide(shape, of_f32(a32));
+            let vb = splat_wide(shape, of_f32(b32));
+            let vc = splat_wide(shape, of_f32(c32));
+            let vr = vfma_wide(shape, va, vb, vc);
+            for lane in 0..shape.lanes() {
+                assert_eq!(lane_wide(shape, vr, lane), of_f32(want32), "{shape} lane {lane}");
+            }
+        }
+        for shape in [VecShape::F64x2, VecShape::F64x4, VecShape::F64x8] {
+            let va = splat_wide(shape, of_f64(a64));
+            let vb = splat_wide(shape, of_f64(b64));
+            let vc = splat_wide(shape, of_f64(c64));
+            let vr = vfma_wide(shape, va, vb, vc);
+            for lane in 0..shape.lanes() {
+                assert_eq!(lane_wide(shape, vr, lane), of_f64(want64), "{shape} lane {lane}");
+            }
+        }
+
+        // End-to-end interpreter execution of IR `fma` and `vfma`.
+        let ir = r#"
+func @check(f32, f32, f32, f64, f64, f64) -> f32, f64 export {
+block0(a32: f32, b32: f32, c32: f32, a64: f64, b64: f64, c64: f64):
+  va = splat.f32x8 a32
+  vb = splat.f32x8 b32
+  vc = splat.f32x8 c32
+  vr = vfma.f32x8 va, vb, vc
+  r32 = extractlane.f32x8 vr, 7
+  r64 = fma a64, b64, c64
+  return r32, r64
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        let fid = m.decls.func_by_name("check").unwrap();
+        let out = crate::run_outcome(
+            &m,
+            fid,
+            &[
+                crate::Val::f32(a32),
+                crate::Val::f32(b32),
+                crate::Val::f32(c32),
+                crate::Val::f64(a64),
+                crate::Val::f64(b64),
+                crate::Val::f64(c64),
+            ],
+            1000,
+        )
+        .result
+        .unwrap();
+        assert_eq!(out[0].bits, of_f32(want32));
+        assert_eq!(out[1].bits, of_f64(want64));
     }
 }

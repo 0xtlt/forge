@@ -470,6 +470,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::Unary { op, ty, arg } => write!(out, "{}.{} {}", op.name(), ty, r(arg)),
         InstData::Binary { op, args } => write!(out, "{} {}, {}", op.name(), r(args[0]), r(args[1])),
+        InstData::Fma { args } => write!(out, "fma {}, {}, {}", r(args[0]), r(args[1]), r(args[2])),
         InstData::Overflow { op, args } => write!(out, "{} {}, {}", op.name(), r(args[0]), r(args[1])),
         InstData::Icmp { cc, args } => write!(out, "icmp {} {}, {}", cc.name(), r(args[0]), r(args[1])),
         InstData::Fcmp { cc, args } => write!(out, "fcmp {} {}, {}", cc.name(), r(args[0]), r(args[1])),
@@ -528,6 +529,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VUnary { op, shape, arg } => write!(out, "v{}.{shape} {}", op.name(), r(arg)),
         InstData::VBinary { op, shape, args } => write!(out, "v{}.{shape} {}, {}", op.name(), r(args[0]), r(args[1])),
+        InstData::VFma { shape, args } => write!(out, "vfma.{shape} {}, {}, {}", r(args[0]), r(args[1]), r(args[2])),
         InstData::VIcmp { cc, shape, args } => write!(out, "vicmp.{shape} {} {}, {}", cc.name(), r(args[0]), r(args[1])),
         InstData::VFcmp { cc, shape, args } => write!(out, "vfcmp.{shape} {} {}, {}", cc.name(), r(args[0]), r(args[1])),
         InstData::VSelect { args } => write!(out, "vselect {}, {}, {}", r(args[0]), r(args[1]), r(args[2])),

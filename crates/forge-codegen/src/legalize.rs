@@ -1010,7 +1010,9 @@ impl Legalizer<'_> {
             | InstData::VFcmp { args, .. }
             | InstData::Shuffle { args, .. }
             | InstData::VConcat { args } => args.iter_mut().for_each(m),
-            InstData::VSelect { args } => args.iter_mut().for_each(m),
+            InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
+                args.iter_mut().for_each(m)
+            }
             _ => return Err(format!("internal: unexpected {}", d.opcode_name())),
         }
         Ok(())

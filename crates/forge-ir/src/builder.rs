@@ -357,6 +357,12 @@ impl<'a> FunctionBuilder<'a> {
         debug_assert_eq!(ty, self.ty(b), "{} operand types differ", op.name());
         self.ins1(InstData::Binary { op, args: [a, b] }, ty)
     }
+    pub fn fma(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let ty = self.ty(a);
+        debug_assert_eq!(ty, self.ty(b), "fma operand types differ");
+        debug_assert_eq!(ty, self.ty(c), "fma operand types differ");
+        self.ins1(InstData::Fma { args: [a, b, c] }, ty)
+    }
     pub fn iadd(&mut self, a: Value, b: Value) -> Value {
         self.binary(BinaryOp::Iadd, a, b)
     }
@@ -444,6 +450,9 @@ impl<'a> FunctionBuilder<'a> {
     }
     pub fn vbinary(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Value {
         self.ins1(InstData::VBinary { op, shape, args: [a, b] }, shape.vec_type())
+    }
+    pub fn vfma(&mut self, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
+        self.ins1(InstData::VFma { shape, args: [a, b, c] }, shape.vec_type())
     }
     pub fn vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value) -> Value {
         self.ins1(InstData::VIcmp { cc, shape, args: [a, b] }, shape.vec_type())

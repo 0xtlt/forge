@@ -90,6 +90,7 @@ fn has_simd_ops(f: &Function, b: Block) -> bool {
         InstData::Load { ty, .. } => ty.is_vector(),
         InstData::Store { value, .. } => f.value_type(value).is_vector(),
         InstData::VBinary { .. }
+        | InstData::VFma { .. }
         | InstData::VUnary { .. }
         | InstData::VSelect { .. }
         | InstData::Shuffle { .. } => true,

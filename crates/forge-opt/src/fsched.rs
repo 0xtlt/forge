@@ -80,14 +80,16 @@ pub(crate) fn expensive(d: &InstData) -> bool {
 
 /// Scalar floating-point arithmetic that [`schedule_recurrence`] reorders.
 fn fp_arith(d: &InstData) -> bool {
-    matches!(d, InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. })
+    matches!(d, InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. } | InstData::Fma { .. })
 }
 
 /// Cycles from an instruction's start to its result, roughly (additions and
 /// multiplications take three or four cycles on current cores, divisions
 /// and square roots over ten). Only the ratios matter.
 fn latency(d: &InstData) -> i64 {
-    if fp_arith(d) || matches!(d, InstData::VBinary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. }) {
+    if matches!(d, InstData::Fma { .. } | InstData::VFma { .. }) {
+        4
+    } else if fp_arith(d) || matches!(d, InstData::VBinary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. }) {
         3
     } else if expensive(d) {
         13
