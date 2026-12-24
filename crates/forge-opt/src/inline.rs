@@ -1875,7 +1875,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         .collect();
 
     free_later((0..nf).filter(|&i| unreferenced.contains(i)).filter_map(|i| m.bodies[i].take()).collect());
-    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
+    let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v3", level as u8 | info.size << 4));
     let early_hot = if level >= OptLevel::O2 { pgo_early_hot() } else { HotRound { limit: 0, depth: 0, caller_max: 0 } };
     let early_snapshot = hot_snapshot(m, early_hot.limit);
     let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
@@ -2330,6 +2330,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 continue;
             }
             let before: SmallVec<[FuncId; 8]> = direct_callees(f).collect();
+            let _defer = crate::vecload::DeferLoadedHalvesGuard::enter();
             run_passes(&["instcombine"], f, &PassCtx { decls, level: crate::capped(level, f), attrs: None });
             for g in direct_callees(f) {
                 if !before.contains(&g) && !direct.contains(&(fid, g)) {
@@ -2463,7 +2464,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     };
     // Each key covers the summaries of the functions its body reaches
     // (`facts` below), not the module's.
-    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v2", level as u8 | size << 4));
+    let cache = forge_ir::body_cache::FunctionCache::open(m, "bodies", || ("bodies-v4", level as u8 | size << 4));
     let mut bodies: Vec<(FuncId, &mut Function)> = m.bodies.iter_mut().enumerate().filter_map(|(i, b)| b.as_mut().map(|b| (FuncId::new(i), b))).collect();
     let total: usize = bodies.iter().map(|(_, b)| b.insts.len()).sum();
     let threads = pipeline_threads(bodies.len(), total);
@@ -2475,6 +2476,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let mut clean = early_clean[fid.index()];
         let lv = crate::capped(level, f);
         let fsize = crate::effective_size_level(level, size, lv, f);
+        // These cleanups can still expose bodies to a later inline round.
+        let defer_halves = crate::vecload::DeferLoadedHalvesGuard::enter();
         let (ran_tiny, inlined_simd_leaf) = if any_tiny {
             inline_tiny(f, fid, decls, &tiny)
         } else {
@@ -2498,6 +2501,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             run_passes(LATE_CLEANUP, f, &PassCtx { level: lv, ..cx });
             clean = 0;
         }
+        drop(defer_halves);
         // Passes that read summaries are not known clean when one this body
         // calls (or its own) is better now than the early pipeline saw it.
         // The mask decides which passes run, so the key covers it: computed
@@ -2974,6 +2978,7 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
         };
         let max_caller_size = (lv == OptLevel::O1).then_some(O1_MAX_CALLER_SIZE);
         if inline_calls_of(f, fid, decls, 0, true, true, max_caller_size, None, &body_of) {
+            let _defer = crate::vecload::DeferLoadedHalvesGuard::enter();
             run_passes(LATE_CLEANUP, f, &PassCtx { decls, level: lv, attrs: attrs(fid) });
         }
     };
@@ -3453,7 +3458,13 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
 /// Recheck the summaries actually queried by the previous evaluation.
 fn run_early(body: &mut Function, fid: FuncId, cx: &PassCtx, size: u8, cache: Option<&forge_ir::body_cache::FunctionCache>) -> crate::PassMask {
     let (early, _) = crate::pipeline_indices_sized(cx.level, size);
-    let run = |f: &mut Function| crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
+    let run = |f: &mut Function| {
+        let defer = crate::vecload::DeferLoadedHalvesGuard::enter();
+        let clean = crate::run_pass_indices_with_clean(early.iter().copied(), f, cx, 0);
+        // A deferred partial-load combine may become profitable after
+        // inlining, even when none of the other early passes changed IR.
+        if defer.deferred() { clean & !(1 << crate::pass_index("instcombine")) } else { clean }
+    };
     if body.pgo_entry_count.is_some() || !body.pgo_block_counts.is_empty() {
         return run(body);
     }

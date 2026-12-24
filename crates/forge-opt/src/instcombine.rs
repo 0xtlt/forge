@@ -223,7 +223,7 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     // First, so that the folds below see the value behind a redundant mask.
     let stripped = crate::boolmask::strip(f);
-    let changed = combine_inner(f, cx.decls, true) | stripped;
+    let changed = combine_inner(f, cx.decls, Some(cx)) | stripped;
     // The combiner conservatively accumulates counts as it rewrites. Recheck
     // affine multiply chains against the resulting live layout, where dead
     // operands no longer make single-use values look shared.
@@ -557,10 +557,11 @@ thread_local! {
 }
 
 pub fn combine(f: &mut Function, decls: &ModuleDecls) -> bool {
-    combine_inner(f, decls, false)
+    combine_inner(f, decls, None)
 }
 
-fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bool {
+fn combine_inner(f: &mut Function, decls: &ModuleDecls, cx: Option<&PassCtx>) -> bool {
+    let run_vecload = cx.is_some();
     let mut sc = COMBINE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     // A call of `memcmp`, told by the callee's declaration rather than a
     // lookup by name: the function cache keys a body by what it names.
@@ -767,7 +768,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
-    if has_bytes_bor && crate::vecload::join_bytes(f) {
+    if has_bytes_bor && crate::vecload::join_bytes_with_ctx(f, cx) {
         pre_changed = true;
     }
     if has_float_bitcast && narrow_float_loads(f) {
