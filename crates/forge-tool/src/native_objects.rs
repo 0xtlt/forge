@@ -970,6 +970,250 @@ fn restore(store: &Store, key: &str, expand_target: bool, output: &Path, target_
     })
 }
 
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELFCLASS32: u8 = 1;
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+const SHT_NULL: u32 = 0;
+const SHT_NOBITS: u32 = 8;
+const SHF_COMPRESSED: u64 = 0x800;
+const SHN_XINDEX: u16 = 0xffff;
+const ELFCOMPRESS_ZLIB: u32 = 1;
+const ELFCOMPRESS_ZSTD: u32 = 2;
+const MAX_ELF_SECTIONS: u64 = 1 << 20;
+const MAX_COMPRESSED_SECTION_DECODED: u64 = 64 << 20;
+const MAX_COMPRESSED_TOTAL_DECODED: u64 = 128 << 20;
+const MAX_ELF_ZSTD_WINDOW_LOG: u32 = 27;
+
+fn contains_any(haystack: &[u8], finders: &[memchr::memmem::Finder<'_>]) -> bool {
+    finders.iter().any(|finder| finder.find(haystack).is_some())
+}
+
+fn decompress_zlib_exact(payload: &[u8], expected_len: u64) -> Option<Vec<u8>> {
+    let limit = usize::try_from(expected_len).ok()?;
+    let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, limit).ok()?;
+    (out.len() == limit).then_some(out)
+}
+
+fn decompress_zstd_exact(payload: &[u8], expected_len: u64) -> Option<Vec<u8>> {
+    if payload.is_empty() {
+        return None;
+    }
+    let limit = usize::try_from(expected_len).ok()?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(payload).ok()?;
+    decoder.window_log_max(MAX_ELF_ZSTD_WINDOW_LOG).ok()?;
+    let mut out = Vec::with_capacity(limit.min(64 * 1024));
+    decoder.take(expected_len.saturating_add(1)).read_to_end(&mut out).ok()?;
+    (out.len() == limit).then_some(out)
+}
+
+/// Scans compressed ELF sections (`SHF_COMPRESSED` zlib/zstd and legacy GNU
+/// `.zdebug*` zlib sections) for any needle in `finders`.
+///
+/// Fails closed (`true`) if an ELF header, section table, or compressed
+/// section is malformed, uses an unknown compression algorithm, or exceeds the
+/// decode cap, so unscanned objects stay under `key.exact` instead of risking
+/// a cross-worktree leak under `key.shared`.
+fn elf_compressed_contains_any(data: &[u8], finders: &[memchr::memmem::Finder<'_>]) -> bool {
+    if !data.starts_with(ELF_MAGIC) {
+        return false;
+    }
+    let is64 = match data.get(4) {
+        Some(&ELFCLASS32) => false,
+        Some(&ELFCLASS64) => true,
+        _ => return true,
+    };
+    let be = match data.get(5) {
+        Some(&ELFDATA2LSB) => false,
+        Some(&ELFDATA2MSB) => true,
+        _ => return true,
+    };
+    let u16_at = |buf: &[u8], off: usize| -> Option<u16> {
+        let bytes: [u8; 2] = buf.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(if be { u16::from_be_bytes(bytes) } else { u16::from_le_bytes(bytes) })
+    };
+    let u32_at = |buf: &[u8], off: usize| -> Option<u32> {
+        let bytes: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if be { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) })
+    };
+    let u64_at = |buf: &[u8], off: usize| -> Option<u64> {
+        let bytes: [u8; 8] = buf.get(off..off.checked_add(8)?)?.try_into().ok()?;
+        Some(if be { u64::from_be_bytes(bytes) } else { u64::from_le_bytes(bytes) })
+    };
+
+    let (shoff, shentsize, mut shnum, mut shstrndx, min_shentsize) = if is64 {
+        if data.len() < 0x40 {
+            return true;
+        }
+        let (Some(shoff), Some(shentsize), Some(shnum), Some(shstrndx)) =
+            (u64_at(data, 0x28), u16_at(data, 0x3a), u16_at(data, 0x3c), u16_at(data, 0x3e))
+        else {
+            return true;
+        };
+        (shoff, u64::from(shentsize), u64::from(shnum), u64::from(shstrndx), 0x40u64)
+    } else {
+        if data.len() < 0x34 {
+            return true;
+        }
+        let (Some(shoff), Some(shentsize), Some(shnum), Some(shstrndx)) =
+            (u32_at(data, 0x20), u16_at(data, 0x2e), u16_at(data, 0x30), u16_at(data, 0x32))
+        else {
+            return true;
+        };
+        (u64::from(shoff), u64::from(shentsize), u64::from(shnum), u64::from(shstrndx), 0x28u64)
+    };
+    if shoff == 0 {
+        return shnum != 0;
+    }
+    if shentsize < min_shentsize {
+        return true;
+    }
+
+    struct ElfSection {
+        name: u32,
+        ty: u32,
+        flags: u64,
+        offset: u64,
+        size: u64,
+        link: u32,
+    }
+    let read_sh = |idx: u64| -> Option<ElfSection> {
+        let off = shoff.checked_add(idx.checked_mul(shentsize)?)?;
+        let start = usize::try_from(off).ok()?;
+        let len = usize::try_from(shentsize).ok()?;
+        let h = data.get(start..start.checked_add(len)?)?;
+        if is64 {
+            Some(ElfSection {
+                name: u32_at(h, 0x00)?,
+                ty: u32_at(h, 0x04)?,
+                flags: u64_at(h, 0x08)?,
+                offset: u64_at(h, 0x18)?,
+                size: u64_at(h, 0x20)?,
+                link: u32_at(h, 0x28)?,
+            })
+        } else {
+            Some(ElfSection {
+                name: u32_at(h, 0x00)?,
+                ty: u32_at(h, 0x04)?,
+                flags: u64::from(u32_at(h, 0x08)?),
+                offset: u64::from(u32_at(h, 0x10)?),
+                size: u64::from(u32_at(h, 0x14)?),
+                link: u32_at(h, 0x18)?,
+            })
+        }
+    };
+    let slice_section = |sh: &ElfSection| -> Option<&[u8]> {
+        let start = usize::try_from(sh.offset).ok()?;
+        let len = usize::try_from(sh.size).ok()?;
+        data.get(start..start.checked_add(len)?)
+    };
+
+    // Extended section numbering: real counts live in section header 0.
+    if shnum == 0 {
+        let Some(sh0) = read_sh(0) else { return true };
+        shnum = sh0.size;
+        if shnum == 0 {
+            return false;
+        }
+    }
+    if shnum > MAX_ELF_SECTIONS {
+        return true;
+    }
+    if shstrndx == u64::from(SHN_XINDEX) {
+        let Some(sh0) = read_sh(0) else { return true };
+        shstrndx = u64::from(sh0.link);
+    }
+
+    let shstrtab = if shstrndx != 0 {
+        if shstrndx >= shnum {
+            return true;
+        }
+        let Some(shstr) = read_sh(shstrndx) else { return true };
+        if shstr.ty == SHT_NOBITS || (shstr.flags & SHF_COMPRESSED) != 0 {
+            return true;
+        }
+        let Some(bytes) = slice_section(&shstr) else { return true };
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let mut total_decoded = 0u64;
+    for idx in 0..shnum {
+        let Some(sh) = read_sh(idx) else { return true };
+        if sh.ty == SHT_NULL || sh.ty == SHT_NOBITS {
+            continue;
+        }
+        let compressed = (sh.flags & SHF_COMPRESSED) != 0;
+        let gnu_zdebug = if !compressed
+            && let Some(table) = shstrtab
+        {
+            let Some(tail) = table.get(sh.name as usize..) else { return true };
+            let end = memchr::memchr(0, tail).unwrap_or(tail.len());
+            tail[..end].starts_with(b".zdebug")
+        } else {
+            false
+        };
+        if !compressed && !gnu_zdebug {
+            continue;
+        }
+
+        let Some(section) = slice_section(&sh) else { return true };
+        let (ch_type, ch_size, payload) = if compressed {
+            if is64 {
+                if section.len() < 24 {
+                    return true;
+                }
+                let (Some(ty), Some(size)) = (u32_at(section, 0), u64_at(section, 8)) else { return true };
+                (ty, size, &section[24..])
+            } else {
+                if section.len() < 12 {
+                    return true;
+                }
+                let (Some(ty), Some(size)) = (u32_at(section, 0), u32_at(section, 4)) else { return true };
+                (ty, u64::from(size), &section[12..])
+            }
+        } else {
+            // Legacy GNU `-gz=zlib-gnu` `.zdebug*` format: "ZLIB" + 8-byte BE size + zlib stream.
+            let Some(rest) = section.strip_prefix(b"ZLIB") else { return true };
+            let Some(size_bytes) = rest.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) else { return true };
+            (ELFCOMPRESS_ZLIB, u64::from_be_bytes(size_bytes), &rest[8..])
+        };
+
+        if ch_size > MAX_COMPRESSED_SECTION_DECODED
+            || total_decoded.saturating_add(ch_size) > MAX_COMPRESSED_TOTAL_DECODED
+        {
+            return true;
+        }
+        total_decoded += ch_size;
+
+        let decoded = match ch_type {
+            ELFCOMPRESS_ZLIB => decompress_zlib_exact(payload, ch_size),
+            ELFCOMPRESS_ZSTD => decompress_zstd_exact(payload, ch_size),
+            _ => None,
+        };
+        let Some(decoded) = decoded else { return true };
+        if contains_any(&decoded, finders) {
+            return true;
+        }
+    }
+    false
+}
+
+fn object_contains_any(object: &[u8], needles: &[&[u8]]) -> bool {
+    let finders: Vec<memchr::memmem::Finder<'_>> = needles
+        .iter()
+        .copied()
+        .filter(|needle| !needle.is_empty())
+        .map(memchr::memmem::Finder::new)
+        .collect();
+    if finders.is_empty() {
+        return false;
+    }
+    contains_any(object, &finders) || elf_compressed_contains_any(object, &finders)
+}
+
 fn save<'a>(
     store: &Store,
     key: &'a Key,
@@ -980,11 +1224,16 @@ fn save<'a>(
 ) -> Option<(&'a str, bool)> {
     fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
     let object = fs::read(output).ok()?;
-    // Debug information can hold a path in two parts, cut anywhere.
-    let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
-    let object_local = described || prefixes.iter().any(|(path, _)| {
-        memchr::memmem::find(&object, path.as_bytes()).is_some()
-    });
+    // Debug information can hold a path in two parts, cut anywhere, and modern
+    // ELF toolchains compress `.debug_*` sections with `SHF_COMPRESSED` (or
+    // legacy GNU `.zdebug*`), hiding paths from raw byte scans.
+    let needles: Vec<&[u8]> = key
+        .moved
+        .iter()
+        .map(|name| name.as_encoded_bytes())
+        .chain(prefixes.iter().map(|(path, _)| path.as_bytes()))
+        .collect();
+    let object_local = object_contains_any(&object, &needles);
     let (stored_key, stored_stderr, is_shared) = if object_local {
         (key.exact.as_str(), Cow::Borrowed(stderr), false)
     } else if let Some(norm_stderr) = normalize_target_bytes(stderr, prefixes) {
@@ -4484,5 +4733,259 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
 
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn build_synthetic_elf(
+        is64: bool,
+        be: bool,
+        extended_shnum: bool,
+        sections: &[(&str, u64, &[u8])],
+    ) -> Vec<u8> {
+        let put_u16 = |buf: &mut Vec<u8>, v: u16| {
+            buf.extend_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+        };
+        let put_u32 = |buf: &mut Vec<u8>, v: u32| {
+            buf.extend_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+        };
+        let put_u64 = |buf: &mut Vec<u8>, v: u64| {
+            buf.extend_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+        };
+
+        let mut shstrtab = vec![0u8];
+        let mut name_offsets = Vec::with_capacity(sections.len() + 1);
+        for (name, _, _) in sections {
+            name_offsets.push(shstrtab.len() as u32);
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstrtab_name = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let ehdr_len = if is64 { 0x40usize } else { 0x34usize };
+        let shentsize = if is64 { 0x40u16 } else { 0x28u16 };
+        let mut out = vec![0u8; ehdr_len];
+
+        let mut data_ranges = Vec::with_capacity(sections.len());
+        for (_, _, payload) in sections {
+            let off = out.len() as u64;
+            out.extend_from_slice(payload);
+            data_ranges.push((off, payload.len() as u64));
+        }
+        let shstrtab_off = out.len() as u64;
+        out.extend_from_slice(&shstrtab);
+        let shoff = out.len() as u64;
+
+        // Section headers: [0] SHT_NULL, [1..=N] SHT_PROGBITS user sections, [N+1] .shstrtab.
+        let total_shnum = (sections.len() + 2) as u64;
+        let shstrndx = (sections.len() + 1) as u32;
+        let push_shdr = |buf: &mut Vec<u8>, name: u32, ty: u32, flags: u64, off: u64, size: u64, link: u32| {
+            if is64 {
+                put_u32(buf, name);
+                put_u32(buf, ty);
+                put_u64(buf, flags);
+                put_u64(buf, 0);
+                put_u64(buf, off);
+                put_u64(buf, size);
+                put_u32(buf, link);
+                put_u32(buf, 0);
+                put_u64(buf, 1);
+                put_u64(buf, 0);
+            } else {
+                put_u32(buf, name);
+                put_u32(buf, ty);
+                put_u32(buf, flags as u32);
+                put_u32(buf, 0);
+                put_u32(buf, off as u32);
+                put_u32(buf, size as u32);
+                put_u32(buf, link);
+                put_u32(buf, 0);
+                put_u32(buf, 1);
+                put_u32(buf, 0);
+            }
+        };
+
+        push_shdr(
+            &mut out,
+            0,
+            SHT_NULL,
+            0,
+            0,
+            if extended_shnum { total_shnum } else { 0 },
+            if extended_shnum { shstrndx } else { 0 },
+        );
+        for (i, (_, flags, _)) in sections.iter().enumerate() {
+            push_shdr(&mut out, name_offsets[i], 1, *flags, data_ranges[i].0, data_ranges[i].1, 0);
+        }
+        push_shdr(&mut out, shstrtab_name, 3, 0, shstrtab_off, shstrtab.len() as u64, 0);
+
+        let mut ehdr = Vec::with_capacity(ehdr_len);
+        ehdr.extend_from_slice(ELF_MAGIC);
+        ehdr.push(if is64 { ELFCLASS64 } else { ELFCLASS32 });
+        ehdr.push(if be { ELFDATA2MSB } else { ELFDATA2LSB });
+        ehdr.push(1);
+        ehdr.extend_from_slice(&[0u8; 9]);
+        put_u16(&mut ehdr, 1); // ET_REL
+        put_u16(&mut ehdr, 62);
+        put_u32(&mut ehdr, 1);
+        if is64 {
+            put_u64(&mut ehdr, 0);
+            put_u64(&mut ehdr, 0);
+            put_u64(&mut ehdr, shoff);
+        } else {
+            put_u32(&mut ehdr, 0);
+            put_u32(&mut ehdr, 0);
+            put_u32(&mut ehdr, shoff as u32);
+        }
+        put_u32(&mut ehdr, 0);
+        put_u16(&mut ehdr, ehdr_len as u16);
+        put_u16(&mut ehdr, 0);
+        put_u16(&mut ehdr, 0);
+        put_u16(&mut ehdr, shentsize);
+        put_u16(&mut ehdr, if extended_shnum { 0 } else { total_shnum as u16 });
+        put_u16(&mut ehdr, if extended_shnum { SHN_XINDEX } else { shstrndx as u16 });
+        assert_eq!(ehdr.len(), ehdr_len);
+        out[..ehdr_len].copy_from_slice(&ehdr);
+        out
+    }
+
+    fn elf_chdr_section(is64: bool, be: bool, ch_type: u32, ch_size: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity((if is64 { 24 } else { 12 }) + payload.len());
+        let put_u32 = |buf: &mut Vec<u8>, v: u32| {
+            buf.extend_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+        };
+        let put_u64 = |buf: &mut Vec<u8>, v: u64| {
+            buf.extend_from_slice(&if be { v.to_be_bytes() } else { v.to_le_bytes() });
+        };
+        if is64 {
+            put_u32(&mut out, ch_type);
+            put_u32(&mut out, 0);
+            put_u64(&mut out, ch_size);
+            put_u64(&mut out, 1);
+        } else {
+            put_u32(&mut out, ch_type);
+            put_u32(&mut out, ch_size as u32);
+            put_u32(&mut out, 1);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn compressed_elf_sections_are_scanned_and_fail_closed() {
+        let mut leak_text = Vec::new();
+        let mut clean_text = Vec::new();
+        for i in 0..16 {
+            leak_text.extend_from_slice(
+                format!("/work/one/target/debug/build/sys-{i:02}/out/gen.h\0/work/one/target/debug/build/sys-{i:02}/out/src_{i:02}.c\0").as_bytes(),
+            );
+            clean_text.extend_from_slice(
+                format!("/forge-target/debug/build/sys-{i:02}/out/gen.h\0/forge-target/debug/build/sys-{i:02}/out/src_{i:02}.c\0").as_bytes(),
+            );
+        }
+        let needle_path = b"/work/one/target";
+        let needle_file = b"gen.h";
+
+        for (is64, be) in [(true, false), (true, true), (false, false), (false, true)] {
+            for (ch_type, compress) in [
+                (ELFCOMPRESS_ZLIB, (|b: &[u8]| miniz_oxide::deflate::compress_to_vec_zlib(b, 6)) as fn(&[u8]) -> Vec<u8>),
+                (ELFCOMPRESS_ZSTD, (|b: &[u8]| zstd::bulk::compress(b, 3).unwrap()) as fn(&[u8]) -> Vec<u8>),
+            ] {
+                let leak_compressed = compress(&leak_text);
+                assert!(
+                    memchr::memmem::find(&leak_compressed, needle_path).is_none(),
+                    "test payload must actually compress away the raw path"
+                );
+                assert!(
+                    memchr::memmem::find(&leak_compressed, needle_file).is_none(),
+                    "test payload must actually compress away the raw filename"
+                );
+                let leak_sec = elf_chdr_section(is64, be, ch_type, leak_text.len() as u64, &leak_compressed);
+                let leak_elf = build_synthetic_elf(is64, be, false, &[(".debug_line_str", SHF_COMPRESSED, &leak_sec)]);
+                assert!(memchr::memmem::find(&leak_elf, needle_path).is_none());
+                assert!(object_contains_any(&leak_elf, &[needle_path]));
+                assert!(object_contains_any(&leak_elf, &[needle_file]));
+
+                let clean_compressed = compress(&clean_text);
+                let clean_sec = elf_chdr_section(is64, be, ch_type, clean_text.len() as u64, &clean_compressed);
+                let clean_elf = build_synthetic_elf(is64, be, false, &[(".debug_line_str", SHF_COMPRESSED, &clean_sec)]);
+                assert!(!object_contains_any(&clean_elf, &[needle_path]));
+
+                // Extended section numbering (`e_shnum == 0`, `e_shstrndx == SHN_XINDEX`).
+                let ext_leak = build_synthetic_elf(is64, be, true, &[(".debug_line_str", SHF_COMPRESSED, &leak_sec)]);
+                assert!(object_contains_any(&ext_leak, &[needle_path]));
+                let ext_clean = build_synthetic_elf(is64, be, true, &[(".debug_line_str", SHF_COMPRESSED, &clean_sec)]);
+                assert!(!object_contains_any(&ext_clean, &[needle_path]));
+
+                // Empty compressed section (`ch_size == 0`) decodes cleanly with no false positive.
+                let empty_compressed = compress(&[]);
+                let empty_sec = elf_chdr_section(is64, be, ch_type, 0, &empty_compressed);
+                let empty_elf = build_synthetic_elf(is64, be, false, &[(".debug_str", SHF_COMPRESSED, &empty_sec)]);
+                assert!(!object_contains_any(&empty_elf, &[needle_path]));
+            }
+        }
+
+        // Legacy GNU `.zdebug_*` section (`"ZLIB"` + big-endian u64 + zlib stream).
+        let mut gnu_leak = Vec::new();
+        gnu_leak.extend_from_slice(b"ZLIB");
+        gnu_leak.extend_from_slice(&(leak_text.len() as u64).to_be_bytes());
+        gnu_leak.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(&leak_text, 6));
+        let gnu_leak_elf = build_synthetic_elf(true, false, false, &[(".zdebug_line_str", 0, &gnu_leak)]);
+        assert!(memchr::memmem::find(&gnu_leak_elf, needle_path).is_none());
+        assert!(object_contains_any(&gnu_leak_elf, &[needle_path]));
+
+        let mut gnu_clean = Vec::new();
+        gnu_clean.extend_from_slice(b"ZLIB");
+        gnu_clean.extend_from_slice(&(clean_text.len() as u64).to_be_bytes());
+        gnu_clean.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(&clean_text, 6));
+        let gnu_clean_elf = build_synthetic_elf(true, false, false, &[(".zdebug_line_str", 0, &gnu_clean)]);
+        assert!(!object_contains_any(&gnu_clean_elf, &[needle_path]));
+
+        // Fail-closed cases: unknown compression type, corrupt payload, truncated Chdr,
+        // ch_size mismatch / cap exceeded, truncated ELF header, bad GNU .zdebug header.
+        let unknown_sec = elf_chdr_section(true, false, 99, 16, b"opaque-payload");
+        let unknown_elf = build_synthetic_elf(true, false, false, &[(".debug_info", SHF_COMPRESSED, &unknown_sec)]);
+        assert!(object_contains_any(&unknown_elf, &[needle_path]));
+        // Empty needles never scan or fail closed.
+        assert!(!object_contains_any(&unknown_elf, &[]));
+
+        let corrupt_zlib = elf_chdr_section(true, false, ELFCOMPRESS_ZLIB, 16, b"not-zlib-data");
+        let corrupt_zlib_elf = build_synthetic_elf(true, false, false, &[(".debug_info", SHF_COMPRESSED, &corrupt_zlib)]);
+        assert!(object_contains_any(&corrupt_zlib_elf, &[needle_path]));
+
+        let corrupt_zstd = elf_chdr_section(true, false, ELFCOMPRESS_ZSTD, 16, b"not-zstd-data");
+        let corrupt_zstd_elf = build_synthetic_elf(true, false, false, &[(".debug_info", SHF_COMPRESSED, &corrupt_zstd)]);
+        assert!(object_contains_any(&corrupt_zstd_elf, &[needle_path]));
+
+        let bad_size_zlib = elf_chdr_section(
+            true,
+            false,
+            ELFCOMPRESS_ZLIB,
+            (clean_text.len() as u64) - 1,
+            &miniz_oxide::deflate::compress_to_vec_zlib(&clean_text, 6),
+        );
+        let bad_size_elf = build_synthetic_elf(true, false, false, &[(".debug_info", SHF_COMPRESSED, &bad_size_zlib)]);
+        assert!(object_contains_any(&bad_size_elf, &[needle_path]));
+
+        let huge_ch_size = elf_chdr_section(
+            true,
+            false,
+            ELFCOMPRESS_ZSTD,
+            MAX_COMPRESSED_SECTION_DECODED + 1,
+            &zstd::bulk::compress(&clean_text, 3).unwrap(),
+        );
+        let huge_elf = build_synthetic_elf(true, false, false, &[(".debug_info", SHF_COMPRESSED, &huge_ch_size)]);
+        assert!(object_contains_any(&huge_elf, &[needle_path]));
+
+        let trunc_chdr = build_synthetic_elf(true, false, false, &[(".debug_info", SHF_COMPRESSED, &[0u8; 10])]);
+        assert!(object_contains_any(&trunc_chdr, &[needle_path]));
+
+        let bad_gnu = build_synthetic_elf(true, false, false, &[(".zdebug_info", 0, b"BAD!")]);
+        assert!(object_contains_any(&bad_gnu, &[needle_path]));
+
+        assert!(object_contains_any(b"\x7fELF\x02\x01truncated", &[needle_path]));
+
+        // Non-ELF objects still only scan raw bytes.
+        assert!(!object_contains_any(b"\xcf\xfa\xed\xfeclean-macho", &[needle_path]));
+        assert!(object_contains_any(b"\xcf\xfa\xed\xfe/work/one/target/a.h", &[needle_path]));
     }
 }
