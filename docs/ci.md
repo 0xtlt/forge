@@ -36,8 +36,8 @@ took 9.72 s against Cargo's 7.82 to 8.15 s.
 
 Wall time is not CPU time. A cold build's critical path is mostly the serial
 chain of build scripts, proc-macros, LLVM-compiled host code and link steps,
-and Forge's backend does not shorten that chain ("Forge's code generation is
-not on that path, apart from the executable", [engineering notes](engineering-notes.md)).
+and Forge's backend does not shorten that chain (Forge's code generation is
+not on that path, apart from the final executable).
 Forge can spend much less CPU and still finish later. That is what
 [issue #674](https://github.com/0xtlt/forge/issues/674) reports on a 217-unit
 workspace (Apple Silicon, Rust 1.100.1, Forge v0.1.8):

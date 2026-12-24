@@ -1,24 +1,4 @@
 //! Apple arm64 (DarwinPCS) / AAPCS64 argument classification.
-//!
-//! * Integer/pointer arguments in x0-x7, floats in v0-v7, the rest on the
-//!   stack. On Darwin stack arguments are packed at their natural size and
-//!   alignment; standard AAPCS64 uses 8-byte slots.
-//! * `ArgPurpose::StructReturn` goes in x8.
-//! * C-variadic arguments (Darwin): always on the stack, 8-byte slots (16
-//!   for the 16-byte aligned `i128` and `v128`).
-//! * Returns: integers in x0-x7 and floats in v0-v7, in order.
-//! * `i128` takes two consecutive GPRs (no even-register alignment on
-//!   Darwin) or a 16-byte aligned stack slot.
-//! * `v128` (16-byte short vectors such as `uint8x16_t`) takes the next
-//!   vector register (one q register, sharing the v0-v7 counter with
-//!   floats) or a 16-byte aligned 16-byte stack slot; it is returned in the
-//!   next vector register. A variadic `v128` argument is an ordinary one:
-//!   in a vector register (AAPCS64) or a 16-byte aligned stack slot
-//!   (Darwin and AAPCS64). Windows variadic functions reject it: their
-//!   integer home area has no vector registers for `va_arg` to read.
-//! * Narrow (< 32-bit) integer arguments with `ArgExt` are extended to 32
-//!   bits by the caller (Darwin); returns with `ArgExt` are extended by the
-//!   callee.
 
 use forge_codegen::{CodegenError, PReg};
 use forge_ir::{ArgPurpose, Signature, Type};

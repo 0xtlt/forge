@@ -72,8 +72,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   instructions before it writes part of its bytes (an `stp` of exactly
   them is fine); the scan stops at calls and other barriers and follows
   unconditional jumps back (unoptimized code reloads what it has just
-  stored, across blocks). `FORGE_NO_FORWARD_AWARE_PAIRING=1` pairs them
-  all.
+  stored, across blocks).
 * MemOp: inline `ldp/stp` + overlapping tail for constant lengths up to 384
   bytes (`memcpy`), 192 bytes (`memset`), or 16 bytes (`memmove`); otherwise
   calls `memcpy/memmove/memset`.

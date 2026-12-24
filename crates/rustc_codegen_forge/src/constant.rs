@@ -489,6 +489,3 @@ pub(crate) fn define_all_allocs(mcx: &mut ModuleCx<'_>) {
         mcx.module.decls.define_data(data_id, alloc.align.bytes() as u32, bytes, relocs);
     }
 }
-
-#[allow(dead_code)]
-fn _size(_: Size) {}

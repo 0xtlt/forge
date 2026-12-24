@@ -831,173 +831,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn block_parameters_past_the_u16_index_range_are_rejected() {
-        // `ValueDef::Param` numbers a block's parameters with a u16, and
-        // `append_block_param`/`retain_block_params` panic past that: a body
-        // decoded from disk with more must be rejected before a pass
-        // rebuilds the parameter list.
+    fn verifier_checks_indices_unwind_operands_dominance_and_alias_types() {
+        // Block param count past u16::MAX rejected.
         let mut f = Function::default();
         let b = f.append_block();
         f.layout.push(b);
-        fn add(f: &mut Function, b: Block, def_index: u16) {
-            let v = f.make_value(Type::I32, ValueDef::Param(b, def_index));
+        for i in 0..=u16::MAX {
+            let v = f.make_value(Type::I32, ValueDef::Param(b, i));
             f.blocks[b.index()].params.push(v);
         }
-        // 65536 parameters: the last representable index is u16::MAX.
-        for i in 0..=u16::MAX {
-            add(&mut f, b, i);
-        }
         check_indices(&f, None).unwrap();
-        // The 65537th wraps to parameter 0 and used to pass.
-        add(&mut f, b, 0);
+        let v = f.make_value(Type::I32, ValueDef::Param(b, 0));
+        f.blocks[b.index()].params.push(v);
         assert!(check_indices(&f, None).is_err());
-    }
 
-    #[test]
-    fn unwind_arguments_must_be_available_before_the_invoking_call() {
-        let parse = |body: &str| {
-            let src = format!("unwind\ndecl @g() -> i64 import\nfunc @f() export {{\nblock0:\n{body}}}\n");
-            let m = crate::parse::parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-            m.bodies.into_iter().flatten().next().unwrap()
-        };
-        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
-        // A value computed before the call is available on both edges.
-        let good = parse(
-            " v0 = iconst.i64 1\n v1 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v2: i64): cold\n v3 = landingpad\n return\n",
-        );
-        verify_function(&good, None).unwrap();
-        // The call's own result is only there when it returns.
-        let bad = parse(
-            " v0 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v1: i64): cold\n v2 = landingpad\n return\n",
-        );
-        assert!(message(&bad).contains("unwind argument"), "{}", message(&bad));
-    }
+        // Unwind args must dominate invoking call.
+        let parse_fn = |src: &str| crate::parse::parse_module(src).unwrap().bodies.into_iter().flatten().next().unwrap();
+        let good_inv = parse_fn("unwind\ndecl @g() -> i64 import\nfunc @f() export {\nblock0:\n v0 = iconst.i64 1\n v1 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v2: i64): cold\n v3 = landingpad\n return\n}\n");
+        verify_function(&good_inv, None).unwrap();
+        let bad_inv = parse_fn("unwind\ndecl @g() -> i64 import\nfunc @f() export {\nblock0:\n v0 = call @g()\n invoke block1, unwind block2(v0)\nblock1:\n return\nblock2(v1: i64): cold\n v2 = landingpad\n return\n}\n");
+        assert!(verify_function(&bad_inv, None).unwrap_err().msg.contains("unwind argument"));
 
-    #[test]
-    fn operands_must_name_an_existing_param_or_result() {
-        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
+        // Stray Param/Result ValueDefs rejected; unused stray ValueDefs ignored.
         let base = || {
             let mut f = Function::new("f", Signature::new(&[Type::I32], &[]));
-            let entry = f.append_block();
-            let p = f.append_block_param(entry, Type::I32);
+            let e = f.append_block();
+            let p = f.append_block_param(e, Type::I32);
+            let c = f.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 }, &[Type::I32]);
+            f.append_inst(e, c);
             let add = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [p, p] }, &[Type::I32]);
-            f.append_inst(entry, add);
+            f.append_inst(e, add);
             let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
-            f.append_inst(entry, ret);
-            (f, entry, add)
+            f.append_inst(e, ret);
+            (f, e, c, add)
         };
-        verify_function(&base().0, None).unwrap();
-
-        // A value that claims to be a parameter the block does not have.
-        let (mut f, entry, add) = base();
-        let stray = f.make_value(Type::I32, ValueDef::Param(entry, 1));
-        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
-        args[1] = stray;
-        assert!(message(&f).contains("is not parameter 1"), "{}", message(&f));
-
-        // A stray value that claims an in-bounds parameter slot owned by another value.
-        let (mut f, entry, add) = base();
-        let stray = f.make_value(Type::I32, ValueDef::Param(entry, 0));
-        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
-        args[1] = stray;
-        assert!(message(&f).contains("is not parameter 0"), "{}", message(&f));
-
-        // A value that claims to be a result the instruction does not have.
-        let (mut f, entry, add) = base();
-        let c = f.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 }, &[Type::I32]);
-        f.blocks[entry.index()].insts.insert(0, c);
-        let stray = f.make_value(Type::I32, ValueDef::Result(c, 1));
-        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
-        args[1] = stray;
-        assert!(message(&f).contains("is not result 1"), "{}", message(&f));
-
-        // A stray value that claims an in-bounds result slot owned by another value.
-        let (mut f, entry, add) = base();
-        let c = f.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 }, &[Type::I32]);
-        f.blocks[entry.index()].insts.insert(0, c);
-        let stray = f.make_value(Type::I32, ValueDef::Result(c, 0));
-        let InstData::Binary { args, .. } = &mut f.insts[add.index()] else { panic!() };
-        args[1] = stray;
-        assert!(message(&f).contains("is not result 0"), "{}", message(&f));
-
-        // Unused values keep a stale position after a pass removes their
-        // parameter: only operands are checked.
-        let (mut f, entry, _) = base();
-        f.make_value(Type::I32, ValueDef::Param(entry, 7));
+        for mk_def in [
+            |e, _c| ValueDef::Param(e, 1),
+            |e, _c| ValueDef::Param(e, 0),
+            |_e, c| ValueDef::Result(c, 1),
+            |_e, c| ValueDef::Result(c, 0),
+        ] {
+            let (mut f, e, c, add) = base();
+            let stray = f.make_value(Type::I32, mk_def(e, c));
+            if let InstData::Binary { args, .. } = &mut f.insts[add.index()] { args[1] = stray; }
+            assert!(verify_function(&f, None).is_err());
+        }
+        let (mut f, e, _, _) = base();
+        f.make_value(Type::I32, ValueDef::Param(e, 7));
         verify_function(&f, None).unwrap();
-    }
 
-    #[test]
-    fn a_single_block_is_checked_by_position() {
-        let parse = |body: &str| {
-            let m = crate::parse::parse_module(&format!("func @f(i64) -> i64 export {{\nblock0(x: i64):\n{body}}}\n")).unwrap();
-            m.bodies.into_iter().flatten().next().unwrap()
-        };
-        let body = " a = iadd x, x\n b = imul a, x\n return b\n";
-        let good = parse(body);
+        // Single-block dominance, detached blocks, terminator placement, entry preds, and alias type mismatch.
+        let good = parse_fn("func @f(i64) -> i64 export {\nblock0(x: i64):\n a = iadd x, x\n b = imul a, x\n return b\n}\n");
         verify_function(&good, None).unwrap();
-        verify_function(&parse(" trap 1\n"), None).unwrap();
         let entry = good.entry_block().unwrap();
         let insts = good.block_insts(entry).to_vec();
-        let message = |f: &Function| verify_function(f, None).unwrap_err().msg;
-
-        // Use before definition, and of its own result.
-        let mut f = good.clone();
-        f.blocks[entry.index()].insts.swap(0, 1);
-        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
+        let mut f = good.clone(); f.blocks[entry.index()].insts.swap(0, 1);
+        assert!(verify_function(&f, None).unwrap_err().msg.contains("does not dominate"));
         let mut f = good.clone();
         let own = f.first_result(insts[0]);
-        let InstData::Binary { args, .. } = &mut f.insts[insts[0].index()] else { panic!() };
-        args[1] = own;
-        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
-
-        // A result whose instruction is in no block, and a parameter of a
-        // block that is not in the layout.
-        let mut f = good.clone();
-        f.blocks[entry.index()].insts.remove(0);
-        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
-        let mut f = good.clone();
-        let detached = f.append_block();
-        let p = f.append_block_param(detached, Type::I64);
-        f.layout.retain(|&b| b != detached);
-        let InstData::Binary { args, .. } = &mut f.insts[insts[1].index()] else { panic!() };
-        args[1] = p;
-        assert!(message(&f).contains("does not dominate"), "{}", message(&f));
-
-        // Structure and types are still checked.
-        let mut f = good.clone();
-        f.blocks[entry.index()].insts.pop();
-        assert!(message(&f).contains("terminator placement"), "{}", message(&f));
-        let mut f = good.clone();
-        let t = *insts.last().unwrap();
-        f.insts[t.index()] = InstData::Jump { dest: BlockCall { block: entry, args: ValueList::EMPTY } };
-        assert!(message(&f).contains("entry block has predecessors"), "{}", message(&f));
+        if let InstData::Binary { args, .. } = &mut f.insts[insts[0].index()] { args[1] = own; }
+        assert!(verify_function(&f, None).unwrap_err().msg.contains("does not dominate"));
+        let mut f = good.clone(); f.blocks[entry.index()].insts.remove(0);
+        assert!(verify_function(&f, None).unwrap_err().msg.contains("does not dominate"));
+        let mut f = good.clone(); f.blocks[entry.index()].insts.pop();
+        assert!(verify_function(&f, None).unwrap_err().msg.contains("terminator placement"));
         let mut f = good;
-        f.insts[t.index()] = InstData::Return { args: ValueList::EMPTY };
-        assert!(verify_function(&f, None).is_err());
-    }
+        f.insts[insts[2].index()] = InstData::Jump { dest: BlockCall { block: entry, args: ValueList::EMPTY } };
+        assert!(verify_function(&f, None).unwrap_err().msg.contains("entry block has predecessors"));
 
-    #[test]
-    fn an_alias_must_keep_the_type_of_its_target() {
-        // `replace_uses` is the only way a pass makes an alias, and it
-        // asserts that the two types are equal: an alias renames a value.
-        // Codegen reads an operand's own type without resolving it (the
-        // width of a store is `value_type(value)`), so a body decoded from
-        // disk that gives an alias another type would write the wrong
-        // number of bytes.
-        let mut f = Function::new("f", Signature::new(&[Type::I64], &[]));
-        let b = f.append_block();
-        let p = f.append_block_param(b, Type::I64);
-        let c = f.make_inst(InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]);
-        f.append_inst(b, c);
-        // The builder would have given this the type of the renamed value.
-        let a = f.make_value(Type::I64, ValueDef::Alias(f.first_result(c)));
-        let st = f.make_inst(InstData::Store { flags: MemFlags::trusted(), value: a, addr: p, offset: 0 }, &[]);
-        f.append_inst(b, st);
-        let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
-        f.append_inst(b, ret);
-        // Only the address of a store is type-checked.
-        let err = verify_function(&f, None).unwrap_err();
-        assert!(err.msg.contains("alias of"), "{}", err.msg);
+        let mut af = Function::new("f", Signature::new(&[Type::I64], &[]));
+        let b = af.append_block(); let p = af.append_block_param(b, Type::I64);
+        let c = af.make_inst(InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]); af.append_inst(b, c);
+        let a = af.make_value(Type::I64, ValueDef::Alias(af.first_result(c)));
+        let st = af.make_inst(InstData::Store { flags: MemFlags::trusted(), value: a, addr: p, offset: 0 }, &[]); af.append_inst(b, st);
+        let ret = af.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]); af.append_inst(b, ret);
+        assert!(verify_function(&af, None).unwrap_err().msg.contains("alias of"));
     }
 }

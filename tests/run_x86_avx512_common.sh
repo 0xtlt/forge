@@ -10,19 +10,9 @@
 # RUNNER runs the binaries; HOST_AVX512=1 or 0 overrides the host check.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
-case "$(uname -s)" in
-    Darwin) DEFAULT_TARGET=x86_64-apple-darwin; DYLIB=dylib ;;
-    *) DEFAULT_TARGET=x86_64-unknown-linux-gnu; DYLIB=so ;;
-esac
-PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.$DYLIB}
-OUT=${OUT:-$ROOT/target-tests/x86-avx512-common}
-TARGET=${TARGET:-$DEFAULT_TARGET}
-RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
-RUNNER=${RUNNER:-}
-SRC=$ROOT/tests/rust/x86_avx512_common.rs
 . "$ROOT/tests/x86_host.sh"
-mkdir -p "$OUT"
+x86_init x86-avx512-common
+SRC=$ROOT/tests/rust/x86_avx512_common.rs
 
 full=0
 if host_has avx512f avx512vl avx512bw avx512dq; then
@@ -30,16 +20,7 @@ if host_has avx512f avx512vl avx512bw avx512dq; then
 fi
 
 for opt in ${OPTS:-0 1 2 3}; do
-    # shellcheck disable=SC2086
-    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "$SRC" -o "$OUT/llvm-$opt"
-    # shellcheck disable=SC2086
-    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-$opt"
-    # shellcheck disable=SC2086
-    FORGE_NO_V512=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-nov512-$opt"
-
+    x86_compile_3 "$opt" "$SRC"
     for build in llvm forge forge-nov512; do
         # shellcheck disable=SC2086
         $RUNNER "$OUT/$build-$opt" > "$OUT/$build-$opt.txt"

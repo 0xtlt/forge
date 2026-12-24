@@ -21,43 +21,8 @@
 use forge_ir::*;
 use smallvec::SmallVec;
 
-use crate::util::{self, incoming_edges, remove_block_params};
+use crate::util::{self, incoming_edges, peel_addr_offset as base_off, remove_block_params};
 use crate::PassCtx;
-
-/// `v` as `base + offset` through adds and subtractions of constants.
-fn base_off(f: &Function, mut v: Value) -> (Value, i64) {
-    let mut off = 0i64;
-    for _ in 0..8 {
-        v = f.resolve(v);
-        // `nonnull` is its operand (with a fact about it).
-        if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-            v = arg;
-            continue;
-        }
-        let Some(&InstData::Binary { op, args: [a, b] }) = f.value_inst_data(v) else { break };
-        let ty = f.value_type(v);
-        match op {
-            BinaryOp::Iadd => {
-                if let Some((_, k)) = util::iconst_of(f, b) {
-                    off = off.wrapping_add(util::sext(ty, k) as i64);
-                    v = a;
-                } else if let Some((_, k)) = util::iconst_of(f, a) {
-                    off = off.wrapping_add(util::sext(ty, k) as i64);
-                    v = b;
-                } else {
-                    break;
-                }
-            }
-            BinaryOp::Isub => {
-                let Some((_, k)) = util::iconst_of(f, b) else { break };
-                off = off.wrapping_sub(util::sext(ty, k) as i64);
-                v = a;
-            }
-            _ => break,
-        }
-    }
-    (f.resolve(v), off)
-}
 
 /// Either cast preserves the low word. Equality of the high bits is immaterial.
 fn same_low_word(f: &Function, wide: Value, narrow: Value) -> bool {

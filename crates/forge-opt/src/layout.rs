@@ -1,11 +1,10 @@
 //! Block layout.
 //!
-//! Keep a loop-aware reverse post-order for lowering and register allocation.
-//! The separate emission order chains clearly hotter edges inside each loop,
-//! rotates small loop tests behind their latches, and groups loop bodies.
-//! Then repair missed fallthroughs by rotating nearby ranges. A repair must
-//! reduce the static branch count without increasing estimated taken branches
-//! or disturbing the hot/cold split and loop structure.
+//! Maintains a loop-aware RPO for lowering/regalloc and a separate emission
+//! order (`emit_order`) that chains hot loop edges, rotates small headers
+//! behind latches, groups loop bodies, and repairs fallthroughs by rotating
+//! nearby ranges without increasing estimated taken branches or disturbing
+//! hot/cold splits and loop structure (or runs Ext-TSP with PGO counts).
 
 use std::ops::Range;
 
@@ -39,8 +38,7 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
     if has_pgo {
         crate::pgo::repair_block_counts(f);
     }
-    // The lowering and emission orders use the same CFG and loop analysis.
-    // Compute both before changing the layout, which invalidates the cache.
+    // Compute CFG/loop analyses before mutating `f.layout` (which invalidates the cache).
     let ana = crate::util::analyses_loops(f);
     let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
     let subtrees = loop_subtrees(li);
@@ -79,9 +77,8 @@ fn place_blocks(f: &mut Function, decls: Option<&ModuleDecls>, place_for_emissio
     changed
 }
 
-/// Moves the [`BlockData::aside`] blocks after the other warm ones, which then
-/// fall through as if the extra loop were not there. Not when all paths go
-/// through them (the test that chose between the versions was folded).
+/// Moves [`BlockData::aside`] blocks after other warm blocks unless all paths
+/// go through them (e.g. when the version guard folded away).
 fn move_aside(f: &Function, cfg: &Cfg, cold: &BitSet, order: &mut [Block]) {
     let entry = order[0];
     let aside = |b: Block| f.blocks[b.index()].aside && b != entry && !cold.contains(b.index());
@@ -125,8 +122,7 @@ fn compute_cold_with_cfg(f: &Function, decls: Option<&ModuleDecls>, cfg: &Cfg, p
             cold.insert(b.index());
         }
     }
-    // A block with successors becomes cold when its last hot successor
-    // disappears. Visit each cold edge once, even around back edges.
+    // Propagate coldness backwards once all successors of a block are cold.
     if !cold.is_empty() {
         let mut remaining = vec![0; f.blocks.len()];
         for &b in post {
@@ -202,8 +198,7 @@ fn postorder(entry: Block, n: usize, cfg: &Cfg, stays: &impl Fn(Block, Block) ->
 
 type Fallthroughs = [(Block, f64); 2];
 
-/// The blocks the last branch of a lowered switch goes to: either can be
-/// next. None after a jump table.
+/// Targets of a lowered switch's final branch (both `INVALID` after a jump table).
 fn switch_fallthrough(f: &Function, sw: &SwitchData) -> (Block, Block) {
     let same = |a: BlockCall, b: BlockCall| a.block == b.block && f.list(a.args) == f.list(b.args);
     let mut cases: SmallVec<[(u64, BlockCall); 16]> = sw.cases.iter().copied().collect();
@@ -219,8 +214,7 @@ fn switch_fallthrough(f: &Function, sw: &SwitchData) -> (Block, Block) {
     // Runs of adjacent keys with one target are one range test.
     let ranges = 1 + cases.windows(2).filter(|w| w[0].0 + 1 != w[1].0 || !same(w[0].1, w[1].1)).count();
     if n >= 3 && ranges > 1 && span < 64 {
-        // One bit test selects between two targets. Holes reach the
-        // default, so a second target must leave none.
+        // Bit test for 2 targets (a second non-default target requires no holes).
         let second = cases.iter().map(|c| c.1).find(|&d| !same(d, first));
         match second {
             None => return (first.block, sw.default.block),
@@ -259,11 +253,9 @@ fn emission_order(
     for lp in &li.loops {
         headers.insert(lp.header.index());
     }
-    // Call-free direct latches of a natural loop: when a loop block splits
-    // between a call-free latch back to its header and a side branch that
-    // dominates a call (e.g. a rare match/escape handler that calls out), keep
-    // the fast latch as the fallthrough so the hot scan pays one taken branch
-    // per iteration, not two.
+    // Call-free direct latches of a natural loop: when a block splits between
+    // a call-free latch back to its header and a side branch dominating a call,
+    // keep the fast latch as fallthrough so the hot scan pays one taken branch.
     let mut fast_latch = BitSet::new(n);
     let mut has_call_blk = BitSet::new(n);
     for (li_idx, lp) in li.loops.iter().enumerate() {
@@ -292,8 +284,7 @@ fn emission_order(
     let mut best_in = if li.loops.is_empty() { Vec::new() } else { vec![(0.0f64, 0.0f64); n] };
     let mut loop_edges = Vec::new();
     for &b in &dt.rpo {
-        // Spread each block's frequency over its successors once. Ignore
-        // back edges and model an average of 16 trips per loop entry.
+        // Propagate frequencies once in RPO (ignoring backedges, 16x per loop header).
         let succs = cfg.succs(b);
         let inside = succs.iter().any(|&s| stays(b, s));
         let is_cold = cold.contains(b.index());
@@ -310,8 +301,7 @@ fn emission_order(
             } else {
                 (succs[1], succs[0])
             };
-            // `side` must be a forward side arm, not a back-edge to the loop
-            // header (which trivially dominates every call in the loop).
+            // `side` must be a forward arm, not a backedge to the header.
             side != li.loops[bl as usize].header
                 && cfg.preds(fast).len() == 1
                 && li.loops[bl as usize].blocks.iter().any(|&x| has_call_blk.contains(x.index()) && dt.dominates(side, x))
@@ -346,10 +336,9 @@ fn emission_order(
                 freq[s.index()] += weight;
             }
 
-            // A conditional back edge that carries values gets an edge
-            // block of moves. With the latch right before the header, the
-            // moves fall into it; elsewhere they cost a branch to them and
-            // one back: a repair keeping that fallthrough saves twice.
+            // Carrying conditional backedges emit an edge block of moves; with
+            // the latch right before the header they fall into it, otherwise
+            // they cost two branches (entry + return), so repairs weigh them 2x.
             let ft = if latch_weight && headers.contains(s.index()) && carries(f, term, s) && dt.dominates(s, b) {
                 2.0 * weight
             } else {
@@ -364,8 +353,7 @@ fn emission_order(
             let Some(l) = li.block_loop[s.index()] else {
                 continue;
             };
-            // Nothing falls through a jump table: its edges neither form a
-            // chain nor outrank an edge that could.
+            // Jump-table edges cannot fall through and never enter chains.
             if s == entry || s == b || (s != first && s != second) {
                 continue;
             }
@@ -385,8 +373,7 @@ fn emission_order(
     let (mut order, rotated) = if li.loops.is_empty() {
         (base.to_vec(), BitSet::new(n))
     } else {
-        // Keep the established loop heuristic. Only edges eligible for
-        // chaining enter the sort, while all incoming edges compete.
+        // Only chainable edges enter the sort, while all incoming edges compete.
         loop_edges.retain(|&(w, _, _, _, s)| {
             let (first, second) = best_in[s.index()];
             w >= 2.0 * if w >= first { second } else { first }
@@ -401,8 +388,6 @@ fn emission_order(
     repair_fallthroughs(base, &mut order, li, cold, &rotated, &fallthroughs);
     order
 }
-
-// ------------------------------------------------------------------ Ext-TSP PGO Block Layout
 
 const EXT_TSP_FWD_DIST: f64 = 1024.0;
 const EXT_TSP_BWD_DIST: f64 = 640.0;
@@ -440,10 +425,9 @@ fn ext_edge_score(e: ExtEdge, src_end: u32, dst_start: u32) -> f64 {
     }
 }
 
-/// Newell & Pupyrev Ext-TSP basic-block layout over hot blocks using `pgo_block_counts`.
-/// Keeps entry block first, maximizes hot fallthroughs & short jumps via chain merging
-/// (with chain splitting for medium chains), sorts final hot chains by execution density,
-/// and places all zero-count cold blocks strictly at the tail.
+/// Newell & Pupyrev Ext-TSP hot-block layout using `pgo_block_counts`.
+/// Keeps entry first, maximizes hot fallthroughs and short jumps via chain
+/// merging (with splitting for medium chains), and sinks zero-count cold blocks.
 #[allow(clippy::too_many_arguments)]
 fn ext_tsp_emission_order(
     f: &Function,
@@ -475,7 +459,6 @@ fn ext_tsp_emission_order(
         headers.insert(lp.header.index());
     }
 
-    // Derive directed hot edge weights from `pgo_block_counts` + CFG.
     let mut edges: Vec<ExtEdge> = Vec::with_capacity(nh * 2);
     let mut out_edges: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); nh];
     let mut in_edges: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); nh];
@@ -497,8 +480,7 @@ fn ext_tsp_emission_order(
             _ => (Block::INVALID, Block::INVALID),
         };
 
-        // First assign exact weights to single-predecessor successors, then
-        // split remaining flow proportionally across multi-predecessor successors.
+        // Assign exact weights to single-pred successors, split remainder proportionally.
         let mut edge_w: SmallVec<[(Block, f64); 8]> = SmallVec::new();
         if succs.len() == 1 {
             let s = succs[0];
@@ -578,7 +560,7 @@ fn ext_tsp_emission_order(
         .collect();
     let mut chain_of: Vec<usize> = (0..nh).collect();
 
-    // Scratch arrays for fast O(|X| + |Y|) Ext-TSP evaluation of candidate merged chains.
+    // Scratch arrays for O(|X| + |Y|) Ext-TSP evaluation of candidate merged chains.
     let mut start_off = vec![u32::MAX; nh];
     let mut end_off = vec![0u32; nh];
     let mut cand_buf: Vec<u32> = Vec::with_capacity(64);
@@ -608,8 +590,7 @@ fn ext_tsp_emission_order(
         total
     };
 
-    // Fast path for huge functions: greedy fallthrough chaining by descending edge weight,
-    // avoiding O(N^2) candidate scans while preserving hot fallthroughs and density sort.
+    // Fast path for huge functions: greedy fallthrough chaining by descending weight.
     if nh > EXT_TSP_MAX_SPLIT_BLOCKS {
         let mut edge_order: Vec<usize> = (0..edges.len()).collect();
         edge_order.sort_unstable_by(|&a, &b| {
@@ -643,7 +624,6 @@ fn ext_tsp_emission_order(
             x.count += y.count;
         }
     } else {
-        // Full Ext-TSP iterative chain merging with chain splitting.
         let mut seen_pair: Vec<u32> = vec![0; nh];
         let mut stamp = 0u32;
         let mut split_pts: SmallVec<[usize; 16]> = SmallVec::new();
@@ -662,7 +642,6 @@ fn ext_tsp_emission_order(
                 }
                 seen_pair[cx] = stamp;
 
-                // Visit neighbor chains connected to `x` by an outgoing edge.
                 let mut neighbors: SmallVec<[usize; 16]> = SmallVec::new();
                 for &u in &x.blocks {
                     for &ei in &out_edges[u as usize] {
@@ -683,7 +662,6 @@ fn ext_tsp_emission_order(
                     let y_has_entry = y.blocks[0] == 0;
                     let base_score = x.score + y.score;
 
-                    // Helper to evaluate a candidate order in `cand_buf`.
                     let mut try_cand = |buf: &[u32], best_gain: &mut f64, best_pair: &mut Option<(usize, usize, f64)>, best_buf: &mut Vec<u32>| {
                         let sc = eval_seq(buf, &mut start_off, &mut end_off);
                         let gain = sc - base_score;
@@ -695,21 +673,20 @@ fn ext_tsp_emission_order(
                         }
                     };
 
-                    // 1. Direct concatenation `X + Y` (requires `Y` not to contain entry).
+                    // 1. Direct (`X + Y`) and 2. Reverse (`Y + X`) chain concatenations.
                     if !y_has_entry {
                         cand_buf.clear();
                         cand_buf.extend_from_slice(&x.blocks);
                         cand_buf.extend_from_slice(&y.blocks);
                         try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
                     }
-                    // 2. Reverse concatenation `Y + X` (requires `X` not to contain entry).
                     if !x_has_entry {
                         cand_buf.clear();
                         cand_buf.extend_from_slice(&y.blocks);
                         cand_buf.extend_from_slice(&x.blocks);
                         try_cand(&cand_buf, &mut best_gain, &mut best_pair, &mut best_buf);
                     }
-                    // 3. Ext-TSP chain splits of `X` around edges incident to `Y`.
+                    // 3. Ext-TSP splits of `X` around edges incident to `Y`.
                     if x.blocks.len() >= 2 && x.blocks.len() + y.blocks.len() <= EXT_TSP_MAX_SPLIT_LEN {
                         split_pts.clear();
                         for k in 1..x.blocks.len() {
@@ -774,10 +751,8 @@ fn ext_tsp_emission_order(
         }
     }
 
-    // Place the entry chain first, then greedily follow the hottest outgoing edge
-    // from the last placed block to an unplaced chain (preserving `entry -> loop`
-    // fallthroughs), falling back to descending damped execution weight, followed
-    // strictly by all cold blocks.
+    // Emit entry chain first, greedily following hottest outgoing fallthroughs
+    // then descending damped execution density, with all cold blocks last.
     let entry_chain = chain_of[0];
     let mut result = Vec::with_capacity(base.len());
     let mut placed = vec![false; nh];
@@ -842,9 +817,8 @@ fn ext_tsp_emission_order(
     result
 }
 
-/// `FORGE_NO_LATCH_WEIGHT=1`: a conditional back edge that carries values
-/// weighs no more than any other edge when repairs compare fallthroughs
-/// (unset, empty or `0` keeps the weight).
+/// `FORGE_NO_LATCH_WEIGHT=1`: disable extra repair weight on carrying
+/// conditional backedges (unset, empty, or `0` keeps the weight).
 fn latch_weight() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -852,8 +826,7 @@ fn latch_weight() -> bool {
     })
 }
 
-/// The conditional branch `term` passes values to `s`: on that edge the
-/// backend needs an edge block for the moves.
+/// True if conditional branch `term` passes block args to `s` (needs an edge block).
 fn carries(f: &Function, term: Option<InstData>, s: Block) -> bool {
     match term {
         Some(InstData::Brif { then_dest, else_dest, .. }) if then_dest.block != else_dest.block => {
@@ -906,9 +879,8 @@ impl Chains {
             }
         }
 
-        // A chain can contain the header of its own innermost loop. When
-        // it ends at a latch jumping back to a small header test, emit the
-        // test last so the latch falls into it.
+        // Emit a small loop header after its latch when the chain ends at a
+        // latch jumping back to it, so the latch falls through into the test.
         let mut rotate = vec![Block::INVALID; f.blocks.len()];
         let mut rotated = BitSet::new(f.blocks.len());
         for lp in &li.loops {
@@ -924,12 +896,9 @@ impl Chains {
             let tail_jumps_to_h = match f.terminator(tail).map(|t| f.inst(t)) {
                 Some(InstData::Jump { dest }) => dest.block == h,
                 // For a `brif` latch, only rotate a compact 2-block call-free
-                // loop whose header is a pure top-tested guard (one arm stays
-                // in `lp`, one arm exits `lp`, no memory accesses or calls in
-                // `h` or calls in `tail`). Rotating multi-block, call-bearing,
-                // or body-bearing headers behind a `brif` latch saves no
-                // branches per iteration while inverting entry fallthroughs
-                // and adding taken branches on short loops.
+                // loop whose header is a pure memory/call-free top test (one
+                // arm stays in `lp`, one exits); rotating larger or body-bearing
+                // headers inverts entry fallthroughs and adds taken branches.
                 Some(InstData::Brif { then_dest, else_dest, .. })
                     if lp.blocks.len() == 2
                         && then_dest.block != else_dest.block
@@ -982,8 +951,8 @@ impl Chains {
     }
 }
 
-/// Queue each loop at the position of its first hot block. Queuing child
-/// loops as a unit also moves any interleaved exit stubs out of their spans.
+/// Groups each loop at its first hot block; queuing child loops as a unit
+/// also moves interleaved exit stubs out of their spans.
 fn group_loops(order: Vec<Block>, li: &LoopInfo, cold: &BitSet) -> Vec<Block> {
     enum Item {
         Block(Block),
@@ -1053,9 +1022,8 @@ fn repair_fallthroughs(
             if j == 0 || i.abs_diff(j) >= WINDOW {
                 continue;
             }
-            // Either put the target's fallthrough chain after the source, or
-            // put the source and its fallthrough predecessors before the target.
-            // Try pulling the later chain forward first to preserve RPO on ties.
+            // Either move target's fallthrough chain after source, or source's
+            // chain before target; try pulling the later chain first to preserve RPO.
             for moved in if i < j { [b, a] } else { [a, b] } {
                 let (pivot, gap) = if moved == b { (j, i + 1) } else { (i, j) };
                 let group = region(moved);
@@ -1118,8 +1086,9 @@ fn repair_fallthroughs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::parse;
     use forge_ir::analysis::reverse_postorder;
-    use forge_ir::{parse::parse_module, verify::verify_function};
+    use forge_ir::verify::verify_function;
 
     fn check_order(f: &Function, entry: Block, reachable: &[Block]) {
         for order in [&f.layout, &f.emit_order] {
@@ -1134,9 +1103,8 @@ mod tests {
     }
 
     fn lay_out(src: &str) -> (Function, Vec<Block>) {
-        let mut module = parse_module(src).unwrap();
+        let mut module = parse(src);
         let f = module.bodies.iter_mut().flatten().next().unwrap();
-        verify_function(f, Some(&module.decls)).unwrap();
         let blocks = f.layout.clone();
         let reachable = reverse_postorder(f, &Cfg::compute(f));
         assert!(layout(f, Some(&module.decls)));
@@ -1151,378 +1119,6 @@ mod tests {
         f.emit_order.get(k + 1).copied()
     }
 
-    /// Two versions of a loop meet before the scalar one: the first falls
-    /// through to it, and the one set aside comes after the return.
-    #[test]
-    fn aside_loop_leaves_the_main_path_contiguous() {
-        let src = |test: &str| format!(r#"
-func @test(i64) -> i64 export {{
-block0(v0: i64):
-  v1 = iconst.i64 128
-  v2 = icmp ult v0, v1
-  {test}
-block1:
-  v3 = iconst.i64 0
-  jump block2(v3)
-block2(v4: i64):
-  v5 = iconst.i64 2
-  v6 = iadd v4, v5
-  v7 = icmp ult v6, v0
-  brif v7, block2(v6), block3
-block3:
-  jump block7(v6)
-block4: aside
-  v8 = iconst.i64 0
-  jump block5(v8)
-block5(v9: i64): aside
-  v10 = iconst.i64 8
-  v11 = iadd v9, v10
-  v12 = icmp ult v11, v0
-  brif v12, block5(v11), block6
-block6: aside
-  jump block7(v11)
-block7(v13: i64):
-  return v13
-}}
-"#);
-        let (f, b) = lay_out(&src("brif v2, block1, block4"));
-        assert_eq!(f.emit_order, [b[0], b[1], b[2], b[3], b[7], b[4], b[5], b[6]]);
-        // The hint survives printing.
-        let text = f.to_string();
-        assert_eq!(text.matches(" aside").count(), 3, "{text}");
-        // The only path left keeps its place.
-        let (f, b) = lay_out(&src("jump block4"));
-        assert_eq!(f.emit_order, [b[0], b[4], b[5], b[6], b[7]]);
-    }
-
-    /// A copy of a decoder loop's shape (`str::split_whitespace` inside
-    /// `str::split`): the outer test `block1` enters the inner loop at
-    /// `block2`, whose latch `block7` carries the position and offset back.
-    const LATCH_LOOP: &str = r#"
-func @test(i64, i64) -> i64 export {
-block0(v0: i64, v1: i64):
-  v2 = iconst.i64 0
-  v3 = iconst.i64 1
-  v4 = iconst.i64 128
-  jump block1(v2, v2)
-block1(v5: i64, v6: i64):
-  v7 = icmp ult v5, v1
-  brif v7, block2(v5, v6), block12(v6)
-block2(v8: i64, v9: i64):
-  v10 = icmp eq v8, v1
-  brif v10, block11(v8, v9), block3
-block3:
-  v11 = load.i8 notrap v8
-  v12 = uext.i64 v11
-  v13 = icmp ult v12, v4
-  brif v13, block4, block5
-block4:
-  jump block6(v12, v8)
-block5:
-  v14 = iadd v8, v3
-  v15 = load.i8 notrap v14
-  v16 = uext.i64 v15
-  v17 = bor v16, v12
-  v34 = iconst.i64 224
-  v35 = icmp uge v12, v34
-  brif v35, block13, block6(v17, v14)
-block6(v18: i64, v19: i64):
-  v20 = iadd v19, v3
-  v21 = isub v20, v8
-  v22 = iadd v9, v21
-  v23 = iconst.i64 32
-  v24 = icmp ule v18, v23
-  brif v24, block8, block7
-block7:
-  v25 = iconst.i64 132
-  v26 = icmp ule v18, v25
-  brif v26, block2(v20, v22), block9
-block8:
-  v27 = band v18, v3
-  brif v27, block11(v20, v22), block7
-block9:
-  v28 = iconst.i64 8
-  v29 = ushr v18, v28
-  switch v29, block2(v20, v22) [0: block10, 22: block14, 32: block15]
-block10:
-  v40 = band v18, v3
-  brif v40, block11(v20, v22), block2(v20, v22)
-block11(v30: i64, v31: i64):
-  v32 = iadd v6, v31
-  jump block1(v30, v32)
-block12(v33: i64):
-  return v33
-block13:
-  v36 = iadd v14, v3
-  v37 = load.i8 notrap v36
-  v38 = uext.i64 v37
-  v39 = bor v38, v17
-  jump block6(v39, v36)
-block14:
-  v41 = iconst.i64 5760
-  v42 = icmp eq v18, v41
-  brif v42, block11(v20, v22), block2(v20, v22)
-block15:
-  v43 = iconst.i64 2
-  v44 = band v18, v43
-  brif v44, block11(v20, v22), block2(v20, v22)
-}
-"#;
-
-    #[test]
-    fn a_latch_carrying_values_keeps_falling_into_its_header() {
-        let order = |latch_weight: bool| {
-            let mut module = parse_module(LATCH_LOOP).unwrap();
-            let f = module.bodies.iter_mut().flatten().next().unwrap();
-            verify_function(f, Some(&module.decls)).unwrap();
-            let blocks = f.layout.clone();
-            place_blocks(f, Some(&module.decls), true, latch_weight);
-            verify_function(f, Some(&module.decls)).unwrap();
-            let pos = |b: usize| f.emit_order.iter().position(|&x| x == blocks[b]).unwrap();
-            let next = |b: usize| f.emit_order.get(pos(b) + 1).copied();
-            (next(7) == Some(blocks[2]), next(1) == Some(blocks[2]), next(4) == Some(blocks[6]), f.emit_order.clone())
-        };
-        // The moves of the back edge fall into the header, and the short
-        // side of the decoder into the merge.
-        let (latch, entry, short, emit) = order(true);
-        assert!(latch && !entry && short, "{emit:?}");
-        // Weighed as a plain edge, the repairs give the latch's place to
-        // the loop entry, then the short side's to the long one.
-        let (latch, entry, short, emit) = order(false);
-        assert!(!latch && entry && !short, "{emit:?}");
-    }
-
-    #[test]
-    fn only_conditional_edges_passing_values_count_as_carrying() {
-        let module = parse_module(
-            r#"
-func @test(i64) -> i64 export {
-block0(v0: i64):
-  jump block1(v0)
-block1(v1: i64):
-  brif v1, block1(v1), block2
-block2:
-  brif v0, block3, block1(v0)
-block3:
-  brif v0, block4(v0), block4(v1)
-block4(v2: i64):
-  brif v2, block5, block1(v2)
-block5:
-  return v0
-}
-"#,
-        )
-        .unwrap();
-        let f = module.bodies.iter().flatten().next().unwrap();
-        let b = f.layout.clone();
-        let term = |k: usize| f.terminator(b[k]).map(|t| *f.inst(t));
-        // A jump's moves stay in its block: no edge block.
-        assert!(!carries(f, term(0), b[1]));
-        assert!(carries(f, term(1), b[1]));
-        assert!(!carries(f, term(1), b[2]));
-        assert!(!carries(f, term(2), b[3]));
-        assert!(carries(f, term(2), b[1]));
-        // Both sides to one block: not an edge the layout can pick.
-        assert!(!carries(f, term(3), b[4]));
-        assert!(carries(f, term(4), b[1]));
-        assert!(!carries(f, term(4), b[5]));
-        assert!(!carries(f, term(5), b[1]));
-    }
-
-    #[test]
-    fn repair_two_way_branches_with_shared_targets() {
-        let (f, b) = lay_out(
-            r#"
-func @test(i32) export {
-block0(v0: i32):
-  brif v0, block1, block2
-block1:
-  brif v0, block3, block4
-block2:
-  brif v0, block3, block4
-block3:
-  return
-block4:
-  return
-block5:
-  return
-}
-"#,
-        );
-        assert_eq!(f.layout, b[..5]);
-        assert_eq!(next(&f, b[1]), Some(b[3]));
-        assert_eq!(next(&f, b[2]), Some(b[4]));
-    }
-
-    #[test]
-    fn short_switch_falls_through_from_its_last_comparison() {
-        // The first branch and the switch would both like to fall through
-        // to block3. The switch can use block4 on either side of its final
-        // comparison, even when the labels are listed out of order.
-        for (default, cases) in [
-            ("block4", "1: block3"),
-            ("block4", "2: block3, 0: block5"),
-            ("block3", "2: block4, 0: block5"),
-        ] {
-            let (f, b) = lay_out(&format!(
-                r#"
-func @test(i32) export {{
-block0(v0: i32):
-  brif v0, block1, block2
-block1:
-  jump block3
-block2:
-  switch v0, {default} [{cases}]
-block3:
-  return
-block4:
-  return
-block5:
-  trap 1
-}}
-"#
-            ));
-            assert_eq!(next(&f, b[1]), Some(b[3]), "{cases}: {:?}", f.emit_order);
-            assert_eq!(next(&f, b[2]), Some(b[4]), "{cases}: {:?}", f.emit_order);
-        }
-    }
-
-    #[test]
-    fn switch_fallthrough_follows_the_lowered_dispatch() {
-        for (cases, expected) in [
-            // Compares, a range and a tree end in the last key's test.
-            ("0: block1, 9: block2", Some((2, 5))),
-            ("0: block1, 1: block1, 2: block1, 3: block1, 4: block2, 5: block2", Some((2, 5))),
-            ("0: block1, 100: block2, 200: block3, 300: block4", Some((4, 5))),
-            // Keys that go to the default anyway, and a repeated key.
-            ("0: block1, 1: block2, 2: block3, 3: block5, 2: block4", Some((3, 5))),
-            // Bit tests.
-            ("1: block1, 3: block1, 7: block1, 9: block1", Some((1, 5))),
-            ("1: block1, 2: block2, 3: block1, 4: block2", Some((1, 2))),
-            // Jump tables.
-            ("0: block1, 1: block2, 2: block3, 3: block4", None),
-            ("1: block1, 2: block2, 3: block1, 5: block2", None),
-        ] {
-            let m = parse_module(&format!(
-                "func @test(i32) export {{\nblock0(x: i32):\n  switch x, block5 [{cases}]\n\
-                 block1:\n  return\nblock2:\n  return\nblock3:\n  return\nblock4:\n  return\nblock5:\n  return\n}}\n"
-            ))
-            .unwrap();
-            let f = m.bodies.iter().flatten().next().unwrap();
-            let expected = expected.map_or((Block::INVALID, Block::INVALID), |(a, b)| (f.layout[a], f.layout[b]));
-            assert_eq!(switch_fallthrough(f, &f.switches[0]), expected, "{cases}");
-        }
-    }
-
-    #[test]
-    fn a_jump_table_edge_does_not_take_a_chain_position() {
-        // The table's edge into block5 is hotter than block2's jump, but
-        // cannot fall through.
-        let (f, b) = lay_out(
-            r#"
-func @test(i32) export {
-block0(x: i32):
-  jump block1
-block1:
-  switch x, block6 [0: block2, 1: block3, 2: block4, 3: block5]
-block2:
-  jump block5
-block3:
-  jump block1
-block4:
-  jump block1
-block5:
-  jump block1
-block6:
-  return
-}
-"#,
-        );
-        assert_eq!(next(&f, b[2]), Some(b[5]), "{:?}", f.emit_order);
-    }
-
-    #[test]
-    fn call_and_invoke_fall_through_to_their_continuations() {
-        for term in ["jump block3", "invoke block3, unwind block5"] {
-            let (f, b) = lay_out(&format!(
-                r#"
-unwind
-decl @work() import
-func @test(i32) export {{
-block0(v0: i32):
-  brif v0, block1, block2
-block1:
-  call @work()
-  {term}
-block2:
-  brif v0, block3, block4
-block3:
-  return
-block4:
-  return
-block5:
-  v1 = landingpad
-  return
-}}
-"#
-            ));
-            assert_eq!(next(&f, b[1]), Some(b[3]));
-            assert_eq!(next(&f, b[2]), Some(b[4]));
-            if term.starts_with("invoke") {
-                assert!(f.blocks[b[5].index()].cold);
-                assert_eq!(f.emit_order.last(), Some(&b[5]));
-            }
-        }
-    }
-
-    #[test]
-    fn diamond_keeps_the_entry_and_a_join_arm_falling_through() {
-        let (f, b) = lay_out(
-            r#"
-decl @work(i32) import
-func @test(i32) export {
-block0(v0: i32):
-  brif v0, block1, block2
-block1:
-  call @work(v0)
-  jump block3
-block2:
-  call @work(v0)
-  jump block3
-block3:
-  jump block4
-block4:
-  return
-}
-"#,
-        );
-        assert!(b[1..=2].contains(&next(&f, b[0]).unwrap()));
-        assert!((next(&f, b[1]) == Some(b[3])) ^ (next(&f, b[2]) == Some(b[3])));
-        assert_eq!(next(&f, b[3]), Some(b[4]));
-    }
-
-    #[test]
-    fn move_predecessor_in_front_of_an_earlier_target() {
-        let (f, b) = lay_out(
-            r#"
-func @test(i32) export {
-block0(v0: i32):
-  brif v0, block3, block1
-block1:
-  brif v0, block2, block3
-block2:
-  return
-block3:
-  jump block1
-}
-"#,
-        );
-        assert_eq!(f.layout, b);
-        assert_eq!(f.emit_order, [b[0], b[3], b[1], b[2]]);
-    }
-
-    // Start from a specified emission order and isolate the repair at one
-    // source. Equal edge weights make the change in static branches explicit.
     fn repair_one(f: &Function, order: &mut [Block], source: Block, rotated_header: Option<Block>) {
         let cfg = Cfg::compute(f);
         let li = LoopInfo::compute(f, &cfg, &DomTree::compute(f, &cfg));
@@ -1542,64 +1138,190 @@ block3:
     }
 
     #[test]
-    fn move_the_source_later_to_repair_three_boundaries() {
-        let (f, b) = lay_out(
-            r#"
-func @test(i32) export {
-block0(x: i32):
-  brif x, block2, block3
-block1:
-  jump block4
-block2:
-  jump block3
-block3:
-  brif x, block4, block1
-block4:
-  return
-}
-"#,
-        );
-        // Pulling block4 up loses block3's fallthrough to it. Moving
-        // block1 down also lets block0 and block3 fall through instead.
-        let mut order = b.clone();
-        repair_one(&f, &mut order, b[1], None);
-        assert_eq!(order, [b[0], b[2], b[3], b[1], b[4]]);
+    fn aside_loop_leaves_the_main_path_contiguous() {
+        let src = |test: &str| {
+            format!(
+                "func @test(i64) -> i64 export {{\nblock0(v0: i64):\n  {test}\n\
+                 block1:\n  jump block2\nblock2:\n  brif v0, block2, block3\nblock3:\n  jump block7\n\
+                 block4: aside\n  jump block5\nblock5: aside\n  brif v0, block5, block6\n\
+                 block6: aside\n  jump block7\nblock7:\n  return v0\n}}\n"
+            )
+        };
+        let (f, b) = lay_out(&src("brif v0, block1, block4"));
+        assert_eq!(f.emit_order, [b[0], b[1], b[2], b[3], b[7], b[4], b[5], b[6]]);
+        let text = f.to_string();
+        assert_eq!(text.matches(" aside").count(), 3, "{text}");
+        // When `aside` is the sole path left, it stays in place.
+        let (f, b) = lay_out(&src("jump block4"));
+        assert_eq!(f.emit_order, [b[0], b[4], b[5], b[6], b[7]]);
     }
 
     #[test]
-    fn move_an_earlier_target_after_its_source() {
+    fn carrying_latch_weight_and_carries_predicate() {
+        // Nested decoder-loop CFG: outer `block1`, inner `block2` with carrying latch `block7`.
+        const LATCH_LOOP: &str = "func @test(i64) -> i64 export {\n\
+            block0(v0: i64):\n  jump block1(v0)\n\
+            block1(v1: i64):\n  brif v1, block2(v1), block12(v1)\n\
+            block2(v2: i64):\n  brif v2, block11(v2), block3\n\
+            block3:\n  brif v2, block4, block5\nblock4:\n  jump block6(v2)\n\
+            block5:\n  brif v2, block13, block6(v2)\nblock6(v6: i64):\n  brif v6, block8, block7\n\
+            block7:\n  brif v6, block2(v6), block9\nblock8:\n  brif v6, block11(v6), block7\n\
+            block9:\n  switch v6, block2(v6) [0: block10, 22: block14, 32: block15]\n\
+            block10:\n  brif v6, block11(v6), block2(v6)\nblock11(v11: i64):\n  jump block1(v11)\n\
+            block12(v12: i64):\n  return v12\nblock13:\n  jump block6(v2)\n\
+            block14:\n  brif v6, block11(v6), block2(v6)\nblock15:\n  brif v6, block11(v6), block2(v6)\n}\n";
+        let order = |lw: bool| {
+            let mut m = parse(LATCH_LOOP);
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let b = f.layout.clone();
+            place_blocks(f, Some(&m.decls), true, lw);
+            verify_function(f, Some(&m.decls)).unwrap();
+            let nx = |i: usize| f.emit_order.iter().position(|&x| x == b[i]).and_then(|p| f.emit_order.get(p + 1).copied());
+            (nx(7) == Some(b[2]), nx(1) == Some(b[2]), nx(4) == Some(b[6]), f.emit_order.clone())
+        };
+        let (latch, entry, short, emit) = order(true);
+        assert!(latch && !entry && short, "{emit:?}");
+        let (latch, entry, short, emit) = order(false);
+        assert!(!latch && entry && !short, "{emit:?}");
+
+        // Only conditional two-target branches passing args count as carrying.
+        let m = parse(
+            "func @test(i64) -> i64 export {\nblock0(v0: i64):\n  jump block1(v0)\n\
+             block1(v1: i64):\n  brif v1, block1(v1), block2\nblock2:\n  brif v0, block3, block1(v0)\n\
+             block3:\n  brif v0, block4(v0), block4(v1)\nblock4(v2: i64):\n  brif v2, block5, block1(v2)\n\
+             block5:\n  return v0\n}\n",
+        );
+        let f = m.bodies.iter().flatten().next().unwrap();
+        let b = &f.layout;
+        let term = |k: usize| f.terminator(b[k]).map(|t| *f.inst(t));
+        for (src_b, dst_b, expect) in [
+            (0, 1, false),
+            (1, 1, true),
+            (1, 2, false),
+            (2, 3, false),
+            (2, 1, true),
+            (3, 4, false),
+            (4, 1, true),
+            (4, 5, false),
+            (5, 1, false),
+        ] {
+            assert_eq!(carries(f, term(src_b), b[dst_b]), expect, "{src_b}->{dst_b}");
+        }
+    }
+
+    #[test]
+    fn switch_branch_and_call_fallthroughs() {
+        // Two-way branches with shared targets + unreachable block trimmed.
         let (f, b) = lay_out(
-            r#"
-func @test(i32) export {
-block0(x: i32):
-  brif x, block1, block2
-block1:
-  jump block6
-block2:
-  switch x, block3 [0: block6, 1: block3, 2: block6, 3: block3]
-block3:
-  jump block4
-block4:
-  jump block5
-block5:
-  jump block1
-block6:
-  return
-}
-"#,
+            "func @test(i32) export {\nblock0(v0: i32):\n  brif v0, block1, block2\n\
+             block1:\n  brif v0, block3, block4\nblock2:\n  brif v0, block3, block4\n\
+             block3:\n  return\nblock4:\n  return\nblock5:\n  return\n}\n",
+        );
+        assert_eq!(f.layout, b[..5]);
+        assert_eq!((next(&f, b[1]), next(&f, b[2])), (Some(b[3]), Some(b[4])));
+
+        // Short switches fall through from their final compare regardless of label order.
+        for (default, cases) in [
+            ("block4", "1: block3"),
+            ("block4", "2: block3, 0: block5"),
+            ("block3", "2: block4, 0: block5"),
+        ] {
+            let (f, b) = lay_out(&format!(
+                "func @test(i32) export {{\nblock0(v0: i32):\n  brif v0, block1, block2\n\
+                 block1:\n  jump block3\nblock2:\n  switch v0, {default} [{cases}]\n\
+                 block3:\n  return\nblock4:\n  return\nblock5:\n  trap 1\n}}\n"
+            ));
+            assert_eq!((next(&f, b[1]), next(&f, b[2])), (Some(b[3]), Some(b[4])), "{cases}: {:?}", f.emit_order);
+        }
+
+        // `switch_fallthrough` models compare trees, ranges, bit tests, dedup, and jump tables.
+        for (cases, expected) in [
+            ("0: block1, 9: block2", Some((2, 5))),
+            ("0: block1, 1: block1, 2: block1, 3: block1, 4: block2, 5: block2", Some((2, 5))),
+            ("0: block1, 100: block2, 200: block3, 300: block4", Some((4, 5))),
+            ("0: block1, 1: block2, 2: block3, 3: block5, 2: block4", Some((3, 5))),
+            ("1: block1, 3: block1, 7: block1, 9: block1", Some((1, 5))),
+            ("1: block1, 2: block2, 3: block1, 4: block2", Some((1, 2))),
+            ("0: block1, 1: block2, 2: block3, 3: block4", None),
+            ("1: block1, 2: block2, 3: block1, 5: block2", None),
+        ] {
+            let m = parse(&format!(
+                "func @test(i32) export {{\nblock0(x: i32):\n  switch x, block5 [{cases}]\n\
+                 block1:\n  return\nblock2:\n  return\nblock3:\n  return\nblock4:\n  return\nblock5:\n  return\n}}\n"
+            ));
+            let f = m.bodies.iter().flatten().next().unwrap();
+            let expected = expected.map_or((Block::INVALID, Block::INVALID), |(a, b)| (f.layout[a], f.layout[b]));
+            assert_eq!(switch_fallthrough(f, &f.switches[0]), expected, "{cases}");
+        }
+
+        // Jump-table edge cannot steal chain position from block2 -> block5.
+        let (f, b) = lay_out(
+            "func @test(i32) export {\nblock0(x: i32):\n  jump block1\n\
+             block1:\n  switch x, block6 [0: block2, 1: block3, 2: block4, 3: block5]\n\
+             block2:\n  jump block5\nblock3:\n  jump block1\nblock4:\n  jump block1\n\
+             block5:\n  jump block1\nblock6:\n  return\n}\n",
+        );
+        assert_eq!(next(&f, b[2]), Some(b[5]), "{:?}", f.emit_order);
+
+        // Call + jump and invoke fall through to continuations; unwind landing pad sinks cold.
+        for term in ["jump block3", "invoke block3, unwind block5"] {
+            let (f, b) = lay_out(&format!(
+                "unwind\ndecl @work() import\nfunc @test(i32) export {{\n\
+                 block0(v0: i32):\n  brif v0, block1, block2\nblock1:\n  call @work()\n  {term}\n\
+                 block2:\n  brif v0, block3, block4\nblock3:\n  return\nblock4:\n  return\n\
+                 block5:\n  v1 = landingpad\n  return\n}}\n"
+            ));
+            assert_eq!((next(&f, b[1]), next(&f, b[2])), (Some(b[3]), Some(b[4])));
+            if term.starts_with("invoke") {
+                assert!(f.blocks[b[5].index()].cold && f.emit_order.last() == Some(&b[5]));
+            }
+        }
+
+        // Diamond preserves entry and join-arm fallthroughs.
+        let (f, b) = lay_out(
+            "decl @work(i32) import\nfunc @test(i32) export {\nblock0(v0: i32):\n  brif v0, block1, block2\n\
+             block1:\n  call @work(v0)\n  jump block3\nblock2:\n  call @work(v0)\n  jump block3\n\
+             block3:\n  jump block4\nblock4:\n  return\n}\n",
+        );
+        assert!(b[1..=2].contains(&next(&f, b[0]).unwrap()));
+        assert!((next(&f, b[1]) == Some(b[3])) ^ (next(&f, b[2]) == Some(b[3])));
+        assert_eq!(next(&f, b[3]), Some(b[4]));
+
+        // Predecessor moves in front of an earlier target.
+        let (f, b) = lay_out(
+            "func @test(i32) export {\nblock0(v0: i32):\n  brif v0, block3, block1\n\
+             block1:\n  brif v0, block2, block3\nblock2:\n  return\nblock3:\n  jump block1\n}\n",
+        );
+        assert_eq!(f.layout, b);
+        assert_eq!(f.emit_order, [b[0], b[3], b[1], b[2]]);
+    }
+
+    #[test]
+    fn repair_fallthrough_rotations() {
+        // Move source later to repair three boundaries.
+        let (f, b) = lay_out(
+            "func @test(i32) export {\nblock0(x: i32):\n  brif x, block2, block3\n\
+             block1:\n  jump block4\nblock2:\n  jump block3\nblock3:\n  brif x, block4, block1\nblock4:\n  return\n}\n",
+        );
+        let mut order = b.clone();
+        repair_one(&f, &mut order, b[1], None);
+        assert_eq!(order, [b[0], b[2], b[3], b[1], b[4]]);
+
+        // Move an earlier target after its source.
+        let (f, b) = lay_out(
+            "func @test(i32) export {\nblock0(x: i32):\n  brif x, block1, block2\nblock1:\n  jump block6\n\
+             block2:\n  switch x, block3 [0: block6, 1: block3, 2: block6, 3: block3]\n\
+             block3:\n  jump block4\nblock4:\n  jump block5\nblock5:\n  jump block1\nblock6:\n  return\n}\n",
         );
         let mut order = b.clone();
         repair_one(&f, &mut order, b[5], None);
         assert_eq!(order, [b[0], b[2], b[3], b[4], b[5], b[1], b[6]]);
-    }
 
-    #[test]
-    fn repair_across_a_whole_rotated_loop_and_after_its_test() {
+        // Repair across a whole rotated loop and pull exit after its test without breaking latch+test.
         let mut src = String::from(
             "func @test(i32) export {\nblock0(x: i32):\n  brif x, block1, block2\n\
              block1:\n  jump block6\nblock2:\n  jump block3\n\
-             block3:\n  brif x, block4, block5\nblock4:\n  jump block3\n\
-             block5:\n  switch x, block6 [",
+             block3:\n  brif x, block4, block5\nblock4:\n  jump block3\nblock5:\n  switch x, block6 [",
         );
         for k in 7..32 {
             if k > 7 {
@@ -1614,16 +1336,12 @@ block6:
         src.push_str("}\n");
         let (f, b) = lay_out(&src);
 
-        // The outer jump can fall through over a whole nested loop and
-        // more than sixteen intervening blocks.
         let mut order = [b[0], b[1], b[2], b[4], b[3], b[5]].to_vec();
         order.extend_from_slice(&b[7..]);
         order.push(b[6]);
         repair_one(&f, &mut order, b[1], Some(b[3]));
         assert_eq!(&order[..7], &[b[0], b[1], b[6], b[2], b[4], b[3], b[5]]);
 
-        // Pull the exit up after the test while keeping the latch just
-        // before it. No part of the body moves to the far side of the test.
         let mut order = [b[0], b[1], b[6], b[2], b[4], b[3]].to_vec();
         order.extend_from_slice(&b[7..]);
         order.push(b[5]);
@@ -1632,85 +1350,48 @@ block6:
     }
 
     #[test]
-    fn nested_loops_stay_contiguous_and_cold_exits_sink() {
+    fn nested_loops_cold_sinking_and_large_cfg() {
         let (f, b) = lay_out(
-            r#"
-unwind
-decl @work() import
-decl @panic() import cold noreturn
-func @test(i32) export {
-block0(v0: i32):
-  jump block1
-block1:
-  brif v0, block2, block7
-block2:
-  jump block3
-block3:
-  brif v0, block4, block6
-block4:
-  brif v0, block8, block5
-block5:
-  jump block3
-block6:
-  jump block1
-block7:
-  call @work()
-  invoke block9, unwind block12
-block8:
-  return
-block9:
-  brif v0, block10, block11
-block10:
-  return
-block11:
-  brif v0, block13, block14
-block12:
-  v1 = landingpad
-  return
-block13:
-  call @panic()
-  return
-block14:
-  trap 1
-}
-"#,
+            "unwind\ndecl @work() import\ndecl @panic() import cold noreturn\nfunc @test(i32) export {\n\
+             block0(v0: i32):\n  jump block1\nblock1:\n  brif v0, block2, block7\nblock2:\n  jump block3\n\
+             block3:\n  brif v0, block4, block6\nblock4:\n  brif v0, block8, block5\nblock5:\n  jump block3\n\
+             block6:\n  jump block1\nblock7:\n  call @work()\n  invoke block9, unwind block12\nblock8:\n  return\n\
+             block9:\n  brif v0, block10, block11\nblock10:\n  return\nblock11:\n  brif v0, block13, block14\n\
+             block12:\n  v1 = landingpad\n  return\nblock13:\n  call @panic()\n  return\nblock14:\n  trap 1\n}\n",
         );
-        assert!(b[1..=6].iter().all(|b| f.emit_order[1..=6].contains(b)));
-        assert!(f.emit_order[1..=6].windows(3).any(|w| b[3..=5].iter().all(|b| w.contains(b))));
-        assert_eq!(next(&f, b[5]), Some(b[3]));
-        assert_eq!(next(&f, b[7]), Some(b[9]));
+        assert!(b[1..=6].iter().all(|x| f.emit_order[1..=6].contains(x)));
+        assert!(f.emit_order[1..=6].windows(3).any(|w| b[3..=5].iter().all(|x| w.contains(x))));
+        assert_eq!((next(&f, b[5]), next(&f, b[7])), (Some(b[3]), Some(b[9])));
         for order in [&f.layout, &f.emit_order] {
-            assert!(order[..11].iter().all(|b| !f.blocks[b.index()].cold));
-            assert!(order[11..].iter().all(|b| f.blocks[b.index()].cold));
+            assert!(order[..11].iter().all(|x| !f.blocks[x.index()].cold));
+            assert!(order[11..].iter().all(|x| f.blocks[x.index()].cold));
         }
         assert!(f.blocks[b[11].index()].cold, "all successors of block11 are cold");
-    }
 
-    #[test]
-    fn large_cfg_with_many_repair_candidates() {
+        // Large CFG (4096 chained diamonds) stays fast and orders every diamond identically.
         const DIAMONDS: usize = 4096;
-        let mut f = Function::default();
-        f.sig.params.push(AbiParam::new(Type::I32));
-        let blocks: Vec<_> = (0..=5 * DIAMONDS).map(|_| f.append_block()).collect();
-        let cond = f.append_block_param(blocks[0], Type::I32);
+        let mut lf = Function::default();
+        lf.sig.params.push(AbiParam::new(Type::I32));
+        let blocks: Vec<_> = (0..=5 * DIAMONDS).map(|_| lf.append_block()).collect();
+        let cond = lf.append_block_param(blocks[0], Type::I32);
         let dest = |block| BlockCall { block, args: ValueList::EMPTY };
-        let mut term = |b, t| {
-            let t = f.make_inst(t, &[]);
-            f.append_inst(b, t);
+        let mut term = |blk, t| {
+            let t = lf.make_inst(t, &[]);
+            lf.append_inst(blk, t);
         };
         for i in (0..5 * DIAMONDS).step_by(5) {
-            let [entry, a, b, c, d, join] = blocks[i..i + 6] else { unreachable!() };
-            term(entry, InstData::Brif { cond, then_dest: dest(a), else_dest: dest(b) });
+            let [entry, a, bx, c, d, join] = blocks[i..i + 6] else { unreachable!() };
+            term(entry, InstData::Brif { cond, then_dest: dest(a), else_dest: dest(bx) });
             term(a, InstData::Jump { dest: dest(c) });
-            term(b, InstData::Brif { cond, then_dest: dest(c), else_dest: dest(d) });
+            term(bx, InstData::Brif { cond, then_dest: dest(c), else_dest: dest(d) });
             term(c, InstData::Jump { dest: dest(join) });
             term(d, InstData::Jump { dest: dest(join) });
         }
         term(blocks[5 * DIAMONDS], InstData::Return { args: ValueList::EMPTY });
-        assert!(layout(&mut f, None));
-        check_order(&f, blocks[0], &blocks);
-        verify_function(&f, None).unwrap();
-        for (i, chunk) in f.emit_order.as_chunks::<5>().0.iter().enumerate() {
+        assert!(layout(&mut lf, None));
+        check_order(&lf, blocks[0], &blocks);
+        verify_function(&lf, None).unwrap();
+        for (i, chunk) in lf.emit_order.as_chunks::<5>().0.iter().enumerate() {
             let j = i * 5;
             assert_eq!(*chunk, [blocks[j], blocks[j + 1], blocks[j + 3], blocks[j + 2], blocks[j + 4]]);
         }
@@ -1718,37 +1399,20 @@ block14:
 
     #[test]
     fn ext_tsp_orders_hot_fallthrough_chain_and_pushes_zero_count_cold_tail() {
-        let mut module = parse_module(
-            r#"
-func @pgo_layout(i32, i32) -> i32 export {
-block0(c1: i32, c2: i32):
-  brif c1, block1, block2
-block1:
-  v1 = iconst.i32 10
-  v2 = iadd c2, v1
-  jump block5(v2)
-block2:
-  brif c2, block3, block4
-block3:
-  v3 = iconst.i32 20
-  jump block5(v3)
-block4:
-  v4 = iconst.i32 30
-  v5 = imul c2, v4
-  jump block5(v5)
-block5(r: i32):
-  return r
-}
-"#,
-        )
-        .unwrap();
+        let mut module = parse(
+            "func @pgo_layout(i32, i32) -> i32 export {\n\
+             block0(c1: i32, c2: i32):\n  brif c1, block1, block2\n\
+             block1:\n  v1 = iconst.i32 10\n  v2 = iadd c2, v1\n  jump block5(v2)\n\
+             block2:\n  brif c2, block3, block4\n\
+             block3:\n  v3 = iconst.i32 20\n  jump block5(v3)\n\
+             block4:\n  v4 = iconst.i32 30\n  v5 = imul c2, v4\n  jump block5(v5)\n\
+             block5(r: i32):\n  return r\n}\n",
+        );
         let f = module.bodies.iter_mut().flatten().next().unwrap();
         let b = f.layout.clone();
-        // Profile: block0 -> block2 -> block4 -> block5 is hot (1000x);
-        // block1 and block3 never executed (0x). Map by actual Block::index()!
         f.pgo_entry_count = Some(1000);
         let mut counts = vec![0u64; f.blocks.len()];
-        for &idx in &[0usize, 2, 4, 5] {
+        for idx in [0usize, 2, 4, 5] {
             counts[b[idx].index()] = 1000;
         }
         f.pgo_block_counts = counts;
@@ -1756,186 +1420,60 @@ block5(r: i32):
         assert!(layout(f, Some(&module.decls)));
         verify_function(f, Some(&module.decls)).unwrap();
         check_order(f, b[0], &b);
-
-        // Hot chain must be contiguous at the start: block0 -> block2 -> block4 -> block5.
         assert_eq!(&f.emit_order[..4], &[b[0], b[2], b[4], b[5]]);
-        // Zero-count blocks must be strictly at the tail and marked cold.
         let tail = &f.emit_order[4..];
-        assert!(tail.contains(&b[1]) && tail.contains(&b[3]), "expected cold tail: {:?}", f.emit_order);
-        assert!(f.blocks[b[1].index()].cold);
-        assert!(f.blocks[b[3].index()].cold);
-        assert!(!f.blocks[b[2].index()].cold);
-        assert!(!f.blocks[b[4].index()].cold);
-        // Second run must be idempotent.
+        assert!(tail.contains(&b[1]) && tail.contains(&b[3]), "{:?}", f.emit_order);
+        assert!(f.blocks[b[1].index()].cold && f.blocks[b[3].index()].cold);
+        assert!(!f.blocks[b[2].index()].cold && !f.blocks[b[4].index()].cold);
         assert!(!layout(f, Some(&module.decls)), "ext-tsp layout must be idempotent");
     }
 
     #[test]
-    fn rotates_small_header_behind_brif_latch() {
+    fn loop_rotation_and_fast_latch_heuristics() {
+        // Pure 2-block header rotates behind its `brif` latch.
         let (f, b) = lay_out(
-            r#"
-func @brif_latch(i64, i64) -> i64 export {
-block0(n: i64, k: i64):
-  z = iconst.i64 0
-  jump block1(z)
-block1(i: i64):
-  c = icmp ult i, n
-  brif c, block2, block4(n)
-block2:
-  hit = icmp eq i, k
-  one = iconst.i64 1
-  i1 = iadd i, one
-  brif hit, block3, block1(i1)
-block3:
-  return i
-block4(r: i64):
-  return r
-}
-"#,
+            "func @brif_latch(i64) -> i64 export {\nblock0(n: i64):\n  jump block1(n)\n\
+             block1(i: i64):\n  brif i, block2, block4(n)\nblock2:\n  brif i, block3, block1(i)\n\
+             block3:\n  return i\nblock4(r: i64):\n  return r\n}\n",
         );
-        // Header block1 is rotated after its `brif` latch block2 so the hot
-        // continuation falls straight into the loop test.
-        assert_eq!(next(&f, b[2]), Some(b[1]), "emit_order: {:?}", f.emit_order);
-    }
+        assert_eq!(next(&f, b[2]), Some(b[1]), "{:?}", f.emit_order);
 
-    #[test]
-    fn prefers_call_free_latch_fallthrough_over_call_side_branch() {
+        // Memory-loading header must NOT rotate behind a `brif` latch.
         let (f, b) = lay_out(
-            r#"
-decl @on_hit(i64) import
-func @scan(i64, i64) -> i64 export {
-block0(n: i64, k: i64):
-  z = iconst.i64 0
-  c0 = icmp ult z, n
-  brif c0, block1(z), block4
-block1(i: i64):
-  one = iconst.i64 1
-  i1 = iadd i, one
-  hit = icmp eq i, k
-  brif hit, block2, block3
-block2:
-  call @on_hit(i)
-  more2 = icmp ult i1, n
-  brif more2, block1(i1), block4
-block3:
-  more3 = icmp ult i1, n
-  brif more3, block1(i1), block4
-block4:
-  return n
-}
-"#,
+            "func @parse_digits(i64, i64) -> i64 export {\n\
+             block0(ptr: i64, len: i64):\n  brif len, block1(ptr, len), block4(len)\n\
+             block1(p: i64, rem: i64):\n  ch = load.i8 notrap p\n  brif ch, block2, block3\n\
+             block2:\n  brif rem, block1(p, rem), block4(rem)\nblock3:\n  return rem\nblock4(r: i64):\n  return r\n}\n",
         );
-        // Fast call-free latch block3 is placed right after block1 so the
-        // non-matching path falls through with a single taken branch per turn.
-        assert_eq!(next(&f, b[1]), Some(b[3]), "emit_order: {:?}", f.emit_order);
-    }
+        assert_eq!(next(&f, b[1]), Some(b[2]), "{:?}", f.emit_order);
 
-    #[test]
-    fn jump_latch_still_rotates_header_with_internal_brif() {
+        // Unconditional jump latch still rotates a small header with internal `brif`.
         let (f, b) = lay_out(
-            r#"
-func @internal_brif_jump_latch(i64, i64) -> i64 export {
-block0(n: i64, k: i64):
-  z = iconst.i64 0
-  jump block1(z)
-block1(i: i64):
-  c = icmp eq i, k
-  brif c, block2, block3
-block2:
-  one = iconst.i64 1
-  i1 = iadd i, one
-  more = icmp ult i1, n
-  brif more, block4(i1), block5(i1)
-block3:
-  two = iconst.i64 2
-  i2 = iadd i, two
-  jump block4(i2)
-block4(next_i: i64):
-  jump block1(next_i)
-block5(r: i64):
-  return r
-}
-"#,
+            "func @internal_brif_jump_latch(i64) -> i64 export {\nblock0(n: i64):\n  jump block1(n)\n\
+             block1(i: i64):\n  brif i, block2, block3\nblock2:\n  brif i, block4(i), block5(i)\n\
+             block3:\n  jump block4(i)\nblock4(next_i: i64):\n  jump block1(next_i)\nblock5(r: i64):\n  return r\n}\n",
         );
-        // Existing jump-latch rotation still places the small header after its
-        // unconditional jump latch even when the header `brif` branches
-        // internally within the loop.
-        assert_eq!(next(&f, b[4]), Some(b[1]), "emit_order: {:?}", f.emit_order);
-    }
+        assert_eq!(next(&f, b[4]), Some(b[1]), "{:?}", f.emit_order);
 
-    #[test]
-    fn brif_latch_does_not_rotate_memory_loading_header() {
+        // Call-free latch is preferred as fallthrough over a side arm containing a call.
         let (f, b) = lay_out(
-            r#"
-func @parse_digits(i64, i64) -> i64 export {
-block0(ptr: i64, len: i64):
-  z = iconst.i64 0
-  has = icmp ne len, z
-  brif has, block1(ptr, len, z), block4(z)
-block1(p: i64, rem: i64, acc: i64):
-  ch = load.i8 notrap p
-  c0 = iconst.i8 48
-  d = isub ch, c0
-  ten8 = iconst.i8 10
-  ok = icmp ult d, ten8
-  brif ok, block2, block3
-block2:
-  one = iconst.i64 1
-  ten = iconst.i64 10
-  p1 = iadd p, one
-  rem1 = isub rem, one
-  d64 = uext.i64 d
-  m = imul acc, ten
-  acc1 = iadd m, d64
-  z2 = iconst.i64 0
-  more = icmp ne rem1, z2
-  brif more, block1(p1, rem1, acc1), block4(acc1)
-block3:
-  err = iconst.i64 -1
-  return err
-block4(r: i64):
-  return r
-}
-"#,
+            "decl @on_hit(i64) import\nfunc @scan(i64) -> i64 export {\n\
+             block0(n: i64):\n  brif n, block1(n), block4\nblock1(i: i64):\n  brif i, block2, block3\n\
+             block2:\n  call @on_hit(i)\n  brif i, block1(i), block4\n\
+             block3:\n  brif i, block1(i), block4\nblock4:\n  return n\n}\n",
         );
-        // Header block1 loads the next byte and block2 is already the bottom-tested
-        // counter latch; keep block1 ahead of block2 so entry falls through cleanly.
-        assert_eq!(next(&f, b[1]), Some(b[2]), "emit_order: {:?}", f.emit_order);
-    }
+        assert_eq!(next(&f, b[1]), Some(b[3]), "{:?}", f.emit_order);
 
-    #[test]
-    fn prefer_fast_latch_ignores_backedge_to_call_loop_header() {
+        // `prefer_fast_latch` ignores a backedge to a call-bearing loop header.
         let (f, b) = lay_out(
-            r#"
-decl @scan_chunk(i64) -> i64 import
-func @search_loop(i64, i64) -> i64 export {
-block0(p: i64, n: i64):
-  jump block1(p)
-block1(cur: i64):
-  pos = call @scan_chunk(cur)
-  ok = icmp ult pos, n
-  brif ok, block2(pos), block5
-block2(x: i64):
-  one = iconst.i64 1
-  x1 = iadd x, one
-  z = iconst.i64 0
-  nz = icmp ne x1, z
-  brif nz, block3(x1), block1(x1)
-block3(y: i64):
-  done = icmp eq y, n
-  brif done, block4(y), block1(y)
-block4(r: i64):
-  return r
-block5:
-  z2 = iconst.i64 0
-  return z2
-}
-"#,
+            "decl @scan_chunk(i64) -> i64 import\nfunc @search_loop(i64) -> i64 export {\n\
+             block0(p: i64):\n  jump block1(p)\n\
+             block1(cur: i64):\n  pos = call @scan_chunk(cur)\n  brif pos, block2(pos), block5\n\
+             block2(x: i64):\n  brif x, block3(x), block1(x)\n\
+             block3(y: i64):\n  brif y, block4(y), block1(y)\n\
+             block4(r: i64):\n  return r\nblock5:\n  return p\n}\n",
         );
-        // block2's back-edge to header block1 is not a call-side branch; block1
-        // must stay before block2 rather than rotating block2 ahead of the header.
-        let pos1 = f.emit_order.iter().position(|&x| x == b[1]).unwrap();
-        let pos2 = f.emit_order.iter().position(|&x| x == b[2]).unwrap();
-        assert!(pos1 < pos2, "header block1 should precede block2: {:?}", f.emit_order);
+        let pos = |blk: Block| f.emit_order.iter().position(|&x| x == blk).unwrap();
+        assert!(pos(b[1]) < pos(b[2]), "header block1 should precede block2: {:?}", f.emit_order);
     }
 }

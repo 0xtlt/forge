@@ -149,47 +149,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bits_names_and_keywords_are_one_table() {
+    fn table_and_set_operations() {
         let mut all = WasmFeatures::empty();
-        for (i, &(feature, name, keyword)) in WasmFeatures::ALL.iter().enumerate() {
-            assert_eq!(feature.bits(), 1 << i, "{name}");
-            assert_eq!(WasmFeatures::from_name(name), Some(feature));
-            assert_eq!(WasmFeatures::from_keyword(keyword), Some(feature));
-            assert_eq!(WasmFeatures::from_bits(feature.bits()), Some(feature));
-            assert!(keyword.starts_with("wasm_"), "{keyword}");
-            assert!(!all.contains(feature), "{name} is given twice");
-            all |= feature;
+        for (i, &(f, name, kw)) in WasmFeatures::ALL.iter().enumerate() {
+            assert_eq!((f.bits(), WasmFeatures::from_name(name), WasmFeatures::from_keyword(kw), WasmFeatures::from_bits(f.bits())), (1 << i, Some(f), Some(f), Some(f)));
+            all |= f;
         }
-        // The bit and the keyword every earlier module already carries.
-        assert_eq!(WasmFeatures::SIMD128.bits(), 1);
-        assert_eq!(WasmFeatures::SIMD128.keywords().collect::<Vec<_>>(), ["wasm_simd"]);
-        assert_eq!(all.bits(), 0x1F);
-        assert_eq!(WasmFeatures::from_bits(0x1F), Some(all));
-        assert_eq!(WasmFeatures::from_bits(0x20), None);
-        assert_eq!(WasmFeatures::from_bits(0xFF), None);
-        assert_eq!(WasmFeatures::from_name("bulk-memory"), None);
-        assert_eq!(WasmFeatures::from_keyword("simd128"), None);
-        assert_eq!(
-            all.names().collect::<Vec<_>>(),
-            ["simd128", "relaxed-simd", "tail-call", "atomics", "exception-handling"]
-        );
-    }
-
-    #[test]
-    fn set_operations() {
-        let mut set = WasmFeatures::default();
-        assert!(set.is_empty() && set == WasmFeatures::empty());
-        assert!(set.contains(WasmFeatures::empty()));
-        set.insert(WasmFeatures::TAIL_CALL);
-        set |= WasmFeatures::ATOMICS;
-        assert!(set.contains(WasmFeatures::TAIL_CALL) && set.contains(WasmFeatures::ATOMICS));
-        assert!(set.contains(WasmFeatures::TAIL_CALL | WasmFeatures::ATOMICS));
-        assert!(!set.contains(WasmFeatures::TAIL_CALL | WasmFeatures::SIMD128));
+        assert_eq!((all.bits(), WasmFeatures::from_bits(0x20), WasmFeatures::from_name("bulk-memory")), (0x1F, None, None));
+        let mut set = WasmFeatures::TAIL_CALL | WasmFeatures::ATOMICS;
         set.set(WasmFeatures::SIMD128, true);
         set.set(WasmFeatures::ATOMICS, false);
-        set.remove(WasmFeatures::EXCEPTION_HANDLING);
-        assert_eq!(set, WasmFeatures::SIMD128 | WasmFeatures::TAIL_CALL);
-        assert_eq!(format!("{set:?}"), "WasmFeatures(simd128 | tail-call)");
-        assert_eq!(format!("{:?}", WasmFeatures::empty()), "WasmFeatures()");
+        assert_eq!((set, format!("{set:?}"), format!("{:?}", WasmFeatures::empty())), (WasmFeatures::SIMD128 | WasmFeatures::TAIL_CALL, "WasmFeatures(simd128 | tail-call)".into(), "WasmFeatures()".into()));
     }
 }

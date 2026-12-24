@@ -68,7 +68,7 @@ enum Op {
 
 /// The chains of the body being lowered, if it has any (x86-64 only).
 pub(crate) fn find_chains(fx: &mut FunctionCx<'_, '_, '_>) -> Option<Box<Chains>> {
-    if !is_x86_64(fx) || !vector_simd_enabled() {
+    if !is_x86_64(fx) {
         return None;
     }
     let mir = fx.mir;

@@ -230,7 +230,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [Architecture](docs/architecture.md) | Crate map, the compilation pipeline, whole-program LTO, environment variables |
 | [Benchmarks](docs/benchmarks.md) | Method and results: Cargo vs MBX vs Forge, LLVM 23.1.5, `rustc` built by Forge, the `v0.2.0` release candidate on Apple M4 Pro, Zen 4 and GitHub Actions |
 | [Official rustc tests](docs/rustc-tests.md) | Upstream `core`, `alloc`, `std`, and `rust-lang/rust` `tests/ui` pass rates on Linux x86-64 and macOS arm64, and the runner |
-| [Engineering notes](docs/engineering-notes.md) | The detailed design and measurement log (unwinding, debug info, Linux, Windows, store internals) |
+| [Engineering notes](docs/engineering-notes.md) | Internal design notes (store, Windows targets, unwinding, x86-64 inline assembly) |
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 | [x86-64 CPU features](docs/x86-64-cpu-features.md) | Which CPU features run-time detection reports under Forge, which stay masked and why, and `FORGE_X86_EXPOSE` |
 

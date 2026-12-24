@@ -1,30 +1,17 @@
 //! Interprocedural function attributes, inferred bottom-up.
 //!
-//! A [`Summary`] says what a call of a function can do to the memory its
-//! caller knows about, *if the call returns*:
-//! * `no_write`: nothing the caller can observe is written (the function
-//!   stores only into its own stack slots), nothing is freed, and no atomic
-//!   operation or fence runs (those synchronize with other threads, which
-//!   may have written). Memory facts of the caller survive the call. The
-//!   call is NOT pure: it may read memory, trap, abort or never return, so
-//!   it is never removed, duplicated or moved.
-//! * `nocapture` (bit per parameter): the pointer passed there is only used
-//!   during the call. It is not stored, returned, turned into anything but
-//!   an address (compares aside), or handed to a callee that might keep it.
-//!   A stack slot whose address only goes to such parameters is accessed by
-//!   the function's own loads/stores and by those calls, nothing else.
-//! * `readonly` (bit per parameter, implies `nocapture`): additionally
-//!   nothing is written through the pointer.
+//! A [`Summary`] describes what a call can do to caller-visible memory if it returns:
+//! * `no_write`: writes only to its own stack slots; no frees, atomics, or fences.
+//!   Not pure (may read, trap, or diverge).
+//! * `nocapture`: pointer parameter is not stored, returned, leaked via address bits,
+//!   or passed to a capturing callee.
+//! * `readonly` (implies `nocapture`): nothing is written through the pointer.
+//! * `null_tested` (subset of `nocapture`): may compare the pointer against null,
+//!   requiring a `null_safe` argument at call sites to stay non-capturing.
 //!
-//! The summary of a function is computed from its body once the early
-//! pipeline has run on it (so after its callees were inlined), in the
-//! bottom-up order of [`crate::inline`]. A callee without a summary
-//! (imported, indirect, or a cycle member that is not final yet) is assumed
-//! to do anything; self-recursion is solved optimistically (greatest
-//! fixpoint). A `noreturn` call is ignored only when it cannot unwind:
-//! nothing runs after it. A call that may unwind hands control to the
-//! cleanup code of the caller (a panic formats its message, runs hooks and
-//! drops values), so its writes and captures count like any other call.
+//! Computed bottom-up in [`crate::inline`] or as a whole-module greatest fixpoint
+//! ([`solve_module`]). Weak definitions are opaque; `noreturn` calls are ignored
+//! only when they cannot unwind.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -39,16 +26,12 @@ pub const MAX_ARGS: usize = forge_ir::NOCAPTURE_MAX_ARGS;
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Summary {
     pub no_write: bool,
-    /// The (single, pointer) result is memory allocated by this call: an
-    /// object that did not exist before it.
+    /// Single pointer result is freshly allocated by this call.
     pub ret_fresh: bool,
     pub nocapture: u32,
     pub readonly: u32,
-    /// Subset of `nocapture` parameters whose value may be compared against
-    /// null (or tested via `brif`/`select`, or forwarded to a callee's
-    /// `null_tested` parameter). Passing a shifted pointer `p + k` (not
-    /// `null_safe`) to a `null_tested` parameter tests `p == -k` and captures
-    /// `p`.
+    /// Subset of `nocapture` params that may be tested against null; callers must
+    /// pass a `null_safe` value (not a shifted `p + k`) to avoid capturing `p`.
     pub null_tested: u32,
 }
 
@@ -102,13 +85,9 @@ pub struct Summaries {
     nounwind: Vec<std::sync::atomic::AtomicBool>,
 }
 
-/// `f` cannot unwind into its caller: every call that is not an invoking
-/// call (those unwind into a landing pad of `f`, whose own calls count) is
-/// a direct call of a function that does not unwind (`known`, or `f`
-/// itself). The landing pad of an invoking call that does not unwind is
-/// never entered, and what only such pads lead to (their
-/// `_Unwind_Resume`) is not looked at: drop glue that calls itself for a
-/// boxed field invokes itself, to free the box if the inner drop unwinds.
+/// True if `f` cannot unwind into its caller: every reachable non-invoking call
+/// targets a known-nounwind callee (or `me`), and unwind pads of nounwind invokes
+/// are skipped (handling self-recursive drop glue).
 pub fn body_nounwind(f: &Function, me: FuncId, decls: &ModuleDecls, known: &dyn Fn(FuncId) -> bool) -> bool {
     if decls.func(me).linkage == Linkage::Weak {
         return false;
@@ -154,10 +133,8 @@ fn has_unwind_edge(f: &Function, invoking: Option<Inst>, quiet: &impl Fn(FuncId)
     invoking.is_some_and(|c| !matches!(*f.inst(c), InstData::Call { callee, .. } if quiet(callee)))
 }
 
-/// Evaluate [`body_nounwind`] and collect every non-self, non-declared-nounwind
-/// callee encountered on blocks reachable under `known` (both non-invoking and
-/// invoking calls). Only changes to those callees can ever flip a `true` result
-/// to `false`.
+/// Like [`body_nounwind`], also recording non-self, non-declared-nounwind callees
+/// encountered on reachable blocks so worklist propagation only revisits affected callers.
 fn body_nounwind_deps(
     f: &Function,
     me: FuncId,
@@ -209,9 +186,18 @@ fn body_nounwind_deps(
     true
 }
 
-/// [`body_nounwind`] for a whole module, cycles included (greatest fixpoint).
-/// `proven` holds any already settled proofs for this set of bodies.
+/// Whole-module greatest-fixpoint [`body_nounwind`] solver (`proven` skips settled functions).
 pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, locals_only: bool, proven: &[bool]) -> Vec<bool> {
+    solve_nounwind_with_threads(bodies, decls, locals_only, proven, forge_ir::threads::limit())
+}
+
+fn solve_nounwind_with_threads(
+    bodies: &[Option<Function>],
+    decls: &ModuleDecls,
+    locals_only: bool,
+    proven: &[bool],
+    thread_limit: usize,
+) -> Vec<bool> {
     let n = decls.funcs.len();
     if !decls.unwind {
         return vec![false; n];
@@ -230,9 +216,7 @@ pub(crate) fn solve_nounwind(bodies: &[Option<Function>], decls: &ModuleDecls, l
     if nc == 0 {
         return nu;
     }
-    // Round 1 in parallel: check every candidate against the initial optimistic
-    // `nu` and record the callees that each surviving candidate depends on.
-    let threads = forge_ir::threads::limit().min(nc / 64 + 1);
+    let threads = thread_limit.min(nc / 64 + 1);
     let mut per_cand_deps: Vec<Option<Vec<u32>>> = vec![None; nc];
     if threads <= 1 {
         for (pos, &fi) in check_ids.iter().enumerate() {
@@ -334,11 +318,7 @@ pub(crate) fn mark_local_nounwind(m: &mut Module) {
     }
 }
 
-/// Persists inferred per-parameter `nocapture` masks on [`FuncDecl::nocapture`]
-/// so codegen can prove local stack addresses do not escape across earlier
-/// calls before a tail call. Excludes `null_tested` parameters because
-/// `tail_call` trusts `FuncDecl::nocapture` for arbitrary stack-derived
-/// arguments (including shifted `p + k` probes).
+/// Persists inferred `nocapture` (excluding `null_tested`) on [`FuncDecl::nocapture`] for tail-call codegen.
 pub(crate) fn mark_nocapture(m: &mut Module) {
     let Some(sums) = solve_module(&m.bodies, &m.decls) else { return };
     for (i, d) in m.decls.funcs.iter_mut().enumerate() {
@@ -353,9 +333,7 @@ pub(crate) fn mark_nocapture(m: &mut Module) {
     }
 }
 
-/// The parameters the ABI says are not captured: the return slot and
-/// values passed by reference (`ArgPurpose`). This holds for any callee,
-/// known or not.
+/// ABI-guaranteed non-capturing params (`StructReturn` / `ByRef`).
 pub fn abi_nocapture(sig: &Signature) -> u32 {
     let mut m = 0;
     for (k, p) in sig.params.iter().enumerate().take(MAX_ARGS) {
@@ -429,10 +407,7 @@ pub fn ignores_noreturn_call(decls: &ModuleDecls, callee: FuncId) -> bool {
     decls.func(callee).noreturn && !decls.may_unwind(callee)
 }
 
-/// Imported functions with known behaviour (exact symbols, see
-/// `heapfwd::callee_is`): the libc readers, and the Rust allocation entry
-/// points, which hand out fresh memory and write nothing a caller can name.
-/// (`__rust_dealloc`/`__rust_realloc` free memory: not `no_write`.)
+/// Known summaries for standard imports (libc readers, Rust allocators, pure/RO backend intrinsics).
 fn well_known(d: &FuncDecl) -> Option<Summary> {
     if d.linkage != Linkage::Import {
         return None;
@@ -479,11 +454,7 @@ fn well_known(d: &FuncDecl) -> Option<Summary> {
     None
 }
 
-/// What a pass may read of the table. During the bottom-up phase only
-/// summaries that are guaranteed final are visible, so that the result does
-/// not depend on thread timing: not the function's own, and not those of
-/// functions the scheduler does not order (recursion heads: calls to them
-/// from their cycle are not dependencies, and inlining spreads such calls).
+/// Visibility-gated view of [`Summaries`]; hides unordered/self entries during parallel bottom-up passes.
 #[derive(Copy, Clone)]
 pub struct AttrView<'a> {
     pub table: &'a Summaries,
@@ -546,11 +517,7 @@ pub fn summary_of(cx: &crate::PassCtx, callee: FuncId) -> Option<Summary> {
     cx.attrs.as_ref().and_then(|a| a.get(callee))
 }
 
-/// Whether instruction `d` may write memory the function's caller-visible
-/// facts are about, or synchronize with another thread: `writes_memory`
-/// minus calls of `no_write` functions and lifetime markers. Its callers
-/// carry known values over what does not clobber: past a marker the slot
-/// holds no defined value, so the one carried over refines it.
+/// True if `d` may write caller-visible memory or synchronize (`writes_memory` minus `no_write` calls and lifetimes).
 #[inline]
 pub fn inst_clobbers(cx: &crate::PassCtx, d: &InstData) -> bool {
     match *d {
@@ -617,19 +584,7 @@ struct FnAttrScratch {
 }
 
 thread_local! {
-    static FNATTR_SCRATCH: std::cell::RefCell<FnAttrScratch> = std::cell::RefCell::new(FnAttrScratch::default());
-}
-
-fn recycle_scratch(sc: FnAttrScratch) {
-    if sc.taint.capacity() <= 1 << 16
-        && sc.taint2.capacity() <= 1 << 16
-        && sc.affine.capacity() <= 1 << 16
-        && sc.null_safe.capacity() <= 1 << 16
-        && sc.seen.capacity() <= 1 << 16
-        && sc.work.capacity() <= 1 << 16
-    {
-        let _ = FNATTR_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
+    static FNATTR_SCRATCH: crate::util::ScratchPool<FnAttrScratch> = crate::util::ScratchPool::default();
 }
 
 /// Sentinel for an unvisited block parameter during `affine` / `null_safe`
@@ -647,21 +602,8 @@ fn meet_fnattr_mask(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Computes `sc.affine` and `sc.null_safe` from the conservative raw `sc.taint`:
-/// * `affine[v]` has bit `k` set iff `v` is cleanly `param_k + offset` where
-///   `offset` is independent of `param_k` (`nonnull`, `iadd`, `isub`, `select`,
-///   block params).
-/// * `null_safe[v]` has bit `k` set iff `v` is always `param_k` itself or `0`
-///   (`nonnull`, `iconst 0`, `select`, block params), so testing `v == 0` or
-///   `v != 0` reveals no address bits of a non-null `param_k`.
-///
-/// The walk that sets the starting values also finds whether a branch goes
-/// back to a block already walked, and lists the instructions a round can
-/// change a mask at, in walk order; the rounds go through that list only.
-/// Any other instruction leaves both masks as they are: no rule reads it,
-/// an `iadd`/`isub` that carries no taint only ever has operands whose
-/// `affine` is 0 (it writes the 0 it has), and a branch without arguments
-/// merges nothing. A round over the list is a round over the body.
+/// Computes `sc.affine` (`param_k + offset`) and `sc.null_safe` (`param_k` or `0`)
+/// over only the instructions that can update a mask (`sc.work`).
 fn compute_affine_and_null_safe(
     f: &Function,
     entry: Block,
@@ -940,12 +882,8 @@ fn inst_address_leak(f: &Function, d: &InstData, t: &dyn Fn(Value) -> u32, affin
     }
 }
 
-/// Refines `taint` when a function subtracts two pointers cleanly derived from
-/// the same pointer parameter (`p_end - p_start`, e.g. slice length passed to
-/// `memcpy`). Shifting `param_k` by `+delta` shifts both operands by `+delta`,
-/// so `p_end - p_start` is invariant under `param_k` as long as `param_k`'s
-/// numeric address is not leaked into comparisons, control flow, or non-affine
-/// memory addressing.
+/// Cancels taint on same-root pointer differences (`p_end - p_start`) when the
+/// base pointer's numeric address is never leaked.
 fn cancel_same_root_subs(
     f: &Function,
     entry: Block,
@@ -1118,11 +1056,19 @@ fn summarize_on_paths(
         let s = effects(f, me, decls, lookup, &|_| 0, &[], &[], assume, paths);
         return Some(Summary { no_write: s.no_write, ret_fresh: false, nocapture: 0, readonly: 0, null_tested: 0 });
     }
-    let mut sc = FNATTR_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = crate::util::ScratchPool::take(&FNATTR_SCRATCH, |sc| {
+        sc.taint.capacity() <= 1 << 16
+            && sc.taint2.capacity() <= 1 << 16
+            && sc.affine.capacity() <= 1 << 16
+            && sc.null_safe.capacity() <= 1 << 16
+            && sc.seen.capacity() <= 1 << 16
+            && sc.work.capacity() <= 1 << 16
+    });
     // Taint: which pointer params each value is computed from.
-    sc.taint.clear();
-    sc.taint.resize(f.values.len(), 0);
-    let taint = &mut sc.taint;
+    let sc_ref = &mut *sc;
+    sc_ref.taint.clear();
+    sc_ref.taint.resize(f.values.len(), 0);
+    let taint = &mut sc_ref.taint;
     for (k, &p) in params.iter().enumerate().take(MAX_ARGS) {
         if ptrs >> k & 1 != 0 {
             taint[p.index()] = 1 << k;
@@ -1131,9 +1077,9 @@ fn summarize_on_paths(
     let mut recursive = false;
     let mut has_tainted_sub = false;
     {
-        sc.seen.clear();
-        sc.seen.resize(f.blocks.len(), false);
-        let seen = &mut sc.seen;
+        sc_ref.seen.clear();
+        sc_ref.seen.resize(f.blocks.len(), false);
+        let seen = &mut sc_ref.seen;
         let mut rounds = 0;
         loop {
             let mut changed = false;
@@ -1217,7 +1163,6 @@ fn summarize_on_paths(
             }
             rounds += 1;
             if rounds > 32 {
-                recycle_scratch(sc);
                 return Some(Summary::default());
             }
         }
@@ -1248,7 +1193,6 @@ fn summarize_on_paths(
         }
         assume = s;
     }
-    recycle_scratch(sc);
     Some(res)
 }
 
@@ -1398,16 +1342,8 @@ fn effects(
     Summary { no_write: !writes, ret_fresh: false, nocapture, readonly: nocapture & !written, null_tested: null_tested & nocapture }
 }
 
-/// Summaries of a whole module at once, cycles included: every function
-/// starts with the best summary and loses what its body (given the current
-/// summaries of its callees) does not support, until nothing changes — the
-/// greatest fixpoint. It is sound because each property fails at one
-/// instruction of one body (a store, a kept pointer), which the summary of
-/// that body reports whatever is assumed of its callees, and the callers'
-/// summaries follow.
-///
-/// If parallel initialization leads to too many visits, restart with the
-/// serial callee-first order. Both orders converge to the same fixpoint.
+/// Greatest-fixpoint summary solver over an entire module (including cycles).
+/// Falls back to serial callee-first order if parallel waves exceed their visit budget.
 pub fn solve_module(bodies: &[Option<Function>], decls: &ModuleDecls) -> Option<Summaries> {
     solve_module_with_threads(bodies, decls, forge_ir::threads::limit())
 }
@@ -1440,10 +1376,7 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
     };
     let mut cur: Vec<Option<Summary>> =
         (0..n).map(|i| if analyzable(i) { Some(top) } else { well_known(&decls.funcs[i]).or(abi_only(i)) }).collect();
-    // Effects in a dead cleanup should not prevent proving readonly or
-    // nocapture. Infer nounwind from local bodies because a call to an
-    // interposable definition might behave differently at runtime.
-    let local_nounwind = if decls.unwind { solve_nounwind(bodies, decls, true, &[]) } else { Vec::new() };
+    let local_nounwind = if decls.unwind { solve_nounwind_with_threads(bodies, decls, true, &[], thread_limit) } else { Vec::new() };
     let quiet = |g: FuncId| decls.func(g).nounwind || local_nounwind[g.index()];
     let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -1635,7 +1568,10 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
             }
         }
     }
-    let nounwind = solve_nounwind(bodies, decls, false, &local_nounwind).into_iter().map(std::sync::atomic::AtomicBool::new).collect();
+    let nounwind = solve_nounwind_with_threads(bodies, decls, false, &local_nounwind, thread_limit)
+        .into_iter()
+        .map(std::sync::atomic::AtomicBool::new)
+        .collect();
     let out = Summaries {
         v: (0..n).map(|_| AtomicU64::new(0)).collect(),
         null_tested: (0..n).map(|_| AtomicU32::new(0)).collect(),
@@ -1653,1116 +1589,442 @@ fn solve_module_with_threads(bodies: &[Option<Function>], decls: &ModuleDecls, t
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{opt, parse};
+    use crate::OptLevel;
     use forge_interp::{Interpreter, Val, check_refines, run_outcome};
-    use forge_ir::{parse::parse_module, verify::verify_module};
+    use std::fmt::Write;
 
-    const RECURSION: &str = r#"
-unwind
-decl @opaque(i64) import
-data @word local rodata align 8 = "\2a\00\00\00\00\00\00\00"
-func @a(i64, i8) -> i64 local noinline {
-block0(v0: i64, v1: i8):
-  brif v1, block1, block4
-block1:
-  v2 = iconst.i8 0
-  v3 = call @relay(v0, v2)
-  invoke block2, catch block3
-block2:
-  return v3
-block3: cold
-  v4 = landingpad
-  call @opaque(v0)
-  return v4
-block4:
-  v5 = load.i64 v0
-  return v5
-}
-func @relay(i64, i8) -> i64 local noinline {
-block0(v0: i64, v1: i8):
-  v2 = call @b(v0, v1)
-  return v2
-}
-func @b(i64, i8) -> i64 local noinline {
-block0(v0: i64, v1: i8):
-  v2 = call @a(v0, v1)
-  return v2
-}
-func @f(i64, i8) -> i64 export {
-block0(v0: i64, v1: i8):
-  v2 = load.i64 v0
-  v3 = call @a(v0, v1)
-  v4 = load.i64 v0
-  v5 = iadd v2, v3
-  v6 = iadd v5, v4
-  return v6
-}
-"#;
+    const RECURSION: &str = "\
+unwind\ndecl @opaque(i64) import\ndata @word local rodata align 8 = \"\\2a\\00\\00\\00\\00\\00\\00\\00\"\n\
+func @a(i64, i8) -> i64 local noinline {\n\
+block0(v0: i64, v1: i8): brif v1, block1, block4\n\
+block1:\n  v2 = iconst.i8 0\n  v3 = call @relay(v0, v2)\n  invoke block2, catch block3\n\
+block2: return v3\n\
+block3: cold\n  v4 = landingpad\n  call @opaque(v0)\n  return v4\n\
+block4:\n  v5 = load.i64 v0\n  return v5\n}\n\
+func @relay(i64, i8) -> i64 local noinline {\nblock0(v0: i64, v1: i8):\n  v2 = call @b(v0, v1)\n  return v2\n}\n\
+func @b(i64, i8) -> i64 local noinline {\nblock0(v0: i64, v1: i8):\n  v2 = call @a(v0, v1)\n  return v2\n}\n\
+func @f(i64, i8) -> i64 export {\nblock0(v0: i64, v1: i8):\n  v2 = load.i64 v0\n  v3 = call @a(v0, v1)\n  v4 = load.i64 v0\n  v5 = iadd v2, v3\n  v6 = iadd v5, v4\n  return v6\n}\n";
 
     #[test]
-    fn dead_catch_in_recursive_readers_does_not_clobber_memory() {
-        let orig = parse_module(RECURSION).unwrap();
-        verify_module(&orig).unwrap();
+    fn dead_catch_and_interposable_unwind_effects() {
+        let orig = parse(RECURSION);
         let mut m = orig.clone();
         let id = m.decls.func_by_name("f").unwrap();
         let table = solve_module(&m.bodies, &m.decls).unwrap();
         for name in ["a", "relay", "b"] {
-            let func = m.decls.func_by_name(name).unwrap();
-            let s = table.get(func).unwrap();
-            assert!(table.nounwind(func) && s.no_write && s.arg_nocapture(0) && s.arg_readonly(0), "{name}: {s:?}");
+            let fid = m.decls.func_by_name(name).unwrap();
+            let s = table.get(fid).unwrap();
+            assert!(table.nounwind(fid) && s.no_write && s.arg_nocapture(0) && s.arg_readonly(0), "{name}: {s:?}");
         }
-        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: Some(AttrView { table: &table, hidden: None }) };
+        let cx = crate::PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: Some(AttrView { table: &table, hidden: None }) };
         let f = m.bodies[id.index()].as_mut().unwrap();
         assert!(crate::run_pass("cse", f, &cx));
         assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
-        let word = orig.decls.data_by_name("word").unwrap();
-        let addr = Interpreter::new(&orig).symbol_addr(Symbol::Data(word));
-        for recurse in [0, 1] {
+        let addr = Interpreter::new(&orig).symbol_addr(Symbol::Data(orig.decls.data_by_name("word").unwrap()));
+        for recurse in [0i8, 1] {
             let args = [Val::u64(addr), Val::i8(recurse)];
             let before = run_outcome(&orig, id, &args, 100);
             assert_eq!(before.result, Ok(vec![Val::u64(126)]));
             check_refines(&before, &run_outcome(&m, id, &args, 100)).unwrap();
         }
+
+        // Weak @b restores unwind effects in @a.
+        let mw = parse(&RECURSION.replace("func @b(i64, i8) -> i64 local", "func @b(i64, i8) -> i64 weak"));
+        let tw = solve_module(&mw.bodies, &mw.decls).unwrap();
+        let sa = tw.get(mw.decls.func_by_name("a").unwrap()).unwrap();
+        assert!(!sa.no_write && !sa.arg_nocapture(0) && !sa.arg_readonly(0));
+
+        // Invoke without a preceding call cannot reach its pad.
+        let mi = parse(
+            "unwind\ndecl @opaque(i64) import\nfunc @f(i64) -> i64 local {\n\
+             block0(v0: i64): invoke block1, catch block2\n\
+             block1:\n  v1 = load.i64 v0\n  return v1\n\
+             block2: cold\n  v2 = landingpad\n  call @opaque(v0)\n  return v2\n}\n",
+        );
+        let ti = solve_module(&mi.bodies, &mi.decls).unwrap();
+        let fid = mi.decls.func_by_name("f").unwrap();
+        let si = ti.get(fid).unwrap();
+        assert!(ti.nounwind(fid) && si.no_write && si.arg_readonly(0));
     }
 
     #[test]
-    fn unwind_effects_remain_if_a_local_wrapper_calls_an_interposable_function() {
-        let src = RECURSION.replace("func @b(i64, i8) -> i64 local", "func @b(i64, i8) -> i64 weak");
-        let m = parse_module(&src).unwrap();
-        verify_module(&m).unwrap();
-        let table = solve_module(&m.bodies, &m.decls).unwrap();
-        let s = table.get(m.decls.func_by_name("a").unwrap()).unwrap();
-        assert!(!s.no_write && !s.arg_nocapture(0) && !s.arg_readonly(0), "{s:?}");
-    }
-
-    #[test]
-    fn invoke_without_a_call_cannot_reach_its_pad() {
-        let m = parse_module(r#"
-unwind
-decl @opaque(i64) import
-func @f(i64) -> i64 local {
-block0(v0: i64):
-  invoke block1, catch block2
-block1:
-  v1 = load.i64 v0
-  return v1
-block2: cold
-  v2 = landingpad
-  call @opaque(v0)
-  return v2
-}
-"#).unwrap();
-        verify_module(&m).unwrap();
-        let table = solve_module(&m.bodies, &m.decls).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let s = table.get(id).unwrap();
-        assert!(table.nounwind(id) && s.no_write && s.arg_readonly(0), "{s:?}");
-    }
-
-    #[test]
-    fn same_root_ptr_diff_memcpy_len_preserves_nocapture_and_hoists_pivot() {
-        // Mirrors `stable::drift::sort` + `stable::quicksort`:
-        // `drift` computes `len = end - start` on `scratch` (arg 1) and passes
-        // it to `memcpy`, and mutually recurses with `qsort`. Because both
-        // pointers derive cleanly from `scratch` without leaking its address,
-        // `scratch` stays `nocapture` in both functions so `qsort` does not
-        // taint its pivot load with `scratch` across the recursive call.
-        let src = r#"
-decl @pick_pivot(i64) -> i64 import
-func @drift(i64, i64, i64) local noinline {
-block0(v0: i64, v1: i64, v2: i64):
-  v3 = iconst.i64 8
-  v4 = iadd v1, v2
-  jump block1(v1, v4, v0)
-block1(v5: i64, v6: i64, v7: i64):
-  v8 = icmp ne v6, v5
-  brif v8, block2, block3
-block2:
-  v9 = load.i64 v5
-  store v9, v7
-  v10 = iadd v5, v3
-  v11 = iadd v7, v3
-  v12 = icmp eq v10, v6
-  brif v12, block3, block4
-block4:
-  call @qsort(v11, v1, v2)
-  jump block1(v10, v6, v11)
-block3:
-  v13 = isub v6, v5
-  memcpy v7, v5, v13
-  return
-}
-func @qsort(i64, i64, i64) local noinline {
-  noalias_args 0 1
-block0(v0: i64, v1: i64, v2: i64):
-  v3 = iconst.i64 8
-  v4 = iconst.i64 0
-  jump block1(v0, v2)
-block1(v5: i64, v6: i64):
-  v7 = icmp ule v6, v3
-  brif v7, block2, block3
-block2:
-  call @drift(v5, v1, v6)
-  return
-block3:
-  v8 = call @pick_pivot(v5)
-  v9 = isub v8, v5
-  v10 = iadd v5, v9
-  v11 = load.i32 notrap v10
-  jump block4(v4)
-block4(v12: i64):
-  v13 = icmp ult v12, v6
-  brif v13, block5, block6
-block5:
-  v14 = load.i32 notrap v10
-  v15 = iadd v1, v12
-  store v14, v15
-  v16 = iadd v12, v3
-  jump block4(v16)
-block6:
-  v17 = isub v6, v3
-  call @qsort(v5, v1, v17)
-  jump block1(v5, v17)
-}
-"#;
-        let mut m = parse_module(src).unwrap();
-        verify_module(&m).unwrap();
+    fn same_root_ptr_diff_preserves_nocapture_and_rejects_leaks() {
+        let mut m = parse(
+            "decl @pick_pivot(i64) -> i64 import\n\
+             func @drift(i64, i64, i64) local noinline {\n\
+             block0(v0: i64, v1: i64, v2: i64):\n  v3 = iconst.i64 8\n  v4 = iadd v1, v2\n  jump block1(v1, v4, v0)\n\
+             block1(v5: i64, v6: i64, v7: i64):\n  v8 = icmp ne v6, v5\n  brif v8, block2, block3\n\
+             block2:\n  v9 = load.i64 v5\n  store v9, v7\n  v10 = iadd v5, v3\n  v11 = iadd v7, v3\n  v12 = icmp eq v10, v6\n  brif v12, block3, block4\n\
+             block4:\n  call @qsort(v11, v1, v2)\n  jump block1(v10, v6, v11)\n\
+             block3:\n  v13 = isub v6, v5\n  memcpy v7, v5, v13\n  return\n}\n\
+             func @qsort(i64, i64, i64) local noinline {\n  noalias_args 0 1\n\
+             block0(v0: i64, v1: i64, v2: i64):\n  v3 = iconst.i64 8\n  v4 = iconst.i64 0\n  jump block1(v0, v2)\n\
+             block1(v5: i64, v6: i64):\n  v7 = icmp ule v6, v3\n  brif v7, block2, block3\n\
+             block2:\n  call @drift(v5, v1, v6)\n  return\n\
+             block3:\n  v8 = call @pick_pivot(v5)\n  v9 = isub v8, v5\n  v10 = iadd v5, v9\n  v11 = load.i32 notrap v10\n  jump block4(v4)\n\
+             block4(v12: i64):\n  v13 = icmp ult v12, v6\n  brif v13, block5, block6\n\
+             block5:\n  v14 = load.i32 notrap v10\n  v15 = iadd v1, v12\n  store v14, v15\n  v16 = iadd v12, v3\n  jump block4(v16)\n\
+             block6:\n  v17 = isub v6, v3\n  call @qsort(v5, v1, v17)\n  jump block1(v5, v17)\n}\n",
+        );
         let table = solve_module(&m.bodies, &m.decls).unwrap();
         let drift = m.decls.func_by_name("drift").unwrap();
         let qsort = m.decls.func_by_name("qsort").unwrap();
-        assert!(table.get(drift).unwrap().arg_nocapture(1), "drift scratch must be nocapture: {:?}", table.get(drift));
-        assert!(table.get(qsort).unwrap().arg_nocapture(1), "qsort scratch must be nocapture: {:?}", table.get(qsort));
-
-        let cx = crate::PassCtx {
-            decls: &m.decls,
-            level: crate::OptLevel::O3,
-            attrs: Some(AttrView { table: &table, hidden: None }),
-        };
+        assert!(table.get(drift).unwrap().arg_nocapture(1) && table.get(qsort).unwrap().arg_nocapture(1));
+        let cx = crate::PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: Some(AttrView { table: &table, hidden: None }) };
         let f = m.bodies[qsort.index()].as_mut().unwrap();
         crate::run_passes(&["licm", "cse"], f, &cx);
-        let loads = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count();
-        assert_eq!(loads, 1, "redundant pivot load inside loop should be eliminated:\n{f}");
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+
+        // Leaked bit before `isub` and cross-param `v1 - v0` both capture.
+        let neg = parse(
+            "func @leaked(i64, i64) local {\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 1\n  v3 = iconst.i64 0\n  v4 = band v1, v2\n  v5 = icmp ne v4, v3\n  v6 = iadd v1, v2\n  v7 = select v5, v6, v1\n  v8 = isub v7, v1\n  memcpy v0, v1, v8\n  return\n}\n\
+             func @cross(i64, i64) local {\nblock0(v0: i64, v1: i64):\n  v2 = isub v1, v0\n  memcpy v0, v1, v2\n  return\n}\n",
+        );
+        let tn = solve_module(&neg.bodies, &neg.decls).unwrap();
+        assert!(!tn.get(neg.decls.func_by_name("leaked").unwrap()).unwrap().arg_nocapture(1));
+        let sc = tn.get(neg.decls.func_by_name("cross").unwrap()).unwrap();
+        assert!(!sc.arg_nocapture(0) && !sc.arg_nocapture(1));
     }
 
     #[test]
-    fn leaked_or_cross_param_ptr_diff_still_captures() {
-        // Negative 1: leaking an address bit into control flow before `q - p`
-        // prevents canceling `p`'s taint on `isub`.
-        let leaked_src = r#"
-func @leaked(i64, i64) local {
-block0(v0: i64, v1: i64):
-  v2 = iconst.i64 1
-  v3 = iconst.i64 0
-  v4 = band v1, v2
-  v5 = icmp ne v4, v3
-  v6 = iadd v1, v2
-  v7 = select v5, v6, v1
-  v8 = isub v7, v1
-  memcpy v0, v1, v8
-  return
-}
-"#;
-        let m = parse_module(leaked_src).unwrap();
-        verify_module(&m).unwrap();
-        let table = solve_module(&m.bodies, &m.decls).unwrap();
-        let id = m.decls.func_by_name("leaked").unwrap();
-        assert!(!table.get(id).unwrap().arg_nocapture(1), "leaked address diff must not be nocapture: {:?}", table.get(id));
-
-        // Negative 2: subtracting two different pointer params does not cancel either.
-        let cross_src = r#"
-func @cross(i64, i64) local {
-block0(v0: i64, v1: i64):
-  v2 = isub v1, v0
-  memcpy v0, v1, v2
-  return
-}
-"#;
-        let m2 = parse_module(cross_src).unwrap();
-        verify_module(&m2).unwrap();
-        let table2 = solve_module(&m2.bodies, &m2.decls).unwrap();
-        let id2 = m2.decls.func_by_name("cross").unwrap();
-        assert!(!table2.get(id2).unwrap().arg_nocapture(0), "cross-param diff must not be nocapture(0): {:?}", table2.get(id2));
-        assert!(!table2.get(id2).unwrap().arg_nocapture(1), "cross-param diff must not be nocapture(1): {:?}", table2.get(id2));
-    }
-
-    #[test]
-    fn solve_nounwind_worklist_propagates_chains_cycles_and_invoke_pads() {
-        let src = r#"
-unwind
-decl @ext_unwind(i64) -> i64 import
-decl @ext_quiet(i64) -> i64 import nounwind
-
-func @clean_a(i64) -> i64 local {
-block0(x: i64):
-  r = call @clean_b(x)
-  return r
-}
-func @clean_b(i64) -> i64 local {
-block0(x: i64):
-  z = iconst.i64 0
-  done = icmp eq x, z
-  brif done, block1, block2
-block1:
-  q = call @ext_quiet(x)
-  return q
-block2:
-  r = call @clean_a(x)
-  return r
-}
-
-func @chain1(i64) -> i64 local {
-block0(x: i64):
-  r = call @ext_unwind(x)
-  return r
-}
-func @chain2(i64) -> i64 local {
-block0(x: i64):
-  r = call @chain1(x)
-  return r
-}
-func @chain3(i64) -> i64 local {
-block0(x: i64):
-  r = call @chain2(x)
-  return r
-}
-
-func @bad_cyc_a(i64) -> i64 local {
-block0(x: i64):
-  r = call @bad_cyc_b(x)
-  return r
-}
-func @bad_cyc_b(i64) -> i64 local {
-block0(x: i64):
-  z = iconst.i64 0
-  done = icmp eq x, z
-  brif done, block1, block2
-block1:
-  r = call @chain2(x)
-  return r
-block2:
-  r2 = call @bad_cyc_a(x)
-  return r2
-}
-
-func @inv_catches(i64) -> i64 local {
-block0(x: i64):
-  r = call @chain2(x)
-  invoke block1(r), catch block2
-block1(v: i64):
-  return v
-block2: cold
-  _exc = landingpad
-  q = call @clean_a(x)
-  return q
-}
-
-func @inv_pad_unwinds_delayed(i64) -> i64 local {
-block0(x: i64):
-  r = call @chain1(x)
-  invoke block1(r), catch block2
-block1(v: i64):
-  return v
-block2: cold
-  _exc = landingpad
-  u = call @chain3(x)
-  return u
-}
-"#;
-        let m = parse_module(src).unwrap();
-        verify_module(&m).unwrap();
+    fn solve_nounwind_chains_cycles_pads_and_parallel_determinism() {
+        let m = parse(
+            "unwind\ndecl @ext_unwind(i64) -> i64 import\ndecl @ext_quiet(i64) -> i64 import nounwind\n\
+             func @clean_a(i64) -> i64 local {\nblock0(x: i64):\n  r = call @clean_b(x)\n  return r\n}\n\
+             func @clean_b(i64) -> i64 local {\nblock0(x: i64):\n  z = iconst.i64 0\n  d = icmp eq x, z\n  brif d, block1, block2\nblock1:\n  q = call @ext_quiet(x)\n  return q\nblock2:\n  r = call @clean_a(x)\n  return r\n}\n\
+             func @chain1(i64) -> i64 local {\nblock0(x: i64):\n  r = call @ext_unwind(x)\n  return r\n}\n\
+             func @chain2(i64) -> i64 local {\nblock0(x: i64):\n  r = call @chain1(x)\n  return r\n}\n\
+             func @chain3(i64) -> i64 local {\nblock0(x: i64):\n  r = call @chain2(x)\n  return r\n}\n\
+             func @bad_cyc_a(i64) -> i64 local {\nblock0(x: i64):\n  r = call @bad_cyc_b(x)\n  return r\n}\n\
+             func @bad_cyc_b(i64) -> i64 local {\nblock0(x: i64):\n  z = iconst.i64 0\n  d = icmp eq x, z\n  brif d, block1, block2\nblock1:\n  r = call @chain2(x)\n  return r\nblock2:\n  r2 = call @bad_cyc_a(x)\n  return r2\n}\n\
+             func @inv_catches(i64) -> i64 local {\nblock0(x: i64):\n  r = call @chain2(x)\n  invoke block1(r), catch block2\nblock1(v: i64): return v\nblock2: cold\n  _e = landingpad\n  q = call @clean_a(x)\n  return q\n}\n\
+             func @inv_pad_unwinds(i64) -> i64 local {\nblock0(x: i64):\n  r = call @chain1(x)\n  invoke block1(r), catch block2\nblock1(v: i64): return v\nblock2: cold\n  _e = landingpad\n  u = call @chain3(x)\n  return u\n}\n",
+        );
         let nu = solve_nounwind(&m.bodies, &m.decls, true, &[]);
-        let is_nu = |name: &str| nu[m.decls.func_by_name(name).unwrap().index()];
-        assert!(is_nu("clean_a"), "clean cycle must stay nounwind");
-        assert!(is_nu("clean_b"), "clean cycle must stay nounwind");
-        assert!(!is_nu("chain1"), "direct unwinding callee");
-        assert!(!is_nu("chain2"), "1-hop chain propagation");
-        assert!(!is_nu("chain3"), "2-hop chain propagation");
-        assert!(!is_nu("bad_cyc_a"), "cycle calling unwinding chain");
-        assert!(!is_nu("bad_cyc_b"), "cycle calling unwinding chain");
-        assert!(is_nu("inv_catches"), "invoke landingpad catches and only calls nounwind");
-        assert!(!is_nu("inv_pad_unwinds_delayed"), "newly exposed pad calling chain3 must flip to unwinding");
-    }
-
-    #[test]
-    fn parallel_solve_nounwind_matches_single_threaded() {
-        use std::fmt::Write;
-        const CHILD: &str = "FORGE_TEST_PARALLEL_NOUNWIND_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let run_child = |threads: &str| {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "fnattr::tests::parallel_solve_nounwind_matches_single_threaded", "--nocapture"])
-                    .env_remove("CARGO_MAKEFLAGS")
-                    .env_remove("MAKEFLAGS")
-                    .env_remove("MFLAGS")
-                    .env("FORGE_CODEGEN_THREADS", threads)
-                    .env(CHILD, threads)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "threads={threads}: {out:?}");
-                String::from_utf8(out.stdout).unwrap()
-            };
-            let single = run_child("1");
-            let multi = run_child("4");
-            fn extract(s: &str) -> &str {
-                let start = s.find("===BEGIN===").expect("missing BEGIN marker");
-                let end = s.find("===END===").expect("missing END marker");
-                &s[start..end]
-            }
-            assert_eq!(extract(&single), extract(&multi));
-            return;
+        for (name, exp) in [
+            ("clean_a", true), ("clean_b", true), ("chain1", false), ("chain2", false), ("chain3", false),
+            ("bad_cyc_a", false), ("bad_cyc_b", false), ("inv_catches", true), ("inv_pad_unwinds", false),
+        ] {
+            assert_eq!(nu[m.decls.func_by_name(name).unwrap().index()], exp, "{name}");
         }
 
-        let expected_threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
-        assert_eq!(forge_ir::threads::limit(), expected_threads);
-
+        // In-process parallel determinism: 1 vs 4 threads on 192 local functions.
         let mut src = String::from("unwind\ndecl @ext_unwind(i64) -> i64 import\n");
-        // 48 clean 2-cycles (96 functions) + 48 unwinding chain nodes = 144 local candidates (>= 128).
-        for i in 0..48 {
-            writeln!(
-                src,
-                "func @c_a_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @c_b_{i}(x)\n  return r\n}}"
-            ).unwrap();
-            writeln!(
-                src,
-                "func @c_b_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  z = iconst.i64 0\n  d = icmp eq x, z\n  brif d, block1, block2\nblock1:\n  return x\nblock2:\n  r = call @c_a_{i}(x)\n  return r\n}}"
-            ).unwrap();
+        for i in 0..64 {
+            writeln!(src, "func @c_a_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @c_b_{i}(x)\n  return r\n}}").unwrap();
+            writeln!(src, "func @c_b_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  z = iconst.i64 0\n  d = icmp eq x, z\n  brif d, block1, block2\nblock1: return x\nblock2:\n  r = call @c_a_{i}(x)\n  return r\n}}").unwrap();
         }
-        writeln!(
-            src,
-            "func @u_0(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @ext_unwind(x)\n  return r\n}}"
-        ).unwrap();
-        for i in 1..48 {
-            writeln!(
-                src,
-                "func @u_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @u_{}(x)\n  return r\n}}",
-                i - 1
-            ).unwrap();
+        writeln!(src, "func @u_0(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @ext_unwind(x)\n  return r\n}}").unwrap();
+        for i in 1..64 {
+            writeln!(src, "func @u_{i}(i64) -> i64 local {{\nblock0(x: i64):\n  r = call @u_{}(x)\n  return r\n}}", i - 1).unwrap();
         }
-        let m = parse_module(&src).unwrap();
-        verify_module(&m).unwrap();
-        let nu = solve_nounwind(&m.bodies, &m.decls, true, &[]);
-        for i in 0..48 {
-            assert!(nu[m.decls.func_by_name(&format!("c_a_{i}")).unwrap().index()]);
-            assert!(nu[m.decls.func_by_name(&format!("c_b_{i}")).unwrap().index()]);
-            assert!(!nu[m.decls.func_by_name(&format!("u_{i}")).unwrap().index()]);
+        let mp = parse(&src);
+        let single = solve_nounwind_with_threads(&mp.bodies, &mp.decls, true, &[], 1);
+        let multi = solve_nounwind_with_threads(&mp.bodies, &mp.decls, true, &[], 4);
+        assert_eq!(single, multi);
+        for i in 0..64 {
+            assert!(single[mp.decls.func_by_name(&format!("c_a_{i}")).unwrap().index()]);
+            assert!(single[mp.decls.func_by_name(&format!("c_b_{i}")).unwrap().index()]);
+            assert!(!single[mp.decls.func_by_name(&format!("u_{i}")).unwrap().index()]);
         }
-        println!("===BEGIN==={nu:?}===END===");
     }
 
     #[test]
-    fn control_flow_compare_and_table_leaks_capture_pointer_params() {
-        // 1. Direct bit-extraction via `band` + `brif` and via `icmp ne 0` + `brif`,
-        //    plus end-to-end execution through O2/O3 verifying the store to the
-        //    exposed address is NOT lost.
-        for use_icmp in [false, true] {
-            let cond = if use_icmp {
-                "  bit = band p, mask\n  nz = icmp ne bit, z\n  brif nz, block2, block3"
-            } else {
-                "  bit = band p, mask\n  brif bit, block2, block3"
-            };
-            let src = format!(r#"
-func @expose_bits(i64) -> i64 local noinline {{
-block0(p: i64):
-  z = iconst.i64 0
-  k64 = iconst.i64 64
-  k1 = iconst.i64 1
-  jump block1(z, z)
-block1(b: i64, out: i64):
-  lt = icmp ult b, k64
-  brif lt, block5, block6
-block5:
-  nb = iadd b, k1
-  mask = ishl k1, b
-{cond}
-block2:
-  nout = bor out, mask
-  jump block4(nout)
-block3:
-  jump block4(out)
-block4(acc: i64):
-  jump block1(nb, acc)
-block6:
-  return out
-}}
-func @bug_fnattr_icmp() -> i64 export {{
-  ss0 = slot 8 align 8
-block0:
-  x = stack_addr ss0
-  k10 = iconst.i64 10
-  store notrap stack k10, x
-  addr = call @expose_bits(x)
-  k99 = iconst.i64 99
-  store notrap k99, addr
-  v = load.i64 notrap stack x
-  return v
-}}
-"#);
-            let orig = parse_module(&src).unwrap();
-            verify_module(&orig).unwrap();
-            let table = solve_module(&orig.bodies, &orig.decls).unwrap();
-            let expose_id = orig.decls.func_by_name("expose_bits").unwrap();
-            assert!(
-                !table.get(expose_id).unwrap().arg_nocapture(0),
-                "use_icmp={use_icmp}: expose_bits must capture arg 0: {:?}",
-                table.get(expose_id)
+    fn control_flow_compare_table_and_null_tested_captures() {
+        // 1. Bit-extraction via band+brif and icmp+brif captures arg 0 and preserves store at O2/O3.
+        for cond in ["  bit = band p, mask\n  brif bit, block2, block3", "  bit = band p, mask\n  nz = icmp ne bit, z\n  brif nz, block2, block3"] {
+            let src = format!(
+                "func @expose(i64) -> i64 local noinline {{\n\
+                 block0(p: i64):\n  z = iconst.i64 0\n  k64 = iconst.i64 64\n  k1 = iconst.i64 1\n  jump block1(z, z)\n\
+                 block1(b: i64, out: i64):\n  lt = icmp ult b, k64\n  brif lt, block5, block6\n\
+                 block5:\n  nb = iadd b, k1\n  mask = ishl k1, b\n{cond}\n\
+                 block2:\n  nout = bor out, mask\n  jump block4(nout)\n\
+                 block3: jump block4(out)\n\
+                 block4(acc: i64): jump block1(nb, acc)\n\
+                 block6: return out\n}}\n\
+                 func @bug() -> i64 export {{\n  ss0 = slot 8 align 8\n\
+                 block0:\n  x = stack_addr ss0\n  k10 = iconst.i64 10\n  store notrap stack k10, x\n  addr = call @expose(x)\n  k99 = iconst.i64 99\n  store notrap k99, addr\n  v = load.i64 notrap stack x\n  return v\n}}\n"
             );
-            let bug_id = orig.decls.func_by_name("bug_fnattr_icmp").unwrap();
-            let base = run_outcome(&orig, bug_id, &[], 50_000);
+            let orig = parse(&src);
+            let t = solve_module(&orig.bodies, &orig.decls).unwrap();
+            assert!(!t.get(orig.decls.func_by_name("expose").unwrap()).unwrap().arg_nocapture(0));
+            let bid = orig.decls.func_by_name("bug").unwrap();
+            let base = run_outcome(&orig, bid, &[], 50_000);
             assert_eq!(base.result, Ok(vec![Val::i64(99)]));
-            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
-                let mut m = orig.clone();
-                crate::optimize_module(&mut m, level);
-                verify_module(&m).unwrap();
-                let got = run_outcome(&m, bug_id, &[], 50_000);
-                check_refines(&base, &got).unwrap_or_else(|e| panic!("use_icmp={use_icmp} {level:?}: {e}\n{m}"));
+            for level in [OptLevel::O2, OptLevel::O3] {
+                let m = opt(&src, level);
+                let got = run_outcome(&m, m.decls.func_by_name("bug").unwrap(), &[], 50_000);
+                check_refines(&base, &got).unwrap();
                 assert_eq!(got.result, Ok(vec![Val::i64(99)]));
             }
         }
 
-        // 2. Comprehensive negative cases (must NOT be nocapture) and positive
-        //    cases (must STAY nocapture so safe patterns are not pessimized).
-        let src = r#"
-data @tbl local rodata align 8 = "\00\00\00\00\00\00\00\00\01\00\00\00\00\00\00\00"
-
-func @bsearch_cmp(i64, i64) -> i8 local {
-block0(p: i64, mid: i64):
-  c = icmp ugt p, mid
-  return c
-}
-func @same_root_ult(i64, i64) -> i8 local {
-block0(p: i64, mid: i64):
-  q = iadd p, mid
-  c = icmp ult q, p
-  return c
-}
-func @sub_zero_cmp(i64, i64) -> i8 local {
-block0(p: i64, guess: i64):
-  d = isub p, guess
-  z = iconst.i64 0
-  c = icmp eq d, z
-  return c
-}
-func @nonzero_const_cmp(i64) -> i8 local {
-block0(p: i64):
-  k = iconst.i64 4096
-  c = icmp eq p, k
-  return c
-}
-func @table_lookup(i64) -> i64 local {
-block0(p: i64):
-  k1 = iconst.i64 1
-  k3 = iconst.i64 3
-  b = band p, k1
-  off = ishl b, k3
-  tbl = symbol_addr @tbl
-  addr = iadd tbl, off
-  v = load.i64 addr
-  return v
-}
-func @is_nonzero(i64) -> i8 local noinline {
-block0(p: i64):
-  z = iconst.i64 0
-  c = icmp ne p, z
-  return c
-}
-func @bit_via_helper(i64) -> i8 local {
-block0(p: i64):
-  k1 = iconst.i64 1
-  b = band p, k1
-  c = call @is_nonzero(b)
-  return c
-}
-func @fcmp_leak(i64) -> i8 local {
-block0(p: i64):
-  f = bitcast.f64 p
-  z = fconst.f64 0x0
-  c = fcmp eq f, z
-  return c
-}
-func @safe_null_brif(i64) -> i64 local {
-block0(p: i64):
-  brif p, block1, block2
-block1:
-  v = load.i64 p
-  return v
-block2:
-  z = iconst.i64 0
-  return z
-}
-func @safe_null_select(i64, i64) -> i64 local {
-block0(p: i64, c: i64):
-  z = iconst.i64 0
-  q = select c, p, z
-  nn = icmp ne q, z
-  brif nn, block1, block2
-block1:
-  v = load.i64 q
-  return v
-block2:
-  return z
-}
-func @safe_same_root_eq(i64, i64) -> i64 local {
-block0(p: i64, n: i64):
-  end = iadd p, n
-  z = iconst.i64 0
-  k8 = iconst.i64 8
-  jump block1(p, z)
-block1(cur: i64, acc: i64):
-  done = icmp eq cur, end
-  brif done, block3, block2
-block2:
-  v = load.i64 cur
-  nacc = iadd acc, v
-  ncur = iadd cur, k8
-  jump block1(ncur, nacc)
-block3:
-  return acc
-}
-"#;
-        let m = parse_module(src).unwrap();
-        verify_module(&m).unwrap();
-        let table = solve_module(&m.bodies, &m.decls).unwrap();
-        let nc0 = |name: &str| table.get(m.decls.func_by_name(name).unwrap()).unwrap().arg_nocapture(0);
-
-        for capturing in ["bsearch_cmp", "same_root_ult", "sub_zero_cmp", "nonzero_const_cmp", "table_lookup", "bit_via_helper", "fcmp_leak"] {
-            assert!(!nc0(capturing), "{capturing} must capture arg 0");
-        }
-        for safe in ["is_nonzero", "safe_null_brif", "safe_null_select", "safe_same_root_eq"] {
-            assert!(nc0(safe), "{safe} must stay nocapture on arg 0");
-        }
-    }
-
-    #[test]
-    fn null_tested_propagation_and_shifted_call_capture() {
-        let src = r#"
-func @is_null(i64) -> i8 local noinline {
-block0(p: i64):
-  z = iconst.i64 0
-  c = icmp eq p, z
-  return c
-}
-func @is_null_brif(i64) -> i64 local noinline {
-block0(p: i64):
-  brif p, block1, block2
-block1:
-  k1 = iconst.i64 1
-  return k1
-block2:
-  z = iconst.i64 0
-  return z
-}
-func @is_null_fwd(i64) -> i8 local noinline {
-block0(p: i64):
-  c = call @is_null(p)
-  return c
-}
-func @is_null_select_fwd(i64, i64) -> i8 local noinline {
-block0(p: i64, cond: i64):
-  z = iconst.i64 0
-  q = select cond, p, z
-  c = call @is_null(q)
-  return c
-}
-func @same_addr(i64, i64) -> i8 local noinline {
-block0(p: i64, k: i64):
-  q = iadd p, k
-  c = call @is_null(q)
-  return c
-}
-func @same_addr_via_fwd(i64, i64) -> i8 local noinline {
-block0(p: i64, k: i64):
-  q = iadd p, k
-  c = call @is_null_fwd(q)
-  return c
-}
-func @rec_null_shift(i64, i64) -> i8 local noinline {
-block0(p: i64, n: i64):
-  z = iconst.i64 0
-  done = icmp eq n, z
-  brif done, block1, block2
-block1:
-  c = icmp eq p, z
-  return c
-block2:
-  k1 = iconst.i64 1
-  p1 = iadd p, k1
-  n1 = isub n, k1
-  r = call @rec_null_shift(p1, n1)
-  return r
-}
-func @read_only(i64) -> i64 local noinline {
-block0(p: i64):
-  v = load.i64 p
-  return v
-}
-func @read_shifted(i64, i64) -> i64 local noinline {
-block0(p: i64, k: i64):
-  q = iadd p, k
-  v = call @read_only(q)
-  return v
-}
-func @scan_slot() -> i64 export {
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-block0:
-  x = stack_addr ss0
-  y = stack_addr ss1
-  k10 = iconst.i64 10
-  store notrap stack k10, x
-  k64 = iconst.i64 64
-  base = isub y, k64
-  k128 = iconst.i64 128
-  z = iconst.i64 0
-  k1 = iconst.i64 1
-  jump block1(z)
-block1(off: i64):
-  done = icmp uge off, k128
-  brif done, block4, block2
-block2:
-  guess = iadd base, off
-  neg = isub z, guess
-  hit = call @same_addr(x, neg)
-  brif hit, block3, block5
-block3:
-  k99 = iconst.i64 99
-  store notrap k99, guess
-  jump block4
-block5:
-  noff = iadd off, k1
-  jump block1(noff)
-block4:
-  v = load.i64 notrap stack x
-  return v
-}
-func @scan_noalias(i64, i64) -> i64 local noinline {
-  noalias_args 0
-block0(p: i64, hint: i64):
-  k10 = iconst.i64 10
-  store notrap k10, p
-  k64 = iconst.i64 64
-  base = isub hint, k64
-  k128 = iconst.i64 128
-  z = iconst.i64 0
-  k1 = iconst.i64 1
-  jump block1(z)
-block1(off: i64):
-  done = icmp uge off, k128
-  brif done, block4, block2
-block2:
-  guess = iadd base, off
-  neg = isub z, guess
-  hit = call @same_addr(p, neg)
-  brif hit, block3, block5
-block3:
-  k99 = iconst.i64 99
-  store notrap k99, guess
-  jump block4
-block5:
-  noff = iadd off, k1
-  jump block1(noff)
-block4:
-  v = load.i64 notrap p
-  return v
-}
-func @run_scan_noalias() -> i64 export {
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-block0:
-  x = stack_addr ss0
-  y = stack_addr ss1
-  v = call @scan_noalias(x, y)
-  return v
-}
-"#;
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
-        let table = solve_module(&orig.bodies, &orig.decls).unwrap();
-        let sum = |name: &str| table.get(orig.decls.func_by_name(name).unwrap()).unwrap();
-
-        for nt_name in ["is_null", "is_null_brif", "is_null_fwd", "is_null_select_fwd"] {
-            let s = sum(nt_name);
-            assert!(s.arg_nocapture(0) && s.arg_null_tested(0), "{nt_name} must be nocapture + null_tested: {s:?}");
-        }
-        for cap_name in ["same_addr", "same_addr_via_fwd", "rec_null_shift"] {
-            let s = sum(cap_name);
-            assert!(!s.arg_nocapture(0), "{cap_name} must capture arg 0: {s:?}");
-        }
-        for clean_name in ["read_only", "read_shifted"] {
-            let s = sum(clean_name);
-            assert!(s.arg_nocapture(0) && !s.arg_null_tested(0), "{clean_name} must be nocapture & !null_tested: {s:?}");
+        // 2. Compare/table/fcmp leaks capture; null/same-root-eq stay nocapture.
+        let m = parse(
+            "data @tbl local rodata align 8 zero 16\n\
+             func @bsearch_cmp(i64, i64) -> i8 local {\nblock0(p: i64, m: i64):\n  c = icmp ugt p, m\n  return c\n}\n\
+             func @same_root_ult(i64, i64) -> i8 local {\nblock0(p: i64, m: i64):\n  q = iadd p, m\n  c = icmp ult q, p\n  return c\n}\n\
+             func @sub_zero_cmp(i64, i64) -> i8 local {\nblock0(p: i64, g: i64):\n  d = isub p, g\n  z = iconst.i64 0\n  c = icmp eq d, z\n  return c\n}\n\
+             func @nonzero_const_cmp(i64) -> i8 local {\nblock0(p: i64):\n  k = iconst.i64 4096\n  c = icmp eq p, k\n  return c\n}\n\
+             func @table_lookup(i64) -> i64 local {\nblock0(p: i64):\n  k1 = iconst.i64 1\n  k3 = iconst.i64 3\n  b = band p, k1\n  off = ishl b, k3\n  tbl = symbol_addr @tbl\n  a = iadd tbl, off\n  v = load.i64 a\n  return v\n}\n\
+             func @is_nonzero(i64) -> i8 local noinline {\nblock0(p: i64):\n  z = iconst.i64 0\n  c = icmp ne p, z\n  return c\n}\n\
+             func @bit_via_helper(i64) -> i8 local {\nblock0(p: i64):\n  k1 = iconst.i64 1\n  b = band p, k1\n  c = call @is_nonzero(b)\n  return c\n}\n\
+             func @fcmp_leak(i64) -> i8 local {\nblock0(p: i64):\n  f = bitcast.f64 p\n  z = fconst.f64 0x0\n  c = fcmp eq f, z\n  return c\n}\n\
+             func @safe_null_brif(i64) -> i64 local {\nblock0(p: i64): brif p, block1, block2\nblock1:\n  v = load.i64 p\n  return v\nblock2:\n  z = iconst.i64 0\n  return z\n}\n\
+             func @safe_null_select(i64, i64) -> i64 local {\nblock0(p: i64, c: i64):\n  z = iconst.i64 0\n  q = select c, p, z\n  nn = icmp ne q, z\n  brif nn, block1, block2\nblock1:\n  v = load.i64 q\n  return v\nblock2: return z\n}\n\
+             func @safe_same_root_eq(i64, i64) -> i64 local {\nblock0(p: i64, n: i64):\n  end = iadd p, n\n  z = iconst.i64 0\n  k8 = iconst.i64 8\n  jump block1(p, z)\nblock1(cur: i64, acc: i64):\n  done = icmp eq cur, end\n  brif done, block3, block2\nblock2:\n  v = load.i64 cur\n  na = iadd acc, v\n  nc = iadd cur, k8\n  jump block1(nc, na)\nblock3: return acc\n}\n",
+        );
+        let t = solve_module(&m.bodies, &m.decls).unwrap();
+        for (name, exp) in [
+            ("bsearch_cmp", false), ("same_root_ult", false), ("sub_zero_cmp", false), ("nonzero_const_cmp", false),
+            ("table_lookup", false), ("bit_via_helper", false), ("fcmp_leak", false),
+            ("is_nonzero", true), ("safe_null_brif", true), ("safe_null_select", true), ("safe_same_root_eq", true),
+        ] {
+            assert_eq!(t.get(m.decls.func_by_name(name).unwrap()).unwrap().arg_nocapture(0), exp, "{name}");
         }
 
+        // 3. `null_tested` propagation & shifted-call capture (end-to-end O2/O3 for slot & noalias).
+        let nt_src = "\
+func @is_null(i64) -> i8 local noinline {\nblock0(p: i64):\n  z = iconst.i64 0\n  c = icmp eq p, z\n  return c\n}\n\
+func @is_null_brif(i64) -> i64 local noinline {\nblock0(p: i64): brif p, block1, block2\nblock1:\n  k1 = iconst.i64 1\n  return k1\nblock2:\n  z = iconst.i64 0\n  return z\n}\n\
+func @is_null_fwd(i64) -> i8 local noinline {\nblock0(p: i64):\n  c = call @is_null(p)\n  return c\n}\n\
+func @is_null_sel(i64, i64) -> i8 local noinline {\nblock0(p: i64, c: i64):\n  z = iconst.i64 0\n  q = select c, p, z\n  r = call @is_null(q)\n  return r\n}\n\
+func @same_addr(i64, i64) -> i8 local noinline {\nblock0(p: i64, k: i64):\n  q = iadd p, k\n  c = call @is_null(q)\n  return c\n}\n\
+func @same_addr_fwd(i64, i64) -> i8 local noinline {\nblock0(p: i64, k: i64):\n  q = iadd p, k\n  c = call @is_null_fwd(q)\n  return c\n}\n\
+func @rec_null_shift(i64, i64) -> i8 local noinline {\nblock0(p: i64, n: i64):\n  z = iconst.i64 0\n  done = icmp eq n, z\n  brif done, block1, block2\nblock1:\n  c = icmp eq p, z\n  return c\nblock2:\n  k1 = iconst.i64 1\n  p1 = iadd p, k1\n  n1 = isub n, k1\n  r = call @rec_null_shift(p1, n1)\n  return r\n}\n\
+func @read_only(i64) -> i64 local noinline {\nblock0(p: i64):\n  v = load.i64 p\n  return v\n}\n\
+func @read_shifted(i64, i64) -> i64 local noinline {\nblock0(p: i64, k: i64):\n  q = iadd p, k\n  v = call @read_only(q)\n  return v\n}\n\
+func @scan_noalias(i64, i64) -> i64 local noinline {\n  noalias_args 0\n\
+block0(p: i64, hint: i64):\n  k10 = iconst.i64 10\n  store notrap k10, p\n  k64 = iconst.i64 64\n  base = isub hint, k64\n  k128 = iconst.i64 128\n  z = iconst.i64 0\n  k1 = iconst.i64 1\n  jump block1(z)\n\
+block1(off: i64):\n  done = icmp uge off, k128\n  brif done, block4, block2\n\
+block2:\n  guess = iadd base, off\n  neg = isub z, guess\n  hit = call @same_addr(p, neg)\n  brif hit, block3, block5\n\
+block3:\n  k99 = iconst.i64 99\n  store notrap k99, guess\n  jump block4\n\
+block5:\n  noff = iadd off, k1\n  jump block1(noff)\n\
+block4:\n  v = load.i64 notrap p\n  return v\n}\n\
+func @scan_slot() -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\n\
+block0:\n  x = stack_addr ss0\n  y = stack_addr ss1\n  k10 = iconst.i64 10\n  store notrap stack k10, x\n  k64 = iconst.i64 64\n  base = isub y, k64\n  k128 = iconst.i64 128\n  z = iconst.i64 0\n  k1 = iconst.i64 1\n  jump block1(z)\n\
+block1(off: i64):\n  done = icmp uge off, k128\n  brif done, block4, block2\n\
+block2:\n  guess = iadd base, off\n  neg = isub z, guess\n  hit = call @same_addr(x, neg)\n  brif hit, block3, block5\n\
+block3:\n  k99 = iconst.i64 99\n  store notrap k99, guess\n  jump block4\n\
+block5:\n  noff = iadd off, k1\n  jump block1(noff)\n\
+block4:\n  v = load.i64 notrap stack x\n  return v\n}\n\
+func @run_scan_noalias() -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\n\
+block0:\n  x = stack_addr ss0\n  y = stack_addr ss1\n  v = call @scan_noalias(x, y)\n  return v\n}\n";
+        let orig_nt = parse(nt_src);
+        let tnt = solve_module(&orig_nt.bodies, &orig_nt.decls).unwrap();
+        let sum = |n: &str| tnt.get(orig_nt.decls.func_by_name(n).unwrap()).unwrap();
+        for n in ["is_null", "is_null_brif", "is_null_fwd", "is_null_sel"] {
+            assert!(sum(n).arg_nocapture(0) && sum(n).arg_null_tested(0), "{n}");
+        }
+        for n in ["same_addr", "same_addr_fwd", "rec_null_shift"] {
+            assert!(!sum(n).arg_nocapture(0), "{n}");
+        }
+        for n in ["read_only", "read_shifted"] {
+            assert!(sum(n).arg_nocapture(0) && !sum(n).arg_null_tested(0), "{n}");
+        }
         for entry in ["scan_slot", "run_scan_noalias"] {
-            let id = orig.decls.func_by_name(entry).unwrap();
-            let base = run_outcome(&orig, id, &[], 50_000);
-            assert_eq!(base.result, Ok(vec![Val::i64(99)]), "{entry} baseline");
-            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
-                let mut m = orig.clone();
-                crate::optimize_module(&mut m, level);
-                verify_module(&m).unwrap();
-                let got = run_outcome(&m, id, &[], 50_000);
-                check_refines(&base, &got).unwrap_or_else(|e| panic!("{entry} {level:?}: {e}\n{m}"));
-                assert_eq!(got.result, Ok(vec![Val::i64(99)]), "{entry} {level:?}");
+            let id = orig_nt.decls.func_by_name(entry).unwrap();
+            let base = run_outcome(&orig_nt, id, &[], 50_000);
+            assert_eq!(base.result, Ok(vec![Val::i64(99)]));
+            for level in [OptLevel::O2, OptLevel::O3] {
+                let m = opt(nt_src, level);
+                let got = run_outcome(&m, m.decls.func_by_name(entry).unwrap(), &[], 50_000);
+                check_refines(&base, &got).unwrap();
+                assert_eq!(got.result, Ok(vec![Val::i64(99)]));
             }
         }
     }
 
     #[test]
-    fn weak_callees_are_opaque_for_summaries_and_nounwind() {
-        let src = r#"
-unwind
-decl @cleanup(i64) import
-func @weak_hook(i64) weak {
-block0(v0: i64):
-  return
-}
-func @call_weak_write() -> i64 export {
-  ss0 = slot 8 align 8
-block0:
-  v0 = stack_addr ss0
-  v1 = iconst.i64 0
-  store notrap aligned v1, v0
-  call @weak_hook(v0)
-  v2 = load.i64 notrap aligned v0
-  return v2
-}
-func @call_weak_unwind(i64) -> i64 export {
-block0(v0: i64):
-  call @weak_hook(v0)
-  invoke block1, catch block2
-block1:
-  v1 = iconst.i64 1
-  return v1
-block2: cold
-  v2 = landingpad
-  call @cleanup(v2)
-  v3 = iconst.i64 2
-  return v3
-}
-"#;
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
-        let weak_id = orig.decls.func_by_name("weak_hook").unwrap();
-        let write_id = orig.decls.func_by_name("call_weak_write").unwrap();
-        let unwind_id = orig.decls.func_by_name("call_weak_unwind").unwrap();
-
-        // Direct helpers must refuse to summarize or prove nounwind for weak bodies.
-        assert!(summarize(orig.body(weak_id).unwrap(), weak_id, &orig.decls, &|_| None).is_none());
-        assert!(!body_nounwind(orig.body(weak_id).unwrap(), weak_id, &orig.decls, &|_| false));
-
+    fn weak_callees_avx_intrinsics_and_persisted_decl_nocapture() {
+        let weak_src = "\
+unwind\ndecl @cleanup(i64) import\n\
+func @weak_hook(i64) weak {\nblock0(v0: i64): return\n}\n\
+func @call_weak_write() -> i64 export {\n  ss0 = slot 8 align 8\n\
+block0:\n  v0 = stack_addr ss0\n  v1 = iconst.i64 0\n  store notrap aligned v1, v0\n  call @weak_hook(v0)\n  v2 = load.i64 notrap aligned v0\n  return v2\n}\n\
+func @call_weak_unwind(i64) -> i64 export {\n\
+block0(v0: i64):\n  call @weak_hook(v0)\n  invoke block1, catch block2\n\
+block1:\n  v1 = iconst.i64 1\n  return v1\n\
+block2: cold\n  v2 = landingpad\n  call @cleanup(v2)\n  v3 = iconst.i64 2\n  return v3\n}\n";
+        let orig = parse(weak_src);
+        let (wid, wrid, uid) = (
+            orig.decls.func_by_name("weak_hook").unwrap(),
+            orig.decls.func_by_name("call_weak_write").unwrap(),
+            orig.decls.func_by_name("call_weak_unwind").unwrap(),
+        );
+        assert!(summarize(orig.body(wid).unwrap(), wid, &orig.decls, &|_| None).is_none());
+        assert!(!body_nounwind(orig.body(wid).unwrap(), wid, &orig.decls, &|_| false));
         for threads in [1, 4] {
-            let table = solve_module_with_threads(&orig.bodies, &orig.decls, threads).unwrap();
-            assert!(table.get(weak_id).is_none(), "threads={threads}: weak callee must not have a summary");
-            assert!(!table.nounwind(weak_id), "threads={threads}: weak callee must not be inferred nounwind");
-            assert!(!table.nounwind(unwind_id), "threads={threads}: caller of weak callee must not be inferred nounwind");
-            assert!(
-                !table.get(write_id).is_some_and(|s| s.no_write),
-                "threads={threads}: caller of weak callee must not be inferred no_write"
-            );
+            let t = solve_module_with_threads(&orig.bodies, &orig.decls, threads).unwrap();
+            assert!(t.get(wid).is_none() && !t.nounwind(wid) && !t.nounwind(uid) && !t.get(wrid).is_some_and(|s| s.no_write));
         }
-
-        for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
-            let mut m = orig.clone();
-            crate::optimize_module(&mut m, level);
-            verify_module(&m).unwrap();
-
-            // Store before the weak call and reload after it must survive (not folded to 0).
-            let write_fn = m.body(m.decls.func_by_name("call_weak_write").unwrap()).unwrap();
-            let weak_opt_id = m.decls.func_by_name("weak_hook").unwrap();
-            let mut saw_store = false;
-            let mut saw_call = false;
-            let mut saw_load_after_call = false;
-            for (_, i) in write_fn.layout_insts() {
-                match *write_fn.inst(i) {
-                    InstData::Store { .. } if !saw_call => saw_store = true,
-                    InstData::Call { callee, .. } if callee == weak_opt_id => saw_call = true,
-                    InstData::Load { .. } if saw_call => saw_load_after_call = true,
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let m = opt(weak_src, level);
+            let wf = m.body(m.decls.func_by_name("call_weak_write").unwrap()).unwrap();
+            let wopt = m.decls.func_by_name("weak_hook").unwrap();
+            let (mut saw_st, mut saw_call, mut saw_ld) = (false, false, false);
+            for (_, i) in wf.layout_insts() {
+                match *wf.inst(i) {
+                    InstData::Store { .. } if !saw_call => saw_st = true,
+                    InstData::Call { callee, .. } if callee == wopt => saw_call = true,
+                    InstData::Load { .. } if saw_call => saw_ld = true,
                     _ => {}
                 }
             }
-            assert!(saw_store && saw_call && saw_load_after_call, "{level:?}: store/call/reload around weak callee must be preserved:\n{m}");
-
-            // Unwind edge and cleanup landing pad around the weak call must survive.
-            let unwind_fn = m.body(m.decls.func_by_name("call_weak_unwind").unwrap()).unwrap();
-            let cleanup_opt_id = m.decls.func_by_name("cleanup").unwrap();
-            let has_invoke = unwind_fn.layout_insts().any(|(_, i)| matches!(unwind_fn.inst(i), InstData::Invoke { .. }));
-            let has_cleanup = unwind_fn.layout_insts().any(|(_, i)| matches!(*unwind_fn.inst(i), InstData::Call { callee, .. } if callee == cleanup_opt_id));
-            assert!(has_invoke && has_cleanup, "{level:?}: invoke and cleanup pad around weak callee must be preserved:\n{m}");
+            assert!(saw_st && saw_call && saw_ld);
+            let uf = m.body(m.decls.func_by_name("call_weak_unwind").unwrap()).unwrap();
+            let cid = m.decls.func_by_name("cleanup").unwrap();
+            assert!(uf.layout_insts().any(|(_, i)| matches!(uf.inst(i), InstData::Invoke { .. })));
+            assert!(uf.layout_insts().any(|(_, i)| matches!(*uf.inst(i), InstData::Call { callee, .. } if callee == cid)));
         }
+
+        // AVX pure, RO-load, and maskstore summaries.
+        let avx = parse(
+            "decl @__forge_x86_vfmadd_ps_256(v256, v256, v256) -> v256 import\n\
+             decl @__forge_x86_minps_256(v256, v256) -> v256 import\n\
+             decl @__forge_x86_cmpps_256_17(v256, v256) -> v256 import\n\
+             decl @__forge_x86_vtestz_ps_256(v256, v256) -> i32 import\n\
+             decl @__forge_x86_broadcastss_256(i64) -> v256 import\n\
+             decl @__forge_x86_maskload_ps_256(i64, v256) -> v256 import\n\
+             decl @__forge_x86_maskstore_ps_256(i64, v256, v256) import\n\
+             func @caller(i64, v256) -> i32 local {\n\
+             block0(p: i64, m: v256):\n  a = call @__forge_x86_broadcastss_256(p)\n  b = call @__forge_x86_maskload_ps_256(p, m)\n  c = call @__forge_x86_vfmadd_ps_256(a, b, m)\n  d = call @__forge_x86_minps_256(c, a)\n  e = call @__forge_x86_cmpps_256_17(d, b)\n  r = call @__forge_x86_vtestz_ps_256(e, m)\n  return r\n}\n",
+        );
+        let ta = solve_module(&avx.bodies, &avx.decls).unwrap();
+        for sym in ["__forge_x86_vfmadd_ps_256", "__forge_x86_minps_256", "__forge_x86_cmpps_256_17", "__forge_x86_vtestz_ps_256"] {
+            assert!(ta.get(avx.decls.func_by_name(sym).unwrap()).unwrap().no_write);
+        }
+        for sym in ["__forge_x86_broadcastss_256", "__forge_x86_maskload_ps_256", "caller"] {
+            let s = ta.get(avx.decls.func_by_name(sym).unwrap()).unwrap();
+            assert!(s.no_write && s.arg_readonly(0) && s.arg_nocapture(0), "{sym}: {s:?}");
+        }
+        assert!(ta.get(avx.decls.func_by_name("__forge_x86_maskstore_ps_256").unwrap()).is_none_or(|s| !s.no_write));
+
+        // Persisted FuncDecl::nocapture flows into Summaries::abi.
+        let mut mp = parse("decl @ext(i64, i64) -> i64 import\nfunc @c(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = call @ext(a, b)\n  return r\n}\n");
+        let ext = mp.decls.func_by_name("ext").unwrap();
+        mp.decls.funcs[ext.index()].nocapture = 0b10;
+        assert_eq!(Summaries::new(&mp.decls).abi[ext.index()] & 0b11, 0b10);
     }
 
     #[test]
-    fn avx_float_fma_and_maskmov_summaries() {
-        let m = parse_module(r#"
-decl @__forge_x86_vfmadd_ps_256(v256, v256, v256) -> v256 import
-decl @__forge_x86_minps_256(v256, v256) -> v256 import
-decl @__forge_x86_cmpps_256_17(v256, v256) -> v256 import
-decl @__forge_x86_vtestz_ps_256(v256, v256) -> i32 import
-decl @__forge_x86_broadcastss_256(i64) -> v256 import
-decl @__forge_x86_maskload_ps_256(i64, v256) -> v256 import
-decl @__forge_x86_maskstore_ps_256(i64, v256, v256) import
-
-func @caller(i64, v256) -> i32 local {
-block0(p: i64, m: v256):
-  a = call @__forge_x86_broadcastss_256(p)
-  b = call @__forge_x86_maskload_ps_256(p, m)
-  c = call @__forge_x86_vfmadd_ps_256(a, b, m)
-  d = call @__forge_x86_minps_256(c, a)
-  e = call @__forge_x86_cmpps_256_17(d, b)
-  r = call @__forge_x86_vtestz_ps_256(e, m)
-  return r
-}
-"#).unwrap();
-        verify_module(&m).unwrap();
-        let table = solve_module(&m.bodies, &m.decls).unwrap();
-        for pure_sym in [
-            "__forge_x86_vfmadd_ps_256",
-            "__forge_x86_minps_256",
-            "__forge_x86_cmpps_256_17",
-            "__forge_x86_vtestz_ps_256",
-        ] {
-            let s = table.get(m.decls.func_by_name(pure_sym).unwrap()).unwrap();
-            assert!(s.no_write, "{pure_sym} must be no_write: {s:?}");
-        }
-        for ro_sym in ["__forge_x86_broadcastss_256", "__forge_x86_maskload_ps_256"] {
-            let s = table.get(m.decls.func_by_name(ro_sym).unwrap()).unwrap();
-            assert!(s.no_write && s.arg_readonly(0) && s.arg_nocapture(0), "{ro_sym} must be no_write+readonly+nocapture: {s:?}");
-        }
-        let store_id = m.decls.func_by_name("__forge_x86_maskstore_ps_256").unwrap();
-        assert!(table.get(store_id).is_none_or(|s| !s.no_write), "maskstore must not be no_write");
-        let caller = table.get(m.decls.func_by_name("caller").unwrap()).unwrap();
-        assert!(caller.no_write && caller.arg_readonly(0) && caller.arg_nocapture(0), "caller: {caller:?}");
-    }
-
-    /// The raw taint [`summarize_on_paths`] computes, to its fixed point.
-    fn raw_taint(f: &Function, entry: Block, ptrs: u32) -> Vec<u32> {
-        let mut taint = vec![0u32; f.values.len()];
-        for (k, &p) in f.block_params(entry).iter().enumerate() {
-            if ptrs >> k & 1 != 0 {
-                taint[p.index()] = 1 << k;
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (_, i) in f.layout_insts() {
-                let d = f.inst(i);
-                let mut flows: Vec<(u32, Value)> = Vec::new();
-                match d {
-                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
-                        for e in 0..num_edges(f, i) {
-                            let bc = edge(f, i, e);
-                            for (k, &a) in f.list(bc.args).iter().enumerate() {
-                                flows.push((taint[f.resolve(a).index()], f.block_params(bc.block)[k]));
-                            }
-                        }
-                    }
-                    InstData::Iconst { .. }
-                    | InstData::Icmp { .. }
-                    | InstData::Load { .. }
-                    | InstData::Call { .. }
-                    | InstData::CallIndirect { .. } => {}
-                    _ => {
-                        let mut t = 0;
-                        f.for_each_arg(i, |v| t |= taint[f.resolve(v).index()]);
-                        flows.extend(f.inst_results(i).map(|r| (t, r)));
-                    }
-                }
-                for (t, r) in flows {
-                    if t & !taint[r.index()] != 0 {
-                        taint[r.index()] |= t;
-                        changed = true;
-                    }
-                }
-            }
-        }
-        taint
-    }
-
-    /// `affine` and `null_safe` as rounds over every instruction of the body
-    /// give them, as [`compute_affine_and_null_safe`] did before it listed the
-    /// instructions a round can change a mask at.
-    fn affine_over_the_whole_body(f: &Function, entry: Block, ptrs: u32, taint: &[u32]) -> (Vec<u32>, Vec<u32>) {
-        let nv = f.values.len();
-        let (mut affine, mut null_safe) = (vec![0u32; nv], vec![0u32; nv]);
-        for (k, &p) in f.block_params(entry).iter().enumerate() {
-            if ptrs >> k & 1 != 0 {
-                affine[p.index()] = 1 << k;
-                null_safe[p.index()] = 1 << k;
-            }
-        }
-        for (b, i) in f.layout_insts() {
-            if b != entry && f.block_insts(b).first() == Some(&i) {
-                for &pv in f.block_params(b) {
-                    if taint[pv.index()] != 0 {
-                        affine[pv.index()] = FNATTR_MASK_UNSET;
-                        null_safe[pv.index()] = FNATTR_MASK_UNSET;
-                    }
-                }
-            }
-            match *f.inst(i) {
-                InstData::Iconst { ty, imm } if crate::util::mask(ty, imm as i128 as u128) == 0 => {
-                    null_safe[f.first_result(i).index()] = ptrs;
-                }
-                InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Select { .. } => {
-                    let dst = f.first_result(i).index();
-                    if taint[dst] != 0 {
-                        affine[dst] = FNATTR_MASK_UNSET;
-                        null_safe[dst] = FNATTR_MASK_UNSET;
-                    }
-                }
-                InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } => {
-                    let dst = f.first_result(i).index();
-                    if taint[dst] != 0 {
-                        affine[dst] = FNATTR_MASK_UNSET;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut seen = vec![false; f.blocks.len()];
-        let mut converged = false;
-        for round in 0..32 {
-            let (mut changed, mut has_back) = (false, false);
-            for &b in &f.layout {
-                seen[b.index()] = true;
-                for &i in f.block_insts(b) {
-                    if round == 0 && matches!(f.inst(i), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. }) {
-                        has_back |= (0..num_edges(f, i)).any(|e| seen[edge(f, i, e).block.index()]);
-                    }
-                    changed |= affine_step(f, b, i, None, taint, &mut affine, &mut null_safe);
-                }
-            }
-            if !changed || (round == 0 && !has_back) {
-                converged = true;
-                break;
-            }
-        }
-        if !converged {
-            affine.fill(0);
-            null_safe.fill(0);
-        }
-        for m in affine.iter_mut().chain(null_safe.iter_mut()) {
-            if *m == FNATTR_MASK_UNSET {
-                *m = 0;
-            }
-        }
-        (affine, null_safe)
-    }
-
-    #[test]
-    fn affine_rounds_over_the_listed_instructions_match_rounds_over_the_body() {
-        let m = parse_module(r#"
-decl @opaque(i64) import
-func @walk(i64, i64, i64) -> i64 local {
-block0(p: i64, n: i64, q: i64):
-  end = iadd p, n
-  z = iconst.i64 0
-  k8 = iconst.i64 8
-  jump block1(p, z)
-block1(cur: i64, acc: i64):
-  done = icmp eq cur, end
-  brif done, block3, block2
-block2:
-  v = load.i64 cur
-  acc2 = iadd acc, v
-  next = iadd cur, k8
-  nn = nonnull.i64 next
-  jump block1(nn, acc2)
-block3:
-  c = icmp ne acc, z
-  s = select c, q, z
-  call @opaque(s)
-  d = isub end, cur
-  j = iadd k8, n
-  jj = isub j, k8
-  r = iadd d, jj
-  return r
-}
-func @backward_layout(i64, i64) -> i64 local {
-block0(p: i64, c: i64):
-  brif c, block2, block1(p)
-block1(x: i64):
-  y = nonnull.i64 x
-  return y
-block2:
-  k = iconst.i64 16
-  r = iadd p, k
-  jump block1(r)
-}
-func @swap(i64, i64, i64) -> i64 local {
-block0(p: i64, q: i64, i: i64):
-  jump block1(p, q)
-block1(a: i64, b: i64):
-  switch i, block3 [1: block2, 2: block4]
-block2:
-  jump block1(b, a)
-block4:
-  l = load.i64 a
-  jump block1(a, l)
-block3:
-  s = iadd a, b
-  t = isub s, q
-  return t
-}
-func @chain(i64, i64) -> i64 local {
-block0(p: i64, n: i64):
-  z = iconst.i64 0
-  jump block4(p, n)
-block1(a: i64, k: i64):
-  one = iconst.i64 1
-  k1 = isub k, one
-  more = icmp ne k1, z
-  brif more, block2(a, k1), block3(a)
-block2(b: i64, kb: i64):
-  e = iadd b, z
-  jump block1(e, kb)
-block3(r: i64):
-  w = select r, r, z
-  return w
-block4(x: i64, kx: i64):
-  jump block1(x, kx)
-}
-"#).unwrap();
-        verify_module(&m).unwrap();
+    fn affine_worklist_matches_full_body_fixpoint() {
+        let m = parse(
+            "decl @opaque(i64) import\n\
+             func @walk(i64, i64, i64) -> i64 local {\n\
+             block0(p: i64, n: i64, q: i64):\n  end = iadd p, n\n  z = iconst.i64 0\n  k8 = iconst.i64 8\n  jump block1(p, z)\n\
+             block1(cur: i64, acc: i64):\n  done = icmp eq cur, end\n  brif done, block3, block2\n\
+             block2:\n  v = load.i64 cur\n  acc2 = iadd acc, v\n  next = iadd cur, k8\n  nn = nonnull.i64 next\n  jump block1(nn, acc2)\n\
+             block3:\n  c = icmp ne acc, z\n  s = select c, q, z\n  call @opaque(s)\n  d = isub end, cur\n  j = iadd k8, n\n  jj = isub j, k8\n  r = iadd d, jj\n  return r\n}\n\
+             func @backward_layout(i64, i64) -> i64 local {\n\
+             block0(p: i64, c: i64): brif c, block2, block1(p)\n\
+             block1(x: i64):\n  y = nonnull.i64 x\n  return y\n\
+             block2:\n  k = iconst.i64 16\n  r = iadd p, k\n  jump block1(r)\n}\n\
+             func @swap(i64, i64, i64) -> i64 local {\n\
+             block0(p: i64, q: i64, i: i64): jump block1(p, q)\n\
+             block1(a: i64, b: i64): switch i, block3 [1: block2, 2: block4]\n\
+             block2: jump block1(b, a)\n\
+             block4:\n  l = load.i64 a\n  jump block1(a, l)\n\
+             block3:\n  s = iadd a, b\n  t = isub s, q\n  return t\n}\n\
+             func @chain(i64, i64) -> i64 local {\n\
+             block0(p: i64, n: i64):\n  z = iconst.i64 0\n  jump block4(p, n)\n\
+             block1(a: i64, k: i64):\n  one = iconst.i64 1\n  k1 = isub k, one\n  more = icmp ne k1, z\n  brif more, block2(a, k1), block3(a)\n\
+             block2(b: i64, kb: i64):\n  e = iadd b, z\n  jump block1(e, kb)\n\
+             block3(r: i64):\n  w = select r, r, z\n  return w\n\
+             block4(x: i64, kx: i64): jump block1(x, kx)\n}\n",
+        );
         let mut sc = FnAttrScratch::default();
-        for (name, body) in m.bodies.iter().enumerate().filter_map(|(k, b)| b.as_ref().map(|b| (k, b))) {
-            let f = body;
+        for f in m.bodies.iter().flatten() {
             let entry = f.entry_block().unwrap();
             let ptrs = (1u32 << f.block_params(entry).len()) - 1;
-            sc.taint = raw_taint(f, entry, ptrs);
+            let mut taint = vec![0u32; f.values.len()];
+            for (k, &p) in f.block_params(entry).iter().enumerate() {
+                taint[p.index()] = 1 << k;
+            }
+            let mut ch = true;
+            while ch {
+                ch = false;
+                for (_, i) in f.layout_insts() {
+                    let mut flows = Vec::new();
+                    match f.inst(i) {
+                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                            for e in 0..num_edges(f, i) {
+                                let bc = edge(f, i, e);
+                                for (k, &a) in f.list(bc.args).iter().enumerate() {
+                                    flows.push((taint[f.resolve(a).index()], f.block_params(bc.block)[k]));
+                                }
+                            }
+                        }
+                        InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Load { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } => {}
+                        _ => {
+                            let mut t = 0;
+                            f.for_each_arg(i, |v| t |= taint[f.resolve(v).index()]);
+                            flows.extend(f.inst_results(i).map(|r| (t, r)));
+                        }
+                    }
+                    for (t, r) in flows {
+                        if t & !taint[r.index()] != 0 {
+                            taint[r.index()] |= t;
+                            ch = true;
+                        }
+                    }
+                }
+            }
+            sc.taint = taint.clone();
             sc.seen.clear();
             sc.seen.resize(f.blocks.len(), false);
             compute_affine_and_null_safe(f, entry, ptrs, None, &mut sc);
-            let (affine, null_safe) = affine_over_the_whole_body(f, entry, ptrs, &sc.taint);
-            assert_eq!(sc.affine, affine, "affine of body {name}");
-            assert_eq!(sc.null_safe, null_safe, "null_safe of body {name}");
-            assert!(sc.work.len() < f.layout_insts().count(), "body {name}: the list leaves out the instructions no round changes");
+            // Reference: run `affine_step` across every instruction until convergence.
+            let (mut ra, mut rn) = (vec![0u32; f.values.len()], vec![0u32; f.values.len()]);
+            for (k, &p) in f.block_params(entry).iter().enumerate() {
+                ra[p.index()] = 1 << k;
+                rn[p.index()] = 1 << k;
+            }
+            for &b in &f.layout {
+                if b != entry {
+                    for &pv in f.block_params(b) {
+                        if taint[pv.index()] != 0 {
+                            ra[pv.index()] = FNATTR_MASK_UNSET;
+                            rn[pv.index()] = FNATTR_MASK_UNSET;
+                        }
+                    }
+                }
+                for &i in f.block_insts(b) {
+                    match *f.inst(i) {
+                        InstData::Iconst { ty, imm } if crate::util::mask(ty, imm as i128 as u128) == 0 => rn[f.first_result(i).index()] = ptrs,
+                        InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Select { .. } if taint[f.first_result(i).index()] != 0 => {
+                            ra[f.first_result(i).index()] = FNATTR_MASK_UNSET;
+                            rn[f.first_result(i).index()] = FNATTR_MASK_UNSET;
+                        }
+                        InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, .. } if taint[f.first_result(i).index()] != 0 => {
+                            ra[f.first_result(i).index()] = FNATTR_MASK_UNSET;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for _ in 0..32 {
+                let mut moved = false;
+                for (b, i) in f.layout_insts() {
+                    moved |= affine_step(f, b, i, None, &taint, &mut ra, &mut rn);
+                }
+                if !moved {
+                    break;
+                }
+            }
+            for v in ra.iter_mut().chain(rn.iter_mut()) {
+                if *v == FNATTR_MASK_UNSET {
+                    *v = 0;
+                }
+            }
+            assert_eq!((&sc.affine, &sc.null_safe), (&ra, &rn), "{}", f.name);
+            assert!(sc.work.len() < f.layout_insts().count());
+            if f.name == "walk" {
+                assert_eq!(sc.affine[f.block_params(f.layout[1])[0].index()], 0b001);
+                let sel = f.layout_insts().find(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).unwrap().1;
+                assert_eq!(sc.null_safe[f.first_result(sel).index()], 0b100);
+            }
         }
-        // The walk keeps the masks the rules give: the loop pointer stays `p`
-        // plus an offset, the select of `q` and 0 stays null-safe for `q`.
-        let walk = m.bodies[m.decls.func_by_name("walk").unwrap().index()].as_ref().unwrap();
-        let entry = walk.entry_block().unwrap();
-        sc.taint = raw_taint(walk, entry, 0b111);
-        compute_affine_and_null_safe(walk, entry, 0b111, None, &mut sc);
-        let cur = walk.block_params(walk.layout[1])[0];
-        assert_eq!(sc.affine[cur.index()], 0b001);
-        let sel = walk.layout_insts().find(|&(_, i)| matches!(walk.inst(i), InstData::Select { .. })).unwrap().1;
-        assert_eq!(sc.null_safe[walk.first_result(sel).index()], 0b100);
-    }
-
-    #[test]
-    fn summaries_preserves_persisted_decl_nocapture() {
-        let mut m = parse_module(r#"
-decl @ext(i64, i64) -> i64 import
-func @caller(i64, i64) -> i64 export {
-block0(a: i64, b: i64):
-  r = call @ext(a, b)
-  return r
-}
-"#).unwrap();
-        let ext = m.decls.func_by_name("ext").unwrap();
-        m.decls.funcs[ext.index()].nocapture = 0b10;
-        let s = Summaries::new(&m.decls);
-        assert_eq!(s.abi[ext.index()] & 0b11, 0b10);
     }
 }

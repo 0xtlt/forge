@@ -6,6 +6,7 @@
 use forge_ir::*;
 
 use crate::PassCtx;
+use crate::util::ScratchPool;
 
 #[derive(Default)]
 struct CompactScratch {
@@ -16,8 +17,8 @@ struct CompactScratch {
 }
 
 thread_local! {
-    static COMPACT_SCRATCH: std::cell::RefCell<CompactScratch> = const {
-        std::cell::RefCell::new(CompactScratch {
+    static COMPACT_SCRATCH: ScratchPool<CompactScratch> = const {
+        ScratchPool::from(CompactScratch {
             bmap: Vec::new(),
             vmap: Vec::new(),
             smap: Vec::new(),
@@ -198,7 +199,12 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     if !f.pool.is_empty() {
         g.pool.reserve(f.pool.len().min(ninsts * 2 + 16));
     }
-    let mut sc = COMPACT_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = ScratchPool::take(&COMPACT_SCRATCH, |sc| {
+        sc.bmap.capacity() <= 1 << 16
+            && sc.vmap.capacity() <= 1 << 16
+            && sc.smap.capacity() <= 1 << 16
+            && sc.sigmap.capacity() <= 1 << 16
+    });
     sc.bmap.clear();
     sc.bmap.resize(nb, Block::INVALID);
     sc.vmap.clear();
@@ -207,7 +213,7 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
     sc.smap.resize(f.slots.len(), StackSlot::INVALID);
     sc.sigmap.clear();
     sc.sigmap.resize(f.sigs.len(), SigRef::INVALID);
-    let (bmap, vmap, smap, sigmap) = (&mut sc.bmap, &mut sc.vmap, &mut sc.smap, &mut sc.sigmap);
+    let CompactScratch { bmap, vmap, smap, sigmap } = &mut *sc;
 
     // Assign every value before remapping uses, including forward references.
     // Keep the old instruction IDs in the live blocks until that second pass.
@@ -317,91 +323,15 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                 InstData::Lifetime { kind, slot: smap[slot.index()] }
             }
             mut d => {
-                remap_fixed(&mut d, mv);
+                crate::util::remap_fixed(&mut d, mv);
                 d
             }
         };
         g.insts.push(d);
     }
-    if sc.bmap.capacity() <= 1 << 16 && sc.vmap.capacity() <= 1 << 16 && sc.smap.capacity() <= 1 << 16 && sc.sigmap.capacity() <= 1 << 16 {
-        let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
     g.blocks = blocks;
     g.pgo_block_counts = new_pgo_counts;
     *f = g;
-}
-
-#[inline(always)]
-fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
-    match d {
-        InstData::Unary { arg, .. }
-        | InstData::Splat { arg, .. }
-        | InstData::ExtractLane { arg, .. }
-        | InstData::VUnary { arg, .. }
-        | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. }
-        | InstData::VHalf { arg, .. } => *arg = mv(*arg),
-        InstData::VSelect { args } => {
-            for a in args.iter_mut() {
-                *a = mv(*a);
-            }
-        }
-        InstData::Binary { args, .. }
-        | InstData::Overflow { args, .. }
-        | InstData::Icmp { args, .. }
-        | InstData::Fcmp { args, .. }
-        | InstData::InsertLane { args, .. }
-        | InstData::VBinary { args, .. }
-        | InstData::VIcmp { args, .. }
-        | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. }
-        | InstData::VConcat { args } => {
-            args[0] = mv(args[0]);
-            args[1] = mv(args[1]);
-        }
-        InstData::Select { cond, args } => {
-            *cond = mv(*cond);
-            args[0] = mv(args[0]);
-            args[1] = mv(args[1]);
-        }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = mv(*addr),
-        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
-            *value = mv(*value);
-            *addr = mv(*addr);
-        }
-        InstData::AtomicRmw { addr, value, .. } => {
-            *addr = mv(*addr);
-            *value = mv(*value);
-        }
-        InstData::AtomicCas { addr, expected, replacement, .. } => {
-            *addr = mv(*addr);
-            *expected = mv(*expected);
-            *replacement = mv(*replacement);
-        }
-        InstData::MemOp { args, .. } => {
-            for a in args.iter_mut() {
-                *a = mv(*a);
-            }
-        }
-        InstData::Iconst { .. }
-        | InstData::Fconst { .. }
-        | InstData::VariadicStart
-        | InstData::StackAddr { .. }
-        | InstData::Lifetime { .. }
-        | InstData::SymbolAddr { .. }
-        | InstData::TlsAddr { .. }
-        | InstData::Fence { .. }
-        | InstData::Vconst { .. }
-        | InstData::LandingPad
-        | InstData::Trap { .. } => {}
-        InstData::Call { .. }
-        | InstData::CallIndirect { .. }
-        | InstData::Jump { .. }
-        | InstData::Brif { .. }
-        | InstData::Switch { .. }
-        | InstData::Invoke { .. }
-        | InstData::Return { .. } => unreachable!(),
-    }
 }
 
 #[cfg(test)]

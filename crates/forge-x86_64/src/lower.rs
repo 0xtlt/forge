@@ -1,22 +1,4 @@
 //! Instruction selection: Forge IR -> [`MInst`] with virtual registers.
-//!
-//! Same scheme as the AArch64 backend: each IR block is lowered *backwards*
-//! (terminator first) so that when an instruction is reached, every
-//! same-block user has already decided whether it folded the instruction
-//! into itself (compare+branch, address modes, immediates, ...). Each IR
-//! instruction's machine code is produced forward into a small chunk; chunks
-//! are reversed at the end of the block.
-//!
-//! Narrow-integer invariant: an `i8`/`i16`/`i32` value lives in a 64-bit
-//! register whose bits above the type width are **undefined**. Arithmetic
-//! on narrow types uses 32-bit instructions; compares and tests use the
-//! native 8/16-bit forms, so they need no extension. Instructions whose
-//! result depends on the upper bits (division, right shifts, extensions,
-//! int->float, ...) extend explicitly.
-//!
-//! Flags: a flag-setting instruction and its reader (`setcc`, `cmov`,
-//! `jcc`) are always emitted next to each other in one chunk, with nothing
-//! but flag-neutral instructions between them.
 
 use forge_codegen::{CodegenError, PReg, PRegSet, Reg, RegClass, RelocTarget, VReg};
 use forge_ir::*;
@@ -423,17 +405,6 @@ pub(crate) fn select_fcmp_zero(f: &Function, cond: Value, a: Value, b: Value) ->
 
 /// A scalar `select (fcmp lt|gt x, y), a, b` that is exactly one
 /// `minss`/`maxss` (`minsd`/`maxsd`): `(max, rn, rm)` for `rd = rn op rm`.
-///
-/// `minss rn, rm` is `rn < rm ? rn : rm` and `maxss rn, rm` is
-/// `rn > rm ? rn : rm`, bit for bit: a NaN on either side, or two zeros,
-/// gives `rm` unchanged, as the select gives its second arm when the
-/// ordered comparison is false. So `x < y ? x : y` is `minss x, y`, and
-/// `x < y ? y : x`, which is `y > x ? y : x`, is `maxss y, x` (the same with
-/// `gt`). `f32::clamp` is two of them once if-converted (`if x < min { min }`
-/// is `maxss min, x`, then `if x > max { max }` is `minss max, x`), which
-/// keeps its NaN (`self` unchanged) and `-0.0` (`(-0.0).clamp(0.0, 1.0)` is
-/// `-0.0`) results. The condition is not read: the comparison is left to
-/// its other uses, if any.
 pub(crate) fn select_min_max(f: &Function, cond: Value, a: Value, b: Value) -> Option<(bool, Value, Value)> {
     if !matches!(f.value_type(a), Type::F32 | Type::F64) {
         return None;
@@ -934,7 +905,7 @@ impl<'a> Lower<'a> {
             }
         }
         if !c.fast {
-            rotate_loops(f, &mut c.order, &mut c.stack);
+            forge_codegen::cfg::rotate_loops(f, &mut c.order, &mut c.stack, u32::MAX);
         }
         for (i, &b) in c.order.iter().enumerate() {
             c.mblock_of[b.index()] = i as u32;
@@ -1309,73 +1280,39 @@ impl<'a> Lower<'a> {
     fn plan_emission(&mut self, entry: Block) {
         let f = self.f;
         let c = &mut *self.c;
-        c.emit_seq.clear();
         c.order_block.extend(c.order.iter().map(|b| b.index() as u32));
-        if f.emit_order.is_empty() {
-            c.emit_seq.extend(0..c.mblocks.len() as u32);
-            return;
-        }
-        let norder = c.order.len() as u32;
-        let mut seen = vec![false; f.blocks.len()];
-        let mut ord: Vec<Block> = Vec::with_capacity(c.order.len());
-        for &b in f.emit_order.iter().chain(c.order.iter()) {
-            if b.index() < seen.len() && !seen[b.index()] && c.mblock_of[b.index()] != NONE {
-                seen[b.index()] = true;
-                ord.push(b);
-            }
-        }
-        if let Some(k) = ord.iter().position(|&b| b == entry)
-            && k != 0
-        {
-            ord.remove(k);
-            ord.insert(0, entry);
-        }
-        let mut first = vec![NONE; norder as usize];
-        for (li, mb) in c.mblocks.iter().enumerate() {
-            if mb.id < norder {
-                first[mb.id as usize] = li as u32;
-            }
-        }
-        let mut epos = vec![u32::MAX; norder as usize];
-        for (k, &b) in ord.iter().enumerate() {
-            epos[c.mblock_of[b.index()] as usize] = k as u32;
-        }
-        let mut deferred: Vec<u32> = Vec::new();
-        let exits = |b: Block, t: Block| {
-            let l = c.loop_of.get(b.index()).copied().unwrap_or(NONE);
-            if l == NONE {
-                return false;
-            }
-            let mut tl = c.loop_of.get(t.index()).copied().unwrap_or(NONE);
-            while tl != NONE {
-                if tl == l {
+        let (order, mblock_of, mblocks, insts, loop_of, loop_parent) =
+            (&c.order, &c.mblock_of, &c.mblocks, &c.insts, &c.loop_of, &c.loop_parent);
+        forge_codegen::cfg::plan_emission(
+            f,
+            order,
+            mblock_of,
+            entry,
+            mblocks.len(),
+            &mut c.emit_seq,
+            |li| mblocks[li].id,
+            |li| {
+                let mb = &mblocks[li];
+                (mb.end > mb.start).then(|| insts[mb.end as usize - 1]).and_then(|mi| match mi {
+                    MInst::Jump { target } => Some(target),
+                    _ => None,
+                })
+            },
+            |b, t| {
+                let l = loop_of.get(b.index()).copied().unwrap_or(NONE);
+                if l == NONE {
                     return false;
                 }
-                tl = c.loop_parent.get(tl as usize).copied().unwrap_or(NONE);
-            }
-            true
-        };
-        for (k, &b) in ord.iter().enumerate() {
-            let li = first[c.mblock_of[b.index()] as usize];
-            if li == NONE {
-                continue;
-            }
-            c.emit_seq.push(li);
-            let mut j = li as usize + 1;
-            while j < c.mblocks.len() && c.mblocks[j].id >= norder {
-                let mb = &c.mblocks[j];
-                let far_forward = mb.end > mb.start
-                    && matches!(c.insts[mb.end as usize - 1], MInst::Jump { target } if target < norder && epos[target as usize] != u32::MAX && epos[target as usize] != k as u32 + 1 && exits(b, c.order[target as usize]));
-                if far_forward && !f.blocks[b.index()].cold {
-                    deferred.push(j as u32);
-                } else {
-                    c.emit_seq.push(j as u32);
+                let mut tl = loop_of.get(t.index()).copied().unwrap_or(NONE);
+                while tl != NONE {
+                    if tl == l {
+                        return false;
+                    }
+                    tl = loop_parent.get(tl as usize).copied().unwrap_or(NONE);
                 }
-                j += 1;
-            }
-        }
-        c.emit_seq.extend(deferred);
-        debug_assert_eq!(c.emit_seq.len(), c.mblocks.len());
+                true
+            },
+        );
     }
 
     /// A low mask used by a `band` in a deeper loop than where the mask is
@@ -1421,140 +1358,28 @@ impl<'a> Lower<'a> {
         dt: &forge_ir::analysis::DomTree,
         li: &forge_ir::analysis::LoopInfo,
     ) {
-        const MAX_HOISTED_SYMS: u8 = 2;
-        const MAX_SYM_LOOP_BLOCKS: usize = 16;
-        const MAX_SYM_LOOP_INSTS: usize = 64;
-
         let f = self.f;
         if li.loops.is_empty() {
             return;
         }
-        let block_has_call: Vec<bool> = f
-            .blocks
-            .iter()
-            .map(|blk| {
-                !blk.cold
-                    && blk.insts.iter().any(|&i| match f.inst(i) {
-                        InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. } => true,
-                        InstData::MemOp { args, .. } => {
-                            f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. }))
-                        }
-                        _ => false,
-                    })
-            })
-            .collect();
-        let has_call: Vec<bool> = li
-            .loops
-            .iter()
-            .map(|lp| lp.blocks.iter().any(|&b| block_has_call[b.index()]))
-            .collect();
-        let loop_small_enough: Vec<bool> = li
-            .loops
-            .iter()
-            .map(|lp| {
-                lp.blocks.len() <= MAX_SYM_LOOP_BLOCKS
-                    && lp
-                        .blocks
-                        .iter()
-                        .filter(|&&b| !f.blocks[b.index()].cold)
-                        .map(|&b| f.block_insts(b).len())
-                        .sum::<usize>()
-                        <= MAX_SYM_LOOP_INSTS
-            })
-            .collect();
-        // For loops that contain a call on a side branch, identify blocks on a
-        // call-free cycle through the loop header (e.g. a byte-scan fast path
-        // that only calls out on a match/escape).
-        let mut on_call_free_cycle = vec![false; f.blocks.len()];
-        if !self.c.opt_size {
-            let mut in_lp = vec![false; f.blocks.len()];
-            let mut fwd = vec![false; f.blocks.len()];
-            let mut bwd = vec![false; f.blocks.len()];
-            let mut work: Vec<Block> = Vec::new();
-            for (li_idx, lp) in li.loops.iter().enumerate() {
-                if !has_call[li_idx] || !loop_small_enough[li_idx] {
-                    continue;
-                }
-                let h = lp.header;
-                if f.blocks[h.index()].cold || block_has_call[h.index()] {
-                    continue;
-                }
-                for &b in &lp.blocks {
-                    in_lp[b.index()] = true;
-                }
-                // Forward reachability from `h` avoiding calls/cold blocks.
-                fwd[h.index()] = true;
-                work.push(h);
-                while let Some(u) = work.pop() {
-                    for &s in cfg.succs(u) {
-                        let si = s.index();
-                        if in_lp[si] && !fwd[si] && !f.blocks[si].cold && !block_has_call[si] {
-                            fwd[si] = true;
-                            work.push(s);
-                        }
-                    }
-                }
-                // Backward reachability to `h` from in-loop preds avoiding calls/cold blocks.
-                for &p in cfg.preds(h) {
-                    let pi = p.index();
-                    if in_lp[pi] && !bwd[pi] && !f.blocks[pi].cold && !block_has_call[pi] {
-                        bwd[pi] = true;
-                        work.push(p);
-                    }
-                }
-                while let Some(u) = work.pop() {
-                    for &p in cfg.preds(u) {
-                        let pi = p.index();
-                        if in_lp[pi] && !bwd[pi] && !f.blocks[pi].cold && !block_has_call[pi] {
-                            bwd[pi] = true;
-                            work.push(p);
-                        }
-                    }
-                }
-                for &b in &lp.blocks {
-                    let bi = b.index();
-                    if fwd[bi] && bwd[bi] {
-                        on_call_free_cycle[bi] = true;
-                    }
-                    in_lp[bi] = false;
-                    fwd[bi] = false;
-                    bwd[bi] = false;
-                }
+        let hl = forge_codegen::cfg::HoistLoops::analyze(f, cfg, li, self.c.opt_size, |d| match d {
+            InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::Invoke { .. } => true,
+            InstData::MemOp { args, .. } => {
+                f.value_inst_data(args[2]).is_none_or(|d| !matches!(d, InstData::Iconst { .. }))
             }
-        }
-
+            _ => false,
+        });
         let mut hoisted_syms = vec![0u8; li.loops.len()];
         for &b in &self.c.order {
             let Some(l0) = li.block_loop[b.index()] else { continue };
-            let call_free_pre = if has_call[l0 as usize] {
-                None
-            } else {
-                let mut l = l0;
-                while let Some(p) = li.loops[l as usize].parent {
-                    if has_call[p as usize] {
-                        break;
-                    }
-                    l = p;
-                }
-                dt.idom(li.loops[l as usize].header).filter(|pre| self.c.reachable[pre.index()])
-            };
-            let sym_pre = if let Some(pre) = call_free_pre {
-                loop_small_enough[l0 as usize].then_some((pre, false))
-            } else if on_call_free_cycle[b.index()] {
-                dt.idom(li.loops[l0 as usize].header)
-                    .filter(|pre| self.c.reachable[pre.index()])
-                    .map(|pre| (pre, true))
-            } else {
-                None
-            };
+            let call_free_pre = hl.call_free_preheader(li, dt, &self.c.reachable, l0);
+            let sym_pre = hl.sym_preheader(li, dt, &self.c.reachable, b, l0, call_free_pre);
             let b_cold = f.blocks[b.index()].cold;
             for &inst in f.block_insts(b) {
                 if let InstData::SymbolAddr { sym, .. } = *f.inst(inst) {
-                    // Skip GOT-indirect symbols: GOT loads cannot be
-                    // rematerialized on x86-64 and would spill under pressure.
                     if !b_cold
                         && let Some((pre, across_call)) = sym_pre
-                        && hoisted_syms[l0 as usize] < MAX_HOISTED_SYMS
+                        && hoisted_syms[l0 as usize] < forge_codegen::cfg::MAX_HOISTED_SYMS
                         && matches!(self.symbol_target(sym), Ok((_, false)))
                     {
                         let r = f.first_result(inst);
@@ -2790,110 +2615,66 @@ impl<'a> Lower<'a> {
     /// back: so does a callee it passes the pointer on to as the callee's own.
     fn tail_call_candidate(&self, ret: Inst, ret_args: ValueList) -> Option<Inst> {
         let f = self.f;
-        if self.c.funclet || self.c.canary_slot.is_some() || crate::no_tail_calls() {
+        if self.c.funclet || self.c.canary_slot.is_some() {
             return None;
         }
         let block = Block::new(self.cur_block as usize);
-        let insts = f.block_insts(block);
-        let k = insts.iter().position(|&i| i == ret)?;
-        let mut call_pos = k.checked_sub(1)?;
-        while matches!(*f.inst(insts[call_pos]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
-            call_pos = call_pos.checked_sub(1)?;
-        }
-        let call = insts[call_pos];
-        if !self.c.hoisted[self.cur_block as usize].is_empty() {
-            return None;
-        }
-        let lib_sig;
-        let (sig, args) = match *f.inst(call) {
-            InstData::Call { callee, args } => {
-                let sig = match forge_codegen::legalize::func_id_libcall(callee) {
-                    Some(lc) => {
-                        lib_sig = forge_codegen::legalize::libcall_signature(lc);
-                        // The Win64 wide runtime adapter needs temporaries in this frame.
-                        if self.c.win64 && lib_sig.params.iter().chain(&lib_sig.returns).any(|p| p.ty == Type::I128) {
-                            return None;
-                        }
-                        &lib_sig
-                    }
-                    None => {
-                        let name = &self.decls.func(callee).name;
-                        if name.starts_with("__forge_is_constant") || name.starts_with(crate::X86_INTRINSIC_PREFIX) {
-                            return None;
-                        }
-                        &self.decls.func(callee).sig
-                    }
-                };
-                (sig, args)
-            }
-            InstData::CallIndirect { sig, args, .. } => (&f.sigs[sig.index()], args),
-            _ => return None,
-        };
-        // A Win64 void wrapper may discard a scalar return in a volatile
-        // register. Both functions must still agree on hidden sret operands.
-        let win64 = crate::abi::uses_win64(sig, self.c.win64);
-        if win64 != crate::abi::uses_win64(&f.sig, self.c.win64) {
-            return None;
-        }
-        let discarded = win64 && f.sig.returns.is_empty() && self.c.sret.is_none()
-            && sig.params.iter().all(|p| p.purpose != ArgPurpose::StructReturn)
-            && sig.returns.len() == 1 && sig.returns[0].ty.is_int() && sig.returns[0].ty.bits() <= 64;
-        if sig.variadic_from.is_some() || (!discarded && sig.returns != f.sig.returns) {
-            return None;
-        }
-        let strip_nonnull = |mut v: Value| {
-            loop {
-                v = f.resolve(v);
-                if let ValueDef::Result(d, 0) = f.value_def(v)
-                    && let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = *f.inst(d)
-                {
-                    v = arg;
-                    continue;
+        let own_win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
+        forge_codegen::tail_call::find_tail_call_candidate(
+            f,
+            self.decls,
+            block,
+            ret,
+            ret_args,
+            self.c.hoisted[self.cur_block as usize].is_empty(),
+            self.c.has_stack_addr,
+            |callee, lc, sig| match lc {
+                Some(_) => !(self.c.win64 && sig.params.iter().chain(&sig.returns).any(|p| p.ty == Type::I128)),
+                None => {
+                    let name = &self.decls.func(callee).name;
+                    !name.starts_with("__forge_is_constant") && !name.starts_with(crate::X86_INTRINSIC_PREFIX)
                 }
-                return v;
-            }
-        };
-        let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
-        let ret_vals = f.list(ret_args);
-        if !discarded
-            && (ret_vals.len() != results.len() || !ret_vals.iter().zip(&results).all(|(&a, &r)| strip_nonnull(a) == r))
-        {
-            return None;
-        }
-        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
-        if nflat != f.list(args).len() {
-            return None;
-        }
-        if self.c.sret.is_some() {
-            let at = |sig: &Signature| {
-                let k = sig.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)?;
-                Some(sig.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum::<usize>())
-            };
-            let (own, theirs) = (at(&f.sig)?, at(sig)?);
-            if f.resolve(f.list(args)[theirs]) != f.block_params(f.entry_block()?)[own] {
-                return None;
-            }
-        }
-        // A by-value aggregate is passed as a pointer to a copy in the
-        // departing frame, which a sibling call would leave behind.
-        if sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
-            return None;
-        }
-        let abi = classify(sig, &[], self.c.win64).ok()?;
-        let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
-        // A Win64 tail call inherits the caller's 32-byte home area. A vector
-        // argument would point into a temporary in the departing frame.
-        let home_size = if win64 { 32 } else { 0 };
-        if win64 && sig.params.iter().any(|p| p.ty.is_vector()) {
-            return None;
-        }
-        if abi.stack_size != home_size || !abi.args.iter().all(in_regs) || !abi.rets.iter().all(in_regs) {
-            return None;
-        }
-        if self.c.has_stack_addr && forge_codegen::tail_call::stack_addr_escapes_to_tail_call(f, self.decls, block, call) {
-            return None;
-        }
-        Some(call)
+            },
+            |sig| {
+                let win64 = crate::abi::uses_win64(sig, self.c.win64);
+                win64 == own_win64
+                    && win64
+                    && f.sig.returns.is_empty()
+                    && self.c.sret.is_none()
+                    && sig.params.iter().all(|p| p.purpose != ArgPurpose::StructReturn)
+                    && sig.returns.len() == 1
+                    && sig.returns[0].ty.is_int()
+                    && sig.returns[0].ty.bits() <= 64
+            },
+            |sig, args| {
+                let win64 = crate::abi::uses_win64(sig, self.c.win64);
+                if win64 != own_win64 {
+                    return false;
+                }
+                if self.c.sret.is_some() {
+                    let at = |s: &Signature| {
+                        let k = s.params.iter().position(|p| p.purpose == ArgPurpose::StructReturn)?;
+                        Some(s.params[..k].iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum::<usize>())
+                    };
+                    let (Some(own), Some(theirs), Some(entry)) = (at(&f.sig), at(sig), f.entry_block()) else {
+                        return false;
+                    };
+                    if f.resolve(f.list(args)[theirs]) != f.block_params(entry)[own] {
+                        return false;
+                    }
+                }
+                if sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
+                    return false;
+                }
+                let Ok(abi) = classify(sig, &[], self.c.win64) else { return false };
+                let in_regs = |l: &ArgLoc| matches!(l, ArgLoc::Reg(_) | ArgLoc::RegPair(..));
+                let home_size = if win64 { 32 } else { 0 };
+                !(win64 && sig.params.iter().any(|p| p.ty.is_vector()))
+                    && abi.stack_size == home_size
+                    && abi.args.iter().all(in_regs)
+                    && abi.rets.iter().all(in_regs)
+            },
+        )
     }
 
     fn add_info(&mut self, ci: CallInfo) -> u32 {
@@ -2916,13 +2697,6 @@ impl<'a> Lower<'a> {
     /// `brif` or `select` on an overflow flag: compute the overflow op where
     /// the flags are read and use them directly, when the op's value result
     /// is not used between the op and that place.
-    ///
-    /// The flags are read where the instruction being lowered (`cur_pos`)
-    /// is emitted: `user` itself, or the `jump` that `user` (a `select`)
-    /// was sunk into, which emits it right before the jump. The op defines
-    /// its value result there too, so every instruction up to that place
-    /// is checked, not only those up to `user`: they are all emitted before
-    /// the value would be defined.
     fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<Cc> {
         let f = self.f;
         let cond = f.resolve(cond);
@@ -2964,8 +2738,6 @@ impl<'a> Lower<'a> {
     /// * `v = a & b`: `ptest a, b`, `ZF` (`testz`);
     /// * `v = !a & b`: `ptest a, b`, `CF` (`testc`);
     /// * else `ptest v, v`, `ZF`.
-    ///
-    /// Fuses nothing when it returns `None`.
     fn ptest_zero(&mut self, x: Value, user: Inst) -> Option<Cc> {
         let f = self.f;
         let d = self.fusable(x, user)?;
@@ -3832,13 +3604,6 @@ impl<'a> Lower<'a> {
 /// loop index past the add that advances it. Put that add after the last
 /// vector read so allocation can update the index in place. Otherwise a
 /// copy on the back edge can also cost a separate jump.
-///
-/// Work backwards through straight-line vector code and flag-dead adds.
-/// Only the final load's base and index are candidates, and only one
-/// dependency check scans the suffix. The listed vector ALU ops, pool
-/// shuffles and stores between the add and the final load do not block sinking
-/// the add; flag producers are never moved across their consumers, and the
-/// relative order of memory accesses is unchanged.
 fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
     let end = match insts {
         [body @ .., MInst::Jump { .. }] => body.len(),
@@ -3850,8 +3615,6 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
         match insts[i] {
             MInst::Load { op: LoadOp::V128 | LoadOp::V256 | LoadOp::V512, mem, .. }
             | MInst::VAluMem { mem, .. }
-            | MInst::VexAluMem256 { mem, .. }
-            | MInst::VexUnMem256 { mem, .. }
             | MInst::VUnMem { mem, .. }
             | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
             | MInst::EvexUnMem { mem, .. }
@@ -3860,7 +3623,7 @@ fn sink_vector_updates(insts: &mut [MInst], locs: &mut [u64]) {
                 last.get_or_insert((i, mem));
             }
             MInst::VAlu { .. } | MInst::VUnImm { .. } | MInst::VAluImm { .. }
-            | MInst::VexAlu256 { .. } | MInst::VexAluPool256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. }
+            | MInst::VexAluPool256 { .. } | MInst::Evex { .. } | MInst::EvexTern { .. }
             | MInst::Store { .. } | MInst::StoreImm { .. } => {}
             MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd, rn, .. }
                 if rd.is_virtual() && rn.is_virtual() => {
@@ -3943,11 +3706,6 @@ fn has_live_in_flags(insts: &[MInst]) -> bool {
 
 /// Sink pure single-def register instructions from a conditional-branch block
 /// into a single-predecessor successor when their result is only used there.
-///
-/// Moving such instructions past the branch avoids executing them on the other
-/// path, shrinks their live ranges in the branching block, and lets two-address
-/// operations (like pointer increments or shifts) update operands in place once
-/// those operands are dead along the target edge.
 fn sink_edge_insts(c: &mut LowerCtx) {
     let nb = c.mblocks.len();
     if nb < 2 || c.insts.is_empty() {
@@ -4267,66 +4025,4 @@ fn sink_edge_insts(c: &mut LowerCtx) {
     }
 }
 
-/// Loop rotation by block placement: for a loop `H: brif c, body, exit;
-/// ...; L: jump H` laid out header-first, move `H` right after its last
-/// latch `L`. The latch then falls through into the header test.
-fn rotate_loops(f: &Function, order: &mut Vec<Block>, scratch: &mut Vec<Block>) {
-    let n = f.blocks.len();
-    if order.len() < 3 {
-        return;
-    }
-    let mut pos = vec![u32::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        pos[b.index()] = i as u32;
-    }
-    let mut move_after = vec![u32::MAX; n];
-    let mut any = false;
-    for (li, &l) in order.iter().enumerate() {
-        let Some(t) = f.terminator(l) else { continue };
-        let InstData::Jump { dest } = *f.inst(t) else { continue };
-        let h = dest.block;
-        let hp = pos[h.index()];
-        if hp == 0 || hp >= li as u32 || f.blocks[h.index()].cold {
-            continue;
-        }
-        let Some(ht) = f.terminator(h) else { continue };
-        let InstData::Brif { then_dest, else_dest, .. } = *f.inst(ht) else { continue };
-        let next = order[hp as usize + 1];
-        if then_dest.block != next && else_dest.block != next {
-            continue;
-        }
-        if f.block_insts(h).len() > 8 {
-            continue;
-        }
-        let m = &mut move_after[h.index()];
-        if *m == u32::MAX || *m < li as u32 {
-            *m = li as u32;
-            any = true;
-        }
-    }
-    if !any {
-        return;
-    }
-    scratch.clear();
-    let mut at: Vec<(u32, Block)> = Vec::new();
-    for &b in order.iter() {
-        let m = move_after[b.index()];
-        if m != u32::MAX {
-            at.push((m, b));
-        }
-    }
-    at.sort_by_key(|x| std::cmp::Reverse(x.0));
-    for (i, &b) in order.iter().enumerate() {
-        if move_after[b.index()] == u32::MAX {
-            scratch.push(b);
-        }
-        while let Some(&(m, h)) = at.last() {
-            if m as usize != i {
-                break;
-            }
-            scratch.push(h);
-            at.pop();
-        }
-    }
-    std::mem::swap(order, scratch);
-}
+

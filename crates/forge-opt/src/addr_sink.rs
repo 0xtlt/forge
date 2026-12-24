@@ -28,17 +28,10 @@
 //!
 //! AArch64 has no 64-bit displacement or scaled index plus offset to fold
 //! these into, so there the copies only add instructions.
-//!
-//! `FORGE_NO_ADDR_SINK=1` turns the pass off.
 
-use forge_ir::{BinaryOp, Block, Function, Inst, InstData, Type, UnaryOp, Value};
+use forge_ir::{BinaryOp, Block, Function, Inst, InstData, Type, Value};
 
 use crate::PassCtx;
-
-fn disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FORGE_NO_ADDR_SINK").is_some_and(|v| v != "0"))
-}
 
 /// A constant that no 32-bit displacement holds.
 fn big_const(f: &Function, v: Value) -> bool {
@@ -61,10 +54,7 @@ fn scaled(f: &Function, v: Value) -> Option<(Value, Value)> {
 /// constant base may be copied.
 fn sinkable(f: &Function, def_block: &[Option<Block>], b: Block, wide: bool, i: Inst) -> Option<(Value, Value)> {
     let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = *f.inst(i) else { return None };
-    let mut a = f.resolve(addr);
-    while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(a) {
-        a = f.resolve(arg);
-    }
+    let a = crate::util::strip_nonnull(f, addr);
     if f.value_type(a) != Type::I64 {
         return None;
     }
@@ -83,7 +73,7 @@ fn sinkable(f: &Function, def_block: &[Option<Block>], b: Block, wide: bool, i: 
 }
 
 pub(crate) fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    if !cx.decls.x86_64 || disabled() {
+    if !cx.decls.x86_64 {
         return false;
     }
     let mut def_block: Vec<Option<Block>> = vec![None; f.insts.len()];

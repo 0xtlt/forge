@@ -17,11 +17,11 @@
 //! on every path (the vtable of a `Box<dyn Trait>` it makes): its callers
 //! use the address where they loaded through the result.
 
-use forge_ir::{ArgPurpose, DataKind, FuncId, Function, Inst, InstData, Linkage, MemFlags, Module, ModuleDecls, Symbol, Type, UnaryOp, Value, ValueDef};
+use forge_ir::{ArgPurpose, DataKind, FuncId, Function, Inst, InstData, Linkage, MemFlags, Module, ModuleDecls, Symbol, Type, Value, ValueDef};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::util::iconst_of;
+use crate::util::{iconst_of, strip_nonnull};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Arg {
@@ -46,7 +46,7 @@ impl Arg {
 /// Returns the number of parameters replaced.
 pub fn propagate_constant_args(m: &mut Module) -> usize {
     let mut touched = forge_ir::BitSet::new(m.decls.funcs.len());
-    propagate_constant_args_marked(m, &mut touched, true, crate::options().devirt, &mut Vec::new())
+    propagate_constant_args_marked(m, &mut touched, true, true, &mut Vec::new())
 }
 
 /// [`propagate_constant_args`], marking the functions it changed and
@@ -305,17 +305,6 @@ fn returned_symbols(m: &Module) -> Vec<Returned> {
     if out.iter().all(|r| r.iter().all(|x| x.is_none())) { Vec::new() } else { out }
 }
 
-/// The value `v` is, under the `nonnull` markers of references.
-fn strip_nonnull(f: &Function, mut v: Value) -> Value {
-    // Cross-block references in unreachable code can form a cycle.
-    // A remaining marker is conservatively treated as an unknown value.
-    for _ in 0..64 {
-        let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) else { break };
-        v = arg;
-    }
-    v
-}
-
 /// Gives the uses of the values in `known`, each always the address of a
 /// symbol plus an offset, the address itself where that decides something:
 /// a load from read-only data defined here, which may fold; an indirect
@@ -331,7 +320,7 @@ fn use_symbols(body: &mut Function, decls: &ModuleDecls, known: &FxHashMap<Value
         }
         Symbol::Func(_) => false,
     };
-    let fact = |body: &Function, v: Value| known.get(&strip_nonnull(body, v)).copied();
+    let fact = |body: &Function, v: Value| known.get(&crate::util::strip_nonnull(body, v)).copied();
     let mut changed = 0;
     for bi in 0..body.layout.len() {
         let b = body.layout[bi];

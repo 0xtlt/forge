@@ -14,35 +14,22 @@
 # (FORGE_TOOLCHAIN=1.100.1 PLUGIN=.../librustc_codegen_forge.so).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-# The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
-TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
-PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.so}
-RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
+. "$ROOT/tests/x86_host.sh"
+TARGET=
+X86_NO_DEFAULT_TARGET=1
+x86_init
 SRC=$ROOT/tests/rust/x86_mulhi_avg.rs
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/forge-x86-mulhi-avg.XXXXXX")
 trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 # Stable toolchains take `-Zcodegen-backend` and the test's features this way.
 export RUSTC_BOOTSTRAP=1
 
-# `llvm-objdump`: $LLVM_OBJDUMP, on PATH, or the toolchain's llvm-tools.
-OBJDUMP=${LLVM_OBJDUMP:-}
-if [ -z "$OBJDUMP" ]; then
-    if llvm-objdump --version >/dev/null 2>&1; then
-        OBJDUMP=llvm-objdump
-    else
-        SYSROOT=$("$RUSTC" "+$TOOLCHAIN" --print sysroot)
-        for f in "$SYSROOT"/lib/rustlib/*/bin/llvm-objdump; do
-            [ -x "$f" ] && OBJDUMP=$f && break
-        done
-    fi
-fi
+OBJDUMP=$(find_llvm_objdump)
 [ -n "$OBJDUMP" ] || { echo "llvm-objdump not found (install llvm-tools or set LLVM_OBJDUMP)" >&2; exit 1; }
 
 for opt in ${OPTS:-0 1 2 3}; do
     for backend in llvm forge; do
-        set --
-        [ "$backend" = llvm ] || set -- "-Zcodegen-backend=$PLUGIN"
-        "$RUSTC" "+$TOOLCHAIN" --edition=2021 -Copt-level="$opt" "$@" "$SRC" -o "$OUT/$backend-$opt"
+        x86_compile "$backend" "$opt" "$SRC" "$OUT/$backend-$opt"
         "$OUT/$backend-$opt" > "$OUT/$backend-$opt.txt"
     done
     cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"

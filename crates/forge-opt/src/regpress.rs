@@ -1,30 +1,17 @@
 //! Intra-block GPR register-pressure sinker for pure instructions (`regpress`).
 //!
-//! Run from [`crate::fsched::run`] at O2+ after `sink_slack` and before
-//! `schedule_blocks`. In high-pressure integer blocks (such as slicing-by-16
-//! CRC32C, AES T-tables, lookup-table hashing, and decoders), source code often
-//! extracts many narrow values (`bswap`, `ushr`, `trunc`, `uext`, address
-//! arithmetic) ahead of their table lookups or uses, spiking simultaneous live
-//! GPRs above the target register budget (`13` on x86-64, `26` on AArch64).
-//! Sinking pure single-result GPR computations down to their first in-block
-//! consumer collapses those premature live ranges and avoids allocator spills
-//! and `SymbolAddr` rematerializations inside hot loops.
+//! Run from [`crate::fsched::run`] at O2+ to sink pure single-result GPR
+//! computations down to their first in-block consumer when simultaneous live
+//! GPRs exceed the target budget (`13` on x86-64, `26` on AArch64).
 //!
 //! # Soundness invariants
 //!
-//! 1. Only `is_pure()` (non-trapping) single-result instructions move. Loads,
-//!    stores, calls, atomics, fences, traps, and landing pads are anchors and
-//!    never move. Memory and effect order are unchanged bit for bit.
-//! 2. Instructions only move down within their block, to a slot still before
-//!    every user. Operands were already earlier, so SSA dominance holds.
-//! 3. Nothing moves past `end_insert_pos(b)` (invoke and unwind values) or
-//!    across a barrier (memory write, call, sync barrier, or trap).
-//! 4. The pass is a pure permutation: no instruction is created or deleted,
-//!    and `f.locs` (keyed by `Inst`) is untouched. Line-table stepping may
-//!    shift, as it already does with `fsched`.
-//! 5. Heuristic guarantee: the committed order never has a higher estimated
-//!    GPR peak than the original (re-evaluated by the same linear sweep and
-//!    committed only when `new_peak < old_peak`).
+//! 1. Only `is_pure()` single-result ops move; loads, stores, calls, atomics,
+//!    fences, traps, and landing pads stay anchored (memory/effect order unchanged).
+//! 2. Moves only downward within a block, before every user (SSA dominance holds),
+//!    never past `end_insert_pos(b)` or across a write/call/sync/trap barrier.
+//! 3. Pure permutation of existing instructions (`f.locs` untouched); committed
+//!    only when the re-evaluated peak strictly decreases (`new_peak < old_peak`).
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -105,19 +92,7 @@ impl RegpressScratch {
 }
 
 thread_local! {
-    static REGPRESS_SCRATCH: std::cell::RefCell<RegpressScratch> =
-        std::cell::RefCell::new(RegpressScratch::default());
-}
-
-fn recycle_scratch(sc: RegpressScratch) {
-    if sc.total_uses.capacity() <= 1 << 16
-        && sc.val_idx.capacity() <= 1 << 16
-        && sc.touched_vals.capacity() <= 1 << 14
-        && sc.user_slot.capacity() <= 1 << 15
-        && sc.candidate.capacity() <= 1 << 12
-    {
-        let _ = REGPRESS_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
+    static REGPRESS_SCRATCH: crate::util::ScratchPool<RegpressScratch> = crate::util::ScratchPool::default();
 }
 
 /// Allocatable GPR budget for the current target (`None` disables the pass).
@@ -181,9 +156,7 @@ fn is_movable_op(d: &InstData) -> bool {
         )
 }
 
-/// Barrier predicate matching x86-64 load-fusion epochs (`lower.rs`):
-/// memory writes (excluding zero-code `Lifetime` markers), calls, sync
-/// barriers, and traps.
+/// Barrier matching x86-64 load-fusion epochs (`lower.rs`): writes (except `Lifetime`), calls, syncs, traps.
 #[inline]
 fn is_barrier(d: &InstData) -> bool {
     (d.writes_memory() && !matches!(d, InstData::Lifetime { .. }))
@@ -295,7 +268,13 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     };
     let resolved = !f.has_aliases();
-    let mut sc = REGPRESS_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = crate::util::ScratchPool::take(&REGPRESS_SCRATCH, |sc| {
+        sc.total_uses.capacity() <= 1 << 16
+            && sc.val_idx.capacity() <= 1 << 16
+            && sc.touched_vals.capacity() <= 1 << 14
+            && sc.user_slot.capacity() <= 1 << 15
+            && sc.candidate.capacity() <= 1 << 12
+    });
     let mut have_uses = false;
     let mut changed = false;
 
@@ -495,10 +474,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         }
 
         // Step 4: O(n) counting sort rebuild into `sc.candidate`.
-        sc.group_count.clear();
-        sc.group_count.resize(n + 1, 0);
-        for &a in &sc.anchor[..n] {
-            sc.group_count[a as usize] += 1;
+        let sc_ref = &mut *sc;
+        sc_ref.group_count.clear();
+        sc_ref.group_count.resize(n + 1, 0);
+        for &a in &sc_ref.anchor[..n] {
+            sc_ref.group_count[a as usize] += 1;
         }
         sc.group_off.clear();
         sc.group_off.resize(n + 1, 0);
@@ -534,19 +514,17 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         sc.candidate = cand;
     }
 
-    recycle_scratch(sc);
     changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::parse::parse_module;
+    use crate::test_util::{body, check_buf_kernel, fill_bytes, parse, text};
+    use forge_interp::Val;
 
     fn run_fsched_x64(src: &str) -> Module {
-        let mut m = parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
+        let mut m = parse(src);
         m.decls.x86_64 = true;
         let id = m.decls.func_by_name("f").unwrap();
         let decls = m.decls.clone();
@@ -566,12 +544,10 @@ mod tests {
         estimate_peak(f, &orig[..n], &orig[n..], resolved, &mut sc)
     }
 
-    /// Builds a slicing-by-16 CRC32C-like single-block function with a 16x256x4
-    /// byte lookup table, 4 word loads, `a ^ crc`, 4 `bswap`, 12 `ushr`,
-    /// 16 `trunc`/`uext`, 16 table loads, and a `bxor` chain.
+    /// Slicing-by-16 CRC32C-like block with 16 early byte extractions before 16 table loads.
     fn crc_slicing16_ir() -> String {
         let mut tbl_bytes = String::new();
-        let mut state: u32 = 0x1234_5678;
+        let mut state = 0x1234_5678u32;
         for _ in 0..(16 * 256) {
             state ^= state << 13;
             state ^= state >> 17;
@@ -584,55 +560,32 @@ mod tests {
             "data @table local rodata align 4 = \"{tbl_bytes}\"\n\
              func @f(i64, i32) -> i32 export {{\n\
              block0(ptr: i64, crc: i32):\n\
-               tbl = symbol_addr @table\n\
-               c2 = iconst.i64 2\n\
-               s8 = iconst.i32 8\n\
-               s16 = iconst.i32 16\n\
-               s24 = iconst.i32 24\n\
-               w0 = load.i32 notrap ptr\n\
-               w1 = load.i32 notrap ptr+4\n\
-               w2 = load.i32 notrap ptr+8\n\
-               w3 = load.i32 notrap ptr+12\n\
-               a = bxor w0, crc\n\
-               b0 = bswap.i32 a\n\
-               b1 = bswap.i32 w1\n\
-               b2 = bswap.i32 w2\n\
-               b3 = bswap.i32 w3\n"
+               tbl = symbol_addr @table\n  c2 = iconst.i64 2\n\
+               s8 = iconst.i32 8\n  s16 = iconst.i32 16\n  s24 = iconst.i32 24\n\
+               w0 = load.i32 notrap ptr\n  w1 = load.i32 notrap ptr+4\n\
+               w2 = load.i32 notrap ptr+8\n  w3 = load.i32 notrap ptr+12\n\
+               a = bxor w0, crc\n  b0 = bswap.i32 a\n  b1 = bswap.i32 w1\n\
+               b2 = bswap.i32 w2\n  b3 = bswap.i32 w3\n"
         );
-        // Extract all 16 bytes early (12 ushr + 16 trunc.i8) before table lookups.
         for w in 0..4 {
-            s.push_str(&format!("  sh{w}_1 = ushr b{w}, s8\n"));
-            s.push_str(&format!("  sh{w}_2 = ushr b{w}, s16\n"));
-            s.push_str(&format!("  sh{w}_3 = ushr b{w}, s24\n"));
+            s.push_str(&format!("  sh{w}_1 = ushr b{w}, s8\n  sh{w}_2 = ushr b{w}, s16\n  sh{w}_3 = ushr b{w}, s24\n"));
         }
         for w in 0..4 {
-            s.push_str(&format!("  t{w}_0 = trunc.i8 b{w}\n"));
-            s.push_str(&format!("  t{w}_1 = trunc.i8 sh{w}_1\n"));
-            s.push_str(&format!("  t{w}_2 = trunc.i8 sh{w}_2\n"));
-            s.push_str(&format!("  t{w}_3 = trunc.i8 sh{w}_3\n"));
+            s.push_str(&format!("  t{w}_0 = trunc.i8 b{w}\n  t{w}_1 = trunc.i8 sh{w}_1\n  t{w}_2 = trunc.i8 sh{w}_2\n  t{w}_3 = trunc.i8 sh{w}_3\n"));
         }
-        // 16 table lookups (w=3..0 so `a`-bytes are consumed last, mirroring reassoc).
         let mut prev_acc: Option<String> = None;
-        let mut row = 0usize;
-        for w in (0..4).rev() {
-            for k in 0..4 {
-                let off = row * 1024;
-                s.push_str(&format!("  u{row} = uext.i64 t{w}_{k}\n"));
-                s.push_str(&format!("  idx{row} = ishl u{row}, c2\n"));
-                s.push_str(&format!("  addr{row} = iadd tbl, idx{row}\n"));
-                if off == 0 {
-                    s.push_str(&format!("  v{row} = load.i32 notrap addr{row}\n"));
-                } else {
-                    s.push_str(&format!("  v{row} = load.i32 notrap addr{row}+{off}\n"));
-                }
-                if let Some(acc) = prev_acc {
+        for (row, (w, k)) in (0..4).rev().flat_map(|w| (0..4).map(move |k| (w, k))).enumerate() {
+            let off = if row == 0 { String::new() } else { format!("+{}", row * 1024) };
+            s.push_str(&format!(
+                "  u{row} = uext.i64 t{w}_{k}\n  idx{row} = ishl u{row}, c2\n  addr{row} = iadd tbl, idx{row}\n  v{row} = load.i32 notrap addr{row}{off}\n"
+            ));
+            prev_acc = Some(match prev_acc {
+                Some(acc) => {
                     s.push_str(&format!("  acc{row} = bxor {acc}, v{row}\n"));
-                    prev_acc = Some(format!("acc{row}"));
-                } else {
-                    prev_acc = Some(format!("v{row}"));
+                    format!("acc{row}")
                 }
-                row += 1;
-            }
+                None => format!("v{row}"),
+            });
         }
         s.push_str(&format!("  return {}\n}}\n", prev_acc.unwrap()));
         s
@@ -641,270 +594,113 @@ mod tests {
     #[test]
     fn crc_slicing16_drops_peak_below_budget_and_refines() {
         let src = crc_slicing16_ir();
-        let orig = parse_module(&src).unwrap();
+        let orig = parse(&src);
         let after = run_fsched_x64(&src);
-        let id = orig.decls.func_by_name("f").unwrap();
-        let f_orig = orig.body(id).unwrap();
-        let f_after = after.body(id).unwrap();
+        let (f_orig, f_after) = (body(&orig, "f"), body(&after, "f"));
+        let peak_before = peak_of_block(f_orig, f_orig.layout[0]);
+        let peak_after = peak_of_block(f_after, f_after.layout[0]);
+        assert!(peak_before > 13 && peak_after < 13, "peak {peak_before} -> {peak_after}");
 
-        let b0_orig = f_orig.layout[0];
-        let b0_after = f_after.layout[0];
-        let peak_before = peak_of_block(f_orig, b0_orig);
-        let peak_after = peak_of_block(f_after, b0_after);
-        assert!(peak_before > 13, "expected initial peak > 13, got {peak_before}");
-        assert!(peak_after < 13, "expected post-regpress peak < 13, got {peak_after} (was {peak_before})");
-
-        // Every `ushr` must sit right before its `trunc` -> `uext` -> `ishl` -> `iadd` -> `load`.
-        let insts = f_after.block_insts(b0_after);
+        let insts = f_after.block_insts(f_after.layout[0]);
         let mut ushr_count = 0usize;
         for (pos, &inst) in insts.iter().enumerate() {
             if matches!(f_after.inst(inst), InstData::Binary { op: BinaryOp::Ushr, .. }) {
                 ushr_count += 1;
                 let r_ushr = f_after.first_result(inst);
-                // Next instruction must be its `trunc.i8`.
-                let next_inst = insts[pos + 1];
-                assert!(
-                    matches!(f_after.inst(next_inst), InstData::Unary { op: UnaryOp::Trunc, arg, .. } if f_after.resolve(*arg) == r_ushr),
-                    "expected trunc immediately after ushr at pos {pos}:\n{f_after}"
-                );
-                let r_trunc = f_after.first_result(next_inst);
-                let uext_inst = insts[pos + 2];
-                assert!(
-                    matches!(f_after.inst(uext_inst), InstData::Unary { op: UnaryOp::Uext, arg, .. } if f_after.resolve(*arg) == r_trunc),
-                    "expected uext immediately after trunc at pos {pos}:\n{f_after}"
-                );
+                let next = insts[pos + 1];
+                assert!(matches!(f_after.inst(next), InstData::Unary { op: UnaryOp::Trunc, arg, .. } if f_after.resolve(*arg) == r_ushr));
+                let r_trunc = f_after.first_result(next);
+                assert!(matches!(f_after.inst(insts[pos + 2]), InstData::Unary { op: UnaryOp::Uext, arg, .. } if f_after.resolve(*arg) == r_trunc));
             }
         }
         assert_eq!(ushr_count, 12);
 
-        // Verify semantic equivalence with interpreter on multiple random 16-byte inputs.
-        // Allocate a 16-byte stack buffer via a wrapper function in a module copy.
-        let mut wrapper_orig = orig.clone();
-        let mut wrapper_after = after.clone();
-        let add_driver = |m: &mut Module| -> FuncId {
-            let sig = Signature {
-                params: vec![AbiParam::new(Type::I64), AbiParam::new(Type::I64), AbiParam::new(Type::I32)],
-                returns: vec![AbiParam::new(Type::I32)],
-                ..Default::default()
-            };
-            let driver_id = m.declare_func("driver", sig.clone(), Linkage::Export);
-            let mut df = Function::new("driver", sig);
-            let slot = df.create_stack_slot(16, 4);
-            let bb = df.append_block();
-            let lo = df.append_block_param(bb, Type::I64);
-            let hi = df.append_block_param(bb, Type::I64);
-            let crc = df.append_block_param(bb, Type::I32);
-            let p = df.make_inst(InstData::StackAddr { slot, offset: 0 }, &[Type::I64]);
-            df.append_inst(bb, p);
-            let pv = df.first_result(p);
-            let st0 = df.make_inst(InstData::Store { value: lo, addr: pv, offset: 0, flags: MemFlags::NOTRAP }, &[]);
-            df.append_inst(bb, st0);
-            let st1 = df.make_inst(InstData::Store { value: hi, addr: pv, offset: 8, flags: MemFlags::NOTRAP }, &[]);
-            df.append_inst(bb, st1);
-            let args = df.make_list(&[pv, crc]);
-            let call = df.make_inst(InstData::Call { callee: id, args }, &[Type::I32]);
-            df.append_inst(bb, call);
-            let rv = df.first_result(call);
-            let rets = df.make_list(&[rv]);
-            let ret = df.make_inst(InstData::Return { args: rets }, &[]);
-            df.append_inst(bb, ret);
-            m.define_func(driver_id, df);
-            driver_id
-        };
-        let d_orig = add_driver(&mut wrapper_orig);
-        let d_after = add_driver(&mut wrapper_after);
-        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..8 {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            let lo = rng;
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            let hi = rng;
-            let crc = (rng >> 32) as u32;
-            let args = [
-                Val::new(Type::I64, lo as u128),
-                Val::new(Type::I64, hi as u128),
-                Val::new(Type::I32, crc as u128),
-            ];
-            check_refines(
-                &run_outcome(&wrapper_orig, d_orig, &args, 50_000),
-                &run_outcome(&wrapper_after, d_after, &args, 50_000),
-            )
-            .unwrap();
+        for seed in 0..8u64 {
+            let buf = fill_bytes(seed, 16);
+            let crc = seed.wrapping_mul(0x9e37_79b9) as i32;
+            check_buf_kernel(&orig, &after, "f", &[&buf], |ptrs| vec![Val::ptr(ptrs[0]), Val::i32(crc)]);
         }
     }
 
     #[test]
     fn low_pressure_block_is_byte_identical() {
-        let src = r#"
-func @f(i64, i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, c: i64, d: i64):
-  k1 = iconst.i64 1
-  k2 = iconst.i64 2
-  k3 = iconst.i64 3
-  t0 = iadd a, k1
-  t1 = bxor b, k2
-  t2 = ushr c, k3
-  t3 = iadd d, k1
-  s0 = iadd t0, t1
-  s1 = bxor s0, t2
-  s2 = iadd s1, t3
-  u0 = iadd s2, a
-  u1 = bxor u0, b
-  u2 = iadd u1, c
-  u3 = bxor u2, d
-  u4 = iadd u3, k1
-  u5 = bxor u4, k2
-  return u5
-}
-"#;
-        let orig = parse_module(src).unwrap();
+        let src = "func @f(i64, i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, c: i64, d: i64):\n\
+            k1 = iconst.i64 1\n  k2 = iconst.i64 2\n  k3 = iconst.i64 3\n\
+            t0 = iadd a, k1\n  t1 = bxor b, k2\n  t2 = ushr c, k3\n  t3 = iadd d, k1\n\
+            s0 = iadd t0, t1\n  s1 = bxor s0, t2\n  s2 = iadd s1, t3\n\
+            u0 = iadd s2, a\n  u1 = bxor u0, b\n  u2 = iadd u1, c\n  u3 = bxor u2, d\n  u4 = iadd u3, k1\n  u5 = bxor u4, k2\n  return u5\n}\n";
+        let orig = parse(src);
         let after = run_fsched_x64(src);
-        let id = orig.decls.func_by_name("f").unwrap();
-        assert!(peak_of_block(orig.body(id).unwrap(), orig.body(id).unwrap().layout[0]) <= 13);
-        assert_eq!(
-            forge_ir::print::function_to_string(orig.body(id).unwrap(), Some(&orig.decls)),
-            forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls)),
-        );
+        let f = body(&orig, "f");
+        assert!(peak_of_block(f, f.layout[0]) <= 13);
+        assert_eq!(text(&orig, "f"), text(&after, "f"));
     }
 
     #[test]
     fn never_crosses_store_call_sync_or_end_insert_pos() {
-        // 1. Store barrier: pure ops defined before a store must not sink past it.
-        let mut store_ir = String::from(
-            "decl @side(i64) import\n\
-             func @f(i64, i64) -> i64 export {\n\
-             block0(p: i64, x: i64):\n\
-               k1 = iconst.i64 1\n",
-        );
-        for i in 0..16 {
-            store_ir.push_str(&format!("  c{i} = iconst.i64 {}\n", i + 1));
-            store_ir.push_str(&format!("  v{i} = ushr x, c{i}\n"));
-        }
-        store_ir.push_str("  store x, p\n");
+        let mut prefix = String::new();
+        let mut suffix = String::new();
         let mut acc = String::from("x");
         for i in 0..16 {
-            store_ir.push_str(&format!("  a{i} = bxor {acc}, v{i}\n"));
+            prefix.push_str(&format!("  c{i} = iconst.i64 {}\n  v{i} = ushr x, c{i}\n", i + 1));
+            suffix.push_str(&format!("  a{i} = bxor {acc}, v{i}\n"));
             acc = format!("a{i}");
         }
-        store_ir.push_str(&format!("  return {acc}\n}}\n"));
-
-        let after_store = run_fsched_x64(&store_ir);
-        let id = after_store.decls.func_by_name("f").unwrap();
-        let f_s = after_store.body(id).unwrap();
-        let insts_s = f_s.block_insts(f_s.layout[0]);
-        let store_pos = insts_s.iter().position(|&i| matches!(f_s.inst(i), InstData::Store { .. })).unwrap();
-        for (pos, &inst) in insts_s.iter().enumerate() {
-            if matches!(f_s.inst(inst), InstData::Binary { op: BinaryOp::Ushr, .. }) {
-                assert!(pos < store_pos, "ushr crossed store barrier:\n{f_s}");
+        let barriers: [(&str, fn(&InstData) -> bool); 3] = [
+            ("store x, p", |d| matches!(d, InstData::Store { .. })),
+            ("call @side(p)", |d| matches!(d, InstData::Call { .. })),
+            ("fence seqcst", |d| matches!(d, InstData::Fence { .. })),
+        ];
+        for (barrier, is_b) in barriers {
+            let ir = format!(
+                "decl @side(i64) import\nfunc @f(i64, i64) -> i64 export {{\nblock0(p: i64, x: i64):\n{prefix}  {barrier}\n{suffix}  return {acc}\n}}\n"
+            );
+            let after = run_fsched_x64(&ir);
+            let f = body(&after, "f");
+            let insts = f.block_insts(f.layout[0]);
+            let bpos = insts.iter().position(|&i| is_b(f.inst(i))).unwrap();
+            for (pos, &inst) in insts.iter().enumerate() {
+                if matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Ushr, .. }) {
+                    assert!(pos < bpos, "ushr crossed `{barrier}`:\n{f}");
+                }
             }
         }
 
-        // 2. Call barrier: pure ops before a call must not sink past it.
-        let call_ir = store_ir.replace("  store x, p\n", "  call @side(p)\n");
-        let after_call = run_fsched_x64(&call_ir);
-        let f_c = after_call.body(after_call.decls.func_by_name("f").unwrap()).unwrap();
-        let insts_c = f_c.block_insts(f_c.layout[0]);
-        let call_pos = insts_c.iter().position(|&i| matches!(f_c.inst(i), InstData::Call { .. })).unwrap();
-        for (pos, &inst) in insts_c.iter().enumerate() {
-            if matches!(f_c.inst(inst), InstData::Binary { op: BinaryOp::Ushr, .. }) {
-                assert!(pos < call_pos, "ushr crossed call barrier:\n{f_c}");
-            }
-        }
-
-        // 3. Sync barrier (fence): pure ops before a fence must not sink past it.
-        let fence_ir = store_ir.replace("  store x, p\n", "  fence seqcst\n");
-        let after_fence = run_fsched_x64(&fence_ir);
-        let f_f = after_fence.body(after_fence.decls.func_by_name("f").unwrap()).unwrap();
-        let insts_f = f_f.block_insts(f_f.layout[0]);
-        let fence_pos = insts_f.iter().position(|&i| matches!(f_f.inst(i), InstData::Fence { .. })).unwrap();
-        for (pos, &inst) in insts_f.iter().enumerate() {
-            if matches!(f_f.inst(inst), InstData::Binary { op: BinaryOp::Ushr, .. }) {
-                assert!(pos < fence_pos, "ushr crossed fence barrier:\n{f_f}");
-            }
-        }
-
-        // 4. Invoke end_insert_pos: nothing moves past the invoking call.
-        let mut inv_ir = String::from(
-            "decl @may_throw(i64) import\n\
-             func @f(i64, i64) -> i64 export {\n\
-             block0(p: i64, x: i64):\n",
+        let inv_ir = format!(
+            "unwind\ndecl @may_throw(i64) import\nfunc @f(i64, i64) -> i64 export {{\nblock0(p: i64, x: i64):\n{prefix}{suffix}  call @may_throw({acc})\n  invoke block1({acc}), unwind block2\nblock1(res: i64):\n  return res\nblock2:\n  lp = landingpad\n  return x\n}}\n"
         );
-        for i in 0..16 {
-            inv_ir.push_str(&format!("  c{i} = iconst.i64 {}\n", i + 1));
-            inv_ir.push_str(&format!("  v{i} = ushr x, c{i}\n"));
-        }
-        let mut acc = String::from("x");
-        for i in 0..16 {
-            inv_ir.push_str(&format!("  a{i} = bxor {acc}, v{i}\n"));
-            acc = format!("a{i}");
-        }
-        inv_ir.push_str(&format!(
-            "  call @may_throw({acc})\n\
-               invoke block1({acc}), unwind block2\n\
-             block1(res: i64):\n\
-               return res\n\
-             block2:\n\
-               lp = landingpad\n\
-               return x\n\
-             }}\n"
-        ));
-        let mut m_inv = parse_module(&inv_ir).unwrap();
-        m_inv.decls.unwind = true;
-        m_inv.decls.x86_64 = true;
-        forge_ir::verify::verify_module(&m_inv).unwrap();
-        let id_inv = m_inv.decls.func_by_name("f").unwrap();
-        let decls_inv = m_inv.decls.clone();
-        let cx_inv = PassCtx { decls: &decls_inv, level: crate::OptLevel::O2, attrs: None };
-        crate::run_pass("fsched", m_inv.bodies[id_inv.index()].as_mut().unwrap(), &cx_inv);
-        forge_ir::verify::verify_module(&m_inv).unwrap();
-        let f_inv = m_inv.body(id_inv).unwrap();
-        let b0_inv = f_inv.layout[0];
-        let insts_inv = f_inv.block_insts(b0_inv);
-        let inv_n = f_inv.end_insert_pos(b0_inv);
-        assert!(matches!(f_inv.inst(insts_inv[inv_n]), InstData::Call { .. }));
-        assert!(matches!(f_inv.inst(insts_inv[inv_n + 1]), InstData::Invoke { .. }));
-        assert_eq!(insts_inv.len(), inv_n + 2, "nothing may be inserted after invoking call:\n{f_inv}");
+        let after = run_fsched_x64(&inv_ir);
+        let f = body(&after, "f");
+        let b0 = f.layout[0];
+        let insts = f.block_insts(b0);
+        let inv_n = f.end_insert_pos(b0);
+        assert!(matches!(f.inst(insts[inv_n]), InstData::Call { .. }));
+        assert!(matches!(f.inst(insts[inv_n + 1]), InstData::Invoke { .. }));
+        assert_eq!(insts.len(), inv_n + 2);
     }
 
     #[test]
     fn target_budget_gates_pass() {
         let src = crc_slicing16_ir();
-        // Neither x86_64 nor aarch64 set (e.g. wasm/interpreter): no-op.
-        let mut m_none = parse_module(&src).unwrap();
-        let id = m_none.decls.func_by_name("f").unwrap();
-        let before = forge_ir::print::function_to_string(m_none.body(id).unwrap(), Some(&m_none.decls));
-        let decls_none = m_none.decls.clone();
-        let cx_none = PassCtx { decls: &decls_none, level: crate::OptLevel::O2, attrs: None };
-        assert!(!run(m_none.bodies[id.index()].as_mut().unwrap(), &cx_none));
-        assert_eq!(before, forge_ir::print::function_to_string(m_none.body(id).unwrap(), Some(&m_none.decls)));
-
-        // AArch64 budget is 26: the ~20-peak CRC block is within budget and unchanged.
-        let mut m_arm = parse_module(&src).unwrap();
-        m_arm.decls.aarch64 = true;
-        let decls_arm = m_arm.decls.clone();
-        let cx_arm = PassCtx { decls: &decls_arm, level: crate::OptLevel::O2, attrs: None };
-        assert!(!run(m_arm.bodies[id.index()].as_mut().unwrap(), &cx_arm));
-        assert_eq!(before, forge_ir::print::function_to_string(m_arm.body(id).unwrap(), Some(&m_arm.decls)));
+        // Neither arch (disabled) and AArch64 (budget 26 > ~20 peak) both leave IR unchanged.
+        for aarch64 in [false, true] {
+            let mut m = parse(&src);
+            m.decls.aarch64 = aarch64;
+            let before = text(&m, "f");
+            let id = m.decls.func_by_name("f").unwrap();
+            let decls = m.decls.clone();
+            let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(!run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+            assert_eq!(before, text(&m, "f"));
+        }
     }
 
     #[test]
     fn loads_never_move() {
-        let mut ir = String::from(
-            "func @f(i64) -> i64 export {\n\
-             block0(p: i64):\n",
-        );
-        // 16 loads up front (peak > 13), then consumed in reverse order.
+        let mut ir = String::from("func @f(i64) -> i64 export {\nblock0(p: i64):\n");
         for i in 0..16 {
-            let off = i * 8;
-            if off == 0 {
-                ir.push_str(&format!("  v{i} = load.i64 notrap p\n"));
-            } else {
-                ir.push_str(&format!("  v{i} = load.i64 notrap p+{off}\n"));
-            }
+            let off = if i == 0 { String::new() } else { format!("+{}", i * 8) };
+            ir.push_str(&format!("  v{i} = load.i64 notrap p{off}\n"));
         }
         let mut acc = String::from("v15");
         for i in (0..15).rev() {
@@ -913,28 +709,10 @@ block0(a: i64, b: i64, c: i64, d: i64):
         }
         ir.push_str(&format!("  return {acc}\n}}\n"));
 
-        let orig = parse_module(&ir).unwrap();
         let after = run_fsched_x64(&ir);
-        let id = orig.decls.func_by_name("f").unwrap();
-        let f_orig = orig.body(id).unwrap();
-        let f_after = after.body(id).unwrap();
-        let load_seq = |f: &Function| -> Vec<i32> {
-            f.block_insts(f.layout[0])
-                .iter()
-                .filter_map(|&i| match *f.inst(i) {
-                    InstData::Load { offset, .. } => Some(offset),
-                    _ => None,
-                })
-                .collect()
-        };
-        assert_eq!(load_seq(f_orig), load_seq(f_after));
-        // All 16 loads must remain at the front before the first bxor.
-        let insts = f_after.block_insts(f_after.layout[0]);
-        for (idx, &inst) in insts.iter().take(16).enumerate() {
-            assert!(
-                matches!(f_after.inst(inst), InstData::Load { offset, .. } if *offset == (idx as i32) * 8),
-                "load {idx} moved:\n{f_after}"
-            );
+        let f = body(&after, "f");
+        for (idx, &inst) in f.block_insts(f.layout[0]).iter().take(16).enumerate() {
+            assert!(matches!(f.inst(inst), InstData::Load { offset, .. } if *offset == (idx as i32) * 8), "load {idx} moved:\n{f}");
         }
     }
 }

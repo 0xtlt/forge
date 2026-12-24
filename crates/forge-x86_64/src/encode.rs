@@ -1,10 +1,5 @@
 //! x86-64 instruction encoding primitives: legacy prefix, REX, VEX, EVEX,
 //! opcode, ModRM, SIB, displacement, immediate.
-//!
-//! Registers are hardware numbers: 0-15 for the legacy, REX and VEX forms,
-//! 0-31 for the SIMD registers of the EVEX forms. An opcode is a `u32`
-//! holding its bytes big-endian with the escapes included: `0x89`, `0x0FAF`,
-//! `0x0F3840`.
 
 /// "No register" marker for [`Mem::base`] (RIP-relative) and [`Mem::index`].
 pub const NONE: u8 = 0xff;
@@ -179,11 +174,6 @@ impl VexPp {
 
 /// Emits a 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix followed by the
 /// 1-byte opcode `op`.
-///
-/// Chooses the 2-byte form whenever `map == 0F`, `w == false`, and neither
-/// `rm` nor `index` requires bit 3 (`< 8`). Pass `vvvv = 0` when `VEX.vvvv`
-/// is unused (encodes as `1111b`). For RIP-relative operands (`Mem::base ==
-/// NONE`), pass `rm = 0` and `index = 0`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn vex_prefix(
@@ -253,17 +243,6 @@ pub fn vex_rr_is4(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, 
     debug_assert!(is4 < 16);
     vex_rr(code, map, pp, w, l, op, reg, vvvv, rm);
     code.push(is4 << 4);
-}
-
-/// VEX register-memory form with an `is4` 4th register operand in bits `[7:4]`
-/// of the trailing immediate byte.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn vex_rm_is4(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, l: bool, op: u8, reg: u8, vvvv: u8, mem: Mem, is4: u8) -> usize {
-    debug_assert!(is4 < 16);
-    let at = vex_rm(code, map, pp, w, l, op, reg, vvvv, mem);
-    code.push(is4 << 4);
-    at
 }
 
 /// Emits `vzeroupper` (`C5 F8 77`).
@@ -409,33 +388,10 @@ pub fn evex_rr(code: &mut Vec<u8>, map: VexMap, pp: VexPp, w: bool, ll: VecLen, 
     code.push(0xC0 | ((reg & 7) << 3) | (rm & 7));
 }
 
-/// [`evex_rr`] followed by an immediate byte.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn evex_rr_imm8(
-    code: &mut Vec<u8>,
-    map: VexMap,
-    pp: VexPp,
-    w: bool,
-    ll: VecLen,
-    op: u8,
-    reg: u8,
-    vvvv: u8,
-    rm: u8,
-    mask: Mask,
-    imm: u8,
-) {
-    evex_rr(code, map, pp, w, ll, op, reg, vvvv, rm, mask);
-    code.push(imm);
-}
-
 /// EVEX register-memory form: `ModRM.reg = reg`, `EVEX.vvvv = vvvv`,
 /// `ModRM.rm = mem`. `n` is the instruction's `disp8*N` scale: the size in
 /// bytes of the memory operand's tuple, or of one element when `bcst`
 /// broadcasts it (`{1toN}`).
-///
-/// Returns the byte offset of the 32-bit displacement for RIP-relative
-/// operands (`mem.base == NONE`), or `0` otherwise.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn evex_rm(
@@ -456,29 +412,6 @@ pub fn evex_rm(
     let index = if mem.index == NONE { 0 } else { mem.index };
     evex_prefix(code, map, pp, w, ll, reg, vvvv, EvexRm::Mem { base, index }, mask, bcst, op);
     modrm_mem_scaled(code, reg, mem, n as i32)
-}
-
-/// [`evex_rm`] followed by an immediate byte.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub fn evex_rm_imm8(
-    code: &mut Vec<u8>,
-    map: VexMap,
-    pp: VexPp,
-    w: bool,
-    ll: VecLen,
-    op: u8,
-    reg: u8,
-    vvvv: u8,
-    mem: Mem,
-    n: u32,
-    mask: Mask,
-    bcst: bool,
-    imm: u8,
-) -> usize {
-    let at = evex_rm(code, map, pp, w, ll, op, reg, vvvv, mem, n, mask, bcst);
-    code.push(imm);
-    at
 }
 
 // ------------------------------------------------------ opmask registers
@@ -534,25 +467,11 @@ impl KWidth {
     }
 }
 
-/// `kmov{b,w,d,q} dst, src` between two opmask registers.
-pub fn kmov_kk(code: &mut Vec<u8>, width: KWidth, dst: u8, src: u8) {
-    assert!(dst < 8 && src < 8, "opmask operand out of range");
-    let (pp, w) = width.kk();
-    vex_rr(code, VexMap::Of, pp, w, false, 0x90, dst, 0, src);
-}
-
 /// `kmov{b,w,d,q} k, [mem]`. Returns the displacement offset like [`vex_rm`].
 pub fn kmov_km(code: &mut Vec<u8>, width: KWidth, k: u8, mem: Mem) -> usize {
     assert!(k < 8, "opmask operand out of range");
     let (pp, w) = width.kk();
     vex_rm(code, VexMap::Of, pp, w, false, 0x90, k, 0, mem)
-}
-
-/// `kmov{b,w,d,q} [mem], k`. Returns the displacement offset like [`vex_rm`].
-pub fn kmov_mk(code: &mut Vec<u8>, width: KWidth, mem: Mem, k: u8) -> usize {
-    assert!(k < 8, "opmask operand out of range");
-    let (pp, w) = width.kk();
-    vex_rm(code, VexMap::Of, pp, w, false, 0x91, k, 0, mem)
 }
 
 /// `kmov{b,w,d,q} k, gpr`: the low bits of a general register (32-bit
@@ -569,51 +488,6 @@ pub fn kmov_gk(code: &mut Vec<u8>, width: KWidth, gpr: u8, k: u8) {
     assert!(k < 8 && gpr < 16, "opmask operand out of range");
     let (pp, w) = width.kg();
     vex_rr(code, VexMap::Of, pp, w, false, 0x93, gpr, 0, k);
-}
-
-/// `kortest{b,w,d,q} a, b`: ZF if `a | b` is zero, CF if it is all ones.
-pub fn kortest(code: &mut Vec<u8>, width: KWidth, a: u8, b: u8) {
-    assert!(a < 8 && b < 8, "opmask operand out of range");
-    let (pp, w) = width.kk();
-    vex_rr(code, VexMap::Of, pp, w, false, 0x98, a, 0, b);
-}
-
-/// `ktest{b,w,d,q} a, b`: ZF if `a & b` is zero, CF if `!a & b` is zero.
-/// The `w` form needs AVX512DQ, unlike the other `w` forms.
-pub fn ktest(code: &mut Vec<u8>, width: KWidth, a: u8, b: u8) {
-    assert!(a < 8 && b < 8, "opmask operand out of range");
-    let (pp, w) = width.kk();
-    vex_rr(code, VexMap::Of, pp, w, false, 0x99, a, 0, b);
-}
-
-/// Bitwise operation between opmask registers.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
-#[repr(u8)]
-pub enum KLogic {
-    And = 0x41,
-    /// `!a & b`.
-    Andn = 0x42,
-    Or = 0x45,
-    Xnor = 0x46,
-    Xor = 0x47,
-}
-
-impl KLogic {
-    pub const ALL: [KLogic; 5] = [KLogic::And, KLogic::Andn, KLogic::Or, KLogic::Xnor, KLogic::Xor];
-}
-
-/// `k{and,andn,or,xnor,xor}{b,w,d,q} dst, a, b`.
-pub fn k_logic(code: &mut Vec<u8>, op: KLogic, width: KWidth, dst: u8, a: u8, b: u8) {
-    assert!(dst < 8 && a < 8 && b < 8, "opmask operand out of range");
-    let (pp, w) = width.kk();
-    vex_rr(code, VexMap::Of, pp, w, true, op as u8, dst, a, b);
-}
-
-/// `knot{b,w,d,q} dst, src`.
-pub fn knot(code: &mut Vec<u8>, width: KWidth, dst: u8, src: u8) {
-    assert!(dst < 8 && src < 8, "opmask operand out of range");
-    let (pp, w) = width.kk();
-    vex_rr(code, VexMap::Of, pp, w, false, 0x44, dst, 0, src);
 }
 
 /// 3-byte VEX (L=0) register-register form for GPR instructions (BMI1/BMI2).

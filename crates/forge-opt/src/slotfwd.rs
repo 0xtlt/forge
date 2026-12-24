@@ -1,18 +1,10 @@
-//! Loads of stack-slot bytes that a single store writes.
+//! Constant forwarding for stack-slot loads with a single dominating store,
+//! plus read-only constant-copy elimination ([`const_copies`]).
 //!
-//! ```text
-//! store 1, ss+56            (the only write of byte 56)
-//! loop:
-//!   n = load.i8 ss+56   =>  n = 1
-//!   call memcmp(p, ss+48, len)
-//! ```
-//! `str::split(';')` keeps its `CharSearcher` on the stack because the
-//! needle's address goes to `memcmp`; the needle length, written once when
-//! the searcher is built, is reloaded on every match. When every use of a
-//! slot's address only reads (loads, `memcmp`/`bcmp`, a memcpy source) or
-//! writes at a constant offset, a load whose bytes come from exactly one
-//! store of a constant, and that the store dominates, is that constant.
-//! (With the length known, `memcmp` is expanded and the slot is promoted.)
+//! When every use of a stack slot's address only reads (loads, `memcmp`/`bcmp`,
+//! `memcpy` source) or writes at a constant offset, any load whose bytes come
+//! from one dominating constant store folds to that constant (and unwritten
+//! bytes fold to zero).
 
 use forge_ir::*;
 
@@ -49,8 +41,8 @@ struct SlotFwdScratch {
 }
 
 thread_local! {
-    static SLOTFWD_SCRATCH: std::cell::RefCell<SlotFwdScratch> = const {
-        std::cell::RefCell::new(SlotFwdScratch {
+    static SLOTFWD_SCRATCH: ScratchPool<SlotFwdScratch> = const {
+        ScratchPool::from(SlotFwdScratch {
             der_index: Vec::new(),
             der_data: Vec::new(),
             slots: Vec::new(),
@@ -59,15 +51,16 @@ thread_local! {
     };
 }
 
-fn recycle_scratch(sc: SlotFwdScratch) {
-    if sc.der_index.capacity() > 1 << 16 || sc.der_data.capacity() > 1 << 16 || sc.cc_der.capacity() > 1 << 16 || sc.slots.capacity() > 512 {
-        return;
-    }
-    // Include buffers left over from previous functions with more slots.
-    let access_capacity: usize = sc.slots.iter().map(|slot| slot.stores.capacity() + slot.loads.capacity()).sum();
-    if access_capacity <= 1 << 12 {
-        let _ = SLOTFWD_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
+fn take_slotfwd_scratch() -> ScratchGuard<SlotFwdScratch> {
+    ScratchPool::take(&SLOTFWD_SCRATCH, |sc| {
+        if sc.slots.capacity() > 512 {
+            sc.slots = Vec::new();
+        }
+        sc.der_index.capacity() <= 1 << 16
+            && sc.der_data.capacity() <= 1 << 16
+            && sc.cc_der.capacity() <= 1 << 16
+            && sc.slots.iter().map(|slot| slot.stores.capacity() + slot.loads.capacity()).sum::<usize>() <= 1 << 12
+    })
 }
 
 fn slot_accesses(f: &Function, decls: &ModuleDecls, rpo: &[Block], sc: &mut SlotFwdScratch) {
@@ -256,7 +249,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    let mut sc = SLOTFWD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = take_slotfwd_scratch();
     {
         let ana = crate::util::analyses_rpo(f);
         slot_accesses(f, cx.decls, ana.rpo(), &mut sc);
@@ -325,10 +318,6 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     {
         f.blocks[entry.index()].insts.insert(0, zi);
     }
-    if sc.slots.capacity() > 512 {
-        sc.slots = Vec::new();
-    }
-    recycle_scratch(sc);
     if changed {
         resolve_aliases_bloom(f, alias_bloom);
     }
@@ -368,16 +357,9 @@ pub(crate) fn is_const_copy_candidate(f: &Function, i: Inst) -> bool {
     }
 }
 
-/// A store into slot `s` (`addr` is its address) that copies a piece of
-/// defined read-only data in place:
-///
-/// ```text
-/// t = load.i64 @g+d       (an integer load, not volatile)
-/// store t, ss+o           (o = the stack address's offset + the store's)
-/// ```
-/// Returns the data and the offset `d - o` at which the slot's bytes sit in
-/// it, when the whole slot fits in the data from there (every read of the
-/// slot then stays inside the data).
+/// Recognizes a non-volatile integer load from defined read-only data stored
+/// into slot `s`; returns `(data, data_offset - slot_offset)` when the whole
+/// slot fits inside `data` from that base (so every slot read stays in bounds).
 fn ro_piece(f: &Function, cx: &PassCtx, s: u32, flags: MemFlags, value: Value, addr: Value, offset: i32) -> Option<(DataId, i32)> {
     if flags.contains(MemFlags::VOLATILE) {
         return None;
@@ -410,40 +392,21 @@ enum Filled {
     Bad,
 }
 
-/// A slot that only holds a copy of constant data is that data:
+/// Replaces read-only stack-slot copies with direct reads of the source data.
 ///
-/// ```text
-/// memcpy ss, @table, 256        (the only write of ss)
-/// b = load.i8 ss+i         =>   b = load.i8 @table+i
-/// ```
-/// Indexing a `const` array (`const WORD: [bool; 256]`, then `WORD[b]`) is
-/// compiled as a move of the constant into a temporary and a load from
-/// it: 256 bytes copied for one of them, wherever `is_word_byte` is
-/// inlined. When the only uses of the slot's address are loads, copies
-/// *from* it, and copies of the whole slot from the same defined read-only
-/// data, its `stack_addr`s become the address of the data and the copies
-/// go (threading leaves one per path). (A
-/// read that the copy does not dominate reads uninitialized bytes: any
-/// value will do, and the data is as readable as the slot was.)
-///
-/// A small constant is copied piece by piece instead (`LENGTH_BASE[i]`
-/// in `miniz_oxide`'s inflate loop, a 64-byte `const [u16; 32]`):
-///
-/// ```text
-/// t0 = load.i64 @table          store t0, ss
-/// t1 = load.i64 @table+8        store t1, ss+8      ...
-/// ```
-/// Each such store writes the bytes the data holds at the same distance
-/// from one base, so the slot again only ever holds that data, whether or
-/// not the pieces cover all of it (bytes no piece writes are uninitialized,
-/// as above).
+/// When a slot's only uses are non-volatile loads, copies *from* it, and either
+/// whole-slot `memcpy`s or in-place integer load+store pieces from the same
+/// defined read-only data object at a consistent base offset, its `stack_addr`s
+/// are rewritten to `symbol_addr` and the copies are removed. Reads not
+/// dominated by a copy (or of unwritten bytes) observe uninitialized memory, so
+/// reading the source data directly is sound.
 pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() || !f.layout_insts().any(|(_, i)| is_const_copy_candidate(f, i)) {
         return false;
     }
     let ana = crate::util::analyses_rpo(f);
     let rpo = ana.rpo();
-    let mut sc = SLOTFWD_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = take_slotfwd_scratch();
     sc.cc_der.clear();
     sc.cc_der.resize(f.values.len(), u32::MAX);
     let der = &mut sc.cc_der;
@@ -557,7 +520,7 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
             });
         }
     }
-    recycle_scratch(sc);
+    drop(sc);
     for &(i, s) in &addrs {
         if let (Filled::By(_, at), &InstData::StackAddr { offset, .. }) = (state[s as usize], f.inst(i))
             && at.checked_add(offset).is_none()
@@ -596,10 +559,21 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{body, interp_check_i64, parse};
+
+    fn apply(src: &str, pass: fn(&mut Function, &PassCtx) -> bool) -> (Module, bool) {
+        let mut m = parse(src);
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None };
+        let changed = pass(m.bodies[0].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        (m, changed)
+    }
 
     #[test]
-    fn only_a_unique_dominating_store_can_supply_written_bytes() {
-        let mut module = forge_ir::parse::parse_module(r#"
+    fn unique_dominating_store_and_idempotence() {
+        let (mut m, changed) = apply(
+            r#"
 func @f() -> i64 export {
   ss0 = slot 16 align 8
 block0:
@@ -619,75 +593,65 @@ block1:
   v8 = uext.i64 v7
   return v8
 }
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-        let remaining: Vec<_> = f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
-            InstData::Load { offset, .. } => Some(*offset),
-            _ => None,
-        }).collect();
-        // Offset 4 has two writers. At offset 8 the store follows the load.
+"#,
+            run,
+        );
+        assert!(changed);
+        let f = body(&m, "f");
+        let remaining: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) { InstData::Load { offset, .. } => Some(offset), _ => None }).collect();
+        // Offset 4 has two writers; offset 8 is written after the load.
         assert_eq!(remaining, [4, 8]);
-        assert!(!run(f, &cx));
+        let decls = m.decls.clone();
+        assert!(!run(m.bodies[0].as_mut().unwrap(), &PassCtx { decls: &decls, level: crate::OptLevel::O2, attrs: None }));
     }
 
     #[test]
-    fn storing_a_slot_address_into_itself_escapes_the_slot() {
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f() -> i64 export {
-  ss0 = slot 16 align 8
-block0:
-  v0 = stack_addr ss0
-  v1 = iconst.i64 42
-  store v1, v0
-  store v0, v0+8
-  v2 = load.i64 v0
-  return v2
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-        assert!(!run(f, &cx));
+    fn escape_and_overflow_offsets_are_not_forwarded() {
+        for (label, src) in [
+            ("self-escape", "func @f() -> i64 export {\n  ss0 = slot 16 align 8\nblock0:\n  v0 = stack_addr ss0\n  v1 = iconst.i64 42\n  store v1, v0\n  store v0, v0+8\n  v2 = load.i64 v0\n  return v2\n}\n"),
+            ("derived overflow", "func @f() -> i64 export {\n  ss0 = slot 8 align 8\nblock0:\n  p = stack_addr ss0+8\n  max = iconst.i64 9223372036854775807\n  q = iadd p, max\n  return q\n}\n"),
+            ("load overflow", "func @f() -> i64 export {\n  ss0 = slot 8 align 8\nblock0:\n  p = stack_addr ss0\n  max7 = iconst.i64 9223372036854775800\n  q = iadd p, max7\n  v = load.i64 notrap q+8\n  return v\n}\n"),
+            ("store overflow", "func @f(i64) export {\n  ss0 = slot 8 align 8\nblock0(x: i64):\n  p = stack_addr ss0\n  max7 = iconst.i64 9223372036854775800\n  q = iadd p, max7\n  store x, q+8\n  return\n}\n"),
+        ] {
+            assert!(!apply(src, run).1, "{label}");
+        }
     }
 
     #[test]
-    fn const_copy_strips_aligned_when_source_offset_is_unaligned() {
-        let check = |offset: i32, expect_aligned: bool| {
-            let src = format!(r#"
-data @ro local rodata align 8 = "0123456789abcdef"
-func @f() -> i64 export {{
-  ss0 = slot 8 align 8
-block0:
-  dst = stack_addr ss0
-  src = symbol_addr @ro+{offset}
-  n = iconst.i64 8
-  memcpy dst, src, n
-  v = load.i64 notrap aligned stack dst
-  return v
-}}
-"#);
-            let mut module = forge_ir::parse::parse_module(&src).unwrap();
-            let f = module.bodies[0].as_mut().unwrap();
-            let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-            assert!(const_copies(f, &cx));
-            forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-            let flags = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
-                InstData::Load { flags, .. } => Some(flags),
-                _ => None,
-            }).unwrap();
-            assert!(!flags.contains(MemFlags::STACK));
-            assert_eq!(flags.contains(MemFlags::ALIGNED), expect_aligned);
+    fn i64_max_and_ptr32_negative_offsets_forward() {
+        let (m, changed) = apply(
+            "func @f() -> i64 export {\n  ss0 = slot 8 align 8\nblock0:\n  p = stack_addr ss0\n  max = iconst.i64 9223372036854775807\n  q = iadd p, max\n  c = iconst.i64 7\n  store c, q\n  v = load.i64 notrap q\n  return v\n}\n",
+            run,
+        );
+        assert!(changed && !body(&m, "f").layout_insts().any(|(_, i)| matches!(body(&m, "f").inst(i), InstData::Load { .. })));
+
+        // `q = p - 8`, then `load q+16` reads `p+8`, where 42 was stored.
+        let (m32, changed) = apply(
+            "ptr32\nfunc @f() -> i32 export {\n  ss0 = slot 16 align 4\nblock0:\n  p = stack_addr ss0\n  c = iconst.i32 42\n  store c, p+8\n  k = iconst.i32 -8\n  q = iadd p, k\n  v = load.i32 notrap q+16\n  return v\n}\n",
+            run,
+        );
+        let f = body(&m32, "f");
+        assert!(changed && !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. })));
+        let InstData::Return { args } = *f.inst(f.terminator(f.entry_block().unwrap()).unwrap()) else { unreachable!() };
+        assert_eq!(f.iconst_value(f.list(args)[0]), Some(42));
+    }
+
+    #[test]
+    fn const_copy_alignment_and_piecewise_rules() {
+        let load_flags = |f: &Function, want: Type| {
+            f.layout_insts().find_map(|(_, i)| match *f.inst(i) { InstData::Load { ty, flags, .. } if ty == want => Some(flags), _ => None }).unwrap()
         };
-        check(1, false);
-        check(8, true);
-    }
+        for (offset, expect_aligned) in [(1, false), (8, true)] {
+            let src = format!(
+                "data @ro local rodata align 8 = \"0123456789abcdef\"\nfunc @f() -> i64 export {{\n  ss0 = slot 8 align 8\nblock0:\n  dst = stack_addr ss0\n  src = symbol_addr @ro+{offset}\n  n = iconst.i64 8\n  memcpy dst, src, n\n  v = load.i64 notrap aligned stack dst\n  return v\n}}\n"
+            );
+            let (m, changed) = apply(&src, const_copies);
+            assert!(changed);
+            let flags = load_flags(body(&m, "f"), Type::I64);
+            assert!(!flags.contains(MemFlags::STACK) && flags.contains(MemFlags::ALIGNED) == expect_aligned);
+        }
 
-    /// `const T: [u16; 8]` indexed at run time: the frontend copies the
-    /// constant into a temporary with integer loads and stores.
-    const PIECEWISE: &str = r#"
+        const PIECEWISE: &str = r#"
 data @ro local rodata align 8 = "0123456789abcdef"
 func @f(i64) -> i16 export {
   ss0 = slot 16 align 2
@@ -705,167 +669,21 @@ block0(i: i64):
   return v
 }
 "#;
+        let (m, changed) = apply(PIECEWISE, const_copies);
+        let f = body(&m, "f");
+        assert!(changed && !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Store { .. } | InstData::StackAddr { .. })));
+        let flags = load_flags(f, Type::I16);
+        assert!(!flags.contains(MemFlags::STACK) && flags.contains(MemFlags::ALIGNED));
+        interp_check_i64(&parse(PIECEWISE), &m, "f", &[&[0], &[2], &[7], &[14]]);
 
-    fn const_copies_of(src: &str) -> (Module, bool) {
-        let mut module = forge_ir::parse::parse_module(src).unwrap();
-        let mut f = module.bodies[0].take().unwrap();
-        let changed = {
-            let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-            const_copies(&mut f, &cx)
-        };
-        forge_ir::verify::verify_function(&f, Some(&module.decls)).unwrap();
-        module.bodies[0] = Some(f);
-        (module, changed)
-    }
-
-    fn stores_and_stack_addrs(f: &Function) -> (usize, usize) {
-        let n = |p: fn(&InstData) -> bool| f.layout_insts().filter(|&(_, i)| p(f.inst(i))).count();
-        (n(|d| matches!(d, InstData::Store { .. })), n(|d| matches!(d, InstData::StackAddr { .. })))
-    }
-
-    #[test]
-    fn piecewise_copy_of_read_only_data_reads_the_data() {
-        let (module, changed) = const_copies_of(PIECEWISE);
-        assert!(changed);
-        let f = module.bodies[0].as_ref().unwrap();
-        assert_eq!(stores_and_stack_addrs(f), (0, 0));
-        // The indexed load now reads @ro itself, without the `stack` flag.
-        let load = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
-            InstData::Load { ty: Type::I16, flags, .. } => Some(flags),
-            _ => None,
-        }).unwrap();
-        assert!(!load.contains(MemFlags::STACK) && load.contains(MemFlags::ALIGNED));
-        let orig = forge_ir::parse::parse_module(PIECEWISE).unwrap();
-        let func = forge_ir::FuncId::new(0);
-        for i in [0i64, 2, 7, 14] {
-            let args = [forge_interp::Val::i64(i)];
-            let want = forge_interp::run_outcome(&orig, func, &args, 1000);
-            assert!(want.result.is_ok());
-            forge_interp::check_refines(&want, &forge_interp::run_outcome(&module, func, &args, 1000)).unwrap();
+        for src in [
+            PIECEWISE.replace("t1 = load.i64 notrap g+8", "t1 = load.i64 notrap g"),
+            PIECEWISE.replace("local rodata", "local data"),
+            PIECEWISE.replace("  s2 = stack_addr ss0\n", "  s2 = stack_addr ss0\n  store notrap stack i, s2\n"),
+            PIECEWISE.replace("\"0123456789abcdef\"", "\"0123456789abcde\""),
+            PIECEWISE.replace("t1 = load.i64 notrap g+8", "t1 = load.f64 notrap g+8"),
+        ] {
+            assert!(!apply(&src, const_copies).1);
         }
-    }
-
-    #[test]
-    fn piecewise_copy_needs_pieces_in_place_from_one_read_only_object() {
-        // A piece taken from another offset of the data than where it lands.
-        let shifted = PIECEWISE.replace("t1 = load.i64 notrap g+8", "t1 = load.i64 notrap g");
-        assert!(!const_copies_of(&shifted).1);
-        // Writable data can change between the copy and the read.
-        let writable = PIECEWISE.replace("local rodata", "local data");
-        assert!(!const_copies_of(&writable).1);
-        // A later store of anything else into the slot.
-        let other = PIECEWISE.replace("  s2 = stack_addr ss0\n", "  s2 = stack_addr ss0\n  store notrap stack i, s2\n");
-        assert!(!const_copies_of(&other).1);
-        // The slot does not fit in the data from the piece's base.
-        let short = PIECEWISE.replace("\"0123456789abcdef\"", "\"0123456789abcde\"");
-        assert!(!const_copies_of(&short).1);
-        // A float piece.
-        let float = PIECEWISE.replace("t1 = load.i64 notrap g+8", "t1 = load.f64 notrap g+8");
-        assert!(!const_copies_of(&float).1);
-    }
-
-    #[test]
-    fn overflowing_derived_offsets_stay_unknown_instead_of_panicking() {
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f() -> i64 export {
-  ss0 = slot 8 align 8
-block0:
-  p = stack_addr ss0+8
-  max = iconst.i64 9223372036854775807
-  q = iadd p, max
-  return q
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(!run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-    }
-
-    #[test]
-    fn overflowing_load_offsets_mark_the_slot_unknown() {
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f() -> i64 export {
-  ss0 = slot 8 align 8
-block0:
-  p = stack_addr ss0
-  max7 = iconst.i64 9223372036854775800
-  q = iadd p, max7
-  v = load.i64 notrap q+8
-  return v
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(!run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-    }
-
-    #[test]
-    fn overflowing_store_offsets_mark_the_slot_unknown() {
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f(i64) export {
-  ss0 = slot 8 align 8
-block0(x: i64):
-  p = stack_addr ss0
-  max7 = iconst.i64 9223372036854775800
-  q = iadd p, max7
-  store x, q+8
-  return
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(!run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-    }
-
-    #[test]
-    fn writer_ranges_near_i64_max_do_not_overflow() {
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f() -> i64 export {
-  ss0 = slot 8 align 8
-block0:
-  p = stack_addr ss0
-  max = iconst.i64 9223372036854775807
-  q = iadd p, max
-  c = iconst.i64 7
-  store c, q
-  v = load.i64 notrap q
-  return v
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. })));
-    }
-
-    #[test]
-    fn negative_pointer_offsets_are_sign_extended_on_32_bit_addresses() {
-        // `q = p - 8`, then `load q+16` reads `p+8`, where 42 was stored.
-        let mut module = forge_ir::parse::parse_module(r#"
-ptr32
-func @f() -> i32 export {
-  ss0 = slot 16 align 4
-block0:
-  p = stack_addr ss0
-  c = iconst.i32 42
-  store c, p+8
-  k = iconst.i32 -8
-  q = iadd p, k
-  v = load.i32 notrap q+16
-  return v
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. })));
-        let ret = f.block_insts(f.entry_block().unwrap()).iter().rev().find(|&&i| matches!(f.inst(i), InstData::Return { .. })).copied().unwrap();
-        let InstData::Return { args } = *f.inst(ret) else { unreachable!() };
-        assert_eq!(f.iconst_value(f.list(args)[0]), Some(42));
     }
 }

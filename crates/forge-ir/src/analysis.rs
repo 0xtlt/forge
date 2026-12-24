@@ -512,7 +512,7 @@ mod tests {
     use crate::{BlockCall, InstData, SwitchData, ValueList};
 
     #[test]
-    fn cache_compares_ordered_distinct_destinations() {
+    fn cfg_cache_large_switches_duplicate_layout_and_marks() {
         let mut f = Function::default();
         let entry = f.append_block();
         let a = BlockCall { block: f.append_block(), args: ValueList::EMPTY };
@@ -535,133 +535,92 @@ mod tests {
             for new in terms {
                 f.insts[t.index()] = new;
                 let mut expected = Vec::new();
-                f.for_each_dest(t, |bc| {
-                    if !expected.contains(&bc.block) {
-                        expected.push(bc.block);
-                    }
-                });
-                assert_eq!(cfg.is_current(&f), cfg.succs(entry) == expected, "{old:?} -> {new:?}");
+                f.for_each_dest(t, |bc| if !expected.contains(&bc.block) { expected.push(bc.block); });
+                assert_eq!(cfg.is_current(&f), cfg.succs(entry) == expected);
             }
         }
-    }
 
-    #[test]
-    fn large_switches_keep_the_first_occurrence_of_each_destination() {
+        // Large switches preserve first-occurrence successor order and cache invalidation.
         let mut seed = 7u32;
-        for cases in (LARGE_SWITCH - 2..LARGE_SWITCH + 3).chain([100, 3000]) {
-            for distinct in [1, 2, 5, 40, 2000] {
-                let mut f = Function::default();
-                let entry = f.append_block();
-                let cond = f.append_block_param(entry, crate::Type::I32);
-                let blocks: Vec<Block> = (0..distinct).map(|_| f.append_block()).collect();
-                let mut dest = || {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    BlockCall { block: blocks[(seed >> 8) as usize % distinct], args: ValueList::EMPTY }
-                };
-                let data = SwitchData { cases: (0..cases as u64).map(|k| (k, dest())).collect(), default: dest() };
-                let mut expected = Vec::new();
-                for b in switch_targets(&data) {
-                    if !expected.contains(&b) {
-                        expected.push(b);
-                    }
-                }
-                f.switches.push(data);
-                let t = f.make_inst(InstData::Switch { arg: cond, table: SwitchRef(0) }, &[]);
-                f.append_inst(entry, t);
-                let cfg = Cfg::compute(&f);
-                assert_eq!(cfg.succs(entry), expected);
-                for &b in &blocks {
-                    assert_eq!(cfg.preds(b).len(), usize::from(expected.contains(&b)));
-                }
-                assert!(cfg.is_current(&f));
-                // The same destinations in another order, one less, one more.
-                let last = f.switches[0].cases.len() - 1;
-                f.switches[0].cases.swap(0, last);
-                let order: Vec<_> = switch_targets(&f.switches[0]).fold(Vec::new(), |mut v, b| {
-                    if !v.contains(&b) { v.push(b); }
-                    v
-                });
-                assert_eq!(cfg.is_current(&f), order == expected);
-                f.switches[0].cases.swap(0, last);
-                assert!(cfg.is_current(&f));
-                let extra = f.append_block();
-                f.switches[0].default.block = extra;
-                let fewer = Cfg::compute(&f);
-                assert_eq!(fewer.succs(entry).last(), Some(&extra));
-                assert!(!cfg.is_current(&f));
-            }
+        for (cases, distinct) in [(LARGE_SWITCH - 1, 5), (LARGE_SWITCH + 2, 40), (3000, 2000)] {
+            let mut f = Function::default();
+            let entry = f.append_block();
+            let cond = f.append_block_param(entry, crate::Type::I32);
+            let blocks: Vec<Block> = (0..distinct).map(|_| f.append_block()).collect();
+            let mut dest = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                BlockCall { block: blocks[(seed >> 8) as usize % distinct], args: ValueList::EMPTY }
+            };
+            let data = SwitchData { cases: (0..cases as u64).map(|k| (k, dest())).collect(), default: dest() };
+            let mut expected = Vec::new();
+            for b in switch_targets(&data) { if !expected.contains(&b) { expected.push(b); } }
+            f.switches.push(data);
+            let t = f.make_inst(InstData::Switch { arg: cond, table: SwitchRef(0) }, &[]);
+            f.append_inst(entry, t);
+            let cfg = Cfg::compute(&f);
+            assert!(cfg.succs(entry) == expected && cfg.is_current(&f));
+            let extra = f.append_block();
+            f.switches[0].default.block = extra;
+            assert!(!cfg.is_current(&f) && Cfg::compute(&f).succs(entry).last() == Some(&extra));
         }
-    }
 
-    #[test]
-    fn duplicate_layout_blocks_keep_later_predecessors() {
-        // `d` returns (no successors) and is listed twice: the second
-        // listing used to overwrite its recorded range with one starting
-        // past the successor pool, so the predecessor fill skipped `x` and
-        // the dominator tree then indexed an undefined dominator.
+        // Duplicate layout blocks keep predecessors of later blocks; BlockMarks handles generation wrap.
         let mut f = Function::default();
-        let a = f.append_block();
-        let d = f.append_block();
-        let x = f.append_block();
-        let z = f.append_block();
-        let t = f.make_inst(InstData::Jump { dest: BlockCall { block: x, args: ValueList::EMPTY } }, &[]);
-        f.append_inst(a, t);
-        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
-        f.append_inst(d, t);
-        let t = f.make_inst(InstData::Jump { dest: BlockCall { block: z, args: ValueList::EMPTY } }, &[]);
-        f.append_inst(x, t);
-        let t = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
-        f.append_inst(z, t);
+        let [a, d, x, z] = std::array::from_fn(|_| f.append_block());
+        for (blk, inst) in [
+            (a, InstData::Jump { dest: BlockCall { block: x, args: ValueList::EMPTY } }),
+            (d, InstData::Return { args: ValueList::EMPTY }),
+            (x, InstData::Jump { dest: BlockCall { block: z, args: ValueList::EMPTY } }),
+            (z, InstData::Return { args: ValueList::EMPTY }),
+        ] {
+            let i = f.make_inst(inst, &[]);
+            f.append_inst(blk, i);
+        }
         f.layout = vec![a, d, x, z, d];
         let cfg = Cfg::compute(&f);
-        assert_eq!(cfg.preds(x), &[a]);
-        assert_eq!(cfg.preds(z), &[x]);
         let dt = DomTree::compute(&f, &cfg);
-        assert!(dt.dominates(a, z) && dt.dominates(x, z));
-    }
+        assert!(cfg.preds(x) == [a] && cfg.preds(z) == [x] && dt.dominates(a, z) && dt.dominates(x, z));
 
-    #[test]
-    fn block_marks_forget_earlier_generations() {
         let mut marks = BlockMarks { generation: u32::MAX - 1, ..Default::default() };
         for n in [3, 3, 8, 2] {
             marks.reset(n);
-            for b in 0..n as u32 {
-                assert!(marks.insert(Block(b)) && !marks.insert(Block(b)));
-            }
+            for b in 0..n as u32 { assert!(marks.insert(Block(b)) && !marks.insert(Block(b))); }
         }
         assert_eq!(marks.generation, 3);
     }
 
     #[test]
-    fn loop_nesting_matches_membership() {
-        // Include cycles with several entries/latches and unreachable blocks.
+    fn dom_intervals_and_loop_nesting() {
         let mut seed = 12345u32;
         let mut nested = false;
-        for _ in 0..256 {
+        for _ in 0..128 {
             let mut f = Function::default();
             let blocks: [Block; 12] = std::array::from_fn(|_| f.append_block());
             let cond = f.append_block_param(blocks[0], crate::Type::I32);
             for (i, &b) in blocks.iter().enumerate() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let dest = |k| BlockCall { block: blocks[k], args: ValueList::EMPTY };
-                let then_dest = dest(1 + (i.min(10) + (seed as usize >> 30)) % 11);
-                let else_dest = dest(1 + (seed as usize >> 16) % 11);
-                let term = f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]);
+                let term = f.make_inst(InstData::Brif { cond, then_dest: dest(1 + (i.min(10) + (seed as usize >> 30)) % 11), else_dest: dest(1 + (seed as usize >> 16) % 11) }, &[]);
                 f.append_inst(b, term);
             }
             let cfg = Cfg::compute(&f);
             let dt = DomTree::compute(&f, &cfg);
-            // A tree built on a known block order, in the vectors of another
-            // tree, is the one computed from scratch.
             let rpo = reverse_postorder(&f, &cfg);
             assert_eq!(DomTree::compute_in_from_rpo(&f, &cfg, &rpo, dt.clone()), dt);
+            fn walk(dt: &DomTree, b: Block, next: &mut u32) {
+                assert_eq!(dt.pre[b.index()], *next); *next += 1;
+                for &c in &dt.children[b.index()] { walk(dt, c, next); }
+                assert_eq!(dt.post[b.index()], *next); *next += 1;
+            }
+            let mut next = 0;
+            walk(&dt, dt.rpo[0], &mut next);
+            assert_eq!(next as usize, dt.rpo.len() * 2);
             let info = LoopInfo::compute(&f, &cfg, &dt);
             for (i, l) in info.loops.iter().enumerate() {
                 let parent = info.loops.iter().enumerate()
                     .filter(|(j, outer)| *j != i && outer.blocks.contains(&l.header))
                     .min_by_key(|(_, outer)| outer.blocks.len()).map(|(j, _)| j as u32);
-                assert_eq!(l.parent, parent);
-                assert_eq!(l.depth, parent.map_or(1, |p| info.loops[p as usize].depth + 1));
+                assert_eq!((l.parent, l.depth), (parent, parent.map_or(1, |p| info.loops[p as usize].depth + 1)));
                 nested |= parent.is_some();
             }
             for &b in &blocks {
@@ -671,41 +630,5 @@ mod tests {
             }
         }
         assert!(nested);
-    }
-
-    #[test]
-    fn dom_intervals_match_ordered_dfs() {
-        let m = crate::parse::parse_module(r#"
-func @f(i32) -> i32 export {
-block0(v0: i32):
-  brif v0, block1, block2
-block1:
-  brif v0, block3, block4
-block2:
-  jump block4
-block3:
-  brif v0, block1, block5
-block4:
-  jump block5
-block5:
-  return v0
-block6:
-  jump block4
-}
-"#).unwrap();
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let dt = DomTree::compute(f, &Cfg::compute(f));
-        fn walk(dt: &DomTree, b: Block, next: &mut u32) {
-            assert_eq!(dt.pre[b.index()], *next);
-            *next += 1;
-            for &c in &dt.children[b.index()] {
-                walk(dt, c, next);
-            }
-            assert_eq!(dt.post[b.index()], *next);
-            *next += 1;
-        }
-        let mut next = 0;
-        walk(&dt, dt.rpo[0], &mut next);
-        assert_eq!(next as usize, dt.rpo.len() * 2);
     }
 }

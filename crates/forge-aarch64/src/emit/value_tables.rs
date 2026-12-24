@@ -617,9 +617,7 @@ fn remove_literals(ec: &mut EmitCtx, mut dead: Vec<usize>) {
 mod tests {
     use super::*;
 
-    fn four_cases() -> EmitCtx {
-        four_cases_with_width(1)
-    }
+    fn put_w(ec: &mut EmitCtx, at: usize, w: u32) { ec.code[at..at + 4].copy_from_slice(&w.to_le_bytes()); }
 
     fn four_cases_with_width(width: u32) -> EmitCtx {
         let (op, add, kind) = match width {
@@ -627,17 +625,9 @@ mod tests {
             2 => (LoadOp::S16X, enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2), FixKind::Jt16 { base: 16, table: 0 }),
             _ => (LoadOp::S32, enc_alu_rrr(AluOp::Add, Size::X, 16, 16, 17), FixKind::Jt32 { base: 16 }),
         };
-        let mut words = vec![
-            enc_adr(16, 16),
-            enc_ldst_reg(ldst_base_load(op), 17, 16, 0, 3, width > 1),
-            add,
-            enc_br(16),
-        ];
-        words.resize(4 + width as usize, 0); // four table entries
-        let mut fixups = Vec::new();
-        for (i, label) in [2, 0, 3, 1].into_iter().enumerate() {
-            fixups.push(Fixup { at: 16 + i as u32 * width, label, kind, src: NONE, src_block: NONE });
-        }
+        let mut words = vec![enc_adr(16, 16), enc_ldst_reg(ldst_base_load(op), 17, 16, 0, 3, width > 1), add, enc_br(16)];
+        words.resize(4 + width as usize, 0);
+        let mut fixups: Vec<_> = [2, 0, 3, 1].into_iter().enumerate().map(|(i, label)| Fixup { at: 16 + i as u32 * width, label, kind, src: NONE, src_block: NONE }).collect();
         for (i, v) in [0, 255, 8, 128].into_iter().enumerate() {
             words.push(enc_movwide(2, if i % 2 == 0 { Size::W } else { Size::X }, 0, v, 0));
             if i != 3 {
@@ -649,230 +639,16 @@ mod tests {
         EmitCtx {
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
             label_off: [20, 28, 36, 44, 48].map(|at| at + 4 * (width - 1)).into(),
-            forward: (0..5).collect(),
-            fixups,
-            ..Default::default()
+            forward: (0..5).collect(), fixups, ..Default::default()
         }
     }
+    fn four_cases() -> EmitCtx { four_cases_with_width(1) }
 
-    #[test]
-    fn wider_jump_table_encodings_are_eligible() {
-        for width in [2, 4] {
-            let mut ec = four_cases_with_width(width);
-            assert_eq!(fold(&mut ec, false, true), 9);
-            assert_eq!(ec.value_pool.bytes, [8, 0, 128, 255]);
-            assert_eq!(ec.code.len(), 12);
-        }
-    }
-
-    #[test]
-    fn array_patching_checks_adr_range() {
-        let mut ec = four_cases();
-        assert_eq!(fold(&mut ec, false, false), 0);
-        assert_eq!(fold(&mut ec, false, true), 9);
-        ec.code.resize(1 << 20, 0);
-        assert_eq!(ec.value_pool.append(&mut ec.code), None);
-    }
-
-    #[test]
-    fn dispatches_share_identical_arrays_and_patch_each_adr() {
-        let mut pool = Pool::default();
-        let tags = vec![8, 16, 32, 64, 0];
-        pool.push(0, tags.clone(), 1);
-        pool.push(4, vec![u64::MAX, 1 << 60], 8);
-        pool.push(8, tags.clone(), 1);
-        pool.push(12, tags.clone(), 2);
-        let mut code = vec![0; 16];
-        assert_eq!(pool.append(&mut code), Some(8));
-        assert_eq!(&code[16..21], &[8, 16, 32, 64, 0]);
-        assert_eq!(word_at(&code, 0), Some(enc_adr(16, 16)));
-        assert_eq!(word_at(&code, 4), Some(enc_adr(16, 20)));
-        assert_eq!(word_at(&code, 8), Some(enc_adr(16, 8)));
-        assert_eq!(word_at(&code, 12), Some(enc_adr(16, 28)));
-        assert_eq!(code.len(), 52);
-
-        pool.clear();
-        pool.push(0, tags, 1);
-        let mut code = vec![0; 4];
-        assert_eq!(pool.append(&mut code), Some(4));
-        assert_eq!(&code[4..], &[8, 16, 32, 64, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn sentinel_case_can_read_the_original_index_and_flags() {
-        let mut ec = four_cases();
-        // The third case consumes the old x0 and NZCV. All other cases
-        // write their result into x0 before rejoining.
-        let side = enc_csel(CselOp::Csel, Size::X, Cond::Eq, 2, 0, 1);
-        ec.code[36..40].copy_from_slice(&side.to_le_bytes());
-        ec.code[20..24].copy_from_slice(&enc_movwide(2, Size::W, 0, 7, 0).to_le_bytes());
-        assert_eq!(fold(&mut ec, false, false), 0);
-        assert_eq!(fold(&mut ec, false, true), 4);
-        assert_eq!(ec.value_pool.bytes, [0, 7, 128, 255]);
-        assert_eq!(word_at(&ec.code, 4), Some(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 0, 3, false)));
-        assert_eq!(word_at(&ec.code, 8), Some(enc_cbz(false, Size::X, 17, 0)));
-        assert_eq!(word_at(&ec.code, 12), Some(enc_alu_rrr(AluOp::Orr, Size::X, 0, 31, 17)));
-        let branch = ec.fixups.iter().find(|f| f.at == 8 && matches!(f.kind, FixKind::B19At)).unwrap();
-        assert_eq!(word_at(&ec.code, branch.target(&ec).unwrap()), Some(side));
-    }
-
-    #[test]
-    fn side_marker_uses_a_free_bit_and_checks_branch_reach() {
-        let mut ec = four_cases();
-        let side = enc_bit(BitOp::Clz, Size::X, 0, 1);
-        ec.code[36..40].copy_from_slice(&side.to_le_bytes());
-        assert_eq!(fold(&mut ec, false, true), 4);
-        assert_eq!(ec.value_pool.bytes, [0, 1, 0, 0, 128, 0, 255, 0]);
-        assert_eq!(word_at(&ec.code, 8), Some(enc_tbz(true, 17, 8, 0)));
-        let fix = ec.fixups.iter().find(|f| matches!(f.kind, FixKind::B14At)).unwrap();
-        assert_eq!(word_at(&ec.code, fix.target(&ec).unwrap()), Some(side));
-
-        let mut ec = four_cases();
-        ec.code.resize(1 << 15, 0);
-        ec.label_off[2] = (1 << 15) + 8;
-        ec.code.extend([0, 0, side].into_iter().flat_map(u32::to_le_bytes));
-        assert_eq!(fold(&mut ec, false, true), 0);
-
-        let mut ec = four_cases();
-        ec.code[36..40].copy_from_slice(&side.to_le_bytes());
-        ec.code[28..32].copy_from_slice(&enc_movwide(0, Size::X, 0, 0, 0).to_le_bytes()); // -1
-        assert_eq!(fold(&mut ec, false, true), 0);
-    }
-
-    #[test]
-    fn distinct_nonconstant_cases_keep_the_jump_table() {
-        let mut ec = four_cases();
-        for at in [20, 36] {
-            ec.code[at..at + 4].copy_from_slice(&enc_bit(BitOp::Clz, Size::X, 0, 1).to_le_bytes());
-        }
-        assert_eq!(fold(&mut ec, false, true), 0);
-    }
-
-    #[test]
-    fn branches_into_a_case_and_metadata_block_removal() {
-        let mut ec = four_cases();
-        assert_eq!(fold(&mut ec, false, true), 9);
-        assert_eq!(ec.value_pool.bytes, [8, 0, 128, 255]);
-        assert_eq!(ec.code.len(), 12); // ADR, LDRB, RET
-        assert_eq!(ec.label_off, [8; 5]);
-        let mut ec = four_cases();
-        ec.fixups.push(Fixup { at: 48, label: 24, kind: FixKind::B19At, src: NONE, src_block: NONE });
-        assert_eq!(fold(&mut ec, false, true), 0);
-        let mut ec = four_cases();
-        ec.relocs.push(Reloc { offset: 24, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(forge_ir::FuncId(0)), addend: 0 });
-        assert_eq!(fold(&mut ec, false, true), 0);
-        let mut ec = four_cases();
-        ec.win_epilogues.push(24);
-        assert_eq!(fold(&mut ec, false, true), 0);
-        let mut ec = four_cases();
-        ec.pool_fix.push((24, 0));
-        assert_eq!(fold(&mut ec, false, true), 0);
-    }
-
-    #[test]
-    fn a_shared_arm_remains_available_to_its_landing_pad() {
-        let mut ec = four_cases();
-        ec.call_sites.push((NONE, 1, true));
-        assert_eq!(fold(&mut ec, false, true), 6);
-        assert_eq!(word_at(&ec.code, ec.label_off[1]), Some(enc_movwide(2, Size::X, 0, 255, 0)));
-    }
-
-    #[test]
-    fn detached_cases_keep_fallthrough_long_hops_and_unwind_positions() {
-        let side = enc_bit(BitOp::Clz, Size::X, 0, 1);
-        let value = enc_movwide(2, Size::W, 0, 8, 0);
-        for path in 0..3 {
-            let mut ec = four_cases();
-            ec.code[28..32].copy_from_slice(&side.to_le_bytes());
-            match path {
-                0 => {
-                    ec.code[32..36].copy_from_slice(&0xd503201fu32.to_le_bytes()); // nop
-                    ec.fixups[5].kind = FixKind::Gone;
-                }
-                1 => ec.code[28..32].copy_from_slice(&enc_cbz(false, Size::X, 0, 8).to_le_bytes()),
-                _ => ec.win_epilogues.push(40),
-            }
-            assert!(fold(&mut ec, false, true) > 0);
-            assert_eq!(word_at(&ec.code, ec.label_off[2]), Some(value));
-            if path < 2 {
-                assert_eq!(ec.label_off[1] + 8, ec.label_off[2]);
-            } else {
-                assert_eq!(ec.win_epilogues, [ec.label_off[2] + 4]);
-            }
-        }
-    }
-
-    #[test]
-    fn a_case_before_its_dispatch_can_be_removed() {
-        let mut ec = four_cases();
-        let value = enc_movwide(2, Size::W, 0, 77, 0);
-        ec.code.splice(..0, [enc_b(0), value, enc_b(0)].into_iter().flat_map(u32::to_le_bytes));
-        for label in &mut ec.label_off { *label += 12; }
-        for fx in &mut ec.fixups {
-            fx.at += 12;
-            if let FixKind::Jt8 { base, .. } = &mut fx.kind { *base += 12; }
-        }
-        ec.label_off[2] = 4;
-        ec.fixups.push(Fixup { at: 0, label: 12, kind: FixKind::B26At, src: NONE, src_block: NONE });
-        ec.fixups.push(Fixup { at: 8, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE });
-        assert!(fold(&mut ec, false, true) > 0);
-        assert_eq!(ec.value_pool.bytes, [77, 0, 128, 255]);
-        let entry = ec.fixups.iter().find(|f| f.at == 0).unwrap();
-        assert_eq!(entry.target(&ec), Some(4));
-        assert_eq!(word_at(&ec.code, 4), Some(enc_adr(16, 0)));
-    }
-
-    #[test]
-    fn keeps_the_last_branch_to_an_out_of_line_continuation() {
-        let mut ec = four_cases();
-        ec.code[48..52].copy_from_slice(&enc_b(0).to_le_bytes());
-        ec.code.extend_from_slice(&RET.to_le_bytes()); // a different fallthrough
-        ec.code.extend_from_slice(&RET.to_le_bytes()); // the common target
-        ec.label_off[4] = 56;
-        ec.fixups.push(Fixup { at: 48, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE });
-        assert_eq!(fold(&mut ec, false, true), 9);
-        let branch = *ec.fixups.last().unwrap();
-        assert!(matches!(branch.kind, FixKind::B26At));
-        assert_eq!((branch.at, branch.target(&ec)), (8, Some(16)));
-        assert_eq!(&ec.code[8..12], &enc_b(0).to_le_bytes());
-    }
-
-    #[test]
-    fn one_case_can_write_a_different_result_or_take_a_different_exit() {
-        for word in [enc_movwide(2, Size::X, 1, 256, 0), enc_movwide(3, Size::W, 0, 1, 1)] {
-            let mut ec = four_cases();
-            ec.code[28..32].copy_from_slice(&word.to_le_bytes());
-            assert!(fold(&mut ec, false, true) > 0);
-            assert_eq!(word_at(&ec.code, ec.label_off[1]), Some(word));
-            let two = enc_movwide(2, Size::X, 2, 99, 0);
-            let mut ec = four_cases();
-            ec.code[28..32].copy_from_slice(&word.to_le_bytes());
-            ec.code[36..40].copy_from_slice(&two.to_le_bytes());
-            assert_eq!(fold(&mut ec, false, true), 0);
-        }
-        let mut ec = four_cases();
-        ec.fixups[5].label = 0;
-        assert!(fold(&mut ec, false, true) > 0);
-        assert_eq!(ec.fixups[5].at, ec.label_off[1] + 4);
-        assert_eq!(ec.fixups[5].target(&ec), Some(ec.label_off[0]));
-        assert_eq!(word_at(&ec.code, ec.label_off[0]), Some(enc_movwide(2, Size::W, 0, 0, 0)));
-    }
-
-    /// Jump through `index` to arms that each hold one of `arms` and then
-    /// branch to a shared return.
     fn word_cases(arms: &[u32]) -> EmitCtx {
-        let n = arms.len() as u32;
-        let table = align_up(n, 4);
-        let mut words = vec![
-            enc_adr(16, 16),
-            enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 2, 2, false),
-            enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2),
-            enc_br(16),
-        ];
+        let (n, table) = (arms.len() as u32, align_up(arms.len() as u32, 4));
+        let mut words = vec![enc_adr(16, 16), enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 2, 2, false), enc_alu_rrr_shift(AluOp::Add, Size::X, 16, 16, 17, ShiftOp::Lsl, 2), enc_br(16)];
         words.resize(4 + table as usize / 4, 0);
-        let mut fixups: Vec<_> = (0..n)
-            .map(|i| Fixup { at: 16 + i, label: i, kind: FixKind::Jt8 { base: 16, table: 0 }, src: NONE, src_block: NONE })
-            .collect();
+        let mut fixups: Vec<_> = (0..n).map(|i| Fixup { at: 16 + i, label: i, kind: FixKind::Jt8 { base: 16, table: 0 }, src: NONE, src_block: NONE }).collect();
         let mut label_off = Vec::new();
         for &arm in arms {
             label_off.push(words.len() as u32 * 4);
@@ -882,13 +658,7 @@ mod tests {
         }
         label_off.push(words.len() as u32 * 4);
         words.push(RET);
-        EmitCtx {
-            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
-            forward: (0..=n).collect(),
-            label_off,
-            fixups,
-            ..Default::default()
-        }
+        EmitCtx { code: words.into_iter().flat_map(u32::to_le_bytes).collect(), forward: (0..=n).collect(), label_off, fixups, ..Default::default() }
     }
 
     fn folded(arms: &[u32]) -> Option<Vec<u32>> {
@@ -899,91 +669,168 @@ mod tests {
     }
 
     #[test]
-    fn evenly_spaced_loads_index_their_base() {
+    fn value_pool_widths_sharing_adr_range_and_metadata_guards() {
+        for width in [1, 2, 4] {
+            let mut ec = four_cases_with_width(width);
+            if width == 1 { assert_eq!(fold(&mut ec, false, false), 0); }
+            assert_eq!((fold(&mut ec, false, true), ec.value_pool.bytes.as_slice(), ec.code.len()), (9, &[8, 0, 128, 255][..], 12));
+            if width == 1 {
+                assert_eq!(ec.label_off, [8; 5]);
+                ec.code.resize(1 << 20, 0);
+                assert_eq!(ec.value_pool.append(&mut ec.code), None);
+            }
+        }
+        let mut pool = Pool::default();
+        let tags = vec![8, 16, 32, 64, 0];
+        pool.push(0, tags.clone(), 1);
+        pool.push(4, vec![u64::MAX, 1 << 60], 8);
+        pool.push(8, tags.clone(), 1);
+        pool.push(12, tags.clone(), 2);
+        let mut code = vec![0; 16];
+        assert_eq!((pool.append(&mut code), &code[16..21], code.len()), (Some(8), &[8, 16, 32, 64, 0][..], 52));
+        for (at, d) in [(0, 16), (4, 20), (8, 8), (12, 28)] { assert_eq!(word_at(&code, at), Some(enc_adr(16, d))); }
+        pool.clear();
+        pool.push(0, tags, 1);
+        let mut code = vec![0; 4];
+        assert_eq!((pool.append(&mut code), &code[4..]), (Some(4), &[8, 16, 32, 64, 0, 0, 0, 0][..]));
+
+        // Metadata / branch / nonconstant blockers and landing-pad preservation.
+        for block_case in 0..5 {
+            let mut ec = four_cases();
+            match block_case {
+                0 => ec.fixups.push(Fixup { at: 48, label: 24, kind: FixKind::B19At, src: NONE, src_block: NONE }),
+                1 => ec.relocs.push(Reloc { offset: 24, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(forge_ir::FuncId(0)), addend: 0 }),
+                2 => ec.win_epilogues.push(24),
+                3 => ec.pool_fix.push((24, 0)),
+                _ => { put_w(&mut ec, 20, enc_bit(BitOp::Clz, Size::X, 0, 1)); put_w(&mut ec, 36, enc_bit(BitOp::Clz, Size::X, 0, 1)); }
+            }
+            assert_eq!(fold(&mut ec, false, true), 0, "{block_case}");
+        }
+        let mut ec = four_cases();
+        ec.call_sites.push((NONE, 1, true));
+        assert_eq!((fold(&mut ec, false, true), word_at(&ec.code, ec.label_off[1])), (6, Some(enc_movwide(2, Size::X, 0, 255, 0))));
+    }
+
+    #[test]
+    fn sentinel_side_marker_detached_cases_and_continuations() {
+        let mut ec = four_cases();
+        let side = enc_csel(CselOp::Csel, Size::X, Cond::Eq, 2, 0, 1);
+        put_w(&mut ec, 36, side);
+        put_w(&mut ec, 20, enc_movwide(2, Size::W, 0, 7, 0));
+        assert_eq!((fold(&mut ec, false, false), fold(&mut ec, false, true), ec.value_pool.bytes.as_slice()), (0, 4, &[0, 7, 128, 255][..]));
+        assert_eq!((word_at(&ec.code, 4), word_at(&ec.code, 8), word_at(&ec.code, 12)), (Some(enc_ldst_reg(ldst_base_load(LoadOp::U8), 17, 16, 0, 3, false)), Some(enc_cbz(false, Size::X, 17, 0)), Some(enc_alu_rrr(AluOp::Orr, Size::X, 0, 31, 17))));
+        let br = ec.fixups.iter().find(|f| f.at == 8 && matches!(f.kind, FixKind::B19At)).unwrap();
+        assert_eq!(word_at(&ec.code, br.target(&ec).unwrap()), Some(side));
+
+        let clz = enc_bit(BitOp::Clz, Size::X, 0, 1);
+        let mut ec = four_cases();
+        put_w(&mut ec, 36, clz);
+        assert_eq!((fold(&mut ec, false, true), ec.value_pool.bytes.as_slice(), word_at(&ec.code, 8)), (4, &[0, 1, 0, 0, 128, 0, 255, 0][..], Some(enc_tbz(true, 17, 8, 0))));
+        let fx = ec.fixups.iter().find(|f| matches!(f.kind, FixKind::B14At)).unwrap();
+        assert_eq!(word_at(&ec.code, fx.target(&ec).unwrap()), Some(clz));
+        let mut ec = four_cases();
+        ec.code.resize(1 << 15, 0);
+        ec.label_off[2] = (1 << 15) + 8;
+        ec.code.extend([0, 0, clz].into_iter().flat_map(u32::to_le_bytes));
+        assert_eq!(fold(&mut ec, false, true), 0);
+        let mut ec = four_cases();
+        put_w(&mut ec, 36, clz);
+        put_w(&mut ec, 28, enc_movwide(0, Size::X, 0, 0, 0));
+        assert_eq!(fold(&mut ec, false, true), 0);
+
+        for path in 0..3 {
+            let mut ec = four_cases();
+            put_w(&mut ec, 28, clz);
+            match path {
+                0 => { put_w(&mut ec, 32, 0xd503_201f); ec.fixups[5].kind = FixKind::Gone; }
+                1 => put_w(&mut ec, 28, enc_cbz(false, Size::X, 0, 8)),
+                _ => ec.win_epilogues.push(40),
+            }
+            assert!(fold(&mut ec, false, true) > 0 && word_at(&ec.code, ec.label_off[2]) == Some(enc_movwide(2, Size::W, 0, 8, 0)));
+            if path < 2 { assert_eq!(ec.label_off[1] + 8, ec.label_off[2]); } else { assert_eq!(ec.win_epilogues, [ec.label_off[2] + 4]); }
+        }
+
+        // Case before dispatch removed; out-of-line continuation kept; one different result/exit allowed.
+        let mut ec = four_cases();
+        ec.code.splice(..0, [enc_b(0), enc_movwide(2, Size::W, 0, 77, 0), enc_b(0)].into_iter().flat_map(u32::to_le_bytes));
+        for l in &mut ec.label_off { *l += 12; }
+        for fx in &mut ec.fixups { fx.at += 12; if let FixKind::Jt8 { base, .. } = &mut fx.kind { *base += 12; } }
+        ec.label_off[2] = 4;
+        ec.fixups.extend([Fixup { at: 0, label: 12, kind: FixKind::B26At, src: NONE, src_block: NONE }, Fixup { at: 8, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE }]);
+        assert!(fold(&mut ec, false, true) > 0 && ec.value_pool.bytes == [77, 0, 128, 255]);
+        assert_eq!((ec.fixups.iter().find(|f| f.at == 0).unwrap().target(&ec), word_at(&ec.code, 4)), (Some(4), Some(enc_adr(16, 0))));
+
+        let mut ec = four_cases();
+        put_w(&mut ec, 48, enc_b(0));
+        ec.code.extend([RET, RET].into_iter().flat_map(u32::to_le_bytes));
+        ec.label_off[4] = 56;
+        ec.fixups.push(Fixup { at: 48, label: 4, kind: FixKind::B26, src: NONE, src_block: NONE });
+        assert_eq!(fold(&mut ec, false, true), 9);
+        let br = *ec.fixups.last().unwrap();
+        assert!(matches!(br.kind, FixKind::B26At) && (br.at, br.target(&ec)) == (8, Some(16)) && word_at(&ec.code, 8) == Some(enc_b(0)));
+
+        for word in [enc_movwide(2, Size::X, 1, 256, 0), enc_movwide(3, Size::W, 0, 1, 1)] {
+            let mut ec = four_cases();
+            put_w(&mut ec, 28, word);
+            assert!(fold(&mut ec, false, true) > 0 && word_at(&ec.code, ec.label_off[1]) == Some(word));
+            let mut ec = four_cases();
+            put_w(&mut ec, 28, word);
+            put_w(&mut ec, 36, enc_movwide(2, Size::X, 2, 99, 0));
+            assert_eq!(fold(&mut ec, false, true), 0);
+        }
+        let mut ec = four_cases();
+        ec.fixups[5].label = 0;
+        assert!(fold(&mut ec, false, true) > 0 && ec.fixups[5].at == ec.label_off[1] + 4 && ec.fixups[5].target(&ec) == Some(ec.label_off[0]));
+        assert_eq!(word_at(&ec.code, ec.label_off[0]), Some(enc_movwide(2, Size::W, 0, 0, 0)));
+    }
+
+    #[test]
+    fn evenly_spaced_loads_and_arithmetic_constants_fold() {
         let ldr = |op, off: u32| enc_ldst_uimm(ldst_base_load(op), 0, 1, off);
         let ldur = |op, off| enc_ldst_simm9(ldst_base_load(op), 0, 1, off);
         let reg = |op, shift| enc_ldst_reg(ldst_base_load(op), 0, 1, 2, 2, shift);
         for (op, log2) in [(LoadOp::U8, 0), (LoadOp::S16W, 1), (LoadOp::S32, 2), (LoadOp::X64, 3), (LoadOp::F32, 2), (LoadOp::F64, 3), (LoadOp::Q128, 4)] {
             let arms: Vec<_> = (0..4).map(|i| ldr(op, i)).collect();
-            assert_eq!(load_word(arms[3]), Some((arms[0], 3 << log2)));
-            assert_eq!(folded(&arms), Some(vec![reg(op, log2 != 0), RET]));
+            assert_eq!((load_word(arms[3]), folded(&arms)), (Some((arms[0], 3 << log2)), Some(vec![reg(op, log2 != 0), RET])));
         }
         let add = |op, amt| enc_alu_rrr_ext(op, Size::X, 16, 1, 2, ExtOp::Uxtw, amt);
         let from = |op, off| enc_ldst_uimm(ldst_base_load(op), 0, 16, off);
-        // A field of each 16-byte element, and elements in reverse.
-        let arms = [1, 3, 5, 7].map(|i| ldr(LoadOp::X64, i));
-        assert_eq!(folded(&arms), Some(vec![add(AluOp::Add, 4), from(LoadOp::X64, 1), RET]));
-        let arms = [7, 6, 5, 4].map(|i| ldr(LoadOp::U32, i));
-        assert_eq!(folded(&arms), Some(vec![add(AluOp::Sub, 2), from(LoadOp::U32, 7), RET]));
-        // Unscaled offsets, below the base.
-        let arms = [-16, -8, 0, 8].map(|o| if o < 0 { ldur(LoadOp::X64, o) } else { ldr(LoadOp::X64, o as u32 / 8) });
-        assert_eq!(
-            folded(&arms),
-            Some(vec![add(AluOp::Add, 3), enc_ldst_simm9(ldst_base_load(LoadOp::X64), 0, 16, -16), RET])
-        );
-    }
+        assert_eq!(folded(&[1, 3, 5, 7].map(|i| ldr(LoadOp::X64, i))), Some(vec![add(AluOp::Add, 4), from(LoadOp::X64, 1), RET]));
+        assert_eq!(folded(&[7, 6, 5, 4].map(|i| ldr(LoadOp::U32, i))), Some(vec![add(AluOp::Sub, 2), from(LoadOp::U32, 7), RET]));
+        assert_eq!(folded(&[-16, -8, 0, 8].map(|o| if o < 0 { ldur(LoadOp::X64, o) } else { ldr(LoadOp::X64, o as u32 / 8) })), Some(vec![add(AluOp::Add, 3), enc_ldst_simm9(ldst_base_load(LoadOp::X64), 0, 16, -16), RET]));
 
-    #[test]
-    fn only_equal_loads_at_even_offsets_fold() {
-        let arms = [0u32, 1, 2, 3].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 1, i));
-        for other in [
-            enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 1, 4),  // uneven
-            enc_ldst_uimm(ldst_base_load(LoadOp::S32), 0, 1, 2),  // another width
-            enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 3, 1),  // another base
-            enc_ldst_uimm(ldst_base_load(LoadOp::X64), 3, 1, 1),  // another result
-            enc_movwide(2, Size::X, 0, 8, 0),                    // a constant
-        ] {
-            let mut arms = arms;
-            arms[1] = other;
-            assert_eq!(folded(&arms), None, "{other:08x}");
+        let arms = [0u32, 1, 2, 3].map(|i| ldr(LoadOp::X64, i));
+        for other in [ldr(LoadOp::X64, 4), ldr(LoadOp::S32, 2), enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 3, 1), enc_ldst_uimm(ldst_base_load(LoadOp::X64), 3, 1, 1), enc_movwide(2, Size::X, 0, 8, 0)] {
+            let mut a = arms; a[1] = other;
+            assert_eq!(folded(&a), None, "{other:08x}");
         }
-        // Step 24 has no shift.
-        assert_eq!(folded(&[0u32, 3, 6, 9].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 1, i))), None);
-        // The dispatch overwrites the base; the offset is not final.
-        assert_eq!(folded(&[0u32, 1, 2, 3].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 17, i))), None);
+        assert_eq!((folded(&[0, 3, 6, 9].map(|i| ldr(LoadOp::X64, i))), folded(&[0, 1, 2, 3].map(|i| enc_ldst_uimm(ldst_base_load(LoadOp::X64), 0, 17, i)))), (None, None));
         let mut ec = word_cases(&arms);
         ec.relocs.push(Reloc { offset: ec.label_off[1], kind: RelocKind::Arm64PageOff12, target: RelocTarget::Func(forge_ir::FuncId(0)), addend: 0 });
         assert_eq!(fold(&mut ec, false, true), 0);
-        // Stores and prefetches.
-        for w in [
-            enc_ldst_uimm(ldst_base_store(StoreOp::X64), 0, 1, 1),
-            enc_ldst_uimm(ldst_base_store(StoreOp::Q128), 0, 1, 1),
-            enc_ldst_uimm(ldst_base_store(StoreOp::F64), 0, 1, 1),
-            0xf980_0420,
-            enc_ldst_reg(ldst_base_load(LoadOp::X64), 0, 1, 2, 3, false),
-            enc_ldst_simm9(ldst_base_load(LoadOp::X64), 0, 1, 8) | 0x400, // post-index
-        ] {
+        for w in [enc_ldst_uimm(ldst_base_store(StoreOp::X64), 0, 1, 1), enc_ldst_uimm(ldst_base_store(StoreOp::Q128), 0, 1, 1), enc_ldst_uimm(ldst_base_store(StoreOp::F64), 0, 1, 1), 0xf980_0420, enc_ldst_reg(ldst_base_load(LoadOp::X64), 0, 1, 2, 3, false), enc_ldst_simm9(ldst_base_load(LoadOp::X64), 0, 1, 8) | 0x400] {
             assert_eq!(load_word(w), None, "{w:08x}");
         }
-    }
 
-    #[test]
-    fn evenly_spaced_constants_are_arithmetic() {
         let consts = |first: u64, step: u64| -> Vec<u32> {
             (0..6).map(|i| first.wrapping_add(step.wrapping_mul(i))).map(|v| {
-                let mut words = Vec::new();
-                materialize_const(0, v, if v <= u64::from(u32::MAX) { Size::W } else { Size::X }, |w| words.push(w));
-                assert_eq!(words.len(), 1, "{v}");
-                words[0]
+                let mut ws = Vec::new();
+                materialize_const(0, v, if v <= u64::from(u32::MAX) { Size::W } else { Size::X }, |w| ws.push(w));
+                assert_eq!(ws.len(), 1);
+                ws[0]
             }).collect()
         };
         let (w, x) = (Size::W, Size::X);
         let ext = |op, rn, amt| enc_alu_rrr_ext(op, x, 0, rn, 2, ExtOp::Uxtw, amt);
-        for (first, step, expected) in [
-            (0, 1, vec![enc_alu_rrr(AluOp::Orr, w, 0, 31, 2)]),
-            (0, 8, vec![enc_bfm(false, x, 0, 2, 61, 31)]),
-            (7, 1, vec![enc_alu_imm12(AluOp::Add, w, 0, 2, 7, false)]),
-            (u64::from(u32::MAX) - 5, 1, vec![enc_alu_imm12(AluOp::Sub, w, 0, 2, 6, false)]),
-            // The 64-bit subtraction would read the upper half of x2.
-            ((-5i64) as u64, 1, vec![enc_movwide(0, x, 16, 4, 0), ext(AluOp::Add, 16, 0)]),
-            (3, 4, vec![enc_movwide(2, w, 16, 3, 0), ext(AluOp::Add, 16, 2)]),
-            (90, (-8i64) as u64, vec![enc_movwide(2, w, 16, 90, 0), ext(AluOp::Sub, 16, 3)]),
-            (0, 10, vec![enc_movwide(2, w, 16, 10, 0), enc_alu3(Alu3Op::Umaddl, x, 0, 2, 16, 31)]),
+        for (first, step, mut exp) in [
+            (0, 1, vec![enc_alu_rrr(AluOp::Orr, w, 0, 31, 2)]), (0, 8, vec![enc_bfm(false, x, 0, 2, 61, 31)]),
+            (7, 1, vec![enc_alu_imm12(AluOp::Add, w, 0, 2, 7, false)]), (u64::from(u32::MAX) - 5, 1, vec![enc_alu_imm12(AluOp::Sub, w, 0, 2, 6, false)]),
+            ((-5i64) as u64, 1, vec![enc_movwide(0, x, 16, 4, 0), ext(AluOp::Add, 16, 0)]), (3, 4, vec![enc_movwide(2, w, 16, 3, 0), ext(AluOp::Add, 16, 2)]),
+            (90, (-8i64) as u64, vec![enc_movwide(2, w, 16, 90, 0), ext(AluOp::Sub, 16, 3)]), (0, 10, vec![enc_movwide(2, w, 16, 10, 0), enc_alu3(Alu3Op::Umaddl, x, 0, 2, 16, 31)]),
             (5, (-24i64) as u64, vec![enc_movwide(0, w, 16, 23, 0), enc_movwide(2, w, 17, 5, 0), enc_alu3(Alu3Op::Smaddl, x, 0, 2, 16, 17)]),
         ] {
-            let mut expected = expected;
-            expected.push(RET);
-            assert_eq!(folded(&consts(first, step)), Some(expected), "{first} + {step}i");
+            exp.push(RET);
+            assert_eq!(folded(&consts(first, step)), Some(exp), "{first} + {step}i");
         }
     }
 }

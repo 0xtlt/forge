@@ -1,32 +1,4 @@
 //! Target-independent IR legalization: splitting `i128` into 64-bit halves.
-//!
-//! [`legalize_i128`] rebuilds a function so that no value has type `i128`:
-//! every `i128` value becomes a `(lo, hi)` pair of `i64` values. The result
-//! is an *internal* form consumed by instruction selection, with three
-//! conventions the verifier does not know about:
-//!
-//! * Signatures (the function's own, callees', `call_indirect` sigs) keep
-//!   their `i128` params/returns. Each `i128` corresponds to two consecutive
-//!   `i64` values (lo first) in entry-block params, call arguments, call
-//!   results and `return` operands. The ISA's ABI code expands them
-//!   (register pairs / 16-byte stack slots).
-//! * Runtime-library calls (`__udivti3`, `__floattidf`, ...) are `call`s to
-//!   a reserved [`FuncId`] (see [`libcall_func_id`]); the ISA resolves them
-//!   with [`func_id_libcall`] and [`libcall_signature`].
-//! * `bitcast` between `v128` and `i128`:
-//!   - `v128 -> i128` becomes `Unary { op: Bitcast, ty: i64, arg: v }` with
-//!     **two** `i64` results `(lo, hi)` (see [`is_v128_split`]);
-//!   - `i128 -> v128` becomes `Binary { op: Bor, args: [lo, hi] }` with a
-//!     `v128` result: the vector whose low 64 bits are `lo` and high 64 bits
-//!     `hi` (see [`is_v128_concat`]).
-//!
-//! Supported: constants, add/sub/mul, bitwise ops, shifts and rotates by any
-//! amount, compares, select, load/store, sext/uext/trunc, clz/ctz/popcnt/
-//! bswap/bitrev, neg/not, div/rem (libcalls), int<->float conversions,
-//! add/sub overflow ops, mulhi (signed/unsigned), branches/
-//! switches on i128, block params, calls and returns, multiply with
-//! overflow, bitcasts to/from v128. Unsupported (clear error): atomics,
-//! variadic i128 arguments.
 
 use smallvec::SmallVec;
 
@@ -1271,139 +1243,114 @@ impl Legalizer<'_> {
 mod tests {
     use super::*;
 
-    fn legalized(ir: &str) -> Function {
-        let m = forge_ir::parse::parse_module(ir).unwrap();
+    fn leg(sig: &str, body: &str) -> Function {
+        let ir = format!("func @f{sig} export {{\n{}\n}}", body.replace(" | ", "\n").replace(';', "\n  "));
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
         let (_, f) = m.defined_funcs().next().unwrap();
         legalize_i128(f, &m.decls, &mut LegalizeScratch::default()).unwrap().unwrap()
     }
 
     fn returned(f: &Function) -> &[Value] {
-        let i = f.terminator(f.layout[0]).unwrap();
-        let InstData::Return { args } = *f.inst(i) else { panic!("expected return") };
+        let InstData::Return { args } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { panic!() };
         f.list(args)
+    }
+
+    fn count_if(f: &Function, p: impl Fn(&InstData) -> bool) -> usize { f.insts.iter().filter(|i| p(i)).count() }
+
+    fn with_legalizer(run: impl FnOnce(&mut Legalizer, Block)) {
+        let (old, decls) = (Function::default(), ModuleDecls::default());
+        let mut l = Legalizer { old: &old, new: Function::default(), decls: &decls, map: Vec::new() };
+        let b = l.new.append_block();
+        run(&mut l, b);
     }
 
     #[test]
     fn lifetime_markers_stay_with_their_slot() {
-        let f = legalized(
-            "
-func @f(i128) -> i128 export {
-  ss0 = slot 16 align 16
-block0(x: i128):
-  lifetime_start ss0
-  a = stack_addr ss0
-  store x, a
-  y = load.i128 a
-  lifetime_end ss0
-  return y
-}
-",
-        );
+        let f = leg("(i128) -> i128", "  ss0 = slot 16 align 16 | block0(x: i128):; lifetime_start ss0; a = stack_addr ss0; store x, a; y = load.i128 a; lifetime_end ss0; return y");
         let marks: Vec<_> = f.layout_insts().filter_map(|(_, i)| f.inst(i).lifetime_slot()).collect();
         assert_eq!(marks, [StackSlot::new(0); 2]);
     }
 
     #[test]
     fn shift_and_rotate_constants_match_wrapping_i128() {
-        let old = Function::default();
-        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
-        let b = l.new.append_block();
-        for x in [0, 1, u128::MAX, 0xdeadbeef_01234567_fedcba98_76543210, 1 << 127] {
-            let lo = l.iconst(b, Type::I64, x as i64);
-            let hi = l.iconst(b, Type::I64, (x >> 64) as i64);
-            for n in (-1..=128).chain([255, 256, i64::MIN]) {
-                let count = l.iconst(b, Type::I64, n);
-                for (op, want) in [
-                    (BinaryOp::Ishl, x.wrapping_shl(n as u32)),
-                    (BinaryOp::Ushr, x.wrapping_shr(n as u32)),
-                    (BinaryOp::Sshr, (x as i128).wrapping_shr(n as u32) as u128),
-                    (BinaryOp::Rotl, x.rotate_left(n as u32)),
-                    (BinaryOp::Rotr, x.rotate_right(n as u32)),
-                ] {
-                    let (a, c) = l.shift128(b, op, lo, hi, count);
-                    let got = u128::from(l.k(a).unwrap() as u64) | (u128::from(l.k(c).unwrap() as u64) << 64);
-                    assert_eq!(got, want, "{op:?}({x:x}, {n})");
+        with_legalizer(|l, b| {
+            for x in [0, 1, u128::MAX, 0xdeadbeef_01234567_fedcba98_76543210, 1 << 127] {
+                let (lo, hi) = (l.iconst(b, Type::I64, x as i64), l.iconst(b, Type::I64, (x >> 64) as i64));
+                for n in (-1..=128).chain([255, 256, i64::MIN]) {
+                    let count = l.iconst(b, Type::I64, n);
+                    for (op, want) in [
+                        (BinaryOp::Ishl, x.wrapping_shl(n as u32)),
+                        (BinaryOp::Ushr, x.wrapping_shr(n as u32)),
+                        (BinaryOp::Sshr, (x as i128).wrapping_shr(n as u32) as u128),
+                        (BinaryOp::Rotl, x.rotate_left(n as u32)),
+                        (BinaryOp::Rotr, x.rotate_right(n as u32)),
+                    ] {
+                        let (a, c) = l.shift128(b, op, lo, hi, count);
+                        assert_eq!(u128::from(l.k(a).unwrap() as u64) | (u128::from(l.k(c).unwrap() as u64) << 64), want, "{op:?}({x:x}, {n})");
+                    }
                 }
             }
-        }
+        });
     }
 
     #[test]
     fn shift_by_a_word_reuses_halves_and_variable_rotate_swaps_once() {
-        let body = |count: &str| legalized(&format!("func @f(i128, i128) -> i128 export {{\nblock0(a: i128, b: i128):\n k = iconst.i128 64\n r = rotl a, {count}\n return r\n}}"));
-        let f = body("k");
+        let body = |c: &str| leg("(i128, i128) -> i128", &format!("block0(a: i128, b: i128):; k = iconst.i128 64; r = rotl a, {c}; return r"));
+        let (f, g) = (body("k"), body("b"));
         let p = f.block_params(f.layout[0]);
         assert_eq!(returned(&f), [p[1], p[0]]);
-        assert!(!f.insts.iter().any(|i| matches!(i, InstData::Binary { .. } | InstData::Select { .. } | InstData::Icmp { .. })));
-        let g = body("b");
-        assert_eq!(g.insts.iter().filter(|i| matches!(i, InstData::Select { .. })).count(), 2);
-        assert_eq!(g.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Band, .. })).count(), 1);
+        assert_eq!(count_if(&f, |i| matches!(i, InstData::Binary { .. } | InstData::Select { .. } | InstData::Icmp { .. })), 0);
+        assert_eq!((count_if(&g, |i| matches!(i, InstData::Select { .. })), count_if(&g, |i| matches!(i, InstData::Binary { op: BinaryOp::Band, .. }))), (2, 1));
     }
 
     #[test]
     fn compares_at_word_boundaries_use_only_the_high_word() {
-        for (c, cc, high_cc) in [(0, IntCC::Slt, IntCC::Slt), (0, IntCC::Sge, IntCC::Sge),
-            (-1, IntCC::Sgt, IntCC::Sgt), (-1, IntCC::Sle, IntCC::Sle)] {
+        for (c, cc) in [(0, IntCC::Slt), (0, IntCC::Sge), (-1, IntCC::Sgt), (-1, IntCC::Sle)] {
             for swap in [false, true] {
-                let args = if swap { "k, a" } else { "a, k" };
                 let pred = if swap { cc.swap() } else { cc };
-                let f = legalized(&format!("func @f(i128) -> i8 export {{\nblock0(a: i128):\n k = iconst.i128 {c}\n r = icmp {} {args}\n return r\n}}", pred.name()));
-                let p = f.block_params(f.layout[0]);
-                let Some(&InstData::Icmp { cc, args }) = f.value_inst_data(returned(&f)[0]) else { panic!() };
-                assert_eq!(args[usize::from(swap)], p[1]);
-                assert_eq!(cc, if swap { high_cc.swap() } else { high_cc });
-                assert_eq!(f.insts.iter().filter(|i| matches!(i, InstData::Icmp { .. })).count(), 1);
+                let f = leg("(i128) -> i8", &format!("block0(a: i128):; k = iconst.i128 {c}; r = icmp {} {}; return r", pred.name(), if swap { "k, a" } else { "a, k" }));
+                let Some(&InstData::Icmp { cc: got, args }) = f.value_inst_data(returned(&f)[0]) else { panic!() };
+                assert_eq!((args[usize::from(swap)], got, count_if(&f, |i| matches!(i, InstData::Icmp { .. }))), (f.block_params(f.layout[0])[1], pred, 1));
             }
         }
-        let f = legalized("func @f(i128) -> i8 export {\nblock0(a: i128):\n z = iconst.i128 0\n r = icmp ult a, z\n return r\n}");
-        assert_eq!(f.iconst_value(returned(&f)[0]), Some(0));
+        assert_eq!(leg("(i128) -> i8", "block0(a: i128):; z = iconst.i128 0; r = icmp ult a, z; return r").iconst_value(returned(&leg("(i128) -> i8", "block0(a: i128):; z = iconst.i128 0; r = icmp ult a, z; return r"))[0]), Some(0));
     }
 
     #[test]
     fn checked_multiplication_reuses_the_middle_column() {
         for op in ["umul_overflow", "smul_overflow"] {
-            let f = legalized(&format!("func @f(i128, i128) -> i128, i8 export {{\nblock0(a: i128, b: i128):\n p, o = {op} a, b\n return p, o\n}}"));
-            let multiplies = f.insts.iter().filter(|i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. }));
-            assert_eq!(multiplies.count(), 8);
+            let f = leg("(i128, i128) -> i128, i8", &format!("block0(a: i128, b: i128):; p, o = {op} a, b; return p, o"));
+            assert_eq!(count_if(&f, |i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. })), 8);
         }
-        let old = Function::default();
-        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
-        let b = l.new.append_block();
-        let values = [0, 1, 3, u64::MAX.into(), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX - 2, u128::MAX];
-        let pair = |l: &mut Legalizer, x: u128| (l.iconst(b, Type::I64, x as i64), l.iconst(b, Type::I64, (x >> 64) as i64));
-        for x in values {
-            for y in values {
-                let (a, c) = (pair(&mut l, x), pair(&mut l, y));
-                for signed in [false, true] {
-                    let (middle, hi0, hi1) = l.wide_product(b, a, c, signed);
-                    let product = x.wrapping_mul(y);
-                    assert_eq!(l.k(middle), Some((product >> 64) as i64));
-                    let ext = if signed && (product as i128) < 0 { -1 } else { 0 };
-                    let overflow = l.k(hi0).unwrap() != ext || l.k(hi1).unwrap() != ext;
-                    let want = if signed { (x as i128).overflowing_mul(y as i128).1 } else { x.overflowing_mul(y).1 };
-                    assert_eq!(overflow, want, "{x:x} * {y:x} signed={signed}");
+        with_legalizer(|l, b| {
+            let vals = [0, 1, 3, u64::MAX.into(), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX - 2, u128::MAX];
+            let pair = |l: &mut Legalizer, x: u128| (l.iconst(b, Type::I64, x as i64), l.iconst(b, Type::I64, (x >> 64) as i64));
+            for x in vals {
+                for y in vals {
+                    let (a, c) = (pair(l, x), pair(l, y));
+                    for signed in [false, true] {
+                        let (mid, hi0, hi1) = l.wide_product(b, a, c, signed);
+                        let prod = x.wrapping_mul(y);
+                        let ext = if signed && (prod as i128) < 0 { -1 } else { 0 };
+                        let want = if signed { (x as i128).overflowing_mul(y as i128).1 } else { x.overflowing_mul(y).1 };
+                        assert_eq!((l.k(mid), l.k(hi0).unwrap() != ext || l.k(hi1).unwrap() != ext), (Some((prod >> 64) as i64), want));
+                    }
                 }
             }
-        }
+        });
     }
 
     #[test]
     fn multiplication_by_a_power_of_two_reuses_the_shift_expansion() {
         for n in [0, 1, 31, 63, 64, 65, 127] {
-            for operands in ["a, factor", "factor, a"] {
-                let f = legalized(&format!(
-                    "func @f(i128) -> i128 export {{\nblock0(a: i128):\n one = iconst.i128 1\n n = iconst.i128 {n}\n \
-                     factor = ishl one, n\n r = imul {operands}\n return r\n}}"
-                ));
-                assert!(!f.insts.iter().any(|i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. })));
+            for ops in ["a, factor", "factor, a"] {
+                let f = leg("(i128) -> i128", &format!("block0(a: i128):; one = iconst.i128 1; n = iconst.i128 {n}; factor = ishl one, n; r = imul {ops}; return r"));
+                assert_eq!(count_if(&f, |i| matches!(i, InstData::Binary { op: BinaryOp::Imul | BinaryOp::Umulhi, .. })), 0);
                 let p = f.block_params(f.layout[0]);
-                if n == 0 {
-                    assert_eq!(returned(&f), p);
-                } else if n >= 64 {
+                if n == 0 { assert_eq!(returned(&f), p); }
+                else if n >= 64 {
                     assert_eq!(f.iconst_value(returned(&f)[0]), Some(0));
-                    if n == 64 {
-                        assert_eq!(returned(&f)[1], p[0]);
-                    }
+                    if n == 64 { assert_eq!(returned(&f)[1], p[0]); }
                 }
             }
         }
@@ -1414,43 +1361,33 @@ block0(x: i128):
         for (pred, limit, expected) in [(IntCC::Ult, 256, IntCC::Eq), (IntCC::Uge, 256, IntCC::Ne),
             (IntCC::Ule, 255, IntCC::Eq), (IntCC::Ugt, 255, IntCC::Ne), (IntCC::Ugt, 0, IntCC::Ne)] {
             for swap in [false, true] {
-                let args = if swap { "k, a" } else { "a, k" };
                 let pred = if swap { pred.swap() } else { pred };
-                let f = legalized(&format!("func @f(i128) -> i8 export {{\nblock0(a: i128):\n k = iconst.i128 {limit}\n r = icmp {} {args}\n return r\n}}", pred.name()));
+                let f = leg("(i128) -> i8", &format!("block0(a: i128):; k = iconst.i128 {limit}; r = icmp {} {}; return r", pred.name(), if swap { "k, a" } else { "a, k" }));
                 let Some(&InstData::Icmp { cc, args: [bits, z] }) = f.value_inst_data(returned(&f)[0]) else { panic!() };
-                assert_eq!(cc, expected);
-                assert_eq!(f.iconst_value(z), Some(0));
                 let Some(&InstData::Binary { op: BinaryOp::Bor, args: [hi, low_bits] }) = f.value_inst_data(bits) else { panic!() };
                 let p = f.block_params(f.layout[0]);
-                assert_eq!(hi, p[1]);
-                if limit == 0 {
-                    assert_eq!(low_bits, p[0]);
-                } else {
-                    assert!(matches!(f.value_inst_data(low_bits), Some(&InstData::Binary { op: BinaryOp::Ushr, args: [lo, n] }) if lo == p[0] && f.iconst_value(n) == Some(8)));
-                }
+                assert_eq!((cc, f.iconst_value(z), hi), (expected, Some(0), p[1]));
+                if limit == 0 { assert_eq!(low_bits, p[0]); }
+                else { assert!(matches!(f.value_inst_data(low_bits), Some(&InstData::Binary { op: BinaryOp::Ushr, args: [lo, n] }) if lo == p[0] && f.iconst_value(n) == Some(8))); }
             }
         }
     }
 
     #[test]
     fn switch_on_a_known_high_half_needs_no_dispatch_block() {
-        for (wide, switch) in [("k = uext.i128 n", true), ("k = iconst.i128 -1", false)] {
-            let f = legalized(&format!("func @f(i64) -> i64 export {{\nblock0(n: i64):\n {wide}\n switch k, block1 [3: block2]\n\
-                block1:\n return n\nblock2:\n three = iconst.i64 3\n return three\n}}"));
-            assert_eq!(f.layout.len(), 3);
+        for (wide, is_sw) in [("k = uext.i128 n", true), ("k = iconst.i128 -1", false)] {
+            let f = leg("(i64) -> i64", &format!("block0(n: i64):; {wide}; switch k, block1 [3: block2] | block1:; return n | block2:; three = iconst.i64 3; return three"));
             let term = *f.inst(f.terminator(f.layout[0]).unwrap());
-            if switch {
-                assert!(matches!(term, InstData::Switch { arg, .. } if arg == f.block_params(f.layout[0])[0]));
-            } else {
-                assert!(matches!(term, InstData::Jump { dest } if dest.block == f.layout[1]));
-            }
+            assert_eq!(f.layout.len(), 3);
+            assert!(if is_sw { matches!(term, InstData::Switch { arg, .. } if arg == f.block_params(f.layout[0])[0]) }
+                else { matches!(term, InstData::Jump { dest } if dest.block == f.layout[1]) });
         }
     }
 
     #[test]
     fn vector_and_narrow_integer_round_trips_keep_the_input() {
-        for (ty, widen, narrow) in [("v128", "bitcast", "bitcast"), ("i16", "sext", "trunc"), ("i8", "uext", "trunc")] {
-            let f = legalized(&format!("func @f({ty}) -> {ty} export {{\nblock0(a: {ty}):\n w = {widen}.i128 a\n r = {narrow}.{ty} w\n return r\n}}"));
+        for (ty, w, n) in [("v128", "bitcast", "bitcast"), ("i16", "sext", "trunc"), ("i8", "uext", "trunc")] {
+            let f = leg(&format!("({ty}) -> {ty}"), &format!("block0(a: {ty}):; w = {w}.i128 a; r = {n}.{ty} w; return r"));
             assert_eq!(returned(&f), f.block_params(f.layout[0]));
         }
     }
@@ -1458,183 +1395,85 @@ block0(x: i128):
     #[test]
     fn half_conversions_use_the_declared_result_type() {
         for op in ["ftos_sat", "ftou_sat"] {
-            let f = legalized(&format!("func @f(f16) -> i128 export {{\nblock0(a: f16):\n r = {op}.i128 a\n return r\n}}"));
-            assert!(f.insts.iter().all(|i| !matches!(i, InstData::Call { .. })));
-            assert!(returned(&f).iter().all(|&v| f.value_type(v) == Type::I64));
+            let f = leg("(f16) -> i128", &format!("block0(a: f16):; r = {op}.i128 a; return r"));
+            assert!(count_if(&f, |i| matches!(i, InstData::Call { .. })) == 0 && returned(&f).iter().all(|&v| f.value_type(v) == Type::I64));
         }
         for op in ["stof", "utof"] {
-            let f = legalized(&format!("func @f(i128) -> f16 export {{\nblock0(a: i128):\n r = {op}.f16 a\n return r\n}}"));
+            let f = leg("(i128) -> f16", &format!("block0(a: i128):; r = {op}.f16 a; return r"));
             assert!(matches!(f.value_inst_data(returned(&f)[0]), Some(&InstData::Unary { op: UnaryOp::FDemote, arg, .. }) if f.value_type(arg) == Type::F32));
         }
+        assert_eq!(leg("(i128) -> i128", "  aarch64_fp16 0 | block0(v0: i128):; return v0").aarch64_fp16, Some(false));
     }
 
-    /// The rebuilt function keeps the block layout's emission order: without
-    /// it the backend emits every edge block inline and no chain.
     #[test]
     fn legalize_keeps_the_emission_order() {
-        let m = forge_ir::parse::parse_module(
-            r#"
-func @f(i64, i64) -> i64 export {
-block0(v0: i64, v1: i64):
-  v2 = uext.i128 v0
-  v3 = uext.i128 v1
-  v4 = imul v2, v3
-  v5 = trunc.i64 v4
-  brif v0, block1, block2
-block1:
-  return v5
-block2:
-  return v1
-}
-"#,
-        )
-        .unwrap();
+        let m = forge_ir::parse::parse_module("func @f(i64, i64) -> i64 export {\nblock0(v0: i64, v1: i64):\n v2 = uext.i128 v0\n v3 = uext.i128 v1\n v4 = imul v2, v3\n v5 = trunc.i64 v4\n brif v0, block1, block2\nblock1:\n return v5\nblock2:\n return v1\n}").unwrap();
         let mut f = m.defined_funcs().next().unwrap().1.clone();
         f.emit_order = vec![Block::new(0), Block::new(2), Block::new(1)];
-        let g = legalize_i128(&f, &m.decls, &mut LegalizeScratch::default()).unwrap().expect("the function uses i128");
-        assert!(g.values.iter().all(|v| v.ty != Type::I128));
-        assert_eq!(g.layout, f.layout);
-        assert_eq!(g.emit_order, f.emit_order);
+        let g = legalize_i128(&f, &m.decls, &mut LegalizeScratch::default()).unwrap().unwrap();
+        assert!(g.values.iter().all(|v| v.ty != Type::I128) && g.layout == f.layout && g.emit_order == f.emit_order);
     }
 
     #[test]
     fn sign_extended_factors_take_the_high_word_from_one_smulhi() {
-        let multiplies = |ty: &str, x: &str, y: &str| {
-            let f = legalized(&format!("func @f({ty}, {ty}) -> i128 export {{\nblock0(a: {ty}, b: {ty}):\n{x}\n{y}\n r = imul x, y\n return r\n}}"));
-            let count = |op| f.insts.iter().filter(|i| matches!(i, InstData::Binary { op: o, .. } if *o == op)).count();
-            (count(BinaryOp::Imul), count(BinaryOp::Smulhi), count(BinaryOp::Umulhi))
-        };
-        // The signed widening product: low word and signed high word.
-        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = sext.i128 b"), (1, 1, 0));
-        assert_eq!(multiplies("i32", " x = sext.i128 a", " y = sext.i128 b"), (1, 1, 0));
-        // A constant that is its own sign extension is a sign-extended word.
-        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = iconst.i128 -3"), (1, 1, 0));
-        assert_eq!(multiplies("i64", " x = iconst.i128 12345", " y = sext.i128 b"), (1, 1, 0));
-        // The unsigned one keeps `umulhi`, and has no cross terms either.
-        assert_eq!(multiplies("i64", " x = uext.i128 a", " y = uext.i128 b"), (1, 0, 1));
-        // One factor of each kind, or a constant with a high word of its
-        // own: the general expansion, a cross term for each nonzero high word.
-        assert_eq!(multiplies("i64", " x = sext.i128 a", " y = uext.i128 b"), (2, 0, 1));
-        let wide = " h = iconst.i128 3\n n = iconst.i128 64\n s = ishl h, n\n l = iconst.i128 5\n y = bor s, l";
-        assert_eq!(multiplies("i64", " x = sext.i128 a", wide), (3, 0, 1));
+        let wide = "h = iconst.i128 3; n = iconst.i128 64; s = ishl h, n; l = iconst.i128 5; y = bor s, l";
+        for (ty, x, y, want) in [
+            ("i64", "x = sext.i128 a", "y = sext.i128 b", (1, 1, 0)),
+            ("i32", "x = sext.i128 a", "y = sext.i128 b", (1, 1, 0)),
+            ("i64", "x = sext.i128 a", "y = iconst.i128 -3", (1, 1, 0)),
+            ("i64", "x = iconst.i128 12345", "y = sext.i128 b", (1, 1, 0)),
+            ("i64", "x = uext.i128 a", "y = uext.i128 b", (1, 0, 1)),
+            ("i64", "x = sext.i128 a", "y = uext.i128 b", (2, 0, 1)),
+            ("i64", "x = sext.i128 a", wide, (3, 0, 1)),
+        ] {
+            let f = leg(&format!("({ty}, {ty}) -> i128"), &format!("block0(a: {ty}, b: {ty}):; {x}; {y}; r = imul x, y; return r"));
+            let cnt = |op| count_if(&f, |i| matches!(i, InstData::Binary { op: o, .. } if *o == op));
+            assert_eq!((cnt(BinaryOp::Imul), cnt(BinaryOp::Smulhi), cnt(BinaryOp::Umulhi)), want);
+        }
     }
 
     #[test]
     fn a_constant_and_its_sign_word_are_recognized() {
-        // The halves of a constant `i128` that fits in a signed word.
-        let old = Function::default();
-        let mut l = Legalizer { old: &old, new: Function::default(), decls: &ModuleDecls::default(), map: Vec::new() };
-        let b = l.new.append_block();
-        for x in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
-            let lo = l.iconst(b, Type::I64, x);
-            let hi = l.iconst(b, Type::I64, x >> 63);
-            assert!(l.is_sign_of(hi, lo), "{x}");
-            let other = l.iconst(b, Type::I64, !(x >> 63));
-            assert!(!l.is_sign_of(other, lo), "{x}");
-        }
+        with_legalizer(|l, b| {
+            for x in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
+                let (lo, hi, other) = (l.iconst(b, Type::I64, x), l.iconst(b, Type::I64, x >> 63), l.iconst(b, Type::I64, !(x >> 63)));
+                assert!(l.is_sign_of(hi, lo) && !l.is_sign_of(other, lo), "{x}");
+            }
+        });
     }
+
     #[test]
     fn widened_constant_product_folds_scalar_hash_and_filter_users() {
-        // Both halves of a widening multiply become known in the legalizer.
-        // The subsequent ordinary i64/i32 instructions must fold too.
-        let f = legalized(r#"
-func @f() -> i32, i64 export {
-block0:
-  a = iconst.i64 6148914690680631345
-  b = iconst.i64 3689348815080343125
-  ax = uext.i128 a
-  bx = uext.i128 b
-  p = imul ax, bx
-  n64 = iconst.i128 64
-  hi128 = ushr p, n64
-  lo = trunc.i64 p
-  hi = trunc.i64 hi128
-  mix = bxor lo, hi
-  n32 = iconst.i64 32
-  hhi = ushr mix, n32
-  hh = bxor mix, hhi
-  hash = trunc.i32 hh
-  c6 = iconst.i32 6
-  c63 = iconst.i32 63
-  hp = ushr hash, c6
-  b0 = band hash, c63
-  b1 = band hp, c63
-  bi0 = uext.i64 b0
-  bi1 = uext.i64 b1
-  one = iconst.i64 1
-  m0 = ishl one, bi0
-  m1 = ishl one, bi1
-  mask = bor m0, m1
-  return hash, mask
-}
-"#);
-        let a = 6148914690680631345u128;
-        let b = 3689348815080343125u128;
-        let p = a * b;
+        let f = leg("() -> i32, i64", "block0:; a = iconst.i64 6148914690680631345; b = iconst.i64 3689348815080343125; ax = uext.i128 a; bx = uext.i128 b; p = imul ax, bx; n64 = iconst.i128 64; hi128 = ushr p, n64; lo = trunc.i64 p; hi = trunc.i64 hi128; mix = bxor lo, hi; n32 = iconst.i64 32; hhi = ushr mix, n32; hh = bxor mix, hhi; hash = trunc.i32 hh; c6 = iconst.i32 6; c63 = iconst.i32 63; hp = ushr hash, c6; b0 = band hash, c63; b1 = band hp, c63; bi0 = uext.i64 b0; bi1 = uext.i64 b1; one = iconst.i64 1; m0 = ishl one, bi0; m1 = ishl one, bi1; mask = bor m0, m1; return hash, mask");
+        let p = 6148914690680631345u128 * 3689348815080343125u128;
         let mix = p as u64 ^ (p >> 64) as u64;
         let hash = (mix ^ (mix >> 32)) as u32;
         let mask = (1u64 << (hash & 63)) | (1u64 << ((hash >> 6) & 63));
-        assert_eq!(f.iconst_value(returned(&f)[0]), Some(i64::from(hash)));
-        assert_eq!(f.iconst_value(returned(&f)[1]), Some(mask as i64));
-        assert!(!f.insts.iter().any(|i| matches!(i, InstData::Binary { .. } | InstData::Unary { .. })));
+        assert_eq!((f.iconst_value(returned(&f)[0]), f.iconst_value(returned(&f)[1]), count_if(&f, |i| matches!(i, InstData::Binary { .. } | InstData::Unary { .. }))), (Some(i64::from(hash)), Some(mask as i64), 0));
     }
 
     #[test]
     fn scalar_const_bits_sign_extension_and_modulo_shifts() {
-        use forge_ir::BinaryOp::*;
-        use forge_ir::UnaryOp::*;
+        use forge_ir::{BinaryOp::*, UnaryOp::*};
         for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
-            let w = ty.bits();
-            let mask = ty.mask();
-            let sign = (1u64 << (w - 1)) as i64;
+            let (w, mask, sign) = (ty.bits(), ty.mask(), (1u64 << (ty.bits() - 1)) as i64);
             for n in [0, 1, w - 1, w, w + 1, 2 * w, 255] {
                 let k = n % w;
                 assert_eq!(scalar_const_bin(Ishl, ty, 1, i64::from(n)), Some((1u64 << k) as i64));
                 assert_eq!(scalar_const_bin(Ushr, ty, -1, i64::from(n)), Some((mask >> k) as i64));
-                let expected = (((sign << (64 - w)) >> (64 - w) >> k) as u64 & mask) as i64;
-                assert_eq!(scalar_const_bin(Sshr, ty, sign, i64::from(n)), Some(expected));
+                assert_eq!(scalar_const_bin(Sshr, ty, sign, i64::from(n)), Some((((sign << (64 - w)) >> (64 - w) >> k) as u64 & mask) as i64));
             }
-            assert_eq!(scalar_const_bin(Iadd, ty, -1, 1), Some(0));
-            assert_eq!(scalar_const_bin(Isub, ty, 0, 1), Some(mask as i64));
-            assert_eq!(scalar_const_bin(Imul, ty, -1, -1), Some(1));
-            assert_eq!(scalar_const_un(Uext, ty, Type::I64, -1), Some(mask as i64));
-            assert_eq!(scalar_const_un(Sext, ty, Type::I64, sign), Some((sign << (64 - w)) >> (64 - w)));
-            assert_eq!(scalar_const_un(Trunc, Type::I64, ty, -1), Some(mask as i64));
-            assert_eq!(scalar_const_bin(Udiv, ty, 1, 0), None);
-            assert_eq!(scalar_const_bin(Sdiv, ty, sign, -1), None);
-            assert_eq!(scalar_const_bin(Urem, ty, 1, 0), None);
+            assert_eq!((scalar_const_bin(Iadd, ty, -1, 1), scalar_const_bin(Isub, ty, 0, 1), scalar_const_bin(Imul, ty, -1, -1)), (Some(0), Some(mask as i64), Some(1)));
+            assert_eq!((scalar_const_un(Uext, ty, Type::I64, -1), scalar_const_un(Sext, ty, Type::I64, sign), scalar_const_un(Trunc, Type::I64, ty, -1)), (Some(mask as i64), Some((sign << (64 - w)) >> (64 - w)), Some(mask as i64)));
+            assert_eq!((scalar_const_bin(Udiv, ty, 1, 0), scalar_const_bin(Sdiv, ty, sign, -1), scalar_const_bin(Urem, ty, 1, 0)), (None, None, None));
         }
-        assert_eq!(scalar_const_bin(Fadd, Type::F64, 0, 0), None);
-        assert_eq!(scalar_const_un(Bitcast, Type::I64, Type::F64, 0), None);
+        assert_eq!((scalar_const_bin(Fadd, Type::F64, 0, 0), scalar_const_un(Bitcast, Type::I64, Type::F64, 0)), (None, None));
     }
 
     #[test]
     fn nonconstant_scalar_users_stay_instructions() {
-        let f = legalized(r#"
-func @f(i64) -> i32 export {
-block0(arg: i64):
-  a = uext.i128 arg
-  k = iconst.i128 5
-  p = imul a, k
-  lo = trunc.i64 p
-  c = iconst.i64 3
-  h = bxor lo, c
-  narrow = trunc.i32 h
-  return narrow
-}
-"#);
+        let f = leg("(i64) -> i32", "block0(arg: i64):; a = uext.i128 arg; k = iconst.i128 5; p = imul a, k; lo = trunc.i64 p; c = iconst.i64 3; h = bxor lo, c; narrow = trunc.i32 h; return narrow");
         assert!(matches!(f.value_inst_data(returned(&f)[0]), Some(InstData::Unary { op: UnaryOp::Trunc, .. })));
-        assert!(f.insts.iter().any(|i| matches!(i, InstData::Binary { op: BinaryOp::Bxor, .. })));
-    }
-}
-
-#[cfg(test)]
-mod half_feature_tests {
-    #[test]
-    fn legalization_preserves_half_capability() {
-        let m = forge_ir::parse::parse_module("func @id(i128) -> i128 export {\n aarch64_fp16 0\n block0(v0: i128):\n return v0\n}\n").unwrap();
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let g = super::legalize_i128(f, &m.decls, &mut super::LegalizeScratch::default()).unwrap().unwrap();
-        assert_eq!(g.aarch64_fp16, Some(false));
+        assert!(count_if(&f, |i| matches!(i, InstData::Binary { op: BinaryOp::Bxor, .. })) > 0);
     }
 }

@@ -100,7 +100,6 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_PRINT_AFTER=<pass>\|inline\|all` | Print each function after a pass. `FORGE_PRINT_FUNC=<substr>` limits it |
 | `FORGE_TIME=1` | Per-CGU backend timings. Under `forge` they reach its stderr, never rustc's: cargo does not replay them and the store does not keep them, and turning them on recompiles nothing |
 | `FORGE_OPT_TIME=1` | Per-pass optimizer timings |
-| `FORGE_RA_EDIT_STATS=1` | One `raedits` line per function: the register allocator's copies and moves |
 | `FORGE_IR_ROUNDTRIP_MID=1` | Replace every body by its own text, read back, between the two optimizer phases |
 | `FORGE_TEST_PANIC=<crate>` | Make the plugin panic in a crate (tests the LLVM fallback) |
 
@@ -109,28 +108,13 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | Variable | Effect |
 |---|---|
 | `FORGE_VECTORIZE=0` | No loop or SLP vectorizer |
-| `FORGE_WASM_SIMD=1` / `0` | wasm32: `simd128` on / off whatever `-Ctarget-feature` says (`cfg` and vectorizers alike); off also turns `relaxed-simd` off |
-| `FORGE_NO_VECTOR_SIMD=1` | Emulate portable SIMD / NEON intrinsics lane by lane |
-| `FORGE_NO_WIDE_SIMD=1` | Emulate vectors wider than 128 bits lane by lane |
 | `FORGE_X86_EXPOSE=<groups>` | x86-64: expose only these groups of CPU features to run-time detection (`avx`, `avx2`, `fma`, `avx512`, `ext`, or `none`); unset exposes all of them. See [x86-64 CPU features](x86-64-cpu-features.md) |
 | `FORGE_NO_V256=1` / `FORGE_NO_V512=1` | x86-64: no `v256` / `v512` instructions inside function bodies (128-bit, resp. 128/256-bit, lowering instead); the `ymm` / `zmm` ABI is kept |
-| `FORGE_X86_QRED_ZMM=1` | x86-64 O3: opt into a 512-bit tier for simple contiguous qword min/max scans in AVX512F+VL functions, entered at 128 or more elements. Shorter scans use the YMM/scalar loops, though vector register copies can still use the function's ZMM-sized frame. Off by default; `FORGE_NO_V512` takes priority. |
-| `FORGE_NO_CRATE_OPT=1` | Optimize each CGU alone |
-| `FORGE_NO_TAIL_CALLS=1` | No tail calls |
 | `FORGE_INLINE_THRESHOLD=<n>` | Inliner threshold |
 | `FORGE_UNWIND_CALL_COST=<n>` | Extra inlining cost per call that may unwind |
-| `FORGE_NO_UNWIND=1` | Compile without unwinding: no cleanup pads or LSDAs |
-| `FORGE_NO_DEBUGINFO=1` | No DWARF even with `-Cdebuginfo` |
-| `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`), and no merging of duplicate function bodies in `forge-opt` (which `-Z merge-functions=disabled` keeps). Without it, functions fold from `opt-level=2` on (and at `s` and `z`), as with LLVM, and constants from `opt-level=1` |
-| `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
-| `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
+| `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`), and no merging of duplicate function bodies in `forge-opt` |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |
 | `FORGE_AARCH64_DOTPROD=0` / `1` | AArch64: without / with `udot`/`sdot` whatever the target's baseline (on for Apple Silicon) |
-| `FORGE_NO_FAST_O0=1` | Disable the fast `-O0` backend codegen path (keep full regalloc and AArch64/x86-64 machine passes at `-O0`) |
-| `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1` | Turn off x86-64 emitter optimizations |
-| `FORGE_NO_INT_SCHED=1`, `FORGE_NO_CCMP_GUARD=1`, `FORGE_NO_EDGE_CSEL=1`, `FORGE_NO_EDGE_COPY_HOIST=1`, `FORGE_NO_NARROW_PEEPHOLE=1` | Turn off AArch64 emitter optimizations |
-
-Every optimizer and emitter switch, with its exact effect and source location, is listed in [Engineering notes → Use it](engineering-notes.md#use-it).
 
 ## Using the plugin without `forge`
 

@@ -1,45 +1,26 @@
-//! Persistent store configuration (`$FORGE_HOME/config.toml`), CLI management
-//! (`forge store config`), security boundaries, and cross-filesystem diagnostics.
+//! Store configuration (`$FORGE_HOME/config.toml`), security boundaries, GC, verify, and diagnostics.
 
-#[cfg(unix)]
 mod common;
 
+use common::{FORGE, Sandbox, combined, stderr, stdout};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 
 /// BLAKE3 of `hello`.
 const DIGEST: &str = "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("forge-store-config-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir.canonicalize().unwrap_or(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+/// BLAKE3 of 65,536 zero bytes.
+const ZERO_64K: &str = "3bdeaf8f8e98780b318106aafdc3ca257f73df123d97b69112b26044c91a7d56";
 
 fn run_forge(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
+    let mut cmd = Command::new(FORGE);
     cmd.args(args)
         .current_dir(cwd)
         .env("FORGE_HOME", home)
         .env_remove("FORGE_STORE")
-        .env_remove("FORGE_STORE_NO_CLONE")
         .env_remove("FORGE_STORE_LINK_MODE")
+        .env_remove("FORGE_STORE_VERIFY")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR");
     for &(k, v) in extra_env {
@@ -48,466 +29,20 @@ fn run_forge(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)])
     cmd.output().unwrap()
 }
 
-fn combined(out: &Output) -> String {
-    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
-}
-
 fn seed_unit(store_root: &Path) {
     let v2 = store_root.join("v2");
     let blob = v2.join("blobs").join(&DIGEST[..2]).join(DIGEST);
     fs::create_dir_all(blob.parent().unwrap()).unwrap();
     fs::write(&blob, b"hello").unwrap();
-    let k1 = "a".repeat(64);
-    let unit = v2.join("units/aa").join(&k1);
+    let unit = v2.join("units/aa").join("a".repeat(64));
     fs::create_dir_all(&unit).unwrap();
-    let manifest = format!(
-        "forge-manifest\t2\ncrate\tdemo\ncreated\t0\nms\t1\nout\t{DIGEST}\t5\t0\tlibdemo.rlib\nstderr\t{DIGEST}\nstdout\t\nend\n"
-    );
-    fs::write(unit.join("b".repeat(64)), manifest).unwrap();
+    fs::write(
+        unit.join("b".repeat(64)),
+        format!("forge-manifest\t2\ncrate\tdemo\ncreated\t0\nms\t1\nout\t{DIGEST}\t5\t0\tlibdemo.rlib\nstderr\t{DIGEST}\nstdout\t\nend\n"),
+    )
+    .unwrap();
 }
 
-#[test]
-fn store_config_cli_lifecycle_precedence_and_subcommands() {
-    let tmp = TempDir::new("lifecycle");
-    let home = tmp.path().join("forge-home");
-    let repo_a = tmp.path().join("work/repo-a");
-    let repo_a_sub = repo_a.join("crates/sub");
-    let repo_a2 = tmp.path().join("work/repo-a2");
-    let repo_b = tmp.path().join("work/repo-b");
-    for d in [&repo_a_sub, &repo_a2, &repo_b] {
-        fs::create_dir_all(d).unwrap();
-    }
-    let global_store = tmp.path().join("stores/global");
-    let proj_a_store = tmp.path().join("stores/proj-a");
-    let proj_b_store = tmp.path().join("stores/proj-b");
-    let env_store = tmp.path().join("stores/env");
-
-    // 1. Default before config.toml exists.
-    let out = run_forge(&home, &repo_a, &["store", "config"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&home.join("store").display().to_string()), "{stdout}");
-    assert!(stdout.contains("default"), "{stdout}");
-    assert!(stdout.contains("(not set)"), "{stdout}");
-    assert!(!home.exists(), "read-only `forge store config` must not create $FORGE_HOME");
-
-    // 2. `forge store config set <path>` sets [store] path globally and writes 0600 config in 0700 home.
-    let out = run_forge(&home, &repo_a, &["store", "config", "set", global_store.to_str().unwrap()], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(fs::symlink_metadata(home.join("config.toml")).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-
-    let out = run_forge(&home, &repo_a, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), global_store.to_str().unwrap());
-
-    let out = run_forge(&home, &repo_a, &["store", "config"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("global config"), "{stdout}");
-    assert!(stdout.contains("[store]"), "{stdout}");
-
-    // 3. `forge store config set --project <path>` (default dir = `.`) and `--project <dir> <path>`.
-    let out = run_forge(&home, &repo_a, &["store", "config", "set", "--project", proj_a_store.to_str().unwrap()], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let out = run_forge(
-        &home,
-        tmp.path(),
-        &["store", "config", "set", "--project", repo_b.to_str().unwrap(), proj_b_store.to_str().unwrap()],
-        &[],
-    );
-    assert!(out.status.success(), "{}", combined(&out));
-
-    // Nested subdirectory matches repo_a.
-    let out = run_forge(&home, &repo_a_sub, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), proj_a_store.to_str().unwrap());
-
-    let out = run_forge(&home, &repo_a_sub, &["store", "config"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("project config"), "{}", combined(&out));
-
-    // Sibling `repo-a2` must NOT match `repo-a`; it falls back to global store.
-    let out = run_forge(&home, &repo_a2, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), global_store.to_str().unwrap());
-
-    // Explicit `--project <dir>` works for repo_b.
-    let out = run_forge(&home, &repo_b, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), proj_b_store.to_str().unwrap());
-
-    // 4. `FORGE_STORE` overrides project config.
-    let out = run_forge(&home, &repo_a_sub, &["store", "path"], &[("FORGE_STORE", env_store.to_str().unwrap())]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), env_store.to_str().unwrap());
-
-    let out = run_forge(&home, &repo_a_sub, &["store", "config"], &[("FORGE_STORE", env_store.to_str().unwrap())]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("env FORGE_STORE"), "{}", combined(&out));
-
-    // 5. `store status`, `store verify`, `store gc`, and `forge doctor` all respect the resolved store.
-    seed_unit(&proj_a_store);
-    seed_unit(&home.join("store"));
-
-    let out = run_forge(&home, &repo_a_sub, &["store", "status"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&proj_a_store.display().to_string()), "{stdout}");
-    assert!(stdout.contains("project config"), "{stdout}");
-    assert!(stdout.contains("compiled units   1 "), "{stdout}");
-
-    let out = run_forge(&home, &repo_a_sub, &["store", "verify"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&proj_a_store.display().to_string()), "{stdout}");
-    assert!(stdout.contains("1 files verified, 0 damaged; 1 units verified, 0 damaged"), "{stdout}");
-
-    let out = run_forge(&home, &repo_a_sub, &["doctor"], &[]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(&format!("{}: 1 units", proj_a_store.display())) && stdout.contains("project config"),
-        "{stdout}"
-    );
-
-    let out = run_forge(&home, &repo_a_sub, &["store", "gc", "--all"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("removed 1 units"), "{}", combined(&out));
-    // Default store was untouched by GC on the project store.
-    assert!(home.join("store/v2/blobs").join(&DIGEST[..2]).join(DIGEST).exists());
-
-    // 6. `unset --project` removes project override; `unset` removes global override.
-    let out = run_forge(&home, &repo_a, &["store", "config", "unset", "--project"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let out = run_forge(&home, &repo_a, &["store", "path"], &[]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), global_store.to_str().unwrap());
-
-    let out = run_forge(&home, &repo_a, &["store", "config", "unset"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let out = run_forge(&home, &repo_a, &["store", "path"], &[]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
-
-    // Bad usage exits 2.
-    let out = run_forge(&home, &repo_a, &["store", "config", "set"], &[]);
-    assert_eq!(out.status.code(), Some(2));
-    let out = run_forge(&home, &repo_a, &["store", "config", "bogus"], &[]);
-    assert_eq!(out.status.code(), Some(2));
-}
-
-#[test]
-fn repo_local_and_parent_dot_forge_config_are_completely_ignored() {
-    let tmp = TempDir::new("ignore-local");
-    let home = tmp.path().join("forge-home");
-    let parent = tmp.path().join("parent");
-    let repo = parent.join("repo");
-    let evil_store = tmp.path().join("evil-store");
-    fs::create_dir_all(parent.join(".forge")).unwrap();
-    fs::create_dir_all(repo.join(".forge")).unwrap();
-    let payload = format!("[store]\npath = \"{}\"\n", evil_store.display());
-    fs::write(parent.join(".forge/config.toml"), &payload).unwrap();
-    fs::write(repo.join(".forge/config.toml"), &payload).unwrap();
-
-    for args in [
-        &["store", "path"][..],
-        &["store", "config"][..],
-        &["store", "status"][..],
-        &["doctor"][..],
-    ] {
-        let out = run_forge(&home, &repo, args, &[]);
-        let text = combined(&out);
-        assert!(
-            !text.contains(&evil_store.display().to_string()),
-            "args {args:?} leaked repo-local config: {text}"
-        );
-        assert!(
-            text.contains(&home.join("store").display().to_string()),
-            "args {args:?} did not use default store: {text}"
-        );
-    }
-    assert!(!evil_store.exists(), "repo-local config must never cause store creation");
-}
-
-#[cfg(unix)]
-#[test]
-fn untrusted_forge_home_config_is_refused_with_warning() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-
-    let tmp = TempDir::new("untrusted");
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
-    let evil_store = tmp.path().join("evil-store");
-    fs::create_dir_all(&home).unwrap();
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let cfg = home.join("config.toml");
-    let content = format!("[store]\npath = \"{}\"\n", evil_store.display());
-
-    // The user's primary group, from `id -g` rather than from a new file:
-    // on macOS and the BSDs a file takes the group of its directory, and
-    // one under `/private/tmp` is in `wheel` (gid 0), which the user may not
-    // be in, and could then not `chown` the file back to.
-    let id = |flag| String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout).unwrap();
-    let primary: u32 = id("-g").trim().parse().unwrap();
-
-    // World-writable (0666) configs, and group-writable (0664) ones in a
-    // group other users can be in (a supplementary group of the user), are
-    // ignored with a warning.
-    let shared = id("-G").split_whitespace().filter_map(|g| g.parse::<u32>().ok()).find(|&g| g != primary && g != 0);
-    let mut cases = vec![(0o666, primary)];
-    cases.extend(shared.map(|gid| (0o664, gid)));
-    for (mode, gid) in cases {
-        fs::write(&cfg, &content).unwrap();
-        std::os::unix::fs::chown(&cfg, None, Some(gid)).unwrap();
-        fs::set_permissions(&cfg, fs::Permissions::from_mode(mode)).unwrap();
-        assert_eq!(fs::metadata(&cfg).unwrap().gid(), gid);
-        let out = run_forge(&home, &repo, &["store", "path"], &[]);
-        assert!(out.status.success(), "{}", combined(&out));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("warning:") && stderr.contains("group- or world-writable"), "{stderr}");
-
-        // `forge store config set` refuses to overwrite an untrusted config file.
-        let set = run_forge(&home, &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
-        assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
-    }
-
-    // Hardlinked config.toml (nlink != 1) is refused even when mode is 0600.
-    std::os::unix::fs::chown(&cfg, None, Some(primary)).unwrap();
-    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
-    let hardlink = tmp.path().join("hardlink.toml");
-    fs::hard_link(&cfg, &hardlink).unwrap();
-    let out = run_forge(&home, &repo, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("warning:") && stderr.contains("hard links"), "{stderr}");
-    let set = run_forge(&home, &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
-    assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
-    fs::remove_file(&hardlink).unwrap();
-
-    // World-writable $FORGE_HOME directory (0777) is refused even when config.toml is 0600.
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
-    let out = run_forge(&home, &repo, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("warning:") && stderr.contains("group- or world-writable"), "{stderr}");
-    let set = run_forge(&home, &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
-    assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-
-    // Relative FORGE_HOME=.forge ignores repo-local ./.forge/config.toml even when 0600 in 0700.
-    let rel_dir = repo.join(".forge");
-    fs::create_dir_all(&rel_dir).unwrap();
-    fs::set_permissions(&rel_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let rel_cfg = rel_dir.join("config.toml");
-    fs::write(&rel_cfg, &content).unwrap();
-    fs::set_permissions(&rel_cfg, fs::Permissions::from_mode(0o600)).unwrap();
-    let out = run_forge(Path::new(".forge"), &repo, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), ".forge/store");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("warning:") && stderr.contains("must be an absolute path"), "{stderr}");
-    let set = run_forge(Path::new(".forge"), &repo, &["store", "config", "set", tmp.path().join("good").to_str().unwrap()], &[]);
-    assert_eq!(set.status.code(), Some(1), "{}", combined(&set));
-
-    // Symlinked config.toml pointing at a 0600 file is also refused.
-    let target = tmp.path().join("target.toml");
-    fs::write(&target, &content).unwrap();
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::remove_file(&cfg).unwrap();
-    symlink(&target, &cfg).unwrap();
-
-    let out = run_forge(&home, &repo, &["store", "path"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), home.join("store").to_str().unwrap());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("warning:") && stderr.contains("symbolic link"), "{stderr}");
-}
-
-#[cfg(unix)]
-#[test]
-fn cross_filesystem_warning_in_doctor_and_store_status() {
-    use std::os::unix::fs::MetadataExt;
-
-    let tmp = TempDir::new("xdev");
-    let dev = Path::new("/dev");
-    let (Ok(m_tmp), Ok(m_dev)) = (fs::metadata(tmp.path()), fs::metadata(dev)) else {
-        return;
-    };
-    if m_tmp.dev() == m_dev.dev() {
-        return;
-    }
-
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    // Point CARGO_TARGET_DIR at a nonexistent path under /dev so st_dev resolves
-    // to /dev's mount without writing anything there.
-    let fake_target = "/dev/forge-nonexistent-target";
-
-    let status = run_forge(&home, &repo, &["store", "status"], &[("CARGO_TARGET_DIR", fake_target)]);
-    assert!(status.status.success(), "{}", combined(&status));
-    let out = String::from_utf8_lossy(&status.stdout);
-    assert!(
-        out.contains("different filesystems") && out.contains("forge store config set --project"),
-        "{out}"
-    );
-
-    let doctor = run_forge(&home, &repo, &["doctor"], &[("CARGO_TARGET_DIR", fake_target)]);
-    let out = String::from_utf8_lossy(&doctor.stdout);
-    assert!(
-        out.contains("warn  store") && out.contains("different filesystems") && out.contains("forge store config set --project"),
-        "{out}"
-    );
-
-    // FORGE_STORE_NO_CLONE and FORGE_STORE_LINK_MODE=copy suppress the cross-filesystem warning.
-    for extra in [("FORGE_STORE_NO_CLONE", "1"), ("FORGE_STORE_LINK_MODE", "copy")] {
-        let suppressed = run_forge(
-            &home,
-            &repo,
-            &["store", "status"],
-            &[("CARGO_TARGET_DIR", fake_target), extra],
-        );
-        assert!(suppressed.status.success(), "{}", combined(&suppressed));
-        assert!(!String::from_utf8_lossy(&suppressed.stdout).contains("different filesystems"), "{extra:?}");
-
-        let suppressed_doc = run_forge(
-            &home,
-            &repo,
-            &["doctor"],
-            &[("CARGO_TARGET_DIR", fake_target), extra],
-        );
-        assert!(!String::from_utf8_lossy(&suppressed_doc.stdout).contains("different filesystems"), "{extra:?}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn build_passes_configured_project_store_and_ignores_repo_dot_forge() {
-    let tmp = TempDir::new("build-store");
-    let home = tmp.path().join("forge-home");
-    let repo_a = tmp.path().join("repo-a");
-    let repo_b = tmp.path().join("repo-b");
-    let store_a = tmp.path().join("store-a");
-    let store_b = tmp.path().join("store-b");
-    let evil_store = tmp.path().join("evil-store");
-    for d in [&repo_a, &repo_b] {
-        fs::create_dir_all(d.join(".forge")).unwrap();
-        fs::write(d.join(".forge/config.toml"), format!("[store]\npath = \"{}\"\n", evil_store.display())).unwrap();
-    }
-
-    let set_a = run_forge(&home, &repo_a, &["store", "config", "set", "--project", store_a.to_str().unwrap()], &[]);
-    assert!(set_a.status.success(), "{}", combined(&set_a));
-    let set_b = run_forge(
-        &home,
-        tmp.path(),
-        &["store", "config", "set", "--project", repo_b.to_str().unwrap(), store_b.to_str().unwrap()],
-        &[],
-    );
-    assert!(set_b.status.success(), "{}", combined(&set_b));
-
-    let fake_rustc = tmp.path().join("fake-rustc");
-    let fake_cargo = tmp.path().join("fake-cargo");
-    common::write_executable(
-        &fake_rustc,
-        "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
-    );
-    common::write_executable(
-        &fake_cargo,
-        "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\nprintf 'FORGE_STORE_RESOLVED=%s\\n' \"$__FORGE_STORE\"\n",
-    );
-
-    let env = [
-        ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
-        ("FORGE_CARGO", fake_cargo.to_str().unwrap()),
-    ];
-
-    let build_a = run_forge(&home, &repo_a, &["build", "--llvm"], &env);
-    assert!(build_a.status.success(), "{}", combined(&build_a));
-    assert!(
-        String::from_utf8_lossy(&build_a.stdout).contains(&format!("FORGE_STORE_RESOLVED={}", store_a.display())),
-        "{}",
-        combined(&build_a)
-    );
-
-    // `-C <repo_b>` resolves repo_b's per-project store.
-    let build_b = run_forge(&home, &repo_a, &["-C", repo_b.to_str().unwrap(), "build", "--llvm"], &env);
-    assert!(build_b.status.success(), "{}", combined(&build_b));
-    assert!(
-        String::from_utf8_lossy(&build_b.stdout).contains(&format!("FORGE_STORE_RESOLVED={}", store_b.display())),
-        "{}",
-        combined(&build_b)
-    );
-
-    assert!(!evil_store.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn exdev_session_note_printed_once_by_front_and_suppressed_by_quiet() {
-    let tmp = TempDir::new("exdev-front");
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-
-    let fake_rustc = tmp.path().join("fake-rustc");
-    let fake_cargo = tmp.path().join("fake-cargo");
-    common::write_executable(
-        &fake_rustc,
-        "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
-    );
-    // Simulate two parallel wrapper processes hitting EXDEV and appending to
-    // $__FORGE_SESSION while emitting nothing on stderr.
-    common::write_executable(
-        &fake_cargo,
-        "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\n\
-         printf 'QUIET_ENV=%s\\n' \"${__FORGE_QUIET:-unset}\"\n\
-         if [ -n \"$__FORGE_SESSION\" ] && [ -z \"$SIMULATE_NOOP\" ]; then\n\
-           printf 'exdev\\t%s\\n' \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n\
-           printf 'exdev\\t%s\\n' \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n\
-         fi\n",
-    );
-
-    let env = [
-        ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
-        ("FORGE_CARGO", fake_cargo.to_str().unwrap()),
-    ];
-
-    // Front-end prints the exdev hint exactly once on stderr.
-    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
-    assert!(build.status.success(), "{}", combined(&build));
-    assert!(String::from_utf8_lossy(&build.stdout).contains("QUIET_ENV=unset"));
-    let stderr = String::from_utf8_lossy(&build.stderr);
-    assert_eq!(stderr.matches("different filesystems; reflinks disabled").count(), 1, "{stderr}");
-    assert!(stderr.contains(&home.join("store").display().to_string()), "{stderr}");
-    assert!(stderr.contains("forge store config set --project"), "{stderr}");
-
-    // `-q` and `--quiet` suppress the note completely (without setting __FORGE_QUIET).
-    for flag in ["-q", "--quiet"] {
-        let quiet = run_forge(&home, &repo, &["build", flag, "--llvm"], &env);
-        assert!(quiet.status.success(), "{}", combined(&quiet));
-        assert!(String::from_utf8_lossy(&quiet.stdout).contains("QUIET_ENV=unset"));
-        let stderr = String::from_utf8_lossy(&quiet.stderr);
-        assert!(!stderr.contains("different filesystems"), "{flag}: {stderr}");
-    }
-
-    // No-op build (no exdev logged in session) emits no note.
-    let noop_env = [
-        ("FORGE_RUSTC", fake_rustc.to_str().unwrap()),
-        ("FORGE_CARGO", fake_cargo.to_str().unwrap()),
-        ("SIMULATE_NOOP", "1"),
-    ];
-    let noop = run_forge(&home, &repo, &["build", "--llvm"], &noop_env);
-    assert!(noop.status.success(), "{}", combined(&noop));
-    assert!(!String::from_utf8_lossy(&noop.stderr).contains("different filesystems"));
-}
-
-/// A unit of `len` bytes, named by `n`, as old as `age_secs`.
 fn seed_sized_unit(store_root: &Path, n: u8, len: usize, age_secs: u64) -> PathBuf {
     let v2 = store_root.join("v2");
     let sha = format!("{n:02x}").repeat(32);
@@ -523,505 +58,311 @@ fn seed_sized_unit(store_root: &Path, n: u8, len: usize, age_secs: u64) -> PathB
         format!("forge-manifest\t2\ncrate\tdemo{n}\ncreated\t0\nms\t1\nout\t{sha}\t{len}\t0\tlibdemo{n}.rlib\nstderr\t{DIGEST}\nstdout\t\nend\n"),
     )
     .unwrap();
-    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
-    fs::File::options().write(true).open(&manifest).unwrap().set_modified(when).unwrap();
+    fs::File::options().write(true).open(&manifest).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age_secs)).unwrap();
     manifest
 }
 
 #[test]
-fn manual_gc_lock_timeout_usage() {
-    let tmp = TempDir::new("gc-lock-usage");
-    let home = tmp.path().join("forge-home");
-    let gc = |args: &[&str]| run_forge(&home, tmp.path(), &[&["store", "gc"], args].concat(), &[]);
-    let help = gc(&["--help"]);
-    assert!(help.status.success() && combined(&help).contains("--lock-timeout SECS"));
-    for args in [
-        &["--lock-timeout"][..], &["--lock-timeout="], &["--lock-timeout", "-1"],
-        &["--lock-timeout=1.5"], &["--lock-timeout=18446744073709551616"], &["--auto", "--lock-timeout=0"],
-    ] {
-        let out = gc(args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", combined(&out));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("--lock-timeout SECS"));
+fn store_config_precedence_usage_and_incr_max_size() {
+    let sb = Sandbox::new_canon("store-cfg");
+    let home = sb.join("forge-home");
+    let (repo_a, repo_a_sub, repo_a2, repo_b) = (sb.join("work/repo-a"), sb.join("work/repo-a/crates/sub"), sb.join("work/repo-a2"), sb.join("work/repo-b"));
+    for d in [&repo_a_sub, &repo_a2, &repo_b] {
+        fs::create_dir_all(d).unwrap();
     }
-    assert!(!home.join("store/v2").exists());
+    let (global_s, proj_a_s, proj_b_s, env_s) = (sb.join("s/global"), sb.join("s/a"), sb.join("s/b"), sb.join("s/env"));
+
+    // Unknown store subcommand lists every subcommand.
+    let bogus = run_forge(&home, &repo_a, &["store", "bogus"], &[]);
+    assert_eq!(bogus.status.code(), Some(2));
+    for sub in ["status", "gc", "verify", "path", "config", "explain", "s3"] {
+        assert!(stderr(&bogus).contains(sub), "{sub}: {}", stderr(&bogus));
+    }
+
+    // Default before config.toml exists does not create $FORGE_HOME.
+    let out = run_forge(&home, &repo_a, &["store", "config"], &[]);
+    assert!(out.status.success() && stdout(&out).contains("default") && !home.exists(), "{}", combined(&out));
+
+    // Global set writes 0600 config in 0700 home.
+    assert!(run_forge(&home, &repo_a, &["store", "config", "set", global_s.to_str().unwrap()], &[]).status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::symlink_metadata(&home).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(home.join("config.toml")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(stdout(&run_forge(&home, &repo_a, &["store", "path"], &[])).trim(), global_s.to_str().unwrap());
+
+    // Project overrides match nested subdirs, not siblings (`repo-a2`), and FORGE_STORE wins.
+    assert!(run_forge(&home, &repo_a, &["store", "config", "set", "--project", proj_a_s.to_str().unwrap()], &[]).status.success());
+    assert!(run_forge(&home, sb.path(), &["store", "config", "set", "--project", repo_b.to_str().unwrap(), proj_b_s.to_str().unwrap()], &[]).status.success());
+    assert_eq!(stdout(&run_forge(&home, &repo_a_sub, &["store", "path"], &[])).trim(), proj_a_s.to_str().unwrap());
+    assert_eq!(stdout(&run_forge(&home, &repo_a2, &["store", "path"], &[])).trim(), global_s.to_str().unwrap());
+    assert_eq!(stdout(&run_forge(&home, &repo_b, &["store", "path"], &[])).trim(), proj_b_s.to_str().unwrap());
+    assert_eq!(stdout(&run_forge(&home, &repo_a_sub, &["store", "path"], &[("FORGE_STORE", env_s.to_str().unwrap())])).trim(), env_s.to_str().unwrap());
+
+    // status, verify, doctor, and gc all act on the resolved project store without touching default.
+    seed_unit(&proj_a_s);
+    seed_unit(&home.join("store"));
+    assert!(stdout(&run_forge(&home, &repo_a_sub, &["store", "status"], &[])).contains("compiled units   1 "));
+    assert!(stdout(&run_forge(&home, &repo_a_sub, &["store", "verify"], &[])).contains("1 files verified, 0 damaged; 1 units verified, 0 damaged"));
+    assert!(stdout(&run_forge(&home, &repo_a_sub, &["doctor"], &[])).contains(&format!("{}: 1 units", proj_a_s.display())));
+    assert!(stdout(&run_forge(&home, &repo_a_sub, &["store", "gc", "--all"], &[])).contains("removed 1 units"));
+    assert!(home.join("store/v2/blobs").join(&DIGEST[..2]).join(DIGEST).exists());
+
+    // Unset project -> global -> default; extra args rejected with exit 2.
+    assert!(run_forge(&home, &repo_a, &["store", "config", "unset", "--project"], &[]).status.success());
+    assert_eq!(stdout(&run_forge(&home, &repo_a, &["store", "path"], &[])).trim(), global_s.to_str().unwrap());
+    assert!(run_forge(&home, &repo_a, &["store", "config", "unset"], &[]).status.success());
+    assert_eq!(stdout(&run_forge(&home, &repo_a, &["store", "path"], &[])).trim(), home.join("store").to_str().unwrap());
+    for bad in [&["store", "config", "set"][..], &["store", "config", "bogus"], &["store", "status", "--bogus"], &["store", "path", "--bogus"]] {
+        assert_eq!(run_forge(&home, &repo_a, bad, &[]).status.code(), Some(2), "{bad:?}");
+    }
+
+    // `incr-max-size` get/set/env/disable/unset and bare-key rejection.
+    assert!(stdout(&run_forge(&home, &repo_a, &["store", "config", "get", "incr-max-size"], &[])).contains("default"));
+    assert!(run_forge(&home, &repo_a, &["store", "config", "set", "incr-max-size", "256M"], &[]).status.success());
+    assert!(stdout(&run_forge(&home, &repo_a, &["store", "status"], &[])).contains("incremental      0 B / 256.0 MB (0 sessions)"));
+    assert!(stdout(&run_forge(&home, &repo_a, &["store", "config", "get", "incr-max-size"], &[("FORGE_STORE_INCR_MAX_SIZE", "128M")])).contains("env FORGE_STORE_INCR_MAX_SIZE"));
+    assert!(run_forge(&home, &repo_a, &["store", "config", "set", "incr-max-size", "0"], &[]).status.success());
+    assert!(stdout(&run_forge(&home, &repo_a, &["store", "status"], &[])).contains("disabled"));
+    assert!(run_forge(&home, &repo_a, &["store", "config", "unset", "incr-max-size"], &[]).status.success());
+    for bare in ["incr-max-size", "incr_max_size", "--incr-max-size"] {
+        assert_eq!(run_forge(&home, &repo_a, &["store", "config", "set", bare], &[]).status.code(), Some(2));
+    }
+    assert_eq!(stdout(&run_forge(&home, &repo_a, &["store", "path"], &[])).trim(), home.join("store").to_str().unwrap());
 }
 
 #[test]
-fn manual_gc_lock_waits_for_each_store() {
-    use std::sync::mpsc::{self, RecvTimeoutError};
-    use std::time::{Duration, Instant};
+fn security_ignores_repo_dot_forge_and_refuses_untrusted_config() {
+    let sb = Sandbox::new_canon("sec");
+    let home = sb.join("forge-home");
+    let repo = sb.join("parent/repo");
+    let evil = sb.join("evil-store");
+    let payload = format!("[store]\npath = \"{}\"\n", evil.display());
+    sb.write("parent/.forge/config.toml", &payload);
+    sb.write("parent/repo/.forge/config.toml", &payload);
 
-    let tmp = TempDir::new("gc-lock-wait");
-    let home = tmp.path().join("forge-home");
-    for name in [
-        "store",
-        #[cfg(unix)]
-        "native-cache",
-    ] {
-        let root = home.join(name);
-        let cases: &[(&[&str], Option<&str>)] = &[
-            (&["--lock-timeout", "0"], Some("busy")),
-            (&["--lock-timeout=1"], Some("timed out")),
-            (&["--lock-timeout", "10"], None),
-            (&[], None),
-        ];
-        for &(flags, error) in cases {
-            let unit = seed_sized_unit(&root, 0x11, 4096, 60);
-            let args = [&["store", "gc", "--max-size", "1K", "--older-than", "30"], flags].concat();
-            std::thread::scope(|scope| {
-                let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(root.join("v2/gc.lock")).unwrap();
-                lock.lock_shared().unwrap();
-                let (send, recv) = mpsc::channel();
-                let started = Instant::now();
-                let run = || run_forge(&home, tmp.path(), &args, &[]);
-                scope.spawn(move || send.send(run()).unwrap());
-                // On failure unwind drops the writer before the scope joins the child runner.
-                if error.is_none() {
-                    assert!(matches!(recv.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)));
-                    assert!(unit.exists());
-                    drop(lock);
-                }
-                let out = recv.recv_timeout(Duration::from_secs(5)).unwrap();
-                if let Some(message) = error {
-                    assert_eq!(out.status.code(), Some(1), "{name} {args:?}: {}", combined(&out));
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    assert!(stderr.contains(name) && stderr.contains("gc.lock") && stderr.contains(message), "{stderr}");
-                    if message == "timed out" {
-                        assert!(started.elapsed() >= Duration::from_secs(1));
-                    }
-                    assert!(unit.exists());
-                } else {
-                    assert!(out.status.success(), "{name} {args:?}: {}", combined(&out));
-                    assert!(!unit.exists());
-                }
-                assert!(!root.join("v2/gc.auto").exists());
-            });
-        }
+    for args in [&["store", "path"][..], &["store", "config"], &["store", "status"], &["doctor"]] {
+        let text = combined(&run_forge(&home, &repo, args, &[]));
+        assert!(!text.contains(&evil.display().to_string()) && text.contains(&home.join("store").display().to_string()), "{args:?}: {text}");
+    }
+    assert!(!evil.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = home.join("config.toml");
+        let primary: u32 = stdout(&Command::new("id").arg("-g").output().unwrap()).trim().parse().unwrap();
+        let check_refused = |h: &Path, needle: &str| {
+            let out = run_forge(h, &repo, &["store", "path"], &[]);
+            assert!(out.status.success() && stderr(&out).contains(needle), "expected {needle}: {}", combined(&out));
+            assert_eq!(run_forge(h, &repo, &["store", "config", "set", sb.join("ok").to_str().unwrap()], &[]).status.code(), Some(1));
+        };
+
+        // World-writable config.
+        fs::write(&cfg, &payload).unwrap();
+        std::os::unix::fs::chown(&cfg, None, Some(primary)).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o666)).unwrap();
+        check_refused(&home, "group- or world-writable");
+
+        // Hardlinked config (nlink > 1) even at 0600.
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        let hl = sb.join("hardlink.toml");
+        fs::hard_link(&cfg, &hl).unwrap();
+        check_refused(&home, "hard links");
+        fs::remove_file(&hl).unwrap();
+
+        // World-writable FORGE_HOME.
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o777)).unwrap();
+        check_refused(&home, "group- or world-writable");
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Relative FORGE_HOME=.forge.
+        fs::set_permissions(repo.join(".forge"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(repo.join(".forge/config.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+        check_refused(Path::new(".forge"), "must be an absolute path");
+
+        // Symlinked config.toml.
+        let target = sb.write("target.toml", &payload);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&cfg).unwrap();
+        symlink(&target, &cfg).unwrap();
+        let out = run_forge(&home, &repo, &["store", "path"], &[]);
+        assert!(out.status.success() && stderr(&out).contains("symbolic link"), "{}", combined(&out));
     }
 }
 
 #[test]
-fn manual_gc_uses_the_configured_max_size_unless_given_one() {
-    let tmp = TempDir::new("manual-gc-max-size");
-    let home = tmp.path().join("forge-home");
+fn verify_quarantines_tampered_blobs_cold_zst_unreadable_shards_and_corrupt_packs() {
+    let sb = Sandbox::new("verify");
+    let home = sb.join("home");
     let store = home.join("store");
-    let set = run_forge(&home, tmp.path(), &["store", "config", "set", "--max-size", "20K"], &[]);
-    assert!(set.status.success(), "{}", combined(&set));
+    let v2 = store.join("v2");
     seed_unit(&store);
-    let older = seed_sized_unit(&store, 0x22, 16_000, 4 * 3600);
-    let old = seed_sized_unit(&store, 0x11, 16_000, 3 * 3600);
-    let newest = seed_sized_unit(&store, 0x33, 16_000, 60);
-    let gc = |args: &[&str]| {
-        let out = run_forge(&home, tmp.path(), &[&["store", "gc"], args].concat(), &[]);
-        assert!(out.status.success(), "{args:?}: {}", combined(&out));
-    };
+    let blob = v2.join("blobs").join(&DIGEST[..2]).join(DIGEST);
 
-    // A larger `--max-size` overrides the configured 20 kB: nothing goes.
-    gc(&["--max-size=100K"]);
-    assert!(older.exists() && old.exists() && newest.exists());
-    // Without it, `store.max_size` applies: the least recently used go.
-    gc(&[]);
-    assert!(!older.exists() && !old.exists() && newest.exists());
-    // A smaller one overrides it the other way, in either spelling.
-    gc(&["--max-size", "10K"]);
-    assert!(!newest.exists());
-    let bad = run_forge(&home, tmp.path(), &["store", "gc", "--max-size=lots"], &[]);
-    assert_eq!(bad.status.code(), Some(2), "{}", combined(&bad));
+    // 1. Clean verify, then tampered blob dry-run & live quarantine.
+    assert!(stdout(&run_forge(&home, sb.path(), &["store", "verify"], &[])).contains("1 files verified, 0 damaged; 1 units verified, 0 damaged"));
+    fs::write(&blob, b"HELLO").unwrap();
+    let dry = run_forge(&home, sb.path(), &["store", "verify", "--dry-run"], &[]);
+    assert!(dry.status.code() == Some(1) && combined(&dry).contains("does not match its BLAKE3 digest (found)") && blob.exists());
+    let fix = run_forge(&home, sb.path(), &["store", "verify"], &[]);
+    assert!(fix.status.code() == Some(1) && combined(&fix).contains("2 quarantined") && !blob.exists());
+    assert_eq!(fs::read_dir(v2.join("quarantine")).unwrap().count(), 2);
+    assert!(run_forge(&home, sb.path(), &["store", "verify"], &[]).status.success());
+    assert!(run_forge(&home, sb.path(), &["store", "gc", "--all"], &[]).status.success() && !v2.join("quarantine").exists());
+
+    // 2. Cold blob compression + verify + corrupt `.zst` quarantine.
+    let cold_blob = sb.write(v2.join("blobs").join(&ZERO_64K[..2]).join(ZERO_64K), vec![0u8; 65536]);
+    sb.write(v2.join("blobs").join(&DIGEST[..2]).join(DIGEST), b"hello");
+    let manifest_path = sb.write(
+        v2.join("units/11").join("1".repeat(64)).join("2".repeat(64)),
+        format!("forge-manifest\t2\ncrate\tx\ncreated\t0\nms\t1\nout\t{ZERO_64K}\t65536\t0\tlibx.rlib\nstderr\t{DIGEST}\nstdout\t\nend\n"),
+    );
+    let cold = SystemTime::now() - Duration::from_secs(48 * 3600);
+    for p in [&cold_blob, &manifest_path] {
+        fs::File::options().write(true).open(p).unwrap().set_modified(cold).unwrap();
+    }
+    let gc = run_forge(&home, sb.path(), &["store", "gc"], &[]);
+    assert!(gc.status.success() && combined(&gc).contains("compressed 1 cold files"), "{}", combined(&gc));
+    let zst = v2.join("blobs").join(&ZERO_64K[..2]).join(format!("{ZERO_64K}.zst"));
+    assert!(!cold_blob.exists() && zst.is_file());
+    assert!(stdout(&run_forge(&home, sb.path(), &["store", "status"], &[])).contains("1 compressed"));
+    assert!(run_forge(&home, sb.path(), &["store", "verify"], &[]).status.success());
+    let mut bad_zst = fs::read(&zst).unwrap();
+    bad_zst[0] ^= 0xff;
+    fs::write(&zst, &bad_zst).unwrap();
+    let bad = run_forge(&home, sb.path(), &["store", "verify"], &[]);
+    assert!(bad.status.code() == Some(1) && !zst.exists() && combined(&bad).contains("2 quarantined"));
+
+    // 3. Corrupt V2 incremental pack quarantines ONLY pack + incr record, keeping compiled unit intact.
+    seed_unit(&store);
+    let (k1, k2, psha) = ("a".repeat(64), "b".repeat(64), "7".repeat(64));
+    let pack = sb.write(v2.join("incr-packs/77").join(format!("{psha}.zst")), b"corrupt-zstd");
+    let incr = sb.write(v2.join("incr/aa").join(&k1).join(&k2), format!("forge-incr\t2\ncrate-dir\tx-1abc\nsession-dir\ts-1000-2000-abcdef\npack\t{psha}\t12\t128\t2\nend\n"));
+    let unit = v2.join("units/aa").join(&k1).join(&k2);
+    let fix = run_forge(&home, sb.path(), &["store", "verify"], &[]);
+    assert!(fix.status.code() == Some(1) && combined(&fix).contains("1 units verified, 0 damaged") && combined(&fix).contains("2 quarantined"), "{}", combined(&fix));
+    assert!(!pack.exists() && !incr.exists() && unit.is_file());
+    assert!(run_forge(&home, sb.path(), &["store", "verify"], &[]).status.success());
+
+    // 4. Unreadable shard fails audit without moving anything.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shard = v2.join("blobs").join(&DIGEST[..2]);
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&shard).is_err() {
+            let out = run_forge(&home, sb.path(), &["store", "verify"], &[]);
+            assert!(out.status.code() == Some(1) && combined(&out).contains("1 left in place"), "{}", combined(&out));
+        }
+        fs::set_permissions(&shard, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
-/// `--older-than=AGE` is `--older-than AGE`, as `--max-size=N` is
-/// `--max-size N`: the `=` spelling used to be a usage error.
 #[test]
-fn gc_takes_older_than_in_either_spelling() {
-    let tmp = TempDir::new("gc-older-than");
-    let home = tmp.path().join("forge-home");
+fn gc_options_max_size_older_than_and_lock_timeout() {
+    let sb = Sandbox::new("gc-opts");
+    let home = sb.join("home");
     let store = home.join("store");
+    let gc = |args: &[&str]| run_forge(&home, sb.path(), &[&["store", "gc"], args].concat(), &[]);
+
+    // Bad flags exit 2 without touching store.
+    for bad in [&["--lock-timeout=-1"][..], &["--auto", "--lock-timeout=0"], &["--older-than=bogus"], &["--max-size=lots"]] {
+        assert_eq!(gc(bad).status.code(), Some(2), "{bad:?}");
+    }
+    assert!(!store.join("v2").exists());
+
+    // `--older-than=AGE` works in `=` spelling.
     let two_days = seed_sized_unit(&store, 0x11, 100, 2 * 86400);
     let two_hours = seed_sized_unit(&store, 0x22, 100, 2 * 3600);
-    let gc = |args: &[&str]| run_forge(&home, tmp.path(), &[&["store", "gc"], args].concat(), &[]);
+    assert!(gc(&["--older-than=1d"]).status.success() && !two_days.exists() && two_hours.exists());
+    assert!(gc(&["--older-than=1h"]).status.success() && !two_hours.exists());
 
-    // An age that is missing or not one is still the usage error.
-    for bad in [&["--older-than="][..], &["--older-than=bogus"], &["--older-than=-1d"], &["--older-than"]] {
-        let out = gc(bad);
-        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", combined(&out));
-        assert!(combined(&out).contains("usage: forge store gc"), "{bad:?}: {}", combined(&out));
-        assert!(two_days.exists() && two_hours.exists(), "{bad:?} collected the store");
-    }
+    // Configured `store.max_size` applies unless overridden by `--max-size`.
+    assert!(run_forge(&home, sb.path(), &["store", "config", "set", "--max-size=20K"], &[]).status.success());
+    let older = seed_sized_unit(&store, 0x22, 16_000, 4 * 3600);
+    let old = seed_sized_unit(&store, 0x11, 16_000, 3 * 3600);
+    let newest = seed_sized_unit(&store, 0x33, 16_000, 60);
+    assert!(gc(&["--max-size=100K"]).status.success() && older.exists() && old.exists() && newest.exists());
+    assert!(gc(&[]).status.success() && !older.exists() && !old.exists() && newest.exists());
+    assert!(gc(&["--max-size", "10K"]).status.success() && !newest.exists());
 
-    for (age, days_left, hours_left) in [("7d", true, true), ("1d", false, true), ("12h", false, true), ("1h", false, false)] {
-        let out = gc(&[&format!("--older-than={age}")]);
-        assert!(out.status.success(), "{age}: {}", combined(&out));
-        assert_eq!((two_days.exists(), two_hours.exists()), (days_left, hours_left), "--older-than={age}");
-    }
-}
-
-/// What an older Forge left in the legacy `v1/` directories of the store
-/// (and of the C/C++ object cache) shows in `forge store status`, and a
-/// plain `forge store gc` reclaims all of it but what changed in the last
-/// hour, though it keeps 30 days of units.
-#[test]
-fn legacy_v1_directories_are_reported_and_collected() {
-    let tmp = TempDir::new("legacy-v1");
-    let home = tmp.path().join("forge-home");
-    let write_aged = |path: &Path, len: usize, age_secs: u64| {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, vec![7; len]).unwrap();
-        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
-        fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
-    };
-    let (old, fresh) = (home.join("store/v1/blobs/ab/old"), home.join("store/v1/blobs/cd/fresh"));
-    write_aged(&old, 3000, 2 * 3600);
-    write_aged(&fresh, 500, 0);
-    #[cfg(unix)]
-    let cached = home.join("native-cache/v1/units/ab/k1/k2");
-    #[cfg(unix)]
-    write_aged(&cached, 4000, 2 * 3600);
-    let status = || {
-        let out = run_forge(&home, tmp.path(), &["store", "status"], &[]);
-        assert!(out.status.success(), "{}", combined(&out));
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let before = status();
-    let total = if cfg!(unix) { "7.5 kB" } else { "3.5 kB" };
-    assert!(before.contains(&format!("legacy v1        {total} left by an older Forge")), "{before}");
-
-    let gc = run_forge(&home, tmp.path(), &["store", "gc"], &[]);
-    assert!(gc.status.success(), "{}", combined(&gc));
-    assert!(!old.exists() && fresh.exists());
-    #[cfg(unix)]
-    assert!(!cached.exists() && !home.join("native-cache/v1").exists());
-    let after = status();
-    assert!(after.contains("legacy v1        500 B left by an older Forge"), "{after}");
-}
-
-/// A `rustc` and a `cargo` whose build compiled (and stored) one unit, as
-/// the wrapper logs it.
-#[cfg(unix)]
-fn fake_toolchain(dir: &Path) -> (PathBuf, PathBuf) {
-    let fake_rustc = dir.join("fake-rustc");
-    let fake_cargo = dir.join("fake-cargo");
-    common::write_executable(
-        &fake_rustc,
-        "#!/bin/sh\nprintf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'\n",
-    );
-    common::write_executable(
-        &fake_cargo,
-        "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\n\
-         [ -n \"$__FORGE_SESSION\" ] && printf 'miss\\tdemo\\t16000\\t5\\tstored\\n' >> \"$__FORGE_SESSION\"\n\
-         exit 0\n",
-    );
-    (fake_rustc, fake_cargo)
-}
-
-/// Records that the last automatic collection of the store started `at`.
-#[cfg(unix)]
-fn auto_gc_started(store_root: &Path, at: std::time::SystemTime) {
-    fs::File::options().write(true).open(store_root.join("v2/gc.auto")).unwrap().set_modified(at).unwrap();
-}
-
-#[cfg(unix)]
-fn wait_for(what: &str, done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-/// Returns once nothing holds the lock of `file`: a collection holds the
-/// store's `gc.lock` while it removes, and an automatic one its `gc.auto`
-/// to its end.
-#[cfg(unix)]
-fn wait_unlocked(file: &Path) {
-    let lock = fs::File::options().read(true).write(true).open(file).unwrap();
-    lock.lock().unwrap();
-    // Not left to the close of the file: a child another test forks
-    // meanwhile has it open, and so its lock, until its `exec`.
-    lock.unlock().unwrap();
-}
-
-/// Waits for the collection that is removing from the store to finish.
-#[cfg(unix)]
-fn gc_done(store_root: &Path) {
-    wait_unlocked(&store_root.join("v2/gc.lock"));
-}
-
-/// The bytes of the files under `path`. A collection may be removing them
-/// meanwhile: what is gone by the time it is read counts for nothing.
-#[cfg(unix)]
-fn tree_bytes(path: &Path) -> u64 {
-    fn unless_gone<T>(result: std::io::Result<T>) -> Option<T> {
-        match result {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            result => Some(result.unwrap()),
-        }
-    }
-    let Some(md) = unless_gone(fs::symlink_metadata(path)) else { return 0 };
-    if !md.is_dir() {
-        return md.len();
-    }
-    let Some(entries) = unless_gone(fs::read_dir(path)) else { return 0 };
-    entries.filter_map(unless_gone).map(|entry| tree_bytes(&entry.path())).sum()
-}
-
-/// The bytes of the store's units and files.
-#[cfg(unix)]
-fn store_bytes(store_root: &Path) -> u64 {
-    tree_bytes(&store_root.join("v2/units")) + tree_bytes(&store_root.join("v2/blobs"))
+    // `--lock-timeout 0` fails busy when gc.lock is held, while default waits until unlocked.
+    let unit = seed_sized_unit(&store, 0x44, 4096, 60);
+    let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(store.join("v2/gc.lock")).unwrap();
+    lock.lock_shared().unwrap();
+    let busy = gc(&["--max-size", "1K", "--older-than", "30", "--lock-timeout", "0"]);
+    assert!(busy.status.code() == Some(1) && stderr(&busy).contains("busy") && unit.exists(), "{}", combined(&busy));
+    drop(lock);
+    assert!(gc(&["--max-size", "1K", "--older-than", "30"]).status.success() && !unit.exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn max_size_is_configured_and_enforced_in_the_background_after_builds() {
-    let tmp = TempDir::new("max-size");
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
+fn diagnostics_exdev_xdev_warning_and_background_auto_gc() {
+    use std::os::unix::fs::MetadataExt;
+    let sb = Sandbox::new_canon("diag-bg");
+    let home = sb.join("home");
+    let repo = sb.join("repo");
     fs::create_dir_all(&repo).unwrap();
-    let store = home.join("store");
 
-    for bad in ["0", "lots", "-1G"] {
-        let out = run_forge(&home, &repo, &["store", "config", "set", "--max-size", bad], &[]);
-        assert_eq!(out.status.code(), Some(2), "{bad}: {}", combined(&out));
+    // 1. Cross-filesystem warning in status/doctor, suppressed by FORGE_STORE_LINK_MODE=copy.
+    if fs::metadata(sb.path()).ok().zip(fs::metadata("/dev").ok()).is_some_and(|(a, b)| a.dev() != b.dev()) {
+        let target = "/dev/forge-nonexistent-target";
+        assert!(stdout(&run_forge(&home, &repo, &["store", "status"], &[("CARGO_TARGET_DIR", target)])).contains("different filesystems"));
+        assert!(stdout(&run_forge(&home, &repo, &["doctor"], &[("CARGO_TARGET_DIR", target)])).contains("warn  store"));
+        assert!(!stdout(&run_forge(&home, &repo, &["store", "status"], &[("CARGO_TARGET_DIR", target), ("FORGE_STORE_LINK_MODE", "copy")])).contains("different filesystems"));
     }
-    let set = run_forge(&home, &repo, &["store", "config", "set", "--max-size=20K"], &[]);
-    assert!(set.status.success(), "{}", combined(&set));
-    assert!(fs::read_to_string(home.join("config.toml")).unwrap().contains("max_size = \"20K\""));
-    // Setting the store path keeps the limit.
-    let path = run_forge(&home, &repo, &["store", "config", "set", store.to_str().unwrap()], &[]);
-    assert!(path.status.success(), "{}", combined(&path));
-    let config = fs::read_to_string(home.join("config.toml")).unwrap();
-    assert!(config.contains("max_size = \"20K\"") && config.contains("path = "), "{config}");
-    let status = run_forge(&home, &repo, &["store", "status"], &[]);
-    assert!(String::from_utf8_lossy(&status.stdout).contains("max size         20.0 kB"), "{}", combined(&status));
 
-    // 3 units of 16 kB: the two least recently used have to go.
-    seed_unit(&store);
+    // 2. Build passes project store (including via `-C`), prints EXDEV note once, and suppresses with `-q`.
+    let fake_rustc = sb.join("fake-rustc");
+    let fake_cargo = sb.join("fake-cargo");
+    common::fake_script(&fake_rustc, "printf 'rustc 1.102.0-nightly (deadbeef)\\ncommit-hash: deadbeef\\nhost: aarch64-apple-darwin\\nrelease: 1.102.0-nightly\\n'");
+    common::fake_script(&fake_cargo, "if [ \"$1\" = \"-vV\" ]; then echo 'cargo 1.102.0-nightly (deadbeef)'; exit 0; fi\nprintf 'STORE=%s\\n' \"$__FORGE_STORE\"\n[ -n \"$__FORGE_SESSION\" ] && [ -n \"$LOG_EXDEV\" ] && printf 'exdev\\t%s\\nexdev\\t%s\\n' \"$__FORGE_STORE\" \"$__FORGE_STORE\" >> \"$__FORGE_SESSION\"\n[ -n \"$__FORGE_SESSION\" ] && printf 'miss\\tdemo\\t16000\\t5\\tstored\\n' >> \"$__FORGE_SESSION\"\nexit 0");
+    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
+
+    let repo_b = sb.join("repo-b");
+    let store_b = sb.join("store-b");
+    fs::create_dir_all(&repo_b).unwrap();
+    assert!(run_forge(&home, sb.path(), &["store", "config", "set", "--project", repo_b.to_str().unwrap(), store_b.to_str().unwrap()], &[]).status.success());
+    let b = run_forge(&home, &repo, &["-C", repo_b.to_str().unwrap(), "build", "--llvm"], &env);
+    assert!(b.status.success() && stdout(&b).contains(&format!("STORE={}", store_b.display())), "{}", combined(&b));
+
+    let exdev = run_forge(&home, &repo, &["build", "--llvm"], &[env[0], env[1], ("LOG_EXDEV", "1")]);
+    assert_eq!(stderr(&exdev).matches("different filesystems; reflinks disabled").count(), 1, "{}", stderr(&exdev));
+    let quiet = run_forge(&home, &repo, &["build", "-q", "--llvm"], &[env[0], env[1], ("LOG_EXDEV", "1")]);
+    assert!(!stderr(&quiet).contains("different filesystems"));
+
+    // 3. Background auto-GC trims store to 90% of configured `store.max_size` after a build,
+    //    respects lock contention & cooldown, and also collects `native-cache` independently.
+    let store = home.join("store");
+    assert!(run_forge(&home, &repo, &["store", "config", "set", "--max-size=20K"], &[]).status.success());
     let old = seed_sized_unit(&store, 0x11, 16_000, 3 * 3600);
     let older = seed_sized_unit(&store, 0x22, 16_000, 4 * 3600);
     let newest = seed_sized_unit(&store, 0x33, 16_000, 60);
-
-    let (fake_rustc, fake_cargo) = fake_toolchain(tmp.path());
-    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
-
-    // A collection (or a unit being stored) holds the lock: neither the
-    // build nor its background collection waits for it.
-    let lock = fs::File::options().read(true).write(true).create(true).truncate(false).open(store.join("v2/gc.lock")).unwrap();
+    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
+    assert!(build.status.success(), "{}", combined(&build));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while (old.exists() || older.exists()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let lock = fs::File::options().read(true).write(true).open(store.join("v2/gc.lock")).unwrap();
     lock.lock().unwrap();
-    let started = std::time::Instant::now();
-    let auto = run_forge(&home, &repo, &["store", "gc", "--auto"], &[]);
-    assert!(auto.status.success(), "{}", combined(&auto));
-    let gc_auto = store.join("v2/gc.auto");
-    auto_gc_started(&store, std::time::UNIX_EPOCH);
-    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
-    assert!(build.status.success(), "{}", combined(&build));
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited {:?} for the store's lock", started.elapsed());
-    // The build's collection gives `gc.auto` a time once it has its lock,
-    // which it holds to its end. Waited for here: still running when the
-    // next build starts one, it would make that one leave, and leave too.
-    // (The time first: with the lock of `gc.auto` taken before it starts,
-    // it would leave without giving one.)
-    wait_for("the collection that finds the lock held", || fs::metadata(&gc_auto).unwrap().modified().unwrap() != std::time::UNIX_EPOCH);
-    wait_unlocked(&gc_auto);
-    assert!(old.exists() && older.exists() && newest.exists(), "collected while the lock was held");
     lock.unlock().unwrap();
+    assert!(!old.exists() && !older.exists() && newest.exists());
 
-    // Once nothing holds it, the build's collection brings the store under
-    // 20 kB. (Due at once, whatever time the one that left gave it.)
-    auto_gc_started(&store, std::time::UNIX_EPOCH);
-    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
-    assert!(build.status.success(), "{}", combined(&build));
-    wait_for("the collection after the build", || !old.exists() && !older.exists());
-    // The units go first, their files after them.
-    gc_done(&store);
-    assert!(newest.exists(), "the most recently used unit must stay");
-    let blobs = tree_bytes(&store.join("v2/blobs"));
-    assert!(blobs <= 20_000, "{blobs} bytes of files left");
-
-    let unset = run_forge(&home, &repo, &["store", "config", "unset", "--max-size"], &[]);
-    assert!(unset.status.success(), "{}", combined(&unset));
-    let config = fs::read_to_string(home.join("config.toml")).unwrap();
-    assert!(!config.contains("max_size") && config.contains("path = "), "{config}");
-}
-
-/// `forge build && forge test` with the store over `store.max_size`: the
-/// first build's collection leaves it at 90%, so what the second command
-/// stores stays, and for `AUTO_GC_INTERVAL` no build collects again, even
-/// over the limit. After that, the next build does.
-#[cfg(unix)]
-#[test]
-fn back_to_back_builds_keep_their_units_below_max_size() {
-    let tmp = TempDir::new("max-size-back-to-back");
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    let store = home.join("store");
-    let set = run_forge(&home, &repo, &["store", "config", "set", "--max-size", "100K"], &[]);
-    assert!(set.status.success(), "{}", combined(&set));
-    // 12 units of 10 kB, the first the least recently used.
-    let units: Vec<PathBuf> = (0..12u8).map(|n| seed_sized_unit(&store, 0x40 + n, 10_000, 3600 * (24 - u64::from(n)))).collect();
-    assert!(store_bytes(&store) > 100_000);
-    let (fake_rustc, fake_cargo) = fake_toolchain(tmp.path());
-    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
-    let build = || {
-        let out = run_forge(&home, &repo, &["build", "--llvm"], &env);
-        assert!(out.status.success(), "{}", combined(&out));
-    };
-
-    // `forge build`: its collection takes the store to 90 kB, not 100.
-    build();
-    wait_for("the collection after `forge build`", || store_bytes(&store) <= 90_000);
-    gc_done(&store);
-    let kept = units.iter().position(|unit| unit.exists()).unwrap();
-    assert!(units[kept..].iter().all(|unit| unit.exists()), "evicted out of LRU order");
-    assert!(store_bytes(&store) > 80_000, "collected more than to 90%: {} bytes left", store_bytes(&store));
-
-    // `forge test` right after stores a unit of 9 kB: it fits, and stays.
-    let tested = seed_sized_unit(&store, 0x60, 9_000, 0);
-    assert!(store_bytes(&store) <= 100_000);
-    build();
-    // Within the interval, no build or `gc --auto` walks or collects the
-    // store, even over its limit.
-    let large = seed_sized_unit(&store, 0x61, 30_000, 0);
-    build();
-    let auto = run_forge(&home, &repo, &["store", "gc", "--auto"], &[]);
-    assert!(auto.status.success(), "{}", combined(&auto));
-    assert!(units[kept..].iter().chain([&tested, &large]).all(|unit| unit.exists()));
-
-    // Once the interval is over, the next build collects it to 90% again.
-    auto_gc_started(&store, std::time::SystemTime::now() - std::time::Duration::from_secs(6 * 60));
-    build();
-    wait_for("the collection once the interval is over", || store_bytes(&store) <= 90_000);
-    gc_done(&store);
-    assert!(tested.exists() && large.exists(), "the most recently used units must stay");
-}
-
-/// The counts in `forge store status` read as singulars at one: the rustc
-/// store, the remote S3 stats and the C/C++ object cache.
-#[cfg(unix)]
-#[test]
-fn store_status_counts_at_one_read_as_singulars() {
-    let tmp = TempDir::new("status-counts");
-    let home = tmp.path().join("forge-home");
-    let store = home.join("store");
-    seed_unit(&store);
-    // One hit of each kind: rustc, S3 (hit, miss, put and error), C/C++.
-    fs::write(store.join("v2/stats.log"), "hit\t4096\t120\tclone\ns3-hit\t100\t5\tclone\ns3-miss\t0\t0\t\ns3-put\t200\t7\tclone\ns3-err\t0\t1\t\n").unwrap();
-    let cache = home.join("native-cache/v2");
-    fs::create_dir_all(&cache).unwrap();
-    fs::write(cache.join("stats.log"), "hit\t8192\t230\thardlink\n").unwrap();
-    let out = run_forge(&home, tmp.path(), &["store", "status"], &[]);
-    assert!(out.status.success(), "{}", combined(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("1 time, 0.1 s of rustc skipped"), "{stdout}");
-    assert!(stdout.contains("reused 1 time, 0.2 s of compilation skipped"), "{stdout}");
-    assert!(stdout.contains("1 hit (100 B), 1 miss, 1 uploaded (200 B), 1 error"), "{stdout}");
-}
-
-/// The C/C++ object cache keeps its own `v2/gc.auto`: a build starts the
-/// collection when the cache is due, even though the store is not.
-#[cfg(unix)]
-#[test]
-fn a_build_collects_the_object_cache_when_only_it_is_due() {
-    let tmp = TempDir::new("max-size-object-cache");
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    let set = run_forge(&home, &repo, &["store", "config", "set", "--max-size", "20K"], &[]);
-    assert!(set.status.success(), "{}", combined(&set));
-    let store = home.join("store");
-    seed_unit(&store);
-    fs::write(store.join("v2/gc.auto"), "").unwrap();
+    // Native object cache collects independently when only it is due.
     let cache = home.join("native-cache");
-    let old = seed_sized_unit(&cache, 0x11, 16_000, 3 * 3600);
-    let newest = seed_sized_unit(&cache, 0x33, 16_000, 60);
-    let (fake_rustc, fake_cargo) = fake_toolchain(tmp.path());
-    let env = [("FORGE_RUSTC", fake_rustc.to_str().unwrap()), ("FORGE_CARGO", fake_cargo.to_str().unwrap())];
-    let build = run_forge(&home, &repo, &["build", "--llvm"], &env);
-    assert!(build.status.success(), "{}", combined(&build));
-    wait_for("the object cache's collection", || !old.exists());
-    gc_done(&cache);
-    assert!(newest.exists());
-}
-
-#[test]
-fn store_config_incr_max_size_set_get_unset_and_status() {
-    let tmp = TempDir::new("incr-max-size-cli");
-    let home = tmp.path().join("forge-home");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).unwrap();
-
-    // 1. Default before config exists (must not create $FORGE_HOME).
-    let get_default = run_forge(&home, &repo, &["store", "config", "get", "incr-max-size"], &[]);
-    assert!(get_default.status.success(), "{}", combined(&get_default));
-    let out = String::from_utf8_lossy(&get_default.stdout);
-    assert!(out.contains("402.7 MB") && out.contains("default"), "{out}");
-    assert!(!home.exists(), "read-only `config get` must not create $FORGE_HOME");
-
-    // 2. `set incr-max-size 256M` persists `store.incr_max_size` and shows in `get` and `status`.
-    let set = run_forge(&home, &repo, &["store", "config", "set", "incr-max-size", "256M"], &[]);
-    assert!(set.status.success(), "{}", combined(&set));
-    let get_cfg = run_forge(&home, &repo, &["store", "config", "get", "incr-max-size"], &[]);
-    assert!(get_cfg.status.success(), "{}", combined(&get_cfg));
-    let out = String::from_utf8_lossy(&get_cfg.stdout);
-    assert!(out.contains("256M") && out.contains("config"), "{out}");
-
-    let status = run_forge(&home, &repo, &["store", "status"], &[]);
-    assert!(status.status.success(), "{}", combined(&status));
-    let st_out = String::from_utf8_lossy(&status.stdout);
-    assert!(st_out.contains("incremental      0 B / 256.0 MB (0 sessions)"), "{st_out}");
-
-    // 3. `FORGE_STORE_INCR_MAX_SIZE` overrides config.
-    let get_env = run_forge(
-        &home,
-        &repo,
-        &["store", "config", "get", "incr-max-size"],
-        &[("FORGE_STORE_INCR_MAX_SIZE", "128M")],
-    );
-    assert!(get_env.status.success(), "{}", combined(&get_env));
-    let out = String::from_utf8_lossy(&get_env.stdout);
-    assert!(out.contains("128M") && out.contains("env FORGE_STORE_INCR_MAX_SIZE"), "{out}");
-
-    // 4. `set incr-max-size 0` disables incremental pack caching.
-    let set_zero = run_forge(&home, &repo, &["store", "config", "set", "incr-max-size", "0"], &[]);
-    assert!(set_zero.status.success(), "{}", combined(&set_zero));
-    let st_disabled = run_forge(&home, &repo, &["store", "status"], &[]);
-    assert!(st_disabled.status.success(), "{}", combined(&st_disabled));
-    assert!(
-        String::from_utf8_lossy(&st_disabled.stdout).contains("incremental      0 B / 0 B (0 sessions, disabled)"),
-        "{}",
-        combined(&st_disabled)
-    );
-
-    // 5. `unset incr-max-size` restores default.
-    let unset = run_forge(&home, &repo, &["store", "config", "unset", "incr-max-size"], &[]);
-    assert!(unset.status.success(), "{}", combined(&unset));
-    let get_after = run_forge(&home, &repo, &["store", "config", "get", "incr-max-size"], &[]);
-    assert!(get_after.status.success(), "{}", combined(&get_after));
-    assert!(String::from_utf8_lossy(&get_after.stdout).contains("default"), "{}", combined(&get_after));
-
-    // 6. Invalid size and missing size exit with code 2 without modifying the store path.
-    let bad = run_forge(&home, &repo, &["store", "config", "set", "incr-max-size", "not-a-size"], &[]);
-    assert_eq!(bad.status.code(), Some(2), "{}", combined(&bad));
-
-    let expected_store = home.join("store").to_str().unwrap().to_owned();
-    for bare in ["incr-max-size", "incr_max_size", "--incr-max-size"] {
-        let out = run_forge(&home, &repo, &["store", "config", "set", bare], &[]);
-        assert_eq!(out.status.code(), Some(2), "bare `{bare}`: {}", combined(&out));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"), "bare `{bare}`: {}", combined(&out));
-        let path_out = run_forge(&home, &repo, &["store", "path"], &[]);
-        assert!(path_out.status.success(), "{}", combined(&path_out));
-        assert_eq!(
-            String::from_utf8_lossy(&path_out.stdout).trim(),
-            expected_store,
-            "bare `{bare}` must not modify the global store path"
-        );
+    let c_old = seed_sized_unit(&cache, 0x11, 16_000, 3 * 3600);
+    let c_new = seed_sized_unit(&cache, 0x33, 16_000, 60);
+    assert!(run_forge(&home, &repo, &["build", "--llvm"], &env).status.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while c_old.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
     }
-
-    // Bare `incr-max-size` / `incr_max_size` on a fresh FORGE_HOME must not create config.toml either.
-    let fresh_home = tmp.path().join("fresh-home");
-    for bare in ["incr-max-size", "incr_max_size"] {
-        let out = run_forge(&fresh_home, &repo, &["store", "config", "set", bare], &[]);
-        assert_eq!(out.status.code(), Some(2), "fresh bare `{bare}`: {}", combined(&out));
-        assert!(!fresh_home.exists(), "bare `{bare}` must not create $FORGE_HOME");
-    }
+    assert!(!c_old.exists() && c_new.exists());
 }

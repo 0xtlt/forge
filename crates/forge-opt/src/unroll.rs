@@ -1,36 +1,13 @@
-//! Full unrolling of small loops with a constant trip count (O3).
+//! Full unrolling of small loops with constant or statically bounded trip counts.
 //!
-//! Handles loops whose only exit is the header's `brif` on
-//! `icmp cc i, N` (either operand order; with constant bounds also
-//! `icmp cc i + k, N`, the test of `while i + 1 < N`, which reads two
-//! elements a trip), where `i` is a header param that
-//! starts at a constant and every back edge advances it by the same constant
-//! `iadd`/`isub`, `imul`, `ishl`, `ushr`, or `sshr` step (including the value
-//! result of checked add/sub), and `N` is a constant. The trip count is found
-//! by simulating the induction variable (bounded). The loop body is cloned once per
-//! iteration (back edges go to the next copy's header) followed by a final
-//! header copy that jumps to the exit; constant folding and CFG
-//! simplification then clean up the copies.
-//! Short AArch64 loops can also unroll via a private stack cursor.
+//! Handles loops whose header `brif` tests an induction variable (or `i + k`
+//! with constant bounds, or a private AArch64 stack cursor) against a constant,
+//! same-base symbolic offset, or bounded loop-invariant limit. Each iteration is
+//! cloned sequentially followed by an exiting header copy; CFG simplification
+//! and folding then collapse the copies.
 //!
-//! A loop of two or more trips must also be worth its copies (see
-//! [`worth_copying`]); one trip never grows the code:
-//! * a loop that calls a function on its hot path gets the small
-//!   [`CALL_BUDGET`]: the call costs far more than the loop test the copies
-//!   save, and every copy repeats the argument setup;
-//! * an outer loop is unrolled only when that gives each inner loop a trip
-//!   count the next round can count (`for j in i + 1..5`); otherwise the
-//!   copies only repeat inner loops that stay loops;
-//! * a cold loop is not copied at all.
-//!
-//! `FORGE_UNROLL=k=v,...` changes the limits without a rebuild (A/B runs):
-//! `legacy` (none of the three rules above), `calls=N` (the call budget),
-//! `nest=0` (outer loops whatever their inner loops), `budget=N` (the O3
-//! budget), `log` (print the verdict on each loop of two or more trips to
-//! stderr: function, header, trips, size, `copied` or the rule that
-//! refused it).
-
-use std::sync::OnceLock;
+//! Multi-trip loops must fit within [`Limits`]; cold loops are not copied, and
+//! outer loops unroll only when that makes every inner loop countable.
 
 use forge_ir::analysis::{Cfg, DomTree, Loop, LoopInfo};
 use forge_ir::*;
@@ -40,14 +17,6 @@ use smallvec::SmallVec;
 use crate::util::*;
 use crate::{OptLevel, PassCtx, fold};
 
-/// Instructions of the copies, `(trips + 1) * size`, allowed for a loop that
-/// calls a function outside its cold paths (see [`hot_call`]).
-/// Default is uncapped (`usize::MAX`): capping at 64 saved only ~1.1 KB on
-/// `forge-opt` while adding +0.89% retired instructions on `realworld`,
-/// whereas the `nest` and `cold` rules alone save ~38 KB at zero instruction
-/// cost. Override with `FORGE_UNROLL=calls=N` for A/B experiments.
-const CALL_BUDGET: usize = usize::MAX;
-
 /// What a full unrolling may cost.
 #[derive(Copy, Clone, Debug)]
 pub struct Limits {
@@ -55,8 +24,6 @@ pub struct Limits {
     pub max_trips: u32,
     /// Instructions of the copies, `(trips + 1) * size`, at most.
     pub budget: usize,
-    /// The same, for a loop with a call on its hot path.
-    pub call_budget: usize,
     /// Outer loops only when unrolling them makes their inner loops
     /// countable (see [`inner_loop_folds`]).
     pub nest: bool,
@@ -66,47 +33,13 @@ pub struct Limits {
     pub stack_cursor: bool,
 }
 
-/// `FORGE_UNROLL` (see the module documentation).
-struct Knobs {
-    legacy: bool,
-    calls: Option<usize>,
-    nest: bool,
-    budget: Option<usize>,
-    log: bool,
-}
-
-fn knobs() -> &'static Knobs {
-    static K: OnceLock<Knobs> = OnceLock::new();
-    K.get_or_init(|| {
-        let mut k = Knobs { legacy: false, calls: None, nest: true, budget: None, log: false };
-        let s = std::env::var("FORGE_UNROLL").unwrap_or_default();
-        for kv in s.split(',') {
-            let (key, val) = kv.split_once('=').unwrap_or((kv, "1"));
-            let val = val.trim();
-            match key.trim() {
-                "legacy" => k.legacy = val != "0",
-                "calls" => k.calls = val.parse().ok(),
-                "nest" => k.nest = val != "0",
-                "budget" => k.budget = val.parse().ok(),
-                "log" => k.log = val != "0",
-                _ => {}
-            }
-        }
-        k
-    })
-}
-
 /// The limits at `level`.
 pub fn limits(level: OptLevel) -> Limits {
-    let k = knobs();
     let (max_trips, budget) = match level {
-        OptLevel::O3 => (16, k.budget.unwrap_or(400)),
+        OptLevel::O3 => (16, 400),
         _ => (8, 48),
     };
-    if k.legacy {
-        return Limits { max_trips, budget, call_budget: usize::MAX, nest: false, cold: false, stack_cursor: false };
-    }
-    Limits { max_trips, budget, call_budget: k.calls.unwrap_or(CALL_BUDGET), nest: k.nest, cold: true, stack_cursor: level == OptLevel::O3 }
+    Limits { max_trips, budget, nest: true, cold: true, stack_cursor: level == OptLevel::O3 }
 }
 
 /// Unroll rounds [`run`] replays: unrolling an outer loop gives its inner
@@ -115,17 +48,14 @@ const ROUNDS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let lim = limits(cx.level);
-    // Unrolling an outer loop gives its inner loops constant bounds (e.g.
-    // `for i in 0..5 { for j in i+1..5 {..} }` or 3-level Hadamard nests);
-    // fold constants and retry.
+    // Retry after folding because unrolling an outer loop exposes constant inner bounds.
     let mut changed = false;
     for _ in 0..ROUNDS {
         if !unroll(f, cx.decls, &lim) {
             break;
         }
         changed = true;
-        // Copies' header params have one constant incoming value; CFG
-        // simplification turns them into constants, then fold.
+        // Collapse single-incoming header params and fold constants before the next round.
         crate::run_pass("cfg_simplify", f, cx);
         crate::run_pass("instcombine", f, cx);
         crate::run_pass("dce", f, cx);
@@ -229,9 +159,7 @@ fn iv_const_step(f: &Function, iv: Value, ty: Type, arg: Value) -> Option<IvStep
     }
 }
 
-/// Whether `v` derives from a local `StackSlot` address (through `stack_addr`,
-/// `nonnull`, constant/dynamic `iadd`/`isub`, or a loop header parameter whose
-/// entry value derives from a `StackSlot`).
+/// Whether `v` derives from a local `StackSlot` address (through adds/header init).
 fn addr_is_stack_slot(f: &Function, header: Block, init_args: ValueList, v: Value, depth: u32) -> bool {
     if depth >= 8 {
         return false;
@@ -257,9 +185,7 @@ fn addr_is_stack_slot(f: &Function, header: Block, init_args: ValueList, v: Valu
     }
 }
 
-/// True if the loop accesses a local `StackSlot` at an IV-derived address
-/// (e.g. `weights[j]` or `&mut weights[..n]`), so full unrolling turns dynamic
-/// stack accesses into constant-offset accesses that SROA can promote to SSA.
+/// True if the loop accesses a `StackSlot` via an IV address (unlocking SROA).
 fn indexes_stack_slot_by_iv(f: &Function, header: Block, init_args: ValueList, blocks: &[Block], fc: &FoldCx) -> bool {
     for &b in blocks {
         for &i in f.block_insts(b) {
@@ -349,10 +275,8 @@ fn tighten_loop_bound(
     bound
 }
 
-/// Computes a statically-bounded maximum trip count for a small innermost loop
-/// `for iv in init..n` (step > 0) when `n` is loop-invariant and bounded by
-/// `umax` or dominating guards (`n <= 8`, `umin(n, 8)`, conditional-increment
-/// chain, etc.).
+/// Bounds trips of a small innermost loop `for iv in init..n` (step > 0) when
+/// invariant `n` is bounded by `umax` or dominating branch guards.
 #[allow(clippy::too_many_arguments)]
 fn bounded_guarded_trips(
     f: &Function,
@@ -478,7 +402,7 @@ fn bounded_guarded_trips(
     if size > max_body {
         return None;
     }
-    let budget = if unlocks_sroa && lim.budget >= 400 && knobs().budget.is_none() {
+    let budget = if unlocks_sroa && lim.budget >= 400 {
         MAX_GUARDED_SROA_BUDGET
     } else if unlocks_sroa {
         lim.budget.min(MAX_GUARDED_SROA_BUDGET)
@@ -494,9 +418,7 @@ fn bounded_guarded_trips(
     Some(trips)
 }
 
-/// Computes a statically-bounded maximum trip count for a small innermost
-/// pointer-iterator loop (`for p in base..base + count * step`) where `count`
-/// is loop-invariant and bounded (`<= 8`).
+/// Bounds trips of a small innermost pointer loop `base..base + count * step`.
 #[allow(clippy::too_many_arguments)]
 fn bounded_guarded_ptr_trips(
     f: &Function,
@@ -595,7 +517,7 @@ fn bounded_guarded_ptr_trips(
     if size > max_body {
         return None;
     }
-    let budget = if unlocks_sroa && lim.budget >= 400 && knobs().budget.is_none() {
+    let budget = if unlocks_sroa && lim.budget >= 400 {
         MAX_GUARDED_SROA_BUDGET
     } else if unlocks_sroa {
         lim.budget.min(MAX_GUARDED_SROA_BUDGET)
@@ -697,7 +619,6 @@ fn analyze(
     li: &LoopInfo,
     l: &Loop,
     lim: &Limits,
-    log: bool,
     umax_cache: &mut Option<Vec<u128>>,
     aliases: &mut Option<crate::alias::AliasInfo>,
 ) -> Option<Plan> {
@@ -749,7 +670,7 @@ fn analyze(
     }
     let init_args = init_args?;
     let finish = |iv, trips, guarded: bool, cursor_load| {
-        if !guarded && trips >= 2 && !worth_copying(f, decls, cfg, li, l, &in_loop, iv, trips, size, lim, log) {
+        if !guarded && trips >= 2 && !worth_copying(f, cfg, li, l, &in_loop, iv, lim) {
             return None;
         }
         // Last: this walks the whole function, and most loops were turned down above.
@@ -768,12 +689,9 @@ fn analyze(
         let (load, trips) = stack_cursor(f, cfg, dt, l, &in_loop, outside[0], init_args, exit_edge, size, lim, aliases)?;
         return finish(f.first_result(load), trips, false, Some(load));
     }
-    // Condition: `icmp cc i, N` with i a header param, or `brif i` itself
-    // (= `i != 0`, e.g. a one-chunk `swap_nonoverlapping` loop). N is a
-    // constant, or (for `eq`/`ne`, e.g. slice iterators `ptr == end`) any
-    // loop-invariant value with the same symbolic base as i's start.
+    // Match `icmp cc (i [+ bias]), N` or bare `brif i` (`i != 0`), where `N` is
+    // constant, bounded, or (for `eq`/`ne`) shares `i`'s symbolic base.
     let cond_r = f.resolve(cond);
-    // `bias` is the constant the test adds to i first (`i + 1 < N`).
     let (cc, iv, nval, iv_left, bias) = if params.contains(&cond_r) {
         (IntCC::Ne, cond_r, None, true, 0)
     } else {
@@ -902,12 +820,8 @@ fn analyze(
         if step == 0 {
             return None;
         }
-        // The short byte scan of an already bounded 32-byte chunk is a
-        // particularly cheap unroll: all 32 copies retain the early-exit
-        // branch, but eliminate the pointer/count updates and bound tests.
-        // Keep the ordinary code-growth budget and do not extend arbitrary
-        // nested, writing, calling or non-byte loops beyond the normal cap.
-        // No read is moved ahead of a potentially failing earlier test.
+        // Allow 32-trip unroll on x86-64 for tiny read-only 32-byte early-exit
+        // classifiers within the normal budget; no read moves past an earlier branch.
         let max_trips = if decls.x86_64 && max_trips == 16 && step == 1
             && nk.wrapping_sub(x) == 32 && early_exit
             && byte_scan_chunk(f, l, size)
@@ -966,11 +880,8 @@ fn byte_scan_chunk(f: &Function, l: &Loop, size: usize) -> bool {
     loads == 2 && bool_loads == 1
 }
 
-/// The value of `v` if it is an integer constant, or arithmetic on constants
-/// that is not folded yet. The early pipeline ends with CFG simplification,
-/// which turns block parameters with one incoming value into that value, and
-/// nothing folds before this pass: the bound `len - (len & 7)` of an inlined
-/// `Hasher::write` of 8 bytes is still spelled out.
+/// Evaluates constant integer expressions not yet folded after CFG
+/// simplification turned single-incoming params into constants.
 fn const_expr(f: &Function, v: Value, depth: u32) -> Option<u128> {
     let v = f.resolve(v);
     if let Some((_, k)) = iconst_of(f, v) {
@@ -1031,56 +942,27 @@ fn affine(f: &Function, v: Value) -> (AffBase, i64) {
     (AffBase::Val(v), off)
 }
 
-/// `v` without `nonnull` markers (pointer induction variables).
-pub(crate) fn strip_nonnull(f: &Function, v: Value) -> Value {
-    let mut v = f.resolve(v);
-    while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-        v = f.resolve(arg);
-    }
-    v
-}
-
-/// Whether `trips` (two or more) copies of loop `l` pay for the code they
-/// add (see the module documentation). `FORGE_UNROLL=log` prints each
-/// verdict.
-#[allow(clippy::too_many_arguments)]
-fn worth_copying(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, trips: u32, size: usize, lim: &Limits, log: bool) -> bool {
-    let refused = refusal(f, decls, cfg, li, l, in_loop, iv, trips, size, lim);
-    if log && knobs().log {
-        eprintln!("unroll {}: {} x{} ({} insts): {}", f.name, l.header, trips, size, refused.unwrap_or("copied"));
-    }
-    refused.is_none()
-}
-
-/// Why [`worth_copying`] turns the loop down, if it does.
-#[allow(clippy::too_many_arguments)]
-fn refusal(f: &Function, decls: &ModuleDecls, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, trips: u32, size: usize, lim: &Limits) -> Option<&'static str> {
+/// Whether duplicating loop `l` (2+ trips) is worth its code growth.
+fn worth_copying(f: &Function, cfg: &Cfg, li: &LoopInfo, l: &Loop, in_loop: &BitSet, iv: Value, lim: &Limits) -> bool {
     if lim.cold && f.blocks[l.header.index()].cold {
-        return Some("cold");
+        return false;
     }
     let inner = |o: &&Loop| o.header != l.header && in_loop.contains(o.header.index());
-    let calls = (trips as usize + 1) * size > lim.call_budget;
-    let nested = lim.nest && li.loops.iter().any(|o| inner(&o));
-    if !calls && !nested {
-        return None;
+    if !lim.nest || !li.loops.iter().any(|o| inner(&o)) {
+        return true;
     }
     let mut fc = FoldCx::new(f, l.header, &l.blocks, in_loop, iv);
-    if calls && hot_call(f, decls, &l.blocks, &fc) {
-        return Some("calls");
-    }
-    if nested {
-        let mut inners: SmallVec<[&Loop; 4]> = li.loops.iter().filter(inner).collect();
-        // Check enclosing inner loops before their children so a folding
-        // middle loop exposes its induction variables to a grandchild loop.
-        inners.sort_by_key(|o| std::cmp::Reverse(o.blocks.len()));
-        for o in inners {
-            if !inner_loop_folds(f, cfg, o, &fc) {
-                return Some("nest");
-            }
-            fc.add_folding_inner(f, cfg, o);
+    let mut inners: SmallVec<[&Loop; 4]> = li.loops.iter().filter(inner).collect();
+    // Check enclosing inner loops before their children so a folding
+    // middle loop exposes its induction variables to a grandchild loop.
+    inners.sort_by_key(|o| std::cmp::Reverse(o.blocks.len()));
+    for o in inners {
+        if !inner_loop_folds(f, cfg, o, &fc) {
+            return false;
         }
+        fc.add_folding_inner(f, cfg, o);
     }
-    None
+    true
 }
 
 /// What a loop value is in each copy of the body.
@@ -1349,17 +1231,9 @@ fn inner_loop_folds(f: &Function, cfg: &Cfg, o: &Loop, fc: &FoldCx) -> bool {
     through_iv
 }
 
-/// The loop values used outside the loop, each with the exit target (a
-/// block outside the loop that one edge enters, from the loop) dominating
-/// its uses there; `None` if a use has no such block. The value can then
-/// reach its uses as an argument of that edge:
-/// ```text
-/// b (in loop): brif c, s, next        b: brif c, s(max), next
-/// s: use(max)                    =>   s(m): use(m)
-/// ```
-/// (`for i in 1..4 { let max = max_scalar_value(i); if .. { push(start,
-/// max); .. } }` in regex-syntax's `Utf8Sequences`), and every copy of the
-/// body passes its own.
+/// Finds loop values used outside the loop with the single-entry exit target
+/// dominating each use so each unrolled copy can pass its own value on exit
+/// edges; returns `None` if any use lacks such a target.
 pub(crate) fn exit_values(f: &Function, cfg: &Cfg, dt: &DomTree, blocks: &[Block], in_loop: &BitSet) -> Option<Vec<(Block, Value)>> {
     let mut def = BitSet::new(f.values.len());
     let mut def_block: FxHashMap<Value, Block> = FxHashMap::default();
@@ -1495,7 +1369,7 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
     if li.loops.is_empty() {
         return removed;
     }
-    let plans = plans(f, decls, &ana.cfg, dt, li, lim, true);
+    let plans = plans(f, decls, &ana.cfg, dt, li, lim);
     if plans.is_empty() {
         return removed;
     }
@@ -1512,7 +1386,7 @@ pub fn unroll(f: &mut Function, decls: &ModuleDecls, lim: &Limits) -> bool {
 }
 
 /// The loops one round of [`unroll`] copies: non-overlapping, innermost first.
-fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, lim: &Limits, log: bool) -> Vec<Plan> {
+fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopInfo, lim: &Limits) -> Vec<Plan> {
     let mut plans = Vec::new();
     let mut taken = BitSet::new(f.blocks.len());
     let mut umax_cache: Option<Vec<u128>> = None;
@@ -1521,7 +1395,7 @@ fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopIn
         if l.blocks.iter().any(|b| taken.contains(b.index())) {
             continue;
         }
-        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, log, &mut umax_cache, &mut aliases) {
+        if let Some(p) = analyze(f, decls, cfg, dt, li, l, lim, &mut umax_cache, &mut aliases) {
             for &b in &p.blocks {
                 taken.insert(b.index());
             }
@@ -1531,19 +1405,10 @@ fn plans(f: &Function, decls: &ModuleDecls, cfg: &Cfg, dt: &DomTree, li: &LoopIn
     plans
 }
 
-/// Cost every [`unroll`] round under `lim` adds to `f`, per loop header:
-/// copies keep what does not fold (a guarded copy also keeps its exit test),
-/// plus the last copy, which is the header alone.
-///
-/// [`run`] unrolls in up to [`ROUNDS`] rounds: a round copies every loop it
-/// can, the folds after it (`cfg_simplify`, `instcombine`, `dce`) make the
-/// copies' induction values constant, and the next round then copies the
-/// loops around them (a 2-level nest of 3-trip loops ends with nine copies
-/// of its body, not three). Each round is replayed on a copy of `f` exactly
-/// as [`run`] does, and what it adds is charged to the original header whose
-/// descendant the round copies. In particular, an outer unroll exposes an
-/// inner loop in each copy: all those loops charge the original inner header.
-/// Blocks created by other passes have no such provenance and are not charged.
+/// Estimates instruction growth added by up to [`ROUNDS`] unroll rounds under
+/// `lim`, attributed to each original loop header. Replays rounds on a clone
+/// (with folding) so nested unrolls charge their original headers; blocks
+/// without original provenance are left uncharged.
 pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Limits, cost: impl Fn(&Function, Inst) -> usize) -> SmallVec<[(Block, usize); 2]> {
     let mut out: SmallVec<[(Block, usize); 2]> = SmallVec::new();
     if !may_have_loops(f) {
@@ -1554,7 +1419,7 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
     if li.loops.is_empty() {
         return out;
     }
-    let first = plans(f, decls, &ana.cfg, dt, li, lim, false);
+    let first = plans(f, decls, &ana.cfg, dt, li, lim);
     if first.is_empty() {
         return out;
     }
@@ -1637,7 +1502,7 @@ pub fn copies_cost(f: &Function, decls: &ModuleDecls, level: OptLevel, lim: &Lim
         if li.loops.is_empty() {
             break;
         }
-        let plans = plans(&work, decls, &ana.cfg, dt, li, lim, false);
+        let plans = plans(&work, decls, &ana.cfg, dt, li, lim);
         if plans.is_empty() {
             break;
         }
@@ -1893,48 +1758,32 @@ pub(crate) fn remap_inst(f: &mut Function, i: Inst, m: &FxHashMap<Value, Value>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::{parse::parse_module, verify::verify_module};
+    use crate::test_util::{body, interp_check, interp_check_i64, parse, run_pass_fn, run_passes_fn, text};
+    use forge_interp::Val;
+
+    const UNROLL_SROA: &[&str] = &["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"];
+    const UNROLL_CLEAN: &[&str] = &["unroll", "instcombine", "cfg_simplify", "dce"];
+
+    fn run_target_passes(src: &str, func: &str, x86: bool, arm: bool, level: OptLevel, passes: &[&str]) -> (Module, Module) {
+        let mut orig = parse(src);
+        orig.decls.x86_64 = x86;
+        orig.decls.aarch64 = arm;
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name(func).unwrap();
+        let cx = PassCtx { decls: &m.decls, level, attrs: None };
+        crate::run_passes(passes, m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        (orig, m)
+    }
 
     #[test]
     fn x86_bounded_byte_classifier_unrolls_thirty_two_preserving_early_exit() {
         let table: String = (0..256).map(|x| if x == 97 { "\\01" } else { "\\00" }).collect();
         let inputs: String = (0..=32).flat_map(|stop| (0..32).map(move |i| if i == stop { "\\00" } else { "a" })).collect();
-        let src = format!(r#"
-data @table local rodata align 1 = "{table}"
-data @inputs local rodata align 1 = "{inputs}"
-func @scan(i64) -> i64 local noinline {{
-block0(p: i64):
-  n = iconst.i64 32
-  z = iconst.i64 0
-  end = iadd p, n
-  tab = symbol_addr @table
-  jump block1(p, z)
-block1(q: i64, count: i64):
-  done = icmp eq q, end
-  brif done, block3(count), block2
-block2:
-  b = load.i8 notrap q
-  ix = uext.i64 b
-  addr = iadd tab, ix
-  ok = load.i8 notrap bool addr
-  one = iconst.i64 1
-  next = iadd q, one
-  c = iadd count, one
-  brif ok, block1(next, c), block3(count)
-block3(r: i64):
-  return r
-}}
-func @driver(i64) -> i64 export {{
-block0(i: i64):
-  base = symbol_addr @inputs
-  k = iconst.i64 32
-  off = imul i, k
-  p = iadd base, off
-  r = call @scan(p)
-  return r
-}}
-"#);
+        let base = format!(
+            "data @table local rodata align 1 = \"{table}\"\ndata @inputs local rodata align 1 = \"{inputs}\"\nfunc @scan(i64) -> i64 local noinline {{\nblock0(p: i64):\n  n = iconst.i64 32\n  z = iconst.i64 0\n  end = iadd p, n\n  tab = symbol_addr @table\n  jump block1(p, z)\nblock1(q: i64, count: i64):\n  done = icmp eq q, end\n  brif done, block3(count), block2\nblock2:\n  b = load.i8 notrap q\n  ix = uext.i64 b\n  addr = iadd tab, ix\n  ok = load.i8 notrap bool addr\n  one = iconst.i64 1\n  next = iadd q, one\n  c = iadd count, one\n  brif ok, block1(next, c), block3(count)\nblock3(r: i64):\n  return r\n}}\nfunc @driver(i64) -> i64 export {{\nblock0(i: i64):\n  base = symbol_addr @inputs\n  k = iconst.i64 32\n  off = imul i, k\n  p = iadd base, off\n  r = call @scan(p)\n  return r\n}}\n"
+        );
+        let stops: Vec<Vec<Val>> = (0..=32).map(|s| vec![Val::i64(s)]).collect();
         for (x86, level, bound, volatile, expected) in [
             (true, OptLevel::O3, 32, false, true),
             (true, OptLevel::O2, 32, false, false),
@@ -1942,129 +1791,57 @@ block0(i: i64):
             (true, OptLevel::O3, 33, false, false),
             (true, OptLevel::O3, 32, true, false),
         ] {
-            let mut src = src.replace("n = iconst.i64 32", &format!("n = iconst.i64 {bound}"));
+            let mut src = base.replace("n = iconst.i64 32", &format!("n = iconst.i64 {bound}"));
             if volatile {
                 src = src.replace("load.i8 notrap q", "load.i8 notrap volatile q");
             }
-            let mut m = parse_module(&src).unwrap();
-            m.decls.x86_64 = x86;
-            verify_module(&m).unwrap();
-            let orig = m.clone();
-            let id = m.decls.func_by_name("scan").unwrap();
-            let driver = m.decls.func_by_name("driver").unwrap();
-            let cx = PassCtx { decls: &m.decls, level, attrs: None };
-            let f = m.bodies[id.index()].as_mut().unwrap();
-            crate::run_passes(&["unroll", "cfg_simplify", "instcombine", "dce"], f, &cx);
-            assert_eq!(!may_have_loops(f), expected);
-            verify_module(&m).unwrap();
+            let (orig, m) = run_target_passes(&src, "scan", x86, false, level, &["unroll", "cfg_simplify", "instcombine", "dce"]);
+            assert_eq!(!may_have_loops(body(&m, "scan")), expected);
             if expected {
-                for stop in 0..=32 {
-                    let args = [Val::i64(stop)];
-                    let before = run_outcome(&orig, driver, &args, 2048);
-                    assert!(before.result.is_ok());
-                    check_refines(&before, &run_outcome(&m, driver, &args, 2048)).unwrap();
-                }
+                interp_check(&orig, &m, "driver", &stops);
             }
         }
     }
 
-    const STACK_ITER: &str = r#"
-func @walk(i64) -> i64 export {
-  ss0 = slot 48 align 8
-block0(seed: i64):
-  base = stack_addr ss0
-  data = stack_addr ss0+8
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  three = iconst.i64 3
-  store zero, base
-  store seed, base+8
-  store one, base+16
-  store three, base+24
-  store seed, base+32
-  store zero, base+40
-  jump block1
-block1:
-  i = load.i64 base
-  more = icmp ne i, three
-  brif more, block2, block3
-block2:
-  next = iadd i, one
-  store next, base
-  off = ishl i, three
-  p = iadd data, off
-  x = load.i64 p
-  sum = load.i64 base+40
-  result = iadd x, sum
-  store result, base+40
-  jump block1
-block3:
-  total = load.i64 base+40
-  final = iadd total, i
-  return final
-}
-"#;
+    const STACK_ITER: &str = concat!(
+        "func @walk(i64) -> i64 export {\n  ss0 = slot 48 align 8\n",
+        "block0(seed: i64):\n  base = stack_addr ss0\n  data = stack_addr ss0+8\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  three = iconst.i64 3\n",
+        "  store zero, base\n  store seed, base+8\n  store one, base+16\n  store three, base+24\n  store seed, base+32\n  store zero, base+40\n  jump block1\n",
+        "block1:\n  i = load.i64 base\n  more = icmp ne i, three\n  brif more, block2, block3\n",
+        "block2:\n  next = iadd i, one\n  store next, base\n  off = ishl i, three\n  p = iadd data, off\n  x = load.i64 p\n  sum = load.i64 base+40\n  result = iadd x, sum\n  store result, base+40\n  jump block1\n",
+        "block3:\n  total = load.i64 base+40\n  final = iadd total, i\n  return final\n}\n",
+    );
 
     #[test]
-    fn stack_cursor_unrolls_indexed_array() {
+    fn stack_cursor_unrolls_keeps_early_exit_and_preserves_fallbacks() {
         for bound in [2, 3, 4] {
-            let src = STACK_ITER.replace("more = icmp ne i, three", "more = icmp ne i, bound")
+            let src = STACK_ITER
+                .replace("more = icmp ne i, three", "more = icmp ne i, bound")
                 .replace("  store zero, base\n", &format!("  bound = iconst.i64 {bound}\n  store zero, base\n"));
-            let mut m = parse_module(&src).unwrap();
-            m.decls.aarch64 = true;
-            m.decls.x86_64 = false;
-            verify_module(&m).unwrap();
-            let orig = m.clone();
-            let id = m.decls.func_by_name("walk").unwrap();
-            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
-            let f = m.bodies[id.index()].as_mut().unwrap();
-            crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], f, &cx);
+            let (orig, m) = run_target_passes(&src, "walk", false, true, OptLevel::O3, UNROLL_SROA);
+            let f = body(&m, "walk");
             assert!(!may_have_loops(f));
             assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. })));
-            verify_module(&m).unwrap();
-            for seed in [0, 1, -7, i64::MAX] {
-                let args = [Val::i64(seed)];
-                let before = run_outcome(&orig, id, &args, 500);
-                assert!(before.result.is_ok());
-                check_refines(&before, &run_outcome(&m, id, &args, 500)).unwrap();
-            }
+            interp_check_i64(&orig, &m, "walk", &[&[0], &[1], &[-7], &[i64::MAX]]);
         }
-    }
 
-    #[test]
-    fn stack_cursor_keeps_early_exit_and_final_value() {
-        let src = STACK_ITER.replace("icmp ne i, three", "icmp eq three, i")
+        // Reversed comparison and early exit preserve final cursor value.
+        let early = STACK_ITER
+            .replace("icmp ne i, three", "icmp eq three, i")
             .replace("brif more, block2, block3", "brif more, block3, block2")
             .replace("  jump block1\nblock3:", "  stop = icmp eq seed, i\n  brif stop, block3, block1\nblock3:");
-        let mut m = parse_module(&src).unwrap();
-        m.decls.aarch64 = true;
-        m.decls.x86_64 = false;
-        verify_module(&m).unwrap();
-        let orig = m.clone();
+        let mut orig = parse(&early);
+        orig.decls.aarch64 = true;
+        orig.decls.x86_64 = false;
+        let mut m = orig.clone();
         let id = m.decls.func_by_name("walk").unwrap();
         assert!(unroll(m.bodies[id.index()].as_mut().unwrap(), &m.decls, &limits(OptLevel::O3)));
-        verify_module(&m).unwrap();
-        for seed in [0, 1, 2, 3, 4] {
-            let args = [Val::i64(seed)];
-            let before = run_outcome(&orig, id, &args, 500);
-            assert!(before.result.is_ok());
-            check_refines(&before, &run_outcome(&m, id, &args, 500)).unwrap();
-        }
-    }
+        forge_ir::verify::verify_module(&m).unwrap();
+        interp_check_i64(&orig, &m, "walk", &[&[0], &[1], &[2], &[3], &[4]]);
 
-    #[test]
-    fn stack_cursor_preserves_fallbacks() {
-        let check = |src: &str, arm, lim| {
-            let mut m = parse_module(src).unwrap();
-            m.decls.aarch64 = arm;
-            m.decls.x86_64 = !arm;
-            verify_module(&m).unwrap();
-            assert!(!unroll(m.bodies[0].as_mut().unwrap(), &m.decls, &lim), "{src}");
-        };
+        // Fallbacks: aliased load, non-arm/O2/budget, and every cursor safety rejection.
         let lim = limits(OptLevel::O3);
-        // An aliased load can still be present in the raw layout even
-        // though the comparison now tests a different value.
-        let mut m = parse_module(STACK_ITER).unwrap();
+        let mut m = parse(STACK_ITER);
         m.decls.aarch64 = true;
         m.decls.x86_64 = false;
         let f = m.bodies[0].as_mut().unwrap();
@@ -2072,9 +1849,16 @@ block3:
         let load = f.block_insts(f.layout[1])[0];
         f.replace_uses(f.first_result(load), seed);
         assert!(!unroll(f, &m.decls, &lim));
-        check(STACK_ITER, false, lim);
-        check(STACK_ITER, true, limits(OptLevel::O2));
-        check(STACK_ITER, true, Limits { budget: 1, ..lim });
+
+        let check_reject = |src: &str, arm, lim| {
+            let mut m = parse(src);
+            m.decls.aarch64 = arm;
+            m.decls.x86_64 = !arm;
+            assert!(!unroll(m.bodies[0].as_mut().unwrap(), &m.decls, &lim), "{src}");
+        };
+        check_reject(STACK_ITER, false, lim);
+        check_reject(STACK_ITER, true, limits(OptLevel::O2));
+        check_reject(STACK_ITER, true, Limits { budget: 1, ..lim });
         for (from, to) in [
             ("store zero, base\n", "store one, base\n"),
             ("load.i64 base\n", "load.i64 volatile base\n"),
@@ -2092,426 +1876,126 @@ block3:
             ("three = iconst.i64 3", "three = iconst.i64 5"),
             ("block1:", "block1: cold"),
         ] {
-            check(&STACK_ITER.replace(from, to), true, lim);
+            check_reject(&STACK_ITER.replace(from, to), true, lim);
         }
     }
 
     #[test]
     fn guarded_chunk_count_preserves_partial_and_wrapping_trips() {
-        let src = r#"
-func @chunks(i8) -> i8 export {
-block0(len: i8):
-  zero = iconst.i8 0
-  limit = iconst.i8 22
-  ok = icmp ult len, limit
-  brif ok, block1, block4
-block1:
-  bias = iconst.i8 3
-  shift = iconst.i8 2
-  rounded = iadd len, bias
-  count = ushr rounded, shift
-  jump block2(zero)
-block2(i: i8):
-  more = icmp ult i, count
-  brif more, block3, block5
-block3:
-  one = iconst.i8 1
-  next = iadd i, one
-  jump block2(next)
-block4:
-  return zero
-block5:
-  return i
-}
-"#;
-        // A signed guard admits negative inputs. With the larger unsigned
-        // limit, adding the bias can wrap even though most counts are large.
+        let src = concat!(
+            "func @chunks(i8) -> i8 export {\n",
+            "block0(len: i8):\n  zero = iconst.i8 0\n  limit = iconst.i8 22\n  ok = icmp ult len, limit\n  brif ok, block1, block4\n",
+            "block1:\n  bias = iconst.i8 3\n  shift = iconst.i8 2\n  rounded = iadd len, bias\n  count = ushr rounded, shift\n  jump block2(zero)\n",
+            "block2(i: i8):\n  more = icmp ult i, count\n  brif more, block3, block5\n",
+            "block3:\n  one = iconst.i8 1\n  next = iadd i, one\n  jump block2(next)\n",
+            "block4:\n  return zero\nblock5:\n  return i\n}\n",
+        );
+        let all_u8: Vec<Vec<Val>> = (0..=255u128).map(|len| vec![Val::new(Type::I8, len)]).collect();
         for (source, unrolled) in [
             (src.to_owned(), true),
             (src.replace("ult len", "slt len"), false),
             (src.replace("iconst.i8 22", "iconst.i8 -1"), false),
         ] {
-            let orig = parse_module(&source).unwrap();
-            verify_module(&orig).unwrap();
-            let mut m = orig.clone();
-            let id = m.decls.func_by_name("chunks").unwrap();
-            let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
-            let f = m.bodies[id.index()].as_mut().unwrap();
-            assert_eq!(run(f, &cx), unrolled, "{source}");
-            assert_eq!(may_have_loops(f), !unrolled, "{f}");
-            verify_module(&m).unwrap();
-            for len in 0..=255 {
-                let args = [Val::new(Type::I8, len)];
-                check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
-            }
+            let (orig, m, changed) = run_pass_fn(&source, "chunks", "unroll", OptLevel::O3);
+            assert_eq!(changed, unrolled, "{source}");
+            assert_eq!(may_have_loops(body(&m, "chunks")), !unrolled);
+            interp_check(&orig, &m, "chunks", &all_u8);
         }
     }
 
     #[test]
-    fn bounded_trip_count_unrolls_and_promotes_small_stack_array() {
-        // `weights: [u16; 8]` filled at constant indices, then summed over `for j in 0..n`
-        // where `n = umin(raw_n, 8)`. Guarded full unrolling eliminates the loop and lets
-        // SROA promote the entire `[u16; 8]` stack slot into SSA registers!
-        let src = r#"
-func @f(i64, i16) -> i64 export {
-  ss0 = slot 16 align 2
-block0(raw_n: i64, base: i16):
-  arr = stack_addr ss0
-  k1 = iconst.i16 1
-  w0 = iadd base, k1
-  w1 = iadd w0, k1
-  w2 = iadd w1, k1
-  w3 = iadd w2, k1
-  w4 = iadd w3, k1
-  w5 = iadd w4, k1
-  w6 = iadd w5, k1
-  w7 = iadd w6, k1
-  store w0, arr+0
-  store w1, arr+2
-  store w2, arr+4
-  store w3, arr+6
-  store w4, arr+8
-  store w5, arr+10
-  store w6, arr+12
-  store w7, arr+14
-  k8 = iconst.i64 8
-  n = umin raw_n, k8
-  z = iconst.i64 0
-  jump block1(z, z)
-block1(j: i64, sum: i64):
-  c = icmp ult j, n
-  brif c, block2, block3
-block2:
-  sh = iconst.i64 1
-  off = ishl j, sh
-  p = iadd arr, off
-  v = load.i16 p
-  ve = uext.i64 v
-  nsum = iadd sum, ve
-  nj = iadd j, sh
-  jump block1(nj, nsum)
-block3:
-  return sum
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
-        crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f_opt = m.body(id).unwrap();
-        let text = forge_ir::print::function_to_string(f_opt, Some(&m.decls));
-        assert!(!may_have_loops(f_opt), "loop should be fully unrolled:\n{text}");
-        assert!(!text.contains("load.i16") && !text.contains("store "), "stack array should promote to SSA:\n{text}");
-        for raw_n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 100] {
-            let args = [Val::u64(raw_n), Val::new(Type::I16, 10)];
-            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+    fn bounded_loops_unroll_and_sroa_stack_arrays() {
+        // 1. Indexed `[u16; 8]` sum over `0..umin(raw_n, 8)` + unbounded negative.
+        let mut init = String::from("  w0 = iadd base, k1\n");
+        for i in 1..8 {
+            init += &format!("  w{i} = iadd w{}, k1\n", i - 1);
         }
-
-        // Negative: unbounded `raw_n` (without `umin(..., 8)`) must NOT unroll!
-        let neg = src.replace("  n = umin raw_n, k8\n", "").replace("icmp ult j, n", "icmp ult j, raw_n");
-        let mut m2 = forge_ir::parse::parse_module(&neg).unwrap();
-        let id2 = m2.decls.func_by_name("f").unwrap();
-        let cx2 = PassCtx { decls: &m2.decls, level: OptLevel::O3, attrs: None };
-        assert!(!run(m2.bodies[id2.index()].as_mut().unwrap(), &cx2));
-    }
-
-    #[test]
-    fn bounded_write_and_read_weights_u16_8_with_v128_zero_init_unrolls_and_sroas() {
-        // Models `move_ants`: `let mut weights = [0u16; 8]` (v128 zero-init),
-        // bounded write loop `for j in 0..valid_count` (body > 24 insts with
-        // bounds check + slice lookup + stack-array store), followed by bounded
-        // read loop with early break. Both loops unroll and `weights` completely
-        // SROAs into SSA registers with zero stack loads/stores.
-        let src = r#"
-decl @panic_bounds(i64, i64) import noreturn cold
-func @f(i64, i64, i64, i64) -> i64 export {
-  ss0 = slot 16 align 16
-block0(slice_ptr: i64, slice_len: i64, raw_n: i64, pick: i64):
-  arr = stack_addr ss0
-  vz = vconst.v128 0, 0
-  store vz, arr
-  k8 = iconst.i64 8
-  n = umin raw_n, k8
-  z = iconst.i64 0
-  jump block1(z)
-block1(j: i64):
-  c = icmp ult j, n
-  brif c, block2, block4(z, z)
-block2:
-  k1 = iconst.i64 1
-  k3 = iconst.i64 3
-  k7 = iconst.i64 7
-  k15 = iconst.i64 15
-  idx0 = ishl j, k1
-  idx1 = iadd idx0, k1
-  idx2 = bxor idx1, k3
-  idx3 = band idx2, k7
-  idx4 = iadd idx3, k1
-  idx5 = band idx4, k7
-  in_b = icmp ult idx5, slice_len
-  brif in_b, block3, block8
-block3:
-  soff = ishl idx5, k1
-  saddr = iadd slice_ptr, soff
-  raw = load.i16 notrap saddr
-  w0 = uext.i64 raw
-  w1 = iadd w0, k1
-  w2 = bxor w1, k15
-  w3 = iadd w2, j
-  w16 = trunc.i16 w3
-  woff = ishl j, k1
-  waddr = iadd arr, woff
-  store w16, waddr
-  nj = iadd j, k1
-  jump block1(nj)
-block8: cold
-  call @panic_bounds(idx5, slice_len)
-  trap
-block4(r: i64, acc: i64):
-  cr = icmp ult r, n
-  brif cr, block5, block7(acc)
-block5:
-  sh = iconst.i64 1
-  roff = ishl r, sh
-  raddr = iadd arr, roff
-  wv = load.i16 raddr
-  we = uext.i64 wv
-  nacc = iadd acc, we
-  hit = icmp ugt nacc, pick
-  brif hit, block7(nacc), block6
-block6:
-  nr = iadd r, sh
-  jump block4(nr, nacc)
-block7(res: i64):
-  return res
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
-        crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f_opt = m.body(id).unwrap();
-        let text = forge_ir::print::function_to_string(f_opt, Some(&m.decls));
-        assert!(!may_have_loops(f_opt), "both bounded loops should fully unroll:\n{text}");
-        assert!(!text.contains("stack_addr") && !text.contains("store "), "weights [u16; 8] must completely SROA:\n{text}");
-    }
-
-    #[test]
-    fn bounded_pointer_iterator_loop_unrolls_and_sroas() {
-        // `for p in base..base + (n << 1)` where `n = umin(raw_n, 8)`.
-        let src = r#"
-func @f(i64, i16) -> i64 export {
-  ss0 = slot 16 align 2
-block0(raw_n: i64, base_v: i16):
-  arr = stack_addr ss0
-  k0 = iconst.i64 0
-  store k0, arr+0
-  store k0, arr+8
-  k8 = iconst.i64 8
-  n = umin raw_n, k8
-  sh = iconst.i64 1
-  bytes = ishl n, sh
-  end = iadd arr, bytes
-  jump block1(arr, base_v)
-block1(p: i64, v: i16):
-  c = icmp ne p, end
-  brif c, block2, block3(arr, k0)
-block2:
-  store v, p
-  k1_16 = iconst.i16 1
-  nv = iadd v, k1_16
-  k2 = iconst.i64 2
-  np = iadd p, k2
-  jump block1(np, nv)
-block3(q: i64, acc: i64):
-  c2 = icmp ne q, end
-  brif c2, block4, block5(acc)
-block4:
-  x = load.i16 q
-  xe = uext.i64 x
-  nacc = iadd acc, xe
-  k2b = iconst.i64 2
-  nq = iadd q, k2b
-  jump block3(nq, nacc)
-block5(res: i64):
-  return res
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
-        crate::run_passes(&["unroll", "cfg_simplify", "sroa", "instcombine", "cse", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f_opt = m.body(id).unwrap();
-        let text = forge_ir::print::function_to_string(f_opt, Some(&m.decls));
-        assert!(!may_have_loops(f_opt), "bounded ptr loops should fully unroll:\n{text}");
-        assert!(!text.contains("load.i16") && !text.contains("store "), "stack array should SROA:\n{text}");
-        for raw_n in [0u64, 1, 2, 3, 5, 8, 9, 100] {
-            let args = [Val::u64(raw_n), Val::new(Type::I16, 7)];
-            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        for i in 0..8 {
+            init += &format!("  store w{i}, arr+{}\n", i * 2);
         }
+        let indexed = format!(
+            "func @f(i64, i16) -> i64 export {{\n  ss0 = slot 16 align 2\nblock0(raw_n: i64, base: i16):\n  arr = stack_addr ss0\n  k1 = iconst.i16 1\n{init}  k8 = iconst.i64 8\n  n = umin raw_n, k8\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(j: i64, sum: i64):\n  c = icmp ult j, n\n  brif c, block2, block3\nblock2:\n  sh = iconst.i64 1\n  off = ishl j, sh\n  p = iadd arr, off\n  v = load.i16 p\n  ve = uext.i64 v\n  nsum = iadd sum, ve\n  nj = iadd j, sh\n  jump block1(nj, nsum)\nblock3:\n  return sum\n}}\n"
+        );
+        let (orig, m) = run_passes_fn(&indexed, "f", UNROLL_SROA, OptLevel::O3);
+        let ir = text(&m, "f");
+        assert!(!may_have_loops(body(&m, "f")) && !ir.contains("load.i16") && !ir.contains("store "), "{ir}");
+        let n_cases = |v: u128| [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 100].map(|n| vec![Val::u64(n), Val::new(Type::I16, v)]).to_vec();
+        interp_check(&orig, &m, "f", &n_cases(10));
+        let neg = indexed.replace("  n = umin raw_n, k8\n", "").replace("icmp ult j, n", "icmp ult j, raw_n");
+        assert!(!run_pass_fn(&neg, "f", "unroll", OptLevel::O3).2);
+
+        // 2. `v128` zero-init + bounded write loop (bounds check + cold panic) + bounded early-break read loop.
+        let (_, m) = run_passes_fn(concat!(
+            "decl @panic_bounds(i64, i64) import noreturn cold\nfunc @f(i64, i64, i64, i64) -> i64 export {\n  ss0 = slot 16 align 16\n",
+            "block0(slice_ptr: i64, slice_len: i64, raw_n: i64, pick: i64):\n  arr = stack_addr ss0\n  vz = vconst.v128 0, 0\n  store vz, arr\n  k8 = iconst.i64 8\n  n = umin raw_n, k8\n  z = iconst.i64 0\n  jump block1(z)\n",
+            "block1(j: i64):\n  c = icmp ult j, n\n  brif c, block2, block4(z, z)\n",
+            "block2:\n  k1 = iconst.i64 1\n  k3 = iconst.i64 3\n  k7 = iconst.i64 7\n  k15 = iconst.i64 15\n  idx0 = ishl j, k1\n  idx1 = iadd idx0, k1\n  idx2 = bxor idx1, k3\n  idx3 = band idx2, k7\n  idx4 = iadd idx3, k1\n  idx5 = band idx4, k7\n  in_b = icmp ult idx5, slice_len\n  brif in_b, block3, block8\n",
+            "block3:\n  soff = ishl idx5, k1\n  saddr = iadd slice_ptr, soff\n  raw = load.i16 notrap saddr\n  w0 = uext.i64 raw\n  w1 = iadd w0, k1\n  w2 = bxor w1, k15\n  w3 = iadd w2, j\n  w16 = trunc.i16 w3\n  woff = ishl j, k1\n  waddr = iadd arr, woff\n  store w16, waddr\n  nj = iadd j, k1\n  jump block1(nj)\n",
+            "block8: cold\n  call @panic_bounds(idx5, slice_len)\n  trap\n",
+            "block4(r: i64, acc: i64):\n  cr = icmp ult r, n\n  brif cr, block5, block7(acc)\n",
+            "block5:\n  sh = iconst.i64 1\n  roff = ishl r, sh\n  raddr = iadd arr, roff\n  wv = load.i16 raddr\n  we = uext.i64 wv\n  nacc = iadd acc, we\n  hit = icmp ugt nacc, pick\n  brif hit, block7(nacc), block6\n",
+            "block6:\n  nr = iadd r, sh\n  jump block4(nr, nacc)\nblock7(res: i64):\n  return res\n}\n",
+        ), "f", UNROLL_SROA, OptLevel::O3);
+        let ir = text(&m, "f");
+        assert!(!may_have_loops(body(&m, "f")) && !ir.contains("stack_addr") && !ir.contains("store "), "{ir}");
+
+        // 3. Bounded pointer-iterator write + read loops (`arr..arr + (n << 1)`).
+        let (orig, m) = run_passes_fn(concat!(
+            "func @f(i64, i16) -> i64 export {\n  ss0 = slot 16 align 2\n",
+            "block0(raw_n: i64, base_v: i16):\n  arr = stack_addr ss0\n  k0 = iconst.i64 0\n  store k0, arr+0\n  store k0, arr+8\n  k8 = iconst.i64 8\n  n = umin raw_n, k8\n  sh = iconst.i64 1\n  bytes = ishl n, sh\n  end = iadd arr, bytes\n  jump block1(arr, base_v)\n",
+            "block1(p: i64, v: i16):\n  c = icmp ne p, end\n  brif c, block2, block3(arr, k0)\n",
+            "block2:\n  store v, p\n  k1_16 = iconst.i16 1\n  nv = iadd v, k1_16\n  k2 = iconst.i64 2\n  np = iadd p, k2\n  jump block1(np, nv)\n",
+            "block3(q: i64, acc: i64):\n  c2 = icmp ne q, end\n  brif c2, block4, block5(acc)\n",
+            "block4:\n  x = load.i16 q\n  xe = uext.i64 x\n  nacc = iadd acc, xe\n  k2b = iconst.i64 2\n  nq = iadd q, k2b\n  jump block3(nq, nacc)\n",
+            "block5(res: i64):\n  return res\n}\n",
+        ), "f", UNROLL_SROA, OptLevel::O3);
+        let ir = text(&m, "f");
+        assert!(!may_have_loops(body(&m, "f")) && !ir.contains("load.i16") && !ir.contains("store "), "{ir}");
+        interp_check(&orig, &m, "f", &n_cases(7));
     }
 
     #[test]
-    fn unrolls_doubling_iv_loop_both_shl_and_self_add() {
+    fn unrolls_doubling_biased_and_halving_iv_loops() {
+        let i64_inputs: &[&[i64]] = &[&[0], &[1], &[42], &[-7]];
         for step_ir in ["c1 = iconst.i64 1\n  hn = ishl h, c1", "hn = iadd h, h"] {
             let src = format!(
-                r#"
-func @f(i64) -> i64 export {{
-block0(x: i64):
-  h0 = iconst.i64 1
-  lim = iconst.i64 8
-  jump block1(h0, x)
-block1(h: i64, acc: i64):
-  go = icmp ult h, lim
-  brif go, block2, block3
-block2:
-  acc1 = iadd acc, h
-  {step_ir}
-  jump block1(hn, acc1)
-block3:
-  return acc
-}}
-"#
+                "func @f(i64) -> i64 export {{\nblock0(x: i64):\n  h0 = iconst.i64 1\n  lim = iconst.i64 8\n  jump block1(h0, x)\nblock1(h: i64, acc: i64):\n  go = icmp ult h, lim\n  brif go, block2, block3\nblock2:\n  acc1 = iadd acc, h\n  {step_ir}\n  jump block1(hn, acc1)\nblock3:\n  return acc\n}}\n"
             );
-            let orig = parse_module(&src).unwrap();
-            verify_module(&orig).unwrap();
-            let mut m = orig.clone();
-            let id = m.decls.func_by_name("f").unwrap();
-            let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
-            crate::run_passes(&["unroll", "instcombine", "cfg_simplify", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
-            verify_module(&m).unwrap();
-            let f = m.body(id).unwrap();
-            assert_eq!(f.layout.len(), 1, "doubling loop should fully unroll:\n{f}");
-            for x in [0i64, 1, 42, -7] {
-                let args = [Val::i64(x)];
-                check_refines(&run_outcome(&orig, id, &args, 200), &run_outcome(&m, id, &args, 200)).unwrap();
-            }
+            let (orig, m) = run_passes_fn(&src, "f", UNROLL_CLEAN, OptLevel::O2);
+            assert_eq!(body(&m, "f").layout.len(), 1);
+            interp_check_i64(&orig, &m, "f", i64_inputs);
         }
-    }
 
-    #[test]
-    fn unrolls_a_loop_tested_on_the_index_plus_a_constant() {
-        // `while i + 1 < N { ..i, i + 1..; i += 2 }` reads two elements a
-        // trip; in `i8` the test also wraps (`255 + 1 < N`).
+        // Biased `i + 1 < lim` including wrapping `i8` bounds, plus non-const negative.
         for (ty, init, lim) in [("i64", 0u64, 4), ("i64", 0, 5), ("i64", 0, 1), ("i64", 0, 9), ("i64", 3, 4), ("i8", 255, 4), ("i8", 253, 4), ("i8", 250, 255)] {
             for test in ["go = icmp ult j, lim", "go = icmp ugt lim, j"] {
                 for bias in ["j = iadd i, one", "j = iadd one, i"] {
                     let src = format!(
-                        r#"
-func @f(i64) -> i64 export {{
-block0(x: i64):
-  start = iconst.{ty} {init}
-  lim = iconst.{ty} {lim}
-  jump block1(start, x)
-block1(i: {ty}, acc: i64):
-  one = iconst.{ty} 1
-  {bias}
-  {test}
-  brif go, block2, block3
-block2:
-  wi = uext.i64 i
-  wj = uext.i64 j
-  a = imul acc, wj
-  acc1 = iadd a, wi
-  two = iconst.{ty} 2
-  i2 = iadd i, two
-  jump block1(i2, acc1)
-block3:
-  return acc
-}}
-"#
+                        "func @f(i64) -> i64 export {{\nblock0(x: i64):\n  start = iconst.{ty} {init}\n  lim = iconst.{ty} {lim}\n  jump block1(start, x)\nblock1(i: {ty}, acc: i64):\n  one = iconst.{ty} 1\n  {bias}\n  {test}\n  brif go, block2, block3\nblock2:\n  wi = uext.i64 i\n  wj = uext.i64 j\n  a = imul acc, wj\n  acc1 = iadd a, wi\n  two = iconst.{ty} 2\n  i2 = iadd i, two\n  jump block1(i2, acc1)\nblock3:\n  return acc\n}}\n"
                     )
                     .replace("uext.i64 i\n", if ty == "i64" { "iadd i, i\n" } else { "uext.i64 i\n" })
                     .replace("wj = uext.i64 j", if ty == "i64" { "wj = iadd j, j" } else { "wj = uext.i64 j" });
-                    let orig = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-                    verify_module(&orig).unwrap();
-                    let mut m = orig.clone();
-                    let id = m.decls.func_by_name("f").unwrap();
-                    let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-                    crate::run_passes(&["unroll", "instcombine", "cfg_simplify", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
-                    verify_module(&m).unwrap();
-                    let f = m.body(id).unwrap();
-                    assert_eq!(f.layout.len(), 1, "{ty} from {init} below {lim} should fully unroll:\n{f}");
-                    for x in [0i64, 1, 42, -7] {
-                        let args = [Val::i64(x)];
-                        check_refines(&run_outcome(&orig, id, &args, 200), &run_outcome(&m, id, &args, 200)).unwrap();
-                    }
+                    let (orig, m) = run_passes_fn(&src, "f", UNROLL_CLEAN, OptLevel::O3);
+                    assert_eq!(body(&m, "f").layout.len(), 1, "{ty} {init}..{lim}");
+                    interp_check_i64(&orig, &m, "f", i64_inputs);
                 }
             }
         }
-        // A bound that is not a constant keeps the loop: the trips are not known.
-        let src = r#"
-func @f(i64, i64) -> i64 export {
-block0(x: i64, lim: i64):
-  start = iconst.i64 0
-  jump block1(start, x)
-block1(i: i64, acc: i64):
-  one = iconst.i64 1
-  j = iadd i, one
-  go = icmp ult j, lim
-  brif go, block2, block3
-block2:
-  a = imul acc, j
-  two = iconst.i64 2
-  i2 = iadd i, two
-  jump block1(i2, a)
-block3:
-  return acc
-}
-"#;
-        let mut m = parse_module(src).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(!run(m.bodies[id.index()].as_mut().unwrap(), &cx));
-    }
+        assert!(!run_pass_fn(
+            "func @f(i64, i64) -> i64 export {\nblock0(x: i64, lim: i64):\n  start = iconst.i64 0\n  jump block1(start, x)\nblock1(i: i64, acc: i64):\n  one = iconst.i64 1\n  j = iadd i, one\n  go = icmp ult j, lim\n  brif go, block2, block3\nblock2:\n  a = imul acc, j\n  two = iconst.i64 2\n  i2 = iadd i, two\n  jump block1(i2, a)\nblock3:\n  return acc\n}\n",
+            "f", "unroll", OptLevel::O3,
+        ).2);
 
-    /// Halving loops of the form `while size > 1 { half = size >> 1; ...; size -= half; }`
-    /// (such as `core::slice::binary_search_by` over a static table) have a
-    /// constant trip count and fully unroll at O3.
-    #[test]
-    fn unrolls_constant_halving_sub_ushr_loop() {
-        let src = r#"
-func @bsearch_steps(i64) -> i64 export {
-block0(target: i64):
-  n0 = iconst.i64 25
-  base0 = iconst.i64 0
-  jump block1(n0, base0)
-block1(size: i64, base: i64):
-  one = iconst.i64 1
-  go = icmp ugt size, one
-  brif go, block2, block3
-block2:
-  half = ushr size, one
-  mid = iadd base, half
-  le = icmp ule mid, target
-  next_base = select le, mid, base
-  next_size = isub size, half
-  jump block1(next_size, next_base)
-block3:
-  return base
-}
-"#;
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("bsearch_steps").unwrap();
-        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
-        verify_module(&m).unwrap();
-        let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
-        assert!(!ir.contains("ushr"), "expected halving loop to fully unroll and fold:\n{ir}");
-        for target in [0u64, 1, 7, 12, 24, 25, 100] {
-            let args = [Val::u64(target)];
-            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
-        }
+        // Halving `size -= size >> 1` (binary search over static table).
+        let (orig, m, changed) = run_pass_fn(concat!(
+            "func @bsearch_steps(i64) -> i64 export {\nblock0(target: i64):\n  n0 = iconst.i64 25\n  base0 = iconst.i64 0\n  jump block1(n0, base0)\n",
+            "block1(size: i64, base: i64):\n  one = iconst.i64 1\n  go = icmp ugt size, one\n  brif go, block2, block3\n",
+            "block2:\n  half = ushr size, one\n  mid = iadd base, half\n  le = icmp ule mid, target\n  next_base = select le, mid, base\n  next_size = isub size, half\n  jump block1(next_size, next_base)\n",
+            "block3:\n  return base\n}\n",
+        ), "bsearch_steps", "unroll", OptLevel::O3);
+        assert!(changed);
+        assert!(!text(&m, "bsearch_steps").contains("ushr"));
+        let targets: Vec<Vec<Val>> = [0u64, 1, 7, 12, 24, 25, 100].map(|t| vec![Val::u64(t)]).to_vec();
+        interp_check(&orig, &m, "bsearch_steps", &targets);
     }
 }

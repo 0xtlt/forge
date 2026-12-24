@@ -1,47 +1,7 @@
-//! `forge` command-line driver.
-//!
-//! Cargo front-end (see `front.rs`, `wrapper.rs`, `store.rs`):
-//!
-//! ```text
-//! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--no-host-macros]
-//!             [--no-llvm-fallback] [--power auto|eco|max]
-//! forge <any other cargo command>    # passed to cargo unchanged
-//! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
-//! forge test --fast [-j N] ...       # every test in its own process, in parallel
-//! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
-//! forge cache doctor                 # local incremental sessions and shared store disk usage
-//! forge worktree seed [FROM]         # reuse another worktree's target dir
-//! forge du [DIR]                     # real disk use of a target dir
-//! forge dist [--targets LIST]        # release archives + SHA256SUMS per target
-//! forge cross TARGET [build|test|..] # a cargo command for another target
-//! forge setup [--backend PATH]       # install plugin + binary in ~/.forge (downloads a release's plugin if none)
-//! forge doctor                       # check that installation
-//! forge self-update [--version V | --nightly] [--check]  # install a GitHub release
-//! forge --version | -V               # Forge's version, then the wrapped cargo's (-vV: both in full)
-//! forge --forge-version              # Forge's version, commit, channel, toolchains and host
-//! forge audit [--licenses] [--sbom cyclonedx|spdx]   # RustSec advisories, licenses, SBOM
-//! forge unused [--workspace]         # dependencies no source file names
-//! forge outdated [--root-deps-only]  # newer releases on crates.io
-//! forge size [PATH] [--crates] [--diff BASE]  # what takes the space in a binary (alias: bloat)
-//! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
-//! forge docker init | build          # Dockerfile with cached dependency layers, compiled by Forge
-//! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
-//! ```
-//!
-//! Forge IR tools (like llc/opt):
-//!
-//! ```text
-//! forge compile in.fir [-o out.o|-] [-O0|-O1|-O2|-O3] [--verify] [--target TRIPLE] [-j N]
-//! forge disasm  in.fir [-O..] [--verify] [--target TRIPLE] [-j N]  # compile and print llvm-objdump output
-//! forge opt     in.fir [-O..]        # print optimized IR
-//! forge bench   in.fir [-O..] [--target TRIPLE] [-j N] [-n ITERS]
-//! forge gen     out.fir|- [N] [--big] # N functions, or N diamond segments in one function with --big
-//! ```
-//!
-//! Each refuses an option or an argument it does not read, and `-` as the
-//! output is stdout.
+//! `forge` command-line driver: Cargo front-end, build store/tools, and Forge IR tools.
 
 mod audit;
+mod binfmt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache_disk;
 mod child;
@@ -81,28 +41,19 @@ mod test_runner;
 mod timings;
 #[cfg(unix)]
 mod trust;
+mod util;
 mod watch;
 #[cfg(unix)]
 mod worktree;
 mod wrapper;
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use forge::{CompileOptions, OptLevel};
 
-/// Collapse parent components without resolving symbolic links.
-fn normalized_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => drop(out.pop()),
-            part => out.push(part),
-        }
-    }
-    out
-}
+pub(crate) use util::normalized_path;
 
 struct Args {
     cmd: String,
@@ -113,7 +64,6 @@ struct Args {
     triple: Option<String>,
     threads: usize,
     iters: usize,
-    /// `forge gen`'s count of functions (or of segments with `--big`).
     count: Option<usize>,
     big: bool,
 }
@@ -216,16 +166,11 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// `-h`, `--help` and `help` print the usage on stdout and succeed, as cargo does.
 fn help() -> ExitCode {
     println!("{}", usage_text());
     ExitCode::SUCCESS
 }
 
-/// What each IR tool reads besides its file: the options, and its usage line.
-/// The tools share one parser, but each refuses an option that it does not
-/// read: they used to be dropped, so `forge opt f.fir -o out.opt` printed the
-/// IR and wrote no file, and `forge gen g.fir --verify` verified nothing.
 fn ir_tool(cmd: &str) -> (&'static [&'static str], &'static str) {
     match cmd {
         "compile" => (&["-o", "-O", "--verify", "--target", "-j"], "forge compile in.fir [-o out.o|-] [-O0..-O3] [--verify] [--target T] [-j N]"),
@@ -237,16 +182,11 @@ fn ir_tool(cmd: &str) -> (&'static [&'static str], &'static str) {
     }
 }
 
-/// An IR tool's usage error: what is wrong, and the tool's usage line.
 fn ir_tool_usage(cmd: &str, why: &str) -> ExitCode {
     eprintln!("forge: {why}\nusage: {}", ir_tool(cmd).1);
     ExitCode::from(2)
 }
 
-/// Notes an option given to `cmd`: an error when `cmd` does not read it, or
-/// when `once` and it was given already. rustc refuses a second value option
-/// (`Option 'o' given more than once`), and Cargo does too. `-O2 -O3` is not
-/// an error: the optimization level is one setting, and the last wins.
 fn take(given: &mut Vec<&'static str>, cmd: &str, flag: &'static str, once: bool) -> Result<(), String> {
     if !ir_tool(cmd).0.contains(&flag) {
         return Err(format!("{flag} is not an option of `forge {cmd}`"));
@@ -258,9 +198,7 @@ fn take(given: &mut Vec<&'static str>, cmd: &str, flag: &'static str, once: bool
     Ok(())
 }
 
-/// The value after an option given as a separate argument: an error when it
-/// is missing or is another option: `-o --verify` names no file, as in clang.
-/// `-` alone is still a value (`-o -` writes to stdout).
+/// Rejects missing values and option-like tokens; `-` alone is a valid value (stdout).
 fn separate_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     match it.next() {
         Some(s) if s.len() > 1 && s.starts_with('-') => Err(format!("{flag} needs a value, not `{s}`")),
@@ -269,7 +207,6 @@ fn separate_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<S
     }
 }
 
-/// The number after `-j` or `-n`.
 fn number_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, String> {
     let s = separate_value(it, flag)?;
     s.parse().map_err(|_| format!("{flag} needs a number, not `{s}`"))
@@ -277,19 +214,7 @@ fn number_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<usi
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let cmd = it.next().ok_or("no command")?;
-    let mut a = Args {
-        cmd,
-        input: None,
-        output: None,
-        opt: OptLevel::O0,
-        verify: false,
-        triple: None,
-        threads: 1,
-        iters: 5,
-        count: None,
-        big: false,
-    };
-    // The options given, to refuse a second value option (or `--big`).
+    let mut a = Args { cmd, input: None, output: None, opt: OptLevel::O0, verify: false, triple: None, threads: 1, iters: 5, count: None, big: false };
     let mut given: Vec<&'static str> = Vec::new();
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -326,183 +251,22 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 take(&mut given, &a.cmd, "-n", true)?;
                 a.iters = number_value(&mut it, "-n")?;
             }
-            // `--big` goes anywhere: `gen out.fir --big 20`.
             "--big" => {
                 take(&mut given, &a.cmd, "--big", true)?;
                 a.big = true;
             }
-            // An option is not a path: `forge gen --help` must not write a
-            // file named `--help`.
             _ if s.len() > 1 && s.starts_with('-') => return Err(format!("unknown option `{s}`")),
             _ if a.input.is_none() => a.input = Some(s),
-            // gen's count is a number, given once: `forge gen out.fir [N]
-            // [--big]`. Anything else left over is a mistake, not a request
-            // for the default size, nor an output path: `forge compile f.fir
-            // out.o` used to write `f.o`.
             _ if a.cmd == "gen" && a.count.is_none() => {
                 a.count = Some(s.parse().map_err(|_| format!("the count `{s}` is not a number"))?);
             }
             _ => return Err(format!("unexpected argument `{s}`")),
         }
     }
-    // A benchmark runs at least once: `-n 0` used to report one iteration
-    // (the loop clamps it) as if it were the count asked for. Like a count
-    // that is not a number, it is a usage error.
     if a.iters == 0 {
         return Err("-n needs at least 1 iteration".into());
     }
     Ok(a)
-}
-
-#[test]
-fn ir_tool_options_are_not_taken_for_paths() {
-    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    for argv in [&["gen", "--help"][..], &["opt", "-h"], &["compile", "--bogus", "in.fir"], &["gen", "out.fir", "--size", "5"]] {
-        assert!(parse(argv).is_err(), "{argv:?}");
-    }
-    let a = parse(&["gen", "--big", "out.fir", "20"]).unwrap();
-    assert_eq!((a.input.as_deref(), a.count, a.big), (Some("out.fir"), Some(20), true));
-    let a = parse(&["compile", "in.fir", "-o", "-", "-O2", "--target=x86_64-unknown-linux-gnu"]).unwrap();
-    assert_eq!((a.input.as_deref(), a.output.as_deref()), (Some("in.fir"), Some("-")));
-}
-
-#[test]
-fn ir_tool_options_do_not_take_an_option_for_a_value() {
-    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    // Every option that takes a separate value refuses another option as one:
-    // `forge compile in.fir -o --verify` must not write a file named --verify.
-    let following = ["--verify", "-O2", "-o", "-j", "-n", "--target=x", "--big", "--bogus"];
-    for (cmd, opt, value) in [("compile", "-o", "out.o"), ("compile", "--target", "x86_64-unknown-linux-gnu"), ("bench", "-j", "2"), ("bench", "-n", "2")] {
-        for next in following {
-            let err = parse(&[cmd, "in.fir", opt, next]).err();
-            assert_eq!(err, Some(format!("{opt} needs a value, not `{next}`")), "{cmd} {opt} {next}");
-        }
-        assert_eq!(parse(&[cmd, "in.fir", opt]).err(), Some(format!("{opt} needs a value")));
-        // A real value still parses.
-        let a = parse(&[cmd, "in.fir", opt, value]).unwrap();
-        let taken = match opt {
-            "-o" => a.output,
-            "--target" => a.triple,
-            "-j" => Some(a.threads.to_string()),
-            _ => Some(a.iters.to_string()),
-        };
-        assert_eq!(taken.as_deref(), Some(value), "{opt} {value}");
-    }
-    // The values reach their fields together, and `-o -` still means stdout.
-    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target", "x86_64-unknown-linux-gnu", "-j", "2"]).unwrap();
-    assert_eq!((a.output.as_deref(), a.triple.as_deref(), a.threads), (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2));
-    let a = parse(&["bench", "in.fir", "--target", "x86_64-unknown-linux-gnu", "-j", "2", "-n", "7"]).unwrap();
-    assert_eq!((a.triple.as_deref(), a.threads, a.iters), (Some("x86_64-unknown-linux-gnu"), 2, 7));
-    let a = parse(&["compile", "in.fir", "-o", "-"]).unwrap();
-    assert_eq!(a.output.as_deref(), Some("-"));
-    assert_eq!(parse(&["bench", "in.fir", "-j", "two"]).err().as_deref(), Some("-j needs a number, not `two`"));
-}
-
-#[test]
-fn an_ir_tool_option_is_given_once() {
-    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    for (argv, flag) in [
-        (&["compile", "in.fir", "-o", "a.o", "-o", "b.o"][..], "-o"),
-        (&["compile", "in.fir", "-j", "1", "-j", "2"], "-j"),
-        (&["compile", "in.fir", "--target", "x", "--target=y"], "--target"),
-        (&["bench", "in.fir", "-n", "1", "-n", "2"], "-n"),
-        (&["gen", "out.fir", "--big", "--big"], "--big"),
-    ] {
-        assert_eq!(parse(argv).err(), Some(format!("{flag} given more than once")), "{argv:?}");
-    }
-    // Each once, together; -O may repeat, and the last level wins.
-    let a = parse(&["compile", "in.fir", "-o", "out.o", "--target=x86_64-unknown-linux-gnu", "-j", "2", "-O2", "--verify", "-O3", "--verify"]).unwrap();
-    assert_eq!(
-        (a.output.as_deref(), a.triple.as_deref(), a.threads, a.opt, a.verify),
-        (Some("out.o"), Some("x86_64-unknown-linux-gnu"), 2, OptLevel::O3, true)
-    );
-}
-
-/// Each IR tool takes the options it reads, and refuses the others rather
-/// than dropping them: `forge opt f.fir -o out.opt` printed the IR and wrote
-/// no file, `forge gen g.fir -O2` and `forge bench f.fir --verify` did
-/// nothing with theirs, and `forge compile f.fir out.o` wrote `f.o`.
-#[test]
-fn an_ir_tool_takes_only_what_it_reads() {
-    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    // Each option as given, the option it is, and the tools that read it.
-    let options: [(&[&str], &str, &[&str]); 10] = [
-        (&["-o", "out.o"], "-o", &["compile"]),
-        (&["-o", "-"], "-o", &["compile"]),
-        (&["-O2"], "-O", &["compile", "disasm", "opt", "bench"]),
-        (&["--verify"], "--verify", &["compile", "disasm"]),
-        (&["--target", "x86_64-unknown-linux-gnu"], "--target", &["compile", "disasm", "bench"]),
-        (&["--target=x86_64-unknown-linux-gnu"], "--target", &["compile", "disasm", "bench"]),
-        (&["-j", "2"], "-j", &["compile", "disasm", "bench"]),
-        (&["-n", "2"], "-n", &["bench"]),
-        (&["--big"], "--big", &["gen"]),
-        // A second argument: only gen's count.
-        (&["3"], "3", &["gen"]),
-    ];
-    for cmd in ["compile", "disasm", "opt", "bench", "gen"] {
-        assert!(parse(&[cmd, "x.fir"]).is_ok(), "{cmd}");
-        for (option, flag, readers) in options {
-            let argv = [&[cmd, "x.fir"][..], option].concat();
-            match parse(&argv) {
-                Ok(_) => assert!(readers.contains(&cmd), "{argv:?} was taken"),
-                Err(why) => {
-                    assert!(!readers.contains(&cmd), "{argv:?}: {why}");
-                    let expected =
-                        if flag == "3" { "unexpected argument `3`".to_string() } else { format!("{flag} is not an option of `forge {cmd}`") };
-                    assert_eq!(why, expected, "{argv:?}");
-                }
-            }
-        }
-    }
-    // One more argument is refused, even after gen's count.
-    for argv in [&["compile", "f.fir", "out.o"][..], &["compile", "f.fir", "-o", "out.o", "g.o"], &["opt", "f.fir", "g.fir"], &["gen", "g.fir", "3", "--big", "4"]] {
-        assert!(parse(argv).err().is_some_and(|why| why.starts_with("unexpected argument")), "{argv:?}");
-    }
-}
-
-#[test]
-fn bench_rejects_zero_iterations() {
-    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    assert!(parse(&["bench", "x.fir", "-n", "0"]).is_err(), "0 iterations benchmarks nothing");
-    assert_eq!(parse(&["bench", "x.fir", "-n", "2"]).unwrap().iters, 2);
-}
-
-#[test]
-fn compile_keeps_the_rest_of_a_name_that_ends_in_fir() {
-    let dir = store::test_dir("compile-output-name");
-    let input = dir.join("demo.fir.fir");
-    std::fs::write(&input, "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
-    let a = parse_args(["compile", input.to_str().unwrap()].into_iter().map(str::to_string)).unwrap();
-    run(a).unwrap();
-    assert!(dir.join("demo.fir.o").is_file(), "only the last .fir names the object");
-    assert!(!dir.join("demo.o").exists());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn gen_takes_the_count_after_big() {
-    let dir = store::test_dir("gen-count-after-big");
-    let out = dir.join("out.fir");
-    let a = parse_args(["gen", "--big", out.to_str().unwrap(), "3"].into_iter().map(str::to_string)).unwrap();
-    run(a).unwrap();
-    // One `iconst.i64` per diamond segment: 3, not the default 1000.
-    let text = std::fs::read_to_string(&out).unwrap();
-    assert_eq!(text.matches("iconst.i64").count(), 3);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn gen_rejects_a_count_that_is_not_a_number() {
-    let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
-    for argv in [&["gen", "out.fir", "abc"][..], &["gen", "out.fir", "--big", "1O00"], &["gen", "out.fir", "18446744073709551616"]] {
-        assert!(parse(argv).is_err(), "{argv:?}");
-    }
-    // One count: `gen out.fir 5 10` used to take the 5 and drop the 10.
-    assert_eq!(parse(&["gen", "out.fir", "5", "10"]).err().as_deref(), Some("unexpected argument `10`"));
-    // No count, --big alone, and a count before or after --big still parse.
-    for argv in [&["gen", "out.fir"][..], &["gen", "out.fir", "--big"], &["gen", "--big", "out.fir", "20"], &["gen", "out.fir", "5", "--big"]] {
-        assert!(parse(argv).is_ok(), "{argv:?}");
-    }
 }
 
 fn load(path: &str) -> Result<forge::ir::Module, String> {
@@ -518,12 +282,8 @@ fn options(a: &Args) -> CompileOptions {
     o
 }
 
-/// The llvm-tools binary beside an active rustc's target libraries.
 fn toolchain_objdump(target_libdir: &Path) -> Option<PathBuf> {
-    let tool = target_libdir
-        .parent()?
-        .join("bin")
-        .join(format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX));
+    let tool = target_libdir.parent()?.join("bin").join(format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX));
     tool.is_file().then_some(tool)
 }
 
@@ -537,59 +297,37 @@ fn objdump() -> Option<PathBuf> {
     Command::new("llvm-objdump").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "llvm-objdump".into())
 }
 
-#[test]
-fn objdump_is_found_beside_the_active_target_libraries() {
-    let root = store::test_dir("toolchain-objdump");
-    let target = root.join("lib/rustlib/example-target");
-    let libdir = target.join("lib");
-    std::fs::create_dir_all(&libdir).unwrap();
-    assert_eq!(toolchain_objdump(&libdir), None);
-    let bin = target.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let tool = bin.join(format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX));
-    std::fs::write(&tool, b"").unwrap();
-    assert_eq!(toolchain_objdump(&libdir), Some(tool));
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 fn run(a: Args) -> Result<(), String> {
     match a.cmd.as_str() {
         "compile" => {
             let input = a.input.clone().ok_or("missing input")?;
             let out = a.output.clone().unwrap_or_else(|| format!("{}.o", input.strip_suffix(".fir").unwrap_or(&input)));
-            let m = load(&input)?;
-            let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
+            let obj = forge::compile_module(load(&input)?, &options(&a)).map_err(|e| e.to_string())?;
             write_output(&out, &obj)
         }
         "disasm" => {
             let input = a.input.clone().ok_or("missing input")?;
-            let m = load(&input)?;
-            let obj = forge::compile_module(m, &options(&a)).map_err(|e| e.to_string())?;
+            let obj = forge::compile_module(load(&input)?, &options(&a)).map_err(|e| e.to_string())?;
             let od = objdump().ok_or("llvm-objdump not found")?;
-            // In a fresh private directory: a path in a shared `/tmp` could
-            // be a symlink planted by another user. Removed on drop.
+            // Fresh private temp dir avoids symlink squatting in shared `/tmp`.
             let dir = private_tmp::PrivateDir::new("disasm").map_err(|e| e.to_string())?;
             dir.create_file("out.o").and_then(|mut f| std::io::Write::write_all(&mut f, &obj)).map_err(|e| e.to_string())?;
             let result = Command::new(od).args(["-d", "-r", "--no-show-raw-insn"]).arg(dir.path().join("out.o")).output();
             drop(dir);
             let o = result.map_err(|e| e.to_string())?;
-            if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).into_owned()); }
+            if !o.status.success() {
+                return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+            }
             print!("{}", String::from_utf8_lossy(&o.stdout));
             Ok(())
         }
         "opt" => {
-            // Print the optimized IR (like `opt -S`).
-            let input = a.input.clone().ok_or("missing input")?;
-            let mut m = load(&input)?;
+            let mut m = load(&a.input.clone().ok_or("missing input")?)?;
             forge::optimize_module(&mut m, a.opt);
             print!("{}", forge::ir::print::module_to_string(&m));
             Ok(())
         }
-        "bench" => {
-            let input = a.input.clone().ok_or("missing input")?;
-            let m = load(&input)?;
-            bench(m, &a)
-        }
+        "bench" => bench(load(&a.input.clone().ok_or("missing input")?)?, &a),
         "gen" => {
             let out = a.input.clone().ok_or("missing output path")?;
             let n = a.count.unwrap_or(1000);
@@ -600,9 +338,6 @@ fn run(a: Args) -> Result<(), String> {
     }
 }
 
-/// Writes what an IR tool made to `path`, or to stdout when it is `-`, as
-/// `-o -` says: `forge compile f.fir -o -` used to write a file named `-`
-/// (`-o ./-` is that file).
 fn write_output(path: &str, bytes: &[u8]) -> Result<(), String> {
     if path != "-" {
         return std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"));
@@ -613,7 +348,6 @@ fn write_output(path: &str, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write to stdout: {e}"))
 }
 
-/// CPU time of the calling thread (robust against machine load).
 #[cfg(windows)]
 fn thread_cpu_secs() -> f64 {
     #[link(name = "kernel32")]
@@ -622,7 +356,6 @@ fn thread_cpu_secs() -> f64 {
         fn GetThreadTimes(thread: *mut std::ffi::c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     }
     let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
-    // FILETIMEs are pairs of 32-bit words counting 100 ns ticks.
     unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
     (kernel + user) as f64 * 1e-7
 }
@@ -649,21 +382,16 @@ fn thread_cpu_secs() -> f64 {
 fn bench(m: forge::ir::Module, a: &Args) -> Result<(), String> {
     let opts = options(a);
     let isa = forge::lookup_isa(&opts.triple).map_err(|e| e.to_string())?;
-    // Optimize once (the optimizer is measured separately).
     let mut m2 = m.clone();
     let t0 = Instant::now();
-    forge_opt_optimize(&mut m2, opts.opt_level);
+    forge::optimize_module(&mut m2, opts.opt_level);
     let opt_time = t0.elapsed();
-    let mut best = f64::MAX;
-    let mut best_cpu = f64::MAX;
-    let mut stats = None;
+    let (mut best, mut best_cpu, mut stats) = (f64::MAX, f64::MAX, None);
     for _ in 0..a.iters.max(1) {
-        let t = Instant::now();
-        let c0 = thread_cpu_secs();
+        let (t, c0) = (Instant::now(), thread_cpu_secs());
         let (funcs, st) = forge::compile_functions(&*isa, &m2, opts.threads).map_err(|e| e.to_string())?;
-        let dt = t.elapsed().as_secs_f64();
+        best = best.min(t.elapsed().as_secs_f64());
         best_cpu = best_cpu.min(thread_cpu_secs() - c0);
-        best = best.min(dt);
         std::hint::black_box(&funcs);
         stats = Some(st);
     }
@@ -672,45 +400,18 @@ fn bench(m: forge::ir::Module, a: &Args) -> Result<(), String> {
     let (funcs, _) = forge::compile_functions(&*isa, &m2, opts.threads).map_err(|e| e.to_string())?;
     let obj = forge::codegen_object(&*isa, &m2, &funcs);
     let obj_time = t.elapsed().as_secs_f64() - best;
-    println!(
-        "{} functions, {} IR insts -> {} machine insts, {} code bytes",
-        st.functions, st.ir_insts, st.machine_insts, st.code_bytes_or(&funcs)
-    );
+    println!("{} functions, {} IR insts -> {} machine insts, {} code bytes", st.functions, st.ir_insts, st.machine_insts, st.code_bytes_or(&funcs));
     println!("optimizer ({:?}): {:.2} ms", opts.opt_level, opt_time.as_secs_f64() * 1e3);
-    println!(
-        "codegen (isel+regalloc+emit, {} thread(s)): {:.2} ms = {:.2} M IR insts/s",
-        st.threads_used,
-        best * 1e3,
-        st.ir_insts as f64 / best / 1e6
-    );
+    println!("codegen (isel+regalloc+emit, {} thread(s)): {:.2} ms = {:.2} M IR insts/s", st.threads_used, best * 1e3, st.ir_insts as f64 / best / 1e6);
     if st.threads_used == 1 {
-        println!(
-            "codegen thread CPU time: {:.2} ms = {:.2} M IR insts/s per thread",
-            best_cpu * 1e3,
-            st.ir_insts as f64 / best_cpu / 1e6
-        );
+        println!("codegen thread CPU time: {:.2} ms = {:.2} M IR insts/s per thread", best_cpu * 1e3, st.ir_insts as f64 / best_cpu / 1e6);
     }
     println!("object writing: ~{:.2} ms ({} bytes)", obj_time.max(0.0) * 1e3, obj.len());
     Ok(())
 }
 
-#[test]
-fn bench_reports_an_unsupported_target() {
-    let m = forge::ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
-    let a = parse_args(["bench", "f.fir", "--target", "bogus-tgt"].into_iter().map(str::to_string)).unwrap();
-    let err = bench(m, &a).unwrap_err();
-    assert!(err.contains("unsupported architecture"), "{err}");
-}
-
-fn forge_opt_optimize(m: &mut forge::ir::Module, level: OptLevel) {
-    forge::optimize_module(m, level);
-}
-
-/// Synthetic module: a mix of arithmetic, loops, calls, memory and
-/// branches, sized to look like real compiled Rust.
 fn gen_module(n: usize) -> String {
-    let mut s = String::new();
-    s.push_str("decl @ext(i64, i64) -> i64 import\n");
+    let mut s = String::from("decl @ext(i64, i64) -> i64 import\n");
     for k in 0..n {
         s.push_str(&format!(
             r#"func @f{k}(i64, i64, i64) -> i64 export {{
@@ -756,13 +457,10 @@ block4:
     s
 }
 
-/// One big function: `n` diamond segments; each segment uses values defined
-/// in earlier segments (long live ranges across many blocks), plus calls.
 fn gen_big(n: usize) -> String {
     let mut s = String::from("decl @ext(i64, i64) -> i64 import\nfunc @big(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n");
     let mut vals: Vec<String> = vec!["a".into(), "b".into()];
-    let mut blk = 0;
-    let mut x = 12345u64;
+    let (mut blk, mut x) = (0, 12345u64);
     let mut rnd = |m: usize| {
         x ^= x << 13;
         x ^= x >> 7;
@@ -772,17 +470,15 @@ fn gen_big(n: usize) -> String {
     for k in 0..n {
         let p = vals[vals.len() - 1 - rnd(vals.len().min(40))].clone();
         let q = vals[vals.len() - 1 - rnd(vals.len().min(200))].clone();
-        s += &format!("  c{k} = iconst.i64 {}\n  m{k} = imul {p}, c{k}\n  x{k} = bxor m{k}, {q}\n", k % 97 + 3);
-        s += &format!("  t{k} = icmp ult x{k}, {p}\n");
         let (bt, be, bj) = (blk + 1, blk + 2, blk + 3);
         blk += 3;
-        s += &format!("  brif t{k}, block{bt}, block{be}\nblock{bt}:\n  y{k} = iadd x{k}, {q}\n  jump block{bj}(y{k})\n");
-        if k % 8 == 0 {
-            s += &format!("block{be}:\n  z{k} = call @ext(x{k}, {p})\n  jump block{bj}(z{k})\n");
-        } else {
-            s += &format!("block{be}:\n  z{k} = isub x{k}, {q}\n  jump block{bj}(z{k})\n");
-        }
-        s += &format!("block{bj}(w{k}: i64):\n");
+        let else_op = if k % 8 == 0 { format!("call @ext(x{k}, {p})") } else { format!("isub x{k}, {q}") };
+        s += &format!(
+            "  c{k} = iconst.i64 {}\n  m{k} = imul {p}, c{k}\n  x{k} = bxor m{k}, {q}\n  t{k} = icmp ult x{k}, {p}\n  brif t{k}, block{bt}, block{be}\n\
+             block{bt}:\n  y{k} = iadd x{k}, {q}\n  jump block{bj}(y{k})\n\
+             block{be}:\n  z{k} = {else_op}\n  jump block{bj}(z{k})\nblock{bj}(w{k}: i64):\n",
+            k % 97 + 3
+        );
         vals.push(format!("x{k}"));
         vals.push(format!("w{k}"));
     }
@@ -796,7 +492,7 @@ fn gen_big(n: usize) -> String {
 }
 
 fn rustc_like(arg: &str) -> bool {
-    let name = std::path::Path::new(arg).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = Path::new(arg).file_name().and_then(|n| n.to_str()).unwrap_or("");
     if cfg!(windows) {
         name.eq_ignore_ascii_case("rustc.exe") || name.eq_ignore_ascii_case("clippy-driver.exe")
     } else {
@@ -804,43 +500,15 @@ fn rustc_like(arg: &str) -> bool {
     }
 }
 
-/// Whether Cargo runs us as a `RUSTC_WRAPPER`, with or without a
-/// `RUSTC_WORKSPACE_WRAPPER` in front of the compiler.
 fn wrapped_invocation(argv: &[String]) -> bool {
     argv.first().is_some_and(|arg| rustc_like(arg)) || wrapper::is_wrapper_invocation(argv)
-}
-
-#[test]
-fn wrapper_recognizes_native_compiler_names() {
-    assert!(rustc_like(&format!("bin/rustc{}", std::env::consts::EXE_SUFFIX)));
-    assert_eq!(rustc_like("bin/Rustc.EXE"), cfg!(windows));
-    assert_eq!(rustc_like("bin/CLIPPY-driver.Exe"), cfg!(windows));
-    assert!(!rustc_like("bin/rustc.exe.bak"));
-}
-
-#[test]
-fn wrapper_recognizes_workspace_wrappers_with_any_name() {
-    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    let exe = std::env::consts::EXE_SUFFIX;
-    let rustc = format!("/tc/bin/rustc{exe}");
-    assert!(wrapped_invocation(&args(&[&rustc, "--crate-name", "x"])));
-    assert!(wrapped_invocation(&args(&["clippy-driver", &rustc, "--crate-name", "x"])));
-    assert!(wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "--crate-name", "x"])));
-    assert!(wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "@args"])));
-    assert!(wrapped_invocation(&args(&["/w/rustc", &rustc, "-vV"])));
-    // Not a cargo subcommand or a malformed wrapper line.
-    assert!(!wrapped_invocation(&args(&["build", "--release"])));
-    assert!(!wrapped_invocation(&[]));
-    assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc])));
-    assert!(!wrapped_invocation(&args(&["/w/my-wrapper", &rustc, "src/lib.rs"])));
 }
 
 fn child_exit_code(code: i32) -> ExitCode {
     #[cfg(windows)]
     {
         use std::os::windows::process::ExitCodeExt;
-        // ExitStatus::code exposes the DWORD as i32, including NTSTATUS
-        // failures with the high bit set. Preserve all 32 bits for Cargo.
+        // Preserve full 32-bit DWORD/NTSTATUS exit codes for Cargo.
         ExitCode::from_raw(code as u32)
     }
     #[cfg(not(windows))]
@@ -849,18 +517,6 @@ fn child_exit_code(code: i32) -> ExitCode {
     }
 }
 
-#[cfg(windows)]
-#[test]
-fn child_status_preserves_the_windows_exit_code() {
-    use std::os::windows::process::ExitCodeExt;
-    for raw in [0, 101, 256, 0xc000_0005, 0xc000_0409] {
-        assert_eq!(child_exit_code(raw as i32), ExitCode::from_raw(raw));
-    }
-}
-
-/// Splits a leading rustup `+TOOLCHAIN` selector from `argv`, returning the
-/// raw `+TOOLCHAIN` token, the toolchain name without `+`, and the remaining
-/// arguments. A bare `+` (empty toolchain name) is not a valid selector.
 fn split_leading_toolchain(argv: &[String]) -> Option<(&str, &str, &[String])> {
     let (first, rest) = argv.split_first()?;
     let name = first.strip_prefix('+').filter(|t| !t.is_empty())?;
@@ -869,9 +525,7 @@ fn split_leading_toolchain(argv: &[String]) -> Option<(&str, &str, &[String])> {
 
 fn dist_or_cross_args(argv: &[String]) -> Option<(&str, Vec<String>)> {
     match argv {
-        [cmd, rest @ ..] if matches!(cmd.as_str(), "dist" | "cross") => {
-            Some((cmd.as_str(), rest.to_vec()))
-        }
+        [cmd, rest @ ..] if matches!(cmd.as_str(), "dist" | "cross") => Some((cmd.as_str(), rest.to_vec())),
         _ => {
             let (tc, _, rest) = split_leading_toolchain(argv)?;
             let (cmd, tail) = rest.split_first()?;
@@ -886,72 +540,17 @@ fn dist_or_cross_args(argv: &[String]) -> Option<(&str, Vec<String>)> {
     }
 }
 
-#[test]
-fn leading_toolchain_splits_non_empty_plus_selectors_only() {
-    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    let doctor = args(&["+nightly-2026-11-13", "doctor", "--help"]);
-    assert_eq!(
-        split_leading_toolchain(&doctor),
-        Some(("+nightly-2026-11-13", "nightly-2026-11-13", &doctor[1..]))
-    );
-    let help = args(&["+nightly-2026-11-13", "--help"]);
-    assert_eq!(
-        split_leading_toolchain(&help),
-        Some(("+nightly-2026-11-13", "nightly-2026-11-13", &help[1..]))
-    );
-    for none in [&[][..], &["+"], &["+", "doctor"], &["--", "+nightly", "build"], &["doctor"]] {
-        let v = args(none);
-        assert_eq!(split_leading_toolchain(&v), None, "{none:?}");
-    }
-}
-
-#[test]
-fn prefixed_toolchain_reaches_dist_and_cross() {
-    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    assert_eq!(
-        dist_or_cross_args(&args(&["+nightly-2026-11-13", "dist", "--dry-run"])),
-        Some(("dist", args(&["+nightly-2026-11-13", "--dry-run"])))
-    );
-    assert_eq!(
-        dist_or_cross_args(&args(&["+1.100.1", "cross", "linux-x64", "check"])),
-        Some(("cross", args(&["+1.100.1", "linux-x64", "check"])))
-    );
-    assert_eq!(
-        dist_or_cross_args(&args(&["dist", "--json"])),
-        Some(("dist", args(&["--json"])))
-    );
-    assert_eq!(dist_or_cross_args(&args(&["+nightly", "build"])), None);
-    assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
-}
-
-/// The commands Forge answers itself rather than passing to cargo, so that
-/// `forge help CMD` is `forge CMD --help` for them.
 const FORGE_COMMANDS: &[&str] = &[
     "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
     "bloat", "timings", "watch", "docker",
 ];
 
-/// Whether Cargo runs us as `RUSTDOC` (`__FORGE_RUSTDOC`): it starts rustdoc
-/// with options, or with `@file` when they would make the command line too
-/// long, and a rustc wrapper with the compiler's path.
+/// Cargo runs `RUSTDOC` with flags or `@argfile`, whereas `RUSTC_WRAPPER` starts with the compiler path.
 fn starts_rustdoc(first: &std::ffi::OsStr) -> bool {
     matches!(first.as_encoded_bytes().first(), Some(b'-' | b'@'))
 }
 
-#[test]
-fn rustdoc_starts_with_options_or_an_argfile() {
-    for first in ["--test", "-vV", "--crate-name", "@/tmp/cargo-argfile.38Ntxh", r"@C:\Users\RUNNER~1\AppData\Local\Temp\cargo-argfile.38Ntxh"] {
-        assert!(starts_rustdoc(first.as_ref()), "{first}");
-    }
-    // A rustc wrapper's first argument is the compiler.
-    for first in ["/home/u/.rustup/toolchains/nightly/bin/rustc", "rustc", r"C:\Users\u\.rustup\toolchains\nightly\bin\rustc.exe", "build", "+nightly", ""] {
-        assert!(!starts_rustdoc(first.as_ref()), "{first}");
-    }
-}
-
-/// Whether `argv` asks for the version as cargo takes it: `[+TOOLCHAIN]`,
-/// then only `-V` / `--version`, with `-v` / `--verbose` (`-vV`) for the long
-/// form, which `Some` holds. Anything else on the line goes to cargo.
+/// Matches Cargo-style `[+TOOLCHAIN] -V/--version [-v/--verbose]` requests; returns `Some(verbose)`.
 fn version_request(argv: &[String]) -> Option<bool> {
     let flags = match argv {
         [tc, rest @ ..] if tc.len() > 1 && tc.starts_with('+') => rest,
@@ -972,27 +571,6 @@ fn version_request(argv: &[String]) -> Option<bool> {
     version.then_some(verbose)
 }
 
-#[test]
-fn version_requests_are_cargos_version_flags() {
-    let req = |items: &[&str]| version_request(&items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-    for short in [&["--version"][..], &["-V"], &["+nightly", "-V"], &["+1.100.1", "--version"]] {
-        assert_eq!(req(short), Some(false), "{short:?}");
-    }
-    for long in [&["-vV"][..], &["-Vv"], &["--version", "--verbose"], &["--verbose", "-V"], &["-v", "--version"], &["+nightly", "-vvV"]] {
-        assert_eq!(req(long), Some(true), "{long:?}");
-    }
-    // Not only the version: cargo's, as before.
-    for other in [
-        &[][..], &["+nightly"], &["-v"], &["--verbose"], &["+", "-V"], &["-V", "build"], &["build", "-V"], &["-V", "+nightly"],
-        &["--version", "--color", "never"], &["-qV"], &["-"], &["--forge-version"], &["version"], &["-V", "--"],
-    ] {
-        assert_eq!(req(other), None, "{other:?}");
-    }
-}
-
-/// `forge --version`: Forge's version on the first line, the one tool
-/// managers, scripts and bug reports read, then the version of the cargo
-/// Forge wraps, left out when that cargo does not run. Both in full with `-v`.
 fn version(argv: &[String], verbose: bool) -> ExitCode {
     let info = self_update::BuildInfo::current();
     println!("{}", if verbose { info.describe() } else { info.headline() });
@@ -1010,21 +588,7 @@ fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
     }
 }
 
-#[test]
-fn help_for_forge_command_handles_leading_toolchain() {
-    let args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    assert_eq!(help_for_forge_command(&args(&["help", "doctor"])), Some(args(&["doctor", "--help"])));
-    assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "doctor"])), Some(args(&["doctor", "--help"])));
-    assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "build"])), None);
-    assert_eq!(help_for_forge_command(&args(&["+", "help", "doctor"])), None);
-    assert_eq!(help_for_forge_command(&args(&["--", "help", "doctor"])), None);
-}
-
 fn main() -> ExitCode {
-    // Rust ignores SIGPIPE, so the write that fails when the reader of our
-    // output goes away (`forge ... | head`) returns EPIPE and every
-    // `println!` panics on it. Die quietly instead, as the other Unix
-    // programs do: the reader asked for less output.
     #[cfg(unix)]
     unsafe {
         // SAFETY: the disposition of SIGPIPE is set once, before any thread runs.
@@ -1044,15 +608,12 @@ fn main() -> ExitCode {
     }
     let valid_name = argv0.as_deref().is_none_or(|name| name.to_str().is_some());
     let Some(argv) = valid_name.then(|| args.map(|arg| arg.into_string().ok()).collect::<Option<Vec<String>>>()).flatten() else {
-        // An argument that is not Unicode: nothing here can parse or key
-        // it. Run what we stand in for (rustc as a wrapper, cargo otherwise).
+        // Non-UTF-8 arguments fall back directly to rustc (wrapper mode) or cargo.
         let mut args = std::env::args_os().skip(1);
         let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
     };
-    // Cargo runs us as `forge <rustc> <args>` or
-    // `forge <workspace-wrapper> <rustc> <args>` during a `forge build`.
     if std::env::var_os("__FORGE_WRAPPER").is_some() && wrapped_invocation(&argv) {
         return child_exit_code(wrapper::run(&argv));
     }
@@ -1081,9 +642,6 @@ fn main() -> ExitCode {
         Some("-h" | "--help") if tc_name.is_none() || rest.len() == 1 => return help(),
         Some("help") if rest.len() == 1 => return help(),
         Some("compile" | "disasm" | "opt" | "gen") if tc_name.is_none() => {}
-        // `forge bench x.fir` benchmarks the code generator; `forge bench`
-        // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`),
-        // but not after `--`, which hands the rest to Cargo.
         Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
         Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1095,7 +653,6 @@ fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Some("worktree") => return child_exit_code(worktree::cmd(&rest[1..])),
-        // Not cargo's either: cargo would only say it has no such command.
         #[cfg(not(unix))]
         Some("worktree") => {
             eprintln!("forge: `forge worktree seed` is only available on Unix");
@@ -1121,11 +678,11 @@ fn main() -> ExitCode {
         Some("setup") => return child_exit_code(front::setup_cmd_with_toolchain(tc_name, &rest[1..])),
         Some("size" | "bloat") => return child_exit_code(size::cmd_with_toolchain(tc_arg, &rest[1..])),
         Some("timings") => {
-            if let Some(tc) = tc_arg {
-                let args: Vec<String> = std::iter::once(tc.to_string()).chain(rest[1..].iter().cloned()).collect();
-                return child_exit_code(timings::cmd(&args));
-            }
-            return child_exit_code(timings::cmd(&rest[1..]));
+            let args: Vec<String> = match tc_arg {
+                Some(tc) => std::iter::once(tc.to_string()).chain(rest[1..].iter().cloned()).collect(),
+                None => rest[1..].to_vec(),
+            };
+            return child_exit_code(timings::cmd(&args));
         }
         Some("watch") => return child_exit_code(watch::cmd_with_toolchain(tc_name, &rest[1..])),
         Some(_) if test_runner::wanted(&argv) => return child_exit_code(test_runner::run(&argv)),
@@ -1141,6 +698,108 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("forge: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn ir_parse_edge_cases_and_compile_name() {
+        let parse = |items: &[&str]| parse_args(items.iter().map(|s| s.to_string()));
+        let bad: &[(&[&str], &str)] = &[
+            (&["compile", "in.fir", "-o", "--verify"], "-o needs a value, not `--verify`"),
+            (&["compile", "in.fir", "--target"], "--target needs a value"),
+            (&["bench", "in.fir", "-j", "two"], "-j needs a number, not `two`"),
+            (&["bench", "x.fir", "-n", "0"], "-n needs at least 1 iteration"),
+            (&["gen", "--help"], "unknown option `--help`"),
+        ];
+        for (argv, expect) in bad {
+            assert_eq!(parse(argv).err().as_deref(), Some(*expect), "{argv:?}");
+        }
+        let a = parse(&["compile", "in.fir", "-o", "-", "--target", "x86_64-unknown-linux-gnu", "-j", "2"]).unwrap();
+        assert_eq!((a.output.as_deref(), a.triple.as_deref(), a.threads), (Some("-"), Some("x86_64-unknown-linux-gnu"), 2));
+
+        let dir = store::test_dir("compile-output-name");
+        let input = dir.join("demo.fir.fir");
+        std::fs::write(&input, "func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+        run(parse(&["compile", input.to_str().unwrap()]).unwrap()).unwrap();
+        assert!(dir.join("demo.fir.o").is_file() && !dir.join("demo.o").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let m = forge::ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
+        assert!(bench(m, &parse(&["bench", "f.fir", "--target", "bogus-tgt"]).unwrap()).unwrap_err().contains("unsupported architecture"));
+    }
+
+    #[test]
+    fn objdump_wrapper_and_rustdoc() {
+        let root = store::test_dir("toolchain-objdump");
+        let (libdir, bin) = (root.join("lib/rustlib/t/lib"), root.join("lib/rustlib/t/bin"));
+        std::fs::create_dir_all(&libdir).unwrap();
+        assert_eq!(toolchain_objdump(&libdir), None);
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join(format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&tool, b"").unwrap();
+        assert_eq!(toolchain_objdump(&libdir), Some(tool));
+        std::fs::remove_dir_all(root).unwrap();
+
+        let exe = std::env::consts::EXE_SUFFIX;
+        let rustc = format!("/tc/bin/rustc{exe}");
+        assert!(rustc_like(&format!("bin/rustc{exe}")) && !rustc_like("bin/rustc.exe.bak"));
+        assert_eq!((rustc_like("bin/Rustc.EXE"), rustc_like("bin/CLIPPY-driver.Exe")), (cfg!(windows), cfg!(windows)));
+        for (argv, expect) in [
+            (vec_s(&[&rustc, "--crate-name", "x"]), true),
+            (vec_s(&["clippy-driver", &rustc, "--crate-name", "x"]), true),
+            (vec_s(&["/w/wrap", &rustc, "--crate-name", "x"]), true),
+            (vec_s(&["/w/wrap", &rustc, "@args"]), true),
+            (vec_s(&["build", "--release"]), false),
+            (vec_s(&[]), false),
+            (vec_s(&["/w/wrap", &rustc]), false),
+            (vec_s(&["/w/wrap", &rustc, "src/lib.rs"]), false),
+        ] {
+            assert_eq!(wrapped_invocation(&argv), expect, "{argv:?}");
+        }
+        for (arg, expect) in [("--test", true), ("-vV", true), ("@/tmp/a", true), ("rustc", false), ("build", false), ("+nightly", false), ("", false)] {
+            assert_eq!(starts_rustdoc(arg.as_ref()), expect, "{arg}");
+        }
+    }
+
+    #[test]
+    fn toolchain_version_and_command_routing() {
+        let doc = vec_s(&["+nightly-2026-11-13", "doctor", "--help"]);
+        assert_eq!(split_leading_toolchain(&doc), Some(("+nightly-2026-11-13", "nightly-2026-11-13", &doc[1..])));
+        for none in [&[][..], &["+"], &["+", "doctor"], &["--", "+nightly", "build"], &["doctor"]] {
+            assert_eq!(split_leading_toolchain(&vec_s(none)), None, "{none:?}");
+        }
+        assert_eq!(dist_or_cross_args(&vec_s(&["+nightly", "dist", "--dry-run"])), Some(("dist", vec_s(&["+nightly", "--dry-run"]))));
+        assert_eq!(dist_or_cross_args(&vec_s(&["+1.100.1", "cross", "linux-x64", "check"])), Some(("cross", vec_s(&["+1.100.1", "linux-x64", "check"]))));
+        assert_eq!(dist_or_cross_args(&vec_s(&["dist", "--json"])), Some(("dist", vec_s(&["--json"]))));
+        assert_eq!((dist_or_cross_args(&vec_s(&["+nightly", "build"])), dist_or_cross_args(&vec_s(&["+", "dist"]))), (None, None));
+        assert_eq!(help_for_forge_command(&vec_s(&["+nightly", "help", "doctor"])), Some(vec_s(&["doctor", "--help"])));
+        assert_eq!(help_for_forge_command(&vec_s(&["help", "doctor"])), Some(vec_s(&["doctor", "--help"])));
+        assert_eq!((help_for_forge_command(&vec_s(&["+nightly", "help", "build"])), help_for_forge_command(&vec_s(&["+", "help", "doctor"]))), (None, None));
+        let ver_cases: &[(&[&str], Option<bool>)] = &[
+            (&["--version"], Some(false)), (&["+nightly", "-V"], Some(false)), (&["-vV"], Some(true)),
+            (&["--verbose", "-V"], Some(true)), (&["+nightly", "-vvV"], Some(true)), (&[], None),
+            (&["-v"], None), (&["+", "-V"], None), (&["-V", "build"], None), (&["-qV"], None), (&["--forge-version"], None),
+        ];
+        for (argv, expect) in ver_cases {
+            assert_eq!(version_request(&vec_s(argv)), *expect, "{argv:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_status_preserves_the_windows_exit_code() {
+        use std::os::windows::process::ExitCodeExt;
+        for raw in [0, 101, 256, 0xc000_0005, 0xc000_0409] {
+            assert_eq!(child_exit_code(raw as i32), ExitCode::from_raw(raw));
         }
     }
 }

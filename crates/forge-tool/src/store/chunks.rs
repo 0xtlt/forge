@@ -1,6 +1,5 @@
-//! V3 stores the same canonical stream as a solid pack. Only its physical
-//! representation changes. The ordered block list lives in the atomic record.
-//! GC uses filenames (including suffix) to distinguish blocks from solid packs.
+//! V3 chunked incremental packs: stores the canonical FINCR002 stream as
+//! independently compressed 1 MiB `.chunk` objects referenced by an atomic record.
 use super::*;
 
 pub(super) const MAX_COMPRESSED: u64 = 128 << 20;
@@ -8,7 +7,6 @@ pub(super) const RAW_LIMIT: u64 = 1 << 30;
 pub(super) const SUFFIX: &str = ".chunk";
 const BLOCK: usize = 1 << 20;
 const MAX_ENCODED: u64 = 2 * BLOCK as u64;
-// One partial block before each large file, plus the final tail.
 pub(super) const MAX_BLOCKS: usize =
     ((RAW_LIMIT + MAX_INCR_FRAMING) as usize / BLOCK) + RAW_LIMIT as usize / BLOCK + 1;
 
@@ -20,10 +18,7 @@ fn path(store: &Store, id: &str) -> PathBuf {
     store.incr_pack_path(id).with_extension("chunk")
 }
 
-// A hit only predicts savings. It can disappear or be damaged, even empty:
-// the encoder stages its own bytes and publish verifies or repairs any
-// existing object. Do not judge content here, or damage would steer every
-// later session to a solid pack and never be repaired.
+// Predicts reuse only; never inspects block content so damaged blocks can still be repaired on publish.
 pub(super) fn select(store: &Store, k1: &str, raw: u64, files: &[(&str, &Path, u64)]) -> bool {
     if raw < 4 * BLOCK as u64 || !valid_blob_id(k1) {
         return false;
@@ -37,34 +32,25 @@ pub(super) fn select(store: &Store, k1: &str, raw: u64, files: &[(&str, &Path, u
     links_available(store).is_ok()
 }
 
-// Look at a bounded number of headers, never the entire store. Re-seed
-// after eviction or a run of solid packs so future edits can share again.
 fn has_seed(store: &Store, k1: &str) -> bool {
     let dir = store.incr_dir(k1);
     if store.check_dirs(&dir).is_err() {
         return false;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
+    let Ok(entries) = fs::read_dir(dir) else { return false };
     entries.take(8).flatten().any(|entry| {
         let mut header = [0; INCR_RECORD_HEADER_V3.len()];
         entry.file_name().to_str().is_some_and(valid_blob_id)
-            && open_regular(&entry.path())
-                .and_then(|mut file| file.read_exact(&mut header))
-                .is_ok()
+            && open_regular(&entry.path()).and_then(|mut f| f.read_exact(&mut header)).is_ok()
             && header == INCR_RECORD_HEADER_V3.as_bytes()
     })
 }
 
-// Only full blocks in independently aligned payloads have known offsets.
-// Sample evenly spaced midpoints, reading at most 4 MiB or 1/4 of the input.
 fn sample_hits(store: &Store, files: &[(&str, &Path, u64)], blocks: u64, raw: u64) -> bool {
     let count = blocks.min(4).min(raw / (4 * BLOCK as u64));
     let mut buf = vec![0; BLOCK];
     let mut seen = std::collections::HashSet::new();
-    let mut start = 0;
-    let mut i = 0;
+    let (mut start, mut i) = (0, 0);
     for &(_, file, len) in files {
         let end = start + len / BLOCK as u64;
         while i < count {
@@ -85,8 +71,7 @@ fn sample_hits(store: &Store, files: &[(&str, &Path, u64)], blocks: u64, raw: u6
             }
             let id = hash::hex_of(&buf);
             let dest = path(store, &id);
-            if !seen.insert(id) || (store.check_parent(&dest).is_ok() && open_block(&dest).is_ok())
-            {
+            if !seen.insert(id) || (store.check_parent(&dest).is_ok() && open_block(&dest).is_ok()) {
                 return true;
             }
         }
@@ -97,53 +82,32 @@ fn sample_hits(store: &Store, files: &[(&str, &Path, u64)], blocks: u64, raw: u6
 
 const PROBES: u64 = 128;
 const PROBE: usize = 64 << 10;
-// Refuse above limit + limit / MARGIN. In 3500 random file orders of seven
-// real sessions the projection was from 4% below to 15% above the final size.
-// A wrong refusal costs a cold build in another checkout. Encoding for nothing
-// costs far less. With 1/8, up to 0.5% of the sessions that exactly fill the
-// limit were refused, none at 97% of it, and all of those 20% over it.
-const MARGIN: u64 = 8;
+const MARGIN: u64 = 8; // Refuse only above limit + limit/8 so marginal sessions reach the exact encoder.
 
-/// Is this session so far over `limit` that encoding it would be wasted?
-/// Compress 8 MiB spread over the input, at most a quarter of it, and
-/// project the total. This only ever skips an optional write. Sessions close
-/// to the limit, those that share blocks with themselves and those that
-/// cannot be read go to the encoder, which enforces the exact limit.
+/// Probes 8 MiB (<= 1/4 of input) to skip encoding sessions projected far over `limit`.
 pub(super) fn far_over_budget(files: &[(&str, &Path, u64)], raw: u64, limit: u64) -> bool {
-    // Rust sessions compress about 3:1. Do not probe those likely to fit.
     if raw <= limit.saturating_mul(2) || raw < 4 * PROBES * PROBE as u64 {
         return false;
     }
-    let Ok(projected) = project(files, raw) else {
-        return false;
-    };
-    projected.is_some_and(|bytes| bytes > limit + limit / MARGIN)
+    project(files, raw).ok().flatten().is_some_and(|bytes| bytes > limit + limit / MARGIN)
 }
 
-// None if probes repeat. V3 stores equal blocks once, so the total could be
-// much smaller than any projection.
+// Returns None on repeated non-zero probes (V3 deduplicates equal blocks).
 fn project(files: &[(&str, &Path, u64)], raw: u64) -> io::Result<Option<u64>> {
     let mut encoder = zstd::bulk::Compressor::new(INCR_ZSTD_LEVEL)?;
     let mut seen = std::collections::HashSet::new();
     let mut buf = Vec::with_capacity(PROBE);
-    let (mut read, mut encoded) = (0, 0);
+    let (mut read, mut encoded, mut start) = (0, 0, 0);
     let mut rest = files;
-    let mut start = 0;
     let stride = raw / PROBES;
     for i in 0..PROBES {
-        // One probe per stride, at a varying place so that no periodic
-        // layout can hide between them, and never the same bytes twice.
         let jitter = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
         let at = i * stride + (((stride - PROBE as u64) * jitter) >> 32);
-        while let Some((&(_, _, len), next)) = rest.split_first()
-            && at >= start + len
-        {
+        while let Some((&(_, _, len), next)) = rest.split_first() && at >= start + len {
             start += len;
             rest = next;
         }
         let mut offset = at - start;
-        // Blocks start at multiples of BLOCK in a large file. Use the same
-        // few places in each so that probes of equal blocks can be equal.
         if rest.first().is_some_and(|f| f.2 >= BLOCK as u64) {
             offset -= offset % PROBE as u64;
         }
@@ -163,16 +127,13 @@ fn project(files: &[(&str, &Path, u64)], raw: u64) -> io::Result<Option<u64>> {
             }
         }
         let len = encoder.compress(&buf)?.len();
-        // Repeated runs of zeros cost nothing and say nothing.
         if len > PROBE / 16 && !seen.insert(blake3::hash(&buf)) {
             return Ok(None);
         }
         read += buf.len() as u64;
         encoded += len as u64;
     }
-    Ok(Some(
-        (encoded as u128 * raw as u128 / read.max(1) as u128) as u64,
-    ))
+    Ok(Some((encoded as u128 * raw as u128 / read.max(1) as u128) as u64))
 }
 
 fn links_available(store: &Store) -> io::Result<()> {
@@ -185,8 +146,7 @@ fn links_available(store: &Store) -> io::Result<()> {
     Ok(())
 }
 
-/// Stage each distinct block once. No object is visible before the entire
-/// session has passed leak scanning and admission.
+/// Distinct blocks staged in `v2/tmp/` before publication.
 pub(super) struct Staged {
     limit: u64,
     stream_bytes: u64,
@@ -229,7 +189,7 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    // Align large payloads independently of changes in preceding files.
+    // Align >= 1 MiB payloads on block boundaries so earlier file edits do not shift them.
     pub(super) fn start_payload(&mut self, len: u64) -> io::Result<()> {
         if len >= BLOCK as u64 {
             self.flush_block()?;
@@ -249,9 +209,7 @@ impl<'a> Encoder<'a> {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
             let tmp = self.store.tmp_path();
-            let mut file = self
-                .store
-                .with_store_parent(&tmp, || create_private_file(&tmp))?;
+            let mut file = self.store.with_store_parent(&tmp, || create_private_file(&tmp))?;
             let guard = TempFileGuard::new(tmp);
             file.write_all(&data)?;
             self.staged.files.insert(id.clone(), guard);
@@ -268,20 +226,13 @@ impl<'a> Encoder<'a> {
 }
 
 impl Staged {
-    /// Link complete files without replacement under shared incr.lock. A
-    /// racing publisher may win. Validate its bytes before committing a
-    /// reference. Never overwrite an existing object in place. None asks for
-    /// a solid pack, which needs neither this link nor an unusable block.
-    pub(super) fn publish(
-        &self,
-        store: &Store,
-        pack: &mut IncrementalPack,
-    ) -> io::Result<Option<Vec<String>>> {
+    /// Publishes staged blocks under shared `incr.lock`, validating or atomically repairing
+    /// existing targets; returns `Ok(None)` to trigger a solid-pack fallback on persistent errors.
+    pub(super) fn publish(&self, store: &Store, pack: &mut IncrementalPack) -> io::Result<Option<Vec<String>>> {
         let mut bytes = 0;
         for (id, tmp) in &self.files {
             let dest = path(store, id);
-            let linked = store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest));
-            let stored = match linked {
+            let stored = match store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest)) {
                 Ok(()) => Ok(fs::metadata(&tmp.path)?.len()),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     match reuse_or_repair(store, &dest, id, &tmp.path) {
@@ -304,22 +255,15 @@ impl Staged {
         Ok(Some(self.order.clone()))
     }
 
-    // Only when a block cannot be linked or used. The original source may
-    // have changed since leak scanning. Use the private frames, including
-    // repeated IDs, and enforce the budget again for the single solid stream.
-    pub(super) fn solid(
-        &self,
-        store: &Store,
-        pack: &mut IncrementalPack,
-    ) -> io::Result<TempFileGuard> {
+    // Rebuilds a solid V2 pack from already-scanned staged blocks when chunk linking fails.
+    pub(super) fn solid(&self, store: &Store, pack: &mut IncrementalPack) -> io::Result<TempFileGuard> {
         if pack.raw_bytes > MAX_INCREMENTAL_SESSION_BYTES {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         let tmp = store.tmp_path();
         let file = store.with_store_parent(&tmp, || create_private_file(&tmp))?;
         let guard = TempFileGuard::new(tmp);
-        let mut encoder =
-            zstd::stream::write::Encoder::new(io::BufWriter::new(file), INCR_ZSTD_LEVEL)?;
+        let mut encoder = zstd::stream::write::Encoder::new(io::BufWriter::new(file), INCR_ZSTD_LEVEL)?;
         encoder.set_pledged_src_size(Some(self.stream_bytes))?;
         for id in &self.order {
             let (raw, _) = read_block(&self.files[id].path, id)?;
@@ -338,14 +282,11 @@ impl Staged {
     }
 }
 
-/// Keep the exact frame that was verified. Reopening its path for a repair
-/// could publish different bytes, and moving it would break solid fallback.
 struct VerifiedBlock {
     raw: Vec<u8>,
     encoded: Vec<u8>,
 }
 
-/// Never follows a link, whatever the platform.
 fn open_block(path: &Path) -> io::Result<fs::File> {
     #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
@@ -354,8 +295,7 @@ fn open_block(path: &Path) -> io::Result<fs::File> {
     open_regular(path)
 }
 
-/// None means a regular file was read successfully but its contents were
-/// invalid. An open, metadata or read error never authorizes replacement.
+/// Returns `Ok(None)` only for a readable regular file with invalid zstd/hash content.
 fn inspect(path: &Path, id: &str) -> io::Result<Option<VerifiedBlock>> {
     let file = open_block(path)?;
     let len = file.metadata()?.len();
@@ -372,18 +312,14 @@ fn inspect(path: &Path, id: &str) -> io::Result<Option<VerifiedBlock>> {
     }
     let mut decoder = zstd::bulk::Decompressor::new()?;
     decoder.window_log_max(BLOCK.ilog2())?;
-    let Ok(raw) = decoder.decompress(&encoded, BLOCK) else {
-        return Ok(None);
-    };
+    let Ok(raw) = decoder.decompress(&encoded, BLOCK) else { return Ok(None) };
     if raw.is_empty() || hash::hex_of(&raw) != id {
         return Ok(None);
     }
     Ok(Some(VerifiedBlock { raw, encoded }))
 }
 
-/// The caller holds shared incr.lock, which excludes both collectors.
-/// Serialize only repairs and recheck after waiting for another writer.
-/// Readers may still have the damaged inode open, so replace it atomically.
+/// Caller holds shared `incr.lock`; serializes atomic repair under `incr-repair.lock`.
 fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::Result<u64> {
     if let Some(block) = inspect(dest, id)? {
         return Ok(block.encoded.len() as u64);
@@ -392,10 +328,7 @@ fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::R
     let replacement = inspect(staged, id)?.ok_or_else(invalid)?;
     let lock = store.open_control_file("incr-repair.lock")?;
     let Some(_repair) = try_lock_bounded(lock, Duration::from_secs(2))? else {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "incremental chunk repair is busy",
-        ));
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "incremental chunk repair is busy"));
     };
     store.check_parent(dest)?;
     if let Some(block) = inspect(dest, id)? {
@@ -405,11 +338,7 @@ fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::R
     Ok(replacement.encoded.len() as u64)
 }
 
-/// Would the next build likely meet this error on `dest` again? Then a
-/// solid pack stores the session and the entry stays as it is. Lock
-/// contention, a full disk or a lack of descriptors or memory say nothing
-/// about the entry. Skip those sessions, and a later build tries again.
-/// A device error can be either, and storing a solid pack is safe for both.
+/// Persistent target failures trigger solid-pack fallback; transient resource/lock errors fail the session.
 fn may_persist(dest: &Path, e: &io::Error) -> bool {
     #[cfg(unix)]
     if e.raw_os_error() == Some(libc::EIO) {
@@ -419,8 +348,6 @@ fn may_persist(dest: &Path, e: &io::Error) -> bool {
         || fs::symlink_metadata(dest).is_ok_and(|m| !m.is_file())
 }
 
-// A collector can unlink an object after a read-only audit lists its shard.
-// Only inventory tolerates disappearance. A live record still needs every ID.
 pub(super) fn audit_entry(entry: &fs::DirEntry, id: &str) -> io::Result<()> {
     let checked = entry.file_type().and_then(|kind| {
         if !kind.is_file() {
@@ -439,9 +366,6 @@ fn read_block(path: &Path, id: &str) -> io::Result<(Vec<u8>, u64)> {
     Ok((block.raw, block.encoded.len() as u64))
 }
 
-/// Block and stream digests decide whether the content is right. A repair
-/// can leave a frame of another length (zstd version or level), so the total
-/// in the record is not compared. The bytes read stay under a fixed budget.
 struct Reader<'a> {
     store: &'a Store,
     ids: std::slice::Iter<'a, String>,
@@ -459,9 +383,7 @@ impl Read for Reader<'_> {
         if n != 0 {
             return Ok(n);
         }
-        let Some(id) = self.ids.next() else {
-            return Ok(0);
-        };
+        let Some(id) = self.ids.next() else { return Ok(0) };
         let src = path(self.store, id);
         self.store.check_parent(&src)?;
         let (raw, len) = read_block(&src, id)?;
@@ -473,27 +395,9 @@ impl Read for Reader<'_> {
     }
 }
 
-pub(super) fn decode(
-    store: &Store,
-    pack: &IncrementalPack,
-    ids: &[String],
-    sink: PackSink<'_>,
-) -> io::Result<()> {
-    let reader = Reader {
-        store,
-        ids: ids.iter(),
-        seen: Default::default(),
-        budget: MAX_COMPRESSED,
-        block: io::Cursor::default(),
-    };
-    extract_incremental_stream(
-        reader,
-        &pack.sha,
-        Some(pack.raw_bytes),
-        Some(pack.file_count),
-        RAW_LIMIT,
-        sink,
-    )?;
+pub(super) fn decode(store: &Store, pack: &IncrementalPack, ids: &[String], sink: PackSink<'_>) -> io::Result<()> {
+    let reader = Reader { store, ids: ids.iter(), seen: Default::default(), budget: MAX_COMPRESSED, block: io::Cursor::default() };
+    extract_incremental_stream(reader, &pack.sha, Some(pack.raw_bytes), Some(pack.file_count), RAW_LIMIT, sink)?;
     Ok(())
 }
 

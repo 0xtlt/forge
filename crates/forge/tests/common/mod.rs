@@ -1,22 +1,18 @@
 //! Shared helpers for end-to-end tests: compile Forge IR text to an object
-//! file, link it with a C driver using the system `cc`, run, capture output.
+//! file, link it with a C/C++ driver using `cc`/`c++`, run, capture output.
 //!
-//! Cross targets: `FORGE_TEST_TRIPLE` selects the target, `FORGE_TEST_CC` /
-//! `FORGE_TEST_CXX` the C and C++ compiler commands, `FORGE_TEST_RUNNER` a
-//! command the test program is run under (each split on whitespace). See
-//! `scripts/linux/test-e2e.sh` for aarch64 Linux in a container.
+//! Cross targets: `FORGE_TEST_TRIPLE`, `FORGE_TEST_CC`, `FORGE_TEST_CXX`,
+//! `FORGE_TEST_RUNNER` (see `scripts/linux/test-e2e.sh`).
 
 #![allow(dead_code)]
 
-pub mod reference;
 pub mod win64;
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A command from the whitespace-separated words of the environment
-/// variable `var`, or `default` when it is not set.
 fn env_command(var: &str, default: &str) -> Command {
     let v = std::env::var(var).unwrap_or_default();
     let mut words = v.split_whitespace();
@@ -33,8 +29,6 @@ pub fn have_cc() -> bool {
     env_command("FORGE_TEST_CC", "cc").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
-/// True when the C compiler is GCC rather than Clang: on Win64 the two pass
-/// `_Float16` differently (see `win64`).
 pub fn cc_is_gcc() -> bool {
     static GCC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *GCC.get_or_init(|| {
@@ -53,13 +47,10 @@ pub fn tmpdir() -> PathBuf {
     d
 }
 
-/// `FORGE_TEST_TRIPLE=x86_64-apple-darwin` runs the end-to-end tests for
-/// another target of this machine (x86-64 binaries run under Rosetta 2).
 pub fn test_triple_override() -> Option<String> {
     std::env::var("FORGE_TEST_TRIPLE").ok().filter(|s| !s.is_empty())
 }
 
-/// Compile options for the test target.
 pub fn options() -> forge::CompileOptions {
     let mut o = forge::CompileOptions::default();
     if let Some(t) = test_triple_override() {
@@ -68,8 +59,6 @@ pub fn options() -> forge::CompileOptions {
     o
 }
 
-/// True when the tests run for the host target (codegen-quality tests that
-/// look for AArch64 mnemonics only make sense there).
 pub fn native() -> bool {
     test_triple_override().is_none_or(|t| forge::Triple::parse(&t).is_ok_and(|t| t.arch == forge::Triple::host().arch))
 }
@@ -79,7 +68,6 @@ pub fn aarch64() -> bool {
     t.starts_with("aarch64") || t.starts_with("arm64")
 }
 
-/// Extra C compiler arguments selecting the test target.
 pub fn cc_target_args() -> Vec<String> {
     match test_triple_override() {
         Some(t) if t.starts_with("x86_64") && t.contains("apple") => vec!["-arch".into(), "x86_64".into()],
@@ -87,8 +75,33 @@ pub fn cc_target_args() -> Vec<String> {
     }
 }
 
-/// The NEON subset the C drivers use, on SSE (so the same drivers test the
-/// x86-64 backend).
+/// Test target plus x86-64 under Rosetta 2 on Apple Silicon when native.
+pub fn run_targets() -> Vec<(String, Vec<String>)> {
+    let mut out = vec![(test_triple(), cc_target_args())];
+    let host = forge::Triple::host().text;
+    if test_triple_override().is_none()
+        && host.starts_with("aarch64-apple")
+        && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
+    {
+        out.push(("x86_64-apple-darwin".into(), vec!["-arch".into(), "x86_64".into()]));
+    }
+    out
+}
+
+/// Re-executes `test_name` with `FORGE_EXPERIMENTAL_WINDOWS=1` if not already set.
+pub fn with_experimental_windows(test_name: &str, f: impl FnOnce()) {
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test_name} failed under FORGE_EXPERIMENTAL_WINDOWS=1");
+        return;
+    }
+    f();
+}
+
 const X86_NEON_SHIM: &str = "#include <immintrin.h>
 typedef __m128i uint8x16_t;
 #define vld1q_u8(p) _mm_loadu_si128((const __m128i *)(p))
@@ -99,25 +112,21 @@ typedef __m128i uint8x16_t;
 #define vdupq_n_u8(x) _mm_set1_epi8((char)(x))
 ";
 
-/// Adapts a C driver written for the host (AArch64) to the test target.
-fn port_c(src: &str) -> String {
-    let x86 = test_triple().starts_with("x86_64");
-    if !x86 || !src.contains("#include <arm_neon.h>") {
+fn port_c(src: &str, triple: &str) -> String {
+    if !triple.starts_with("x86_64") || !src.contains("#include <arm_neon.h>") {
         return src.to_string();
     }
     let mut s = src.replace("#include <arm_neon.h>", X86_NEON_SHIM);
-    // The "clobber every vector register" macro.
     if let Some(a) = s.find("#define CLOBBER_ALL_V() asm volatile(")
         && let Some(len) = s[a..].find("\"memory\")")
     {
         let mut m = String::from("#define CLOBBER_ALL_V() asm volatile(");
-        let regs: Vec<String> = (0..16).map(|i| format!("xmm{i}")).collect();
-        for r in &regs {
-            m += &format!("\"pcmpeqd %%{r}, %%{r}\\n\" ");
+        for i in 0..16 {
+            m += &format!("\"pcmpeqd %%xmm{i}, %%xmm{i}\\n\" ");
         }
         m += ":::";
-        for r in &regs {
-            m += &format!(" \"{r}\",");
+        for i in 0..16 {
+            m += &format!(" \"xmm{i}\",");
         }
         m += " \"memory\")";
         s.replace_range(a..a + len + "\"memory\")".len(), &m);
@@ -135,8 +144,6 @@ pub fn compile_ir_with(ir: &str, opts: &forge::CompileOptions) -> Vec<u8> {
     forge::compile_module(m, opts).unwrap_or_else(|e| panic!("compile error: {e}"))
 }
 
-/// Compiles `ir`, links it with the C program `c_src`, runs it and returns
-/// stdout. Panics (with the disassembly) if the program fails.
 pub fn run(name: &str, ir: &str, c_src: &str) -> String {
     run_opt(name, ir, c_src, forge::OptLevel::O0)
 }
@@ -145,7 +152,6 @@ pub fn run_opt(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel) -> Strin
     run_lang(name, ir, c_src, opt, "c")
 }
 
-/// Like [`run`] with a C++ driver (compiled with `c++`).
 pub fn run_cpp(name: &str, ir: &str, src: &str) -> String {
     run_lang(name, ir, src, forge::OptLevel::O0, "cpp")
 }
@@ -154,17 +160,25 @@ pub fn run_lang(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &s
     build_driver(name, ir, c_src, opt, ext).run(&[])
 }
 
-/// A linked driver can run several independent cases without recompiling
-/// the same generated IR for each new process.
+pub fn run_opts(name: &str, ir: &str, c_src: &str, opts: &[forge::OptLevel], want: &str) {
+    run_opts_lang(name, ir, c_src, opts, "c", want);
+}
+
+pub fn run_opts_lang(name: &str, ir: &str, src: &str, opts: &[forge::OptLevel], ext: &str, want: &str) {
+    for &opt in opts {
+        assert_eq!(run_lang(name, ir, src, opt, ext), want, "{name} {opt:?}");
+    }
+}
+
 pub struct Driver {
     exe: PathBuf,
     objs: Vec<PathBuf>,
     csrc: PathBuf,
+    windows: bool,
 }
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        // Keep the executable and inputs available to reproduce a failure.
         if std::thread::panicking() {
             return;
         }
@@ -175,20 +189,24 @@ impl Drop for Driver {
 }
 
 pub fn build_driver(name: &str, ir: &str, c_src: &str, opt: forge::OptLevel, ext: &str) -> Driver {
-    link_driver(name, compile_ir(ir, opt), c_src, ext)
+    link_objects(name, vec![compile_ir(ir, opt)], c_src, ext)
 }
 
-/// Links the object `object` with the C program `c_src`, runs it and returns stdout.
+pub fn build_driver_for(name: &str, ir: &str, c_src: &str, opts: &forge::CompileOptions, cc_extra: &[&str]) -> Driver {
+    link_objects_for(name, vec![compile_ir_with(ir, opts)], c_src, "c", &opts.triple, cc_extra)
+}
+
 pub fn run_object(name: &str, object: Vec<u8>, c_src: &str) -> String {
-    link_driver(name, object, c_src, "c").run(&[])
+    link_objects(name, vec![object], c_src, "c").run(&[])
 }
 
-fn link_driver(name: &str, object: Vec<u8>, c_src: &str, ext: &str) -> Driver {
-    link_objects(name, vec![object], c_src, ext)
-}
-
-/// Links the objects `objects`, in order, with the program `c_src`.
 pub fn link_objects(name: &str, objects: Vec<Vec<u8>>, c_src: &str, ext: &str) -> Driver {
+    let args = cc_target_args();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    link_objects_for(name, objects, c_src, ext, &test_triple(), &refs)
+}
+
+pub fn link_objects_for(name: &str, objects: Vec<Vec<u8>>, c_src: &str, ext: &str, triple: &str, cc_extra: &[&str]) -> Driver {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = tmpdir();
     let tag = format!("{name}-{}-{n}", std::process::id());
@@ -198,31 +216,30 @@ pub fn link_objects(name: &str, objects: Vec<Vec<u8>>, c_src: &str, ext: &str) -
     for (path, object) in objs.iter().zip(objects) {
         std::fs::write(path, object).unwrap();
     }
-    std::fs::write(&csrc, port_c(c_src)).unwrap();
+    std::fs::write(&csrc, port_c(c_src, triple)).unwrap();
     let mut cc = if ext == "c" { env_command("FORGE_TEST_CC", "cc") } else { env_command("FORGE_TEST_CXX", "c++") };
-    if ext == "cpp" && test_triple() == "x86_64-pc-windows-gnu" {
-        // Keep the driver's GCC personality and unwinder from the same toolchain.
+    if ext == "cpp" && triple == "x86_64-pc-windows-gnu" {
         cc.args(["-static-libstdc++", "-static-libgcc"]);
     }
     cc.arg("-I")
-        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common"))
-        .args(cc_target_args())
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common"))
+        .args(cc_extra)
         .args(["-O1", "-w", "-o"])
         .arg(&exe)
         .arg(&csrc)
         .args(&objs);
-    if !test_triple().contains("apple") && !test_triple().contains("windows") {
+    if !triple.contains("apple") && !triple.contains("windows") {
         cc.arg("-lm");
     }
     let out = cc.output().expect("running cc");
     if !out.status.success() {
         panic!("link failed for {name}:\n{}\n{}", String::from_utf8_lossy(&out.stderr), disasm_all(&objs));
     }
-    Driver { exe, objs, csrc }
+    Driver { exe, objs, csrc, windows: triple.contains("-windows-") }
 }
 
 impl Driver {
-    pub fn run(&self, args: &[&str]) -> String {
+    pub fn run_output(&self, args: &[&str], envs: &[(&str, &OsStr)]) -> Output {
         let mut program = if std::env::var_os("FORGE_TEST_RUNNER").is_some() {
             let mut runner = env_command("FORGE_TEST_RUNNER", "env");
             runner.arg(&self.exe);
@@ -230,7 +247,14 @@ impl Driver {
         } else {
             Command::new(&self.exe)
         };
-        let res = program.args(args).output().expect("running test program");
+        for &(k, v) in envs {
+            program.env(k, v);
+        }
+        program.args(args).output().expect("running test program")
+    }
+
+    pub fn run(&self, args: &[&str]) -> String {
+        let res = self.run_output(args, &[]);
         if !res.status.success() {
             panic!(
                 "{}: program failed ({:?})\nstdout:\n{}\nstderr:\n{}\n{}",
@@ -242,20 +266,23 @@ impl Driver {
             );
         }
         let out = String::from_utf8(res.stdout).unwrap();
-        if test_triple().contains("-windows-") {
-            out.replace("\r\n", "\n")
-        } else {
-            out
-        }
+        if self.windows { out.replace("\r\n", "\n") } else { out }
     }
 }
 
-/// `llvm-objdump`: the one of the `llvm-tools` component of the toolchain
-/// that builds the tests (rust-toolchain.toml pins it and CI installs it),
-/// else the one of the `nightly` toolchain of an Apple silicon Mac.
 pub fn objdump() -> Option<PathBuf> {
     static OBJDUMP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    OBJDUMP.get_or_init(|| sysroot_objdump().or_else(nightly_objdump)).clone()
+    OBJDUMP
+        .get_or_init(|| {
+            sysroot_objdump().or_else(|| {
+                let p = PathBuf::from(std::env::var("HOME").ok()?)
+                    .join(".rustup/toolchains/nightly-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump");
+                p.exists().then_some(p)
+            }).or_else(|| {
+                Command::new("llvm-objdump").arg("--version").output().is_ok_and(|o| o.status.success()).then(|| PathBuf::from("llvm-objdump"))
+            })
+        })
+        .clone()
 }
 
 fn sysroot_objdump() -> Option<PathBuf> {
@@ -265,25 +292,14 @@ fn sysroot_objdump() -> Option<PathBuf> {
     }
     let sysroot = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     let exe = format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX);
-    // Only the host's directory has a `bin`.
     std::fs::read_dir(sysroot.join("lib/rustlib")).ok()?.filter_map(|e| Some(e.ok()?.path().join("bin").join(&exe))).find(|p| p.is_file())
 }
 
-fn nightly_objdump() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let p = PathBuf::from(home).join(".rustup/toolchains/nightly-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump");
-    p.exists().then_some(p)
-}
-
-/// Disassembly for codegen-quality assertions, which look for AArch64
-/// instructions: empty (nothing to check) when there is no disassembler or
-/// the tests do not run for the host's AArch64 target.
-pub fn disasm(obj: &std::path::Path) -> String {
+pub fn disasm(obj: &Path) -> String {
     if native() && aarch64() { disasm_any(obj) } else { String::new() }
 }
 
-/// Disassembly for failure messages.
-pub fn disasm_any(obj: &std::path::Path) -> String {
+pub fn disasm_any(obj: &Path) -> String {
     match objdump() {
         Some(od) => Command::new(od)
             .args(["-d", "-r", "--no-show-raw-insn"])
@@ -299,12 +315,52 @@ fn disasm_all(objs: &[PathBuf]) -> String {
     objs.iter().map(|obj| disasm_any(obj)).collect()
 }
 
-/// Disassembles compiled IR (for codegen-quality assertions).
 pub fn disasm_ir(ir: &str) -> String {
+    disasm_opt(ir, forge::OptLevel::O0)
+}
+
+pub fn disasm_opt(ir: &str, opt: forge::OptLevel) -> String {
+    if !(native() && aarch64()) {
+        return String::new();
+    }
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let obj = tmpdir().join(format!("dis-{}-{n}.o", std::process::id()));
-    std::fs::write(&obj, compile_ir(ir, forge::OptLevel::O0)).unwrap();
-    disasm(&obj)
+    std::fs::write(&obj, compile_ir(ir, opt)).unwrap();
+    let out = disasm_any(&obj);
+    let _ = std::fs::remove_file(&obj);
+    out
+}
+
+pub fn disasm_for(ir: &str, triple: &str, opt: forge::OptLevel) -> String {
+    if objdump().is_none() {
+        return String::new();
+    }
+    let opts = forge::CompileOptions { triple: triple.into(), opt_level: opt, verify: true, threads: 1, ..Default::default() };
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let obj = tmpdir().join(format!("dis-for-{}-{n}.o", std::process::id()));
+    std::fs::write(&obj, compile_ir_with(ir, &opts)).unwrap();
+    let out = disasm_any(&obj);
+    let _ = std::fs::remove_file(&obj);
+    out
+}
+
+/// Slice of `dis` containing the instructions of function `name`.
+pub fn func_body<'a>(dis: &'a str, name: &str) -> Option<&'a str> {
+    let start = dis.find(&format!("<_{name}>:")).or_else(|| dis.find(&format!("<{name}>:")))?;
+    let rest = &dis[start..];
+    let head = rest.find('\n')?;
+    let end = rest[head..].find(">:\n").map_or(rest.len(), |e| head + e);
+    Some(&rest[..end])
+}
+
+/// Count relocations in sections whose name starts with `sec_prefix` targeting `sym`.
+pub fn count_relocs(file: &object::File<'_>, sec_prefix: &str, sym: &str) -> usize {
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
+    file.sections()
+        .filter(|s| s.name().is_ok_and(|n| n.starts_with(sec_prefix)))
+        .flat_map(|s| s.relocations().collect::<Vec<_>>())
+        .filter(|(_, r)| matches!(r.target(), RelocationTarget::Symbol(s) if file.symbol_by_index(s).ok().and_then(|s| s.name().ok()) == Some(sym)))
+        .count()
 }
 
 #[macro_export]

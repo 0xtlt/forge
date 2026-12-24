@@ -8,7 +8,7 @@
 #   FORGE_VERIFY_EACH_PASS=1 tests/run_unwind.sh
 #   TARGET=aarch64-unknown-linux-gnu tests/run_unwind.sh   # links and runs in the container (scripts/linux)
 #   TARGET=x86_64-apple-darwin tests/run_unwind.sh         # runs under Rosetta 2
-#   SYSROOT=dir tests/run_unwind.sh     # Forge's builds link the std of scripts/forge-sysroot.sh
+#   SYSROOT=dir tests/run_unwind.sh     # Forge's builds link against a custom sysroot
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # The plugin links against the pinned nightly's rustc (rust-toolchain.toml), not whatever `nightly` is today.
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}

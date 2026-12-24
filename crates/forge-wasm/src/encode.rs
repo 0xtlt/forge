@@ -42,7 +42,6 @@ pub mod catch {
 }
 
 /// WebAssembly instruction opcodes.
-#[allow(dead_code)]
 pub mod op {
     // Control
     pub const UNREACHABLE: u8 = 0x00;
@@ -250,9 +249,6 @@ pub mod op {
     // Sign-extension ops (+sign-ext)
     pub const I32_EXTEND8_S: u8 = 0xC0;
     pub const I32_EXTEND16_S: u8 = 0xC1;
-    pub const I64_EXTEND8_S: u8 = 0xC2;
-    pub const I64_EXTEND16_S: u8 = 0xC3;
-    pub const I64_EXTEND32_S: u8 = 0xC4;
 
     // Reference
     /// `ref.null <heaptype>`.
@@ -346,8 +342,9 @@ pub mod op {
     pub const FD_I16X8_RELAXED_DOT_I8X16_I7X16_S: u32 = 0x112;
     pub const FD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S: u32 = 0x113;
 
-    // 0xFE prefix: threads (`atomics`). The memarg of every access is its
-    // natural alignment; the narrow forms zero-extend.
+    // 0xFE prefix: threads (`atomics`). Each access family starts at its i32
+    // opcode followed by 6 width variants (i64, i32.8, i32.16, i64.8, i64.16,
+    // i64.32) in strides of 7.
     pub const PREFIX_FE: u8 = 0xFE;
     pub const FE_MEMORY_ATOMIC_NOTIFY: u32 = 0x00;
     pub const FE_MEMORY_ATOMIC_WAIT32: u32 = 0x01;
@@ -355,68 +352,14 @@ pub mod op {
     /// `atomic.fence`, followed by one zero byte.
     pub const FE_ATOMIC_FENCE: u32 = 0x03;
     pub const FE_I32_ATOMIC_LOAD: u32 = 0x10;
-    pub const FE_I64_ATOMIC_LOAD: u32 = 0x11;
-    pub const FE_I32_ATOMIC_LOAD8_U: u32 = 0x12;
-    pub const FE_I32_ATOMIC_LOAD16_U: u32 = 0x13;
-    pub const FE_I64_ATOMIC_LOAD8_U: u32 = 0x14;
-    pub const FE_I64_ATOMIC_LOAD16_U: u32 = 0x15;
-    pub const FE_I64_ATOMIC_LOAD32_U: u32 = 0x16;
     pub const FE_I32_ATOMIC_STORE: u32 = 0x17;
-    pub const FE_I64_ATOMIC_STORE: u32 = 0x18;
-    pub const FE_I32_ATOMIC_STORE8: u32 = 0x19;
-    pub const FE_I32_ATOMIC_STORE16: u32 = 0x1A;
-    pub const FE_I64_ATOMIC_STORE8: u32 = 0x1B;
-    pub const FE_I64_ATOMIC_STORE16: u32 = 0x1C;
-    pub const FE_I64_ATOMIC_STORE32: u32 = 0x1D;
     pub const FE_I32_ATOMIC_RMW_ADD: u32 = 0x1E;
-    pub const FE_I64_ATOMIC_RMW_ADD: u32 = 0x1F;
-    pub const FE_I32_ATOMIC_RMW8_ADD_U: u32 = 0x20;
-    pub const FE_I32_ATOMIC_RMW16_ADD_U: u32 = 0x21;
-    pub const FE_I64_ATOMIC_RMW8_ADD_U: u32 = 0x22;
-    pub const FE_I64_ATOMIC_RMW16_ADD_U: u32 = 0x23;
-    pub const FE_I64_ATOMIC_RMW32_ADD_U: u32 = 0x24;
     pub const FE_I32_ATOMIC_RMW_SUB: u32 = 0x25;
-    pub const FE_I64_ATOMIC_RMW_SUB: u32 = 0x26;
-    pub const FE_I32_ATOMIC_RMW8_SUB_U: u32 = 0x27;
-    pub const FE_I32_ATOMIC_RMW16_SUB_U: u32 = 0x28;
-    pub const FE_I64_ATOMIC_RMW8_SUB_U: u32 = 0x29;
-    pub const FE_I64_ATOMIC_RMW16_SUB_U: u32 = 0x2A;
-    pub const FE_I64_ATOMIC_RMW32_SUB_U: u32 = 0x2B;
     pub const FE_I32_ATOMIC_RMW_AND: u32 = 0x2C;
-    pub const FE_I64_ATOMIC_RMW_AND: u32 = 0x2D;
-    pub const FE_I32_ATOMIC_RMW8_AND_U: u32 = 0x2E;
-    pub const FE_I32_ATOMIC_RMW16_AND_U: u32 = 0x2F;
-    pub const FE_I64_ATOMIC_RMW8_AND_U: u32 = 0x30;
-    pub const FE_I64_ATOMIC_RMW16_AND_U: u32 = 0x31;
-    pub const FE_I64_ATOMIC_RMW32_AND_U: u32 = 0x32;
     pub const FE_I32_ATOMIC_RMW_OR: u32 = 0x33;
-    pub const FE_I64_ATOMIC_RMW_OR: u32 = 0x34;
-    pub const FE_I32_ATOMIC_RMW8_OR_U: u32 = 0x35;
-    pub const FE_I32_ATOMIC_RMW16_OR_U: u32 = 0x36;
-    pub const FE_I64_ATOMIC_RMW8_OR_U: u32 = 0x37;
-    pub const FE_I64_ATOMIC_RMW16_OR_U: u32 = 0x38;
-    pub const FE_I64_ATOMIC_RMW32_OR_U: u32 = 0x39;
     pub const FE_I32_ATOMIC_RMW_XOR: u32 = 0x3A;
-    pub const FE_I64_ATOMIC_RMW_XOR: u32 = 0x3B;
-    pub const FE_I32_ATOMIC_RMW8_XOR_U: u32 = 0x3C;
-    pub const FE_I32_ATOMIC_RMW16_XOR_U: u32 = 0x3D;
-    pub const FE_I64_ATOMIC_RMW8_XOR_U: u32 = 0x3E;
-    pub const FE_I64_ATOMIC_RMW16_XOR_U: u32 = 0x3F;
-    pub const FE_I64_ATOMIC_RMW32_XOR_U: u32 = 0x40;
     pub const FE_I32_ATOMIC_RMW_XCHG: u32 = 0x41;
-    pub const FE_I64_ATOMIC_RMW_XCHG: u32 = 0x42;
-    pub const FE_I32_ATOMIC_RMW8_XCHG_U: u32 = 0x43;
-    pub const FE_I32_ATOMIC_RMW16_XCHG_U: u32 = 0x44;
-    pub const FE_I64_ATOMIC_RMW8_XCHG_U: u32 = 0x45;
-    pub const FE_I64_ATOMIC_RMW16_XCHG_U: u32 = 0x46;
-    pub const FE_I64_ATOMIC_RMW32_XCHG_U: u32 = 0x47;
     pub const FE_I32_ATOMIC_RMW_CMPXCHG: u32 = 0x48;
-    pub const FE_I64_ATOMIC_RMW_CMPXCHG: u32 = 0x49;
-    pub const FE_I32_ATOMIC_RMW8_CMPXCHG_U: u32 = 0x4A;
-    pub const FE_I32_ATOMIC_RMW16_CMPXCHG_U: u32 = 0x4B;
-    pub const FE_I64_ATOMIC_RMW8_CMPXCHG_U: u32 = 0x4C;
-    pub const FE_I64_ATOMIC_RMW16_CMPXCHG_U: u32 = 0x4D;
-    pub const FE_I64_ATOMIC_RMW32_CMPXCHG_U: u32 = 0x4E;
 
     /// Empty block type (`[] -> []`).
     pub const BLOCK_VOID: u8 = 0x40;
@@ -534,6 +477,142 @@ pub fn write_custom_section(out: &mut Vec<u8>, name: &str, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
+/// Write an unsigned 64-bit LEB128 integer.
+#[inline]
+pub(crate) fn uleb64(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Write a signed 128-bit LEB128 integer.
+#[inline]
+pub(crate) fn sleb128(out: &mut Vec<u8>, mut v: i128) {
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Whether `b` is a single-byte WebAssembly value type (number, vector, or ref).
+#[inline]
+pub(crate) fn is_valtype_byte(b: u8) -> bool {
+    matches!(b, 0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F | 0x69)
+}
+
+/// Decode a number or vector value type byte (`i32`/`i64`/`f32`/`f64`/`v128`).
+#[inline]
+pub(crate) fn scalar_valtype(b: u8) -> Option<ValType> {
+    match b {
+        0x7F => Some(ValType::I32),
+        0x7E => Some(ValType::I64),
+        0x7D => Some(ValType::F32),
+        0x7C => Some(ValType::F64),
+        0x7B => Some(ValType::V128),
+        _ => None,
+    }
+}
+
+/// Shared cursor for decoding raw WebAssembly binary sections and function bodies.
+pub(crate) struct Reader<'a> {
+    pub(crate) b: &'a [u8],
+    pub(crate) p: usize,
+}
+
+impl<'a> Reader<'a> {
+    #[inline]
+    pub(crate) fn new(b: &'a [u8]) -> Self {
+        Self { b, p: 0 }
+    }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn at(b: &'a [u8], p: usize) -> Self {
+        Self { b, p }
+    }
+    #[inline]
+    pub(crate) fn done(&self) -> bool {
+        self.p >= self.b.len()
+    }
+    #[inline]
+    pub(crate) fn byte(&mut self) -> Result<u8, &'static str> {
+        let v = *self.b.get(self.p).ok_or("unexpected end of input")?;
+        self.p += 1;
+        Ok(v)
+    }
+    #[inline]
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
+        let end = self.p.checked_add(n).filter(|&e| e <= self.b.len()).ok_or("unexpected end of input")?;
+        let s = &self.b[self.p..end];
+        self.p = end;
+        Ok(s)
+    }
+    pub(crate) fn u64(&mut self) -> Result<u64, &'static str> {
+        let mut v: u64 = 0;
+        for i in 0..10 {
+            let b = self.byte()?;
+            if i == 9 && (b & 0x7F) > 1 {
+                return Err("u64 LEB128 out of range");
+            }
+            v |= ((b & 0x7F) as u64).checked_shl(7 * i).unwrap_or(0);
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("LEB128 too long")
+    }
+    pub(crate) fn u32(&mut self) -> Result<u32, &'static str> {
+        u32::try_from(self.u64()?).map_err(|_| "u32 LEB128 out of range")
+    }
+    pub(crate) fn sleb(&mut self) -> Result<i128, &'static str> {
+        let mut v: i128 = 0;
+        let mut shift = 0;
+        loop {
+            let b = self.byte()?;
+            v |= ((b & 0x7F) as i128) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                if b & 0x40 != 0 {
+                    v |= -1i128 << shift;
+                }
+                return Ok(v);
+            }
+            if shift >= 70 {
+                return Err("LEB128 too long");
+            }
+        }
+    }
+    pub(crate) fn memarg(&mut self) -> Result<(u32, Option<u32>, u64), &'static str> {
+        let align = self.u32()?;
+        let mem = if align & 0x40 != 0 { Some(self.u32()?) } else { None };
+        let offset = self.u64()?;
+        Ok((align, mem, offset))
+    }
+    #[cfg(test)]
+    pub(crate) fn sleb32(&mut self) -> Result<i32, &'static str> {
+        i32::try_from(self.sleb()?).map_err(|_| "i32 LEB128 out of range")
+    }
+    #[cfg(test)]
+    pub(crate) fn sleb64(&mut self) -> Result<i64, &'static str> {
+        i64::try_from(self.sleb()?).map_err(|_| "i64 LEB128 out of range")
+    }
+    #[cfg(test)]
+    pub(crate) fn str(&mut self) -> Result<&'a str, &'static str> {
+        let n = self.u32()? as usize;
+        std::str::from_utf8(self.take(n)?).map_err(|_| "invalid utf-8")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,31 +627,25 @@ mod tests {
         assert_eq!(enc(op::FD_I8X16_RELAXED_SWIZZLE), [0x80, 0x02]);
         assert_eq!(enc(op::FD_F32X4_RELAXED_MADD), [0x85, 0x02]);
         assert_eq!(enc(op::FD_I32X4_RELAXED_DOT_I8X16_I7X16_ADD_S), [0x93, 0x02]);
-        // The last plain SIMD128 instruction and the first relaxed one.
         assert_eq!(enc(0xFF), [0xFF, 0x01]);
     }
 
     #[test]
     fn atomic_subopcodes_come_in_families_of_seven() {
-        // i32, i64, i32 8-bit, i32 16-bit, i64 8-bit, i64 16-bit, i64 32-bit.
-        let families = [
-            (op::FE_I32_ATOMIC_LOAD, op::FE_I64_ATOMIC_LOAD32_U),
-            (op::FE_I32_ATOMIC_STORE, op::FE_I64_ATOMIC_STORE32),
-            (op::FE_I32_ATOMIC_RMW_ADD, op::FE_I64_ATOMIC_RMW32_ADD_U),
-            (op::FE_I32_ATOMIC_RMW_SUB, op::FE_I64_ATOMIC_RMW32_SUB_U),
-            (op::FE_I32_ATOMIC_RMW_AND, op::FE_I64_ATOMIC_RMW32_AND_U),
-            (op::FE_I32_ATOMIC_RMW_OR, op::FE_I64_ATOMIC_RMW32_OR_U),
-            (op::FE_I32_ATOMIC_RMW_XOR, op::FE_I64_ATOMIC_RMW32_XOR_U),
-            (op::FE_I32_ATOMIC_RMW_XCHG, op::FE_I64_ATOMIC_RMW32_XCHG_U),
-            (op::FE_I32_ATOMIC_RMW_CMPXCHG, op::FE_I64_ATOMIC_RMW32_CMPXCHG_U),
+        let bases = [
+            op::FE_I32_ATOMIC_LOAD,
+            op::FE_I32_ATOMIC_STORE,
+            op::FE_I32_ATOMIC_RMW_ADD,
+            op::FE_I32_ATOMIC_RMW_SUB,
+            op::FE_I32_ATOMIC_RMW_AND,
+            op::FE_I32_ATOMIC_RMW_OR,
+            op::FE_I32_ATOMIC_RMW_XOR,
+            op::FE_I32_ATOMIC_RMW_XCHG,
+            op::FE_I32_ATOMIC_RMW_CMPXCHG,
         ];
-        for (i, (first, last)) in families.into_iter().enumerate() {
-            assert_eq!(first, 0x10 + 7 * i as u32);
-            assert_eq!(last, first + 6);
+        for (i, base) in bases.into_iter().enumerate() {
+            assert_eq!(base, 0x10 + 7 * i as u32);
         }
-        assert_eq!(op::FE_I64_ATOMIC_RMW32_CMPXCHG_U, 0x4E);
-        // The encodings LLVM emits for `wait32`, `wait64` and `fence`.
         assert_eq!((op::FE_MEMORY_ATOMIC_WAIT32, op::FE_MEMORY_ATOMIC_WAIT64, op::FE_ATOMIC_FENCE), (1, 2, 3));
-        assert_eq!((op::FE_I32_ATOMIC_RMW8_XCHG_U, op::FE_I32_ATOMIC_RMW16_CMPXCHG_U), (0x43, 0x4B));
     }
 }

@@ -14,19 +14,11 @@
 # REQUIRE_VPCLMULQDQ=1 fails when the 256-bit instruction did not run.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
-PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-OUT=${OUT:-$ROOT/target-tests/x86-vpclmulqdq}
-TARGET=${TARGET:-x86_64-apple-darwin}
-RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
-RUNNER=${RUNNER:-}
+. "$ROOT/tests/x86_host.sh"
+x86_init x86-vpclmulqdq
+x86_rosetta_avx
 REQUIRE_VPCLMULQDQ=${REQUIRE_VPCLMULQDQ:-0}
 SRC=$ROOT/tests/rust/x86_vpclmulqdq.rs
-. "$ROOT/tests/x86_host.sh"
-if [ "$(uname -m)" = "arm64" ]; then
-    export ROSETTA_ADVERTISE_AVX=1
-fi
-mkdir -p "$OUT"
 
 require=
 if [ "$REQUIRE_VPCLMULQDQ" = "1" ]; then
@@ -41,15 +33,9 @@ detected() {
 }
 
 for opt in ${OPTS:-0 1 2 3}; do
-    # shellcheck disable=SC2086
-    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "$SRC" -o "$OUT/llvm-$opt"
-    # shellcheck disable=SC2086
-    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-$opt"
-    # shellcheck disable=SC2086
-    FORGE_NO_V256=1 FORGE_NO_V512=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-nov256-$opt"
+    x86_compile llvm "$opt" "$SRC" "$OUT/llvm-$opt"
+    x86_compile forge "$opt" "$SRC" "$OUT/forge-$opt"
+    x86_compile forge "$opt" "$SRC" "$OUT/forge-nov256-$opt" FORGE_NO_V256=1 FORGE_NO_V512=1
 
     # shellcheck disable=SC2086
     $RUNNER "$OUT/llvm-$opt" $require > "$OUT/llvm-$opt.txt"
@@ -69,9 +55,7 @@ for opt in ${OPTS:-0 1 2 3}; do
 done
 
 # FORGE_X86_EXPOSE=avx,avx2,fma,ext hides AVX-512 again; VPCLMULQDQ stays.
-# shellcheck disable=SC2086
-FORGE_X86_EXPOSE=avx,avx2,fma,ext "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level=2 ${RUSTFLAGS_EXTRA:-} \
-    "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-rollback-2"
+x86_compile forge 2 "$SRC" "$OUT/forge-rollback-2" FORGE_X86_EXPOSE=avx,avx2,fma,ext
 # shellcheck disable=SC2086
 $RUNNER "$OUT/forge-rollback-2" --assert-forge-mask --avx512-hidden $require > "$OUT/forge-rollback-2.txt"
 if [ "$(detected "$OUT/llvm-2.txt")" != "$(detected "$OUT/forge-rollback-2.txt")" ]; then
@@ -81,9 +65,7 @@ fi
 echo "x86 VPCLMULQDQ $TARGET FORGE_X86_EXPOSE=avx,avx2,fma,ext: $(cat "$OUT/forge-rollback-2.txt")"
 
 # FORGE_X86_EXPOSE=none hides AVX, and VPCLMULQDQ with it.
-# shellcheck disable=SC2086
-FORGE_X86_EXPOSE=none "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level=2 ${RUSTFLAGS_EXTRA:-} \
-    "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-masked-2"
+x86_compile forge 2 "$SRC" "$OUT/forge-masked-2" FORGE_X86_EXPOSE=none
 # shellcheck disable=SC2086
 $RUNNER "$OUT/forge-masked-2" --assert-masked > "$OUT/forge-masked-2.txt"
 echo "x86 VPCLMULQDQ $TARGET masked: $(cat "$OUT/forge-masked-2.txt")"
@@ -91,12 +73,12 @@ echo "x86 VPCLMULQDQ $TARGET masked: $(cat "$OUT/forge-masked-2.txt")"
 # The 256-bit form is one VEX.256 instruction, unless V256 is off.
 if command -v objdump >/dev/null 2>&1; then
     for build in forge-2 forge-nov256-2; do
-        objdump -d -M intel "$OUT/$build" > "$OUT/$build.asm" 2>/dev/null \
-            || objdump -d --x86-asm-syntax=intel "$OUT/$build" > "$OUT/$build.asm"
+        disasm_intel "$OUT/$build" "$OUT/$build.asm"
         if grep -q '<bad>' "$OUT/$build.asm"; then
             echo "invalid instruction encoding found in $OUT/$build.asm" >&2
             exit 1
         fi
+        own_asm "$OUT/$build.asm" x86_vpclmulqdq > "$OUT/$build.own.asm"
     done
     # GNU objdump prints alias mnemonics (vpclmullqlqdq..vpclmulhqhqdq) for
     # immediates 0x00/0x01/0x10/0x11, whereas llvm-objdump prints vpclmulqdq.
@@ -112,8 +94,6 @@ if command -v objdump >/dev/null 2>&1; then
     # AVX512VL fold one `vpternlogq $0x96` (the 512-bit fold's operands
     # still pass through stack slots, so its XORs stay `vpxorq`); without
     # V512 there is no `zmm`, `k` or EVEX.
-    own_asm "$OUT/forge-2.asm" x86_vpclmulqdq > "$OUT/forge-2.own.asm"
-    own_asm "$OUT/forge-nov256-2.asm" x86_vpclmulqdq > "$OUT/forge-nov256-2.own.asm"
     for want in 'vpclmul(qdq|[lh]q[lh]qdq)[[:space:]]+zmm' 'vpternlogq[[:space:]]+ymm.*0x96'; do
         if ! grep -Eq "[[:space:]]$want" "$OUT/forge-2.own.asm"; then
             echo "expected $want in $OUT/forge-2.own.asm" >&2

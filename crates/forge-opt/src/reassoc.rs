@@ -1,56 +1,18 @@
 //! Reassociation of integer chains (`reassoc`).
 //!
-//! `((e + rol(a, 5)) + f) + w` is three additions whichever way it is
-//! written, but the order decides how long after its last operand the sum
-//! is ready. Written as in the source, with the operand that arrives last
-//! (`rol(a, 5)`, computed from the previous round's sum) added first, every
-//! addition of the chain waits for it: three additions per round on the
-//! path that goes round after round. As `((e + f) + w) + rol(a, 5)` the
-//! other operands are summed while it is computed and it joins with one
-//! addition. The 80 rounds of a SHA-1 block are one such chain each
-//! (M4: 77 ms -> 49 ms for 1000 buffers of 64 KiB, against 48 ms for LLVM).
+//! Per block, flattens single-use trees of one associative, commutative integer
+//! op (`iadd`, `band`, `bor`, `bxor`, `umin`, `umax`, `smin`, `smax`), sorts
+//! leaves by estimated arrival depth, and rebuilds only when critical-path depth
+//! strictly improves. Late-arriving operands join last; already-optimal and
+//! balanced trees keep their shape.
 //!
-//! Per block, for each tree of one associative and commutative integer
-//! operation (`iadd`, `band`, `bor`, `bxor`, `umin`, `umax`, `smin`,
-//! `smax`) whose inner nodes have no other use:
-//! * the *depth* of a value is the latency of the longest chain of
-//!   instructions of the block that leads to it (0 for what the block
-//!   starts with: parameters, constants, values of other blocks);
-//! * the tree's leaves are put in order of depth and each is combined with
-//!   the result of those before it, so that the last to arrive joins last;
-//! * the tree is rewritten only when the root is less deep that way than
-//!   it is. Chains whose order is already right keep their shape, and with
-//!   it whatever the passes before and the instruction selection after
-//!   recognize in it; so do balanced trees, which a chain does not
-//!   improve on.
+//! Loop-carried reductions (`s' = ((s + a) + b) + c`, or a single leaf derived
+//! from `s`) place the carried leaf last so trip-to-trip dependency is one op.
+//! Operations with constants are excluded to preserve immediate/address forms.
+//! Wrapping integer arithmetic keeps every regrouping bit-exact.
 //!
-//! A tree whose root the block passes back to one of its leaves, a loop's
-//! parameter (`s' = ((s + a) + b) + c`), is a sum carried from trip to
-//! trip: that leaf is there when the block starts but only after the
-//! previous trip's root, whatever depth it has here. It is added last
-//! (`((a + b) + c) + s`), so the trips wait for one addition each instead
-//! of one per leaf; the other leaves keep the order above. So is the one
-//! leaf computed from that parameter in the trip, when no other is: the
-//! Wagner-Fischer step `c' = min(min(up + 1, c + 1), diag + cost)` waits
-//! for `c + 1` and two minimums a trip, as `min(min(up + 1, diag + cost),
-//! c + 1)` for one (M4, the `bddicken/languages` Levenshtein distance:
-//! the trip goes from 3.0 cycles to 2.1). `runroll`'s
-//! per-trip sums (`s + ((a0 + a1) + (a2 + a3))`) already add it last and
-//! keep their shape.
-//!
-//! An operation with a constant is no node of a tree: the constant stays
-//! the outermost operand, where the passes before put it and where an
-//! address or an immediate form takes it (`base + index * 8 + 16`).
-//!
-//! The new nodes take the place of the root: every leaf is computed before
-//! it, and the old inner nodes, which only it used, are removed. Integer
-//! arithmetic wraps, so the result is the same bit for bit.
-//!
-//! Across trips of a loop, a value its back edge passes as `(x + k1) + k2`,
-//! where `x` is the header's parameter and the `k` are loop invariants,
-//! waits for every addition on the path that goes from trip to trip. As
-//! `x + (k1 + k2)`, with the steps summed before the loop, it waits for
-//! one ([`loop_steps`]).
+//! Cross-trip invariant step chains `(x + k1) + k2` collapse via [`loop_steps`]
+//! into `x + (k1 + k2)` with steps summed in the preheader.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -82,8 +44,7 @@ fn chain_op(f: &Function, i: Inst) -> Option<(BinaryOp, [Value; 2])> {
     }
 }
 
-/// Cycles from the operands of `i` to its result, about: what matters is
-/// which operand of a chain arrives last, not by how much.
+/// Approximate instruction latency; only relative arrival order matters.
 fn latency(f: &Function, i: Inst) -> u32 {
     match f.inst(i) {
         InstData::Iconst { .. } | InstData::Fconst { .. } => 0,
@@ -103,8 +64,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     stepped | trees(f)
 }
 
-/// Whether lane operations take SSE's two-operand forms, which overwrite
-/// their first operand: an x86-64 function without AVX.
+/// True on x86-64 without AVX, where SSE lane ops overwrite their first operand.
 fn two_operand_lanes(cx: &PassCtx, f: &Function) -> bool {
     cx.decls.x86_64
         && !cx.decls.func_by_name(&f.name).is_some_and(|id| {
@@ -115,8 +75,7 @@ fn two_operand_lanes(cx: &PassCtx, f: &Function) -> bool {
 /// The most invariant steps [`loop_steps`] follows back from a back edge.
 const MAX_STEPS: usize = 8;
 
-/// An addition of a loop-carried value and an invariant: an integer `iadd`
-/// or a `viadd` of integer lanes.
+/// Loop-carried integer `iadd` or integer-lane `viadd`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Add {
     Int,
@@ -131,31 +90,22 @@ fn add_of(f: &Function, i: Inst) -> Option<(Add, [Value; 2])> {
     }
 }
 
-/// A back-edge value `z` that is the header parameter `x` plus invariant
-/// steps.
+/// Back-edge value `z` equal to header param `x` plus invariant steps.
 struct Steps {
-    /// The instruction computing `z`, rewritten to `x + sum`.
     z: Inst,
     x: Value,
     add: Add,
-    /// The steps, from `z` back to `x`, each with whether it is a constant
-    /// inside the loop (copied before it).
+    /// Steps from `z` back to `x`, with whether each is an in-loop constant to clone.
     steps: SmallVec<[(Value, bool); MAX_STEPS]>,
-    /// The additions from `z` back to `x` (the first is `z`'s).
+    /// Additions from `z` back to `x` (`chain[0] == z`).
     chain: SmallVec<[Inst; MAX_STEPS]>,
     preheader: Block,
 }
 
-/// Rewrites a loop-carried `z = ((x + k1) + k2) + ...` to `x + (k1 + k2 + ...)`,
-/// summing the invariant steps in the loop's preheader, where `x` is the
-/// header parameter the back edge passes `z` to. ahash's 128-bit lane pair
-/// steps by the key twice per 32-byte block: two dependent vector additions
-/// a trip, the longest path of its loop (M4: 1.054x LLVM, which adds the
-/// doubled key once). The additions in between stay for their other uses,
-/// or go when they have none. With `two_operand_lanes`, an addition of
-/// lanes that stays costs a copy of `x` next to the new one, more than the
-/// shorter path saves (ahash on Zen 4: +0.7%): lanes are then summed only
-/// when the additions in between go.
+/// Rewrites loop-carried `z = ((x + k1) + k2) + ...` to `x + (k1 + k2 + ...)`
+/// with invariant steps summed in the preheader. Under `two_operand_lanes`,
+/// lane chains are rewritten only when all intermediate adds become dead so no
+/// extra copy of `x` is introduced.
 fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
     if !crate::util::may_have_loops(f) {
         return false;
@@ -178,8 +128,7 @@ fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
             continue;
         }
         let params = f.block_params(h);
-        // Defined before the loop (`Some(false)`), or a constant inside it
-        // (`Some(true)`).
+        // Defined outside loop (`Some(false)`), or an in-loop constant (`Some(true)`).
         let invariant = |v: Value| match f.value_def(f.resolve(v)) {
             ValueDef::Param(b, _) => (!in_loop.contains(b.index())).then_some(false),
             ValueDef::Result(i, _) => {
@@ -298,22 +247,13 @@ fn loop_steps(f: &mut Function, two_operand_lanes: bool) -> bool {
     true
 }
 
-/// Integer additions of a loop regrouped around what the loop does not
-/// change, before [`crate::licm`] hoists:
-/// * `(x + k1) + k2`, with `k1` and `k2` invariant in the innermost loop
-///   of the outer addition (defined before it, or constants) and `x` not:
-///   `x + (k1 + k2)`, and LICM computes `k1 + k2` before the loop. One
-///   addition a trip goes (`a(i, j) = (i + j) * (i + j + 1) / 2 + i + 1`
-///   with `j` the counter: `.. + (i + 1)`, the sum the outer loop already
-///   makes for its own counter). Chains of such steps collapse one by one.
-/// * `(x + y) + c` with `c` invariant and both `x` and `y` changed by the
-///   loop, in a block that also computes `x + c` (a counter and its next
-///   value): `y + (x + c)`, the addition `x + y` gone. `x + c` moves up to
-///   the outer addition when it comes after it in the block.
+/// Regroups single-use integer adds/shifts in loops before [`crate::licm`]:
+/// * `(var + inv) << c` -> `(var << c) + (inv << c)` so LICM hoists `inv << c`.
+/// * `(x + k1) + k2` with invariants `k1`, `k2` -> `x + (k1 + k2)` for LICM.
+/// * `(x + y) + c` when `x + c` exists in the block -> `y + (x + c)`.
 ///
-/// Only an inner addition with no other use is regrouped: the loop never
-/// computes more than it did. Integer addition wraps, so every grouping
-/// gives the same bits.
+/// Only single-use inner adds are regrouped so the loop never does more work;
+/// wrapping arithmetic keeps every grouping bit-exact.
 pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
     if !crate::util::may_have_loops(f) {
         return false;
@@ -351,8 +291,7 @@ pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
     }
     let mut iblock = crate::util::inst_blocks(f);
     let mut uses = f.use_counts();
-    // Sums this pass made of invariants only (still in the loop until LICM),
-    // by the index of that loop, plus one.
+    // Invariant sums created here (tagged `loop_idx + 1`) until LICM hoists them.
     let mut made: Vec<u32> = vec![0; f.values.len()];
     let mut in_loop = BitSet::new(f.blocks.len());
     let mut cur_loop = usize::MAX;
@@ -386,9 +325,7 @@ pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
                     ValueDef::Alias(_) => false,
                 }
             };
-            // `(var + inv) << c` -> `(var << c) + (inv << c)` inside a loop
-            // when `var + inv` has one use: LICM hoists `inv << c` (and any
-            // outer invariant base addition), while CSE shares `var << c`.
+            // Distribute `(var + inv) << c` -> `(var << c) + (inv << c)` for LICM/CSE.
             if let InstData::Binary { op: BinaryOp::Ishl, args: [sum, sh] } = *f.inst(i)
                 && let Some(c) = f.iconst_value(sh)
             {
@@ -468,9 +405,7 @@ pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
                     if f.iconst_value(k1).is_some() && f.iconst_value(c).is_some() {
                         continue;
                     }
-                    // `c` must be there where `p` is: a value defined before
-                    // the loop is; a constant of the loop is copied there; a
-                    // sum made above must come before `p` in its block.
+                    // Ensure `c` dominates `pi`; clone in-loop constants and check same-block order.
                     if made.get(c.index()).copied() == Some(tag) && f.iconst_value(c).is_none() {
                         let Some(ci) = f.value_inst(c) else { continue };
                         let insts = &f.blocks[pb.index()].insts;
@@ -519,12 +454,9 @@ pub(crate) fn loop_operands(f: &mut Function, x86_64: bool) -> bool {
                     });
                     let Some((n, e, x, y)) = found else { continue };
                     if n > at {
-                        // On x86-64, `(x + y) + imm32` already lowers to a single
-                        // `lea imm32(%x, %y)`, so hoisting `x + imm32` upward saves
-                        // no instruction while extending its live range across the
-                        // loop body (and risking backedge interference when loads
-                        // using `x` fold past `at`). On any target, never hoist
-                        // `x + c` across a remaining direct use of `x`.
+                        // On x86-64, `(x + y) + imm32` already lowers to one `lea`, so hoisting
+                        // `x + imm32` extends its live range for no gain. On any target, never
+                        // hoist `x + c` across a remaining direct use of `x`.
                         if x86_64 && f.iconst_value(c).is_some_and(|v| i32::try_from(v).is_ok()) {
                             continue;
                         }
@@ -670,11 +602,8 @@ fn trees(f: &mut Function) -> bool {
                 }
             }
         }
-        // Track which carried parameters each value in this block transitively
-        // depends on, so we only force a carried parameter `p` to be added last
-        // when no other leaf in the same tree is already computed from `p`.
-        // When another leaf depends on `p` (e.g. `state += final_round(state)`),
-        // that leaf arrives strictly after `p`, so `p` must be added before it.
+        // Track transitive carried-param dependencies so a carried param `p` is not
+        // forced last when another leaf in the same tree already depends on `p`.
         let has_carried = !carried.is_empty();
         if has_carried {
             if dep_mask.len() < f.values.len() {
@@ -731,20 +660,14 @@ fn trees(f: &mut Function) -> bool {
             let sum = |d: u32, l: u32| d.max(l) + 1;
             let best = leaves[1..].iter().fold(leaves[0].0, |d, l| sum(d, l.0));
             let root = f.first_result(i);
-            // A sum carried around a loop (`s' = s + ...`, `s` the parameter
-            // `s'` goes back to) is there at the start of the block but only
-            // after the previous trip's root: added last, the trips wait for
-            // one addition each. Left alone when it already is.
-            // The leaf it arrives through is the parameter itself, or the
-            // one leaf computed from it in the trip (`m' = min(min(a, m + 1), b)`:
-            // `m + 1` joins last).
+            // A loop-carried reduction (`s' = s + ...`, or the sole leaf derived
+            // from `s`) joins last so trip-to-trip dependency is one op.
             let back = carried.iter().enumerate().filter(|(_, c)| c.0 == root).find_map(|(ci, &(_, p))| {
                 if leaves.iter().any(|l| l.1 == p) {
                     if leaves.iter().filter(|l| l.1 == p).count() != 1 {
                         return None;
                     }
-                    // If another leaf in this tree already depends on `p`, that leaf
-                    // arrives strictly after `p`: do not force `p` last.
+                    // Do not force `p` last when another leaf in this tree already depends on `p`.
                     if ci < 64 && leaves.iter().any(|l| l.1 != p && (dep_mask[l.1.index()] & (1u64 << ci)) != 0) {
                         return None;
                     }
@@ -855,62 +778,48 @@ fn trees(f: &mut Function) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::{parse::parse_module, verify::verify_module};
+    use crate::OptLevel;
+    use crate::test_util::{body, count_ops, interp_check, parse, run_pass_all, run_pass_fn, run_passes_fn, text};
+    use forge_interp::Val;
 
-    fn opt(src: &str) -> (Module, Module, bool) {
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let mut changed = false;
-        for k in 0..m.bodies.len() {
-            let Some(mut f) = m.bodies[k].take() else { continue };
-            changed |= run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
-            m.bodies[k] = Some(f);
-        }
-        verify_module(&m).unwrap();
-        (orig, m, changed)
+    const WRAPPING: [u64; 5] = [0, 1, 3, 1 << 63, u64::MAX];
+
+    fn reassoc_all(src: &str) -> (Module, Module, bool) {
+        run_pass_all(src, "reassoc", OptLevel::O3)
     }
 
-    fn same(orig: &Module, m: &Module, name: &str, args: &[u64]) {
-        let id = orig.decls.func_by_name(name).unwrap();
-        let vals: Vec<Val> = args.iter().map(|&a| Val::u64(a)).collect();
-        let before = run_outcome(orig, id, &vals, 10_000);
-        assert!(before.result.is_ok(), "{before:?}");
-        check_refines(&before, &run_outcome(m, id, &vals, 10_000)).unwrap_or_else(|e| panic!("{name}{args:?}: {e}\n{m}"));
+    fn u64_cases(rows: &[&[u64]]) -> Vec<Vec<Val>> {
+        rows.iter().map(|r| r.iter().map(|&x| Val::u64(x)).collect()).collect()
     }
 
-    /// The operations of `name`'s only block, in order, as `result = op a, b`.
-    fn body(m: &Module, name: &str) -> String {
-        let text = m.to_string();
-        let at = text.find(&format!("func @{name}(")).unwrap();
-        let end = text[at..].find("\n}").unwrap();
-        text[at..at + end].to_string()
+    /// Runs LICM (invoking `loop_operands`) on `name` and returns before/after `iadd` counts in the `bxor` block.
+    fn regrouped(src: &str, name: &str) -> (usize, usize) {
+        let (orig, m, _) = run_pass_fn(src, name, "licm", OptLevel::O3);
+        let (block, _) = body(&orig, name)
+            .layout_insts()
+            .find(|&(_, i)| matches!(*body(&orig, name).inst(i), InstData::Binary { op: BinaryOp::Bxor, .. }))
+            .unwrap();
+        let adds = |m: &Module| {
+            let f = body(m, name);
+            f.block_insts(block).iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })).count()
+        };
+        let cases: Vec<Vec<Val>> = WRAPPING.iter().flat_map(|&a| {
+            WRAPPING.iter().flat_map(move |&b| [0u64, 1, 2, 5].map(move |n| vec![Val::u64(a), Val::u64(b), Val::u64(n)]))
+        }).collect();
+        interp_check(&orig, &m, name, &cases);
+        (adds(&orig), adds(&m))
     }
-
-    const ROUND: &str = r#"
-func @round(i64, i64, i64, i64) -> i64 export {
-block0(e: i64, a: i64, f: i64, w: i64):
-  five = iconst.i64 5
-  r = rotl a, five
-  t0 = iadd e, r
-  t1 = iadd t0, f
-  t2 = iadd t1, w
-  r2 = rotl t2, five
-  u0 = iadd a, r2
-  u1 = iadd u0, f
-  u2 = iadd u1, w
-  return u2
-}
-"#;
 
     #[test]
-    fn the_operand_that_arrives_last_is_added_last() {
-        let (orig, m, changed) = opt(ROUND);
+    fn late_operand_and_loop_carried_sum_join_last() {
+        let (orig, m, changed) = reassoc_all(concat!(
+            "func @round(i64, i64, i64, i64) -> i64 export {\n",
+            "block0(e: i64, a: i64, f: i64, w: i64):\n  five = iconst.i64 5\n  r = rotl a, five\n  t0 = iadd e, r\n  t1 = iadd t0, f\n  t2 = iadd t1, w\n",
+            "  r2 = rotl t2, five\n  u0 = iadd a, r2\n  u1 = iadd u0, f\n  u2 = iadd u1, w\n  return u2\n}\n",
+        ));
         assert!(changed);
-        let f = m.body(m.decls.func_by_name("round").unwrap()).unwrap();
+        let f = body(&m, "round");
         let b = f.entry_block().unwrap();
-        // Each sum ends with the addition of its rotation.
         let mut ends = 0;
         for &i in f.block_insts(b) {
             if let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(i) {
@@ -924,114 +833,55 @@ block0(e: i64, a: i64, f: i64, w: i64):
             }
         }
         assert_eq!(ends, 2, "{m}");
-        assert_eq!(f.block_insts(b).len(), orig.body(orig.decls.func_by_name("round").unwrap()).unwrap().block_insts(b).len(), "as many instructions:\n{m}");
-        for args in [[1, 2, 3, 4], [u64::MAX, 1 << 63, 0x1234_5678_9abc_def0, 7], [0, 0, 0, 0]] {
-            same(&orig, &m, "round", &args);
-        }
-    }
+        assert_eq!(f.block_insts(b).len(), body(&orig, "round").block_insts(b).len());
+        interp_check(&orig, &m, "round", &u64_cases(&[&[1, 2, 3, 4], &[u64::MAX, 1 << 63, 0x1234_5678_9abc_def0, 7], &[0, 0, 0, 0]]));
 
-    #[test]
-    fn a_sum_carried_around_a_loop_is_added_last() {
-        // `s` comes back as `t2`: in source order it waits for three
-        // additions a trip (and depth alone would put it first, as the value
-        // there earliest); added last, for one. `u` already is.
-        let src = r#"
-func @carry(i64, i64) -> i64 export {
-block0(n: i64, x: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  jump block1(zero, zero, zero)
-block1(i: i64, s: i64, u: i64):
-  a = imul i, x
-  b = bxor i, x
-  t0 = iadd s, a
-  t1 = iadd t0, b
-  t2 = iadd t1, i
-  p = iadd a, b
-  q = iadd i, x
-  r = iadd p, q
-  v = iadd u, r
-  next = iadd i, one
-  more = icmp ne next, n
-  brif more, block1(next, t2, v), block2(t2, v)
-block2(rs: i64, ru: i64):
-  out = bxor rs, ru
-  return out
-}
-"#;
-        let (orig, m, changed) = opt(src);
+        // `s` is rewritten to join last; `u` already joins last and keeps block length.
+        let (orig, m, changed) = reassoc_all(concat!(
+            "func @carry(i64, i64) -> i64 export {\n",
+            "block0(n: i64, x: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, zero, zero)\n",
+            "block1(i: i64, s: i64, u: i64):\n  a = imul i, x\n  b = bxor i, x\n  t0 = iadd s, a\n  t1 = iadd t0, b\n  t2 = iadd t1, i\n",
+            "  p = iadd a, b\n  q = iadd i, x\n  r = iadd p, q\n  v = iadd u, r\n  next = iadd i, one\n  more = icmp ne next, n\n  brif more, block1(next, t2, v), block2(t2, v)\n",
+            "block2(rs: i64, ru: i64):\n  out = bxor rs, ru\n  return out\n}\n",
+        ));
         assert!(changed);
-        let f = m.body(m.decls.func_by_name("carry").unwrap()).unwrap();
+        let f = body(&m, "carry");
         let h = f.layout[1];
-        let back = f.inst(f.terminator(h).unwrap());
-        let InstData::Brif { then_dest, .. } = *back else { panic!("{m}") };
+        let InstData::Brif { then_dest, .. } = *f.inst(f.terminator(h).unwrap()) else { panic!("{m}") };
         let args = f.list(then_dest.args).to_vec();
         for (k, kept) in [(1, false), (2, true)] {
             let param = f.block_params(h)[k];
             let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = f.value_inst_data(args[k]) else { panic!("{m}") };
             assert!(*x == param || *y == param, "param {k} added last:\n{m}");
             if kept {
-                let ov = orig.body(orig.decls.func_by_name("carry").unwrap()).unwrap();
-                assert_eq!(f.block_insts(h).len(), ov.block_insts(ov.layout[1]).len(), "{m}");
+                let ov = body(&orig, "carry");
+                assert_eq!(f.block_insts(h).len(), ov.block_insts(ov.layout[1]).len());
             }
         }
-        for args in [[1, 5], [3, 7], [17, u64::MAX], [9, 0x1234_5678_9abc_def0]] {
-            same(&orig, &m, "carry", &args);
-        }
+        interp_check(&orig, &m, "carry", &u64_cases(&[&[1, 5], &[3, 7], &[17, u64::MAX], &[9, 0x1234_5678_9abc_def0]]));
     }
 
     #[test]
-    fn chains_that_cannot_be_shorter_keep_their_shape() {
-        // Operands that arrive together; an address with its index and
-        // offset; two operands only.
-        let src = r#"
-func @flat(i64, i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, c: i64, d: i64):
-  t0 = iadd a, b
-  t1 = iadd t0, c
-  t2 = iadd t1, d
-  return t2
-}
-func @addr(i64, i64) -> i64 export {
-block0(p: i64, i: i64):
-  three = iconst.i64 3
-  s = ishl i, three
-  a = iadd p, s
-  k = iconst.i64 16
-  q = iadd a, k
-  v = load.i64 q
-  return v
-}
-func @pair(i64, i64) -> i64 export {
-block0(a: i64, b: i64):
-  m = imul a, b
-  t = iadd m, a
-  return t
-}
-"#;
-        let (orig, m, changed) = opt(src);
+    fn unchanged_shapes_shared_nodes_and_cross_block_defs_stay_intact() {
+        let (orig, m, changed) = reassoc_all(concat!(
+            "func @flat(i64, i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, c: i64, d: i64):\n  t0 = iadd a, b\n  t1 = iadd t0, c\n  t2 = iadd t1, d\n  return t2\n}\n",
+            "func @addr(i64, i64) -> i64 export {\nblock0(p: i64, i: i64):\n  three = iconst.i64 3\n  s = ishl i, three\n  a = iadd p, s\n  k = iconst.i64 16\n  q = iadd a, k\n  v = load.i64 q\n  return v\n}\n",
+            "func @pair(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  m = imul a, b\n  t = iadd m, a\n  return t\n}\n",
+            "func @shared(i64, i64, i64, i64) -> i64 export {\nblock0(a: i64, b: i64, c: i64, p: i64):\n  m = imul a, b\n  n = imul m, b\n  t0 = iadd n, a\n  t1 = iadd t0, c\n  store t0, p\n  return t1\n}\n",
+        ));
         assert!(!changed, "{m}");
         assert_eq!(orig.to_string(), m.to_string());
-    }
 
-    #[test]
-    fn a_node_with_another_use_is_a_leaf() {
-        // `t0` is returned through `s` too: it stays, and the tree above it
-        // has two leaves.
-        let src = r#"
-func @shared(i64, i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, c: i64, p: i64):
-  m = imul a, b
-  n = imul m, b
-  t0 = iadd n, a
-  t1 = iadd t0, c
-  store t0, p
-  return t1
-}
-"#;
-        let (orig, m, changed) = opt(src);
-        assert!(!changed, "{m}");
-        assert_eq!(orig.to_string(), m.to_string());
+        // Pre-loop `t0 = iadd a, b` must not be pulled across block boundaries.
+        let (orig, m, _) = reassoc_all(concat!(
+            "func @loop(i64, i64, i64) -> i64 export {\n",
+            "block0(a: i64, b: i64, n: i64):\n  t0 = iadd a, b\n  zero = iconst.i64 0\n  jump block1(zero, zero)\n",
+            "block1(i: i64, s: i64):\n  m = imul s, a\n  k = imul m, b\n  t1 = iadd k, t0\n  t2 = iadd t1, i\n  one = iconst.i64 1\n  j = iadd i, one\n  more = icmp ult j, n\n  brif more, block1(j, t2), block2\n",
+            "block2:\n  return t2\n}\n",
+        ));
+        let f = body(&m, "loop");
+        assert!(f.block_insts(f.entry_block().unwrap()).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })));
+        interp_check(&orig, &m, "loop", &u64_cases(&[&[1, 2, 5], &[7, 9, 0], &[u64::MAX, 3, 4]]));
     }
 
     #[test]
@@ -1039,440 +889,144 @@ block0(a: i64, b: i64, c: i64, p: i64):
         for op in ["iadd", "band", "bor", "bxor"] {
             for ty in ["i8", "i16", "i32", "i64"] {
                 let src = format!(
-                    r#"
-func @f(i64, i64, i64, i64) -> i64 export {{
-block0(a0: i64, b0: i64, c0: i64, d0: i64):
-  a = trunc.{ty} a0
-  b = trunc.{ty} b0
-  c = trunc.{ty} c0
-  d = trunc.{ty} d0
-  m = imul a, b
-  n = imul m, c
-  t0 = {op} n, a
-  t1 = {op} t0, b
-  t2 = {op} d, t1
-  t3 = {op} t2, c
-  x = isub t3, m
-  u0 = {op} x, a
-  u1 = {op} u0, t3
-  u2 = {op} u1, d
-  r = uext.i64 u2
-  return r
-}}
-"#
+                    "func @f(i64, i64, i64, i64) -> i64 export {{\nblock0(a0: i64, b0: i64, c0: i64, d0: i64):\n  a = trunc.{ty} a0\n  b = trunc.{ty} b0\n  c = trunc.{ty} c0\n  d = trunc.{ty} d0\n  m = imul a, b\n  n = imul m, c\n  t0 = {op} n, a\n  t1 = {op} t0, b\n  t2 = {op} d, t1\n  t3 = {op} t2, c\n  x = isub t3, m\n  u0 = {op} x, a\n  u1 = {op} u0, t3\n  u2 = {op} u1, d\n  r = uext.i64 u2\n  return r\n}}\n"
                 );
-                let src = if ty == "i64" { src.replace("trunc.i64 ", "iadd zero, ").replace("  a = ", "  zero = iconst.i64 0\n  a = ").replace("  r = uext.i64 u2\n  return r", "  return u2") } else { src };
-                let (orig, m, changed) = opt(&src);
+                let src = if ty == "i64" {
+                    src.replace("trunc.i64 ", "iadd zero, ")
+                        .replace("  a = ", "  zero = iconst.i64 0\n  a = ")
+                        .replace("  r = uext.i64 u2\n  return r", "  return u2")
+                } else {
+                    src
+                };
+                let (orig, m, changed) = reassoc_all(&src);
                 assert!(changed, "{op} {ty}:\n{m}");
-                let text = body(&m, "f");
-                assert_eq!(text.matches(&format!(" = {op} ")).count(), body(&orig, "f").matches(&format!(" = {op} ")).count(), "{text}");
+                let pat = format!(" = {op} ");
+                assert_eq!(count_ops(&text(&m, "f"), &pat), count_ops(&text(&orig, "f"), &pat));
                 let mut x = 0x9E37_79B9_7F4A_7C15u64;
-                for _ in 0..64 {
-                    let mut next = || {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        x
-                    };
-                    let args = [next(), next(), next(), next()];
-                    same(&orig, &m, "f", &args);
-                }
+                let mut next = || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    Val::u64(x)
+                };
+                let cases: Vec<Vec<Val>> = (0..64).map(|_| vec![next(), next(), next(), next()]).collect();
+                interp_check(&orig, &m, "f", &cases);
             }
         }
     }
 
     #[test]
-    fn a_tree_is_not_taken_across_blocks() {
-        // `t0` is computed before the loop: adding it there once is not the
-        // same work as adding it in every iteration.
-        let src = r#"
-func @loop(i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, n: i64):
-  t0 = iadd a, b
-  zero = iconst.i64 0
-  jump block1(zero, zero)
-block1(i: i64, s: i64):
-  m = imul s, a
-  k = imul m, b
-  t1 = iadd k, t0
-  t2 = iadd t1, i
-  one = iconst.i64 1
-  j = iadd i, one
-  more = icmp ult j, n
-  brif more, block1(j, t2), block2
-block2:
-  return t2
-}
-"#;
-        let (orig, m, _) = opt(src);
-        let f = m.body(m.decls.func_by_name("loop").unwrap()).unwrap();
-        let entry = f.entry_block().unwrap();
-        assert!(f.block_insts(entry).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })), "{m}");
-        for args in [[1, 2, 5], [7, 9, 0], [u64::MAX, 3, 4]] {
-            same(&orig, &m, "loop", &args);
+    fn loop_operands_regroups_invariants_shares_step_and_respects_hoist_guards() {
+        let nest = concat!(
+            "func @nest(i64, i64, i64) -> i64 export {\n",
+            "block0(a: i64, b: i64, n: i64):\n  zero = iconst.i64 0\n  jump block1(zero, b)\n",
+            "block1(i: i64, acc: i64):\n  go = icmp ult i, n\n  brif go, block2(zero, acc), block5\n",
+            "block2(j: i64, s: i64):\n  inner = icmp ult j, n\n  brif inner, block3, block4\n",
+            "block3:\n  t = iadd j, i\n  ta = iadd t, a\n  one = iconst.i64 1\n  u = iadd ta, one\n  s2 = bxor s, u\n  j2 = iadd j, one\n  jump block2(j2, s2)\n",
+            "block4:\n  o = iconst.i64 1\n  i2 = iadd i, o\n  jump block1(i2, s)\n",
+            "block5:\n  return acc\n}\n",
+        );
+        assert_eq!(regrouped(nest, "nest"), (4, 2));
+        assert_eq!(regrouped(&nest.replace("s2 = bxor s, u", "s1 = bxor s, u\n  s2 = bxor s1, t"), "nest"), (4, 3));
+
+        let pair = concat!(
+            "func @pair(i64, i64, i64) -> i64 export {\n",
+            "block0(a: i64, b: i64, n: i64):\n  zero = iconst.i64 0\n  jump block1(zero, b, zero)\n",
+            "block1(x: i64, y: i64, acc: i64):\n  go = icmp ult x, n\n  brif go, block2, block3\n",
+            "block2:\n  t = iadd x, y\n  c = iconst.i64 3\n  u = iadd t, c\n  acc2 = bxor acc, u\n  d = iconst.i64 3\n  x3 = iadd x, d\n  y2 = iadd y, a\n  jump block1(x3, y2, acc2)\n",
+            "block3:\n  return acc\n}\n",
+        );
+        assert_eq!(regrouped(pair, "pair"), (4, 3));
+        assert_eq!(regrouped(&pair.replace("d = iconst.i64 3", "d = iconst.i64 4"), "pair"), (4, 4));
+
+        // On x86-64, `(x + y) + imm32` folds into `lea`; on any target, never hoist across a direct use of `x`.
+        for (src, x86) in [
+            (pair.replace("iconst.i64 3", "iconst.i64 1"), true),
+            (pair.replace("iconst.i64 3", "iconst.i64 1").replace("acc2 = bxor acc, u", "acc1 = bxor acc, u\n  acc2 = bxor acc1, x"), false),
+        ] {
+            let mut m = parse(&src);
+            m.decls.x86_64 = x86;
+            let id = m.decls.func_by_name("pair").unwrap();
+            assert!(!loop_operands(m.bodies[id.index()].as_mut().unwrap(), x86));
         }
-    }
-
-    /// `src` after [`loop_operands`] and LICM: the additions in the block of
-    /// the first `bxor`, before and after, checked against the original on
-    /// every triple of `args`.
-    fn regrouped(src: &str, name: &str, args: &[u64]) -> (usize, usize) {
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name(name).unwrap();
-        let mut f = m.bodies[id.index()].take().unwrap();
-        let (block, _) = f.layout_insts().find(|&(_, i)| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Bxor, .. })).unwrap();
-        let adds = |f: &Function| f.block_insts(block).iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })).count();
-        let before = adds(&f);
-        crate::licm::run(&mut f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
-        let after = adds(&f);
-        m.bodies[id.index()] = Some(f);
-        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
-        for &a in args {
-            for &b in args {
-                for n in [0, 1, 2, 5] {
-                    same(&orig, &m, name, &[a, b, n]);
-                }
-            }
-        }
-        (before, after)
-    }
-
-    const WRAPPING: [u64; 5] = [0, 1, 3, 1 << 63, u64::MAX];
-
-    #[test]
-    fn additions_of_an_inner_loop_regroup_around_its_invariants() {
-        // `((j + i) + a) + 1` in the inner loop: `j + ((i + a) + 1)`, the
-        // sum in parentheses computed once per outer trip; in the outer loop
-        // `i` changes, so nothing of it moves out of both.
-        let src = r#"
-func @nest(i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, n: i64):
-  zero = iconst.i64 0
-  jump block1(zero, b)
-block1(i: i64, acc: i64):
-  go = icmp ult i, n
-  brif go, block2(zero, acc), block5
-block2(j: i64, s: i64):
-  inner = icmp ult j, n
-  brif inner, block3, block4
-block3:
-  t = iadd j, i
-  ta = iadd t, a
-  one = iconst.i64 1
-  u = iadd ta, one
-  s2 = bxor s, u
-  j2 = iadd j, one
-  jump block2(j2, s2)
-block4:
-  o = iconst.i64 1
-  i2 = iadd i, o
-  jump block1(i2, s)
-block5:
-  return acc
-}
-"#;
-        assert_eq!(regrouped(src, "nest", &WRAPPING), (4, 2));
-        // An inner sum the loop uses elsewhere stays.
-        let shared = src.replace("s2 = bxor s, u", "s1 = bxor s, u\n  s2 = bxor s1, t");
-        assert_eq!(regrouped(&shared, "nest", &WRAPPING), (4, 3));
-    }
-
-    #[test]
-    fn a_sum_with_a_counter_takes_the_counters_next_value() {
-        // `(x + y) + 3` beside `x + 3`, the next `x`: `y + (x + 3)`, one
-        // addition a trip less.
-        let src = r#"
-func @pair(i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, n: i64):
-  zero = iconst.i64 0
-  jump block1(zero, b, zero)
-block1(x: i64, y: i64, acc: i64):
-  go = icmp ult x, n
-  brif go, block2, block3
-block2:
-  t = iadd x, y
-  c = iconst.i64 3
-  u = iadd t, c
-  acc2 = bxor acc, u
-  d = iconst.i64 3
-  x3 = iadd x, d
-  y2 = iadd y, a
-  jump block1(x3, y2, acc2)
-block3:
-  return acc
-}
-"#;
-        assert_eq!(regrouped(src, "pair", &WRAPPING), (4, 3));
-        // Another constant: no `x + c` to share.
-        let other = src.replace("d = iconst.i64 3", "d = iconst.i64 4");
-        assert_eq!(regrouped(&other, "pair", &WRAPPING), (4, 4));
     }
 
     #[test]
     fn loop_invariant_add_distributes_across_shift_left() {
-        use forge_interp::{Val, check_refines, run_outcome};
+        let src = concat!(
+            "func @dist(i64, i64, i64) -> i64 export {\n",
+            "block0(base: i64, inv: i64, n: i64):\n  zero = iconst.i64 0\n  jump block1(zero, zero)\n",
+            "block1(j: i64, acc: i64):\n  go = icmp ult j, n\n  brif go, block2, block3\n",
+            "block2:\n  sum = iadd j, inv\n  c4 = iconst.i64 4\n  off = ishl sum, c4\n  p = iadd base, off\n  acc2 = bxor acc, p\n  one = iconst.i64 1\n  j2 = iadd j, one\n  jump block1(j2, acc2)\n",
+            "block3:\n  return acc\n}\n",
+        );
+        let (orig, m) = run_passes_fn(src, "dist", &["reassoc", "licm", "dce"], OptLevel::O3);
+        let f = body(&m, "dist");
+        assert_eq!(f.block_insts(f.layout[2]).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count(), 1);
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count(), 2);
+        let cases: Vec<Vec<Val>> = WRAPPING.iter().flat_map(|&a| {
+            [0u64, 1, 7, u64::MAX - 3].into_iter().flat_map(move |b| [0u64, 1, 5].map(move |n| vec![Val::u64(a), Val::u64(b), Val::u64(n)]))
+        }).collect();
+        interp_check(&orig, &m, "dist", &cases);
 
-        let src = r#"
-func @dist(i64, i64, i64) -> i64 export {
-block0(base: i64, inv: i64, n: i64):
-  zero = iconst.i64 0
-  jump block1(zero, zero)
-block1(j: i64, acc: i64):
-  go = icmp ult j, n
-  brif go, block2, block3
-block2:
-  sum = iadd j, inv
-  c4 = iconst.i64 4
-  off = ishl sum, c4
-  p = iadd base, off
-  acc2 = bxor acc, p
-  one = iconst.i64 1
-  j2 = iadd j, one
-  jump block1(j2, acc2)
-block3:
-  return acc
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("dist").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(&["reassoc", "licm", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(id).unwrap();
-        let b2 = f.layout[2];
-        // `inv << 4` is hoisted out of the loop body (`block2`), leaving only `j << 4` inside.
-        let shifts_in_loop = f.block_insts(b2).iter().filter(|&&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
-        assert_eq!(shifts_in_loop, 1, "{f}");
-        let total_shifts = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
-        assert_eq!(total_shifts, 2, "expected hoisted inv<<4 and in-loop j<<4:\n{f}");
-        for &a in &WRAPPING {
-            for &b in &[0u64, 1, 7, u64::MAX - 3] {
-                for n in [0u64, 1, 5] {
-                    let args = [Val::u64(a), Val::u64(b), Val::u64(n)];
-                    check_refines(&run_outcome(&orig, id, &args, 5000), &run_outcome(&m, id, &args, 5000)).unwrap();
-                }
-            }
-        }
-        // Multi-use `sum = j + inv` must not distribute.
-        let shared_src = src.replace("acc2 = bxor acc, p", "t1 = bxor acc, p\n  acc2 = bxor t1, sum");
-        let mut m2 = forge_ir::parse::parse_module(&shared_src).unwrap();
-        let id2 = m2.decls.func_by_name("dist").unwrap();
-        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(&["reassoc"], m2.bodies[id2.index()].as_mut().unwrap(), &cx2);
-        let f2 = m2.body(id2).unwrap();
-        let total2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count();
-        assert_eq!(total2, 1, "multi-use sum must not distribute:\n{f2}");
+        let shared = src.replace("acc2 = bxor acc, p", "t1 = bxor acc, p\n  acc2 = bxor t1, sum");
+        let (_, m2, _) = run_pass_fn(&shared, "dist", "reassoc", OptLevel::O3);
+        assert_eq!(body(&m2, "dist").layout_insts().filter(|&(_, i)| matches!(body(&m2, "dist").inst(i), InstData::Binary { op: BinaryOp::Ishl, .. })).count(), 1);
     }
 
     #[test]
-    fn reassociates_inner_subtree_when_carried_param_is_outermost() {
-        use forge_interp::{Val, check_refines, run_outcome};
+    fn carried_param_inner_subtree_dependent_leaf_and_four_way_pairs() {
+        let is_mul = |f: &Function, v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
 
-        // `s` is already the outermost operand of `s2 = iadd s, inner`, where
-        // `inner = (((late + e1) + e2) + e3)` has depth 6 instead of 4.
-        // Reassociating `inner` cuts the inner critical path while keeping `s` last.
-        let src = r#"
-func @f(i32, i32, i32, i32) -> i32 export {
-block0(x: i32, y: i32, z: i32, n: i32):
-  zero = iconst.i32 0
-  jump block1(zero, zero)
-block1(i: i32, s: i32):
-  go = icmp ult i, n
-  brif go, block2, block3
-block2:
-  t1 = imul x, y
-  t2 = imul t1, z
-  a1 = iadd t2, x
-  a2 = iadd a1, y
-  a3 = iadd a2, z
-  s2 = iadd s, a3
-  one = iconst.i32 1
-  i2 = iadd i, one
-  jump block1(i2, s2)
-block3:
-  return s
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
-        assert!(changed, "expected inner tree reassociation:\n{}", m.body(id).unwrap());
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(id).unwrap();
-        // `s` must still be an operand of `s2` (the outermost add passed back to block1).
-        let b2 = f.layout[2];
-        let term = f.terminator(b2).unwrap();
-        let s2 = f.list(crate::util::edge(f, term, 0).args)[1];
+        // Outermost carried `s`: reassociate inner `a3` so deep `imul` joins last inside `a3`.
+        let (orig, m, changed) = run_pass_fn(concat!(
+            "func @f(i32, i32, i32, i32) -> i32 export {\n",
+            "block0(x: i32, y: i32, z: i32, n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, zero)\n",
+            "block1(i: i32, s: i32):\n  go = icmp ult i, n\n  brif go, block2, block3\n",
+            "block2:\n  t1 = imul x, y\n  t2 = imul t1, z\n  a1 = iadd t2, x\n  a2 = iadd a1, y\n  a3 = iadd a2, z\n  s2 = iadd s, a3\n  one = iconst.i32 1\n  i2 = iadd i, one\n  jump block1(i2, s2)\n",
+            "block3:\n  return s\n}\n",
+        ), "f", "reassoc", OptLevel::O3);
+        assert!(changed);
+        let f = body(&m, "f");
+        let s2 = f.list(crate::util::edge(f, f.terminator(f.layout[2]).unwrap(), 0).args)[1];
         let s_param = f.block_params(f.layout[1])[1];
-        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else {
-            panic!("expected iadd root:\n{f}");
-        };
-        assert!(args.contains(&s_param), "carried param must remain outermost:\n{f}");
-        // The other operand of `s2` must add `t2` (the deep multiply) last, not first.
+        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else { panic!("{f}") };
+        assert!(args.contains(&s_param));
         let other = if args[0] == s_param { args[1] } else { args[0] };
-        let InstData::Binary { op: BinaryOp::Iadd, args: oargs } = *f.inst(f.value_inst(other).unwrap()) else {
-            panic!("expected iadd inner root:\n{f}");
-        };
-        let has_mul = |v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
-        assert!(has_mul(oargs[0]) || has_mul(oargs[1]), "expected late multiply at inner root:\n{f}");
-        for n in [0u32, 1, 5] {
-            let args = [
-                Val::new(Type::I32, 7),
-                Val::new(Type::I32, 13),
-                Val::new(Type::I32, 29),
-                Val::new(Type::I32, n as u128),
-            ];
-            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
-        }
-    }
+        let InstData::Binary { op: BinaryOp::Iadd, args: oargs } = *f.inst(f.value_inst(other).unwrap()) else { panic!("{f}") };
+        assert!(is_mul(f, oargs[0]) || is_mul(f, oargs[1]), "{f}");
+        let cases: Vec<Vec<Val>> = [0u128, 1, 5].map(|n| [7, 13, 29, n].map(|v| Val::new(Type::I32, v)).to_vec()).to_vec();
+        interp_check(&orig, &m, "f", &cases);
 
-    #[test]
-    fn does_not_force_carried_param_last_when_another_leaf_depends_on_it() {
-        use forge_interp::{Val, check_refines, run_outcome};
+        // Dependent leaf `late` arrives after `s`, so `late` must stay outermost.
+        let (orig, m, _) = run_pass_fn(concat!(
+            "func @f(i32, i32, i32) -> i32 export {\n",
+            "block0(x: i32, y: i32, n: i32):\n  zero = iconst.i32 0\n  jump block1(zero, x)\n",
+            "block1(i: i32, s: i32):\n  go = icmp ult i, n\n  brif go, block2, block3\n",
+            "block2:\n  k = iconst.i32 7\n  m1 = imul s, x\n  late = imul m1, y\n  t1 = iadd s, k\n  t2 = iadd t1, y\n  s2 = iadd t2, late\n  one = iconst.i32 1\n  i2 = iadd i, one\n  jump block1(i2, s2)\n",
+            "block3:\n  return s\n}\n",
+        ), "f", "reassoc", OptLevel::O3);
+        let f = body(&m, "f");
+        let s2 = f.list(crate::util::edge(f, f.terminator(f.layout[2]).unwrap(), 0).args)[1];
+        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else { panic!("{f}") };
+        assert!(is_mul(f, args[0]) || is_mul(f, args[1]), "{f}");
+        let cases: Vec<Vec<Val>> = [0u128, 1, 5].map(|n| [11, 19, n].map(|v| Val::new(Type::I32, v)).to_vec()).to_vec();
+        interp_check(&orig, &m, "f", &cases);
 
-        // `s2 = (((s + k) + e) + late)` where `late` transitively depends on `s`
-        // (via `m1 = imul s, x; late = imul m1, y`). `late` arrives strictly after `s`,
-        // so `reassoc` must NOT pull `s` after `late`.
-        let src = r#"
-func @f(i32, i32, i32) -> i32 export {
-block0(x: i32, y: i32, n: i32):
-  zero = iconst.i32 0
-  jump block1(zero, x)
-block1(i: i32, s: i32):
-  go = icmp ult i, n
-  brif go, block2, block3
-block2:
-  k = iconst.i32 7
-  m1 = imul s, x
-  late = imul m1, y
-  t1 = iadd s, k
-  t2 = iadd t1, y
-  s2 = iadd t2, late
-  one = iconst.i32 1
-  i2 = iadd i, one
-  jump block1(i2, s2)
-block3:
-  return s
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        let _ = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(id).unwrap();
-        let b2 = f.layout[2];
-        let term = f.terminator(b2).unwrap();
-        let s2 = f.list(crate::util::edge(f, term, 0).args)[1];
-        let InstData::Binary { op: BinaryOp::Iadd, args } = *f.inst(f.value_inst(s2).unwrap()) else {
-            panic!("expected iadd root:\n{f}");
-        };
-        let is_mul = |v: Value| f.value_inst_data(v).is_some_and(|d| matches!(d, InstData::Binary { op: BinaryOp::Imul, .. }));
-        assert!(is_mul(args[0]) || is_mul(args[1]), "dependent late leaf must stay last, not carried param:\n{f}");
-        for n in [0u32, 1, 5] {
-            let args = [
-                Val::new(Type::I32, 11),
-                Val::new(Type::I32, 19),
-                Val::new(Type::I32, n as u128),
-            ];
-            check_refines(&run_outcome(&orig, id, &args, 10_000), &run_outcome(&m, id, &args, 10_000)).unwrap();
-        }
-    }
-
-    #[test]
-    fn four_way_reduction_builds_balanced_pairs_placed_early() {
-        let src = r#"
-func @f(i64, i64) -> i64 local {
-block0(p: i64, n: i64):
-  z = iconst.i64 0
-  jump block1(z, z)
-block1(i: i64, acc: i64):
-  c = icmp ult i, n
-  brif c, block2, block3
-block2:
-  a0 = load.i64 notrap p
-  a1 = load.i64 notrap p+8
-  a2 = load.i64 notrap p+16
-  a3 = load.i64 notrap p+24
-  s0 = iadd acc, a0
-  s1 = iadd s0, a1
-  s2 = iadd s1, a2
-  s3 = iadd s2, a3
-  k1 = iconst.i64 1
-  i2 = iadd i, k1
-  jump block1(i2, s3)
-block3:
-  return acc
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(id).unwrap();
-        let b2 = f.layout[2];
-        let insts = f.block_insts(b2);
-        // The first pair `a0 + a1` should appear immediately after `a1`, before `a2`/`a3`.
-        let load_positions: Vec<usize> = insts
-            .iter()
-            .enumerate()
-            .filter_map(|(pos, &i)| matches!(f.inst(i), InstData::Load { .. }).then_some(pos))
-            .collect();
-        let first_add = insts
-            .iter()
-            .position(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }))
-            .unwrap();
-        assert!(first_add > load_positions[1] && first_add < load_positions[2], "pair add should be placed right after a1, before a2:
-{f}");
-    }
-
-    #[test]
-    fn loop_operands_does_not_hoist_imm32_step_on_x86_64_or_across_use() {
-        let src = r#"
-func @pair(i64, i64, i64) -> i64 export {
-block0(a: i64, b: i64, n: i64):
-  zero = iconst.i64 0
-  jump block1(zero, b, zero)
-block1(x: i64, y: i64, acc: i64):
-  go = icmp ult x, n
-  brif go, block2, block3
-block2:
-  t = iadd x, y
-  c = iconst.i64 1
-  u = iadd t, c
-  acc2 = bxor acc, u
-  d = iconst.i64 1
-  x3 = iadd x, d
-  y2 = iadd y, a
-  jump block1(x3, y2, acc2)
-block3:
-  return acc
-}
-"#;
-        // On x86-64, `(x + y) + 1` lowers to a single `lea`, so `x + 1` must
-        // not be hoisted above `acc2`.
-        let mut m = parse_module(src).unwrap();
-        m.decls.x86_64 = true;
-        let id = m.decls.func_by_name("pair").unwrap();
-        let f = m.bodies[id.index()].as_mut().unwrap();
-        assert!(!loop_operands(f, true), "unexpected x86-64 hoist:\n{f}");
-
-        // On any target, never hoist `x + c` across a remaining direct use of `x`.
-        let with_use = src.replace("acc2 = bxor acc, u", "acc1 = bxor acc, u\n  acc2 = bxor acc1, x");
-        let mut m2 = parse_module(&with_use).unwrap();
-        let id2 = m2.decls.func_by_name("pair").unwrap();
-        let f2 = m2.bodies[id2.index()].as_mut().unwrap();
-        assert!(!loop_operands(f2, false), "hoisted across direct use of x:\n{f2}");
+        // 4-way reduction builds balanced pairs placed right after `a1`, before `a2`.
+        let (_, m, changed) = run_pass_fn(concat!(
+            "func @f(i64, i64) -> i64 local {\n",
+            "block0(p: i64, n: i64):\n  z = iconst.i64 0\n  jump block1(z, z)\n",
+            "block1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\n",
+            "block2:\n  a0 = load.i64 notrap p\n  a1 = load.i64 notrap p+8\n  a2 = load.i64 notrap p+16\n  a3 = load.i64 notrap p+24\n",
+            "  s0 = iadd acc, a0\n  s1 = iadd s0, a1\n  s2 = iadd s1, a2\n  s3 = iadd s2, a3\n  k1 = iconst.i64 1\n  i2 = iadd i, k1\n  jump block1(i2, s3)\n",
+            "block3:\n  return acc\n}\n",
+        ), "f", "reassoc", OptLevel::O3);
+        assert!(changed);
+        let f = body(&m, "f");
+        let insts = f.block_insts(f.layout[2]);
+        let loads: Vec<usize> = insts.iter().enumerate().filter_map(|(pos, &i)| matches!(f.inst(i), InstData::Load { .. }).then_some(pos)).collect();
+        let first_add = insts.iter().position(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. })).unwrap();
+        assert!(first_add > loads[1] && first_add < loads[2], "{f}");
     }
 }

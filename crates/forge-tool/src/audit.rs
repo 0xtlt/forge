@@ -1,18 +1,5 @@
-//! `forge audit`: security advisories, licenses and SBOMs for `Cargo.lock`.
-//!
-//! Stands in for `cargo audit` (RustSec advisories), the license part of
-//! `cargo deny`, and SBOM generators (CycloneDX 1.5, SPDX 2.3):
-//!
-//! ```text
-//! forge audit [--lockfile PATH] [--db PATH] [--no-fetch] [--ignore ID]...
-//!             [--deny-warnings] [--licenses] [--sbom cyclonedx|spdx] [--sbom-out PATH] [--json]
-//! ```
-//!
-//! The advisory database is the official RustSec git repository, cloned
-//! shallowly into `$FORGE_HOME/advisory-db` (refreshed at most hourly) with
-//! the `git` command. `--db DIR` reads another copy, `--no-fetch` never
-//! touches the network. Advisories are matched against every crates.io
-//! package of the lock file with Cargo's version ranges (`semver.rs`).
+//! `forge audit`: RustSec security advisories, SPDX license auditing, and CycloneDX 1.5 / SPDX 2.3 SBOMs for `Cargo.lock`.
+//! Clones/refreshes RustSec's advisory DB into `$FORGE_HOME/advisory-db` (hourly) unless `--db` or `--no-fetch` is given.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,44 +32,23 @@ impl Paint {
         if self.0 { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
     }
 
-    pub fn bold(self, s: &str) -> String {
-        self.paint("1", s)
-    }
-
-    pub fn dim(self, s: &str) -> String {
-        self.paint("2", s)
-    }
-
-    pub fn red(self, s: &str) -> String {
-        self.paint("1;31", s)
-    }
-
-    pub fn yellow(self, s: &str) -> String {
-        self.paint("33", s)
-    }
-
-    pub fn green(self, s: &str) -> String {
-        self.paint("32", s)
-    }
-
-    pub fn cyan(self, s: &str) -> String {
-        self.paint("36", s)
-    }
+    pub fn bold(self, s: &str) -> String { self.paint("1", s) }
+    pub fn dim(self, s: &str) -> String { self.paint("2", s) }
+    pub fn red(self, s: &str) -> String { self.paint("1;31", s) }
+    pub fn yellow(self, s: &str) -> String { self.paint("33", s) }
+    pub fn green(self, s: &str) -> String { self.paint("32", s) }
+    pub fn cyan(self, s: &str) -> String { self.paint("36", s) }
 }
 
-/// `s` padded to `width` display columns (ASCII), whatever its colors.
+/// Pads `colored` to `width` ASCII display columns using `plain_len`.
 pub fn pad(colored: &str, plain_len: usize, width: usize) -> String {
     format!("{colored}{}", " ".repeat(width.saturating_sub(plain_len)))
 }
 
 pub fn cargo_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("CARGO_HOME") {
-        return PathBuf::from(h);
-    }
-    std::env::home_dir().unwrap_or_else(std::env::temp_dir).join(".cargo")
+    crate::util::cargo_home(None).unwrap_or_else(|| std::env::temp_dir().join(".cargo"))
 }
 
-/// The nearest `name` in `start` or one of its parents.
 pub fn find_upwards(start: &Path, name: &str) -> Option<PathBuf> {
     start.ancestors().map(|d| d.join(name)).find(|p| p.is_file())
 }
@@ -95,7 +61,6 @@ pub struct LockPackage {
     pub version: String,
     pub source: Option<String>,
     pub checksum: Option<String>,
-    /// As written: `name`, `name version` or `name version (source)`.
     pub dependencies: Vec<String>,
 }
 
@@ -106,20 +71,15 @@ impl LockPackage {
 
     pub fn purl(&self) -> String {
         let mut p = format!("pkg:cargo/{}@{}", purl_escape(&self.name), purl_escape(&self.version));
-        if let Some(src) = &self.source
-            && !is_crates_io(src)
-        {
+        if let Some(src) = self.source.as_deref().filter(|s| !is_crates_io(s)) {
             if let Some(git) = src.strip_prefix("git+") {
-                // `vcs_url` takes the revision as `@<rev>` (the purl spec, SPDX
-                // downloadLocation): the commit the lockfile pinned after `#`.
                 let url = git.split(['?', '#']).next().unwrap_or(git);
-                let rev = git.rsplit_once('#').map(|(_, rev)| rev).filter(|rev| !rev.is_empty());
-                let vcs = match rev {
+                let vcs = match git.rsplit_once('#').map(|(_, r)| r).filter(|r| !r.is_empty()) {
                     Some(rev) => format!("git+{url}@{rev}"),
                     None => format!("git+{url}"),
                 };
                 let _ = write!(p, "?vcs_url={}", purl_escape(&vcs));
-            } else if let Some(reg) = src.split_once('+').map(|(_, u)| u) {
+            } else if let Some((_, reg)) = src.split_once('+') {
                 let _ = write!(p, "?repository_url={}", purl_escape(reg));
             }
         }
@@ -131,9 +91,6 @@ pub fn is_crates_io(source: &str) -> bool {
     matches!(source, "registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/")
 }
 
-/// Whether a directory of Cargo's registry caches is crates.io's: Cargo
-/// names it after the index, `index.crates.io-...` for the sparse one and
-/// `github.com-...` for the git one (the protocol before it).
 pub fn is_crates_io_registry_dir(name: &str) -> bool {
     name.starts_with("index.crates.io-") || name.starts_with("github.com-")
 }
@@ -156,14 +113,12 @@ pub struct Lockfile {
     pub packages: Vec<LockPackage>,
 }
 
-/// Parses every lock file format Cargo wrote: v1 (checksums in
-/// `[metadata]`), v2, v3 and v4 (`version = N` at the top).
+/// Parses Cargo.lock v1 (including `[root]` and `[metadata]` checksums) through v4.
 pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
     let doc = toml_edit::Document::parse(text).map_err(|e| e.to_string())?;
     let root = doc.as_table();
     let explicit = root.get("version").and_then(|v| v.as_integer());
     let metadata = root.get("metadata").and_then(|m| m.as_table_like());
-    // Early v1 lockfiles put the project's own package in [root].
     let root_package = root.get("root").and_then(|p| p.as_table());
     let list = root.get("package").and_then(|p| p.as_array_of_tables());
     let mut packages = Vec::new();
@@ -175,7 +130,6 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
         let dependencies = t.get("dependencies").and_then(|d| d.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         packages.push(LockPackage { checksum: s("checksum"), source: s("source"), name, version, dependencies });
     }
-    // v1: `"checksum NAME VERSION (SOURCE)" = "HASH"`.
     if let Some(meta) = metadata {
         for (key, value) in meta.iter() {
             let Some(rest) = key.strip_prefix("checksum ") else { continue };
@@ -190,16 +144,18 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, String> {
     }
     let version = match explicit {
         Some(v) => v as u32,
-        None if root_package.is_some() => 1,
-        None if metadata.is_some_and(|m| m.iter().any(|(k, _)| k.starts_with("checksum "))) => 1,
-        None if packages.iter().any(|p| p.dependencies.iter().any(|d| d.contains(" ("))) => 1,
+        None if root_package.is_some()
+            || metadata.is_some_and(|m| m.iter().any(|(k, _)| k.starts_with("checksum ")))
+            || packages.iter().any(|p| p.dependencies.iter().any(|d| d.contains(" ("))) =>
+        {
+            1
+        }
         None => 2,
     };
     Ok(Lockfile { version, packages })
 }
 
 impl Lockfile {
-    /// The package a `dependencies` entry names.
     fn resolve(&self, entry: &str) -> Option<usize> {
         let mut parts = entry.splitn(3, ' ');
         let name = parts.next()?;
@@ -211,8 +167,7 @@ impl Lockfile {
         let matches_source = |p: &LockPackage| match (source, p.source.as_deref()) {
             (None, _) => true,
             (Some(wanted), Some(locked)) => {
-                // Cargo leaves the commit off a Git dependency reference,
-                // but includes it in the package's source.
+                // Cargo omits `#<rev>` on git dependency refs but includes it in package `source`.
                 locked == wanted || (wanted.starts_with("git+") && locked.split_once('#').is_some_and(|(url, _)| url == wanted))
             }
             _ => false,
@@ -220,31 +175,25 @@ impl Lockfile {
         self.packages.iter().position(|p| p.name == name && version.is_none_or(|v| p.version == v) && matches_source(p))
     }
 
-    /// Each package's dependencies, as indices.
     pub fn edges(&self) -> Vec<Vec<usize>> {
         self.packages.iter().map(|p| p.dependencies.iter().filter_map(|d| self.resolve(d)).collect()).collect()
     }
 
-    /// The shortest chain from package `i` up to a package nothing depends
-    /// on (a workspace member, usually).
+    /// Shortest chain from package `i` up to a root package with no parents.
     pub fn path_to_root(&self, i: usize, edges: &[Vec<usize>]) -> Vec<usize> {
-        let mut parents: Vec<Vec<usize>> = vec![Vec::new(); self.packages.len()];
+        let mut parents = vec![Vec::new(); self.packages.len()];
         for (from, deps) in edges.iter().enumerate() {
             for &to in deps {
                 parents[to].push(from);
             }
         }
-        let mut prev = vec![usize::MAX; self.packages.len()];
-        let mut seen = vec![false; self.packages.len()];
+        let (mut prev, mut seen) = (vec![usize::MAX; self.packages.len()], vec![false; self.packages.len()]);
         let mut queue = VecDeque::from([i]);
         seen[i] = true;
         while let Some(n) = queue.pop_front() {
             if parents[n].is_empty() {
                 let mut chain = vec![n];
-                while let Some(&last) = chain.last() {
-                    if prev[last] == usize::MAX {
-                        break;
-                    }
+                while let Some(&last) = chain.last().filter(|&&l| prev[l] != usize::MAX) {
                     chain.push(prev[last]);
                 }
                 chain.reverse();
@@ -261,8 +210,6 @@ impl Lockfile {
         vec![i]
     }
 
-    /// The local package of this name, using the manifest's version when
-    /// several path packages share it.
     pub fn local_package(&self, name: &str, version: Option<&str>) -> Option<usize> {
         let local: Vec<usize> = self.packages.iter().enumerate().filter(|(_, p)| p.source.is_none() && p.name == name).map(|(i, _)| i).collect();
         match local.as_slice() {
@@ -290,18 +237,14 @@ pub struct Advisory {
 }
 
 impl Advisory {
-    /// Vulnerable: neither patched nor unaffected.
     pub fn affects(&self, v: &Version) -> bool {
         !self.withdrawn && !self.patched.iter().chain(&self.unaffected).any(|r| r.rustsec_contains(v))
     }
 }
 
-/// The TOML between a ```` ```toml ```` line and the next line that is
-/// only ```` ``` ````, and the Markdown after it. A fence inside a TOML
-/// string (`description = "use ``` here"`) does not close the block.
+/// Extracts fenced ```` ```toml ```` front matter (only closing on a fence-only line) and trailing Markdown.
 fn markdown_front_matter(text: &str) -> Result<(&str, &str), String> {
-    let mut offset = 0;
-    let mut start = None;
+    let (mut offset, mut start) = (0, None);
     for line in text.split_inclusive('\n') {
         let end = offset + line.len();
         let bare = line.trim_end_matches(['\n', '\r']).trim_end();
@@ -316,12 +259,8 @@ fn markdown_front_matter(text: &str) -> Result<(&str, &str), String> {
     Err(if start.is_some() { "unterminated ```toml front matter (no closing ``` line)".into() } else { "no ```toml front matter".into() })
 }
 
-/// One advisory file: the TOML front matter of a `.md` (title from its `#`
-/// heading), or a legacy `.toml`.
 pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
-    let (toml, body) = if markdown { markdown_front_matter(text)? } else {
-        (text, "")
-    };
+    let (toml, body) = if markdown { markdown_front_matter(text)? } else { (text, "") };
     let doc = toml_edit::Document::parse(toml).map_err(|e| e.to_string())?;
     let adv = doc.get("advisory").and_then(|a| a.as_table_like()).ok_or("no [advisory] table")?;
     let s = |k: &str| adv.get(k).and_then(|v| v.as_str()).map(str::to_string);
@@ -329,13 +268,16 @@ pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
         t.and_then(|t| t.get(k)).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
     let versions = doc.get("versions").and_then(|v| v.as_table_like());
-    let reqs = |k: &str| -> Result<Vec<VersionReq>, String> { list(versions, k).iter().map(|r| VersionReq::parse(r).ok_or_else(|| format!("bad version range {r:?}"))).collect() };
-    let title = body
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("# "))
-        .map(|t| t.trim().to_string())
-        .or_else(|| s("title"))
-        .unwrap_or_default();
+    let reqs = |k: &str| -> Result<Vec<VersionReq>, String> {
+        list(versions, k).iter().map(|r| VersionReq::parse(r).ok_or_else(|| format!("bad version range {r:?}"))).collect()
+    };
+    let title = body.lines().find_map(|l| l.trim().strip_prefix("# ")).map(|t| t.trim().to_string()).or_else(|| s("title")).unwrap_or_default();
+    let withdrawn = adv.get("withdrawn").and_then(|v| v.as_value()).is_some_and(|v| match v {
+        toml_edit::Value::Datetime(_) => true,
+        toml_edit::Value::String(s) => !s.value().trim().is_empty(),
+        toml_edit::Value::Boolean(b) => *b.value(),
+        _ => false,
+    });
     Ok(Advisory {
         id: s("id").ok_or("no advisory id")?,
         package: s("package").ok_or("no advisory package")?,
@@ -345,14 +287,7 @@ pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
         aliases: list(Some(adv), "aliases"),
         cvss: s("cvss"),
         informational: s("informational"),
-        // A date (`withdrawn = 2021-02-01` or as a string) says when; `false`
-        // or an empty string is not a withdrawal.
-        withdrawn: adv.get("withdrawn").and_then(|v| v.as_value()).is_some_and(|v| match v {
-            toml_edit::Value::Datetime(_) => true,
-            toml_edit::Value::String(s) => !s.value().trim().is_empty(),
-            toml_edit::Value::Boolean(b) => *b.value(),
-            _ => false,
-        }),
+        withdrawn,
         patched: reqs("patched")?,
         unaffected: reqs("unaffected")?,
     })
@@ -360,25 +295,17 @@ pub fn parse_advisory(text: &str, markdown: bool) -> Result<Advisory, String> {
 
 pub struct Database {
     pub advisories: Vec<Advisory>,
-    /// Files that could not be read or parsed.
     pub errors: Vec<String>,
 }
 
-/// Every advisory under `<db>/crates/<name>/` (the `rust/` advisories are
-/// about the toolchain, not a lock file).
+/// Loads all crate advisories under `<dir>/crates/<name>/`.
 pub fn load_database(dir: &Path) -> Result<Database, String> {
     let crates = dir.join("crates");
     let entries = fs::read_dir(&crates).map_err(|e| format!("{}: {e} (not a RustSec advisory database?)", crates.display()))?;
     let mut db = Database { advisories: Vec::new(), errors: Vec::new() };
     let mut files = Vec::new();
     for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                db.errors.push(format!("{}: {e}", crates.display()));
-                continue;
-            }
-        };
+        let Ok(entry) = entry.inspect_err(|e| db.errors.push(format!("{}: {e}", crates.display()))) else { continue };
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
@@ -396,10 +323,12 @@ pub fn load_database(dir: &Path) -> Result<Database, String> {
     }
     files.sort();
     for path in files {
-        let markdown = match path.extension().and_then(|e| e.to_str()) {
-            Some("md") => true,
-            Some("toml") => false,
-            _ => continue,
+        let Some(markdown) = (match path.extension().and_then(|e| e.to_str()) {
+            Some("md") => Some(true),
+            Some("toml") => Some(false),
+            _ => None,
+        }) else {
+            continue;
         };
         match fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse_advisory(&t, markdown)) {
             Ok(a) => db.advisories.push(a),
@@ -409,9 +338,9 @@ pub fn load_database(dir: &Path) -> Result<Database, String> {
     Ok(db)
 }
 
-/// Clones or refreshes the database in `dir` (shallow, at most hourly).
+/// Shallowly clones or refreshes the advisory database in `dir` (at most hourly).
 pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
-    // `--` keeps the URL a URL, but an option-looking one is refused outright.
+    // Reject option-like or control-character URLs even with `--`.
     if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
         return Err(format!("invalid advisory database URL {url:?}"));
     }
@@ -425,8 +354,7 @@ pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
     };
     let stamp = dir.join(".git/forge-fetched");
     if dir.join(".git").is_dir() {
-        let fresh = fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < REFRESH);
-        if fresh {
+        if fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < REFRESH) {
             return Ok(());
         }
         git(&["fetch", "--quiet", "--depth", "1", "--", url, "HEAD"], Some(dir))?;
@@ -437,12 +365,10 @@ pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
         }
         let parent = dir.parent().ok_or("advisory db path has no parent")?;
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        // Clone next to it, then rename: never a half-cloned database.
         let tmp = parent.join(format!(".advisory-db.tmp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let tmp_str = tmp.to_str().ok_or("non-UTF-8 path")?;
-        let cloned = git(&["clone", "--quiet", "--depth", "1", "--", url, tmp_str], None);
-        if let Err(e) = cloned {
+        if let Err(e) = git(&["clone", "--quiet", "--depth", "1", "--", url, tmp_str], None) {
             let _ = fs::remove_dir_all(&tmp);
             return Err(e);
         }
@@ -454,8 +380,7 @@ pub fn fetch_database(dir: &Path, url: &str) -> Result<(), String> {
 
 // ---------------------------------------------------------------- CVSS
 
-/// The CVSS v3.x base score of a vector (`CVSS:3.1/AV:N/AC:L/...`). v4.0
-/// vectors are not scored.
+/// CVSS v3.x base score (`None` for v4.0 or malformed vectors).
 pub fn cvss3_score(vector: &str) -> Option<f64> {
     let mut parts = vector.split('/');
     if !matches!(parts.next()?, "CVSS:3.0" | "CVSS:3.1") {
@@ -469,31 +394,22 @@ pub fn cvss3_score(vector: &str) -> Option<f64> {
         }
     }
     let m = |k: &str| metrics.get(k).copied();
-    let changed = match m("S")? {
-        "U" => false,
-        "C" => true,
-        _ => return None,
-    };
+    let changed = match m("S")? { "U" => false, "C" => true, _ => return None };
     let av = match m("AV")? { "N" => 0.85, "A" => 0.62, "L" => 0.55, "P" => 0.2, _ => return None };
     let ac = match m("AC")? { "L" => 0.77, "H" => 0.44, _ => return None };
     let pr = match (m("PR")?, changed) {
-        ("N", _) => 0.85,
-        ("L", false) => 0.62,
-        ("L", true) => 0.68,
-        ("H", false) => 0.27,
-        ("H", true) => 0.5,
-        _ => return None,
+        ("N", _) => 0.85, ("L", false) => 0.62, ("L", true) => 0.68, ("H", false) => 0.27, ("H", true) => 0.5, _ => return None,
     };
     let ui = match m("UI")? { "N" => 0.85, "R" => 0.62, _ => return None };
     let cia = |k: &str| match m(k)? { "H" => Some(0.56), "L" => Some(0.22), "N" => Some(0.0), _ => None };
     let iss = 1.0 - (1.0 - cia("C")?) * (1.0 - cia("I")?) * (1.0 - cia("A")?);
     let impact = if changed { 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02f64).powi(15) } else { 6.42 * iss };
-    let exploitability = 8.22 * av * ac * pr * ui;
     if impact <= 0.0 {
         return Some(0.0);
     }
+    let exploitability = 8.22 * av * ac * pr * ui;
     let raw = if changed { (1.08 * (impact + exploitability)).min(10.0) } else { (impact + exploitability).min(10.0) };
-    // CVSS 3.1 Roundup: the smallest one-decimal number >= raw.
+    // CVSS 3.1 Roundup: smallest one-decimal value >= raw.
     let int = (raw * 100_000.0).round() as i64;
     Some(if int % 10_000 == 0 { int as f64 / 100_000.0 } else { ((int / 10_000) + 1) as f64 / 10.0 })
 }
@@ -546,7 +462,6 @@ const COPYLEFT: &[&str] = &[
     "AGPL-1.0", "AGPL-3.0", "AGPL-1.0-only", "AGPL-1.0-or-later", "AGPL-3.0-only", "AGPL-3.0-or-later", "SSPL-1.0", "EUPL-1.0", "EUPL-1.1", "EUPL-1.2", "OSL-1.0", "OSL-2.0",
     "OSL-2.1", "OSL-3.0", "CPAL-1.0", "CECILL-2.1", "RPL-1.5", "Sleepycat",
 ];
-/// Common SPDX license exceptions (`WITH ...`).
 const EXCEPTIONS: &[&str] = &[
     "LLVM-exception", "Classpath-exception-2.0", "GCC-exception-2.0", "GCC-exception-3.1", "Autoconf-exception-2.0", "Autoconf-exception-3.0", "Bison-exception-2.2", "Font-exception-2.0",
     "OpenJDK-assembly-exception-1.0", "Qt-GPL-exception-1.0", "Qt-LGPL-exception-1.1", "u-boot-exception-2.0", "Linux-syscall-note", "WxWindows-exception-3.1", "GPL-3.0-linking-exception",
@@ -557,12 +472,10 @@ fn find_ci<'a>(list: &[&'a str], id: &str) -> Option<&'a str> {
     list.iter().copied().find(|k| k.eq_ignore_ascii_case(id))
 }
 
-/// SPDX `idstring`: letters, digits, `.` and `-`.
 fn is_idstring(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-/// A license reference: `LicenseRef-x` or `DocumentRef-y:LicenseRef-x`.
 fn is_license_ref(s: &str) -> bool {
     let s = match s.split_once(':') {
         Some((doc, rest)) => match doc.strip_prefix("DocumentRef-") {
@@ -574,9 +487,6 @@ fn is_license_ref(s: &str) -> bool {
     s.strip_prefix("LicenseRef-").is_some_and(is_idstring)
 }
 
-/// One license term of an expression: its kind, and its canonical SPDX
-/// spelling when it is on the SPDX license list (or a `LicenseRef-`).
-/// `None` when the token is not a syntactically valid license id.
 fn license_term(token: &str) -> Option<(LicenseKind, Option<String>)> {
     if is_license_ref(token) {
         return Some((LicenseKind::Unknown, Some(token.to_string())));
@@ -584,14 +494,10 @@ fn license_term(token: &str) -> Option<(LicenseKind, Option<String>)> {
     if token.contains(':') || token.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("LicenseRef-")) || token.get(..12).is_some_and(|p| p.eq_ignore_ascii_case("DocumentRef-")) {
         return None;
     }
-    let (id, plus) = match token.strip_suffix('+') {
-        Some(id) => (id, "+"),
-        None => (token, ""),
-    };
+    let (id, plus) = token.strip_suffix('+').map_or((token, ""), |id| (id, "+"));
     if !is_idstring(id) {
         return None;
     }
-    // `GPL-2.0+` is on the list itself; `MIT+` is `MIT` or later.
     let lookup = |list: &[&str]| find_ci(list, token).map(str::to_string).or_else(|| find_ci(list, id).map(|k| format!("{k}{plus}")));
     Some(if let Some(k) = lookup(PERMISSIVE) {
         (LicenseKind::Permissive, Some(k))
@@ -606,43 +512,30 @@ fn license_term(token: &str) -> Option<(LicenseKind, Option<String>)> {
     })
 }
 
-/// A parsed SPDX expression: its classification and, when every license
-/// and exception is a known SPDX id, the normalized expression.
 struct Spdx {
     kind: LicenseKind,
     normalized: Option<String>,
 }
 
-/// Deepest parenthesis nesting [`parse_spdx`] accepts.
 const MAX_SPDX_DEPTH: usize = 64;
 
-/// Parses an SPDX license expression (SPDX 2.3 annex D): license ids,
-/// `LicenseRef-`s, `+`, `WITH` exceptions, `AND`, `OR` and parentheses,
-/// with the legacy `/` separator read as `OR`. Each token is checked, so a
-/// stray comma or quote makes the expression invalid.
+/// Parses SPDX 2.3 license expressions (including legacy `/` as `OR`).
 fn parse_spdx(expr: &str) -> Option<Spdx> {
     let spaced = expr.replace('(', " ( ").replace(')', " ) ").replace('/', " OR ");
     let tokens: Vec<&str> = spaced.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
     }
-    // The parser recurses once per `(`: a crafted `license` field of
-    // thousands of parentheses in some dependency's manifest would
-    // overflow the stack. Real expressions nest two or three deep.
+    // Bound recursion depth against crafted manifests with deep `(((` chains.
     let mut depth = 0usize;
     for &t in &tokens {
-        depth = match t {
-            "(" => depth + 1,
-            ")" => depth.saturating_sub(1),
-            _ => depth,
-        };
+        depth = match t { "(" => depth + 1, ")" => depth.saturating_sub(1), _ => depth };
         if depth > MAX_SPDX_DEPTH {
             return None;
         }
     }
     let is_op = |w: &str| ["AND", "OR", "WITH"].iter().any(|op| w.eq_ignore_ascii_case(op));
-    // (kind, normalized text, is an `OR` list: parenthesized inside `AND`)
-    type Node = (LicenseKind, Option<String>, bool);
+    type Node = (LicenseKind, Option<String>, bool); // (kind, normalized, is_or)
     fn or(t: &[&str], i: &mut usize, is_op: &dyn Fn(&str) -> bool) -> Option<Node> {
         let mut parts = vec![and(t, i, is_op)?];
         while t.get(*i).is_some_and(|w| w.eq_ignore_ascii_case("OR")) {
@@ -697,33 +590,21 @@ fn parse_spdx(expr: &str) -> Option<Spdx> {
     (i == tokens.len()).then_some(Spdx { kind, normalized })
 }
 
-/// Classifies an SPDX expression: `OR` takes the most permissive choice,
-/// `AND` the most restrictive, `WITH` exceptions keep their license. The
-/// legacy `/` separator means `OR`. `None` when it is not a valid
-/// expression; ids that are well formed but not on the SPDX list are
-/// `Unknown`.
 pub fn classify_license(expr: &str) -> Option<LicenseKind> {
     parse_spdx(expr).map(|s| s.kind)
 }
 
-/// A normalized SPDX expression for an SBOM (`/` written as `OR`, ids in
-/// their SPDX spelling), or `None` unless it is valid and every license and
-/// exception is a known SPDX id or a `LicenseRef-`.
 pub fn spdx_expression(expr: &str) -> Option<String> {
     parse_spdx(expr)?.normalized
 }
 
-/// The full identity of a lock file package: two registries (or a registry
-/// and a git source) may ship the same name and version.
 pub type PackageKey = (String, String, Option<String>);
 
 pub fn package_key(p: &LockPackage) -> PackageKey {
     (p.name.clone(), p.version.clone(), p.source.clone())
 }
 
-/// A registry crate name as crates.io accepts it: an ASCII letter, then
-/// letters, digits, `_` and `-` (at most 64). Anything else never reaches
-/// a URL, a command line or a path.
+/// Validates crates.io crate names (ASCII letter + up to 63 alphanumerics/`_`/`-`) before URL/path use.
 pub fn valid_crate_name(name: &str) -> bool {
     name.len() <= 64 && name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
@@ -762,22 +643,19 @@ fn package_meta(dir: &Path) -> Option<(String, Option<String>, PackageMeta)> {
         }
     };
     let version = if pkg.contains_key("version") { field("version") } else { Some("0.0.0".to_string()) };
-    let meta = PackageMeta {
-        license: field("license"),
-        license_file: pkg.get("license-file").is_some(),
-        description: field("description"),
-        repository: field("repository"),
-    };
-    Some((name, version, meta))
+    Some((
+        name,
+        version,
+        PackageMeta { license: field("license"), license_file: pkg.get("license-file").is_some(), description: field("description"), repository: field("repository") },
+    ))
 }
 
-/// Package metadata from workspace members and path dependencies under `root`.
 fn local_packages(root: &Path) -> HashMap<PackageKey, Option<PackageMeta>> {
     let mut found = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
         if let Some((name, Some(version), meta)) = package_meta(&dir) {
-            // The lockfile cannot distinguish two local manifests with the same name and version.
+            // Ambiguous duplicate local (name, version) pairs are cleared rather than guessed.
             found.entry((name, version, None)).and_modify(|m| *m = None).or_insert(Some(meta));
         }
         if depth >= 6 {
@@ -787,10 +665,7 @@ fn local_packages(root: &Path) -> HashMap<PackageKey, Option<PackageMeta>> {
         for e in entries.flatten() {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
-                continue;
-            }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if !name.starts_with('.') && !matches!(name.as_ref(), "target" | "node_modules") && e.file_type().is_ok_and(|t| t.is_dir()) {
                 stack.push((e.path(), depth + 1));
             }
         }
@@ -798,8 +673,6 @@ fn local_packages(root: &Path) -> HashMap<PackageKey, Option<PackageMeta>> {
     found
 }
 
-/// Where each lock file package's manifest is: under the workspace, or
-/// in Cargo's registry sources. Packages not downloaded yet are absent.
 pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, PackageMeta> {
     let local = local_packages(root);
     let registries: Vec<PathBuf> = fs::read_dir(cargo_home().join("registry/src")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
@@ -808,11 +681,11 @@ pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, Packag
         let key = package_key(p);
         let meta = match &p.source {
             None => local.get(&key).cloned().flatten(),
-            // Cargo unpacks crates.io sources under `registry/src`; other
-            // registries are not told apart there, so they are left out.
-            Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
-                registries.iter().filter(|r| r.file_name().is_some_and(|n| is_crates_io_registry_dir(&n.to_string_lossy()))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
-            }
+            Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => registries
+                .iter()
+                .filter(|r| r.file_name().is_some_and(|n| is_crates_io_registry_dir(&n.to_string_lossy())))
+                .map(|r| r.join(format!("{}-{}", p.name, p.version)))
+                .find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta)),
             Some(_) => None,
         };
         if let Some(meta) = meta {
@@ -824,11 +697,9 @@ pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, Packag
 
 // ---------------------------------------------------------------- SBOM
 
-/// `YYYY-MM-DDTHH:MM:SSZ`.
+/// Formats Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's civil_from_days).
 pub fn rfc3339(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
-    // Howard Hinnant's civil_from_days.
+    let (days, rem) = ((secs / 86400) as i64, secs % 86400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -842,12 +713,14 @@ pub fn rfc3339(secs: u64) -> String {
 }
 
 fn sbom_time() -> String {
-    let secs = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let secs = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
     rfc3339(secs)
 }
 
-/// A UUID (RFC 9562 version 8) derived from the lock file: the same lock
-/// file gives the same serial number.
+/// Deterministic RFC 9562 v8 UUID derived from the lockfile contents.
 fn content_uuid(seed: &[u8]) -> String {
     let mut h = crate::sha256::Sha256::new();
     h.update(b"forge-sbom\0");
@@ -865,7 +738,6 @@ pub enum SbomFormat {
     Spdx,
 }
 
-/// The workspace members first (the root package leading), then the rest.
 fn sbom_order(lock: &Lockfile, root: Option<usize>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lock.packages.len()).collect();
     order.sort_by_key(|&i| {
@@ -878,13 +750,11 @@ fn sbom_order(lock: &Lockfile, root: Option<usize>) -> Vec<usize> {
 pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMap<PackageKey, PackageMeta>, root: Option<usize>) -> Value {
     let edges = lock.edges();
     let order = sbom_order(lock, root);
-    // Unique references: two packages may share name and version.
     let mut refs = vec![String::new(); lock.packages.len()];
     let mut used = HashSet::new();
     for &i in &order {
-        let mut r = lock.packages[i].purl();
-        let base = r.clone();
-        let mut n = 1;
+        let base = lock.packages[i].purl();
+        let (mut r, mut n) = (base.clone(), 1);
         while !used.insert(r.clone()) {
             n += 1;
             r = format!("{base}#{n}");
@@ -892,6 +762,7 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
         refs[i] = r;
     }
     let meta = |i: usize| metas.get(&package_key(&lock.packages[i]));
+    let dl_url = |p: &LockPackage| format!("https://crates.io/api/v1/crates/{}/{}/download", p.name, p.version);
     let uuid = content_uuid(lock_text.as_bytes());
     let tool_version = env!("CARGO_PKG_VERSION");
     match format {
@@ -902,9 +773,9 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                 if let Some(sum) = &p.checksum {
                     c["hashes"] = json!([{ "alg": "SHA-256", "content": sum }]);
                 }
+                let mut ext = Vec::new();
                 if let Some(m) = meta(i) {
                     if let Some(raw) = m.license.as_deref() {
-                        // Not a valid SPDX expression of known ids: a named license.
                         c["licenses"] = match spdx_expression(raw) {
                             Some(expr) => json!([{ "expression": expr }]),
                             None => json!([{ "license": { "name": raw.trim() } }]),
@@ -914,14 +785,14 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                         c["description"] = json!(d.trim());
                     }
                     if let Some(r) = &m.repository {
-                        c["externalReferences"] = json!([{ "type": "vcs", "url": r }]);
+                        ext.push(json!({ "type": "vcs", "url": r }));
                     }
                 }
                 if p.is_crates_io() {
-                    let refs = c.get("externalReferences").and_then(Value::as_array).cloned().unwrap_or_default();
-                    let mut refs = refs;
-                    refs.push(json!({ "type": "distribution", "url": format!("https://crates.io/api/v1/crates/{}/{}/download", p.name, p.version) }));
-                    c["externalReferences"] = Value::Array(refs);
+                    ext.push(json!({ "type": "distribution", "url": dl_url(p) }));
+                }
+                if !ext.is_empty() {
+                    c["externalReferences"] = Value::Array(ext);
                 }
                 c
             };
@@ -954,20 +825,17 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
             })
         }
         SbomFormat::Spdx => {
-            let ids: Vec<String> = (0..lock.packages.len())
-                .map(|i| {
-                    let p = &lock.packages[i];
-                    let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>();
-                    format!("SPDXRef-Package-{}-{}-{i}", clean(&p.name), clean(&p.version))
-                })
-                .collect();
+            let clean = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>();
+            let ids: Vec<String> = (0..lock.packages.len()).map(|i| {
+                let p = &lock.packages[i];
+                format!("SPDXRef-Package-{}-{}-{i}", clean(&p.name), clean(&p.version))
+            }).collect();
             let packages: Vec<Value> = order
                 .iter()
                 .map(|&i| {
                     let p = &lock.packages[i];
-                    // A `DocumentRef-x:` term needs an external document we cannot name.
                     let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).filter(|e| !e.contains(':')).unwrap_or_else(|| "NOASSERTION".into());
-                    let download = if p.is_crates_io() { format!("https://crates.io/api/v1/crates/{}/{}/download", p.name, p.version) } else { "NOASSERTION".into() };
+                    let download = if p.is_crates_io() { dl_url(p) } else { "NOASSERTION".into() };
                     let mut pkg = json!({
                         "SPDXID": ids[i],
                         "name": p.name,
@@ -1001,7 +869,7 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                     relationships.push(json!({ "spdxElementId": ids[i], "relationshipType": "DEPENDS_ON", "relatedSpdxElement": ids[d] }));
                 }
             }
-            // Every `LicenseRef-` used must be defined (SPDX 2.3, clause 10).
+            // Define every `LicenseRef-` used (SPDX 2.3 clause 10).
             let mut license_refs: Vec<&str> = packages.iter().filter_map(|p| p["licenseDeclared"].as_str()).flat_map(|e| e.split([' ', '(', ')'])).filter(|t| t.starts_with("LicenseRef-")).collect();
             license_refs.sort_unstable();
             license_refs.dedup();
@@ -1027,6 +895,7 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
 
 // ---------------------------------------------------------------- command
 
+#[derive(Default)]
 struct Opts {
     lockfile: Option<PathBuf>,
     db: Option<PathBuf>,
@@ -1049,14 +918,13 @@ const USAGE: &str = "usage: forge audit [--lockfile PATH] [--db PATH] [--no-fetc
 \x20 exit status: 1 when vulnerabilities (or, with --deny-warnings, warnings) are found";
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts { lockfile: None, db: None, no_fetch: false, ignore: Vec::new(), deny_warnings: false, licenses: false, sbom: None, sbom_out: None, json: false };
+    let mut o = Opts::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let (flag, inline) = match a.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (a.as_str(), None),
         };
-        // A flag takes no value: `--json=false` must not turn it on.
         if inline.is_some() && matches!(flag, "--no-fetch" | "-n" | "--deny-warnings" | "-D" | "--licenses" | "--json" | "-h" | "--help") {
             return Err(format!("{flag} does not take a value"));
         }
@@ -1087,8 +955,6 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// IDs in `.cargo/audit.toml` (`[advisories] ignore = [...]`) next to the
-/// lock file, as cargo-audit reads them.
 fn config_ignores(root: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(root.join(".cargo/audit.toml")) else { return Vec::new() };
     let Ok(doc) = toml_edit::Document::parse(text) else { return Vec::new() };
@@ -1120,8 +986,7 @@ pub fn run(args: &[String]) -> i32 {
             return 0;
         }
         Err(e) => {
-            eprintln!("forge audit: {e}");
-            eprintln!("{USAGE}");
+            eprintln!("forge audit: {e}\n{USAGE}");
             return 2;
         }
     };
@@ -1144,7 +1009,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
     };
     let lock_text = fs::read_to_string(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     let lock = parse_lockfile(&lock_text).map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    let root = lock_path.parent().map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p }).unwrap_or(Path::new(".")).to_path_buf();
+    let root = lock_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     let metas = if o.licenses || o.sbom.is_some() { package_metas(&lock, &root) } else { HashMap::new() };
 
     if let Some(format) = o.sbom {
@@ -1166,10 +1031,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
     }
 
     let db_dir = o.db.clone().unwrap_or_else(|| crate::store::forge_home().join("advisory-db"));
-    // An explicit --db is used as it is, unless it still has to be cloned.
     if !o.no_fetch && !crate::front::offline_mode() && (o.db.is_none() || !db_dir.exists()) {
-        // `$FORGE_HOME`, when this creates it, is private like every
-        // directory Forge creates there.
         if o.db.is_none() && let Some(home) = db_dir.parent() {
             let _ = crate::store::create_private_dir_all(home);
         }
@@ -1184,7 +1046,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
     }
     let db = load_database(&db_dir)?;
     if !db.errors.is_empty() {
-        // A skipped advisory could hide a vulnerability: never pass silently.
+        // Never pass silently when any advisory failed to parse.
         let shown: Vec<&str> = db.errors.iter().take(5).map(String::as_str).collect();
         let more = if db.errors.len() > shown.len() { format!("\n  ... and {} more", db.errors.len() - shown.len()) } else { String::new() };
         return Err(format!(
@@ -1203,9 +1065,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
         by_name.entry(a.package.as_str()).or_default().push(a);
     }
     let edges = lock.edges();
-    let mut vulns = Vec::new();
-    let mut warnings = Vec::new();
-    let mut ignored = Vec::new();
+    let (mut vulns, mut warnings, mut ignored) = (Vec::new(), Vec::new(), Vec::new());
     for (i, p) in lock.packages.iter().enumerate() {
         if !p.is_crates_io() {
             continue;
@@ -1225,8 +1085,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
             }
         }
     }
-    let rank = |f: &Finding| (std::cmp::Reverse((f.score.unwrap_or(-1.0) * 10.0) as i64), f.advisory.id.clone());
-    vulns.sort_by_key(rank);
+    vulns.sort_by_key(|f| (std::cmp::Reverse((f.score.unwrap_or(-1.0) * 10.0) as i64), f.advisory.id.clone()));
     warnings.sort_by_key(|f| (f.advisory.informational.clone(), f.advisory.id.clone()));
 
     let mut license_issues = Vec::new();
@@ -1254,8 +1113,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
     let failed = !vulns.is_empty() || (o.deny_warnings && (!warnings.is_empty() || !license_issues.is_empty()));
     if o.json {
         let finding = |f: &Finding| {
-            let p = &lock.packages[f.package];
-            let a = f.advisory;
+            let (p, a) = (&lock.packages[f.package], f.advisory);
             json!({
                 "id": a.id, "package": p.name, "version": p.version, "title": a.title, "date": a.date, "url": a.url,
                 "aliases": a.aliases, "cvss": a.cvss, "score": f.score, "severity": severity(f.score), "informational": a.informational,
@@ -1285,8 +1143,7 @@ fn audit(o: &Opts) -> Result<i32, String> {
     let mut out = String::new();
     let _ = writeln!(out, "{} {} packages in {} against {} advisories ({})\n", c.bold("Scanning"), lock.packages.len(), lock_path.display(), db.advisories.len(), db_dir.display());
     let show = |out: &mut String, f: &Finding, label: String, label_len: usize| {
-        let p = &lock.packages[f.package];
-        let a = f.advisory;
+        let (p, a) = (&lock.packages[f.package], f.advisory);
         let _ = writeln!(out, "{} {}  {} {}  {}", pad(&label, label_len, 12), c.bold(&a.id), c.cyan(&p.name), p.version, a.title);
         let mut detail = Vec::new();
         if let Some(s) = f.score {
@@ -1338,8 +1195,8 @@ fn audit(o: &Opts) -> Result<i32, String> {
     if !vulns.is_empty() || !warnings.is_empty() || !license_issues.is_empty() {
         out.push('\n');
     }
-    let mut summary = vec![format!("{} {}", vulns.len(), if vulns.len() == 1 { "vulnerability" } else { "vulnerabilities" })];
-    summary.push(format!("{} {}", warnings.len(), if warnings.len() == 1 { "warning" } else { "warnings" }));
+    let plural = |n: usize, s: &str, p: &str| format!("{n} {}", if n == 1 { s } else { p });
+    let mut summary = vec![plural(vulns.len(), "vulnerability", "vulnerabilities"), plural(warnings.len(), "warning", "warnings")];
     if !ignored.is_empty() {
         summary.push(format!("{} ignored", ignored.len()));
     }
@@ -1347,7 +1204,14 @@ fn audit(o: &Opts) -> Result<i32, String> {
         summary.push(format!("{} license {}", license_issues.len(), if license_issues.len() == 1 { "issue" } else { "issues" }));
     }
     let summary = summary.join(", ");
-    let _ = writeln!(out, "{}", if failed { c.red(&format!("error: {summary}")) } else if vulns.is_empty() && warnings.is_empty() && license_issues.is_empty() { c.green(&format!("ok: {summary}")) } else { c.yellow(&format!("warning: {summary}")) });
+    let line = if failed {
+        c.red(&format!("error: {summary}"))
+    } else if vulns.is_empty() && warnings.is_empty() && license_issues.is_empty() {
+        c.green(&format!("ok: {summary}"))
+    } else {
+        c.yellow(&format!("warning: {summary}"))
+    };
+    let _ = writeln!(out, "{line}");
     print!("{out}");
     Ok(i32::from(failed))
 }
@@ -1356,213 +1220,85 @@ fn audit(o: &Opts) -> Result<i32, String> {
 mod tests {
     use super::*;
 
-    const LOCK_V4: &str = r#"
-version = 4
+    const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+    const LOCK_V4: &str = "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"smallvec\", \"time 0.1.45\"]\n[[package]]\nname = \"smallvec\"\nversion = \"1.6.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aa\"\n[[package]]\nname = \"time\"\nversion = \"0.1.45\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"bb\"\n[[package]]\nname = \"time\"\nversion = \"0.3.36\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"cc\"\n";
+    const LOCK_V1: &str = "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"libc 0.2.40 (registry+https://github.com/rust-lang/crates.io-index)\"]\n[[package]]\nname = \"libc\"\nversion = \"0.2.40\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n[metadata]\n\"checksum libc 0.2.40 (registry+https://github.com/rust-lang/crates.io-index)\" = \"6fd41f331ac7c5b8ac259b8bf82c75c0fb2e469bbf37d2becbba9a6a2221965b\"\n";
+    const ADVISORY: &str = "```toml\n[advisory]\nid = \"RUSTSEC-2021-0003\"\npackage = \"smallvec\"\ndate = \"2021-01-08\"\nurl = \"https://github.com/servo/rust-smallvec/issues/252\"\ncategories = [\"memory-corruption\"]\naliases = [\"CVE-2021-25900\", \"GHSA-43w2-9j62-hq99\"]\ncvss = \"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H\"\n[versions]\npatched = [\">= 0.6.14, < 1.0.0\", \">= 1.6.1\"]\nunaffected = [\"< 0.6.3\"]\n```\n\n# Buffer overflow in SmallVec::insert_many\n";
 
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = [
- "smallvec",
- "time 0.1.45",
-]
+    fn pkg(name: &str, version: &str, source: Option<&str>) -> LockPackage {
+        LockPackage { name: name.into(), version: version.into(), source: source.map(String::from), checksum: None, dependencies: vec![] }
+    }
 
-[[package]]
-name = "smallvec"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa"
-
-[[package]]
-name = "time"
-version = "0.1.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb"
-
-[[package]]
-name = "time"
-version = "0.3.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc"
-"#;
-
-    const LOCK_V1: &str = r#"
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = [
- "libc 0.2.40 (registry+https://github.com/rust-lang/crates.io-index)",
-]
-
-[[package]]
-name = "libc"
-version = "0.2.40"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-
-[metadata]
-"checksum libc 0.2.40 (registry+https://github.com/rust-lang/crates.io-index)" = "6fd41f331ac7c5b8ac259b8bf82c75c0fb2e469bbf37d2becbba9a6a2221965b"
-"#;
-
-    #[test]
-    fn legacy_root_packages_keep_their_dependencies() {
-        let text = LOCK_V1.replacen("[[package]]", "[root]", 1);
-        let lock = parse_lockfile(&text).unwrap();
-        assert_eq!(lock.packages[0].name, "app");
-        assert_eq!(lock.edges()[0], [1]);
-        assert_eq!(lock.path_to_root(1, &lock.edges()), [1, 0]);
-
-        let root_only = parse_lockfile("[root]\nname = 'app'\nversion = '0.1.0'").unwrap();
-        assert_eq!(root_only.version, 1);
-        assert_eq!(root_only.packages.len(), 1);
+    fn metas() -> HashMap<PackageKey, PackageMeta> {
+        HashMap::from([
+            (("smallvec".into(), "1.6.0".into(), Some(CRATES_IO.into())), PackageMeta { license: Some("MIT/Apache-2.0".into()), ..Default::default() }),
+            (("time".into(), "0.1.45".into(), Some("registry+https://example.com/index".into())), PackageMeta { license: Some("GPL-3.0-only".into()), ..Default::default() }),
+        ])
     }
 
     #[test]
-    fn parses_lockfiles_of_every_version() {
-        let l = parse_lockfile(LOCK_V4).unwrap();
-        assert_eq!(l.version, 4);
-        assert_eq!(l.packages.len(), 4);
-        assert_eq!(l.packages[1].checksum.as_deref(), Some("aa"));
-        assert!(l.packages[1].is_crates_io());
-        assert!(!l.packages[0].is_crates_io());
-        assert_eq!(l.edges()[0], vec![1, 2]);
-        let l = parse_lockfile(LOCK_V1).unwrap();
-        assert_eq!(l.version, 1);
-        assert_eq!(l.packages[1].checksum.as_deref(), Some("6fd41f331ac7c5b8ac259b8bf82c75c0fb2e469bbf37d2becbba9a6a2221965b"));
-        assert_eq!(l.edges()[0], vec![1]);
-        let v3 = LOCK_V4.replace("version = 4", "version = 3");
-        assert_eq!(parse_lockfile(&v3).unwrap().version, 3);
-        assert_eq!(parse_lockfile(&LOCK_V4.replace("version = 4", "")).unwrap().version, 2);
+    fn lockfile_parsing_versions_edges_and_purls() {
+        let l4 = parse_lockfile(LOCK_V4).unwrap();
+        let e4 = l4.edges();
+        assert_eq!((l4.version, l4.packages.len(), l4.packages[1].checksum.as_deref(), l4.packages[1].is_crates_io(), l4.packages[0].is_crates_io()), (4, 4, Some("aa"), true, false));
+        assert_eq!((e4[0].as_slice(), l4.path_to_root(2, &e4), l4.path_to_root(0, &e4)), (&[1, 2][..], vec![2, 0], vec![0]));
+
+        let l1 = parse_lockfile(LOCK_V1).unwrap();
+        let e1 = l1.edges();
+        assert_eq!((l1.version, l1.packages[1].checksum.as_deref(), e1[0].as_slice()), (1, Some("6fd41f331ac7c5b8ac259b8bf82c75c0fb2e469bbf37d2becbba9a6a2221965b"), &[1][..]));
+        let rv1 = parse_lockfile(&LOCK_V1.replacen("[[package]]", "[root]", 1)).unwrap();
+        let er = rv1.edges();
+        assert_eq!((rv1.packages[0].name.as_str(), er[0].as_slice(), rv1.path_to_root(1, &er)), ("app", &[1][..], vec![1, 0]));
+        assert_eq!((parse_lockfile("[root]\nname = 'app'\nversion = '0.1.0'").unwrap().version, parse_lockfile(&LOCK_V4.replace("version = 4", "version = 3")).unwrap().version, parse_lockfile(&LOCK_V4.replace("version = 4", "")).unwrap().version), (1, 3, 2));
         assert!(parse_lockfile("[[package]]\nname = \"x\"\n").is_err());
-    }
 
-    #[test]
-    fn git_dependency_edges_keep_the_requested_source() {
-        let lock = parse_lockfile(r#"
-version = 4
-[[package]]
-name = "app"
-version = "1.0.0"
-dependencies = [
- "shared 1.0.0 (git+https://example.org/shared?branch=right)",
- "shared 1.0.0 (git+https://example.org/shared?branch=left)",
- "shared 1.0.0 (git+https://example.org/shared(other))",
-]
-[[package]]
-name = "shared"
-version = "1.0.0"
-source = "git+https://example.org/shared?branch=left#1111111111111111111111111111111111111111"
-[[package]]
-name = "shared"
-version = "1.0.0"
-source = "git+https://example.org/shared?branch=right#2222222222222222222222222222222222222222"
-[[package]]
-name = "shared"
-version = "1.0.0"
-source = "git+https://example.org/shared(other)#3333333333333333333333333333333333333333"
-"#).unwrap();
-        assert_eq!(lock.edges()[0], [2, 1, 3]);
-        assert_eq!(lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=left#1111111111111111111111111111111111111111)"), Some(1));
-        assert_eq!(lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=unknown)"), None);
-        assert_eq!(lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=left#2222222222222222222222222222222222222222)"), None);
-    }
+        let git_lock = parse_lockfile(
+            "version = 4\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\ndependencies = [\"shared 1.0.0 (git+https://example.org/shared?branch=right)\", \"shared 1.0.0 (git+https://example.org/shared?branch=left)\", \"shared 1.0.0 (git+https://example.org/shared(other))\"]\n\
+            [[package]]\nname = \"shared\"\nversion = \"1.0.0\"\nsource = \"git+https://example.org/shared?branch=left#1111111111111111111111111111111111111111\"\n\
+            [[package]]\nname = \"shared\"\nversion = \"1.0.0\"\nsource = \"git+https://example.org/shared?branch=right#2222222222222222222222222222222222222222\"\n\
+            [[package]]\nname = \"shared\"\nversion = \"1.0.0\"\nsource = \"git+https://example.org/shared(other)#3333333333333333333333333333333333333333\"\n",
+        ).unwrap();
+        assert_eq!(git_lock.edges()[0], [2, 1, 3]);
+        assert_eq!((
+            git_lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=left#1111111111111111111111111111111111111111)"),
+            git_lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=unknown)"),
+            git_lock.resolve("shared 1.0.0 (git+https://example.org/shared?branch=left#2222222222222222222222222222222222222222)"),
+        ), (Some(1), None, None));
 
-    #[test]
-    fn dependency_paths_climb_to_the_root() {
-        let l = parse_lockfile(LOCK_V4).unwrap();
-        let e = l.edges();
-        assert_eq!(l.path_to_root(2, &e), vec![2, 0]);
-        assert_eq!(l.path_to_root(0, &e), vec![0]);
-    }
-
-    #[test]
-    fn purls_name_the_source() {
-        let mut p = LockPackage { name: "foo".into(), version: "1.0.0".into(), source: Some("registry+https://github.com/rust-lang/crates.io-index".into()), checksum: None, dependencies: vec![] };
-        assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0");
-        // The locked commit is part of the source: two revisions are two packages.
-        p.source = Some("git+https://github.com/a/b?branch=main#0123456789abcdef0123456789abcdef01234567".into());
-        assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb%400123456789abcdef0123456789abcdef01234567");
-        p.source = Some("git+https://github.com/a/b".into());
-        assert_eq!(p.purl(), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb");
-    }
-
-    #[test]
-    fn purls_encode_the_package_name_and_version() {
-        let p = LockPackage { name: "café".into(), version: "2.0.0-rc.1+ffi.7".into(), source: None, checksum: None, dependencies: vec![] };
-        assert_eq!(p.purl(), "pkg:cargo/caf%C3%A9@2.0.0-rc.1%2Bffi.7");
-    }
-
-    const ADVISORY: &str = r#"```toml
-[advisory]
-id = "RUSTSEC-2021-0003"
-package = "smallvec"
-date = "2021-01-08"
-url = "https://github.com/servo/rust-smallvec/issues/252"
-categories = ["memory-corruption"]
-aliases = ["CVE-2021-25900", "GHSA-43w2-9j62-hq99"]
-cvss = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
-
-[versions]
-patched = [">= 0.6.14, < 1.0.0", ">= 1.6.1"]
-unaffected = ["< 0.6.3"]
-```
-
-# Buffer overflow in SmallVec::insert_many
-
-A bug in `insert_many` ...
-"#;
-
-    #[test]
-    fn parses_and_matches_advisories() {
-        let a = parse_advisory(ADVISORY, true).unwrap();
-        assert_eq!(a.id, "RUSTSEC-2021-0003");
-        assert_eq!(a.title, "Buffer overflow in SmallVec::insert_many");
-        assert_eq!(a.aliases.len(), 2);
-        let affected = |v: &str| a.affects(&Version::parse(v).unwrap());
-        assert!(affected("1.6.0"));
-        assert!(affected("1.0.0"));
-        assert!(affected("0.6.13"));
-        assert!(!affected("0.6.14"));
-        assert!(!affected("1.6.1"));
-        assert!(!affected("0.6.2"));
-        assert!(!affected("2.0.0-alpha.1"));
-        let legacy = "[advisory]\nid = \"RUSTSEC-2018-0001\"\npackage = \"x\"\ntitle = \"Old\"\ninformational = \"unmaintained\"\n[versions]\npatched = []\n";
-        let a = parse_advisory(legacy, false).unwrap();
-        assert_eq!(a.title, "Old");
-        assert_eq!(a.informational.as_deref(), Some("unmaintained"));
-        assert!(a.affects(&Version::new(9, 9, 9)));
-        assert!(parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\npatched = [\"what\"]\n```", true).is_err());
-        // RustSec bounds: missing version parts are 0.
-        let a = parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\nunaffected = [\"<= 1.2\"]\n```\n", true).unwrap();
-        assert!(!a.affects(&Version::new(1, 2, 0)));
-        assert!(a.affects(&Version::new(1, 2, 1)), "`<= 1.2` caps at 1.2.0");
-        let a = parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\npatched = [\"> 1.2\"]\n```\n", true).unwrap();
-        assert!(!a.affects(&Version::new(1, 2, 1)), "`> 1.2` includes 1.2.1");
-        assert!(a.affects(&Version::new(1, 2, 0)));
-        let withdrawn = ADVISORY.replace("[versions]", "withdrawn = \"2021-02-01\"\n[versions]");
-        // `withdrawn` lands in [advisory] only before [versions].
-        assert!(!parse_advisory(&withdrawn, true).unwrap().affects(&Version::new(1, 0, 0)));
-        let bare_date = ADVISORY.replace("[versions]", "withdrawn = 2021-02-01\n[versions]");
-        assert!(!parse_advisory(&bare_date, true).unwrap().affects(&Version::new(1, 0, 0)));
-        // Not withdrawn: the advisory still applies.
-        for not in ["withdrawn = false", "withdrawn = \"\""] {
-            let text = ADVISORY.replace("[versions]", &format!("{not}\n[versions]"));
-            assert!(parse_advisory(&text, true).unwrap().affects(&Version::new(1, 0, 0)), "{not}");
+        for (p, want) in [
+            (pkg("foo", "1.0.0", Some(CRATES_IO)), "pkg:cargo/foo@1.0.0"),
+            (pkg("foo", "1.0.0", Some("git+https://github.com/a/b?branch=main#0123456789abcdef0123456789abcdef01234567")), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb%400123456789abcdef0123456789abcdef01234567"),
+            (pkg("foo", "1.0.0", Some("git+https://github.com/a/b")), "pkg:cargo/foo@1.0.0?vcs_url=git%2Bhttps%3A%2F%2Fgithub.com%2Fa%2Fb"),
+            (pkg("café", "2.0.0-rc.1+ffi.7", None), "pkg:cargo/caf%C3%A9@2.0.0-rc.1%2Bffi.7"),
+        ] {
+            assert_eq!(p.purl(), want);
         }
     }
 
     #[test]
-    fn front_matter_closes_only_on_a_fence_line() {
-        let text = "```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\ndescription = \"wrap code in ``` fences\"\n[versions]\npatched = [\">= 1.0.0\"]\n```\n\n# Title\n";
-        let a = parse_advisory(text, true).unwrap();
-        assert_eq!(a.title, "Title");
-        assert_eq!(a.patched.len(), 1);
-        // No closing line: an error, not a truncated advisory.
+    fn advisory_parsing_matching_fences_and_db_loading() {
+        let v = |s: &str| Version::parse(s).unwrap();
+        let a = parse_advisory(ADVISORY, true).unwrap();
+        assert_eq!((a.id.as_str(), a.title.as_str(), a.aliases.len()), ("RUSTSEC-2021-0003", "Buffer overflow in SmallVec::insert_many", 2));
+        for (ver, want) in [("1.6.0", true), ("1.0.0", true), ("0.6.13", true), ("0.6.14", false), ("1.6.1", false), ("0.6.2", false), ("2.0.0-alpha.1", false)] {
+            assert_eq!(a.affects(&v(ver)), want, "{ver}");
+        }
+        let legacy = parse_advisory("[advisory]\nid = \"RUSTSEC-2018-0001\"\npackage = \"x\"\ntitle = \"Old\"\ninformational = \"unmaintained\"\n[versions]\npatched = []\n", false).unwrap();
+        assert_eq!((legacy.title.as_str(), legacy.informational.as_deref(), legacy.affects(&v("9.9.9"))), ("Old", Some("unmaintained"), true));
+        assert!(parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\npatched = [\"what\"]\n```", true).is_err());
+
+        let md_adv = |vers: &str| parse_advisory(&format!("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\n[versions]\n{vers}\n```\n"), true).unwrap();
+        let (a1, a2) = (md_adv("unaffected = [\"<= 1.2\"]"), md_adv("patched = [\"> 1.2\"]"));
+        assert_eq!((a1.affects(&v("1.2.0")), a1.affects(&v("1.2.1")), a2.affects(&v("1.2.1")), a2.affects(&v("1.2.0"))), (false, true, false, true));
+        for (line, affected) in [("withdrawn = \"2021-02-01\"", false), ("withdrawn = 2021-02-01", false), ("withdrawn = false", true), ("withdrawn = \"\"", true)] {
+            assert_eq!(parse_advisory(&ADVISORY.replace("[versions]", &format!("{line}\n[versions]")), true).unwrap().affects(&v("1.0.0")), affected, "{line}");
+        }
+
+        let inline_fence = parse_advisory("```toml\n[advisory]\nid = \"X\"\npackage = \"p\"\ndescription = \"wrap code in ``` fences\"\n[versions]\npatched = [\">= 1.0.0\"]\n```\n\n# Title\n", true).unwrap();
+        assert_eq!((inline_fence.title.as_str(), inline_fence.patched.len()), ("Title", 1));
         assert!(parse_advisory("```toml\n[advisory]\nid = \"X\" # ```\npackage = \"p\"\n", true).unwrap_err().contains("unterminated"));
         assert!(parse_advisory("# Title\n```toml\n[advisory]\n```\n", true).is_err());
-    }
 
-    #[test]
-    fn malformed_advisories_are_load_errors() {
         let dir = crate::private_tmp::PrivateDir::new("advisory-db-test").unwrap();
         let crates = dir.path().join("crates/p");
         fs::create_dir_all(&crates).unwrap();
@@ -1570,191 +1306,100 @@ A bug in `insert_many` ...
         fs::write(crates.join("RUSTSEC-0000-0002.md"), "```toml\n[advisory]\nid = \"RUSTSEC-0000-0002\"\n").unwrap();
         fs::write(crates.join("README.txt"), "not an advisory").unwrap();
         let db = load_database(dir.path()).unwrap();
-        assert_eq!(db.advisories.len(), 1);
-        assert_eq!(db.errors.len(), 1);
-        assert!(db.errors[0].contains("RUSTSEC-0000-0002.md"), "{:?}", db.errors);
-    }
-
-    #[test]
-    fn git_urls_cannot_be_options() {
-        let dir = crate::private_tmp::PrivateDir::new("advisory-url-test").unwrap();
+        assert_eq!((db.advisories.len(), db.errors.len(), db.errors[0].contains("RUSTSEC-0000-0002.md")), (1, 1, true));
         let err = fetch_database(&dir.path().join("db"), "--upload-pack=touch /tmp/x").unwrap_err();
-        assert!(err.contains("invalid advisory database URL"), "{err}");
-        assert!(!dir.path().join("db").exists());
+        assert!(err.contains("invalid advisory database URL") && !dir.path().join("db").exists());
     }
 
     #[test]
-    fn scores_cvss_vectors() {
-        assert_eq!(cvss3_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), Some(9.8));
-        assert_eq!(cvss3_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"), Some(10.0));
-        assert_eq!(cvss3_score("CVSS:3.0/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H"), Some(5.9));
-        assert_eq!(cvss3_score("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"), Some(3.3));
-        assert_eq!(cvss3_score("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"), Some(0.0));
-        assert_eq!(cvss3_score("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"), None);
-        let valid = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
-        assert_eq!(
-            (
-                cvss3_score(&format!("{valid}/AV:P")),
-                cvss3_score(&format!("{valid}/not-a-metric")),
-            ),
-            (None, None)
-        );
-        assert_eq!(cvss3_score(&format!("{valid}/E:F/RL:O/RC:C")), Some(9.8));
-        assert_eq!(severity(Some(9.8)), "critical");
-        assert_eq!(severity(Some(7.5)), "high");
-        assert_eq!(severity(Some(5.9)), "medium");
-        assert_eq!(severity(Some(3.3)), "low");
-        assert_eq!(severity(None), "unknown");
-    }
-
-    #[test]
-    fn classifies_license_expressions() {
+    fn cvss_spdx_crate_names_timestamps_and_opts() {
         use LicenseKind::*;
-        assert_eq!(classify_license("MIT OR Apache-2.0"), Some(Permissive));
-        assert_eq!(classify_license("MIT/Apache-2.0"), Some(Permissive));
-        assert_eq!(classify_license("Apache-2.0 WITH LLVM-exception"), Some(Permissive));
-        assert_eq!(classify_license("(MIT OR Apache-2.0) AND Unicode-3.0"), Some(Permissive));
-        assert_eq!(classify_license("MPL-2.0"), Some(WeakCopyleft));
-        assert_eq!(classify_license("GPL-3.0-only"), Some(Copyleft));
-        assert_eq!(classify_license("MIT OR GPL-2.0+"), Some(Permissive));
-        assert_eq!(classify_license("MIT AND GPL-2.0-or-later"), Some(Copyleft));
-        assert_eq!(classify_license("Proprietary-Thing"), Some(Unknown));
-        assert_eq!(classify_license("MIT OR"), None);
-        assert_eq!(classify_license("(MIT"), None);
-        assert_eq!(spdx_expression("MIT/Apache-2.0").as_deref(), Some("MIT OR Apache-2.0"));
-    }
-
-    #[test]
-    fn validates_spdx_tokens_and_structure() {
-        // Tokens that are not SPDX idstrings make the expression invalid.
-        assert_eq!(classify_license("MIT, Apache-2.0"), None);
-        assert_eq!(classify_license("\"MIT\""), None);
-        assert_eq!(classify_license("MIT OR Apache 2.0 license"), None);
-        assert_eq!(classify_license("Apache-2.0 WITH"), None);
-        assert_eq!(classify_license("Apache-2.0 WITH OR MIT"), None);
-        assert_eq!(classify_license("MIT AND"), None);
-        assert_eq!(classify_license(""), None);
-        assert_eq!(classify_license("()"), None);
-        // Well-formed but not on the SPDX list: unknown, and not emitted as SPDX.
-        assert_eq!(classify_license("Proprietary-Thing"), Some(LicenseKind::Unknown));
-        assert_eq!(spdx_expression("Proprietary-Thing"), None);
-        assert_eq!(spdx_expression("MIT OR Proprietary-Thing"), None);
-        assert_eq!(spdx_expression("Apache-2.0 WITH Made-Up-exception"), None);
-        // Known ids and references are normalized.
-        assert_eq!(spdx_expression("mit or apache-2.0").as_deref(), Some("MIT OR Apache-2.0"));
-        assert_eq!(spdx_expression("Apache-2.0 WITH LLVM-exception").as_deref(), Some("Apache-2.0 WITH LLVM-exception"));
-        assert_eq!(spdx_expression("(MIT OR Apache-2.0) AND Unicode-3.0").as_deref(), Some("(MIT OR Apache-2.0) AND Unicode-3.0"));
-        assert_eq!(spdx_expression("LicenseRef-Custom AND MIT").as_deref(), Some("LicenseRef-Custom AND MIT"));
-        assert_eq!(spdx_expression("GPL-2.0+").as_deref(), Some("GPL-2.0+"));
-        assert_eq!(classify_license("DocumentRef-x:LicenseRef-y"), Some(LicenseKind::Unknown));
-        assert_eq!(classify_license("LicenseRef-"), None);
-        assert_eq!(classify_license("DocumentRef-x:MIT"), None);
-    }
-
-    #[test]
-    fn crate_names_are_validated() {
-        assert!(valid_crate_name("serde_json"));
-        assert!(valid_crate_name("md-5"));
+        let valid = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H";
+        for (vec, want) in [
+            (valid, Some(9.8)), ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", Some(10.0)),
+            ("CVSS:3.0/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H", Some(5.9)), ("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N", Some(3.3)),
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", Some(0.0)), ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", None),
+        ] {
+            assert_eq!(cvss3_score(vec), want, "{vec}");
+        }
+        assert_eq!((cvss3_score(&format!("{valid}/AV:P")), cvss3_score(&format!("{valid}/not-a-metric")), cvss3_score(&format!("{valid}/E:F/RL:O/RC:C"))), (None, None, Some(9.8)));
+        for (s, want) in [(Some(9.8), "critical"), (Some(7.5), "high"), (Some(5.9), "medium"), (Some(3.3), "low"), (None, "unknown")] {
+            assert_eq!(severity(s), want);
+        }
+        for (expr, want_cls, want_spdx) in [
+            ("MIT OR Apache-2.0", Some(Permissive), Some("MIT OR Apache-2.0")), ("MIT/Apache-2.0", Some(Permissive), Some("MIT OR Apache-2.0")),
+            ("mit or apache-2.0", Some(Permissive), Some("MIT OR Apache-2.0")), ("Apache-2.0 WITH LLVM-exception", Some(Permissive), Some("Apache-2.0 WITH LLVM-exception")),
+            ("(MIT OR Apache-2.0) AND Unicode-3.0", Some(Permissive), Some("(MIT OR Apache-2.0) AND Unicode-3.0")),
+            ("MPL-2.0", Some(WeakCopyleft), Some("MPL-2.0")), ("GPL-3.0-only", Some(Copyleft), Some("GPL-3.0-only")),
+            ("MIT OR GPL-2.0+", Some(Permissive), Some("MIT OR GPL-2.0+")), ("MIT AND GPL-2.0-or-later", Some(Copyleft), Some("MIT AND GPL-2.0-or-later")),
+            ("GPL-2.0+", Some(Copyleft), Some("GPL-2.0+")), ("LicenseRef-Custom AND MIT", Some(Unknown), Some("LicenseRef-Custom AND MIT")),
+            ("DocumentRef-x:LicenseRef-y", Some(Unknown), Some("DocumentRef-x:LicenseRef-y")), ("Proprietary-Thing", Some(Unknown), None),
+            ("MIT OR Proprietary-Thing", Some(Permissive), None), ("Apache-2.0 WITH Made-Up-exception", Some(Permissive), None),
+            ("MIT OR", None, None), ("(MIT", None, None), ("MIT, Apache-2.0", None, None), ("\"MIT\"", None, None),
+            ("MIT OR Apache 2.0 license", None, None), ("Apache-2.0 WITH", None, None), ("Apache-2.0 WITH OR MIT", None, None),
+            ("MIT AND", None, None), ("", None, None), ("()", None, None), ("LicenseRef-", None, None), ("DocumentRef-x:MIT", None, None),
+        ] {
+            assert_eq!((classify_license(expr), spdx_expression(expr).as_deref()), (want_cls, want_spdx), "{expr:?}");
+        }
+        assert!(valid_crate_name("serde_json") && valid_crate_name("md-5"));
         for bad in ["", "-o", "_x", "1a", "../etc", "a/b", "a\"b", "a\nb", "a b", "a.b", "é", &"x".repeat(65)] {
             assert!(!valid_crate_name(bad), "{bad:?}");
         }
+        assert_eq!((rfc3339(0), rfc3339(951_782_400), rfc3339(1_798_761_599)), ("1970-01-01T00:00:00Z".into(), "2000-02-29T00:00:00Z".into(), "2026-12-31T23:59:59Z".into()));
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for bad in ["--no-fetch=false", "--deny-warnings=false", "--licenses=false", "--json=false", "--json=1", "--help=false"] {
+            assert!(parse_opts(&a(bad)).is_err(), "{bad}");
+        }
+        let o = parse_opts(&a("--lockfile=Cargo.lock --db=db --ignore=RUSTSEC-2020-0001 --sbom=spdx --sbom-out=sbom.json")).unwrap();
+        assert_eq!((o.lockfile.as_deref(), o.db.as_deref(), o.ignore.as_slice(), o.sbom, o.sbom_out.as_deref()), (Some(Path::new("Cargo.lock")), Some(Path::new("db")), &["RUSTSEC-2020-0001".to_string()][..], Some(SbomFormat::Spdx), Some(Path::new("sbom.json"))));
     }
 
     #[test]
-    fn formats_utc_timestamps() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339(1_798_761_599), "2026-12-31T23:59:59Z");
-    }
-
-    fn metas() -> HashMap<PackageKey, PackageMeta> {
-        let mut m = HashMap::new();
-        let src = Some("registry+https://github.com/rust-lang/crates.io-index".to_string());
-        m.insert(("smallvec".into(), "1.6.0".into(), src), PackageMeta { license: Some("MIT/Apache-2.0".into()), ..Default::default() });
-        // Same name and version from another source: never mixed up.
-        m.insert(("time".into(), "0.1.45".into(), Some("registry+https://example.com/index".into())), PackageMeta { license: Some("GPL-3.0-only".into()), ..Default::default() });
-        m
-    }
-
-    #[test]
-    fn cyclonedx_sbom_is_complete() {
+    fn cyclonedx_and_spdx_sboms_are_complete() {
         let l = parse_lockfile(LOCK_V4).unwrap();
         let b = sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0));
-        assert_eq!(b["bomFormat"], "CycloneDX");
-        assert_eq!(b["specVersion"], "1.5");
         let serial = b["serialNumber"].as_str().unwrap();
-        assert!(serial.starts_with("urn:uuid:") && serial.len() == 45 && &serial[23..24] == "8", "{serial}");
-        assert_eq!(b["metadata"]["component"]["name"], "app");
+        assert_eq!((&b["bomFormat"], &b["specVersion"], &b["metadata"]["component"]["name"]), (&json!("CycloneDX"), &json!("1.5"), &json!("app")));
+        assert!(serial.starts_with("urn:uuid:") && serial.len() == 45 && &serial[23..24] == "8" && sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0))["serialNumber"] == b["serialNumber"]);
         let comps = b["components"].as_array().unwrap();
-        assert_eq!(comps.len(), 3);
         let sv = comps.iter().find(|c| c["name"] == "smallvec").unwrap();
-        assert_eq!(sv["purl"], "pkg:cargo/smallvec@1.6.0");
-        assert_eq!(sv["hashes"][0]["alg"], "SHA-256");
-        assert_eq!(sv["hashes"][0]["content"], "aa");
-        assert_eq!(sv["licenses"][0]["expression"], "MIT OR Apache-2.0");
-        // The other `time 0.1.45` comes from another registry: its license is not this one's.
-        let time = comps.iter().find(|c| c["name"] == "time" && c["version"] == "0.1.45").unwrap();
-        assert!(time.get("licenses").is_none(), "{time}");
+        assert_eq!((comps.len(), &sv["purl"], &sv["hashes"][0]["alg"], &sv["hashes"][0]["content"], &sv["licenses"][0]["expression"]), (3, &json!("pkg:cargo/smallvec@1.6.0"), &json!("SHA-256"), &json!("aa"), &json!("MIT OR Apache-2.0")));
+        assert!(comps.iter().find(|c| c["name"] == "time" && c["version"] == "0.1.45").unwrap().get("licenses").is_none());
         let deps = b["dependencies"].as_array().unwrap();
-        let app = deps.iter().find(|d| d["ref"] == "pkg:cargo/app@0.1.0").unwrap();
-        assert_eq!(app["dependsOn"], json!(["pkg:cargo/smallvec@1.6.0", "pkg:cargo/time@0.1.45"]));
-        // Every reference resolves.
+        assert_eq!(deps.iter().find(|d| d["ref"] == "pkg:cargo/app@0.1.0").unwrap()["dependsOn"], json!(["pkg:cargo/smallvec@1.6.0", "pkg:cargo/time@0.1.45"]));
         let refs: HashSet<&str> = comps.iter().chain([&b["metadata"]["component"]]).map(|c| c["bom-ref"].as_str().unwrap()).collect();
         assert!(deps.iter().all(|d| refs.contains(d["ref"].as_str().unwrap()) && d["dependsOn"].as_array().unwrap().iter().all(|r| refs.contains(r.as_str().unwrap()))));
-        // Same lock file, same serial number.
-        assert_eq!(sbom(SbomFormat::CycloneDx, &l, LOCK_V4, &metas(), Some(0))["serialNumber"], b["serialNumber"]);
-    }
 
-    #[test]
-    fn spdx_sbom_is_complete() {
-        let l = parse_lockfile(LOCK_V4).unwrap();
         let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0));
-        assert_eq!(d["spdxVersion"], "SPDX-2.3");
-        assert_eq!(d["dataLicense"], "CC0-1.0");
-        assert_eq!(d["SPDXID"], "SPDXRef-DOCUMENT");
-        assert!(d["documentNamespace"].as_str().unwrap().starts_with("https://spdx.org/spdxdocs/forge-app-"));
+        assert_eq!((&d["spdxVersion"], &d["dataLicense"], &d["SPDXID"]), (&json!("SPDX-2.3"), &json!("CC0-1.0"), &json!("SPDXRef-DOCUMENT")));
+        assert!(d["documentNamespace"].as_str().unwrap().starts_with("https://spdx.org/spdxdocs/forge-app-") && d.get("hasExtractedLicensingInfos").is_none());
         let pkgs = d["packages"].as_array().unwrap();
-        assert_eq!(pkgs.len(), 4);
         let ids: HashSet<&str> = pkgs.iter().map(|p| p["SPDXID"].as_str().unwrap()).collect();
-        assert_eq!(ids.len(), 4);
+        assert_eq!((pkgs.len(), ids.len()), (4, 4));
         assert!(ids.iter().all(|id| id.starts_with("SPDXRef-") && id[8..].chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')));
         let sv = pkgs.iter().find(|p| p["name"] == "smallvec").unwrap();
-        assert_eq!(sv["checksums"][0]["algorithm"], "SHA256");
-        assert_eq!(sv["licenseDeclared"], "MIT OR Apache-2.0");
-        assert_eq!(sv["externalRefs"][0]["referenceLocator"], "pkg:cargo/smallvec@1.6.0");
-        assert_eq!(sv["downloadLocation"], "https://crates.io/api/v1/crates/smallvec/1.6.0/download");
+        assert_eq!((&sv["checksums"][0]["algorithm"], &sv["licenseDeclared"], &sv["externalRefs"][0]["referenceLocator"], &sv["downloadLocation"]), (&json!("SHA256"), &json!("MIT OR Apache-2.0"), &json!("pkg:cargo/smallvec@1.6.0"), &json!("https://crates.io/api/v1/crates/smallvec/1.6.0/download")));
         let rels = d["relationships"].as_array().unwrap();
-        assert_eq!(rels[0]["relationshipType"], "DESCRIBES");
-        assert_eq!(rels.iter().filter(|r| r["relationshipType"] == "DEPENDS_ON").count(), 2);
-        assert!(rels.iter().all(|r| r["spdxElementId"] == "SPDXRef-DOCUMENT" || ids.contains(r["spdxElementId"].as_str().unwrap())));
-        assert!(rels.iter().all(|r| ids.contains(r["relatedSpdxElement"].as_str().unwrap())));
-    }
+        assert_eq!((&rels[0]["relationshipType"], rels.iter().filter(|r| r["relationshipType"] == "DEPENDS_ON").count()), (&json!("DESCRIBES"), 2));
+        assert!(rels.iter().all(|r| (r["spdxElementId"] == "SPDXRef-DOCUMENT" || ids.contains(r["spdxElementId"].as_str().unwrap())) && ids.contains(r["relatedSpdxElement"].as_str().unwrap())));
 
-    #[test]
-    fn spdx_sbom_defines_its_license_refs() {
-        let l = parse_lockfile(LOCK_V4).unwrap();
         let mut m = metas();
         m.values_mut().for_each(|p| p.license = Some("LicenseRef-Custom AND (MIT OR LicenseRef-DocumentRef-Other)".into()));
         m.insert(("app".into(), "0.1.0".into(), None), PackageMeta { license: Some("DocumentRef-x:LicenseRef-y".into()), ..Default::default() });
-        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &m, Some(0));
-        let ids: Vec<&str> = d["hasExtractedLicensingInfos"].as_array().unwrap().iter().map(|e| e["licenseId"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["LicenseRef-Custom", "LicenseRef-DocumentRef-Other"]);
-        let app = d["packages"].as_array().unwrap().iter().find(|p| p["name"] == "app").unwrap();
-        assert_eq!(app["licenseDeclared"], "NOASSERTION");
-        assert!(sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0)).get("hasExtractedLicensingInfos").is_none());
+        let d2 = sbom(SbomFormat::Spdx, &l, LOCK_V4, &m, Some(0));
+        let extracted: Vec<&str> = d2["hasExtractedLicensingInfos"].as_array().unwrap().iter().map(|e| e["licenseId"].as_str().unwrap()).collect();
+        assert_eq!(extracted, ["LicenseRef-Custom", "LicenseRef-DocumentRef-Other"]);
+        assert_eq!(d2["packages"].as_array().unwrap().iter().find(|p| p["name"] == "app").unwrap()["licenseDeclared"], "NOASSERTION");
     }
 
     #[test]
-    fn lockfiles_advisories_and_licenses_survive_adversarial_input() {
+    fn adversarial_and_deeply_nested_inputs_fail_cleanly() {
         use crate::fuzz::{adversarial, no_panic};
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         for (k, seed) in [LOCK_V4, LOCK_V1].iter().enumerate() {
             for input in adversarial(seed.as_bytes(), 1500, 0x10c + k as u64) {
                 if let Ok(l) = no_panic("parse_lockfile", &input, || parse_lockfile(&text(&input))) {
-                    no_panic("Lockfile::edges", &input, || {
-                        let edges = l.edges();
-                        (0..l.packages.len()).for_each(|i| drop(l.path_to_root(i, &edges)));
-                    });
+                    no_panic("Lockfile::edges", &input, || { let e = l.edges(); (0..l.packages.len()).for_each(|i| drop(l.path_to_root(i, &e))); });
                 }
             }
         }
@@ -1762,104 +1407,40 @@ A bug in `insert_many` ...
             let t = text(&input);
             let _ = no_panic("parse_advisory", &input, || (parse_advisory(&t, true), parse_advisory(&t, false)));
         }
-        for (k, seed) in ["MIT OR (Apache-2.0 WITH LLVM-exception AND GPL-2.0+)", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", ">= 1.2.3, < 2 || ^0.4.0-alpha.1+b"]
-            .iter()
-            .enumerate()
-        {
+        for (k, seed) in ["MIT OR (Apache-2.0 WITH LLVM-exception AND GPL-2.0+)", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", ">= 1.2.3, < 2 || ^0.4.0-alpha.1+b"].iter().enumerate() {
             for input in adversarial(seed.as_bytes(), 1500, 0x5bd + k as u64) {
                 let t = text(&input);
-                no_panic("license/cvss/semver", &input, || {
-                    (classify_license(&t), spdx_expression(&t), cvss3_score(&t), VersionReq::parse(&t), Version::parse(&t))
-                });
+                no_panic("license/cvss/semver", &input, || (classify_license(&t), spdx_expression(&t), cvss3_score(&t), VersionReq::parse(&t), Version::parse(&t)));
             }
         }
-    }
-
-    #[test]
-    fn deeply_nested_documents_fail_cleanly() {
-        // One stack frame per `(` used to overflow on a crafted `license`.
-        let deep = format!("{}MIT{}", "(".repeat(200_000), ")".repeat(200_000));
-        assert_eq!(classify_license(&deep), None);
-        assert_eq!(classify_license(&format!("{}MIT{}", "(".repeat(MAX_SPDX_DEPTH), ")".repeat(MAX_SPDX_DEPTH))), Some(LicenseKind::Permissive));
-        // TOML nesting is bounded by the parser itself.
+        assert_eq!((classify_license(&format!("{}MIT{}", "(".repeat(200_000), ")".repeat(200_000))), classify_license(&format!("{}MIT{}", "(".repeat(MAX_SPDX_DEPTH), ")".repeat(MAX_SPDX_DEPTH)))), (None, Some(LicenseKind::Permissive)));
         for doc in [format!("a = {}{}", "[".repeat(100_000), "]".repeat(100_000)), format!("a = {}", "{ b = ".repeat(100_000)), "[[package]]\n".repeat(100_000)] {
-            let _ = parse_lockfile(&doc);
-            let _ = parse_advisory(&doc, false);
+            let _ = (parse_lockfile(&doc), parse_advisory(&doc, false));
         }
     }
 
     #[test]
     fn two_local_packages_of_one_name_keep_their_own_manifest() {
         let dir = crate::store::test_dir("audit-local-dup");
-        let write = |rel: &str, text: &str| {
+        for (rel, text) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"app\"]\nexclude = [\"vendor/old\", \"vendor/new\", \"owner\"]\n[workspace.package]\nversion = \"0.3.0\"\nlicense = \"Apache-2.0\"\n"),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\nversion.workspace = true\nlicense.workspace = true\n"),
+            ("vendor/old/Cargo.toml", "[package]\nname = \"dup\"\nversion.workspace = true\nlicense.workspace = true\n[workspace.package]\nversion = \"0.1.0\"\nlicense = \"MIT\"\n"),
+            ("vendor/new/Cargo.toml", "[package]\nname = \"container\"\nworkspace = \"../../owner\"\nversion.workspace = true\n"),
+            ("vendor/new/member/Cargo.toml", "[package]\nname = \"dup\"\nversion.workspace = true\nlicense.workspace = true\n"),
+            ("owner/Cargo.toml", "[workspace]\nmembers = [\"../vendor/new\", \"../vendor/new/member\"]\n[workspace.package]\nversion = \"0.2.0\"\nlicense = \"GPL-3.0-only\"\n"),
+        ] {
             let path = dir.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
-        };
-        write("Cargo.toml", "[workspace]
-members = [\"app\"]
-exclude = [\"vendor/old\", \"vendor/new\", \"owner\"]
-[workspace.package]
-version = \"0.3.0\"
-license = \"Apache-2.0\"
-");
-        write("app/Cargo.toml", "[package]
-name = \"app\"
-version.workspace = true
-license.workspace = true
-");
-        write("vendor/old/Cargo.toml", "[package]
-name = \"dup\"
-version.workspace = true
-license.workspace = true
-[workspace.package]
-version = \"0.1.0\"
-license = \"MIT\"
-");
-        write("vendor/new/Cargo.toml", "[package]
-name = \"container\"
-workspace = \"../../owner\"
-version.workspace = true
-");
-        write("vendor/new/member/Cargo.toml", "[package]
-name = \"dup\"
-version.workspace = true
-license.workspace = true
-");
-        write("owner/Cargo.toml", "[workspace]
-members = [\"../vendor/new\", \"../vendor/new/member\"]
-[workspace.package]
-version = \"0.2.0\"
-license = \"GPL-3.0-only\"
-");
-        let pkg = |name: &str, version: &str| LockPackage { name: name.into(), version: version.into(), source: None, checksum: None, dependencies: vec![] };
-        let lock = Lockfile { version: 4, packages: vec![pkg("app", "0.3.0"), pkg("dup", "0.1.0"), pkg("dup", "0.2.0")] };
+        }
+        let lock = Lockfile { version: 4, packages: vec![pkg("app", "0.3.0", None), pkg("dup", "0.1.0", None), pkg("dup", "0.2.0", None)] };
         let metas = package_metas(&lock, &dir);
-        let license = |p: &LockPackage| metas.get(&package_key(p)).and_then(|m| m.license.clone());
-        assert_eq!(license(&lock.packages[1]).as_deref(), Some("MIT"));
-        assert_eq!(license(&lock.packages[2]).as_deref(), Some("GPL-3.0-only"));
-        // A workspace-inherited version still finds its manifest.
-        assert_eq!(license(&lock.packages[0]).as_deref(), Some("Apache-2.0"));
-        // A version outside the scanned tree must not borrow the remaining version's license.
+        let lic = |i: usize| metas.get(&package_key(&lock.packages[i])).and_then(|m| m.license.as_deref());
+        assert_eq!((lic(0), lic(1), lic(2)), (Some("Apache-2.0"), Some("MIT"), Some("GPL-3.0-only")));
         fs::remove_file(dir.join("vendor/new/member/Cargo.toml")).unwrap();
         let metas = package_metas(&lock, &dir);
-        assert!(metas.contains_key(&package_key(&lock.packages[1])));
-        assert!(!metas.contains_key(&package_key(&lock.packages[2])));
+        assert!(metas.contains_key(&package_key(&lock.packages[1])) && !metas.contains_key(&package_key(&lock.packages[2])));
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn boolean_options_reject_attached_values() {
-        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
-        for option in ["--no-fetch=false", "--deny-warnings=false", "--licenses=false", "--json=false", "--json=1", "--help=false"] {
-            assert!(parse_opts(&a(option)).is_err(), "{option}");
-        }
-        // Options that take a value still accept one after `=`.
-        let o = parse_opts(&a("--lockfile=Cargo.lock --db=db --ignore=RUSTSEC-2020-0001 --sbom=spdx --sbom-out=sbom.json")).unwrap();
-        assert_eq!(o.lockfile.as_deref(), Some(Path::new("Cargo.lock")));
-        assert_eq!(o.db.as_deref(), Some(Path::new("db")));
-        assert_eq!(o.ignore, ["RUSTSEC-2020-0001"]);
-        assert!(matches!(o.sbom, Some(SbomFormat::Spdx)));
-        assert_eq!(o.sbom_out.as_deref(), Some(Path::new("sbom.json")));
     }
 }

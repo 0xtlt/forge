@@ -103,24 +103,6 @@ pub(crate) fn arg_param_count(mode: &PassMode) -> usize {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn cast_arguments_keep_padding_and_register_offsets() {
-    use rustc_target::callconv::Uniform;
-    let cases = [
-        (CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(19))), vec![(0, Type::I64), (8, Type::I64), (16, Type::I32)]),
-        (CastTarget::offset_pair(Reg::i32(), Size::from_bytes(16), Reg::f64()), vec![(0, Type::I32), (16, Type::F64)]),
-    ];
-    for (cast, expected) in cases {
-        let parts: Vec<_> = cast_target_to_params(&cast).iter().map(|(offset, ty)| (offset.bytes(), *ty)).collect();
-        assert_eq!(parts, expected);
-        #[cfg(forge_rustc_1_100)]
-        let (mode, pad_count) = (PassMode::Cast { cast: Box::new(cast), pad_i32_count: 2 }, 2);
-        #[cfg(not(forge_rustc_1_100))]
-        let (mode, pad_count) = (PassMode::Cast { cast: Box::new(cast), pad_i32: true }, 1);
-        assert_eq!(arg_param_count(&mode), pad_count + expected.len());
-    }
-}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SimdElemKind {
@@ -573,72 +555,6 @@ pub(crate) fn for_each_pointer_fact<'tcx>(
     }
 }
 
-#[cfg(test)]
-#[test]
-fn pointer_facts_follow_rustc_lane_by_lane() {
-    use rustc_target::callconv::Uniform;
-    let attrs = |regular, size| {
-        let mut a = ArgAttributes::new();
-        a.regular = regular;
-        a.pointee_size = Size::from_bytes(size);
-        a
-    };
-    use ArgAttribute as A;
-    let shared = attrs(A::NoAlias | A::ReadOnly | A::NonNull | A::NoFree | A::NoUndef, 24);
-    let unique = attrs(A::NoAlias | A::NonNull | A::NoFree | A::NoUndef, 16);
-    let boxed = attrs(A::NoAlias | A::NonNull | A::NoUndef, 16);
-    let optional = attrs(A::NoAlias | A::ReadOnly | A::NoFree, 24);
-    let cell = attrs(A::NonNull | A::NoUndef, 0);
-    let int = ArgAttributes::new();
-    let huge = attrs(A::NonNull | A::NoFree, 1u64 << 40);
-    let facts = |noalias, dereferenceable, readonly| PointerFacts { noalias, dereferenceable, readonly };
-    let (fs, fu) = (facts(true, 24, true), facts(true, 16, false));
-    let none = PointerFacts::default();
-    let cases = [
-        (shared, fs),
-        (unique, fu),
-        // Freed by the function, or null: no load may move past the check.
-        (boxed, facts(true, 0, false)),
-        (optional, facts(true, 0, false)),
-        (cell, none),
-        (int, none),
-        (huge, facts(false, u32::MAX, false)),
-        // Readable and not written through it, but not known unaliased.
-        (attrs(A::ReadOnly | A::NonNull | A::NoFree, 8), facts(false, 8, false)),
-    ];
-    for (a, expected) in cases {
-        let facts = PointerFacts::new(&a);
-        assert_eq!((facts.noalias, facts.dereferenceable, facts.readonly && facts.dereferenceable > 0),
-            (expected.noalias, expected.dereferenceable, expected.readonly), "{a:?}");
-        // Each lane of a pair has its own.
-        assert_eq!(mode_facts(&PassMode::Pair(int, a))[..], [none, facts]);
-        assert_eq!(mode_facts(&PassMode::Pair(a, unique))[..], [facts, fu]);
-        #[cfg(forge_rustc_1_102)]
-        let (unsized_indirect, indirect) = (
-            PassMode::IndirectUnsized { attrs: a, meta_attrs: shared },
-            PassMode::Indirect { attrs: a, address_space: None, mode: IndirectMode::Pointer },
-        );
-        #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
-        let (unsized_indirect, indirect) = (
-            PassMode::Indirect { attrs: a, meta_attrs: Some(shared), address_space: None, mode: IndirectMode::Pointer },
-            PassMode::Indirect { attrs: a, meta_attrs: None, address_space: None, mode: IndirectMode::Pointer },
-        );
-        #[cfg(not(forge_rustc_1_100))]
-        let (unsized_indirect, indirect) = (
-            PassMode::Indirect { attrs: a, meta_attrs: Some(shared), on_stack: false },
-            PassMode::Indirect { attrs: a, meta_attrs: None, on_stack: false },
-        );
-        assert_eq!(mode_facts(&unsized_indirect)[..], [facts, fs]);
-        assert_eq!(mode_facts(&indirect)[..], [facts]);
-    }
-    #[cfg(forge_rustc_1_100)]
-    let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32_count: 1 };
-    #[cfg(not(forge_rustc_1_100))]
-    let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32: true };
-    for mode in [PassMode::Ignore, PassMode::Direct(shared), PassMode::Pair(int, shared), cast] {
-        assert_eq!(mode_facts(&mode).len(), arg_param_count(&mode));
-    }
-}
 
 /// Windows variadic functions have no HFA/HVA argument class. A named
 /// or unnamed aggregate occupies whole integer words, or is passed by
@@ -1084,20 +1000,6 @@ fn partial_reg_chunks(bytes: u64) -> impl Iterator<Item = (i64, Type)> {
         })
 }
 
-#[test]
-fn partial_registers_cover_exactly_the_available_bytes() {
-    for n in 0..16u64 {
-        let mut end = 0;
-        let mut accesses = 0;
-        for (offset, ty) in partial_reg_chunks(n) {
-            assert_eq!(offset, end);
-            end += i64::from(ty.bytes());
-            accesses += 1;
-        }
-        assert_eq!(end, n as i64);
-        assert_eq!(accesses, n.count_ones());
-    }
-}
 
 fn to_casted_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, arg: CValue<'tcx>, cast: &CastTarget) -> SmallVec<[Value; 2]> {
     let parts = cast_target_to_params(cast);
@@ -1422,29 +1324,9 @@ struct CallArg<'tcx> {
     is_owned: bool,
 }
 
-/// `become` on wasm32, where `return_call` frees the caller's frame before
-/// the callee runs:
-///
-/// ```text
-/// p = call @__forge_wasm_musttail(callee)
-/// results = call_indirect sig, p(args)
-/// return results
-/// ```
-/// The marker returns the address it is given, so the call cannot be
-/// inlined, given another signature or taken for another call, and
-/// `forge-wasm` lowers the pair to `return_call callee`
-/// (`return_call_indirect` for a function pointer or a method), or refuses
-/// the function when the call is no longer in tail position.
-///
-/// rustc gives the callee the caller's signature, so each argument has the
-/// caller's own incoming parameter to go in:
-///
-/// * the return pointer is the caller's;
-/// * an argument passed by reference would point into the frame that is
-///   about to go, so it is copied to a temporary, then (all arguments
-///   read) into the memory the caller's own parameter points to, which
-///   the caller's caller owns, and that pointer is passed. This is what
-///   rustc does for LLVM.
+/// `become` on wasm32: emits `__forge_wasm_musttail(callee)` + `call_indirect` + `ret`
+/// so `forge-wasm` lowers to `return_call`/`return_call_indirect`, copying by-ref args
+/// through temporaries into the caller's incoming parameter slots before jumping.
 fn emit_guaranteed_tail_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     span: rustc_span::Span,
@@ -1782,112 +1664,118 @@ pub(crate) fn codegen_return(fx: &mut FunctionCx<'_, '_, '_>) {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn instance_is_cold(tcx: TyCtxt<'_>, instance: Instance<'_>) -> bool {
-    tcx.codegen_instance_attrs(instance.def).flags.contains(CodegenFnAttrFlags::COLD)
-}
-
 #[cfg(test)]
-#[test]
-fn direct_simd_plan_matches_llvm_across_targets() {
-    use rustc_target::spec::Arch;
-    use DirectSimdPlan as P;
-    use SimdElemKind as E;
+mod tests {
+    use super::*;
 
-    // 8-byte and 16-byte vectors continue to use the pre-existing F64/V128 carrier paths (unchanged by sub-8-byte SIMD lowering);
-    // 32-byte vectors use V256 and 64-byte vectors V512 on x86-64.
-    for arch in [Arch::AArch64, Arch::X86_64, Arch::Wasm32] {
-        assert_eq!(direct_simd_plan_for_shape(&arch, false, 8, 8, E::Int, 1), Some(P::Direct(Type::F64)));
-        assert_eq!(direct_simd_plan_for_shape(&arch, false, 16, 16, E::Int, 1), Some(P::Direct(Type::V128)));
-        let expected_32 = if arch == Arch::X86_64 { Some(P::Direct(Type::V256)) } else { None };
-        assert_eq!(direct_simd_plan_for_shape(&arch, false, 32, 8, E::Int, 4), expected_32);
-        let expected_64 = if arch == Arch::X86_64 { Some(P::Direct(Type::V512)) } else { None };
-        assert_eq!(direct_simd_plan_for_shape(&arch, false, 64, 16, E::Int, 4), expected_64);
-        assert_eq!(direct_simd_plan_for_shape(&arch, false, 64, 16, E::F32, 4), expected_64);
+    #[test]
+    fn cast_args_partial_regs_and_pointer_facts() {
+        use ArgAttribute as A;
+        use rustc_target::callconv::Uniform;
+
+        for (cast, expected) in [
+            (CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(19))), vec![(0, Type::I64), (8, Type::I64), (16, Type::I32)]),
+            (CastTarget::offset_pair(Reg::i32(), Size::from_bytes(16), Reg::f64()), vec![(0, Type::I32), (16, Type::F64)]),
+        ] {
+            let parts: Vec<_> = cast_target_to_params(&cast).iter().map(|(o, ty)| (o.bytes(), *ty)).collect();
+            assert_eq!(parts, expected);
+            #[cfg(forge_rustc_1_100)]
+            let (mode, pad) = (PassMode::Cast { cast: Box::new(cast), pad_i32_count: 2 }, 2);
+            #[cfg(not(forge_rustc_1_100))]
+            let (mode, pad) = (PassMode::Cast { cast: Box::new(cast), pad_i32: true }, 1);
+            assert_eq!(arg_param_count(&mode), pad + expected.len());
+        }
+
+        for n in 0..16u64 {
+            let (mut end, mut accesses) = (0, 0);
+            for (offset, ty) in partial_reg_chunks(n) {
+                assert_eq!(offset, end);
+                end += i64::from(ty.bytes());
+                accesses += 1;
+            }
+            assert_eq!((end, accesses), (n as i64, n.count_ones()));
+        }
+
+        let attrs = |regular, size| { let mut a = ArgAttributes::new(); a.regular = regular; a.pointee_size = Size::from_bytes(size); a };
+        let facts = |noalias, dereferenceable, readonly| PointerFacts { noalias, dereferenceable, readonly };
+        let shared = attrs(A::NoAlias | A::ReadOnly | A::NonNull | A::NoFree | A::NoUndef, 24);
+        let unique = attrs(A::NoAlias | A::NonNull | A::NoFree | A::NoUndef, 16);
+        let int = ArgAttributes::new();
+        let (fs, fu, none) = (facts(true, 24, true), facts(true, 16, false), PointerFacts::default());
+        for (a, expected) in [
+            (shared, fs), (unique, fu),
+            (attrs(A::NoAlias | A::NonNull | A::NoUndef, 16), facts(true, 0, false)),
+            (attrs(A::NoAlias | A::ReadOnly | A::NoFree, 24), facts(true, 0, false)),
+            (attrs(A::NonNull | A::NoUndef, 0), none), (int, none),
+            (attrs(A::NonNull | A::NoFree, 1u64 << 40), facts(false, u32::MAX, false)),
+            (attrs(A::ReadOnly | A::NonNull | A::NoFree, 8), facts(false, 8, false)),
+        ] {
+            let f = PointerFacts::new(&a);
+            assert_eq!((f.noalias, f.dereferenceable, f.readonly && f.dereferenceable > 0), (expected.noalias, expected.dereferenceable, expected.readonly));
+            assert_eq!(mode_facts(&PassMode::Pair(int, a))[..], [none, f]);
+            assert_eq!(mode_facts(&PassMode::Pair(a, unique))[..], [f, fu]);
+            #[cfg(forge_rustc_1_102)]
+            let (unsized_ind, ind) = (PassMode::IndirectUnsized { attrs: a, meta_attrs: shared }, PassMode::Indirect { attrs: a, address_space: None, mode: IndirectMode::Pointer });
+            #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
+            let (unsized_ind, ind) = (PassMode::Indirect { attrs: a, meta_attrs: Some(shared), address_space: None, mode: IndirectMode::Pointer }, PassMode::Indirect { attrs: a, meta_attrs: None, address_space: None, mode: IndirectMode::Pointer });
+            #[cfg(not(forge_rustc_1_100))]
+            let (unsized_ind, ind) = (PassMode::Indirect { attrs: a, meta_attrs: Some(shared), on_stack: false }, PassMode::Indirect { attrs: a, meta_attrs: None, on_stack: false });
+            assert_eq!((&mode_facts(&unsized_ind)[..], &mode_facts(&ind)[..]), (&[f, fs][..], &[f][..]));
+        }
+        #[cfg(forge_rustc_1_100)]
+        let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32_count: 1 };
+        #[cfg(not(forge_rustc_1_100))]
+        let cast = PassMode::Cast { cast: Box::new(CastTarget::from(Uniform::new(Reg::i64(), Size::from_bytes(16)))), pad_i32: true };
+        for mode in [PassMode::Ignore, PassMode::Direct(shared), PassMode::Pair(int, shared), cast] {
+            assert_eq!(mode_facts(&mode).len(), arg_param_count(&mode));
+        }
     }
 
-    // AArch64 (Darwin, Linux, Windows): all 10 sub-8-byte SIMD shapes.
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 1, 1, E::Int, 1),
-        Some(P::AArch64D64 { count: 1, elem_bytes: 1, lane_stride: 8 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 2, 1, E::Int, 2),
-        Some(P::AArch64D64 { count: 1, elem_bytes: 2, lane_stride: 8 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 1, E::Int, 4),
-        Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 1, E::F32, 4),
-        Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
-    );
-    assert_eq!(direct_simd_plan_for_shape(&Arch::AArch64, false, 2, 1, E::F16, 2), Some(P::Direct(Type::F16)));
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 2, E::F16, 2),
-        Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 2, 2, E::Int, 1),
-        Some(P::AArch64D64 { count: 2, elem_bytes: 1, lane_stride: 4 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 2, E::Int, 2),
-        Some(P::AArch64D64 { count: 2, elem_bytes: 2, lane_stride: 4 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 4, E::Int, 1),
-        Some(P::AArch64D64 { count: 4, elem_bytes: 1, lane_stride: 2 })
-    );
-    assert_eq!(direct_simd_plan_for_shape(&Arch::AArch64, false, 4, 3, E::Int, 1), Some(P::SplitI8x3));
-    assert_eq!(P::SplitI8x3.param_count(), 3);
-    assert_eq!(P::SplitI8x3.abi_params().len(), 3);
+    #[test]
+    fn direct_simd_plan_matches_llvm_across_targets() {
+        use rustc_target::spec::Arch;
+        use DirectSimdPlan as P;
+        use SimdElemKind as E;
 
-    // x86-64 (SysV and Win64): all 10 sub-8-byte SIMD shapes.
-    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 1, 1, E::Int, 1), Some(P::Direct(Type::I8)));
-    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 2, 1, E::Int, 2), Some(P::Direct(Type::I16)));
-    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 1, E::Int, 4), Some(P::Direct(Type::I32)));
-    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 1, E::F32, 4), Some(P::Direct(Type::F32)));
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::X86_64, false, 2, 1, E::F16, 2),
-        Some(P::V128Packed { packed_bytes: 2 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 2, E::F16, 2),
-        Some(P::V128Packed { packed_bytes: 4 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::X86_64, false, 2, 2, E::Int, 1),
-        Some(P::V128Packed { packed_bytes: 2 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 4, E::Int, 1),
-        Some(P::V128Packed { packed_bytes: 4 })
-    );
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 2, E::Int, 2),
-        Some(P::V128Packed { packed_bytes: 4 })
-    );
-    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 3, E::Int, 1), Some(P::SplitI8x3));
-
-    // wasm32: direct sub-8-byte SIMD requires simd128 and rejects sret-packed shapes.
-    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, false, 4, 4, E::Int, 1), None);
-    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, true, 2, 1, E::F16, 2), Some(P::Direct(Type::F16)));
-    assert_eq!(
-        direct_simd_plan_for_shape(&Arch::Wasm32, true, 4, 4, E::Int, 1),
-        Some(P::V128Packed { packed_bytes: 4 })
-    );
-    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, true, 4, 3, E::Int, 1), None);
-    assert_eq!(direct_simd_plan_for_shape(&Arch::Wasm32, true, 4, 2, E::F16, 2), None);
-
-    // Unsupported architectures or shapes fall back cleanly (`None` -> fatal).
-    assert_eq!(direct_simd_plan_for_shape(&Arch::RiscV64, false, 4, 4, E::Int, 1), None);
-    assert_eq!(direct_simd_plan_for_shape(&Arch::AArch64, false, 3, 3, E::Int, 1), None);
-    assert_eq!(direct_simd_plan_for_shape(&Arch::X86_64, false, 4, 4, E::Other, 1), None);
-}
-
-#[allow(dead_code)]
-fn _assert_layout_helpers<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, t: Ty<'tcx>) -> TyAndLayout<'tcx> {
-    fx.layout_of(t)
+        for arch in [Arch::AArch64, Arch::X86_64, Arch::Wasm32] {
+            assert_eq!(direct_simd_plan_for_shape(&arch, false, 8, 8, E::Int, 1), Some(P::Direct(Type::F64)));
+            assert_eq!(direct_simd_plan_for_shape(&arch, false, 16, 16, E::Int, 1), Some(P::Direct(Type::V128)));
+            assert_eq!(direct_simd_plan_for_shape(&arch, false, 32, 8, E::Int, 4), (arch == Arch::X86_64).then_some(P::Direct(Type::V256)));
+            assert_eq!(direct_simd_plan_for_shape(&arch, false, 64, 16, E::Int, 4), (arch == Arch::X86_64).then_some(P::Direct(Type::V512)));
+            assert_eq!(direct_simd_plan_for_shape(&arch, false, 64, 16, E::F32, 4), (arch == Arch::X86_64).then_some(P::Direct(Type::V512)));
+        }
+        assert_eq!((P::SplitI8x3.param_count(), P::SplitI8x3.abi_params().len()), (3, 3));
+        for (arch, wasm_simd, sz, cnt, kind, eb, want) in [
+            (Arch::AArch64, false, 1, 1, E::Int, 1, Some(P::AArch64D64 { count: 1, elem_bytes: 1, lane_stride: 8 })),
+            (Arch::AArch64, false, 2, 1, E::Int, 2, Some(P::AArch64D64 { count: 1, elem_bytes: 2, lane_stride: 8 })),
+            (Arch::AArch64, false, 4, 1, E::Int, 4, Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })),
+            (Arch::AArch64, false, 4, 1, E::F32, 4, Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })),
+            (Arch::AArch64, false, 2, 1, E::F16, 2, Some(P::Direct(Type::F16))),
+            (Arch::AArch64, false, 4, 2, E::F16, 2, Some(P::AArch64D64 { count: 1, elem_bytes: 4, lane_stride: 8 })),
+            (Arch::AArch64, false, 2, 2, E::Int, 1, Some(P::AArch64D64 { count: 2, elem_bytes: 1, lane_stride: 4 })),
+            (Arch::AArch64, false, 4, 2, E::Int, 2, Some(P::AArch64D64 { count: 2, elem_bytes: 2, lane_stride: 4 })),
+            (Arch::AArch64, false, 4, 4, E::Int, 1, Some(P::AArch64D64 { count: 4, elem_bytes: 1, lane_stride: 2 })),
+            (Arch::AArch64, false, 4, 3, E::Int, 1, Some(P::SplitI8x3)),
+            (Arch::X86_64, false, 1, 1, E::Int, 1, Some(P::Direct(Type::I8))),
+            (Arch::X86_64, false, 2, 1, E::Int, 2, Some(P::Direct(Type::I16))),
+            (Arch::X86_64, false, 4, 1, E::Int, 4, Some(P::Direct(Type::I32))),
+            (Arch::X86_64, false, 4, 1, E::F32, 4, Some(P::Direct(Type::F32))),
+            (Arch::X86_64, false, 2, 1, E::F16, 2, Some(P::V128Packed { packed_bytes: 2 })),
+            (Arch::X86_64, false, 4, 2, E::F16, 2, Some(P::V128Packed { packed_bytes: 4 })),
+            (Arch::X86_64, false, 2, 2, E::Int, 1, Some(P::V128Packed { packed_bytes: 2 })),
+            (Arch::X86_64, false, 4, 4, E::Int, 1, Some(P::V128Packed { packed_bytes: 4 })),
+            (Arch::X86_64, false, 4, 2, E::Int, 2, Some(P::V128Packed { packed_bytes: 4 })),
+            (Arch::X86_64, false, 4, 3, E::Int, 1, Some(P::SplitI8x3)),
+            (Arch::Wasm32, false, 4, 4, E::Int, 1, None),
+            (Arch::Wasm32, true, 2, 1, E::F16, 2, Some(P::Direct(Type::F16))),
+            (Arch::Wasm32, true, 4, 4, E::Int, 1, Some(P::V128Packed { packed_bytes: 4 })),
+            (Arch::Wasm32, true, 4, 3, E::Int, 1, None),
+            (Arch::Wasm32, true, 4, 2, E::F16, 2, None),
+            (Arch::RiscV64, false, 4, 4, E::Int, 1, None),
+            (Arch::AArch64, false, 3, 3, E::Int, 1, None),
+            (Arch::X86_64, false, 4, 4, E::Other, 1, None),
+        ] {
+            assert_eq!(direct_simd_plan_for_shape(&arch, wasm_simd, sz, cnt, kind, eb), want);
+        }
+    }
 }

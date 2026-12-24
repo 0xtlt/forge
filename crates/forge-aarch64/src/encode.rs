@@ -423,19 +423,9 @@ pub fn enc_pair(load: bool, fp: bool, log2: u32, mode: u32, rt: u32, rt2: u32, r
     (opc << 30) | (0b101 << 27) | ((fp as u32) << 26) | (mode << 23) | ((load as u32) << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt
 }
 
-/// ldp/stp of w registers (signed offset; a load zero-extends both).
-pub fn enc_ldp_stp_w(load: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
-    enc_ldp_stp_32(load, false, rt, rt2, rn, off)
-}
-
 /// ldp/stp of two 32-bit integer (w) or floating-point (s) registers.
 pub fn enc_ldp_stp_32(load: bool, fp: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
     enc_pair(load, fp, 2, 2, rt, rt2, rn, off)
-}
-
-/// ldp/stp of q registers (signed offset), used by inline memcpy.
-pub fn enc_ldp_stp_q(load: bool, rt: u32, rt2: u32, rn: u32, off: i32) -> u32 {
-    enc_pair(load, true, 4, 2, rt, rt2, rn, off)
 }
 
 pub fn enc_fpu_rr(op: FpuOp1, sz: FSize, rd: u32, rn: u32) -> u32 {
@@ -456,10 +446,6 @@ pub fn enc_fpu_rr(op: FpuOp1, sz: FSize, rd: u32, rn: u32) -> u32 {
         FpuOp1::RintA => 0b001100,
     };
     0x1E20_4000 | (sz.ftype() << 22) | (opcode << 15) | (rn << 5) | rd
-}
-
-pub fn enc_fmov_rr(rd: u32, rn: u32) -> u32 {
-    0x1E60_4000 | (rn << 5) | rd
 }
 
 /// Crypto extension instructions; two-operand forms ignore `rm`, and only
@@ -963,11 +949,6 @@ pub fn enc_ins_elem(size: u8, rd: u32, rn: u32, dst: u8, src: u8) -> u32 {
 /// ld1r {vt.T}, [xn]
 pub fn enc_ld1r(size: u8, rt: u32, rn: u32) -> u32 {
     0x4D40_C000 | ((size as u32) << 10) | (rn << 5) | rt
-}
-
-/// ldr qt, <pc + off> (literal; `off` is a multiple of 4 within +-1 MiB)
-pub fn enc_ldr_q_literal(rt: u32, off: i64) -> u32 {
-    enc_ldr_fp_literal(4, rt, off)
 }
 
 /// ldr st / dt / qt (`log2` = 2, 3, 4), <pc + off> (literal)

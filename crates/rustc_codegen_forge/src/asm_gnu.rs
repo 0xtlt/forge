@@ -284,180 +284,75 @@ mod tests {
     use super::{adapt, macro_arguments, strip_line_comments};
 
     #[test]
-    fn line_comments_go_but_strings_and_block_comments_stay() {
-        assert_eq!(strip_line_comments("mov r11, rax // copy\ncmp r11, 0x1000\n"), "mov r11, rax \ncmp r11, 0x1000\n");
-        assert_eq!(strip_line_comments("// whole line\nret"), "\nret");
-        assert_eq!(strip_line_comments(".ascii \"http://a\" // c"), ".ascii \"http://a\" ");
-        assert_eq!(strip_line_comments(".ascii \"q\\\"//\" // c"), ".ascii \"q\\\"//\" ");
-        assert_eq!(strip_line_comments("/* a // b */ nop // c\nnop"), "/* a // b */ nop \nnop");
-        assert_eq!(strip_line_comments("/* a\n// b */ nop"), "/* a\n// b */ nop");
-        assert_eq!(strip_line_comments("div rcx\n"), "div rcx\n");
-        // `#` comments are GNU as's own: nothing in them opens a block or a string.
-        assert_eq!(strip_line_comments("# /* glob path/*\nnop // c"), "# /* glob path/*\nnop ");
-        assert_eq!(strip_line_comments("# \"path\\\nnop // c"), "# \"path\\\nnop ");
-        // Character literals, closed or not (AT&T).
-        assert_eq!(strip_line_comments("mov al, '\"' // quote"), "mov al, '\"' ");
-        assert_eq!(strip_line_comments("mov $'\", %al // quote"), "mov $'\", %al ");
-        assert_eq!(strip_line_comments("mov $'a, %al // c"), "mov $'a, %al ");
-        assert_eq!(strip_line_comments("mov $'#, %al // c"), "mov $'#, %al ");
-        assert_eq!(strip_line_comments("mov al, '\\'' // c"), "mov al, '\\'' ");
-        // A string over several lines keeps what its later lines hold.
-        let multiline = ".ascii \"line1\nhttp://a\"\n.text // c\nmy_fn:";
-        assert_eq!(strip_line_comments(multiline), ".ascii \"line1\nhttp://a\"\n.text \nmy_fn:");
-        let multiline = ".ascii \"line1\n/* not a comment\"\nnop // c";
-        assert_eq!(strip_line_comments(multiline), ".ascii \"line1\n/* not a comment\"\nnop ");
-        // Text that ends inside a string or after a lone backslash stays whole.
-        assert_eq!(strip_line_comments(".ascii \"a//b"), ".ascii \"a//b");
-        assert_eq!(strip_line_comments(".ascii \"a\\"), ".ascii \"a\\");
-        assert_eq!(strip_line_comments("mov al, '"), "mov al, '");
-        assert_eq!(strip_line_comments("mov al, '\\"), "mov al, '\\");
-        assert_eq!(strip_line_comments("nop /* open // c"), "nop /* open // c");
-        // A lone `\r` ends a line, as in LLVM; `\r\n` stays as it is.
-        assert_eq!(strip_line_comments("nop // c\rnop"), "nop \nnop");
-        assert_eq!(strip_line_comments(".byte 1\r.byte 2"), ".byte 1\n.byte 2");
-        assert_eq!(strip_line_comments("# c\r.byte 2"), "# c\n.byte 2");
-        assert_eq!(strip_line_comments("nop // c\r\nnop"), "nop \r\nnop");
-        assert_eq!(strip_line_comments(".ascii \"a\rb\" /* \r */"), ".ascii \"a\rb\" /* \r */");
-    }
-
-    #[test]
-    fn comments_with_and_without_macro_calls() {
+    fn strip_comments_and_adapt() {
+        for (src, want) in [
+            ("mov r11, rax // copy\ncmp r11, 0x1000\n", "mov r11, rax \ncmp r11, 0x1000\n"),
+            ("// whole line\nret", "\nret"), (".ascii \"http://a\" // c", ".ascii \"http://a\" "),
+            (".ascii \"q\\\"//\" // c", ".ascii \"q\\\"//\" "), ("/* a // b */ nop // c\nnop", "/* a // b */ nop \nnop"),
+            ("/* a\n// b */ nop", "/* a\n// b */ nop"), ("div rcx\n", "div rcx\n"),
+            ("# /* glob path/*\nnop // c", "# /* glob path/*\nnop "), ("# \"path\\\nnop // c", "# \"path\\\nnop "),
+            ("mov al, '\"' // quote", "mov al, '\"' "), ("mov $'\", %al // quote", "mov $'\", %al "),
+            ("mov $'a, %al // c", "mov $'a, %al "), ("mov $'#, %al // c", "mov $'#, %al "),
+            ("mov al, '\\'' // c", "mov al, '\\'' "),
+            (".ascii \"line1\nhttp://a\"\n.text // c\nmy_fn:", ".ascii \"line1\nhttp://a\"\n.text \nmy_fn:"),
+            (".ascii \"line1\n/* not a comment\"\nnop // c", ".ascii \"line1\n/* not a comment\"\nnop "),
+            (".ascii \"a//b", ".ascii \"a//b"), (".ascii \"a\\", ".ascii \"a\\"), ("mov al, '", "mov al, '"),
+            ("mov al, '\\", "mov al, '\\"), ("nop /* open // c", "nop /* open // c"),
+            ("nop // c\rnop", "nop \nnop"), (".byte 1\r.byte 2", ".byte 1\n.byte 2"),
+            ("# c\r.byte 2", "# c\n.byte 2"), ("nop // c\r\nnop", "nop \r\nnop"),
+            (".ascii \"a\rb\" /* \r */", ".ascii \"a\rb\" /* \r */"),
+        ] {
+            assert_eq!(strip_line_comments(src), want, "{src:?}");
+        }
         let unchanged = ".ascii \"http://x\"\n.quad 8/2 /* // */ # //\n";
-        assert_eq!(adapt(unchanged), None);
-        assert_eq!(adapt(".quad 8/2\n"), None);
+        assert_eq!((adapt(unchanged), adapt(".quad 8/2\n")), (None, None));
         let text = format!("// 12 \"x.c\"\n{unchanged}mov $'\", %al // quote\n");
-        let expected = format!("\n{unchanged}mov $'\", %al \n");
-        assert_eq!(adapt(&text).unwrap(), expected);
+        let exp = format!("\n{unchanged}mov $'\", %al \n");
         let def = ".macro m n\n.endm\n";
-        let src = format!("{def}{text}m 6 * 7 // product\n");
-        assert_eq!(adapt(&src).unwrap(), format!("{def}{expected}m 6*7 # product\n"));
+        assert_eq!(adapt(&text).as_deref(), Some(exp.as_str()));
+        assert_eq!(adapt(&format!("{def}{text}m 6 * 7 // product\n")).unwrap(), format!("{def}{exp}m 6*7 # product\n"));
         assert_eq!(adapt(&format!("{def}{unchanged}")), None);
         assert_eq!(adapt(&format!("{def}.altmacro\nm <http://x>\nm 'a//b'\n.noaltmacro\n")), None);
     }
 
     #[test]
-    fn only_macro_calls_change() {
-        let text = r#".MaCrO Add_Round offset:req
-pxor xmm0, xmmword ptr [rax + \offset]
-.endm
-.if 1
-.irp round, 1, 2
-nop; .Lfoo: 2: ADD_round 16 + 16 * \round # ; add_round 1 * 2
-.endr
-.endif
-.purgem ADD_ROUND
-add_round 1 * 2
-"#;
-        assert_eq!(macro_arguments(text).unwrap(), text.replace(r"16 + 16 * \round", r"16+16*\round"));
+    fn macro_arguments_joining_comments_and_varargs() {
+        let t1 = ".MaCrO Add_Round offset:req\npxor xmm0, xmmword ptr [rax + \\offset]\n.endm\n.if 1\n.irp round, 1, 2\nnop; .Lfoo: 2: ADD_round 16 + 16 * \\round # ; add_round 1 * 2\n.endr\n.endif\n.purgem ADD_ROUND\nadd_round 1 * 2\n";
+        assert_eq!(macro_arguments(t1).unwrap(), t1.replace(r"16 + 16 * \round", r"16+16*\round"));
         assert_eq!(macro_arguments("mov eax, [rcx + 4 * rax]"), None);
         assert_eq!(macro_arguments("/* .macro m x */ m 1 * 2\n.ascii \".macro m; m 3 * 4\""), None);
-    }
+        let t2 = ".macro outer n\ninner \\n * 3\n.endm\n.macro inner a\nmov eax, \\a\n.endm\n.if 0\n.purgem inner\n.endif\n.irpc n,12\n.rept 2\ninner 3 * \\n\n.endr\n.endr\n";
+        assert_eq!(macro_arguments(t2).unwrap(), t2.replace(" * ", "*"));
 
-    #[test]
-    fn calls_in_deferred_bodies() {
-        let text = r#".macro outer n
-inner \n * 3
-.endm
-.macro inner a
-mov eax, \a
-.endm
-.if 0
-.purgem inner
-.endif
-.irpc n,12
-.rept 2
-inner 3 * \n
-.endr
-.endr
-"#;
-        assert_eq!(macro_arguments(text).unwrap(), text.replace(" * ", "*"));
-    }
-
-    #[test]
-    fn operands_and_separators() {
         let def = ".macro m a:req b=0\n.endm\n";
-        let cases = [
-            ("m eax ebx", "m eax ebx"),
-            ("m eax -1", "m eax-1"),
-            ("m y -x", "m y-x"),
-            ("m y .Lfoo", "m y .Lfoo"),
-            ("m 16 -4, 8 * 2", "m 16-4, 8*2"),
-            ("m 4(%rax,%rcx,2) -1", "m 4(%rax,%rcx,2)-1"),
-            ("m eax 16 - 4", "m eax 16-4"),
-            ("m a + 1, b * 2 - 3", "m a+1, b*2-3"),
-            ("m 2 + -1, 4 * -1", "m 2+-1, 4*-1"),
-            ("m a=1 << 2, b=9 % 4", "m a=1<<2, b=9 % 4"),
-            ("m 3 & 4 | 5, 6 ^ 7 >> 1 / 2", "m 3&4|5, 6^7>>1/2"),
-            (r#"m "a + b; # c", 2 * 3"#, r#"m "a + b; # c", 2*3"#),
-            (r"m eax, [rax + 16 * \i]", r"m eax, [rax+16*\i]"),
-            ("m xmm0, xmmword ptr [rax + 16]", "m xmm0, xmmword ptr [rax+16]"),
-            ("m 1 * 3, 5 // m 2 * 3", "m 1*3, 5 # m 2 * 3"),
-        ];
-        for (src, expected) in cases {
-            let input = format!("{def}{src}");
-            assert_eq!(macro_arguments(&input).unwrap_or(input), format!("{def}{expected}"));
-        }
-    }
-
-    #[test]
-    fn block_comments_split_runs_of_blanks() {
-        let def = ".macro m a, b=0\n.endm\n";
-        for (src, expected) in [
-            ("8 /* note */ - 2", "8 -2"),
-            ("1 /* x */ * 3", "1 *3"),
-            ("1 * /* x */ 3", "1* 3"),
-            ("1 /* ignored */ * 3, 5", "1 *3, 5"),
-            ("1 /* x */* 3", "1*3"),
-            ("1/* x */ * 3", "1*3"),
-            ("1 * /* x */3", "1*3"),
-            ("1 */* x */ 3", "1* 3"),
-            ("1  \t * 3", "1*3"),
-            ("1\t/* x *//* y */  * 3", "1 *3"),
-            ("1 /* x */ /* y */ * 3", "1,,*3"),
-            ("1 * /* x */ - 3", "1*-3"),
-            ("8 /* note */ + 2", "8,+2"),
+        for (src, want) in [
+            ("m eax ebx", "m eax ebx"), ("m eax -1", "m eax-1"), ("m y -x", "m y-x"), ("m y .Lfoo", "m y .Lfoo"),
+            ("m 16 -4, 8 * 2", "m 16-4, 8*2"), ("m 4(%rax,%rcx,2) -1", "m 4(%rax,%rcx,2)-1"), ("m eax 16 - 4", "m eax 16-4"),
+            ("m a + 1, b * 2 - 3", "m a+1, b*2-3"), ("m 2 + -1, 4 * -1", "m 2+-1, 4*-1"),
+            ("m a=1 << 2, b=9 % 4", "m a=1<<2, b=9 % 4"), ("m 3 & 4 | 5, 6 ^ 7 >> 1 / 2", "m 3&4|5, 6^7>>1/2"),
+            (r#"m "a + b; # c", 2 * 3"#, r#"m "a + b; # c", 2*3"#), (r"m eax, [rax + 16 * \i]", r"m eax, [rax+16*\i]"),
+            ("m xmm0, xmmword ptr [rax + 16]", "m xmm0, xmmword ptr [rax+16]"), ("m 1 * 3, 5 // m 2 * 3", "m 1*3, 5 # m 2 * 3"),
+            ("m 8 /* note */ - 2", "m 8 -2"), ("m 1 /* x */ * 3", "m 1 *3"), ("m 1 * /* x */ 3", "m 1* 3"),
+            ("m 1 /* ignored */ * 3, 5", "m 1 *3, 5"), ("m 1 /* x */* 3", "m 1*3"), ("m 1/* x */ * 3", "m 1*3"),
+            ("m 1 * /* x */3", "m 1*3"), ("m 1 */* x */ 3", "m 1* 3"), ("m 1  \t * 3", "m 1*3"),
+            ("m 1\t/* x *//* y */  * 3", "m 1 *3"), ("m 1 /* x */ /* y */ * 3", "m 1,,*3"),
+            ("m 1 * /* x */ - 3", "m 1*-3"), ("m 8 /* note */ + 2", "m 8,+2"),
         ] {
-            assert_eq!(macro_arguments(&format!("{def}m {src}")).unwrap(), format!("{def}m {expected}"), "{src}");
+            let inp = format!("{def}{src}");
+            assert_eq!(macro_arguments(&inp).unwrap_or(inp), format!("{def}{want}"), "{src}");
         }
-    }
-
-    #[test]
-    fn operators_join_even_when_attached_to_the_next_operand() {
-        let src = ".macro pair a, b=0\n.endm\npair 6 * 7\npair 16 -4\n";
-        assert_eq!(macro_arguments(src).unwrap(), ".macro pair a, b=0\n.endm\npair 6*7\npair 16-4\n");
-        let def = ".macro m a, b=0\n.endm\n";
         for op in "+ - ~ * / . = == != < <= << <> > >= >> & && | || ^ !".split_whitespace() {
-            let src = format!("{def}m y {op} x");
-            assert_eq!(macro_arguments(&src).unwrap(), format!("{def}m y{op}x"));
+            assert_eq!(macro_arguments(&format!("{def}m y {op} x")).unwrap(), format!("{def}m y{op}x"));
         }
-    }
+        let d2 = ".macro m a, b=0, c=0\n.endm\n";
+        assert_eq!(macro_arguments(&format!("{d2}m 34 % 5\nm 34% 5\nm 34 %5\nm %eax %ebx\n")), None);
+        assert_eq!(macro_arguments(&format!("{d2}m 9 % -4")), Some(format!("{d2}m 9 %-4")));
+        assert_eq!(macro_arguments(&format!("{d2}m 9 + % 4")), Some(format!("{d2}m 9+% 4")));
+        assert_eq!(macro_arguments(&format!("{d2}m %eax + %ebx")), Some(format!("{d2}m %eax+%ebx")));
 
-    #[test]
-    fn percent_does_not_join_macro_arguments() {
-        let src = ".macro trip a, b=0, c=0\n.endm\ntrip 34 % 5\ntrip 34% 5\ntrip 34 %5\n";
-        assert_eq!(macro_arguments(src), None);
-        let def = ".macro m a, b\n.endm\n";
-        assert_eq!(macro_arguments(&format!("{def}m %eax %ebx")), None);
-        assert_eq!(macro_arguments(&format!("{def}m 9 % -4")), Some(format!("{def}m 9 %-4")));
-        assert_eq!(macro_arguments(&format!("{def}m 9 + % 4")), Some(format!("{def}m 9+% 4")));
-        assert_eq!(macro_arguments(&format!("{def}m %eax + %ebx")), Some(format!("{def}m %eax+%ebx")));
-    }
-
-    #[test]
-    fn quoted_and_variadic_arguments_keep_their_contents() {
-        let src = r#".macro m a=(1 + 2), rest:vararg
-.endm
-m "a + b", 1 * 2, 3 - 4
-m eax, -1
-m eax 1 * 2
-.altmacro
-m <a + b>, 1 * 2
-.noaltmacro
-"#;
-        assert_eq!(macro_arguments(src), None);
-        let input = format!("{src}m 2 * 3, 4 * 5");
-        assert_eq!(macro_arguments(&input).unwrap(), format!("{src}m 2*3, 4 * 5"));
-        let input = format!("{src}m 1 /* x */ - 2 * 3");
-        assert_eq!(macro_arguments(&input).unwrap(), format!("{src}m 1 - 2 * 3"));
+        let va = ".macro m a=(1 + 2), rest:vararg\n.endm\nm \"a + b\", 1 * 2, 3 - 4\nm eax, -1\nm eax 1 * 2\n.altmacro\nm <a + b>, 1 * 2\n.noaltmacro\n";
+        assert_eq!(macro_arguments(va), None);
+        assert_eq!(macro_arguments(&format!("{va}m 2 * 3, 4 * 5")).unwrap(), format!("{va}m 2*3, 4 * 5"));
+        assert_eq!(macro_arguments(&format!("{va}m 1 /* x */ - 2 * 3")).unwrap(), format!("{va}m 1 - 2 * 3"));
     }
 }

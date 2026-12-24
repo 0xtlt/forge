@@ -295,10 +295,6 @@ type Location = (Block, usize);
 /// already live across blocks. Unlike the local pass, remove a constant only
 /// if *all* its uses go through address-only adds. The retained constant may
 /// have other uses: its bit pattern and original uses are unchanged.
-///
-/// In particular, arena lookups often test two fields, follow either branch,
-/// then reuse both bases for later fields. Holding a distinct constant for
-/// each field is unnecessary even though the accesses are not in one block.
 fn rebase_shared_absolute(f: &Function) -> Option<Function> {
     use forge_ir::analysis::{Cfg, DomTree};
     use rustc_hash::FxHashMap;
@@ -516,22 +512,12 @@ fn call_free_region(f: &Function, cfg: &forge_ir::analysis::Cfg, dom: &forge_ir:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inst::{AMode, MInst, Sz};
+    use crate::lower::{Lower, LowerCtx};
 
-    const TABLES: &str = r#"
-func @f(i64, i64) -> i64 export {
-block0(v0: i64, v1: i64):
-  v2 = iconst.i64 512
-  v3 = iadd v0, v2
-  v4 = nonnull.i64 v3
-  v5 = iadd v1, v4
-  v6 = load.i16 v5
-  v7 = load.i16 v4+2
-  v8 = sext.i64 v6
-  v9 = sext.i64 v7
-  v10 = iadd v8, v9
-  return v10
-}
-"#;
+    const TABLES: &str = "func @f(i64, i64) -> i64 export {\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 512\n  v3 = iadd v0, v2\n  v4 = nonnull.i64 v3\n  v5 = iadd v1, v4\n  v6 = load.i16 v5\n  v7 = load.i16 v4+2\n  v8 = sext.i64 v6\n  v9 = sext.i64 v7\n  v10 = iadd v8, v9\n  return v10\n}\n";
+    const ABSOLUTE: &str = "func @f(i64, i64) -> i64 export {\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 70373039144960\n  v3 = iadd v0, v2\n  v4 = load.i64 v3\n  v5 = iconst.i64 70373039144968\n  v6 = iadd v5, v1\n  v7 = load.i64 v6+16\n  store v4, v6+8\n  v8 = iadd v4, v7\n  return v8\n}\n";
+    const SHARED_FIELDS: &str = "func @shared_fields(i64, i64) -> i32 export {\nblock0(v0: i64, v1: i64):\n  v2 = iconst.i64 70373039144960\n  v3 = iconst.i64 70373039144964\n  v4 = iadd v0, v3\n  v5 = load.i32 v4\n  brif v5, block2, block1\nblock1:\n  v6 = iadd v2, v0\n  v7 = load.i32 v6\n  brif v7, block2, block6\nblock2:\n  v8 = iconst.i64 70373039144968\n  v9 = iadd v8, v0\n  v10 = atomic_load.i32 acquire v9\n  brif v10, block3, block6\nblock3:\n  v11 = iadd v2, v1\n  v12 = iadd v11, v0\n  v13 = load.i32 v12\n  brif v13, block4, block6\nblock4:\n  v14 = iadd v3, v1\n  v15 = load.i32 v14\n  brif v15, block5, block6\nblock5:\n  v16 = iadd v8, v1\n  v17 = load.i32 v16\n  return v17\nblock6:\n  v18 = iconst.i32 0\n  return v18\n}\n";
 
     fn rebased(src: &str) -> Option<String> {
         let m = forge_ir::parse::parse_module(src).unwrap();
@@ -541,196 +527,63 @@ block0(v0: i64, v1: i64):
         Some(forge_ir::print::function_to_string(&g, Some(&m.decls)))
     }
 
-    /// Both reads go through `p` with the offset in the access: `t` has no
-    /// use left.
-    #[test]
-    fn table_reads_take_the_offset_in_their_displacement() {
-        let t = rebased(TABLES).expect("rebased");
-        assert!(t.contains("v5 = iadd v1, v0"), "{t}");
-        assert!(t.contains("v6 = load.i16 v5+512"), "{t}");
-        assert!(t.contains("v7 = load.i16 v0+514"), "{t}");
-    }
-
-    /// `t` is needed as a value anyway (stored, or added to something that
-    /// is not only an address): nothing changes.
-    #[test]
-    fn a_base_with_other_uses_stays() {
-        let stored = TABLES.replace("  return v10\n", "  store v4, v1\n  return v10\n");
-        assert_eq!(rebased(&stored), None);
-        let returned = TABLES.replace("  v10 = iadd v8, v9\n", "  v11 = iadd v8, v9\n  v10 = iadd v11, v5\n");
-        assert_eq!(rebased(&returned), None);
-    }
-    const ABSOLUTE: &str = r#"
-func @f(i64, i64) -> i64 export {
-block0(v0: i64, v1: i64):
-  v2 = iconst.i64 70373039144960
-  v3 = iadd v0, v2
-  v4 = load.i64 v3
-  v5 = iconst.i64 70373039144968
-  v6 = iadd v5, v1
-  v7 = load.i64 v6+16
-  store v4, v6+8
-  v8 = iadd v4, v7
-  return v8
-}
-"#;
-
-    #[test]
-    fn adjacent_absolute_bases_share_existing_constant() {
-        let t = rebased(ABSOLUTE).expect("rebased");
-        assert!(t.contains("v6 = iadd v2, v1"), "{t}");
-        assert!(t.contains("v7 = load.i64 v6+24"), "{t}");
-        assert!(t.contains("store v4, v6+16"), "{t}");
-    }
-
-    #[test]
-    fn adjacent_absolute_bases_lower_to_one_shared_movabs() {
-        use crate::inst::{AMode, MInst, Sz};
-        use crate::lower::{Lower, LowerCtx};
-        let src = ABSOLUTE.replace("  v3 = iadd v0, v2", "  sh = iconst.i64 3\n  scaled = ishl v0, sh\n  v3 = iadd scaled, v2");
-        let m = forge_ir::parse::parse_module(&src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let g = rebase(f).unwrap();
-        let mut c = LowerCtx::default();
-        Lower { f: &g, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::MovImm { sz: Sz::Q, value, .. } if *value > u32::MAX as u64)).count(), 1, "{:?}", c.insts);
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { shift: 3, disp: 0, .. }, .. })), "{:?}", c.insts);
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { disp: 24, .. }, .. })), "{:?}", c.insts);
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::Store { mem: AMode::Index { disp: 16, .. }, .. })), "{:?}", c.insts);
-    }
-
-    #[test]
-    fn absolute_base_with_non_address_use_is_unchanged() {
-        let s = ABSOLUTE.replace("  return v8", "  v9 = iadd v8, v6\n  return v9");
-        assert_eq!(rebased(&s), None);
-    }
-
-    #[test]
-    fn absolute_displacement_overflow_is_unchanged() {
-        let s = ABSOLUTE.replace("load.i64 v6+16", "load.i64 v6+2147483647");
-        assert_eq!(rebased(&s), None);
-    }
-
-    #[test]
-    fn adjacent_absolute_bases_share_negative_constants() {
-        let src = ABSOLUTE.replace("70373039144960", "-70373039144960")
-            .replace("70373039144968", "-70373039144952");
-        let t = rebased(&src).expect("rebased");
-        assert!(t.contains("v7 = load.i64 v6+24"), "{t}");
-    }
-
-    #[test]
-    fn absolute_bases_do_not_extend_register_liveness_across_calls_or_blocks() {
-        let call = format!("decl @barrier() import\n{}", ABSOLUTE.replace("  v5 = iconst", "  call @barrier()\n  v5 = iconst"));
-        assert_eq!(rebased(&call), None);
-        let jump = ABSOLUTE.replace("  v5 = iconst", "  jump block1\nblock1:\n  v5 = iconst");
-        assert_eq!(rebased(&jump), None);
-        let across = format!("decl @barrier() import\n{}", ABSOLUTE.replace("  v7 = load", "  call @barrier()\n  v7 = load"));
-        assert_eq!(rebased(&across), None);
-    }
-
-    // The original get_type_of_symbol shape: a short-circuit test of two
-    // fields, an atomic lookup followed by a branch, and later table reads.
-    // Each wide constant is reused across blocks; one base also has an
-    // indirect (address arithmetic) use and must retain its original value.
-    const SHARED_FIELDS: &str = r#"
-func @shared_fields(i64, i64) -> i32 export {
-block0(v0: i64, v1: i64):
-  v2 = iconst.i64 70373039144960
-  v3 = iconst.i64 70373039144964
-  v4 = iadd v0, v3
-  v5 = load.i32 v4
-  brif v5, block2, block1
-block1:
-  v6 = iadd v2, v0
-  v7 = load.i32 v6
-  brif v7, block2, block6
-block2:
-  v8 = iconst.i64 70373039144968
-  v9 = iadd v8, v0
-  v10 = atomic_load.i32 acquire v9
-  brif v10, block3, block6
-block3:
-  v11 = iadd v2, v1
-  v12 = iadd v11, v0
-  v13 = load.i32 v12
-  brif v13, block4, block6
-block4:
-  v14 = iadd v3, v1
-  v15 = load.i32 v14
-  brif v15, block5, block6
-block5:
-  v16 = iadd v8, v1
-  v17 = load.i32 v16
-  return v17
-block6:
-  v18 = iconst.i32 0
-  return v18
-}
-"#;
-
-    #[test]
-    fn shared_fields_use_one_wide_base_across_short_circuit_paths() {
-        let t = rebased(SHARED_FIELDS).expect("rebased");
-        assert!(t.contains("v4 = iadd v0, v2"), "{t}");
-        assert!(t.contains("v5 = load.i32 v4+4"), "{t}");
-        assert!(t.contains("v14 = iadd v2, v1"), "{t}");
-        assert!(t.contains("v15 = load.i32 v14+4"), "{t}");
-        assert!(t.contains("v16 = iadd v2, v1"), "{t}");
-        assert!(t.contains("v17 = load.i32 v16+8"), "{t}");
-        assert!(t.contains("v10 = atomic_load.i32 acquire"), "{t}");
-        assert!(t.contains("iconst.i64 8"), "{t}");
-    }
-
-    #[test]
-    fn shared_fields_lower_to_one_movabs_and_atomic_displacement() {
-        use crate::inst::{AMode, MInst, Sz};
-        use crate::lower::{Lower, LowerCtx};
-        let src = SHARED_FIELDS
-            .replace("  v4 = iadd v0, v3", "  sh = iconst.i64 3\n  scaled = ishl v0, sh\n  v4 = iadd scaled, v3")
-            .replace("v6 = iadd v2, v0", "v6 = iadd v2, scaled")
-            .replace("v9 = iadd v8, v0", "v9 = iadd v8, scaled");
-        let m = forge_ir::parse::parse_module(&src).unwrap();
+    fn lower_rebased(src: &str) -> LowerCtx {
+        let m = forge_ir::parse::parse_module(src).unwrap();
         forge_ir::verify::verify_module(&m).unwrap();
         let (_, f) = m.defined_funcs().next().unwrap();
         let g = rebase(f).unwrap();
         forge_ir::verify::verify_function(&g, Some(&m.decls)).unwrap();
         let mut c = LowerCtx::default();
         Lower { f: &g, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::MovImm { sz: Sz::Q, value, .. } if *value > u32::MAX as u64)).count(), 1, "{:?}", c.insts);
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { shift: 3, disp: 8, .. }, .. })), "{:?}", c.insts);
+        c
     }
 
     #[test]
-    fn cross_block_call_prevents_shared_base_elimination() {
-        let text = format!("decl @barrier() import\n{}", SHARED_FIELDS.replace("  v4 = iadd", "  call @barrier()\n  v4 = iadd"));
-        assert_eq!(rebased(&text), None);
+    fn table_and_absolute_rebasing() {
+        let t = rebased(TABLES).unwrap();
+        for want in ["v5 = iadd v1, v0", "v6 = load.i16 v5+512", "v7 = load.i16 v0+514"] { assert!(t.contains(want), "{t}"); }
+        for bad in [
+            TABLES.replace("  return v10\n", "  store v4, v1\n  return v10\n"),
+            TABLES.replace("  v10 = iadd v8, v9\n", "  v11 = iadd v8, v9\n  v10 = iadd v11, v5\n"),
+            ABSOLUTE.replace("  return v8", "  v9 = iadd v8, v6\n  return v9"),
+            ABSOLUTE.replace("load.i64 v6+16", "load.i64 v6+2147483647"),
+            ABSOLUTE.replace("70373039144968", "70373039149056"),
+            format!("decl @barrier() import\n{}", ABSOLUTE.replace("  v5 = iconst", "  call @barrier()\n  v5 = iconst")),
+            ABSOLUTE.replace("  v5 = iconst", "  jump block1\nblock1:\n  v5 = iconst"),
+            format!("decl @barrier() import\n{}", ABSOLUTE.replace("  v7 = load", "  call @barrier()\n  v7 = load")),
+        ] {
+            assert_eq!(rebased(&bad), None);
+        }
+        let t = rebased(ABSOLUTE).unwrap();
+        for want in ["v6 = iadd v2, v1", "v7 = load.i64 v6+24", "store v4, v6+16"] { assert!(t.contains(want), "{t}"); }
+        let neg = ABSOLUTE.replace("70373039144960", "-70373039144960").replace("70373039144968", "-70373039144952");
+        assert!(rebased(&neg).unwrap().contains("v7 = load.i64 v6+24"));
+
+        let c = lower_rebased(&ABSOLUTE.replace("  v3 = iadd v0, v2", "  sh = iconst.i64 3\n  scaled = ishl v0, sh\n  v3 = iadd scaled, v2"));
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::MovImm { sz: Sz::Q, value, .. } if *value > u32::MAX as u64)).count(), 1);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { shift: 3, disp: 0, .. }, .. })));
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { disp: 24, .. }, .. })));
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Store { mem: AMode::Index { disp: 16, .. }, .. })));
     }
 
     #[test]
-    fn shared_constant_with_a_non_address_use_is_not_eliminated() {
-        let text = SHARED_FIELDS.replace("  v15 = load.i32 v14", "  store v3, v0\n  v15 = load.i32 v14");
-        let t = rebased(&text).expect("other base still rebased");
-        // v3 still has its non-address use, so retaining it is fine. It
-        // may itself be selected as the representative for v8 instead.
-        assert!(t.contains("v4 = iadd v0, v3"), "{t}");
-        assert!(t.contains("store v3, v0"), "{t}");
-        assert!(t.contains("v15 = load.i32 v14\n"), "{t}");
-    }
+    fn shared_fields_rebasing_and_guards() {
+        let t = rebased(SHARED_FIELDS).unwrap();
+        for want in ["v4 = iadd v0, v2", "v5 = load.i32 v4+4", "v14 = iadd v2, v1", "v15 = load.i32 v14+4",
+            "v16 = iadd v2, v1", "v17 = load.i32 v16+8", "v10 = atomic_load.i32 acquire", "iconst.i64 8"] {
+            assert!(t.contains(want), "{t}");
+        }
+        let c = lower_rebased(&SHARED_FIELDS
+            .replace("  v4 = iadd v0, v3", "  sh = iconst.i64 3\n  scaled = ishl v0, sh\n  v4 = iadd scaled, v3")
+            .replace("v6 = iadd v2, v0", "v6 = iadd v2, scaled")
+            .replace("v9 = iadd v8, v0", "v9 = iadd v8, scaled"));
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::MovImm { sz: Sz::Q, value, .. } if *value > u32::MAX as u64)).count(), 1);
+        assert!(c.insts.iter().any(|i| matches!(i, MInst::Load { mem: AMode::Index { shift: 3, disp: 8, .. }, .. })));
 
-    #[test]
-    fn shared_base_offset_overflow_preserves_original_address() {
-        let text = SHARED_FIELDS.replace("v15 = load.i32 v14", "v15 = load.i32 v14+2147483647");
-        let t = rebased(&text).expect("other base still rebased");
-        assert!(t.contains("v14 = iadd v3, v1"), "{t}");
-        assert!(t.contains("v15 = load.i32 v14+2147483647"), "{t}");
+        assert_eq!(rebased(&format!("decl @barrier() import\n{}", SHARED_FIELDS.replace("  v4 = iadd", "  call @barrier()\n  v4 = iadd"))), None);
+        let non_addr = rebased(&SHARED_FIELDS.replace("  v15 = load.i32 v14", "  store v3, v0\n  v15 = load.i32 v14")).unwrap();
+        for want in ["v4 = iadd v0, v3", "store v3, v0", "v15 = load.i32 v14\n"] { assert!(non_addr.contains(want), "{non_addr}"); }
+        let ovf = rebased(&SHARED_FIELDS.replace("v15 = load.i32 v14", "v15 = load.i32 v14+2147483647")).unwrap();
+        for want in ["v14 = iadd v3, v1", "v15 = load.i32 v14+2147483647"] { assert!(ovf.contains(want), "{ovf}"); }
     }
-
-    #[test]
-    fn absolute_bases_in_different_pages_are_unchanged() {
-        let s = ABSOLUTE.replace("70373039144968", "70373039149056");
-        assert_eq!(rebased(&s), None);
-    }
-
 }

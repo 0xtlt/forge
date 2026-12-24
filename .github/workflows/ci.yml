@@ -274,35 +274,37 @@ jobs:
           scripts=(
             tests/run_x86_avx512_rndscale.sh
             tests/run_x86_avx512_p3.sh
-            tests/run_x86_pternlog.sh
+            "tests/run_diff.sh --x86 --emulated --no-v512 --require avx512f,avx512vl tests/rust/x86_pternlog.rs"
             tests/run_x86_avx512_common.sh
             tests/run_x86_vpclmulqdq.sh
             tests/run_codeview_names.sh
             tests/run_x86_avx512_vbmi.sh
             tests/run_x86_cpu_extensions.sh
             tests/run_x86_avx512_tier2.sh
-            tests/run_sse_convert.sh
-            tests/run_x86_sha512.sh
-            tests/run_x86_sm3_sm4.sh
-            tests/run_x86_sse4a.sh
+            "tests/run_diff.sh --x86 tests/rust/simd_convert_x86.rs"
+            "tests/run_diff.sh --x86 --emulated tests/rust/x86_sha512.rs"
+            "tests/run_diff.sh --x86 --emulated tests/rust/x86_sm3_sm4.rs"
+            "tests/run_diff.sh --x86 --emulated tests/rust/x86_sse4a.rs"
             tests/run_x86_ifma.sh
             tests/run_x86_cpuid_crypto.sh
-            tests/run_x86_simd_phase1a.sh
-            tests/run_x86_simd_p1.sh
-            tests/run_x86_gfni.sh
-            tests/run_x86_vnni.sh
-            tests/run_x86_avx_ne_convert.sh
-            tests/run_x86_avx512_bf16.sh
+            "tests/run_diff.sh --x86 --arg --native tests/rust/x86_simd_phase1a.rs"
+            "tests/run_diff.sh --x86 --rosetta-avx --arg --require-p1 --forge-arg --assert-forge-mask tests/rust/x86_simd_p1.rs"
+            "tests/run_diff.sh --x86 --emulated --no-v512 --require gfni,avx512f tests/rust/x86_gfni.rs"
+            "tests/run_diff.sh --x86 --emulated --no-v512 --require avx512f,avx512_vnni tests/rust/x86_vnni.rs"
+            "tests/run_diff.sh --x86 --emulated tests/rust/x86_avx_ne_convert.rs"
+            "tests/run_diff.sh --x86 --emulated --no-v512 --require avx512f,avx512vl,avx512_bf16 tests/rust/x86_avx512_bf16.rs"
             tests/run_x86_sse2_packed.sh
             tests/run_x86_avx512_fma.sh
             tests/run_x86_mulhi_avg.sh
             tests/run_inline_asm.sh
           )
 
-          printf '%s\n' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -n 1 -P "$jobs" sh -c '
-            script=$1
-            base=$(basename "$script" .sh)
-            if "$script" > "$LOG_DIR/$base.log" 2>&1; then
+          printf '%s\0' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -0 -n 1 -P "$jobs" sh -c '
+            cmd=$1
+            base=$(basename "${cmd##* }")
+            base=${base%.sh}
+            base=${base%.rs}
+            if $cmd > "$LOG_DIR/$base.log" 2>&1; then
               echo 0 > "$LOG_DIR/$base.rc"
             else
               echo $? > "$LOG_DIR/$base.rc"
@@ -310,10 +312,12 @@ jobs:
           ' _
 
           failed=0
-          for script in "${scripts[@]}"; do
-            base=$(basename "$script" .sh)
+          for cmd in "${scripts[@]}"; do
+            base=$(basename "${cmd##* }")
+            base=${base%.sh}
+            base=${base%.rs}
             rc=$(cat "$log_dir/$base.rc" 2>/dev/null || echo 1)
-            echo "=== $script (exit $rc) ==="
+            echo "=== $cmd (exit $rc) ==="
             cat "$log_dir/$base.log" 2>/dev/null || true
             if [ "$rc" != 0 ]; then
               failed=1
@@ -352,15 +356,17 @@ jobs:
           trap 'rm -rf "$log_dir"' EXIT
 
           scripts=(
-            tests/run_simd_select_mul_test.sh
-            tests/run_simd_gather_scatter.sh
-            tests/run_simd_transcendental.sh
+            "tests/run_diff.sh tests/rust/simd_select_mul_test.rs"
+            "tests/run_diff.sh tests/rust/simd_gather_scatter.rs"
+            "tests/run_diff.sh tests/rust/simd_transcendental.rs"
           )
 
-          printf '%s\n' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -n 1 -P "$jobs" sh -c '
-            script=$1
-            base=$(basename "$script" .sh)
-            if "$script" > "$LOG_DIR/$base.log" 2>&1; then
+          printf '%s\0' "${scripts[@]}" | LOG_DIR="$log_dir" xargs -0 -n 1 -P "$jobs" sh -c '
+            cmd=$1
+            base=$(basename "${cmd##* }")
+            base=${base%.sh}
+            base=${base%.rs}
+            if $cmd > "$LOG_DIR/$base.log" 2>&1; then
               echo 0 > "$LOG_DIR/$base.rc"
             else
               echo $? > "$LOG_DIR/$base.rc"
@@ -368,10 +374,12 @@ jobs:
           ' _
 
           failed=0
-          for script in "${scripts[@]}"; do
-            base=$(basename "$script" .sh)
+          for cmd in "${scripts[@]}"; do
+            base=$(basename "${cmd##* }")
+            base=${base%.sh}
+            base=${base%.rs}
             rc=$(cat "$log_dir/$base.rc" 2>/dev/null || echo 1)
-            echo "=== $script (exit $rc) ==="
+            echo "=== $cmd (exit $rc) ==="
             cat "$log_dir/$base.log" 2>/dev/null || true
             if [ "$rc" != 0 ]; then
               failed=1

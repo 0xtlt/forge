@@ -1,10 +1,4 @@
 //! Register handles shared by every ISA and the register allocator.
-//!
-//! A [`Reg`] is either a physical register ([`PReg`], numbered by the ISA in
-//! `0..PREG_LIMIT`) or a virtual register ([`VReg`]). Machine instructions
-//! are created with virtual registers (plus a few physical ones for ABI
-//! constraints); the allocator rewrites every virtual register into a
-//! physical one.
 
 use std::fmt;
 

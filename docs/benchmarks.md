@@ -56,9 +56,9 @@ Forge has compiled `rustc` itself:
 
 ## Detailed measurements (Apple M4 Pro)
 
-These tables come from the [engineering notes](engineering-notes.md), which have the full context. Each was measured on its own date, so results move between tables as the backend improves.
+Each table below was measured on its own date, so results move between tables as the backend improves.
 
-### `forge` vs `cargo` (`bench/forge_cargo.py`)
+### `forge` vs `cargo`
 
 Minimum of 5 interleaved runs on a busy machine (load average about 30, so expect ±10%). `cargo` means `cargo +nightly build --release`. CPU is user + sys time of Cargo and every rustc.
 
@@ -89,7 +89,7 @@ All numbers include rustc's own frontend (parsing, type checking, borrow checkin
 
 ### Run time on single-file programs
 
-The current table for the 13 programs in `bench/programs` is in [Apple M4 Pro (`v0.2.0` release candidate)](#apple-m4-pro-v020-release-candidate). Results depend on the workload. On `syn` (parsing 11 MB of Rust), an earlier measurement series had Forge executing 15% fewer instructions than LLVM, at 0.89–0.92× LLVM's cycles. The [engineering notes](engineering-notes.md#runtime-on-real-crates--o3) trace each change.
+The current table for the 13 programs in `bench/programs` is in [Apple M4 Pro (`v0.2.0` release candidate)](#apple-m4-pro-v020-release-candidate). Results depend on the workload. On `syn` (parsing 11 MB of Rust), an earlier measurement series had Forge executing 15% fewer instructions than LLVM, at 0.89–0.92× LLVM's cycles.
 
 ### Linux containers on the M4 Pro
 
@@ -281,7 +281,7 @@ The dev and release binaries of all three tools print the same output.
 
 20 kernels over published crates (`sha2` 0.10.9, `sha1` 0.10.7, `blake3` 1.8.9 with its `pure` feature, `memchr` 2.8.4, `rand_chacha` 0.3.1, `chacha20` 0.9.1, `xxhash-rust` 0.8.21, `ahash` 0.8.17, `crc32fast` 1.5.6, `curve25519-dalek` 4.1.3, `miniz_oxide` 0.8.9) and seven iterator loops over a slice. `cargo build --release` against `forge build --release --no-store --no-llvm-fallback`, with the prebuilt standard library in both. One process pinned to one core, 12 interleaved runs (rotating order) of 7 repetitions, median. *Without AVX-512* is the same Forge build with `FORGE_X86_EXPOSE=avx,avx2,fma` (before #1158; the same setting is now `avx,avx2,fma,ext`). The checksums of every kernel are the same in every build.
 
-This harness was written for these measurements and is self-contained. It is not in the repository, so these numbers have no script here to reproduce them.
+The 20-kernel harness lives in `bench/kernels/` and runs under `python3 bench/bench.py --only kernels`.
 
 | Kernel | Forge / LLVM | without AVX-512 |
 |---|---:|---:|
@@ -372,13 +372,8 @@ Against Forge `v0.1.10`, the run flags 12 deltas above its thresholds (5% for ti
 ## Reproduce
 
 ```sh
-bench/run.py --opt 3                       # run time + compile time, 13 programs
-bench/compile.py                           # syn, dev + release, both backends
-bench/compile.py --crate bench/realworld --run-args
-bench/forge_cargo.py --forge target/release/forge --plugin target/release/librustc_codegen_forge.dylib
-bench/cargo_vs_forge.py --runs 3           # release build, install, size, run time
-bench/worktree_cache.py --help             # second-checkout builds with a shared store
-tests/corpus/run.py                        # 185 registry crates + 13 programs, LLVM vs Forge
+python3 bench/bench.py --only programs --fast            # 13 single-file programs
+python3 bench/bench.py --only kernels --fast             # 20 crypto/hash/SIMD kernels
+python3 bench/bench.py --only synbench,realworld --fast  # Cargo build, size, and run time
+python3 bench/bench.py --only worktree-stress            # shared store across git worktrees
 ```
-
-[`bench/frontend-overhead.md`](../bench/frontend-overhead.md) explains how to separate frontend cost from backend cost. The `bench/*.md` reports hold the per-change measurements behind recent optimizations.

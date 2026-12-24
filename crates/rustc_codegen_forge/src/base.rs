@@ -23,8 +23,8 @@ use rustc_middle::ty::layout::{
 };
 #[cfg(all(forge_rustc_1_100, not(forge_rustc_1_102)))]
 use rustc_middle::ty::consts::ConstExt;
-use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
-use rustc_span::{BytePos, SourceFile, Span, Spanned, Symbol};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeFoldable, TypeVisitableExt};
+use rustc_span::{BytePos, SourceFile, Span, Symbol};
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
@@ -155,7 +155,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" || msvc)
             && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64);
         let wasm_eh = wasm && tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("exception-handling"));
-        let unwind = tcx.sess.panic_strategy().unwinds() && (native || wasm_eh) && !crate::env_flag("FORGE_NO_UNWIND");
+        let unwind = tcx.sess.panic_strategy().unwinds() && (native || wasm_eh);
         let explicit_fp16 = if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
             tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
                 "+fp16" => Some(true),
@@ -188,28 +188,26 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         module.decls.unwind = unwind;
         module.decls.no_trap_after_noreturn = true;
-        module.decls.unreachable_traps = !crate::env_flag("FORGE_KEEP_UNREACHABLE");
+        module.decls.unreachable_traps = true;
         module.decls.commute_float_nans = true;
         module.decls.unordered_float_zeros = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
-        if !crate::env_flag("FORGE_NO_DEBUGINFO") {
-            let level = match tcx.sess.opts.debuginfo {
-                rustc_session::config::DebugInfo::None => None,
-                rustc_session::config::DebugInfo::LineDirectivesOnly
-                | rustc_session::config::DebugInfo::LineTablesOnly => Some(forge_ir::DebugLevel::LineTablesOnly),
-                rustc_session::config::DebugInfo::Limited => Some(forge_ir::DebugLevel::Limited),
-                rustc_session::config::DebugInfo::Full => Some(forge_ir::DebugLevel::Full),
-            };
-            if let Some(level) = level {
-                module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-                    producer: "forge (rustc_codegen_forge)".to_string(),
-                    name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
-                    comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
-                    files: Vec::new(),
-                    funcs: Vec::new(),
-                    vars: Vec::new(),
-                    level,
-                }));
-            }
+        let level = match tcx.sess.opts.debuginfo {
+            rustc_session::config::DebugInfo::None => None,
+            rustc_session::config::DebugInfo::LineDirectivesOnly
+            | rustc_session::config::DebugInfo::LineTablesOnly => Some(forge_ir::DebugLevel::LineTablesOnly),
+            rustc_session::config::DebugInfo::Limited => Some(forge_ir::DebugLevel::Limited),
+            rustc_session::config::DebugInfo::Full => Some(forge_ir::DebugLevel::Full),
+        };
+        if let Some(level) = level {
+            module.decls.debug = Some(Box::new(forge_ir::DebugInfo {
+                producer: "forge (rustc_codegen_forge)".to_string(),
+                name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
+                comp_dir: tcx.sess.source_map().working_dir().path(rustc_span::RemapPathScopeComponents::DEBUGINFO).to_string_lossy().into_owned(),
+                files: Vec::new(),
+                funcs: Vec::new(),
+                vars: Vec::new(),
+                level,
+            }));
         }
         let sess_x86_codegen_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
             let mut list: Vec<String> = tcx.sess.internal_target_features
@@ -1084,24 +1082,15 @@ fn codeview_name<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
 }
 
 fn debug_type_kind(ty: Ty<'_>, size: u32, ptr_bytes: u32) -> forge_ir::DebugTypeKind {
-    use forge_ir::DebugTypeKind;
-    if ty.is_bool() {
-        DebugTypeKind::Bool
-    } else if ty.is_char() {
-        DebugTypeKind::Char
-    } else if ty.is_floating_point() {
-        DebugTypeKind::Float
-    } else if matches!(ty.kind(), ty::Int(_)) {
-        DebugTypeKind::Signed
-    } else if matches!(ty.kind(), ty::Uint(_)) {
-        DebugTypeKind::Unsigned
-    } else if matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)) && size == ptr_bytes {
-        DebugTypeKind::Pointer
-    } else if size == 0 {
-        DebugTypeKind::Unit
-    } else {
-        DebugTypeKind::Composite
-    }
+    use forge_ir::DebugTypeKind as K;
+    if ty.is_bool() { K::Bool }
+    else if ty.is_char() { K::Char }
+    else if ty.is_floating_point() { K::Float }
+    else if matches!(ty.kind(), ty::Int(_)) { K::Signed }
+    else if matches!(ty.kind(), ty::Uint(_)) { K::Unsigned }
+    else if matches!(ty.kind(), ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..)) && size == ptr_bytes { K::Pointer }
+    else if size == 0 { K::Unit }
+    else { K::Composite }
 }
 
 /// Collects named arguments and locals of `fx` that live in stack slots
@@ -1318,10 +1307,45 @@ fn mark_pointer_params<'tcx>(
     }
 }
 
-/// Returns true when `def_id`'s optimized MIR is small (`<= 32` blocks) and
-/// every normal path from `START_BLOCK` to `Return` passes through a `#[cold]`
-/// or diverging call (transitively up to `depth <= 3`), with at least one
-/// `Return` reachable behind those cold blocks.
+fn push_mir_succs(
+    mir: &mir::Body<'_>,
+    bb: mir::BasicBlock,
+    seen: &mut u32,
+    stack: &mut smallvec::SmallVec<[mir::BasicBlock; 16]>,
+    follow_call: bool,
+) -> Option<bool> {
+    let mut push = |t: mir::BasicBlock| {
+        let bit = 1u32 << t.as_u32();
+        if *seen & bit == 0 {
+            *seen |= bit;
+            stack.push(t);
+        }
+    };
+    match &mir.basic_blocks[bb].terminator().kind {
+        TerminatorKind::Return => Some(true),
+        TerminatorKind::Goto { target, .. }
+        | TerminatorKind::Assert { target, .. }
+        | TerminatorKind::Drop { target, .. } => {
+            push(*target);
+            Some(false)
+        }
+        TerminatorKind::Call { target: Some(t), .. } if follow_call => {
+            push(*t);
+            Some(false)
+        }
+        TerminatorKind::SwitchInt { targets, .. } => {
+            for &t in targets.all_targets() {
+                push(t);
+            }
+            Some(false)
+        }
+        TerminatorKind::Unreachable | TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_) => Some(false),
+        _ => None,
+    }
+}
+
+/// True when `def_id`'s optimized MIR is small (`<= 32` blocks) and every normal
+/// path from `START_BLOCK` to `Return` passes through a `#[cold]`/diverging call.
 fn mir_returns_through_cold_def<'tcx>(
     tcx: TyCtxt<'tcx>,
     cache: &mut FxHashMap<rustc_hir::def_id::DefId, bool>,
@@ -1339,120 +1363,60 @@ fn mir_returns_through_cold_def<'tcx>(
         return false;
     }
     let mir = tcx.optimized_mir(def_id);
-    let n = mir.basic_blocks.len();
-    if n == 0 || n > 32 {
+    if mir.basic_blocks.is_empty() || mir.basic_blocks.len() > 32 {
         return false;
     }
     let mut seen = 1u32 << mir::START_BLOCK.as_u32();
-    let mut stack: smallvec::SmallVec<[mir::BasicBlock; 16]> = smallvec::SmallVec::new();
-    let mut cold: smallvec::SmallVec<[mir::BasicBlock; 8]> = smallvec::SmallVec::new();
-    stack.push(mir::START_BLOCK);
+    let mut stack: smallvec::SmallVec<[mir::BasicBlock; 16]> = smallvec::smallvec![mir::START_BLOCK];
+    let mut cold: smallvec::SmallVec<[mir::BasicBlock; 16]> = smallvec::SmallVec::new();
     while let Some(bb) = stack.pop() {
-        match &mir.basic_blocks[bb].terminator().kind {
-            TerminatorKind::Return => return false,
-            TerminatorKind::Call { func, destination, target, .. } => {
-                let is_cold = target.is_none()
-                    || match *func.ty(mir, tcx).kind() {
-                        ty::FnDef(callee_did, _) => {
-                            let flags = tcx.codegen_fn_attrs(callee_did).flags;
-                            flags.contains(CodegenFnAttrFlags::COLD)
-                                || mir_returns_through_cold_def(tcx, cache, callee_did, depth + 1)
-                                || target.is_some_and(|t| {
-                                    mir_call_only_ok_variant_cold(tcx, cache, mir, t, destination.local, callee_did, depth + 1)
-                                })
-                        }
-                        _ => false,
-                    };
-                if is_cold {
-                    cold.push(bb);
-                    continue;
-                }
-                if let Some(t) = *target {
-                    let bit = 1u32 << t.as_u32();
-                    if seen & bit == 0 {
-                        seen |= bit;
-                        stack.push(t);
+        if let TerminatorKind::Call { func, destination, target, .. } = &mir.basic_blocks[bb].terminator().kind {
+            let is_cold = target.is_none()
+                || match *func.ty(mir, tcx).kind() {
+                    ty::FnDef(callee_did, _) => {
+                        tcx.codegen_fn_attrs(callee_did).flags.contains(CodegenFnAttrFlags::COLD)
+                            || mir_returns_through_cold_def(tcx, cache, callee_did, depth + 1)
+                            || target.is_some_and(|t| {
+                                mir_call_only_ok_variant_cold(tcx, cache, mir, t, destination.local, callee_did, depth + 1)
+                            })
                     }
-                }
+                    _ => false,
+                };
+            if is_cold {
+                cold.push(bb);
+                continue;
             }
-            TerminatorKind::Goto { target, .. }
-            | TerminatorKind::Assert { target, .. }
-            | TerminatorKind::Drop { target, .. } => {
-                let bit = 1u32 << target.as_u32();
+            if let Some(t) = *target {
+                let bit = 1u32 << t.as_u32();
                 if seen & bit == 0 {
                     seen |= bit;
-                    stack.push(*target);
+                    stack.push(t);
                 }
             }
-            TerminatorKind::SwitchInt { targets, .. } => {
-                for &t in targets.all_targets() {
-                    let bit = 1u32 << t.as_u32();
-                    if seen & bit == 0 {
-                        seen |= bit;
-                        stack.push(t);
-                    }
-                }
-            }
-            TerminatorKind::Unreachable
-            | TerminatorKind::UnwindResume
-            | TerminatorKind::UnwindTerminate(_) => {}
-            _ => return false,
+            continue;
+        }
+        match push_mir_succs(mir, bb, &mut seen, &mut stack, false) {
+            Some(true) | None => return false,
+            Some(false) => {}
         }
     }
     if cold.is_empty() {
         return false;
     }
-    let mut cseen = 0u32;
-    for &bb in &cold {
-        cseen |= 1u32 << bb.as_u32();
-    }
+    let mut cseen = cold.iter().fold(0u32, |m, &bb| m | (1u32 << bb.as_u32()));
     let mut res = false;
     while let Some(bb) = cold.pop() {
-        match &mir.basic_blocks[bb].terminator().kind {
-            TerminatorKind::Return => {
-                res = true;
-                break;
-            }
-            TerminatorKind::Goto { target, .. }
-            | TerminatorKind::Assert { target, .. }
-            | TerminatorKind::Drop { target, .. } => {
-                let bit = 1u32 << target.as_u32();
-                if cseen & bit == 0 {
-                    cseen |= bit;
-                    cold.push(*target);
-                }
-            }
-            TerminatorKind::Call { target: Some(target), .. } => {
-                let bit = 1u32 << target.as_u32();
-                if cseen & bit == 0 {
-                    cseen |= bit;
-                    cold.push(*target);
-                }
-            }
-            TerminatorKind::SwitchInt { targets, .. } => {
-                for &t in targets.all_targets() {
-                    let bit = 1u32 << t.as_u32();
-                    if cseen & bit == 0 {
-                        cseen |= bit;
-                        cold.push(t);
-                    }
-                }
-            }
-            _ => {}
+        if push_mir_succs(mir, bb, &mut cseen, &mut cold, true) == Some(true) {
+            res = true;
+            break;
         }
     }
     cache.insert(def_id, res);
     res
 }
 
-/// Checks whether `target` immediately switches on `discriminant(dst_local)`
-/// where every branch except one variant `ok_val` terminates in a `#[cold]` or
-/// diverging call (or `Unreachable`), and in `callee_did`'s MIR every path
-/// returning variant `ok_val` passes through a `#[cold]` call.
-///
-/// Handles wrappers like `RawVec::grow_one` -> `RawVecInner::grow_amortized` ->
-/// `#[cold] finish_grow` where the early error paths return `Err` and the caller
-/// sends `Err` to `#[cold] handle_error`.
+/// Checks whether `target` switches on `discriminant(dst_local)` with all branches
+/// except one `ok_val` cold/diverging, and every `ok_val` return path in `callee_did` is cold.
 fn mir_call_only_ok_variant_cold<'tcx>(
     tcx: TyCtxt<'tcx>,
     cache: &mut FxHashMap<rustc_hir::def_id::DefId, bool>,
@@ -1466,9 +1430,7 @@ fn mir_call_only_ok_variant_cold<'tcx>(
         return false;
     }
     let bbd = &caller_mir.basic_blocks[target];
-    let TerminatorKind::SwitchInt { discr, targets } = &bbd.terminator().kind else {
-        return false;
-    };
+    let TerminatorKind::SwitchInt { discr, targets } = &bbd.terminator().kind else { return false };
     let discr_local = match discr {
         Operand::Copy(p) | Operand::Move(p) => p.as_local(),
         _ => None,
@@ -1484,15 +1446,13 @@ fn mir_call_only_ok_variant_cold<'tcx>(
     if !reads_dst_discr {
         return false;
     }
-    let block_is_cold_exit = |bb: mir::BasicBlock| -> bool {
-        match &caller_mir.basic_blocks[bb].terminator().kind {
-            TerminatorKind::Unreachable => true,
-            TerminatorKind::Call { func, target, .. } => {
-                target.is_none()
-                    || matches!(*func.ty(caller_mir, tcx).kind(), ty::FnDef(d, _) if tcx.codegen_fn_attrs(d).flags.contains(CodegenFnAttrFlags::COLD))
-            }
-            _ => false,
+    let block_is_cold_exit = |bb: mir::BasicBlock| match &caller_mir.basic_blocks[bb].terminator().kind {
+        TerminatorKind::Unreachable => true,
+        TerminatorKind::Call { func, target, .. } => {
+            target.is_none()
+                || matches!(*func.ty(caller_mir, tcx).kind(), ty::FnDef(d, _) if tcx.codegen_fn_attrs(d).flags.contains(CodegenFnAttrFlags::COLD))
         }
+        _ => false,
     };
     if !block_is_cold_exit(targets.otherwise()) {
         return false;
@@ -1500,22 +1460,16 @@ fn mir_call_only_ok_variant_cold<'tcx>(
     let mut ok_val: Option<u128> = None;
     for (val, bb) in targets.iter() {
         if !block_is_cold_exit(bb) {
-            if ok_val.is_some() {
-                return false;
-            }
+            if ok_val.is_some() { return false; }
             ok_val = Some(val);
         }
     }
     let Some(ok_val) = ok_val else { return false };
 
     let mir = tcx.optimized_mir(callee_did);
-    let n = mir.basic_blocks.len();
-    if n == 0 || n > 32 {
+    if mir.basic_blocks.is_empty() || mir.basic_blocks.len() > 32 {
         return false;
     }
-    // Helper: if `bb` explicitly sets `RETURN_PLACE` to a variant != `ok_val`
-    // and never touches it after, any path through `bb` straight to `Return`
-    // cannot return `ok_val`.
     let sets_other_variant = |bb: mir::BasicBlock| -> bool {
         for st in mir.basic_blocks[bb].statements.iter().rev() {
             match &st.kind {
@@ -1534,29 +1488,20 @@ fn mir_call_only_ok_variant_cold<'tcx>(
         }
         false
     };
-    let touches_ret = |bb: mir::BasicBlock| -> bool {
+    let touches_ret = |bb: mir::BasicBlock| {
         mir.basic_blocks[bb].statements.iter().any(|st| match &st.kind {
             StatementKind::SetDiscriminant { place, .. } => place.local == mir::RETURN_PLACE,
             StatementKind::Assign(b) => b.0.local == mir::RETURN_PLACE,
             _ => false,
         })
     };
-    // Follow Goto chains to see if a block that set a non-ok variant goes
-    // straight to `Return` without modifying `RETURN_PLACE`.
     let returns_other_variant = |start: mir::BasicBlock| -> bool {
-        if !sets_other_variant(start) {
-            return false;
-        }
+        if !sets_other_variant(start) { return false; }
         let mut cur = start;
         for _ in 0..8 {
             match &mir.basic_blocks[cur].terminator().kind {
                 TerminatorKind::Return => return true,
-                TerminatorKind::Goto { target, .. } | TerminatorKind::Drop { target, .. } => {
-                    if touches_ret(*target) {
-                        return false;
-                    }
-                    cur = *target;
-                }
+                TerminatorKind::Goto { target, .. } | TerminatorKind::Drop { target, .. } if !touches_ret(*target) => cur = *target,
                 _ => return false,
             }
         }
@@ -1564,77 +1509,39 @@ fn mir_call_only_ok_variant_cold<'tcx>(
     };
 
     let mut seen = 1u32 << mir::START_BLOCK.as_u32();
-    let mut stack: smallvec::SmallVec<[mir::BasicBlock; 16]> = smallvec::SmallVec::new();
-    let mut cold: smallvec::SmallVec<[mir::BasicBlock; 8]> = smallvec::SmallVec::new();
-    stack.push(mir::START_BLOCK);
+    let mut stack: smallvec::SmallVec<[mir::BasicBlock; 16]> = smallvec::smallvec![mir::START_BLOCK];
+    let mut saw_cold = false;
     while let Some(bb) = stack.pop() {
         if returns_other_variant(bb) {
             continue;
         }
-        match &mir.basic_blocks[bb].terminator().kind {
-            TerminatorKind::Return => return false,
-            TerminatorKind::Call { func, target, .. } => {
-                let is_cold = target.is_none()
-                    || match *func.ty(mir, tcx).kind() {
-                        ty::FnDef(d, _) => {
-                            let flags = tcx.codegen_fn_attrs(d).flags;
-                            flags.contains(CodegenFnAttrFlags::COLD)
-                                || mir_returns_through_cold_def(tcx, cache, d, depth + 1)
-                        }
-                        _ => false,
-                    };
-                if is_cold {
-                    cold.push(bb);
-                    continue;
-                }
-                if let Some(t) = *target {
-                    let bit = 1u32 << t.as_u32();
-                    if seen & bit == 0 {
-                        seen |= bit;
-                        stack.push(t);
-                    }
-                }
+        if let TerminatorKind::Call { func, target, .. } = &mir.basic_blocks[bb].terminator().kind {
+            let is_cold = target.is_none()
+                || matches!(*func.ty(mir, tcx).kind(), ty::FnDef(d, _)
+                    if tcx.codegen_fn_attrs(d).flags.contains(CodegenFnAttrFlags::COLD)
+                        || mir_returns_through_cold_def(tcx, cache, d, depth + 1));
+            if is_cold {
+                saw_cold = true;
+                continue;
             }
-            TerminatorKind::Goto { target, .. }
-            | TerminatorKind::Assert { target, .. }
-            | TerminatorKind::Drop { target, .. } => {
-                let bit = 1u32 << target.as_u32();
+            if let Some(t) = *target {
+                let bit = 1u32 << t.as_u32();
                 if seen & bit == 0 {
                     seen |= bit;
-                    stack.push(*target);
+                    stack.push(t);
                 }
             }
-            TerminatorKind::SwitchInt { targets, .. } => {
-                for &t in targets.all_targets() {
-                    let bit = 1u32 << t.as_u32();
-                    if seen & bit == 0 {
-                        seen |= bit;
-                        stack.push(t);
-                    }
-                }
-            }
-            TerminatorKind::Unreachable
-            | TerminatorKind::UnwindResume
-            | TerminatorKind::UnwindTerminate(_) => {}
-            _ => return false,
+            continue;
+        }
+        match push_mir_succs(mir, bb, &mut seen, &mut stack, false) {
+            Some(true) | None => return false,
+            Some(false) => {}
         }
     }
-    !cold.is_empty()
+    saw_cold
 }
 
-/// Leaf functions of std's runtime that never unwind. They are not
-/// generic and not `#[inline]`: a program calls the copy compiled into
-/// libstd, whose body Forge never sees, so nothing infers it (LLVM does,
-/// from std's bitcode, when std takes part in LTO). Every `MutexGuard`
-/// drop calls the first two; a landing pad for them is dead code.
-///
-/// * `panic_count::is_zero_slow_path` reads a `const` thread-local `Cell`
-///   that has no destructor (`LocalKey::with` cannot fail on those);
-/// * the pthread mutex `unlock` and both `drop`s are libc calls
-///   (`pthread_mutex_unlock`, `_trylock`, `_destroy`) whose results only
-///   `debug_assert!`s read, off in the libstd that ships.
-///
-/// Matched by the path of the function or, for a method, of its type.
+/// Non-generic prebuilt libstd leaf functions known never to unwind (avoids dead landing pads on `MutexGuard` drop).
 fn std_leaf_never_unwinds<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
     let did = instance.def_id();
     if did.is_local() || !matches!(instance.def, ty::InstanceKind::Item(_)) || tcx.crate_name(did.krate) != rustc_span::sym::std {
@@ -2914,17 +2821,6 @@ pub(crate) fn coerce_unsized_into<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, src: 
         _ => bug(format_args!("coerce_unsized_into: invalid coercion {src_ty:?} -> {dst_ty:?}")),
     }
 }
-
-#[allow(dead_code)]
-pub(crate) fn spanned_args<'a, 'tcx>(args: &'a [Spanned<Operand<'tcx>>]) -> impl Iterator<Item = &'a Operand<'tcx>> {
-    args.iter().map(|a| &a.node)
-}
-
-#[allow(dead_code)]
-pub(crate) fn is_virtual(instance: Instance<'_>) -> bool {
-    matches!(instance.def, InstanceKind::Virtual(..))
-}
-
 
 /// Inline assembly. Supported: templates with no instructions (only
 /// comments/whitespace, e.g. `asm!("/*{0}*/", inout(reg) x)` used as an

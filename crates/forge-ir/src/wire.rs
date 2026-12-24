@@ -392,335 +392,46 @@ impl<'a> Reader<'a> {
     }
 }
 
-// ---- enum conversions ----
+// ---- enum conversions (variant discriminants match wire tags) ----
 
-#[inline(always)]
-fn enc_type(t: Type) -> u8 {
-    match t {
-        Type::I8 => 0,
-        Type::I16 => 1,
-        Type::I32 => 2,
-        Type::I64 => 3,
-        Type::I128 => 4,
-        Type::F32 => 5,
-        Type::F64 => 6,
-        Type::V128 => 7,
-        Type::F16 => 8,
-        Type::V256 => 9,
-        Type::V512 => 10,
-    }
-}
+const TYPES: [Type; Type::COUNT] = [
+    Type::I8, Type::I16, Type::I32, Type::I64, Type::I128,
+    Type::F32, Type::F64, Type::V128, Type::F16, Type::V256, Type::V512,
+];
+const MEMOPS: [MemOpKind; 3] = [MemOpKind::Copy, MemOpKind::Move, MemOpKind::Set];
+const LINKAGES: [Linkage; 6] = [Linkage::Import, Linkage::WeakImport, Linkage::Export, Linkage::Hidden, Linkage::Local, Linkage::Weak];
+const INLINES: [InlineHint; 4] = [InlineHint::None, InlineHint::Hint, InlineHint::Always, InlineHint::Never];
+const DATA_KINDS: [DataKind; 6] = [
+    DataKind::ReadOnly, DataKind::Writable, DataKind::Zeroed,
+    DataKind::MachOInitFuncs, DataKind::MachOConstInitFuncs, DataKind::ThreadLocal,
+];
 
-#[inline(always)]
-fn dec_type(b: u8) -> io::Result<Type> {
-    Ok(match b {
-        0 => Type::I8,
-        1 => Type::I16,
-        2 => Type::I32,
-        3 => Type::I64,
-        4 => Type::I128,
-        5 => Type::F32,
-        6 => Type::F64,
-        7 => Type::V128,
-        8 => Type::F16,
-        9 => Type::V256,
-        10 => Type::V512,
-        _ => return Err(invalid()),
-    })
-}
-
-#[inline]
-fn enc_unary(op: UnaryOp) -> u8 {
-    match op {
-        UnaryOp::Ineg => 0,
-        UnaryOp::Bnot => 1,
-        UnaryOp::Clz => 2,
-        UnaryOp::Ctz => 3,
-        UnaryOp::Popcnt => 4,
-        UnaryOp::Bswap => 5,
-        UnaryOp::Bitrev => 6,
-        UnaryOp::Sext => 7,
-        UnaryOp::Uext => 8,
-        UnaryOp::Trunc => 9,
-        UnaryOp::Fneg => 10,
-        UnaryOp::Fabs => 11,
-        UnaryOp::Sqrt => 12,
-        UnaryOp::Floor => 13,
-        UnaryOp::Ceil => 14,
-        UnaryOp::FTrunc => 15,
-        UnaryOp::Nearest => 16,
-        UnaryOp::Round => 17,
-        UnaryOp::SToF => 18,
-        UnaryOp::UToF => 19,
-        UnaryOp::FToSSat => 20,
-        UnaryOp::FToUSat => 21,
-        UnaryOp::FPromote => 22,
-        UnaryOp::FDemote => 23,
-        UnaryOp::Bitcast => 24,
-        UnaryOp::NonNull => 25,
-    }
-}
-
-#[inline]
-fn dec_unary(b: u8) -> io::Result<UnaryOp> {
-    UnaryOp::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_binary(op: BinaryOp) -> u8 {
-    match op {
-        BinaryOp::Iadd => 0,
-        BinaryOp::Isub => 1,
-        BinaryOp::Imul => 2,
-        BinaryOp::Smulhi => 3,
-        BinaryOp::Umulhi => 4,
-        BinaryOp::Sdiv => 5,
-        BinaryOp::Udiv => 6,
-        BinaryOp::Srem => 7,
-        BinaryOp::Urem => 8,
-        BinaryOp::Band => 9,
-        BinaryOp::Bor => 10,
-        BinaryOp::Bxor => 11,
-        BinaryOp::Ishl => 12,
-        BinaryOp::Ushr => 13,
-        BinaryOp::Sshr => 14,
-        BinaryOp::Rotl => 15,
-        BinaryOp::Rotr => 16,
-        BinaryOp::Smin => 17,
-        BinaryOp::Smax => 18,
-        BinaryOp::Umin => 19,
-        BinaryOp::Umax => 20,
-        BinaryOp::Fadd => 21,
-        BinaryOp::Fsub => 22,
-        BinaryOp::Fmul => 23,
-        BinaryOp::Fdiv => 24,
-        BinaryOp::Fmin => 25,
-        BinaryOp::Fmax => 26,
-        BinaryOp::Fcopysign => 27,
-        BinaryOp::Sqdmulh => 28,
-        BinaryOp::Sqrdmulh => 29,
-        BinaryOp::Swizzle => 30,
-    }
-}
-
-#[inline]
-fn dec_binary(b: u8) -> io::Result<BinaryOp> {
-    BinaryOp::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_overflow(op: OverflowOp) -> u8 {
-    match op {
-        OverflowOp::Uadd => 0,
-        OverflowOp::Sadd => 1,
-        OverflowOp::Usub => 2,
-        OverflowOp::Ssub => 3,
-        OverflowOp::Umul => 4,
-        OverflowOp::Smul => 5,
-    }
-}
-
-#[inline]
-fn dec_overflow(b: u8) -> io::Result<OverflowOp> {
-    OverflowOp::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_intcc(cc: IntCC) -> u8 {
-    match cc {
-        IntCC::Eq => 0,
-        IntCC::Ne => 1,
-        IntCC::Slt => 2,
-        IntCC::Sle => 3,
-        IntCC::Sgt => 4,
-        IntCC::Sge => 5,
-        IntCC::Ult => 6,
-        IntCC::Ule => 7,
-        IntCC::Ugt => 8,
-        IntCC::Uge => 9,
-    }
-}
-
-#[inline]
-fn dec_intcc(b: u8) -> io::Result<IntCC> {
-    IntCC::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_floatcc(cc: FloatCC) -> u8 {
-    match cc {
-        FloatCC::Eq => 0,
-        FloatCC::Ne => 1,
-        FloatCC::Lt => 2,
-        FloatCC::Le => 3,
-        FloatCC::Gt => 4,
-        FloatCC::Ge => 5,
-        FloatCC::Ord => 6,
-        FloatCC::Uno => 7,
-    }
-}
-
-#[inline]
-fn dec_floatcc(b: u8) -> io::Result<FloatCC> {
-    FloatCC::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_vecshape(s: VecShape) -> u8 {
-    match s {
-        VecShape::I8x16 => 0,
-        VecShape::I16x8 => 1,
-        VecShape::I32x4 => 2,
-        VecShape::I64x2 => 3,
-        VecShape::F32x4 => 4,
-        VecShape::F64x2 => 5,
-        VecShape::I8x32 => 6,
-        VecShape::I16x16 => 7,
-        VecShape::I32x8 => 8,
-        VecShape::I64x4 => 9,
-        VecShape::F32x8 => 10,
-        VecShape::F64x4 => 11,
-        VecShape::I8x64 => 12,
-        VecShape::I16x32 => 13,
-        VecShape::I32x16 => 14,
-        VecShape::I64x8 => 15,
-        VecShape::F32x16 => 16,
-        VecShape::F64x8 => 17,
-    }
-}
-
-#[inline]
-fn dec_vecshape(b: u8) -> io::Result<VecShape> {
-    VecShape::WIRE.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_ordering(o: AtomicOrdering) -> u8 {
-    match o {
-        AtomicOrdering::Relaxed => 0,
-        AtomicOrdering::Acquire => 1,
-        AtomicOrdering::Release => 2,
-        AtomicOrdering::AcqRel => 3,
-        AtomicOrdering::SeqCst => 4,
-    }
-}
-
-#[inline]
-fn dec_ordering(b: u8) -> io::Result<AtomicOrdering> {
-    AtomicOrdering::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_rmw(op: AtomicRmwOp) -> u8 {
-    match op {
-        AtomicRmwOp::Xchg => 0,
-        AtomicRmwOp::Add => 1,
-        AtomicRmwOp::Sub => 2,
-        AtomicRmwOp::And => 3,
-        AtomicRmwOp::Nand => 4,
-        AtomicRmwOp::Or => 5,
-        AtomicRmwOp::Xor => 6,
-        AtomicRmwOp::Smin => 7,
-        AtomicRmwOp::Smax => 8,
-        AtomicRmwOp::Umin => 9,
-        AtomicRmwOp::Umax => 10,
-    }
-}
-
-#[inline]
-fn dec_rmw(b: u8) -> io::Result<AtomicRmwOp> {
-    AtomicRmwOp::ALL.get(b as usize).copied().ok_or_else(invalid)
-}
-
-#[inline]
-fn enc_memop(k: MemOpKind) -> u8 {
-    match k {
-        MemOpKind::Copy => 0,
-        MemOpKind::Move => 1,
-        MemOpKind::Set => 2,
-    }
-}
-
-#[inline]
-fn dec_memop(b: u8) -> io::Result<MemOpKind> {
-    Ok(match b {
-        0 => MemOpKind::Copy,
-        1 => MemOpKind::Move,
-        2 => MemOpKind::Set,
-        _ => return Err(invalid()),
-    })
-}
-
-#[inline]
-fn enc_linkage(l: Linkage) -> u8 {
-    match l {
-        Linkage::Import => 0,
-        Linkage::WeakImport => 1,
-        Linkage::Export => 2,
-        Linkage::Hidden => 3,
-        Linkage::Local => 4,
-        Linkage::Weak => 5,
-    }
-}
-
-#[inline]
-fn dec_linkage(b: u8) -> io::Result<Linkage> {
-    Ok(match b {
-        0 => Linkage::Import,
-        1 => Linkage::WeakImport,
-        2 => Linkage::Export,
-        3 => Linkage::Hidden,
-        4 => Linkage::Local,
-        5 => Linkage::Weak,
-        _ => return Err(invalid()),
-    })
-}
-
-#[inline]
-fn enc_inline(h: InlineHint) -> u8 {
-    match h {
-        InlineHint::None => 0,
-        InlineHint::Hint => 1,
-        InlineHint::Always => 2,
-        InlineHint::Never => 3,
-    }
-}
-
-#[inline]
-fn dec_inline(b: u8) -> io::Result<InlineHint> {
-    Ok(match b {
-        0 => InlineHint::None,
-        1 => InlineHint::Hint,
-        2 => InlineHint::Always,
-        3 => InlineHint::Never,
-        _ => return Err(invalid()),
-    })
-}
-
-#[inline]
-fn enc_data_kind(k: DataKind) -> u8 {
-    match k {
-        DataKind::ReadOnly => 0,
-        DataKind::Writable => 1,
-        DataKind::Zeroed => 2,
-        DataKind::MachOInitFuncs => 3,
-        DataKind::MachOConstInitFuncs => 4,
-        DataKind::ThreadLocal => 5,
-    }
-}
-
-#[inline]
-fn dec_data_kind(b: u8) -> io::Result<DataKind> {
-    Ok(match b {
-        0 => DataKind::ReadOnly,
-        1 => DataKind::Writable,
-        2 => DataKind::Zeroed,
-        3 => DataKind::MachOInitFuncs,
-        4 => DataKind::MachOConstInitFuncs,
-        5 => DataKind::ThreadLocal,
-        _ => return Err(invalid()),
-    })
-}
+#[inline(always)] fn enc_type(t: Type) -> u8 { t as u8 }
+#[inline(always)] fn dec_type(b: u8) -> io::Result<Type> { TYPES.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_unary(op: UnaryOp) -> u8 { op as u8 }
+#[inline] fn dec_unary(b: u8) -> io::Result<UnaryOp> { UnaryOp::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_binary(op: BinaryOp) -> u8 { op as u8 }
+#[inline] fn dec_binary(b: u8) -> io::Result<BinaryOp> { BinaryOp::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_overflow(op: OverflowOp) -> u8 { op as u8 }
+#[inline] fn dec_overflow(b: u8) -> io::Result<OverflowOp> { OverflowOp::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_intcc(cc: IntCC) -> u8 { cc as u8 }
+#[inline] fn dec_intcc(b: u8) -> io::Result<IntCC> { IntCC::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_floatcc(cc: FloatCC) -> u8 { cc as u8 }
+#[inline] fn dec_floatcc(b: u8) -> io::Result<FloatCC> { FloatCC::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_vecshape(s: VecShape) -> u8 { s as u8 }
+#[inline] fn dec_vecshape(b: u8) -> io::Result<VecShape> { VecShape::WIRE.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_ordering(o: AtomicOrdering) -> u8 { o as u8 }
+#[inline] fn dec_ordering(b: u8) -> io::Result<AtomicOrdering> { AtomicOrdering::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_rmw(op: AtomicRmwOp) -> u8 { op as u8 }
+#[inline] fn dec_rmw(b: u8) -> io::Result<AtomicRmwOp> { AtomicRmwOp::ALL.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_memop(k: MemOpKind) -> u8 { k as u8 }
+#[inline] fn dec_memop(b: u8) -> io::Result<MemOpKind> { MEMOPS.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_linkage(l: Linkage) -> u8 { l as u8 }
+#[inline] fn dec_linkage(b: u8) -> io::Result<Linkage> { LINKAGES.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_inline(h: InlineHint) -> u8 { h as u8 }
+#[inline] fn dec_inline(b: u8) -> io::Result<InlineHint> { INLINES.get(b as usize).copied().ok_or_else(invalid) }
+#[inline] fn enc_data_kind(k: DataKind) -> u8 { k as u8 }
+#[inline] fn dec_data_kind(b: u8) -> io::Result<DataKind> { DATA_KINDS.get(b as usize).copied().ok_or_else(invalid) }
 
 #[inline]
 fn enc_symbol<const COUNT: bool>(w: &mut Writer<'_, COUNT>, sym: Symbol) {
@@ -889,251 +600,50 @@ fn enc_value_list_exact(w: &mut Writer<'_>, vl: ValueList) {
 #[inline]
 fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
     match *inst {
-        InstData::Iconst { ty, imm } => {
-            w.u8(0);
-            w.u8(enc_type(ty));
-            w.vars64(imm);
-        }
-        InstData::Fconst { ty, bits } => {
-            w.u8(1);
-            w.u8(enc_type(ty));
-            w.varu64(bits);
-        }
-        InstData::Unary { op, ty, arg } => {
-            w.u8(2);
-            w.u8(enc_unary(op));
-            w.u8(enc_type(ty));
-            w.varu32(arg.0);
-        }
-        InstData::Binary { op, args } => {
-            w.u8(3);
-            w.u8(enc_binary(op));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::Overflow { op, args } => {
-            w.u8(4);
-            w.u8(enc_overflow(op));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::Icmp { cc, args } => {
-            w.u8(5);
-            w.u8(enc_intcc(cc));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::Fcmp { cc, args } => {
-            w.u8(6);
-            w.u8(enc_floatcc(cc));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::Select { cond, args } => {
-            w.u8(7);
-            w.varu32(cond.0);
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::Load { ty, flags, addr, offset } => {
-            w.u8(8);
-            w.u8(enc_type(ty));
-            w.u8(flags.0);
-            w.varu32(addr.0);
-            w.vars32(offset);
-        }
-        InstData::Store { flags, value, addr, offset } => {
-            w.u8(9);
-            w.u8(flags.0);
-            w.varu32(value.0);
-            w.varu32(addr.0);
-            w.vars32(offset);
-        }
-        InstData::StackAddr { slot, offset } => {
-            w.u8(10);
-            w.varu32(slot.0);
-            w.vars32(offset);
-        }
+        InstData::Iconst { ty, imm } => { w.u8(0); w.u8(enc_type(ty)); w.vars64(imm); }
+        InstData::Fconst { ty, bits } => { w.u8(1); w.u8(enc_type(ty)); w.varu64(bits); }
+        InstData::Unary { op, ty, arg } => { w.u8(2); w.u8(enc_unary(op)); w.u8(enc_type(ty)); w.varu32(arg.0); }
+        InstData::Binary { op, args } => { w.u8(3); w.u8(enc_binary(op)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::Overflow { op, args } => { w.u8(4); w.u8(enc_overflow(op)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::Icmp { cc, args } => { w.u8(5); w.u8(enc_intcc(cc)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::Fcmp { cc, args } => { w.u8(6); w.u8(enc_floatcc(cc)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::Select { cond, args } => { w.u8(7); w.varu32(cond.0); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::Load { ty, flags, addr, offset } => { w.u8(8); w.u8(enc_type(ty)); w.u8(flags.0); w.varu32(addr.0); w.vars32(offset); }
+        InstData::Store { flags, value, addr, offset } => { w.u8(9); w.u8(flags.0); w.varu32(value.0); w.varu32(addr.0); w.vars32(offset); }
+        InstData::StackAddr { slot, offset } => { w.u8(10); w.varu32(slot.0); w.vars32(offset); }
         InstData::VariadicStart => w.u8(11),
-        InstData::SymbolAddr { sym, offset } => {
-            w.u8(12);
-            enc_symbol(w, sym);
-            w.vars32(offset);
-        }
-        InstData::TlsAddr { data } => {
-            w.u8(13);
-            w.varu32(w.symbol_index(Symbol::Data(data)));
-        }
-        InstData::Call { callee, args } => {
-            w.u8(14);
-            w.varu32(w.symbol_index(Symbol::Func(callee)));
-            enc_value_list_exact(w, args);
-        }
-        InstData::CallIndirect { sig, callee, args } => {
-            w.u8(15);
-            w.varu32(sig.0);
-            w.varu32(callee.0);
-            enc_value_list_exact(w, args);
-        }
-        InstData::MemOp { kind, args } => {
-            w.u8(16);
-            w.u8(enc_memop(kind));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-            w.varu32(args[2].0);
-        }
-        InstData::AtomicLoad { ty, order, addr } => {
-            w.u8(17);
-            w.u8(enc_type(ty));
-            w.u8(enc_ordering(order));
-            w.varu32(addr.0);
-        }
-        InstData::AtomicStore { order, value, addr } => {
-            w.u8(18);
-            w.u8(enc_ordering(order));
-            w.varu32(value.0);
-            w.varu32(addr.0);
-        }
-        InstData::AtomicRmw { op, ty, order, addr, value } => {
-            w.u8(19);
-            w.u8(enc_rmw(op));
-            w.u8(enc_type(ty));
-            w.u8(enc_ordering(order));
-            w.varu32(addr.0);
-            w.varu32(value.0);
-        }
-        InstData::AtomicCas { ty, order, addr, expected, replacement } => {
-            w.u8(20);
-            w.u8(enc_type(ty));
-            w.u8(enc_ordering(order));
-            w.varu32(addr.0);
-            w.varu32(expected.0);
-            w.varu32(replacement.0);
-        }
-        InstData::Fence { order } => {
-            w.u8(21);
-            w.u8(enc_ordering(order));
-        }
-        InstData::Vconst { bits } => {
-            w.u8(22);
-            w.u64(bits[0]);
-            w.u64(bits[1]);
-        }
-        InstData::Splat { shape, arg } => {
-            w.u8(23);
-            w.u8(enc_vecshape(shape));
-            w.varu32(arg.0);
-        }
-        InstData::ExtractLane { shape, lane, arg } => {
-            w.u8(24);
-            w.u8(enc_vecshape(shape));
-            w.u8(lane);
-            w.varu32(arg.0);
-        }
-        InstData::InsertLane { shape, lane, args } => {
-            w.u8(25);
-            w.u8(enc_vecshape(shape));
-            w.u8(lane);
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::VUnary { op, shape, arg } => {
-            w.u8(26);
-            w.u8(enc_unary(op));
-            w.u8(enc_vecshape(shape));
-            w.varu32(arg.0);
-        }
-        InstData::VBinary { op, shape, args } => {
-            w.u8(27);
-            w.u8(enc_binary(op));
-            w.u8(enc_vecshape(shape));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::VIcmp { cc, shape, args } => {
-            w.u8(28);
-            w.u8(enc_intcc(cc));
-            w.u8(enc_vecshape(shape));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::VFcmp { cc, shape, args } => {
-            w.u8(29);
-            w.u8(enc_floatcc(cc));
-            w.u8(enc_vecshape(shape));
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::VSelect { args } => {
-            w.u8(30);
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-            w.varu32(args[2].0);
-        }
-        InstData::Shuffle { args, idx } => {
-            w.u8(31);
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-            w.buf.extend_from_slice(&idx);
-        }
-        InstData::VReduce { op, shape, arg } => {
-            w.u8(32);
-            w.u8(enc_binary(op));
-            w.u8(enc_vecshape(shape));
-            w.varu32(arg.0);
-        }
-        InstData::VBitmask { shape, arg } => {
-            w.u8(33);
-            w.u8(enc_vecshape(shape));
-            w.varu32(arg.0);
-        }
+        InstData::SymbolAddr { sym, offset } => { w.u8(12); enc_symbol(w, sym); w.vars32(offset); }
+        InstData::TlsAddr { data } => { w.u8(13); w.varu32(w.symbol_index(Symbol::Data(data))); }
+        InstData::Call { callee, args } => { w.u8(14); w.varu32(w.symbol_index(Symbol::Func(callee))); enc_value_list_exact(w, args); }
+        InstData::CallIndirect { sig, callee, args } => { w.u8(15); w.varu32(sig.0); w.varu32(callee.0); enc_value_list_exact(w, args); }
+        InstData::MemOp { kind, args } => { w.u8(16); w.u8(enc_memop(kind)); w.varu32(args[0].0); w.varu32(args[1].0); w.varu32(args[2].0); }
+        InstData::AtomicLoad { ty, order, addr } => { w.u8(17); w.u8(enc_type(ty)); w.u8(enc_ordering(order)); w.varu32(addr.0); }
+        InstData::AtomicStore { order, value, addr } => { w.u8(18); w.u8(enc_ordering(order)); w.varu32(value.0); w.varu32(addr.0); }
+        InstData::AtomicRmw { op, ty, order, addr, value } => { w.u8(19); w.u8(enc_rmw(op)); w.u8(enc_type(ty)); w.u8(enc_ordering(order)); w.varu32(addr.0); w.varu32(value.0); }
+        InstData::AtomicCas { ty, order, addr, expected, replacement } => { w.u8(20); w.u8(enc_type(ty)); w.u8(enc_ordering(order)); w.varu32(addr.0); w.varu32(expected.0); w.varu32(replacement.0); }
+        InstData::Fence { order } => { w.u8(21); w.u8(enc_ordering(order)); }
+        InstData::Vconst { bits } => { w.u8(22); w.u64(bits[0]); w.u64(bits[1]); }
+        InstData::Splat { shape, arg } => { w.u8(23); w.u8(enc_vecshape(shape)); w.varu32(arg.0); }
+        InstData::ExtractLane { shape, lane, arg } => { w.u8(24); w.u8(enc_vecshape(shape)); w.u8(lane); w.varu32(arg.0); }
+        InstData::InsertLane { shape, lane, args } => { w.u8(25); w.u8(enc_vecshape(shape)); w.u8(lane); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::VUnary { op, shape, arg } => { w.u8(26); w.u8(enc_unary(op)); w.u8(enc_vecshape(shape)); w.varu32(arg.0); }
+        InstData::VBinary { op, shape, args } => { w.u8(27); w.u8(enc_binary(op)); w.u8(enc_vecshape(shape)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::VIcmp { cc, shape, args } => { w.u8(28); w.u8(enc_intcc(cc)); w.u8(enc_vecshape(shape)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::VFcmp { cc, shape, args } => { w.u8(29); w.u8(enc_floatcc(cc)); w.u8(enc_vecshape(shape)); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::VSelect { args } => { w.u8(30); w.varu32(args[0].0); w.varu32(args[1].0); w.varu32(args[2].0); }
+        InstData::Shuffle { args, idx } => { w.u8(31); w.varu32(args[0].0); w.varu32(args[1].0); w.buf.extend_from_slice(&idx); }
+        InstData::VReduce { op, shape, arg } => { w.u8(32); w.u8(enc_binary(op)); w.u8(enc_vecshape(shape)); w.varu32(arg.0); }
+        InstData::VBitmask { shape, arg } => { w.u8(33); w.u8(enc_vecshape(shape)); w.varu32(arg.0); }
         InstData::LandingPad => w.u8(34),
-        InstData::Jump { dest } => {
-            w.u8(35);
-            enc_block_call(w, dest);
-        }
-        InstData::Brif { cond, then_dest, else_dest } => {
-            w.u8(36);
-            w.varu32(cond.0);
-            enc_block_call(w, then_dest);
-            enc_block_call(w, else_dest);
-        }
-        InstData::Switch { arg, table } => {
-            w.u8(37);
-            w.varu32(arg.0);
-            w.varu32(table.0);
-        }
-        InstData::Return { args } => {
-            w.u8(38);
-            enc_value_list_exact(w, args);
-        }
-        InstData::Trap { code } => {
-            w.u8(39);
-            w.varu16(code.0);
-        }
-        InstData::Invoke { normal, unwind, catch } => {
-            w.u8(40);
-            enc_block_call(w, normal);
-            enc_block_call(w, unwind);
-            w.bool(catch);
-        }
-        InstData::VConcat { args } => {
-            w.u8(41);
-            w.varu32(args[0].0);
-            w.varu32(args[1].0);
-        }
-        InstData::VHalf { hi, arg } => {
-            w.u8(42);
-            w.bool(hi);
-            w.varu32(arg.0);
-        }
-        InstData::Lifetime { kind, slot } => {
-            w.u8(match kind {
-                LifetimeKind::Start => 43,
-                LifetimeKind::End => 44,
-            });
-            w.varu32(slot.0);
-        }
+        InstData::Jump { dest } => { w.u8(35); enc_block_call(w, dest); }
+        InstData::Brif { cond, then_dest, else_dest } => { w.u8(36); w.varu32(cond.0); enc_block_call(w, then_dest); enc_block_call(w, else_dest); }
+        InstData::Switch { arg, table } => { w.u8(37); w.varu32(arg.0); w.varu32(table.0); }
+        InstData::Return { args } => { w.u8(38); enc_value_list_exact(w, args); }
+        InstData::Trap { code } => { w.u8(39); w.varu16(code.0); }
+        InstData::Invoke { normal, unwind, catch } => { w.u8(40); enc_block_call(w, normal); enc_block_call(w, unwind); w.bool(catch); }
+        InstData::VConcat { args } => { w.u8(41); w.varu32(args[0].0); w.varu32(args[1].0); }
+        InstData::VHalf { hi, arg } => { w.u8(42); w.bool(hi); w.varu32(arg.0); }
+        InstData::Lifetime { kind, slot } => { w.u8(match kind { LifetimeKind::Start => 43, LifetimeKind::End => 44 }); w.varu32(slot.0); }
     }
 }
 
@@ -1556,12 +1066,7 @@ pub(crate) fn read_module_decls(r: &mut Reader<'_>) -> io::Result<ModuleDecls> {
     Ok(decls)
 }
 
-/// Function flag: the source locations are 64 bits wide (file, line and
-/// column, see [`pack_loc`](crate::pack_loc)), each written as its
-/// difference (xor) with the one before. Without it they are the 32-bit
-/// locations of before columns ([`legacy_loc`](crate::legacy_loc)), one
-/// `varu32` each: such a body is still read, and a reader of that format
-/// rejects the flag.
+/// Function flag: non-empty 64-bit source locations (file, line, column; XOR-delta coded).
 pub(crate) const LOCS_COLUMNS: u8 = 0x80;
 
 /// Encode a `Function`. When `include_header` is false (e.g. sidecar bodies
@@ -1945,22 +1450,15 @@ pub(crate) fn read_function(
                 emit_order.push(Block(id));
                 prev_e = id.wrapping_add(1);
             }
-            let locs = if locs_columns {
-                let (n_locs, mut locs) = r.vec(1)?;
-                let mut prev_l = 0u64;
-                for _ in 0..n_locs {
-                    prev_l ^= r.varu64()?;
-                    locs.push(prev_l);
-                }
-                locs
-            } else {
-                // Written before columns: absolute 32-bit locations.
-                let (n_locs, mut locs) = r.vec(1)?;
-                for _ in 0..n_locs {
-                    locs.push(crate::legacy_loc(r.varu32()?));
-                }
-                locs
-            };
+            let (n_locs, mut locs) = r.vec(1)?;
+            if n_locs != 0 && !locs_columns {
+                return Err(invalid());
+            }
+            let mut prev_l = 0u64;
+            for _ in 0..n_locs {
+                prev_l ^= r.varu64()?;
+                locs.push(prev_l);
+            }
             (heap_promoted, slots, sigs, switches, ro_args, noalias_args, deref_args, emit_order, locs)
         } else {
             (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())

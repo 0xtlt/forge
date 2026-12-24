@@ -1,16 +1,10 @@
 //! Dead store elimination.
 //!
-//! * Stores (and memsets/memcpys) into non-escaping stack slots that are
-//!   never read anywhere are removed.
-//! * Within a block, a store is removed when a later store in the same
-//!   block fully overwrites its location with no possible read in between
-//!   (calls/atomics read all escaped memory and may not return, so they
-//!   block elimination of non-local stores).
-//! * Several later stores can together overwrite a store or a memset,
-//!   such as a whole-record store followed by two field stores, or the
-//!   zeroing of a buffer whose every lane a vector loop then writes.
-//! * Stores into non-escaping slots that are not read before the block
-//!   returns or traps are removed.
+//! * Removes stores/memops into unread non-escaping stack slots.
+//! * Removes intra-block writes fully overwritten (by one or several later writes)
+//!   with no intervening read (calls/atomics block elimination of non-local stores).
+//! * Eliminates redundant store-backs (`load` then `store` of the same value/tag).
+//! * Removes writes to private stack slots dead before overwrite, lifetime end, or exit.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -19,8 +13,7 @@ use crate::PassCtx;
 use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
-/// Stack slot that `v` derives from via `StackAddr` and constant `iadd`/`isub`
-/// offsets, matching `AliasInfo`'s `slot_of` walk.
+/// Stack slot derived from `v` via `StackAddr` and constant `iadd`/`isub` offsets.
 fn direct_slot_of(f: &Function, mut v: Value, resolved: bool) -> Option<StackSlot> {
     let is_iconst = |x: Value| matches!(f.value_inst_data(x), Some(InstData::Iconst { .. }));
     for _ in 0..64 {
@@ -49,8 +42,7 @@ fn direct_slot_of(f: &Function, mut v: Value, resolved: bool) -> Option<StackSlo
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    // Fast single-pass scan over live blocks to see which sub-passes can apply:
-    // avoids 3 separate full-function walks on the 95%+ of calls that are no-ops.
+    // Single-pass pre-scan to skip full DSE on no-op functions.
     let resolved = crate::util::pipe_operands_resolved(f);
     let has_slots = !f.slots.is_empty();
     let entry = f.layout.first().copied();
@@ -83,8 +75,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let invoking = if cx.decls.unwind { f.invoking_call(b) } else { None };
         let mut half_lanes = 0u8;
         later.clear();
-        // The block's last write, which nothing after it can overwrite: its
-        // location is only worked out once an earlier write or read needs it.
+        // Defer resolving the block's last write until an earlier write/read needs it.
         let mut first_write: Option<Inst> = None;
         for &i in insts.iter().rev() {
             if Some(i) == invoking {
@@ -107,9 +98,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                             }
                         }
                         if !may_storeback {
-                            while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-                                v = if resolved { arg } else { f.resolve(arg) };
-                            }
+                            v = strip_nonnull(f, v);
                             if let Some(&InstData::Load { ty, flags: lf, addr: la, offset: lo }) = f.value_inst_data(v)
                                 && !lf.contains(MemFlags::VOLATILE)
                                 && ty == f.value_type(value)
@@ -299,7 +288,6 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         merged |= remove_store_backs(f, cx, !merged);
     }
     if merged {
-        // Re-check whether full DSE is needed after half-store merging or store-back removal.
         written_slots.clear();
         exit_slots.clear();
         need_full = f.layout.iter().any(|&b| may_need_full_dse(f, b, &mut written_slots));
@@ -328,10 +316,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
             }
         } else {
-            // The slot walk alone: a slot outside `captured` is private as in
-            // the branch above, also when `nocapture` calls get its address.
-            // At exits every slot may be private, and a read is only seen
-            // through an address `slot_of` knows.
+            // Fallback slot walk without shared alias info: uncaptured slots are
+            // private; at exits assume any slot may be private and trust `slot_of`.
             let (escaped, captured, slot_of) = AliasInfo::slots_captured(f, cx);
             let multi_priv = f.layout.len() >= 2
                 && f.slots.len() <= 512
@@ -357,12 +343,11 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     dse(f, cx, !merged, need_full) | merged
 }
 
-/// Below an equality check on a loaded integer, storing that same constant
-/// back to the same location is redundant if no intervening operation can
-/// change the memory. In particular, updating the payload of an already
-/// checked tagged slot need not rewrite its tag. Follow only single-entry
-/// edges, with a small traversal budget; a join or possible clobber ends the
-/// fact. Never remove an access that can trap or is volatile.
+/// Below an equality check on a loaded integer, removes redundant same-constant
+/// `notrap` non-volatile stores along single-entry paths (bounded traversal)
+/// when no intervening operation can clobber the location (e.g. rewriting an
+/// already checked enum tag when updating its payload). Never removes trapping
+/// or volatile stores.
 fn remove_checked_store_backs(f: &mut Function) -> bool {
     let mut facts = Vec::new();
     for &b in &f.layout {
@@ -410,8 +395,7 @@ fn remove_checked_store_backs(f: &mut Function) -> bool {
         if pred[dest.index()] != 1 || dest == entry {
             continue;
         }
-        // The comparison might use an older value if the block overwrote the
-        // location after loading it. Check the tail of the load's own block.
+        // Verify the load's own block did not overwrite the location before the branch.
         let preserves = |i: Inst| match *f.inst(i) {
             InstData::Store { flags, addr, offset, value } => {
                 let w = loc(f, addr, i64::from(offset), f.value_type(value).bytes() as u64);
@@ -468,23 +452,14 @@ fn remove_checked_store_backs(f: &mut Function) -> bool {
     true
 }
 
-/// `x = load p+k; ...; store x, p+k`: the store writes what is already
-/// there when nothing in between may write `p+k`. A struct update
-/// (`*p = S { a, ..*p }`) loads every field it keeps and stores it back:
-/// for a struct of a few thousand function pointers that is as many loads
-/// and stores (and spills) around the two fields that change.
+/// Eliminates `x = load p+k; ...; store x, p+k` (optionally through `nonnull`)
+/// across a short single-pred chain when nothing in between may write `p+k`.
+/// Concurrent writes to `p+k` would already race with the load.
 ///
-/// The load and the store are in one block; the value may pass through
-/// `nonnull`. Other threads cannot tell: a concurrent write of the place
-/// would race with the load.
+/// Handles struct updates that reload unchanged fields and store them back.
 fn remove_store_backs(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
-    // The load in `b` that a store's value comes from, when it read the
-    // place the store writes.
     let origin = |f: &Function, value: Value, addr: Value, offset: i32| -> Option<(Inst, Loc)> {
-        let mut v = f.resolve(value);
-        while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-            v = f.resolve(arg);
-        }
+        let v = strip_nonnull(f, value);
         let li = f.value_inst(v)?;
         let InstData::Load { ty, flags, addr: la, offset: lo } = *f.inst(li) else { return None };
         if flags.contains(MemFlags::VOLATILE) || ty != f.value_type(value) {
@@ -603,9 +578,8 @@ fn memop_size(f: &Function, len: Value) -> u64 {
     iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)
 }
 
-/// Whether the writes in `later`, none of them read since, together write
-/// every byte of `l`. The writes are kept apart (not merged into one range)
-/// so that a read invalidates only those it may see.
+/// Whether `later` writes together cover every byte of `l` (kept separate so
+/// reads invalidate only overlapping writes).
 fn fully_overwritten(l: &Loc, later: &[Loc]) -> bool {
     if later.iter().any(|k| k.covers(l)) {
         return true;
@@ -643,8 +617,7 @@ fn fully_overwritten(l: &Loc, later: &[Loc]) -> bool {
 /// The largest store or memset that several writes may overwrite together.
 const MAX_PARTIAL: u64 = 1024;
 
-/// A possible overwrite or a slot write at an exit needs the full scan.
-/// Otherwise record the slots whose writes still need a global read check.
+/// Returns true if `block` may need full DSE; otherwise records written slots.
 fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> bool {
     // Ignoring intervening reads and unwind edges only adds possible overwrites.
     let mut later: SmallVec<[Loc; 16]> = SmallVec::new();
@@ -680,9 +653,8 @@ fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> 
     false
 }
 
-/// True when `vec` is `target` or is built from `target` by a short chain of
-/// `InsertLane` instructions whose written bytes never overlap the 64-bit half
-/// `unchanged_half` (`0` = bytes `[0, 8)`, `1` = bytes `[8, 16)`).
+/// True if `vec` equals `target` or differs only by `InsertLane`s outside
+/// 64-bit half `unchanged_half` (`0` = `[0,8)`, `1` = `[8,16)`).
 fn insert_chain_preserves_half(f: &Function, mut vec: Value, target: Value, unchanged_half: u8) -> bool {
     let (h0, h1) = if unchanged_half == 0 { (0u32, 8u32) } else { (8u32, 16u32) };
     for _ in 0..16 {
@@ -706,12 +678,9 @@ fn insert_chain_preserves_half(f: &Function, mut vec: Value, target: Value, unch
     vec == target
 }
 
-/// `store lane0(v0), p; store lane1(v1), p+8` (64-bit lanes) is `store v, p`
-/// when `v0 == v1`, or when one of `v0` / `v1` is built from the other by
-/// `InsertLane` instructions that leave the other 64-bit half unchanged (for
-/// example after `instcombine` rewrites `extractlane.i64x2(insertlane.i32x4(base, x, 0), 1)`
-/// to `extractlane.i64x2(base, 1)`). Nothing between the two stores may touch
-/// memory.
+/// Merges `store lane0(v0), p; store lane1(v1), p+8` (64-bit lanes) into `store v, p`
+/// when `v0 == v1` or one derives from the other via `InsertLane`s leaving the other
+/// half unchanged, with no intervening memory operations.
 fn merge_half_stores(f: &mut Function) -> bool {
     if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if shape.bits() == 128 && shape.lane_bits() == 64)) {
         return false;
@@ -789,13 +758,11 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
     };
     let read = read_slots(f, &alias.slot_of);
 
-    // Cross-block backward liveness for private stack slots: a write to a
-    // private slot is dead if no path from it can read the slot before it is
-    // fully overwritten, its lifetime ends, or the function exits.
-    // Precompute per-block (gen, kill) transfer functions in a single pass so
-    // the backward fixpoint runs purely on flat bitset words without re-walking
-    // instructions or cloning BitSets. Also track which blocks can actually
-    // contain a dead write when `!need_intra`, so clean blocks are skipped.
+    // Cross-block backward liveness on flat bitset words for private slots:
+    // a write is dead if every path overwrites, ends lifetime, or exits before reading.
+    // Precompute per-block (gen, kill) transfer functions once so the fixpoint
+    // runs purely on flat bitset words without re-walking instructions.
+    // When `!need_intra`, also track blocks that can contain a dead write to skip clean ones.
     let words = nslots.div_ceil(64);
     let do_liveness = nslots > 0 && nslots <= 512 && f.layout.len() >= 2
         && (0..nslots).any(|si| alias.is_private(Base::Slot(StackSlot::new(si))));
@@ -1018,8 +985,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
         let invoking = f.invoking_call(b);
         for &i in insts.iter().rev() {
             if Some(i) == invoking {
-                // The unwind edge leaves here: what was stored before the
-                // call is what the landing pad sees.
+                // Unwind leaves here: the landing pad observes stores before the call.
                 killed.clear();
             }
             match *f.inst(i) {
@@ -1093,11 +1059,8 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
                     killed.retain(|k| alias.is_local(k.base) && !alias.may_alias_at(b, i, k, &l));
                 }
                 InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
-                    // A store the call cannot read stays overwritten by the
-                    // later one (if the call does not return, nothing reads
-                    // it at all).
-                    // A call that unwinds out of the function leaves the
-                    // caller-visible memory to the callers' landing pads.
+                    // Keep overwrites the call cannot read; an unwinding call exposes
+                    // non-local memory to callers' landing pads.
                     let unwinds = cx.call_may_unwind(f, i);
                     killed.retain(|k| !alias.call_may_read(f, cx, i, k) && (!unwinds || alias.is_local(k.base)));
                     f.for_each_arg(i, |a| {
@@ -1124,11 +1087,8 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool, need_intra: bool) -> boo
     changed
 }
 
-/// Whether `dse` may find a write to a private slot at the end of a block
-/// that returns or traps that nothing after it in the block reads
-/// (`dead_at_exit`). `private` and `slot_read` may answer for more slots
-/// and see fewer reads than the alias facts `dse` uses: this only says no
-/// when `dse` finds none.
+/// Conservative check for dead private-slot writes before a block exit
+/// (may over-approximate private slots and under-approximate reads, never false negative).
 fn may_have_dead_exit_write(
     f: &Function,
     cx: &PassCtx,
@@ -1186,8 +1146,7 @@ fn may_have_dead_exit_write(
     false
 }
 
-/// The later writes `dse` remembers in a block: as many as the 16-byte
-/// stores of a 512-byte memset.
+/// Max later writes tracked per block (fits 32 x 16-byte stores = 512-byte memset).
 const MAX_KILLED: usize = 32;
 
 /// Slots read anywhere, including through deeply derived addresses.
@@ -1243,63 +1202,77 @@ fn mark_slot(slot: Result<Option<StackSlot>, ()>, read_after: &mut BitSet, nslot
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OptLevel;
+    use crate::test_util::{body, interp_check, opt, parse, run_pass_fn};
+    use forge_interp::Val;
+    use forge_ir::verify::{verify_function, verify_module};
+
+    const PEEK: &str = "func @peek(i64) -> i64 local {\nblock0(p: i64):\n  v = load.i64 p\n  return v\n}\n";
+
+    fn count_stores(f: &Function) -> usize {
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count()
+    }
+
+    fn count_memops(f: &Function) -> usize {
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { .. })).count()
+    }
+
+    fn store_shapes(f: &Function) -> Vec<(Type, i32)> {
+        f.layout_insts()
+            .filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Store { value, offset, .. } => Some((f.value_type(value), offset)),
+                _ => None,
+            })
+            .collect()
+    }
 
     #[test]
     fn slot_store_is_dead_only_if_later_writes_cover_all_unread_bytes() {
-        for (high_offset, intervening, wide_flags, escape, expected) in [
+        for (hi, mid, flags, esc, expected) in [
             (4, "", "", "", 2),
             (5, "", "", "", 3),
             (4, "v5 = load.i32 volatile v2+4", "", "", 3),
             (4, "", "volatile", "", 3),
-            // Escaped, but nothing can read the slot between the stores.
             (4, "", "", "call @escape(v2)", 2),
             (4, "call @escape(v2)", "", "", 3),
         ] {
-            let src = format!(r#"
+            let src = format!(
+                r#"
 decl @escape(i64) import
 func @f(i32, i32) -> i64 export {{
   ss0 = slot 16 align 8
 block0(v0: i32, v1: i32):
   v2 = stack_addr ss0
-  {escape}
+  {esc}
   v3 = iconst.i64 0x123456789abcdef
-  store {wide_flags} v3, v2
+  store {flags} v3, v2
   store v0, v2
-  {intervening}
-  store v1, v2+{high_offset}
+  {mid}
+  store v1, v2+{hi}
   jump block1
 block1:
   v4 = load.i64 v2
   return v4
-}}
-"#);
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            let f = m.bodies.iter_mut().flatten().next().unwrap();
-            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-            let changed = run(f, &cx);
-            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
-            let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-            assert_eq!(stores, expected, "{src}");
+}}"#
+            );
+            let (_, m, changed) = run_pass_fn(&src, "f", "dse", OptLevel::O3);
+            assert_eq!(count_stores(body(&m, "f")), expected, "{src}");
             assert_eq!(changed, expected == 2, "{src}");
         }
     }
 
-    /// `memset(out, 0, 64)` before four 16-byte stores to `out`: the zeroing
-    /// of a cipher's output block that a vector loop then writes whole.
     #[test]
     fn memset_through_an_argument_dies_under_stores_that_cover_it() {
-        for (offsets, between, dead) in [
+        for ([a, b, c, d], between, dead) in [
             ([0, 16, 32, 48], "", true),
             ([48, 0, 32, 16], "", true),
-            // A gap at 40..48.
             ([0, 16, 24, 48], "", false),
-            // The loop reads what the memset wrote.
             ([0, 16, 32, 48], "v9 = load.i32 v0+20", false),
             ([0, 16, 32, 48], "v9 = load.i32 v1", false),
             ([0, 16, 32, 48], "call @escape(v1)", false),
         ] {
-            let [a, b, c, d] = offsets;
-            let src = format!(r#"
+            let src = format!(
+                r#"
 decl @escape(i64) import
 func @f(i64, i64, v128) export {{
 block0(v0: i64, v1: i64, v2: v128):
@@ -1312,47 +1285,22 @@ block0(v0: i64, v1: i64, v2: v128):
   store v2, v0+{c}
   store v2, v0+{d}
   return
-}}
-"#);
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            let f = m.bodies.iter_mut().flatten().next().unwrap();
-            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-            run(f, &cx);
-            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
-            let memsets = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { .. })).count();
-            assert_eq!(memsets == 0, dead, "{src}");
+}}"#
+            );
+            let (_, m, _) = run_pass_fn(&src, "f", "dse", OptLevel::O3);
+            assert_eq!(count_memops(body(&m, "f")) == 0, dead, "{src}");
         }
     }
 
     #[test]
     fn removes_store_back_across_single_pred_chain() {
-        let src_ok = r#"
-func @f(i64, i64) -> i64 export {
-block0(p: i64, cond: i64):
-  v = load.i64 p+8
-  brif cond, block1, block2
-block1:
-  store v, p+8
-  return v
-block2:
-  z = iconst.i64 0
-  return z
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src_ok).unwrap();
-        let f = m.bodies.iter_mut().flatten().next().unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(f, &cx));
-        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
-        let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores, 0, "redundant store-back across single-pred edge should be removed:
-{f}");
-
-        let src_clobber = r#"
-func @g(i64, i64, i64) -> i64 export {
+        for (clobber, expected, want_changed) in [("", 0, true), ("store cond, q+8", 2, false)] {
+            let src = format!(
+                r#"
+func @f(i64, i64, i64) -> i64 export {{
 block0(p: i64, q: i64, cond: i64):
   v = load.i64 p+8
-  store cond, q+8
+  {clobber}
   brif cond, block1, block2
 block1:
   store v, p+8
@@ -1360,22 +1308,24 @@ block1:
 block2:
   z = iconst.i64 0
   return z
-}
-"#;
-        let mut m2 = forge_ir::parse::parse_module(src_clobber).unwrap();
-        let f2 = m2.bodies.iter_mut().flatten().next().unwrap();
-        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O3, attrs: None };
-        run(f2, &cx2);
-        forge_ir::verify::verify_function(f2, Some(&m2.decls)).unwrap();
-        let stores2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores2, 2, "may-alias intervening store must prevent store-back removal:
-{f2}");
+}}"#
+            );
+            let (_, m, changed) = run_pass_fn(&src, "f", "dse", OptLevel::O3);
+            let f = body(&m, "f");
+            assert_eq!(changed, want_changed, "{f}");
+            assert_eq!(count_stores(f), expected, "{f}");
+        }
     }
 
     #[test]
     fn cross_block_dse_eliminates_dead_slot_copy_and_preserves_live_path() {
-        let src_dead = r#"
-func @dead_copy(i64, i64) -> i64 export {
+        for (b1, want_copies) in [
+            ("memcpy p1, p0, n\n  v = load.i64 p1\n  lifetime_end ss0", 2),
+            ("memcpy p0, src, n\n  v = load.i64 p0", 1),
+        ] {
+            let src = format!(
+                r#"
+func @f(i64, i64) -> i64 export {{
   ss0 = slot 32 align 8
   ss1 = slot 32 align 8
 block0(src: i64, cond: i64):
@@ -1385,188 +1335,46 @@ block0(src: i64, cond: i64):
   memcpy p0, src, n
   brif cond, block1, block2
 block1:
-  memcpy p1, p0, n
-  v = load.i64 p1
-  lifetime_end ss0
+  {b1}
   return v
 block2:
   lifetime_end ss0
   z = iconst.i64 0
   return z
-}
-"#;
-        // On block2 ss0 is dead; on block1 ss0 is read, so memcpy p0, src must stay.
-        let mut m_live = forge_ir::parse::parse_module(src_dead).unwrap();
-        let f_live = m_live.bodies.iter_mut().flatten().next().unwrap();
-        let cx_live = PassCtx { decls: &m_live.decls, level: crate::OptLevel::O3, attrs: None };
-        run(f_live, &cx_live);
-        forge_ir::verify::verify_function(f_live, Some(&m_live.decls)).unwrap();
-        let copies_live = f_live.layout_insts().filter(|&(_, i)| matches!(f_live.inst(i), InstData::MemOp { .. })).count();
-        assert_eq!(copies_live, 2, "live read in one branch must keep memcpy:
-{f_live}");
-
-        // When neither branch reads ss0 before lifetime_end / overwrite, memcpy dies.
-        let src_both_dead = r#"
-func @both_dead(i64, i64) -> i64 export {
-  ss0 = slot 32 align 8
-block0(src: i64, cond: i64):
-  p0 = stack_addr ss0
-  n = iconst.i64 32
-  memcpy p0, src, n
-  brif cond, block1, block2
-block1:
-  memcpy p0, src, n
-  v = load.i64 p0
-  return v
-block2:
-  lifetime_end ss0
-  z = iconst.i64 0
-  return z
-}
-"#;
-        let mut m_dead = forge_ir::parse::parse_module(src_both_dead).unwrap();
-        let f_dead = m_dead.bodies.iter_mut().flatten().next().unwrap();
-        let cx_dead = PassCtx { decls: &m_dead.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(f_dead, &cx_dead));
-        forge_ir::verify::verify_function(f_dead, Some(&m_dead.decls)).unwrap();
-        let copies_dead = f_dead.layout_insts().filter(|&(_, i)| matches!(f_dead.inst(i), InstData::MemOp { .. })).count();
-        assert_eq!(copies_dead, 1, "first memcpy overwritten in block1 and dead in block2 must be removed:
-{f_dead}");
+}}"#
+            );
+            let (_, m, changed) = run_pass_fn(&src, "f", "dse", OptLevel::O3);
+            let f = body(&m, "f");
+            if want_copies == 1 {
+                assert!(changed, "{f}");
+            }
+            assert_eq!(count_memops(f), want_copies, "{f}");
+        }
     }
 
     #[test]
     fn merge_half_stores_through_disjoint_insertlane_chain() {
-        // Case 1 (ChaCha20 impl_avx2 counter writeback): lane 0 is extracted
-        // from a vector updated in i32 lanes 0 and 1, while instcombine
-        // simplified lane 1's extract back to the base vector. Both stores
-        // still write the exact 16 bytes of the updated vector and must merge
-        // into a single 16-byte vector store.
-        let src_lo = r#"
-func @merge_lo(i64, i32, i32) export {
-block0(p: i64, lo: i32, hi: i32):
-  base = load.v128 notrap p+32
-  u1 = insertlane.i32x4 base, hi, 1
-  u2 = insertlane.i32x4 u1, lo, 0
-  h0 = extractlane.i64x2 u2, 0
-  store notrap aligned h0, p+32
-  h1 = extractlane.i64x2 base, 1
-  store notrap aligned h1, p+40
-  return
-}
-"#;
-        let mut m_lo = forge_ir::parse::parse_module(src_lo).unwrap();
-        let f_lo = m_lo.bodies.iter_mut().flatten().next().unwrap();
-        let cx_lo = PassCtx { decls: &m_lo.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(f_lo, &cx_lo));
-        forge_ir::verify::verify_function(f_lo, Some(&m_lo.decls)).unwrap();
-        let stores_lo: Vec<_> = f_lo
-            .layout_insts()
-            .filter_map(|(_, i)| match *f_lo.inst(i) {
-                InstData::Store { value, offset, .. } => Some((f_lo.value_type(value), offset)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stores_lo, vec![(Type::V128, 32)], "low-half insert chain must merge into one v128 store:\n{f_lo}");
+        let cases = [
+            // Low-half (lanes 0,1) and high-half (lanes 2,3) disjoint chains merge.
+            ("u1 = insertlane.i32x4 base, a, 1\n  u2 = insertlane.i32x4 u1, b, 0\n  h0 = extractlane.i64x2 u2, 0\n  store notrap aligned h0, p+32\n  h1 = extractlane.i64x2 base, 1\n  store notrap aligned h1, p+40", true),
+            ("u1 = insertlane.i32x4 base, a, 2\n  u2 = insertlane.i32x4 u1, b, 3\n  h0 = extractlane.i64x2 base, 0\n  store notrap aligned h0, p+32\n  h1 = extractlane.i64x2 u2, 1\n  store notrap aligned h1, p+40", true),
+            // Overlapping lane 2 in untouched half or divergent chains must not merge.
+            ("u1 = insertlane.i32x4 base, a, 2\n  u2 = insertlane.i32x4 u1, b, 0\n  h0 = extractlane.i64x2 u2, 0\n  store notrap aligned h0, p+32\n  h1 = extractlane.i64x2 base, 1\n  store notrap aligned h1, p+40", false),
+            ("u0 = insertlane.i32x4 base, a, 0\n  u1 = insertlane.i32x4 base, b, 2\n  h0 = extractlane.i64x2 u0, 0\n  store notrap aligned h0, p+32\n  h1 = extractlane.i64x2 u1, 1\n  store notrap aligned h1, p+40", false),
+        ];
+        for (ops, merged) in cases {
+            let src = format!(
+                "func @f(i64, i32, i32) export {{\nblock0(p: i64, a: i32, b: i32):\n  base = load.v128 notrap p+32\n  {ops}\n  return\n}}"
+            );
+            let (_, m, changed) = run_pass_fn(&src, "f", "dse", OptLevel::O3);
+            let f = body(&m, "f");
+            assert_eq!(changed, merged, "{f}");
+            let want = if merged { vec![(Type::V128, 32)] } else { vec![(Type::I64, 32), (Type::I64, 40)] };
+            assert_eq!(store_shapes(f), want, "{f}");
+        }
 
-        // Case 2 (symmetric): lane 1 is extracted from a vector updated only in
-        // i32 lanes 2 and 3, while lane 0 is extracted from the base vector.
-        let src_hi = r#"
-func @merge_hi(i64, i32, i32) export {
-block0(p: i64, a: i32, b: i32):
-  base = load.v128 notrap p+32
-  u1 = insertlane.i32x4 base, a, 2
-  u2 = insertlane.i32x4 u1, b, 3
-  h0 = extractlane.i64x2 base, 0
-  store notrap aligned h0, p+32
-  h1 = extractlane.i64x2 u2, 1
-  store notrap aligned h1, p+40
-  return
-}
-"#;
-        let mut m_hi = forge_ir::parse::parse_module(src_hi).unwrap();
-        let f_hi = m_hi.bodies.iter_mut().flatten().next().unwrap();
-        let cx_hi = PassCtx { decls: &m_hi.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(f_hi, &cx_hi));
-        forge_ir::verify::verify_function(f_hi, Some(&m_hi.decls)).unwrap();
-        let stores_hi: Vec<_> = f_hi
-            .layout_insts()
-            .filter_map(|(_, i)| match *f_hi.inst(i) {
-                InstData::Store { value, offset, .. } => Some((f_hi.value_type(value), offset)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stores_hi, vec![(Type::V128, 32)], "high-half insert chain must merge into one v128 store:\n{f_hi}");
-
-        // Negative case: v0 modifies a lane in the high half (lane 2) so
-        // extractlane(v0, 1) != extractlane(base, 1). Must NOT merge.
-        let src_overlap = r#"
-func @no_merge_overlap(i64, i32, i32) export {
-block0(p: i64, a: i32, b: i32):
-  base = load.v128 notrap p+32
-  u1 = insertlane.i32x4 base, a, 2
-  u2 = insertlane.i32x4 u1, b, 0
-  h0 = extractlane.i64x2 u2, 0
-  store notrap aligned h0, p+32
-  h1 = extractlane.i64x2 base, 1
-  store notrap aligned h1, p+40
-  return
-}
-"#;
-        let mut m_ov = forge_ir::parse::parse_module(src_overlap).unwrap();
-        let f_ov = m_ov.bodies.iter_mut().flatten().next().unwrap();
-        let cx_ov = PassCtx { decls: &m_ov.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(!run(f_ov, &cx_ov));
-        forge_ir::verify::verify_function(f_ov, Some(&m_ov.decls)).unwrap();
-        let stores_ov: Vec<_> = f_ov
-            .layout_insts()
-            .filter_map(|(_, i)| match *f_ov.inst(i) {
-                InstData::Store { value, offset, .. } => Some((f_ov.value_type(value), offset)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            stores_ov,
-            vec![(Type::I64, 32), (Type::I64, 40)],
-            "overlapping insertlane in untouched half must prevent half-store merge:\n{f_ov}"
-        );
-
-        // Negative case 2: v0 and v1 diverge from a shared base (different
-        // branches modifying different halves); neither vector holds both halves.
-        let src_diverge = r#"
-func @no_merge_diverge(i64, i32, i32) export {
-block0(p: i64, a: i32, b: i32):
-  base = load.v128 notrap p+32
-  u0 = insertlane.i32x4 base, a, 0
-  u1 = insertlane.i32x4 base, b, 2
-  h0 = extractlane.i64x2 u0, 0
-  store notrap aligned h0, p+32
-  h1 = extractlane.i64x2 u1, 1
-  store notrap aligned h1, p+40
-  return
-}
-"#;
-        let mut m_div = forge_ir::parse::parse_module(src_diverge).unwrap();
-        let f_div = m_div.bodies.iter_mut().flatten().next().unwrap();
-        let cx_div = PassCtx { decls: &m_div.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(!run(f_div, &cx_div));
-        forge_ir::verify::verify_function(f_div, Some(&m_div.decls)).unwrap();
-        let stores_div: Vec<_> = f_div
-            .layout_insts()
-            .filter_map(|(_, i)| match *f_div.inst(i) {
-                InstData::Store { value, offset, .. } => Some((f_div.value_type(value), offset)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            stores_div,
-            vec![(Type::I64, 32), (Type::I64, 40)],
-            "divergent insertlane chains must not merge:\n{f_div}"
-        );
-
-        // End-to-end pipeline case: `instcombine` rewrites
-        // `extractlane.i64x2(u2, 1)` back to `extractlane.i64x2(base, 1)`
-        // before `dse::merge_half_stores` runs; full O3 must still emit a
-        // single 16-byte `v128` store and preserve exact semantics.
+        // Full O3: instcombine simplifies extractlane(u2, 1) -> extractlane(base, 1),
+        // and dse still merges both stores into one v128 store with matching semantics.
         let src_e2e = r#"
 func @writeback(i64, i32, i32) export {
 block0(p: i64, lo: i32, hi: i32):
@@ -1590,164 +1398,45 @@ block0(lo: i32, hi: i32):
   b = load.i64 notrap p+40
   r = bxor a, b
   return r
-}
-"#;
-        let orig_e2e = forge_ir::parse::parse_module(src_e2e).unwrap();
-        forge_ir::verify::verify_module(&orig_e2e).unwrap();
-        let mut opt_e2e = orig_e2e.clone();
-        crate::inline::optimize_module_with_inlining(&mut opt_e2e, crate::OptLevel::O3);
-        forge_ir::verify::verify_module(&opt_e2e).unwrap();
-        let wb_id = opt_e2e.decls.func_by_name("writeback").unwrap();
-        let wb = opt_e2e.body(wb_id).unwrap();
-        let wb_stores: Vec<_> = wb
-            .layout_insts()
-            .filter_map(|(_, i)| match *wb.inst(i) {
-                InstData::Store { value, offset, .. } => Some((wb.value_type(value), offset)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            wb_stores,
-            vec![(Type::V128, 32)],
-            "full O3 pipeline must keep a single v128 store after instcombine simplifies extractlane:\n{wb}"
-        );
-        let args = [forge_interp::Val::i32(0x1234_5678), forge_interp::Val::i32(0x9abc_def0u32 as i32)];
-        let want = forge_interp::run_outcome(&orig_e2e, orig_e2e.decls.func_by_name("harness").unwrap(), &args, 10_000);
-        let got = forge_interp::run_outcome(&opt_e2e, opt_e2e.decls.func_by_name("harness").unwrap(), &args, 10_000);
-        forge_interp::check_refines(&want, &got).unwrap();
+}"#;
+        let orig = parse(src_e2e);
+        let opt_m = opt(src_e2e, OptLevel::O3);
+        assert_eq!(store_shapes(body(&opt_m, "writeback")), vec![(Type::V128, 32)]);
+        interp_check(&orig, &opt_m, "harness", &[vec![Val::i32(0x1234_5678), Val::i32(0x9abc_def0u32 as i32)]]);
     }
 
     #[test]
     fn prefilter_skips_live_rmw_and_entry_slot_uses_while_keeping_dead_eliminations() {
-        // Store -> load -> store to the same address is not an overwrite.
-        let rmw = r#"
-func @rmw(i64, i64, i64) -> i64 export {
-block0(p: i64, a: i64, b: i64):
-  store a, p
-  v = load.i64 p
-  store b, p
-  return v
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(rmw).unwrap();
-        let f = m.bodies.iter_mut().flatten().next().unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O1, attrs: None };
-        assert!(!run(f, &cx));
-        let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores, 2);
+        for (name, src, want_stores) in [
+            ("rmw", "func @rmw(i64, i64, i64) -> i64 export {\nblock0(p: i64, a: i64, b: i64):\n  store a, p\n  v = load.i64 p\n  store b, p\n  return v\n}", 2),
+            ("call_between", "decl @use_ptr(i64) import\nfunc @call_between(i64, i64, i64) export {\nblock0(p: i64, a: i64, b: i64):\n  store a, p\n  call @use_ptr(p)\n  store b, p\n  return\n}", 2),
+            ("entry_call", "decl @consume(i64) import\nfunc @entry_call(i64) export {\n  ss0 = slot 16 align 8\nblock0(x: i64):\n  p = stack_addr ss0\n  store x, p\n  call @consume(p)\n  return\n}", 1),
+        ] {
+            let (_, m, changed) = run_pass_fn(src, name, "dse", OptLevel::O1);
+            assert!(!changed, "{name}");
+            assert_eq!(count_stores(body(&m, name)), want_stores, "{name}");
+        }
 
-        // Store -> call -> store with opaque call is not an overwrite.
-        let call_between = r#"
-decl @use_ptr(i64) import
-func @call_between(i64, i64, i64) export {
-block0(p: i64, a: i64, b: i64):
-  store a, p
-  call @use_ptr(p)
-  store b, p
-  return
-}
-"#;
-        let mut m2 = forge_ir::parse::parse_module(call_between).unwrap();
-        let f2 = m2.bodies.iter_mut().flatten().next().unwrap();
-        let cx2 = PassCtx { decls: &m2.decls, level: crate::OptLevel::O1, attrs: None };
-        assert!(!run(f2, &cx2));
-        let stores2 = f2.layout_insts().filter(|&(_, i)| matches!(f2.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores2, 2);
-
-        // Entry-block slot written then passed to call is live; skipped cleanly.
-        let entry_call = r#"
-decl @consume(i64) import
-func @entry_call(i64) export {
-  ss0 = slot 16 align 8
-block0(x: i64):
-  p = stack_addr ss0
-  store x, p
-  call @consume(p)
-  return
-}
-"#;
-        let mut m3 = forge_ir::parse::parse_module(entry_call).unwrap();
-        let f3 = m3.bodies.iter_mut().flatten().next().unwrap();
-        let cx3 = PassCtx { decls: &m3.decls, level: crate::OptLevel::O1, attrs: None };
-        assert!(!run(f3, &cx3));
-        let stores3 = f3.layout_insts().filter(|&(_, i)| matches!(f3.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores3, 1);
-
-        // Entry-block slot written BEFORE and AFTER a nocapture call: the
-        // trailing write before return must still be eliminated.
-        let dead_after_nocapture = r#"
-func @peek(i64) -> i64 local {
-block0(p: i64):
-  v = load.i64 p
-  return v
-}
-func @dead_after_call(i64, i64) -> i64 export {
-  ss0 = slot 16 align 8
-block0(x: i64, y: i64):
-  p = stack_addr ss0
-  store x, p
-  r = call @peek(p)
-  store y, p
-  return r
-}
-"#;
-        let mut m4 = forge_ir::parse::parse_module(dead_after_nocapture).unwrap();
-        let table = crate::fnattr::solve_module(&m4.bodies, &m4.decls).unwrap();
-        let id = m4.decls.func_by_name("dead_after_call").unwrap();
-        let cx4 = PassCtx {
-            decls: &m4.decls,
-            level: crate::OptLevel::O2,
-            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
-        };
-        assert!(run(m4.bodies[id.index()].as_mut().unwrap(), &cx4));
-        forge_ir::verify::verify_module(&m4).unwrap();
-        let f4 = m4.body(id).unwrap();
-        let stores4 = f4.layout_insts().filter(|&(_, i)| matches!(f4.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores4, 1, "trailing store after nocapture call must be removed:\n{f4}");
+        // Trailing store to an entry-block slot after a nocapture call must still die.
+        let mut m = parse(&format!(
+            "{PEEK}func @dead_after_call(i64, i64) -> i64 export {{\n  ss0 = slot 16 align 8\nblock0(x: i64, y: i64):\n  p = stack_addr ss0\n  store x, p\n  r = call @peek(p)\n  store y, p\n  return r\n}}"
+        ));
+        let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
+        let id = m.decls.func_by_name("dead_after_call").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }) };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        verify_module(&m).unwrap();
+        assert_eq!(count_stores(body(&m, "dead_after_call")), 1);
     }
 
     #[test]
     fn fallback_eliminates_cross_block_store_to_slot_passed_to_nocapture_callee() {
-        // `memcpyopt` finds no candidate (the copy reads `ss0`, whose address
-        // goes to a call in the entry block) and leaves no shared alias facts,
-        // so `dse` takes its slot walk fallback. `ss0` escapes into `@peek`,
-        // which does not capture it: the store in block1 is dead, block3
-        // overwrites all of `ss0` before reading it.
-        let src = r#"
-func @peek(i64) -> i64 local {
-block0(p: i64):
-  v = load.i64 p
-  return v
-}
-func @f(i64, i64, i64, i64, i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(d: i64, x: i64, y: i64, z: i64, c: i64):
-  p = stack_addr ss0
-  store x, p
-  r = call @peek(p)
-  n = iconst.i64 8
-  memcpy d, p, n
-  brif c, block1, block2
-block1:
-  store y, p
-  jump block3
-block2:
-  jump block3
-block3:
-  store z, p
-  v = load.i64 p
-  s = iadd v, r
-  return s
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let mut m = parse(&format!(
+            "{PEEK}func @f(i64, i64, i64, i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\nblock0(d: i64, x: i64, y: i64, z: i64, c: i64):\n  p = stack_addr ss0\n  store x, p\n  r = call @peek(p)\n  n = iconst.i64 8\n  memcpy d, p, n\n  brif c, block1, block2\nblock1:\n  store y, p\n  jump block3\nblock2:\n  jump block3\nblock3:\n  store z, p\n  v = load.i64 p\n  s = iadd v, r\n  return s\n}}"
+        ));
         let table = crate::fnattr::solve_module(&m.bodies, &m.decls).unwrap();
         let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx {
-            decls: &m.decls,
-            level: crate::OptLevel::O2,
-            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
-        };
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }) };
         let f = m.bodies[id.index()].as_mut().unwrap();
         crate::alias::share(true);
         assert!(!crate::memcpyopt::run(f, &cx));
@@ -1755,16 +1444,12 @@ block3:
         let changed = run(f, &cx);
         crate::alias::share(false);
         assert!(changed, "dse must remove the dead store in block1:\n{f}");
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(id).unwrap();
-        let b1 = f.layout[1];
-        assert!(
-            !f.block_insts(b1).iter().any(|&i| matches!(f.inst(i), InstData::Store { .. })),
-            "store to ss0 in block1 is overwritten in block3 before any read:\n{f}"
-        );
-        let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-        assert_eq!(stores, 2, "the entry store read by @peek and the block3 store read by the load stay:\n{f}");
+        verify_module(&m).unwrap();
+        let f = body(&m, "f");
+        assert!(!f.block_insts(f.layout[1]).iter().any(|&i| matches!(f.inst(i), InstData::Store { .. })), "{f}");
+        assert_eq!(count_stores(f), 2, "{f}");
     }
+
     #[test]
     fn checked_storeback_removes_redundant_integer_tag_only_on_proven_edge() {
         for (cmp, same, instr, middle, other_pred, flags, expected) in [
@@ -1781,8 +1466,9 @@ block3:
         ] {
             let edges = if cmp == "eq" { "block1, block3" } else { "block3, block1" };
             let second = if other_pred { "block1" } else { "block4" };
-            let (constant, flag) = (if same { "v2" } else { "v3" }, if flags.is_empty() { String::new() } else { format!(" {flags}") });
-            let src = format!(r#"
+            let (val, flag) = (if same { "v2" } else { "v3" }, if flags.is_empty() { String::new() } else { format!(" {flags}") });
+            let src = format!(
+                r#"
 decl @clobber(i64) import
 func @f(i64, i64) export {{
 block0(v0: i64, v1: i64):
@@ -1796,21 +1482,19 @@ block1:
   {instr}
   jump block2
 block2:
-  store{flag} {constant}, v0
+  store{flag} {val}, v0
   return
 block3:
   jump {second}
 block4:
   return
-}}
-"#);
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+}}"#
+            );
+            let mut m = parse(&src);
             let f = m.bodies.iter_mut().flatten().next().unwrap();
             remove_checked_store_backs(f);
-            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
-            let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-            assert_eq!(stores, expected, "{src}\n{f}");
+            verify_function(f, Some(&m.decls)).unwrap();
+            assert_eq!(count_stores(f), expected, "{src}\n{f}");
         }
     }
-
 }

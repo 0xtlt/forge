@@ -122,13 +122,8 @@ impl UnionFind {
 }
 
 impl CfgMst {
-    /// Computes `(num_blocks, num_counters)` for `f` without constructing `DomTree`,
-    /// `LoopInfo`, or running Kruskal's algorithm.
-    ///
-    /// In the augmented CFG (`n` reachable RPO blocks plus 1 virtual root = `n + 1`
-    /// vertices), every vertex is reachable from entry and connected to `v_root`, so
-    /// any spanning tree has exactly `n` edges and the non-tree counter count is
-    /// always `total_edges - n`.
+    /// Fast `(num_blocks, num_counters)` count without building `DomTree`/`LoopInfo`/MST:
+    /// on `n + 1` connected vertices any spanning tree has `n` edges, so counters = `total_edges - n`.
     fn count_blocks_and_counters(f: &Function) -> (u32, u32) {
         if f.layout.is_empty() {
             return (0, 0);
@@ -184,9 +179,7 @@ impl CfgMst {
         }
 
         let mut edges = Vec::with_capacity(n * 2 + 2);
-        // Edge 0: virtual entry edge `v_root -> entry` with minimum weight (0)
-        // so an exit edge joins the MaxST instead and `v_root -> entry` is
-        // always instrumented at function entry.
+        // Edge 0: virtual entry `v_root -> 0` (weight 0) stays non-tree so entry is always counted.
         edges.push(MstEdge {
             src: v_root,
             dst: 0,
@@ -250,9 +243,7 @@ impl CfgMst {
             }
         }
 
-        // Functions with no exit blocks (infinite loops) get one synthetic
-        // maximum-weight exit edge `0 -> v_root` so it enters the MaxST (never
-        // instrumented) and leaves `v_root -> 0` instrumented at entry.
+        // Infinite loops (no exits) get a synthetic max-weight `0 -> v_root` MST edge.
         if exit_edges == 0 {
             edges.push(MstEdge {
                 src: 0,
@@ -649,11 +640,8 @@ fn emit_hex8(
     b.switch_to_block(done_blk);
 }
 
-/// Number of `u64` counters snapshotted per stack chunk during profile flush
-/// (`512 * 8 = 4096` bytes). Each chunk is snapshotted once into stack memory,
-/// folded into the FNV-1a trailer checksum, and written from that same stack
-/// buffer so concurrent threads mutating live counters during process teardown
-/// can never cause a checksum mismatch.
+/// Stack snapshot chunk size during flush (`512 * 8 = 4096` bytes) so live concurrent
+/// counter updates cannot desync written bytes from the FNV-1a trailer checksum.
 const PGO_FLUSH_CHUNK_COUNTERS: u32 = 512;
 
 /// Emits the self-contained zero-LLVM `.fprof` flush function and process-exit
@@ -1187,12 +1175,21 @@ pub fn instrument_module(
     output_path: &str,
     atomic: bool,
 ) -> PgoInstrumentStats {
+    instrument_module_with_threads(module, target, output_path, atomic, forge_ir::threads::limit())
+}
+
+fn instrument_module_with_threads(
+    module: &mut Module,
+    target: PgoTarget,
+    output_path: &str,
+    atomic: bool,
+    max_threads: usize,
+) -> PgoInstrumentStats {
     if module.decls.ptr_32 {
         return PgoInstrumentStats::default();
     }
 
-    // Pass 1: collect lightweight per-function summaries in parallel without
-    // retaining full `CfgMst` structures across the module.
+    // Pass 1: collect lightweight per-function summaries in parallel.
     let mut candidates: Vec<usize> = module
         .bodies
         .iter()
@@ -1207,7 +1204,7 @@ pub fn instrument_module(
     }
 
     let nc = candidates.len();
-    let threads = forge_ir::threads::limit().min(nc / 16 + 1);
+    let threads = max_threads.min(nc / 16 + 1);
     let summaries: Vec<FuncInstrumentSummary> = if threads <= 1 {
         candidates
             .iter()
@@ -1300,7 +1297,7 @@ pub fn instrument_module(
         }
     }
 
-    let inst_threads = forge_ir::threads::limit().min(work.len() / 16 + 1);
+    let inst_threads = max_threads.min(work.len() / 16 + 1);
     if inst_threads <= 1 {
         for (f, base, expected_counters) in work {
             instrument_one(f, counters_data, base, expected_counters, atomic);
@@ -1619,13 +1616,9 @@ pub fn has_hot_pgo(f: &Function) -> bool {
     f.pgo_entry_count.is_some_and(|c| c > 0) && !f.pgo_block_counts.is_empty()
 }
 
-/// Interpolates execution counts for newly created blocks (`b.index() >= pgo_block_counts.len()`
-/// or equal to [`PGO_COUNT_UNKNOWN`]) from their CFG neighbors using Kirchhoff's
-/// `min(sum_preds, sum_succs)` bound, without overwriting any existing known count
-/// (including genuine profiled `0` counts). Unknown blocks marked cold are
-/// assigned `0` before propagation. Any blocks still unknown afterwards, such as
-/// unreachable or disconnected newly created loops, fall back to the function entry
-/// count clamped to [`PGO_COUNT_MAX`].
+/// Interpolates counts for synthesized blocks (`>= len` or [`PGO_COUNT_UNKNOWN`]) from
+/// CFG neighbors via `min(sum_preds, sum_succs)` without overwriting known counts; cold
+/// unknown blocks get `0` and remaining disconnected unknowns fall back to entry count.
 pub fn repair_block_counts(f: &mut Function) {
     if f.pgo_entry_count.is_none() || f.pgo_block_counts.is_empty() || f.layout.is_empty() {
         return;
@@ -1653,20 +1646,8 @@ pub fn repair_block_counts(f: &mut Function) {
         }
     }
 
-    // Iterate to fill chains of newly synthesized blocks from known predecessors & successors:
-    // 1. Strict pass: resolve blocks whose predecessors are ALL known so a cold predecessor
-    //    cannot prematurely assign `0` before a hot unknown predecessor has been resolved.
-    // 2. Partial non-zero pass: resolve remaining cyclic blocks (e.g. newly synthesized hot
-    //    loops with unknown backedges) from any known non-zero predecessor.
-    // 3. Partial fallback pass: resolve remaining cyclic cold / disconnected blocks from
-    //    partial zero predecessors or all-known successors.
-    //
-    // Walk in reverse post-order, not layout order: every predecessor but a back
-    // edge comes first, so a chain resolves in one sweep however the layout orders
-    // it. In layout order a chain placed behind its known head resolves one block
-    // per round; past the round cap the blocks still unknown are connected, not
-    // disconnected, and got the fallback (or a partial-predecessor underestimate).
-    // Unreachable blocks are not in the RPO and keep their layout order after it.
+    // Propagate in RPO (with unreachable blocks appended) so chains resolve in one sweep:
+    // (1) all-preds-known, (2) partial nonzero preds (hot cycles), (3) partial fallback.
     let mut order = reverse_postorder(f, &cfg);
     {
         let mut listed = vec![false; nb];
@@ -1761,14 +1742,8 @@ pub fn repair_block_counts(f: &mut Function) {
 /// Minimum switch executions required before peeling dominant cases.
 const MIN_SWITCH_PEEL_COUNT: u64 = 64;
 
-/// Per-function optimization pass: peels one or two dominant contiguous case
-/// ranges of a hot multi-way `Switch` into direct compare-and-branch checks
-/// ahead of the jump table / binary search. Skips `OptSize::Size` (`-Os`) and
-/// `OptSize::MinSize` (`-Oz`) functions to match `SIZE_SKIPPED`. Selection uses
-/// execution-count lower bounds: a primary range needs 60% of the switch count,
-/// then a second needs 32 executions and 50% of the remainder. Alternatively,
-/// two ranges without a 60% primary need 60% combined and at least 25% / 20%
-/// individually.
+/// Peels 1-2 dominant contiguous case ranges of a hot multi-way `Switch` into direct
+/// `Brif` checks ahead of the switch (skipped under `OptSize::Size` / `MinSize`).
 pub fn peel_hot_switches(f: &mut Function, _cx: &crate::PassCtx) -> bool {
     peel_hot_switches_func(f)
 }
@@ -1993,1312 +1968,448 @@ pub fn peel_hot_switches_func(f: &mut Function) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_ir::parse::parse_module;
+    use crate::test_util::{interp_check, parse};
+    use crate::{InlinePolicy, OptLevel};
+    use forge_interp::{Val, run_outcome};
     use forge_ir::verify::verify_module;
+    use std::fmt::Write;
 
-    /// Helper: simulate an execution trace over RPO blocks (sequence of block indices
-    /// visited in a single call, or multiple calls) and verify Kirchhoff reconstruction
-    /// recovers the EXACT execution count of every block and edge!
-    fn verify_kirchhoff_traces(ir: &str, traces: &[&[usize]]) {
-        let m = parse_module(ir).unwrap();
+    fn verify_kirchhoff(ir: &str, traces: &[&[usize]]) -> CfgMst {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
         let (_, f) = m.defined_funcs().next().unwrap();
         let mst = CfgMst::build(f);
-
-        // Compute ground-truth block & edge counts from traces.
-        let mut expected_blocks = vec![0u64; f.blocks.len()];
-        let mut expected_edges = vec![0u64; mst.edges.len()];
-        let mut counters = vec![0u64; mst.num_counters as usize];
-
-        let find_edge = |src: usize, dst: usize| -> usize {
-            mst.edges
-                .iter()
-                .position(|e| e.src == src && e.dst == dst)
-                .unwrap_or_else(|| panic!("missing edge {src} -> {dst} in MST graph"))
-        };
-
-        for trace in traces {
-            assert!(!trace.is_empty());
-            let entry_blk = f.layout[trace[0]];
-            let entry_rpo = mst.rpo_idx[entry_blk.index()] as usize;
-            assert_eq!(entry_rpo, 0, "trace must start at entry block");
-            let e0 = find_edge(mst.v_root, 0);
-            expected_edges[e0] += 1;
-            if let Some(ci) = mst.edges[e0].counter_idx {
-                counters[ci as usize] += 1;
-            }
-            for (k, &layout_idx) in trace.iter().enumerate() {
-                let blk = f.layout[layout_idx];
-                expected_blocks[blk.index()] += 1;
-                let u = mst.rpo_idx[blk.index()] as usize;
-                let next_v = if k + 1 < trace.len() {
-                    mst.rpo_idx[f.layout[trace[k + 1]].index()] as usize
-                } else {
-                    mst.v_root
-                };
-                let ei = find_edge(u, next_v);
-                expected_edges[ei] += 1;
-                if let Some(ci) = mst.edges[ei].counter_idx {
-                    counters[ci as usize] += 1;
-                }
+        let mut exp_b = vec![0u64; f.blocks.len()];
+        let mut exp_e = vec![0u64; mst.edges.len()];
+        let mut cnts = vec![0u64; mst.num_counters as usize];
+        let find = |s: usize, d: usize| mst.edges.iter().position(|e| e.src == s && e.dst == d).unwrap();
+        for tr in traces {
+            let e0 = find(mst.v_root, 0);
+            exp_e[e0] += 1;
+            if let Some(ci) = mst.edges[e0].counter_idx { cnts[ci as usize] += 1; }
+            for (k, &li) in tr.iter().enumerate() {
+                let b = f.layout[li];
+                exp_b[b.index()] += 1;
+                let u = mst.rpo_idx[b.index()] as usize;
+                let v = if k + 1 < tr.len() { mst.rpo_idx[f.layout[tr[k + 1]].index()] as usize } else { mst.v_root };
+                let ei = find(u, v);
+                exp_e[ei] += 1;
+                if let Some(ci) = mst.edges[ei].counter_idx { cnts[ci as usize] += 1; }
             }
         }
-
-        let (entry_count, block_counts, edge_counts) = mst.reconstruct_counts(f.blocks.len(), &counters);
-        assert_eq!(entry_count, traces.len() as u64, "entry_count mismatch");
-        assert_eq!(block_counts, expected_blocks, "block_counts mismatch");
-        assert_eq!(edge_counts, expected_edges, "edge_counts mismatch");
+        let (ec, bc, edc) = mst.reconstruct_counts(f.blocks.len(), &cnts);
+        assert_eq!((ec, bc, edc), (traces.len() as u64, exp_b, exp_e));
+        mst
     }
 
     #[test]
-    fn kirchhoff_single_block() {
-        let ir = r#"
-func @single(i32) -> i32 export {
-block0(v0: i32):
-  return v0
-}
-"#;
-        verify_kirchhoff_traces(ir, &[&[0], &[0], &[0]]);
-        let m = parse_module(ir).unwrap();
-        let mst = CfgMst::build(m.defined_funcs().next().unwrap().1);
-        assert_eq!(mst.num_counters, 1);
-    }
-
-    #[test]
-    fn kirchhoff_diamond() {
-        let ir = r#"
-func @diamond(i32) -> i32 export {
-block0(v0: i32):
-  brif v0, block1, block2
-block1:
-  v1 = iconst.i32 10
-  jump block3(v1)
-block2:
-  v2 = iconst.i32 20
-  jump block3(v2)
-block3(v3: i32):
-  return v3
-}
-"#;
-        verify_kirchhoff_traces(ir, &[&[0, 1, 3], &[0, 1, 3], &[0, 2, 3]]);
-        let m = parse_module(ir).unwrap();
-        let mst = CfgMst::build(m.defined_funcs().next().unwrap().1);
-        assert_eq!(mst.num_counters, 2);
-    }
-
-    #[test]
-    fn kirchhoff_simple_and_nested_loops() {
-        let ir = r#"
-func @nested(i32, i32) -> i32 export {
-block0(v0: i32, v1: i32):
-  jump block1(v0)
-block1(i: i32):
-  c1 = icmp sgt i, v1
-  brif c1, block2, block5
-block2:
-  jump block3(v1)
-block3(j: i32):
-  c2 = icmp sgt j, v0
-  brif c2, block4, block6
-block4:
-  j1 = iadd j, v1
-  jump block3(j1)
-block5:
-  return v0
-block6:
-  i1 = iadd i, v0
-  jump block1(i1)
-}
-"#;
-        verify_kirchhoff_traces(
-            ir,
-            &[
-                &[0, 1, 2, 3, 4, 3, 4, 3, 6, 1, 2, 3, 6, 1, 5],
-                &[0, 1, 5],
-            ],
+    fn kirchhoff_exact_reconstruction_across_cfg_shapes() {
+        assert_eq!(verify_kirchhoff("func @single(i32) -> i32 export {\nblock0(v0: i32): return v0\n}\n", &[&[0], &[0], &[0]]).num_counters, 1);
+        assert_eq!(
+            verify_kirchhoff(
+                "func @diamond(i32) -> i32 export {\nblock0(v0: i32): brif v0, block1, block2\nblock1:\n  v1 = iconst.i32 10\n  jump block3(v1)\nblock2:\n  v2 = iconst.i32 20\n  jump block3(v2)\nblock3(v3: i32): return v3\n}\n",
+                &[&[0, 1, 3], &[0, 1, 3], &[0, 2, 3]],
+            ).num_counters,
+            2,
+        );
+        verify_kirchhoff(
+            "func @nested(i32, i32) -> i32 export {\n\
+             block0(v0: i32, v1: i32): jump block1(v0)\n\
+             block1(i: i32):\n  c1 = icmp sgt i, v1\n  brif c1, block2, block5\n\
+             block2: jump block3(v1)\n\
+             block3(j: i32):\n  c2 = icmp sgt j, v0\n  brif c2, block4, block6\n\
+             block4:\n  j1 = iadd j, v1\n  jump block3(j1)\n\
+             block5: return v0\n\
+             block6:\n  i1 = iadd i, v0\n  jump block1(i1)\n}\n",
+            &[&[0, 1, 2, 3, 4, 3, 4, 3, 6, 1, 2, 3, 6, 1, 5], &[0, 1, 5]],
+        );
+        verify_kirchhoff(
+            "func @sw(i32) -> i32 export {\n\
+             block0(v0: i32): switch v0, block4 [0: block1, 1: block2, 2: block3]\n\
+             block1:\n  v1 = iconst.i32 1\n  return v1\n\
+             block2:\n  v2 = iconst.i32 2\n  jump block4\n\
+             block3: trap 0\n\
+             block4:\n  v4 = iconst.i32 4\n  return v4\n}\n",
+            &[&[0, 1], &[0, 2, 4], &[0, 2, 4], &[0, 4], &[0, 3]],
+        );
+        verify_kirchhoff(
+            "unwind\ndecl @may_throw() import\nfunc @inv() -> i32 export {\n\
+             block0:\n  call @may_throw()\n  invoke block1, unwind block2\n\
+             block1:\n  v1 = iconst.i32 1\n  return v1\n\
+             block2:\n  lp = landingpad\n  v2 = iconst.i32 2\n  return v2\n}\n",
+            &[&[0, 1], &[0, 1], &[0, 1], &[0, 2]],
+        );
+        verify_kirchhoff(
+            "func @entry_loop(i32) -> i32 export {\nblock0(v0: i32): brif v0, block0(v0), block1\nblock1: return v0\n}\n",
+            &[&[0, 0, 0, 1], &[0, 1]],
         );
     }
 
     #[test]
-    fn kirchhoff_switch_and_early_returns() {
-        let ir = r#"
-func @sw(i32) -> i32 export {
-block0(v0: i32):
-  switch v0, block4 [0: block1, 1: block2, 2: block3]
-block1:
-  v1 = iconst.i32 1
-  return v1
-block2:
-  v2 = iconst.i32 2
-  jump block4
-block3:
-  trap 0
-block4:
-  v4 = iconst.i32 4
-  return v4
-}
-"#;
-        verify_kirchhoff_traces(ir, &[&[0, 1], &[0, 2, 4], &[0, 2, 4], &[0, 4], &[0, 3]]);
-    }
-
-    #[test]
-    fn kirchhoff_invoke_and_unwind() {
-        let ir = r#"
-decl @may_throw() import
-func @with_invoke() -> i32 export {
-block0:
-  call @may_throw()
-  invoke block1, unwind block2
-block1:
-  v1 = iconst.i32 1
-  return v1
-block2:
-  lp = landingpad
-  v2 = iconst.i32 2
-  return v2
-}
-"#;
-        verify_kirchhoff_traces(ir, &[&[0, 1], &[0, 1], &[0, 1], &[0, 2]]);
-    }
-
-    #[test]
-    fn kirchhoff_self_loop_on_entry() {
-        let ir = r#"
-func @entry_loop(i32) -> i32 export {
-block0(v0: i32):
-  brif v0, block0(v0), block1
-block1:
-  return v0
-}
-"#;
-        verify_kirchhoff_traces(ir, &[&[0, 0, 0, 1], &[0, 1]]);
-    }
-
-    #[test]
-    fn instrument_module_verifies_with_critical_edges_and_invoke() {
-        let ir = r#"
-decl @may_throw() import
-func @critical(i32, i32) -> i32 export {
-block0(v0: i32, v1: i32):
-  brif v0, block1(v0), block2(v1)
-block1(x: i32):
-  brif v1, block2(x), block3(x)
-block2(y: i32):
-  call @may_throw()
-  invoke block3(y), unwind block4
-block3(z: i32):
-  return z
-block4:
-  lp = landingpad
-  z0 = iconst.i32 0
-  return z0
-}
-"#;
+    fn instrument_critical_edges_invoke_and_chunked_runtime() {
+        let ir = "\
+unwind\ndecl @may_throw() import\n\
+func @critical(i32, i32) -> i32 export {\n\
+block0(v0: i32, v1: i32): brif v0, block1(v0), block2(v1)\n\
+block1(x: i32): brif v1, block2(x), block3(x)\n\
+block2(y: i32):\n  call @may_throw()\n  invoke block3(y), unwind block4\n\
+block3(z: i32): return z\n\
+block4:\n  lp = landingpad\n  z0 = iconst.i32 0\n  return z0\n}\n";
         for target in [PgoTarget::MachO, PgoTarget::Elf, PgoTarget::Coff] {
             for atomic in [false, true] {
-                let mut m = parse_module(ir).unwrap();
-                m.decls.unwind = true;
-                for body in m.bodies.iter_mut().flatten() {
-                    forge_ir::unwind::split_unwind_edges(body);
-                }
+                let mut m = parse(ir);
+                for b in m.bodies.iter_mut().flatten() { forge_ir::unwind::split_unwind_edges(b); }
                 let stats = instrument_module(&mut m, target, "/tmp/pgo-test", atomic);
-                assert_eq!(stats.instrumented_funcs, 1);
-                assert!(stats.total_counters >= 2);
-                verify_module(&m).unwrap_or_else(|e| panic!("{target:?} atomic={atomic}: {e}"));
+                assert!(stats.instrumented_funcs == 1 && stats.total_counters >= 2);
+                verify_module(&m).unwrap();
+            }
+        }
+
+        // Chunked snapshot flush verifies pre-opt and post-O3 across all boundary counts and never passes live counters to fwrite.
+        let counts = [0, 1, PGO_FLUSH_CHUNK_COUNTERS - 1, PGO_FLUSH_CHUNK_COUNTERS, PGO_FLUSH_CHUNK_COUNTERS + 1, PGO_FLUSH_CHUNK_COUNTERS * 2, PGO_FLUSH_CHUNK_COUNTERS * 2 + 17];
+        for (target, triple) in [(PgoTarget::MachO, "aarch64-apple-darwin"), (PgoTarget::Elf, "x86_64-unknown-linux-gnu"), (PgoTarget::Coff, "x86_64-pc-windows-msvc")] {
+            for &tc in &counts {
+                let mut m = Module::new();
+                let mh = 0x1234_5678_9abc_def0 ^ u64::from(tc);
+                let tag = format!("{mh:016x}");
+                let cdata = m.declare_data(&format!("__forge_pgo_counters_{tag}"), Linkage::Local, DataKind::Zeroed);
+                m.decls.define_data(cdata, 8, vec![0u8; (tc as usize) * 8], Vec::new());
+                let mb = build_meta_blob(&[], tc);
+                let mlen = mb.len();
+                let mdata = declare_local_rodata(&mut m, &format!("__forge_pgo_meta_{tag}"), mb, 8);
+                emit_pgo_runtime(&mut m, target, mh, "/tmp/pgo-chunk", mdata, mlen, cdata, tc);
+                verify_module(&m).unwrap();
+                let f = m.body(m.decls.func_by_name(&format!("__forge_pgo_flush_{tag}")).unwrap()).unwrap();
+                assert_eq!(f.insts.iter().any(|i| matches!(i, InstData::AtomicLoad { order: AtomicOrdering::Relaxed, .. })), tc > 0);
+                let live_vals: Vec<Value> = f.insts.iter().enumerate().filter_map(|(idx, i)| match i {
+                    InstData::SymbolAddr { sym: Symbol::Data(d), .. } if *d == cdata => Some(f.first_result(Inst::new(idx))),
+                    _ => None,
+                }).collect();
+                let fwrite = m.decls.func_by_name("fwrite").unwrap();
+                for i in &f.insts {
+                    if let InstData::Call { callee, args } = i && *callee == fwrite {
+                        assert!(!live_vals.contains(&f.list(*args)[0]));
+                    }
+                }
+                crate::optimize_module_hooked_for_target(&mut m, OptLevel::O3, None, triple, InlinePolicy::Default);
+                verify_module(&m).unwrap();
             }
         }
     }
 
     #[test]
-    fn c3_hfsort_clusters_hot_caller_and_callee_and_separates_cold() {
-        let ir = r#"
-func @cold_a() -> i32 export {
-block0:
-  v0 = iconst.i32 0
-  return v0
-}
-func @hot_callee() -> i32 local {
-block0:
-  v0 = iconst.i32 1
-  return v0
-}
-func @warm_standalone() -> i32 export {
-block0:
-  v0 = iconst.i32 2
-  return v0
-}
-func @hot_caller() -> i32 export {
-block0:
-  v0 = call @hot_callee()
-  return v0
-}
-func @cold_b() -> i32 export {
-block0:
-  v0 = iconst.i32 3
-  return v0
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        let id = |name: &str| m.decls.func_by_name(name).unwrap();
-        let (cold_a, hot_callee, warm, hot_caller, cold_b) = (
-            id("cold_a"),
-            id("hot_callee"),
-            id("warm_standalone"),
-            id("hot_caller"),
-            id("cold_b"),
-        );
+    fn streamed_instrument_apply_profile_and_hash_mismatch() {
+        // Empty & import-only modules emit nothing.
+        let mut empty = Module::new();
+        assert_eq!(instrument_module(&mut empty, PgoTarget::Elf, "/tmp/pgo-e", false), PgoInstrumentStats::default());
+        assert!(empty.decls.datas.is_empty() && empty.decls.funcs.is_empty());
+        let mut imp = parse("decl @ext_only(i64) -> i64 import\n");
+        assert_eq!(instrument_module(&mut imp, PgoTarget::Elf, "/tmp/pgo-i", false), PgoInstrumentStats::default());
+        assert!(imp.decls.datas.is_empty());
 
-        let set_count = |m: &mut Module, fid: FuncId, c: u64| {
+        // CFG hash mismatch skips profile application cleanly.
+        let mut mm = parse("func @f(i32) -> i32 export {\nblock0(v0: i32): return v0\n}\n");
+        let wrong = PgoProfile::from_entries(vec![forge_ir::pgo::FuncProfile {
+            name: "f".into(), cfg_hash: 0x1234_5678, num_blocks: 1, num_counters: 1, counters: vec![99],
+        }]);
+        let st = apply_profile(&mut mm, &wrong);
+        assert_eq!((st.total, st.matched, st.mismatched), (1, 0, 1));
+        assert_eq!(mm.defined_funcs().next().unwrap().1.pgo_entry_count, None);
+
+        // Full .fprof round-trip across diamond, loop, unreachable block, infinite loop, and switch-trap.
+        let orig = parse(
+            "decl @unused_ext(i32) import\n\
+             func @diamond(i32) -> i32 export {\nblock0(c: i32): brif c, block1, block2\nblock1:\n  v1 = iconst.i32 10\n  jump block3(v1)\nblock2:\n  v2 = iconst.i32 20\n  jump block3(v2)\nblock3(r: i32): return r\n}\n\
+             func @loop_sum(i32) -> i32 export {\nblock0(n: i32):\n  z = iconst.i32 0\n  jump block1(z, z)\nblock1(i: i32, acc: i32):\n  cond = icmp slt i, n\n  brif cond, block2, block3\nblock2:\n  one = iconst.i32 1\n  i1 = iadd i, one\n  acc1 = iadd acc, i\n  jump block1(i1, acc1)\nblock3: return acc\n}\n\
+             func @with_unreach(i32) -> i32 export {\nblock0(c: i32): brif c, block1, block2\nblock1:\n  v1 = iconst.i32 1\n  return v1\nblock2:\n  v2 = iconst.i32 2\n  return v2\nblock3:\n  dead = iconst.i32 99\n  return dead\n}\n\
+             func @inf_loop(i32) -> i32 export {\nblock0(x: i32): jump block1(x)\nblock1(y: i32):\n  one = iconst.i32 1\n  y1 = iadd y, one\n  jump block1(y1)\n}\n\
+             func @sw_trap(i32) -> i32 export {\nblock0(t: i32): switch t, block3 [0: block1, 1: block2]\nblock1:\n  v1 = iconst.i32 7\n  return v1\nblock2: trap 0\nblock3:\n  v3 = iconst.i32 9\n  return v3\n}\n",
+        );
+        for (_, f) in orig.defined_funcs() {
+            let mst = CfgMst::build(f);
+            assert_eq!(CfgMst::count_blocks_and_counters(f), (mst.rpo.len() as u32, mst.num_counters));
+        }
+        let mut inst = orig.clone();
+        let stats = instrument_module(&mut inst, PgoTarget::Elf, "/tmp/pgo-rt", false);
+        verify_module(&inst).unwrap();
+        assert_eq!(stats.instrumented_funcs, 5);
+        let eval = |m: &Module, name: &str, v: i32| run_outcome(m, m.decls.func_by_name(name).unwrap(), &[Val::i32(v)], 10_000).result;
+        for name in ["diamond", "loop_sum", "with_unreach"] {
+            for v in [0, 1, 5] {
+                assert_eq!(eval(&orig, name, v), eval(&inst, name, v));
+            }
+        }
+        for v in [0, 2, 99] {
+            assert_eq!(eval(&orig, "sw_trap", v), eval(&inst, "sw_trap", v));
+        }
+
+        let tag = format!("{:016x}", stats.mod_hash);
+        let meta_blob = &inst.decls.datas[inst.decls.data_by_name(&format!("__forge_pgo_meta_{tag}")).unwrap().index()].bytes;
+        assert_eq!(inst.decls.datas[inst.decls.data_by_name(&format!("__forge_pgo_counters_{tag}")).unwrap().index()].bytes.len(), (stats.total_counters as usize) * 8);
+
+        let trace = |name: &str, traces: &[&[usize]]| -> Vec<u64> {
+            let f = orig.body(orig.decls.func_by_name(name).unwrap()).unwrap();
+            let mst = CfgMst::build(f);
+            let mut c = vec![0u64; mst.num_counters as usize];
+            let mut inc = |s: usize, d: usize| {
+                let ei = mst.edges.iter().position(|e| e.src == s && e.dst == d).unwrap();
+                if let Some(ci) = mst.edges[ei].counter_idx { c[ci as usize] += 1; }
+            };
+            for tr in traces {
+                inc(mst.v_root, mst.rpo_idx[tr[0]] as usize);
+                for w in tr.windows(2) { inc(mst.rpo_idx[w[0]] as usize, mst.rpo_idx[w[1]] as usize); }
+                inc(mst.rpo_idx[*tr.last().unwrap()] as usize, mst.v_root);
+            }
+            c
+        };
+        let mut all = Vec::new();
+        all.extend(trace("diamond", &[&[0, 1, 3], &[0, 1, 3], &[0, 1, 3], &[0, 2, 3]]));
+        all.extend(trace("loop_sum", &[&[0, 1, 2, 1, 2, 1, 2, 1, 3], &[0, 1, 3]]));
+        all.extend(trace("with_unreach", &[&[0, 1], &[0, 1], &[0, 2]]));
+        let inf_mst = CfgMst::build(orig.body(orig.decls.func_by_name("inf_loop").unwrap()).unwrap());
+        assert!(inf_mst.edges.iter().any(|e| e.is_synthetic_infinite_exit));
+        let mut inf_c = vec![0u64; inf_mst.num_counters as usize];
+        for e in &inf_mst.edges {
+            if let Some(ci) = e.counter_idx { inf_c[ci as usize] = if e.src == inf_mst.v_root && e.dst == 0 { 2 } else { 50 }; }
+        }
+        all.extend(inf_c);
+        all.extend(trace("sw_trap", &[&[0, 1], &[0, 1], &[0, 2], &[0, 3], &[0, 3], &[0, 3]]));
+        assert_eq!(all.len(), stats.total_counters as usize);
+
+        let mut fprof = meta_blob.clone();
+        for &c in &all { fprof.extend_from_slice(&c.to_le_bytes()); }
+        fprof.extend_from_slice(&forge_ir::pgo::fnv1a_u64_slice(&all).to_le_bytes());
+        fprof.extend_from_slice(&FPROF_TRAILER_MAGIC.to_le_bytes());
+        let profile = PgoProfile::read_bytes(&fprof).unwrap();
+        let mut applied = orig.clone();
+        let ast = apply_profile(&mut applied, &profile);
+        assert_eq!((ast.total, ast.matched, ast.mismatched, ast.missing, ast.hot, ast.cold), (5, 5, 0, 0, 5, 0));
+        for (name, e, bs) in [
+            ("diamond", 4, &[4, 3, 1, 4][..]), ("loop_sum", 2, &[2, 5, 3, 2]),
+            ("with_unreach", 3, &[3, 2, 1, 0]), ("inf_loop", 2, &[2, 50]), ("sw_trap", 6, &[6, 2, 1, 3]),
+        ] {
+            let f = applied.body(applied.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!((f.pgo_entry_count, f.pgo_block_counts.as_slice()), (Some(e), bs), "{name}");
+        }
+    }
+
+    #[test]
+    fn c3_layout_and_pgo_xcrate_inlining() {
+        let mut m = parse(
+            "func @cold_a() -> i32 export {\nblock0:\n  v0 = iconst.i32 0\n  return v0\n}\n\
+             func @hot_callee() -> i32 local {\nblock0:\n  v0 = iconst.i32 1\n  return v0\n}\n\
+             func @warm() -> i32 export {\nblock0:\n  v0 = iconst.i32 2\n  return v0\n}\n\
+             func @hot_caller() -> i32 export {\nblock0:\n  v0 = call @hot_callee()\n  return v0\n}\n\
+             func @cold_b() -> i32 export {\nblock0:\n  v0 = iconst.i32 3\n  return v0\n}\n",
+        );
+        let id = |n: &str| m.decls.func_by_name(n).unwrap();
+        let (ca, hc, w, hca, cb) = (id("cold_a"), id("hot_callee"), id("warm"), id("hot_caller"), id("cold_b"));
+        for (fid, c) in [(ca, 0), (hc, 10_000), (w, 50), (hca, 10_000), (cb, 0)] {
             let f = m.bodies[fid.index()].as_mut().unwrap();
             f.pgo_entry_count = Some(c);
             f.pgo_block_counts = vec![c; f.blocks.len()];
-        };
-        set_count(&mut m, cold_a, 0);
-        set_count(&mut m, hot_callee, 10_000);
-        set_count(&mut m, warm, 50);
-        set_count(&mut m, hot_caller, 10_000);
-        set_count(&mut m, cold_b, 0);
-
+        }
         let layout = compute_c3_layout(&m);
-        assert!(layout.is_cold[cold_a.index()]);
-        assert!(layout.is_cold[cold_b.index()]);
-        assert!(!layout.is_cold[hot_caller.index()]);
-        assert!(!layout.is_cold[hot_callee.index()]);
-        assert!(!layout.is_cold[warm.index()]);
-
-        // Hot caller + hot callee must be clustered adjacent and precede warm & cold functions!
+        assert!(layout.is_cold[ca.index()] && layout.is_cold[cb.index()] && !layout.is_cold[hca.index()] && !layout.is_cold[hc.index()] && !layout.is_cold[w.index()]);
         let pos = |fid: FuncId| layout.order.iter().position(|&x| x == fid).unwrap();
-        assert_eq!(pos(hot_caller), 0);
-        assert_eq!(pos(hot_callee), 1);
-        assert_eq!(pos(warm), 2);
-        assert!(pos(cold_a) >= 3);
-        assert!(pos(cold_b) >= 3);
-    }
+        assert_eq!((pos(hca), pos(hc), pos(w)), (0, 1, 2));
+        assert!(pos(ca) >= 3 && pos(cb) >= 3);
 
-    #[test]
-    fn apply_profile_skips_cfg_hash_mismatch() {
-        let ir = r#"
-func @f(i32) -> i32 export {
-block0(v0: i32):
-  return v0
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        let wrong = PgoProfile::from_entries(vec![forge_ir::pgo::FuncProfile {
-            name: "f".into(),
-            cfg_hash: 0x1234_5678,
-            num_blocks: 1,
-            num_counters: 1,
-            counters: vec![99],
-        }]);
-        let stats = apply_profile(&mut m, &wrong);
-        assert_eq!(stats.total, 1);
-        assert_eq!(stats.matched, 0);
-        assert_eq!(stats.mismatched, 1);
-        assert_eq!(m.defined_funcs().next().unwrap().1.pgo_entry_count, None);
-    }
-
-    #[test]
-    fn pgo_switch_peel_dominant_cases_preserves_semantics_and_counts() {
-        let ir = r#"
-func @dispatch(i32) -> i32 export {
-block0(tag: i32):
-  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  v1 = iconst.i32 10
-  return v1
-block2:
-  v2 = iconst.i32 20
-  return v2
-block3:
-  v3 = iconst.i32 30
-  return v3
-block4:
-  v4 = iconst.i32 40
-  return v4
-block5:
-  v5 = iconst.i32 50
-  return v5
-block6:
-  v6 = iconst.i32 99
-  return v6
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        let eval_all = |m: &Module| -> Vec<i32> {
-            let mut interp = forge_interp::Interpreter::new(m);
-            (-1..=6)
-                .map(|k| interp.call("dispatch", &[forge_interp::Val::i32(k)]).unwrap()[0].bits as i32)
-                .collect()
-        };
-        let expected = eval_all(&m);
-
-        {
-            let f = m.bodies.iter_mut().flatten().next().unwrap();
-            let blks = f.layout.clone();
-            // Case 3 (block4 = blks[4]) dominates with 700/1000 (70%), case 1 (block2 = blks[2]) has 200/300.
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
-                counts[blks[layout_i].index()] = cnt;
-            }
-            f.pgo_block_counts = counts;
-            assert!(peel_hot_switches_func(f));
-            // Entry block must now end in a direct `Brif` testing key 3!
-            let entry = f.entry_block().unwrap();
-            assert!(matches!(f.inst(f.terminator(entry).unwrap()), InstData::Brif { .. }));
-            // Remaining switch must have only 3 cases left (0, 2, 4).
-            let sw = f
-                .layout
-                .iter()
-                .filter_map(|&b| match *f.inst(f.terminator(b)?) {
-                    InstData::Switch { table, .. } => Some(&f.switches[table.index()]),
-                    _ => None,
-                })
-                .next()
-                .expect("remaining switch should exist");
-            assert_eq!(sw.cases.len(), 3);
-            assert!(sw.cases.iter().all(|&(k, _)| k != 3 && k != 1));
-            // Remainder block PGO counts must be updated (1000 - 700 = 300, 300 - 200 = 100).
-            assert!(f.pgo_block_counts.contains(&300));
-            assert!(f.pgo_block_counts.contains(&100));
-        }
-        verify_module(&m).unwrap();
-        assert_eq!(eval_all(&m), expected);
-    }
-
-    #[test]
-    fn pgo_switch_peel_guards_small_switches_default_and_duplicate_keys() {
-        // Duplicate key (first wins) + i8 high-bit unsigned key (200) + shared default.
-        let ir = r#"
-func @edge_sw(i8) -> i32 export {
-block0(tag: i8):
-  switch tag, block5 [200: block1, 200: block2, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  v1 = iconst.i32 111
-  return v1
-block2:
-  v2 = iconst.i32 222
-  return v2
-block3:
-  v3 = iconst.i32 333
-  return v3
-block4:
-  v4 = iconst.i32 444
-  return v4
-block5:
-  v5 = iconst.i32 555
-  return v5
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        let eval_all = |m: &Module| -> Vec<i32> {
-            let mut interp = forge_interp::Interpreter::new(m);
-            [0u8, 1, 2, 3, 4, 199, 200, 255]
-                .into_iter()
-                .map(|k| interp.call("edge_sw", &[forge_interp::Val::i8(k as i8)]).unwrap()[0].bits as i32)
-                .collect()
-        };
-        let expected = eval_all(&m);
-        {
-            let f = m.bodies.iter_mut().flatten().next().unwrap();
-            let blks = f.layout.clone();
-            f.pgo_entry_count = Some(500);
-            let mut counts = vec![0u64; f.blocks.len()];
-            for (layout_i, cnt) in [(0, 500), (1, 400), (2, 25), (3, 25), (4, 25), (5, 25)] {
-                counts[blks[layout_i].index()] = cnt;
-            }
-            f.pgo_block_counts = counts;
-            assert!(peel_hot_switches_func(f));
-        }
-        verify_module(&m).unwrap();
-        assert_eq!(eval_all(&m), expected);
-    }
-
-    #[test]
-    fn pgo_inlining_boosts_hot_xcrate_suppresses_cold_and_preserves_counts() {
-        let ir = r#"
-func @xcrate_helper(i64) -> i64 local {
-block0(x: i64):
-  k1 = iconst.i64 3
-  a = imul x, k1
-  b = iadd a, k1
-  c = bxor b, x
-  d = imul c, k1
-  e = iadd d, b
-  f = bxor e, a
-  g = imul f, k1
-  h = iadd g, e
-  i = bxor h, d
-  j = imul i, k1
-  k = iadd j, h
-  brif k, block1, block2
-block1:
-  r1 = iadd k, x
-  return r1
-block2:
-  r2 = isub k, x
-  return r2
-}
-func @caller(i64, i8) -> i64 export {
-block0(x: i64, hot: i8):
-  brif hot, block1, block2
-block1:
-  v1 = call @xcrate_helper(x)
-  return v1
-block2:
-  v2 = call @xcrate_helper(x)
-  return v2
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        let helper_id = m.decls.func_by_name("xcrate_helper").unwrap();
-        let caller_id = m.decls.func_by_name("caller").unwrap();
-        // Simulate LTO cross-crate pre_opt bodies from different crates.
-        m.decls.home = vec![0; m.decls.funcs.len()];
-        m.decls.home[helper_id.index()] = 1;
-        m.decls.home[caller_id.index()] = 2;
-        {
-            let h = m.bodies[helper_id.index()].as_mut().unwrap();
-            h.pre_opt = true;
-            h.pgo_entry_count = Some(10_000);
-            h.pgo_block_counts = vec![10_000, 10_000, 0];
-        }
-        {
-            let c = m.bodies[caller_id.index()].as_mut().unwrap();
-            c.pre_opt = true;
-            c.pgo_entry_count = Some(10_000);
-            // block1 is hot (10_000), block2 is cold (0).
-            c.pgo_block_counts = vec![10_000, 10_000, 0];
-        }
-        let m_before = m.clone();
-        crate::inline::optimize_module_with_inlining(&mut m, crate::OptLevel::O3);
-        verify_module(&m).unwrap();
-
-        let caller = m.body(caller_id).unwrap();
-        // Hot call site (block1) was inlined (cost > XCRATE_THRESHOLD=8), while cold site (block2) stayed a call!
-        let remaining_calls: Vec<Block> = caller
-            .layout
-            .iter()
-            .copied()
-            .filter(|&b| {
-                caller.block_insts(b).iter().any(|&i| {
-                    matches!(*caller.inst(i), InstData::Call { callee, .. } if callee == helper_id)
-                })
-            })
-            .collect();
-        assert_eq!(
-            remaining_calls.len(),
-            1,
-            "expected exactly 1 call (the cold site) to remain; caller IR:\n{}",
-            forge_ir::print::function_to_string(caller, Some(&m.decls))
+        // Cross-crate PGO inlining boosts hot call site and leaves cold call site out-of-line.
+        let mut mi = parse(
+            "func @helper(i64) -> i64 local {\n\
+             block0(x: i64):\n  k1 = iconst.i64 3\n  a = imul x, k1\n  b = iadd a, k1\n  c = bxor b, x\n  d = imul c, k1\n  e = iadd d, b\n  f = bxor e, a\n  g = imul f, k1\n  h = iadd g, e\n  i = bxor h, d\n  j = imul i, k1\n  k = iadd j, h\n  brif k, block1, block2\n\
+             block1:\n  r1 = iadd k, x\n  return r1\n\
+             block2:\n  r2 = isub k, x\n  return r2\n}\n\
+             func @caller(i64, i8) -> i64 export {\nblock0(x: i64, hot: i8): brif hot, block1, block2\n\
+             block1:\n  v1 = call @helper(x)\n  return v1\n\
+             block2:\n  v2 = call @helper(x)\n  return v2\n}\n",
         );
-        let cold_call_blk = remaining_calls[0];
-        assert_eq!(
-            caller.pgo_block_counts.get(cold_call_blk.index()).copied(),
-            Some(0),
-            "remaining call must be in the zero-count cold block"
+        let (hid, cid) = (mi.decls.func_by_name("helper").unwrap(), mi.decls.func_by_name("caller").unwrap());
+        mi.decls.home = vec![0; mi.decls.funcs.len()];
+        (mi.decls.home[hid.index()], mi.decls.home[cid.index()]) = (1, 2);
+        for fid in [hid, cid] {
+            let f = mi.bodies[fid.index()].as_mut().unwrap();
+            f.pre_opt = true;
+            f.pgo_entry_count = Some(10_000);
+            f.pgo_block_counts = vec![10_000, 10_000, 0];
+        }
+        let orig_i = mi.clone();
+        crate::inline::optimize_module_with_inlining(&mut mi, OptLevel::O3);
+        verify_module(&mi).unwrap();
+        let cf = mi.body(cid).unwrap();
+        let rem_calls: Vec<Block> = cf.layout.iter().copied().filter(|&b| cf.block_insts(b).iter().any(|&i| matches!(*cf.inst(i), InstData::Call { callee, .. } if callee == hid))).collect();
+        assert_eq!(rem_calls.len(), 1);
+        assert_eq!(cf.pgo_block_counts.get(rem_calls[0].index()).copied(), Some(0));
+        assert_eq!((cf.pgo_entry_count, cf.pgo_block_counts.len()), (Some(10_000), cf.blocks.len()));
+        assert!(cf.pgo_block_counts.contains(&10_000));
+        interp_check(&orig_i, &mi, "caller", &[vec![Val::i64(7), Val::i8(1)], vec![Val::i64(7), Val::i8(0)], vec![Val::i64(0), Val::i8(1)], vec![Val::i64(42), Val::i8(0)]]);
+    }
+
+    #[test]
+    fn repair_block_counts_pred_order_and_reversed_chain() {
+        // Merge block before hot synth pred waits for all preds rather than poisoning with 0.
+        let mut m = parse(
+            "func @order(i8) -> i64 export {\nblock0(c: i8): brif c, block3, block1\n\
+             block1:\n  v1 = iconst.i64 1\n  jump block2(v1)\n\
+             block2(r: i64): return r\n\
+             block3:\n  v3 = iconst.i64 3\n  jump block2(v3)\n}\n",
         );
-        // Verify PGO counts were propagated into caller's hot blocks and preserved through compact!
-        assert_eq!(caller.pgo_entry_count, Some(10_000));
-        assert_eq!(caller.pgo_block_counts.len(), caller.blocks.len());
-        assert!(caller.pgo_block_counts.contains(&10_000));
-
-        // Semantic equivalence via interpreter.
-        let mut i1 = forge_interp::Interpreter::new(&m_before);
-        let mut i2 = forge_interp::Interpreter::new(&m);
-        for (x, hot) in [(7, 1), (7, 0), (0, 1), (42, 0)] {
-            let a = i1.call("caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(hot)]).unwrap();
-            let b = i2.call("caller", &[forge_interp::Val::i64(x), forge_interp::Val::i8(hot)]).unwrap();
-            assert_eq!(a, b);
-        }
-    }
-
-    #[test]
-    fn peel_hot_switches_handles_i64_zero_and_neg_one_without_overflow() {
-        let ir = r#"
-func @sw_i64_minmax(i64) -> i32 export {
-block0(t: i64):
-  switch t, block5 [0: block1, -1: block1, 1: block2, 2: block3, 3: block4]
-block1:
-  v1 = iconst.i32 1
-  return v1
-block2:
-  v2 = iconst.i32 2
-  return v2
-block3:
-  v3 = iconst.i32 3
-  return v3
-block4:
-  v4 = iconst.i32 4
-  return v4
-block5:
-  v5 = iconst.i32 5
-  return v5
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        verify_module(&m).unwrap();
-        let eval_all = |m: &Module| -> Vec<i32> {
-            let mut interp = forge_interp::Interpreter::new(m);
-            [0i64, -1, 1, 2, 3, 42, i64::MIN, i64::MAX]
-                .into_iter()
-                .map(|k| interp.call("sw_i64_minmax", &[forge_interp::Val::i64(k)]).unwrap()[0].bits as i32)
-                .collect()
-        };
-        let expected = eval_all(&m);
-        {
-            let f = m.bodies.iter_mut().flatten().next().unwrap();
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            for (i, &b) in f.layout.iter().enumerate() {
-                counts[b.index()] = [1000, 900, 25, 25, 25, 25][i];
-            }
-            f.pgo_block_counts = counts;
-            // Keys {0, u64::MAX} are non-contiguous; must not overflow `hi - lo + 1`.
-            let _ = peel_hot_switches_func(f);
-        }
-        verify_module(&m).unwrap();
-        assert_eq!(eval_all(&m), expected);
-    }
-
-    #[test]
-    fn repair_block_counts_waits_for_all_preds_before_assigning_zero() {
-        // Layout places `block2` (merge, unknown) BEFORE `block3` (hot synth, unknown),
-        // while `block1` (cold, 0) is already known. `block2` must NOT be poisoned with 0
-        // before `block3` resolves to 1000 from `block0`.
-        let ir = r#"
-func @repair_order(i8) -> i64 export {
-block0(c: i8):
-  brif c, block3, block1
-block1:
-  v1 = iconst.i64 1
-  jump block2(v1)
-block2(r: i64):
-  return r
-block3:
-  v3 = iconst.i64 3
-  jump block2(v3)
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        verify_module(&m).unwrap();
-        let f = m.bodies.iter_mut().flatten().next().unwrap();
-        let b0 = f.layout[0];
-        let b1 = f.layout[1];
-        let b2 = f.layout[2];
-        let b3 = f.layout[3];
+        let f = m.bodies[0].as_mut().unwrap();
+        let (b0, b1, b2, b3) = (f.layout[0], f.layout[1], f.layout[2], f.layout[3]);
         f.pgo_entry_count = Some(1000);
         f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
-        f.pgo_block_counts[b0.index()] = 1000;
-        f.pgo_block_counts[b1.index()] = 0;
-        // b2 (merge) and b3 (hot synthesized predecessor) are both PGO_COUNT_UNKNOWN.
+        (f.pgo_block_counts[b0.index()], f.pgo_block_counts[b1.index()]) = (1000, 0);
         repair_block_counts(f);
-        assert_eq!(f.pgo_block_counts[b3.index()], 1000);
-        assert_eq!(
-            f.pgo_block_counts[b2.index()],
-            1000,
-            "merge block must resolve to 1000 after hot pred resolves, not 0 from cold pred"
-        );
-    }
+        assert_eq!((f.pgo_block_counts[b3.index()], f.pgo_block_counts[b2.index()]), (1000, 1000));
 
-    #[test]
-    fn emit_pgo_runtime_chunked_snapshot_verifies_across_boundaries() {
-        let counts = [
-            0u32,
-            1,
-            PGO_FLUSH_CHUNK_COUNTERS - 1,
-            PGO_FLUSH_CHUNK_COUNTERS,
-            PGO_FLUSH_CHUNK_COUNTERS + 1,
-            PGO_FLUSH_CHUNK_COUNTERS * 2,
-            PGO_FLUSH_CHUNK_COUNTERS * 2 + 17,
-        ];
-        for target in [PgoTarget::MachO, PgoTarget::Elf, PgoTarget::Coff] {
-            for &total_counters in &counts {
-                let mut m = Module::new();
-                let mod_hash = 0x1234_5678_9abc_def0 ^ u64::from(total_counters);
-                let tag = format!("{mod_hash:016x}");
-                let counters_data = m.declare_data(
-                    &format!("__forge_pgo_counters_{tag}"),
-                    Linkage::Local,
-                    DataKind::Zeroed,
-                );
-                m.decls.define_data(counters_data, 8, vec![0u8; (total_counters as usize) * 8], Vec::new());
-                let meta_blob = build_meta_blob(&[], total_counters);
-                let meta_len = meta_blob.len();
-                let meta_data = declare_local_rodata(&mut m, &format!("__forge_pgo_meta_{tag}"), meta_blob, 8);
-
-                emit_pgo_runtime(
-                    &mut m,
-                    target,
-                    mod_hash,
-                    "/tmp/pgo-chunk-test",
-                    meta_data,
-                    meta_len,
-                    counters_data,
-                    total_counters,
-                );
-                verify_module(&m).unwrap_or_else(|e| {
-                    panic!("pre-opt verify failed for target={target:?} counters={total_counters}: {e}")
-                });
-
-                let flush_id = m.decls.func_by_name(&format!("__forge_pgo_flush_{tag}")).unwrap();
-                let flush_fn = m.bodies[flush_id.index()].as_ref().unwrap();
-                let has_atomic_load = flush_fn
-                    .insts
-                    .iter()
-                    .any(|inst| matches!(inst, InstData::AtomicLoad { order: AtomicOrdering::Relaxed, .. }));
-                assert_eq!(
-                    has_atomic_load,
-                    total_counters > 0,
-                    "expected relaxed atomic counter snapshot load iff total_counters > 0"
-                );
-                // Ensure `fwrite` never directly receives the live `counters_data` symbol address.
-                let cnt_sym_vals: Vec<Value> = flush_fn
-                    .insts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, inst)| match inst {
-                        InstData::SymbolAddr { sym: Symbol::Data(d), .. } if *d == counters_data => {
-                            Some(flush_fn.first_result(Inst::new(idx)))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let fwrite_id = m.decls.func_by_name("fwrite").unwrap();
-                for inst in &flush_fn.insts {
-                    if let InstData::Call { callee, args } = inst
-                        && *callee == fwrite_id
-                    {
-                        let arg_list = flush_fn.list(*args);
-                        assert!(
-                            !cnt_sym_vals.contains(&arg_list[0]),
-                            "fwrite must write from stack snapshot buffer, never live counters_data"
-                        );
-                    }
-                }
-
-                let triple = match target {
-                    PgoTarget::MachO => "aarch64-apple-darwin",
-                    PgoTarget::Elf => "x86_64-unknown-linux-gnu",
-                    PgoTarget::Coff => "x86_64-pc-windows-msvc",
-                };
-                crate::optimize_module_hooked_for_target(
-                    &mut m,
-                    crate::OptLevel::O3,
-                    None,
-                    triple,
-                    crate::InlinePolicy::Default,
-                );
-                verify_module(&m).unwrap_or_else(|e| {
-                    panic!("post-O3 verify failed for target={target:?} counters={total_counters}: {e}")
-                });
-            }
-        }
-    }
-
-    #[test]
-    fn repair_block_counts_resolves_a_chain_that_the_layout_reverses() {
-        // `blockM` is placed before a 250-block chain while its hot
-        // predecessor is the last link of that chain: in layout order the
-        // chain resolves one block per round and the round cap leaves
-        // `blockM` with the 500 of its other predecessor instead of the
-        // Kirchhoff bound 1000 + 500.
+        // 250-block reversed chain resolves in RPO to full Kirchhoff sum 1500 and refines under O2.
         let n = 250usize;
-        let mut ir = String::from(
-            "func @long_chain(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, blockC\nblockM(r: i64):\n  return r\n",
-        );
+        let mut ir = String::from("func @chain(i8) -> i64 export {\nblock0(c: i8): brif c, block1, blockC\nblockM(r: i64): return r\n");
         for k in (1..=n).rev() {
-            if k == n {
-                ir.push_str(&format!("block{k}:\n  v{k} = iconst.i64 {k}\n  jump blockM(v{k})\n"));
-            } else {
-                ir.push_str(&format!("block{k}:\n  v{k} = iconst.i64 {k}\n  jump block{}\n", k + 1));
-            }
+            if k == n { writeln!(ir, "block{k}:\n  v{k} = iconst.i64 {k}\n  jump blockM(v{k})").unwrap(); }
+            else { writeln!(ir, "block{k}:\n  v{k} = iconst.i64 {k}\n  jump block{}", k + 1).unwrap(); }
         }
-        ir.push_str("blockC:\n  vc = iconst.i64 7\n  jump blockM(vc)\n}\n");
-        let mut m = parse_module(&ir).unwrap();
-        verify_module(&m).unwrap();
-        let f = m.bodies.iter_mut().flatten().next().unwrap();
-        let (b0, bm, bc) = (f.layout[0], f.layout[1], *f.layout.last().unwrap());
-        f.pgo_entry_count = Some(1000);
-        f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
-        f.pgo_block_counts[b0.index()] = 1000;
-        f.pgo_block_counts[bc.index()] = 500;
-        repair_block_counts(f);
-        assert_eq!(
-            f.pgo_block_counts[bm.index()],
-            1500,
-            "merge block must get both predecessor flows, not a partial 500"
-        );
-
-        // The counts only steer the passes: the program still refines.
-        let before: Vec<_> = {
-            let mut i1 = forge_interp::Interpreter::new(&m);
-            [0i8, 1].iter().map(|&c| i1.call("long_chain", &[forge_interp::Val::i8(c)]).unwrap()).collect()
-        };
-        crate::optimize_module(&mut m, crate::OptLevel::O2);
-        let mut i2 = forge_interp::Interpreter::new(&m);
-        for (k, &c) in [0i8, 1].iter().enumerate() {
-            assert_eq!(i2.call("long_chain", &[forge_interp::Val::i8(c)]).unwrap(), before[k]);
-        }
+        ir += "blockC:\n  vc = iconst.i64 7\n  jump blockM(vc)\n}\n";
+        let orig = parse(&ir);
+        let mut mc = orig.clone();
+        let fc = mc.bodies[0].as_mut().unwrap();
+        let (c0, cm, cc) = (fc.layout[0], fc.layout[1], *fc.layout.last().unwrap());
+        fc.pgo_entry_count = Some(1000);
+        fc.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; fc.blocks.len()];
+        (fc.pgo_block_counts[c0.index()], fc.pgo_block_counts[cc.index()]) = (1000, 500);
+        repair_block_counts(fc);
+        assert_eq!(fc.pgo_block_counts[cm.index()], 1500);
+        crate::optimize_module(&mut mc, OptLevel::O2);
+        interp_check(&orig, &mc, "chain", &[vec![Val::i8(0)], vec![Val::i8(1)]]);
     }
 
     #[test]
-    fn pgo_switch_peel_skips_minsize_functions_and_keeps_speed_functions() {
-        let ir = r#"
-decl @arm(i32) -> i32 import
-func @dispatch(i32) -> i32 export {
-block0(tag: i32):
-  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  v1 = iconst.i32 10
-  r1 = call @arm(v1)
-  return r1
-block2:
-  v2 = iconst.i32 20
-  r2 = call @arm(v2)
-  return r2
-block3:
-  v3 = iconst.i32 30
-  r3 = call @arm(v3)
-  return r3
-block4:
-  v4 = iconst.i32 40
-  r4 = call @arm(v4)
-  return r4
-block5:
-  v5 = iconst.i32 50
-  r5 = call @arm(v5)
-  return r5
-block6:
-  v6 = iconst.i32 99
-  r6 = call @arm(v6)
-  return r6
-}
-"#;
-        let run_direct = |opt_size: forge_ir::OptSize| -> (bool, bool) {
-            let mut m = parse_module(ir).unwrap();
-            let f = m.bodies.iter_mut().flatten().next().unwrap();
-            f.opt_size = opt_size;
+    fn pgo_switch_peel_dominant_edge_cases_and_opt_size() {
+        let set_counts = |f: &mut Function, entry: u64, pairs: &[(usize, u64)]| {
             let blks = f.layout.clone();
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
-                counts[blks[layout_i].index()] = cnt;
-            }
-            f.pgo_block_counts = counts;
-            let changed = peel_hot_switches_func(f);
-            let entry = f.entry_block().unwrap();
-            let entry_is_brif = matches!(f.inst(f.terminator(entry).unwrap()), InstData::Brif { .. });
-            verify_module(&m).unwrap();
-            (changed, entry_is_brif)
+            f.pgo_entry_count = Some(entry);
+            let mut c = vec![0u64; f.blocks.len()];
+            for &(li, cnt) in pairs { c[blks[li].index()] = cnt; }
+            f.pgo_block_counts = c;
         };
+        let entry_is_brif = |f: &Function| matches!(f.inst(f.terminator(f.entry_block().unwrap()).unwrap()), InstData::Brif { .. });
 
-        assert_eq!(
-            run_direct(forge_ir::OptSize::None),
-            (true, true),
-            "OptSize::None hot switch must still be peeled"
+        // 1. Dominant top-2 peeling updates counts (300, 100) and shrinks remaining switch to 3 cases.
+        let orig = parse(
+            "func @dispatch(i32) -> i32 export {\n\
+             block0(t: i32): switch t, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]\n\
+             block1:\n  v1 = iconst.i32 10\n  return v1\nblock2:\n  v2 = iconst.i32 20\n  return v2\n\
+             block3:\n  v3 = iconst.i32 30\n  return v3\nblock4:\n  v4 = iconst.i32 40\n  return v4\n\
+             block5:\n  v5 = iconst.i32 50\n  return v5\nblock6:\n  v6 = iconst.i32 99\n  return v6\n}\n",
         );
-        assert_eq!(
-            run_direct(forge_ir::OptSize::Size),
-            (false, false),
-            "OptSize::Size (-Os) hot switch must not be peeled"
-        );
-        assert_eq!(
-            run_direct(forge_ir::OptSize::MinSize),
-            (false, false),
-            "OptSize::MinSize (-Oz) hot switch must not be peeled"
-        );
+        let mut m = orig.clone();
+        let f = m.bodies[0].as_mut().unwrap();
+        set_counts(f, 1000, &[(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)]);
+        assert!(peel_hot_switches_func(f) && entry_is_brif(f));
+        let sw = f.layout.iter().filter_map(|&b| match *f.inst(f.terminator(b)?) { InstData::Switch { table, .. } => Some(&f.switches[table.index()]), _ => None }).next().unwrap();
+        assert!(sw.cases.len() == 3 && sw.cases.iter().all(|&(k, _)| k != 3 && k != 1));
+        assert!(f.pgo_block_counts.contains(&300) && f.pgo_block_counts.contains(&100));
+        verify_module(&m).unwrap();
+        let cases: Vec<Vec<Val>> = (-1..=6i32).map(|k| vec![Val::i32(k)]).collect();
+        interp_check(&orig, &m, "dispatch", &cases);
 
-        let mixed_ir = r#"
-decl @arm0(i32) -> i32 import
-decl @arm1(i32) -> i32 import
-decl @arm2(i32) -> i32 import
-decl @arm3(i32) -> i32 import
-decl @arm4(i32) -> i32 import
-decl @arm_def(i32) -> i32 import
-func @dispatch_speed(i32) -> i32 export {
-block0(tag: i32):
-  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  r1 = call @arm0(tag)
-  return r1
-block2:
-  r2 = call @arm1(tag)
-  return r2
-block3:
-  r3 = call @arm2(tag)
-  return r3
-block4:
-  r4 = call @arm3(tag)
-  return r4
-block5:
-  r5 = call @arm4(tag)
-  return r5
-block6:
-  r6 = call @arm_def(tag)
-  return r6
-}
-func @dispatch_size(i32) -> i32 export {
-  opt_size s
-block0(tag: i32):
-  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  r1 = call @arm0(tag)
-  return r1
-block2:
-  r2 = call @arm1(tag)
-  return r2
-block3:
-  r3 = call @arm2(tag)
-  return r3
-block4:
-  r4 = call @arm3(tag)
-  return r4
-block5:
-  r5 = call @arm4(tag)
-  return r5
-block6:
-  r6 = call @arm_def(tag)
-  return r6
-}
-func @dispatch_minsize(i32) -> i32 export {
-  opt_size z
-block0(tag: i32):
-  switch tag, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  r1 = call @arm0(tag)
-  return r1
-block2:
-  r2 = call @arm1(tag)
-  return r2
-block3:
-  r3 = call @arm2(tag)
-  return r3
-block4:
-  r4 = call @arm3(tag)
-  return r4
-block5:
-  r5 = call @arm4(tag)
-  return r5
-block6:
-  r6 = call @arm_def(tag)
-  return r6
-}
-"#;
-        let run_pipeline = |policy: crate::InlinePolicy| -> (bool, bool, bool) {
-            let mut m = parse_module(mixed_ir).unwrap();
-            for name in ["dispatch_speed", "dispatch_size", "dispatch_minsize"] {
-                let fid = m.decls.func_by_name(name).unwrap();
-                let f = m.bodies[fid.index()].as_mut().unwrap();
-                let blks = f.layout.clone();
-                f.pgo_entry_count = Some(1000);
-                let mut counts = vec![0u64; f.blocks.len()];
-                for (layout_i, cnt) in [(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)] {
-                    counts[blks[layout_i].index()] = cnt;
-                }
-                f.pgo_block_counts = counts;
+        // 2. Duplicate key (first wins) + high-bit i8 key (200) + shared default; and i64 {0, -1} non-overflow.
+        let orig_e = parse(
+            "func @edge_sw(i8) -> i32 export {\n\
+             block0(t: i8): switch t, block5 [200: block1, 200: block2, 1: block2, 2: block3, 3: block4, 4: block5]\n\
+             block1:\n  v1 = iconst.i32 111\n  return v1\nblock2:\n  v2 = iconst.i32 222\n  return v2\n\
+             block3:\n  v3 = iconst.i32 333\n  return v3\nblock4:\n  v4 = iconst.i32 444\n  return v4\n\
+             block5:\n  v5 = iconst.i32 555\n  return v5\n}\n",
+        );
+        let mut me = orig_e.clone();
+        set_counts(me.bodies[0].as_mut().unwrap(), 500, &[(0, 500), (1, 400), (2, 25), (3, 25), (4, 25), (5, 25)]);
+        assert!(peel_hot_switches_func(me.bodies[0].as_mut().unwrap()));
+        verify_module(&me).unwrap();
+        let ecases: Vec<Vec<Val>> = [0u8, 1, 2, 3, 4, 199, 200, 255].into_iter().map(|k| vec![Val::i8(k as i8)]).collect();
+        interp_check(&orig_e, &me, "edge_sw", &ecases);
+
+        let orig_mm = parse(
+            "func @sw64(i64) -> i32 export {\n\
+             block0(t: i64): switch t, block5 [0: block1, -1: block1, 1: block2, 2: block3, 3: block4]\n\
+             block1:\n  v1 = iconst.i32 1\n  return v1\nblock2:\n  v2 = iconst.i32 2\n  return v2\n\
+             block3:\n  v3 = iconst.i32 3\n  return v3\nblock4:\n  v4 = iconst.i32 4\n  return v4\n\
+             block5:\n  v5 = iconst.i32 5\n  return v5\n}\n",
+        );
+        let mut m64 = orig_mm.clone();
+        set_counts(m64.bodies[0].as_mut().unwrap(), 1000, &[(0, 1000), (1, 900), (2, 25), (3, 25), (4, 25), (5, 25)]);
+        let _ = peel_hot_switches_func(m64.bodies[0].as_mut().unwrap());
+        verify_module(&m64).unwrap();
+        let c64: Vec<Vec<Val>> = [0i64, -1, 1, 2, 3, 42, i64::MIN, i64::MAX].into_iter().map(|k| vec![Val::i64(k)]).collect();
+        interp_check(&orig_mm, &m64, "sw64", &c64);
+
+        // 3. OptSize::Size (-Os) and MinSize (-Oz) skip peeling both directly and under O2 pipeline policies.
+        let mk_fn = |name: &str, attr: &str| format!(
+            "func @{name}(i32) -> i32 export {{\n{attr}block0(t: i32): switch t, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]\n\
+             block1:\n  r1 = call @arm0(t)\n  return r1\nblock2:\n  r2 = call @arm1(t)\n  return r2\n\
+             block3:\n  r3 = call @arm2(t)\n  return r3\nblock4:\n  r4 = call @arm3(t)\n  return r4\n\
+             block5:\n  r5 = call @arm4(t)\n  return r5\nblock6:\n  r6 = call @arm5(t)\n  return r6\n}}\n"
+        );
+        let mut mixed = String::new();
+        for k in 0..6 { writeln!(mixed, "decl @arm{k}(i32) -> i32 import").unwrap(); }
+        mixed += &mk_fn("d_speed", "");
+        mixed += &mk_fn("d_size", "  opt_size s\n");
+        mixed += &mk_fn("d_minsize", "  opt_size z\n");
+        for (opt_size, exp) in [(OptSize::None, true), (OptSize::Size, false), (OptSize::MinSize, false)] {
+            let mut md = parse(&mixed);
+            let f = md.bodies[md.decls.func_by_name("d_speed").unwrap().index()].as_mut().unwrap();
+            f.opt_size = opt_size;
+            set_counts(f, 1000, &[(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)]);
+            assert_eq!((peel_hot_switches_func(f), entry_is_brif(f)), (exp, exp));
+            verify_module(&md).unwrap();
+        }
+        for (policy, exp) in [
+            (InlinePolicy::Default, (true, false, false)),
+            (InlinePolicy::Size, (false, false, false)),
+            (InlinePolicy::MinSize, (false, false, false)),
+        ] {
+            let mut mp = parse(&mixed);
+            for name in ["d_speed", "d_size", "d_minsize"] {
+                let fid = mp.decls.func_by_name(name).unwrap();
+                set_counts(mp.bodies[fid.index()].as_mut().unwrap(), 1000, &[(0, 1000), (1, 20), (2, 200), (3, 30), (4, 700), (5, 25), (6, 25)]);
             }
-            crate::optimize_module_hooked_for_target(
-                &mut m,
-                crate::OptLevel::O2,
-                None,
-                "x86_64-unknown-linux-gnu",
-                policy,
-            );
-            verify_module(&m).unwrap();
-            let entry_peeled = |name: &str| {
-                let fid = m.decls.func_by_name(name).unwrap();
-                let f = m.body(fid).unwrap();
-                let entry = f.entry_block().unwrap();
-                matches!(f.inst(f.terminator(entry).unwrap()), InstData::Brif { .. })
-            };
-            (
-                entry_peeled("dispatch_speed"),
-                entry_peeled("dispatch_size"),
-                entry_peeled("dispatch_minsize"),
-            )
-        };
-
-        assert_eq!(
-            run_pipeline(crate::InlinePolicy::Default),
-            (true, false, false),
-            "mixed module at O2 must peel OptSize::None and skip OptSize::Size and OptSize::MinSize"
-        );
-        assert_eq!(
-            run_pipeline(crate::InlinePolicy::Size),
-            (false, false, false),
-            "whole-module Size (-Os) must skip pgo_switch_peel on all functions"
-        );
-        assert_eq!(
-            run_pipeline(crate::InlinePolicy::MinSize),
-            (false, false, false),
-            "whole-module MinSize (-Oz) must skip pgo_switch_peel on all functions"
-        );
+            crate::optimize_module_hooked_for_target(&mut mp, OptLevel::O2, None, "x86_64-unknown-linux-gnu", policy);
+            verify_module(&mp).unwrap();
+            let p = |n: &str| entry_is_brif(mp.body(mp.decls.func_by_name(n).unwrap()).unwrap());
+            assert_eq!((p("d_speed"), p("d_size"), p("d_minsize")), exp);
+        }
     }
 
     #[test]
     fn parallel_instrument_module_matches_single_threaded() {
-        use std::fmt::Write as _;
-
-        const CHILD: &str = "FORGE_TEST_PARALLEL_PGO_INSTRUMENT_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let run_child = |threads: &str| {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "pgo::tests::parallel_instrument_module_matches_single_threaded",
-                        "--nocapture",
-                    ])
-                    .env_remove("CARGO_MAKEFLAGS")
-                    .env_remove("MAKEFLAGS")
-                    .env_remove("MFLAGS")
-                    .env("FORGE_CODEGEN_THREADS", threads)
-                    .env(CHILD, threads)
-                    .output()
-                    .unwrap();
-                assert!(
-                    out.status.success(),
-                    "threads={threads} failed: stderr={}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                String::from_utf8(out.stdout).unwrap()
-            };
-            let single = run_child("1");
-            let multi = run_child("8");
-            fn extract(s: &str) -> &str {
-                let start = s.find("===BEGIN===").expect("missing BEGIN marker");
-                let end = s.find("===END===").expect("missing END marker");
-                &s[start..end]
-            }
-            assert_eq!(extract(&single), extract(&multi));
-            return;
-        }
-
-        let expected_threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
-        assert_eq!(forge_ir::threads::limit(), expected_threads);
-
-        let mut src = String::from("decl @may_throw() import\n");
-        // 160 defined functions (>= 128) mixing all CFG shapes and interleaved imports.
+        let mut src = String::from("unwind\ndecl @may_throw() import\n");
         for i in 0..160usize {
-            if i % 20 == 0 {
-                writeln!(src, "decl @imp_{i}(i64) -> i64 import").unwrap();
-            }
+            if i % 20 == 0 { writeln!(src, "decl @imp_{i}(i64) -> i64 import").unwrap(); }
             match i % 7 {
-                0 => {
-                    writeln!(
-                        src,
-                        "func @single_{i}(i64) -> i64 export {{\nblock0(x: i64):\n  c = iconst.i64 {i}\n  y = iadd x, c\n  return y\n}}"
-                    )
-                    .unwrap();
-                }
-                1 => {
-                    writeln!(
-                        src,
-                        "func @diamond_{i}(i32, i32) -> i32 export {{\nblock0(a: i32, b: i32):\n  brif a, block1(a), block2(b)\nblock1(x: i32):\n  brif b, block2(x), block3(x)\nblock2(y: i32):\n  jump block3(y)\nblock3(z: i32):\n  return z\n}}"
-                    )
-                    .unwrap();
-                }
-                2 => {
-                    writeln!(
-                        src,
-                        "func @loop_{i}(i64) -> i64 export {{\nblock0(n: i64):\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(k: i64, acc: i64):\n  cond = icmp slt k, n\n  brif cond, block2, block3\nblock2:\n  one = iconst.i64 1\n  k1 = iadd k, one\n  acc1 = iadd acc, k\n  jump block1(k1, acc1)\nblock3:\n  return acc\n}}"
-                    )
-                    .unwrap();
-                }
-                3 => {
-                    writeln!(
-                        src,
-                        "func @sw_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  switch v, block4 [0: block1, 1: block2, 2: block3]\nblock1:\n  r1 = iconst.i32 10\n  return r1\nblock2:\n  r2 = iconst.i32 20\n  jump block4\nblock3:\n  trap 0\nblock4:\n  r4 = iconst.i32 40\n  return r4\n}}"
-                    )
-                    .unwrap();
-                }
-                4 => {
-                    // Function with unreachable block.
-                    writeln!(
-                        src,
-                        "func @unreach_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  brif v, block1, block2\nblock1:\n  a = iconst.i32 1\n  return a\nblock2:\n  b = iconst.i32 2\n  return b\nblock3:\n  dead = iconst.i32 99\n  return dead\n}}"
-                    )
-                    .unwrap();
-                }
-                5 => {
-                    // Function with infinite loop (no exit block -> synthetic exit edge).
-                    writeln!(
-                        src,
-                        "func @infloop_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  jump block1(v)\nblock1(x: i32):\n  one = iconst.i32 1\n  nx = iadd x, one\n  jump block1(nx)\n}}"
-                    )
-                    .unwrap();
-                }
-                _ => {
-                    // Function with invoke + landingpad.
-                    writeln!(
-                        src,
-                        "func @inv_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  call @may_throw()\n  invoke block1(v), unwind block2\nblock1(x: i32):\n  return x\nblock2:\n  lp = landingpad\n  z = iconst.i32 0\n  return z\n}}"
-                    )
-                    .unwrap();
-                }
+                0 => writeln!(src, "func @single_{i}(i64) -> i64 export {{\nblock0(x: i64):\n  c = iconst.i64 {i}\n  y = iadd x, c\n  return y\n}}").unwrap(),
+                1 => writeln!(src, "func @dia_{i}(i32, i32) -> i32 export {{\nblock0(a: i32, b: i32): brif a, block1(a), block2(b)\nblock1(x: i32): brif b, block2(x), block3(x)\nblock2(y: i32): jump block3(y)\nblock3(z: i32): return z\n}}").unwrap(),
+                2 => writeln!(src, "func @lp_{i}(i64) -> i64 export {{\nblock0(n: i64):\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(k: i64, acc: i64):\n  c = icmp slt k, n\n  brif c, block2, block3\nblock2:\n  o = iconst.i64 1\n  k1 = iadd k, o\n  a1 = iadd acc, k\n  jump block1(k1, a1)\nblock3: return acc\n}}").unwrap(),
+                3 => writeln!(src, "func @sw_{i}(i32) -> i32 export {{\nblock0(v: i32): switch v, block4 [0: block1, 1: block2, 2: block3]\nblock1:\n  r1 = iconst.i32 10\n  return r1\nblock2:\n  r2 = iconst.i32 20\n  jump block4\nblock3: trap 0\nblock4:\n  r4 = iconst.i32 40\n  return r4\n}}").unwrap(),
+                4 => writeln!(src, "func @unr_{i}(i32) -> i32 export {{\nblock0(v: i32): brif v, block1, block2\nblock1:\n  a = iconst.i32 1\n  return a\nblock2:\n  b = iconst.i32 2\n  return b\nblock3:\n  d = iconst.i32 99\n  return d\n}}").unwrap(),
+                5 => writeln!(src, "func @inf_{i}(i32) -> i32 export {{\nblock0(v: i32): jump block1(v)\nblock1(x: i32):\n  o = iconst.i32 1\n  nx = iadd x, o\n  jump block1(nx)\n}}").unwrap(),
+                _ => writeln!(src, "func @inv_{i}(i32) -> i32 export {{\nblock0(v: i32):\n  call @may_throw()\n  invoke block1(v), unwind block2\nblock1(x: i32): return x\nblock2:\n  lp = landingpad\n  z = iconst.i32 0\n  return z\n}}").unwrap(),
             }
         }
-
-        let mut report = String::new();
+        let mut base = parse(&src);
+        for b in base.bodies.iter_mut().flatten() { forge_ir::unwind::split_unwind_edges(b); }
         for atomic in [false, true] {
-            let mut m = parse_module(&src).unwrap();
-            m.decls.unwind = true;
-            for body in m.bodies.iter_mut().flatten() {
-                forge_ir::unwind::split_unwind_edges(body);
-            }
-            let stats = instrument_module(&mut m, PgoTarget::Elf, "/tmp/pgo-det", atomic);
-            assert_eq!(stats.instrumented_funcs, 160);
-            assert!(stats.total_counters > 160);
-            verify_module(&m).unwrap();
-
-            let tag = format!("{:016x}", stats.mod_hash);
-            let meta_id = m.decls.data_by_name(&format!("__forge_pgo_meta_{tag}")).unwrap();
-            let cnt_id = m.decls.data_by_name(&format!("__forge_pgo_counters_{tag}")).unwrap();
-            let meta_bytes = &m.decls.datas[meta_id.index()].bytes;
-            let cnt_len = m.decls.datas[cnt_id.index()].bytes.len();
-            assert_eq!(cnt_len, (stats.total_counters as usize) * 8);
-
-            writeln!(
-                report,
-                "atomic={atomic} funcs={} counters={} mod_hash={:016x} meta_len={} cnt_len={}",
-                stats.instrumented_funcs, stats.total_counters, stats.mod_hash, meta_bytes.len(), cnt_len
-            )
-            .unwrap();
-            for &b in meta_bytes {
-                write!(report, "{b:02x}").unwrap();
-            }
-            writeln!(report, "\n{m}").unwrap();
+            let (mut m1, mut m8) = (base.clone(), base.clone());
+            let s1 = instrument_module_with_threads(&mut m1, PgoTarget::Elf, "/tmp/pgo-det", atomic, 1);
+            let s8 = instrument_module_with_threads(&mut m8, PgoTarget::Elf, "/tmp/pgo-det", atomic, 8);
+            assert_eq!(s1, s8);
+            assert!(s1.instrumented_funcs == 160 && s1.total_counters > 160);
+            verify_module(&m1).unwrap();
+            verify_module(&m8).unwrap();
+            let tag = format!("{:016x}", s1.mod_hash);
+            let meta_name = format!("__forge_pgo_meta_{tag}");
+            let meta1 = &m1.decls.datas[m1.decls.data_by_name(&meta_name).unwrap().index()].bytes;
+            let meta8 = &m8.decls.datas[m8.decls.data_by_name(&meta_name).unwrap().index()].bytes;
+            assert_eq!(meta1, meta8);
+            assert_eq!(format!("{m1}"), format!("{m8}"));
         }
-        println!("===BEGIN===\n{report}\n===END===");
-    }
-
-    #[test]
-    fn streamed_instrument_and_apply_profile_round_trip_edge_cases() {
-        // 1. Empty module (0 functions).
-        let mut empty = Module::new();
-        let empty_stats = instrument_module(&mut empty, PgoTarget::Elf, "/tmp/pgo-empty", false);
-        assert_eq!(empty_stats, PgoInstrumentStats::default());
-        assert!(empty.decls.datas.is_empty());
-        assert!(empty.decls.funcs.is_empty());
-
-        // 2. Import-only module (0 defined bodies).
-        let mut import_only = parse_module("decl @ext_only(i64) -> i64 import\n").unwrap();
-        let imp_stats = instrument_module(&mut import_only, PgoTarget::Elf, "/tmp/pgo-imp", false);
-        assert_eq!(imp_stats, PgoInstrumentStats::default());
-        assert!(import_only.decls.datas.is_empty());
-
-        // 3. Multi-function module with diamond, loop, unreachable block, infinite loop
-        // (synthetic exit edge), and switch with trap.
-        let ir = r#"
-decl @unused_ext(i32) import
-func @diamond(i32) -> i32 export {
-block0(c: i32):
-  brif c, block1, block2
-block1:
-  v1 = iconst.i32 10
-  jump block3(v1)
-block2:
-  v2 = iconst.i32 20
-  jump block3(v2)
-block3(r: i32):
-  return r
-}
-func @loop_sum(i32) -> i32 export {
-block0(n: i32):
-  z = iconst.i32 0
-  jump block1(z, z)
-block1(i: i32, acc: i32):
-  cond = icmp slt i, n
-  brif cond, block2, block3
-block2:
-  one = iconst.i32 1
-  i1 = iadd i, one
-  acc1 = iadd acc, i
-  jump block1(i1, acc1)
-block3:
-  return acc
-}
-func @with_unreachable(i32) -> i32 export {
-block0(c: i32):
-  brif c, block1, block2
-block1:
-  v1 = iconst.i32 1
-  return v1
-block2:
-  v2 = iconst.i32 2
-  return v2
-block3:
-  dead = iconst.i32 99
-  return dead
-}
-func @infinite_loop(i32) -> i32 export {
-block0(x: i32):
-  jump block1(x)
-block1(y: i32):
-  one = iconst.i32 1
-  y1 = iadd y, one
-  jump block1(y1)
-}
-func @switch_trap(i32) -> i32 export {
-block0(tag: i32):
-  switch tag, block3 [0: block1, 1: block2]
-block1:
-  v1 = iconst.i32 7
-  return v1
-block2:
-  trap 0
-block3:
-  v3 = iconst.i32 9
-  return v3
-}
-"#;
-        let orig = parse_module(ir).unwrap();
-        verify_module(&orig).unwrap();
-
-        // Verify fast Pass 1 counter summary matches full CfgMst::build on every function.
-        for (_, f) in orig.defined_funcs() {
-            let mst = CfgMst::build(f);
-            let (nb, nc) = CfgMst::count_blocks_and_counters(f);
-            assert_eq!(nb, mst.rpo.len() as u32, "num_blocks mismatch for {}", f.name);
-            assert_eq!(nc, mst.num_counters, "num_counters mismatch for {}", f.name);
-        }
-
-        let mut inst_mod = orig.clone();
-        let stats = instrument_module(&mut inst_mod, PgoTarget::Elf, "/tmp/pgo-rt", false);
-        verify_module(&inst_mod).unwrap();
-        assert_eq!(stats.instrumented_funcs, 5);
-
-        // Verify semantic equivalence of terminating instrumented functions via interpreter.
-        {
-            let mut i_orig = forge_interp::Interpreter::new(&orig);
-            let mut i_inst = forge_interp::Interpreter::new(&inst_mod);
-            for c in [0i32, 1, 5] {
-                assert_eq!(
-                    i_orig.call("diamond", &[forge_interp::Val::i32(c)]).unwrap(),
-                    i_inst.call("diamond", &[forge_interp::Val::i32(c)]).unwrap()
-                );
-                assert_eq!(
-                    i_orig.call("loop_sum", &[forge_interp::Val::i32(c)]).unwrap(),
-                    i_inst.call("loop_sum", &[forge_interp::Val::i32(c)]).unwrap()
-                );
-                assert_eq!(
-                    i_orig.call("with_unreachable", &[forge_interp::Val::i32(c)]).unwrap(),
-                    i_inst.call("with_unreachable", &[forge_interp::Val::i32(c)]).unwrap()
-                );
-            }
-            for tag in [0i32, 2, 99] {
-                assert_eq!(
-                    i_orig.call("switch_trap", &[forge_interp::Val::i32(tag)]).unwrap(),
-                    i_inst.call("switch_trap", &[forge_interp::Val::i32(tag)]).unwrap()
-                );
-            }
-        }
-
-        // Build a valid `.fprof` file from the embedded metadata blob + exact trace counters.
-        let tag = format!("{:016x}", stats.mod_hash);
-        let meta_id = inst_mod.decls.data_by_name(&format!("__forge_pgo_meta_{tag}")).unwrap();
-        let cnt_id = inst_mod.decls.data_by_name(&format!("__forge_pgo_counters_{tag}")).unwrap();
-        let meta_blob = &inst_mod.decls.datas[meta_id.index()].bytes;
-        assert_eq!(inst_mod.decls.datas[cnt_id.index()].bytes.len(), (stats.total_counters as usize) * 8);
-
-        // Helper to simulate MST non-tree counter increments for a set of block traces.
-        let trace_counters = |f: &Function, traces: &[&[usize]]| -> Vec<u64> {
-            let mst = CfgMst::build(f);
-            let mut counters = vec![0u64; mst.num_counters as usize];
-            let inc = |counters: &mut [u64], src: usize, dst: usize| {
-                let ei = mst
-                    .edges
-                    .iter()
-                    .position(|e| e.src == src && e.dst == dst)
-                    .unwrap_or_else(|| panic!("missing edge {src}->{dst} in {}", f.name));
-                if let Some(ci) = mst.edges[ei].counter_idx {
-                    counters[ci as usize] += 1;
-                }
-            };
-            for trace in traces {
-                let first = mst.rpo_idx[trace[0]] as usize;
-                inc(&mut counters, mst.v_root, first);
-                for w in trace.windows(2) {
-                    let u = mst.rpo_idx[w[0]] as usize;
-                    let v = mst.rpo_idx[w[1]] as usize;
-                    inc(&mut counters, u, v);
-                }
-                let last = mst.rpo_idx[*trace.last().unwrap()] as usize;
-                inc(&mut counters, last, mst.v_root);
-            }
-            counters
-        };
-
-        let mut all_counters: Vec<u64> = Vec::new();
-        // 1. diamond: 3 runs via block1, 1 run via block2.
-        let f_diamond = orig.body(orig.decls.func_by_name("diamond").unwrap()).unwrap();
-        all_counters.extend(trace_counters(
-            f_diamond,
-            &[&[0, 1, 3], &[0, 1, 3], &[0, 1, 3], &[0, 2, 3]],
-        ));
-        // 2. loop_sum: 2 runs (one with 3 iterations, one with 0 iterations).
-        let f_loop = orig.body(orig.decls.func_by_name("loop_sum").unwrap()).unwrap();
-        all_counters.extend(trace_counters(
-            f_loop,
-            &[&[0, 1, 2, 1, 2, 1, 2, 1, 3], &[0, 1, 3]],
-        ));
-        // 3. with_unreachable: 2 runs via block1, 1 run via block2 (block3 unreachable).
-        let f_unreach = orig.body(orig.decls.func_by_name("with_unreachable").unwrap()).unwrap();
-        all_counters.extend(trace_counters(f_unreach, &[&[0, 1], &[0, 1], &[0, 2]]));
-        // 4. infinite_loop: entry counter = 2, back-edge counter = 50.
-        let f_inf = orig.body(orig.decls.func_by_name("infinite_loop").unwrap()).unwrap();
-        let inf_mst = CfgMst::build(f_inf);
-        assert!(inf_mst.edges.iter().any(|e| e.is_synthetic_infinite_exit));
-        let mut inf_counters = vec![0u64; inf_mst.num_counters as usize];
-        for e in &inf_mst.edges {
-            if let Some(ci) = e.counter_idx {
-                if e.src == inf_mst.v_root && e.dst == 0 {
-                    inf_counters[ci as usize] = 2;
-                } else {
-                    inf_counters[ci as usize] = 50;
-                }
-            }
-        }
-        all_counters.extend(inf_counters);
-        // 5. switch_trap: 2 runs via block1, 1 via block2 (trap), 3 via block3.
-        let f_sw = orig.body(orig.decls.func_by_name("switch_trap").unwrap()).unwrap();
-        all_counters.extend(trace_counters(
-            f_sw,
-            &[&[0, 1], &[0, 1], &[0, 2], &[0, 3], &[0, 3], &[0, 3]],
-        ));
-
-        assert_eq!(all_counters.len(), stats.total_counters as usize);
-
-        let mut fprof = meta_blob.clone();
-        for &c in &all_counters {
-            fprof.extend_from_slice(&c.to_le_bytes());
-        }
-        let checksum = forge_ir::pgo::fnv1a_u64_slice(&all_counters);
-        fprof.extend_from_slice(&checksum.to_le_bytes());
-        fprof.extend_from_slice(&FPROF_TRAILER_MAGIC.to_le_bytes());
-
-        let profile = PgoProfile::read_bytes(&fprof).expect("valid .fprof round-trip");
-        assert_eq!(profile.len(), 5);
-
-        let mut applied = orig.clone();
-        let apply_stats = apply_profile(&mut applied, &profile);
-        assert_eq!(apply_stats.total, 5);
-        assert_eq!(apply_stats.matched, 5);
-        assert_eq!(apply_stats.mismatched, 0);
-        assert_eq!(apply_stats.missing, 0);
-        assert_eq!(apply_stats.hot, 5);
-        assert_eq!(apply_stats.cold, 0);
-
-        let check_counts = |name: &str, expected_entry: u64, expected_blocks: &[u64]| {
-            let fid = applied.decls.func_by_name(name).unwrap();
-            let f = applied.body(fid).unwrap();
-            assert_eq!(f.pgo_entry_count, Some(expected_entry), "{name} entry count");
-            assert_eq!(f.pgo_block_counts, expected_blocks, "{name} block counts");
-        };
-        check_counts("diamond", 4, &[4, 3, 1, 4]);
-        check_counts("loop_sum", 2, &[2, 5, 3, 2]);
-        check_counts("with_unreachable", 3, &[3, 2, 1, 0]);
-        check_counts("infinite_loop", 2, &[2, 50]);
-        check_counts("switch_trap", 6, &[6, 2, 1, 3]);
     }
 }

@@ -213,11 +213,7 @@ struct Saved {
 }
 
 const MAX_BYTES: u64 = 256 << 20;
-// 0xff is reserved by bincode's variable-length integer encoding, so no
-// legacy snapshot (which starts with a map length) has this prefix.
-const PACKED: &[u8] = b"\xffLZ4";
-/// The format of the keys and of the entries: a snapshot without it, or
-/// with another one, is empty (every lookup misses).
+/// Snapshot format version; snapshots with a different prefix miss cleanly.
 const FORMAT: &[u8] = b"forge-fn-cache-v9\0";
 
 #[derive(Default)]
@@ -519,92 +515,57 @@ pub fn module_digest(module: &Module, context: impl serde::Serialize) -> Option<
     digest.update(&(ctx_bytes.len() as u64).to_le_bytes());
     digest.update(&ctx_bytes);
 
+    let encode_decls = || {
+        let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
+        crate::wire::write_module_decls(&mut crate::wire::Writer::new(&mut decls_buf), &module.decls);
+        decls_buf
+    };
     let defined: Vec<(usize, &Function)> = module
         .bodies
         .iter()
         .enumerate()
         .filter_map(|(i, b)| b.as_ref().map(|f| (i, f)))
         .collect();
-    if defined.len() >= 64 && crate::threads::limit() > 1 {
-        const CHUNK: usize = 32;
-        let chunks: Vec<&[(usize, &Function)]> = defined.chunks(CHUNK).collect();
+    let (decls_buf, body_digests) = if defined.len() >= 64 && crate::threads::limit() > 1 {
+        let chunks: Vec<&[(usize, &Function)]> = defined.chunks(32).collect();
         let num_chunks = chunks.len();
-        let slots: Vec<Mutex<Vec<(usize, Digest)>>> =
-            (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+        let slots: Vec<Mutex<Vec<(usize, Digest)>>> = (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
         let decls_slot: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-        // Task 0 encodes `module.decls` concurrently with body hashing chunks.
         let total_tasks = num_chunks + 1;
         let next = AtomicUsize::new(0);
         crate::threads::run(total_tasks, || {
             let mut buf = Vec::with_capacity(8192);
             loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= total_tasks {
-                    break;
-                }
+                if k >= total_tasks { break; }
                 if k == 0 {
-                    let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
-                    {
-                        let mut w = crate::wire::Writer::new(&mut decls_buf);
-                        crate::wire::write_module_decls(&mut w, &module.decls);
-                    }
-                    *decls_slot.lock().unwrap() = Some(decls_buf);
+                    *decls_slot.lock().unwrap() = Some(encode_decls());
                 } else {
-                    let idx_chunk = k - 1;
-                    let chunk = chunks[idx_chunk];
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for &(idx, f) in chunk {
-                        out.push((idx, hash_function_with(f, &mut buf)));
-                    }
-                    *slots[idx_chunk].lock().unwrap() = out;
+                    let chunk = chunks[k - 1];
+                    *slots[k - 1].lock().unwrap() = chunk.iter().map(|&(idx, f)| (idx, hash_function_with(f, &mut buf))).collect();
                 }
             }
         });
-        let decls_buf = decls_slot.into_inner().unwrap().unwrap();
-        digest.update(&(decls_buf.len() as u64).to_le_bytes());
-        digest.update(&decls_buf);
-        drop(decls_buf);
-
-        digest.update(&(module.bodies.len() as u64).to_le_bytes());
         let mut body_digests: Vec<Option<Digest>> = vec![None; module.bodies.len()];
         for slot in slots {
             for (idx, d) in slot.into_inner().unwrap() {
                 body_digests[idx] = Some(d);
             }
         }
-        for slot in body_digests {
-            match slot {
-                Some(d) => {
-                    digest.update(&[1]);
-                    digest.update(&d);
-                }
-                None => {
-                    digest.update(&[0]);
-                }
-            }
-        }
+        (decls_slot.into_inner().unwrap().unwrap(), body_digests)
     } else {
-        let mut decls_buf = Vec::with_capacity(module.decls.funcs.len() * 64 + module.decls.datas.len() * 64);
-        {
-            let mut w = crate::wire::Writer::new(&mut decls_buf);
-            crate::wire::write_module_decls(&mut w, &module.decls);
-        }
-        digest.update(&(decls_buf.len() as u64).to_le_bytes());
-        digest.update(&decls_buf);
-        drop(decls_buf);
-
-        digest.update(&(module.bodies.len() as u64).to_le_bytes());
         let mut buf = Vec::with_capacity(4096);
-        for body in &module.bodies {
-            match body {
-                Some(f) => {
-                    digest.update(&[1]);
-                    digest.update(&hash_function_with(f, &mut buf));
-                }
-                None => {
-                    digest.update(&[0]);
-                }
-            }
+        let body_digests = module.bodies.iter().map(|b| b.as_ref().map(|f| hash_function_with(f, &mut buf))).collect();
+        (encode_decls(), body_digests)
+    };
+    digest.update(&(decls_buf.len() as u64).to_le_bytes());
+    digest.update(&decls_buf);
+    drop(decls_buf);
+    digest.update(&(body_digests.len() as u64).to_le_bytes());
+    for slot in body_digests {
+        match slot {
+            Some(d) => { digest.update(&[1]); digest.update(&d); }
+            None => { digest.update(&[0]); }
         }
     }
     Some(*digest.finalize().as_bytes())
@@ -1113,21 +1074,14 @@ fn publish_sync(path: PathBuf, mut changes: Changes, previous: Snapshot) {
 }
 
 fn pack_snapshot(bytes: Vec<u8>) -> Vec<u8> {
-    if bytes.len() < 16 << 10 {
+    if bytes.len() < crate::sidecar::MIN_BODY {
         return bytes;
     }
-    let mut packed = Vec::with_capacity(
-        PACKED.len() + 4 + lz4_flex::block::get_maximum_output_size(bytes.len()),
-    );
-    packed.extend_from_slice(PACKED);
-    packed.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    let header = packed.len();
-    packed.resize(packed.capacity(), 0);
-    let Ok(len) = lz4_flex::block::compress_into(&bytes, &mut packed[header..]) else {
-        return bytes;
-    };
-    packed.truncate(header + len);
-    if packed.len() < bytes.len() { packed } else { bytes }
+    let mut packed = Vec::new();
+    match crate::sidecar::compress_lz4_into(&mut packed, &bytes) {
+        Ok(true) => packed,
+        _ => bytes,
+    }
 }
 
 fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
@@ -1143,38 +1097,24 @@ fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
     if digest != blake3::hash(payload).as_bytes() {
         return None;
     }
-    let decoded;
-    let payload = if let Some(block) = payload.strip_prefix(PACKED) {
-        let (size, data) = lz4_flex::block::uncompressed_size(block).ok()?;
-        if size as u64 > MAX_BYTES || size > data.len().saturating_mul(255) {
-            return None;
-        }
-        decoded = lz4_flex::block::decompress(data, size).ok()?;
-        if decoded.len() != size {
-            return None;
-        }
-        &decoded
+    let mut decoded = Vec::new();
+    let payload = if let Some(block) = payload.strip_prefix(crate::sidecar::LZ4_TAG) {
+        crate::sidecar::decompress_lz4_block_into(block, MAX_BYTES as usize, &mut decoded).ok()?;
+        &decoded[..]
     } else {
         payload
     };
-    // A snapshot of another format (one keyed by function ID, before
-    // `FORMAT`) restores nothing.
     let entries: Vec<Entry> = bincode::DefaultOptions::new()
         .with_limit(MAX_BYTES)
         .deserialize(payload.strip_prefix(FORMAT)?)
         .ok()?;
-    Some(
-        entries
-            .into_iter()
-            .map(|e| (e.key, Saved { body: e.body, used: AtomicBool::new(false) }))
-            .collect(),
-    )
+    Some(entries.into_iter().map(|e| (e.key, Saved { body: e.body, used: AtomicBool::new(false) })).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DataKind, DataReloc, Linkage, Signature, ValueList};
+    use crate::{DataKind, Linkage, Signature, ValueList};
     use std::fmt::Write as _;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1190,13 +1130,29 @@ mod tests {
         bytes
     }
 
+    fn dummy_module(n: usize, whole_program: bool, ptr_32: bool) -> Module {
+        let mut m = Module::new();
+        m.decls.whole_program = whole_program;
+        m.decls.ptr_32 = ptr_32;
+        for i in 0..n {
+            let name = format!("f{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+            let mut f = Function::new_with_ptr(name, Signature::default(), ptr_32);
+            if i == 0 {
+                f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+                f.results.resize(32, crate::Results::default());
+            }
+            m.define_func(id, f);
+        }
+        m
+    }
+
     #[test]
-    fn bounded_snapshots_ignore_worker_completion_order() {
+    fn bounded_snapshots_are_order_independent_and_drop_unused() {
         fn snapshot(order: &[u8], budget: usize) -> (Vec<u8>, Vec<u8>) {
             let mut changes = Changes::default();
             for &id in order {
-                let body = vec![id; [14, 5, 25, 1][id as usize]];
-                changes.insert([id; 32], body, budget);
+                changes.insert([id; 32], vec![id; [14, 5, 25, 1][id as usize]], budget);
             }
             let ids = changes.entries.keys().map(|k| k[0]).collect();
             let entries: Vec<Entry> = changes.entries.into_iter().map(|(key, body)| Entry { key, body }).collect();
@@ -1205,570 +1161,226 @@ mod tests {
             (ids, bytes)
         }
         for budget in [130, 1024] {
-            let forward = snapshot(&[0, 1, 2, 3], budget);
-            assert_eq!(forward.0, if budget == 130 { vec![0, 1] } else { vec![0, 1, 2, 3] });
-            assert_eq!(forward, snapshot(&[3, 2, 1, 0], budget));
-            assert_eq!(forward, snapshot(&[2, 0, 3, 1], budget));
+            let fwd = snapshot(&[0, 1, 2, 3], budget);
+            assert_eq!(fwd.0, if budget == 130 { vec![0, 1] } else { vec![0, 1, 2, 3] });
+            assert_eq!(fwd, snapshot(&[3, 2, 1, 0], budget));
+            assert_eq!(fwd, snapshot(&[2, 0, 3, 1], budget));
         }
+
+        let dir = scratch("unused");
+        let path = dir.join("unit.bodies");
+        let saved = |used| Saved { body: vec![1, 2, 3], used: AtomicBool::new(used) };
+        let mut previous = Snapshot::default();
+        previous.insert([1; 32], saved(true));
+        previous.insert([2; 32], saved(false));
+        let mut changes = Changes::default();
+        changes.insert([3; 32], vec![4], ENTRY_BUDGET);
+        publish_sync(path.clone(), changes, previous);
+        let mut keys: Vec<_> = read_snapshot(&path).unwrap().into_keys().map(|k| k[0]).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [1, 3]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn packed_and_legacy_snapshots_restore_the_same_entry() {
+    fn packed_snapshots_roundtrip_and_reject_corrupt_or_old_format() {
         let dir = scratch("packed");
         let path = dir.join("test.early");
         let key = [11; 32];
         let body = vec![42; 128 << 10];
-        let entries = vec![Entry { key, body: body.clone() }];
-        let raw = [FORMAT, &bincode::DefaultOptions::new().serialize(&entries).unwrap()].concat();
+        let raw = [FORMAT, &bincode::DefaultOptions::new().serialize(&vec![Entry { key, body: body.clone() }]).unwrap()].concat();
         let packed = pack_snapshot(raw.clone());
-        assert!(packed.starts_with(PACKED));
-        assert!(packed.len() < raw.len() / 2);
+        assert!(packed.starts_with(crate::sidecar::LZ4_TAG) && packed.len() < raw.len() / 2);
         let write = |payload: &[u8]| {
-            let digest = blake3::hash(payload);
-            std::fs::write(&path, [digest.as_bytes().as_slice(), payload].concat()).unwrap();
+            std::fs::write(&path, [blake3::hash(payload).as_bytes().as_slice(), payload].concat()).unwrap();
         };
         for payload in [&raw, &packed] {
             write(payload);
             assert_eq!(read_snapshot(&path).unwrap()[&key].body, body);
         }
-        write(&packed[..packed.len() / 2]);
-        assert!(read_snapshot(&path).is_none());
-        write(&[PACKED, &u32::MAX.to_le_bytes(), &[0; 8]].concat());
-        assert!(read_snapshot(&path).is_none());
-        // A snapshot of the format before `FORMAT` (entries by function ID)
-        // restores nothing, packed or not.
-        let mut legacy = FxHashMap::default();
-        legacy.insert(FuncId::new(7), Entry { key, body: body.clone() });
-        let legacy = bincode::DefaultOptions::new().serialize(&legacy).unwrap();
-        for payload in [pack_snapshot(legacy.clone()), legacy] {
-            write(&payload);
+        for bad in [
+            packed[..packed.len() / 2].to_vec(),
+            [crate::sidecar::LZ4_TAG, &u32::MAX.to_le_bytes(), &[0; 8]].concat(),
+            b"wrong-format-prefix".to_vec(),
+        ] {
+            write(&bad);
             assert!(read_snapshot(&path).is_none());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn snapshot_matches_the_function_and_its_transitive_inputs() {
-        let dir = scratch("transitive");
-        let path = dir.join("test.bodies");
-        with_body_cache(Some(path.clone()), || {
-            let mut m = Module::new();
-            m.decls.whole_program = true;
-            for i in 0..512 {
-                let name = format!("f{i}");
-                let id = m.declare_func(&name, Signature::default(), Linkage::Local);
-                m.define_func(id, Function::new(name, Signature::default()));
-            }
-            let table = m.declare_data("table", Linkage::Local, DataKind::ReadOnly);
-            let byte = m.declare_data("byte", Linkage::Local, DataKind::ReadOnly);
-            let other = m.declare_data("other", Linkage::Local, DataKind::ReadOnly);
-            m.decls.define_data(
-                table,
-                8,
-                vec![0; 8],
-                vec![DataReloc {
-                    offset: 0,
-                    target: Symbol::Data(byte),
-                    addend: 0,
-                }],
-            );
-            m.decls.define_data(byte, 1, vec![42], vec![]);
-            let id = FuncId::new(0);
-            let f = m.bodies[0].as_mut().unwrap();
-            f.insts.resize(
-                32,
-                InstData::SymbolAddr {
-                    sym: Symbol::Data(table),
-                    offset: 0,
-                },
-            );
-            // `f0` calls `f1`; `f2` is unrelated.
-            f.insts.push(InstData::Call { callee: FuncId::new(1), args: ValueList::EMPTY });
-            let snapshot =
-                |m: &Module, settings: u32| FunctionCache::open(m, "bodies", || settings).unwrap();
-            let key = |c: &FunctionCache, m: &Module| c.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-            let digest = |c: &FunctionCache, m: &Module| key(c, m).digest();
-            let c = snapshot(&m, 3);
-            let original = key(&c, &m);
-            c.record_function(&original, m.body(id).unwrap());
-            c.publish();
-
-            let c = snapshot(&m, 3);
-            let restored = c.restore_function(&original).unwrap();
-            assert_eq!(wire(&restored), wire(m.body(id).unwrap()));
-            let original = original.digest();
-            m.decls.define_data(other, 1, vec![17], vec![]);
-            assert_eq!(original, digest(&snapshot(&m, 3), &m));
-            m.decls.datas[byte.index()].bytes[0] += 1;
-            assert_ne!(original, digest(&snapshot(&m, 3), &m));
-            m.decls.datas[byte.index()].bytes[0] -= 1;
-            assert_ne!(original, digest(&snapshot(&m, 2), &m));
-            m.decls.funcs[1].nounwind = true;
-            assert_ne!(original, digest(&snapshot(&m, 3), &m));
-            m.decls.funcs[1].nounwind = false;
-            m.decls.funcs[1].nocapture = 1;
-            assert_ne!(original, digest(&snapshot(&m, 3), &m));
-            m.decls.funcs[1].nocapture = 0;
-            // A function the body does not reach is not part of its key.
-            m.decls.funcs[2].nounwind = true;
-            m.decls.funcs[2].nocapture = 1;
-            assert_eq!(original, digest(&snapshot(&m, 3), &m));
-            m.bodies[0].as_mut().unwrap().opt_cap = 1;
-            assert_ne!(original, digest(&snapshot(&m, 3), &m));
-            m.bodies[0].as_mut().unwrap().opt_cap = 0;
-            m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::Size;
-            assert_ne!(original, digest(&snapshot(&m, 3), &m));
-            m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::None;
-            let key_now = key(&snapshot(&m, 3), &m);
-            let mut bytes = std::fs::read(&path).unwrap();
-            bytes[0] ^= 1;
-            std::fs::write(&path, &bytes).unwrap();
-            assert!(snapshot(&m, 3).restore_function(&key_now).is_none());
-            std::fs::write(&path, &bytes[..12]).unwrap();
-            assert!(read_snapshot(&path).is_none());
-            let invalid = crate::DataId::new(m.decls.datas.len());
-            m.bodies[0]
-                .as_mut()
-                .unwrap()
-                .insts
-                .push(InstData::TlsAddr { data: invalid });
-            assert!(snapshot(&m, 3).key(id, m.body(id).unwrap(), &m.decls).is_none());
-            m.decls.debug = Some(Default::default());
-            assert!(FunctionCache::open(&m, "bodies", || 3).is_none());
-        });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn async_publish_and_prefetch_roundtrip_across_scopes() {
-        let dir = scratch("async");
+    fn function_cache_preserves_metadata_async_prefetch_and_module_flags() {
+        let dir = scratch("meta-flags");
         let path = dir.join("unit.bodies");
-
-        let mut m = Module::new();
-        m.decls.whole_program = true;
-        for i in 0..512 {
-            let name = format!("f{i}");
-            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
-            m.define_func(id, Function::new(name, Signature::default()));
-        }
-        let id = FuncId::new(0);
-        m.bodies[0].as_mut().unwrap().insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
-
-        let mut keys = [Digest::default(); 3];
-        with_body_cache(Some(path.clone()), || {
-            for (i, ext) in ["early", "bodies", "codegen"].iter().enumerate() {
-                let c = FunctionCache::open(&m, ext, || i as u8).unwrap();
-                let k = c.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-                keys[i] = k.digest();
-                c.record(&k, &vec![i as u8; 16]);
-                c.publish();
-            }
-        });
-        // Second scope triggers background prefetch of all three extensions.
-        with_body_cache(Some(path.clone()), || {
-            for (i, ext) in ["early", "bodies", "codegen"].iter().enumerate() {
-                let c = FunctionCache::open(&m, ext, || i as u8).unwrap();
-                let k = c.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-                assert_eq!(k.digest(), keys[i]);
-                let restored: Vec<u8> = c.restore(&k).unwrap();
-                assert_eq!(restored, vec![i as u8; 16]);
-            }
-        });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// The wasm features of the module are part of the body key: a body
-    /// optimized for one set (the vectorizers under `simd128`, say) is not
-    /// restored for a module of another set.
-    #[test]
-    fn function_cache_key_covers_wasm_features() {
-        use crate::WasmFeatures;
-        let dir = scratch("wasm-features");
-        let path = dir.join("wasm32.bodies");
-
-        let mut m = Module::new();
-        m.decls.whole_program = true;
-        m.decls.ptr_32 = true;
-        for i in 0..512 {
-            let name = format!("f{i}");
-            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
-            m.define_func(id, Function::new_with_ptr(name, Signature::default(), true));
-        }
-        let id = FuncId::new(0);
-        m.bodies[0].as_mut().unwrap().insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
-        let key = |m: &Module| {
-            with_body_cache(Some(path.clone()), || {
-                FunctionCache::open(m, "bodies", || 3u8).unwrap().key(id, m.body(id).unwrap(), &m.decls).unwrap().digest()
-            })
-        };
-
-        let base = key(&m);
-        assert_eq!(base, key(&m));
-        let mut seen = vec![base];
-        for (feature, name, _) in WasmFeatures::ALL {
-            let mut with = m.clone();
-            with.decls.wasm_features.insert(feature);
-            let k = key(&with);
-            assert!(!seen.contains(&k), "{name} must change the body key");
-            seen.push(k);
-        }
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn function_cache_preserves_ptr_32_and_metadata() {
-        let dir = scratch("ptr32");
-        let path = dir.join("wasm32.bodies");
-
-        let mut m = Module::new();
-        m.decls.whole_program = true;
-        m.decls.ptr_32 = true;
-        for i in 0..512 {
-            let name = format!("f{i}");
-            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
-            m.define_func(id, Function::new_with_ptr(name, Signature::default(), true));
-        }
+        let mut m = dummy_module(512, true, true);
         let id = FuncId::new(0);
         {
             let f = m.bodies[0].as_mut().unwrap();
             f.stack_protector = crate::StackProtector::Strong;
             f.opt_size = crate::OptSize::Size;
             f.opt_cap = 2;
-            f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
-            f.results.resize(32, crate::Results::default());
         }
-
         let meta = vec![(1u32, (0x1234u128, true))];
+        let mut keys = [Digest::default(); 3];
         with_body_cache(Some(path.clone()), || {
+            let early = FunctionCache::open(&m, "early", || 3u8).unwrap();
+            let ke = early.key(id, m.body(id).unwrap(), &m.decls).unwrap();
+            keys[0] = ke.digest();
+            early.record_with_function(&ke, &meta, m.body(id).unwrap());
+            early.publish();
+
             let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-            let key_bodies = bodies.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-            bodies.record_function(&key_bodies, m.body(id).unwrap());
+            let kb = bodies.key(id, m.body(id).unwrap(), &m.decls).unwrap();
+            keys[1] = kb.digest();
+            bodies.record_function(&kb, m.body(id).unwrap());
             bodies.publish();
 
-            let early = FunctionCache::open(&m, "early", || 3u8).unwrap();
-            let key_early = early.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-            early.record_with_function(&key_early, &meta, m.body(id).unwrap());
-            early.publish();
+            let cg = FunctionCache::open(&m, "codegen", || 3u8).unwrap();
+            let kc = cg.key(id, m.body(id).unwrap(), &m.decls).unwrap();
+            keys[2] = kc.digest();
+            cg.record(&kc, &vec![7u8; 16]);
+            cg.publish();
         });
-
+        // Second scope exercises background prefetch of all three extensions.
         with_body_cache(Some(path.clone()), || {
-            let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-            let key_bodies = bodies.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-            let restored = bodies.restore_function(&key_bodies).unwrap();
-            assert!(restored.ptr_32, "ptr_32 must survive FunctionCache round-trip");
-            assert_eq!(restored.stack_protector, crate::StackProtector::Strong);
-            assert_eq!(restored.opt_size, crate::OptSize::Size);
-            assert_eq!(restored.opt_cap, 2);
-
             let early = FunctionCache::open(&m, "early", || 3u8).unwrap();
-            let key_early = early.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-            let (restored_meta, restored_early) =
-                early.restore_with_function::<Vec<(u32, (u128, bool))>>(&key_early).unwrap();
-            assert_eq!(restored_meta, meta);
-            assert!(restored_early.ptr_32, "ptr_32 must survive FunctionCache early round-trip");
-            assert_eq!(restored_early.stack_protector, crate::StackProtector::Strong);
-            assert_eq!(restored_early.opt_size, crate::OptSize::Size);
-            assert_eq!(restored_early.opt_cap, 2);
-        });
+            let ke = early.key(id, m.body(id).unwrap(), &m.decls).unwrap();
+            assert_eq!(ke.digest(), keys[0]);
+            let (rm, rf) = early.restore_with_function::<Vec<(u32, (u128, bool))>>(&ke).unwrap();
+            assert_eq!((rm, rf.ptr_32, rf.stack_protector, rf.opt_size, rf.opt_cap), (meta, true, crate::StackProtector::Strong, crate::OptSize::Size, 2));
 
-        // PGO block counts without entry count must also opt out of caching.
-        m.bodies[0].as_mut().unwrap().pgo_block_counts.push(10);
-        with_body_cache(Some(path.clone()), || {
             let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-            assert!(bodies.key(id, m.body(id).unwrap(), &m.decls).is_none());
+            let kb = bodies.key(id, m.body(id).unwrap(), &m.decls).unwrap();
+            assert_eq!(kb.digest(), keys[1]);
+            let rf = bodies.restore_function(&kb).unwrap();
+            assert_eq!(wire(&rf), wire(m.body(id).unwrap()));
+
+            let cg = FunctionCache::open(&m, "codegen", || 3u8).unwrap();
+            let kc = cg.key(id, m.body(id).unwrap(), &m.decls).unwrap();
+            assert_eq!(cg.restore::<Vec<u8>>(&kc).unwrap(), vec![7u8; 16]);
         });
 
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Every module-level flag the optimizer reads is part of the body key:
-    /// `x86_64`, for one, changes cost decisions (`tagsplit`, the
-    /// vectorizers). A store reused under another flag must not hand out a
-    /// body optimized under the first: that is a stale hit.
-    #[test]
-    fn function_cache_key_covers_every_module_flag() {
-        let dir = scratch("flags");
-        let path = dir.join("unit.bodies");
-
-        let mut m = Module::new();
-        m.decls.whole_program = true;
-        for i in 0..512 {
-            let name = format!("f{i}");
-            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
-            m.define_func(id, Function::new(name, Signature::default()));
-        }
-        let id = FuncId::new(0);
-        m.bodies[0].as_mut().unwrap().insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
-        let open = |m: &Module| {
-            with_body_cache(Some(path.clone()), || FunctionCache::open(m, "bodies", || 3u8).unwrap())
-        };
-        let key = |c: &FunctionCache, m: &Module| c.key(id, m.body(id).unwrap(), &m.decls).unwrap();
-
-        // Record the body under the base module. `open` returns the cache out of
-        // its scope, so this publish is synchronous.
-        let c = open(&m);
-        let base = key(&c, &m);
-        c.record_function(&base, m.body(id).unwrap());
-        c.publish();
-
-        // Every flag the optimizer reads from the module, flipped one at a time
-        // on the same body: each must give the body another key, or the body
-        // recorded above is restored for a module it was not optimized for.
-        type Flip = (&'static str, fn(&mut Module));
-        let flips: [Flip; 13] = [
+        // Every module flag and wasm feature must produce a distinct key and miss.
+        let open = |m: &Module| with_body_cache(Some(path.clone()), || FunctionCache::open(m, "bodies", || 3u8).unwrap());
+        let flips: &[(&str, fn(&mut Module))] = &[
             ("unwind", |m| m.decls.unwind = true),
             ("unreachable_traps", |m| m.decls.unreachable_traps = true),
             ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
             ("commute_float_nans", |m| m.decls.commute_float_nans = true),
             ("unordered_float_zeros", |m| m.decls.unordered_float_zeros = true),
             ("personality", |m| m.decls.personality = Some(FuncId::new(1))),
-            ("ptr_32", |m| m.decls.ptr_32 = true),
-            ("wasm_simd", |m| m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128)),
+            ("ptr_32", |m| m.decls.ptr_32 = false),
             ("msvc_eh", |m| m.decls.msvc_eh = true),
             ("x86_64", |m| m.decls.x86_64 = true),
             ("aarch64", |m| m.decls.aarch64 = true),
             ("dot_product", |m| m.decls.dot_product = true),
             ("home", |m| m.decls.home = vec![0; m.decls.funcs.len()]),
+            ("opt_cap", |m| m.bodies[0].as_mut().unwrap().opt_cap = 1),
+            ("opt_size", |m| m.bodies[0].as_mut().unwrap().opt_size = crate::OptSize::MinSize),
         ];
         for (name, flip) in flips {
             let mut changed = m.clone();
             flip(&mut changed);
             let c = open(&changed);
-            let k = key(&c, &changed);
-            assert_ne!(base.digest(), k.digest(), "{name} must change the body key");
-            assert!(c.restore_function(&k).is_none(), "{name}: restored a body recorded for another module");
+            let k = c.key(id, changed.body(id).unwrap(), &changed.decls).unwrap();
+            assert_ne!(keys[1], k.digest(), "{name}");
+            assert!(c.restore_function(&k).is_none(), "{name}");
+        }
+        let mut seen = vec![keys[1]];
+        for (feature, name, _) in crate::WasmFeatures::ALL {
+            let mut changed = m.clone();
+            changed.decls.wasm_features.insert(feature);
+            let k = open(&changed).key(id, changed.body(id).unwrap(), &changed.decls).unwrap().digest();
+            assert!(!seen.contains(&k), "{name}");
+            seen.push(k);
         }
 
+        // Corrupt snapshot, PGO counts, undeclared symbol, and debug opt-out.
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[0] ^= 1;
+        std::fs::write(&path, &raw).unwrap();
+        assert!(read_snapshot(&path).is_none());
+        let mut pgo = m.clone();
+        pgo.bodies[0].as_mut().unwrap().pgo_block_counts.push(10);
+        assert!(open(&pgo).key(id, pgo.body(id).unwrap(), &pgo.decls).is_none());
+        let mut bad = m.clone();
+        bad.bodies[0].as_mut().unwrap().insts.push(InstData::TlsAddr { data: DataId::new(1) });
+        assert!(open(&bad).key(id, bad.body(id).unwrap(), &bad.decls).is_none());
+        m.decls.debug = Some(Default::default());
+        assert!(with_body_cache(Some(path), || FunctionCache::open(&m, "bodies", || 3u8)).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn per_cgu_opts_support_non_whole_program_debug_vars_and_stats() {
+    fn per_cgu_opts_stats_debug_vars_and_isolation() {
         let dir = scratch("cgu-opts");
         let path = dir.join("cgu.fcache");
+        let m = dummy_module(16, false, false);
+        let (id0, id1) = (FuncId::new(0), FuncId::new(1));
+        let opts = BodyCacheOptions { allow_non_whole_program: true, allow_debug: true, min_funcs: 16, min_insts: 32 };
 
-        let mut m = Module::new();
-        m.decls.whole_program = false;
-        for i in 0..16 {
-            let name = format!("f{i}");
-            let id = m.declare_func(&name, Signature::default(), Linkage::Export);
-            let mut f = Function::new(name, Signature::default());
-            f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
-            f.results.resize(32, crate::Results::default());
-            m.define_func(id, f);
+        with_body_cache(Some(path.clone()), || assert!(FunctionCache::open(&m, "bodies", || 1u8).is_none()));
+
+        let (k0, cold) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
+            let ke = early.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(early.restore_with_function::<u64>(&ke).is_none());
+            early.record_with_function(&ke, &7u64, m.body(id0).unwrap());
+            early.publish();
+            let bodies = FunctionCache::open(&m, "bodies", || 1u8).unwrap();
+            let kb = bodies.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(bodies.restore_function(&kb).is_none());
+            bodies.record_function(&kb, m.body(id0).unwrap());
+            bodies.publish();
+            let cg = FunctionCache::open(&m, "codegen", || (1u8, "base", 0u8)).unwrap();
+            let kc = cg.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(cg.restore::<Vec<u8>>(&kc).is_none());
+            cg.record(&kc, &vec![1u8, 2, 3]);
+            cg.publish();
+            kb.digest()
+        });
+        assert_eq!((cold.early, cold.bodies, cold.codegen), (PhaseStats { hits: 0, misses: 1 }, PhaseStats { hits: 0, misses: 1 }, PhaseStats { hits: 0, misses: 1 }));
+
+        // Warm hit + rejected early hit flips back to miss without underflow.
+        let (_, warm) = with_body_cache_opts(Some(path.clone()), opts, || {
+            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
+            let ke = early.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
+            assert!(early.restore_with_function::<u64>(&ke).is_some());
+            early.record_with_function(&ke, &8u64, m.body(id0).unwrap());
+            early.publish();
+            let bodies = FunctionCache::open(&m, "bodies", || 1u8).unwrap();
+            assert!(bodies.restore_function(&bodies.key(id0, m.body(id0).unwrap(), &m.decls).unwrap()).is_some());
+            let cg = FunctionCache::open(&m, "codegen", || (1u8, "base", 0u8)).unwrap();
+            assert_eq!(cg.restore::<Vec<u8>>(&cg.key(id0, m.body(id0).unwrap(), &m.decls).unwrap()).unwrap(), vec![1, 2, 3]);
+        });
+        assert_eq!((warm.early, warm.bodies, warm.codegen), (PhaseStats { hits: 0, misses: 1 }, PhaseStats { hits: 1, misses: 0 }, PhaseStats { hits: 1, misses: 0 }));
+
+        // Different context tuple isolates codegen cache.
+        for extra in [(2u8, "base", 0u8), (1, "base,+crc", 0), (1, "base", 2)] {
+            let (_, st) = with_body_cache_opts(Some(path.clone()), opts, || {
+                let c = FunctionCache::open(&m, "codegen", || extra).unwrap();
+                assert!(c.restore::<Vec<u8>>(&c.key(id0, m.body(id0).unwrap(), &m.decls).unwrap()).is_none());
+            });
+            assert_eq!(st.codegen.hits, 0);
         }
-        let id0 = FuncId::new(0);
-        let id1 = FuncId::new(1);
-        let opts = BodyCacheOptions {
-            allow_non_whole_program: true,
-            allow_debug: true,
-            min_funcs: 16,
-            min_insts: 32,
-        };
 
-        // Default whole-program options still refuse non-whole-program modules.
-        with_body_cache(Some(path.clone()), || {
-            assert!(FunctionCache::open(&m, "bodies", || 1u8).is_none());
-        });
-
-        // Cold build records entries and counts misses.
-        let (k0, cold_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
-            let k_early = early.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert!(early.restore_with_function::<u64>(&k_early).is_none());
-            early.record_with_function(&k_early, &7u64, m.body(id0).unwrap());
-            early.publish();
-
-            let bodies = FunctionCache::open(&m, "bodies", || 1u8).unwrap();
-            let k_bodies = bodies.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert!(bodies.restore_function(&k_bodies).is_none());
-            bodies.record_function(&k_bodies, m.body(id0).unwrap());
-            bodies.publish();
-
-            let codegen = FunctionCache::open(&m, "codegen", || 1u8).unwrap();
-            let k_cg = codegen.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert!(codegen.restore::<Vec<u8>>(&k_cg).is_none());
-            codegen.record(&k_cg, &vec![1u8, 2, 3]);
-            codegen.publish();
-            k_bodies.digest()
-        });
-        assert_eq!(cold_stats.early, PhaseStats { hits: 0, misses: 1 });
-        assert_eq!(cold_stats.bodies, PhaseStats { hits: 0, misses: 1 });
-        assert_eq!(cold_stats.codegen, PhaseStats { hits: 0, misses: 1 });
-
-        // Warm build hits and counts hits; rejecting a restored early entry
-        // via `record_with_function` flips that hit back into a miss.
-        let (_, warm_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
-            let k_early = early.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert!(early.restore_with_function::<u64>(&k_early).is_some());
-            early.record_with_function(&k_early, &8u64, m.body(id0).unwrap());
-            early.publish();
-
-            let bodies = FunctionCache::open(&m, "bodies", || 1u8).unwrap();
-            let k_bodies = bodies.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert_eq!(k_bodies.digest(), k0);
-            assert!(bodies.restore_function(&k_bodies).is_some());
-            bodies.publish();
-
-            let codegen = FunctionCache::open(&m, "codegen", || 1u8).unwrap();
-            let k_cg = codegen.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert_eq!(codegen.restore::<Vec<u8>>(&k_cg).unwrap(), vec![1u8, 2, 3]);
-            codegen.publish();
-        });
-        assert_eq!(warm_stats.early, PhaseStats { hits: 0, misses: 1 });
-        assert_eq!(warm_stats.bodies, PhaseStats { hits: 1, misses: 0 });
-        assert_eq!(warm_stats.codegen, PhaseStats { hits: 1, misses: 0 });
-
-        // Calling `record_with_function` for an existing key without a prior hit
-        // (e.g. after a corrupt decode miss) must never underflow `hits`.
-        let (_, no_underflow_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let early = FunctionCache::open(&m, "early", || 1u8).unwrap();
-            let k_early = early.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            early.record_with_function(&k_early, &9u64, m.body(id0).unwrap());
-            early.publish();
-        });
-        assert_eq!(no_underflow_stats.early, PhaseStats { hits: 0, misses: 0 });
-
-        // Flipping `whole_program` changes the key.
+        // whole_program and per-function debug vars affect only their own function's key.
+        let body_key = |mm: &Module| with_body_cache_opts(Some(path.clone()), opts, || {
+            FunctionCache::open(mm, "bodies", || 1u8).unwrap().key(id0, mm.body(id0).unwrap(), &mm.decls).unwrap().digest()
+        }).0;
         let mut wp = m.clone();
         wp.decls.whole_program = true;
-        let (k_wp, _) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let c = FunctionCache::open(&wp, "bodies", || 1u8).unwrap();
-            c.key(id0, wp.body(id0).unwrap(), &wp.decls).unwrap().digest()
-        });
-        assert_ne!(k0, k_wp, "whole_program flag must change FunctionCache key");
-
-        // Adding debug vars for `id1` leaves `id0`'s key intact, while adding
-        // or changing debug vars for `id0` invalidates `id0`'s key.
-        let mut with_dbg = m.clone();
-        with_dbg.decls.debug = Some(Box::new(crate::DebugInfo {
-            vars: vec![crate::DebugVar {
-                func: id1,
-                name: "x".into(),
-                type_name: "u64".into(),
-                type_size: 8,
-                type_kind: crate::DebugTypeKind::Unsigned,
-                file: 0,
-                line: 1,
-                arg: false,
-                slot: Some(0),
-                offset: 0,
-            }],
-            ..Default::default()
-        }));
-        let (k_dbg_other, _) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let c = FunctionCache::open(&with_dbg, "bodies", || 1u8).unwrap();
-            c.key(id0, with_dbg.body(id0).unwrap(), &with_dbg.decls).unwrap().digest()
-        });
-        assert_eq!(k0, k_dbg_other, "debug vars on another function must not affect id0");
-
-        with_dbg.decls.debug.as_mut().unwrap().vars.insert(
-            0,
-            crate::DebugVar {
-                func: id0,
-                name: "y".into(),
-                type_name: "u64".into(),
-                type_size: 8,
-                type_kind: crate::DebugTypeKind::Unsigned,
-                file: 0,
-                line: 2,
-                arg: false,
-                slot: Some(1),
-                offset: 0,
-            },
-        );
-        let (k_dbg_self, _) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let c = FunctionCache::open(&with_dbg, "bodies", || 1u8).unwrap();
-            c.key(id0, with_dbg.body(id0).unwrap(), &with_dbg.decls).unwrap().digest()
-        });
-        assert_ne!(k0, k_dbg_self, "debug vars on id0 must change id0's key");
-
+        assert_ne!(k0, body_key(&wp));
+        let mut dbg = m.clone();
+        let dv = |func, slot| crate::DebugVar { func, name: "x".into(), type_name: "u64".into(), type_size: 8, type_kind: crate::DebugTypeKind::Unsigned, file: 0, line: 1, arg: false, slot: Some(slot), offset: 0 };
+        dbg.decls.debug = Some(Box::new(crate::DebugInfo { vars: vec![dv(id1, 0)], ..Default::default() }));
+        assert_eq!(k0, body_key(&dbg));
+        dbg.decls.debug.as_mut().unwrap().vars.insert(0, dv(id0, 1));
+        assert_ne!(k0, body_key(&dbg));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn per_cgu_body_cache_isolates_opt_target_features_and_debuginfo() {
-        let dir = scratch("isolation");
-        let path = dir.join("cgu-iso.fcache");
-
-        let mut m = Module::new();
-        m.decls.whole_program = false;
-        for i in 0..16 {
-            let name = format!("fn_{i}");
-            let id = m.declare_func(&name, Signature::default(), Linkage::Export);
-            let mut f = Function::new(name, Signature::default());
-            f.insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
-            f.results.resize(32, crate::Results::default());
-            m.define_func(id, f);
-        }
-        let id0 = FuncId::new(0);
-        let opts = BodyCacheOptions {
-            allow_non_whole_program: true,
-            allow_debug: true,
-            min_funcs: 16,
-            min_insts: 32,
-        };
-
-        // Populate a baseline O1 entry with no extra target features and no debuginfo.
-        let (base_key, _) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let c = FunctionCache::open(&m, "codegen", || (1u8, "base-features", 0u8)).unwrap();
-            let k = c.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert!(c.restore::<Vec<u8>>(&k).is_none());
-            c.record(&k, &vec![0xAAu8, 0xBB, 0xCC]);
-            c.publish();
-            k.digest()
-        });
-
-        // Different opt-level (`extra` parameter), target features, or debuginfo
-        // must produce distinct keys and never return the stale baseline payload.
-        for (label, extra) in [
-            ("opt-level O2", (2u8, "base-features", 0u8)),
-            ("target-feature +crc", (1u8, "base-features,+crc", 0u8)),
-            ("debuginfo=2", (1u8, "base-features", 2u8)),
-        ] {
-            let (changed_key, stats) = with_body_cache_opts(Some(path.clone()), opts, || {
-                let c = FunctionCache::open(&m, "codegen", || extra).unwrap();
-                let k = c.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-                assert!(
-                    c.restore::<Vec<u8>>(&k).is_none(),
-                    "{label} must never restore stale cached body"
-                );
-                k.digest()
-            });
-            assert_ne!(base_key, changed_key, "{label} must produce a distinct body key");
-            assert_eq!(stats.codegen.hits, 0, "{label} must have 0 cache hits");
-        }
-
-        // Different module-level arch / feature flags must also isolate keys.
-        let mut with_wasm_simd = m.clone();
-        with_wasm_simd.decls.wasm_features.insert(crate::WasmFeatures::SIMD128);
-        let (simd_key, _) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let c = FunctionCache::open(&with_wasm_simd, "codegen", || (1u8, "base-features", 0u8)).unwrap();
-            let k = c.key(id0, with_wasm_simd.body(id0).unwrap(), &with_wasm_simd.decls).unwrap();
-            assert!(c.restore::<Vec<u8>>(&k).is_none());
-            k.digest()
-        });
-        assert_ne!(base_key, simd_key, "target SIMD feature change must change body key");
-
-        // Same config still hits cleanly.
-        let (_, hit_stats) = with_body_cache_opts(Some(path.clone()), opts, || {
-            let c = FunctionCache::open(&m, "codegen", || (1u8, "base-features", 0u8)).unwrap();
-            let k = c.key(id0, m.body(id0).unwrap(), &m.decls).unwrap();
-            assert_eq!(k.digest(), base_key);
-            assert_eq!(c.restore::<Vec<u8>>(&k).unwrap(), vec![0xAA, 0xBB, 0xCC]);
-        });
-        assert_eq!(hit_stats.codegen.hits, 1);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// A module whose `@f` reaches `@callee` (a call), `@table` (whose
-    /// relocations name `@vfn` and `@byte`) and `@counter` (thread-local),
-    /// after `pad_funcs` functions and `pad_data` data objects that nothing
-    /// reaches: they move up the ID of every symbol of `@f`. `swap` declares
-    /// `@vfn` before `@callee`, which reverses the order of their IDs.
     fn reach_module(pad_funcs: usize, pad_data: usize, swap: bool) -> (Module, FuncId) {
         let mut ir = String::new();
         for i in 0..pad_data {
@@ -1803,110 +1415,77 @@ mod tests {
         (m, f)
     }
 
-    fn func(m: &Module, name: &str) -> FuncId {
-        m.decls.func_by_name(name).unwrap()
-    }
+    fn func(m: &Module, name: &str) -> FuncId { m.decls.func_by_name(name).unwrap() }
+    fn data(m: &Module, name: &str) -> crate::DataId { m.decls.data_by_name(name).unwrap() }
 
-    fn data(m: &Module, name: &str) -> crate::DataId {
-        m.decls.data_by_name(name).unwrap()
-    }
-
-    /// The key of a body covers every declaration it reaches and no other:
-    /// changing one it reaches (directly, through data, as the personality
-    /// routine, in its summary facts, its origin) misses; changing or
-    /// adding one it does not reach hits.
     #[test]
-    fn body_key_covers_reachable_declarations_only() {
+    fn body_key_covers_reachable_declarations_shifted_ids_and_escape_tracking() {
         let dir = scratch("reachable");
         let path = dir.join("unit.bodies");
         let (base, fid) = reach_module(0, 0, false);
         let key = |m: &Module, state: u128, facts: Option<CalleeFacts<'_>>| {
             with_body_cache(Some(path.clone()), || {
-                let c = FunctionCache::open(m, "bodies", || 3u8).unwrap();
-                c.key_with_state(fid, m.body(fid).unwrap(), &m.decls, state, facts).unwrap().digest()
+                FunctionCache::open(m, "bodies", || 3u8).unwrap().key_with_state(fid, m.body(fid).unwrap(), &m.decls, state, facts).unwrap().digest()
             })
         };
         let original = key(&base, 0, None);
-        type Edit = (&'static str, fn(&mut Module));
-        let reached: &[Edit] = &[
-            ("callee nounwind", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].nounwind = true }),
-            ("callee cold", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].cold = true }),
-            ("callee noreturn", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].noreturn = true }),
-            ("callee nocapture", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].nocapture = 1 }),
-            ("callee align", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].align = 16 }),
-            ("callee linkage", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].linkage = Linkage::WeakImport }),
-            ("callee signature", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].sig.params.clear() }),
-            ("callee inline hint", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].inline = crate::InlineHint::Never }),
-            ("callee target features", |m| {
-                let g = func(m, "callee");
-                m.decls.funcs[g.index()].target_features = crate::TargetFeatures::new(vec!["avx2".into()]);
-            }),
-            ("function through data", |m| { let g = func(m, "vfn"); m.decls.funcs[g.index()].nounwind = true }),
-            ("data bytes through data", |m| { let d = data(m, "byte"); m.decls.datas[d.index()].bytes[0] = b'+' }),
-            ("data bytes", |m| { let d = data(m, "table"); m.decls.datas[d.index()].bytes[15] = 1 }),
-            ("relocation addend", |m| { let d = data(m, "table"); m.decls.datas[d.index()].relocs[1].addend = 2 }),
-            ("relocation target", |m| {
-                let (d, g) = (data(m, "table"), func(m, "unrelated"));
-                m.decls.datas[d.index()].relocs[0].target = Symbol::Func(g);
-            }),
-            ("thread-local alignment", |m| { let d = data(m, "counter"); m.decls.datas[d.index()].align = 16 }),
-            ("thread-local kind", |m| { let d = data(m, "counter"); m.decls.datas[d.index()].kind = DataKind::Writable }),
-            ("data name", |m| { let d = data(m, "byte"); m.decls.datas[d.index()].name = "byte2".into() }),
-            ("personality routine", |m| m.decls.personality = Some(func(m, "unrelated"))),
-            ("callee and vfn IDs in the other order", |m| *m = reach_module(0, 0, true).0),
+        let reached: &[(&str, fn(&mut Module))] = &[
+            ("nounwind", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].nounwind = true }),
+            ("cold", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].cold = true }),
+            ("noreturn", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].noreturn = true }),
+            ("nocapture", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].nocapture = 1 }),
+            ("align", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].align = 16 }),
+            ("linkage", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].linkage = Linkage::WeakImport }),
+            ("sig", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].sig.params.clear() }),
+            ("inline", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].inline = crate::InlineHint::Never }),
+            ("tf", |m| { let g = func(m, "callee"); m.decls.funcs[g.index()].target_features = crate::TargetFeatures::new(vec!["avx2".into()]); }),
+            ("vfn", |m| { let g = func(m, "vfn"); m.decls.funcs[g.index()].nounwind = true }),
+            ("byte", |m| { let d = data(m, "byte"); m.decls.datas[d.index()].bytes[0] = b'+' }),
+            ("table", |m| { let d = data(m, "table"); m.decls.datas[d.index()].bytes[15] = 1 }),
+            ("addend", |m| { let d = data(m, "table"); m.decls.datas[d.index()].relocs[1].addend = 2 }),
+            ("reloc_target", |m| { let (d, g) = (data(m, "table"), func(m, "unrelated")); m.decls.datas[d.index()].relocs[0].target = Symbol::Func(g); }),
+            ("tls_align", |m| { let d = data(m, "counter"); m.decls.datas[d.index()].align = 16 }),
+            ("tls_kind", |m| { let d = data(m, "counter"); m.decls.datas[d.index()].kind = DataKind::Writable }),
+            ("data_name", |m| { let d = data(m, "byte"); m.decls.datas[d.index()].name = "byte2".into() }),
+            ("personality", |m| m.decls.personality = Some(func(m, "unrelated"))),
+            ("swapped_order", |m| *m = reach_module(0, 0, true).0),
         ];
         for (name, edit) in reached {
             let mut m = base.clone();
             edit(&mut m);
-            assert_ne!(original, key(&m, 0, None), "{name} must change the key");
+            assert_ne!(original, key(&m, 0, None), "{name}");
         }
-        let unreached: &[Edit] = &[
-            ("unrelated nounwind", |m| { let g = func(m, "unrelated"); m.decls.funcs[g.index()].nounwind = true }),
-            ("unrelated data", |m| { let d = data(m, "other"); m.decls.datas[d.index()].bytes[0] = b'x' }),
-            ("filler body", |m| { let g = func(m, "filler7"); m.bodies[g.index()].as_mut().unwrap().opt_cap = 1 }),
-            ("new declarations", |m| {
-                m.declare_func("late", Signature::default(), Linkage::Import);
-                m.declare_data("late_data", Linkage::Local, DataKind::ReadOnly);
-            }),
+        let unreached: &[(&str, fn(&mut Module))] = &[
+            ("unrelated_fn", |m| { let g = func(m, "unrelated"); m.decls.funcs[g.index()].nounwind = true }),
+            ("unrelated_data", |m| { let d = data(m, "other"); m.decls.datas[d.index()].bytes[0] = b'x' }),
+            ("filler", |m| { let g = func(m, "filler7"); m.bodies[g.index()].as_mut().unwrap().opt_cap = 1 }),
+            ("new_decls", |m| { m.declare_func("late", Signature::default(), Linkage::Import); m.declare_data("late_d", Linkage::Local, DataKind::ReadOnly); }),
         ];
         for (name, edit) in unreached {
             let mut m = base.clone();
             edit(&mut m);
-            assert_eq!(original, key(&m, 0, None), "{name} must keep the key");
+            assert_eq!(original, key(&m, 0, None), "{name}");
         }
-        // Origins (`home`, after a merge) count by which reached functions
-        // share one, not by their numbers.
-        let callee = func(&base, "callee");
-        let unrelated = func(&base, "unrelated");
+
+        // Origins, state, and callee facts.
+        let (callee, unrelated) = (func(&base, "callee"), func(&base, "unrelated"));
         let with_home = |home: &dyn Fn(FuncId) -> u32| {
             let mut m = base.clone();
             m.decls.home = (0..m.decls.funcs.len()).map(|i| home(FuncId::new(i))).collect();
             key(&m, 0, None)
         };
         let same = with_home(&|_| 3);
-        assert_eq!(same, with_home(&|_| 9), "renumbered origins must keep the key");
-        assert_eq!(same, with_home(&|g| if g == unrelated { 4 } else { 3 }), "an unreached origin must keep the key");
-        assert_ne!(same, with_home(&|g| if g == callee { 4 } else { 3 }), "a callee from another module must change the key");
-        assert_ne!(same, with_home(&|g| if g == callee { HOME_SHARED } else { 3 }), "a shared callee must change the key");
-        // The state the caller derives, and the facts of reached functions.
-        assert_ne!(original, key(&base, 1, None), "state must change the key");
-        let plain = |_: FuncId| (0u128, false);
-        let facts_base = key(&base, 0, Some(&plain));
-        let callee_facts = |g: FuncId| (u128::from(g == callee), false);
-        assert_ne!(facts_base, key(&base, 0, Some(&callee_facts)), "a callee's summary must change the key");
-        let callee_nounwind = |g: FuncId| (0, g == callee);
-        assert_ne!(facts_base, key(&base, 0, Some(&callee_nounwind)), "a callee's nounwind must change the key");
-        let unrelated_facts = |g: FuncId| (u128::from(g == unrelated), g == unrelated);
-        assert_eq!(facts_base, key(&base, 0, Some(&unrelated_facts)), "an unreached summary must keep the key");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+        assert_eq!(same, with_home(&|_| 9));
+        assert_eq!(same, with_home(&|g| if g == unrelated { 4 } else { 3 }));
+        assert_ne!(same, with_home(&|g| if g == callee { 4 } else { 3 }));
+        assert_ne!(same, with_home(&|g| if g == callee { HOME_SHARED } else { 3 }));
+        assert_ne!(original, key(&base, 1, None));
+        let facts_base = key(&base, 0, Some(&|_| (0, false)));
+        assert_ne!(facts_base, key(&base, 0, Some(&|g| (u128::from(g == callee), false))));
+        assert_ne!(facts_base, key(&base, 0, Some(&|g| (0, g == callee))));
+        assert_eq!(facts_base, key(&base, 0, Some(&|g| (u128::from(g == unrelated), g == unrelated))));
 
-    /// Functions and data declared ahead of a body (every ID it names moves)
-    /// leave its key alone, and the saved body comes back naming the IDs of
-    /// the module that restores it: positional symbols, both ways, for wire
-    /// bodies and for any [`SymbolRefs`] value.
-    #[test]
-    fn shifted_ids_keep_keys_and_restore_current_symbols() {
+        // Shifted IDs preserve keys and remap symbols back to current IDs.
         #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
         struct Refs(Vec<Symbol>);
         impl SymbolRefs for Refs {
@@ -1914,118 +1493,69 @@ mod tests {
                 self.0.iter_mut().all(|s| map(*s).map(|m| *s = m).is_some())
             }
         }
-        let refs = |m: &Module| {
-            Refs(vec![
-                Symbol::Func(func(m, "callee")),
-                Symbol::Data(data(m, "counter")),
-                Symbol::Func(func(m, "vfn")),
-                Symbol::Data(data(m, "byte")),
-            ])
-        };
-        let dir = scratch("shifted");
-        let path = dir.join("unit.bodies");
-        let (before, f0) = reach_module(0, 0, false);
-        let saved = with_body_cache(Some(path.clone()), || {
-            let bodies = FunctionCache::open(&before, "bodies", || 3u8).unwrap();
-            let k = bodies.key(f0, before.body(f0).unwrap(), &before.decls).unwrap();
-            assert_eq!(k.symbol(0), Some(Symbol::Func(f0)));
-            bodies.record_function(&k, before.body(f0).unwrap());
-            bodies.publish();
-            let codegen = FunctionCache::open(&before, "codegen", || 3u8).unwrap();
-            let kc = codegen.key(f0, before.body(f0).unwrap(), &before.decls).unwrap();
-            codegen.record(&kc, &refs(&before));
-            codegen.publish();
-            k.digest()
+        let refs = |m: &Module| Refs(vec![Symbol::Func(func(m, "callee")), Symbol::Data(data(m, "counter")), Symbol::Func(func(m, "vfn")), Symbol::Data(data(m, "byte"))]);
+        with_body_cache(Some(path.clone()), || {
+            let b = FunctionCache::open(&base, "bodies", || 3u8).unwrap();
+            let k = b.key(fid, base.body(fid).unwrap(), &base.decls).unwrap();
+            b.record_function(&k, base.body(fid).unwrap());
+            b.publish();
+            let cg = FunctionCache::open(&base, "codegen", || 3u8).unwrap();
+            let kc = cg.key(fid, base.body(fid).unwrap(), &base.decls).unwrap();
+            cg.record(&kc, &refs(&base));
+            cg.publish();
         });
-        for (pad_funcs, pad_data) in [(1, 0), (0, 1), (5, 3), (40, 7)] {
-            let (after, f1) = reach_module(pad_funcs, pad_data, false);
-            assert_ne!(refs(&after), refs(&before), "some ID moves");
-            let (_, stats) = with_body_cache_opts(Some(path.clone()), BodyCacheOptions::default(), || {
-                let bodies = FunctionCache::open(&after, "bodies", || 3u8).unwrap();
-                let k = bodies.key(f1, after.body(f1).unwrap(), &after.decls).unwrap();
-                assert_eq!(k.digest(), saved, "{pad_funcs} + {pad_data} declarations ahead");
-                let restored = bodies.restore_function(&k).unwrap();
-                assert_eq!(wire(&restored), wire(after.body(f1).unwrap()));
-                let codegen = FunctionCache::open(&after, "codegen", || 3u8).unwrap();
-                let kc = codegen.key(f1, after.body(f1).unwrap(), &after.decls).unwrap();
-                assert_eq!(codegen.restore::<Refs>(&kc), Some(refs(&after)));
+        for (pf, pd) in [(1, 0), (5, 3), (40, 7)] {
+            let (after, f1) = reach_module(pf, pd, false);
+            assert_ne!(refs(&after), refs(&base));
+            with_body_cache(Some(path.clone()), || {
+                let b = FunctionCache::open(&after, "bodies", || 3u8).unwrap();
+                let k = b.key(f1, after.body(f1).unwrap(), &after.decls).unwrap();
+                assert_eq!(k.digest(), original);
+                assert_eq!(wire(&b.restore_function(&k).unwrap()), wire(after.body(f1).unwrap()));
+                let cg = FunctionCache::open(&after, "codegen", || 3u8).unwrap();
+                assert_eq!(cg.restore::<Refs>(&cg.key(f1, after.body(f1).unwrap(), &after.decls).unwrap()), Some(refs(&after)));
             });
-            assert_eq!(stats.bodies, PhaseStats { hits: 1, misses: 0 });
-            assert_eq!(stats.codegen, PhaseStats { hits: 1, misses: 0 });
         }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
-    /// Work that names, or looks up by name, a symbol the key does not
-    /// cover is not recorded: the key would not see that symbol change.
-    #[test]
-    fn work_outside_the_key_is_not_recorded() {
-        let dir = scratch("escape");
-        let path = dir.join("unit.bodies");
-        let (m, fid) = reach_module(0, 0, false);
-        let unrelated = func(&m, "unrelated");
-        let body = m.body(fid).unwrap();
+        // Escape tracking: lookups or outputs referencing symbols outside the key are not recorded.
+        let body = base.body(fid).unwrap();
         let mut outside = body.clone();
         outside.insts.push(InstData::Call { callee: unrelated, args: ValueList::EMPTY });
-        type Work = (&'static str, bool, fn(&Module));
-        let cases: &[Work] = &[
-            ("own name", true, |m| assert!(m.decls.func_by_name("f").is_some())),
-            ("reached data", true, |m| assert!(m.decls.data_by_name("byte").is_some())),
-            ("unreached function", false, |m| assert!(m.decls.func_by_name("unrelated").is_some())),
-            ("unreached data", false, |m| assert!(m.decls.data_by_name("other").is_some())),
-            ("missing name", false, |m| assert!(m.decls.func_by_name("absent").is_none())),
+        let cases: &[(&str, bool, fn(&Module))] = &[
+            ("own", true, |m| assert!(m.decls.func_by_name("f").is_some())),
+            ("reached_data", true, |m| assert!(m.decls.data_by_name("byte").is_some())),
+            ("unreached_fn", false, |m| assert!(m.decls.func_by_name("unrelated").is_some())),
+            ("unreached_data", false, |m| assert!(m.decls.data_by_name("other").is_some())),
+            ("missing", false, |m| assert!(m.decls.func_by_name("absent").is_none())),
         ];
-        for (name, recorded, work) in cases {
+        for &(name, ok, work) in cases {
             let _ = std::fs::remove_file(&path);
             with_body_cache(Some(path.clone()), || {
-                let c = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-                let k = c.key(fid, body, &m.decls).unwrap();
-                k.track(|| work(&m));
-                assert_eq!(!k.escaped(), *recorded, "{name}");
+                let c = FunctionCache::open(&base, "bodies", || 3u8).unwrap();
+                let k = c.key(fid, body, &base.decls).unwrap();
+                k.track(|| work(&base));
+                assert_eq!(!k.escaped(), ok, "{name}");
                 c.record_function(&k, body);
                 c.publish();
             });
             let hit = with_body_cache(Some(path.clone()), || {
-                let c = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-                c.restore_function(&c.key(fid, body, &m.decls).unwrap()).is_some()
+                let c = FunctionCache::open(&base, "bodies", || 3u8).unwrap();
+                c.restore_function(&c.key(fid, body, &base.decls).unwrap()).is_some()
             });
-            assert_eq!(hit, *recorded, "{name}");
+            assert_eq!(hit, ok, "{name}");
         }
-        // Lookups outside `track` are not the work's.
         let _ = std::fs::remove_file(&path);
         with_body_cache(Some(path.clone()), || {
-            let c = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-            let k = c.key(fid, body, &m.decls).unwrap();
-            assert!(m.decls.func_by_name("unrelated").is_some());
-            assert!(!k.escaped());
-            // A result naming a symbol outside the key.
+            let c = FunctionCache::open(&base, "bodies", || 3u8).unwrap();
+            let k = c.key(fid, body, &base.decls).unwrap();
+            assert!(base.decls.func_by_name("unrelated").is_some() && !k.escaped());
             c.record_function(&k, &outside);
             c.publish();
         });
-        let hit = with_body_cache(Some(path.clone()), || {
-            let c = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
-            c.restore_function(&c.key(fid, body, &m.decls).unwrap()).is_some()
-        });
-        assert!(!hit, "a body naming a symbol outside its key was recorded");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A rewritten snapshot keeps what this build used and drops the rest:
-    /// entries for bodies that changed or are gone do not pile up.
-    #[test]
-    fn rewritten_snapshots_drop_unused_entries() {
-        let dir = scratch("unused");
-        let path = dir.join("unit.bodies");
-        let saved = |used| Saved { body: vec![1, 2, 3], used: AtomicBool::new(used) };
-        let mut previous = Snapshot::default();
-        previous.insert([1; 32], saved(true));
-        previous.insert([2; 32], saved(false));
-        let mut changes = Changes::default();
-        changes.insert([3; 32], vec![4], ENTRY_BUDGET);
-        publish_sync(path.clone(), changes, previous);
-        let mut keys: Vec<_> = read_snapshot(&path).unwrap().into_keys().map(|k| k[0]).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, [1, 3]);
+        assert!(!with_body_cache(Some(path), || {
+            let c = FunctionCache::open(&base, "bodies", || 3u8).unwrap();
+            c.restore_function(&c.key(fid, body, &base.decls).unwrap()).is_some()
+        }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

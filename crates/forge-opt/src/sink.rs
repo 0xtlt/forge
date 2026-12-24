@@ -1,22 +1,10 @@
-//! Sinks a computation into the only branch target that uses it.
+//! Sinks a pure computation (or nonvolatile `readonly notrap` load across a
+//! pure suffix) into the single-predecessor branch target that dominates all
+//! its uses.
 //!
-//! ```text
-//! loop: rest_len = isub n, i              loop: b = load.i8 p+i
-//!       b = load.i8 p+i                         brif b, esc, loop
-//!       brif b, esc, loop            =>   esc:  rest_len = isub n, i
-//! esc:  ... rest_len ...                        ... rest_len ...
-//! ```
-//! `bytes.split_at(i)` / `split_first()` in a scanning loop compute the
-//! remainder of the slice on every iteration, for the exit that handles a
-//! special byte. A pure instruction all of whose uses are dominated by one
-//! successor of its block, a successor that has no other predecessor, is
-//! computed there instead: the other paths out of the block no longer pay
-//! for it (nor keep its result in a register or a stack slot).
-//!
-//! A cycle through the target must pass through its sole predecessor too,
-//! so sinking cannot move the computation into a deeper loop. Nonvolatile
-//! `readonly notrap` loads can also sink through an ordinary branch when
-//! the rest of the source block has no memory or control effects.
+//! Because any cycle through the target must pass through its sole predecessor,
+//! sinking never moves work into a deeper loop, and the other paths out of the
+//! block neither execute the instruction nor keep its result live.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -24,8 +12,7 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::{iconst_of, make1, resolve_args};
 
-/// Maximum number of distinct branch/switch arms into which an `iconst` may be
-/// cloned when it is unused in the defining block and on at least one other arm.
+/// Max distinct branch/switch arms an `iconst` may be cloned into.
 const MAX_CONST_CLONE_ARMS: usize = 3;
 
 fn sinkable(d: &InstData, loads_ok: bool) -> bool {
@@ -156,10 +143,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                     }
                 }
             }
-            // Case C2: `base +/- idx` used only as Load/Store address(es) in a
-            // loop block `b`, plus uses dominated by one exit/cold/call single-
-            // pred target `t`. Cloning the add into `t` leaves `other_uses == 0`
-            // in `b` so the backend folds `[base + idx]` directly into the load.
+            // Case C2: `base +/- idx` used only as Load/Store address(es) in loop block `b`
+            // plus one exit/cold/call single-pred target `t`: clone into `t` so `[base + idx]` folds.
             if !ok
                 && may_loop
                 && has_in_b_use
@@ -178,10 +163,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                             ub.is_valid() && (ub != b || Some(u) == b_term)
                         })
                 };
-                // If an operand `v` died in `b` only because `bump` rewrote its
-                // later uses through `step = iadd(v, c)` (which IS live past
-                // `b`), we can recover `v` in `t` as `step + (-c)` without
-                // extending `v`'s live range across `step` in `b`.
+                // If `v` died in `b` only via `step = iadd(v, c)` (live past `b`), recover
+                // `v` in `t` as `step + (-c)` without extending `v`'s live range in `b`.
                 let find_live_or_step = |v: Value| -> Option<(Value, Option<(Value, i64)>)> {
                     if live_past_b(v) {
                         return Some((v, None));
@@ -342,9 +325,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                 inst_block[i.index()] = t;
                 moved.push((i, t));
             } else if is_iconst && used_targets.len() < succ_count {
-                // Clone the integer constant into the strict subset of single-
-                // predecessor arms that use it; the remaining arm(s) no longer
-                // materialize it.
+                // Clone `iconst` into the strict subset of single-pred arms that use it.
                 let r = f.first_result(i);
                 let ty = f.value_type(r);
                 let orig_users = users[r.index()].clone();
@@ -384,11 +365,8 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
             } else if let Some(iv) = iv_step_base
                 && used_targets.len() == 2
             {
-                // Case C1: `iv +/- const` is used in both arms of a 2-way `brif`,
-                // while `iv` itself is live in one arm and dead in the other.
-                // Cloning the step into both arms lets the arm where `iv` dies
-                // update `iv` in place instead of holding both live and copying
-                // on the back edge.
+                // Case C1: `iv +/- const` used in both arms of a 2-way `brif`, with `iv` live
+                // in only one arm: cloning lets the arm where `iv` dies update `iv` in place.
                 let mut iv_in_0 = false;
                 let mut iv_in_1 = false;
                 let mut iv_in_merge = false;
@@ -403,9 +381,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
                         } else if dt.dominates(targets[1], ub) {
                             iv_in_1 = true;
                         } else if ub != b && dt.dominates(b, ub) {
-                            // `iv` is still used at or after a post-diamond
-                            // merge dominated by `b`, so neither arm can update
-                            // `iv` in place.
+                            // `iv` is live past a post-diamond merge, so neither arm updates in place.
                             iv_in_merge = true;
                             break;
                         }
@@ -558,11 +534,8 @@ pub(crate) fn sink_probe_bounds(f: &mut Function, cx: &PassCtx) -> bool {
     !moves.is_empty()
 }
 
-/// A tag constant can feed an immediate-only comparison on the hot path
-/// and a cold panic diagnostic. Keeping that SSA value live for the panic
-/// otherwise makes x86 materialize it in a GPR on every successful iteration.
-/// Rematerialize it in the cold block instead, leaving the hot immediate
-/// use undisturbed. Run after block placement has marked the cold region.
+/// Rematerializes an immediate-only hot-compare constant in cold blocks
+/// (post-layout) so cold diagnostics do not force a hot-path GPR copy.
 pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
     if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64 || f.opt_size.level() != 0
         || !f.layout.iter().any(|&b| f.blocks[b.index()].cold)
@@ -625,184 +598,117 @@ pub(crate) fn clone_cold_cmp_constants(f: &mut Function, cx: &PassCtx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OptLevel;
+    use crate::test_util::{body, interp_check, interp_check_i64, opt, parse, run_pass_fn, text};
     use forge_interp::{Interpreter, Val};
-    use forge_ir::{parse::parse_module, verify::verify_module};
 
-    fn apply(src: &str) -> (Module, Module, bool) {
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
+    fn sink_fn(src: &str) -> (Module, Module, bool) {
+        run_pass_fn(src, "f", "sink", OptLevel::O2)
+    }
+
+    fn run_x86_o3(src: &str, pass: impl FnOnce(&mut Function, &PassCtx) -> bool) -> (Module, Module, bool) {
+        let orig = parse(src);
         let mut m = orig.clone();
+        m.decls.x86_64 = true;
         let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
-        let changed = crate::run_pass("sink", m.bodies[id.index()].as_mut().unwrap(), &cx);
-        verify_module(&m).unwrap();
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
+        let changed = pass(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
         (orig, m, changed)
+    }
+
+    fn has_iadd(f: &Function, b: Block) -> bool {
+        f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Iadd, .. }))
     }
 
     #[test]
     fn nested_probe_bound_sinks_to_compare_and_cold_diagnostic() {
-        let ir = r#"
-func @f(i64, i64, i64) -> i64 export {
-block0(v0: i64, v1: i64, v2: i64):
-  v3 = load.i32 readonly notrap scoped v0+8
-  v4 = uext.i64 v3
-  v5 = iconst.i16 1
-  jump block1
-block1:
-  v6 = load.v128 notrap v1
-  v7 = vbitmask.i8x16 v6
-  v8 = trunc.i16 v7
-  brif v8, block2(v8), block6
-block2(v9: i16):
-  v10 = load.i32 notrap v2
-  v11 = icmp ult v10, v3
-  brif v11, block3, block5
-block3:
-  v12 = isub v9, v5
-  brif v12, block2(v12), block4
-block4:
-  jump block1
-block5: cold
-  jump block7(v4)
-block7(v13: i64): cold
-  return v13
-block6:
-  return v0
-}
-"#;
-        for (flags, expected) in [("readonly notrap scoped", true), ("readonly scoped", false), ("notrap", false),
-            ("readonly notrap volatile", false)] {
-            let mut m = parse_module(&ir.replace("readonly notrap scoped", flags)).unwrap();
-            verify_module(&m).unwrap();
-            m.decls.x86_64 = true;
-            let id = m.decls.func_by_name("f").unwrap();
-            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-            let f = m.bodies[id.index()].as_mut().unwrap();
-            let changed = sink_probe_bounds(f, &cx);
+        let ir = concat!(
+            "func @f(i64, i64, i64) -> i64 export {\n",
+            "block0(v0: i64, v1: i64, v2: i64):\n  v3 = load.i32 readonly notrap scoped v0+8\n  v4 = uext.i64 v3\n  v5 = iconst.i16 1\n  jump block1\n",
+            "block1:\n  v6 = load.v128 notrap v1\n  v7 = vbitmask.i8x16 v6\n  v8 = trunc.i16 v7\n  brif v8, block2(v8), block6\n",
+            "block2(v9: i16):\n  v10 = load.i32 notrap v2\n  v11 = icmp ult v10, v3\n  brif v11, block3, block5\n",
+            "block3:\n  v12 = isub v9, v5\n  brif v12, block2(v12), block4\n",
+            "block4:\n  jump block1\n",
+            "block5: cold\n  jump block7(v4)\n",
+            "block7(v13: i64): cold\n  return v13\n",
+            "block6:\n  return v0\n}\n",
+        );
+        for (flags, expected) in [
+            ("readonly notrap scoped", true),
+            ("readonly scoped", false),
+            ("notrap", false),
+            ("readonly notrap volatile", false),
+        ] {
+            let (_, m, changed) = run_x86_o3(&ir.replace("readonly notrap scoped", flags), sink_probe_bounds);
             assert_eq!(changed, expected, "{flags}");
             if expected {
+                let f = body(&m, "f");
                 let loads: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { offset: 8, .. })).collect();
                 assert_eq!(loads.len(), 2);
                 assert!(loads.iter().all(|&(b, _)| Some(b) != f.entry_block()));
                 assert!(loads.iter().any(|&(b, _)| f.blocks[b.index()].cold));
             }
-            verify_module(&m).unwrap();
         }
     }
 
     #[test]
-    fn cold_diagnostic_constant_is_not_live_on_the_hot_compare() {
-        let src=r#"
-func @f(i64, i8) -> i64 export {
-block0(x: i64, rare: i8):
-  k = iconst.i64 278
-  eq = icmp eq x, k
-  brif eq, block1, block2
-block1:
-  brif rare, block3, block2
-block2:
-  return x
-block3: cold
-  jump block4(k)
-block4(c: i64): cold
-  return c
-}
-"#;
-        for (from,to,expected) in [
-            ("k = iconst.i64 278","k = iconst.i64 278",true),
-            ("k = iconst.i64 278","k = iconst.i64 4294967296",false),
-            ("block3: cold","block3:",false),
-            ("return x","return k",false),
+    fn cold_diagnostic_constant_cloning_and_invoke_unwind_edge() {
+        let src = concat!(
+            "func @f(i64, i8) -> i64 export {\n",
+            "block0(x: i64, rare: i8):\n  k = iconst.i64 278\n  eq = icmp eq x, k\n  brif eq, block1, block2\n",
+            "block1:\n  brif rare, block3, block2\n",
+            "block2:\n  return x\n",
+            "block3: cold\n  jump block4(k)\n",
+            "block4(c: i64): cold\n  return c\n}\n",
+        );
+        let cases: Vec<Vec<Val>> = [0u64, 277, 278, 279, 4294967296]
+            .into_iter()
+            .flat_map(|x| [0i8, 1].map(move |rare| vec![Val::u64(x), Val::i8(rare)]))
+            .collect();
+        for (from, to, expected) in [
+            ("k = iconst.i64 278", "k = iconst.i64 278", true),
+            ("k = iconst.i64 278", "k = iconst.i64 4294967296", false),
+            ("block3: cold", "block3:", false),
+            ("return x", "return k", false),
         ] {
-            let before=parse_module(&src.replace(from,to)).unwrap();
-            verify_module(&before).unwrap();
-            let mut m=before.clone();
-            m.decls.x86_64=true;
-            let id=m.decls.func_by_name("f").unwrap();
-            let cx=PassCtx{decls:&m.decls,level:crate::OptLevel::O3,attrs:None};
-            let f=m.bodies[id.index()].as_mut().unwrap();
-            assert_eq!(clone_cold_cmp_constants(f,&cx),expected,"{to}");
-            verify_module(&m).unwrap();
-            let f=m.body(id).unwrap();
-            let n=f.layout_insts().filter(|&(_,i)|matches!(f.inst(i),InstData::Iconst{..})).count();
-            assert_eq!(n,if expected {2}else{1});
-            for x in [0,277,278,279,4294967296] {
-                for rare in [0,1] {
-                    let inputs=[Val::u64(x),Val::i8(rare)];
-                    let mut a=Interpreter::new(&before);let mut b=Interpreter::new(&m);
-                    assert_eq!(a.call(id,&inputs).unwrap(),b.call(id,&inputs).unwrap());
-                }
-            }
+            let (before, m, changed) = run_x86_o3(&src.replace(from, to), clone_cold_cmp_constants);
+            assert_eq!(changed, expected, "{to}");
+            let f = body(&m, "f");
+            let n = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Iconst { .. })).count();
+            assert_eq!(n, if expected { 2 } else { 1 });
+            interp_check(&before, &m, "f", &cases);
         }
-    }
 
-    #[test]
-    fn cold_compare_constant_is_available_on_the_invoke_unwind_edge() {
-        // Two calls share the pad so its argument survives simplification at -O3.
-        let mut m = parse_module(r#"
-unwind
-decl @thrower(i64) -> i64 import
-func @f(i64, i64) -> i64 export {
-block0(x: i64, rare: i64):
-  k = iconst.i64 278
-  eq = icmp eq x, k
-  brif eq, block3, block1
-block1:
-  brif rare, block6, block2
-block2:
-  return x
-block3: cold
-  t = call @thrower(rare)
-  invoke block4, catch block5(k)
-block4:
-  return t
-block5(c: i64): cold
-  p = landingpad
-  r = iadd p, c
-  return r
-block6: cold
-  u = call @thrower(x)
-  invoke block7, catch block5(rare)
-block7:
-  return u
-}
-"#).unwrap();
-        m.decls.x86_64 = true;
-        verify_module(&m).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        let f = m.bodies[id.index()].as_mut().unwrap();
-        assert!(crate::run_pass("layout", f, &cx));
-
-        // The unwind edge leaves at the call. Check that the argument was
-        // cloned into the calling block and let the verifier check its order.
+        // Two calls share the pad so its arg survives -O3; `k` must clone into the calling block.
+        let (_, m, changed) = run_x86_o3(concat!(
+            "unwind\ndecl @thrower(i64) -> i64 import\nfunc @f(i64, i64) -> i64 export {\n",
+            "block0(x: i64, rare: i64):\n  k = iconst.i64 278\n  eq = icmp eq x, k\n  brif eq, block3, block1\n",
+            "block1:\n  brif rare, block6, block2\nblock2:\n  return x\n",
+            "block3: cold\n  t = call @thrower(rare)\n  invoke block4, catch block5(k)\nblock4:\n  return t\n",
+            "block5(c: i64): cold\n  p = landingpad\n  r = iadd p, c\n  return r\n",
+            "block6: cold\n  u = call @thrower(x)\n  invoke block7, catch block5(rare)\nblock7:\n  return u\n}\n",
+        ), |f, cx| crate::run_pass("layout", f, cx));
+        assert!(changed);
+        let f = body(&m, "f");
         assert!(f.layout_insts().any(|(b, i)| {
             let InstData::Invoke { unwind, .. } = *f.inst(i) else { return false };
             let [arg] = f.list(unwind.args) else { return false };
             f.value_inst(*arg).is_some_and(|def| f.block_insts(b).contains(&def))
         }), "{f}");
-        verify_module(&m).unwrap();
     }
 
     #[test]
-    fn sinks_a_readonly_load_and_its_user_to_the_cold_arm() {
-        let (orig, m, changed) = apply(r#"
-data @byte local rodata align 1 = "\0d"
-func @f(i8, i64) -> i64 export {
-block0(v0: i8, v1: i64):
-  v2 = load.i8 readonly notrap v1
-  v3 = uext.i64 v2
-  brif v0, block1, block2
-block1: cold
-  return v3
-block2:
-  v4 = iconst.i64 0
-  return v4
-}
-"#);
+    fn readonly_load_sinks_to_cold_arm_and_respects_effects_and_landingpad() {
+        let (orig, m, changed) = sink_fn(concat!(
+            r#"data @byte local rodata align 1 = "\0d""#, "\n",
+            "func @f(i8, i64) -> i64 export {\n",
+            "block0(v0: i8, v1: i64):\n  v2 = load.i8 readonly notrap v1\n  v3 = uext.i64 v2\n  brif v0, block1, block2\n",
+            "block1: cold\n  return v3\nblock2:\n  v4 = iconst.i64 0\n  return v4\n}\n",
+        ));
         assert!(changed);
         let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
+        let f = body(&m, "f");
         assert_eq!(f.block_insts(f.entry_block().unwrap()).len(), 1);
         let cold = f.block_insts(f.layout[1]);
         assert!(matches!(f.inst(cold[0]), InstData::Load { .. }));
@@ -817,10 +723,7 @@ block2:
             assert_eq!(after.call(id, &args).unwrap(), result);
             assert_eq!(before.steps - after.steps, saved);
         }
-    }
 
-    #[test]
-    fn keeps_loads_that_can_trap_or_would_cross_memory_effects() {
         for (flags, effect) in [
             ("readonly", ""),
             ("notrap", ""),
@@ -830,60 +733,20 @@ block2:
             ("readonly notrap", "v4 = atomic_load.i64 acquire v2"),
             ("readonly notrap", "v4 = load.i64 notrap volatile v2"),
         ] {
-            let src = format!(r#"
-decl @opaque(i64) import
-func @f(i8, i64, i64) -> i8 export {{
-block0(v0: i8, v1: i64, v2: i64):
-  v3 = load.i8 {flags} v1
-  {effect}
-  brif v0, block1, block2
-block1: cold
-  return v3
-block2:
-  return v0
-}}
-"#);
-            assert!(!apply(&src).2, "{flags} across {effect}");
+            let src = format!(
+                "decl @opaque(i64) import\nfunc @f(i8, i64, i64) -> i8 export {{\nblock0(v0: i8, v1: i64, v2: i64):\n  v3 = load.i8 {flags} v1\n  {effect}\n  brif v0, block1, block2\nblock1: cold\n  return v3\nblock2:\n  return v0\n}}\n"
+            );
+            assert!(!sink_fn(&src).2, "{flags} across {effect}");
         }
-    }
 
-    #[test]
-    fn keeps_a_load_outside_a_loop_and_across_an_invoke() {
-        assert!(!apply(r#"
-func @f(i64, i64) -> i8 export {
-block0(v0: i64, v1: i64):
-  v2 = load.i8 readonly notrap v1
-  brif v0, block1(v0), block2
-block1(v3: i64):
-  v4 = iconst.i64 1
-  v5 = isub v3, v4
-  brif v5, block1(v5), block3
-block2:
-  v6 = iconst.i8 0
-  return v6
-block3:
-  return v2
-}
-"#).2);
-        let (_, m, changed) = apply(r#"
-unwind
-decl @opaque(i64) import
-func @f(i64, i64) -> i64 export {
-block0(v0: i64, v1: i64):
-  v2 = load.i64 readonly notrap v1
-  v3 = imul v0, v0
-  call @opaque(v0)
-  invoke block1, catch block2
-block1:
-  return v2
-block2: cold
-  v4 = landingpad
-  v5 = iadd v3, v4
-  return v5
-}
-"#);
+        // Across invoke: load stays before call; pure `imul` sinks after `landingpad`.
+        let (_, m, changed) = sink_fn(concat!(
+            "unwind\ndecl @opaque(i64) import\nfunc @f(i64, i64) -> i64 export {\n",
+            "block0(v0: i64, v1: i64):\n  v2 = load.i64 readonly notrap v1\n  v3 = imul v0, v0\n  call @opaque(v0)\n  invoke block1, catch block2\n",
+            "block1:\n  return v2\nblock2: cold\n  v4 = landingpad\n  v5 = iadd v3, v4\n  return v5\n}\n",
+        ));
         assert!(changed);
-        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let f = body(&m, "f");
         assert!(matches!(f.inst(f.block_insts(f.layout[0])[0]), InstData::Load { .. }));
         let pad = f.block_insts(f.layout[2]);
         assert!(matches!(f.inst(pad[0]), InstData::LandingPad));
@@ -891,400 +754,124 @@ block2: cold
     }
 
     #[test]
-    fn sinks_cold_switch_arm_iconsts_out_of_hot_loop_dominator() {
-        use forge_interp::{check_refines, run_outcome};
-        let (orig, m, changed) = apply(r#"
-func @f(i32, i32) -> i32 export {
-block0(c: i32, next: i32):
-  k0 = iconst.i32 0
-  jump block1(k0, c)
-block1(acc: i32, cur: i32):
-  c_slash = iconst.i32 47
-  c_at = iconst.i32 64
-  c_tick = iconst.i32 96
-  c_tilde = iconst.i32 126
-  c_dollar = iconst.i32 36
-  switch cur, block3 [92: block2]
-block2: cold
-  q1 = icmp eq next, c_slash
-  q2 = icmp eq next, c_at
-  q3 = icmp eq next, c_tick
-  q4 = icmp eq next, c_tilde
-  q5 = icmp eq next, c_dollar
-  o1 = bor q1, q2
-  o2 = bor q3, q4
-  o3 = bor o1, o2
-  o4 = bor o3, q5
-  ext = uext.i32 o4
-  jump block4(ext)
-block3:
-  one = iconst.i32 1
-  acc1 = iadd acc, one
-  next_cur = isub cur, one
-  brif next_cur, block1(acc1, next_cur), block4(acc1)
-block4(res: i32):
-  return res
-}
-"#);
+    fn sinks_and_clones_iconsts_and_rejects_unsafe_cases() {
+        let (orig, m, changed) = sink_fn(concat!(
+            "func @f(i32, i32) -> i32 export {\n",
+            "block0(c: i32, next: i32):\n  k0 = iconst.i32 0\n  jump block1(k0, c)\n",
+            "block1(acc: i32, cur: i32):\n  c0 = iconst.i32 47\n  c1 = iconst.i32 64\n  c2 = iconst.i32 96\n  c3 = iconst.i32 126\n  c4 = iconst.i32 36\n  switch cur, block3 [92: block2]\n",
+            "block2: cold\n  q0 = icmp eq next, c0\n  q1 = icmp eq next, c1\n  q2 = icmp eq next, c2\n  q3 = icmp eq next, c3\n  q4 = icmp eq next, c4\n",
+            "  o1 = bor q0, q1\n  o2 = bor q2, q3\n  o3 = bor o1, o2\n  o4 = bor o3, q4\n  ext = uext.i32 o4\n  jump block4(ext)\n",
+            "block3:\n  one = iconst.i32 1\n  acc1 = iadd acc, one\n  next_cur = isub cur, one\n  brif next_cur, block1(acc1, next_cur), block4(acc1)\n",
+            "block4(res: i32):\n  return res\n}\n",
+        ));
         assert!(changed);
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
-        // Hot loop header block1 must no longer materialize any of the 5 cold punctuation constants.
-        let b1 = f.layout[1];
-        assert!(
-            !f.block_insts(b1).iter().any(|&i| matches!(f.inst(i), InstData::Iconst { .. })),
-            "expected all 5 cold iconsts sunk out of loop header:\n{}",
-            forge_ir::print::function_to_string(f, Some(&m.decls))
+        let f = body(&m, "f");
+        assert!(!f.block_insts(f.layout[1]).iter().any(|&i| matches!(f.inst(i), InstData::Iconst { .. })), "{}", text(&m, "f"));
+        assert_eq!(f.block_insts(f.layout[2]).iter().filter(|&&i| matches!(f.inst(i), InstData::Iconst { .. })).count(), 5);
+        let cases: Vec<Vec<Val>> = [1i32, 3, 92].into_iter()
+            .flat_map(|c| [47i32, 64, 96, 126, 36, 65].map(move |next| vec![Val::i32(c), Val::i32(next)]))
+            .collect();
+        interp_check(&orig, &m, "f", &cases);
+
+        // Strict subset (2 of 3 switch arms): clones iconst out of block0.
+        let (orig, m, changed) = sink_fn(
+            "func @f(i32, i32) -> i32 export {\nblock0(tag: i32, x: i32):\n  k = iconst.i32 42\n  switch tag, block3 [1: block1, 2: block2]\nblock1:\n  r1 = iadd x, k\n  return r1\nblock2:\n  r2 = isub x, k\n  return r2\nblock3:\n  return x\n}\n",
         );
-        let b2 = f.layout[2];
-        let sunk_consts = f.block_insts(b2).iter().filter(|&&i| matches!(f.inst(i), InstData::Iconst { .. })).count();
-        assert_eq!(sunk_consts, 5);
-        for c in [1i32, 3, 92] {
-            for next in [47i32, 64, 96, 126, 36, 65] {
-                let args = [Val::i32(c), Val::i32(next)];
-                check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
+        assert!(changed);
+        assert_eq!(body(&m, "f").block_insts(body(&m, "f").layout[0]).len(), 1);
+        let cases: Vec<Vec<Val>> = [0i32, 1, 2, 99].into_iter()
+            .flat_map(|tag| [-10i32, 0, 50].map(move |x| vec![Val::i32(tag), Val::i32(x)]))
+            .collect();
+        interp_check(&orig, &m, "f", &cases);
+
+        // Negatives: load/iconst before loop, iconst in all arms, iv-step base live in both arms.
+        for (name, src) in [
+            ("load_before_loop", "func @f(i64, i64) -> i8 export {\nblock0(v0: i64, v1: i64):\n  v2 = load.i8 readonly notrap v1\n  brif v0, block1(v0), block2\nblock1(v3: i64):\n  v4 = iconst.i64 1\n  v5 = isub v3, v4\n  brif v5, block1(v5), block3\nblock2:\n  v6 = iconst.i8 0\n  return v6\nblock3:\n  return v2\n}\n"),
+            ("iconst_all_arms", "func @f(i8, i32) -> i32 export {\nblock0(cond: i8, x: i32):\n  k = iconst.i32 42\n  brif cond, block1, block2\nblock1:\n  r1 = iadd x, k\n  return r1\nblock2:\n  r2 = isub x, k\n  return r2\n}\n"),
+            ("iconst_before_loop", "func @f(i32) -> i32 export {\nblock0(n: i32):\n  step = iconst.i32 1\n  brif n, block1(n), block2\nblock1(i: i32):\n  j = isub i, step\n  brif j, block1(j), block2\nblock2:\n  return n\n}\n"),
+            ("iv_base_both_arms", "func @f(i64, i64) -> i64 export {\nblock0(i: i64, cond: i64):\n  one = iconst.i64 1\n  i1 = iadd i, one\n  brif cond, block1, block2\nblock1:\n  a = iadd i, i1\n  return a\nblock2:\n  b = isub i1, i\n  return b\n}\n"),
+        ] {
+            assert!(!sink_fn(src).2, "{name}");
+        }
+    }
+
+    #[test]
+    fn case_c1_clones_iv_step_unless_base_is_live_at_merge() {
+        let (orig, m, changed) = sink_fn(concat!(
+            "func @f(i64, i64, i64) -> i64 export {\n",
+            "block0(n: i64, k: i64, acc0: i64):\n  z = iconst.i64 0\n  c0 = icmp ult z, n\n  brif c0, block1(z, acc0), block4(acc0)\n",
+            "block1(i: i64, acc: i64):\n  one = iconst.i64 1\n  i1 = iadd i, one\n  hit = icmp eq i, k\n  brif hit, block2, block3\n",
+            "block2:\n  s = iadd i, i1\n  res = iadd acc, s\n  jump block4(res)\n",
+            "block3:\n  more = icmp ult i1, n\n  brif more, block1(i1, acc), block4(acc)\n",
+            "block4(out: i64):\n  return out\n}\n",
+        ));
+        assert!(changed);
+        let f = body(&m, "f");
+        assert!(!has_iadd(f, f.layout[1]), "expected i+1 cloned out of block1:\n{}", text(&m, "f"));
+        interp_check_i64(&orig, &m, "f", &[&[0, 0, 7], &[1, 0, 7], &[5, 2, 7], &[5, 9, 7]]);
+
+        // `p` is still used at merge `block3`, so `p1 = iadd p, 1` must not clone into `block2`.
+        let (_, m, _) = sink_fn(concat!(
+            "func @f(i64) -> i64 export {\n",
+            "block0(p: i64):\n  b = load.i8 notrap p\n  one = iconst.i64 1\n  p1 = iadd p, one\n  lim = iconst.i8 128\n  non_ascii = icmp uge b, lim\n  brif non_ascii, block1, block2\n",
+            "block1:\n  b2 = load.i8 notrap p1\n  two = iconst.i64 2\n  p2 = iadd p, two\n  u2 = uext.i64 b2\n  jump block3(p2, u2)\n",
+            "block2:\n  u1 = uext.i64 b\n  jump block3(p1, u1)\n",
+            "block3(next_p: i64, ch: i64):\n  diff = isub next_p, p\n  res = iadd diff, ch\n  return res\n}\n",
+        ));
+        let f = body(&m, "f");
+        assert!(!has_iadd(f, f.layout[2]), "cloned across live merge base:\n{}", text(&m, "f"));
+    }
+
+    #[test]
+    fn case_c2_rematerializes_loop_exit_addr_and_handles_edge_cases() {
+        let c2_loop = |data: &str, body_ir: &str, exit_var: &str| {
+            format!(
+                "{data}\nfunc @f(i64, i64) -> i64 export {{\nblock0(base: i64, len: i64):\n  z = iconst.i64 0\n  c0 = icmp ult z, len\n  brif c0, block1(z), block4(z)\nblock1(i: i64):\n{body_ir}\n  one = iconst.i64 1\n  i1 = iadd i, one\n  brif b, block2, block3\nblock2:\n  res = isub {exit_var}, base\n  jump block4(res)\nblock3:\n  more = icmp ult i1, len\n  brif more, block1(i1), block4(len)\nblock4(out: i64):\n  return out\n}}\n"
+            )
+        };
+        let check_buf = |orig: &Module, m: &Module| {
+            let buf = orig.decls.data_by_name("buf").unwrap();
+            let base = Interpreter::new(orig).symbol_addr(Symbol::Data(buf));
+            let cases: Vec<Vec<Val>> = (0..=4u64).map(|len| vec![Val::u64(base), Val::u64(len)]).collect();
+            interp_check(orig, m, "f", &cases);
+        };
+
+        // Positive: `addr = iadd base, i` rematerializes in exit `block2` via `i1 + (-1)`.
+        let pos = c2_loop(r#"data @buf local rodata align 1 = "\00\00\07\00""#, "  addr = iadd base, i\n  b = load.i8 notrap addr", "addr");
+        let (orig, m, changed) = sink_fn(&pos);
+        assert!(changed);
+        let f = body(&m, "f");
+        assert!(has_iadd(f, f.layout[2]), "expected rematerialized addr in block2:\n{}", text(&m, "f"));
+        check_buf(&orig, &m);
+
+        // Regression: `q = iadd p, off` must not pick self as step; verify O2/O3 with large 64-bit offsets.
+        let self_step = c2_loop(
+            r#"data @buf local rodata align 1 = "\00\00\07\00\00\00\00\00\00\00\00\00\00\00\00\00""#,
+            "  p = iadd base, i\n  off = iconst.i64 8\n  q = iadd p, off\n  b = load.i8 notrap q",
+            "q",
+        );
+        let (orig, m, _) = sink_fn(&self_step);
+        check_buf(&orig, &m);
+        let large_off = self_step.replace("iconst.i64 8", "iconst.i64 4294967296");
+        let ptr_walk = concat!(
+            "func @f(i64, i64) -> i64 export {\nblock0(base: i64, end: i64):\n  jump block1(base)\n",
+            "block1(p: i64):\n  off = iconst.i64 4294967296\n  q = iadd p, off\n  b = load.i8 notrap q\n  one = iconst.i64 1\n  p1 = iadd p, one\n  brif b, block2, block3\n",
+            "block2:\n  res = isub q, base\n  return res\nblock3:\n  more = icmp ult p1, end\n  brif more, block1(p1), block4\nblock4:\n  z = iconst.i64 0\n  return z\n}\n",
+        );
+        for psrc in [large_off.as_str(), ptr_walk] {
+            for level in [OptLevel::O2, OptLevel::O3] {
+                let _ = opt(psrc, level);
             }
         }
-    }
 
-    #[test]
-    fn clones_iconst_into_strict_subset_of_switch_arms_but_not_into_all_arms_or_deeper_loop() {
-        use forge_interp::{check_refines, run_outcome};
-        // Strict subset (2 of 3 switch arms): constant sinks out of switch block.
-        let (orig, m, changed) = apply(r#"
-func @f(i32, i32) -> i32 export {
-block0(tag: i32, x: i32):
-  k = iconst.i32 42
-  switch tag, block3 [1: block1, 2: block2]
-block1:
-  r1 = iadd x, k
-  return r1
-block2:
-  r2 = isub x, k
-  return r2
-block3:
-  return x
-}
-"#);
-        assert!(changed);
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
-        assert_eq!(f.block_insts(f.layout[0]).len(), 1);
-        for tag in [0i32, 1, 2, 99] {
-            for x in [-10i32, 0, 50] {
-                let args = [Val::i32(tag), Val::i32(x)];
-                check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
-            }
-        }
-
-        // Negative: used in ALL arms of a 2-way brif -> must NOT clone.
-        assert!(!apply(r#"
-func @f(i8, i32) -> i32 export {
-block0(cond: i8, x: i32):
-  k = iconst.i32 42
-  brif cond, block1, block2
-block1:
-  r1 = iadd x, k
-  return r1
-block2:
-  r2 = isub x, k
-  return r2
-}
-"#).2);
-
-        // Negative (loop-depth safety): constant in preheader used inside a loop
-        // header (2 preds) must NEVER sink into the deeper loop.
-        assert!(!apply(r#"
-func @f(i32) -> i32 export {
-block0(n: i32):
-  step = iconst.i32 1
-  brif n, block1(n), block2
-block1(i: i32):
-  j = isub i, step
-  brif j, block1(j), block2
-block2:
-  return n
-}
-"#).2);
-    }
-
-    #[test]
-    fn clones_iv_step_across_two_way_brif_when_base_dies_on_one_arm() {
-        use forge_interp::{check_refines, run_outcome};
-        let (orig, m, changed) = apply(r#"
-func @f(i64, i64, i64) -> i64 export {
-block0(n: i64, k: i64, acc0: i64):
-  z = iconst.i64 0
-  c0 = icmp ult z, n
-  brif c0, block1(z, acc0), block4(acc0)
-block1(i: i64, acc: i64):
-  one = iconst.i64 1
-  i1 = iadd i, one
-  hit = icmp eq i, k
-  brif hit, block2, block3
-block2:
-  s = iadd i, i1
-  res = iadd acc, s
-  jump block4(res)
-block3:
-  more = icmp ult i1, n
-  brif more, block1(i1, acc), block4(acc)
-block4(out: i64):
-  return out
-}
-"#);
-        assert!(changed);
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        // `i1 = iadd i, one` is cloned out of block1 into block2 and block3 so
-        // `i` dies at `i + 1` in block3 (in-place increment, no back-edge copy).
-        assert!(
-            !f.block_insts(f.layout[1]).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
-            "expected i+1 cloned out of block1:\n{ir}"
-        );
-        for (n, k) in [(0i64, 0), (1, 0), (5, 2), (5, 9)] {
-            let args = [Val::i64(n), Val::i64(k), Val::i64(7)];
-            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
-        }
-
-        // Negative: when `i` is live in BOTH arms, do not clone `i + 1`.
-        assert!(!apply(r#"
-func @f(i64, i64) -> i64 export {
-block0(i: i64, cond: i64):
-  one = iconst.i64 1
-  i1 = iadd i, one
-  brif cond, block1, block2
-block1:
-  a = iadd i, i1
-  return a
-block2:
-  b = isub i1, i
-  return b
-}
-"#).2);
-    }
-
-    #[test]
-    fn rematerializes_load_addr_add_into_loop_exit_arm() {
-        use forge_interp::{check_refines, run_outcome};
-        let (orig, m, changed) = apply(r#"
-data @buf local rodata align 1 = "\00\00\07\00"
-func @f(i64, i64) -> i64 export {
-block0(base: i64, len: i64):
-  z = iconst.i64 0
-  c0 = icmp ult z, len
-  brif c0, block1(z), block4(z)
-block1(i: i64):
-  addr = iadd base, i
-  b = load.i8 notrap addr
-  one = iconst.i64 1
-  i1 = iadd i, one
-  brif b, block2, block3
-block2:
-  res = isub addr, base
-  jump block4(res)
-block3:
-  more = icmp ult i1, len
-  brif more, block1(i1), block4(len)
-block4(out: i64):
-  return out
-}
-"#);
-        assert!(changed);
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        // `block2` gets its own `iadd` (via `i1 + (-1)` since `i` died in block1),
-        // leaving `addr` in `block1` with only its `load` use.
-        let b2 = f.layout[2];
-        assert!(
-            f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
-            "expected rematerialized address add in exit block:\n{ir}"
-        );
-        let buf = orig.decls.data_by_name("buf").unwrap();
-        let base = Interpreter::new(&orig).symbol_addr(Symbol::Data(buf));
-        for len in [0u64, 1, 2, 3, 4] {
-            let args = [Val::u64(base), Val::u64(len)];
-            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
-        }
-    }
-
-    #[test]
-    fn case_c2_does_not_pick_self_as_step() {
-        use forge_interp::{check_refines, run_outcome};
-        let src = r#"
-data @buf local rodata align 1 = "\00\00\07\00\00\00\00\00\00\00\00\00\00\00\00\00"
-func @f(i64, i64) -> i64 export {
-block0(base: i64, len: i64):
-  z = iconst.i64 0
-  c0 = icmp ult z, len
-  brif c0, block1(z), block4(z)
-block1(i: i64):
-  p = iadd base, i
-  eight = iconst.i64 8
-  q = iadd p, eight
-  b = load.i8 notrap q
-  one = iconst.i64 1
-  i1 = iadd i, one
-  brif b, block2, block3
-block2:
-  res = isub q, base
-  jump block4(res)
-block3:
-  more = icmp ult i1, len
-  brif more, block1(i1), block4(len)
-block4(out: i64):
-  return out
-}
-"#;
-        let (orig, m, _) = apply(src);
-        let id = m.decls.func_by_name("f").unwrap();
-        let buf = orig.decls.data_by_name("buf").unwrap();
-        let base = Interpreter::new(&orig).symbol_addr(Symbol::Data(buf));
-        for len in [0u64, 1, 2, 3, 4] {
-            let args = [Val::u64(base), Val::u64(len)];
-            check_refines(&run_outcome(&orig, id, &args, 500), &run_outcome(&m, id, &args, 500)).unwrap();
-        }
-
-        // Also exercise the full O2/O3 pipeline with large 64-bit offsets that
-        // do not fold into load displacements.
-        let pipeline_srcs = [
-            r#"
-func @f(i64, i64) -> i64 export {
-block0(base: i64, len: i64):
-  z = iconst.i64 0
-  c0 = icmp ult z, len
-  brif c0, block1(z), block4(z)
-block1(i: i64):
-  p = iadd base, i
-  off = iconst.i64 4294967296
-  q = iadd p, off
-  b = load.i8 notrap q
-  one = iconst.i64 1
-  i1 = iadd i, one
-  brif b, block2, block3
-block2:
-  res = isub q, base
-  jump block4(res)
-block3:
-  more = icmp ult i1, len
-  brif more, block1(i1), block4(len)
-block4(out: i64):
-  return out
-}
-"#,
-            r#"
-func @f(i64, i64) -> i64 export {
-block0(base: i64, end: i64):
-  jump block1(base)
-block1(p: i64):
-  off = iconst.i64 4294967296
-  q = iadd p, off
-  b = load.i8 notrap q
-  one = iconst.i64 1
-  p1 = iadd p, one
-  brif b, block2, block3
-block2:
-  res = isub q, base
-  return res
-block3:
-  more = icmp ult p1, end
-  brif more, block1(p1), block4
-block4:
-  z = iconst.i64 0
-  return z
-}
-"#,
-        ];
-        for psrc in pipeline_srcs {
-            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
-                let mut pm = parse_module(psrc).unwrap();
-                verify_module(&pm).unwrap();
-                crate::optimize_module(&mut pm, level);
-                verify_module(&pm).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn case_c2_aborts_on_unreachable_user() {
-        let src = r#"
-func @f(i64, i64) -> i64 export {
-block0(base: i64, len: i64):
-  z = iconst.i64 0
-  jump block1(z)
-block1(i: i64):
-  addr = iadd base, i
-  b = load.i8 notrap addr
-  one = iconst.i64 1
-  i1 = iadd i, one
-  brif b, block2, block3
-block2:
-  r = isub addr, base
-  return r
-block5:
-  q = iadd addr, addr
-  return q
-block3:
-  more = icmp ult i1, len
-  brif more, block1(i1), block4
-block4:
-  x = iadd addr, base
-  return x
-}
-"#;
-        let (_orig, m, _) = apply(src);
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        // `addr` must not be rematerialized into `block2` when its user list
-        // contains an unreachable block (`block5`) and a non-dominated use in `block4`.
-        let b2 = f.layout[2];
-        assert!(
-            !f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
-            "must not clone addr into block2 when user list hits an unreachable block:\n{ir}"
-        );
-        verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn case_c1_skips_when_base_is_live_at_post_diamond_merge() {
-        let src = r#"
-func @f(i64) -> i64 export {
-block0(p: i64):
-  b = load.i8 notrap p
-  one = iconst.i64 1
-  p1 = iadd p, one
-  lim = iconst.i8 128
-  non_ascii = icmp uge b, lim
-  brif non_ascii, block1, block2
-block1:
-  b2 = load.i8 notrap p1
-  two = iconst.i64 2
-  p2 = iadd p, two
-  u2 = uext.i64 b2
-  jump block3(p2, u2)
-block2:
-  u1 = uext.i64 b
-  jump block3(p1, u1)
-block3(next_p: i64, ch: i64):
-  diff = isub next_p, p
-  res = iadd diff, ch
-  return res
-}
-"#;
-        let (_orig, m, _) = apply(src);
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.body(id).unwrap();
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        // `p` is still used at merge `block3` (`isub next_p, p`), so cloning
-        // `p1 = iadd p, 1` into `block2` cannot update `p` in place.
-        let b2 = f.layout[2];
-        assert!(
-            !f.block_insts(b2).iter().any(|&inst| matches!(f.inst(inst), InstData::Binary { op: BinaryOp::Iadd, .. })),
-            "must not clone iv step into block2 when base is live at merge:\n{ir}"
-        );
-        verify_module(&m).unwrap();
+        // Soundness: abort when user list hits unreachable `block5` and non-dominated `block4`.
+        let (_, m, _) = sink_fn(concat!(
+            "func @f(i64, i64) -> i64 export {\nblock0(base: i64, len: i64):\n  z = iconst.i64 0\n  jump block1(z)\n",
+            "block1(i: i64):\n  addr = iadd base, i\n  b = load.i8 notrap addr\n  one = iconst.i64 1\n  i1 = iadd i, one\n  brif b, block2, block3\n",
+            "block2:\n  r = isub addr, base\n  return r\nblock5:\n  q = iadd addr, addr\n  return q\n",
+            "block3:\n  more = icmp ult i1, len\n  brif more, block1(i1), block4\nblock4:\n  x = iadd addr, base\n  return x\n}\n",
+        ));
+        let f = body(&m, "f");
+        assert!(!has_iadd(f, f.layout[2]), "must not clone addr with unreachable user:\n{}", text(&m, "f"));
     }
 }

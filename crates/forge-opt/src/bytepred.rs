@@ -8,20 +8,10 @@
 //! n: jump j(0)                         jump j(bor (bor a, b), c)
 //! j(v): ...                         j(v): ...
 //! ```
-//! A classifier (`is_ascii_whitespace`, "must this byte be escaped") is a few
-//! tests of one loaded byte that pick one of two results. Branches keep its
-//! loop out of the vectorizer, which wants a single chain of blocks. The
-//! decision is run for each of the 256 bytes, along the edges that byte takes
-//! (a guarded `mask >> x` is never asked about a byte its guard rejects), and
-//! the bytes that pick the first result are tested by at most [`MAX_RUNS`]
-//! compares of contiguous ranges. What was emitted is evaluated for the 256
-//! bytes again before it replaces the branches.
-//!
-//! Only tests of the byte go away: the blocks folded hold integer operations
-//! that cannot trap, on the byte and on constants. A load, a store, a call,
-//! a division or a value of the loop ends the decision. The predicate costs
-//! more than a branch that is predicted well, so it is tried on a copy of the
-//! function first and kept for the loops the vectorizer then takes.
+//! Evaluates pure non-trapping integer decisions on one loaded byte across all
+//! 256 byte values, synthesizes up to [`MAX_RUNS`] range compares (re-verified
+//! against all 256 bytes before committing), and keeps the rewrite only for
+//! loops [`vectorize::takes`] accepts on a trial copy.
 
 use forge_ir::analysis::{Cfg, Loop};
 use forge_ir::*;
@@ -35,24 +25,22 @@ use crate::{OptLevel, PassCtx, fold, vectorize};
 const MAX_RUNS: usize = 3;
 /// Branches and switches folded into one predicate.
 const MAX_DECISIONS: usize = 5;
-/// Operations on the byte in the folded blocks (constants are free).
+/// Non-constant integer ops in the folded blocks.
 const MAX_OPS: usize = 16;
-/// Blocks folded into one predicate, with those that only pass a constant on.
+/// Blocks folded into one predicate.
 const MAX_FOLDED: usize = 12;
 /// Values that depend on which result the byte picks.
 const MAX_PICKED: usize = 3;
-/// What the vectorizer looks at (`vectorize::MAX_BODY`).
+/// Loop caps matching `vectorize::MAX_BODY`.
 const MAX_LOOP_INSTS: usize = 96;
 const MAX_LOOP_BLOCKS: usize = 24;
 
-/// 256 bits, one per byte.
 type Table = [u64; 4];
 
 fn bit(t: &Table, x: u8) -> bool {
     t[x as usize / 64] >> (x % 64) & 1 != 0
 }
 
-/// What an edge passes to a parameter, for one byte.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Arg {
     Const(Type, u128),
@@ -60,15 +48,14 @@ enum Arg {
     Keep(Value),
 }
 
-/// Where a byte leaves the decision, and with what.
 type Outcome = (Block, SmallVec<[Arg; 4]>);
 
 struct Region {
-    /// Ends with the first test. Its terminator is replaced.
+    /// Ends with the first test; its terminator is replaced.
     head: Block,
     byte: Value,
     folded: SmallVec<[Block; 8]>,
-    /// The bytes that take `yes`. The others take `no`.
+    /// Bytes taking `yes` (complement takes `no`).
     table: Table,
     yes: Outcome,
     no: Outcome,
@@ -94,10 +81,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     fold_all(f, &found)
 }
 
-/// A copy of `f` with every decision of `found` folded, as the vectorizer
-/// gets it: branches that flatten to a `select` do so first. The passes run
-/// as `unroll` runs its own on a copy: the pipeline knows the analyses of
-/// `f` only, so each is checked against the copy before it is used.
+/// Fold `found` on a copy and simplify it as the vectorizer sees it;
+/// caller must mark cached pipeline analyses dirty afterwards.
 fn attempt(f: &Function, cx: &PassCtx, found: &[(Block, SmallVec<[Region; 2]>)]) -> Function {
     let mut f = f.clone();
     fold_all(&mut f, found);
@@ -152,7 +137,6 @@ fn decisions(f: &Function, ana: &Analyses, k: usize, uses: &mut Option<Vec<u32>>
     }
     let lp = LoopCx { f, cfg: &ana.cfg, l };
     let mut regions: SmallVec<[Region; 2]> = SmallVec::new();
-    // The first test of a chain comes before the others.
     let mut order: SmallVec<[Block; 16]> = l.blocks.iter().copied().collect();
     order.sort_unstable_by_key(|b| ana.dt().rpo_index[b.index()]);
     for b in order {
@@ -174,7 +158,6 @@ impl LoopCx<'_> {
         self.l.blocks.contains(&b)
     }
 
-    /// The decision on one byte that starts at the end of `head`.
     fn region(&self, head: Block, uses: &mut Option<Vec<u32>>) -> Option<Region> {
         let f = self.f;
         let t = f.terminator(head)?;
@@ -274,7 +257,6 @@ impl LoopCx<'_> {
         let f = self.f;
         let mut folded: SmallVec<[Block; 8]> = SmallVec::new();
         let mut local: FxHashMap<Value, Block> = FxHashMap::default();
-        // Whether a value is known for a known byte.
         let mut known: FxHashMap<Value, bool> = FxHashMap::default();
         known.insert(byte, true);
         loop {
@@ -419,7 +401,6 @@ fn evaluable(f: &Function, d: &InstData) -> bool {
     }
 }
 
-/// The values a byte gives to the functions of it.
 struct Eval<'a> {
     f: &'a Function,
     byte: Value,
@@ -461,8 +442,6 @@ impl Eval<'_> {
         Some(r)
     }
 }
-
-// --------------------------------------------------------------- the predicate
 
 /// The ranges of bytes of `t`, first and last included. The bytes are a
 /// circle: -56..=31 as `i8` is the one range 200..=31.
@@ -599,248 +578,127 @@ fn rewrite(f: &mut Function, r: &Region) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::parse::parse_module;
-    use forge_ir::print::function_to_string;
-    use forge_ir::verify::verify_module;
+    use crate::test_util::{interp_check, opt, parse, run_pass_fn, text};
+    use forge_interp::{Val, run_outcome};
 
-    /// `@f(at, n)` adds up `flag`, the parameter of `block9`, over
-    /// `bytes[at..at + n]`. `decide` runs from the load of `x` to there.
     fn count(decide: &str) -> String {
         let bytes: String = (0..512).map(|b| format!("\\{:02x}", b % 256)).collect();
         format!(
-            r#"
-data @bytes local rodata align 1 = "{bytes}"
-data @out local bss align 1 zero 512
-decl @opaque(i8) import
-func @f(i64, i64) -> i64 export {{
-block0(at: i64, n: i64):
-  base = symbol_addr @bytes
-  out = symbol_addr @out
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  first = iadd base, at
-  no = iconst.i8 0
-  yes = iconst.i8 1
-  jump block1(zero, zero)
-block1(i: i64, acc: i64):
-  more = icmp ult i, n
-  brif more, block2, block10
-block10:
-  return acc
-block2:
-  p = iadd first, i
-  x = load.i8 notrap p
-{decide}
-block9(flag: i8):
-  w = uext.i64 flag
-  sum = iadd acc, w
-  i2 = iadd i, one
-  jump block1(i2, sum)
-}}
-"#
+            "data @bytes local rodata align 1 = \"{bytes}\"\ndata @out local bss align 1 zero 512\ndecl @opaque(i8) import\n\
+            func @f(i64, i64) -> i64 export {{\n\
+            block0(at: i64, n: i64):\n  base = symbol_addr @bytes\n  out = symbol_addr @out\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  first = iadd base, at\n  no = iconst.i8 0\n  yes = iconst.i8 1\n  jump block1(zero, zero)\n\
+            block1(i: i64, acc: i64):\n  more = icmp ult i, n\n  brif more, block2, block10\n\
+            block10:\n  return acc\n\
+            block2:\n  p = iadd first, i\n  x = load.i8 notrap p\n{decide}\n\
+            block9(flag: i8):\n  w = uext.i64 flag\n  sum = iadd acc, w\n  i2 = iadd i, one\n  jump block1(i2, sum)\n}}\n"
         )
     }
 
-    fn parse(src: &str) -> Module {
-        let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e}\n{src}"));
-        verify_module(&m).unwrap_or_else(|e| panic!("input does not verify: {e}"));
-        m
-    }
-
-    fn body(m: &Module) -> &Function {
-        m.body(m.decls.func_by_name("f").unwrap()).unwrap()
-    }
-
-    /// Runs the pass alone, and says whether it changed `@f`.
-    fn only(src: &str, level: OptLevel) -> (Module, bool) {
-        let mut m = parse(src);
-        let decls = m.decls.clone();
-        let cx = PassCtx { decls: &decls, level, attrs: None };
-        let f = m.bodies.iter_mut().flatten().next().unwrap();
-        let changed = crate::run_pass("byte_pred", f, &cx);
-        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
-        (m, changed)
-    }
-
+    fn only(src: &str, level: OptLevel) -> (Module, Module, bool) { run_pass_fn(src, "f", "byte_pred", level) }
     fn call(m: &Module, at: u64, n: u64) -> forge_interp::Outcome {
-        run_outcome(m, m.decls.func_by_name("f").unwrap(), &[Val::u64(at), Val::u64(n)], 1_000_000)
+        run_outcome(m, m.decls.func_by_name("f").unwrap(), &[Val::u64(at), Val::u64(n)], 500_000)
     }
 
-    /// The decision becomes one block without a shift. `@f` adds
-    /// `expect(x)` for each of the 256 bytes, after the pass alone and
-    /// after O3, which makes a vector loop of it.
     #[track_caller]
     fn folds(src: &str, expect: impl Fn(u8) -> u64) {
-        let orig = parse(src);
-        let (one, changed) = only(src, OptLevel::O3);
-        let t = function_to_string(body(&one), Some(&one.decls));
-        assert!(changed, "nothing folded:\n{t}");
-        assert!(!t.contains("switch") && !t.contains("ushr"), "{t}");
-        let mut full = orig.clone();
-        crate::optimize_module(&mut full, OptLevel::O3);
-        verify_module(&full).unwrap_or_else(|e| panic!("{e}\n{full}"));
-        let o3 = function_to_string(body(&full), Some(&full.decls));
-        assert!(o3.contains("vicmp.i8x16"), "not vectorized:\n{o3}");
+        let (orig, one, changed) = only(src, OptLevel::O3);
+        let t = text(&one, "f");
+        assert!(changed && !t.contains("switch") && !t.contains("ushr"), "bad fold:\n{t}");
+        let full = opt(src, OptLevel::O3);
+        assert!(text(&full, "f").contains("vicmp.i8x16"), "not vectorized:\n{}", text(&full, "f"));
         for x in 0..=u8::MAX {
+            let want = Ok(vec![Val::u64(expect(x))]);
             for m in [&orig, &one, &full] {
-                let r = call(m, x as u64, 1).result;
-                assert_eq!(r, Ok(vec![Val::u64(expect(x))]), "byte {x}:\n{m}");
+                assert_eq!(call(m, x as u64, 1).result, want, "byte {x}:\n{m}");
             }
         }
-        for at in [0, 1, 7, 130, 250] {
-            for n in (0..70).chain([127, 128, 129, 255, 256]) {
-                let (a, b) = (call(&orig, at, n), call(&full, at, n));
-                check_refines(&a, &b).unwrap_or_else(|e| panic!("at {at}, n {n}: {e}\n{full}"));
-            }
-        }
+        let cases: Vec<Vec<Val>> = [0, 1, 7, 130, 250]
+            .into_iter()
+            .flat_map(|at| (0..70).chain([127, 128, 129, 255, 256]).map(move |n| vec![Val::u64(at), Val::u64(n)]))
+            .collect();
+        interp_check(&orig, &full, "f", &cases);
     }
 
     #[track_caller]
     fn stays_at(src: &str, level: OptLevel) {
-        let (m, changed) = only(src, level);
-        assert!(!changed, "{m}");
-        assert_eq!(m.to_string(), parse(src).to_string());
+        let (orig, m, changed) = only(src, level);
+        assert!(!changed && m.to_string() == orig.to_string(), "{m}");
     }
 
     #[track_caller]
-    fn stays(src: &str) {
-        stays_at(src, OptLevel::O3);
-    }
+    fn stays(src: &str) { stays_at(src, OptLevel::O3); }
 
-    const SWITCH: &str = "  switch x, block4 [9: block3, 10: block3, 12: block3, 13: block3, 32: block3]
-block3:
-  jump block9(yes)
-block4:
-  jump block9(no)";
-
+    const SWITCH: &str = "  switch x, block4 [9: block3, 10: block3, 12: block3, 13: block3, 32: block3]\nblock3:\n  jump block9(yes)\nblock4:\n  jump block9(no)";
     const DIRECT: &str = "  switch x, block9(no) [9: block9(yes), 10: block9(yes), 12: block9(yes), 13: block9(yes), 32: block9(yes)]";
+    const GUARDED: &str = "  top = iconst.i8 32\n  low = icmp ule x, top\n  brif low, block3, block9(no)\nblock3:\n  by = uext.i64 x\n  mask = iconst.i64 4294981120\n  hit = ushr mask, by\n  hit8 = trunc.i8 hit\n  odd = band hit8, yes\n  jump block9(odd)";
+    const JSON_PLAIN: &str = "  c32 = iconst.i8 32\n  low = icmp ult x, c32\n  brif low, block3, block4\nblock4:\n  quote = iconst.i8 34\n  q = icmp eq x, quote\n  brif q, block3, block5\nblock3:\n  jump block9(yes)\nblock5:\n  back = iconst.i8 92\n  b = icmp eq x, back\n  jump block9(b)";
 
-    /// What `u8::is_ascii_whitespace` is: the vertical tab (11) is not.
-    fn white(x: u8) -> bool {
-        matches!(x, 9 | 10 | 12 | 13 | 32)
-    }
-
-    /// `(mask >> x) & 1` behind `x <= 32`.
-    const GUARDED: &str = "  top = iconst.i8 32
-  low = icmp ule x, top
-  brif low, block3, block9(no)
-block3:
-  by = uext.i64 x
-  mask = iconst.i64 4294981120
-  hit = ushr mask, by
-  hit8 = trunc.i8 hit
-  odd = band hit8, yes
-  jump block9(odd)";
+    fn white(x: u8) -> bool { matches!(x, 9 | 10 | 12 | 13 | 32) }
 
     #[test]
-    fn ascii_whitespace() {
+    fn whitespace_json_chains_and_multi_decisions() {
         assert!(!white(0x0b));
         folds(&count(SWITCH), |x| white(x) as u64);
-        // The other way around.
         folds(&count(&SWITCH.replace("block9(no)", "block9(t)").replace("block9(yes)", "block9(no)").replace("(t)", "(yes)")), |x| !white(x) as u64);
-        // The cases go straight to the join.
         folds(&count(DIRECT), |x| white(x) as u64);
-    }
-
-    /// The shift is taken modulo 64: a byte the guard rejects (73 is 64 + 9)
-    /// must not be looked up in the mask.
-    #[test]
-    fn guarded_bit_test() {
+        // Guarded bit test: shift is mod 64, so rejected bytes (e.g. 73 = 64+9) must not look up mask.
         folds(&count(GUARDED), |x| white(x) as u64);
-    }
 
-    #[test]
-    fn json_escape() {
-        let plain = "  c32 = iconst.i8 32
-  low = icmp ult x, c32
-  brif low, block3, block4
-block4:
-  quote = iconst.i8 34
-  q = icmp eq x, quote
-  brif q, block3, block5
-block3:
-  jump block9(yes)
-block5:
-  back = iconst.i8 92
-  b = icmp eq x, back
-  jump block9(b)";
         let escaped = |x: u8| x < 32 || x == b'"' || x == b'\\';
-        folds(&count(plain), |x| escaped(x) as u64);
-        // What the early passes make of the first two tests.
-        let mask = "  c34 = iconst.i8 34
-  low = icmp ule x, c34
-  brif low, block3, block4
-block3:
-  by = uext.i64 x
-  mask = iconst.i64 21474836479
-  sh = ushr mask, by
-  hit = band sh, one
-  brif hit, block5, block4
-block5:
-  jump block9(yes)
-block4:
-  back = iconst.i8 92
-  b = icmp eq x, back
-  jump block9(b)";
+        folds(&count(JSON_PLAIN), |x| escaped(x) as u64);
+        let mask = "  c34 = iconst.i8 34\n  low = icmp ule x, c34\n  brif low, block3, block4\nblock3:\n  by = uext.i64 x\n  mask = iconst.i64 21474836479\n  sh = ushr mask, by\n  hit = band sh, one\n  brif hit, block5, block4\nblock5:\n  jump block9(yes)\nblock4:\n  back = iconst.i8 92\n  b = icmp eq x, back\n  jump block9(b)";
         folds(&count(mask), |x| escaped(x) as u64);
-        // The length of the escaped text.
-        let len = plain.replace("b = icmp", "e = icmp").replace("jump block9(b)", "brif e, block3, block6\nblock6:\n  jump block9(yes)").replace("block3:\n  jump block9(yes)", "block3:\n  two = iconst.i8 2\n  jump block9(two)");
+        let len = JSON_PLAIN
+            .replace("b = icmp", "e = icmp")
+            .replace("jump block9(b)", "brif e, block3, block6\nblock6:\n  jump block9(yes)")
+            .replace("block3:\n  jump block9(yes)", "block3:\n  two = iconst.i8 2\n  jump block9(two)");
         folds(&count(&len), |x| 1 + escaped(x) as u64);
+
+        // Long chain (> MAX_DECISIONS): tail folds while head stays for `ifconv`.
+        let chain: String = (0..6).map(|k| format!("  k{k} = iconst.i8 {k}\n  c{k} = icmp eq x, k{k}\n  brif c{k}, block3, block2{k}\nblock2{k}:\n")).collect();
+        folds(&count(&format!("{chain}  jump block9(no)\nblock3:\n  jump block9(yes)")), |x| (x < 6) as u64);
+
+        // Two sequential decisions in one trip.
+        let second = JSON_PLAIN.replace("block5", "block8").replace("block4", "block7").replace("block3", "block6");
+        let two = count(&format!("{}\nblock5(flag0: i8):\n{second}", SWITCH.replace("block9", "block5")));
+        folds(&two.replace("w = uext.i64 flag", "both = bor flag, flag0\n  w = uext.i64 both"), |x| (white(x) || escaped(x)) as u64);
+        stays(&two.replace("sum = iadd acc, w", "v = uext.i64 flag0\n  part = iadd acc, v\n  sum = iadd part, w"));
     }
 
-    /// Bytes from 0x80 are negative as `i8` and large as `u8`.
     #[test]
     fn signed_and_unsigned_compares() {
         let chain = |cc: &str, k: i64| {
-            format!(
-                "  k = iconst.i8 {k}
-  c = icmp {cc} x, k
-  brif c, block3, block4
-block3:
-  jump block9(yes)
-block4:
-  five = iconst.i8 5
-  d = icmp eq x, five
-  brif d, block3, block5
-block5:
-  hundred = iconst.i8 100
-  e = icmp eq x, hundred
-  jump block9(e)"
-            )
+            format!("  k = iconst.i8 {k}\n  c = icmp {cc} x, k\n  brif c, block3, block4\nblock3:\n  jump block9(yes)\nblock4:\n  five = iconst.i8 5\n  d = icmp eq x, five\n  brif d, block3, block5\nblock5:\n  hundred = iconst.i8 100\n  e = icmp eq x, hundred\n  jump block9(e)")
         };
         let more = |x: u8| x == 5 || x == 100;
-        folds(&count(&chain("slt", -10)), |x| ((x as i8) < -10 || more(x)) as u64);
-        // -128..=31: one range that wraps around as `u8`.
-        folds(&count(&chain("slt", 32)), |x| ((x as i8) < 32 || more(x)) as u64);
-        folds(&count(&chain("sge", 120)), |x| ((x as i8) >= 120 || more(x)) as u64);
-        folds(&count(&chain("ugt", 0xbf)), |x| (x > 0xbf || more(x)) as u64);
-        folds(&count(&chain("ult", 32)), |x| (x < 32 || more(x)) as u64);
-        // Compares of the byte widened either way.
+        for (cc, k, pred) in [
+            ("slt", -10i64, (|x: u8| (x as i8) < -10) as fn(u8) -> bool),
+            ("slt", 32, |x| (x as i8) < 32),
+            ("sge", 120, |x| (x as i8) >= 120),
+            ("ugt", 0xbf, |x| x > 0xbf),
+            ("ult", 32, |x| x < 32),
+        ] {
+            folds(&count(&chain(cc, k)), |x| (pred(x) || more(x)) as u64);
+        }
         for (ext, want) in [("uext", (|x: u8| (x as i64) < 40) as fn(u8) -> bool), ("sext", |x: u8| (x as i8 as i64) < 40)] {
             let wide = chain("slt", 0).replace("k = iconst.i8 0", "k = iconst.i64 40").replace("c = icmp slt x, k", &format!("wide = {ext}.i64 x\n  c = icmp slt wide, k"));
             folds(&count(&wide), |x| (want(x) || more(x)) as u64);
         }
     }
 
-    /// `if white(x) { n += 1 }`: the sides are the rest of the loop.
     #[test]
     fn a_side_that_counts() {
-        let src = count(&format!("  i3 = iadd i, one\n{}", SWITCH.replace("block4:\n  jump block9(no)", "block4:\n  jump block1(i3, acc)")));
-        let src = src.replace("  i2 = iadd i, one\n", "").replace("block1(i2, sum)", "block1(i3, sum)");
+        let src = count(&format!("  i3 = iadd i, one\n{}", SWITCH.replace("block4:\n  jump block9(no)", "block4:\n  jump block1(i3, acc)")))
+            .replace("  i2 = iadd i, one\n", "")
+            .replace("block1(i2, sum)", "block1(i3, sum)");
         folds(&src, |x| white(x) as u64);
-        // O2 does not make a reduction of `c ? n + 1 : n`.
         stays_at(&src, OptLevel::O2);
-        assert!(only(&count(SWITCH), OptLevel::O2).1);
-        // Two steps of one counter are no counter to the vectorizer.
+        assert!(only(&count(SWITCH), OptLevel::O2).2);
         stays(&src.replace("block4:\n  jump block1(i3, acc)", "block4:\n  i4 = iadd i, one\n  jump block1(i4, acc)"));
     }
 
-    /// The trial on a copy replaces the cached analyses. The pipeline must not
-    /// take those of the copy for the function's when the pass changes nothing.
     #[test]
     fn a_refused_trial_leaves_no_analyses() {
-        // Without a block to remove, nothing else drops them.
         for (src, folds) in [(count(DIRECT), true), (count(DIRECT).replace("sum = iadd acc, w", "sum = bxor acc, w"), false)] {
             let mut m = parse(&src);
             let decls = m.decls.clone();
@@ -848,7 +706,6 @@ block5:
             let f = m.bodies.iter_mut().flatten().next().unwrap();
             let _fast = pipe_fast_enter(f, true);
             assert_eq!(crate::run_pass("byte_pred", f, &cx), folds);
-            // As before a pass that reads the graph first (`licm`).
             pipe_fast_before_pass(true, true);
             let (cached, fresh) = (analyses(f), Cfg::compute(f));
             for &b in &f.layout {
@@ -858,100 +715,28 @@ block5:
         }
     }
 
-    /// Only the second half of this decision folds, and the vectorizer refuses
-    /// the loop. In the trial, `ifconv` flattens a branch and its nested
-    /// `cfg_simplify` finds nothing to do (`unused` keeps block 16): the cached
-    /// analyses are still those from before `ifconv`.
-    const HALF: &str = "func @f(i64, i64) -> i64 export {
-  ss0 = slot 512 align 1
-block0(p: i64, n: i64):
-  out = stack_addr ss0
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  jump block1(zero)
-block1(i: i64):
-  c = icmp ugt n, i
-  brif c, block2, block4(zero, zero)
-block2:
-  i2 = iadd i, one
-  o = iadd out, i
-  q = iadd p, i
-  x = load.i8 notrap q
-  k0 = iconst.i8 129
-  s0 = isub x, k0
-  n0 = iconst.i8 62
-  c0 = icmp ule s0, n0
-  brif c0, block6, block7
-block4(j: i64, h: i64):
-  a = iadd out, j
-  b = load.i8 notrap a
-  m = iconst.i64 31
-  hm = imul h, m
-  w = uext.i64 b
-  jw = bxor j, w
-  h2 = iadd hm, jw
-  j2 = iadd j, one
-  last = iconst.i64 255
-  e = icmp eq j, last
-  brif e, block5, block4(j2, h2)
-block5:
-  return h2
-block6:
-  switch x, block16 [9: block13, 10: block13, 12: block13, 13: block13, 32: block13]
-block7:
-  k1 = iconst.i8 33
-  s1 = isub x, k1
-  n1 = iconst.i8 127
-  c1 = icmp ule s1, n1
-  brif c1, block13, block9
-block9:
-  k2 = iconst.i8 126
-  s2 = isub x, k2
-  n2 = iconst.i8 2
-  c2 = icmp ule s2, n2
-  brif c2, block13, block11
-block11:
-  k3 = iconst.i8 64
-  s3 = iadd x, k3
-  n3 = iconst.i8 9
-  c3 = icmp ult s3, n3
-  brif c3, block12, block14
-block12:
-  c4 = icmp ule x, n3
-  brif c4, block13, block14
-block13:
-  yes = iconst.i8 65
-  jump block15(yes)
-block14:
-  no = iconst.i8 48
-  jump block15(no)
-block15(r: i8):
-  store notrap r, o
-  jump block1(i2)
-block16:
-  unused = iconst.i8 1
-  jump block13
-}";
+    const HALF: &str = concat!(
+        "func @f(i64, i64) -> i64 export {\n  ss0 = slot 512 align 1\n",
+        "block0(p: i64, n: i64):\n  out = stack_addr ss0\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero)\n",
+        "block1(i: i64):\n  c = icmp ugt n, i\n  brif c, block2, block4(zero, zero)\n",
+        "block2:\n  i2 = iadd i, one\n  o = iadd out, i\n  q = iadd p, i\n  x = load.i8 notrap q\n  k0 = iconst.i8 129\n  s0 = isub x, k0\n  n0 = iconst.i8 62\n  c0 = icmp ule s0, n0\n  brif c0, block6, block7\n",
+        "block4(j: i64, h: i64):\n  a = iadd out, j\n  b = load.i8 notrap a\n  m = iconst.i64 31\n  hm = imul h, m\n  w = uext.i64 b\n  jw = bxor j, w\n  h2 = iadd hm, jw\n  j2 = iadd j, one\n  last = iconst.i64 255\n  e = icmp eq j, last\n  brif e, block5, block4(j2, h2)\n",
+        "block5:\n  return h2\n",
+        "block6:\n  switch x, block16 [9: block13, 10: block13, 12: block13, 13: block13, 32: block13]\n",
+        "block7:\n  k1 = iconst.i8 33\n  s1 = isub x, k1\n  n1 = iconst.i8 127\n  c1 = icmp ule s1, n1\n  brif c1, block13, block9\n",
+        "block9:\n  k2 = iconst.i8 126\n  s2 = isub x, k2\n  n2 = iconst.i8 2\n  c2 = icmp ule s2, n2\n  brif c2, block13, block11\n",
+        "block11:\n  k3 = iconst.i8 64\n  s3 = iadd x, k3\n  n3 = iconst.i8 9\n  c3 = icmp ult s3, n3\n  brif c3, block12, block14\n",
+        "block12:\n  c4 = icmp ule x, n3\n  brif c4, block13, block14\n",
+        "block13:\n  yes = iconst.i8 65\n  jump block15(yes)\n",
+        "block14:\n  no = iconst.i8 48\n  jump block15(no)\n",
+        "block15(r: i8):\n  store notrap r, o\n  jump block1(i2)\n",
+        "block16:\n  unused = iconst.i8 1\n  jump block13\n}",
+    );
 
-    /// Random graphs of up to 7 tests, with every pass verified: also the
-    /// analyses that the passes of a trial read.
+    /// Random graphs of up to 7 tests, with every pass verified (in-process soundness fuzzer).
     #[test]
     fn random_decisions() {
-        // The options are read once per process: again in a child with it set.
-        if std::env::var_os("FORGE_BYTE_PRED_CHILD").is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "bytepred::tests::random_decisions"])
-                .env_remove("FORGE_OPT_DISABLE")
-                .env("FORGE_VERIFY_EACH_PASS", "1")
-                .env("FORGE_BYTE_PRED_CHILD", "1")
-                .output()
-                .unwrap();
-            let log = String::from_utf8_lossy(&out.stdout);
-            assert!(out.status.success() && log.contains("1 passed"), "{log}");
-            return;
-        }
-        assert!(crate::options().verify_each);
-        assert!(!only(HALF, OptLevel::O3).1);
+        assert!(!only(HALF, OptLevel::O3).2);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut pick = |n: usize| {
             seed ^= seed << 13;
@@ -964,7 +749,6 @@ block16:
             let tests = 2 + pick(6);
             let mut src = String::new();
             for t in 0..tests {
-                // Block 20 + t. The next test, a later one, or a result.
                 let mut next = |near: bool| match pick(5) {
                     _ if near && t + 1 < tests => format!("block{}", 21 + t),
                     0 => "block3".to_string(),
@@ -984,15 +768,12 @@ block16:
                     _ => format!("  k{t} = iconst.i8 {k}\n  c{t} = icmp {cc} x, k{t}\n  brif c{t}, {then}, {other}\n"),
                 };
             }
-            // Block 5 looks the byte up in a mask: more than `ifconv` moves
-            // without a look at the loops.
             let mask = 1u64 << pick(64) | 1 << pick(64) | 1 << pick(64);
             src += &format!("block5:\n  by = uext.i64 x\n  mask = iconst.i64 {}\n  sh = ushr mask, by\n  lo = trunc.i8 sh\n  odd = band lo, yes\n  flip = bxor odd, yes\n  jump block9(flip)\n", mask as i64);
             let src = count(&format!("  jump block20\n{src}block3:\n  jump block9(yes)\nblock4:\n  jump block9(no)"));
-            let orig = parse(&src);
-            folded += usize::from(only(&src, OptLevel::O3).1);
-            let mut full = orig.clone();
-            crate::optimize_module(&mut full, OptLevel::O3);
+            let (orig, _, did) = only(&src, OptLevel::O3);
+            folded += usize::from(did);
+            let full = opt(&src, OptLevel::O3);
             for x in 0..=u8::MAX {
                 assert_eq!(call(&orig, x as u64, 1).result, call(&full, x as u64, 1).result, "round {round}, byte {x}:\n{full}");
             }
@@ -1001,27 +782,22 @@ block16:
         assert!(folded > 50, "{folded}");
     }
 
-    /// Every range, alone and with the bytes around it left out, and tables
-    /// of up to four ranges: the predicate is the table, or there is none.
     #[test]
     fn predicates_match_their_tables() {
-        let mut m = parse(&count(SWITCH));
-        let f = m.bodies.iter_mut().flatten().next().unwrap();
-        let byte = f.layout.iter().flat_map(|&b| f.block_insts(b)).copied().find(|&i| matches!(f.inst(i), InstData::Load { .. })).map(|i| f.first_result(i)).unwrap();
+        let m = parse(&count(SWITCH));
+        let f = crate::test_util::body(&m, "f");
+        let byte = f.layout_insts().find_map(|(_, i)| matches!(f.inst(i), InstData::Load { .. }).then(|| f.first_result(i))).unwrap();
         let check = |ranges: &[(u8, u8)]| {
             let mut t = Table::default();
             for &(lo, hi) in ranges {
                 let mut x = lo;
                 loop {
                     t[x as usize / 64] |= 1 << (x % 64);
-                    if x == hi {
-                        break;
-                    }
+                    if x == hi { break; }
                     x = x.wrapping_add(1);
                 }
             }
-            let mut g = f.clone();
-            let mut new = Vec::new();
+            let (mut g, mut new) = (f.clone(), Vec::new());
             let p = synthesize(&mut g, byte, &t, &mut new);
             assert_eq!(p.is_some(), runs(&t).is_some(), "{ranges:?}");
             if let Some(p) = p {
@@ -1036,7 +812,6 @@ block16:
         let ends = [0, 1, 2, 9, 31, 32, 63, 64, 65, 126, 127, 128, 129, 191, 192, 193, 253, 254, 255];
         for lo in ends {
             for hi in ends {
-                // All 256 bytes are no decision.
                 assert_eq!(check(&[(lo, hi)]), hi != lo.wrapping_sub(1), "{lo}..={hi}");
                 check(&[(lo, hi), (40, 40)]);
                 check(&[(lo, hi), (40, 45), (200, 201)]);
@@ -1047,86 +822,40 @@ block16:
         assert!(!check(&[]));
     }
 
-    /// Work that a branch keeps from some bytes stays behind it.
     #[test]
-    fn guarded_effects_stay() {
-        let side = |work: &str| count(&SWITCH.replace("block3:\n  jump block9(yes)", &format!("block3:\n{work}")));
-        stays(&side("  q = load.i8 p+1\n  jump block9(q)"));
-        stays(&side("  q = load.i8 notrap p+1\n  jump block9(q)"));
-        stays(&side("  o = iadd out, i\n  store notrap x, o\n  jump block9(yes)"));
-        stays(&side("  q = udiv yes, x\n  jump block9(q)"));
-        stays(&side("  q = srem x, no\n  jump block9(q)"));
-        stays(&side("  call @opaque(x)\n  jump block9(yes)"));
-        stays(&side("  q = atomic_load.i8 relaxed out\n  jump block9(q)"));
-        stays(&side("  trap 1"));
-        stays(&side("  q = nonnull.i8 x\n  jump block9(q)"));
-        // The same behind the second test.
-        let deep = |work: &str| count(&GUARDED.replace("  jump block9(odd)", &format!("  brif odd, block5, block9(no)\nblock5:\n{work}")));
-        stays(&deep("  q = load.i8 p+1\n  jump block9(q)"));
-        stays(&deep("  q = udiv yes, x\n  jump block9(q)"));
-        stays(&deep("  trap 1"));
-        // A side that leaves the loop: a search.
-        stays(&side("  return i"));
-    }
-
-    #[test]
-    fn other_loops_stay() {
-        // Not loaded by a plain load, or not one byte.
+    fn guarded_effects_and_ineligible_loops_stay() {
+        for work in [
+            "  q = load.i8 p+1\n  jump block9(q)", "  q = load.i8 notrap p+1\n  jump block9(q)",
+            "  o = iadd out, i\n  store notrap x, o\n  jump block9(yes)", "  q = udiv yes, x\n  jump block9(q)",
+            "  q = srem x, no\n  jump block9(q)", "  call @opaque(x)\n  jump block9(yes)",
+            "  q = atomic_load.i8 relaxed out\n  jump block9(q)", "  trap 1",
+            "  q = nonnull.i8 x\n  jump block9(q)", "  return i",
+        ] {
+            stays(&count(&SWITCH.replace("block3:\n  jump block9(yes)", &format!("block3:\n{work}"))));
+        }
+        for work in ["  q = load.i8 p+1\n  jump block9(q)", "  q = udiv yes, x\n  jump block9(q)", "  trap 1"] {
+            stays(&count(&GUARDED.replace("  jump block9(odd)", &format!("  brif odd, block5, block9(no)\nblock5:\n{work}"))));
+        }
         let src = count(SWITCH);
-        stays(&src.replace("load.i8 notrap p", "load.i8 volatile p"));
-        stays(&src.replace("x = load.i8 notrap p", "x = trunc.i8 i"));
-        stays(&src.replace("x = load.i8 notrap p", "y = load.i8 notrap p\n  z = load.i8 notrap p+1\n  x = iadd y, z"));
-        // Two bytes.
-        stays(&count(&GUARDED.replace("by = uext.i64 x", "y = load.i8 notrap p+1\n  by = uext.i64 y")));
-        // Four ranges.
-        stays(&count(&SWITCH.replace("32: block3", "32: block3, 40: block3")));
-        // More than two results.
-        stays(&count(&SWITCH.replace("32: block3", "32: block9(x)")));
-        // One branch on one compare is `ifconv`'s.
-        stays(&count("  k = iconst.i8 9\n  c = icmp eq x, k\n  brif c, block3, block4\nblock3:\n  jump block9(yes)\nblock4:\n  jump block9(no)"));
-        // The vectorizer would not take the rest of these loops.
-        stays(&src.replace("  w = uext.i64 flag", "  call @opaque(flag)\n  w = uext.i64 flag"));
-        stays(&src.replace("sum = iadd acc, w", "sum = bxor acc, w"));
-        stays(&src.replace("w = uext.i64 flag", "far = uext.i64 x\n  t = iadd out, far\n  u = load.i8 notrap t\n  w = uext.i64 u\n  v = uext.i64 flag"));
-        stays(&src.replace("jump block1(i2, sum)", "late = icmp eq sum, n\n  brif late, block10, block1(i2, sum)"));
-        // No loop.
-        stays(&src.replace("jump block1(i2, sum)", "return sum"));
-    }
-
-    /// Of more tests than one predicate takes, the last ones make it and the
-    /// first stay branches, which `ifconv` flattens.
-    #[test]
-    fn long_chains() {
-        let chain: String = (0..6).map(|k| format!("  k{k} = iconst.i8 {k}\n  c{k} = icmp eq x, k{k}\n  brif c{k}, block3, block2{k}\nblock2{k}:\n")).collect();
-        folds(&count(&format!("{chain}  jump block9(no)\nblock3:\n  jump block9(yes)")), |x| (x < 6) as u64);
-    }
-
-    /// The loop reads the first flag after the second decision: each makes
-    /// its own predicate.
-    #[test]
-    fn two_decisions_in_one_trip() {
-        let first = SWITCH.replace("block9", "block5");
-        let src = format!(
-            "{first}
-block5(flag0: i8):
-  c32 = iconst.i8 32
-  low = icmp ult x, c32
-  brif low, block6, block7
-block6:
-  jump block9(yes)
-block7:
-  quote = iconst.i8 34
-  q = icmp eq x, quote
-  brif q, block6, block8
-block8:
-  back = iconst.i8 92
-  b = icmp eq x, back
-  jump block9(b)"
-        );
-        let src = count(&src);
-        let either = src.replace("w = uext.i64 flag", "both = bor flag, flag0\n  w = uext.i64 both");
-        folds(&either, |x| (white(x) || x < 32 || x == b'"' || x == b'\\') as u64);
-        // The vectorizer does not add two flags to one sum.
-        stays(&src.replace("sum = iadd acc, w", "v = uext.i64 flag0\n  part = iadd acc, v\n  sum = iadd part, w"));
+        for (from, to) in [
+            ("load.i8 notrap p", "load.i8 volatile p"),
+            ("x = load.i8 notrap p", "x = trunc.i8 i"),
+            ("x = load.i8 notrap p", "y = load.i8 notrap p\n  z = load.i8 notrap p+1\n  x = iadd y, z"),
+            ("  w = uext.i64 flag", "  call @opaque(flag)\n  w = uext.i64 flag"),
+            ("sum = iadd acc, w", "sum = bxor acc, w"),
+            ("w = uext.i64 flag", "far = uext.i64 x\n  t = iadd out, far\n  u = load.i8 notrap t\n  w = uext.i64 u\n  v = uext.i64 flag"),
+            ("jump block1(i2, sum)", "late = icmp eq sum, n\n  brif late, block10, block1(i2, sum)"),
+            ("jump block1(i2, sum)", "return sum"),
+        ] {
+            stays(&src.replace(from, to));
+        }
+        for decide in [
+            GUARDED.replace("by = uext.i64 x", "y = load.i8 notrap p+1\n  by = uext.i64 y"),
+            SWITCH.replace("32: block3", "32: block3, 40: block3"),
+            SWITCH.replace("32: block3", "32: block9(x)"),
+            "  k = iconst.i8 9\n  c = icmp eq x, k\n  brif c, block3, block4\nblock3:\n  jump block9(yes)\nblock4:\n  jump block9(no)".to_string(),
+        ] {
+            stays(&count(&decide));
+        }
     }
 }

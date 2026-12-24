@@ -1,12 +1,5 @@
 //! NEON lowering of the 128-bit vector instructions (`v128` values in q
 //! registers, lane views per instruction via `VecShape`).
-//!
-//! Destructive two-address forms (`ins`, `bsl/bit/bif`) are single machine
-//! instructions with an ordinary late def: emission picks the form that
-//! needs no copy for the registers the allocator chose (the allocator is
-//! hinted to reuse the operand that usually dies, `INST_REUSE_HINT`).
-//! Constants created by the lowering itself (masks, `tbl` indices) are
-//! hoisted to the outermost loop preheader like IR constants.
 
 use super::*;
 use crate::encode::vec_logic_imm;
@@ -815,14 +808,6 @@ impl<'a> Lower<'a> {
     /// `v`, an operand of the lane-wise multiply `user` of `shape` lanes, if
     /// every lane of it is a lane half as wide, zero-extended (`signed`:
     /// sign-extended): where a widening multiply reads those lanes.
-    ///
-    /// * A shuffle that puts lanes of `x` next to zeros (the sign-extended
-    ///   form: in the high half of each lane, shifted back down). Its lanes
-    ///   are the low or the high half of `x`, or of `y` when `x` repeats
-    ///   one 64-bit lane of `y`.
-    /// * A constant whose lanes fit.
-    /// * 64-bit lanes only, as a wider multiply is one instruction there:
-    ///   any value with the high halves masked or shifted out.
     fn long_arg(&self, v: Value, user: Inst, shape: VecShape, signed: bool) -> Option<LongArg> {
         self.long_arg_used(v, user, shape, signed, 1)
     }

@@ -1,5 +1,4 @@
-//! Heap allocations that never leave the function: removed, or moved to
-//! the stack.
+//! Removes or stack-promotes non-escaping heap allocations (`heap2stack`).
 //!
 //! ```text
 //! p = call __rust_alloc(40, 8)          s = stack_addr ss      (40 bytes)
@@ -8,39 +7,22 @@
 //! y = load p+8                          y = load s+8           (sroa: y = x)
 //! call __rust_dealloc(p, 40, 8)         (removed)
 //! ```
-//! syn's speculative parsing builds an `Error` (a `Vec` of one message and
-//! the message `String`) for every failed attempt and drops it at once;
-//! `Rc`s and `Box`es of temporaries are the same. Rust lets a compiler
-//! remove a matched allocation and deallocation, so when the pointer (through
-//! `nonnull`, constant offsets and block parameters that only ever hold it)
 //!
-//! * is only loaded from, stored to, used by `memcpy`/`memmove`/`memset`,
-//!   read by `memcmp`/`bcmp`, tested against null, handed to parameters a
-//!   callee does not capture ([`crate::fnattr`]: it is then neither kept nor
-//!   freed nor reallocated there), and passed to `__rust_dealloc`,
+//! An allocation is private to this activation when its pointer (through
+//! `nonnull`, constant offsets, and closed block-param merges) is only loaded,
+//! stored, touched by `memcpy`/`memmove`/`memset`/`memcmp`/`bcmp`, null-tested,
+//! passed to `nocapture` callee params ([`crate::fnattr`]), or freed by
+//! `__rust_dealloc`:
+//! * never read: allocation, writes, and deallocations are removed (even if
+//!   merged with a constant dangling pointer in a block param);
+//! * constant size <= [`MAX_ONE`] (within [`MAX_TOTAL`] per function): promoted
+//!   to a stack slot; one slot suffices even in a loop because without a
+//!   merging block param each use names the latest allocation and earlier ones
+//!   are unreachable. Allocations merged in a block param share one slot only
+//!   when mutually exclusive.
 //!
-//! the allocation is private to this activation of the function:
-//!
-//! * never read: the allocation, its writes and its deallocations are
-//!   removed, whatever the size (a `String` built for an error message that
-//!   is dropped unread). Here a block parameter may also hold a constant
-//!   (the dangling pointer of the empty string): nothing is written or
-//!   freed through that one in a program without undefined behavior;
-//! * constant size of at most [`MAX_ONE`] bytes: it becomes a stack slot
-//!   (at most [`MAX_TOTAL`] bytes per function, so frames of recursive
-//!   parsers stay small). One slot is enough even in a loop: without a
-//!   block parameter merging it with something else, a use always names the
-//!   latest allocation, and the earlier ones are unreachable.
-//!
-//! Allocations that meet in a block parameter (the two `Error`s of a
-//! constructor with two paths, dropped by one piece of code) are handled as
-//! a group: removed together when none is read; given one slot when they
-//! have the same size and no member is allocated while a pointer of the
-//! group is still live.
-//!
-//! An allocation that is not freed on some path is promoted as well: the
-//! pointer does not outlive the call, so the leak is not observable.
-//! `__rust_realloc` is an unknown use: growable buffers stay on the heap.
+//! Unfreed paths still promote (leaks are unobservable); `__rust_realloc` stays
+//! on the heap.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -79,7 +61,7 @@ struct Heap2StackScratch {
 }
 
 thread_local! {
-    static H2S_SCRATCH: std::cell::RefCell<Heap2StackScratch> = std::cell::RefCell::new(Heap2StackScratch::default());
+    static H2S_SCRATCH: crate::util::ScratchPool<Heap2StackScratch> = crate::util::ScratchPool::default();
 }
 
 fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
@@ -145,8 +127,7 @@ fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
-    // A promoted buffer exposes what was stored in it (the message of the
-    // error): clean up and look again.
+    // Repeat after cleanup: promoting one buffer can expose another stored inside it.
     for _ in 0..3 {
         if !run_once(f, cx) {
             break;
@@ -173,7 +154,10 @@ pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
     if allocs.is_empty() || !has_dealloc {
         return false;
     }
-    let mut sc = H2S_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = crate::util::ScratchPool::take(&H2S_SCRATCH, |sc| {
+        crate::util::trim_vec(&mut sc.users.entries, 1 << 16);
+        sc.users.head.capacity() <= 1 << 16 && sc.incoming.capacity() <= 1 << 16
+    });
     let mut built = false;
     let mut has_incoming = false;
     let mut changed = false;
@@ -187,16 +171,11 @@ pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
             built = true;
             has_incoming = false;
         }
-        if try_one(f, cx, &sc.users, &mut sc.incoming, &mut has_incoming, ab, ai) {
+        let Heap2StackScratch { users, incoming } = &mut *sc;
+        if try_one(f, cx, users, incoming, &mut has_incoming, ab, ai) {
             changed = true;
             built = false;
         }
-    }
-    if sc.users.entries.capacity() > 1 << 16 {
-        sc.users.entries = Vec::new();
-    }
-    if sc.users.head.capacity() <= 1 << 16 && sc.users.entries.capacity() <= 1 << 16 && sc.incoming.capacity() <= 1 << 16 {
-        let _ = H2S_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
     changed
 }
@@ -213,12 +192,9 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     let mut group: Vec<(Block, Inst, Option<u128>, Option<u128>)> =
         vec![(ab, ai, iconst_of(f, aargs[0]).map(|(_, s)| s), iconst_of(f, aargs[1]).map(|(_, a)| a))];
     let mut params: Vec<(Value, Block)> = Vec::new();
-    // Some param also holds a constant (the dangling pointer of an empty
-    // `String`): fine for an allocation that is removed, not for a slot.
+    // Param also receiving a constant (e.g. empty-String dangling ptr): ok only if unread.
     let mut const_merge = false;
-    // The pointer set, with the offset of each member from `p`: nonnull
-    // views, constant offsets, and block params every incoming value of
-    // which is one member (or the param itself).
+    // Pointer closure with constant offsets from `p`.
     let mut set: FxHashMap<Value, i64> = Default::default();
     set.insert(p, 0);
     let mut work: Vec<Value> = vec![p];
@@ -368,13 +344,11 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
         match *f.inst(i) {
             InstData::Unary { op: UnaryOp::NonNull, .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {}
             InstData::Load { flags, ty, addr, offset, .. } => {
-                // A volatile access is observable however private the
-                // allocation is: promoting it would drop or reorder it.
+                // Volatile accesses are observable; do not promote or drop.
                 if flags.contains(MemFlags::VOLATILE) {
                     return false;
                 }
-                // A derived offset can be near i64::MAX: a sum that does not
-                // fit is outside every allocation, but must not wrap.
+                // Guard against signed offset overflow when checking bounds.
                 let Some(o) = off_of(f, addr).and_then(|o| o.checked_add(offset as i64)) else {
                     return false;
                 };
@@ -384,8 +358,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 read = true;
             }
             InstData::Store { flags, value, addr, offset } => {
-                // Same for a volatile store, even one that is never read:
-                // the never-read case below removes the writes.
+                // Volatile stores remain observable even when never read.
                 if flags.contains(MemFlags::VOLATILE) || in_set(f, value) {
                     return false;
                 }
@@ -446,20 +419,16 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
                 }
             }
             InstData::Brif { cond, .. } => {
-                // A null test; the edges may pass the pointer on to params
-                // of the set (everything else was left in `cand`).
+                // Null test; external edge escapes were already left in `cand`.
                 let _ = cond;
             }
-            // (An `invoke` only passes the pointer on, like a jump: its
-            // call is a use of its own.)
             InstData::Jump { .. } | InstData::Invoke { .. } => {}
             _ => return false,
         }
     }
     let ty = f.value_type(p);
     let slot = if !read {
-        // Never read: drop the writes too; what is left of the pointers
-        // are null tests, and they are not null.
+        // Never read: drop writes; remaining pointer uses are non-null tests.
         for &(b, i) in &writes {
             f.blocks[b.index()].insts.retain(|&x| x != i);
         }
@@ -506,9 +475,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
             f.blocks[pb.index()].insts.insert(0, ni);
             f.replace_uses(pv, nv);
         }
-        // ... and no longer params: an aliased value must not stay in the
-        // param list of its block (invalid IR), and the edges would keep
-        // passing the address on (an escape, for `sroa`).
+        // Remove promoted params (aliased params are invalid IR and block sroa).
         let mut done: SmallVec<[Block; 2]> = SmallVec::new();
         for &(_, pb) in &params {
             if done.contains(&pb) {
@@ -527,8 +494,7 @@ fn try_one(f: &mut Function, cx: &PassCtx, us: &Users, incoming: &mut crate::uti
     true
 }
 
-/// No allocation of the group runs while a pointer of the group may still
-/// be used: one slot can then hold whichever of them was made last.
+/// True when no group allocation runs while any pointer of the group is live.
 fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, i64>, params: &[(Value, Block)], group: &[(Block, Inst, Option<u128>, Option<u128>)]) -> bool {
     let ana = crate::util::analyses(f);
     let cfg = &ana.cfg;
@@ -540,8 +506,7 @@ fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, i64>, par
     }
     let allocs: SmallVec<[(Block, usize); 4]> = group.iter().map(|g| pos[&g.1]).collect();
     for &v in set.keys() {
-        // Definition point: after instruction `dk` of `db` (params: before
-        // everything, encoded as position 0 with `param` set).
+        // Definition point: `(block, inst_idx, is_param)`.
         let (db, dk, param) = match f.value_inst(v) {
             Some(i) => match pos.get(&i) {
                 Some(&(b, k)) => (b, k, false),

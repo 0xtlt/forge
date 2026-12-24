@@ -1,30 +1,4 @@
 //! Stack-smashing protection (rustc's `-Z stack-protector`).
-//!
-//! [`protect`] runs right before instruction selection (after optimization
-//! and i128 legalization) on a function whose
-//! [`Function::stack_protector`] asks for it. It rewrites a copy so that:
-//!
-//! * the entry block stores the platform's guard value in a dedicated
-//!   8-byte *canary* slot (a volatile store);
-//! * every `return` first reloads the canary (volatile) and the guard,
-//!   compares them and, when they differ, branches to one cold block that
-//!   calls the failure handler (`__stack_chk_fail()`, or
-//!   `__security_check_cookie(canary)` on Windows MSVC) and traps.
-//!
-//! The guard is read by a `call` of the reserved function id
-//! `libcall_func_id(LibCall::StackChkGuard)` with signature `() -> i64`. It
-//! is not a call: the ISA lowers it in place to the platform's guard load
-//! ([`GUARD_CALL`]): `___stack_chk_guard` through the GOT on Darwin,
-//! `__stack_chk_guard` through the GOT on Linux AArch64 and directly on
-//! MinGW, `%fs:0x28` on
-//! Linux x86-64, `__security_cookie` on Windows MSVC.
-//!
-//! The ISA's frame layout puts the canary slot above every other stack slot
-//! (right below the callee-saved registers, the saved frame pointer and the
-//! return address), so a buffer overflowing upward overwrites the canary
-//! before anything the epilogue restores. The check sits between a call in
-//! tail position and its `return`, so a protected function makes no tail
-//! calls: its frame (and canary) stays alive until the check ran.
 
 use forge_ir::*;
 
@@ -51,9 +25,6 @@ pub enum FailHandler {
 /// Does `f` get a canary? `Basic` looks for a stack slot shaped like a
 /// byte buffer (alignment 1, at least [`BASIC_BUFFER_SIZE`] bytes),
 /// `Strong` for any non-empty stack slot, `All` takes every function.
-///
-/// Functions with 32-bit pointers never get a canary, regardless of their
-/// `StackProtector` mode.
 pub fn needs_canary(f: &Function) -> bool {
     if f.ptr_32 {
         // No 32-bit target implements a guard load (WebAssembly has no

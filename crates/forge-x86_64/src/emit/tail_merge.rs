@@ -48,20 +48,12 @@
 //! runs `S`'s jump as well: taken for a cold `B`, and for a tail of
 //! [`MIN_HOT`] instructions and moves or more. A hot block never jumps
 //! into a cold one.
-//!
-//! `FORGE_X86_NO_TAIL_MERGE=1` turns it off.
 
 use forge_codegen::{Edit, Loc};
 
 use super::NONE;
 use crate::inst::*;
 use crate::lower::{LowerCtx, MBlock};
-
-/// `FORGE_X86_NO_TAIL_MERGE=1`: every block keeps its own tail.
-pub(super) fn enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("FORGE_X86_NO_TAIL_MERGE").is_ok_and(|v| !v.is_empty() && v != "0"))
-}
 
 /// At most this many instructions of a tail are compared.
 const MAX_TAIL: u32 = 32;
@@ -354,11 +346,15 @@ mod tests {
     use crate::regs::*;
     use forge_codegen::{PReg, PRegSet, Reg, RegClass};
 
-    fn r(p: PReg) -> Reg {
-        Reg::preg(p)
-    }
+    const RET: MInst = MInst::Ret { info: 0 };
+    fn r(p: PReg) -> Reg { Reg::preg(p) }
+    fn add(d: PReg, m: PReg) -> MInst { MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r(d), rn: r(d), rm: r(m) } }
+    fn cmp(n: PReg, m: PReg) -> MInst { MInst::Cmp { sz: Sz::Q, rn: r(n), rm: r(m) } }
+    fn br(taken: u32, not_taken: u32) -> MInst { MInst::CondBr { cc: Cc::E, taken, not_taken } }
+    fn jump(target: u32) -> MInst { MInst::Jump { target } }
+    fn edit(gap: u32, from: PReg, to: PReg) -> Edit { Edit { gap, from: Loc::Reg(from), to: Loc::Reg(to), class: RegClass::Int } }
+    fn insts(lc: &LowerCtx, li: usize) -> &[MInst] { &lc.insts[lc.mblocks[li].start as usize..lc.mblocks[li].end as usize] }
 
-    /// Blocks by id, emitted in the order `seq`.
     fn build(blocks: &[&[MInst]], seq: &[u32]) -> LowerCtx {
         let mut lc = LowerCtx::default();
         for (id, insts) in blocks.iter().enumerate() {
@@ -368,47 +364,20 @@ mod tests {
         }
         lc.num_mblock_ids = blocks.len() as u32;
         lc.emit_seq = seq.to_vec();
-        // 0: what `ret` returns; 1 and 2: the same call; 3: another one.
-        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(RAX), ..Default::default() });
-        lc.call_infos.push(CallInfo { clobbers: caller_saved(), ..Default::default() });
-        lc.call_infos.push(CallInfo { clobbers: caller_saved(), ..Default::default() });
-        lc.call_infos.push(CallInfo { clobbers: caller_saved(), nounwind: true, ..Default::default() });
+        lc.call_infos = vec![
+            CallInfo { uses: PRegSet::EMPTY.with(RAX), ..Default::default() },
+            CallInfo { clobbers: caller_saved(), ..Default::default() },
+            CallInfo { clobbers: caller_saved(), ..Default::default() },
+            CallInfo { clobbers: caller_saved(), nounwind: true, ..Default::default() },
+        ];
         lc
     }
-
-    fn add(d: PReg, m: PReg) -> MInst {
-        MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: r(d), rn: r(d), rm: r(m) }
-    }
-
-    fn cmp(n: PReg, m: PReg) -> MInst {
-        MInst::Cmp { sz: Sz::Q, rn: r(n), rm: r(m) }
-    }
-
-    fn br(taken: u32, not_taken: u32) -> MInst {
-        MInst::CondBr { cc: Cc::E, taken, not_taken }
-    }
-
-    fn jump(target: u32) -> MInst {
-        MInst::Jump { target }
-    }
-
-    fn edit(gap: u32, from: PReg, to: PReg) -> Edit {
-        Edit { gap, from: Loc::Reg(from), to: Loc::Reg(to), class: RegClass::Int }
-    }
-
-    const RET: MInst = MInst::Ret { info: 0 };
 
     fn run(lc: &mut LowerCtx, edits: &mut Vec<Edit>, remat_def: &mut [u32]) -> u32 {
         let mut forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
         merge(lc, &mut forward, edits, remat_def)
     }
 
-    fn insts(lc: &LowerCtx, li: usize) -> &[MInst] {
-        &lc.insts[lc.mblocks[li].start as usize..lc.mblocks[li].end as usize]
-    }
-
-    /// 0: cmp; je 1, 2    1: `a`; jmp 3    2: `b`; jmp 3    3: ret, with
-    /// 2 right before 3 (`falls`) or another block between them.
     fn two(a: &[MInst], b: &[MInst], falls: bool) -> LowerCtx {
         let head = [cmp(RDI, RSI), br(1, 2)];
         let (a, b) = ([a, &[jump(3)]].concat(), [b, &[jump(3)]].concat());
@@ -417,171 +386,86 @@ mod tests {
     }
 
     #[test]
-    fn the_tail_that_falls_into_the_target_is_the_shared_one() {
-        let t = add(RCX, RDX);
+    fn fallthrough_hot_cold_and_flag_splitting() {
+        let (t, u, v) = (add(RCX, RDX), add(R8, RDX), add(R9, RDX));
         let mut lc = two(&[add(RAX, RDI), t], &[add(RAX, RSI), t], true);
         assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 1);
-        // 1: add rax, rdi; jmp 5    2: add rax, rsi    5: add rcx, rdx; jmp 3
-        assert_eq!(insts(&lc, 1), [add(RAX, RDI), jump(5)]);
-        assert_eq!(insts(&lc, 2), [add(RAX, RSI)]);
-        assert_eq!(insts(&lc, 5), [t, jump(3)]);
-        assert_eq!((lc.mblocks[5].id, lc.num_mblock_ids), (5, 6));
-        assert_eq!(lc.emit_seq, [0, 1, 2, 5, 3, 4]);
-        // A block that is only the tail goes to the other one whole.
-        let mut lc = two(&[t], &[add(RAX, RSI), t], true);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 1);
-        assert_eq!(insts(&lc, 1), [jump(5)]);
-        // And with the same instructions on both sides, nothing is split.
-        let mut lc = two(&[t], &[t], true);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 1);
-        assert_eq!((insts(&lc, 1), insts(&lc, 2), lc.mblocks.len()), (&[jump(2)][..], &[t, jump(3)][..], 5));
-    }
+        assert_eq!((insts(&lc, 1), insts(&lc, 2), insts(&lc, 5)), (&[add(RAX, RDI), jump(5)][..], &[add(RAX, RSI)][..], &[t, jump(3)][..]));
+        assert_eq!((lc.mblocks[5].id, lc.num_mblock_ids, lc.emit_seq.as_slice()), (5, 6, &[0, 1, 2, 5, 3, 4][..]));
 
-    #[test]
-    fn a_hot_path_gains_a_jump_for_a_long_tail_only() {
-        let (t, u, v) = (add(RCX, RDX), add(R8, RDX), add(R9, RDX));
-        // Neither block falls into the target: the one that gives its tail
-        // away runs a second jump.
-        let mut lc = two(&[add(RAX, RDI), t, u], &[add(RAX, RSI), t, u], false);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 0);
+        let mut lc = two(&[t], &[add(RAX, RSI), t], true);
+        assert_eq!((run(&mut lc, &mut Vec::new(), &mut []), insts(&lc, 1)), (1, &[jump(5)][..]));
+        let mut lc = two(&[t], &[t], true);
+        assert_eq!((run(&mut lc, &mut Vec::new(), &mut []), insts(&lc, 1), insts(&lc, 2), lc.mblocks.len()), (1, &[jump(2)][..], &[t, jump(3)][..], 5));
+
+        // Hot non-fallthrough needs a long tail; cold asymmetry overrides.
+        assert_eq!(run(&mut two(&[add(RAX, RDI), t, u], &[add(RAX, RSI), t, u], false), &mut Vec::new(), &mut []), 0);
         let mut lc = two(&[add(RAX, RDI), t, u, v], &[add(RAX, RSI), t, u, v], false);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 1);
-        assert_eq!(insts(&lc, 2), [add(RAX, RSI), jump(5)]);
-        assert_eq!(lc.emit_seq, [0, 1, 5, 2, 4, 3]);
-        // A cold block gives away any tail, a hot one none to a cold block.
+        assert_eq!((run(&mut lc, &mut Vec::new(), &mut []), insts(&lc, 2), lc.emit_seq.as_slice()), (1, &[add(RAX, RSI), jump(5)][..], &[0, 1, 5, 2, 4, 3][..]));
         for (cold, n) in [(2, 1), (1, 0)] {
             let mut lc = two(&[add(RAX, RDI), t], &[add(RAX, RSI), t], false);
             lc.mblocks[cold].cold = true;
             assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), n);
         }
-    }
 
-    #[test]
-    fn flags_read_by_the_tail_stay_with_their_compare() {
-        let (set, t) = (MInst::Setcc { cc: Cc::B, rd: r(RAX) }, add(RCX, RDX));
+        // Flags stay with compare; compare + flag consumer merge together.
+        let set = MInst::Setcc { cc: Cc::B, rd: r(RAX) };
         let mut lc = two(&[cmp(RDI, RDX), set, t], &[cmp(RSI, RDX), set, t], true);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 1);
-        assert_eq!(insts(&lc, 1), [cmp(RDI, RDX), set, jump(5)]);
-        assert_eq!(insts(&lc, 5), [t, jump(3)]);
-        // The compare with them: the whole of it.
+        assert_eq!((run(&mut lc, &mut Vec::new(), &mut []), insts(&lc, 1), insts(&lc, 5)), (1, &[cmp(RDI, RDX), set, jump(5)][..], &[t, jump(3)][..]));
         let mut lc = two(&[add(RAX, RDI), cmp(RSI, RDX), set], &[add(RAX, RSI), cmp(RSI, RDX), set], true);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 1);
-        assert_eq!(insts(&lc, 5), [cmp(RSI, RDX), set, jump(3)]);
+        assert_eq!((run(&mut lc, &mut Vec::new(), &mut []), insts(&lc, 5)), (1, &[cmp(RSI, RDX), set, jump(3)][..]));
     }
 
     #[test]
-    fn the_moves_of_the_allocator_are_part_of_the_tail() {
-        let t = add(RCX, RDX);
-        // Blocks 1 and 2 are instructions 2..5 and 5..8.
-        let lc = || two(&[add(RAX, RDI), t], &[add(RAX, RSI), t], true);
-        // The same move before the jump on both sides: one copy is left.
+    fn edits_remats_calls_terminators_and_forwarding() {
+        let (t, u, v) = (add(RCX, RDX), add(R8, RDX), add(R9, RDX));
+        let mk = || two(&[add(RAX, RDI), t], &[add(RAX, RSI), t], true);
         let mut edits = vec![edit(4, R8, R9), edit(7, R8, R9)];
-        assert_eq!(run(&mut lc(), &mut edits, &mut []), 1);
-        assert_eq!(edits, [edit(7, R8, R9)]);
-        // A move on one side only, or another one: the tails differ there.
-        for mut edits in [vec![edit(4, R8, R9)], vec![edit(7, R8, R9)], vec![edit(4, R8, R9), edit(7, R8, R10)]] {
-            let n = edits.len();
-            assert_eq!(run(&mut lc(), &mut edits, &mut []), 0);
-            assert_eq!(edits.len(), n);
+        assert_eq!((run(&mut mk(), &mut edits, &mut []), edits), (1, vec![edit(7, R8, R9)]));
+        for mut e in [vec![edit(4, R8, R9)], vec![edit(7, R8, R9)], vec![edit(4, R8, R9), edit(7, R8, R10)], vec![edit(3, R8, R9)]] {
+            let n = e.len();
+            assert_eq!((run(&mut mk(), &mut e, &mut []), e.len()), (0, n));
         }
-        // Before the shared instruction: the tail starts after the move.
-        let mut edits = vec![edit(3, R8, R9)];
-        let mut lc = lc();
-        assert_eq!(run(&mut lc, &mut edits, &mut []), 0);
-        // Moves alone are a tail (the jump of an edge block and its moves).
         let mut lc = two(&[], &[add(RAX, RSI)], true);
         let mut edits = vec![edit(2, R8, R9), edit(4, R8, R9)];
-        assert_eq!(run(&mut lc, &mut edits, &mut []), 1);
-        assert_eq!((insts(&lc, 1), insts(&lc, 5)), (&[jump(5)][..], &[jump(3)][..]));
-        assert_eq!(edits, [edit(4, R8, R9)]);
-    }
+        assert_eq!((run(&mut lc, &mut edits, &mut []), insts(&lc, 1), insts(&lc, 5), edits), (1, &[jump(5)][..], &[jump(3)][..], vec![edit(4, R8, R9)]));
 
-    #[test]
-    fn rematerialized_constants_match_by_value() {
+        // Rematerialized constants match by value; replaced constant remat_def updates.
         let k = |value| MInst::MovImm { sz: Sz::Q, rd: r(RBX), value };
         let remat = |gap, v| Edit { gap, from: Loc::Remat(v), to: Loc::Reg(R9), class: RegClass::Int };
-        let t = add(RCX, RDX);
-        for (value, n) in [(7, 1), (8, 0)] {
-            // 5: v0 = 7; v1 = `value`; ret
-            let head = [cmp(RDI, RSI), br(1, 2)];
-            let mut lc = build(
-                &[&head, &[add(RAX, RDI), t, jump(3)], &[add(RAX, RSI), t, jump(3)], &[RET], &[add(RAX, RDI), RET], &[k(7), k(value), RET]],
-                &[0, 1, 2, 3, 4, 5],
-            );
-            let mut edits = vec![remat(4, 0), remat(7, 1)];
+        let head = [cmp(RDI, RSI), br(1, 2)];
+        for (val, n) in [(7, 1), (8, 0)] {
+            let mut lc = build(&[&head, &[add(RAX, RDI), t, jump(3)], &[add(RAX, RSI), t, jump(3)], &[RET], &[add(RAX, RDI), RET], &[k(7), k(val), RET]], &[0, 1, 2, 3, 4, 5]);
             let at = lc.mblocks[5].start;
-            assert_eq!(run(&mut lc, &mut edits, &mut [at, at + 1]), n, "{value}");
+            assert_eq!(run(&mut lc, &mut vec![remat(4, 0), remat(7, 1)], &mut [at, at + 1]), n);
         }
-    }
+        let mut lc = two(&[add(RAX, RDI), k(7)], &[add(RAX, RSI), k(7)], true);
+        let mut rdef = [3, 6, NONE];
+        assert_eq!((run(&mut lc, &mut Vec::new(), &mut rdef), lc.insts[3], rdef), (1, jump(5), [6, 6, NONE]));
 
-    #[test]
-    fn a_constant_replaced_by_the_jump_is_defined_by_the_other_copy() {
-        let k = MInst::MovImm { sz: Sz::Q, rd: r(RBX), value: 7 };
-        // Blocks 1 and 2 are instructions 2..5 and 5..8: `k` at 3 and 6.
-        let mut lc = two(&[add(RAX, RDI), k], &[add(RAX, RSI), k], true);
-        let mut remat_def = [3, 6, NONE];
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut remat_def), 1);
-        assert_eq!(lc.insts[3], jump(5));
-        assert_eq!(remat_def, [6, 6, NONE]);
-    }
-
-    #[test]
-    fn calls_match_by_what_they_read_write_and_unwind() {
+        // Calls match by ABI/unwind; returns & traps merge; cond branches / differing targets stay.
         let call = |info| MInst::CallInd { rn: r(R10), info };
         for (info, n) in [(1, 1), (2, 1), (3, 0)] {
-            let mut lc = two(&[add(RAX, RDI), call(1)], &[add(RAX, RSI), call(info)], true);
-            assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), n, "{info}");
+            assert_eq!(run(&mut two(&[add(RAX, RDI), call(1)], &[add(RAX, RSI), call(info)], true), &mut Vec::new(), &mut []), n);
         }
-    }
-
-    #[test]
-    fn returns_and_traps_share_their_tails_too() {
-        let (t, u, v) = (add(RCX, RDX), add(R8, RDX), add(R9, RDX));
         let trap = MInst::Trap { code: 1, after_noreturn: false };
-        for (end, other, n) in [(RET, RET, 1), (trap, trap, 1), (RET, trap, 0), (trap, MInst::Trap { code: 2, after_noreturn: false }, 0)] {
-            let head = [cmp(RDI, RSI), br(1, 2)];
-            let mut lc = build(&[&head, &[add(RAX, RDI), t, u, v, end], &[add(RAX, RSI), t, u, v, other]], &[0, 1, 2]);
-            assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), n, "{end:?} {other:?}");
-            if n == 1 {
-                assert_eq!(insts(&lc, 2), [add(RAX, RSI), jump(3)]);
-                assert_eq!(insts(&lc, 3), [t, u, v, end]);
-                assert_eq!(lc.emit_seq, [0, 1, 3, 2]);
-            }
+        for (a, b, n) in [(RET, RET, 1), (trap, trap, 1), (RET, trap, 0), (trap, MInst::Trap { code: 2, after_noreturn: false }, 0)] {
+            let mut lc = build(&[&head, &[add(RAX, RDI), t, u, v, a], &[add(RAX, RSI), t, u, v, b]], &[0, 1, 2]);
+            assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), n);
+            if n == 1 { assert_eq!((insts(&lc, 2), insts(&lc, 3), lc.emit_seq.as_slice()), (&[add(RAX, RSI), jump(3)][..], &[t, u, v, a][..], &[0, 1, 3, 2][..])); }
         }
-    }
+        assert_eq!(run(&mut build(&[&head, &[add(RAX, RDI), t, cmp(RDI, RDX), br(3, 4)], &[add(RAX, RSI), t, cmp(RDI, RDX), br(3, 4)], &[RET], &[RET]], &[0, 1, 2, 3, 4]), &mut Vec::new(), &mut []), 0);
+        assert_eq!(run(&mut build(&[&head, &[add(RAX, RDI), t, jump(3)], &[add(RAX, RSI), t, jump(4)], &[RET], &[add(RAX, RDI), RET]], &[0, 1, 2, 3, 4]), &mut Vec::new(), &mut []), 0);
 
-    #[test]
-    fn branches_tables_and_other_ends_stay() {
-        let t = add(RCX, RDX);
-        let head = [cmp(RDI, RSI), br(1, 2)];
-        // The same conditional branch at the end of both.
-        let mut lc = build(&[&head, &[add(RAX, RDI), t, cmp(RDI, RDX), br(3, 4)], &[add(RAX, RSI), t, cmp(RDI, RDX), br(3, 4)], &[RET], &[RET]], &[0, 1, 2, 3, 4]);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 0);
-        // Jumps to different blocks.
-        let mut lc = build(&[&head, &[add(RAX, RDI), t, jump(3)], &[add(RAX, RSI), t, jump(4)], &[RET], &[add(RAX, RDI), RET]], &[0, 1, 2, 3, 4]);
-        assert_eq!(run(&mut lc, &mut Vec::new(), &mut []), 0);
-    }
-
-    /// A copy of the moves of a shared tail that the forwarding had folded
-    /// into the block that gave them away comes back when that block is a
-    /// lone jump: the shared tail is the one that stays, where the block
-    /// before it falls into it.
-    #[test]
-    fn the_forwarding_keeps_a_shared_tail_in_place() {
-        // 0: je 1, 2   2: je 3, 4   3, 4: (r9 = r8) jmp 5
-        // 1: add; (r9 = r8) jmp 5   5: ret   (1 right before 5)
-        let head = [cmp(RDI, RSI), br(1, 2)];
+        // Forwarding keeps a shared tail in place where block 1 falls into it.
         let mut lc = build(&[&head, &[add(RAX, RDI), jump(5)], &[cmp(RDI, RDX), br(3, 4)], &[jump(5)], &[jump(5)], &[RET]], &[0, 2, 3, 4, 1, 5]);
-        let mut ec = EmitCtx::default();
+        let mut ec = EmitCtx { tails_from: NONE, ..Default::default() };
         ec.ra_out.edits = vec![edit(3, R8, R9), edit(6, R8, R9), edit(7, R8, R9)];
-        ec.tails_from = NONE;
         compute_forwarding(&lc, &mut ec);
-        // One of 3 and 4 is the other.
         let kept = ec.forward[3];
-        assert_eq!((ec.forward[4], kept == 3 || kept == 4), (kept, true));
+        assert!(ec.forward[4] == kept && (kept == 3 || kept == 4));
         assert_eq!(merge(&mut lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def), 1);
-        assert_eq!(lc.emit_seq, [0, 2, 3, 4, 1, 6, 5]);
-        assert_eq!(insts(&lc, 1), [add(RAX, RDI)]);
+        assert_eq!((lc.emit_seq.as_slice(), insts(&lc, 1)), (&[0, 2, 3, 4, 1, 6, 5][..], &[add(RAX, RDI)][..]));
         ec.tails_from = 6;
         compute_forwarding(&lc, &mut ec);
         assert_eq!(ec.forward[3..], [6, 6, 5, 6]);

@@ -1,14 +1,4 @@
 //! x86-64 register numbering and the allocator's register description.
-//!
-//! Physical register numbers: `0..=15` are the GPRs in hardware encoding
-//! order (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15), `16..=31` are
-//! xmm0-xmm15.
-//!
-//! `32..=47` are xmm16-xmm31 (`EVEX` only) and `48..=55` the opmask
-//! registers k0-k7. Neither is an [`is_ra_preg`]: no instruction names one
-//! before register allocation. The allocator gives xmm16-xmm31 to the
-//! vector values of AVX-512VL functions that only `EVEX`-capable
-//! instructions touch (see [`crate::upper`]); [`hw`] refuses them.
 
 use forge_codegen::{PReg, PRegSet, Reg, RegEnv};
 

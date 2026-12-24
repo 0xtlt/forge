@@ -1,21 +1,91 @@
 //! Soundness analysis for sibling tail calls in functions with stack slots.
-//!
-//! A function that takes the address of a stack slot (`InstData::StackAddr`)
-//! can still lower a call right before `return` as a sibling tail call
-//! provided no pointer derived from any stack slot can outlive the departing
-//! frame when execution reaches `tail_call`.
 
-use forge_ir::{ArgPurpose, Block, BlockCall, Function, Inst, InstData, MemOpKind, ModuleDecls, NOCAPTURE_MAX_ARGS, Type, Value};
+use forge_ir::{ArgPurpose, Block, BlockCall, Function, Inst, InstData, MemOpKind, ModuleDecls, NOCAPTURE_MAX_ARGS, Signature, Type, UnaryOp, Value, ValueDef, ValueList};
+use smallvec::SmallVec;
 
 use crate::isa::LibCall;
-use crate::legalize::func_id_libcall;
+use crate::legalize::{func_id_libcall, libcall_signature};
+
+/// Pure IR candidate check for sibling tail calls, shared by backends.
+#[allow(clippy::too_many_arguments)]
+pub fn find_tail_call_candidate(
+    f: &Function,
+    decls: &ModuleDecls,
+    block: Block,
+    ret: Inst,
+    ret_args: ValueList,
+    hoisted_empty: bool,
+    has_stack_addr: bool,
+    allow_callee: impl Fn(forge_ir::FuncId, Option<LibCall>, &Signature) -> bool,
+    allow_discarded_ret: impl Fn(&Signature) -> bool,
+    abi_ok: impl Fn(&Signature, ValueList) -> bool,
+) -> Option<Inst> {
+    if !hoisted_empty {
+        return None;
+    }
+    let insts = f.block_insts(block);
+    let k = insts.iter().position(|&i| i == ret)?;
+    let mut call_pos = k.checked_sub(1)?;
+    while matches!(*f.inst(insts[call_pos]), InstData::Unary { op: UnaryOp::NonNull, .. }) {
+        call_pos = call_pos.checked_sub(1)?;
+    }
+    let call = insts[call_pos];
+    let lib_sig;
+    let (sig, args) = match *f.inst(call) {
+        InstData::Call { callee, args } => {
+            let lc = func_id_libcall(callee);
+            let sig = match lc {
+                Some(lc) => {
+                    lib_sig = libcall_signature(lc);
+                    &lib_sig
+                }
+                None => &decls.func(callee).sig,
+            };
+            if !allow_callee(callee, lc, sig) {
+                return None;
+            }
+            (sig, args)
+        }
+        InstData::CallIndirect { sig, args, .. } => (&f.sigs[sig.index()], args),
+        _ => return None,
+    };
+    let discarded = allow_discarded_ret(sig);
+    if sig.variadic_from.is_some() || (!discarded && sig.returns != f.sig.returns) {
+        return None;
+    }
+    let strip_nonnull = |mut v: Value| {
+        loop {
+            v = f.resolve(v);
+            if let ValueDef::Result(d, 0) = f.value_def(v)
+                && let InstData::Unary { op: UnaryOp::NonNull, arg, .. } = *f.inst(d)
+            {
+                v = arg;
+                continue;
+            }
+            return v;
+        }
+    };
+    let results: SmallVec<[Value; 2]> = f.inst_results(call).collect();
+    let ret_vals = f.list(ret_args);
+    if !discarded && (ret_vals.len() != results.len() || !ret_vals.iter().zip(&results).all(|(&a, &r)| strip_nonnull(a) == r)) {
+        return None;
+    }
+    let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
+    if nflat != f.list(args).len() {
+        return None;
+    }
+    if !abi_ok(sig, args) {
+        return None;
+    }
+    if has_stack_addr && stack_addr_escapes_to_tail_call(f, decls, block, call) {
+        return None;
+    }
+    Some(call)
+}
 
 /// Returns `true` if any stack-frame address (`StackAddr`, `VariadicStart`, or
 /// a `ByVal` incoming slot) might escape to or outlive `tail_call` in
 /// `tail_block`.
-///
-/// Only called by backends when the function actually has a `StackAddr` /
-/// `VariadicStart` / `ByVal` and `tail_call` already passed all ABI checks.
 pub fn stack_addr_escapes_to_tail_call(
     f: &Function,
     decls: &ModuleDecls,
@@ -336,173 +406,71 @@ mod tests {
     use forge_ir::parse::parse_module;
     use forge_ir::{Linkage, Signature};
 
-    fn check_escapes(ir: &str, func_name: &str, set_nocapture: Option<(&str, u32)>) -> bool {
-        let mut m = parse_module(ir).unwrap();
+    fn check_escapes(ir: &str, set_nocapture: Option<(&str, u32)>) -> bool {
+        let mut m = parse_module(&ir.replace(" | ", "\n").replace(';', "\n  ")).unwrap();
         if let Some((name, mask)) = set_nocapture {
             let id = m.decls.func_by_name(name).unwrap();
             m.decls.funcs[id.index()].nocapture = mask;
         }
-        let fid = m.decls.func_by_name(func_name).unwrap();
-        let f = m.body(fid).unwrap();
-        let (tail_block, tail_call) = f
-            .layout
-            .iter()
-            .find_map(|&b| {
-                let ins = f.block_insts(b);
-                let ret_pos = ins.iter().position(|&i| matches!(f.inst(i), InstData::Return { .. }))?;
-                let mut pos = ret_pos.checked_sub(1)?;
-                while matches!(f.inst(ins[pos]), InstData::Unary { op: forge_ir::UnaryOp::NonNull, .. }) {
-                    pos = pos.checked_sub(1)?;
-                }
-                matches!(f.inst(ins[pos]), InstData::CallIndirect { .. }).then_some((b, ins[pos]))
-            })
-            .expect("expected a tail call before return");
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let (tail_block, tail_call) = f.layout.iter().find_map(|&b| {
+            let ins = f.block_insts(b);
+            let mut pos = ins.iter().position(|&i| matches!(f.inst(i), InstData::Return { .. }))?.checked_sub(1)?;
+            while matches!(f.inst(ins[pos]), InstData::Unary { op: forge_ir::UnaryOp::NonNull, .. }) {
+                pos = pos.checked_sub(1)?;
+            }
+            matches!(f.inst(ins[pos]), InstData::CallIndirect { .. }).then_some((b, ins[pos]))
+        }).expect("expected a tail call before return");
         stack_addr_escapes_to_tail_call(f, &m.decls, tail_block, tail_call)
     }
 
     #[test]
-    fn unreachable_error_block_stack_addr_does_not_escape() {
-        let ir = r#"
-decl @err_out(i64, i64) import
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 16 align 8
-  sig0 = (i64, i64) -> i64
-block0(fp: i64, x: i64):
-  z = iconst.i64 0
-  c = icmp eq x, z
-  brif c, block1, block2
-block1:
-  p = stack_addr ss0
-  call @err_out(p, x)
-  return z
-block2:
-  r = call_indirect sig0, fp(fp, x)
-  return r
-}
-"#;
-        assert!(!check_escapes(ir, "f", None));
-    }
-
-    #[test]
-    fn sret_and_nocapture_calls_do_not_escape() {
-        let ir = r#"
-decl @make_val(i64 sret, i64) import
-decl @inspect(i64) -> i64 import
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 16 align 8
-  sig0 = (i64, i64) -> i64
-block0(fp: i64, x: i64):
-  p = stack_addr ss0
-  call @make_val(p, x)
-  y = call @inspect(p)
-  r = call_indirect sig0, fp(fp, y)
-  return r
-}
-"#;
-        assert!(check_escapes(ir, "f", None), "without nocapture on @inspect, must be conservative");
-        assert!(!check_escapes(ir, "f", Some(("inspect", 1))), "with nocapture on @inspect, safe to tail-call");
+    fn stack_addr_escape_cases() {
+        let cases: &[(&str, &str, &str, &str, &str, Option<(&str, u32)>, bool)] = &[
+            ("unreachable_error_block", "decl @err_out(i64, i64) import", "(i64, i64)", "ss0 = slot 16 align 8; sig0 = (i64, i64) -> i64",
+             "block0(fp: i64, x: i64):; z = iconst.i64 0; c = icmp eq x, z; brif c, block1, block2 | block1:; p = stack_addr ss0; call @err_out(p, x); return z | block2:; r = call_indirect sig0, fp(fp, x); return r", None, false),
+            ("sret_without_nocapture", "decl @make_val(i64 sret, i64) import | decl @inspect(i64) -> i64 import", "(i64, i64)", "ss0 = slot 16 align 8; sig0 = (i64, i64) -> i64",
+             "block0(fp: i64, x: i64):; p = stack_addr ss0; call @make_val(p, x); y = call @inspect(p); r = call_indirect sig0, fp(fp, y); return r", None, true),
+            ("sret_with_nocapture", "decl @make_val(i64 sret, i64) import | decl @inspect(i64) -> i64 import", "(i64, i64)", "ss0 = slot 16 align 8; sig0 = (i64, i64) -> i64",
+             "block0(fp: i64, x: i64):; p = stack_addr ss0; call @make_val(p, x); y = call @inspect(p); r = call_indirect sig0, fp(fp, y); return r", Some(("inspect", 1)), false),
+            ("byref_can_return_pointer", "decl @alias(i64 byref) -> i64 import", "(i64)", "ss0 = slot 8 align 8; sig0 = (i64) -> i64",
+             "block0(fp: i64):; p = stack_addr ss0; q = call @alias(p); r = call_indirect sig0, fp(q); return r", None, true),
+            ("passed_directly", "", "(i64)", "ss0 = slot 8 align 8; sig0 = (i64) -> i64",
+             "block0(fp: i64):; p = stack_addr ss0; r = call_indirect sig0, fp(p); return r", None, true),
+            ("stored_to_memory", "", "(i64, i64)", "ss0 = slot 8 align 8; ss1 = slot 8 align 8; sig0 = (i64, i64) -> i64",
+             "block0(fp: i64, dst: i64):; p = stack_addr ss0; q = stack_addr ss1; store p, q; v = load.i64 q; r = call_indirect sig0, fp(v, dst); return r", None, true),
+            ("arithmetic_and_phi", "", "(i64, i64)", "ss0 = slot 16 align 8; sig0 = (i64) -> i64",
+             "block0(fp: i64, cond: i64):; p = stack_addr ss0; k = iconst.i64 8; p2 = iadd p, k; brif cond, block1(p2), block1(cond) | block1(arg: i64):; r = call_indirect sig0, fp(arg); return r", None, true),
+        ];
+        for &(name, decls, params, hdr, body, nocap, want) in cases {
+            let ir = format!("{decls}\nfunc @f{params} -> i64 export {{\n  {hdr}\n{body}\n}}");
+            assert_eq!(check_escapes(&ir, nocap), want, "{name}");
+        }
     }
 
     #[test]
     fn a_memcpy_result_is_its_destination() {
-        // memcpy returns its destination, so a stack address passed as it is
-        // still in the result the tail call receives.
         let mut decls = ModuleDecls::default();
         let sink = decls.declare_func("sink", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Import);
         let mut f = Function::new("f", Signature::new(&[], &[Type::I64]));
-        let ss0 = f.create_stack_slot(8, 8);
-        let entry = f.append_block();
-        let p_inst = f.make_inst(InstData::StackAddr { slot: ss0, offset: 0 }, &[Type::I64]);
-        let p = f.first_result(p_inst);
-        let len_inst = f.make_inst(InstData::Iconst { ty: Type::I64, imm: 8 }, &[Type::I64]);
-        let len = f.first_result(len_inst);
+        let (ss0, entry) = (f.create_stack_slot(8, 8), f.append_block());
+        let emit = |f: &mut Function, d: InstData, tys: &[Type]| {
+            let i = f.make_inst(d, tys);
+            f.append_inst(entry, i);
+            i
+        };
+        let p_i = emit(&mut f, InstData::StackAddr { slot: ss0, offset: 0 }, &[Type::I64]);
+        let len_i = emit(&mut f, InstData::Iconst { ty: Type::I64, imm: 8 }, &[Type::I64]);
+        let (p, len) = (f.first_result(p_i), f.first_result(len_i));
         let args = f.make_list(&[p, p, len]);
-        let cp = f.make_inst(
-            InstData::Call { callee: crate::legalize::libcall_func_id(LibCall::Memcpy), args },
-            &[Type::I64],
-        );
+        let cp = emit(&mut f, InstData::Call { callee: crate::legalize::libcall_func_id(LibCall::Memcpy), args }, &[Type::I64]);
         let q = f.first_result(cp);
         let args = f.make_list(&[q]);
-        let tail = f.make_inst(InstData::Call { callee: sink, args }, &[Type::I64]);
+        let tail = emit(&mut f, InstData::Call { callee: sink, args }, &[Type::I64]);
         let r = f.first_result(tail);
         let args = f.make_list(&[r]);
-        let ret = f.make_inst(InstData::Return { args }, &[]);
-        for i in [p_inst, len_inst, cp, tail, ret] {
-            f.append_inst(entry, i);
-        }
+        emit(&mut f, InstData::Return { args }, &[]);
         assert!(stack_addr_escapes_to_tail_call(&f, &decls, entry, tail));
-    }
-
-    #[test]
-    fn a_byref_call_can_return_its_pointer() {
-        // The ABI only promises that a `byref` callee keeps no usable
-        // pointer; a pointer it returns is usable again.
-        let ir = r#"
-decl @alias(i64 byref) -> i64 import
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-  sig0 = (i64) -> i64
-block0(fp: i64):
-  p = stack_addr ss0
-  q = call @alias(p)
-  r = call_indirect sig0, fp(q)
-  return r
-}
-"#;
-        assert!(check_escapes(ir, "f", None));
-    }
-
-    #[test]
-    fn stack_addr_passed_to_tail_call_escapes() {
-        let ir = r#"
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-  sig0 = (i64) -> i64
-block0(fp: i64):
-  p = stack_addr ss0
-  r = call_indirect sig0, fp(p)
-  return r
-}
-"#;
-        assert!(check_escapes(ir, "f", None));
-    }
-
-    #[test]
-    fn stack_addr_stored_to_memory_escapes() {
-        let ir = r#"
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-  sig0 = (i64, i64) -> i64
-block0(fp: i64, dst: i64):
-  p = stack_addr ss0
-  q = stack_addr ss1
-  store p, q
-  v = load.i64 q
-  r = call_indirect sig0, fp(v, dst)
-  return r
-}
-"#;
-        assert!(check_escapes(ir, "f", None));
-    }
-
-    #[test]
-    fn stack_addr_through_arithmetic_and_phi_escapes() {
-        let ir = r#"
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 16 align 8
-  sig0 = (i64) -> i64
-block0(fp: i64, cond: i64):
-  p = stack_addr ss0
-  k = iconst.i64 8
-  p2 = iadd p, k
-  brif cond, block1(p2), block1(cond)
-block1(arg: i64):
-  r = call_indirect sig0, fp(arg)
-  return r
-}
-"#;
-        assert!(check_escapes(ir, "f", None));
     }
 }
 

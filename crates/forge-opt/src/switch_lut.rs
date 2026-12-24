@@ -1,13 +1,6 @@
 //! Lower dense constant-producing `switch`es and `brif` equality chains to
-//! linear range checks or compact read-only lookup tables.
-//!
-//! Large enum-to-int and enum-to-`&'static str` `match` expressions (error
-//! codes, AST/CSS property names, feature flags) otherwise compile to jump
-//! tables with hundreds of code arms or long compare chains in `.text`.
-//! Replacing them with a range check (when outputs are linear in the input)
-//! or minimal-width `DataKind::ReadOnly` lookup tables shrinks `.text` by
-//! 50-100x, reduces total binary size, speeds up downstream codegen, and
-//! replaces indirect branches with O(1) loads or `select`s.
+//! linear range checks or compact read-only lookup tables (or relocation-free
+//! offset tables + deduplicated byte pools for single-use anonymous data).
 
 use forge_ir::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -15,18 +8,11 @@ use smallvec::SmallVec;
 
 use crate::util::{make1, make_const, remove_unreachable_blocks};
 
-/// Maximum lookup-table span (`max - min + 1`).
 const MAX_SPAN: u64 = 1024;
-/// Minimum case count for integer lookup tables or linear range folds.
 const MIN_INT_CASES: usize = 4;
-/// Minimum case count for 64-bit pointer (`SymbolAddr`) lookup tables, so
-/// `.text` + `.data.rel.ro` total binary size shrinks too.
 const MIN_SYM_CASES: usize = 6;
-/// Maximum output columns per switch (covers scalars and `(ptr, len)` slices).
 const MAX_COLS: usize = 2;
-/// Maximum alignment accepted for pooled read-only data entries.
 const MAX_POOL_ALIGN: u32 = 64;
-/// Maximum total size of a single pooled read-only byte blob.
 const MAX_POOL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,9 +38,8 @@ enum ArmDest {
     Jump(Block),
 }
 
-/// Inspect a case target `bc` (following empty forwarding jumps) and check if
-/// it unconditionally either returns constants or jumps to a single join block
-/// with constant arguments. Also appends every traversed arm block to `visited`.
+/// Follows empty forwarding jumps from `bc` to see if the arm unconditionally
+/// returns constants or jumps to a single join block with constant args.
 fn inspect_arm(
     f: &Function,
     bc: BlockCall,
@@ -250,9 +235,7 @@ fn match_eq_brif(f: &Function, b: Block, expected_arg: Option<Value>) -> Option<
 
 type BrifChain = (Value, Vec<(u64, BlockCall)>, BlockCall, Vec<Block>);
 
-/// Walk a linear `brif(icmp eq x, k)` chain starting at `start` and extract
-/// `(arg, cases, default, intermediate_blocks)` if it has >= `MIN_INT_CASES`
-/// cases and every intermediate block is side-effect-free with a single pred.
+/// Walks a linear `brif(icmp eq x, k)` chain of >= `MIN_INT_CASES` single-pred pure blocks.
 fn match_brif_chain(f: &Function, start: Block, preds: &[u32]) -> Option<BrifChain> {
     let (arg, k0, hit0, mut cur_miss) = match_eq_brif(f, start, None)?;
     let mut cases = vec![(k0, hit0)];
@@ -323,10 +306,7 @@ struct PoolLayout {
     pooled_ids: Vec<DataId>,
 }
 
-/// True for local anonymous read-only byte constants (`__forge_alloc.*`) with
-/// no relocations, custom section, or linker retention flags. Matches Forge's
-/// `unnamed_addr` invariant used by `merge_identical_consts`, `dedup_anon_data`,
-/// and object folding: their addresses have no guaranteed identity.
+/// True for local anonymous read-only byte blobs (`__forge_alloc.*`, `unnamed_addr` invariant).
 fn is_poolable_anon_data(d: &DataDecl) -> bool {
     d.linkage == Linkage::Local
         && d.kind == DataKind::ReadOnly
@@ -345,9 +325,7 @@ fn inst_data_ref(d: &InstData) -> Option<DataId> {
     }
 }
 
-/// Module-wide `DataId` reference counts and alias set, built lazily on the
-/// first poolable `SymTable` candidate to enforce moves-only pooling and prune
-/// moved single-use originals.
+/// Lazily built module-wide `DataId` reference counts and alias set for moves-only pooling.
 struct DataRefInfo {
     ref_counts: Vec<u32>,
     aliased: BitSet,
@@ -440,15 +418,8 @@ fn col_may_pool(col_vals: &[ConstVal], decls: &ModuleDecls) -> bool {
     })
 }
 
-/// Try to replace a `SymTable` column with a relocation-free `u16`/`u32`
-/// offset table into one deduplicated read-only byte pool (moves only, never
-/// copies).
-///
-/// Returns `None` (falling back to `SymTable`) whenever any entry is null,
-/// out-of-bounds, non-anonymous, writable, reloc-bearing, aliased, over-aligned,
-/// exceeds `MAX_POOL_BYTES`/`u32::MAX`, or still has a surviving reference
-/// outside this column (including default arms, other columns, or other
-/// functions, preserving pointer equality everywhere).
+/// Plans a relocation-free `u16`/`u32` offset table + deduplicated byte pool for a `SymTable`
+/// column (moves only: every moved `DataId` must have zero surviving references outside this column).
 fn plan_pool_layout(
     col_vals: &[ConstVal],
     decls: &ModuleDecls,
@@ -885,11 +856,8 @@ fn try_lower_switch_like(
         .all(|p| matches!(p, ColPlan::Const(_) | ColPlan::Linear { .. }));
     let branchless_default = default_trap || (all_cheap && default_arm.is_some());
 
-    // Verify SSA dominance on the exact post-rewrite CFG: compute every block
-    // that stays reachable from `entry` once `b`'s terminator is replaced, and
-    // reject if any surviving block (including arm blocks still reachable from
-    // `default` or outside the chain) uses an SSA value defined in a block
-    // that becomes unreachable.
+    // Verify SSA dominance on the post-rewrite CFG: no surviving block may use a value
+    // defined in a block that becomes unreachable or in a bypassed surviving block.
     let Some(entry) = f.entry_block() else {
         return false;
     };
@@ -918,14 +886,7 @@ fn try_lower_switch_like(
     if !surviving.contains(b.index()) {
         return false;
     }
-    // A surviving block `U` can lose a dominating definition from block `D`
-    // in two ways:
-    // 1. `D` becomes unreachable (`!surviving`): no surviving block may use a
-    //    value defined in `D`.
-    // 2. `D` is a surviving bypassed intermediate or arm block (`D != b`): the
-    //    new direct edges `b -> jb` / `b -> default.block` bypass `D`, so `D`
-    //    may no longer dominate other surviving blocks `U != D` (intra-block
-    //    uses inside `D` itself remain valid).
+    // Surviving bypassed blocks (`D != b`) can lose dominance over other surviving blocks `U != D`.
     let mut risky = BitSet::new(f.blocks.len());
     for &blk in intermediates
         .iter()
@@ -1360,10 +1321,8 @@ fn inspect_field_arm(f: &Function, bc: BlockCall) -> Option<FieldArm> {
     Some(FieldArm { base: f.resolve(addr), offset: u16::try_from(offset).ok()?, ty, flags, nonnull })
 }
 
-/// Generated sum-type accessors often have many tags selecting one of a few
-/// fields of the same object. Encode the displacement instead of an indirect
-/// branch target. The table's sentinel only reaches the original fallback;
-/// the selected field is read only after the tag is known to match an arm.
+/// Lowers uniform sum-type field-accessor switches (x86-64) to an offset table + guarded load;
+/// the sentinel branches to the original fallback before any field load executes.
 fn try_lower_field_switch(
     f: &mut Function, b: Block, arg: Value, sw: &SwitchData,
     decls: &mut ModuleDecls, data_refs: &mut Option<DataRefInfo>,
@@ -1444,10 +1403,6 @@ fn try_lower_field_switch(
     } else {
         values.into_iter().flat_map(u16::to_le_bytes).collect()
     };
-    if std::env::var_os("FORGE_FIELD_LUT_STATS").is_some() {
-        eprintln!("field-lut {}: {} of {} keys, {} load blocks, {} offsets, {} entries x {} bytes, {} fallback keys",
-            f.name, arms.len(), sw.cases.len(), groups.len(), offsets.len(), count, store_ty.bytes(), fallback.len());
-    }
     let data = define_lut_data(decls, store_ty.bytes(), bytes, Vec::new());
     if let Some(dr) = data_refs.as_mut() { dr.inc(data); }
     let ptr_ty = f.ptr_ty();
@@ -1671,8 +1626,12 @@ fn may_lower_func(f: &Function) -> bool {
 
 /// Run switch-to-lookup-table lowering across all defined functions in `m`.
 pub fn run(m: &mut Module) -> bool {
+    run_with_threads(m, forge_ir::threads::limit())
+}
+
+fn run_with_threads(m: &mut Module, max_threads: usize) -> bool {
     let nf = m.bodies.len();
-    let threads = forge_ir::threads::limit().min(nf / 64 + 1);
+    let threads = max_threads.min(nf / 64 + 1);
     let candidates: Vec<usize> = if threads <= 1 {
         (0..nf)
             .filter(|&idx| m.bodies[idx].as_ref().is_some_and(may_lower_func))
@@ -1741,1111 +1700,472 @@ pub fn run(m: &mut Module) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{interp_check, parse};
+    use crate::OptLevel;
     use forge_interp::{Interpreter, Val};
+    use forge_ir::verify::verify_module;
+    use std::fmt::Write;
+
+    fn luts(m: &Module) -> Vec<&DataDecl> {
+        m.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect()
+    }
 
     #[test]
-    fn field_switch_full_byte_table_preserves_guard_and_default_without_speculative_load() {
-        let cases = (0..34).map(|k| format!("{k}: block{}", if k == 11 {4} else { k % 3 + 1 })).collect::<Vec<_>>().join(", ");
-        let src = format!(r#"
-decl @note(i8) import
-func @get(i64, i8, i8) -> i32 export {{
-block0(p: i64, tag: i8, guard: i8):
-  switch tag, block6 [{cases}]
-block1:
-  a = load.i32 aligned p+4
-  na = nonnull.i32 a
-  jump block7(na)
-block2:
-  b = load.i32 aligned p+8
-  jump block7(b)
-block3:
-  c = load.i32 aligned p+12
-  return c
-block4:
-  brif guard, block5, block6
-block5:
-  call @note(guard)
-  d = load.i32 aligned p+16
-  return d
-block6:
-  trap 2
-block7(r: i32):
-  return r
-}}
-"#);
-        let mut orig = forge_ir::parse::parse_module(&src).unwrap();
+    fn field_switch_full_byte_wide_and_rejections() {
+        // 1. Full 256-byte offset table with guarded fallback + nonnull + trap 2; idempotent and non-speculative.
+        let cases: String = (0..34).map(|k| format!("{k}: block{}", if k == 11 { 4 } else { k % 3 + 1 })).collect::<Vec<_>>().join(", ");
+        let src = format!(
+            "decl @note(i8) import\nfunc @get(i64, i8, i8) -> i32 export {{\n\
+             block0(p: i64, tag: i8, guard: i8): switch tag, block6 [{cases}]\n\
+             block1:\n  a = load.i32 aligned p+4\n  na = nonnull.i32 a\n  jump block7(na)\n\
+             block2:\n  b = load.i32 aligned p+8\n  jump block7(b)\n\
+             block3:\n  c = load.i32 aligned p+12\n  return c\n\
+             block4: brif guard, block5, block6\n\
+             block5:\n  call @note(guard)\n  d = load.i32 aligned p+16\n  return d\n\
+             block6: trap 2\n\
+             block7(r: i32): return r\n}}\n"
+        );
+        let mut orig = parse(&src);
         orig.decls.x86_64 = true;
         let mut opt = orig.clone();
         assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        assert_eq!(opt.decls.datas.len(), 1);
-        assert_eq!(opt.decls.datas[0].bytes.len(), 256);
-        assert_eq!(opt.decls.datas[0].bytes[11], 0);
-        assert_eq!(opt.decls.datas[0].bytes[255], 0);
-        assert!(!run(&mut opt), "must not repeatedly lower fallback: {opt}");
-        let mut a = Interpreter::new(&orig);
-        let mut b = Interpreter::new(&opt);
-        let pa = a.mem.malloc(20).unwrap();
-        let pb = b.mem.malloc(20).unwrap();
-        for (i, val) in [123, 0, 999, 77].into_iter().enumerate() {
+        verify_module(&opt).unwrap();
+        assert_eq!((opt.decls.datas.len(), opt.decls.datas[0].bytes.len(), opt.decls.datas[0].bytes[11], opt.decls.datas[0].bytes[255]), (1, 256, 0, 0));
+        assert!(!run(&mut opt));
+        let (mut a, mut b) = (Interpreter::new(&orig), Interpreter::new(&opt));
+        let (pa, pb) = (a.mem.malloc(20).unwrap(), b.mem.malloc(20).unwrap());
+        for (i, val) in [123u128, 0, 999, 77].into_iter().enumerate() {
             let off = (i as u64 + 1) * 4;
             a.mem.write_uint(pa + off, 4, val).unwrap();
             b.mem.write_uint(pb + off, 4, val).unwrap();
         }
-        for tag in 0..=255 {
-            for guard in 0..=1 {
+        for tag in 0..=255u128 {
+            for guard in 0..=1u128 {
                 let valid = tag < 34 && (tag != 11 || guard != 0);
-                for live_base in [true, false] {
-                    if valid && !live_base { continue; }
-                    let args = |p| [Val::u64(if live_base {p} else {0}), Val::new(Type::I8, tag), Val::new(Type::I8, guard)];
-                    assert_eq!(a.call("get", &args(pa)), b.call("get", &args(pb)), "tag={tag} guard={guard} live_base={live_base}");
-                    assert_eq!(a.log.len(), b.log.len(), "guard side effect must occur on the same path");
+                for live in [true, false] {
+                    if valid && !live { continue; }
+                    let args = |p| [Val::u64(if live { p } else { 0 }), Val::new(Type::I8, tag), Val::new(Type::I8, guard)];
+                    assert_eq!(a.call("get", &args(pa)), b.call("get", &args(pb)));
+                    assert_eq!(a.log.len(), b.log.len());
                 }
+            }
+        }
+
+        // 2. Wide i16 tags (100..116) & u16 offsets (0, 300, 400) keep out-of-range fallback without speculative load.
+        let wcases: String = (100..116).map(|k| format!("{k}: block{}", k % 3 + 1)).collect::<Vec<_>>().join(", ");
+        let wsrc = format!(
+            "func @get(i64, i16) -> i32 export {{\n\
+             block0(p: i64, tag: i16): switch tag, block4 [{wcases}]\n\
+             block1:\n  a = load.i32 aligned p\n  return a\n\
+             block2:\n  b = load.i32 aligned p+300\n  return b\n\
+             block3:\n  c = load.i32 aligned p+400\n  return c\n\
+             block4:\n  z = iconst.i32 876\n  return z\n}}\n"
+        );
+        let mut worig = parse(&wsrc);
+        worig.decls.x86_64 = true;
+        let mut wopt = worig.clone();
+        assert!(run(&mut wopt) && wopt.decls.datas[0].bytes.len() == 32);
+        verify_module(&wopt).unwrap();
+        let (mut wa, mut wb) = (Interpreter::new(&worig), Interpreter::new(&wopt));
+        let (wpa, wpb) = (wa.mem.malloc(404).unwrap(), wb.mem.malloc(404).unwrap());
+        for (off, val) in [(0u64, 123u128), (300, 999), (400, 77)] {
+            wa.mem.write_uint(wpa + off, 4, val).unwrap();
+            wb.mem.write_uint(wpb + off, 4, val).unwrap();
+        }
+        for tag in (98..=117u128).chain([0, 255, 256, 65535]) {
+            let args = |p| [Val::u64(if (100..116).contains(&tag) { p } else { 0 }), Val::new(Type::I16, tag)];
+            assert_eq!(wa.call("get", &args(wpa)), wb.call("get", &args(wpb)));
+        }
+
+        // 3. Rejections: volatile, unrelated base, mismatched flags, excessive fallback keys.
+        let rcases: String = (0..12).map(|k| format!("{k}: block{}", k % 3 + 1)).collect::<Vec<_>>().join(", ");
+        let rbase = format!(
+            "func @get(i64, i64, i8) -> i32 export {{\n\
+             block0(p: i64, q: i64, tag: i8): switch tag, block4 [{rcases}]\n\
+             block1:\n  a = load.i32 volatile p+4\n  return a\n\
+             block2:\n  b = load.i32 aligned p+8\n  return b\n\
+             block3:\n  c = load.i32 aligned q+12\n  return c\n\
+             block4: trap 2\n}}\n"
+        );
+        let rflags = rbase.replace("volatile p+4", "readonly p+4").replace("aligned q+12", "notrap aligned p+12");
+        let ecases: String = (0..20).map(|k| format!("{k}: block{}", if k < 15 { k % 3 + 1 } else { 4 })).collect::<Vec<_>>().join(", ");
+        let rexc = format!(
+            "func @get(i64, i8) -> i32 export {{\n\
+             block0(p: i64, tag: i8): switch tag, block5 [{ecases}]\n\
+             block1:\n  a = load.i32 aligned p+4\n  return a\n\
+             block2:\n  b = load.i32 aligned p+8\n  return b\n\
+             block3:\n  c = load.i32 aligned p+12\n  return c\n\
+             block4:\n  d = load.i32 volatile p+16\n  return d\n\
+             block5: trap 2\n}}\n"
+        );
+        for bad in [&rbase, &rflags, &rexc] {
+            let mut m = parse(bad);
+            m.decls.x86_64 = true;
+            assert!(!run(&mut m) && m.decls.datas.is_empty());
+        }
+    }
+
+    #[test]
+    fn linear_brif_dense_int_join_shared_default_and_trap2() {
+        // 1. brif equality chain 0..=8 folds to single branchless block without emitting a table.
+        let mut bsrc = String::from("func @from_repr(i16) -> i16 export {\nblock0(v0: i16): brif v0, block2, block1\nblock1:\n  z = iconst.i16 0\n  return z\n");
+        for k in 1..=8 {
+            let (cur, hit, nxt) = (2 * k, 2 * k + 1, 2 * k + 2);
+            writeln!(bsrc, "block{cur}:\n  k{k} = iconst.i16 {k}\n  c{k} = icmp eq v0, k{k}\n  brif c{k}, block{hit}, block{nxt}\nblock{hit}: return k{k}").unwrap();
+        }
+        bsrc += "block18:\n  z2 = iconst.i16 0\n  return z2\n}\n";
+        let orig = parse(&bsrc);
+        let mut opt = orig.clone();
+        assert!(run(&mut opt) && opt.body(opt.decls.func_by_name("from_repr").unwrap()).unwrap().layout.len() == 1 && opt.decls.datas.is_empty());
+        verify_module(&opt).unwrap();
+        let cases: Vec<Vec<Val>> = [0i16, 1, 2, 5, 8, 9, 100, -1].into_iter().map(|x| vec![Val::i16(x)]).collect();
+        interp_check(&orig, &opt, "from_repr", &cases);
+
+        // 2. Dense int switch 10..=14 -> compact 5-byte u8 table.
+        let dsrc = "\
+func @score(i32) -> i64 export {\n\
+block0(x: i32): switch x, block_def [10: block1, 11: block2, 12: block3, 13: block4, 14: block5]\n\
+block1:\n  v1 = iconst.i64 42\n  return v1\n\
+block2:\n  v2 = iconst.i64 7\n  return v2\n\
+block3:\n  v3 = iconst.i64 199\n  return v3\n\
+block4:\n  v4 = iconst.i64 3\n  return v4\n\
+block5:\n  v5 = iconst.i64 88\n  return v5\n\
+block_def:\n  vd = iconst.i64 999\n  return vd\n}\n";
+        let orig_d = parse(dsrc);
+        let mut opt_d = orig_d.clone();
+        assert!(run(&mut opt_d) && opt_d.decls.datas.len() == 1 && opt_d.decls.datas[0].bytes == vec![42, 7, 199, 3, 88]);
+        verify_module(&opt_d).unwrap();
+        let dcases: Vec<Vec<Val>> = [0i32, 9, 10, 11, 12, 13, 14, 15, -1].into_iter().map(|x| vec![Val::i32(x)]).collect();
+        interp_check(&orig_d, &opt_d, "score", &dcases);
+
+        // 3. Shared join block + self-contained arm shared by case 0 and default.
+        let jsrc = "\
+func @join_score(i32) -> i32 export {\n\
+block0(x: i32): switch x, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]\n\
+block1:\n  v0 = iconst.i32 10\n  jump block7(v0)\n\
+block2:\n  v1 = iconst.i32 25\n  jump block7(v1)\n\
+block3:\n  v2 = iconst.i32 5\n  jump block7(v2)\n\
+block4:\n  v3 = iconst.i32 99\n  jump block7(v3)\n\
+block5:\n  v4 = iconst.i32 1\n  jump block7(v4)\n\
+block6:\n  vd = iconst.i32 0\n  jump block7(vd)\n\
+block7(res: i32):\n  one = iconst.i32 1\n  out = iadd res, one\n  return out\n}\n";
+        let shared = jsrc.replace("0: block1", "0: block6");
+        let jcases: Vec<Vec<Val>> = [-1i32, 0, 1, 2, 3, 4, 5, 42].into_iter().map(|x| vec![Val::i32(x)]).collect();
+        for s in [jsrc, shared.as_str()] {
+            let o = parse(s);
+            let mut m = o.clone();
+            assert!(run(&mut m));
+            verify_module(&m).unwrap();
+            interp_check(&o, &m, "join_score", &jcases);
+        }
+
+        // 4. `trap 2` abort default is NOT treated as unreachable.
+        let tsrc = "\
+func @abort_def(i32) -> i32 export {\n\
+block0(x: i32): switch x, block7 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n\
+block1:\n  r0 = iconst.i32 10\n  return r0\n\
+block2:\n  r1 = iconst.i32 23\n  return r1\n\
+block3:\n  r2 = iconst.i32 7\n  return r2\n\
+block4:\n  r3 = iconst.i32 99\n  return r3\n\
+block5:\n  r4 = iconst.i32 42\n  return r4\n\
+block6:\n  r5 = iconst.i32 5\n  return r5\n\
+block7: trap 2\n}\n";
+        let orig_t = parse(tsrc);
+        let mut opt_t = orig_t.clone();
+        assert!(run(&mut opt_t));
+        verify_module(&opt_t).unwrap();
+        let tcases: Vec<Vec<Val>> = [0i32, 1, 2, 3, 4, 5, 6, 4096].into_iter().map(|x| vec![Val::i32(x)]).collect();
+        interp_check(&orig_t, &opt_t, "abort_def", &tcases);
+        let mut ti = Interpreter::new(&opt_t);
+        assert!(ti.call("abort_def", &[Val::i32(6)]).is_err() && ti.call("abort_def", &[Val::i32(4096)]).is_err());
+    }
+
+    #[test]
+    fn dominance_and_safety_refusals() {
+        let cases = [
+            // Default block uses k2 from bypassed intermediate block4.
+            "func @f(i32) -> i32 export {\n\
+             block0(x: i32):\n  k0 = iconst.i32 0\n  c0 = icmp eq x, k0\n  brif c0, block1, block2\n\
+             block1:\n  r0 = iconst.i32 10\n  return r0\n\
+             block2:\n  k1 = iconst.i32 1\n  c1 = icmp eq x, k1\n  brif c1, block3, block4\n\
+             block3:\n  r1 = iconst.i32 20\n  return r1\n\
+             block4:\n  k2 = iconst.i32 2\n  c2 = icmp eq x, k2\n  brif c2, block7, block5\n\
+             block5:\n  k3 = iconst.i32 3\n  c3 = icmp eq x, k3\n  brif c3, block6, block7\n\
+             block6:\n  r3 = iconst.i32 30\n  return r3\n\
+             block7: return k2\n}\n",
+            // Arm reachable from default uses k3 from bypassed intermediate block6.
+            "decl @side() import nounwind\nfunc @f(i32) -> i32 export {\n\
+             block0(x: i32):\n  k0 = iconst.i32 0\n  c0 = icmp eq x, k0\n  brif c0, block1, block2\n\
+             block1:\n  r0 = iconst.i32 10\n  return r0\n\
+             block2:\n  k1 = iconst.i32 1\n  c1 = icmp eq x, k1\n  brif c1, block3, block4\n\
+             block3:\n  r1 = iconst.i32 20\n  return r1\n\
+             block4:\n  k2 = iconst.i32 2\n  c2 = icmp eq x, k2\n  brif c2, block5, block6\n\
+             block5:\n  r2 = iconst.i32 30\n  return r2\n\
+             block6:\n  k3 = iconst.i32 3\n  c3 = icmp eq x, k3\n  brif c3, block7, block8\n\
+             block7: return k3\n\
+             block8:\n  call @side()\n  jump block7\n}\n",
+            // Surviving arm block6 (reachable via block9) loses dominance over join block7.
+            "func @f(i32, i8) -> i64 export {\n\
+             block0(x: i32, y: i8): brif y, block9, block1\n\
+             block9: jump block6\n\
+             block1: switch x, block8 [0: block2, 1: block3, 2: block4, 3: block5]\n\
+             block2: jump block6\nblock3: jump block6\nblock4: jump block6\nblock5: jump block6\n\
+             block6:\n  w = uext.i64 x\n  c = iconst.i64 5\n  jump block7(c)\n\
+             block7(res: i64):\n  out = iadd res, w\n  return out\n\
+             block8:\n  z = iconst.i64 0\n  return z\n}\n",
+            // Join block4 loops back into arm tail block3 using w from surviving block2.
+            "decl @side() import nounwind\nfunc @f(i32, i8) -> i64 export {\n\
+             block0(x: i32, y: i8): switch x, block6 [0: block7, 1: block8, 2: block9, 3: block10]\n\
+             block7: jump block2\nblock8: jump block2\nblock9: jump block2\nblock10: jump block2\n\
+             block6:\n  call @side()\n  jump block2\n\
+             block2:\n  w = uext.i64 x\n  jump block3\n\
+             block3:\n  _t = trunc.i32 w\n  c = iconst.i64 5\n  jump block4(c)\n\
+             block4(res: i64): brif y, block3, block5\n\
+             block5: return res\n}\n",
+        ];
+        for src in cases {
+            let mut m = parse(src);
+            assert!(!run(&mut m), "must bail to preserve dominance:\n{src}");
+            verify_module(&m).unwrap();
+            crate::optimize_module(&mut m, OptLevel::O2);
+            verify_module(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn str_pair_pooling_u32_alignment_and_disjoint_columns() {
+        // 1. Named non-anon str pair -> SymTable (48B, 6 relocs) + u8 len table in 1 block.
+        let mut s_named = String::new();
+        for k in 0..6 { writeln!(s_named, "data @s{k} local rodata align 1 = \"name_{k}\"").unwrap(); }
+        s_named += "func @name(i8) -> i64, i64 export {\nblock0(x: i8): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 { writeln!(s_named, "block{}:\n  p{k} = symbol_addr @s{k}\n  l{k} = iconst.i64 {}\n  return p{k}, l{k}", k + 1, 6 + (k % 3)).unwrap(); }
+        s_named += "block_def: trap 1\n}\n";
+        let mut mn = parse(&s_named);
+        mn.decls.unreachable_traps = true;
+        assert!(run(&mut mn) && mn.body(mn.decls.func_by_name("name").unwrap()).unwrap().layout.len() == 1);
+        verify_module(&mn).unwrap();
+        let ln = luts(&mn);
+        assert_eq!((ln.len(), ln[0].bytes.len(), ln[0].relocs.len(), &ln[1].bytes), (2, 48, 6, &vec![6, 7, 8, 6, 7, 8]));
+
+        // 2. Anon 9-arm str pair with duplicates, prefix overlap, shared DataId, +7 addend -> u16 offset table + 28B pool + u8 lens, 0 relocs.
+        let psrc = "\
+data @__forge_alloc.0 local rodata align 1 = \"http\"\n\
+data @__forge_alloc.1 local rodata align 1 = \"https\"\n\
+data @__forge_alloc.2 local rodata align 1 = \"http2\"\n\
+data @__forge_alloc.3 local rodata align 1 = \"http\"\n\
+data @__forge_alloc.4 local rodata align 1 = \"grpc\"\n\
+data @__forge_alloc.5 local rodata align 1 = \"prefix_tail\"\n\
+data @__forge_alloc.6 local rodata align 1 = \"ws\"\n\
+data @__forge_alloc.7 local rodata align 1 = \"wss\"\n\
+data @__forge_alloc.8 local rodata align 1 = \"unknown\"\n\
+func @proto(i32) -> i64, i64 export {\n\
+block0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8, 8: block9]\n\
+block1:\n  p0 = symbol_addr @__forge_alloc.0\n  l0 = iconst.i64 4\n  return p0, l0\n\
+block2:\n  p1 = symbol_addr @__forge_alloc.1\n  l1 = iconst.i64 5\n  return p1, l1\n\
+block3:\n  p2 = symbol_addr @__forge_alloc.2\n  l2 = iconst.i64 5\n  return p2, l2\n\
+block4:\n  p3 = symbol_addr @__forge_alloc.3\n  l3 = iconst.i64 4\n  return p3, l3\n\
+block5:\n  p4 = symbol_addr @__forge_alloc.4\n  l4 = iconst.i64 4\n  return p4, l4\n\
+block6:\n  p5 = symbol_addr @__forge_alloc.5+7\n  l5 = iconst.i64 4\n  return p5, l5\n\
+block7:\n  p6 = symbol_addr @__forge_alloc.6\n  l6 = iconst.i64 2\n  return p6, l6\n\
+block8:\n  p7 = symbol_addr @__forge_alloc.7\n  l7 = iconst.i64 3\n  return p7, l7\n\
+block9:\n  p8 = symbol_addr @__forge_alloc.4\n  l8 = iconst.i64 4\n  return p8, l8\n\
+block_def:\n  pd = symbol_addr @__forge_alloc.8\n  ld = iconst.i64 7\n  return pd, ld\n}\n";
+        let orig_p = parse(psrc);
+        let mut opt_p = orig_p.clone();
+        assert!(run(&mut opt_p));
+        verify_module(&opt_p).unwrap();
+        assert!(opt_p.decls.datas.iter().all(|d| d.relocs.is_empty() && d.kind == DataKind::ReadOnly));
+        assert!(opt_p.decls.data_by_name("__forge_alloc.8").is_some() && (0..8).all(|i| opt_p.decls.data_by_name(&format!("__forge_alloc.{i}")).is_none()));
+        let lp = luts(&opt_p);
+        assert_eq!((lp.len(), lp[0].bytes.len(), lp[0].align, lp[1].bytes.len(), lp[1].align), (3, 18, 2, 28, 1));
+        assert_eq!(lp[2].bytes, vec![4, 5, 5, 4, 4, 4, 2, 3, 4]);
+        let (mut ip0, mut ip1) = (Interpreter::new(&orig_p), Interpreter::new(&opt_p));
+        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 99] {
+            let (r0, r1) = (ip0.call("proto", &[Val::i32(x)]).unwrap(), ip1.call("proto", &[Val::i32(x)]).unwrap());
+            assert_eq!(r0[1], r1[1]);
+            assert_eq!(ip0.mem.slice(r0[0].as_u64(), r0[1].as_u64()).unwrap(), ip1.mem.slice(r1[0].as_u64(), r1[1].as_u64()).unwrap());
+            if x == 5 {
+                assert_eq!(ip1.mem.slice(r1[0].as_u64() - 7, 11).unwrap(), b"prefix_tail");
+            }
+        }
+        assert_eq!(ip1.call("proto", &[Val::i32(4)]).unwrap()[0], ip1.call("proto", &[Val::i32(8)]).unwrap()[0]);
+        let mut full = orig_p.clone();
+        crate::optimize_module(&mut full, OptLevel::O2);
+        verify_module(&full).unwrap();
+        assert!(full.decls.datas.iter().all(|d| d.relocs.is_empty()));
+
+        // 3. Large 6x16 KiB blobs -> u32 offset table (24B, align 4) + 96 KiB pool.
+        let mut lsrc = String::new();
+        for k in 0..6 { writeln!(lsrc, "data @__forge_alloc.{k} local rodata align 1 = \"x\"").unwrap(); }
+        lsrc += "func @get_buf(i32) -> i64 export {\nblock0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 { writeln!(lsrc, "block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}", k + 1).unwrap(); }
+        lsrc += "block_def: trap 1\n}\n";
+        let mut ml = parse(&lsrc);
+        for k in 0u8..6 {
+            let mut b = vec![0x10 + k; 16384];
+            (b[0], b[16383]) = (k, 0xa0 + k);
+            ml.decls.datas[k as usize].bytes = b;
+        }
+        ml.decls.unreachable_traps = true;
+        let orig_l = ml.clone();
+        assert!(run(&mut ml));
+        verify_module(&ml).unwrap();
+        assert_eq!((ml.decls.datas.len(), ml.decls.datas[0].bytes.len(), ml.decls.datas[0].align, ml.decls.datas[1].bytes.len()), (2, 24, 4, 6 * 16384));
+        let (mut il0, mut il1) = (Interpreter::new(&orig_l), Interpreter::new(&ml));
+        for k in 0..6i32 {
+            let (p0, p1) = (il0.call("get_buf", &[Val::i32(k)]).unwrap()[0].as_u64(), il1.call("get_buf", &[Val::i32(k)]).unwrap()[0].as_u64());
+            assert_eq!(il0.mem.slice(p0, 16384).unwrap(), il1.mem.slice(p1, 16384).unwrap());
+        }
+
+        // 4. Aligned anon data (1, 4, 8, 16) preserves every entry's alignment.
+        let asrc = "\
+data @__forge_alloc.0 local rodata align 1 = \"a\"\n\
+data @__forge_alloc.1 local rodata align 4 = \"bbbb\"\n\
+data @__forge_alloc.2 local rodata align 8 = \"cccccccc\"\n\
+data @__forge_alloc.3 local rodata align 16 = \"dddddddddddddddd\"\n\
+data @__forge_alloc.4 local rodata align 4 = \"eeee\"\n\
+data @__forge_alloc.5 local rodata align 1 = \"fff\"\n\
+func @aligned_pick(i32) -> i64 export {\n\
+block0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n\
+block1:\n  p0 = symbol_addr @__forge_alloc.0\n  return p0\n\
+block2:\n  p1 = symbol_addr @__forge_alloc.1\n  return p1\n\
+block3:\n  p2 = symbol_addr @__forge_alloc.2\n  return p2\n\
+block4:\n  p3 = symbol_addr @__forge_alloc.3\n  return p3\n\
+block5:\n  p4 = symbol_addr @__forge_alloc.4\n  return p4\n\
+block6:\n  p5 = symbol_addr @__forge_alloc.5\n  return p5\n\
+block_def: trap 1\n}\n";
+        let mut ma = parse(asrc);
+        ma.decls.unreachable_traps = true;
+        assert!(run(&mut ma) && ma.decls.datas.len() == 2 && ma.decls.datas[1].align == 16 && ma.decls.datas.iter().all(|d| d.relocs.is_empty()));
+        verify_module(&ma).unwrap();
+        let mut ia = Interpreter::new(&ma);
+        for (k, &(bytes, align)) in [(b"a".as_slice(), 1u64), (b"bbbb", 4), (b"cccccccc", 8), (b"dddddddddddddddd", 16), (b"eeee", 4), (b"fff", 1)].iter().enumerate() {
+            let ptr = ia.call("aligned_pick", &[Val::i32(k as i32)]).unwrap()[0].as_u64();
+            assert_eq!(ptr % align, 0);
+            assert_eq!(ia.mem.slice(ptr, bytes.len() as u64).unwrap(), bytes);
+        }
+
+        // 5. Two disjoint sym columns pool independently -> 4 datas, 0 relocs.
+        let mut dsrc = String::new();
+        for k in 0..12 { writeln!(dsrc, "data @__forge_alloc.{k} local rodata align 1 = \"val_{k:02}\"").unwrap(); }
+        dsrc += "func @pick2(i32) -> i64, i64 export {\nblock0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 { writeln!(dsrc, "block{}:\n  a{k} = symbol_addr @__forge_alloc.{k}\n  b{k} = symbol_addr @__forge_alloc.{}\n  return a{k}, b{k}", k + 1, k + 6).unwrap(); }
+        dsrc += "block_def: trap 1\n}\n";
+        let mut orig_2 = parse(&dsrc);
+        orig_2.decls.unreachable_traps = true;
+        let mut opt_2 = orig_2.clone();
+        assert!(run(&mut opt_2) && opt_2.decls.datas.len() == 4 && opt_2.decls.datas.iter().all(|d| d.relocs.is_empty()));
+        verify_module(&opt_2).unwrap();
+        let (mut i20, mut i21) = (Interpreter::new(&orig_2), Interpreter::new(&opt_2));
+        for x in 0..6i32 {
+            let (r0, r1) = (i20.call("pick2", &[Val::i32(x)]).unwrap(), i21.call("pick2", &[Val::i32(x)]).unwrap());
+            for c in 0..2 {
+                assert_eq!(i20.mem.slice(r0[c].as_u64(), 6).unwrap(), i21.mem.slice(r1[c].as_u64(), 6).unwrap());
             }
         }
     }
 
     #[test]
-    fn field_switch_wide_tags_and_offsets_keep_out_of_range_fallback() {
-        let cases = (100..116).map(|k| format!("{k}: block{}", k % 3 + 1)).collect::<Vec<_>>().join(", ");
-        let src = format!(r#"
-func @get(i64, i16) -> i32 export {{
-block0(p: i64, tag: i16):
-  switch tag, block4 [{cases}]
-block1:
-  a = load.i32 aligned p
-  return a
-block2:
-  b = load.i32 aligned p+300
-  return b
-block3:
-  c = load.i32 aligned p+400
-  return c
-block4:
-  z = iconst.i32 876
-  return z
-}}
-"#);
-        let mut orig = forge_ir::parse::parse_module(&src).unwrap();
-        orig.decls.x86_64 = true;
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        assert_eq!(opt.decls.datas[0].bytes.len(), 32);
-        let mut a = Interpreter::new(&orig);
-        let mut b = Interpreter::new(&opt);
-        let pa = a.mem.malloc(404).unwrap();
-        let pb = b.mem.malloc(404).unwrap();
-        for (off, val) in [(0, 123), (300, 999), (400, 77)] {
-            a.mem.write_uint(pa+off, 4, val).unwrap();
-            b.mem.write_uint(pb+off, 4, val).unwrap();
+    fn pooling_fallbacks_non_poolable_and_moves_only() {
+        let pick6 = |prefix: &str| {
+            let mut s = format!("{prefix}func @pick(i32) -> i64 export {{\nblock0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n");
+            for k in 0..6 { writeln!(s, "block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}", k + 1).unwrap(); }
+            s + "block_def:\n  z = iconst.i64 0\n  return z\n}\n"
+        };
+        let mk_decls = |f: &dyn Fn(usize) -> String| (0..6).map(f).collect::<String>();
+        let exported = mk_decls(&|k| format!("data @__forge_alloc.{k} {} rodata align 1 = \"exp_{k}\"\n", if k == 2 { "export" } else { "local" }));
+        let writable = mk_decls(&|k| format!("data @__forge_alloc.{k} local {} align 1 = \"mut_{k}\"\n", if k == 3 { "data" } else { "rodata" }));
+        let reloc = format!("data @target local rodata align 1 = \"tgt\"\n{}", mk_decls(&|k| if k == 4 {
+            "data @__forge_alloc.4 local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @target\n".into()
+        } else {
+            format!("data @__forge_alloc.{k} local rodata align 1 = \"rel_{k}\"\n")
+        }));
+        let shared_ext = format!(
+            "{}func @get0() -> i64 export {{\nblock0:\n  p = symbol_addr @__forge_alloc.0\n  return p\n}}\n",
+            mk_decls(&|k| format!("data @__forge_alloc.{k} local rodata align 1 = \"str_{k}!\"\n"))
+        );
+        let cases7: Vec<Vec<Val>> = (-1i32..=6).map(|x| vec![Val::i32(x)]).collect();
+        for (name, src) in [("exported", pick6(&exported)), ("writable", pick6(&writable)), ("reloc", pick6(&reloc)), ("shared_ext", pick6(&shared_ext))] {
+            let orig = parse(&src);
+            let mut opt = orig.clone();
+            assert!(run(&mut opt), "{name}");
+            verify_module(&opt).unwrap();
+            let lt = luts(&opt);
+            assert_eq!((lt.len(), lt[0].bytes.len(), lt[0].relocs.len()), (1, 48, 6), "{name}");
+            interp_check(&orig, &opt, "pick", &cases7);
+            if name == "shared_ext" {
+                let mut vm = Interpreter::new(&opt);
+                assert_eq!(vm.call("pick", &[Val::i32(0)]).unwrap(), vm.call("get0", &[]).unwrap());
+            }
         }
-        for tag in (98..=117).chain([0, 255, 256, 65535]) {
-            let args = |p| [Val::u64(if (100..116).contains(&tag) {p} else {0}), Val::new(Type::I16, tag)];
-            assert_eq!(a.call("get", &args(pa)), b.call("get", &args(pb)), "tag={tag}");
+
+        // Nullable symbol switch with null hole at 3 (both named & anon) + gap filled by surviving default arm.
+        let mk_gap = |anon: bool, def_sym: bool| {
+            let pfx = if anon { "__forge_alloc." } else { "f" };
+            let mut s = String::new();
+            for k in [0, 1, 2, 4, 5, 6] { writeln!(s, "data @{pfx}{k} local rodata align 1 = \"gap_{k}\"").unwrap(); }
+            if def_sym { s += "data @__forge_alloc.99 local rodata align 1 = \"unknown\"\n"; }
+            s += "func @pick_gap(i32) -> i64 export {\nblock0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 4: block4, 5: block5, 6: block6]\n";
+            for (i, k) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() { writeln!(s, "block{}:\n  p{k} = symbol_addr @{pfx}{k}\n  return p{k}", i + 1).unwrap(); }
+            if def_sym { s += "block_def:\n  pd = symbol_addr @__forge_alloc.99\n  return pd\n}\n"; }
+            else { s += "block_def:\n  z = iconst.i64 0\n  return z\n}\n"; }
+            s
+        };
+        let gcases: Vec<Vec<Val>> = [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 99].into_iter().map(|x| vec![Val::i32(x)]).collect();
+        for (anon, def_sym, exp_relocs) in [(false, false, 6), (true, false, 6), (true, true, 7)] {
+            let orig = parse(&mk_gap(anon, def_sym));
+            let mut opt = orig.clone();
+            assert!(run(&mut opt));
+            verify_module(&opt).unwrap();
+            let lt = luts(&opt);
+            assert_eq!((lt.len(), lt[0].bytes.len(), lt[0].relocs.len()), (1, 56, exp_relocs));
+            if !def_sym { assert_eq!(&lt[0].bytes[24..32], &[0u8; 8]); }
+            interp_check(&orig, &opt, "pick_gap", &gcases);
+            if def_sym {
+                let mut vm = Interpreter::new(&opt);
+                assert_eq!(vm.call("pick_gap", &[Val::i32(3)]).unwrap(), vm.call("pick_gap", &[Val::i32(99)]).unwrap());
+            }
         }
-    }
 
-    #[test]
-    fn field_switch_rejects_volatile_and_unrelated_load_families() {
-        let cases = (0..12).map(|k| format!("{k}: block{}", k%3+1)).collect::<Vec<_>>().join(", ");
-        let src = format!(r#"
-func @get(i64, i64, i8) -> i32 export {{
-block0(p: i64, q: i64, tag: i8):
-  switch tag, block4 [{cases}]
-block1:
-  a = load.i32 volatile p+4
-  return a
-block2:
-  b = load.i32 aligned p+8
-  return b
-block3:
-  c = load.i32 aligned q+12
-  return c
-block4:
-  trap 2
-}}
-"#);
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        m.decls.x86_64 = true;
-        assert!(!run(&mut m));
-        assert!(m.decls.datas.is_empty());
-        // Even the same common base cannot merge different guarantee sets.
-        let src = src.replace("volatile p+4", "readonly p+4").replace("aligned q+12", "notrap aligned p+12");
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        m.decls.x86_64 = true;
-        assert!(!run(&mut m));
-        assert!(m.decls.datas.is_empty());
-    }
-
-    #[test]
-    fn field_switch_rejects_excessive_fallback_keys() {
-        let cases = (0..20).map(|k| format!("{k}: block{}", if k < 15 {k%3+1} else {4})).collect::<Vec<_>>().join(", ");
-        let src = format!(r#"
-func @get(i64, i8) -> i32 export {{
-block0(p: i64, tag: i8):
-  switch tag, block5 [{cases}]
-block1:
-  a = load.i32 aligned p+4
-  return a
-block2:
-  b = load.i32 aligned p+8
-  return b
-block3:
-  c = load.i32 aligned p+12
-  return c
-block4:
-  d = load.i32 volatile p+16
-  return d
-block5:
-  trap 2
-}}
-"#);
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        m.decls.x86_64 = true;
-        assert!(!run(&mut m));
-        assert!(m.decls.datas.is_empty());
-    }
-
-    #[test]
-    fn folds_brif_equality_chain_to_linear_range_check() {
-        // Mirrors `SystemErrno::from_repr`: `0 -> 0, 1 -> 1, ..., 8 -> 8, _ -> 0`.
-        let mut src = String::from("func @from_repr(i16) -> i16 export {\nblock0(v0: i16):\n  brif v0, block2, block1\nblock1:\n  z = iconst.i16 0\n  return z\n");
-        for k in 1..=8 {
-            let cur = 2 * k;
-            let hit = cur + 1;
-            let nxt = cur + 2;
-            src += &format!(
-                "block{cur}:\n  k{k} = iconst.i16 {k}\n  c{k} = icmp eq v0, k{k}\n  brif c{k}, block{hit}, block{nxt}\nblock{hit}:\n  return k{k}\n"
-            );
-        }
-        src += "block18:\n  z2 = iconst.i16 0\n  return z2\n}\n";
-        let orig = forge_ir::parse::parse_module(&src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let f = opt.body(opt.decls.func_by_name("from_repr").unwrap()).unwrap();
-        assert_eq!(f.layout.len(), 1, "expected single branchless block:\n{opt}");
-        assert!(opt.decls.datas.is_empty(), "linear fold should not emit a table:\n{opt}");
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [0u64, 1, 2, 5, 8, 9, 100, 0xffff] {
-            let r0 = orig_interp.call("from_repr", &[Val::i16(x as i16)]).unwrap();
-            let r1 = opt_interp.call("from_repr", &[Val::i16(x as i16)]).unwrap();
-            assert_eq!(r0, r1, "x={x}");
-        }
-    }
-
-    #[test]
-    fn lowers_dense_int_switch_to_compact_u8_table() {
-        let src = r#"
-func @score(i32) -> i64 export {
-block0(x: i32):
-  switch x, block_def [10: block1, 11: block2, 12: block3, 13: block4, 14: block5]
-block1:
-  v1 = iconst.i64 42
-  return v1
-block2:
-  v2 = iconst.i64 7
-  return v2
-block3:
-  v3 = iconst.i64 199
-  return v3
-block4:
-  v4 = iconst.i64 3
-  return v4
-block5:
-  v5 = iconst.i64 88
-  return v5
-block_def:
-  vd = iconst.i64 999
-  return vd
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        // Table must use compact u8 storage (5 bytes) since all in-range outputs <= 255.
-        assert_eq!(opt.decls.datas.len(), 1);
-        assert_eq!(opt.decls.datas[0].bytes, vec![42, 7, 199, 3, 88]);
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [0u32, 9, 10, 11, 12, 13, 14, 15, u32::MAX] {
-            let r0 = orig_interp.call("score", &[Val::i32(x as i32)]).unwrap();
-            let r1 = opt_interp.call("score", &[Val::i32(x as i32)]).unwrap();
-            assert_eq!(r0, r1, "x={x}");
-        }
-    }
-
-    #[test]
-    fn lowers_str_pair_switch_to_ptr_and_u8_len_tables() {
-        let mut src = String::new();
-        for k in 0..6 {
-            src += &format!("data @s{k} local rodata align 1 = \"name_{k}\"\n");
-        }
-        src += "func @name(i8) -> i64, i64 export {\nblock0(x: i8):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
-        for k in 0..6 {
-            let len = 6 + (k % 3);
-            src += &format!("block{}:\n  p{k} = symbol_addr @s{k}\n  l{k} = iconst.i64 {len}\n  return p{k}, l{k}\n", k + 1);
-        }
-        src += "block_def:\n  trap 1\n}\n";
-        let mut opt = forge_ir::parse::parse_module(&src).unwrap();
-        opt.decls.unreachable_traps = true;
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let f = opt.body(opt.decls.func_by_name("name").unwrap()).unwrap();
-        assert_eq!(f.layout.len(), 1, "unreachable default switch should be a single block:\n{opt}");
-        // Should create 1 pointer table (48 bytes, 6 relocs) + 1 u8 len table (6 bytes).
-        let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_datas.len(), 2);
-        assert_eq!(lut_datas[0].bytes.len(), 48);
-        assert_eq!(lut_datas[0].relocs.len(), 6);
-        assert_eq!(lut_datas[1].bytes, vec![6, 7, 8, 6, 7, 8]);
-    }
-
-    #[test]
-    fn lowers_nullable_symbol_switch_with_null_holes() {
-        let mut src = String::new();
-        for k in [0, 1, 2, 4, 5, 6] {
-            src += &format!("data @f{k} local rodata align 1 = \"feat_{k}\"\n");
-        }
-        src += "func @feat(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block7 [0: block1, 1: block2, 2: block3, 4: block4, 5: block5, 6: block6]\n";
-        for (idx, k) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() {
-            src += &format!("block{}:\n  p{k} = symbol_addr @f{k}\n  return p{k}\n", idx + 1);
-        }
-        src += "block7:\n  z = iconst.i64 0\n  return z\n}\n";
-        let orig = forge_ir::parse::parse_module(&src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_datas.len(), 1);
-        // Span 0..=6 -> 7 entries * 8 bytes = 56 bytes, 6 relocs (entry 3 is null).
-        assert_eq!(lut_datas[0].bytes.len(), 56);
-        assert_eq!(lut_datas[0].relocs.len(), 6);
-        assert_eq!(&lut_datas[0].bytes[24..32], &[0u8; 8]);
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 99] {
-            let r0 = orig_interp.call("feat", &[Val::i32(x)]).unwrap();
-            let r1 = opt_interp.call("feat", &[Val::i32(x)]).unwrap();
-            assert_eq!(r0, r1, "x={x}");
-        }
-    }
-
-    #[test]
-    fn lowers_switch_jumping_to_shared_join_block() {
-        let src = r#"
-func @join_score(i32) -> i32 export {
-block0(x: i32):
-  switch x, block6 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]
-block1:
-  v0 = iconst.i32 10
-  jump block7(v0)
-block2:
-  v1 = iconst.i32 25
-  jump block7(v1)
-block3:
-  v2 = iconst.i32 5
-  jump block7(v2)
-block4:
-  v3 = iconst.i32 99
-  jump block7(v3)
-block5:
-  v4 = iconst.i32 1
-  jump block7(v4)
-block6:
-  vd = iconst.i32 0
-  jump block7(vd)
-block7(res: i32):
-  one = iconst.i32 1
-  out = iadd res, one
-  return out
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [-1i32, 0, 1, 2, 3, 4, 5, 42] {
-            let r0 = orig_interp.call("join_score", &[Val::i32(x)]).unwrap();
-            let r1 = opt_interp.call("join_score", &[Val::i32(x)]).unwrap();
-            assert_eq!(r0, r1, "x={x}");
-        }
-    }
-
-    #[test]
-    fn bails_out_when_default_block_uses_value_from_bypassed_intermediate() {
-        // Case 2 and the final default both jump to `block7`, while `block7`
-        // directly uses `k2` defined inside intermediate block `block4`.
-        // Bypassing `block4` would violate SSA dominance, so `switch_lut` must bail.
-        let src = r#"
-func @dom_leak(i32) -> i32 export {
-block0(x: i32):
-  k0 = iconst.i32 0
-  c0 = icmp eq x, k0
-  brif c0, block1, block2
-block1:
-  r0 = iconst.i32 10
-  return r0
-block2:
-  k1 = iconst.i32 1
-  c1 = icmp eq x, k1
-  brif c1, block3, block4
-block3:
-  r1 = iconst.i32 20
-  return r1
-block4:
-  k2 = iconst.i32 2
-  c2 = icmp eq x, k2
-  brif c2, block7, block5
-block5:
-  k3 = iconst.i32 3
-  c3 = icmp eq x, k3
-  brif c3, block6, block7
-block6:
-  r3 = iconst.i32 30
-  return r3
-block7:
-  return k2
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        assert!(!run(&mut m), "must not break SSA dominance by bypassing block4");
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn trap_2_abort_default_is_not_treated_as_unreachable() {
-        let src = r#"
-func @abort_default(i32) -> i32 export {
-block0(x: i32):
-  switch x, block7 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
-block1:
-  r0 = iconst.i32 10
-  return r0
-block2:
-  r1 = iconst.i32 23
-  return r1
-block3:
-  r2 = iconst.i32 7
-  return r2
-block4:
-  r3 = iconst.i32 99
-  return r3
-block5:
-  r4 = iconst.i32 42
-  return r4
-block6:
-  r5 = iconst.i32 5
-  return r5
-block7:
-  trap 2
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in 0..6i32 {
-            assert_eq!(orig_interp.call("abort_default", &[Val::i32(x)]).unwrap(), opt_interp.call("abort_default", &[Val::i32(x)]).unwrap());
-        }
-        assert!(opt_interp.call("abort_default", &[Val::i32(6)]).is_err(), "out-of-range input must still abort with trap 2");
-        assert!(opt_interp.call("abort_default", &[Val::i32(4096)]).is_err(), "large out-of-range input must still abort with trap 2");
-    }
-
-    #[test]
-    fn bails_out_when_arm_reachable_from_default_uses_intermediate_value() {
-        let src = r#"
-decl @side() import nounwind
-func @arm_via_default(i32) -> i32 export {
-block0(x: i32):
-  k0 = iconst.i32 0
-  c0 = icmp eq x, k0
-  brif c0, block1, block2
-block1:
-  r0 = iconst.i32 10
-  return r0
-block2:
-  k1 = iconst.i32 1
-  c1 = icmp eq x, k1
-  brif c1, block3, block4
-block3:
-  r1 = iconst.i32 20
-  return r1
-block4:
-  k2 = iconst.i32 2
-  c2 = icmp eq x, k2
-  brif c2, block5, block6
-block5:
-  r2 = iconst.i32 30
-  return r2
-block6:
-  k3 = iconst.i32 3
-  c3 = icmp eq x, k3
-  brif c3, block7, block8
-block7:
-  return k3
-block8:
-  call @side()
-  jump block7
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        assert!(!run(&mut m), "must bail when surviving arm block7 reached from default block8 uses k3 from bypassed block6");
-        forge_ir::verify::verify_module(&m).unwrap();
-        crate::optimize_module(&mut m, crate::OptLevel::O2);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn bails_out_when_surviving_arm_loses_dominance_over_join() {
-        // Arms 0..3 all forward through `block6` to `block7(5)` (join), and
-        // `block6` is also reachable from `block9` so it stays surviving after
-        // the rewrite. `block7` uses `w` defined in `block6`; adding
-        // `block1 -> lut_blk -> block7` would break dominance of `block6` over
-        // `block7`, so `switch_lut` must bail out.
-        let src = r#"
-func @arm_dom_join(i32, i8) -> i64 export {
-block0(x: i32, y: i8):
-  brif y, block9, block1
-block9:
-  jump block6
-block1:
-  switch x, block8 [0: block2, 1: block3, 2: block4, 3: block5]
-block2:
-  jump block6
-block3:
-  jump block6
-block4:
-  jump block6
-block5:
-  jump block6
-block6:
-  w = uext.i64 x
-  c = iconst.i64 5
-  jump block7(c)
-block7(res: i64):
-  out = iadd res, w
-  return out
-block8:
-  z = iconst.i64 0
-  return z
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        assert!(!run(&mut m), "must bail when surviving arm block6 loses dominance over join block7");
-        forge_ir::verify::verify_module(&m).unwrap();
-        crate::optimize_module(&mut m, crate::OptLevel::O2);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn bails_out_when_join_loops_back_into_arm_tail_using_surviving_arm_def() {
-        // `block2` defines `w` and forwards to `block3`, which uses `w` and
-        // jumps to join `block4(5)`. `block4` loops back to `block3`, and the
-        // default path keeps `block2` surviving. Bypassing `block2` via
-        // `block0 -> lut_blk -> block4 -> block3` breaks dominance of `block2`
-        // over `block3`, so `switch_lut` must bail out.
-        let src = r#"
-decl @side() import nounwind
-func @join_loop_to_arm_tail(i32, i8) -> i64 export {
-block0(x: i32, y: i8):
-  switch x, block6 [0: block7, 1: block8, 2: block9, 3: block10]
-block7:
-  jump block2
-block8:
-  jump block2
-block9:
-  jump block2
-block10:
-  jump block2
-block6:
-  call @side()
-  jump block2
-block2:
-  w = uext.i64 x
-  jump block3
-block3:
-  _t = trunc.i32 w
-  c = iconst.i64 5
-  jump block4(c)
-block4(res: i64):
-  brif y, block3, block5
-block5:
-  return res
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        assert!(!run(&mut m), "must bail when join block4 loops back into arm tail block3 using w from surviving block2");
-        forge_ir::verify::verify_module(&m).unwrap();
-        crate::optimize_module(&mut m, crate::OptLevel::O2);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn lowers_when_case_and_default_share_self_contained_arm_block() {
-        // Case 0 and the default arm share `block5`, which stays surviving and
-        // jumps to `block6`, but its constant `v0` is only used inside `block5`
-        // itself — so lowering to a LUT is safe and must still trigger.
-        let src = r#"
-func @shared_default_arm(i32) -> i32 export {
-block0(x: i32):
-  switch x, block5 [0: block5, 1: block1, 2: block2, 3: block3, 4: block4]
-block1:
-  v1 = iconst.i32 10
-  jump block6(v1)
-block2:
-  v2 = iconst.i32 25
-  jump block6(v2)
-block3:
-  v3 = iconst.i32 7
-  jump block6(v3)
-block4:
-  v4 = iconst.i32 42
-  jump block6(v4)
-block5:
-  v0 = iconst.i32 0
-  jump block6(v0)
-block6(res: i32):
-  one = iconst.i32 1
-  out = iadd res, one
-  return out
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [-1i32, 0, 1, 2, 3, 4, 5, 99] {
-            assert_eq!(
-                orig_interp.call("shared_default_arm", &[Val::i32(x)]).unwrap(),
-                opt_interp.call("shared_default_arm", &[Val::i32(x)]).unwrap(),
-                "x={x}"
-            );
-        }
+        // Two SymTable columns sharing @__forge_alloc.0 both fall back to SymTable preserving ptr::eq.
+        let mut two = String::new();
+        for k in 0..11 { writeln!(two, "data @__forge_alloc.{k} local rodata align 1 = \"c_{k:02}\"").unwrap(); }
+        two += "func @pair(i32) -> i64, i64 export {\nblock0(x: i32): switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
+        for k in 0..6 { writeln!(two, "block{}:\n  a{k} = symbol_addr @__forge_alloc.{k}\n  b{k} = symbol_addr @__forge_alloc.{}\n  return a{k}, b{k}", k + 1, if k == 0 { 0 } else { 5 + k }).unwrap(); }
+        two += "block_def: trap 1\n}\n";
+        let mut mp = parse(&two);
+        mp.decls.unreachable_traps = true;
+        assert!(run(&mut mp));
+        verify_module(&mp).unwrap();
+        let lp = luts(&mp);
+        assert_eq!((lp.len(), lp[0].relocs.len(), lp[1].relocs.len()), (2, 6, 6));
+        let r0 = Interpreter::new(&mp).call("pair", &[Val::i32(0)]).unwrap();
+        assert_eq!(r0[0], r0[1]);
     }
 
     #[test]
     fn parallel_switch_lut_matches_single_threaded() {
-        use std::fmt::Write;
-        const CHILD: &str = "FORGE_TEST_PARALLEL_SWITCH_LUT_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let run_child = |threads: &str| {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "switch_lut::tests::parallel_switch_lut_matches_single_threaded", "--nocapture"])
-                    .env_remove("CARGO_MAKEFLAGS")
-                    .env_remove("MAKEFLAGS")
-                    .env_remove("MFLAGS")
-                    .env("FORGE_CODEGEN_THREADS", threads)
-                    .env(CHILD, threads)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "threads={threads}: {out:?}");
-                String::from_utf8(out.stdout).unwrap()
-            };
-            let single = run_child("1");
-            let multi = run_child("4");
-            fn extract(s: &str) -> &str {
-                let start = s.find("===BEGIN===").expect("missing BEGIN marker");
-                let end = s.find("===END===").expect("missing END marker");
-                &s[start..end]
-            }
-            assert_eq!(extract(&single), extract(&multi));
-            return;
-        }
-
-        let expected_threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
-        assert_eq!(forge_ir::threads::limit(), expected_threads);
-
         let mut src = String::new();
-        // 130 functions (>= 128) mixing switch LUT candidates and non-candidates.
-        for i in 0..130 {
+        for i in 0..195 {
             if i % 3 == 0 {
                 let b = i * 3;
                 writeln!(
                     src,
-                    "func @sw_{i}(i32) -> i32 export {{\nblock0(x: i32):\n  switch x, block5 [0: block1, 1: block2, 2: block3, 3: block4]\nblock1:\n  v1 = iconst.i32 {}\n  return v1\nblock2:\n  v2 = iconst.i32 {}\n  return v2\nblock3:\n  v3 = iconst.i32 {}\n  return v3\nblock4:\n  v4 = iconst.i32 {}\n  return v4\nblock5:\n  v5 = iconst.i32 0\n  return v5\n}}",
+                    "func @sw_{i}(i32) -> i32 export {{\nblock0(x: i32): switch x, block5 [0: block1, 1: block2, 2: block3, 3: block4]\n\
+                     block1:\n  v1 = iconst.i32 {}\n  return v1\nblock2:\n  v2 = iconst.i32 {}\n  return v2\n\
+                     block3:\n  v3 = iconst.i32 {}\n  return v3\nblock4:\n  v4 = iconst.i32 {}\n  return v4\n\
+                     block5:\n  v5 = iconst.i32 0\n  return v5\n}}",
                     b + 7, b + 19, b + 3, b + 41
                 ).unwrap();
             } else {
-                writeln!(
-                    src,
-                    "func @plain_{i}(i32) -> i32 export {{\nblock0(x: i32):\n  c = iconst.i32 {i}\n  y = iadd x, c\n  return y\n}}"
-                ).unwrap();
+                writeln!(src, "func @plain_{i}(i32) -> i32 export {{\nblock0(x: i32):\n  c = iconst.i32 {i}\n  y = iadd x, c\n  return y\n}}").unwrap();
             }
         }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        assert!(run(&mut m));
-        forge_ir::verify::verify_module(&m).unwrap();
-        println!("===BEGIN===\n{m}\n===END===");
-    }
-
-    #[test]
-    fn pools_anon_str_pair_switch_to_u16_offset_table_and_pool() {
-        // 9 arms returning anonymous `&'static str` slices including exact
-        // duplicates ("http"), two arms referencing the exact same DataId
-        // (@__forge_alloc.4), prefix overlap ("http" / "https" / "http2"),
-        // and a non-zero addend into a larger anonymous literal.
-        let src = r#"
-data @__forge_alloc.0 local rodata align 1 = "http"
-data @__forge_alloc.1 local rodata align 1 = "https"
-data @__forge_alloc.2 local rodata align 1 = "http2"
-data @__forge_alloc.3 local rodata align 1 = "http"
-data @__forge_alloc.4 local rodata align 1 = "grpc"
-data @__forge_alloc.5 local rodata align 1 = "prefix_tail"
-data @__forge_alloc.6 local rodata align 1 = "ws"
-data @__forge_alloc.7 local rodata align 1 = "wss"
-data @__forge_alloc.8 local rodata align 1 = "unknown"
-func @proto_name(i32) -> i64, i64 export {
-block0(x: i32):
-  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8, 8: block9]
-block1:
-  p0 = symbol_addr @__forge_alloc.0
-  l0 = iconst.i64 4
-  return p0, l0
-block2:
-  p1 = symbol_addr @__forge_alloc.1
-  l1 = iconst.i64 5
-  return p1, l1
-block3:
-  p2 = symbol_addr @__forge_alloc.2
-  l2 = iconst.i64 5
-  return p2, l2
-block4:
-  p3 = symbol_addr @__forge_alloc.3
-  l3 = iconst.i64 4
-  return p3, l3
-block5:
-  p4 = symbol_addr @__forge_alloc.4
-  l4 = iconst.i64 4
-  return p4, l4
-block6:
-  p5 = symbol_addr @__forge_alloc.5+7
-  l5 = iconst.i64 4
-  return p5, l5
-block7:
-  p6 = symbol_addr @__forge_alloc.6
-  l6 = iconst.i64 2
-  return p6, l6
-block8:
-  p7 = symbol_addr @__forge_alloc.7
-  l7 = iconst.i64 3
-  return p7, l7
-block9:
-  p8 = symbol_addr @__forge_alloc.4
-  l8 = iconst.i64 4
-  return p8, l8
-block_def:
-  pd = symbol_addr @__forge_alloc.8
-  ld = iconst.i64 7
-  return pd, ld
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-
-        // Zero relocations in the entire module, all data stays ReadOnly.
-        assert!(opt.decls.datas.iter().all(|d| d.relocs.is_empty()), "expected zero relocs:\n{opt}");
-        assert!(opt.decls.datas.iter().all(|d| d.kind == DataKind::ReadOnly));
-
-        // Single-use pooled originals (__forge_alloc.0..=7) should be reclaimed;
-        // only __forge_alloc.8 (default arm) plus offset table, pool, and u8 len table stay.
-        assert!(opt.decls.data_by_name("__forge_alloc.8").is_some());
-        for i in 0..8 {
-            assert!(opt.decls.data_by_name(&format!("__forge_alloc.{i}")).is_none(), "expected __forge_alloc.{i} to be pruned");
-        }
-        let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_datas.len(), 3, "expected u16 offset table + pool + u8 len table:\n{opt}");
-        // Offset table: 9 entries * 2 bytes (u16), align 2, 0 relocs.
-        assert_eq!(lut_datas[0].bytes.len(), 18);
-        assert_eq!(lut_datas[0].align, 2);
-        assert!(lut_datas[0].relocs.is_empty());
-        // Pool: "https"(5) + "http2"(5) + "grpc"(4) + "prefix_tail"(11) + "wss"(3) = 28 bytes
-        // ("http" reuses prefix of "http2"/"https", duplicate "http" deduplicated, "ws" reuses prefix of "wss").
-        assert_eq!(lut_datas[1].bytes.len(), 28);
-        assert_eq!(lut_datas[1].align, 1);
-        assert!(lut_datas[1].relocs.is_empty());
-        // Length table: 9 u8 entries.
-        assert_eq!(lut_datas[2].bytes, vec![4, 5, 5, 4, 4, 4, 2, 3, 4]);
-
-        // Verify runtime byte contents via IR interpreter for all cases and out-of-range inputs.
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 99] {
-            let r0 = orig_interp.call("proto_name", &[Val::i32(x)]).unwrap();
-            let r1 = opt_interp.call("proto_name", &[Val::i32(x)]).unwrap();
-            let (p0, l0) = (r0[0].as_u64(), r0[1].as_u64());
-            let (p1, l1) = (r1[0].as_u64(), r1[1].as_u64());
-            assert_eq!(l0, l1, "len mismatch for x={x}");
-            let b0 = orig_interp.mem.slice(p0, l0).unwrap().to_vec();
-            let b1 = opt_interp.mem.slice(p1, l1).unwrap().to_vec();
-            assert_eq!(b0, b1, "bytes mismatch for x={x}");
-            if x == 5 {
-                // Verify bytes before the +7 addend are also intact ("prefix_").
-                let pre0 = orig_interp.mem.slice(p0 - 7, 11).unwrap().to_vec();
-                let pre1 = opt_interp.mem.slice(p1 - 7, 11).unwrap().to_vec();
-                assert_eq!(pre0, b"prefix_tail");
-                assert_eq!(pre1, b"prefix_tail");
-            }
-        }
-        // Two arms referencing the same DataId (@__forge_alloc.4) must return the exact same pointer.
-        let p_arm4 = opt_interp.call("proto_name", &[Val::i32(4)]).unwrap()[0].as_u64();
-        let p_arm8 = opt_interp.call("proto_name", &[Val::i32(8)]).unwrap()[0].as_u64();
-        assert_eq!(p_arm4, p_arm8, "same DataId across two arms must map to identical pool offset");
-
-        // Also ensure the full O2 pipeline verifies cleanly on the pooled IR.
-        let mut full = orig.clone();
-        crate::optimize_module(&mut full, crate::OptLevel::O2);
-        forge_ir::verify::verify_module(&full).unwrap();
-        assert!(full.decls.datas.iter().all(|d| d.relocs.is_empty()));
-    }
-
-    #[test]
-    fn pools_large_single_use_anon_data_to_u32_offset_table() {
-        // 6 single-use 16 KiB anonymous blobs (96 KiB total > u16::MAX) must
-        // use a zero-reloc u32 offset table and prune the original blobs.
-        let mut src = String::new();
-        for k in 0..6 {
-            src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"x\"\n");
-        }
-        src += "func @get_buf(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
-        for k in 0..6 {
-            src += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
-        }
-        src += "block_def:\n  trap 1\n}\n";
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        for k in 0u8..6 {
-            let mut bytes = vec![0x10 + k; 16384];
-            bytes[0] = k;
-            bytes[16383] = 0xa0 + k;
-            m.decls.datas[k as usize].bytes = bytes;
-        }
-        m.decls.unreachable_traps = true;
-        forge_ir::verify::verify_module(&m).unwrap();
-
-        let orig = m.clone();
-        assert!(run(&mut m));
-        forge_ir::verify::verify_module(&m).unwrap();
-        assert!(m.decls.datas.iter().all(|d| d.relocs.is_empty()));
-        // Only the u32 offset table (24 bytes, align 4) and the 96 KiB pool should remain.
-        assert_eq!(m.decls.datas.len(), 2);
-        assert_eq!(m.decls.datas[0].bytes.len(), 24);
-        assert_eq!(m.decls.datas[0].align, 4);
-        assert_eq!(m.decls.datas[1].bytes.len(), 6 * 16384);
-
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&m);
-        for k in 0..6i32 {
-            let p0 = orig_interp.call("get_buf", &[Val::i32(k)]).unwrap()[0].as_u64();
-            let p1 = opt_interp.call("get_buf", &[Val::i32(k)]).unwrap()[0].as_u64();
-            assert_eq!(
-                orig_interp.mem.slice(p0, 16384).unwrap(),
-                opt_interp.mem.slice(p1, 16384).unwrap(),
-                "k={k}"
-            );
-        }
-    }
-
-    #[test]
-    fn pools_aligned_anon_data_preserving_alignment() {
-        let src = r#"
-data @__forge_alloc.0 local rodata align 1 = "a"
-data @__forge_alloc.1 local rodata align 4 = "bbbb"
-data @__forge_alloc.2 local rodata align 8 = "cccccccc"
-data @__forge_alloc.3 local rodata align 16 = "dddddddddddddddd"
-data @__forge_alloc.4 local rodata align 4 = "eeee"
-data @__forge_alloc.5 local rodata align 1 = "fff"
-func @aligned_pick(i32) -> i64 export {
-block0(x: i32):
-  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
-block1:
-  p0 = symbol_addr @__forge_alloc.0
-  return p0
-block2:
-  p1 = symbol_addr @__forge_alloc.1
-  return p1
-block3:
-  p2 = symbol_addr @__forge_alloc.2
-  return p2
-block4:
-  p3 = symbol_addr @__forge_alloc.3
-  return p3
-block5:
-  p4 = symbol_addr @__forge_alloc.4
-  return p4
-block6:
-  p5 = symbol_addr @__forge_alloc.5
-  return p5
-block_def:
-  trap 1
-}
-"#;
-        let mut orig = forge_ir::parse::parse_module(src).unwrap();
-        orig.decls.unreachable_traps = true;
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        assert!(opt.decls.datas.iter().all(|d| d.relocs.is_empty()));
-        assert_eq!(opt.decls.datas.len(), 2);
-        assert_eq!(opt.decls.datas[1].align, 16);
-
-        let expected: &[(&[u8], u64)] = &[
-            (b"a", 1),
-            (b"bbbb", 4),
-            (b"cccccccc", 8),
-            (b"dddddddddddddddd", 16),
-            (b"eeee", 4),
-            (b"fff", 1),
-        ];
-        let mut opt_interp = Interpreter::new(&opt);
-        for (k, &(bytes, align)) in expected.iter().enumerate() {
-            let ptr = opt_interp.call("aligned_pick", &[Val::i32(k as i32)]).unwrap()[0].as_u64();
-            assert_eq!(ptr % align, 0, "misaligned ptr {ptr:#x} for align {align} at k={k}");
-            assert_eq!(opt_interp.mem.slice(ptr, bytes.len() as u64).unwrap(), bytes, "k={k}");
-        }
-    }
-
-    #[test]
-    fn falls_back_to_symtable_for_non_poolable_targets() {
-        // 1. Exported data (observable address identity).
-        let mut exported_src = String::new();
-        for k in 0..6 {
-            let linkage = if k == 2 { "export" } else { "local" };
-            exported_src += &format!("data @__forge_alloc.{k} {linkage} rodata align 1 = \"exp_{k}\"\n");
-        }
-        // 2. Mutable writable data.
-        let mut writable_src = String::new();
-        for k in 0..6 {
-            let kind = if k == 3 { "data" } else { "rodata" };
-            writable_src += &format!("data @__forge_alloc.{k} local {kind} align 1 = \"mut_{k}\"\n");
-        }
-        // 3. Reloc-bearing read-only data.
-        let mut reloc_src = String::from("data @target local rodata align 1 = \"tgt\"\n");
-        for k in 0..6 {
-            if k == 4 {
-                reloc_src += "data @__forge_alloc.4 local rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @target\n";
-            } else {
-                reloc_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"rel_{k}\"\n");
-            }
-        }
-        // 4. Null-mixed anonymous switch (case 3 is null).
-        let mut null_src = String::new();
-        for k in [0, 1, 2, 4, 5, 6] {
-            null_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"nul_{k}\"\n");
-        }
-
-        let make_switch = |prefix: &str| {
-            let mut s = prefix.to_string();
-            s += "func @pick(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
-            for k in 0..6 {
-                s += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
-            }
-            s += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
-            s
-        };
-
-        for (label, src) in [
-            ("exported", make_switch(&exported_src)),
-            ("writable", make_switch(&writable_src)),
-            ("reloc_bearing", make_switch(&reloc_src)),
-        ] {
-            let orig = forge_ir::parse::parse_module(&src).unwrap();
-            let mut opt = orig.clone();
-            assert!(run(&mut opt), "{label}: expected SymTable lowering");
-            forge_ir::verify::verify_module(&opt).unwrap();
-            let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-            assert_eq!(lut_datas.len(), 1, "{label}: expected single SymTable fallback");
-            assert_eq!(lut_datas[0].bytes.len(), 48, "{label}: expected 8-byte pointer entries");
-            assert_eq!(lut_datas[0].relocs.len(), 6, "{label}: expected 6 relocs");
-            let mut orig_interp = Interpreter::new(&orig);
-            let mut opt_interp = Interpreter::new(&opt);
-            for x in [-1i32, 0, 1, 2, 3, 4, 5, 6] {
-                assert_eq!(
-                    orig_interp.call("pick", &[Val::i32(x)]).unwrap(),
-                    opt_interp.call("pick", &[Val::i32(x)]).unwrap(),
-                    "{label}: x={x}"
-                );
-            }
-        }
-
-        // Check null-mixed anonymous switch falls back cleanly without pointing into a pool.
-        let mut null_full = null_src;
-        null_full += "func @pick_null(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 4: block4, 5: block5, 6: block6]\n";
-        for (i, k) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() {
-            null_full += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", i + 1);
-        }
-        null_full += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
-        let orig = forge_ir::parse::parse_module(&null_full).unwrap();
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        let lut_datas: Vec<_> = opt.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_datas.len(), 1);
-        assert_eq!(lut_datas[0].bytes.len(), 56);
-        assert_eq!(lut_datas[0].relocs.len(), 6);
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7] {
-            assert_eq!(
-                orig_interp.call("pick_null", &[Val::i32(x)]).unwrap(),
-                opt_interp.call("pick_null", &[Val::i32(x)]).unwrap(),
-                "null_mixed: x={x}"
-            );
-        }
-    }
-
-    #[test]
-    fn moves_only_falls_back_when_any_ref_survives() {
-        // 1. Small shared string also referenced by another function (`@get_shared_0`):
-        // must fall back to `SymTable` (never copy) so `ptr::eq(pick_small(0), get_shared_0())`
-        // remains true even after `instcombine::fold_const_load`.
-        let mut small_src = String::new();
-        for k in 0..6 {
-            small_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"str_{k}!\"\n");
-        }
-        small_src += "func @get_shared_0() -> i64 export {\nblock0:\n  p0 = symbol_addr @__forge_alloc.0\n  return p0\n}\n";
-        small_src += "func @pick_small(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
-        for k in 0..6 {
-            small_src += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", k + 1);
-        }
-        small_src += "block_def:\n  z = iconst.i64 0\n  return z\n}\n";
-
-        let orig_small = forge_ir::parse::parse_module(&small_src).unwrap();
-        let mut opt_small = orig_small.clone();
-        assert!(run(&mut opt_small));
-        forge_ir::verify::verify_module(&opt_small).unwrap();
-        let lut_small: Vec<_> = opt_small.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_small.len(), 1, "shared DataId must fall back to SymTable:\n{opt_small}");
-        assert_eq!(lut_small[0].bytes.len(), 48);
-        assert_eq!(lut_small[0].relocs.len(), 6);
-        let mut opt_interp = Interpreter::new(&opt_small);
-        assert_eq!(
-            opt_interp.call("pick_small", &[Val::i32(0)]).unwrap(),
-            opt_interp.call("get_shared_0", &[]).unwrap(),
-            "pointer identity with external ref must be preserved"
-        );
-
-        // 2. Gap case filled by a surviving default arm (`match x { 0..=6 except 3 => s_k, _ => s_def }`):
-        // `@__forge_alloc.99` survives in `block_def`, so filling hole 3 must fall
-        // back to `SymTable` so `ptr::eq(pick_gap(3), pick_gap(99))` stays true.
-        let mut gap_src = String::new();
-        for k in [0, 1, 2, 4, 5, 6] {
-            gap_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"gap_{k}\"\n");
-        }
-        gap_src += "data @__forge_alloc.99 local rodata align 1 = \"unknown\"\n";
-        gap_src += "func @pick_gap(i32) -> i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 4: block4, 5: block5, 6: block6]\n";
-        for (i, k) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() {
-            gap_src += &format!("block{}:\n  p{k} = symbol_addr @__forge_alloc.{k}\n  return p{k}\n", i + 1);
-        }
-        gap_src += "block_def:\n  pd = symbol_addr @__forge_alloc.99\n  return pd\n}\n";
-
-        let orig_gap = forge_ir::parse::parse_module(&gap_src).unwrap();
-        let mut opt_gap = orig_gap.clone();
-        assert!(run(&mut opt_gap));
-        forge_ir::verify::verify_module(&opt_gap).unwrap();
-        let lut_gap: Vec<_> = opt_gap.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_gap.len(), 1, "gap filled by surviving default arm must fall back to SymTable:\n{opt_gap}");
-        assert_eq!(lut_gap[0].bytes.len(), 56);
-        assert_eq!(lut_gap[0].relocs.len(), 7);
-        let mut orig_interp = Interpreter::new(&orig_gap);
-        let mut opt_interp = Interpreter::new(&opt_gap);
-        for x in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 99] {
-            assert_eq!(
-                orig_interp.call("pick_gap", &[Val::i32(x)]).unwrap(),
-                opt_interp.call("pick_gap", &[Val::i32(x)]).unwrap(),
-                "gap x={x}"
-            );
-        }
-        assert_eq!(
-            opt_interp.call("pick_gap", &[Val::i32(3)]).unwrap(),
-            opt_interp.call("pick_gap", &[Val::i32(99)]).unwrap(),
-            "gap case and out-of-range default must return identical pointer"
-        );
-
-        // 3. Two `SymTable` columns sharing `@__forge_alloc.0` with no external refs:
-        // neither column may move `@__forge_alloc.0` into a separate pool; both must
-        // fall back to `SymTable` so `ptr::eq(r[0], r[1])` stays true for arm 0.
-        let mut two_col_src = String::new();
-        for k in 0..11 {
-            two_col_src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"c_{k:02}\"\n");
-        }
-        two_col_src += "func @pick_pair(i32) -> i64, i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
-        for k in 0..6 {
-            let b_id = if k == 0 { 0 } else { 5 + k };
-            two_col_src += &format!(
-                "block{}:\n  a{k} = symbol_addr @__forge_alloc.{k}\n  b{k} = symbol_addr @__forge_alloc.{b_id}\n  return a{k}, b{k}\n",
-                k + 1
-            );
-        }
-        two_col_src += "block_def:\n  trap 1\n}\n";
-
-        let mut orig_pair = forge_ir::parse::parse_module(&two_col_src).unwrap();
-        orig_pair.decls.unreachable_traps = true;
-        let mut opt_pair = orig_pair.clone();
-        assert!(run(&mut opt_pair));
-        forge_ir::verify::verify_module(&opt_pair).unwrap();
-        let lut_pair: Vec<_> = opt_pair.decls.datas.iter().filter(|d| d.name.starts_with("__forge_alloc.lut.")).collect();
-        assert_eq!(lut_pair.len(), 2, "two columns sharing a DataId must both fall back to SymTable:\n{opt_pair}");
-        assert_eq!(lut_pair[0].relocs.len(), 6);
-        assert_eq!(lut_pair[1].relocs.len(), 6);
-        let mut opt_interp = Interpreter::new(&opt_pair);
-        let r0 = opt_interp.call("pick_pair", &[Val::i32(0)]).unwrap();
-        assert_eq!(r0[0], r0[1], "shared DataId across two columns must preserve pointer equality");
-    }
-
-    #[test]
-    fn pools_two_disjoint_sym_columns_independently() {
-        let mut src = String::new();
-        for k in 0..12 {
-            src += &format!("data @__forge_alloc.{k} local rodata align 1 = \"val_{k:02}\"\n");
-        }
-        src += "func @pick_disjoint(i32) -> i64, i64 export {\nblock0(x: i32):\n  switch x, block_def [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]\n";
-        for k in 0..6 {
-            let b = k + 6;
-            src += &format!(
-                "block{}:\n  a{k} = symbol_addr @__forge_alloc.{k}\n  b{k} = symbol_addr @__forge_alloc.{b}\n  return a{k}, b{k}\n",
-                k + 1
-            );
-        }
-        src += "block_def:\n  trap 1\n}\n";
-
-        let mut orig = forge_ir::parse::parse_module(&src).unwrap();
-        orig.decls.unreachable_traps = true;
-        let mut opt = orig.clone();
-        assert!(run(&mut opt));
-        forge_ir::verify::verify_module(&opt).unwrap();
-        assert!(opt.decls.datas.iter().all(|d| d.relocs.is_empty()), "expected zero relocs:\n{opt}");
-        // All 12 single-use originals pruned; 2 offset tables + 2 pools remain.
-        assert_eq!(opt.decls.datas.len(), 4);
-        let mut orig_interp = Interpreter::new(&orig);
-        let mut opt_interp = Interpreter::new(&opt);
-        for x in 0..6i32 {
-            let r0 = orig_interp.call("pick_disjoint", &[Val::i32(x)]).unwrap();
-            let r1 = opt_interp.call("pick_disjoint", &[Val::i32(x)]).unwrap();
-            assert_eq!(
-                orig_interp.mem.slice(r0[0].as_u64(), 6).unwrap(),
-                opt_interp.mem.slice(r1[0].as_u64(), 6).unwrap(),
-                "col0 x={x}"
-            );
-            assert_eq!(
-                orig_interp.mem.slice(r0[1].as_u64(), 6).unwrap(),
-                opt_interp.mem.slice(r1[1].as_u64(), 6).unwrap(),
-                "col1 x={x}"
-            );
-        }
+        let mut m1 = parse(&src);
+        let mut m4 = m1.clone();
+        assert!(run_with_threads(&mut m1, 1) && run_with_threads(&mut m4, 4));
+        verify_module(&m1).unwrap();
+        verify_module(&m4).unwrap();
+        assert_eq!(format!("{m1}"), format!("{m4}"));
     }
 }

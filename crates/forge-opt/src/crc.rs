@@ -154,8 +154,12 @@ fn find_matches(f: &Function) -> Vec<(Block, Inst, Value, u32)> {
 type CrcFuncMatches = (usize, Vec<(Block, Inst, Value, u32)>);
 
 pub fn run(m: &mut Module, level: OptLevel) {
+    run_with_threads(m, level, forge_ir::threads::limit());
+}
+
+fn run_with_threads(m: &mut Module, level: OptLevel, max_threads: usize) {
     let nf = m.bodies.len();
-    let threads = forge_ir::threads::limit().min(nf / 64 + 1);
+    let threads = max_threads.min(nf / 64 + 1);
     let found: Vec<CrcFuncMatches> = if threads <= 1 {
         (0..nf)
             .filter_map(|idx| {
@@ -223,35 +227,6 @@ mod tests {
     #[test]
     fn parallel_crc_matches_single_threaded() {
         use std::fmt::Write;
-        const CHILD: &str = "FORGE_TEST_PARALLEL_CRC_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let run_child = |threads: &str| {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "crc::tests::parallel_crc_matches_single_threaded", "--nocapture"])
-                    .env_remove("CARGO_MAKEFLAGS")
-                    .env_remove("MAKEFLAGS")
-                    .env_remove("MFLAGS")
-                    .env("FORGE_CODEGEN_THREADS", threads)
-                    .env(CHILD, threads)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "threads={threads}: {out:?}");
-                String::from_utf8(out.stdout).unwrap()
-            };
-            let single = run_child("1");
-            let multi = run_child("4");
-            fn extract(s: &str) -> &str {
-                let start = s.find("===BEGIN===").expect("missing BEGIN marker");
-                let end = s.find("===END===").expect("missing END marker");
-                &s[start..end]
-            }
-            assert_eq!(extract(&single), extract(&multi));
-            return;
-        }
-
-        let expected_threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
-        assert_eq!(forge_ir::threads::limit(), expected_threads);
-
         let mut src = String::new();
         // 130 functions (>= 128) mixing two CRC polynomials and non-CRC bodies.
         for k in 0..130 {
@@ -279,10 +254,14 @@ mod tests {
                 ).unwrap();
             }
         }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        run(&mut m, OptLevel::O2);
-        forge_ir::verify::verify_module(&m).unwrap();
-        assert_eq!(m.decls.datas.len(), 2, "expected one table per distinct polynomial");
-        println!("===BEGIN===\n{m}\n===END===");
+        let base = crate::test_util::parse(&src);
+        let mut m1 = base.clone();
+        let mut m4 = base;
+        run_with_threads(&mut m1, OptLevel::O2, 1);
+        run_with_threads(&mut m4, OptLevel::O2, 4);
+        forge_ir::verify::verify_module(&m1).unwrap();
+        forge_ir::verify::verify_module(&m4).unwrap();
+        assert_eq!(m1.decls.datas.len(), 2, "expected one table per distinct polynomial");
+        assert_eq!(m1.to_string(), m4.to_string());
     }
 }

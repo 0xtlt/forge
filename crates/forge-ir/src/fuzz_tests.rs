@@ -1,9 +1,6 @@
-//! Deterministic adversarial inputs for every Forge IR decoder: the text
-//! parser, the `forge-lto 3` (bincode) and `forge-lto 4` (wire) payloads and
-//! the LZ4 sidecar framing. Each input is a truncated or mutated valid
-//! encoding (bit flips, boundary bytes, huge varint lengths, cut and
-//! duplicated ranges); every decoder must return `Err` or a module the
-//! verifier can inspect, never panic or allocate from a claimed length.
+//! Deterministic adversarial inputs for Forge IR decoders: text parser,
+//! `forge-lto 7` wire payloads, and LZ4 sidecar framing. Every decoder must
+//! return `Err` or a verifiable module without panicking or over-allocating.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -208,39 +205,24 @@ fn deeply_nested_or_huge_text_fails_cleanly() {
 }
 
 #[test]
-fn binary_and_wire_payloads_survive_adversarial_input() {
+fn wire_payloads_survive_adversarial_input() {
     let m = parse_module(SAMPLE).unwrap();
-    let bin = encode_binary_module(&m).unwrap();
     let wire = encode_wire_module(&m).unwrap();
-    assert_eq!(module_to_string(&decode_binary_module(&bin).unwrap()), module_to_string(&m));
     assert_eq!(module_to_string(&decode_wire_module(&wire).unwrap()), module_to_string(&m));
-    {
-        for input in adversarial(&bin, 4000, 0xb1) {
-            if let Ok(d) = no_panic("decode_binary_module", &input, || decode_binary_module(&input)) {
-                check_decoded("binary module", &input, &d);
-            }
-            if let Ok((index, bodies)) = no_panic("decode_binary_index", &input, || decode_binary_index(&input)) {
-                let keep: Vec<bool> = (0..index.funcs.len()).map(|i| i % 2 == 0).collect();
-                let _ = no_panic("encode_pruned_binary", &input, || encode_pruned_binary(&index.decls, &index.funcs, bodies, &keep, 1 << 20));
-            }
+    for input in adversarial(&wire, 4000, 0x5ee) {
+        if let Ok(d) = no_panic("decode_wire_module", &input, || decode_wire_module(&input)) {
+            check_decoded("wire module", &input, &d);
         }
-        for input in adversarial(&wire, 4000, 0x5ee) {
-            if let Ok(d) = no_panic("decode_wire_module", &input, || decode_wire_module(&input)) {
-                check_decoded("wire module", &input, &d);
-            }
-            if let Ok((index, bodies)) = no_panic("decode_wire_index", &input, || decode_wire_index(&input)) {
-                let keep: Vec<bool> = (0..index.funcs.len()).map(|i| i % 2 == 1).collect();
-                let _ = no_panic("encode_pruned_wire", &input, || encode_pruned_wire(&index.decls, &index.funcs, bodies, &keep, 1 << 20));
-                let _ = no_panic("decode_wire_indexed_module", &input, || decode_wire_indexed_module(index, bodies, Some(&keep), false));
-            }
+        if let Ok((index, bodies)) = no_panic("decode_wire_index", &input, || decode_wire_index(&input)) {
+            let keep: Vec<bool> = (0..index.funcs.len()).map(|i| i % 2 == 1).collect();
+            let _ = no_panic("encode_pruned_wire", &input, || encode_pruned_wire(&index.decls, &index.funcs, bodies, &keep, 1 << 20));
+            let _ = no_panic("decode_wire_indexed_module", &input, || decode_wire_indexed_module(index, bodies, Some(&keep), false));
         }
     }
 }
 
 #[test]
 fn huge_claimed_lengths_are_refused_before_allocating() {
-    // A 4-byte index length past the payload, and indices whose first
-    // collection claims u32::MAX / u64::MAX entries.
     let mut inputs: Vec<Vec<u8>> = vec![u32::MAX.to_le_bytes().to_vec(), vec![]];
     for tag in [&[0xfc, 0xff, 0xff, 0xff, 0xff][..], &[0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], &[0xfb, 0xff, 0xff]] {
         let mut payload = Vec::new();
@@ -251,7 +233,6 @@ fn huge_claimed_lengths_are_refused_before_allocating() {
         inputs.push(payload);
     }
     for input in &inputs {
-        assert!(no_panic("decode_binary_module", input, || decode_binary_module(input)).is_err());
         assert!(no_panic("decode_wire_module", input, || decode_wire_module(input)).is_err());
     }
 }
@@ -260,34 +241,23 @@ fn huge_claimed_lengths_are_refused_before_allocating() {
 fn sidecar_framing_survives_adversarial_input() {
     let m = parse_module(SAMPLE).unwrap();
     let wire = encode_wire_module(&m).unwrap();
-    // Raw, LZ4 (padded past MIN_BODY so it compresses) and chunked frames.
     let mut raw = b"forge-lto 7 0 0 2\nsum\nlive\n".to_vec();
     write_binary_body(&mut raw, &wire).unwrap();
     let mut lz4 = b"forge-lto 7 0 0 2\nsum\nlive\n".to_vec();
     let big: Vec<u8> = wire.iter().copied().cycle().take(40 << 10).collect();
     write_binary_body(&mut lz4, &big).unwrap();
     assert!(lz4.windows(4).any(|w| w == b"\xffLZ4"));
-    let mut text = Vec::new();
-    write_body(&mut text, &SAMPLE.repeat(400)).unwrap();
-    let mut seeds = vec![raw, lz4, text];
-    // Hand-made chunked frames: a 4 GiB claim, and a chunk longer than
-    // its input.
     let mut chunked = b"forge-lto 7 0 0 0\n\xffLZB".to_vec();
     chunked.extend_from_slice(&u32::MAX.to_le_bytes());
-    seeds.push(chunked.clone());
-    chunked.truncate(chunked.len() - 4);
-    chunked.extend_from_slice(&16u32.to_le_bytes());
-    chunked.extend_from_slice(&u32::MAX.to_le_bytes());
-    seeds.push(chunked);
-    {
-        for (k, seed) in seeds.iter().enumerate() {
-            for input in adversarial(seed, 500, 0x51de + k as u64) {
-                if let Ok((bytes, start)) = no_panic("decode_split", &input, || decode_split(input.clone())) {
-                    assert!(start <= bytes.len());
-                    let body = &bytes[start..];
-                    if let Ok(d) = no_panic("decode_wire_module", &input, || decode_wire_module(body)) {
-                        check_decoded("framed wire module", &input, &d);
-                    }
+    let mut chunked2 = b"forge-lto 7 0 0 0\n\xffLZB".to_vec();
+    chunked2.extend_from_slice(&16u32.to_le_bytes());
+    chunked2.extend_from_slice(&u32::MAX.to_le_bytes());
+    for (k, seed) in [raw, lz4, chunked, chunked2].iter().enumerate() {
+        for input in adversarial(seed, 500, 0x51de + k as u64) {
+            if let Ok((bytes, start)) = no_panic("decode_split", &input, || decode_split(input.clone())) {
+                assert!(start <= bytes.len());
+                if let Ok(d) = no_panic("decode_wire_module", &input, || decode_wire_module(&bytes[start..])) {
+                    check_decoded("framed wire module", &input, &d);
                 }
             }
         }

@@ -27,7 +27,7 @@ use forge_ir::*;
 use smallvec::SmallVec;
 
 use crate::PassCtx;
-use crate::util::*;
+use crate::util::{strip_nonnull as strip, *};
 
 pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     if !may_have_loops(f) {
@@ -44,18 +44,10 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
     changed
 }
 
-fn strip(f: &Function, v: Value) -> Value {
-    let mut v = f.resolve(v);
-    while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-        v = f.resolve(arg);
-    }
-    v
-}
-
 /// A lower bound on the number of trailing zero bits of `v` (`bits`, its
 /// width, when `v` is known to be zero).
 fn known_tz(f: &Function, v: Value, depth: u32) -> u32 {
-    let v = strip(f, v);
+    let v = strip_nonnull(f, v);
     let ty = f.value_type(v);
     if !ty.is_int() || ty.bits() > 64 {
         return 0;

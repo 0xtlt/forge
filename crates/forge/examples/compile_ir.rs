@@ -10,8 +10,31 @@
 //! all threads) of a compilation.
 use std::time::Instant;
 
-#[path = "../../forge-opt/examples/common/cputime.rs"]
-mod cputime;
+fn user_cpu() -> f64 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Timeval { sec: i64, usec: i32, _pad: i32 }
+        #[repr(C)]
+        struct Rusage { utime: Timeval, stime: Timeval, rest: [i64; 14] }
+        unsafe extern "C" { fn getrusage(who: i32, usage: *mut Rusage) -> i32; }
+        let mut r = Rusage { utime: Timeval { sec: 0, usec: 0, _pad: 0 }, stime: Timeval { sec: 0, usec: 0, _pad: 0 }, rest: [0; 14] };
+        unsafe { getrusage(0, &mut r) };
+        r.utime.sec as f64 + r.utime.usec as f64 * 1e-6 + r.stime.sec as f64 + r.stime.usec as f64 * 1e-6
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessTimes(p: *mut c_void, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+        }
+        let (mut c, mut e, mut k, mut u) = (0, 0, 0, 0);
+        assert_ne!(unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }, 0);
+        (k + u) as f64 * 1e-7
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -44,10 +67,10 @@ fn main() {
     let mut object = Vec::new();
     for _ in 0..reps {
         let m = module.clone();
-        let (t, c) = (Instant::now(), cputime::user_cpu());
+        let (t, c) = (Instant::now(), user_cpu());
         object = forge::compile_module(m, &opts).expect("compilation failed");
         wall = wall.min(t.elapsed().as_secs_f64());
-        cpu = cpu.min(cputime::user_cpu() - c);
+        cpu = cpu.min(user_cpu() - c);
     }
     if let Some(out) = out {
         std::fs::write(out, &object).expect("cannot write the object");

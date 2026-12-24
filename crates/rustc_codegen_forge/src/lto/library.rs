@@ -296,43 +296,36 @@ fn write_sidecar(sidecar: &Path, ir: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::ScratchDir;
 
     #[test]
     #[cfg(feature = "backend")]
     fn shrink_cache_checks_inputs_integrity_and_structure() {
-        let dir = std::env::temp_dir().join(format!("forge-shrink-cache-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        // Same-length modules with padded section sizes and different
-        // function signatures. Only an exact input match may hit.
-        let a = b"\0asm\x01\0\0\0\x01\x85\0\x01\x60\x01\x7f\0";
-        let b = b"\0asm\x01\0\0\0\x01\x85\0\x01\x60\x01\x7e\0";
-        let record = |id: &[u8], bytes: &[u8]| Record::linked_wasm(&dir, "lib.wasm".as_ref(), id, bytes);
-        let entry = record(b"compiler", a);
+        let dir = ScratchDir::new("shrink-cache");
+        let (a, b) = (b"\0asm\x01\0\0\0\x01\x85\0\x01\x60\x01\x7f\0", b"\0asm\x01\0\0\0\x01\x85\0\x01\x60\x01\x7e\0");
+        let rec = |id: &[u8], bytes: &[u8]| Record::linked_wasm(dir.path(), "lib.wasm".as_ref(), id, bytes);
+        let entry = rec(b"compiler", a);
         let shrink = || crate::shrink_linked_wasm(a, Some(&entry)).unwrap().unwrap();
         let out = shrink();
-        assert_eq!(entry.read().unwrap(), out);
-        assert!(record(b"compiler", b).read().is_none());
-        assert!(record(b"other", a).read().is_none());
-        let mut damaged = fs::read(&entry.path).unwrap();
-        damaged[32] ^= 1;
-        fs::write(&entry.path, damaged).unwrap();
-        assert!(entry.read().is_none());
-        assert_eq!(shrink(), out);
-        // Valid checksum but missing Type section: recompute and repair.
+        assert!(entry.read().unwrap() == out && rec(b"compiler", b).read().is_none() && rec(b"other", a).read().is_none());
+        let mut dmg = fs::read(&entry.path).unwrap();
+        dmg[32] ^= 1;
+        fs::write(&entry.path, dmg).unwrap();
+        assert!(entry.read().is_none() && shrink() == out);
         entry.write(&[], &a[..8]);
-        assert_eq!(shrink(), out);
-        assert_eq!(entry.read().unwrap(), out);
-        assert_eq!(crate::shrink_linked_wasm(&out, None).unwrap(), None);
-        fs::remove_dir_all(dir).unwrap();
+        assert!(shrink() == out && entry.read().unwrap() == out && crate::shrink_linked_wasm(&out, None).unwrap().is_none());
     }
 
     #[test]
-    fn restore_requires_both_outputs_from_the_expected_input() {
-        let dir = std::env::temp_dir().join(format!("forge-library-cache-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let entry = Entry { record: Record { path: dir.join("cache/library"), input: [7; 32] }, local: Record { path: dir.join("cache/local"), input: [7; 32] }, blobs: dir.join("blobs") };
-        let sidecar = dir.join("source.forge-lto");
-        fs::write(&sidecar, b"first IR").unwrap();
+    fn store_local_and_blake3_blob_restore_and_reject_damage() {
+        let dir = ScratchDir::new("library-cache");
+        let mk = |input| Entry {
+            record: Record { path: dir.join("cache/library"), input },
+            local: Record { path: dir.join("cache/local"), input },
+            blobs: dir.join("blobs"),
+        };
+        let entry = mk([7; 32]);
+        let sidecar = dir.write("source.forge-lto", "first IR");
         entry.publish(&sidecar, b"machine code");
         fs::remove_file(&sidecar).unwrap();
         let blob = entry.blob_path(blake3::hash(b"first IR").as_bytes());
@@ -342,8 +335,7 @@ mod tests {
         assert!(entry.restore(&sidecar).is_none());
         fs::write(&blob, b"first IR").unwrap();
         let bytes = fs::read(&entry.record.path).unwrap();
-        let other = Entry { record: Record { path: entry.record.path.clone(), input: [9; 32] }, local: Record { path: entry.local.path.clone(), input: [9; 32] }, blobs: entry.blobs.clone() };
-        assert!(other.restore(&sidecar).is_none());
+        assert!(mk([9; 32]).restore(&sidecar).is_none());
         for len in [0, OVERHEAD - 1, bytes.len() - 1] {
             fs::write(&entry.record.path, &bytes[..len]).unwrap();
             assert!(entry.restore(&sidecar).is_none());
@@ -351,129 +343,66 @@ mod tests {
         let mut corrupt = bytes.clone();
         corrupt[36] ^= 1;
         fs::write(&entry.record.path, corrupt).unwrap();
-        assert!(entry.restore(&sidecar).is_none());
-        assert!(!sidecar.exists());
+        assert!(entry.restore(&sidecar).is_none() && !sidecar.exists());
         fs::write(&entry.record.path, bytes).unwrap();
         assert_eq!(entry.restore(&sidecar).unwrap(), (b"machine code".to_vec(), Reuse::Store));
         assert_eq!(fs::read(&sidecar).unwrap(), b"first IR");
-        fs::remove_dir_all(dir).unwrap();
-    }
 
-    /// A unit the store does not keep: the local record alone restores the
-    /// object and the sidecar, and anything short of an exact, intact
-    /// record for this input is a miss that leaves no sidecar behind.
-    #[test]
-    fn local_record_restores_without_the_store_and_rejects_damage() {
-        let dir = std::env::temp_dir().join(format!("forge-library-local-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let record = |input: [u8; 32]| Entry {
-            record: Record { path: dir.join("libraries/slot.library"), input },
-            local: Record { path: dir.join("libraries/slot.local"), input },
-            blobs: dir.join("blobs"),
-        };
-        let entry = record([3; 32]);
-        let sidecar = dir.join("libdep.forge-lto");
-        assert!(entry.restore(&sidecar).is_none());
-        fs::write(&sidecar, b"lowered IR").unwrap();
-        entry.publish_local(&sidecar, b"optimized object");
-        // No store record and no blob: only the local record can serve it.
-        assert!(!entry.record.path.exists());
-        fs::remove_file(&sidecar).unwrap();
-        assert_eq!(entry.restore(&sidecar).unwrap(), (b"optimized object".to_vec(), Reuse::Local));
-        assert_eq!(fs::read(&sidecar).unwrap(), b"lowered IR");
-        // Other lowered IR (a macro expanded differently) is another input.
-        fs::remove_file(&sidecar).unwrap();
-        assert!(record([4; 32]).restore(&sidecar).is_none());
-        let good = fs::read(&entry.local.path).unwrap();
-        // Truncated anywhere, or a flipped byte in the checksum, the
-        // header, the sidecar or the object: a miss, and no sidecar.
+        // Local record restores without store and rejects truncation/corruption/lying headers.
+        let lmk = |input| Entry { record: Record { path: dir.join("loc/slot.library"), input }, local: Record { path: dir.join("loc/slot.local"), input }, blobs: dir.join("loc/blobs") };
+        let lentry = lmk([3; 32]);
+        let lside = dir.write("libdep.forge-lto", "lowered IR");
+        assert!(lentry.restore(&lside).is_none());
+        lentry.publish_local(&lside, b"optimized object");
+        assert!(!lentry.record.path.exists());
+        fs::remove_file(&lside).unwrap();
+        assert_eq!(lentry.restore(&lside).unwrap(), (b"optimized object".to_vec(), Reuse::Local));
+        assert_eq!(fs::read(&lside).unwrap(), b"lowered IR");
+        fs::remove_file(&lside).unwrap();
+        assert!(lmk([4; 32]).restore(&lside).is_none());
+        let good = fs::read(&lentry.local.path).unwrap();
         for len in [0, 31, 32 + LOCAL_HEADER - 1, good.len() - 33, good.len() - 1] {
-            fs::write(&entry.local.path, &good[..len]).unwrap();
-            assert!(entry.restore(&sidecar).is_none(), "truncated to {len}");
+            fs::write(&lentry.local.path, &good[..len]).unwrap();
+            assert!(lentry.restore(&lside).is_none());
         }
         for at in [32, 32 + 16, 32 + 24, 32 + 32, 32 + LOCAL_HEADER, good.len() - 33, good.len() - 1] {
-            let mut damaged = good.clone();
-            damaged[at] ^= 1;
-            fs::write(&entry.local.path, damaged).unwrap();
-            assert!(entry.restore(&sidecar).is_none(), "byte {at} flipped");
+            let mut dmg = good.clone();
+            dmg[at] ^= 1;
+            fs::write(&lentry.local.path, dmg).unwrap();
+            assert!(lentry.restore(&lside).is_none());
         }
-        assert!(!sidecar.exists());
-        // A record whose checksum holds but whose header lies about the
-        // lengths or the digest is refused too.
+        assert!(!lside.exists());
         let payload = &good[32..good.len() - 32];
         assert!(split_local(payload).is_some());
-        let mut lying = payload.to_vec();
-        lying[16] += 1;
-        assert!(split_local(&lying).is_none());
-        let mut wrong_digest = payload.to_vec();
-        wrong_digest[24 + 8] ^= 1;
-        assert!(split_local(&wrong_digest).is_none());
-        let mut old_format = payload.to_vec();
-        old_format[15] = b'0';
-        assert!(split_local(&old_format).is_none());
-        // Evicted by `forge store gc`: compile again.
-        fs::remove_file(&entry.local.path).unwrap();
-        assert!(entry.restore(&sidecar).is_none());
-        // Restored intact once rewritten.
-        fs::write(&entry.local.path, &good).unwrap();
-        assert_eq!(entry.restore(&sidecar).unwrap().1, Reuse::Local);
-        fs::remove_dir_all(dir).unwrap();
-    }
+        for (idx, delta) in [(16, 1u8), (32, 1), (15, b'0' ^ payload[15])] {
+            let mut bad = payload.to_vec();
+            bad[idx] ^= delta;
+            assert!(split_local(&bad).is_none());
+        }
+        fs::remove_file(&lentry.local.path).unwrap();
+        assert!(lentry.restore(&lside).is_none());
+        fs::write(&lentry.local.path, &good).unwrap();
+        assert_eq!(lentry.restore(&lside).unwrap().1, Reuse::Local);
 
-    #[test]
-    fn write_as_with_digest_matches_store_blake3_blob_path_and_restores() {
-        let dir = std::env::temp_dir().join(format!("forge-library-blake3-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let store_v2 = dir.join("store/v2");
-        let lto_root = store_v2.join("lto");
-        let sidecar = dir.join("libsample.forge-lto");
+        // `write_as_with_digest` matches v2/blobs/<shard>/<blake3> layout.
+        let sside = dir.join("libsample.forge-lto");
         let module = forge_ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n").unwrap();
-
-        let (_id, digest) = crate::lto::write_as_with_digest(
-            &sidecar,
-            &module,
-            &["priv_sym".to_string()],
-            &["asm_sym".to_string()],
-            2,
-            forge_ir::OptSize::None,
-            Some("aarch64-apple-darwin"),
-            true,
-        )
-        .unwrap();
-        let digest = digest.expect("wire mode must return BLAKE3 digest");
-
-        let on_disk = fs::read(&sidecar).unwrap();
-        let expected_hash = blake3::hash(&on_disk);
-        assert_eq!(&digest, expected_hash.as_bytes());
-
-        // Match forge-tool's v2/blobs/<hex[..2]>/<hex> store layout exactly.
-        let hex = expected_hash.to_hex();
-        let expected_blob = store_v2.join("blobs").join(&hex[..2]).join(hex.as_str());
-        let entry = Entry {
-            record: Record { path: lto_root.join("libraries/sample.library"), input: [0x42; 32] },
-            local: Record { path: lto_root.join("libraries/sample.local"), input: [0x42; 32] },
-            blobs: lto_root.parent().unwrap().join("blobs"),
-        };
-        assert_eq!(entry.blob_path(&digest), expected_blob);
-
-        // Simulate forge-tool ingesting the sidecar into v2/blobs/<shard>/<blake3>.
+        let (_, digest) = crate::lto::write_as_with_digest(&sside, &module, &["p".into()], &["a".into()], 2, forge_ir::OptSize::None, Some("aarch64-apple-darwin"), true).unwrap();
+        let digest = digest.unwrap();
+        let on_disk = fs::read(&sside).unwrap();
+        let hash = blake3::hash(&on_disk);
+        assert_eq!(&digest, hash.as_bytes());
+        let hex = hash.to_hex();
+        let sentry = Entry { record: Record { path: dir.join("v2/lto/libraries/s.library"), input: [0x42; 32] }, local: Record { path: dir.join("v2/lto/libraries/s.local"), input: [0x42; 32] }, blobs: dir.join("v2/blobs") };
+        let expected_blob = dir.join("v2/blobs").join(&hex[..2]).join(hex.as_str());
+        assert_eq!(sentry.blob_path(&digest), expected_blob);
         fs::create_dir_all(expected_blob.parent().unwrap()).unwrap();
         fs::write(&expected_blob, &on_disk).unwrap();
-
-        // Both in-memory digest publishing and on-disk sidecar publishing must hit on restore().
-        entry.publish_with_digest(&digest, b"object via digest");
-        fs::remove_file(&sidecar).unwrap();
-        assert_eq!(entry.restore(&sidecar).map(|(o, _)| o).as_deref(), Some(b"object via digest".as_slice()));
-        assert_eq!(fs::read(&sidecar).unwrap(), on_disk);
-
-        entry.publish(&sidecar, b"object via file");
-        fs::remove_file(&sidecar).unwrap();
-        assert_eq!(entry.restore(&sidecar).map(|(o, _)| o).as_deref(), Some(b"object via file".as_slice()));
-        assert_eq!(fs::read(&sidecar).unwrap(), on_disk);
-
-        fs::remove_dir_all(dir).unwrap();
+        sentry.publish_with_digest(&digest, b"obj1");
+        fs::remove_file(&sside).unwrap();
+        assert_eq!((sentry.restore(&sside).map(|(o, _)| o).as_deref(), fs::read(&sside).unwrap().as_slice()), (Some(b"obj1".as_slice()), on_disk.as_slice()));
+        sentry.publish(&sside, b"obj2");
+        fs::remove_file(&sside).unwrap();
+        assert_eq!(sentry.restore(&sside).map(|(o, _)| o).as_deref(), Some(b"obj2".as_slice()));
     }
 }

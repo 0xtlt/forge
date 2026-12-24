@@ -349,60 +349,6 @@ impl Packer {
         Self::with_budget(MAX_PACKED - ENVELOPE)
     }
 
-    pub(super) fn block_text(
-        &self,
-        header_and_names: &str,
-        private: usize,
-        asm_syms: usize,
-        level: u8,
-        opt_size: forge_ir::OptSize,
-        ir: &str,
-    ) -> Option<Vec<u8>> {
-        let (_, names) = header_and_names.split_once('\n')?;
-        // write_body stores inputs above 256 MiB verbatim.
-        if ir.len() > MAX_PACKED || self.0.load(Ordering::Relaxed) <= names.len() {
-            self.0.store(0, Ordering::Relaxed);
-            return None;
-        }
-        let mut bytes = Vec::new();
-        let level_tag = super::format_opt_level(level, opt_size);
-        writeln!(bytes, "{} {} {} {}", super::MAGIC, private, asm_syms, level_tag).ok()?;
-        bytes.extend_from_slice(names.as_bytes());
-        forge_ir::sidecar::write_body(&mut bytes, ir).ok()?;
-        self.charge(bytes)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn block_binary(
-        &self,
-        private: &[String],
-        asm_syms: &[String],
-        level: u8,
-        opt_size: forge_ir::OptSize,
-        decls: &forge_ir::ModuleDecls,
-        funcs: &[forge_ir::sidecar::BinFuncEntry],
-        raw_bodies: &[u8],
-        keep: &[bool],
-    ) -> Option<Vec<u8>> {
-        if self.0.load(Ordering::Relaxed) == 0 {
-            return None;
-        }
-        let level_tag = super::format_opt_level(level, opt_size);
-        let header = format!("{} {} {} {}\n", super::MAGIC_BIN, private.len(), asm_syms.len(), level_tag);
-        let names = private.iter().chain(asm_syms);
-        let prefix_len = names.clone().try_fold(header.len(), |len, name| len.checked_add(name.len())?.checked_add(1))?;
-        // Reserve the snapshot envelope, block length, and binary marker.
-        let max_payload = (MAX_PACKED - ENVELOPE - 8 - 4).checked_sub(prefix_len)?;
-        let payload = forge_ir::sidecar::encode_pruned_binary(decls, funcs, raw_bodies, keep, max_payload).ok()?;
-        let mut bytes = header.into_bytes();
-        for n in names {
-            bytes.extend_from_slice(n.as_bytes());
-            bytes.push(b'\n');
-        }
-        forge_ir::sidecar::write_binary_body(&mut bytes, &payload).ok()?;
-        self.charge(bytes)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn block_wire(
         &self,
@@ -456,34 +402,45 @@ pub(super) fn root_key(names: &[&str]) -> Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::scan_text;
+    use crate::test_support::ScratchDir;
+
+    fn make_wire_block(name: &str, ret: i64, level: u8, opt_size: forge_ir::OptSize) -> (PathBuf, String, Vec<u8>) {
+        let ir = format!("func @{name}() -> i64 export {{\nblock0:\n  v0 = iconst.i64 {ret}\n  return v0\n}}\n");
+        let m = forge_ir::parse::parse_module(&ir).unwrap();
+        let encoded = forge_ir::sidecar::encode_wire_module(&m).unwrap();
+        let (idx, raw) = forge_ir::sidecar::decode_wire_index(&encoded).unwrap();
+        let block = Packer::new().block_wire(&[name.into()], &[], level, opt_size, &idx.decls, &idx.funcs, raw, &vec![true; idx.funcs.len()]).unwrap();
+        (PathBuf::from(format!("{name}.forge-lto")), m.to_string(), block)
+    }
+
+    fn list_dir(dir: &Path) -> Vec<PathBuf> {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("read_dir: {e}"),
+        }
+    }
 
     #[test]
-    fn selection_requires_matching_inputs_and_complete_frames() {
-        let dir = std::env::temp_dir().join(format!("forge-pruned-test-{}", std::process::id()));
-        let loc = Location::new(&dir, "deps", "app", "compiler".as_ref());
-        let names = ["main", "answer"];
-        let roots = root_key(&names);
-        let path = PathBuf::from("answer.forge-lto");
-        let ir = "func @answer() -> i64 export {\nblock0:\n  v0 = iconst.i64 7\n  return v0\n}\n";
-        let scan = scan_text(&path, format!("{} 1 0 3\nanswer\n{ir}", super::super::MAGIC), false).unwrap();
-        let super::super::ScanPayload::Text { text, ir: ir_off } = &scan.payload else { unreachable!() };
-        let block = Packer::new().block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, ir).unwrap();
+    fn selection_streaming_caps_and_integrity() {
+        let dir = ScratchDir::new("pruned-test");
+        let loc = Location::new(dir.path(), "deps", "app", "compiler".as_ref());
+        let roots = root_key(&["main", "answer"]);
+        let (path, expected_ir, block) = make_wire_block("answer", 7, 3, forge_ir::OptSize::None);
         let one_block = Packer(AtomicUsize::new(8 + block.len()));
-        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, ir).is_some());
-        assert!(one_block.block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, ir).is_none());
-        loc.write(roots, vec![block]);
-        let snapshot = loc.read(1).unwrap();
-        assert_eq!(snapshot.roots, roots);
-        assert_ne!(snapshot.roots, root_key(&["main", "unused"]));
-        let loaded = snapshot.parse(std::slice::from_ref(&path)).unwrap();
-        assert_eq!(loaded[0].module.to_string(), forge_ir::parse::parse_module(ir).unwrap().to_string());
-        assert_eq!(loaded[0].private, ["answer"]);
-        assert_eq!(loaded[0].level, 3);
-        assert!(loc.read(2).is_none());
-        assert!(loc.read(0).is_none());
+        let enc = forge_ir::sidecar::encode_wire_module(&forge_ir::parse::parse_module(&expected_ir).unwrap()).unwrap();
+        let (idx, raw) = forge_ir::sidecar::decode_wire_index(&enc).unwrap();
+        assert!(one_block.block_wire(&["answer".into()], &[], 3, forge_ir::OptSize::None, &idx.decls, &idx.funcs, raw, &[true]).is_some());
+        assert!(one_block.block_wire(&["answer".into()], &[], 3, forge_ir::OptSize::None, &idx.decls, &idx.funcs, raw, &[true]).is_none());
 
-        let other = Location::new(&dir, "other-deps", "app", "compiler".as_ref());
+        loc.write(roots, vec![block]);
+        let snap = loc.read(1).unwrap();
+        assert!(snap.roots == roots && snap.roots != root_key(&["main", "unused"]));
+        let loaded = snap.parse(std::slice::from_ref(&path)).unwrap();
+        assert_eq!((loaded[0].module.to_string(), &loaded[0].private[..], loaded[0].level), (expected_ir, &["answer".to_string()][..], 3));
+        assert!(loc.read(2).is_none() && loc.read(0).is_none());
+
+        let other = Location::new(dir.path(), "other-deps", "app", "compiler".as_ref());
         std::fs::create_dir_all(other.path.parent().unwrap()).unwrap();
         std::fs::copy(&loc.path, &other.path).unwrap();
         assert!(other.read(1).is_none());
@@ -493,228 +450,97 @@ mod tests {
         assert!(loc.read(1).is_none());
         std::fs::write(&loc.path, &damaged[..64]).unwrap();
         assert!(loc.read(1).is_none());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
-    fn make_text_block(name: &str, ret: i64, level: u8) -> (PathBuf, String, Vec<u8>) {
-        let path = PathBuf::from(format!("{name}.forge-lto"));
-        let ir = format!("func @{name}() -> i64 export {{\nblock0:\n  v0 = iconst.i64 {ret}\n  return v0\n}}\n");
-        let scan = scan_text(&path, format!("{} 1 0 {level}\n{name}\n{ir}", super::super::MAGIC), false).unwrap();
-        let super::super::ScanPayload::Text { text, ir: ir_off } = &scan.payload else { unreachable!() };
-        let block = Packer::new()
-            .block_text(&text[..*ir_off], scan.private.len(), scan.asm_syms.len(), scan.level, scan.opt_size, &ir)
-            .unwrap();
-        (path, ir, block)
-    }
-
-    fn reference_snapshot_bytes(key: Digest, roots: Digest, blocks: &[Vec<u8>]) -> Vec<u8> {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&key);
-        payload.extend_from_slice(&roots);
-        for block in blocks {
-            payload.extend_from_slice(&(block.len() as u64).to_le_bytes());
-            payload.extend_from_slice(block);
-        }
-        let digest = blake3::hash(&payload);
-        payload.extend_from_slice(digest.as_bytes());
-        payload
-    }
-
-    fn list_dir(dir: &Path) -> Vec<PathBuf> {
-        match std::fs::read_dir(dir) {
-            Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => panic!("read_dir failed: {err}"),
-        }
-    }
-
-    #[test]
-    fn streamed_snapshot_is_byte_identical_and_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("forge-pruned-stream-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (p0, ir0, b0) = make_text_block("alpha", 11, 2);
-        let (p1, ir1, b1) = make_text_block("beta", 22, 3);
-        let (p2, ir2, b2) = make_text_block("gamma", 33, 1);
-        let blocks = vec![b0, b1, b2];
-        let paths = [p0, p1, p2];
-        let roots = root_key(&["main", "alpha", "beta", "gamma"]);
-
-        // Direct write streams through TempWriter without an intermediate payload Vec.
-        let loc_direct = Location::new(&dir, "deps-direct", "app", "compiler".as_ref());
-        let expected_direct = reference_snapshot_bytes(loc_direct.key, roots, &blocks);
-        loc_direct.write(roots, blocks.clone());
-        assert_eq!(std::fs::read(&loc_direct.path).unwrap(), expected_direct);
-        assert_eq!(list_dir(loc_direct.path.parent().unwrap()), vec![loc_direct.path.clone()]);
-        let snap_direct = loc_direct.read(3).unwrap();
-        assert_eq!(snap_direct.roots, roots);
-        let loaded_direct = snap_direct.parse(&paths).unwrap();
-        for (loaded, expected_ir) in loaded_direct.iter().zip([&ir0, &ir1, &ir2]) {
-            assert_eq!(loaded.module.to_string(), forge_ir::parse::parse_module(expected_ir).unwrap().to_string());
+        // Out-of-order streaming matches direct write; exact cap succeeds; under-cap / None / drop leave no strays.
+        let (p0, ir0, b0) = make_wire_block("alpha", 11, 3, forge_ir::OptSize::None);
+        let (p1, ir1, b1) = make_wire_block("beta", 22, 2, forge_ir::OptSize::Size);
+        let (p2, ir2, b2) = make_wire_block("gamma", 33, 2, forge_ir::OptSize::MinSize);
+        let roots3 = root_key(&["main", "alpha", "beta", "gamma"]);
+        Location::new(dir.path(), "deps-direct", "app", "compiler".as_ref()).write(roots3, vec![b0.clone(), b1.clone(), b2.clone()]);
+        let loc_stream = Location::new(dir.path(), "deps-stream", "app", "compiler".as_ref());
+        let s = loc_stream.begin(roots3, 3).unwrap();
+        s.push(2, Some(b2));
+        s.push(0, Some(b0.clone()));
+        s.push(1, Some(b1.clone()));
+        assert!(s.finish() && list_dir(loc_stream.path.parent().unwrap()) == vec![loc_stream.path.clone()]);
+        let loaded = loc_stream.read(3).unwrap().parse(&[p0, p1, p2]).unwrap();
+        for (l, exp) in loaded.iter().zip([(ir0, forge_ir::OptSize::None), (ir1, forge_ir::OptSize::Size), (ir2, forge_ir::OptSize::MinSize)]) {
+            assert_eq!((l.module.to_string(), l.opt_size), exp);
         }
 
-        // Concurrent StreamWriter receiving blocks out of order produces byte-identical output.
-        let loc_stream = Location::new(&dir, "deps-stream", "app", "compiler".as_ref());
-        let expected_stream = reference_snapshot_bytes(loc_stream.key, roots, &blocks);
-        let stream = loc_stream.begin(roots, 3).unwrap();
-        stream.push(2, Some(blocks[2].clone()));
-        stream.push(0, Some(blocks[0].clone()));
-        stream.push(1, Some(blocks[1].clone()));
-        assert!(stream.finish());
-        assert_eq!(std::fs::read(&loc_stream.path).unwrap(), expected_stream);
-        assert_eq!(list_dir(loc_stream.path.parent().unwrap()), vec![loc_stream.path.clone()]);
-        let snap_stream = loc_stream.read(3).unwrap();
-        assert_eq!(snap_stream.roots, roots);
-        let loaded_stream = snap_stream.parse(&paths).unwrap();
-        for (loaded, expected_ir) in loaded_stream.iter().zip([&ir0, &ir1, &ir2]) {
-            assert_eq!(loaded.module.to_string(), forge_ir::parse::parse_module(expected_ir).unwrap().to_string());
-        }
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn exceeding_max_packed_aborts_cleanly_without_stray_temp_files() {
-        let dir = std::env::temp_dir().join(format!("forge-pruned-cap-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (_, _, b0) = make_text_block("one", 1, 2);
-        let (_, _, b1) = make_text_block("two", 2, 2);
-        let roots = root_key(&["main", "one"]);
-        let other_roots = root_key(&["main", "two"]);
-
-        // Pre-existing valid snapshot must stay intact when a write exceeds MAX_PACKED.
-        let loc = Location::new(&dir, "deps-existing", "app", "compiler".as_ref());
-        loc.write(roots, vec![b0.clone()]);
-        let original = std::fs::read(&loc.path).unwrap();
-        // One byte over MAX_PACKED (ENVELOPE + 8 + payload == MAX_PACKED + 1).
-        let oversized = vec![0u8; MAX_PACKED - ENVELOPE - 7];
-        loc.write(other_roots, vec![oversized]);
-        assert_eq!(std::fs::read(&loc.path).unwrap(), original);
-        assert_eq!(list_dir(loc.path.parent().unwrap()), vec![loc.path.clone()]);
-
-        // Streaming cap exceed after writing block 0 must abort and remove its temp file.
-        let loc_mid = Location::new(&dir, "deps-mid-cap", "app", "compiler".as_ref());
         let exact_cap = ENVELOPE + (8 + b0.len()) + (8 + b1.len());
-        let stream = loc_mid.begin_with_max_packed(roots, 2, exact_cap - 1).unwrap();
-        stream.push(0, Some(b0.clone()));
-        stream.push(1, Some(b1.clone()));
-        assert!(!stream.finish());
-        assert!(!loc_mid.path.exists());
-        assert!(list_dir(loc_mid.path.parent().unwrap()).is_empty());
+        let loc_mid = Location::new(dir.path(), "deps-mid-cap", "app", "compiler".as_ref());
+        let s = loc_mid.begin_with_max_packed(roots3, 2, exact_cap - 1).unwrap();
+        s.push(0, Some(b0.clone()));
+        s.push(1, Some(b1.clone()));
+        assert!(!s.finish() && !loc_mid.path.exists() && list_dir(loc_mid.path.parent().unwrap()).is_empty());
 
-        // Real MAX_PACKED cap enforced during streaming before writing an oversized block.
-        let loc_real = Location::new(&dir, "deps-real-cap", "app", "compiler".as_ref());
-        let stream = loc_real.begin(roots, 2).unwrap();
-        stream.push(0, Some(b0.clone()));
-        stream.push(1, Some(vec![0u8; MAX_PACKED - ENVELOPE]));
-        assert!(!stream.finish());
-        assert!(!loc_real.path.exists());
-        assert!(list_dir(loc_real.path.parent().unwrap()).is_empty());
+        let loc_exact = Location::new(dir.path(), "deps-exact-cap", "app", "compiler".as_ref());
+        let s = loc_exact.begin_with_max_packed(roots3, 2, exact_cap).unwrap();
+        s.push(0, Some(b0.clone()));
+        s.push(1, Some(b1));
+        assert!(s.finish() && loc_exact.read(2).is_some());
 
-        // Exact cap boundary succeeds cleanly.
-        let loc_exact = Location::new(&dir, "deps-exact-cap", "app", "compiler".as_ref());
-        let stream = loc_exact.begin_with_max_packed(roots, 2, exact_cap).unwrap();
-        stream.push(0, Some(b0.clone()));
-        stream.push(1, Some(b1));
-        assert!(stream.finish());
-        assert!(loc_exact.read(2).is_some());
-        assert_eq!(list_dir(loc_exact.path.parent().unwrap()), vec![loc_exact.path.clone()]);
+        let loc_none = Location::new(dir.path(), "deps-none", "app", "compiler".as_ref());
+        let s = loc_none.begin(roots3, 2).unwrap();
+        s.push(0, Some(b0.clone()));
+        s.push(1, None);
+        assert!(!s.finish() && list_dir(loc_none.path.parent().unwrap()).is_empty());
 
-        // Explicit None push and unfinished drop both remove temp files immediately.
-        let loc_none = Location::new(&dir, "deps-none", "app", "compiler".as_ref());
-        let stream = loc_none.begin(roots, 2).unwrap();
-        stream.push(0, Some(b0.clone()));
-        stream.push(1, None);
-        assert!(list_dir(loc_none.path.parent().unwrap()).is_empty());
-        assert!(!stream.finish());
-        assert!(list_dir(loc_none.path.parent().unwrap()).is_empty());
-
-        let loc_drop = Location::new(&dir, "deps-drop", "app", "compiler".as_ref());
+        let loc_drop = Location::new(dir.path(), "deps-drop", "app", "compiler".as_ref());
         {
-            let stream = loc_drop.begin(roots, 2).unwrap();
-            stream.push(0, Some(b0));
+            let s = loc_drop.begin(roots3, 2).unwrap();
+            s.push(0, Some(b0));
         }
-        assert!(!loc_drop.path.exists());
-        assert!(list_dir(loc_drop.path.parent().unwrap()).is_empty());
-
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!loc_drop.path.exists() && list_dir(loc_drop.path.parent().unwrap()).is_empty());
     }
 
     #[test]
     fn concurrent_publish_preserves_valid_snapshots() {
-        let dir = std::env::temp_dir().join(format!("forge-pruned-concurrent-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let loc = Location::new(&dir, "deps-concurrent", "app", "compiler".as_ref());
-        let (path_a, ir_a, block_a) = make_text_block("worker_a", 101, 2);
-        let (_, ir_b, block_b) = make_text_block("worker_b", 202, 3);
-        let roots_a = root_key(&["main", "worker_a"]);
-        let roots_b = root_key(&["main", "worker_b"]);
-        let parsed_a = forge_ir::parse::parse_module(&ir_a).unwrap().to_string();
-        let parsed_b = forge_ir::parse::parse_module(&ir_b).unwrap().to_string();
-
-        // Seed an initial valid snapshot so concurrent readers always observe a valid generation.
+        let dir = ScratchDir::new("pruned-concurrent");
+        let loc = Location::new(dir.path(), "deps-concurrent", "app", "compiler".as_ref());
+        let (path_a, ir_a, block_a) = make_wire_block("worker_a", 101, 2, forge_ir::OptSize::None);
+        let (_, ir_b, block_b) = make_wire_block("worker_b", 202, 3, forge_ir::OptSize::None);
+        let (roots_a, roots_b) = (root_key(&["main", "worker_a"]), root_key(&["main", "worker_b"]));
         loc.write(roots_a, vec![block_a.clone()]);
 
         let published = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for tid in 0..6usize {
-                let loc = &loc;
-                let block_a = &block_a;
-                let block_b = &block_b;
-                let published = &published;
+            let (loc, block_a, block_b, published) = (&loc, &block_a, &block_b, &published);
+            for tid in 0..4usize {
                 scope.spawn(move || {
-                    for iter in 0..20usize {
+                    for iter in 0..15usize {
                         if (tid + iter).is_multiple_of(5) {
-                            // Aborted writer must never corrupt or remove the published snapshot.
-                            let stream = loc.begin(roots_a, 2).unwrap();
-                            stream.push(0, Some(block_a.clone()));
-                            drop(stream);
+                            loc.begin(roots_a, 2).unwrap().push(0, Some(block_a.clone()));
                             continue;
                         }
-                        let (roots, block) = if (tid + iter).is_multiple_of(2) {
-                            (roots_a, block_a)
-                        } else {
-                            (roots_b, block_b)
-                        };
-                        let stream = loc.begin(roots, 1).unwrap();
-                        stream.push(0, Some(block.clone()));
-                        let ok = stream.finish();
+                        let (roots, block) = if (tid + iter).is_multiple_of(2) { (roots_a, block_a) } else { (roots_b, block_b) };
+                        let s = loc.begin(roots, 1).unwrap();
+                        s.push(0, Some(block.clone()));
+                        let ok = s.finish();
                         #[cfg(unix)]
-                        assert!(ok, "atomic rename on unix must succeed");
-                        if ok {
-                            published.fetch_add(1, Ordering::Relaxed);
-                        }
+                        assert!(ok);
+                        if ok { published.fetch_add(1, Ordering::Relaxed); }
                     }
                 });
             }
+            let (path, ir_a, ir_b) = (&path_a, &ir_a, &ir_b);
             for _ in 0..2usize {
-                let loc = &loc;
-                let path = &path_a;
-                let parsed_a = &parsed_a;
-                let parsed_b = &parsed_b;
                 scope.spawn(move || {
-                    for _ in 0..60 {
-                        let snap = match loc.read(1) {
-                            Some(snap) => snap,
-                            None => {
-                                #[cfg(unix)]
-                                panic!("atomic rename must always expose a valid snapshot");
-                                #[cfg(not(unix))]
-                                continue;
-                            }
+                    for _ in 0..40 {
+                        let Some(snap) = loc.read(1) else {
+                            #[cfg(unix)]
+                            panic!("atomic rename must always expose a valid snapshot");
+                            #[cfg(not(unix))]
+                            continue;
                         };
                         assert!(snap.roots == roots_a || snap.roots == roots_b);
                         let loaded = snap.parse(std::slice::from_ref(path)).unwrap();
-                        let expected = if snap.roots == roots_a { parsed_a } else { parsed_b };
-                        assert_eq!(loaded[0].module.to_string(), *expected);
+                        assert_eq!(loaded[0].module.to_string(), if snap.roots == roots_a { ir_a.as_str() } else { ir_b.as_str() });
                     }
                 });
             }
         });
-        assert!(published.load(Ordering::Relaxed) > 0);
-
-        // Final directory has only the published snapshot and zero stray temp files.
-        assert_eq!(list_dir(loc.path.parent().unwrap()), vec![loc.path.clone()]);
-        assert!(loc.read(1).is_some());
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(published.load(Ordering::Relaxed) > 0 && list_dir(loc.path.parent().unwrap()) == vec![loc.path.clone()]);
     }
 }

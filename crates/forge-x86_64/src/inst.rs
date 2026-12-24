@@ -1,15 +1,4 @@
 //! x86-64 machine instructions (before and after register allocation).
-//!
-//! Instructions are created with virtual registers by `lower.rs` in a
-//! three-address form (`rd = rn op rm`); after allocation `visit_operands`
-//! rewrites them in place and `emit.rs` turns each one into real
-//! two-address x86 code: `op rd, rm` when the allocator put `rd` in `rn`'s
-//! register (it is asked to, see `INST_REUSE_HINT`), `mov rd, rn; op rd, rm`
-//! otherwise, going through the reserved scratch registers (r11 and the
-//! per-function SSE scratch register) when `rd` shares a register with another
-//! input. Fixed-register
-//! instructions (`div`, shifts by `cl`, `cmpxchg`) name rax/rdx/rcx as
-//! physical operands; the lowering surrounds them with moves.
 
 use forge_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
 
@@ -645,6 +634,18 @@ pub struct CallInfo {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum FenceKind {
+    /// Full memory barrier emitted as `lock or qword ptr [rsp], 0` (clobbers EFLAGS).
+    SeqCst,
+    /// Explicit hardware `mfence` (`0F AE F0`).
+    Mfence,
+    /// Explicit hardware `lfence` (`0F AE E8`).
+    Lfence,
+    /// Explicit hardware `sfence` (`0F AE F8`).
+    Sfence,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum MemKind {
     Copy,
     Move,
@@ -790,32 +791,14 @@ pub enum MInst {
     VHalfHi { rd: Reg, rn: Reg },
     /// Store high 128-bit half `[mem] = rn[255:128]` (`vextracti128`/`vextractf128 [mem], rn, 1`).
     VHalfHiStore { rn: Reg, mem: AMode },
-    /// 256-bit non-destructive VEX 3-operand op: `rd = op(rn, rm)` (`L=1`).
-    VexAlu256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg },
-    /// 256-bit non-destructive VEX 3-operand op with unaligned memory operand: `rd = op(rn, [mem])` (`L=1`).
-    VexAluMem256 { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
-    /// 256-bit non-destructive VEX 3-operand op with immediate: `rd = op(rn, rm, imm)` (`L=1`).
-    VexAluImm256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
-    /// 256-bit non-destructive VEX 2-operand op: `rd = op(rn)` (`L=1`).
-    VexUn256 { op: SseOp, rd: Reg, rn: Reg },
-    /// 256-bit non-destructive VEX 2-operand op with unaligned memory operand: `rd = op([mem])` (`L=1`).
-    VexUnMem256 { op: SseOp, rd: Reg, mem: AMode },
-    /// 256-bit non-destructive VEX 2-operand op with immediate: `rd = op(rn, imm)` (`L=1`).
-    VexUnImm256 { op: SseOp, rd: Reg, rn: Reg, imm: u8 },
     /// F16C `vcvtps2ph rd, rn, imm`: the `f32` lanes of `rn` (`ymm` when
     /// `wide`) to half lanes of the `xmm` register `rd`, zero above them.
     /// The source is ModRM.reg and the destination ModRM.rm.
     Vcvtps2ph { wide: bool, rd: Reg, rn: Reg, imm: u8 },
-    /// 256-bit non-destructive VEX shift-by-immediate (`VEX.NDD.256`, `op` is PSHIFT group, `ext` is `/n`).
-    VexShiftImm256 { op: SseOp, ext: u8, rd: Reg, rn: Reg, amt: u8 },
-    /// 256-bit non-destructive VEX 4-operand `is4` blend (`vpblendvb`): `rd = op(rn, rm, mask)`.
-    VexBlendv256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
     /// Copy src to rd (early def), copy mask to reserved vector scratch,
     /// then gather with signed dword indices. The hardware overwrites the
     /// destination and the mask scratch.
     VexGatherD256 { rd: Reg, src: Reg, idx: Reg, mask: Reg, base: Reg, shift: u8 },
-    /// 256-bit VEX movemask to 32-bit GPR (`vpmovmskb`, `vmovmskps`, `vmovmskpd`).
-    VexMovmsk256 { op: SseOp, rd: Reg, rn: Reg },
     /// 256-bit AVX `vptest rn, rm` followed by `setcc rd; movzx rd, dl` (modifies flags).
     VexPtest256 { cc: Cc, rd: Reg, rn: Reg, rm: Reg },
     /// AVX 4-operand variable blend (`vblendvps`/`vblendvpd`, `is4`):
@@ -883,18 +866,17 @@ pub enum MInst {
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// VEX VPDPBUSD, whose destination is also the accumulator.
     Vpdpbusd { wide: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
-    /// Destructive SSE op: rd = rn op rm.
-    VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
-    /// SSE op with unaligned memory operand: rd = op([mem]).
-    VUnMem { op: SseOp, rd: Reg, mem: AMode },
-    /// Destructive SSE op with an immediate: rd = op(rn, rm, imm).
-    VAluImm { op: SseOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// SSE/VEX vector binary op: `rd = rn op rm` (`wide`: 256-bit VEX `L=1`).
+    VAlu { op: SseOp, comm: bool, wide: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// SSE/VEX vector unary op with memory operand: `rd = op([mem])` (`wide`: 256-bit VEX).
+    VUnMem { op: SseOp, wide: bool, rd: Reg, mem: AMode },
+    /// SSE/VEX vector binary op with immediate: `rd = op(rn, rm, imm)` (`wide`: 256-bit VEX).
+    VAluImm { op: SseOp, wide: bool, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
     /// SHA-NI `sha256rnds2 rd, rm, <xmm0>`: `rd = sha256rnds2(rn, rm, xmm0)`
     /// (`xmm0` is an implicit use).
     Sha256Rnds2 { rd: Reg, rn: Reg, rm: Reg },
-    /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
-    /// scalar ops; packed ops are used with 16-byte aligned memory).
-    VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
+    /// `rd = op(rn, [mem])` (`wide`: 256-bit VEX; legacy packed 128-bit requires 16-byte alignment).
+    VAluMem { op: SseOp, wide: bool, rd: Reg, rn: Reg, mem: AMode },
     /// Destructive scalar SSE op with a literal-pool memory operand:
     /// `rd = op(rn, [rip + disp32])` (`size` is 4 for f32 or 8 for f64).
     VAluPool { op: SseOp, rd: Reg, rn: Reg, bits: u64, size: u8 },
@@ -906,12 +888,12 @@ pub enum MInst {
     /// `rd = op(rn, [rip + disp32])`. `idx` indexes `LowerCtx::consts256`,
     /// the words of the literal (low first).
     VexAluPool256 { op: SseOp, rd: Reg, rn: Reg, idx: u32 },
-    /// Non-destructive: rd = op(rn).
-    VUn { op: SseOp, rd: Reg, rn: Reg },
-    /// Non-destructive with immediate: rd = op(rn, imm) (`pshufd`, `roundsd`).
-    VUnImm { op: SseOp, rd: Reg, rn: Reg, imm: u8 },
-    /// rd = rn shifted by imm (`op` is a PSHIFT group, `ext` its /n).
-    VShiftImm { op: SseOp, ext: u8, rd: Reg, rn: Reg, amt: u8 },
+    /// Non-destructive unary vector op: `rd = op(rn)` (`wide`: 256-bit VEX).
+    VUn { op: SseOp, wide: bool, rd: Reg, rn: Reg },
+    /// Non-destructive unary vector op with immediate: `rd = op(rn, imm)` (`wide`: 256-bit VEX).
+    VUnImm { op: SseOp, wide: bool, rd: Reg, rn: Reg, imm: u8 },
+    /// `rd = rn` shifted by `amt` (`op` is a PSHIFT group, `ext` its `/n`; `wide`: 256-bit VEX).
+    VShiftImm { op: SseOp, ext: u8, wide: bool, rd: Reg, rn: Reg, amt: u8 },
     /// rd = rn with lane `lane` = GPR rm (`size` = log2 lane bytes).
     VInsr { size: u8, rd: Reg, rn: Reg, rm: Reg, lane: u8 },
     /// rd (GPR, zero-extended) = lane `lane` of rn.
@@ -920,8 +902,8 @@ pub enum MInst {
     /// (`unpckhpd rd, rd` when `rd == rn`, `xorps rd, rd; movhlps rd, rn`
     /// otherwise, so that it does not depend on the old `rd`).
     VExtrHiF64 { rd: Reg, rn: Reg },
-    /// rd (GPR) = sign-bit mask of rn (`pmovmskb`, `movmskps`, `movmskpd`).
-    VMovmsk { op: SseOp, rd: Reg, rn: Reg },
+    /// rd (GPR) = sign-bit mask of rn (`pmovmskb`, `movmskps`, `movmskpd`; `wide`: 256-bit VEX).
+    VMovmsk { op: SseOp, wide: bool, rd: Reg, rn: Reg },
     /// rd = -rn (`abs`: |rn|).
     FNegAbs { abs: bool, sz: FSz, rd: Reg, rn: Reg },
     /// rd (early def) = copysign(rn, rm)
@@ -960,14 +942,8 @@ pub enum MInst {
     /// rax (early def) = old value of [mem]; [mem] = op(old, rs), via a
     /// `cmpxchg` loop.
     AtomicRmwLoop { op: RmwOp, sz: Sz, mem: AMode, rs: Reg },
-    /// Full memory barrier emitted as `lock or qword ptr [rsp], 0` (clobbers EFLAGS).
-    SeqCstFence,
-    /// Explicit hardware `mfence` instruction (`0F AE F0`).
-    Mfence,
-    /// Explicit hardware `lfence` instruction (`0F AE E8`).
-    Lfence,
-    /// Explicit hardware `sfence` instruction (`0F AE F8`).
-    Sfence,
+    /// Memory barrier (`SeqCst` = `lock or [rsp], 0`; `Mfence`/`Lfence`/`Sfence`).
+    Fence(FenceKind),
     /// Non-faulting cache hint: ModRM extension 0=NTA, 1=T0, 2=T1, 3=T2.
     Prefetch { hint: u8, mem: AMode },
 
@@ -1063,7 +1039,7 @@ impl MInst {
             | MInst::SymbolAddr { rd, .. }
             | MInst::TlsExec { rd, .. }
             | MInst::StackAddr { rd, .. } => v(rd, Def),
-            MInst::Alu { rd, rn, rm, .. } | MInst::Bts { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexAlu256 { rd, rn, rm, .. } | MInst::VexAluImm256 { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
+            MInst::Alu { rd, rn, rm, .. } | MInst::Bts { rd, rn, rm, .. } | MInst::Bmi { rd, rn, rm, .. } | MInst::Crc32 { rd, rn, rm, .. } | MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } | MInst::VAlu { rd, rn, rm, .. } | MInst::VAluImm { rd, rn, rm, .. } | MInst::VInsr { rd, rn, rm, .. } | MInst::VexPtest256 { rd, rn, rm, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
@@ -1101,7 +1077,7 @@ impl MInst {
                 v(k, Use);
                 amode(mem, &mut v)
             }
-            MInst::VexBlendv256 { rd, rn, rm, mask, .. } | MInst::VexBlendv { rd, rn, rm, mask, .. } => {
+            MInst::VexBlendv { rd, rn, rm, mask, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use);
@@ -1145,11 +1121,7 @@ impl MInst {
             | MInst::FMov { rd, rn }
             | MInst::VMov { rd, rn }
             | MInst::VHalfHi { rd, rn }
-            | MInst::VexUn256 { rd, rn, .. }
-            | MInst::VexUnImm256 { rd, rn, .. }
             | MInst::Vcvtps2ph { rd, rn, .. }
-            | MInst::VexShiftImm256 { rd, rn, .. }
-            | MInst::VexMovmsk256 { rd, rn, .. }
             | MInst::VAluPool { rd, rn, .. }
             | MInst::VAluPoolV { rd, rn, .. }
             | MInst::VexAluPool256 { rd, rn, .. }
@@ -1170,9 +1142,7 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use)
             }
-            MInst::AluMem { rd, rn, mem, .. }
-            | MInst::VAluMem { rd, rn, mem, .. }
-            | MInst::VexAluMem256 { rd, rn, mem, .. } => {
+            MInst::AluMem { rd, rn, mem, .. } | MInst::VAluMem { rd, rn, mem, .. } => {
                 v(rd, Def);
                 v(rn, Use);
                 amode(mem, &mut v)
@@ -1234,7 +1204,7 @@ impl MInst {
                 v(rm, Use);
                 if amt.is_none() { v(&mut rr(RCX), Use); }
             }
-            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } | MInst::VexBroadcastMem { rd, mem, .. } | MInst::VUnMem { rd, mem, .. } | MInst::VexUnMem256 { rd, mem, .. } => {
+            MInst::Lea { rd, mem, .. } | MInst::ImulMemImm { rd, mem, .. } | MInst::Load { rd, mem, .. } | MInst::VexBroadcastMem { rd, mem, .. } | MInst::VUnMem { rd, mem, .. } => {
                 v(rd, Def);
                 amode(mem, &mut v)
             }
@@ -1295,10 +1265,7 @@ impl MInst {
                 amode(mem, &mut v);
                 v(rs, Use)
             }
-            MInst::SeqCstFence
-            | MInst::Mfence
-            | MInst::Lfence
-            | MInst::Sfence
+            MInst::Fence(_)
             | MInst::Jump { .. }
             | MInst::Invoke { .. }
             | MInst::Trap { .. }
@@ -1378,13 +1345,13 @@ impl MInst {
                 | MInst::DoubleShift { .. }
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
-                | MInst::VAlu { .. }
-                | MInst::VAluImm { .. }
+                | MInst::VAlu { wide: false, .. }
+                | MInst::VAluImm { wide: false, .. }
                 | MInst::Sha256Rnds2 { .. }
-                | MInst::VAluMem { .. }
+                | MInst::VAluMem { wide: false, .. }
                 | MInst::VAluPool { .. }
                 | MInst::VAluPoolV { wide: false, .. }
-                | MInst::VShiftImm { .. }
+                | MInst::VShiftImm { wide: false, .. }
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
@@ -1401,7 +1368,7 @@ impl MInst {
     pub fn reuse_commutes(&self) -> bool {
         match self {
             MInst::Alu { op, .. } => op.commutes(),
-            MInst::VAlu { comm, .. } => *comm,
+            MInst::VAlu { comm, wide: false, .. } => *comm,
             // `cmov` inverts its condition when `rd` holds `rn`.
             MInst::Cmov { cc, .. } => !matches!(cc, Cc::FEq | Cc::FNe),
             // `vpternlog` permutes its truth table (`tern_permute`) when
@@ -1484,18 +1451,16 @@ impl MInst {
                 | MInst::VConcatMem { .. }
                 | MInst::VHalfHi { .. }
                 | MInst::VHalfHiStore { .. }
-                | MInst::VexAlu256 { .. }
-                | MInst::VexAluMem256 { .. }
-                | MInst::VexAluImm256 { .. }
-                | MInst::VexUn256 { .. }
-                | MInst::VexUnMem256 { .. }
+                | MInst::VAlu { wide: true, .. }
+                | MInst::VAluMem { wide: true, .. }
+                | MInst::VAluImm { wide: true, .. }
+                | MInst::VUn { wide: true, .. }
                 | MInst::VUnMem { .. }
-                | MInst::VexUnImm256 { .. }
+                | MInst::VUnImm { wide: true, .. }
                 | MInst::Vcvtps2ph { .. }
-                | MInst::VexShiftImm256 { .. }
-                | MInst::VexBlendv256 { .. }
+                | MInst::VShiftImm { wide: true, .. }
                 | MInst::VexBlendv { .. }
-                | MInst::VexMovmsk256 { .. }
+                | MInst::VMovmsk { wide: true, .. }
                 | MInst::VexBroadcastMem { .. }
                 | MInst::VexBroadcastSym { .. }
                 | MInst::VexMaskLoad { .. }
@@ -1513,7 +1478,58 @@ impl MInst {
                 | MInst::Sha256Rnds2 { .. }
         )
     }
+
+    /// Reference to this instruction's memory operand, if any.
+    pub fn mem(&self) -> Option<&AMode> {
+        match_mem_operand!(self)
+    }
+
+    /// Mutable reference to this instruction's memory operand, if any.
+    pub fn mem_mut(&mut self) -> Option<&mut AMode> {
+        match_mem_operand!(self)
+    }
 }
+
+macro_rules! match_mem_operand {
+    ($e:expr) => {
+        match $e {
+            MInst::AluMem { mem, .. }
+            | MInst::AluMemImm { mem, .. }
+            | MInst::BitMemImm { mem, .. }
+            | MInst::AluMemReg { mem, .. }
+            | MInst::ImulMemImm { mem, .. }
+            | MInst::CmpMemImm { mem, .. }
+            | MInst::CmpMem { mem, .. }
+            | MInst::FCmpMem { mem, .. }
+            | MInst::TestMem { mem, .. }
+            | MInst::TestMemImm { mem, .. }
+            | MInst::Lea { mem, .. }
+            | MInst::Load { mem, .. }
+            | MInst::Store { mem, .. }
+            | MInst::StoreImm { mem, .. }
+            | MInst::Prefetch { mem, .. }
+            | MInst::VAluMem { mem, .. }
+            | MInst::VConcatMem { mem, .. }
+            | MInst::VHalfHiStore { mem, .. }
+            | MInst::VUnMem { mem, .. }
+            | MInst::VexBroadcastMem { mem, .. }
+            | MInst::VexMaskLoad { mem, .. }
+            | MInst::VexMaskStore { mem, .. }
+            | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
+            | MInst::EvexTernMem { mem, .. }
+            | MInst::EvexUnMem { mem, .. }
+            | MInst::EvexBinMem { mem, .. }
+            | MInst::EvexMaskLoad { mem, .. }
+            | MInst::EvexMaskStore { mem, .. }
+            | MInst::LockCmpxchg { mem, .. }
+            | MInst::LockXadd { mem, .. }
+            | MInst::Xchg { mem, .. }
+            | MInst::AtomicRmwLoop { mem, .. } => Some(mem),
+            _ => None,
+        }
+    };
+}
+use match_mem_operand;
 
 /// `vpternlogd` or `vpternlogq`: a truth table of its three inputs, which
 /// [`tern_permute`] can take in any order.

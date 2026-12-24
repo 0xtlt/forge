@@ -11,15 +11,9 @@
 # RUNNER runs the binaries; HOST_AVX512=1 or 0 overrides the host check.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
-PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-OUT=${OUT:-$ROOT/target-tests/x86-avx512-vbmi}
-TARGET=${TARGET:-x86_64-apple-darwin}
-RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "$HOME")}
-RUNNER=${RUNNER:-}
-SRC=$ROOT/tests/rust/x86_avx512_vbmi.rs
 . "$ROOT/tests/x86_host.sh"
-mkdir -p "$OUT"
+x86_init x86-avx512-vbmi
+SRC=$ROOT/tests/rust/x86_avx512_vbmi.rs
 
 full=0
 if host_has avx512vbmi avx512vl; then
@@ -30,24 +24,13 @@ if [ "$full" = 1 ]; then
     emulated=--emulated
 fi
 
-digest() {
-    sed -n 's/.* digest=\([0-9a-f]*\)$/\1/p' "$1"
-}
-
 for opt in ${OPTS:-0 1 2 3}; do
+    x86_compile_3 "$opt" "$SRC"
     # shellcheck disable=SC2086
-    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "$SRC" -o "$OUT/llvm-$opt"
-    # shellcheck disable=SC2086
-    "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-$opt"
-    # shellcheck disable=SC2086
-    FORGE_NO_V512=1 "$RUSTC" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" ${RUSTFLAGS_EXTRA:-} \
-        "-Zcodegen-backend=$PLUGIN" "$SRC" -o "$OUT/forge-nov512-$opt"
-
     $RUNNER "$OUT/llvm-$opt" > "$OUT/llvm-$opt.txt"
     # shellcheck disable=SC2086 # $emulated is empty or one word
     $RUNNER "$OUT/forge-$opt" $emulated > "$OUT/forge-$opt.txt"
+    # shellcheck disable=SC2086
     $RUNNER "$OUT/forge-nov512-$opt" --emulated > "$OUT/forge-nov512-$opt.txt"
     echo "x86 AVX512-VBMI $TARGET O$opt: LLVM $(cat "$OUT/llvm-$opt.txt")"
     echo "x86 AVX512-VBMI $TARGET O$opt: Forge $(cat "$OUT/forge-$opt.txt")"
@@ -62,7 +45,7 @@ for opt in ${OPTS:-0 1 2 3}; do
             exit 1
         fi
         for build in forge forge-nov512; do
-            if [ "$(digest "$OUT/llvm-$opt.txt")" != "$(digest "$OUT/$build-$opt.txt")" ]; then
+            if [ "$(x86_digest "$OUT/llvm-$opt.txt")" != "$(x86_digest "$OUT/$build-$opt.txt")" ]; then
                 echo "$build differs from LLVM at O$opt" >&2
                 exit 1
             fi
@@ -74,9 +57,9 @@ done
 # never calls `abort`; without V512 there is no VBMI instruction and no `zmm`.
 if command -v objdump >/dev/null 2>&1; then
     for build in forge-2 forge-nov512-2; do
-        objdump -d -M intel "$OUT/$build" > "$OUT/$build.asm" 2>/dev/null \
-            || objdump -d --x86-asm-syntax=intel "$OUT/$build" > "$OUT/$build.asm"
+        disasm_intel "$OUT/$build" "$OUT/$build.asm"
         own_asm "$OUT/$build.asm" x86_avx512_vbmi > "$OUT/$build.own.asm"
+        own_asm "$OUT/$build.asm" vbmi_shuffle_four_planes > "$OUT/$build.four-planes.asm"
     done
     for reg in zmm ymm xmm; do
         for op in vpermb 'vperm[it]2b' vpmultishiftqb; do
@@ -85,9 +68,6 @@ if command -v objdump >/dev/null 2>&1; then
                 exit 1
             fi
         done
-    done
-    for build in forge-2 forge-nov512-2; do
-        own_asm "$OUT/$build.asm" vbmi_shuffle_four_planes > "$OUT/$build.four-planes.asm"
     done
     if ! grep -Eq '[[:space:]]vperm[it]2b[[:space:]]+zmm' "$OUT/forge-2.four-planes.asm"; then
         echo "expected zmm VBMI permute in the generic four-plane shuffle" >&2

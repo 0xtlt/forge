@@ -1,5 +1,5 @@
-//! What follows a pointer's increment in a loop reads through the
-//! incremented value.
+//! Rewrites post-increment pointer/counter uses through the incremented value
+//! so the old value dies at the increment and updates in place.
 //!
 //! ```text
 //! h(p):  ...                             h(p):  ...
@@ -10,33 +10,14 @@
 //!        jump h(n)                              call @visit(q)
 //!                                               jump h(n)
 //! ```
-//! `slice::Iter::next` advances the pointer and then hands out the element
-//! it pointed at: in every `for x in &v`, the old pointer is still used
-//! after the new one exists. Both live at once, in two registers, and each
-//! turn of the loop copies the new one into the register the header
-//! expects (a `mov` on the back edge; with a third value the loop needs, a
-//! store to the frame). Once the uses of `p` after `n` are expressed from
-//! `n`, `p` ends where `n` begins: the increment is done in place and the
-//! back edge moves nothing.
 //!
-//! `n` is the value an edge back to the header `h` passes for its param
-//! `p` (through `nonnull`, which the frontend puts on every reference),
-//! `p + c` with `c` constant. The uses of `p` that `n` dominates are
-//! rewritten: the address of a load or a store takes `n` and the offset
-//! less `c`; any other use takes `q = n - c`, computed once after `n` and
-//! only when [`sink`](crate::sink) will move it out of the block (every
-//! such use is behind one successor that only this block enters: the
-//! element that was found, not the ones skipped). A use `n` does not
-//! dominate that could run after it keeps `p` alive, and nothing is done.
-//!
-//! A counter is the same (`for (i, x) in v.iter().enumerate()`), and its
-//! old value is what the loop leaves with: `return i` passes it on an
-//! edge out of a `brif` or a `switch`. Such an edge gets a block of its
-//! own that computes `q` on the way out, so that the turns that stay pay
-//! nothing (a B-tree's search of a node: the key's index when it is
-//! found or passed). Uses of the old value in several blocks, all out of
-//! the loop (`return base + i` where the key is found, `base * 3 + i`
-//! where it is passed), each get their `q` where they are.
+//! For a header param `p` carried back as `n = p + c` (through `nonnull`),
+//! dominated uses of `p` become:
+//! * load/store addresses rebased to `n` with offset `- c`;
+//! * other uses rewritten to `q = n - c`, placed only off the hot path (behind
+//!   one exclusive successor for [`sink`](crate::sink), or per out-of-loop block);
+//! * branch edges forwarding `p` split into dedicated edge blocks computing `q`.
+//! Any non-dominated use that could run after `n` leaves `p` untouched.
 
 pub(crate) mod field;
 
@@ -54,9 +35,7 @@ fn root(f: &Function, v: Value) -> Value {
     v
 }
 
-/// `n = p + c`: `(p, c)`, `c` read as a signed value of the type (with
-/// 32-bit addresses, `p + 0xffff_fffc` steps back by 4: the sums wrap
-/// modulo 2^32, and so does a memory access offset).
+/// Matches `n = p + c` with signed constant `c` (wrapping at pointer width).
 fn increment(f: &Function, n: Value) -> Option<(Value, i64)> {
     let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = *f.value_inst_data(n)? else { return None };
     match (crate::util::iconst_sext(f, a), crate::util::iconst_sext(f, b)) {
@@ -77,15 +56,12 @@ fn has_tail_call(f: &Function) -> bool {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    // Entry-block tail-call pointer bumping targets x86-64 (two-address ISA
-    // without `ldp` or pre-indexed loads). On AArch64, rebasing `load p+c`
-    // through `n = iadd(p, c)` breaks `[p, #8]`/`[p, #16]` `ldp` pairing and
-    // serializes loads behind `add` with negative offsets.
+    // Entry-block tail-call bumping is x86-64-only (on AArch64 rebasing through
+    // `n = p + c` breaks `ldp` pairing and serializes loads behind `add`).
     if !crate::util::may_have_loops(f) && !(cx.decls.x86_64 && has_tail_call(f)) {
         return false;
     }
-    // A round ends at the first candidate that splits an edge: the
-    // analyses are computed again for the next ones.
+    // Restart analyses after each candidate that splits an edge.
     let mut seen: Vec<Value> = Vec::new();
     let mut changed = exit_counts(f, cx);
     loop {
@@ -97,25 +73,20 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
 }
 
-/// Remove a second induction variable that only reports the position on
-/// an early exit. For example an enumerated slice iterator:
+/// Eliminates a secondary step-1 induction variable only read on one dedicated
+/// exit by computing `cursor - start` on exit (exact modulo type width even
+/// across wrap, given `h(start, 0)` and equal steps).
 ///
 /// ```text
 /// h(p, i):                              h(p):
-///    p1 = p + 1                            p1 = p + 1
-///    i1 = i + 1                            byte = load p1-1
-///    byte = load p1-1       =>              brif more, h(p1), found
-///    brif more, h(p1, i1), found
+///    p1 = p + 1; i1 = i + 1                p1 = p + 1
+///    brif more, h(p1, i1), found   =>      brif more, h(p1), found
 /// found: return i1                      found: return p1 - start
 /// ```
 ///
-/// With one initial edge `h(start, 0)` and one back edge, equal steps in
-/// the same integer type prove `i == p - start` modulo the type width, even
-/// if an increment wraps. A dedicated exit computes the difference just
-/// once; the other turns no longer increment the count. Require exactly
-/// one exit using the count (or its next value), no in-loop count users
-/// except its update and its own back-edge argument, and a dynamic start.
-/// Holding the start instead of the count may still take a register.
+/// Requires one entry edge `h(start, 0)` with dynamic `start`, one back edge,
+/// exactly one exit reading the count (or its next value), and no other
+/// in-loop uses of the count.
 fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
     if !cx.decls.x86_64
         || cx.level < crate::OptLevel::O3
@@ -130,8 +101,7 @@ fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
     let homes = crate::util::inst_blocks(f);
     let incoming = crate::util::incoming_edges(f);
     let ty = f.ptr_ty();
-    // One loop per function, preferring innermost loops. Keep compile work
-    // bounded even when inlining creates a very large loop nest.
+    // Bound work per function; prefer innermost loops.
     let mut attempts = 0;
     for (lk, l) in li.loops.iter().enumerate().rev() {
         let h = l.header;
@@ -195,9 +165,7 @@ fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
             if attempts > 4 {
                 return false;
             }
-            // One dedicated exit, using either the old or the new count.
-            // The corresponding pointer is defined in the same block; its
-            // definition therefore dominates every use of the count.
+            // Require one dedicated exit using either count or cn (cursor dominates it).
             let mut exit = None;
             let mut back_uses = 0;
             let mut ok = true;
@@ -249,9 +217,7 @@ fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                     v
                 };
-                // Use a local substitution rather than aliasing count
-                // globally: its old definition is needed until the header
-                // parameter and the back-edge update are removed below.
+                // Substitute locally until the header param and back-edge update are removed.
                 let mut used: SmallVec<[Value; 2]> = SmallVec::new();
                 f.for_each_arg(u, |v| {
                     if resolve(v) == old && !used.contains(&v) {
@@ -273,8 +239,7 @@ fn exit_counts(f: &mut Function, cx: &PassCtx) -> bool {
     false
 }
 
-/// The edges of terminator `t` that pass a value of `family`: their
-/// positions among its destinations.
+/// Destination indices of terminator `t` passing any value in `family`.
 fn family_edges(f: &Function, t: Inst, family: &[Value]) -> SmallVec<[usize; 2]> {
     let mut out = SmallVec::new();
     let mut k = 0;
@@ -290,8 +255,7 @@ fn family_edges(f: &Function, t: Inst, family: &[Value]) -> SmallVec<[usize; 2]>
 fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) {
     let ana = crate::util::analyses_dom(f);
     let (cfg, dt) = (&ana.cfg, ana.dt());
-    // The increments passed back to a loop header for the param they are
-    // an increment of: `(n, param)`.
+    // Back-edge increments `(n, param)` where `n = param + c`.
     let mut cands: SmallVec<[(Value, Value); 4]> = SmallVec::new();
     for &h in &dt.rpo {
         if f.block_params(h).is_empty() {
@@ -320,13 +284,8 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
             });
         }
     }
-    // Also collect sibling tail-call increments on x86-64: an entry parameter
-    // `p` passed as `p + c` in the same argument position of a tail call
-    // (`call`/`call_indirect` immediately followed by `return`). Rewriting
-    // dominated loads/stores after `n = p + c` lets `p` die at the increment
-    // and update in place. Kept x86-64-only because on AArch64 rewriting
-    // `load p+c` to `load n` breaks `[p, #k]`/`[p, #k+8]` `ldp` pairing and
-    // hoisting `n` above earlier loads serializes them behind `add`.
+    // On x86-64, also collect entry params bumped as `p + c` into a tail call
+    // (avoided on AArch64 to preserve `ldp` pairing and load scheduling).
     if cx.decls.x86_64
         && let Some(entry) = f.entry_block()
     {
@@ -413,15 +372,9 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
             k += 1;
         }
         let in_family = |f: &Function, v: Value| family.contains(&f.resolve(v));
-        // For a pure `n = iadd(param, c)` in the entry block (e.g. a tail-call
-        // pointer bump `pc.add(1)` after loading an operand from `pc`), hoisting
-        // `n` above earlier rebasable load/store uses in the same block lets all
-        // of them use `n - c` and kills the old pointer completely.
-        //
-        // Restrict this hoisting to x86-64 (two-address ISA without pre-indexed
-        // loads or `ldp`): on AArch64, hoisting `add x0, x0, #c` above earlier
-        // loads serializes them behind the add with negative offsets (`ldur` /
-        // `ldp [x0, #-c]`) and breaks pre-indexed `ldr [x0, #c]!` folding.
+        // On x86-64, hoist entry-block `n = param + c` above earlier rebasable
+        // load/store uses so `param` dies immediately (avoided on AArch64 to
+        // preserve pre-indexed loads and `ldp` pairing).
         if cx.decls.x86_64
             && f.entry_block() == Some(b)
             && matches!(f.values[param.index()].def, ValueDef::Param(pb, _) if pb == b)
@@ -536,11 +489,8 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
         if !ok || (after.is_empty() && passing.is_empty()) {
             continue;
         }
-        // `q` is worth its instruction only out of this block: behind one
-        // successor, where `sink` takes it, or, when the uses are behind
-        // several (the key that was found, and the one that was passed),
-        // in each of their blocks once they are all out of the loop: the
-        // turns that stay still pay nothing.
+        // Emit `q = n - c` only off the hot path: behind one exclusive successor
+        // (for `sink`) or per out-of-loop block.
         let wholes: SmallVec<[Inst; 4]> = after.iter().filter(|a| a.1).map(|a| a.0).collect();
         let mut out_of_loop = false;
         if !wholes.is_empty() {
@@ -575,8 +525,7 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
                 if qs.iter().any(|x| x.0 == ub) {
                     continue;
                 }
-                // An invoke uses its cleanup arguments at the call, not at
-                // the terminator: reconstruct the old counter before that call.
+                // Place before any invoke so its unwind edge sees the reconstructed value.
                 let at = f.block_insts(ub).iter().position(|i| wholes.contains(i)).unwrap().min(f.end_insert_pos(ub));
                 let ki = f.make_inst(neg_c, &[pty]);
                 let kv = f.first_result(ki);
@@ -627,8 +576,7 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
         for &t in &passing {
             let tb = inst_block[t.index()];
             let ks = family_edges(f, t, &family);
-            // One block per edge: `q`, then the jump with the edge's
-            // arguments.
+            // Split each passing edge into a block computing `q = n - c`.
             let mut new_blocks: SmallVec<[(usize, Block); 2]> = SmallVec::new();
             for &k in &ks {
                 let mut dest = None;
@@ -673,77 +621,57 @@ fn round(f: &mut Function, cx: &PassCtx, seen: &mut Vec<Value>) -> (bool, bool) 
 #[cfg(test)]
 mod exit_count_tests {
     use super::*;
-    use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::{parse::parse_module, verify::verify_module};
+    use crate::OptLevel;
+    use crate::test_util::{body, count_ops, interp_check, parse, text};
+    use forge_interp::Val;
 
-    const SRC: &str = r#"
-func @f(i64, i64, i64) -> i64 export {
-block0(start: i64, end: i64, stop: i64):
-  zero = iconst.i64 0
-  jump block1(start, zero)
-block1(p: i64, count: i64):
-  finished = icmp eq p, end
-  brif finished, block3, block2
-block2:
-  base = nonnull.i64 p
-  one = iconst.i64 1
-  pn = iadd base, one
-  cn = iadd count, one
-  found = icmp eq pn, stop
-  brif found, block4, block1(pn, cn)
-block3:
-  miss = iconst.i64 99
-  return miss
-block4:
-  return cn
-}
-"#;
+    const SRC: &str = "\
+func @f(i64, i64, i64) -> i64 export {\n\
+block0(start: i64, end: i64, stop: i64):\n  zero = iconst.i64 0\n  jump block1(start, zero)\n\
+block1(p: i64, count: i64):\n  finished = icmp eq p, end\n  brif finished, block3, block2\n\
+block2:\n  base = nonnull.i64 p\n  one = iconst.i64 1\n  pn = iadd base, one\n  cn = iadd count, one\n  found = icmp eq pn, stop\n  brif found, block4, block1(pn, cn)\n\
+block3:\n  miss = iconst.i64 99\n  return miss\n\
+block4:\n  return cn\n}";
 
-    fn optimize(src: &str, expect: bool) -> Module {
-        let mut m = parse_module(src).unwrap();
+    fn optimize(src: &str, expect: bool) -> (Module, Module) {
+        let orig = parse(src);
+        let mut m = orig.clone();
         m.decls.x86_64 = true;
-        verify_module(&m).unwrap();
         let id = m.decls.func_by_name("f").unwrap();
         let f = m.bodies[id.index()].as_mut().unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
         assert_eq!(exit_counts(f, &cx), expect, "{f}");
-        verify_module(&m).unwrap();
-        m
+        forge_ir::verify::verify_module(&m).unwrap();
+        (orig, m)
     }
 
     #[test]
     fn equal_pointer_and_count_steps_reconstruct_count_only_on_exit() {
-        let orig = parse_module(SRC).unwrap();
-        let after = optimize(SRC, true);
-        let id = after.decls.func_by_name("f").unwrap();
-        let f = after.body(id).unwrap();
+        let (orig, after) = optimize(SRC, true);
+        let f = body(&after, "f");
         assert_eq!(f.block_params(f.layout[1]).len(), 1);
-        let text = forge_ir::print::function_to_string(f, Some(&after.decls));
-        assert_eq!(text.matches("iadd ").count(), 1, "{text}");
-        assert_eq!(text.matches("isub ").count(), 1, "{text}");
-        // Without a NonNull assertion, the wrapping case is defined even
-        // when the cursor passes zero. Test both the scanner's NonNull
-        // form and the unrestricted integer form.
+        let ir = text(&after, "f");
+        assert_eq!((count_ops(&ir, "iadd "), count_ops(&ir, "isub ")), (1, 1), "{ir}");
+        // Test both the NonNull form and unrestricted wrapping across zero.
         let wrapping = SRC.replace("  base = nonnull.i64 p\n", "").replace("iadd base, one", "iadd p, one");
-        let orig_wrap = parse_module(&wrapping).unwrap();
-        let after_wrap = optimize(&wrapping, true);
-        for (start, original, optimized) in [(10u64, &orig, &after), (u64::MAX - 4, &orig_wrap, &after_wrap)] {
-            for len in 0..=9u64 {
-                let end = start.wrapping_add(len);
-                for k in 0..=10u64 {
-                    let stop = start.wrapping_add(k);
-                    let args = [Val::u64(start), Val::u64(end), Val::u64(stop)];
-                    check_refines(&run_outcome(original, id, &args, 200), &run_outcome(optimized, id, &args, 200)).unwrap();
-                }
-            }
+        let (orig_wrap, after_wrap) = optimize(&wrapping, true);
+        for (start, before, opt_m) in [(10u64, &orig, &after), (u64::MAX - 4, &orig_wrap, &after_wrap)] {
+            let cases: Vec<Vec<Val>> = (0..=9u64)
+                .flat_map(|len| (0..=10u64).map(move |k| vec![Val::u64(start), Val::u64(start.wrapping_add(len)), Val::u64(start.wrapping_add(k))]))
+                .collect();
+            interp_check(before, opt_m, "f", &cases);
         }
     }
 
     #[test]
     fn exit_count_elimination_leaves_nonzero_different_and_live_counts_alone() {
-        optimize(&SRC.replace("zero = iconst.i64 0", "zero = iconst.i64 1"), false);
-        optimize(&SRC.replace("cn = iadd count, one", "two = iconst.i64 2\n  cn = iadd count, two"), false);
-        optimize(&SRC.replace("found = icmp eq pn, stop", "found = icmp eq cn, stop"), false);
-        optimize(&SRC.replace("return miss", "return count"), false);
+        for bad in [
+            SRC.replace("zero = iconst.i64 0", "zero = iconst.i64 1"),
+            SRC.replace("cn = iadd count, one", "two = iconst.i64 2\n  cn = iadd count, two"),
+            SRC.replace("found = icmp eq pn, stop", "found = icmp eq cn, stop"),
+            SRC.replace("return miss", "return count"),
+        ] {
+            optimize(&bad, false);
+        }
     }
 }

@@ -1,17 +1,4 @@
 //! Lowering of the 512-bit vector instructions to AVX-512 (`zmm`).
-//!
-//! Only a function with AVX512F gets here: `Lower::run` refuses a `v512`
-//! in any other. An operation is one `EVEX.512` instruction when the
-//! function has the feature that instruction needs (AVX512BW for byte and
-//! word lanes, AVX512DQ for a few 64-bit ones). Otherwise, and for the
-//! operations AVX-512 has no instruction for, the two 256-bit halves go
-//! through the 256-bit lowering (AVX512F implies AVX2) and are joined
-//! again: `vextracti64x4` / `vinserti64x4`. The result is the same, only
-//! slower.
-//!
-//! Comparisons write the opmask scratch `k1`, which never outlives the
-//! machine instruction that writes it (`MInst::EvexCmpVec`,
-//! `MInst::EvexToGpr`): masks reach the IR as vectors or integers only.
 
 use super::*;
 use crate::encode::{KWidth, VecLen};

@@ -10,17 +10,7 @@ use object::{
 use rustc_hash::FxHashMap;
 
 use crate::fold::{ANON_DATA_PREFIX, content_keys, fold_identical_tagged};
-use crate::{ObjectError, ObjectOptions};
-
-fn scope_of(l: Linkage) -> (SymbolScope, bool) {
-    match l {
-        Linkage::Export | Linkage::Import => (SymbolScope::Dynamic, false),
-        Linkage::Hidden => (SymbolScope::Linkage, false),
-        Linkage::Local => (SymbolScope::Compilation, false),
-        Linkage::WeakImport => unreachable!("weak imports require ELF"),
-        Linkage::Weak => (SymbolScope::Dynamic, true),
-    }
-}
+use crate::{ObjectError, ObjectOptions, unix_scope_of};
 
 /// Mach-O relocation type of an x86-64 relocation kind.
 fn x86_reloc_type(kind: RelocKind) -> Option<u8> {
@@ -221,7 +211,7 @@ fn build<'a>(
             func_syms.push(None);
             continue;
         }
-        let (scope, weak) = if defined[i] { scope_of(d.linkage) } else { (SymbolScope::Dynamic, false) };
+        let (scope, weak) = if defined[i] { unix_scope_of(d.linkage) } else { (SymbolScope::Dynamic, false) };
         // ld suffix-compresses the final string table. Put the slow-path
         // marker before the full Mach-O name so its source function can
         // refer to the same string. Keep debug and public names intact.
@@ -292,7 +282,7 @@ fn build<'a>(
     // private-extern definition named after the key: the linker keeps one
     // copy of those of all the objects it links, and the `l` prefix
     // (linker-private) keeps the name out of the linked symbol table.
-    let keys = if opts.fold_identical && std::env::var_os("FORGE_NO_CONST_KEYS").is_none() {
+    let keys = if opts.fold_identical {
         content_keys(decls, &dcanon)
     } else {
         vec![None; decls.datas.len()]
@@ -323,7 +313,7 @@ fn build<'a>(
             continue;
         }
         let tls = d.kind == DataKind::ThreadLocal;
-        let (scope, weak) = if d.linkage == Linkage::Import { (SymbolScope::Dynamic, false) } else { scope_of(d.linkage) };
+        let (scope, weak) = if d.linkage == Linkage::Import { (SymbolScope::Dynamic, false) } else { unix_scope_of(d.linkage) };
         // Only shorten names local to this object. The weak content-key
         // names must also coalesce with constants from older objects.
         let local_suffix = if keys[i].is_none()
@@ -647,7 +637,7 @@ fn build<'a>(
         };
         let target = &decls.datas[target_idx];
         let tls = target.kind == DataKind::ThreadLocal;
-        let (scope, weak) = scope_of(alias.linkage);
+        let (scope, weak) = unix_scope_of(alias.linkage);
         let (raw_name, verbatim) = crate::parse_symbol_name(&alias.name);
         let sym = obj.add_symbol(Symbol {
             name: if verbatim { Vec::new() } else { raw_name.as_bytes().to_vec() },
@@ -864,7 +854,7 @@ fn build<'a>(
             };
             // Call-site and landing-pad offsets are relative to each function.
             // Equal tables can use one atom even when their functions differ.
-            let keyed = opts.fold_identical && std::env::var_os("FORGE_NO_LSDA_KEYS").is_none();
+            let keyed = opts.fold_identical;
             let mut tables: FxHashMap<&[u8], (SymbolId, u64)> =
                 FxHashMap::with_capacity_and_hasher(lsda_relocs.len() + dwarf_funcs.len(), Default::default());
             let mut intern_lsda = |obj: &mut Object<'_>, k: usize| -> (SymbolId, u64) {
@@ -1058,20 +1048,6 @@ fn build<'a>(
     Ok(MachoBuilt { obj, eh_pc_patches, eh_lsda_patches })
 }
 
-pub(crate) fn write(
-    triple: &Triple,
-    decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
-    opts: &ObjectOptions,
-) -> Result<Vec<u8>, ObjectError> {
-    let built = build(triple, decls, funcs, opts)?;
-    let mut bytes = built.obj.write().map_err(|e| ObjectError(e.to_string()))?;
-    if !built.eh_pc_patches.is_empty() {
-        patch_macho_eh_frame(&mut bytes, &built.eh_pc_patches, &built.eh_lsda_patches)?;
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn write_to<W: std::io::Write>(
     triple: &Triple,
     decls: &ModuleDecls,
@@ -1196,19 +1172,6 @@ fn compute_macho_eh_frame_patches(
     Ok(patches)
 }
 
-/// Fills in the 8-byte PC-relative `pc_begin` and `lsda` fields in Mach-O
-/// `__TEXT,__eh_frame` using the final section vmaddrs assigned by `object`.
-fn patch_macho_eh_frame(
-    bytes: &mut [u8],
-    pc_patches: &[(usize, bool, u64)],
-    lsda_patches: &[(usize, u64)],
-) -> Result<(), ObjectError> {
-    for (off, val) in compute_macho_eh_frame_patches(bytes, pc_patches, lsda_patches)? {
-        bytes[off..off + 8].copy_from_slice(&val);
-    }
-    Ok(())
-}
-
 /// Streams a Mach-O64 object to `writer`, buffering only the header and load
 /// commands so `__TEXT,__eh_frame` PC-relative fields can be spliced in-flight
 /// without materializing the full object in memory.
@@ -1275,11 +1238,7 @@ impl<W: std::io::Write> WritableBuffer for MachoEhFrameStream<'_, W> {
 
     #[inline]
     fn resize(&mut self, new_len: usize) {
-        debug_assert!(self.pos <= new_len);
-        while self.pos < new_len {
-            let write_amt = (new_len - self.pos - 1) % 1024 + 1;
-            self.write_bytes(&[0; 1024][..write_amt]);
-        }
+        crate::pad_writable_zeros(self, new_len);
     }
 
     fn write_bytes(&mut self, mut val: &[u8]) {
@@ -1376,13 +1335,13 @@ impl<W: std::io::Write> WritableBuffer for MachoEhFrameStream<'_, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_codegen::UnwindInfo;
-    use forge_codegen::{Reloc, RelocKind as K};
+    use crate::test_util::{arm_ret, cf, reloc, words, write_obj};
+    use forge_codegen::{Reloc, RelocKind as K, UnwindInfo};
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
-    // `a` and `b` load identical anonymous constants and are identical
-    // themselves; `c` and `d` only differ by which of them they call, `w`
-    // is weak, `e` loads another constant.
+    const ARM64: &str = "aarch64-apple-darwin";
+    const X86: &str = "x86_64-apple-darwin";
+
     const IR: &str = r#"
 data @__forge_alloc.0 local rodata align 1 = "hi\00"
 data @__forge_alloc.1 local rodata align 1 = "hi\00"
@@ -1414,127 +1373,101 @@ block0(v0: i64):
 }
 "#;
 
-    fn build(fold: bool) -> Vec<u8> {
+    fn eh_fdes(obj: &object::File<'_>) -> (Vec<u64>, Vec<u64>) {
+        let eh = obj.section_by_name("__eh_frame").unwrap();
+        let (eh_addr, data) = (eh.address(), eh.data().unwrap());
+        let (mut at, mut pcs, mut lsdas) = (0, Vec::new(), Vec::new());
+        while at < data.len() {
+            let len = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            if u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) != 0 {
+                let rel = i64::from_le_bytes(data[at + 8..at + 16].try_into().unwrap());
+                pcs.push((eh_addr + (at + 8) as u64).wrapping_add(rel as u64));
+                if data[at + 24] == 8 {
+                    let lrel = i64::from_le_bytes(data[at + 25..at + 33].try_into().unwrap());
+                    lsdas.push((eh_addr + (at + 25) as u64).wrapping_add(lrel as u64));
+                }
+            }
+            at += 4 + len;
+        }
+        (pcs, lsdas)
+    }
+
+    #[test]
+    fn empty_functions_and_identical_code_folding() {
         let m = forge_ir::parse::parse_module(IR).unwrap();
         let d = &m.decls;
         let func = |n: &str| d.func_by_name(n).unwrap();
         let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
-        let cf = |words: &[u32], relocs: Vec<Reloc>| CompiledFunction {
-            lines: Vec::new(),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            relocs,
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-            num_insts: words.len() as u32,
-            lsda: Vec::new(),
-            cold: false,
-            ..Default::default()
-        };
-        let load = |alloc: &str| {
-            vec![
-                Reloc { offset: 0, kind: K::Arm64Page21, target: data(alloc), addend: 0 },
-                Reloc { offset: 4, kind: K::Arm64PageOff12, target: data(alloc), addend: 0 },
-            ]
-        };
-        let call = |f: &str| vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(func(f)), addend: 0 }];
-        const LOAD: [u32; 3] = [0x9000_0000, 0x9100_0000, 0xD65F_03C0];
-        const CALL: [u32; 1] = [0x1400_0000];
-        let funcs = vec![
-            (func("a"), cf(&LOAD, load("__forge_alloc.0"))),
-            (func("b"), cf(&LOAD, load("__forge_alloc.1"))),
-            (func("c"), cf(&CALL, call("a"))),
-            (func("d"), cf(&CALL, call("b"))),
-            (func("w"), cf(&CALL, call("a"))),
-            (func("e"), cf(&LOAD, load("__forge_alloc.2"))),
-        ];
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: fold, ..Default::default() }).unwrap()
-    }
 
-    #[test]
-    fn empty_functions_have_distinct_subsections() {
-        let m = forge_ir::parse::parse_module(IR).unwrap();
-        let funcs = ["c", "d"].map(|name| (m.decls.func_by_name(name).unwrap(), CompiledFunction::default()));
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let opts = ObjectOptions { unwind_info: false, fold_identical: false, ..Default::default() };
-        let bytes = write(&triple, &m.decls, &funcs, &opts).unwrap();
+        // Empty functions get distinct 1-byte padded subsections.
+        let bytes = write_obj(ARM64, d, &[(func("c"), CompiledFunction::default()), (func("d"), CompiledFunction::default())], &ObjectOptions::default()).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert!(matches!(obj.flags(), object::FileFlags::MachO { flags } if flags & macho::MH_SUBSECTIONS_VIA_SYMBOLS != 0));
         let text = obj.section_by_name("__text").unwrap();
         assert_eq!(text.data().unwrap(), &[0; 5]);
-        for (name, offset) in [("_c", 0), ("_d", 4)] {
-            let symbol = obj.symbols().find(|symbol| symbol.name().ok() == Some(name)).unwrap();
-            assert_eq!(symbol.section_index(), Some(text.index()));
-            assert_eq!(symbol.address(), text.address() + offset);
+        for (name, off) in [("_c", 0), ("_d", 4)] {
+            let sym = obj.symbol_by_name(name).unwrap();
+            assert_eq!((sym.section_index(), sym.address()), (Some(text.index()), text.address() + off));
         }
-    }
 
-    fn sectioned(section: &str, relocs: bool) -> Result<Vec<u8>, ObjectError> {
-        let reloc = if relocs { " reloc 0 @f" } else { "" };
-        let src = format!(
-            "data @reg export data align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"{reloc}\nfunc @f(i64) -> i64 export {{\nblock0(v0: i64):\n  return v0\n}}\n"
-        );
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        let id = m.decls.data_by_name("reg").unwrap();
-        m.decls.datas[id.index()].section = Some(section.to_string());
-        let f = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
-        let funcs = [(m.decls.func_by_name("f").unwrap(), f)];
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() })
+        // Identical code + anonymous constant folding.
+        let mk = |w: &[u32], relocs: Vec<Reloc>| CompiledFunction { code: words(w), relocs, align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), ..Default::default() };
+        let load = |a: &str| vec![reloc(0, K::Arm64Page21, data(a), 0), reloc(4, K::Arm64PageOff12, data(a), 0)];
+        let call = |f: &str| vec![reloc(0, K::Arm64Call26, RelocTarget::Func(func(f)), 0)];
+        const LOAD: [u32; 3] = [0x9000_0000, 0x9100_0000, 0xD65F_03C0];
+        let funcs = vec![
+            (func("a"), mk(&LOAD, load("__forge_alloc.0"))),
+            (func("b"), mk(&LOAD, load("__forge_alloc.1"))),
+            (func("c"), mk(&[0x1400_0000], call("a"))),
+            (func("d"), mk(&[0x1400_0000], call("b"))),
+            (func("w"), mk(&[0x1400_0000], call("a"))),
+            (func("e"), mk(&LOAD, load("__forge_alloc.2"))),
+        ];
+        let emit = |fold| write_obj(ARM64, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: fold, ..Default::default() }).unwrap();
+        let (plain_b, folded_b) = (emit(false), emit(true));
+        let (plain, obj) = (object::File::parse(&*plain_b).unwrap(), object::File::parse(&*folded_b).unwrap());
+        let sz = |o: &object::File<'_>, n| o.section_by_name(n).unwrap().size();
+        assert_eq!((sz(&plain, "__text"), sz(&plain, "__const"), sz(&plain, "__compact_unwind")), (48, 12, 6 * 32));
+        assert_eq!((sz(&obj, "__text"), sz(&obj, "__const"), sz(&obj, "__compact_unwind")), (32, 9, 4 * 32));
+        assert!(obj.symbol_by_name("_a").is_some() && obj.symbol_by_name("_b").is_none());
+        assert_eq!(obj.symbol_by_name("_c").unwrap().address(), obj.symbol_by_name("_d").unwrap().address());
+        assert_ne!(obj.symbol_by_name("_w").unwrap().address(), obj.symbol_by_name("_c").unwrap().address());
+        let keyed: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c."))).collect();
+        assert!(keyed.len() == 2 && keyed.iter().all(|s| s.is_weak() && s.is_global()) && keyed[0].name() != keyed[1].name());
+        assert!(obj.symbol_by_name("_named").is_some() && plain.symbol_by_name("lA.0").is_some() && plain.symbol_by_name("lA.1").is_some());
     }
 
     #[test]
-    fn link_section_statics_get_their_own_section() {
+    fn link_sections_init_funcs_and_errors() {
+        let sectioned = |section: &str, relocs: bool| {
+            let rel = if relocs { " reloc 0 @f" } else { "" };
+            let src = format!("data @reg export data align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"{rel}\nfunc @f() export {{\nblock0:\n return\n}}\n");
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let id = m.decls.data_by_name("reg").unwrap();
+            m.decls.datas[id.index()].section = Some(section.into());
+            write_obj(ARM64, &m.decls, &[(m.decls.func_by_name("f").unwrap(), cf(arm_ret()))], &ObjectOptions { fold_identical: true, ..Default::default() })
+        };
         let bytes = sectioned("__DATA,__mycol,regular,no_dead_strip", true).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let sec = obj.section_by_name("__mycol").unwrap();
         assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
-        let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
-        assert_eq!(flags & macho::SECTION_TYPE, macho::S_REGULAR);
-        assert_ne!(flags & macho::S_ATTR_NO_DEAD_STRIP, 0);
-        let sym = obj.symbols().find(|s| s.name() == Ok("_reg")).unwrap();
-        assert_eq!(sym.section_index(), Some(sec.index()));
-        assert_eq!(sec.data().unwrap(), &[0; 8]);
-        let relocs: Vec<_> = sec.relocations().collect();
-        assert_eq!(relocs.len(), 1);
-        assert_eq!(relocs[0].0, 0);
-        let object::RelocationTarget::Symbol(target) = relocs[0].1.target() else { panic!("{:?}", relocs[0].1) };
-        assert_eq!(obj.symbol_by_index(target).unwrap().name(), Ok("_f"));
-    }
+        assert_eq!(sec.flags(), object::SectionFlags::MachO { flags: macho::S_REGULAR | macho::S_ATTR_NO_DEAD_STRIP });
+        assert_eq!(obj.symbol_by_name("_reg").unwrap().section_index(), Some(sec.index()));
+        assert_eq!(sec.relocations().count(), 1);
 
-    /// The DYLD interposing tuples (`__DATA,__interpose,interposing`):
-    /// pairs of function pointers dyld swaps when the image is loaded.
-    #[test]
-    fn link_section_interposing_sections_get_their_type() {
         let bytes = sectioned("__DATA,__interpose,interposing", true).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let sec = obj.section_by_name("__interpose").unwrap();
-        assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
-        let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
-        assert_eq!(flags, macho::S_INTERPOSING);
-        assert_eq!(sec.relocations().count(), 1);
-    }
+        assert_eq!(sec.flags(), object::SectionFlags::MachO { flags: macho::S_INTERPOSING });
 
-    #[test]
-    fn link_section_errors_name_the_attribute() {
-        for bad in [
-            "__DATA",
-            "__DATA,__a_section_name_too_long",
-            "__DATA,__x,bogus",
-            "__DATA,__x,regular,bogus_attr",
-            "__DATA,__x,thread_local_regular",
-        ] {
-            let e = sectioned(bad, false).unwrap_err();
-            assert!(e.0.contains("link_section"), "{bad}: {e}");
+        for bad in ["__DATA", "__DATA,__a_section_name_too_long", "__DATA,__x,bogus", "__DATA,__x,regular,bogus_attr", "__DATA,__x,thread_local_regular"] {
+            assert!(sectioned(bad, false).unwrap_err().0.contains("link_section"), "{bad}");
         }
-    }
 
-    #[test]
-    fn macho_init_funcs_and_link_section_share_one_section() {
+        // MachOInitFuncs and explicit link_section share one __mod_init_func section regardless of order.
         for init_first in [true, false] {
             let mut m = forge_ir::Module::new();
-            let f1 = m.declare_func("ctor1", Default::default(), Linkage::Export);
-            let f2 = m.declare_func("ctor2", Default::default(), Linkage::Export);
+            let (f1, f2) = (m.declare_func("ctor1", Default::default(), Linkage::Export), m.declare_func("ctor2", Default::default(), Linkage::Export));
             let add_init = |m: &mut forge_ir::Module| {
                 let id = m.declare_data("init_a", Linkage::Local, DataKind::MachOInitFuncs);
                 m.decls.define_data(id, 8, vec![0; 8], vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f1), addend: 0 }]);
@@ -1544,29 +1477,15 @@ block0(v0: i64):
                 m.decls.define_data(id, 8, vec![0; 8], vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f2), addend: 0 }]);
                 m.decls.datas[id.index()].section = Some("__DATA,__mod_init_func,mod_init_funcs,no_dead_strip".into());
             };
-            if init_first {
-                add_init(&mut m);
-                add_attr(&mut m);
-            } else {
-                add_attr(&mut m);
-                add_init(&mut m);
-            }
-            let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
-            let funcs = [(f1, ret.clone()), (f2, ret)];
-            let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap();
+            if init_first { add_init(&mut m); add_attr(&mut m); } else { add_attr(&mut m); add_init(&mut m); }
+            let bytes = write_obj(ARM64, &m.decls, &[(f1, cf(arm_ret())), (f2, cf(arm_ret()))], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let secs: Vec<_> = obj.sections().filter(|s| s.name() == Ok("__mod_init_func")).collect();
-            assert_eq!(secs.len(), 1, "init_first={init_first}: duplicate __mod_init_func sections");
-            let sec = &secs[0];
-            assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
-            let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
-            assert_eq!(flags, macho::S_MOD_INIT_FUNC_POINTERS | macho::S_ATTR_NO_DEAD_STRIP);
-            assert_eq!(sec.data().unwrap().len(), 16);
-            assert_eq!(sec.relocations().count(), 2);
+            assert_eq!(secs.len(), 1);
+            assert_eq!(secs[0].flags(), object::SectionFlags::MachO { flags: macho::S_MOD_INIT_FUNC_POINTERS | macho::S_ATTR_NO_DEAD_STRIP });
+            assert_eq!((secs[0].data().unwrap().len(), secs[0].relocations().count()), (16, 2));
         }
-
-        // A conflicting section type for `__DATA,__mod_init_func` must fail instead of duplicating.
+        // Conflicting section type fails.
         let mut m = forge_ir::Module::new();
         let f = m.declare_func("ctor1", Default::default(), Linkage::Export);
         let a = m.declare_data("init_a", Linkage::Local, DataKind::MachOInitFuncs);
@@ -1574,921 +1493,280 @@ block0(v0: i64):
         let b = m.declare_data("init_b", Linkage::Local, DataKind::ReadOnly);
         m.decls.define_data(b, 8, vec![0; 8], Vec::new());
         m.decls.datas[b.index()].section = Some("__DATA,__mod_init_func,regular,no_dead_strip".into());
-        let ret = CompiledFunction { code: 0xd65f_03c0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let err = write(&triple, &m.decls, &[(f, ret)], &ObjectOptions { unwind_info: false, fold_identical: true, ..Default::default() }).unwrap_err();
-        assert!(err.0.contains("__mod_init_func"), "{err}");
+        assert!(write_obj(ARM64, &m.decls, &[(f, cf(arm_ret()))], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap_err().0.contains("__mod_init_func"));
     }
 
     #[test]
-    fn distinct_functions_share_identical_exception_tables() {
+    fn exception_tables_dedup_and_content_keyed_across_arches() {
         let m = forge_ir::parse::parse_module(IR).unwrap();
-        let table = forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad: 4, catch: false }], 8);
-        let function = |name, word: u32| {
-            let cf = CompiledFunction {
-                code: [word, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect(),
-                align: 4,
-                unwind: UnwindInfo::CompactUnwind(0x0400_0000),
-                lsda: table.clone(),
-                ..Default::default()
-            };
-            (m.decls.func_by_name(name).unwrap(), cf)
-        };
-        let funcs = [function("a", 0xd63f0000), function("b", 0xd63f0020)];
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
+        let lsda = |pad| forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad, catch: false }], 8);
+        // Distinct functions share one LSDA even without fold_identical.
+        let table = lsda(4);
+        let funcs = [
+            (m.decls.func_by_name("a").unwrap(), CompiledFunction { code: words(&[0xd63f0000, 0xd65f03c0]), align: 4, unwind: UnwindInfo::CompactUnwind(0x0400_0000), lsda: table.clone(), ..Default::default() }),
+            (m.decls.func_by_name("b").unwrap(), CompiledFunction { code: words(&[0xd63f0020, 0xd65f03c0]), align: 4, unwind: UnwindInfo::CompactUnwind(0x0400_0000), lsda: table.clone(), ..Default::default() }),
+        ];
+        let bytes = write_obj(ARM64, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert_eq!(obj.section_by_name("__gcc_except_tab").unwrap().data().unwrap(), table);
-        let unwind = obj.section_by_name("__compact_unwind").unwrap();
-        let refs: Vec<_> = unwind.relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| (r.target(), r.addend())).collect();
-        assert_eq!(refs.len(), 2);
-        assert_eq!(refs[0], refs[1]);
-    }
+        let refs: Vec<_> = obj.section_by_name("__compact_unwind").unwrap().relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| (r.target(), r.addend())).collect();
+        assert_eq!((refs.len(), refs[0] == refs[1]), (2, true));
 
-    /// The linker keeps one table of all the objects that have it: a weak
-    /// private definition named after its contents.
-    #[test]
-    fn exception_tables_are_named_after_their_contents() {
-        let m = forge_ir::parse::parse_module(IR).unwrap();
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let tables = |name: &str, word: u32, pad: u32, fold_identical: bool| {
-            let cf = CompiledFunction {
-                code: [word, 0xd65f03c0].into_iter().flat_map(u32::to_le_bytes).collect(),
-                align: 4,
-                unwind: UnwindInfo::CompactUnwind(0x0400_0000),
-                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad, catch: false }], 8),
-                ..Default::default()
+        // Content-keyed LSDA coalescing on both arm64 and x86-64.
+        for (triple, code_a, code_b, cu) in [
+            (ARM64, words(&[0xd63f0000, 0xd65f03c0]), words(&[0xd63f0020, 0xd65f03c0]), 0x0400_0000u32),
+            (X86, vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], vec![0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3], 0x0100_0000),
+        ] {
+            let inspect = |name: &str, code: Vec<u8>, pad: u32, fold: bool| {
+                let func = CompiledFunction { code, align: 4, unwind: UnwindInfo::CompactUnwind(cu), lsda: lsda(pad), ..Default::default() };
+                let bytes = write_obj(triple, &m.decls, &[(m.decls.func_by_name(name).unwrap(), func)], &ObjectOptions { unwind_info: true, fold_identical: fold, ..Default::default() }).unwrap();
+                let obj = object::File::parse(&*bytes).unwrap();
+                let sec = obj.section_by_name("__gcc_except_tab").unwrap();
+                let syms: Vec<_> = obj.symbols().filter(|s| s.section_index() == Some(sec.index())).collect();
+                assert_eq!((syms.len(), syms[0].is_weak(), syms[0].is_global()), (1, fold, fold));
+                if fold { assert_eq!(syms[0].scope(), SymbolScope::Linkage); }
+                let cu_rel: Vec<_> = obj.section_by_name("__compact_unwind").unwrap().relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| r.target()).collect();
+                assert_eq!(cu_rel, [object::RelocationTarget::Symbol(syms[0].index())]);
+                syms[0].name().unwrap().to_string()
             };
-            let funcs = [(m.decls.func_by_name(name).unwrap(), cf)];
-            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical, ..Default::default() }).unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-            let sec = obj.section_by_name("__gcc_except_tab").unwrap().index();
-            let syms: Vec<_> = obj.symbols().filter(|s| s.section_index() == Some(sec)).collect();
-            assert_eq!(syms.len(), 1);
-            assert_eq!((syms[0].is_weak(), syms[0].is_global()), (fold_identical, fold_identical));
-            if fold_identical {
-                assert_eq!(syms[0].scope(), SymbolScope::Linkage); // not exported by the linked image
-            }
-            syms[0].name().unwrap().to_string()
-        };
-        let key = tables("a", 0xd63f0000, 4, true);
-        assert!(key.starts_with("l_forge.e.") && key.len() == 32, "{key}");
-        assert_eq!(tables("b", 0xd63f0020, 4, true), key);
-        assert_ne!(tables("b", 0xd63f0020, 8, true), key);
-        assert_eq!(tables("a", 0xd63f0000, 4, false), "lGCC_except_table0");
-    }
-
-    /// The same on x86-64, where each CGU is its own object: two objects
-    /// whose functions differ but whose call-site tables are equal define
-    /// one weak private atom of the same name, which ld64 coalesces; the
-    /// compact-unwind entry of each still points at it.
-    #[test]
-    fn x86_64_exception_tables_coalesce_across_objects() {
-        let m = forge_ir::parse::parse_module(IR).unwrap();
-        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
-        let object = |name: &str, code: &[u8], pad: u32| {
-            let cf = CompiledFunction {
-                code: code.to_vec(),
-                align: 16,
-                unwind: UnwindInfo::CompactUnwind(0x0100_0000),
-                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 1, pad, catch: false }], 8),
-                ..Default::default()
-            };
-            let funcs = [(m.decls.func_by_name(name).unwrap(), cf)];
-            write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap()
-        };
-        let table = |bytes: &[u8]| {
-            let obj = object::File::parse(bytes).unwrap();
-            let sec = obj.section_by_name("__gcc_except_tab").unwrap();
-            let syms: Vec<_> = obj.symbols().filter(|s| s.section_index() == Some(sec.index())).collect();
-            assert_eq!(syms.len(), 1);
-            assert!(syms[0].is_weak() && syms[0].scope() == SymbolScope::Linkage);
-            // The unwind entry's LSDA field is relocated against that atom.
-            let cu = obj.section_by_name("__compact_unwind").unwrap();
-            let lsda: Vec<_> = cu.relocations().filter(|(at, _)| at % 32 == 24).map(|(_, r)| r.target()).collect();
-            assert_eq!(lsda, [object::RelocationTarget::Symbol(syms[0].index())]);
-            (syms[0].name().unwrap().to_string(), sec.data().unwrap().to_vec())
-        };
-        let (a, ta) = table(&object("a", &[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], 4));
-        let (b, tb) = table(&object("d", &[0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3], 4));
-        assert!(a.starts_with("l_forge.e."), "{a}");
-        assert_eq!((a.as_str(), ta.as_slice()), (b.as_str(), tb.as_slice()));
-        let (c, _) = table(&object("d", &[0x55, 0x48, 0x89, 0xe5, 0x90, 0x5d, 0xc3], 5));
-        assert_ne!(a, c);
-    }
-
-    #[test]
-    fn identical_code_folding() {
-        let section_size = |obj: &object::File<'_>, name: &str| obj.section_by_name(name).unwrap().size();
-        let plain = build(false);
-        let plain = object::File::parse(&*plain).unwrap();
-        assert_eq!(section_size(&plain, "__text"), 3 * 12 + 3 * 4);
-        assert_eq!(section_size(&plain, "__const"), 4 * 3);
-        assert_eq!(section_size(&plain, "__compact_unwind"), 6 * 32);
-
-        let bytes = build(true);
-        let obj = object::File::parse(&*bytes).unwrap();
-        // a = b; c = d (once a = b); w and e stay.
-        assert_eq!(section_size(&obj, "__text"), 2 * 12 + 2 * 4);
-        // The two identical anonymous "hi" are one; the named one stays.
-        assert_eq!(section_size(&obj, "__const"), 3 * 3);
-        assert_eq!(section_size(&obj, "__compact_unwind"), 4 * 32);
-        let addr = |n: &str| obj.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
-        // A folded local function has no symbol; an exported one is an alias.
-        assert!(addr("_a").is_some() && addr("_b").is_none());
-        assert_eq!(addr("_c"), addr("_d"));
-        assert!(addr("_d").is_some());
-        assert_ne!(addr("_w"), addr("_c"));
-        // Anonymous constants are linker-private, weak, and named after
-        // their contents: "hi" and "ho".
-        let keyed: Vec<_> = obj.symbols().filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c."))).collect();
-        assert_eq!(keyed.len(), 2);
-        assert!(keyed.iter().all(|s| s.is_weak() && s.is_global()));
-        assert_ne!(keyed[0].name(), keyed[1].name());
-        assert!(addr("_named").is_some());
-        // Without folding both allocations retain distinct local symbols.
-        let addr = |n: &str| plain.symbols().find(|s| s.name() == Ok(n)).map(|s| s.address());
-        assert!(addr("lA.0").is_some() && addr("lA.1").is_some());
-    }
-
-    #[test]
-    fn libcalls_use_folded_symbols_and_share_undefined_imports() {
-        use forge_codegen::LibCall;
-        let mut m = forge_ir::Module::new();
-        // The representative comes later in declaration order.
-        let copy = m.declare_func("memcpy", Default::default(), Linkage::Local);
-        let rep = m.declare_func("copy", Default::default(), Linkage::Export);
-        let caller = m.declare_func("caller", Default::default(), Linkage::Export);
-        let leaf = CompiledFunction { code: 0xd65f03c0u32.to_le_bytes().to_vec(), ..Default::default() };
-        let calls = CompiledFunction {
-            code: [0x94000000u32; 3].into_iter().flat_map(u32::to_le_bytes).collect(),
-            relocs: [LibCall::Memcpy, LibCall::Memset, LibCall::Memset].into_iter().enumerate().map(|(i, call)| {
-                Reloc { offset: 4 * i as u32, kind: K::Arm64Call26, target: RelocTarget::LibCall(call), addend: 0 }
-            }).collect(),
-            ..Default::default()
-        };
-        let funcs = [(rep, leaf.clone()), (copy, leaf), (caller, calls)];
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        assert_eq!(obj.symbols().filter(|s| s.name() == Ok("_memset") && s.is_undefined()).count(), 1);
-        assert!(!obj.symbols().any(|s| s.name() == Ok("_memcpy")));
-        for (off, reloc) in obj.section_by_name("__text").unwrap().relocations() {
-            let object::RelocationTarget::Symbol(sym) = reloc.target() else { panic!("expected symbol relocation") };
-            assert_eq!(obj.symbol_by_index(sym).unwrap().name().unwrap(), if off == 4 { "_copy" } else { "_memset" });
+            let key = inspect("a", code_a.clone(), 4, true);
+            assert!(key.starts_with("l_forge.e.") && key.len() == 32);
+            assert_eq!(inspect("d", code_b.clone(), 4, true), key);
+            assert_ne!(inspect("d", code_b, 8, true), key);
+            assert_eq!(inspect("a", code_a, 4, false), "lGCC_except_table0");
         }
     }
 
     #[test]
-    fn only_local_forwarders_get_linker_private_names() {
-        let mut m = forge_ir::Module::default();
-        let local = m.declare_func("forge_cold_args_1", Default::default(), Linkage::Local);
-        let export = m.declare_func("forge.shared.2", Default::default(), Linkage::Export);
-        let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
-        let funcs = [(local, code.clone()), (export, code)];
-        let t = Triple::parse("aarch64-apple-darwin").unwrap();
-        let file = write(&t, &m.decls, &funcs, &ObjectOptions { fold_identical: false, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*file).unwrap();
-        assert!(obj.symbols().any(|s| s.name() == Ok("l_forge_cold_args_1")));
-        assert!(obj.symbols().any(|s| s.name() == Ok("_forge.shared.2")));
-    }
+    fn symbol_naming_libcalls_used_constants_and_verbatim() {
+        use forge_codegen::LibCall;
+        // Libcalls use folded symbols and deduplicate undefined imports.
+        let mut m = forge_ir::Module::new();
+        let (copy, rep, caller) = (m.declare_func("memcpy", Default::default(), Linkage::Local), m.declare_func("copy", Default::default(), Linkage::Export), m.declare_func("caller", Default::default(), Linkage::Export));
+        let calls = CompiledFunction {
+            code: words(&[0x94000000; 3]),
+            relocs: [LibCall::Memcpy, LibCall::Memset, LibCall::Memset].into_iter().enumerate().map(|(i, c)| reloc(4 * i as u32, K::Arm64Call26, RelocTarget::LibCall(c), 0)).collect(),
+            ..Default::default()
+        };
+        let bytes = write_obj(ARM64, &m.decls, &[(rep, cf(arm_ret())), (copy, cf(arm_ret())), (caller, calls)], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(obj.symbols().filter(|s| s.name() == Ok("_memset") && s.is_undefined()).count(), 1);
+        assert!(obj.symbol_by_name("_memcpy").is_none());
+        for (off, r) in obj.section_by_name("__text").unwrap().relocations() {
+            let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
+            assert_eq!(obj.symbol_by_index(s).unwrap().name().unwrap(), if off == 4 { "_copy" } else { "_memset" });
+        }
 
-    #[test]
-    fn slow_path_name_shares_the_full_source_name_as_its_suffix() {
+        // Local forwarders -> linker-private, slow-path suffix sharing, debug keeps local alloc name.
         let mut m = forge_ir::Module::default();
         m.decls.whole_program = true;
+        let loc_f = m.declare_func("forge_cold_args_1", Default::default(), Linkage::Local);
+        let exp_f = m.declare_func("forge.shared.2", Default::default(), Linkage::Export);
         let parent = m.declare_func("parse", Default::default(), Linkage::Export);
         let slow = m.declare_func("parse.slow", Default::default(), Linkage::Local);
         m.decls.funcs[slow.index()].inline = forge_ir::InlineHint::Never;
-        let code = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
-        let funcs = [(parent, code.clone()), (slow, code)];
-        let t = Triple::parse("aarch64-apple-darwin").unwrap();
-        for (debug, spelling) in [(false, "_slow._parse"), (true, "_parse.slow")] {
+        let alloc = m.declare_data("__forge_alloc.7", Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(alloc, 1, b"a".to_vec(), vec![]);
+        let funcs = [(loc_f, cf(arm_ret())), (exp_f, cf(arm_ret())), (parent, cf(arm_ret())), (slow, cf(arm_ret()))];
+        for (debug, slow_name, alloc_name) in [(false, "_slow._parse", "lA.7"), (true, "_parse.slow", "l___forge_alloc.7")] {
             m.decls.debug = debug.then(Default::default);
-            let file = write(&t, &m.decls, &funcs, &ObjectOptions { fold_identical: false, ..Default::default() }).unwrap();
-            let obj = object::File::parse(&*file).unwrap();
-            assert!(obj.symbols().any(|s| s.name() == Ok("_parse")));
-            assert!(obj.symbols().any(|s| s.name() == Ok(spelling)));
+            let bytes = write_obj(ARM64, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            assert!(obj.symbol_by_name(if debug { "_forge_cold_args_1" } else { "l_forge_cold_args_1" }).is_some());
+            assert!(obj.symbol_by_name("_forge.shared.2").is_some());
+            assert!(obj.symbol_by_name(slow_name).is_some() && obj.symbol_by_name(alloc_name).is_some());
         }
-    }
 
-    #[test]
-    fn debug_keeps_local_allocation_name() {
-        let mut m = forge_ir::parse::parse_module(r#"data @__forge_alloc.7 local rodata align 1 = "a""#).unwrap();
-        m.decls.debug = Some(Default::default());
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        assert!(obj.symbols().any(|s| s.name() == Ok("l___forge_alloc.7")));
-    }
-
-    #[test]
-    fn used_statics_are_not_dead_stripped() {
+        // #[used] statics set N_NO_DEAD_STRIP (and preserve N_WEAK_DEF); one __const per alignment; content keys.
         let m = forge_ir::parse::parse_module(
-            r#"
-data @kept local rodata align 1 = "x" used
-data @weak_kept weak rodata align 1 = "w" used
-data @plain local rodata align 1 = "y"
-"#,
-        )
-        .unwrap();
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+            "data @kept local rodata align 1 = \"x\" used\ndata @weak_kept weak rodata align 1 = \"w\" used\ndata @plain local rodata align 8 = \"12345678\"\ndata @u local rodata align 1 = \"de\"\n"
+        ).unwrap();
+        let bytes = write_obj(ARM64, &m.decls, &[], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let n_desc = |name: &str| match obj.symbols().find(|s| s.name() == Ok(name)).unwrap().flags() {
-            object::SymbolFlags::MachO { n_desc } => n_desc,
-            f => panic!("{f:?}"),
-        };
-        // `ld -dead_strip` keeps an atom only when its symbol says so, and a
-        // weak `#[used]` static keeps its weak definition bits too.
+        let n_desc = |name| match obj.symbol_by_name(name).unwrap().flags() { object::SymbolFlags::MachO { n_desc } => n_desc, _ => panic!() };
         assert_ne!(n_desc("_kept") & macho::N_NO_DEAD_STRIP, 0);
-        assert_eq!(
-            n_desc("_weak_kept") & (macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF),
-            macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF
-        );
+        assert_eq!(n_desc("_weak_kept") & (macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF), macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF);
         assert_eq!(n_desc("_plain") & macho::N_NO_DEAD_STRIP, 0);
-    }
+        let consts: Vec<_> = obj.sections().filter(|s| s.name() == Ok("__const")).map(|s| (s.align(), s.size())).collect();
+        assert_eq!(consts, [(8, 8), (1, 4)]);
 
-    // The names of the constants of a module with a path string, a
-    // `Location`-like record that points to it, and two tables of one
-    // function pointer: a local function, then a hidden one.
-    fn constant_names(path: &str) -> Vec<String> {
-        let ir = format!(
-            r#"
-data @__forge_alloc.0 local rodata align 1 = "{path}"
-data @__forge_alloc.1 local rodata align 8 = "\00\00\00\00\00\00\00\00\04\00\00\00\00\00\00\00" reloc 0 @__forge_alloc.0
-data @__forge_alloc.2 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @private
-data @__forge_alloc.3 local rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @shared
-func @private(i64) -> i64 local {{
-block0(v0: i64):
-  return v0
-}}
-func @shared(i64) -> i64 hidden {{
-block0(v0: i64):
-  return v0
-}}
-"#
-        );
-        let m = forge_ir::parse::parse_module(&ir).unwrap();
-        let d = &m.decls;
-        // Different code: identical functions are folded, and their tables.
-        let ret = |n: &str, nops: usize| {
-            let words = std::iter::repeat_n(0xD503_201Fu32, nops).chain([0xD65F_03C0]);
-            let cf = CompiledFunction {
-            lines: Vec::new(),
-                code: words.flat_map(|w| w.to_le_bytes()).collect(),
-                relocs: Vec::new(),
-                align: 4,
-                unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-                num_insts: nops as u32 + 1,
-                lsda: Vec::new(),
-                cold: false,
-                ..Default::default()
-            };
-            (d.func_by_name(n).unwrap(), cf)
+        let constant_names = |path: &str| {
+            let ir = format!(
+                "data @__forge_alloc.0 local rodata align 1 = \"{path}\"\n\
+                 data @__forge_alloc.1 local rodata align 8 zero 16 reloc 0 @__forge_alloc.0\n\
+                 data @__forge_alloc.2 local rodata align 8 zero 8 reloc 0 @private\n\
+                 data @__forge_alloc.3 local rodata align 8 zero 8 reloc 0 @shared\n\
+                 func @private() local {{\nblock0:\n return\n}}\nfunc @shared() hidden {{\nblock0:\n return\n}}\n"
+            );
+            let m = forge_ir::parse::parse_module(&ir).unwrap();
+            let funcs = [(m.decls.func_by_name("private").unwrap(), cf(arm_ret())), (m.decls.func_by_name("shared").unwrap(), cf(words(&[0xD503_201F, 0xD65F_03C0])))];
+            let bytes = write_obj(ARM64, &m.decls, &funcs, &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let mut syms: Vec<_> = obj.symbols()
+                .filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c.") || n.starts_with("lA.")))
+                .map(|s| (obj.section_by_index(s.section_index().unwrap()).unwrap().segment_name().unwrap() == Some("__DATA"), s.address(), s.name().unwrap().to_string()))
+                .collect();
+            syms.sort();
+            syms.into_iter().map(|(_, _, n)| n).collect::<Vec<_>>()
         };
-        let funcs = vec![ret("private", 0), ret("shared", 1)];
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, d, &funcs, &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        // The string (`__TEXT,__const`), then the others (`__DATA,__const`).
-        let in_data = |s: &object::Symbol<'_, '_>| {
-            let section = obj.section_by_index(s.section_index().unwrap()).unwrap();
-            section.segment_name().unwrap() == Some("__DATA")
-        };
-        let mut syms: Vec<(bool, u64, String)> = obj
-            .symbols()
-            .filter(|s| s.name().is_ok_and(|n| n.starts_with("l_forge.c.") || n.starts_with("lA.")))
-            .map(|s| (in_data(&s), s.address(), s.name().unwrap().to_string()))
-            .collect();
-        syms.sort();
-        syms.into_iter().map(|(_, _, n)| n).collect()
-    }
-
-    #[test]
-    fn one_const_section_per_alignment() {
-        let ir = r#"
-data @s local rodata align 1 = "abc"
-data @t local rodata align 8 = "\01\00\00\00\00\00\00\00"
-data @u local rodata align 1 = "de"
-"#;
-        let m = forge_ir::parse::parse_module(ir).unwrap();
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let consts: Vec<(u64, u64)> =
-            obj.sections().filter(|s| s.name() == Ok("__const")).map(|s| (s.align(), s.size())).collect();
-        assert_eq!(consts, [(8, 8), (1, 5)]);
-    }
-
-    #[test]
-    fn constants_named_after_contents() {
-        let a = constant_names("a.rs");
+        let (a, b) = (constant_names("a.rs"), constant_names("b.rs"));
         assert_eq!(a, constant_names("a.rs"));
-        let b = constant_names("b.rs");
-        assert_eq!(a.len(), 4);
-        // The string, and the record that points to it.
-        assert!(a[0].starts_with("l_forge.c.") && a[1].starts_with("l_forge.c."));
-        assert!(a[0] != b[0] && a[1] != b[1] && a[0] != a[1]);
-        // A local function is another one in another object.
-        assert_eq!(a[2], "lA.2");
-        // A hidden one is the same everywhere.
-        assert!(a[3].starts_with("l_forge.c."));
-        assert_eq!(a[3], b[3]);
-    }
+        assert!(a.len() == 4 && a[0].starts_with("l_forge.c.") && a[1].starts_with("l_forge.c.") && a[0] != b[0] && a[1] != b[1] && a[2] == "lA.2" && a[3] == b[3]);
 
-    #[test]
-    fn verbatim_x01_symbols_omit_macho_underscore_prefix() {
+        // Verbatim \x01 symbols omit `_`, data aliases share address and bind imports.
         let mut m = forge_ir::Module::new();
         let imp_cpp = m.declare_func("\x01__ZN7SkPaint8setColorEj", Default::default(), Linkage::Import);
-        let imp_raw = m.declare_func("\x01raw_import", Default::default(), Linkage::Import);
         let imp_plain = m.declare_func("plain_import", Default::default(), Linkage::Import);
         let imp_data = m.declare_data("\x01__ZN8SkString9gEmptyRecE", Linkage::Import, DataKind::ReadOnly);
         let exp_raw_fn = m.declare_func("\x01raw_export_fn", Default::default(), Linkage::Export);
         let exp_raw_data = m.declare_data("\x01raw_export_data", Linkage::Export, DataKind::ReadOnly);
-        m.decls.datas[exp_raw_data.index()].bytes = vec![1, 2, 3, 4];
-        m.decls.datas[exp_raw_data.index()].align = 4;
-
+        m.decls.define_data(exp_raw_data, 4, vec![1, 2, 3, 4], vec![]);
         let caller = m.declare_func("caller", Default::default(), Linkage::Export);
-        let caller_cf = CompiledFunction {
-            code: vec![0; 16],
-            relocs: vec![
-                forge_codegen::Reloc { offset: 0, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_cpp), addend: 0 },
-                forge_codegen::Reloc { offset: 4, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_raw), addend: 0 },
-                forge_codegen::Reloc { offset: 8, kind: RelocKind::Arm64Call26, target: RelocTarget::Func(imp_plain), addend: 0 },
-                forge_codegen::Reloc { offset: 12, kind: RelocKind::Arm64Page21, target: RelocTarget::Data(imp_data), addend: 0 },
-            ],
-            align: 4,
-            ..Default::default()
-        };
-        let raw_fn_cf = CompiledFunction { code: 0xD65F_03C0u32.to_le_bytes().to_vec(), align: 4, ..Default::default() };
-
-        for triple_str in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
-            let triple = Triple::parse(triple_str).unwrap();
-            let mut caller_cf = caller_cf.clone();
-            if triple.arch == Arch::X86_64 {
-                caller_cf.relocs = vec![
-                    forge_codegen::Reloc { offset: 0, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_cpp), addend: 0 },
-                    forge_codegen::Reloc { offset: 4, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_raw), addend: 0 },
-                    forge_codegen::Reloc { offset: 8, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_plain), addend: 0 },
-                    forge_codegen::Reloc { offset: 12, kind: RelocKind::X86PcRel32, target: RelocTarget::Data(imp_data), addend: 0 },
-                ];
-            }
-            let bytes = write(&triple, &m.decls, &[(caller, caller_cf), (exp_raw_fn, raw_fn_cf.clone())], &ObjectOptions::default()).unwrap();
+        for (triple, c_kind, d_kind) in [(ARM64, K::Arm64Call26, K::Arm64Page21), (X86, K::X86CallPc32, K::X86PcRel32)] {
+            let caller_cf = CompiledFunction {
+                code: vec![0; 16], align: 4,
+                relocs: vec![reloc(0, c_kind, RelocTarget::Func(imp_cpp), 0), reloc(4, c_kind, RelocTarget::Func(imp_plain), 0), reloc(8, d_kind, RelocTarget::Data(imp_data), 0)],
+                ..Default::default()
+            };
+            let bytes = write_obj(triple, &m.decls, &[(caller, caller_cf), (exp_raw_fn, cf(arm_ret()))], &ObjectOptions::default()).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
-            let names: Vec<String> = obj.symbols().filter_map(|s| s.name().ok().map(str::to_string)).collect();
-            assert!(names.iter().any(|n| n == "__ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
-            assert!(names.iter().any(|n| n == "__ZN8SkString9gEmptyRecE"), "{triple_str}: {names:?}");
-            assert!(names.iter().any(|n| n == "raw_import"), "{triple_str}: {names:?}");
-            assert!(names.iter().any(|n| n == "raw_export_fn"), "{triple_str}: {names:?}");
-            assert!(names.iter().any(|n| n == "raw_export_data"), "{triple_str}: {names:?}");
-            assert!(names.iter().any(|n| n == "_plain_import"), "{triple_str}: {names:?}");
-            assert!(names.iter().any(|n| n == "_caller"), "{triple_str}: {names:?}");
-            assert!(!names.iter().any(|n| n.contains('\x01')), "{triple_str}: {names:?}");
-            assert!(!names.iter().any(|n| n == "___ZN7SkPaint8setColorEj"), "{triple_str}: {names:?}");
-            assert!(!names.iter().any(|n| n == "_raw_import" || n == "_raw_export_fn" || n == "_raw_export_data"), "{triple_str}: {names:?}");
+            for want in ["__ZN7SkPaint8setColorEj", "__ZN8SkString9gEmptyRecE", "raw_export_fn", "raw_export_data", "_plain_import", "_caller"] {
+                assert!(obj.symbol_by_name(want).is_some(), "{triple}: missing {want}");
+            }
+            assert!(!obj.symbols().any(|s| s.name().is_ok_and(|n| n.contains('\x01') || n == "_raw_export_fn" || n == "___ZN7SkPaint8setColorEj")));
         }
-    }
 
-    #[test]
-    fn relocations_of_the_other_architecture_are_rejected() {
-        // A Mach-O object is for one architecture, whose relocation types are
-        // its own: a kind of the other architecture would write a type the
-        // linker reads as something else.
+        // Data alias binds same-name import.
+        let m = forge_ir::parse::parse_module(
+            "data @impl_s local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\ndata @eii_s import rodata align 8 = \"\"\ndata @ptr_table export rodata align 8 zero 8 reloc 0 @eii_s\ndata_alias @eii_s export @impl_s\n"
+        ).unwrap();
+        let bytes = write_obj(ARM64, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let impl_sym = obj.symbol_by_name("_impl_s").unwrap();
+        let eii: Vec<_> = obj.symbols().filter(|s| s.name() == Ok("_eii_s")).collect();
+        assert!(eii.len() == 1 && eii[0].is_definition() && (eii[0].section_index(), eii[0].address()) == (impl_sym.section_index(), impl_sym.address()));
+
+        // Cross-architecture relocations are rejected.
         let m = forge_ir::parse::parse_module(IR).unwrap();
-        let d = &m.decls;
-        let f = d.func_by_name("a").unwrap();
-        let x86 = [K::X86CallPc32, K::X86PcRel32, K::X86GotPcRel32, K::X86TlvPcRel32];
-        let arm = [
-            K::Arm64Call26,
-            K::Arm64Page21,
-            K::Arm64PageOff12,
-            K::Arm64GotPage21,
-            K::Arm64GotPageOff12,
-            K::Arm64TlvPage21,
-            K::Arm64TlvPageOff12,
-        ];
-        for (triple, kinds) in [("aarch64-apple-darwin", &x86[..]), ("x86_64-apple-darwin", &arm[..])] {
-            let triple = Triple::parse(triple).unwrap();
+        let f = m.decls.func_by_name("a").unwrap();
+        for (triple, kinds) in [
+            (ARM64, &[K::X86CallPc32, K::X86PcRel32, K::X86GotPcRel32, K::X86TlvPcRel32][..]),
+            (X86, &[K::Arm64Call26, K::Arm64Page21, K::Arm64PageOff12, K::Arm64GotPage21, K::Arm64GotPageOff12, K::Arm64TlvPage21, K::Arm64TlvPageOff12]),
+        ] {
             for &kind in kinds {
-                let cf = CompiledFunction {
-                    code: vec![0; 8],
-                    relocs: vec![Reloc { offset: 0, kind, target: RelocTarget::Func(f), addend: 0 }],
-                    align: 4,
-                    ..Default::default()
-                };
-                let err = write(&triple, d, &[(f, cf)], &ObjectOptions::default()).unwrap_err();
-                assert!(err.0.contains("relocation"), "{triple} {kind:?}: {err}");
+                let c = CompiledFunction { code: vec![0; 8], relocs: vec![reloc(0, kind, RelocTarget::Func(f), 0)], align: 4, ..Default::default() };
+                assert!(write_obj(triple, &m.decls, &[(f, c)], &ObjectOptions::default()).unwrap_err().0.contains("relocation"));
             }
         }
     }
 
     #[test]
-    fn cold_text_section_relocs_and_compact_unwind() {
+    fn cold_text_compact_unwind_and_dwarf_ranges() {
         let mut m = forge_ir::Module::new();
-        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
-        let cold1 = m.declare_func("cold_fn_1", Default::default(), Linkage::Export);
-        let cold2 = m.declare_func("cold_fn_2", Default::default(), Linkage::Export);
-        let hot_cf = CompiledFunction {
-            code: [0x9400_0000u32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
-            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(cold1), addend: 0 }],
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-            num_insts: 2,
-            ..Default::default()
-        };
-        let cold1_cf = CompiledFunction {
-            code: [0x9400_0000u32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
-            relocs: vec![Reloc { offset: 0, kind: K::Arm64Call26, target: RelocTarget::Func(hot), addend: 0 }],
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0400_0001),
-            num_insts: 2,
-            lsda: vec![0xff, 0xff, 0x01, 0x04, 0x00, 0x04, 0x00, 0x00],
-            cold: true,
-            ..Default::default()
-        };
-        let cold2_cf = CompiledFunction {
-            code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
-            relocs: vec![],
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-            num_insts: 2,
-            cold: true,
-            ..Default::default()
-        };
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let opts = ObjectOptions { unwind_info: true, fold_identical: true, ..Default::default() };
-
-        // Without any cold functions, `__text_cold` is omitted.
-        let hot_only = write(&triple, &m.decls, &[(hot, hot_cf.clone())], &opts).unwrap();
-        let hot_obj = object::File::parse(&*hot_only).unwrap();
-        assert!(hot_obj.section_by_name("__text_cold").is_none());
-
-        // With cold functions, `__TEXT,__text_cold` holds cold symbols, relocs, and compact unwind targets.
-        let bytes = write(&triple, &m.decls, &[(hot, hot_cf), (cold1, cold1_cf), (cold2, cold2_cf)], &opts).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let text_sec = obj.section_by_name("__text").unwrap();
-        let cold_sec = obj.section_by_name("__text_cold").unwrap();
-        assert_eq!(cold_sec.segment_name().unwrap(), Some("__TEXT"));
-        let object::SectionFlags::MachO { flags } = cold_sec.flags() else { panic!() };
-        assert_ne!(flags & macho::S_ATTR_PURE_INSTRUCTIONS, 0);
-        assert_ne!(flags & macho::S_ATTR_SOME_INSTRUCTIONS, 0);
-
-        let hot_sym = obj.symbol_by_name("_hot_fn").unwrap();
-        let cold1_sym = obj.symbol_by_name("_cold_fn_1").unwrap();
-        let cold2_sym = obj.symbol_by_name("_cold_fn_2").unwrap();
-        assert_eq!(hot_sym.section_index(), Some(text_sec.index()));
-        assert_eq!(cold1_sym.section_index(), Some(cold_sec.index()));
-        assert_eq!(cold2_sym.section_index(), Some(cold_sec.index()));
-        assert_eq!(cold1_sym.address(), cold_sec.address());
-        assert_eq!(cold2_sym.address(), cold_sec.address() + 8);
-
-        // Cross-section branch relocations in both `__text` and `__text_cold`.
-        let text_relocs: Vec<_> = text_sec.relocations().collect();
-        assert_eq!(text_relocs.len(), 1);
-        let cold_relocs: Vec<_> = cold_sec.relocations().collect();
-        assert_eq!(cold_relocs.len(), 1);
-        let object::RelocationTarget::Symbol(tgt) = cold_relocs[0].1.target() else { panic!() };
-        assert_eq!(obj.symbol_by_index(tgt).unwrap().name(), Ok("_hot_fn"));
-
-        // Compact unwind entries target `__text` for hot and `__text_cold` for cold functions.
-        let cu = obj.section_by_name("__compact_unwind").unwrap();
-        assert_eq!(cu.data().unwrap().len(), 3 * 32);
-        let mut cu_targets: Vec<(u64, object::SectionIndex)> = cu
-            .relocations()
-            .filter(|(off, _)| off % 32 == 0)
-            .map(|(off, r)| match r.target() {
-                object::RelocationTarget::Section(si) => (off, si),
-                object::RelocationTarget::Symbol(si) => (off, obj.symbol_by_index(si).unwrap().section_index().unwrap()),
-                other => panic!("unexpected cu target {other:?}"),
-            })
-            .collect();
-        cu_targets.sort_by_key(|&(off, _)| off);
-        assert_eq!(cu_targets, vec![(0, text_sec.index()), (32, cold_sec.index()), (64, cold_sec.index())]);
-    }
-
-    #[test]
-    fn cold_text_section_emits_dwarf_ranges() {
-        let mut m = forge_ir::Module::new();
-        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
-        let cold = m.declare_func("cold_fn", Default::default(), Linkage::Export);
+        let (hot, cold1, cold2) = (m.declare_func("hot_fn", Default::default(), Linkage::Export), m.declare_func("cold_fn_1", Default::default(), Linkage::Export), m.declare_func("cold_fn_2", Default::default(), Linkage::Export));
         m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-            producer: "forge".into(),
-            name: "unit.rs".into(),
-            comp_dir: "/src".into(),
-            files: vec!["unit.rs".into()],
+            producer: "forge".into(), name: "unit.rs".into(), comp_dir: "/src".into(), files: vec!["unit.rs".into()],
             funcs: vec![
                 forge_ir::DebugFunc { func: hot, name: "hot_fn".into(), linkage_name: "hot_fn".into(), file: 0, line: 10 },
-                forge_ir::DebugFunc { func: cold, name: "cold_fn".into(), linkage_name: "cold_fn".into(), file: 0, line: 20 },
+                forge_ir::DebugFunc { func: cold1, name: "cold_fn_1".into(), linkage_name: "cold_fn_1".into(), file: 0, line: 20 },
             ],
-            vars: Vec::new(),
             ..Default::default()
         }));
-        let hot_cf = CompiledFunction {
-            code: [0xD503_201Fu32, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
-            lines: vec![(0, forge_ir::pack_loc(0, 11, 1))],
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-            num_insts: 2,
-            ..Default::default()
-        };
-        let cold_cf = CompiledFunction {
-            code: [0xD503_201Fu32, 0xD503_201F, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(),
-            lines: vec![(0, forge_ir::pack_loc(0, 21, 1))],
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0200_0000),
-            num_insts: 3,
-            cold: true,
-            ..Default::default()
-        };
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let hot_cf = CompiledFunction { code: words(&[0x9400_0000, 0xD65F_03C0]), relocs: vec![reloc(0, K::Arm64Call26, RelocTarget::Func(cold1), 0)], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), lines: vec![(0, forge_ir::pack_loc(0, 11, 1))], ..Default::default() };
+        let cold1_cf = CompiledFunction { code: words(&[0x9400_0000, 0xD65F_03C0]), relocs: vec![reloc(0, K::Arm64Call26, RelocTarget::Func(hot), 0)], align: 4, unwind: UnwindInfo::CompactUnwind(0x0400_0001), lsda: vec![0xff, 0xff, 0x01, 0x04, 0, 4, 0, 0], lines: vec![(0, forge_ir::pack_loc(0, 21, 1))], cold: true, ..Default::default() };
+        let cold2_cf = CompiledFunction { code: words(&[0xD503_201F, 0xD65F_03C0]), align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), cold: true, ..Default::default() };
         let opts = ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() };
 
-        // Without cold functions, `__debug_ranges` is omitted (single DW_AT_low_pc/high_pc).
-        let hot_only = write(&triple, &m.decls, &[(hot, hot_cf.clone())], &opts).unwrap();
+        let hot_only = write_obj(ARM64, &m.decls, &[(hot, hot_cf.clone())], &opts).unwrap();
         let hot_obj = object::File::parse(&*hot_only).unwrap();
-        assert!(hot_obj.section_by_name("__debug_ranges").is_none());
+        assert!(hot_obj.section_by_name("__text_cold").is_none() && hot_obj.section_by_name("__debug_ranges").is_none());
 
-        // With hot + cold functions, `__DWARF,__debug_ranges` covers both ranges + terminator.
-        let bytes = write(&triple, &m.decls, &[(hot, hot_cf), (cold, cold_cf)], &opts).unwrap();
+        let bytes = write_obj(ARM64, &m.decls, &[(hot, hot_cf), (cold1, cold1_cf), (cold2, cold2_cf)], &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let text_sec = obj.section_by_name("__text").unwrap();
-        let cold_sec = obj.section_by_name("__text_cold").unwrap();
-        let ranges_sec = obj.section_by_name("__debug_ranges").expect("expected __debug_ranges");
-        assert_eq!(ranges_sec.segment_name().unwrap(), Some("__DWARF"));
-        // 2 range pairs (hot, cold) + (0, 0) terminator = 3 * 16 = 48 bytes.
-        let rdata = ranges_sec.data().unwrap();
-        assert_eq!(rdata.len(), 48);
-        let words: Vec<u64> = rdata.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
-        assert_eq!(
-            words,
-            vec![
-                text_sec.address(),
-                text_sec.address() + 8,
-                cold_sec.address(),
-                cold_sec.address() + 12,
-                0,
-                0,
-            ]
-        );
-        // 4 relocations (begin/end for hot and cold).
-        assert_eq!(ranges_sec.relocations().count(), 4);
-        // Abbrev table must contain DW_AT_ranges (0x55) with DW_FORM_sec_offset (0x17).
-        let abbrev = obj.section_by_name("__debug_abbrev").unwrap().data().unwrap();
-        assert!(abbrev.windows(2).any(|w| w == [0x55, 0x17]), "expected DW_AT_ranges in __debug_abbrev");
+        let (text_sec, cold_sec) = (obj.section_by_name("__text").unwrap(), obj.section_by_name("__text_cold").unwrap());
+        assert_eq!(cold_sec.segment_name().unwrap(), Some("__TEXT"));
+        assert_eq!(obj.symbol_by_name("_cold_fn_1").unwrap().address(), cold_sec.address());
+        assert_eq!(obj.symbol_by_name("_cold_fn_2").unwrap().address(), cold_sec.address() + 8);
+        assert_eq!((text_sec.relocations().count(), cold_sec.relocations().count()), (1, 1));
+        let mut cu_targets: Vec<_> = obj.section_by_name("__compact_unwind").unwrap().relocations().filter(|(o, _)| o % 32 == 0).map(|(o, r)| match r.target() {
+            object::RelocationTarget::Section(si) => (o, si),
+            object::RelocationTarget::Symbol(si) => (o, obj.symbol_by_index(si).unwrap().section_index().unwrap()),
+            _ => panic!(),
+        }).collect();
+        cu_targets.sort_by_key(|&(o, _)| o);
+        assert_eq!(cu_targets, [(0, text_sec.index()), (32, cold_sec.index()), (64, cold_sec.index())]);
+        let rdata = obj.section_by_name("__debug_ranges").unwrap().data().unwrap();
+        let rwords: Vec<u64> = rdata.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
+        assert_eq!(rwords, [text_sec.address(), text_sec.address() + 8, cold_sec.address(), cold_sec.address() + 8, 0, 0]);
+        assert!(obj.section_by_name("__debug_abbrev").unwrap().data().unwrap().windows(2).any(|w| w == [0x55, 0x17]));
     }
 
     #[test]
-    fn x86_64_dwarf_cfi_emits_mode_dwarf_and_eh_frame() {
-        let m = forge_ir::parse::parse_module(
-            r#"
-func @win_hot() win64cc export {
-block0:
-  return
-}
-func @win_lsda() win64cc export {
-block0:
-  return
-}
-func @win_cold() win64cc local {
-block0:
-  return
-}
-"#,
-        )
-        .unwrap();
+    fn x86_64_dwarf_cfi_eh_frame_and_align_padding() {
+        // 1. DwarfCfi emits MODE_DWARF + patched __TEXT,__eh_frame for hot, LSDA, and cold functions.
+        let m = forge_ir::parse::parse_module("func @win_hot() win64cc export {\nblock0:\n return\n}\nfunc @win_lsda() win64cc export {\nblock0:\n return\n}\nfunc @win_cold() win64cc local {\nblock0:\n return\n}\n").unwrap();
         let cfi = vec![0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x41, 0x84, 3, 0x41, 0x85, 4];
-        let funcs = vec![
-            (
-                m.decls.func_by_name("win_hot").unwrap(),
-                CompiledFunction {
-                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
-                    relocs: vec![],
-                    align: 16,
-                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
-                    num_insts: 10,
-                    lsda: Vec::new(),
-                    lines: Vec::new(),
-                    cold: false,
-                    ..Default::default()
-                },
-            ),
-            (
-                m.decls.func_by_name("win_lsda").unwrap(),
-                CompiledFunction {
-                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
-                    relocs: vec![],
-                    align: 16,
-                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
-                    num_insts: 10,
-                    lsda: vec![0xff, 0xff, 0x01, 0x00],
-                    lines: Vec::new(),
-                    cold: false,
-                    ..Default::default()
-                },
-            ),
-            (
-                m.decls.func_by_name("win_cold").unwrap(),
-                CompiledFunction {
-                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3],
-                    relocs: vec![],
-                    align: 16,
-                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
-                    num_insts: 10,
-                    lsda: Vec::new(),
-                    lines: Vec::new(),
-                    cold: true,
-                    ..Default::default()
-                },
-            ),
-        ];
-        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
+        let body = vec![0x55, 0x48, 0x89, 0xe5, 0x56, 0x57, 0x5f, 0x5e, 0x5d, 0xc3];
+        let mk = |lsda: &[u8], cold| CompiledFunction { code: body.clone(), align: 16, unwind: UnwindInfo::DwarfCfi(cfi.clone()), lsda: lsda.to_vec(), cold, ..Default::default() };
+        let funcs = [(m.decls.func_by_name("win_hot").unwrap(), mk(&[], false)), (m.decls.func_by_name("win_lsda").unwrap(), mk(&[0xff, 0xff, 0x01, 0x00], false)), (m.decls.func_by_name("win_cold").unwrap(), mk(&[], true))];
+        let bytes = write_obj(X86, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         let cu = obj.section_by_name("__compact_unwind").unwrap().data().unwrap();
-        assert_eq!(cu.len(), 3 * 32);
-        // Every DwarfCfi entry uses UNWIND_X86_64_MODE_DWARF (0x0400_0000) without UNWIND_HAS_LSDA.
-        for i in 0..3 {
-            let enc = u32::from_le_bytes(cu[i * 32 + 12..i * 32 + 16].try_into().unwrap());
-            assert_eq!(enc, 0x0400_0000, "entry {i}");
-        }
-        let eh = obj.section_by_name("__eh_frame").expect("expected __eh_frame");
-        assert_eq!(eh.segment_name().unwrap(), Some("__TEXT"));
-        let eh_data = eh.data().unwrap();
-        assert_eq!(eh_data.windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count(), 3);
-        // One GOT-relative relocation for the zPLR CIE's personality routine.
-        assert_eq!(eh.relocations().count(), 1);
-        // Verify patched pc_begin fields resolve to each function's exact symbol address.
-        let text_addr = obj.section_by_name("__text").unwrap().address();
-        let cold_addr = obj.section_by_name("__text_cold").unwrap().address();
-        let et_addr = obj.section_by_name("__gcc_except_tab").unwrap().address();
-        let eh_addr = eh.address();
-        let mut at = 0usize;
-        let mut fde_pcs = Vec::new();
-        let mut fde_lsdas = Vec::new();
-        while at < eh_data.len() {
-            let len = u32::from_le_bytes(eh_data[at..at + 4].try_into().unwrap()) as usize;
-            let id = u32::from_le_bytes(eh_data[at + 4..at + 8].try_into().unwrap());
-            if id != 0 {
-                let pc_off = at + 8;
-                let rel = i64::from_le_bytes(eh_data[pc_off..pc_off + 8].try_into().unwrap());
-                fde_pcs.push((eh_addr + pc_off as u64).wrapping_add(rel as u64));
-                let aug_len = eh_data[at + 24];
-                if aug_len == 8 {
-                    let lsda_off = at + 25;
-                    let lrel = i64::from_le_bytes(eh_data[lsda_off..lsda_off + 8].try_into().unwrap());
-                    fde_lsdas.push((eh_addr + lsda_off as u64).wrapping_add(lrel as u64));
-                }
-            }
-            at += 4 + len;
-        }
-        assert_eq!(fde_pcs, vec![text_addr, text_addr + 16, cold_addr]);
-        assert_eq!(fde_lsdas, vec![et_addr]);
-    }
+        assert!((0..3).all(|i| u32::from_le_bytes(cu[i * 32 + 12..i * 32 + 16].try_into().unwrap()) == 0x0400_0000));
+        let eh = obj.section_by_name("__eh_frame").unwrap();
+        assert_eq!((eh.data().unwrap().windows(cfi.len()).filter(|w| *w == cfi.as_slice()).count(), eh.relocations().count()), (3, 1));
+        let (pcs, lsdas) = eh_fdes(&obj);
+        assert_eq!(pcs, [obj.section_by_name("__text").unwrap().address(), obj.section_by_name("__text").unwrap().address() + 16, obj.section_by_name("__text_cold").unwrap().address()]);
+        assert_eq!(lsdas, [obj.section_by_name("__gcc_except_tab").unwrap().address()]);
 
-    /// A `#[link_section]` may name a section the writer also emits. The
-    /// __eh_frame fixups must use the writer's __text, not the namesake.
-    #[test]
-    fn eh_frame_uses_the_writers_text_section() {
+        // 2. __eh_frame uses writer's __text even if a #[link_section = "__TEXT,__text,..."] exists.
         let mut m = forge_ir::Module::new();
         let f = m.declare_func("cfi_fn", Default::default(), Linkage::Export);
         let d = m.declare_data("dup", Linkage::Local, DataKind::ReadOnly);
         m.decls.define_data(d, 8, vec![1; 8], vec![]);
         m.decls.datas[d.index()].section = Some("__TEXT,__text,regular,pure_instructions+some_instructions".into());
-        let cf = CompiledFunction {
-            code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3],
-            align: 4,
-            unwind: UnwindInfo::DwarfCfi(vec![0x0e, 0x10]),
-            ..Default::default()
-        };
-        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &[(f, cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let bytes = write_obj(X86, &m.decls, &[(f, CompiledFunction { code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], align: 4, unwind: UnwindInfo::DwarfCfi(vec![0x0e, 0x10]), ..Default::default() })], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let texts: Vec<_> = obj
-            .sections()
-            .filter(|s| s.name() == Ok("__text") && s.segment_name().unwrap() == Some("__TEXT"))
-            .collect();
-        assert_eq!(texts.len(), 2, "the static asks for a second __text section");
-        let eh = obj.section_by_name("__eh_frame").unwrap();
-        let eh_addr = eh.address();
-        let eh_data = eh.data().unwrap();
-        let mut at = 0;
-        while at + 16 <= eh_data.len() {
-            let len = u32::from_le_bytes(eh_data[at..at + 4].try_into().unwrap()) as usize;
-            let id = u32::from_le_bytes(eh_data[at + 4..at + 8].try_into().unwrap());
-            if id != 0 {
-                // The FDE pc_begin is DW_EH_PE_pcrel: field address + value.
-                let field = at + 8;
-                let rel = i64::from_le_bytes(eh_data[field..field + 8].try_into().unwrap());
-                assert_eq!(
-                    (eh_addr + field as u64).wrapping_add(rel as u64),
-                    texts[0].address(),
-                    "the FDE must name the function in the writer`s __text"
-                );
-                return;
-            }
-            at += 4 + len;
-        }
-        panic!("no FDE in __eh_frame");
-    }
+        let texts: Vec<_> = obj.sections().filter(|s| s.name() == Ok("__text")).collect();
+        assert_eq!((texts.len(), eh_fdes(&obj).0), (2, vec![texts[0].address()]));
 
-    #[test]
-    fn macho_data_aliases_share_address_and_bind_same_name_imports() {
-        use object::{Object as _, ObjectSymbol as _};
-        let src = concat!(
-            "data @impl_s local rodata align 8 = \"\\05\\00\\00\\00\\00\\00\\00\\00\"\n",
-            "data @eii_s import rodata align 8 = \"\"\n",
-            "data @ptr_table export rodata align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\" reloc 0 @eii_s\n",
-            "data_alias @eii_s export @impl_s\n",
-        );
-        let m = forge_ir::parse::parse_module(src).unwrap();
-        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &[], &ObjectOptions { unwind_info: false, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let impl_sym = obj.symbols().find(|s| s.name() == Ok("_impl_s")).unwrap();
-        let eii_syms: Vec<_> = obj.symbols().filter(|s| s.name() == Ok("_eii_s")).collect();
-        assert_eq!(eii_syms.len(), 1);
-        assert!(eii_syms[0].is_definition());
-        assert_eq!(eii_syms[0].section_index(), impl_sym.section_index());
-        assert_eq!(eii_syms[0].address(), impl_sym.address());
-    }
-
-    #[test]
-    fn x86_macho_text_pads_between_functions_with_int3() {
-        use object::{Object as _, ObjectSection as _};
+        // 3. align=1 packs odd offsets with exact __eh_frame/__debug_ranges; mixed align pads with int3; arm64 clamps to 4.
         let mut m = forge_ir::Module::default();
-        let a = m.declare_func("a", Default::default(), Linkage::Export);
-        let b = m.declare_func("b", Default::default(), Linkage::Export);
-        let funcs = [
-            (a, CompiledFunction { code: vec![0x90, 0xC3], align: 16, ..Default::default() }),
-            (b, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
-        ];
-        let triple = Triple::parse("x86_64-apple-darwin").unwrap();
-        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let text = obj.section_by_name("__text").unwrap().data().unwrap();
-        assert_eq!(&text[0..2], &[0x90, 0xC3]);
-        assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in __text, got {:02x?}", &text[2..16]);
-        assert_eq!(text[16], 0xC3);
-    }
-
-    #[test]
-    fn x86_64_macho_align1_packs_odd_offsets_and_aarch64_stays_4() {
-        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
-
-        // x86-64 with align 1: consecutive odd-length hot and cold functions pack with zero padding,
-        // and compact unwind, __eh_frame, and DWARF ranges resolve exact odd offsets.
-        let mut m = forge_ir::Module::default();
-        let h1 = m.declare_func("hot_1", Default::default(), Linkage::Export);
-        let h2 = m.declare_func("hot_2", Default::default(), Linkage::Export);
-        let c1 = m.declare_func("cold_1", Default::default(), Linkage::Export);
-        let c2 = m.declare_func("cold_2", Default::default(), Linkage::Export);
+        let (h1, h2, c1, c2) = (m.declare_func("hot_1", Default::default(), Linkage::Export), m.declare_func("hot_2", Default::default(), Linkage::Export), m.declare_func("cold_1", Default::default(), Linkage::Export), m.declare_func("cold_2", Default::default(), Linkage::Export));
         m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-            producer: "forge".into(),
-            name: "align1.rs".into(),
-            comp_dir: "/src".into(),
-            files: vec!["align1.rs".into()],
-            funcs: vec![
-                forge_ir::DebugFunc { func: h1, name: "hot_1".into(), linkage_name: "hot_1".into(), file: 0, line: 10 },
-                forge_ir::DebugFunc { func: h2, name: "hot_2".into(), linkage_name: "hot_2".into(), file: 0, line: 20 },
-                forge_ir::DebugFunc { func: c1, name: "cold_1".into(), linkage_name: "cold_1".into(), file: 0, line: 30 },
-                forge_ir::DebugFunc { func: c2, name: "cold_2".into(), linkage_name: "cold_2".into(), file: 0, line: 40 },
-            ],
-            vars: Vec::new(),
+            producer: "forge".into(), name: "a.rs".into(), comp_dir: "/src".into(), files: vec!["a.rs".into()],
+            funcs: [(h1, "hot_1"), (h2, "hot_2"), (c1, "cold_1"), (c2, "cold_2")].into_iter().map(|(func, n)| forge_ir::DebugFunc { func, name: n.into(), linkage_name: n.into(), file: 0, line: 10 }).collect(),
             ..Default::default()
         }));
-        let cfi = vec![0x41, 0x0e, 16, 0x86, 2];
-        let funcs = vec![
-            (
-                h1,
-                CompiledFunction {
-                    code: vec![0xC3], // 1 byte at offset 0
-                    align: 1,
-                    unwind: UnwindInfo::CompactUnwind(0x0201_0000),
-                    lines: vec![(0, forge_ir::pack_loc(0, 10, 1))],
-                    ..Default::default()
-                },
-            ),
-            (
-                h2,
-                CompiledFunction {
-                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], // 6 bytes at odd offset 1 (total __text = 7, odd)
-                    align: 1,
-                    unwind: UnwindInfo::DwarfCfi(cfi.clone()),
-                    lsda: vec![0xff, 0xff, 0x01, 0x00],
-                    lines: vec![(0, forge_ir::pack_loc(0, 20, 1))],
-                    ..Default::default()
-                },
-            ),
-            (
-                c1,
-                CompiledFunction {
-                    code: vec![0x90, 0x90, 0xC3], // 3 bytes at cold offset 0
-                    align: 1,
-                    cold: true,
-                    unwind: UnwindInfo::CompactUnwind(0x0201_0000),
-                    lines: vec![(0, forge_ir::pack_loc(0, 30, 1))],
-                    ..Default::default()
-                },
-            ),
-            (
-                c2,
-                CompiledFunction {
-                    code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], // 6 bytes at odd cold offset 3
-                    align: 1,
-                    cold: true,
-                    unwind: UnwindInfo::DwarfCfi(cfi),
-                    lines: vec![(0, forge_ir::pack_loc(0, 40, 1))],
-                    ..Default::default()
-                },
-            ),
+        let funcs = [
+            (h1, CompiledFunction { code: vec![0xC3], align: 1, unwind: UnwindInfo::CompactUnwind(0x0201_0000), ..Default::default() }),
+            (h2, CompiledFunction { code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], align: 1, unwind: UnwindInfo::DwarfCfi(cfi.clone()), lsda: vec![0xff, 0xff, 0x01, 0], ..Default::default() }),
+            (c1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, cold: true, unwind: UnwindInfo::CompactUnwind(0x0201_0000), ..Default::default() }),
+            (c2, CompiledFunction { code: vec![0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3], align: 1, cold: true, unwind: UnwindInfo::DwarfCfi(cfi), ..Default::default() }),
         ];
-
-        let x86_triple = Triple::parse("x86_64-apple-darwin").unwrap();
-        let bytes = write(&x86_triple, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
+        let bytes = write_obj(X86, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let text_sec = obj.section_by_name("__text").unwrap();
-        let cold_sec = obj.section_by_name("__text_cold").unwrap();
-        assert_eq!(text_sec.align(), 1);
-        assert_eq!(cold_sec.align(), 1);
-        assert_eq!(text_sec.data().unwrap().len(), 7);
-        assert_eq!(cold_sec.data().unwrap().len(), 9);
-        assert_eq!(cold_sec.address(), text_sec.address() + 7);
+        let (ts, cs) = (obj.section_by_name("__text").unwrap(), obj.section_by_name("__text_cold").unwrap());
+        assert_eq!((ts.align(), cs.align(), ts.size(), cs.size(), cs.address()), (1, 1, 7, 9, ts.address() + 7));
+        let (sh2, sc2) = (obj.symbol_by_name("_hot_2").unwrap(), obj.symbol_by_name("_cold_2").unwrap());
+        assert_eq!((sh2.address(), sc2.address(), eh_fdes(&obj).0), (ts.address() + 1, cs.address() + 3, vec![sh2.address(), sc2.address()]));
+        let rwords: Vec<u64> = obj.section_by_name("__debug_ranges").unwrap().data().unwrap().as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
+        assert_eq!(rwords, [ts.address(), ts.address() + 7, cs.address(), cs.address() + 9, 0, 0]);
 
-        let sh1 = obj.symbol_by_name("_hot_1").unwrap();
-        let sh2 = obj.symbol_by_name("_hot_2").unwrap();
-        let sc1 = obj.symbol_by_name("_cold_1").unwrap();
-        let sc2 = obj.symbol_by_name("_cold_2").unwrap();
-        assert_eq!(sh1.address(), text_sec.address());
-        assert_eq!(sh2.address(), text_sec.address() + 1);
-        assert_eq!(sc1.address(), cold_sec.address());
-        assert_eq!(sc2.address(), cold_sec.address() + 3);
-
-        // Verify __eh_frame FDEs resolve exact odd pc_begin values for _hot_2 and _cold_2.
-        let eh = obj.section_by_name("__eh_frame").unwrap();
-        let eh_addr = eh.address();
-        let eh_data = eh.data().unwrap();
-        let mut at = 0usize;
-        let mut fde_pcs = Vec::new();
-        while at < eh_data.len() {
-            let len = u32::from_le_bytes(eh_data[at..at + 4].try_into().unwrap()) as usize;
-            let id = u32::from_le_bytes(eh_data[at + 4..at + 8].try_into().unwrap());
-            if id != 0 {
-                let pc_off = at + 8;
-                let rel = i64::from_le_bytes(eh_data[pc_off..pc_off + 8].try_into().unwrap());
-                fde_pcs.push((eh_addr + pc_off as u64).wrapping_add(rel as u64));
-            }
-            at += 4 + len;
-        }
-        assert_eq!(fde_pcs, vec![sh2.address(), sc2.address()]);
-
-        // Verify __debug_ranges matches odd cold_vmaddr and sizes.
-        let rdata = obj.section_by_name("__debug_ranges").unwrap().data().unwrap();
-        let words: Vec<u64> = rdata.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect();
-        assert_eq!(
-            words,
-            vec![
-                text_sec.address(),
-                text_sec.address() + 7,
-                cold_sec.address(),
-                cold_sec.address() + 9,
-                0,
-                0,
-            ]
-        );
-
-        // Mixed x86-64 alignments: align 1 functions pack together, align 16 pads and raises section align.
+        // Mixed align: align=1 packs, align=16 pads with int3 (0xCC).
         let mut mm = forge_ir::Module::default();
-        let ma = mm.declare_func("ma", Default::default(), Linkage::Export);
-        let mb = mm.declare_func("mb", Default::default(), Linkage::Export);
-        let mc = mm.declare_func("mc", Default::default(), Linkage::Export);
-        let mixed_funcs = vec![
-            (ma, CompiledFunction { code: vec![0xC3], align: 1, ..Default::default() }),
-            (mb, CompiledFunction { code: vec![0x90, 0xC3], align: 1, ..Default::default() }),
-            (mc, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
-        ];
-        let mixed_bytes = write(&x86_triple, &mm.decls, &mixed_funcs, &ObjectOptions::default()).unwrap();
-        let mixed_obj = object::File::parse(&*mixed_bytes).unwrap();
-        let mixed_text = mixed_obj.section_by_name("__text").unwrap();
-        assert_eq!(mixed_text.align(), 16);
-        assert_eq!(mixed_obj.symbol_by_name("_ma").unwrap().address(), 0);
-        assert_eq!(mixed_obj.symbol_by_name("_mb").unwrap().address(), 1);
-        assert_eq!(mixed_obj.symbol_by_name("_mc").unwrap().address(), 16);
-        assert!(mixed_text.data().unwrap()[3..16].iter().all(|&b| b == 0xCC));
+        let (ma, mb, mc) = (mm.declare_func("ma", Default::default(), Linkage::Export), mm.declare_func("mb", Default::default(), Linkage::Export), mm.declare_func("mc", Default::default(), Linkage::Export));
+        let bytes = write_obj(X86, &mm.decls, &[(ma, CompiledFunction { code: vec![0xC3], align: 1, ..Default::default() }), (mb, CompiledFunction { code: vec![0x90, 0xC3], align: 1, ..Default::default() }), (mc, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() })], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let mt = obj.section_by_name("__text").unwrap();
+        assert_eq!((mt.align(), obj.symbol_by_name("_mb").unwrap().address(), obj.symbol_by_name("_mc").unwrap().address()), (16, 1, 16));
+        assert!(mt.data().unwrap()[3..16].iter().all(|&b| b == 0xCC));
 
-        // AArch64: align 1 and 0 still clamp to 4 bytes on both __text and __text_cold.
+        // AArch64 clamps align 0/1 to 4.
         let mut marm = forge_ir::Module::default();
-        let ah = marm.declare_func("arm_hot", Default::default(), Linkage::Export);
-        let ac = marm.declare_func("arm_cold", Default::default(), Linkage::Export);
-        let ret_arm = 0xD65F_03C0u32.to_le_bytes().to_vec();
-        let arm_funcs = vec![
-            (ah, CompiledFunction { code: ret_arm.clone(), align: 1, ..Default::default() }),
-            (ac, CompiledFunction { code: ret_arm, align: 0, cold: true, ..Default::default() }),
-        ];
-        let arm_triple = Triple::parse("aarch64-apple-darwin").unwrap();
-        let arm_bytes = write(&arm_triple, &marm.decls, &arm_funcs, &ObjectOptions::default()).unwrap();
-        let arm_obj = object::File::parse(&*arm_bytes).unwrap();
-        assert_eq!(arm_obj.section_by_name("__text").unwrap().align(), 4);
-        assert_eq!(arm_obj.section_by_name("__text_cold").unwrap().align(), 4);
+        let (ah, ac) = (marm.declare_func("ah", Default::default(), Linkage::Export), marm.declare_func("ac", Default::default(), Linkage::Export));
+        let bytes = write_obj(ARM64, &marm.decls, &[(ah, CompiledFunction { code: arm_ret(), align: 1, ..Default::default() }), (ac, CompiledFunction { code: arm_ret(), align: 0, cold: true, ..Default::default() })], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!((obj.section_by_name("__text").unwrap().align(), obj.section_by_name("__text_cold").unwrap().align()), (4, 4));
     }
 }

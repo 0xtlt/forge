@@ -24,8 +24,8 @@ use object::write::{Object, Relocation, SectionId, SymbolId};
 use object::{RelocationFlags, SectionKind};
 use rustc_hash::FxHashMap;
 
-use crate::ObjectError;
 use crate::dwarf::lookup_slot;
+use crate::{ObjectError, cstr};
 
 /// A function with code of its own in the object.
 pub(crate) struct CvFunc<'a> {
@@ -128,11 +128,6 @@ fn u16le(out: &mut Vec<u8>, v: u16) {
 
 fn u32le(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
-}
-
-fn cstr(out: &mut Vec<u8>, s: &str) {
-    out.extend(s.bytes().filter(|&b| b != 0));
-    out.push(0);
 }
 
 /// The length field of a record with `body`: what follows the field,
@@ -533,150 +528,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_names_are_full_windows_paths() {
+    fn file_names_and_truncation_and_line_tables() {
         let dir = r"D:\work\app";
-        assert_eq!(full_path(dir, r"src\main.rs"), r"D:\work\app\src\main.rs");
-        assert_eq!(full_path(dir, "src/lib/../main.rs"), r"D:\work\app\src\main.rs");
-        assert_eq!(full_path(dir, r".\src\.\main.rs"), r"D:\work\app\src\main.rs");
-        assert_eq!(full_path(dir, r"C:\rust\library\core\src\fmt\mod.rs"), r"C:\rust\library\core\src\fmt\mod.rs");
-        assert_eq!(full_path(dir, "C:/rust//core/src/hint.rs"), r"C:\rust\core\src\hint.rs");
-        assert_eq!(full_path(dir, r"\\server\share\x.rs"), r"\\server\share\x.rs");
-        assert_eq!(full_path(dir, r"\\server\share\..\x.rs"), r"\\server\share\x.rs");
-        assert_eq!(full_path(dir, r"\\server\share\dir\..\..\x.rs"), r"\\server\share\x.rs");
-        assert_eq!(full_path(dir, r"\\server\..\x.rs"), r"\\server\x.rs");
-        assert_eq!(full_path("", r"src\main.rs"), r"src\main.rs");
-        assert_eq!(full_path(r"C:\", r"..\x.rs"), r"C:\x.rs");
-        // Unix paths (a remapped prefix) are kept.
-        assert_eq!(full_path("/rustc/abc", "library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
-        assert_eq!(full_path(dir, "/rustc/abc/library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
-        // A Unix directory ending with '/' is not given a second separator
-        // ("//x" is a network path on Windows).
-        assert_eq!(full_path("/", "src/main.rs"), "/src/main.rs");
-        assert_eq!(full_path("/rustc/abc/", "library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
-    }
+        for (d, n, want) in [
+            (dir, r"src\main.rs", r"D:\work\app\src\main.rs"),
+            (dir, "src/lib/../main.rs", r"D:\work\app\src\main.rs"),
+            (dir, r".\src\.\main.rs", r"D:\work\app\src\main.rs"),
+            (dir, r"C:\rust\library\core\src\fmt\mod.rs", r"C:\rust\library\core\src\fmt\mod.rs"),
+            (dir, "C:/rust//core/src/hint.rs", r"C:\rust\core\src\hint.rs"),
+            (dir, r"\\server\share\x.rs", r"\\server\share\x.rs"),
+            (dir, r"\\server\share\..\x.rs", r"\\server\share\x.rs"),
+            (dir, r"\\server\share\dir\..\..\x.rs", r"\\server\share\x.rs"),
+            (dir, r"\\server\..\x.rs", r"\\server\x.rs"),
+            ("", r"src\main.rs", r"src\main.rs"),
+            (r"C:\", r"..\x.rs", r"C:\x.rs"),
+            ("/rustc/abc", "library/core/src/lib.rs", "/rustc/abc/library/core/src/lib.rs"),
+            (dir, "/rustc/abc/library/core/src/lib.rs", "/rustc/abc/library/core/src/lib.rs"),
+            ("/", "src/main.rs", "/src/main.rs"),
+            ("/rustc/abc/", "library/core/src/lib.rs", "/rustc/abc/library/core/src/lib.rs"),
+        ] {
+            assert_eq!(full_path(d, n), want);
+        }
 
-    #[test]
-    fn line_tables_keep_the_last_row_of_an_offset() {
+        // Line table deduplication & bounds.
         use forge_ir::pack_loc;
-        let func = DebugFunc { func: forge_ir::FuncId::new(0), name: "f".into(), linkage_name: String::new(), file: 0, line: 10 };
+        let func = DebugFunc { func: FuncId::new(0), name: "f".into(), linkage_name: String::new(), file: 0, line: 10 };
         let rows = [
-            (0, pack_loc(0, 11, 5)), // replaces the function's own line
-            (4, pack_loc(0, 11, 9)), // the same line
-            (6, pack_loc(0, 0, 0)),  // no line
-            (8, pack_loc(1, 3, 1)),  // another file
-            (8, pack_loc(1, 4, 1)),  // the same offset
-            (12, pack_loc(9, 7, 1)), // no such file
-            (14, pack_loc(0, 12, 1)),
-            (40, pack_loc(0, 13, 1)), // past the end
+            (0, pack_loc(0, 11, 5)), (4, pack_loc(0, 11, 9)), (6, pack_loc(0, 0, 0)),
+            (8, pack_loc(1, 3, 1)), (8, pack_loc(1, 4, 1)), (12, pack_loc(9, 7, 1)),
+            (14, pack_loc(0, 12, 1)), (40, pack_loc(0, 13, 1)),
         ];
-        let t = lines(&func, &rows, 20, 2);
-        let words: Vec<u32> = t.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        assert_eq!(
-            words,
-            [
-                0, 0, 20, // offset, section and flags, size
-                0, 1, 20, 0, 11, // file 0: offset 0, line 11
-                8, 1, 20, 8, 4, // file 1: offset 8, line 4
-                0, 1, 20, 14, 12, // file 0: offset 14, line 12
-            ]
-        );
+        assert_eq!(crate::test_util::u32s(&lines(&func, &rows, 20, 2)), [0, 0, 20, 0, 1, 20, 0, 11, 8, 1, 20, 8, 4, 0, 1, 20, 14, 12]);
         assert!(lines(&DebugFunc { line: 0, ..func }, &[], 20, 2).is_empty());
-    }
 
-    #[test]
-    fn truncate_name_respects_utf8_boundaries() {
+        // UTF-8 boundary truncation.
         assert_eq!(truncate_name("short"), "short");
-
-        let exact = "a".repeat(MAX_RECORD_NAME);
-        assert_eq!(truncate_name(&exact), exact);
-
-        let long_ascii = "a".repeat(70_000);
-        assert_eq!(truncate_name(&long_ascii).len(), MAX_RECORD_NAME);
-
-        // 2-byte ('é'), 3-byte ('€'), and 4-byte ('🦀') chars straddling MAX_RECORD_NAME.
+        assert_eq!(truncate_name(&"a".repeat(MAX_RECORD_NAME)).len(), MAX_RECORD_NAME);
+        assert_eq!(truncate_name(&"a".repeat(70_000)).len(), MAX_RECORD_NAME);
         for (ch, back) in [('é', 1), ('€', 2), ('🦀', 3)] {
             let prefix = "x".repeat(MAX_RECORD_NAME - back);
             let s = format!("{prefix}{ch}tail");
-            assert!(!s.is_char_boundary(MAX_RECORD_NAME));
-            let t = truncate_name(&s);
-            assert_eq!(t, prefix);
-            assert!(t.len() <= MAX_RECORD_NAME);
+            assert!(!s.is_char_boundary(MAX_RECORD_NAME) && truncate_name(&s) == prefix);
         }
     }
 
     #[test]
     #[should_panic(expected = "CodeView record exceeds u16 length limit")]
-    fn symbol_rejects_oversized_record() {
-        let mut out = Vec::new();
-        symbol(&mut out, S_GPROC32_ID, &vec![0u8; 0x10000]);
-    }
+    fn symbol_rejects_oversized_record() { symbol(&mut Vec::new(), S_GPROC32_ID, &vec![0u8; 0x10000]); }
 
     #[test]
     #[should_panic(expected = "CodeView record exceeds u16 length limit")]
-    fn type_record_rejects_oversized_record() {
-        let mut out = Vec::new();
-        type_record(&mut out, LF_FUNC_ID, &vec![0u8; 0x10000]);
-    }
+    fn type_record_rejects_oversized_record() { type_record(&mut Vec::new(), LF_FUNC_ID, &vec![0u8; 0x10000]); }
 
     #[test]
     fn codeview_emission_scales_linearly_for_40k_functions() {
         use object::{Architecture, BinaryFormat, Endianness};
-
         const NF: usize = 40_000;
         const NV: usize = 5;
         let mut obj = Object::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little);
-        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
-        let sym = obj.section_symbol(text);
-        let mut funcs = Vec::with_capacity(NF);
-        let mut vars = Vec::with_capacity(NF * NV);
-        for i in 0..NF {
-            let fid = FuncId::new(i);
-            funcs.push(DebugFunc { func: fid, name: format!("m::f{i}"), linkage_name: format!("f{i}"), file: 0, line: 1 });
-            for j in 0..NV {
-                vars.push(DebugVar {
-                    func: fid,
-                    name: format!("v{j}"),
-                    type_name: if j == 4 { "m::Pair".into() } else { "i64".into() },
-                    type_size: if j == 4 { 16 } else { 8 },
-                    type_kind: if j == 4 { DebugTypeKind::Composite } else { DebugTypeKind::Signed },
-                    file: 0,
-                    line: 2 + j as u32,
-                    arg: j == 0,
-                    slot: Some(j as u32),
-                    offset: 0,
-                });
-            }
-        }
-        let dbg = DebugInfo {
-            producer: "forge".into(),
-            name: "big".into(),
-            comp_dir: r"D:\w".into(),
-            files: vec!["a.rs".into()],
-            funcs,
-            vars,
-            ..Default::default()
-        };
-        let slots: Vec<(u32, i64)> = (0..NV as u32).map(|j| (j, -8 - 8 * i64::from(j))).collect();
-        let cv: Vec<CvFunc<'_>> = dbg
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(i, func)| CvFunc {
-                sym,
-                addend: (i * 16) as i64,
-                size: 16,
-                var_range_len: 16,
-                func,
-                rows: &[],
-                global: true,
-                comdat: false,
-                frame_base: DebugFrameBase::FramePointer,
-                slots: &slots,
-            })
-            .collect();
+        let sec = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(sec);
+        let funcs: Vec<_> = (0..NF).map(|i| DebugFunc { func: FuncId::new(i), name: format!("m::f{i}"), linkage_name: format!("f{i}"), file: 0, line: 1 }).collect();
+        let vars: Vec<_> = (0..NF).flat_map(|i| (0..NV).map(move |j| DebugVar {
+            func: FuncId::new(i), name: format!("v{j}"),
+            type_name: if j == 4 { "m::Pair".into() } else { "i64".into() },
+            type_size: if j == 4 { 16 } else { 8 },
+            type_kind: if j == 4 { DebugTypeKind::Composite } else { DebugTypeKind::Signed },
+            file: 0, line: 2 + j as u32, arg: j == 0, slot: Some(j as u32), offset: 0,
+        })).collect();
+        let dbg = DebugInfo { producer: "forge".into(), name: "big".into(), comp_dir: r"D:\w".into(), files: vec!["a.rs".into()], funcs, vars, ..Default::default() };
+        let slots: Vec<_> = (0..NV as u32).map(|j| (j, -8 - 8 * i64::from(j))).collect();
+        let cv: Vec<_> = dbg.funcs.iter().enumerate().map(|(i, func)| CvFunc {
+            sym, addend: (i * 16) as i64, size: 16, var_range_len: 16, func, rows: &[], global: true, comdat: false, frame_base: DebugFrameBase::FramePointer, slots: &slots,
+        }).collect();
         let t0 = std::time::Instant::now();
         emit(&mut obj, &dbg, &cv, true).unwrap();
-        let elapsed = t0.elapsed();
-        assert!(elapsed.as_secs_f64() < 5.0, "codeview::emit took {elapsed:?} for {NF} funcs x {NV} vars");
+        assert!(t0.elapsed().as_secs_f64() < 5.0);
     }
 }

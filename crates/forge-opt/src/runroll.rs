@@ -8,40 +8,20 @@
 //!                                    H(p, s): brif p != end, B, E   (rest)
 //!                                    B:       ...; jump H(p + k, s')
 //! ```
-//! For two-block loops (a header `H` that only exits, and one body block
-//! `B` jumping back) whose exit test is `p != end` / `p == end` on a header
-//! param `p` advanced by a constant `k` on the back edge, with `end` defined
-//! outside the loop (slice iterators, `for i in 0..n`). If `end - p >= 4k`
-//! (unsigned), none of the next four iterations can exit: each `p + j*k`
-//! with `j < 4` differs from `end`. The unrolled copies then skip three
-//! tests and branches out of four, and constant folding merges the pointer
-//! increments into load/store offsets. The original loop runs the rest.
+//! Handles 1- or 2-block loops exiting on `p != end` / `p == end` with a
+//! constant step `k` (countdown when signed-negative) whose `4 * |k|` fits the
+//! type. When unsigned `end - p >= 4k`, none of the next four iterations can
+//! exit, so the unrolled copies skip 3 of 4 tests and fold pointer increments
+//! into load/store offsets while the original loop runs the tail.
 //!
 //! On x86-64, positive unsigned range loops (`p < end`) with a pure x86-64
-//! backend intrinsic in the body are also unrolled. Their guard checks
-//! `p < end` as well as the aligned limit/distance, so `start >= end` and
-//! wrapped ranges fall through to the original loop. Pure x86-64 backend
-//! intrinsics are allowed in `!=` loops too; they lower in place without
-//! side effects or call-clobber overhead.
+//! backend intrinsic are also unrolled; their guard checks `p < end` alongside
+//! the distance/limit so `start >= end` and wrapped ranges fall through to the
+//! original loop. Vector tails ([`crate::vectorize::is_vector_tail`]) are skipped.
 //!
-//! A step with the sign bit set counts down (`k = -m`, reversed slice
-//! iterators): the distance left is then `p - end`, tested against `4m`.
-//! Steps whose fourfold does not fit the type are left alone, since the
-//! guard constant would wrap. So are the scalar loops that finish a
-//! vectorized one ([`crate::vectorize::is_vector_tail`]): they run fewer
-//! iterations than one vector step.
-//!
-//! An integer sum the loop carries (`s' = s + x`) would make the copies
-//! wait for each other, one addition after another. Each copy adds to its
-//! own partial sum instead, and the partials are added up on the way out,
-//! as long as they and the loop's other integers fit the registers
-//! ([`partials_fit`]). Otherwise each copy's addend starts from zero, the
-//! trip's four addends are added up among themselves, in pairs as soon as
-//! the copies produce them, and their sum joins the one accumulator last
-//! (where [`crate::reassoc`] keeps it): as short a wait from trip to trip,
-//! as many additions, one register per sum. The two sums of `sieve`'s
-//! count loop (count and total of the primes) took eight partials, and on
-//! x86-64 four of them lived on the stack.
+//! Carried integer add reductions (`s' = s + x`) split into `FACTOR` partial
+//! sums when registers fit ([`partials_fit`]); otherwise each trip sums its
+//! four addends pairwise and adds that total once to the single accumulator.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -54,9 +34,7 @@ use crate::util::*;
 const FACTOR: usize = 4;
 const MAX_BODY: usize = 24;
 
-/// Integer registers the allocator hands out: x86-64 has 16 but for the
-/// stack and frame pointers and the emitter's scratch (r11); AArch64 has
-/// x0-x15 and x19-x28. A Wasm engine's are unknown: partials are kept.
+/// Allocatable GPRs: x86-64 = 13 (excl. rsp/rbp/r11), AArch64 = 26, Wasm = unbounded.
 fn int_regs(cx: &PassCtx) -> usize {
     if cx.decls.x86_64 {
         13
@@ -67,10 +45,8 @@ fn int_regs(cx: &PassCtx) -> usize {
     }
 }
 
-/// Whether `FACTOR` partial sums per reduction fit the registers with the
-/// loop's other integers: the values it carries, those it uses from before
-/// the loop (constants aside: they fold into immediates or are rebuilt),
-/// and one value in flight per copy.
+/// Whether `FACTOR` partial sums per reduction fit the GPR budget alongside
+/// loop-carried integers, live-in non-constants, and one in-flight value per copy.
 fn partials_fit(f: &Function, p: &Plan, body: &[Inst], nred: usize, regs: usize) -> bool {
     let in_loop = |v: Value| match f.value_def(f.resolve(v)) {
         ValueDef::Param(blk, _) => blk == p.h || blk == p.b,
@@ -100,9 +76,7 @@ fn guard_distance(ty: Type, step: u128) -> Option<(bool, u128)> {
     (mag != 0 && mask(ty, dist) == dist && const_data(ty, dist).is_some()).then_some((down, dist))
 }
 
-/// True if `f` has a 1- or 2-block loop small enough for runtime unrolling
-/// that contains a `select` (so canonicalizing reductions via `instcombine`
-/// before `find` could actually help).
+/// True if `f` has a small 1- or 2-block candidate loop containing a `select`.
 fn has_small_loop_with_select(f: &Function) -> bool {
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Select { .. })) {
         return false;
@@ -193,11 +167,8 @@ fn is_pure_x86_intrinsic_call(decls: &ModuleDecls, d: &InstData) -> bool {
             .is_some_and(|decl| decl.linkage == Linkage::Import && forge_ir::x86_intrinsic::is_pure_x86_intrinsic(&decl.name)))
 }
 
-/// A vector loop carrying more than one constant-step pointer induction: an
-/// AArch64 vectorizer may have promoted several stream bases into pointer IVs.
-/// Runtime-unrolling those copies whole vector bodies (and often several
-/// pointer increments) and measured poorly on compile time; leave them to the
-/// vectorizer's own unroll factor and the emitter's writeback fusion.
+/// Skip AArch64 vector loops with multiple constant-step pointer IVs
+/// (left to the vectorizer's unroll factor and emitter writeback fusion).
 fn multi_pointer_vector_loop(f: &Function, decls: &ModuleDecls, h: Block, b: Block, back: &[Value]) -> bool {
     if !decls.aarch64 {
         return false;
@@ -263,10 +234,8 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         if size > MAX_BODY {
             continue;
         }
-        // Nothing volatile, no fdiv or sqrt (throughput-bound loops:
-        // unrolling them measured slower). Calls are rejected except pure
-        // x86-64 backend intrinsics, which lower in place without side effects
-        // or call-clobber overhead.
+        // Reject volatile ops, fdiv/sqrt, and calls other than pure x86-64 intrinsics
+        // (which lower in place without side effects or call-clobber overhead).
         let mut has_intrinsic = false;
         for &x in [h, b].iter() {
             for &i in f.block_insts(x) {
@@ -285,14 +254,7 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(cond) else { continue };
         let stay_cc = if stay_then { cc } else { cc.inverse() };
         let params = f.block_params(h);
-        let strip = |v: Value| {
-            let mut v = f.resolve(v);
-            while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-                v = f.resolve(arg);
-            }
-            v
-        };
-        let (xs, ys) = (strip(x), strip(y));
+        let (xs, ys) = (strip_nonnull(f, x), strip_nonnull(f, y));
         let (iv, end, cc) = if let Some(k) = params.iter().position(|&p| p == xs) {
             (k, f.resolve(y), stay_cc)
         } else if let Some(k) = params.iter().position(|&p| p == ys) {
@@ -310,12 +272,12 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
             continue;
         }
         // Back edge: iv + step.
-        let a = strip(f.list(dest.args)[iv]);
+        let a = strip_nonnull(f, f.list(dest.args)[iv]);
         let Some(&InstData::Binary { op: BinaryOp::Iadd, args: [p, q] }) = f.value_inst_data(a) else { continue };
         let pv = params[iv];
-        let step = if strip(p) == pv {
+        let step = if strip_nonnull(f, p) == pv {
             iconst_of(f, q)
-        } else if strip(q) == pv {
+        } else if strip_nonnull(f, q) == pv {
             iconst_of(f, p)
         } else {
             None
@@ -337,8 +299,6 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
             }
             _ => continue,
         };
-        // Header values must not be used after the loop except through the
-        // exit edge's arguments (the copies never exit).
         let _ = &dt;
         if crate::vectorize::is_vector_tail(f, cfg, h, iv) {
             continue;
@@ -380,17 +340,10 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     if stay_cc != IntCC::Ne {
         return None;
     }
-    let strip = |v: Value| {
-        let mut v = f.resolve(v);
-        while let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
-            v = f.resolve(arg);
-        }
-        v
-    };
     let params = f.block_params(h);
-    let args: SmallVec<[Value; 8]> = f.list(back.args).iter().map(|&v| strip(v)).collect();
+    let args: SmallVec<[Value; 8]> = f.list(back.args).iter().map(|&v| strip_nonnull(f, v)).collect();
     // The tested value is the back-edge value of some param: p' = p + k.
-    let (xs, ys) = (strip(x), strip(y));
+    let (xs, ys) = (strip_nonnull(f, x), strip_nonnull(f, y));
     let (iv, end) = if let Some(k) = args.iter().position(|&a| a == xs) {
         (k, f.resolve(y))
     } else {
@@ -402,7 +355,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     }
     let pv = params[iv];
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
-    let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
+    let step = if strip_nonnull(f, a) == pv { iconst_of(f, c) } else if strip_nonnull(f, c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
     if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
         return None;
@@ -490,11 +443,8 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128, range: bool) 
         f.blocks[pre.index()].insts.splice(at..at, [ki, ai]);
         return Some(av);
     }
-    // For `iv < end`, the wrapping `start + ((end - start) & !(span - 1))`
-    // formula is unsafe without also checking `iv < end`: a `start >= end`
-    // range can wrap the limit above `start`. Keep the fast path above where
-    // its constant aligned start makes `limit <= end`; otherwise use the
-    // conservative `iv < end && end - iv >= dist` guard in `apply`.
+    // For `iv < end`, wrapping `start + ((end - start) & !(span - 1))` is unsafe if
+    // `start >= end`; fall back to `iv < end && end - iv >= dist` in `apply`.
     if range {
         return None;
     }
@@ -531,11 +481,8 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
     };
     let red = reductions(f, p, &body, &back, &exit_args);
     let nr = red.len();
-    // Partial sums, or each trip's sum joining one accumulator (see the
-    // module documentation).
     let split = nr > 0 && partials_fit(f, p, &body, nr, regs);
-    // D: the new loop entry; params = H's params + (FACTOR-1) partials per
-    // reduction when they are split.
+    // D: new loop entry (H's params + (FACTOR-1) partials per split reduction).
     let d = f.create_block();
     let dparams: SmallVec<[Value; 8]> = hparams.iter().map(|&v| f.append_block_param(d, f.value_type(v))).collect();
     let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..FACTOR
@@ -665,9 +612,7 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
         for (k, &(_, nv)) in red.iter().enumerate() {
             partial[k][j] = crate::unroll::map_v(f, &vmap, nv);
             if !split {
-                // Each pair of addends (and pair of pairs) is added as soon
-                // as both exist: no copy's addend waits for the end of the
-                // trip in a register.
+                // Pairwise-reduce immediately so no copy's addend sits live in a register.
                 pending[k].push((partial[k][j], 0));
                 while let [.., (x, lx), (y, ly)] = pending[k][..]
                     && lx == ly
@@ -790,494 +735,38 @@ fn apply(f: &mut Function, p: &Plan, regs: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_interp::{Interpreter, Val};
+    use crate::OptLevel;
+    use crate::test_util::{body, interp_check, parse, text};
+    use forge_interp::Val;
+    use forge_ir::verify::verify_module;
 
-    fn unroll(original: &Module) -> (Module, bool) {
-        forge_ir::verify::verify_module(original).unwrap();
-        let mut m = original.clone();
-        let id = m.decls.func_by_name("sum").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        let changed = crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        (m, changed)
-    }
-
-    fn unroll_named(original: &Module, name: &str, x86_64: bool) -> (Module, bool) {
-        forge_ir::verify::verify_module(original).unwrap();
-        let mut m = original.clone();
+    fn unroll_for(orig: &Module, name: &str, x86_64: bool, aarch64: bool) -> (Module, bool) {
+        let mut m = orig.clone();
         m.decls.x86_64 = x86_64;
+        m.decls.aarch64 = aarch64;
         let id = m.decls.func_by_name(name).unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        let cx = PassCtx { decls: &m.decls, level: OptLevel::O3, attrs: None };
         let changed = crate::run_pass("runroll", m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
+        verify_module(&m).unwrap();
         (m, changed)
     }
 
-    #[test]
-    fn multi_pointer_vector_loops_stay_for_the_vectorizer_on_aarch64() {
-        let src = r#"
-func @vloop(i64, i64, i64) export {
-block0(pa0: i64, pb0: i64, end: i64):
-  jump block1(pa0, pb0)
-block1(pa: i64, pb: i64):
-  more = icmp ne pa, end
-  brif more, block2, block3
-block2:
-  x = load.v128 notrap pa
-  y = load.v128 notrap pb
-  z = viadd.i32x4 x, y
-  store notrap z, pa
-  one = iconst.i64 1
-  npa = iadd pa, one
-  npb = iadd pb, one
-  jump block1(npa, npb)
-block3:
-  return
-}
-"#;
-        let m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let mut arm = m.clone();
-        arm.decls.aarch64 = true;
-        let cx = PassCtx { decls: &arm.decls, level: crate::OptLevel::O3, attrs: None };
-        let id = arm.decls.func_by_name("vloop").unwrap();
-        assert!(!crate::run_pass("runroll", arm.bodies[id.index()].as_mut().unwrap(), &cx));
-        let mut x86 = m;
-        x86.decls.x86_64 = true;
-        let cx = PassCtx { decls: &x86.decls, level: crate::OptLevel::O3, attrs: None };
-        let id = x86.decls.func_by_name("vloop").unwrap();
-        assert!(crate::run_pass("runroll", x86.bodies[id.index()].as_mut().unwrap(), &cx));
-
-        // Self-loop form (the loop body and latch share one block) and the
-        // guard's boundaries: a single pointer or a non-vector multi-IV loop
-        // still unrolls on AArch64.
-        let self_src = r#"
-func @self_vloop(i64, i64, i64) export {
-block0(pa0: i64, pb0: i64, end: i64):
-  jump block1(pa0, pb0)
-block1(pa: i64, pb: i64):
-  x = load.v128 notrap pa
-  y = load.v128 notrap pb
-  z = viadd.i32x4 x, y
-  store notrap z, pa
-  one = iconst.i64 1
-  npa = iadd pa, one
-  npb = iadd pb, one
-  more = icmp ne npa, end
-  brif more, block1(npa, npb), block2
-block2:
-  return
-}
-func @one_ptr(i64, i64) export {
-block0(pa0: i64, end: i64):
-  jump block1(pa0)
-block1(pa: i64):
-  x = load.v128 notrap pa
-  one = iconst.i64 1
-  npa = iadd pa, one
-  more = icmp ne npa, end
-  brif more, block1(npa), block2
-block2:
-  return
-}
-func @scalar_two_iv(i64, i64) -> i64 export {
-block0(end: i64, jend: i64):
-  zero = iconst.i64 0
-  jump block1(zero, zero)
-block1(i: i64, j: i64):
-  more = icmp ne i, end
-  brif more, block2, block3
-block2:
-  one = iconst.i64 1
-  ni = iadd i, one
-  nj = iadd j, one
-  jump block1(ni, nj)
-block3:
-  return j
-}
-"#;
-        let sm = forge_ir::parse::parse_module(self_src).unwrap();
-        forge_ir::verify::verify_module(&sm).unwrap();
-        for (name, arm_changed, x86_changed) in
-            [("self_vloop", false, true), ("one_ptr", true, true), ("scalar_two_iv", true, true)]
-        {
-            let mut arm = sm.clone();
-            arm.decls.aarch64 = true;
-            let cx = PassCtx { decls: &arm.decls, level: crate::OptLevel::O3, attrs: None };
-            let id = arm.decls.func_by_name(name).unwrap();
-            assert_eq!(
-                crate::run_pass("runroll", arm.bodies[id.index()].as_mut().unwrap(), &cx),
-                arm_changed,
-                "aarch64 {name}"
-            );
-            let mut x86 = sm.clone();
-            x86.decls.x86_64 = true;
-            let cx = PassCtx { decls: &x86.decls, level: crate::OptLevel::O3, attrs: None };
-            let id = x86.decls.func_by_name(name).unwrap();
-            assert_eq!(
-                crate::run_pass("runroll", x86.bodies[id.index()].as_mut().unwrap(), &cx),
-                x86_changed,
-                "x86_64 {name}"
-            );
-        }
+    fn unroll(orig: &Module) -> (Module, bool) {
+        unroll_for(orig, "sum", false, false)
     }
 
-    #[test]
-    fn aligned_ascending_loops_test_a_limit_computed_on_entry() {
-        let prefix = r#"
-func @sum(i8) -> i64 export {
-block0(end: i8):
-  start = iconst.i8 248
-  step = iconst.i8 2
-  zero = iconst.i64 0
-  jump block1(start, zero)
-block1(i: i8, acc: i64):
-"#;
-        let body = "  word = uext.i64 i\n  sum = iadd acc, word\n  next = iadd i, step\n";
-        let exit = "block3(out: i64):\n  return out\n}";
-        let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(acc)\nblock2:\n{body}  jump block1(next, sum)\n{exit}");
-        let bottom = format!("{prefix}{body}  more = icmp ne next, end\n  brif more, block1(next, sum), block3(sum)\n{exit}");
-        for src in [top, bottom] {
-            for (start, step, align) in [(248, 2, true), (250, 2, true), (240, 3, false)] {
-                let src = src.replace("iconst.i8 248", &format!("iconst.i8 {start}"))
-                    .replace("step = iconst.i8 2", &format!("step = iconst.i8 {step}"));
-                let orig = forge_ir::parse::parse_module(&src).unwrap();
-                let (m, changed) = unroll(&orig);
-                assert!(changed);
-                let f = m.body(m.decls.func_by_name("sum").unwrap()).unwrap();
-                let entry = f.entry_block().unwrap();
-                assert_eq!(f.block_insts(entry).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Band, .. })), align);
-                assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Uge, .. })), !align);
-                for trips in 0..=32 {
-                    let end = Val::i8((start + trips * step) as i8);
-                    let eval = |m: &Module| Interpreter::new(m).call("sum", &[end]).unwrap();
-                    assert_eq!(eval(&orig), eval(&m), "start={start} step={step} trips={trips}");
-                }
-            }
-            let cold = src.replace("block1(i: i8, acc: i64):", "block1(i: i8, acc: i64): cold");
-            assert!(!unroll(&forge_ir::parse::parse_module(&cold).unwrap()).1);
-        }
+    fn count_calls(f: &Function) -> usize {
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count()
     }
 
-    #[test]
-    fn sums_beyond_the_registers_join_one_accumulator_each() {
-        let prefix = r#"
-func @sum(i64) -> i64 export {
-block0(end: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  jump block1(zero, zero, zero)
-block1(i: i64, c: i64, t: i64):
-"#;
-        let body = "  odd = band i, one\n  c2 = iadd c, odd\n  bit = icmp ne odd, zero\n  sel = select bit, i, zero\n  t2 = iadd t, sel\n  next = iadd i, one\n";
-        let exit = "block3(a: i64, b: i64):\n  k = iconst.i64 32\n  hi = ishl a, k\n  out = bxor hi, b\n  return out\n}";
-        let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(c, t)\nblock2:\n{body}  jump block1(next, c2, t2)\n{exit}");
-        let bottom = format!("{prefix}{body}  more = icmp ne next, end\n  brif more, block1(next, c2, t2), block3(c2, t2)\n{exit}");
-        for (src, first) in [(top, 0), (bottom, 1)] {
-            let orig = forge_ir::parse::parse_module(&src).unwrap();
-            // Two sums take eight partials: with the loop's other values
-            // that is more than x86-64's 13 integer registers, not AArch64's.
-            for x86_64 in [true, false] {
-                let mut m = orig.clone();
-                m.decls.x86_64 = x86_64;
-                let (m, changed) = unroll(&m);
-                assert!(changed);
-                let f = m.body(m.decls.func_by_name("sum").unwrap()).unwrap();
-                let most = f.layout.iter().map(|&b| f.block_params(b).len()).max().unwrap();
-                assert_eq!(most, if x86_64 { 3 } else { 3 + 2 * (FACTOR - 1) }, "{f}");
-                for trips in first..=20 {
-                    let eval = |m: &Module| Interpreter::new(m).call("sum", &[Val::i64(trips)]).unwrap();
-                    assert_eq!(eval(&orig), eval(&m), "x86_64={x86_64} trips={trips}");
-                }
-            }
-        }
+    fn u64_pairs(starts: impl IntoIterator<Item = u64>, ends: impl IntoIterator<Item = u64> + Clone) -> Vec<Vec<Val>> {
+        starts.into_iter().flat_map(|s| ends.clone().into_iter().map(move |e| vec![Val::u64(s), Val::u64(e)])).collect()
     }
 
-    #[test]
-    fn a_lagging_sum_needs_the_full_previous_iteration() {
-        let orig = forge_ir::parse::parse_module(r#"
-func @sum(i64) -> i64 export {
-block0(end: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  jump block1(zero, zero, zero)
-block1(i: i64, sum: i64, previous: i64):
-  more = icmp ne i, end
-  brif more, block2, block3
-block2:
-  next = iadd i, one
-  total = iadd sum, i
-  jump block1(next, total, sum)
-block3:
-  return previous
-}"#).unwrap();
-        let (m, changed) = unroll(&orig);
-        assert!(changed);
-        for n in 0..20 {
-            let eval = |m: &Module| Interpreter::new(m).call("sum", &[Val::i64(n)]).unwrap();
-            assert_eq!(eval(&orig), eval(&m), "n={n}");
-        }
-    }
-
-    #[test]
-    fn a_guard_must_fit_the_counter_and_the_constant_encoding() {
-        assert_eq!(guard_distance(Type::I64, i64::MIN as u128), None);
-        assert_eq!(guard_distance(Type::I128, 1 << 61), None);
-        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128), None);
-        assert_eq!(guard_distance(Type::I128, 1 << 60), Some((false, 1 << 62)));
-    }
-
-    #[test]
-    fn runtime_start_pointer_uses_aligned_limit() {
-        let orig = forge_ir::parse::parse_module(r#"
-func @sum(i64, i64) -> i64 export {
-block0(start: i64, end: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  jump block1(start, zero)
-block1(p: i64, acc: i64):
-  more = icmp ne p, end
-  brif more, block2, block3
-block2:
-  next = iadd p, one
-  acc2 = iadd acc, p
-  jump block1(next, acc2)
-block3:
-  return acc
-}"#).unwrap();
-        let (m, changed) = unroll(&orig);
-        assert!(changed);
-        let f = m.body(m.decls.func_by_name("sum").unwrap()).unwrap();
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        // Aligned limit computes `start + ((end - start) & !3)` once before the loop
-        // and exits the unrolled loop with a direct `icmp ne`, no per-trip `isub`.
-        assert!(ir.contains("band") && !ir.contains("icmp uge"), "{ir}");
-        for start in [0u64, 1, 7, 1003, u64::MAX - 9] {
-            for len in 0u64..=18 {
-                let end = start.wrapping_add(len);
-                let args = [Val::u64(start), Val::u64(end)];
-                let a = Interpreter::new(&orig).call("sum", &args).unwrap();
-                let b = Interpreter::new(&m).call("sum", &args).unwrap();
-                assert_eq!(a, b, "start={start:#x} len={len}");
-            }
-        }
-    }
-    const RANGE_INTRINSIC: &str = r#"
-decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
-func @range(i64, i64) -> i64 export target_features "avx2" {
-block0(start: i64, end: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  x = fconst.f64 0x3ff0000000000000
-  vx = splat.f64x2 x
-  jump block1(start, zero)
-block1(i: i64, acc: i64):
-  more = icmp ult i, end
-  brif more, block2, block3
-block2:
-  r = call @__forge_x86_vpmovzxbd_256(vx)
-  i1 = iadd i, one
-  acc2 = iadd acc, i
-  jump block1(i1, acc2)
-block3:
-  return acc
-}
-"#;
-
-    #[test]
-    fn ult_range_loop_with_pure_x86_intrinsic_unrolls_and_refines() {
-        use forge_interp::{check_refines, run_outcome};
-        let orig = forge_ir::parse::parse_module(RANGE_INTRINSIC).unwrap();
-        let (m, changed) = unroll_named(&orig, "range", true);
-        assert!(changed, "range loop with pure intrinsic should unroll");
-        let id = m.decls.func_by_name("range").unwrap();
-        let f = m.body(id).unwrap();
-        let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
-        assert!(calls >= 4, "expected cloned intrinsics, got {calls}:\n{f}");
-        // The fallback guard must reject empty/wrapped ranges explicitly.
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        assert!(ir.contains("icmp ult"), "missing ult guard:\n{ir}");
-        for start in 0u64..7 {
-            for end in 0u64..13 {
-                let args = [Val::u64(start), Val::u64(end)];
-                let before = run_outcome(&orig, orig.decls.func_by_name("range").unwrap(), &args, 20000);
-                assert!(before.result.is_ok(), "original trapped start={start} end={end}: {before:?}");
-                let after = run_outcome(&m, id, &args, 20000);
-                check_refines(&before, &after).unwrap_or_else(|e| panic!("{e} start={start} end={end}\n{f}"));
-            }
-        }
-        for start in [u64::MAX - 10, u64::MAX - 3, u64::MAX - 1] {
-            for len in 0u64..8 {
-                let end = start.wrapping_add(len);
-                let args = [Val::u64(start), Val::u64(end)];
-                let before = run_outcome(&orig, orig.decls.func_by_name("range").unwrap(), &args, 20000);
-                let after = run_outcome(&m, id, &args, 20000);
-                if before.result.is_ok() {
-                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{e} start={start:#x} end={end:#x}\n{f}"));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ult_range_loop_normalizes_operand_order_and_branch_polarity() {
-        use forge_interp::{check_refines, run_outcome};
-        let variants = [
-            RANGE_INTRINSIC.replace("more = icmp ult i, end", "more = icmp ugt end, i"),
-            RANGE_INTRINSIC.replace(
-                "more = icmp ult i, end\n  brif more, block2, block3",
-                "exit = icmp uge i, end\n  brif exit, block3, block2",
-            ),
-        ];
-        for src in variants {
-            let orig = forge_ir::parse::parse_module(&src).unwrap();
-            let (m, changed) = unroll_named(&orig, "range", true);
-            assert!(changed, "equivalent range test shape should unroll:\n{src}");
-            let id = m.decls.func_by_name("range").unwrap();
-            let f = m.body(id).unwrap();
-            let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
-            assert!(calls >= 4, "{calls} calls:\n{f}");
-            for start in 0u64..5 {
-                for end in 0u64..9 {
-                    let args = [Val::u64(start), Val::u64(end)];
-                    let before = run_outcome(&orig, orig.decls.func_by_name("range").unwrap(), &args, 20000);
-                    assert!(before.result.is_ok());
-                    let after = run_outcome(&m, id, &args, 20000);
-                    check_refines(&before, &after).unwrap_or_else(|e| panic!("{e} start={start} end={end}\n{f}"));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ult_range_loop_remaps_varying_intrinsic_args_and_results() {
-        use forge_interp::{check_refines, run_outcome};
-        let src = r#"
-decl @__forge_x86_bextr_64(i64, i64) -> i64 import
-func @range(i64, i64) -> i64 export target_features "avx2" {
-block0(start: i64, end: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  jump block1(start, zero)
-block1(i: i64, acc: i64):
-  more = icmp ult i, end
-  brif more, block2, block3
-block2:
-  r = call @__forge_x86_bextr_64(i, one)
-  i1 = iadd i, one
-  acc2 = iadd acc, r
-  jump block1(i1, acc2)
-block3:
-  return acc
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        let (m, changed) = unroll_named(&orig, "range", true);
-        assert!(changed);
-        let id = m.decls.func_by_name("range").unwrap();
-        let f = m.body(id).unwrap();
-        let calls = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).count();
-        assert!(calls >= 4, "{calls} calls:\n{f}");
-        for start in 0u64..4 {
-            for end in 0u64..8 {
-                let args = [Val::u64(start), Val::u64(end)];
-                let before = run_outcome(&orig, orig.decls.func_by_name("range").unwrap(), &args, 20000);
-                assert!(before.result.is_ok(), "start={start} end={end}: {before:?}");
-                let after = run_outcome(&m, id, &args, 20000);
-                check_refines(&before, &after).unwrap_or_else(|e| panic!("{e} start={start} end={end}\n{f}"));
-            }
-        }
-    }
-
-    #[test]
-    fn ult_range_loop_constant_aligned_start_uses_ult_limit_guard() {
-        use forge_interp::{check_refines, run_outcome};
-        let src = RANGE_INTRINSIC
-            .replace("@range(i64, i64) -> i64", "@range(i64) -> i64")
-            .replace("block0(start: i64, end: i64):", "block0(end: i64):")
-            .replace("jump block1(start, zero)", "jump block1(zero, zero)");
-        // The start is zero; keep an explicit `start` name out of the signature.
-        let orig = forge_ir::parse::parse_module(&src).unwrap();
-        let (m, changed) = unroll_named(&orig, "range", true);
-        assert!(changed);
-        let id = m.decls.func_by_name("range").unwrap();
-        let f = m.body(id).unwrap();
-        let ir = forge_ir::print::function_to_string(f, Some(&m.decls));
-        assert!(
-            ir.contains("band") && !ir.contains("isub") && !ir.contains("icmp uge"),
-            "expected aligned-limit guard without fallback subtract:\n{ir}"
-        );
-        for end in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 31, 32] {
-            let args = [Val::u64(end)];
-            let before = run_outcome(&orig, orig.decls.func_by_name("range").unwrap(), &args, 20000);
-            assert!(before.result.is_ok());
-            let after = run_outcome(&m, id, &args, 20000);
-            check_refines(&before, &after).unwrap_or_else(|e| panic!("{e} end={end}\n{f}"));
-        }
-    }
-
-    #[test]
-    fn ult_range_loop_gates_and_rejects_invalid_shapes() {
-        let orig = forge_ir::parse::parse_module(RANGE_INTRINSIC).unwrap();
-        assert!(!unroll_named(&orig, "range", false).1, "non-x86 must not take the new range path");
-        // Without the pure intrinsic the new range path is intentionally off.
-        let plain = RANGE_INTRINSIC.replace("  r = call @__forge_x86_vpmovzxbd_256(vx)\n", "");
-        let plain = forge_ir::parse::parse_module(&plain).unwrap();
-        assert!(!unroll_named(&plain, "range", true).1, "scalar range loops stay unrolled only by existing paths");
-        // Reverse inequality is not the `iv < end` stay test.
-        let reverse = RANGE_INTRINSIC.replace("icmp ult i, end", "icmp ugt i, end");
-        let reverse = forge_ir::parse::parse_module(&reverse).unwrap();
-        assert!(!unroll_named(&reverse, "range", true).1, "reverse inequality must not unroll as range");
-        // Descending step is rejected for range loops.
-        let down = RANGE_INTRINSIC
-            .replace("  one = iconst.i64 1\n", "  one = iconst.i64 1\n  minus_one = iconst.i64 -1\n")
-            .replace("i1 = iadd i, one", "i1 = iadd i, minus_one");
-        let down = forge_ir::parse::parse_module(&down).unwrap();
-        assert!(!unroll_named(&down, "range", true).1, "descending step must not take `iv < end` path");
-        // Non-pure calls remain rejected.
-        let bad_call = RANGE_INTRINSIC.replace(
-            "decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import",
-            "decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import\ndecl @foo(v128) -> v256 import",
-        ).replace("r = call @__forge_x86_vpmovzxbd_256(vx)", "r = call @foo(vx)");
-        let bad_call = forge_ir::parse::parse_module(&bad_call).unwrap();
-        assert!(!unroll_named(&bad_call, "range", true).1, "non-pure call must not unroll");
-        // Zero step is rejected.
-        let zero_step = RANGE_INTRINSIC.replace("one = iconst.i64 1", "one = iconst.i64 0");
-        let zero_step = forge_ir::parse::parse_module(&zero_step).unwrap();
-        assert!(!unroll_named(&zero_step, "range", true).1, "zero step must not unroll");
-        // Cold loops, volatile accesses and other side effects stay rejected.
-        let cold = RANGE_INTRINSIC.replace("block1(i: i64, acc: i64):", "block1(i: i64, acc: i64): cold");
-        let cold = forge_ir::parse::parse_module(&cold).unwrap();
-        assert!(!unroll_named(&cold, "range", true).1, "cold loop must not unroll");
-        let volatile = RANGE_INTRINSIC.replace(
-            "  r = call @__forge_x86_vpmovzxbd_256(vx)\n",
-            "  r = call @__forge_x86_vpmovzxbd_256(vx)\n  vol = load.i64 volatile acc\n",
-        );
-        let volatile = forge_ir::parse::parse_module(&volatile).unwrap();
-        assert!(!unroll_named(&volatile, "range", true).1, "volatile loop must not unroll");
-        // A local function named like an intrinsic is not an imported pure op.
-        let mut local_named = orig.clone();
-        let id0 = local_named.decls.func_by_name("range").unwrap();
-        let callee = local_named.bodies[id0.index()]
-            .as_ref()
-            .unwrap()
-            .layout_insts()
-            .find_map(|(_, i)| match *local_named.bodies[id0.index()].as_ref().unwrap().inst(i) {
-                InstData::Call { callee, .. } => Some(callee),
-                _ => None,
-            })
-            .unwrap();
-        local_named.decls.funcs[callee.index()].linkage = Linkage::Local;
-        assert!(!unroll_named(&local_named, "range", true).1, "local same-name callee must not count as intrinsic");
-    }
-
-    #[test]
-    fn ult_range_unroll_refines_across_widths_and_steps() {
-        use forge_interp::{check_refines, run_outcome};
-        let range_ir = |ty: &str, step: u64| {
-            let ret = if ty == "i64" { "return acc".to_string() } else { "out = uext.i64 acc\n  return out".to_string() };
-            format!(
-                r#"
+    fn range_ir(ty: &str, step: u64) -> String {
+        let ret = if ty == "i64" { "return acc" } else { "out = uext.i64 acc\n  return out" };
+        format!(
+            r#"
 decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
 func @range({ty}, {ty}) -> i64 export target_features "avx2" {{
 block0(start: {ty}, end: {ty}):
@@ -1296,54 +785,247 @@ block2:
   jump block1(i1, acc2)
 block3:
   {ret}
+}}"#
+        )
+    }
+
+    #[test]
+    fn multi_pointer_vector_loops_stay_for_the_vectorizer_on_aarch64() {
+        let vbody = "  x = load.v128 notrap pa\n  y = load.v128 notrap pb\n  z = viadd.i32x4 x, y\n  store notrap z, pa\n  one = iconst.i64 1\n  npa = iadd pa, one\n  npb = iadd pb, one";
+        let src = format!(
+            r#"
+func @vloop(i64, i64, i64) export {{
+block0(pa0: i64, pb0: i64, end: i64):
+  jump block1(pa0, pb0)
+block1(pa: i64, pb: i64):
+  more = icmp ne pa, end
+  brif more, block2, block3
+block2:
+{vbody}
+  jump block1(npa, npb)
+block3:
+  return
 }}
-"#
-            )
-        };
-        for ty in ["i8", "i32", "i64"] {
-            for step in [1u64, 2, 3, 4] {
-                let orig = forge_ir::parse::parse_module(&range_ir(ty, step)).unwrap();
-                let (m, changed) = unroll_named(&orig, "range", true);
-                assert!(changed, "{ty} step={step}");
-                let id = m.decls.func_by_name("range").unwrap();
-                let oid = orig.decls.func_by_name("range").unwrap();
-                for &start in &[0u64, 1, 2, 5, 11] {
-                    for &end in &[0u64, 1, 2, 3, 4, 5, 7, 8, 12, 17] {
-                        let val = |x: u64| Val::new(Type::from_name(ty).unwrap(), x as u128);
-                        let args = [val(start), val(end)];
-                        let before = run_outcome(&orig, oid, &args, 50000);
-                        assert!(before.result.is_ok(), "{ty} step={step} start={start} end={end}: {before:?}");
-                        let after = run_outcome(&m, id, &args, 50000);
-                        check_refines(&before, &after).unwrap_or_else(|e| panic!("{ty} step={step} start={start} end={end}: {e}"));
-                    }
-                }
+func @self_vloop(i64, i64, i64) export {{
+block0(pa0: i64, pb0: i64, end: i64):
+  jump block1(pa0, pb0)
+block1(pa: i64, pb: i64):
+{vbody}
+  more = icmp ne npa, end
+  brif more, block1(npa, npb), block2
+block2:
+  return
+}}
+func @one_ptr(i64, i64) export {{
+block0(pa0: i64, end: i64):
+  jump block1(pa0)
+block1(pa: i64):
+  x = load.v128 notrap pa
+  one = iconst.i64 1
+  npa = iadd pa, one
+  more = icmp ne npa, end
+  brif more, block1(npa), block2
+block2:
+  return
+}}
+func @scalar_two_iv(i64, i64) -> i64 export {{
+block0(end: i64, jend: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, j: i64):
+  more = icmp ne i, end
+  brif more, block2, block3
+block2:
+  one = iconst.i64 1
+  ni = iadd i, one
+  nj = iadd j, one
+  jump block1(ni, nj)
+block3:
+  return j
+}}"#
+        );
+        let m = parse(&src);
+        for (name, arm_ok, x86_ok) in [
+            ("vloop", false, true),
+            ("self_vloop", false, true),
+            ("one_ptr", true, true),
+            ("scalar_two_iv", true, true),
+        ] {
+            assert_eq!(unroll_for(&m, name, false, true).1, arm_ok, "aarch64 {name}");
+            assert_eq!(unroll_for(&m, name, true, false).1, x86_ok, "x86_64 {name}");
+        }
+    }
+
+    #[test]
+    fn aligned_ascending_loops_test_a_limit_computed_on_entry() {
+        let prefix = "func @sum(i8) -> i64 export {\nblock0(end: i8):\n  start = iconst.i8 248\n  step = iconst.i8 2\n  zero = iconst.i64 0\n  jump block1(start, zero)\nblock1(i: i8, acc: i64):\n";
+        let body_ir = "  word = uext.i64 i\n  sum = iadd acc, word\n  next = iadd i, step\n";
+        let exit = "block3(out: i64):\n  return out\n}";
+        let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(acc)\nblock2:\n{body_ir}  jump block1(next, sum)\n{exit}");
+        let bottom = format!("{prefix}{body_ir}  more = icmp ne next, end\n  brif more, block1(next, sum), block3(sum)\n{exit}");
+        for src in [top, bottom] {
+            for (start, step, align) in [(248i32, 2, true), (250, 2, true), (240, 3, false)] {
+                let s = src
+                    .replace("iconst.i8 248", &format!("iconst.i8 {start}"))
+                    .replace("step = iconst.i8 2", &format!("step = iconst.i8 {step}"));
+                let orig = parse(&s);
+                let (m, changed) = unroll(&orig);
+                assert!(changed);
+                let f = body(&m, "sum");
+                let entry = f.entry_block().unwrap();
+                assert_eq!(f.block_insts(entry).iter().any(|&i| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Band, .. })), align);
+                assert_eq!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Icmp { cc: IntCC::Uge, .. })), !align);
+                let cases: Vec<Vec<Val>> = (0..=32).map(|t| vec![Val::i8((start + t * step) as i8)]).collect();
+                interp_check(&orig, &m, "sum", &cases);
+            }
+            let cold = src.replace("block1(i: i8, acc: i64):", "block1(i: i8, acc: i64): cold");
+            assert!(!unroll(&parse(&cold)).1);
+        }
+    }
+
+    #[test]
+    fn sums_beyond_the_registers_join_one_accumulator_each() {
+        let prefix = "func @sum(i64) -> i64 export {\nblock0(end: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, zero, zero)\nblock1(i: i64, c: i64, t: i64):\n";
+        let body_ir = "  odd = band i, one\n  c2 = iadd c, odd\n  bit = icmp ne odd, zero\n  sel = select bit, i, zero\n  t2 = iadd t, sel\n  next = iadd i, one\n";
+        let exit = "block3(a: i64, b: i64):\n  k = iconst.i64 32\n  hi = ishl a, k\n  out = bxor hi, b\n  return out\n}";
+        let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(c, t)\nblock2:\n{body_ir}  jump block1(next, c2, t2)\n{exit}");
+        let bottom = format!("{prefix}{body_ir}  more = icmp ne next, end\n  brif more, block1(next, c2, t2), block3(c2, t2)\n{exit}");
+        for (src, first) in [(top, 0i64), (bottom, 1)] {
+            let orig = parse(&src);
+            for x86_64 in [true, false] {
+                let (m, changed) = unroll_for(&orig, "sum", x86_64, false);
+                assert!(changed);
+                let f = body(&m, "sum");
+                let most = f.layout.iter().map(|&b| f.block_params(b).len()).max().unwrap();
+                assert_eq!(most, if x86_64 { 3 } else { 3 + 2 * (FACTOR - 1) }, "{f}");
+                let cases: Vec<Vec<Val>> = (first..=20).map(|t| vec![Val::i64(t)]).collect();
+                interp_check(&orig, &m, "sum", &cases);
             }
         }
     }
 
     #[test]
-    fn ult_self_loops_remain_rejected() {
-        let src = r#"
-decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import
-func @range(i64, i64) -> i64 export target_features "avx2" {
-block0(end: i64, value: i64):
-  zero = iconst.i64 0
-  one = iconst.i64 1
-  x = fconst.f64 0x3ff0000000000000
-  vx = splat.f64x2 x
-  jump block1(zero, zero)
-block1(i: i64, acc: i64):
-  r = call @__forge_x86_vpmovzxbd_256(vx)
-  i1 = iadd i, one
-  acc2 = iadd acc, i1
-  more = icmp ult i1, end
-  brif more, block1(i1, acc2), block2
-block2:
-  return acc2
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        assert!(!unroll_named(&orig, "range", true).1, "bottom-tested ult self-loop is deferred");
+    fn lagging_sum_guard_bounds_and_runtime_start_aligned_limit() {
+        let lagging = parse(
+            "func @sum(i64) -> i64 export {\nblock0(end: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(zero, zero, zero)\nblock1(i: i64, sum: i64, previous: i64):\n  more = icmp ne i, end\n  brif more, block2, block3\nblock2:\n  next = iadd i, one\n  total = iadd sum, i\n  jump block1(next, total, sum)\nblock3:\n  return previous\n}",
+        );
+        let (m, changed) = unroll(&lagging);
+        assert!(changed);
+        interp_check(&lagging, &m, "sum", &(0..20).map(|n| vec![Val::i64(n)]).collect::<Vec<_>>());
+
+        assert_eq!(guard_distance(Type::I64, i64::MIN as u128), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 61), None);
+        assert_eq!(guard_distance(Type::I128, (-(1i128 << 61)) as u128), None);
+        assert_eq!(guard_distance(Type::I128, 1 << 60), Some((false, 1 << 62)));
+
+        let ptr_orig = parse(
+            "func @sum(i64, i64) -> i64 export {\nblock0(start: i64, end: i64):\n  zero = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(start, zero)\nblock1(p: i64, acc: i64):\n  more = icmp ne p, end\n  brif more, block2, block3\nblock2:\n  next = iadd p, one\n  acc2 = iadd acc, p\n  jump block1(next, acc2)\nblock3:\n  return acc\n}",
+        );
+        let (ptr_m, changed) = unroll(&ptr_orig);
+        assert!(changed);
+        let ir = text(&ptr_m, "sum");
+        assert!(ir.contains("band") && !ir.contains("icmp uge"), "{ir}");
+        let cases: Vec<Vec<Val>> = [0u64, 1, 7, 1003, u64::MAX - 9]
+            .into_iter()
+            .flat_map(|s| (0u64..=18).map(move |l| vec![Val::u64(s), Val::u64(s.wrapping_add(l))]))
+            .collect();
+        interp_check(&ptr_orig, &ptr_m, "sum", &cases);
     }
 
+    #[test]
+    fn ult_range_loop_unrolls_and_refines_across_shapes() {
+        let base = range_ir("i64", 1);
+        let varying = base
+            .replace("decl @__forge_x86_vpmovzxbd_256(v128) -> v256 import", "decl @__forge_x86_bextr_64(i64, i64) -> i64 import")
+            .replace("r = call @__forge_x86_vpmovzxbd_256(vx)", "r = call @__forge_x86_bextr_64(i, step)")
+            .replace("acc2 = iadd acc, i", "acc2 = iadd acc, r");
+        let variants = [
+            (base.clone(), true),
+            (base.replace("more = icmp ult i, end", "more = icmp ugt end, i"), false),
+            (base.replace("more = icmp ult i, end\n  brif more, block2, block3", "exit = icmp uge i, end\n  brif exit, block3, block2"), false),
+            (varying, false),
+        ];
+        for (src, check_wrap) in variants {
+            let orig = parse(&src);
+            let (m, changed) = unroll_for(&orig, "range", true, false);
+            assert!(changed, "{src}");
+            assert!(count_calls(body(&m, "range")) >= 4);
+            let mut cases = u64_pairs(0..7, 0..13);
+            if check_wrap {
+                assert!(text(&m, "range").contains("icmp ult"));
+                cases.extend([u64::MAX - 10, u64::MAX - 3, u64::MAX - 1].into_iter().flat_map(|s| {
+                    (0u64..8).map(move |l| vec![Val::u64(s), Val::u64(s.wrapping_add(l))])
+                }));
+            }
+            interp_check(&orig, &m, "range", &cases);
+        }
+
+        // Constant aligned start (0) uses `band` limit guard with no fallback subtract.
+        let aligned = base
+            .replace("@range(i64, i64) -> i64", "@range(i64) -> i64")
+            .replace("block0(start: i64, end: i64):", "block0(end: i64):")
+            .replace("jump block1(start, zero)", "jump block1(zero, zero)");
+        let orig = parse(&aligned);
+        let (m, changed) = unroll_for(&orig, "range", true, false);
+        assert!(changed);
+        let ir = text(&m, "range");
+        assert!(ir.contains("band") && !ir.contains("isub") && !ir.contains("icmp uge"), "{ir}");
+        let cases: Vec<Vec<Val>> = [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 31, 32].into_iter().map(|e| vec![Val::u64(e)]).collect();
+        interp_check(&orig, &m, "range", &cases);
+    }
+
+    #[test]
+    fn ult_range_loop_gates_and_rejects_invalid_shapes() {
+        let base = range_ir("i64", 1);
+        let orig = parse(&base);
+        assert!(!unroll_for(&orig, "range", false, false).1, "non-x86");
+
+        for (label, src) in [
+            ("scalar", base.replace("  r = call @__forge_x86_vpmovzxbd_256(vx)\n", "")),
+            ("reverse", base.replace("icmp ult i, end", "icmp ugt i, end")),
+            ("descending", base.replace("step = iconst.i64 1", "step = iconst.i64 -1")),
+            ("non_pure", base.replace("__forge_x86_vpmovzxbd_256", "foo")),
+            ("zero_step", base.replace("step = iconst.i64 1", "step = iconst.i64 0")),
+            ("cold", base.replace("block1(i: i64, acc: i64):", "block1(i: i64, acc: i64): cold")),
+            ("volatile", base.replace("  r = call @__forge_x86_vpmovzxbd_256(vx)\n", "  r = call @__forge_x86_vpmovzxbd_256(vx)\n  vol = load.i64 volatile acc\n")),
+            (
+                "ult_self_loop",
+                base.replace(
+                    "more = icmp ult i, end\n  brif more, block2, block3\nblock2:\n  r = call @__forge_x86_vpmovzxbd_256(vx)\n  i1 = iadd i, step\n  acc2 = iadd acc, i\n  jump block1(i1, acc2)",
+                    "r = call @__forge_x86_vpmovzxbd_256(vx)\n  i1 = iadd i, step\n  acc2 = iadd acc, i1\n  more = icmp ult i1, end\n  brif more, block1(i1, acc2), block3",
+                ),
+            ),
+        ] {
+            assert!(!unroll_for(&parse(&src), "range", true, false).1, "{label}");
+        }
+
+        // Local same-name callee is not an imported pure intrinsic.
+        let mut local_named = orig;
+        let callee = body(&local_named, "range")
+            .layout_insts()
+            .find_map(|(_, i)| match *body(&local_named, "range").inst(i) {
+                InstData::Call { callee, .. } => Some(callee),
+                _ => None,
+            })
+            .unwrap();
+        local_named.decls.funcs[callee.index()].linkage = Linkage::Local;
+        assert!(!unroll_for(&local_named, "range", true, false).1, "local callee");
+    }
+
+    #[test]
+    fn ult_range_unroll_refines_across_widths_and_steps() {
+        for ty in ["i8", "i32", "i64"] {
+            let t = Type::from_name(ty).unwrap();
+            let cases: Vec<Vec<Val>> = [0u64, 1, 2, 5, 11]
+                .into_iter()
+                .flat_map(|s| [0u64, 1, 2, 3, 4, 5, 7, 8, 12, 17].into_iter().map(move |e| vec![Val::new(t, s as u128), Val::new(t, e as u128)]))
+                .collect();
+            for step in [1u64, 2, 3, 4] {
+                let orig = parse(&range_ir(ty, step));
+                let (m, changed) = unroll_for(&orig, "range", true, false);
+                assert!(changed, "{ty} step={step}");
+                interp_check(&orig, &m, "range", &cases);
+            }
+        }
+    }
 }

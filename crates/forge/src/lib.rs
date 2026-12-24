@@ -184,28 +184,25 @@ pub fn lookup_isa_with_tls(triple: &str, tls: TlsOptions) -> Result<Box<dyn Targ
 pub fn lookup_isa_with(triple: &str, tls: TlsOptions, frame_pointers: FramePointers) -> Result<Box<dyn TargetIsa>, Error> {
     use codegen::{Arch, OperatingSystem as Os};
     let t = Triple::parse(triple).map_err(Error)?;
-    let ra = codegen::regalloc::RaOptions::from_env();
     // One arm per supported (architecture, OS) pair: a target without its
     // own ABI and object-format support must be refused, not compiled with
     // another platform's conventions.
     match (t.arch, t.os) {
-        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(Box::new(forge_aarch64::Aarch64Isa::new(t).with_ra_options(ra))),
+        (Arch::Aarch64, Os::Darwin | Os::Linux) => Ok(Box::new(forge_aarch64::Aarch64Isa::new(t))),
         (Arch::X86_64, Os::Darwin | Os::Linux) => {
-            // `FORGE_RBP_GPR=1`: see `X64Isa::with_rbp_gpr`.
-            let rbp_gpr = std::env::var_os("FORGE_RBP_GPR").is_some();
-            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers).with_rbp_gpr(rbp_gpr).with_ra_options(ra)))
+            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_tls(tls).with_frame_pointers(frame_pointers)))
         }
         (Arch::Wasm32, Os::Unknown | Os::Wasi) => Ok(forge_wasm::isa(t)),
         (Arch::X86_64, Os::Windows) if matches!(triple, "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
                 return Err(Error(format!("target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it")));
             }
-            Ok(Box::new(forge_x86_64::X64Isa::new(t).with_ra_options(ra)))
+            Ok(Box::new(forge_x86_64::X64Isa::new(t)))
         }
         // Windows ARM64 is opt-in while SEH and DLL data support are incomplete.
         (Arch::Aarch64, Os::Windows) if t.text.contains("msvc") => {
             if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").is_ok_and(|v| v == "1") {
-                Ok(Box::new(forge_aarch64::Aarch64Isa::new(t).with_ra_options(ra)))
+                Ok(Box::new(forge_aarch64::Aarch64Isa::new(t)))
             } else {
                 Err(Error(format!(
                     "target `{triple}` is experimental in Forge: set FORGE_EXPERIMENTAL_WINDOWS=1 to use it"
@@ -488,7 +485,7 @@ fn compile_module_inner<T>(
     propagate_opt_size(&mut module, opts.inline_policy);
     lap("prepare");
     let started = phase_start();
-    let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();
+    let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0;
     let (funcs, mut stats) = compile_functions_with_layout_consuming(
         &*isa,
         &mut module,
@@ -731,16 +728,6 @@ impl CompileStats {
     }
 }
 
-/// `FORGE_NO_FAST_O0=1` disables the fast `-O0` backend codegen path.
-fn fast_o0_disabled_value(val: Option<&str>) -> bool {
-    val.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-fn fast_o0_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| fast_o0_disabled_value(std::env::var("FORGE_NO_FAST_O0").ok().as_deref()))
-}
-
 /// Compiles every defined function of `module` (in parallel when worth it).
 /// Results are in `FuncId` order.
 pub fn compile_functions(
@@ -774,12 +761,7 @@ fn placed_cold(decls: &ir::ModuleDecls, layout: Option<&forge_opt::pgo::PgoLayou
     }
 }
 
-/// Whether function `id` may skip optional fetch padding: it must be cold
-/// *and* end up in a cold section (a `noreturn`-only declaration is placed
-/// in the cold section, as on main, but never skips padding here, and a
-/// measured hot PGO entry count overrides a static `cold` hint). Diverging
-/// (`-> !`) functions commonly host hot worker/event loops, so `noreturn`
-/// alone never skips padding.
+/// Whether function `id` may skip optional fetch padding.
 fn padding_cold_for(
     decls: &ir::ModuleDecls,
     layout: Option<&forge_opt::pgo::PgoLayout>,
@@ -823,148 +805,31 @@ fn compile_one(
     Ok(compiled)
 }
 
-/// Compiles every defined function of `module`, emitting them in `layout.order`
-/// and marking cold functions with `CompiledFunction::cold = true` when `layout`
-/// is supplied.
-fn compile_functions_with_layout(
-    isa: &dyn TargetIsa,
-    module: &ir::Module,
+#[allow(clippy::too_many_arguments)]
+fn run_codegen_workers(
+    decls: &ir::ModuleDecls,
+    ids: &[ir::FuncId],
+    sizes: &[usize],
     threads: usize,
     layout: Option<&forge_opt::pgo::PgoLayout>,
+    cache: Option<ir::body_cache::FunctionCache>,
     fast: bool,
-    relocatable_jump_tables: bool,
+    compile_k: &(dyn Fn(usize, Option<&ir::body_cache::FunctionCache>, &mut codegen::CodegenContext) -> Result<CompiledFunction, CodegenError> + Sync),
 ) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    let work: Vec<(ir::FuncId, &ir::Function)> = match layout {
-        Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f))).collect(),
-        None => module.defined_funcs().collect(),
-    };
-    let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
-    let total: usize = sizes.iter().sum();
-    // 0: what the process was given (see `ir::threads`), which can grow
-    // while the functions are compiled.
-    let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
-    // Small modules don't pay thread start-up (~20-50us per thread).
-    let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
-    let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
-    let decls = &module.decls;
-    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
-    let cache = if layout.is_some() {
-        None
-    } else {
-        isa.cache_features().and_then(|features| {
-            ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables))
-        })
-    };
-    let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
-        let (id, f) = work[k];
-        compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, f, ctx)
-    };
-    if nthreads <= 1 {
-        let mut ctx = codegen::CodegenContext::new();
-        ctx.fast = fast;
-        for (k, result) in out.iter_mut().enumerate() {
-            *result = Some(compile(k, &mut ctx));
-        }
-    } else {
-        // Biggest functions first for better load balance.
-        let mut order: Vec<usize> = (0..work.len()).collect();
-        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
-        let next = AtomicUsize::new(0);
-        let results = std::sync::Mutex::new(Vec::with_capacity(work.len()));
-        let worker = || {
-            let mut ctx = codegen::CodegenContext::new();
-            ctx.fast = fast;
-            let mut local = Vec::new();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= order.len() {
-                    break;
-                }
-                let k = order[i];
-                local.push((k, compile(k, &mut ctx)));
-            }
-            results.lock().unwrap().append(&mut local);
-        };
-        if threads == 0 {
-            stats.threads_used = ir::threads::run(nthreads, worker);
-        } else {
-            ir::threads::run_exactly(nthreads, worker);
-        }
-        for (k, r) in results.into_inner().unwrap() {
-            out[k] = Some(r);
-        }
-    }
-    let mut funcs = Vec::with_capacity(work.len());
-    for (k, r) in out.into_iter().enumerate() {
-        let mut cf = r.unwrap()?;
-        cf.cold = placed_cold(decls, layout, work[k].0);
-        stats.machine_insts += cf.num_insts as usize;
-        funcs.push((work[k].0, cf));
-    }
-    if let Some(c) = cache { c.publish(); }
-    Ok((funcs, stats))
-}
-
-/// Like [`compile_functions_with_layout`], but takes `module.bodies` up front
-/// and drops each IR function body immediately after compiling it (and
-/// updating any `FunctionCache` entry) so IR memory is freed during codegen
-/// rather than held through object emission. `module.bodies` is left empty
-/// even if compilation returns an error.
-fn compile_functions_with_layout_consuming(
-    isa: &dyn TargetIsa,
-    module: &mut ir::Module,
-    threads: usize,
-    layout: Option<&forge_opt::pgo::PgoLayout>,
-    fast: bool,
-    relocatable_jump_tables: bool,
-) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
-    let cache = if layout.is_some() {
-        None
-    } else {
-        isa.cache_features().and_then(|features| {
-            ir::body_cache::FunctionCache::open(module, "codegen", || {
-                (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables)
-            })
-        })
-    };
-    let (ids, sizes): (Vec<ir::FuncId>, Vec<usize>) = match layout {
-        Some(l) => l
-            .order
-            .iter()
-            .filter_map(|&id| module.body(id).map(|f| (id, f.num_live_insts())))
-            .unzip(),
-        None => module
-            .defined_funcs()
-            .map(|(id, f)| (id, f.num_live_insts()))
-            .unzip(),
-    };
     let total: usize = sizes.iter().sum();
     let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
     let nthreads = max_threads.min(ids.len()).min(1 + total / 2000).max(1);
     let mut stats = CompileStats { functions: ids.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
-    let mut raw_bodies = std::mem::take(&mut module.bodies);
-    let decls = &module.decls;
     let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..ids.len()).map(|_| None).collect();
     if nthreads <= 1 {
         let mut ctx = codegen::CodegenContext::new();
         ctx.fast = fast;
         for (k, result) in out.iter_mut().enumerate() {
-            let id = ids[k];
-            let f = raw_bodies[id.index()].take().unwrap();
-            let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, &f, &mut ctx);
-            drop(f);
-            *result = Some(compiled);
+            *result = Some(compile_k(k, cache.as_ref(), &mut ctx));
         }
-        drop(raw_bodies);
     } else {
-        // Biggest functions first for better load balance.
         let mut order: Vec<usize> = (0..ids.len()).collect();
         order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
-        let slots: Vec<std::sync::Mutex<Option<ir::Function>>> = ids
-            .iter()
-            .map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take()))
-            .collect();
-        drop(raw_bodies);
         let next = AtomicUsize::new(0);
         let results = std::sync::Mutex::new(Vec::with_capacity(ids.len()));
         let worker = || {
@@ -973,14 +838,9 @@ fn compile_functions_with_layout_consuming(
             let mut local = Vec::new();
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= order.len() {
-                    break;
-                }
+                if i >= order.len() { break; }
                 let k = order[i];
-                let f = slots[k].lock().unwrap().take().unwrap();
-                let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, ids[k], &f, &mut ctx);
-                drop(f);
-                local.push((k, compiled));
+                local.push((k, compile_k(k, cache.as_ref(), &mut ctx)));
             }
             results.lock().unwrap().append(&mut local);
         };
@@ -989,7 +849,6 @@ fn compile_functions_with_layout_consuming(
         } else {
             ir::threads::run_exactly(nthreads, worker);
         }
-        drop(slots);
         for (k, r) in results.into_inner().unwrap() {
             out[k] = Some(r);
         }
@@ -1001,10 +860,69 @@ fn compile_functions_with_layout_consuming(
         stats.machine_insts += cf.num_insts as usize;
         funcs.push((ids[k], cf));
     }
-    if let Some(c) = cache {
-        c.publish();
-    }
+    if let Some(c) = cache { c.publish(); }
     Ok((funcs, stats))
+}
+
+fn open_codegen_cache(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    fast: bool,
+    relocatable_jump_tables: bool,
+) -> Option<ir::body_cache::FunctionCache> {
+    if layout.is_some() {
+        return None;
+    }
+    isa.cache_features().and_then(|features| {
+        ir::body_cache::FunctionCache::open(module, "codegen", || {
+            (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables)
+        })
+    })
+}
+
+fn compile_functions_with_layout(
+    isa: &dyn TargetIsa,
+    module: &ir::Module,
+    threads: usize,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    fast: bool,
+    relocatable_jump_tables: bool,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let cache = open_codegen_cache(isa, module, layout, fast, relocatable_jump_tables);
+    let work: Vec<(ir::FuncId, &ir::Function)> = match layout {
+        Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f))).collect(),
+        None => module.defined_funcs().collect(),
+    };
+    let ids: Vec<ir::FuncId> = work.iter().map(|&(id, _)| id).collect();
+    let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
+    run_codegen_workers(&module.decls, &ids, &sizes, threads, layout, cache, fast, &|k, cache, ctx| {
+        compile_one(isa, &module.decls, layout, cache, relocatable_jump_tables, work[k].0, work[k].1, ctx)
+    })
+}
+
+fn compile_functions_with_layout_consuming(
+    isa: &dyn TargetIsa,
+    module: &mut ir::Module,
+    threads: usize,
+    layout: Option<&forge_opt::pgo::PgoLayout>,
+    fast: bool,
+    relocatable_jump_tables: bool,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    let cache = open_codegen_cache(isa, module, layout, fast, relocatable_jump_tables);
+    let (ids, sizes): (Vec<ir::FuncId>, Vec<usize>) = match layout {
+        Some(l) => l.order.iter().filter_map(|&id| module.body(id).map(|f| (id, f.num_live_insts()))).unzip(),
+        None => module.defined_funcs().map(|(id, f)| (id, f.num_live_insts())).unzip(),
+    };
+    let mut raw_bodies = std::mem::take(&mut module.bodies);
+    let slots: Vec<std::sync::Mutex<Option<ir::Function>>> =
+        ids.iter().map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take())).collect();
+    drop(raw_bodies);
+    let decls = &module.decls;
+    run_codegen_workers(decls, &ids, &sizes, threads, layout, cache, fast, &|k, cache, ctx| {
+        let f = slots[k].lock().unwrap().take().unwrap();
+        compile_one(isa, decls, layout, cache, relocatable_jump_tables, ids[k], &f, ctx)
+    })
 }
 
 #[cfg(test)]
@@ -1927,15 +1845,6 @@ block0(x: i64):
             let bytes = compile_module(module.clone(), &opts).unwrap();
             assert!(!bytes.is_empty());
         }
-    }
-
-    #[test]
-    fn fast_o0_disabled_treats_empty_and_zero_as_unset() {
-        assert!(!fast_o0_disabled_value(None));
-        assert!(!fast_o0_disabled_value(Some("")));
-        assert!(!fast_o0_disabled_value(Some("0")));
-        assert!(fast_o0_disabled_value(Some("1")));
-        assert!(fast_o0_disabled_value(Some("yes")));
     }
 
     #[test]

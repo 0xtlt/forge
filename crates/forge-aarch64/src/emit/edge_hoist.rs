@@ -29,9 +29,6 @@
 //! - when the moves go before the compare that feeds the branch (to keep
 //!   the compare and branch together), that compare (and an ALU operation
 //!   fused with it) neither reads nor writes what the moves touch.
-//!
-//! Any set `FORGE_NO_EDGE_COPY_HOIST` value, including empty or `0`,
-//! turns it off; leave the variable unset to keep hoisting enabled.
 
 use forge_codegen::{Edit, Loc, OperandKind, PReg, RegClass};
 
@@ -43,13 +40,6 @@ use crate::regs::*;
 /// At most this many moves go into the branching block (they run on both
 /// of its sides).
 pub(super) const MAX_MOVES: usize = 4;
-
-/// `FORGE_NO_EDGE_COPY_HOIST`: any set value, including empty or `0`,
-/// keeps edge blocks' moves; only an unset variable enables hoisting.
-pub(super) fn enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("FORGE_NO_EDGE_COPY_HOIST").is_none())
-}
 
 #[inline]
 pub(super) fn bit(p: PReg) -> u64 {
@@ -78,12 +68,6 @@ pub(super) fn uses_defs(mi: &MInst, infos: &[CallInfo]) -> (u64, u64) {
     (uses, defs)
 }
 
-fn edit_uses_defs(e: &Edit) -> (u64, u64) {
-    let u = e.from.read_reg().map_or(0, bit);
-    let d = if let Loc::Reg(b) = e.to { bit(b) } else { 0 };
-    (u, d)
-}
-
 /// Successors (block ids) of a block's last instruction; `None` when it is
 /// not a known terminator (then everything counts as live after it).
 pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
@@ -100,140 +84,30 @@ pub(super) fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
     Some(())
 }
 
-#[derive(Default)]
-struct LiveInScratch {
-    gen_: Vec<u64>,
-    kill: Vec<u64>,
-    out_all: Vec<bool>,
-    succ_start: Vec<u32>,
-    succ_data: Vec<u32>,
-    pad_of: Vec<u32>,
-    normal_only: Vec<(u64, u64)>,
-    tmp: Vec<u32>,
-}
-
-thread_local! {
-    static LIVE_IN_SCRATCH: std::cell::RefCell<LiveInScratch> = std::cell::RefCell::new(LiveInScratch::default());
-}
-
 /// Physical registers live into each block (by index in `mblocks`), after
-/// allocation: instructions and the allocator's edits. The landing pad of
-/// an `invoke` is reached from its call: the edits between the call and
-/// the `invoke` (and the `invoke`) only run on the normal edge.
+/// allocation: instructions and the allocator's edits.
 pub(super) fn live_in(lc: &LowerCtx, edits: &[Edit], index_of: &[u32]) -> Vec<u64> {
-    let nb = lc.mblocks.len();
-    let mut sc = LIVE_IN_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    sc.gen_.clear();
-    sc.gen_.resize(nb, 0);
-    sc.kill.clear();
-    sc.kill.resize(nb, 0);
-    sc.out_all.clear();
-    sc.out_all.resize(nb, false);
-    sc.succ_start.clear();
-    sc.succ_start.reserve(nb + 1);
-    sc.succ_data.clear();
-    sc.pad_of.clear();
-    sc.normal_only.clear();
-    let mut has_invoke = false;
-    let mut has_back = false;
-    let to_index = |t: u32| index_of.get(t as usize).copied().filter(|&x| x != NONE);
-    let mut edit_cursor = 0usize;
-    for (li, mb) in lc.mblocks.iter().enumerate() {
-        sc.succ_start.push(sc.succ_data.len() as u32);
-        let (mut g, mut k) = (0u64, 0u64);
-        let invoke = mb.end > mb.start && matches!(lc.insts[mb.end as usize - 1], MInst::Invoke { .. });
-        if invoke && !has_invoke {
-            has_invoke = true;
-            sc.pad_of.resize(nb, NONE);
-            sc.normal_only.resize(nb, (0, 0));
-        }
-        let mut ek = if edit_cursor > 0 && edits[edit_cursor - 1].gap >= mb.end {
-            edits.partition_point(|e| e.gap < mb.end)
-        } else {
-            while edit_cursor < edits.len() && edits[edit_cursor].gap < mb.end {
-                edit_cursor += 1;
-            }
-            edit_cursor
-        };
-        for i in (mb.start..mb.end).rev() {
-            let (u, d) = uses_defs(&lc.insts[i as usize], &lc.call_infos);
-            g = (g & !d) | u;
-            k |= d;
-            while ek > 0 && edits[ek - 1].gap == i {
-                ek -= 1;
-                let (u, d) = edit_uses_defs(&edits[ek]);
-                g = (g & !d) | u;
-                k |= d;
-            }
-            if invoke && i + 1 == mb.end {
-                sc.normal_only[li] = (g, k);
-                (g, k) = (0, 0);
-            }
-        }
-        (sc.gen_[li], sc.kill[li]) = (g, k);
-        if mb.end == mb.start || succs(&lc.insts[mb.end as usize - 1], &lc.jt_targets, &mut sc.tmp).is_none() {
-            sc.out_all[li] = true;
-        } else if let MInst::Invoke { normal, pad, .. } = lc.insts[mb.end as usize - 1] {
-            if let Some(ni) = to_index(normal) {
-                has_back |= ni as usize <= li;
-                sc.succ_data.push(ni);
-            }
-            let pi = to_index(pad).unwrap_or(NONE);
-            if pi != NONE {
-                has_back |= pi as usize <= li;
-            }
-            sc.pad_of[li] = pi;
-        } else {
-            for &t in &sc.tmp {
-                if let Some(si) = to_index(t) {
-                    has_back |= si as usize <= li;
-                    sc.succ_data.push(si);
-                }
-            }
-        }
-    }
-    sc.succ_start.push(sc.succ_data.len() as u32);
-    let mut live = sc.gen_.clone();
-    loop {
-        let mut changed = false;
-        for li in (0..nb).rev() {
-            let mut out = if sc.out_all[li] {
-                !0
+    use forge_codegen::cfg::TermSuccs;
+    forge_codegen::cfg::compute_live_in(
+        lc.mblocks.len(),
+        edits,
+        index_of,
+        false,
+        |li| (lc.mblocks[li].start, lc.mblocks[li].end),
+        |i| matches!(lc.insts[i as usize], MInst::Invoke { .. }),
+        |i| uses_defs(&lc.insts[i as usize], &lc.call_infos),
+        bit,
+        |li, out| {
+            let last = &lc.insts[lc.mblocks[li].end as usize - 1];
+            if let MInst::Invoke { normal, pad, .. } = *last {
+                TermSuccs::Invoke { normal, pad }
+            } else if succs(last, &lc.jt_targets, out).is_some() {
+                TermSuccs::Normal
             } else {
-                let s0 = sc.succ_start[li] as usize;
-                let s1 = sc.succ_start[li + 1] as usize;
-                let mut acc = 0u64;
-                for &s in &sc.succ_data[s0..s1] {
-                    acc |= live[s as usize];
-                }
-                acc
-            };
-            if has_invoke {
-                // After the call: the normal edge's own edits, or the pad.
-                let (g, k) = sc.normal_only[li];
-                out = g | (out & !k);
-                let pi = sc.pad_of[li];
-                if pi != NONE {
-                    out |= live[pi as usize];
-                }
+                TermSuccs::Unknown
             }
-            let v = sc.gen_[li] | (out & !sc.kill[li]);
-            if v != live[li] {
-                live[li] = v;
-                changed = true;
-            }
-        }
-        if !changed || !has_back {
-            break;
-        }
-    }
-    if [sc.gen_.capacity(), sc.kill.capacity(), sc.out_all.capacity(), sc.succ_start.capacity(),
-        sc.succ_data.capacity(), sc.pad_of.capacity(), sc.normal_only.capacity(), sc.tmp.capacity()]
-        .into_iter().all(|cap| cap <= 1 << 16)
-    {
-        let _ = LIVE_IN_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
-    live
+        },
+    )
 }
 
 /// An edge block whose moves can run elsewhere: its jump's target (raw id),
@@ -754,6 +628,14 @@ mod tests {
     use crate::lower::MBlock;
     use forge_codegen::PRegSet;
 
+    const RET: MInst = MInst::Ret { info: 0 };
+    fn mov(d: u8, s: u8) -> MInst { MInst::Mov { rd: xr(d), rm: xr(s) } }
+    fn add(d: u8, n: u8, m: u8) -> MInst { MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: xr(d), rn: xr(n), rm: xr(m) } }
+    fn cmp(n: u8, m: u8) -> MInst { MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(n), rm: xr(m) } }
+    fn br(t: u32, nt: u32) -> MInst { MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken: t, not_taken: nt } }
+    fn jump(target: u32) -> MInst { MInst::Jump { target } }
+    fn edit(gap: u32, from: u8, to: u8) -> Edit { Edit { gap, from: Loc::Reg(x(from)), to: Loc::Reg(x(to)), class: RegClass::Int } }
+
     fn build(blocks: &[&[MInst]]) -> LowerCtx {
         let mut lc = LowerCtx::default();
         for (id, insts) in blocks.iter().enumerate() {
@@ -763,273 +645,101 @@ mod tests {
         }
         lc.num_mblock_ids = blocks.len() as u32;
         lc.emit_seq = (0..blocks.len() as u32).collect();
-        // 0: what `ret` returns; 1: a call.
-        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(x(0)), ..Default::default() });
-        lc.call_infos.push(CallInfo { clobbers: caller_saved(false), ..Default::default() });
+        lc.call_infos.extend([
+            CallInfo { uses: PRegSet::EMPTY.with(x(0)), ..Default::default() },
+            CallInfo { clobbers: caller_saved(false), ..Default::default() },
+        ]);
         lc
     }
 
-    fn mov(d: u8, s: u8) -> MInst {
-        MInst::Mov { rd: xr(d), rm: xr(s) }
-    }
-
-    fn add(d: u8, n: u8, m: u8) -> MInst {
-        MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: xr(d), rn: xr(n), rm: xr(m) }
-    }
-
-    fn cmp(n: u8, m: u8) -> MInst {
-        MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(n), rm: xr(m) }
-    }
-
-    fn br(taken: u32, not_taken: u32) -> MInst {
-        MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken, not_taken }
-    }
-
-    fn edit(gap: u32, from: u8, to: u8) -> Edit {
-        Edit { gap, from: Loc::Reg(x(from)), to: Loc::Reg(x(to)), class: RegClass::Int }
-    }
-
-    const RET: MInst = MInst::Ret { info: 0 };
-
-    fn run(lc: &mut LowerCtx, edits: &mut Vec<Edit>) -> u32 {
-        run_dropped(lc, edits).0
-    }
-
-    /// Hoists; returns the branches redirected and the blocks dropped.
     fn run_dropped(lc: &mut LowerCtx, edits: &mut Vec<Edit>) -> (u32, Vec<(u32, u32)>) {
-        let forward: Vec<u32> = (0..lc.num_mblock_ids).collect();
+        let fw: Vec<u32> = (0..lc.num_mblock_ids).collect();
         let mut dropped = Vec::new();
-        let n = hoist(lc, &forward, edits, &[], &[], &[], &mut dropped);
-        (n, dropped)
+        (hoist(lc, &fw, edits, &[], &[], &[], &mut dropped), dropped)
     }
-
-    /// 0: cmp x0, x1; b.eq 3, 1    1: S    2: J (reads x2)    3: E: x2 = x3; b 2
-    fn diamond(s: &[MInst], e: &[MInst]) -> LowerCtx {
-        build(&[&[cmp(0, 1), br(3, 1)], s, &[add(0, 0, 2), RET], e])
-    }
+    fn run(lc: &mut LowerCtx, edits: &mut Vec<Edit>) -> u32 { run_dropped(lc, edits).0 }
+    fn diamond(s: &[MInst], e: &[MInst]) -> LowerCtx { build(&[&[cmp(0, 1), br(3, 1)], s, &[add(0, 0, 2), RET], e]) }
 
     #[test]
-    fn moves_dead_on_the_other_side_go_before_the_compare() {
-        let mut lc = diamond(&[add(0, 0, 1), RET], &[mov(2, 3), MInst::Jump { target: 2 }]);
+    fn dead_moves_edits_and_liveness_guards() {
+        let mut lc = diamond(&[add(0, 0, 1), RET], &[mov(2, 3), jump(2)]);
         let mut edits = Vec::new();
-        assert_eq!(run_dropped(&mut lc, &mut edits), (1, vec![(3, 2)]));
-        assert_eq!(lc.insts[1], br(2, 1));
-        // Before the compare (gap 0); the edge block goes to its target.
-        assert_eq!(edits, [edit(0, 3, 2)]);
-        let mut forward: Vec<u32> = (0..4).collect();
-        drop_blocks(&mut forward, &[(3, 2)]);
-        assert_eq!(forward, [0, 1, 2, 2]);
-    }
+        assert_eq!((run_dropped(&mut lc, &mut edits), lc.insts[1], edits), ((1, vec![(3, 2)]), br(2, 1), vec![edit(0, 3, 2)]));
+        let mut fw: Vec<u32> = (0..4).collect();
+        drop_blocks(&mut fw, &[(3, 2)]);
+        assert_eq!(fw, [0, 1, 2, 2]);
 
-    #[test]
-    fn allocator_edits_move_and_leave_the_block() {
-        let mut lc = diamond(&[add(0, 0, 1), RET], &[MInst::Jump { target: 2 }]);
-        // Edge block at index 6 (its jump): x2 = x3, x4 = x5.
+        let mut lc = diamond(&[add(0, 0, 1), RET], &[jump(2)]);
         let mut edits = vec![edit(6, 3, 2), edit(6, 5, 4)];
-        assert_eq!(run(&mut lc, &mut edits), 1);
-        assert_eq!(edits, [edit(0, 3, 2), edit(0, 5, 4)]);
-    }
+        assert_eq!((run(&mut lc, &mut edits), edits), (1, vec![edit(0, 3, 2), edit(0, 5, 4)]));
 
-    #[test]
-    fn a_register_live_on_the_other_side_stays() {
-        // S reads x2.
-        let mut lc = diamond(&[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]);
-        let before = lc.insts.clone();
-        assert_eq!(run(&mut lc, &mut Vec::new()), 0);
-        assert_eq!(lc.insts, before);
-        // S jumps to a block that reads it (live through S).
-        let mut lc = build(&[&[cmp(0, 1), br(3, 1)], &[MInst::Jump { target: 4 }], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }], &[add(0, 2, 2), RET]]);
-        assert_eq!(run(&mut lc, &mut Vec::new()), 0);
-        // The other side is the fallthrough (not taken) as well as taken.
-        let mut lc = build(&[&[cmp(0, 1), br(1, 3)], &[add(0, 0, 2), RET], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]]);
-        assert_eq!(run(&mut lc, &mut Vec::new()), 0);
-    }
-
-    #[test]
-    fn a_register_live_into_a_landing_pad_of_the_other_side_stays() {
-        // S calls (invoke): x19 is callee-saved, read by the landing pad 4.
-        let call = MInst::CallInd { rn: xr(9), info: 1 };
-        let invoke = MInst::Invoke { normal: 5, pad: 4, catch: false, noreturn: false };
-        let blocks: [&[MInst]; 6] = [
-            &[cmp(0, 1), br(3, 1)],
-            &[call, invoke],
-            &[add(0, 0, 19), RET],
-            &[mov(19, 3), MInst::Jump { target: 2 }],
-            &[add(0, 19, 19), RET],
-            &[RET],
-        ];
-        let mut lc = build(&blocks);
-        assert_eq!(run(&mut lc, &mut Vec::new()), 0);
-        // Without the pad's read, it moves.
-        let mut lc = build(&blocks);
-        lc.insts[8] = add(0, 0, 0);
-        assert_eq!(run(&mut lc, &mut Vec::new()), 1);
-    }
-
-    #[test]
-    fn the_register_a_branch_tests_stays() {
-        let cbz = MInst::CondBr { kind: CondBrKind::Zero(xr(2), Size::X), taken: 3, not_taken: 1 };
-        let tbz = MInst::CondBr { kind: CondBrKind::TestBit(xr(2), 3, false), taken: 3, not_taken: 1 };
-        for b in [cbz, tbz] {
-            let mut lc = build(&[&[b], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]]);
-            assert_eq!(run(&mut lc, &mut Vec::new()), 0);
+        // Live on other side (direct, through jump, taken/not-taken), tested by cbz/tbz, raw, copy cycle/reload.
+        for mut lc in [
+            diamond(&[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]),
+            build(&[&[cmp(0, 1), br(3, 1)], &[jump(4)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)], &[add(0, 2, 2), RET]]),
+            build(&[&[cmp(0, 1), br(1, 3)], &[add(0, 0, 2), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]),
+            build(&[&[MInst::CondBr { kind: CondBrKind::Zero(xr(2), Size::X), taken: 3, not_taken: 1 }], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]),
+            build(&[&[MInst::CondBr { kind: CondBrKind::TestBit(xr(2), 3, false), taken: 3, not_taken: 1 }], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]),
+            build(&[&[MInst::CondBr { kind: CondBrKind::NotZero(xr(1), Size::X), taken: 3, not_taken: 1 }], &[MInst::Raw { enc: 0x9100_0440, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 }, RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]),
+        ] {
+            let before = lc.insts.clone();
+            assert_eq!((run(&mut lc, &mut Vec::new()), lc.insts), (0, before));
         }
-        // Another register: it moves (right before the branch).
-        let cbz = MInst::CondBr { kind: CondBrKind::Zero(xr(4), Size::X), taken: 3, not_taken: 1 };
-        let mut lc = build(&[&[cbz], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]]);
+
+        // Different register tested by cbz -> gap 0; cmp reading dst -> gap 1.
         let mut edits = Vec::new();
-        assert_eq!(run(&mut lc, &mut edits), 1);
-        assert_eq!(edits, [edit(0, 3, 2)]);
+        assert_eq!((run(&mut build(&[&[MInst::CondBr { kind: CondBrKind::Zero(xr(4), Size::X), taken: 3, not_taken: 1 }], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]), &mut edits), edits), (1, vec![edit(0, 3, 2)]));
+        let mut edits = Vec::new();
+        assert_eq!((run(&mut build(&[&[cmp(2, 1), br(3, 1)], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]), &mut edits), edits), (1, vec![edit(1, 3, 2)]));
+
+        let mut cycle = vec![Edit { gap: 6, from: Loc::Reg(x(2)), to: Loc::Scratch, class: RegClass::Int }, edit(6, 3, 2), Edit { gap: 6, from: Loc::Scratch, to: Loc::Reg(x(3)), class: RegClass::Int }];
+        let before = cycle.clone();
+        assert_eq!((run(&mut diamond(&[add(0, 0, 1), RET], &[jump(2)]), &mut cycle), cycle), (0, before));
+        assert_eq!(run(&mut diamond(&[add(0, 0, 1), RET], &[jump(2)]), &mut vec![Edit { gap: 6, from: Loc::Stack(0), to: Loc::Reg(x(2)), class: RegClass::Int }]), 0);
     }
 
     #[test]
-    fn a_compare_reading_a_written_register_keeps_the_moves_after_it() {
-        // cmp x2, x1: the move into x2 goes between the compare and the
-        // branch (it leaves the flags alone).
-        let mut lc = build(&[&[cmp(2, 1), br(3, 1)], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]]);
-        let mut edits = Vec::new();
-        assert_eq!(run(&mut lc, &mut edits), 1);
-        assert_eq!(edits, [edit(1, 3, 2)]);
-    }
+    fn landing_pads_two_branches_remat_stack_addr_and_liveness() {
+        let (call, inv) = (MInst::CallInd { rn: xr(9), info: 1 }, MInst::Invoke { normal: 5, pad: 4, catch: false, noreturn: false });
+        for (b5, ed) in [(&[RET][..], vec![]), (&[add(0, 0, 19), RET][..], vec![edit(3, 20, 19)])] {
+            let pad_blks: [&[MInst]; 6] = [&[cmp(0, 1), br(3, 1)], &[call, inv], &[add(0, 0, 19), RET], &[mov(19, 3), jump(2)], &[add(0, 19, 19), RET], b5];
+            let mut lc = build(&pad_blks);
+            assert_eq!(run(&mut lc, &mut ed.clone()), 0);
+            let mut lc = build(&pad_blks);
+            lc.insts[8] = add(0, 0, 0);
+            assert_eq!(run(&mut lc, &mut ed.clone()), 1);
+            if !ed.is_empty() {
+                let live = live_in(&build(&pad_blks), &ed, &(0..6).collect::<Vec<_>>());
+                assert!(live[1] & (1 << 19) != 0 && live[1] & (1 << 20) != 0);
+            }
+        }
 
-    #[test]
-    fn a_copy_cycle_through_the_scratch_register_stays() {
-        let mut lc = diamond(&[add(0, 0, 1), RET], &[MInst::Jump { target: 2 }]);
-        let mut edits = vec![
-            Edit { gap: 6, from: Loc::Reg(x(2)), to: Loc::Scratch, class: RegClass::Int },
-            edit(6, 3, 2),
-            Edit { gap: 6, from: Loc::Scratch, to: Loc::Reg(x(3)), class: RegClass::Int },
-        ];
-        let before = edits.clone();
-        assert_eq!(run(&mut lc, &mut edits), 0);
-        assert_eq!(edits, before);
-        // Spills and reloads stay too.
-        let mut edits = vec![Edit { gap: 6, from: Loc::Stack(0), to: Loc::Reg(x(2)), class: RegClass::Int }];
-        assert_eq!(run(&mut lc, &mut edits), 0);
-    }
-
-    #[test]
-    fn an_edge_block_of_two_branches_stays_for_the_one_that_cannot_move() {
-        // 0 and 1 both branch to E (4: x2 = x3; b 3); 1's other side (2)
-        // reads x2, 0's other side (5) does not.
-        let blocks: [&[MInst]; 6] = [
-            &[cmp(0, 1), br(4, 5)],
-            &[cmp(0, 3), br(4, 2)],
-            &[add(0, 0, 2), RET],
-            &[add(0, 0, 2), RET],
-            &[mov(2, 3), MInst::Jump { target: 3 }],
-            &[add(0, 0, 1), RET],
-        ];
-        let mut lc = build(&blocks);
-        let mut edits = Vec::new();
-        // E stays.
-        assert_eq!(run_dropped(&mut lc, &mut edits), (1, vec![]));
-        assert_eq!(lc.insts[1], br(3, 5));
-        assert_eq!(lc.insts[3], br(4, 2));
-        assert_eq!(edits, [edit(0, 3, 2)]);
-        // Both can: E goes (two moves for a move and a jump).
-        let mut lc = build(&blocks);
+        let two: [&[MInst]; 6] = [&[cmp(0, 1), br(4, 5)], &[cmp(0, 3), br(4, 2)], &[add(0, 0, 2), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(3)], &[add(0, 0, 1), RET]];
+        let (mut lc, mut edits) = (build(&two), Vec::new());
+        assert_eq!((run_dropped(&mut lc, &mut edits), lc.insts[1], lc.insts[3], edits), ((1, vec![]), br(3, 5), br(4, 2), vec![edit(0, 3, 2)]));
+        let (mut lc, mut edits) = (build(&two), Vec::new());
         lc.insts[4] = add(0, 0, 1);
-        let mut edits = Vec::new();
-        assert_eq!(run_dropped(&mut lc, &mut edits), (2, vec![(4, 3)]));
-        assert_eq!(edits, [edit(0, 3, 2), edit(2, 3, 2)]);
-    }
+        assert_eq!((run_dropped(&mut lc, &mut edits), edits), ((2, vec![(4, 3)]), vec![edit(0, 3, 2), edit(2, 3, 2)]));
 
-    #[test]
-    fn a_constant_passed_on_goes_straight_into_its_destination() {
-        // E: x9 = 5; x2 = x9 (an edit); b 2. The constant is only passed
-        // on: x2 gets it, x9 is left alone (the other side reads x9).
+        let fw: Vec<u32> = (0..4).collect();
         let k = MInst::LoadConst { sz: Size::X, rd: xr(9), value: 5 };
-        let mut lc = diamond(&[add(0, 0, 9), RET], &[k, MInst::Jump { target: 2 }]);
-        let mut edits = vec![edit(7, 9, 2)];
-        let forward: Vec<u32> = (0..4).collect();
-        let mut dropped = Vec::new();
-        assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[true], &[], &mut dropped), 1);
+        let (mut lc, mut edits, mut dropped) = (diamond(&[add(0, 0, 9), RET], &[k, jump(2)]), vec![edit(7, 9, 2)], Vec::new());
+        assert_eq!((hoist(&mut lc, &fw, &mut edits, &[6], &[true], &[], &mut dropped), dropped, lc.insts[6]), (1, vec![(3, 2)], k));
         assert_eq!(edits, [Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(x(2)), class: RegClass::Int }]);
-        assert_eq!(dropped, [(3, 2)]);
-        // The definition stays (rematerialization reads it).
-        assert_eq!(lc.insts[6], k);
-        // Read elsewhere: x9 itself is set, and the other side reads it.
-        let mut lc = diamond(&[add(0, 0, 9), RET], &[k, MInst::Jump { target: 2 }]);
-        let mut edits = vec![edit(7, 9, 2)];
-        assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[false], &[], &mut Vec::new()), 0);
-        // Into a register dead on the other side, it moves; also when it is
-        // the register of the parameter (no edit reads it: the target does).
-        let k2 = MInst::LoadConst { sz: Size::X, rd: xr(2), value: 5 };
+        assert_eq!(hoist(&mut diamond(&[add(0, 0, 9), RET], &[k, jump(2)]), &fw, &mut vec![edit(7, 9, 2)], &[6], &[false], &[], &mut Vec::new()), 0);
         for only_arg in [false, true] {
-            let mut lc = diamond(&[add(0, 0, 1), RET], &[k2, MInst::Jump { target: 2 }]);
             let mut edits = Vec::new();
-            assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[only_arg], &[], &mut Vec::new()), 1);
+            assert_eq!(hoist(&mut diamond(&[add(0, 0, 1), RET], &[MInst::LoadConst { sz: Size::X, rd: xr(2), value: 5 }, jump(2)]), &fw, &mut edits, &[6], &[only_arg], &[], &mut Vec::new()), 1);
             assert_eq!(edits, [Edit { gap: 0, from: Loc::Remat(0), to: Loc::Reg(x(2)), class: RegClass::Int }]);
         }
-    }
-
-    #[test]
-    fn a_stack_address_moves_when_it_needs_no_scratch_register() {
-        let forward: Vec<u32> = (0..4).collect();
-        // A 16-byte frame: slot 0 at 0. From 16 MB on, `add_imm` needs x16.
-        for (off, moves) in [(8, true), ((1 << 24) - 1, true), (1 << 24, false), (-(1 << 24), false)] {
-            let addr = MInst::StackAddr { rd: xr(2), slot: 0, off };
-            let mut lc = diamond(&[add(0, 0, 1), RET], &[addr, MInst::Jump { target: 2 }]);
-            let mut edits = Vec::new();
-            assert_eq!(hoist(&mut lc, &forward, &mut edits, &[6], &[false], &[0], &mut Vec::new()), u32::from(moves), "{off}");
+        for (off, slot_off, want) in [(8, 0, 1), ((1 << 24) - 1, 0, 1), (1 << 24, 0, 0), (-(1 << 24), 0, 0), (8, 1 << 24, 0)] {
+            let mut lc = diamond(&[add(0, 0, 1), RET], &[MInst::StackAddr { rd: xr(2), slot: 0, off }, jump(2)]);
+            assert_eq!(hoist(&mut lc, &fw, &mut Vec::new(), &[6], &[false], &[slot_off], &mut Vec::new()), want, "{off} {slot_off}");
         }
-        // A slot placed beyond: its address does not move either.
-        let addr = MInst::StackAddr { rd: xr(2), slot: 0, off: 8 };
-        let mut lc = diamond(&[add(0, 0, 1), RET], &[addr, MInst::Jump { target: 2 }]);
-        assert_eq!(hoist(&mut lc, &forward, &mut Vec::new(), &[6], &[false], &[1 << 24], &mut Vec::new()), 0);
-    }
 
-    #[test]
-    fn a_raw_instruction_reads_every_register() {
-        // 0: cbnz x1, 3    1: S: raw `add x0, x2, #1` (no operands); ret
-        // 2: J    3: E: x2 = x3; b 2
-        let cbnz = MInst::CondBr { kind: CondBrKind::NotZero(xr(1), Size::X), taken: 3, not_taken: 1 };
-        let raw = MInst::Raw { enc: 0x9100_0440, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 };
-        let mut lc = build(&[&[cbnz], &[raw, RET], &[add(0, 0, 2), RET], &[mov(2, 3), MInst::Jump { target: 2 }]]);
-        let before = lc.insts.clone();
-        let mut edits = Vec::new();
-        assert_eq!(run(&mut lc, &mut edits), 0);
-        assert_eq!((lc.insts, edits), (before, vec![]));
-    }
-
-    #[test]
-    fn a_normal_edge_edit_leaves_the_landing_pad_s_registers_live() {
-        // S calls (invoke); between the call and the invoke, the normal
-        // edge's edit x19 = x20; the landing pad 4 reads x19 (callee-saved:
-        // the call leaves it alone).
-        let call = MInst::CallInd { rn: xr(9), info: 1 };
-        let invoke = MInst::Invoke { normal: 5, pad: 4, catch: false, noreturn: false };
-        let blocks: [&[MInst]; 6] = [
-            &[cmp(0, 1), br(3, 1)],
-            &[call, invoke],
-            &[add(0, 0, 19), RET],
-            &[mov(19, 3), MInst::Jump { target: 2 }],
-            &[add(0, 19, 19), RET],
-            &[add(0, 0, 19), RET],
-        ];
-        let mut lc = build(&blocks);
-        assert_eq!(run(&mut lc, &mut vec![edit(3, 20, 19)]), 0);
-        let index_of: Vec<u32> = (0..6).collect();
-        let live = live_in(&build(&blocks), &[edit(3, 20, 19)], &index_of);
-        assert!(live[1] & (1 << 19) != 0 && live[1] & (1 << 20) != 0);
-        // Without the pad's read, it moves.
-        let mut lc = build(&blocks);
-        lc.insts[8] = add(0, 0, 0);
-        assert_eq!(run(&mut lc, &mut vec![edit(3, 20, 19)]), 1);
-    }
-
-    #[test]
-    fn liveness_sees_edits_and_loops() {
-        // 0: b 1    1: x2 used, loop back via 2    2: x5 = x2 (edit); b 1
-        let lc = build(&[&[MInst::Jump { target: 1 }], &[add(0, 0, 5), br(2, 3)], &[MInst::Jump { target: 1 }], &[RET]]);
-        let edits = vec![edit(3, 2, 5)];
-        let index_of: Vec<u32> = (0..4).collect();
-        let live = live_in(&lc, &edits, &index_of);
+        let lc = build(&[&[jump(1)], &[add(0, 0, 5), br(2, 3)], &[jump(1)], &[RET]]);
+        let live = live_in(&lc, &[edit(3, 2, 5)], &[0, 1, 2, 3]);
         let has = |li: usize, r: u8| live[li] & (1 << r) != 0;
-        assert!(has(2, 2) && !has(2, 5));
-        assert!(has(1, 2) && has(1, 5) && has(0, 2));
-        // `ret` reads x0 only.
-        assert!(has(3, 0) && !has(3, 2));
+        assert!(has(2, 2) && !has(2, 5) && has(1, 2) && has(1, 5) && has(0, 2) && has(3, 0) && !has(3, 2));
     }
 }

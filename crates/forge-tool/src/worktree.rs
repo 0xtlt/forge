@@ -1,28 +1,7 @@
-//! `forge worktree seed [FROM]`: start a git worktree with the dependencies
-//! another checkout has already built.
-//!
-//! What is copied is decided unit by unit, and only units whose reuse Cargo
-//! can judge correctly from another directory:
-//!
-//! * Packages from a registry or a git repository: every source rustc listed
-//!   in the unit's dep-info is in Cargo's home (or was generated in the
-//!   target directory). Cargo identifies those by version. It compares the
-//!   sources of the workspace's own packages and of path dependencies with
-//!   the build by modification time, and a worktree checked out before the
-//!   other one was built would pass for fresh with different sources. Those
-//!   units stay behind, with their fingerprints, and Cargo builds them.
-//! * Units that contain no path of the other checkout. Artifacts that
-//!   embed one, such as a binary using `env!("OUT_DIR")` or a CMake cache,
-//!   stay behind. A build script's own `OUT_DIR` in
-//!   what it told Cargo is rewritten, as Cargo itself does.
-//!
-//! Final binaries, documentation and live incremental directories stay
-//! behind. Small per-profile references let a divergent first build start
-//! from an immutable portable session after checking its own unit key.
-//! Files are copy-on-write clones where the filesystem has them, and keep
-//! their modification times, which Cargo compares with each other.
+//! `forge worktree seed [FROM]`: clone reusable registry/git dependency units and portable
+//! incremental snapshot references from another checkout's target directory into this worktree.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
@@ -83,7 +62,7 @@ type Result<T> = std::result::Result<T, String>;
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("git");
-    // Inside a hook these name the repository that runs it.
+    // Strip hook-inherited git repo vars so `-C dir` always governs.
     for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY"] {
         cmd.env_remove(var);
     }
@@ -99,13 +78,9 @@ fn toplevel(dir: &Path) -> Result<PathBuf> {
     top.canonicalize().map_err(|e| format!("{}: {e}", top.display()))
 }
 
-/// The main worktree comes first in git's list.
 fn main_worktree(porcelain: &str) -> Option<&str> {
     let first = porcelain.split("\n\n").next()?;
-    if first.lines().any(|l| l == "bare") {
-        return None;
-    }
-    first.lines().find_map(|l| l.strip_prefix("worktree "))
+    (!first.lines().any(|l| l == "bare")).then(|| first.lines().find_map(|l| l.strip_prefix("worktree "))).flatten()
 }
 
 fn same_repository(a: &Path, b: &Path) -> bool {
@@ -127,9 +102,10 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
         }
     };
     if source == here {
-        return Err(match from {
-            Some(_) => "FROM is this worktree".into(),
-            None => "this is the main worktree: name the checkout to seed from".into(),
+        return Err(if from.is_some() {
+            "FROM is this worktree".into()
+        } else {
+            "this is the main worktree: name the checkout to seed from".into()
         });
     }
     if !same_repository(&here, &source) {
@@ -148,7 +124,6 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     let source_target = source.join(relative).join("target");
     let dest = workspace.join("target");
 
-    // A linked target directory belongs to others too.
     match fs::symlink_metadata(&dest) {
         Ok(md) if md.is_symlink() => {
             return Err(format!("{} is a symbolic link: left as it is (remove the link to seed a target directory of its own)", dest.display()));
@@ -162,19 +137,17 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
         Err(e) => return Err(format!("{}: {e}", dest.display())),
     }
     let real = source_target.canonicalize().map_err(|_| format!("nothing to seed from: {} does not exist", source_target.display()))?;
-    if dest.canonicalize().is_ok_and(|dest| dest == real || dest.starts_with(&real) || real.starts_with(&dest)) {
+    if dest.canonicalize().is_ok_and(|d| d == real || d.starts_with(&real) || real.starts_with(&d)) {
         return Err(format!("{} is already the target directory of {}", dest.display(), source.display()));
     }
 
     let _source_locks = lock(&real, false)?;
     let _dest_locks = lock(&dest, true)?;
-    // The ways the other checkout's paths can be spelled in its outputs.
     let mut paths = vec![source.clone(), source.join(relative), source_target.clone(), real.clone()];
     if let Some(dir) = from {
         paths.extend(std::path::absolute(dir));
     }
     if let Ok(list) = git(&here, &["worktree", "list", "--porcelain"]) {
-        // As git, and so a shell, spells it.
         paths.extend(
             list.lines()
                 .filter_map(|l| l.strip_prefix("worktree "))
@@ -187,38 +160,30 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     foreign.dedup();
 
     let source_profiles = profiles(&real);
-    let units: Vec<Unit> = source_profiles
-        .iter()
-        .flat_map(|profile| units(profile))
-        .collect();
+    let units: Vec<Unit> = source_profiles.iter().flat_map(|profile| units(profile)).collect();
     let cargo_home = cargo_homes();
     let states: Vec<State> = units.iter().map(|u| u.state(&real, &cargo_home)).collect();
-    // A build script's run says nothing about where its package is from:
-    // the script's own compilation does.
-    let (mut pinned, mut local): (HashMap<&str, bool>, HashMap<&str, bool>) = Default::default();
+    let (mut pinned, mut local) = (HashSet::new(), HashSet::new());
     for (u, s) in units.iter().zip(&states) {
         match s {
-            State::Pinned if u.kind == UnitKind::BuildScript => drop(pinned.insert(&u.package, true)),
-            State::Local => drop(local.insert(&u.package, true)),
+            State::Pinned if u.kind == UnitKind::BuildScript => { pinned.insert(u.package.as_str()); }
+            State::Local => { local.insert(u.package.as_str()); }
             _ => {}
         }
     }
     let keep: Vec<&Unit> = units
         .iter()
         .zip(&states)
-        .filter(|(u, s)| !local.contains_key(u.package.as_str()) && (**s == State::Pinned || (**s == State::Run && pinned.contains_key(u.package.as_str()))))
+        .filter(|(u, s)| !local.contains(u.package.as_str()) && (**s == State::Pinned || (**s == State::Run && pinned.contains(u.package.as_str()))))
         .map(|(u, _)| u)
         .filter(|u| u.relocatable(&foreign))
         .collect();
 
-    // Another machine or container can have this process id in the same
-    // directory. Only a directory made here is removed below.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let staging = workspace.join(format!(".forge-seed-{}-{nanos}", std::process::id()));
     fs::create_dir(&staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
     let store = store::Store::new(&store::Store::default_root());
-    let mut snapshots = 0;
-    let mut total = Copied::default();
+    let (mut snapshots, mut total) = (0, Copied::default());
     let result = (|| -> io::Result<()> {
         for unit in &keep {
             for piece in &unit.pieces {
@@ -227,8 +192,6 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
             }
             unit.rewrite(&real, &staging, &foreign, &dest)?;
         }
-        // A workspace with no third-party dependencies may still have
-        // portable sessions. Keep Cargo's first build cold in both cases.
         for profile in &source_profiles {
             let dest_profile = staging.join(profile.strip_prefix(&real).map_err(io::Error::other)?);
             let count = crate::wrapper::snapshot::seed(&store, profile, &dest_profile);
@@ -238,12 +201,8 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
             }
         }
         if keep.is_empty() && snapshots == 0 {
-            return Err(io::Error::other(format!(
-                "{} has no dependency or snapshot that can be reused",
-                source_target.display()
-            )));
+            return Err(io::Error::other(format!("{} has no dependency or snapshot that can be reused", source_target.display())));
         }
-        // Cargo's mark of a target directory, which the wrapper looks for.
         let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
         fs::write(staging.join("CACHEDIR.TAG"), tag)?;
         publish(&staging, &dest, force)
@@ -262,11 +221,8 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
     ))
 }
 
-/// Puts the finished directory in place. Only `--force` replaces files, and
-/// then the old ones are removed once the new ones are there.
 fn publish(staging: &Path, dest: &Path, force: bool) -> io::Result<()> {
     if !force {
-        // Neither step succeeds if a build started here in the meantime.
         return match fs::remove_dir(dest) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => fs::rename(staging, dest),
@@ -286,14 +242,13 @@ fn publish(staging: &Path, dest: &Path, force: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// The workspace `cwd` is in, or the top of the worktree.
 fn workspace_root(cwd: &Path, top: &Path) -> PathBuf {
-    let out = Command::new(front::proxy("cargo"))
+    Command::new(front::proxy("cargo"))
         .args(["locate-project", "--workspace", "--message-format", "plain"])
         .current_dir(cwd)
         .stderr(Stdio::null())
-        .output();
-    out.ok()
+        .output()
+        .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .and_then(|manifest| Path::new(manifest.trim_end()).parent()?.canonicalize().ok())
@@ -302,33 +257,25 @@ fn workspace_root(cwd: &Path, top: &Path) -> PathBuf {
 }
 
 fn cargo_homes() -> Vec<PathBuf> {
-    let home = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|h| h.join(".cargo")))
-        .unwrap_or_default();
+    let home = crate::util::cargo_home(None).unwrap_or_default();
     let mut homes = vec![home.clone()];
     homes.extend(home.canonicalize());
     homes.iter().flat_map(|h| [h.join("registry/src"), h.join("git/checkouts")]).collect()
 }
 
-/// Cargo's locks of every profile: no build runs while its files are copied
-/// or replaced. A build that has only begun has its lock and nothing else that
-/// tells a profile, so every directory one could be in is asked.
+/// Hold Cargo's profile locks (shared on source, exclusive on dest) while copying or replacing.
 fn lock(target: &Path, exclusive: bool) -> Result<Vec<File>> {
     let mut held = Vec::new();
-    let below = |dirs: &[PathBuf]| dirs.iter().flat_map(|dir| children(dir)).filter(|d| real_dir(d)).collect::<Vec<_>>();
+    let below = |dirs: &[PathBuf]| dirs.iter().flat_map(|d| children(d)).filter(|d| real_dir(d)).collect::<Vec<_>>();
     let top = vec![target.to_owned()];
     let profiles = below(&top);
     let of_triples = below(&profiles);
     for dir in [top, profiles, of_triples].concat() {
         for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
             let Ok(file) = File::options().read(true).write(exclusive).open(dir.join(name)) else { continue };
-            let locked = if exclusive { file.try_lock() } else { file.try_lock_shared() };
-            match locked {
+            match if exclusive { file.try_lock() } else { file.try_lock_shared() } {
                 Ok(()) => held.push(file),
                 Err(fs::TryLockError::WouldBlock) => return Err(format!("a build is running in {}: try again when it is done", target.display())),
-                // Cargo does without locks on such a filesystem too.
                 Err(fs::TryLockError::Error(_)) => {}
             }
         }
@@ -346,7 +293,6 @@ fn real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
 }
 
-/// `target/<profile>` and `target/<triple>/<profile>`.
 fn profiles(target: &Path) -> Vec<PathBuf> {
     let is_profile = |dir: &PathBuf| real_dir(&dir.join("build")) || real_dir(&dir.join(".fingerprint"));
     let mut found = Vec::new();
@@ -369,22 +315,16 @@ enum UnitKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Compiled from sources that a registry or a git revision pins.
     Pinned,
-    /// The run of a build script.
     Run,
-    /// Compiled from anything else.
     Local,
-    /// Not finished, or not understood.
     Unknown,
 }
 
 struct Unit {
     package: String,
     kind: UnitKind,
-    /// The files and directories this unit owns.
     pieces: Vec<PathBuf>,
-    /// What the build script printed, and where it was told to write.
     run: Option<[PathBuf; 2]>,
 }
 
@@ -396,26 +336,24 @@ fn hash_suffix(name: &str) -> Option<(&str, &str)> {
 fn unit(package: &str, fingerprint: &Path, pieces: Vec<PathBuf>) -> Option<Unit> {
     let names: Vec<String> = children(fingerprint).iter().filter_map(|p| Some(p.file_name()?.to_str()?.to_string())).collect();
     let record = names.iter().find(|n| n.ends_with(".json"))?.strip_suffix(".json")?;
-    // Cargo empties the record of a unit it is about to build.
+    // Cargo empties the record file while a unit is being built.
     if fs::metadata(fingerprint.join(record)).map_or(0, |md| md.len()) == 0 {
         return None;
     }
-    let kind = match record {
-        _ if record.starts_with("run-build-script-") => UnitKind::Run,
-        _ if record.starts_with("build-script-") => UnitKind::BuildScript,
-        _ => UnitKind::Other,
+    let kind = if record.starts_with("run-build-script-") {
+        UnitKind::Run
+    } else if record.starts_with("build-script-") {
+        UnitKind::BuildScript
+    } else {
+        UnitKind::Other
     };
     Some(Unit { package: package.to_string(), kind, pieces, run: None })
 }
 
-/// The finished units of a profile, in either of Cargo's layouts:
-/// `build/<package>/<hash>/{fingerprint,out,run}`, or
-/// `.fingerprint/<package>-<hash>`, `build/<package>-<hash>` and
-/// `deps/*-<hash>.*`.
+/// Finished units of a profile across both Cargo's per-unit (`build/<pkg>/<hash>`) and classic layouts.
 fn units(profile: &Path) -> Vec<Unit> {
     let mut found = Vec::new();
-    let build = Some(profile.join("build")).filter(|d| real_dir(d));
-    for package in build.iter().flat_map(|d| children(d)).filter(|d| real_dir(d)) {
+    for package in Some(profile.join("build")).filter(|d| real_dir(d)).into_iter().flat_map(|d| children(&d)).filter(|d| real_dir(d)) {
         let Some(name) = package.file_name().and_then(OsStr::to_str) else { continue };
         for dir in children(&package).into_iter().filter(|d| real_dir(&d.join("fingerprint"))) {
             if let Some(mut u) = unit(name, &dir.join("fingerprint"), vec![dir.clone()]) {
@@ -425,8 +363,6 @@ fn units(profile: &Path) -> Vec<Unit> {
         }
     }
     let mut deps: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    // A directory reached through a link could be anywhere: only what is
-    // really below the target directory is a unit's.
     for dir in [profile.join("deps"), profile.join("deps/.forge-ids")].into_iter().filter(|d| real_dir(d)) {
         for file in children(&dir) {
             let name = file.file_name().and_then(OsStr::to_str).unwrap_or("");
@@ -435,8 +371,7 @@ fn units(profile: &Path) -> Vec<Unit> {
             }
         }
     }
-    let fingerprints = Some(profile.join(".fingerprint")).filter(|d| real_dir(d));
-    for fingerprint in fingerprints.iter().flat_map(|d| children(d)) {
+    for fingerprint in Some(profile.join(".fingerprint")).filter(|d| real_dir(d)).into_iter().flat_map(|d| children(&d)) {
         let Some((name, hash)) = fingerprint.file_name().and_then(OsStr::to_str).and_then(hash_suffix) else { continue };
         let mut pieces = vec![fingerprint.clone()];
         let build = profile.join("build").join(format!("{name}-{hash}"));
@@ -452,8 +387,6 @@ fn units(profile: &Path) -> Vec<Unit> {
     found
 }
 
-/// Every file below `path`. `None` when there is something a copy cannot
-/// reproduce, such as a link out of its directory.
 fn files(path: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
     let md = fs::symlink_metadata(path).ok()?;
     if md.is_dir() {
@@ -470,7 +403,6 @@ fn files(path: &Path, out: &mut Vec<PathBuf>) -> Option<()> {
     Some(())
 }
 
-/// The target of a link to a file or directory beside it.
 fn sibling_link(path: &Path) -> Option<PathBuf> {
     let target = fs::read_link(path).ok()?;
     let mut parts = target.components();
@@ -481,29 +413,21 @@ fn is_dep_info(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("d"))
 }
 
-/// The directory `from` replaced by `to` in dep-info text: as it is in a
-/// rule's output, space-escaped as it is in its inputs (see
-/// `wrapper::Paths::depinfo_paths`).
 fn replace_depinfo_dir(text: &str, from: &str, to: &str) -> String {
     let (from, to) = (format!("{from}/"), format!("{to}/"));
-    let (escaped_from, escaped_to) = (from.replace(' ', "\\ "), to.replace(' ', "\\ "));
+    let (esc_from, esc_to) = (from.replace(' ', "\\ "), to.replace(' ', "\\ "));
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         if line.starts_with('#') {
-            out.push_str(&line.replace(from.as_str(), to.as_str()));
-            continue;
-        }
-        match line.split_once(": ") {
-            Some((output, inputs)) if !inputs.contains(": ") => {
-                out.push_str(&output.replace(from.as_str(), to.as_str()));
-                out.push_str(": ");
-                out.push_str(&inputs.replace(escaped_from.as_str(), escaped_to.as_str()));
-            }
-            // An empty rule for a source file: inputs only.
-            None if line.trim_end_matches(['\r', '\n']).ends_with(':') => {
-                out.push_str(&line.replace(escaped_from.as_str(), escaped_to.as_str()));
-            }
-            _ => out.push_str(line),
+            out.push_str(&line.replace(&from, &to));
+        } else if let Some((output, inputs)) = line.split_once(": ") && !inputs.contains(": ") {
+            out.push_str(&output.replace(&from, &to));
+            out.push_str(": ");
+            out.push_str(&inputs.replace(&esc_from, &esc_to));
+        } else if !line.contains(": ") && line.trim_end_matches(['\r', '\n']).ends_with(':') {
+            out.push_str(&line.replace(&esc_from, &esc_to));
+        } else {
+            out.push_str(line);
         }
     }
     out
@@ -526,7 +450,6 @@ impl Unit {
         let mut pinned = false;
         for file in files.iter().filter(|f| is_dep_info(f)) {
             let Ok(text) = fs::read_to_string(file) else { return State::Unknown };
-            // rustc adds an empty rule for every source.
             for source in text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.strip_suffix(':')) {
                 let source = crate::normalized_path(Path::new(&source.replace("\\ ", " ")));
                 if cargo_home.iter().any(|home| source.starts_with(home)) {
@@ -539,60 +462,47 @@ impl Unit {
         if pinned { State::Pinned } else { State::Unknown }
     }
 
-    /// Does nothing in this unit name the other checkout? Cargo reads a
-    /// compilation's dep-info once. A script's output names its own
-    /// `OUT_DIR`, and a compiled script is only run where it is fresh.
     fn relocatable(&self, foreign: &[Vec<u8>]) -> bool {
         let mentions = |bytes: &[u8]| foreign.iter().any(|path| memchr::memmem::find(bytes, path).is_some());
         let Some(files) = self.files() else { return false };
-        // Debug information can hold a path in two parts. The end of it, with
-        // the unit's hash, stays in one.
         let mut tail = None;
         if let Some([stdout, root]) = &self.run {
             let (Ok(text), Ok(out_dir)) = (fs::read_to_string(stdout), fs::read_to_string(root)) else { return false };
             if out_dir.is_empty() || mentions(text.replace(&out_dir, "").as_bytes()) {
                 return false;
             }
-            tail = Path::new(&out_dir).parent().and_then(Path::file_name).and_then(OsStr::to_str).map(|hash| format!("{hash}/out/"));
+            tail = Path::new(&out_dir).parent().and_then(Path::file_name).and_then(OsStr::to_str).map(|h| format!("{h}/out/"));
         }
         let mentions = |bytes: &[u8]| mentions(bytes) || tail.as_ref().is_some_and(|t| memchr::memmem::find(bytes, t.as_bytes()).is_some());
         files.iter().all(|file| {
             let own = self.run.as_ref().is_some_and(|run| run.contains(file));
-            let script = self.kind == UnitKind::BuildScript && file.file_stem().and_then(OsStr::to_str).is_some_and(|n| n.starts_with("build_script_") || n.starts_with("build-script-"));
+            let script = self.kind == UnitKind::BuildScript
+                && file.file_stem().and_then(OsStr::to_str).is_some_and(|n| n.starts_with("build_script_") || n.starts_with("build-script-"));
             own || script || is_dep_info(file) || fs::read(file).is_ok_and(|bytes| !mentions(&bytes))
         })
     }
 
-    /// Gives the copies of dep-info and of a script's output the paths of
-    /// this worktree.
     fn rewrite(&self, target: &Path, staging: &Path, foreign: &[Vec<u8>], dest: &Path) -> io::Result<()> {
         let Some(dest) = dest.to_str() else { return Err(io::Error::other("the path is not Unicode")) };
         let moved = |path: &Path| path.strip_prefix(target).ok().map(|rel| staging.join(rel));
-        let replace = |path: &Path, from: &str, to: &str| -> io::Result<()> {
-            let text = fs::read_to_string(path)?;
-            if text.contains(from) {
-                rewrite_file(path, text.replace(from, to).as_bytes())?;
-            }
-            Ok(())
-        };
         if let Some([stdout, root]) = &self.run {
             let old = fs::read_to_string(root)?;
-            let out = root.parent().and_then(Path::parent).filter(|_| root.parent().is_some_and(|p| p.ends_with("run")));
-            let out = out.or(root.parent()).unwrap_or(target).join("out");
-            let new = Path::new(dest).join(out.strip_prefix(target).map_err(io::Error::other)?);
+            let out = root.parent().and_then(Path::parent).filter(|_| root.parent().is_some_and(|p| p.ends_with("run")))
+                .or(root.parent()).unwrap_or(target).join("out");
+            let new = Path::new(dest).join(out.strip_prefix(target).map_err(io::Error::other)?).to_string_lossy().into_owned();
             for file in [stdout, root].into_iter().filter_map(|f| moved(f)) {
-                replace(&file, &old, &new.to_string_lossy())?;
+                let text = fs::read_to_string(&file)?;
+                if text.contains(&old) {
+                    rewrite_file(&file, text.replace(&old, &new).as_bytes())?;
+                }
             }
         }
-        // Longest first: the target directory is below the checkout.
+        // Longest first: the target directory sits below the checkout.
         for file in self.files().unwrap_or_default().iter().filter(|f| is_dep_info(f)) {
             let Some(file) = moved(file) else { continue };
             let text = fs::read_to_string(&file)?;
             let mut rewritten = text.clone();
-            // The target directory is below the checkout; the canonical spelling of a
-            // target reached through a link need not be named `target`.
-            let target_spellings = foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target") || Path::new(*p) == target);
-            for path in target_spellings {
+            for path in foreign.iter().rev().filter_map(|p| std::str::from_utf8(p).ok()).filter(|p| p.ends_with("/target") || Path::new(*p) == target) {
                 rewritten = replace_depinfo_dir(&rewritten, path, dest);
             }
             if rewritten != text {
@@ -603,9 +513,7 @@ impl Unit {
     }
 }
 
-/// Replaces the staged regular file `path` with `data`, keeping its mode and
-/// modification time. Never writes through a link: a sibling link copied
-/// into the staging directory is refused rather than followed.
+/// Replace a staged regular file atomically, preserving mode/mtime and refusing symlinks.
 fn rewrite_file(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let md = fs::symlink_metadata(path)?;
@@ -644,7 +552,6 @@ fn copy(from: &Path, to: &Path, total: &mut Copied) -> io::Result<()> {
         let target = sibling_link(from).ok_or_else(|| io::Error::other("a link changed while it was copied"))?;
         std::os::unix::fs::symlink(target, to)?;
     } else {
-        // A clone keeps the modification time, a copy does not.
         if store::with_parent(to, || store::clone_or_copy(from, to))? == Method::Copy {
             total.copied += md.len();
             File::open(to)?.set_modified(md.modified()?)?;
@@ -659,187 +566,87 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_main_worktree_is_the_first_one_with_files() {
-        let list = "worktree /src/main\nHEAD 1\nbranch refs/heads/main\n\nworktree /src/two words\nHEAD 2\ndetached\n";
-        assert_eq!(main_worktree(list), Some("/src/main"));
+    fn parses_worktree_list_hash_suffix_and_unit_classification() {
+        assert_eq!(main_worktree("worktree /src/main\nHEAD 1\nbranch refs/heads/main\n\nworktree /src/two words\nHEAD 2\n"), Some("/src/main"));
         assert_eq!(main_worktree("worktree /src/repo.git\nbare\n\nworktree /src/a\nHEAD 1\n"), None);
-    }
+        assert_eq!((hash_suffix("libfoo-bar-0123456789abcdef"), hash_suffix("foo-bar"), hash_suffix("foo-0123456789abcdeg")), (Some(("libfoo-bar", "0123456789abcdef")), None, None));
 
-    #[test]
-    fn unit_names_end_in_a_hash() {
-        assert_eq!(hash_suffix("libfoo-bar-0123456789abcdef"), Some(("libfoo-bar", "0123456789abcdef")));
-        assert_eq!(hash_suffix("foo-bar"), None);
-        assert_eq!(hash_suffix("foo-0123456789abcdeg"), None);
-    }
-
-    /// A unit of Cargo's layout with a directory per unit.
-    fn write_unit(target: &Path, package: &str, hash: &str, record: &str, sources: &[&str], object: &str) {
-        let dir = target.join("debug/build").join(package).join(hash);
-        fs::create_dir_all(dir.join("fingerprint")).unwrap();
-        fs::create_dir_all(dir.join("out")).unwrap();
-        fs::write(dir.join("fingerprint").join(record), "0123").unwrap();
-        fs::write(dir.join("fingerprint").join(format!("{record}.json")), "{}").unwrap();
-        let deps: String = sources.iter().map(|s| format!("{s}:\n")).collect();
-        fs::write(dir.join("out/x.d"), format!("{}/x.rlib: a\n\n{deps}# env-dep:OUT_DIR=/x:\n", dir.join("out").display())).unwrap();
-        fs::write(dir.join("out/libx.rlib"), object).unwrap();
-    }
-
-    #[test]
-    fn only_pinned_units_without_paths_can_move() {
         let target = store::test_dir("seed-units").canonicalize().unwrap().join("target");
-        let home = [PathBuf::from("/cargo/registry/src")];
         let pinned = "/cargo/registry/src/index/dep-1.0/src/lib.rs";
-        let generated = target.join("debug/build/dep/b/out/gen.rs");
-        write_unit(&target, "dep", "a", "lib-dep", &[pinned, "/cargo/registry/src/index/dep-1.0/src/x/../data.der", generated.to_str().unwrap()], "code");
-        write_unit(&target, "embeds", "a", "lib-embeds", &[pinned], &format!("code {} code", target.display()));
-        write_unit(&target, "member", "a", "lib-member", &["src/lib.rs"], "code");
-        write_unit(&target, "escapes", "a", "lib-escapes", &["/cargo/registry/src/../../../work/lib.rs"], "code");
-        write_unit(&target, "mixed", "a", "lib-mixed", &[pinned, "/elsewhere/lib.rs"], "code");
-        write_unit(&target, "empty", "a", "lib-empty", &[], "code");
-        write_unit(&target, "unfinished", "a", "lib-unfinished", &[pinned], "code");
-        fs::write(target.join("debug/build/unfinished/a/fingerprint/lib-unfinished"), "").unwrap();
-        write_unit(&target, "linked", "a", "lib-linked", &[pinned], "code");
+        let gen_rs = target.join("debug/build/dep/b/out/gen.rs");
+        let embeds_obj = format!("code {} code", target.display());
+        let cases: &[(&str, &[&str], &str)] = &[
+            ("dep", &[pinned, "/cargo/registry/src/index/dep-1.0/src/x/../data.der", gen_rs.to_str().unwrap()], "code"),
+            ("embeds", &[pinned], embeds_obj.as_str()), ("member", &["src/lib.rs"], "code"),
+            ("escapes", &["/cargo/registry/src/../../../work/lib.rs"], "code"), ("mixed", &[pinned, "/elsewhere/lib.rs"], "code"),
+            ("empty", &[], "code"), ("unfinished", &[pinned], "code"), ("linked", &[pinned], "code"),
+        ];
+        for &(pkg, srcs, obj) in cases {
+            let dir = target.join("debug/build").join(pkg).join("a");
+            for sub in ["fingerprint", "out"] { fs::create_dir_all(dir.join(sub)).unwrap(); }
+            fs::write(dir.join(format!("fingerprint/lib-{pkg}")), if pkg == "unfinished" { "" } else { "0123" }).unwrap();
+            fs::write(dir.join(format!("fingerprint/lib-{pkg}.json")), "{}").unwrap();
+            let deps: String = srcs.iter().map(|s| format!("{s}:\n")).collect();
+            fs::write(dir.join("out/x.d"), format!("{}/x.rlib: a\n\n{deps}# env-dep:OUT_DIR=/x:\n", dir.join("out").display())).unwrap();
+            fs::write(dir.join("out/libx.rlib"), obj).unwrap();
+        }
         std::os::unix::fs::symlink(&target, target.join("debug/build/linked/a/out/link")).unwrap();
-        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
-        let found: HashMap<String, (State, bool)> = profiles(&target)
-            .iter()
-            .flat_map(|p| units(p))
-            .map(|u| (u.package.clone(), (u.state(&target, &home), u.relocatable(&foreign))))
-            .collect();
-        assert_eq!(found["dep"], (State::Pinned, true));
-        assert_eq!(found["embeds"], (State::Pinned, false));
-        for package in ["member", "escapes", "mixed"] {
-            assert_eq!(found[package].0, State::Local, "{package}");
-        }
-        for package in ["empty", "linked"] {
-            assert_eq!(found[package].0, State::Unknown, "{package}");
-        }
-        assert!(!found.contains_key("unfinished"));
+        let (home, foreign) = ([PathBuf::from("/cargo/registry/src")], [target.to_str().unwrap().as_bytes().to_vec()]);
+        let found: HashMap<_, _> = profiles(&target).iter().flat_map(|p| units(p))
+            .map(|u| (u.package.clone(), (u.state(&target, &home), u.relocatable(&foreign)))).collect();
+        assert!((found["dep"], found["embeds"]) == ((State::Pinned, true), (State::Pinned, false)) && !found.contains_key("unfinished"));
+        for p in ["member", "escapes", "mixed"] { assert_eq!(found[p].0, State::Local, "{p}"); }
+        for p in ["empty", "linked"] { assert_eq!(found[p].0, State::Unknown, "{p}"); }
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
     }
 
     #[test]
-    fn linked_directories_and_staged_links_are_not_followed() {
+    fn symlink_safety_classic_layout_and_depinfo_rewrites() {
         let root = store::test_dir("seed-links").canonicalize().unwrap();
-        let target = root.join("target");
-        let outside = root.join("outside");
-        let hash = "0123456789abcdef";
-        // A profile whose `deps` and `.fingerprint` lead out of the target.
+        let (target, outside, hash) = (root.join("target"), root.join("outside"), "0123456789abcdef");
         fs::create_dir_all(outside.join(format!("dep-{hash}"))).unwrap();
-        fs::write(outside.join(format!("dep-{hash}/lib-dep")), "01").unwrap();
-        fs::write(outside.join(format!("dep-{hash}/lib-dep.json")), "{}").unwrap();
-        fs::write(outside.join(format!("libdep-{hash}.rlib")), "secret").unwrap();
+        for (rel, body) in [(format!("dep-{hash}/lib-dep"), "01"), (format!("dep-{hash}/lib-dep.json"), "{}"), (format!("libdep-{hash}.rlib"), "secret")] {
+            fs::write(outside.join(rel), body).unwrap();
+        }
         let profile = target.join("debug");
         fs::create_dir_all(&profile).unwrap();
-        std::os::unix::fs::symlink(&outside, profile.join("deps")).unwrap();
-        std::os::unix::fs::symlink(&outside, profile.join(".fingerprint")).unwrap();
-        std::os::unix::fs::symlink(&outside, profile.join("build")).unwrap();
+        for name in ["deps", ".fingerprint", "build"] { std::os::unix::fs::symlink(&outside, profile.join(name)).unwrap(); }
         assert!(units(&profile).is_empty());
 
-        // Rewriting a staged file never writes through a link.
-        let victim = root.join("victim.d");
+        let (victim, staged, plain) = (root.join("victim.d"), root.join("staged.d"), root.join("plain.d"));
         fs::write(&victim, "keep").unwrap();
-        let staged = root.join("staged.d");
         std::os::unix::fs::symlink(&victim, &staged).unwrap();
-        assert!(rewrite_file(&staged, b"changed").is_err());
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
-        // A regular file is replaced, keeping its mode and modification time.
-        let plain = root.join("plain.d");
+        assert!(rewrite_file(&staged, b"changed").is_err() && fs::read_to_string(&victim).unwrap() == "keep");
         fs::write(&plain, "old").unwrap();
         let stamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         File::options().write(true).open(&plain).unwrap().set_modified(stamp).unwrap();
         rewrite_file(&plain, b"new").unwrap();
-        assert_eq!(fs::read_to_string(&plain).unwrap(), "new");
-        assert_eq!(fs::metadata(&plain).unwrap().modified().unwrap(), stamp);
-        fs::remove_dir_all(root).unwrap();
-    }
+        assert_eq!((fs::read_to_string(&plain).unwrap().as_str(), fs::metadata(&plain).unwrap().modified().unwrap()), ("new", stamp));
 
-    #[test]
-    fn the_older_layout_groups_files_by_hash() {
-        let target = store::test_dir("seed-classic").canonicalize().unwrap().join("target");
-        let profile = target.join("release");
-        let hash = "0123456789abcdef";
-        for (file, text) in [
-            (format!(".fingerprint/dep-{hash}/lib-dep"), "01"),
-            (format!(".fingerprint/dep-{hash}/lib-dep.json"), "{}"),
-            (format!("deps/dep-{hash}.d"), "x\n/cargo/registry/src/i/dep/src/lib.rs:\n"),
-            (format!("deps/libdep-{hash}.rlib"), "code"),
-            (format!("deps/.forge-ids/libdep-{hash}.rlib"), "2"),
-            ("deps/libother-fedcba9876543210.rlib".into(), "code"),
+        let classic = target.join("release");
+        for (rel, text) in [
+            (format!(".fingerprint/dep-{hash}/lib-dep"), "01"), (format!(".fingerprint/dep-{hash}/lib-dep.json"), "{}"),
+            (format!("deps/dep-{hash}.d"), "x\n/cargo/registry/src/i/dep/src/lib.rs:\n"), (format!("deps/libdep-{hash}.rlib"), "code"),
+            (format!("deps/.forge-ids/libdep-{hash}.rlib"), "2"), ("deps/libother-fedcba9876543210.rlib".to_string(), "code"),
         ] {
-            let path = profile.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, text).unwrap();
+            let p = classic.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
         }
-        let found = units(&profile);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].pieces.len(), 4);
-        assert_eq!(found[0].state(&target, &[PathBuf::from("/cargo/registry/src")]), State::Pinned);
-        fs::remove_dir_all(target.parent().unwrap()).unwrap();
-    }
+        let found = units(&classic);
+        assert_eq!((found.len(), found[0].pieces.len(), found[0].state(&target, &[PathBuf::from("/cargo/registry/src")])), (1, 4, State::Pinned));
 
-    #[test]
-    fn dep_info_paths_are_rewritten_with_their_escaping() {
-        let root = store::test_dir("seed-spaces").canonicalize().unwrap();
-        let target = root.join("old dir/target");
-        let dest = root.join("new dir/target");
-        let staging = root.join("staging");
-        let file = target.join("debug/deps/x.d");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::create_dir_all(staging.join("debug/deps")).unwrap();
-        let escaped = |p: &Path| p.display().to_string().replace(' ', "\\ ");
-        let text = format!(
-            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
-            target.display(),
-            escaped(&target),
-            escaped(&target),
-            target.display()
-        );
-        fs::write(&file, &text).unwrap();
-        fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
-        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
-        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
-        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
-        let expected = format!(
-            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n# env-dep:GENERATED={}/generated.h\n",
-            dest.display(),
-            escaped(&dest),
-            escaped(&dest),
-            dest.display()
-        );
-        assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn dep_info_names_the_target_by_its_canonical_path() {
-        let root = store::test_dir("seed-real-target").canonicalize().unwrap();
-        // A target reached through a link: its canonical path is not named `target`.
-        let target = root.join("cache dir");
-        let dest = root.join("new dir/target");
-        let staging = root.join("staging");
-        let file = target.join("debug/deps/x.d");
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::create_dir_all(staging.join("debug/deps")).unwrap();
-        let escaped = |p: &Path| p.display().to_string().replace(' ', "\\ ");
-        let text = format!(
-            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
-            target.display(),
-            escaped(&target),
-            escaped(&target)
-        );
-        fs::write(&file, &text).unwrap();
-        fs::copy(&file, staging.join("debug/deps/x.d")).unwrap();
-        let unit = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![target.join("debug/deps")], run: None };
-        let foreign = [target.to_str().unwrap().as_bytes().to_vec()];
-        unit.rewrite(&target, &staging, &foreign, &dest).unwrap();
-        let expected = format!(
-            "{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n",
-            dest.display(),
-            escaped(&dest),
-            escaped(&dest)
-        );
-        assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), expected);
+        let esc = |p: &Path| p.display().to_string().replace(' ', "\\ ");
+        for (src_rel, env_line) in [("old dir/target", true), ("cache dir", false)] {
+            let (t, dest, staging) = (root.join(src_rel), root.join("new dir/target"), root.join(format!("stg-{env_line}")));
+            for d in [&t, &staging] { fs::create_dir_all(d.join("debug/deps")).unwrap(); }
+            let fmt = |p: &Path| format!("{}/debug/deps/x.rmeta: {}/gen.rs src/a.rs\n\n{}/gen.rs:\n{}", p.display(), esc(p), esc(p), if env_line { format!("# env-dep:GENERATED={}/generated.h\n", p.display()) } else { String::new() });
+            fs::write(t.join("debug/deps/x.d"), fmt(&t)).unwrap();
+            fs::copy(t.join("debug/deps/x.d"), staging.join("debug/deps/x.d")).unwrap();
+            let u = Unit { package: "dep".into(), kind: UnitKind::Other, pieces: vec![t.join("debug/deps")], run: None };
+            u.rewrite(&t, &staging, &[t.to_str().unwrap().as_bytes().to_vec()], &dest).unwrap();
+            assert_eq!(fs::read_to_string(staging.join("debug/deps/x.d")).unwrap(), fmt(&dest));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

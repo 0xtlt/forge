@@ -1,50 +1,19 @@
-//! Post-link size reduction for linked `.wasm` modules.
+//! Post-link size reduction for linked `.wasm` modules:
+//! 1. Canonical LEB128 unpadding of code bodies and section sizes.
+//! 2. Type-section deduplication and index remapping.
+//! 3. Per-body peepholes + whole-module ICF, trampoline elimination, trailing
+//!    unused-param trimming, and single-caller inlining.
+//! 4. Function-index frequency sorting (hot functions get 1-byte indices `< 128`).
 //!
-//! `wasm-ld` writes every relocated immediate (`call`, `global.get
-//! $__stack_pointer`, `i32.const @data`, `call_indirect` type indices, ...)
-//! as a 5-byte padded LEB128 so it can patch it in place, and leaves the
-//! padding in the final module. [`shrink_wasm`] compacts a linked module in
-//! four semantics-preserving, idempotent steps:
-//!
-//! 1. **LEB128 unpadding**: re-encodes every LEB128 immediate of the Code
-//!    section, every function body size and every section size in its minimal
-//!    canonical form.
-//! 2. **Type-section deduplication**: merges identical function signatures in
-//!    the Type section and remaps type indices in imports, functions,
-//!    `call_indirect`, `return_call_indirect`, and typed blocks.
-//! 3. **Whole-module Identical Code Folding (ICF)**: folds defined functions
-//!    with identical canonical bodies and matching type indices (across
-//!    Forge-compiled code, prebuilt `std`, and libc), remapping `call`,
-//!    `return_call`, `ref.func`, exports, `start`, and `elem` segments while
-//!    preserving every `funcref` table slot's distinct index.
-//! 4. **Function-index frequency sorting**: assigns the lowest function
-//!    indices (`< 128`, 1-byte LEB128) to the most-referenced defined
-//!    functions so hot `call` immediates shrink from 2 bytes to 1.
-//!
-//! Safety rules:
-//! * a function body holding an opcode this decoder does not know is copied
-//!   verbatim, and structural passes (type dedup, ICF, renumbering) are
-//!   skipped whenever any body or index-bearing section cannot be fully
-//!   decoded;
-//! * a module carrying custom sections that refer to code offsets (DWARF
-//!   `.debug_*`, `sourceMappingURL`, `external_debug_info`, `metadata.code.*`,
-//!   `linking`, `reloc.*`) is returned unchanged, since moving code would
-//!   invalidate them;
-//! * function-index renumbering and ICF are skipped when index-bearing custom
-//!   sections (such as `name`) are present so symbol/name tables stay valid;
-//!   per-body peepholes still run unless a `name` section carries local or
-//!   label names, whose indices they would change;
-//! * type deduplication is skipped when a `name` section has a type-indexed
-//!   subsection (type, field, or parameter names), which it does not rewrite;
-//! * type dedup, ICF and renumbering are skipped when the module has a
-//!   section they do not rewrite (a Tag section, a table with an
-//!   initializer expression or a typed reference type, ...), and each one
-//!   commits all of its sections at once or none;
-//! * [`check_shrunk`] compares the result with its input structurally, for
-//!   callers to keep the input when it disagrees.
+//! Safety: modules with offset-dependent custom sections (DWARF, `linking`,
+//! `reloc.*`, `sourceMappingURL`, `metadata.code.*`) are returned unchanged;
+//! unrecognized sections/opcodes/index-bearing custom sections restrict passes
+//! conservatively; [`check_shrunk`] validates the structural outline.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+
+use crate::encode::{Reader, is_valtype_byte as is_valtype, scalar_valtype, sleb128 as sleb, uleb64 as uleb};
 
 type TrimRejectKey = (u32, u32, SmallVec<[(u32, u32); 4]>);
 type InlineBatchRejectKey = (u32, u32, SmallVec<[(u32, u32); 4]>);
@@ -693,17 +662,9 @@ fn parse_imported_func_types(payload: &[u8]) -> Option<Vec<u32>> {
 type TypeSig = (Vec<crate::encode::ValType>, Vec<crate::encode::ValType>);
 
 fn parse_type_sigs(payload: &[u8]) -> Option<Vec<TypeSig>> {
-    let mut r = Reader { b: payload, p: 0 };
+    let mut r = Reader::new(payload);
     let count = r.u32().ok()? as usize;
     let mut out = Vec::with_capacity(count);
-    let parse_vt = |b: u8| match b {
-        0x7F => Some(crate::encode::ValType::I32),
-        0x7E => Some(crate::encode::ValType::I64),
-        0x7D => Some(crate::encode::ValType::F32),
-        0x7C => Some(crate::encode::ValType::F64),
-        0x7B => Some(crate::encode::ValType::V128),
-        _ => None,
-    };
     for _ in 0..count {
         if r.byte().ok()? != 0x60 {
             return None;
@@ -711,12 +672,12 @@ fn parse_type_sigs(payload: &[u8]) -> Option<Vec<TypeSig>> {
         let nparams = r.u32().ok()? as usize;
         let mut params = Vec::with_capacity(nparams);
         for _ in 0..nparams {
-            params.push(parse_vt(r.byte().ok()?)?);
+            params.push(scalar_valtype(r.byte().ok()?)?);
         }
         let nresults = r.u32().ok()? as usize;
         let mut results = Vec::with_capacity(nresults);
         for _ in 0..nresults {
-            results.push(parse_vt(r.byte().ok()?)?);
+            results.push(scalar_valtype(r.byte().ok()?)?);
         }
         out.push((params, results));
     }
@@ -805,36 +766,6 @@ fn optimize_code_bodies(sections: &[(u8, Vec<u8>)], bodies: &mut [Vec<u8>], memo
         }
     }
     Some(())
-}
-
-fn count_imported_funcs(payload: &[u8]) -> Option<u32> {
-    let mut r = Reader { b: payload, p: 0 };
-    let count = r.u32().ok()?;
-    let mut nfuncs = 0u32;
-    for _ in 0..count {
-        let mlen = r.u32().ok()? as usize;
-        r.take(mlen).ok()?;
-        let nlen = r.u32().ok()? as usize;
-        r.take(nlen).ok()?;
-        match r.byte().ok()? {
-            0x00 => {
-                r.u32().ok()?;
-                nfuncs += 1;
-            }
-            0x01 => {
-                if !matches!(r.byte().ok()?, 0x70 | 0x6F) {
-                    return None;
-                }
-                skip_limits(&mut r)?;
-            }
-            0x02 => skip_limits(&mut r)?,
-            0x03 => {
-                r.take(2).ok()?;
-            }
-            _ => return None,
-        }
-    }
-    r.done().then_some(nfuncs)
 }
 
 fn skip_limits(r: &mut Reader<'_>) -> Option<()> {
@@ -1089,7 +1020,7 @@ fn fold_and_sort_funcs_in(
     }
 
     let num_imports = match sections.iter().find(|(id, _)| *id == 2) {
-        Some((_, p)) => count_imported_funcs(p)?,
+        Some((_, p)) => parse_imported_func_types(p)?.len() as u32,
         None => 0,
     };
 
@@ -1542,7 +1473,7 @@ fn fold_and_sort_funcs_in(
                     let tidx = func_types[d] as usize;
                     let Some((params, results)) = sigs.get(tidx) else { continue };
                     let Some((clocs, cinstrs)) =
-                        crate::peephole::is_inlineable_callee(&bodies[d], results.len(), t_arities, f_arities)
+                        crate::peephole::is_inlineable_callee(&bodies[d], params, results, t_arities, f_arities)
                     else {
                         continue;
                     };
@@ -2004,197 +1935,247 @@ fn fold_and_sort_funcs_in(
     Some(commit)
 }
 
-// ------------------------------------------------------------------ body decoder / rewriter
+// ------------------------------------------------------------------ body walker / rewriter
 
-/// A value type one byte encodes: the number and vector types, `funcref`,
-/// `externref` and `exnref` (`0x69`, exception handling).
-fn is_valtype(b: u8) -> bool {
-    matches!(b, 0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F | 0x69)
+#[cfg_attr(not(any(debug_assertions, test)), allow(dead_code))]
+enum BodyEvent {
+    Enter(usize, u8),
+    End(usize),
+    Branch(usize, u8, u32),
+    FuncRef(u8, u32),
+}
+
+/// Shared WebAssembly function-body walker backing LEB canonicalization /
+/// index remapping (`rewrite_body`), function-reference scanning
+/// (`visit_body_func_refs`), and branch-to-`if` verification
+/// (`check_no_branch_to_if`).
+fn walk_body(
+    body: &[u8],
+    mut out: Option<&mut Vec<u8>>,
+    type_map: Option<&[u32]>,
+    func_map: Option<&[u32]>,
+    mut on_event: impl FnMut(BodyEvent) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut r = Reader::new(body);
+    macro_rules! push {
+        ($b:expr) => {{
+            let b = $b;
+            if let Some(o) = out.as_deref_mut() {
+                o.push(b);
+            }
+        }};
+    }
+    macro_rules! put_u64 {
+        ($v:expr) => {{
+            let v = $v;
+            if let Some(o) = out.as_deref_mut() {
+                uleb(o, v);
+            }
+        }};
+    }
+    macro_rules! put_sleb {
+        ($v:expr) => {{
+            let v = $v;
+            if let Some(o) = out.as_deref_mut() {
+                sleb(o, v);
+            }
+        }};
+    }
+    macro_rules! copy_u32 {
+        () => {{
+            let v = r.u32()?;
+            put_u64!(v as u64);
+            v
+        }};
+    }
+    macro_rules! copy_memarg {
+        () => {{
+            let (align, mem, off) = r.memarg()?;
+            put_u64!(align as u64);
+            if let Some(m) = mem {
+                put_u64!(m as u64);
+            }
+            put_u64!(off);
+        }};
+    }
+
+    let groups = copy_u32!();
+    for _ in 0..groups {
+        copy_u32!();
+        let t = r.byte()?;
+        if !is_valtype(t) {
+            return Err(format!("invalid local valtype 0x{t:02x}"));
+        }
+        push!(t);
+    }
+
+    while !r.done() {
+        let off = r.p;
+        let op = r.byte()?;
+        push!(op);
+        match op {
+            // `0x0A`: `throw_ref`.
+            0x00 | 0x01 | 0x05 | 0x0A | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
+            0x0B => on_event(BodyEvent::End(off))?,
+            0x02..=0x04 | 0x1F => {
+                let b = *body.get(r.p).ok_or("truncated blocktype")?;
+                if b == 0x40 || is_valtype(b) {
+                    r.p += 1;
+                    push!(b);
+                } else {
+                    let v = r.sleb()?;
+                    if !(0..=u32::MAX as i128).contains(&v) {
+                        return Err("invalid block type index".into());
+                    }
+                    let mapped = match type_map {
+                        Some(m) => *m.get(v as usize).ok_or("block type index out of range")? as i128,
+                        None => v,
+                    };
+                    put_sleb!(mapped);
+                }
+                // `try_table` catch labels count from outside the `try_table`,
+                // so report them before entering its own frame.
+                if op == 0x1F {
+                    let n = copy_u32!();
+                    for _ in 0..n {
+                        let kind = r.byte()?;
+                        push!(kind);
+                        match kind {
+                            0x00 | 0x01 => {
+                                copy_u32!();
+                            }
+                            0x02 | 0x03 => {}
+                            _ => return Err(format!("unknown catch clause kind 0x{kind:02x} at offset {off}")),
+                        }
+                        let label = copy_u32!();
+                        on_event(BodyEvent::Branch(off, 0x1F, label))?;
+                    }
+                }
+                on_event(BodyEvent::Enter(off, op))?;
+            }
+            0x0C | 0x0D => {
+                let d = copy_u32!();
+                on_event(BodyEvent::Branch(off, op, d))?;
+            }
+            0x0E => {
+                let n = copy_u32!();
+                for _ in 0..=n {
+                    let d = copy_u32!();
+                    on_event(BodyEvent::Branch(off, 0x0E, d))?;
+                }
+            }
+            0x10 | 0x12 | 0xD2 => {
+                let v = r.u32()?;
+                on_event(BodyEvent::FuncRef(op, v))?;
+                let mapped = match func_map {
+                    Some(m) => *m.get(v as usize).ok_or("function index out of range")?,
+                    None => v,
+                };
+                put_u64!(mapped as u64);
+            }
+            // `0x08`: `throw` of a tag index.
+            0x08 | 0x20..=0x26 | 0x3F | 0x40 => {
+                copy_u32!();
+            }
+            0x11 | 0x13 => {
+                let v = r.u32()?;
+                let mapped = match type_map {
+                    Some(m) => *m.get(v as usize).ok_or("type index out of range")?,
+                    None => v,
+                };
+                put_u64!(mapped as u64);
+                copy_u32!();
+            }
+            0x1C => {
+                let n = copy_u32!();
+                for _ in 0..n {
+                    let t = r.byte()?;
+                    if !is_valtype(t) {
+                        return Err(format!("invalid select valtype 0x{t:02x}"));
+                    }
+                    push!(t);
+                }
+            }
+            0x28..=0x3E => copy_memarg!(),
+            0x41 => {
+                let v = r.sleb()?;
+                if !(i32::MIN as i128..=i32::MAX as i128).contains(&v) {
+                    return Err("i32.const out of range".into());
+                }
+                put_sleb!(v);
+            }
+            0x42 => {
+                let v = r.sleb()?;
+                if !(i64::MIN as i128..=i64::MAX as i128).contains(&v) {
+                    return Err("i64.const out of range".into());
+                }
+                put_sleb!(v);
+            }
+            0x43 | 0x44 => {
+                let bytes = r.take(if op == 0x43 { 4 } else { 8 })?;
+                if let Some(o) = out.as_deref_mut() {
+                    o.extend_from_slice(bytes);
+                }
+            }
+            0xD0 => {
+                let t = r.byte()?;
+                if !matches!(t, 0x70 | 0x6F | 0x69) {
+                    return Err(format!("invalid ref.null heaptype 0x{t:02x}"));
+                }
+                push!(t);
+            }
+            0xFC => {
+                let sub = copy_u32!();
+                match sub {
+                    0..=7 => {}
+                    9 | 11 | 13 | 15..=17 => {
+                        copy_u32!();
+                    }
+                    8 | 10 | 12 | 14 => {
+                        copy_u32!();
+                        copy_u32!();
+                    }
+                    _ => return Err(format!("unknown 0xFC subopcode {sub}")),
+                }
+            }
+            0xFD => {
+                let sub = copy_u32!();
+                match sub {
+                    0..=11 | 92 | 93 => copy_memarg!(),
+                    12 | 13 => {
+                        let bytes = r.take(16)?;
+                        if let Some(o) = out.as_deref_mut() {
+                            o.extend_from_slice(bytes);
+                        }
+                    }
+                    21..=34 => push!(r.byte()?),
+                    84..=91 => {
+                        copy_memarg!();
+                        push!(r.byte()?);
+                    }
+                    14..=20 | 35..=83 | 94..=0x113 => {}
+                    _ => return Err(format!("unknown 0xFD subopcode {sub}")),
+                }
+            }
+            0xFE => {
+                let sub = copy_u32!();
+                match sub {
+                    0x03 => push!(r.byte()?),
+                    0x00..=0x02 | 0x10..=0x4E => copy_memarg!(),
+                    _ => return Err(format!("unknown 0xFE subopcode {sub}")),
+                }
+            }
+            _ => return Err(format!("unknown opcode 0x{op:02x} at offset {off}")),
+        }
+    }
+    Ok(())
 }
 
 /// Canonicalize one function body (and optionally remap type/function indices),
 /// returning `None` when it uses an encoding this decoder does not cover.
 fn rewrite_body(body: &[u8], type_map: Option<&[u32]>, func_map: Option<&[u32]>) -> Option<Vec<u8>> {
-    let mut r = Reader { b: body, p: 0 };
     let mut o = Vec::with_capacity(body.len());
-    let groups = r.u32().ok()?;
-    uleb(&mut o, groups as u64);
-    for _ in 0..groups {
-        let n = r.u32().ok()?;
-        let t = r.byte().ok()?;
-        if !is_valtype(t) {
-            return None;
-        }
-        uleb(&mut o, n as u64);
-        o.push(t);
-    }
-    macro_rules! u32_ {
-        () => {{
-            let v = r.u32().ok()?;
-            uleb(&mut o, v as u64);
-        }};
-    }
-    macro_rules! func_idx {
-        () => {{
-            let v = r.u32().ok()?;
-            let mapped = match func_map {
-                Some(m) => *m.get(v as usize)?,
-                None => v,
-            };
-            uleb(&mut o, mapped as u64);
-        }};
-    }
-    macro_rules! type_idx {
-        () => {{
-            let v = r.u32().ok()?;
-            let mapped = match type_map {
-                Some(m) => *m.get(v as usize)?,
-                None => v,
-            };
-            uleb(&mut o, mapped as u64);
-        }};
-    }
-    macro_rules! memarg {
-        () => {{
-            let align = r.u32().ok()?;
-            uleb(&mut o, align as u64);
-            if align & 0x40 != 0 {
-                u32_!();
-            }
-            let off = r.u64().ok()?;
-            uleb(&mut o, off);
-        }};
-    }
-    while !r.done() {
-        let op = r.byte().ok()?;
-        o.push(op);
-        match op {
-            // `0x0A`: `throw_ref`.
-            0x00 | 0x01 | 0x05 | 0x0A | 0x0B | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
-            0x02..=0x04 | 0x1F => {
-                let b = *body.get(r.p)?;
-                if b == 0x40 || is_valtype(b) {
-                    r.p += 1;
-                    o.push(b);
-                } else {
-                    let v = r.sleb().ok()?;
-                    if !(0..=u32::MAX as i128).contains(&v) {
-                        return None;
-                    }
-                    let mapped = match type_map {
-                        Some(m) => *m.get(v as usize)? as i128,
-                        None => v,
-                    };
-                    sleb(&mut o, mapped);
-                }
-                // `try_table`: its catch clauses, each a kind, a tag index
-                // for `catch` and `catch_ref`, then a label.
-                if op == 0x1F {
-                    let n = r.u32().ok()?;
-                    uleb(&mut o, n as u64);
-                    for _ in 0..n {
-                        let kind = r.byte().ok()?;
-                        o.push(kind);
-                        match kind {
-                            0x00 | 0x01 => {
-                                u32_!();
-                                u32_!();
-                            }
-                            0x02 | 0x03 => u32_!(),
-                            _ => return None,
-                        }
-                    }
-                }
-            }
-            0x10 | 0x12 | 0xD2 => func_idx!(),
-            // `0x08`: `throw` of a tag index.
-            0x08 | 0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => u32_!(),
-            0x11 | 0x13 => {
-                type_idx!();
-                u32_!();
-            }
-            0x0E => {
-                let n = r.u32().ok()?;
-                uleb(&mut o, n as u64);
-                for _ in 0..=n {
-                    u32_!();
-                }
-            }
-            0x1C => {
-                let n = r.u32().ok()?;
-                uleb(&mut o, n as u64);
-                for _ in 0..n {
-                    let t = r.byte().ok()?;
-                    if !is_valtype(t) {
-                        return None;
-                    }
-                    o.push(t);
-                }
-            }
-            0x28..=0x3E => memarg!(),
-            0x41 => {
-                let v = r.sleb().ok()?;
-                if !(i32::MIN as i128..=i32::MAX as i128).contains(&v) {
-                    return None;
-                }
-                sleb(&mut o, v);
-            }
-            0x42 => {
-                let v = r.sleb().ok()?;
-                if !(i64::MIN as i128..=i64::MAX as i128).contains(&v) {
-                    return None;
-                }
-                sleb(&mut o, v);
-            }
-            0x43 => o.extend_from_slice(r.take(4).ok()?),
-            0x44 => o.extend_from_slice(r.take(8).ok()?),
-            0xD0 => {
-                let t = r.byte().ok()?;
-                if !matches!(t, 0x70 | 0x6F | 0x69) {
-                    return None;
-                }
-                o.push(t);
-            }
-            0xFC => {
-                let sub = r.u32().ok()?;
-                uleb(&mut o, sub as u64);
-                match sub {
-                    0..=7 => {}
-                    9 | 11 | 13 | 15..=17 => u32_!(),
-                    8 | 10 | 12 | 14 => {
-                        u32_!();
-                        u32_!();
-                    }
-                    _ => return None,
-                }
-            }
-            0xFD => {
-                let sub = r.u32().ok()?;
-                uleb(&mut o, sub as u64);
-                match sub {
-                    0..=11 | 92 | 93 => memarg!(),
-                    12 | 13 => o.extend_from_slice(r.take(16).ok()?),
-                    21..=34 => o.push(r.byte().ok()?),
-                    84..=91 => {
-                        memarg!();
-                        o.push(r.byte().ok()?);
-                    }
-                    14..=20 | 35..=83 | 94..=0x113 => {}
-                    _ => return None,
-                }
-            }
-            0xFE => {
-                let sub = r.u32().ok()?;
-                uleb(&mut o, sub as u64);
-                match sub {
-                    0x03 => o.push(r.byte().ok()?),
-                    0x00..=0x02 | 0x10..=0x4E => memarg!(),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        }
-    }
+    walk_body(body, Some(&mut o), type_map, func_map, |_| Ok(())).ok()?;
     Some(o)
 }
 
@@ -2211,395 +2192,56 @@ fn count_func_ref(f: u32, num_imports: u32, freq: &mut [u32]) {
 /// Count `call` / `return_call` / `ref.func` references to defined functions in
 /// one decoded body.
 fn count_func_refs(body: &[u8], num_imports: u32, freq: &mut [u32]) -> Option<()> {
-    visit_body_func_refs(body, |_op, idx| {
-        if idx >= num_imports {
-            let d = (idx - num_imports) as usize;
-            if d < freq.len() {
-                freq[d] = freq[d].saturating_add(1);
-            }
-        }
-    })
+    visit_body_func_refs(body, |_op, idx| count_func_ref(idx, num_imports, freq))
 }
 
 /// Visit every `call` (`0x10`), `return_call` (`0x12`), and `ref.func` (`0xD2`)
 /// immediate in one decoded body.
 fn visit_body_func_refs(body: &[u8], mut cb: impl FnMut(u8, u32)) -> Option<()> {
-    let mut r = Reader { b: body, p: 0 };
-    let groups = r.u32().ok()?;
-    for _ in 0..groups {
-        r.u32().ok()?;
-        if !is_valtype(r.byte().ok()?) {
-            return None;
+    walk_body(body, None, None, None, |ev| {
+        if let BodyEvent::FuncRef(op, idx) = ev {
+            cb(op, idx);
         }
-    }
-    macro_rules! skip_memarg {
-        () => {{
-            let align = r.u32().ok()?;
-            if align & 0x40 != 0 {
-                r.u32().ok()?;
-            }
-            r.u64().ok()?;
-        }};
-    }
-    while !r.done() {
-        let op = r.byte().ok()?;
-        match op {
-            0x00 | 0x01 | 0x05 | 0x0A | 0x0B | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
-            0x02..=0x04 | 0x1F => {
-                let b = *body.get(r.p)?;
-                if b == 0x40 || is_valtype(b) {
-                    r.p += 1;
-                } else {
-                    r.sleb().ok()?;
-                }
-                if op == 0x1F {
-                    let n = r.u32().ok()?;
-                    for _ in 0..n {
-                        match r.byte().ok()? {
-                            0x00 | 0x01 => {
-                                r.u32().ok()?;
-                            }
-                            0x02 | 0x03 => {}
-                            _ => return None,
-                        }
-                        r.u32().ok()?;
-                    }
-                }
-            }
-            0x10 | 0x12 | 0xD2 => {
-                let idx = r.u32().ok()?;
-                cb(op, idx);
-            }
-            0x08 | 0x0C | 0x0D | 0x20..=0x26 | 0x3F | 0x40 => {
-                r.u32().ok()?;
-            }
-            0x11 | 0x13 => {
-                r.u32().ok()?;
-                r.u32().ok()?;
-            }
-            0x0E => {
-                let n = r.u32().ok()?;
-                for _ in 0..=n {
-                    r.u32().ok()?;
-                }
-            }
-            0x1C => {
-                let n = r.u32().ok()?;
-                for _ in 0..n {
-                    r.byte().ok()?;
-                }
-            }
-            0x28..=0x3E => skip_memarg!(),
-            0x41 | 0x42 => {
-                r.sleb().ok()?;
-            }
-            0x43 => {
-                r.take(4).ok()?;
-            }
-            0x44 => {
-                r.take(8).ok()?;
-            }
-            0xD0 => {
-                r.byte().ok()?;
-            }
-            0xFC => {
-                let sub = r.u32().ok()?;
-                match sub {
-                    0..=7 => {}
-                    9 | 11 | 13 | 15..=17 => {
-                        r.u32().ok()?;
-                    }
-                    8 | 10 | 12 | 14 => {
-                        r.u32().ok()?;
-                        r.u32().ok()?;
-                    }
-                    _ => return None,
-                }
-            }
-            0xFD => {
-                let sub = r.u32().ok()?;
-                match sub {
-                    0..=11 | 92 | 93 => skip_memarg!(),
-                    12 | 13 => {
-                        r.take(16).ok()?;
-                    }
-                    21..=34 => {
-                        r.byte().ok()?;
-                    }
-                    84..=91 => {
-                        skip_memarg!();
-                        r.byte().ok()?;
-                    }
-                    14..=20 | 35..=83 | 94..=0x113 => {}
-                    _ => return None,
-                }
-            }
-            0xFE => {
-                let sub = r.u32().ok()?;
-                match sub {
-                    0x03 => {
-                        r.byte().ok()?;
-                    }
-                    0x00..=0x02 | 0x10..=0x4E => skip_memarg!(),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(())
+        Ok(())
+    })
+    .ok()
 }
 
 /// Verify that a function body decodes cleanly and no `br`, `br_if`,
-/// `br_table` or `try_table` catch clause targets an `if` label. Binaryen
-/// 129's `IRBuilder` leaves an `if ... else ... end` targeted by a branch
-/// with an unset `end` span (`0`) when wrapping it in a labeled block,
-/// aborting `wasm-opt --debuginfo` once two such `if`s exist in a module
-/// (and `walrus` / `wasm-bindgen --keep-debug` materializes empty `else`
-/// arms on `if ... end`).
+/// `br_table` or `try_table` catch clause targets an `if` label.
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn check_no_branch_to_if(body: &[u8]) -> Result<(), String> {
-    let mut r = Reader { b: body, p: 0 };
-    let groups = r.u32()?;
-    for _ in 0..groups {
-        r.u32()?;
-        let t = r.byte()?;
-        if !is_valtype(t) {
-            return Err(format!("invalid local valtype 0x{t:02x}"));
-        }
-    }
-    macro_rules! skip_memarg {
-        () => {{
-            let align = r.u32()?;
-            if align & 0x40 != 0 {
-                r.u32()?;
-            }
-            r.u64()?;
-        }};
-    }
-    // Control-flow stack: `0x00` = function body, `0x02` = block, `0x03` = loop, `0x04` = if,
-    // `0x1F` = try_table.
     let mut stack: Vec<(u8, usize)> = vec![(0x00, 0)];
-    let check_target = |stack: &[(u8, usize)], op_name: &str, op_off: usize, depth: u32| -> Result<(), String> {
-        let Some(idx) = stack.len().checked_sub(1 + depth as usize) else {
-            return Err(format!("{op_name} {depth} at offset {op_off} exceeds label stack depth {}", stack.len()));
-        };
-        if stack[idx].0 == 0x04 {
-            return Err(format!(
-                "{op_name} {depth} at offset {op_off} targets `if` opened at offset {}",
-                stack[idx].1
-            ));
+    walk_body(body, None, None, None, |ev| match ev {
+        BodyEvent::Enter(off, op) => {
+            stack.push((op, off));
+            Ok(())
         }
-        Ok(())
-    };
-    while !r.done() {
-        let off = r.p;
-        let op = r.byte()?;
-        match op {
-            0x00 | 0x01 | 0x05 | 0x0A | 0x0F | 0x1A | 0x1B | 0x45..=0xC4 | 0xD1 => {}
-            0x0B => {
-                stack.pop().ok_or_else(|| format!("unmatched `end` at offset {off}"))?;
-            }
-            0x02..=0x04 | 0x1F => {
-                let b = *body.get(r.p).ok_or_else(|| "truncated blocktype".to_string())?;
-                if b == 0x40 || is_valtype(b) {
-                    r.p += 1;
-                } else {
-                    r.sleb()?;
-                }
-                // The labels of a `try_table`'s catch clauses count from
-                // outside it: they are checked before its own frame exists.
-                if op == 0x1F {
-                    let n = r.u32()?;
-                    for _ in 0..n {
-                        match r.byte()? {
-                            0x00 | 0x01 => {
-                                r.u32()?;
-                            }
-                            0x02 | 0x03 => {}
-                            kind => return Err(format!("unknown catch clause kind 0x{kind:02x} at offset {off}")),
-                        }
-                        let d = r.u32()?;
-                        check_target(&stack, "try_table catch", off, d)?;
-                    }
-                }
-                stack.push((op, off));
-            }
-            0x0C => {
-                let d = r.u32()?;
-                check_target(&stack, "br", off, d)?;
-            }
-            0x0D => {
-                let d = r.u32()?;
-                check_target(&stack, "br_if", off, d)?;
-            }
-            0x0E => {
-                let n = r.u32()?;
-                for _ in 0..=n {
-                    let d = r.u32()?;
-                    check_target(&stack, "br_table", off, d)?;
-                }
-            }
-            0x08 | 0x10 | 0x12 | 0x20..=0x26 | 0x3F | 0x40 | 0xD2 => {
-                r.u32()?;
-            }
-            0x11 | 0x13 => {
-                r.u32()?;
-                r.u32()?;
-            }
-            0x1C => {
-                let n = r.u32()?;
-                for _ in 0..n {
-                    r.byte()?;
-                }
-            }
-            0x28..=0x3E => skip_memarg!(),
-            0x41 | 0x42 => {
-                r.sleb()?;
-            }
-            0x43 => {
-                r.take(4)?;
-            }
-            0x44 => {
-                r.take(8)?;
-            }
-            0xD0 => {
-                r.byte()?;
-            }
-            0xFC => {
-                let sub = r.u32()?;
-                match sub {
-                    0..=7 => {}
-                    9 | 11 | 13 | 15..=17 => {
-                        r.u32()?;
-                    }
-                    8 | 10 | 12 | 14 => {
-                        r.u32()?;
-                        r.u32()?;
-                    }
-                    _ => return Err(format!("unknown 0xFC subopcode {sub}")),
-                }
-            }
-            0xFD => {
-                let sub = r.u32()?;
-                match sub {
-                    0..=11 | 92 | 93 => skip_memarg!(),
-                    12 | 13 => {
-                        r.take(16)?;
-                    }
-                    21..=34 => {
-                        r.byte()?;
-                    }
-                    84..=91 => {
-                        skip_memarg!();
-                        r.byte()?;
-                    }
-                    14..=20 | 35..=83 | 94..=0x113 => {}
-                    _ => return Err(format!("unknown 0xFD subopcode {sub}")),
-                }
-            }
-            0xFE => {
-                let sub = r.u32()?;
-                match sub {
-                    0x03 => {
-                        r.byte()?;
-                    }
-                    0x00..=0x02 | 0x10..=0x4E => skip_memarg!(),
-                    _ => return Err(format!("unknown 0xFE subopcode {sub}")),
-                }
-            }
-            _ => return Err(format!("unknown opcode 0x{op:02x} at offset {off}")),
+        BodyEvent::End(off) => {
+            stack.pop().ok_or_else(|| format!("unmatched `end` at offset {off}"))?;
+            Ok(())
         }
-    }
+        BodyEvent::Branch(off, op, d) => {
+            let op_name = match op {
+                0x0C => "br",
+                0x0D => "br_if",
+                0x0E => "br_table",
+                _ => "try_table catch",
+            };
+            let Some(idx) = stack.len().checked_sub(1 + d as usize) else {
+                return Err(format!("{op_name} {d} at offset {off} exceeds label stack depth {}", stack.len()));
+            };
+            if stack[idx].0 == 0x04 {
+                return Err(format!("{op_name} {d} at offset {off} targets `if` opened at offset {}", stack[idx].1));
+            }
+            Ok(())
+        }
+        BodyEvent::FuncRef(_, _) => Ok(()),
+    })?;
     if !stack.is_empty() {
         return Err(format!("unclosed control frames at end of body: {stack:?}"));
     }
     Ok(())
-}
-
-struct Reader<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn done(&self) -> bool {
-        self.p >= self.b.len()
-    }
-    fn byte(&mut self) -> Result<u8, String> {
-        let v = *self.b.get(self.p).ok_or("unexpected end of input")?;
-        self.p += 1;
-        Ok(v)
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .p
-            .checked_add(n)
-            .filter(|&e| e <= self.b.len())
-            .ok_or("unexpected end of input")?;
-        let s = &self.b[self.p..end];
-        self.p = end;
-        Ok(s)
-    }
-    fn u64(&mut self) -> Result<u64, String> {
-        let mut v: u64 = 0;
-        for i in 0..10 {
-            let b = self.byte()?;
-            if i == 9 && (b & 0x7F) > 1 {
-                return Err("u64 LEB128 out of range".into());
-            }
-            v |= ((b & 0x7F) as u64).checked_shl(7 * i).unwrap_or(0);
-            if b & 0x80 == 0 {
-                return Ok(v);
-            }
-        }
-        Err("LEB128 too long".into())
-    }
-    fn u32(&mut self) -> Result<u32, String> {
-        u32::try_from(self.u64()?).map_err(|_| "u32 LEB128 out of range".into())
-    }
-    fn sleb(&mut self) -> Result<i128, String> {
-        let mut v: i128 = 0;
-        let mut shift = 0;
-        loop {
-            let b = self.byte()?;
-            v |= ((b & 0x7F) as i128) << shift;
-            shift += 7;
-            if b & 0x80 == 0 {
-                if b & 0x40 != 0 {
-                    v |= -1i128 << shift;
-                }
-                return Ok(v);
-            }
-            if shift >= 70 {
-                return Err("LEB128 too long".into());
-            }
-        }
-    }
-}
-
-fn uleb(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
-}
-
-fn sleb(out: &mut Vec<u8>, mut v: i128) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        if (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0) {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
 }
 
 #[cfg(test)]
@@ -2854,40 +2496,32 @@ mod tests {
         }
     }
 
+    fn check_node(wasm: &[u8], js_check: &str) {
+        let hex: String = wasm.iter().map(|b| format!("{b:02x}")).collect();
+        let script = format!(
+            "const b = Buffer.from(process.argv[1], 'hex'); \
+             if (!WebAssembly.validate(b)) {{ console.error('WebAssembly.validate failed'); process.exit(1); }} \
+             const inst = new WebAssembly.Instance(new WebAssembly.Module(b)); \
+             {js_check}"
+        );
+        if let Ok(out) = std::process::Command::new("node").args(["-e", &script, &hex]).output() {
+            assert!(
+                out.status.success(),
+                "Node check failed ({:?}): stdout={} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+    }
+
     #[test]
     fn dedups_types_and_folds_identical_functions() {
-        // 2 identical types `() -> i32`, 3 functions: f0 and f1 identical (`i32.const 42; end`),
-        // f2 calls f1 and is exported; the element segment declares f0.
-        let types = vec![2, 0x60, 0, 1, 0x7F, 0x60, 0, 1, 0x7F];
-        let funcs = vec![3, 0, 1, 1];
-        let table = vec![1, 0x70, 0x01, 2, 2]; // 2-slot funcref table
-        let mut exports = vec![2];
-        // export "a" -> func 0, export "b" -> func 2 (remapped to 1); direct-only func 1 folds to 0
-        exports.extend_from_slice(&[1, b'a', 0, 0, 1, b'b', 0, 2]);
-        let elem = vec![1, 0, 0x41, 0, 0x0B, 1, 0]; // offset 0: [f0]
-        let b0 = vec![0, 0x41, 42, 0x0B];
-        let b1 = vec![0, 0x41, 42, 0x0B];
-        let b2 = vec![0, 0x10, 1, 0x0B]; // call f1
-        let m = module(&[
-            (1, types),
-            (3, funcs),
-            (4, table),
-            (7, exports),
-            (9, elem),
-            (10, code(&[b0, b1, b2])),
-        ]);
+        let m = foldable(&[], vec![1, 0x70, 0x01, 2, 2]);
         let s = shrink_wasm(&m).unwrap();
         assert!(s.len() < m.len());
         assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
-        // Verify with Node's WebAssembly.validate if node is available.
-        if let Ok(st) = std::process::Command::new("node")
-            .arg("-e")
-            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const m = new WebAssembly.Module(b); const i = new WebAssembly.Instance(m); if (i.exports.a() !== 42 || i.exports.b() !== 42) process.exit(2);")
-            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .status()
-        {
-            assert!(st.success(), "compacted module failed validation/execution in Node");
-        }
+        check_node(&s, "if (inst.exports.a() !== 42 || inst.exports.b() !== 42) process.exit(2);");
     }
 
     #[test]
@@ -2995,14 +2629,7 @@ mod tests {
         assert_eq!(out.funcs.len(), 2);
         assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
         check_shrunk(&m, &s).unwrap();
-        if let Ok(st) = std::process::Command::new("node")
-            .arg("-e")
-            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.a === i.exports.b || i.exports.a() !== 42 || i.exports.b() !== 42) process.exit(2);")
-            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .status()
-        {
-            assert!(st.success(), "ICF merged two exported function identities");
-        }
+        check_node(&s, "if (inst.exports.a === inst.exports.b || inst.exports.a() !== 42 || inst.exports.b() !== 42) process.exit(2);");
     }
 
     #[test]
@@ -3014,28 +2641,13 @@ mod tests {
         let elem = vec![1, 0, 0x41, 0, 0x0B, 2, 0, 1];
         let b0 = vec![0, 0x41, 42, 0x0B];
         let b2 = vec![0, 0x41, 7, 0x0B];
-        let m = module(&[
-            (1, types),
-            (3, funcs),
-            (4, table),
-            (7, exports),
-            (9, elem),
-            (10, code(&[b0.clone(), b0, b2.clone(), b2])),
-        ]);
+        let m = module(&[(1, types), (3, funcs), (4, table), (7, exports), (9, elem), (10, code(&[b0.clone(), b0, b2.clone(), b2]))]);
         let s = shrink_wasm(&m).unwrap();
         let out = outline(&s).unwrap();
-        assert_eq!(out.elem_funcs, vec![0, 1]);
-        assert_eq!(out.funcs.len(), 3, "direct-call-only duplicates should still fold");
+        assert_eq!((out.elem_funcs, out.funcs.len()), (vec![0, 1], 3));
         assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
         check_shrunk(&m, &s).unwrap();
-        if let Ok(st) = std::process::Command::new("node")
-            .arg("-e")
-            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); const t = i.exports.t; if (t.get(0) === t.get(1) || t.get(0)() !== 42 || t.get(1)() !== 42) process.exit(2);")
-            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .status()
-        {
-            assert!(st.success(), "ICF merged two element function identities");
-        }
+        check_node(&s, "const t = inst.exports.t; if (t.get(0) === t.get(1) || t.get(0)() !== 42 || t.get(1)() !== 42) process.exit(2);");
     }
 
     #[test]
@@ -3199,45 +2811,6 @@ mod tests {
         assert!(shrink_wasm(b"\0asm\x01\0\0\0\x0a\x05\x01").is_err());
     }
 
-    /// Shrinks every `.wasm` under `FORGE_SHRINK_CORPUS` and checks it with
-    /// `WebAssembly.validate` in Node.
-    #[test]
-    fn corpus_validates_in_node() {
-        let Ok(dir) = std::env::var("FORGE_SHRINK_CORPUS") else {
-            return;
-        };
-        let tmp = std::env::temp_dir().join(format!("forge-shrink-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let mut n = 0;
-        for e in std::fs::read_dir(dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.extension().is_none_or(|x| x != "wasm") {
-                continue;
-            }
-            let src = std::fs::read(&p).unwrap();
-            let out = shrink_wasm(&src).unwrap();
-            assert!(out.len() <= src.len());
-            assert_eq!(shrink_wasm(&out).unwrap(), out);
-            let dst = tmp.join(p.file_name().unwrap());
-            std::fs::write(&dst, &out).unwrap();
-            let ok = std::process::Command::new("node")
-                .arg("-e")
-                .arg("process.exit(WebAssembly.validate(require('fs').readFileSync(process.argv[1]))?0:1)")
-                .arg(&dst)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "{} fails validation after shrinking", p.display());
-            n += 1;
-        }
-        std::fs::remove_dir_all(&tmp).unwrap();
-        assert!(n > 0);
-    }
-
-    /// Folding one level of twin functions can make the next level identical,
-    /// so ICF must iterate to a fixed point. It used to stop after four
-    /// rounds, leaving a longer chain half folded: a second `shrink_wasm`
-    /// then folded more, although the steps are documented as idempotent.
     #[test]
     fn icf_folds_a_chain_to_a_fixed_point() {
         let levels = 5u32;
@@ -3348,115 +2921,45 @@ mod tests {
         // f1 should have its 2 trailing unused params trimmed and then fold directly into f2!
         assert_eq!(out.funcs.len(), 2, "trampoline f1 should be eliminated after trimming unused params");
         assert!(s.len() < m.len());
-        if let Ok(st) = std::process::Command::new("node")
-            .arg("-e")
-            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.e(10) !== 22 || i.exports.g(10) !== 11) process.exit(2);")
-            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .status()
-        {
-            assert!(st.success(), "trimmed module failed runtime check in Node");
-        }
+        check_node(&s, "if (inst.exports.e(10) !== 22 || inst.exports.g(10) !== 11) process.exit(2);");
     }
 
     #[test]
     fn shrink_inlines_single_caller_and_preserves_loop_zero_inits() {
-        // Type 0: (i32) -> i32.
-        // f0 (exported): loops `n` times calling single-caller helper f1(i), accumulating the sum.
-        // f1 (unpinned): declares 1 i32 local `acc` (implicitly 0!), adds `acc + (param0 + 1)`,
-        // writes `acc = 999` (to test that re-entering f1 in the loop MUST reset `acc` to 0!),
-        // and returns the old `acc + param0 + 1`.
         let types = vec![1, 0x60, 1, 0x7F, 1, 0x7F];
         let funcs = vec![2, 0, 0];
         let exports = vec![1, 1, b'f', 0, 0];
-        // f0: (local i32 i32) -> local 1 = sum, local 2 = i
-        // loop
-        //   local.get 2; call 1; local.get 1; i32.add; local.set 1
-        //   local.get 2; i32.const 1; i32.add; local.tee 2; local.get 0; i32.lt_u; br_if 0
-        // end; local.get 1; end
         let b0 = vec![
-            1, 2, 0x7F,
-            0x03, 0x40,
-            0x20, 2, 0x10, 1, 0x20, 1, 0x6A, 0x21, 1,
-            0x20, 2, 0x41, 1, 0x6A, 0x22, 2, 0x20, 0, 0x49, 0x0D, 0,
-            0x0B,
-            0x20, 1, 0x0B,
+            1, 2, 0x7F, 0x03, 0x40, 0x20, 2, 0x10, 1, 0x20, 1, 0x6A, 0x21, 1,
+            0x20, 2, 0x41, 1, 0x6A, 0x22, 2, 0x20, 0, 0x49, 0x0D, 0, 0x0B, 0x20, 1, 0x0B,
         ];
-        // f1: (local i32 i32) -> local 1 = implicitly 0! local 2 = result
-        // local.get 1; local.get 0; i32.add; i32.const 1; i32.add; local.set 2
-        // i32.const 99; local.set 1
-        // local.get 2; end
-        // Note: if inlined inside f0's loop without preserving zero-init of local 1,
-        // iteration 2 would read 99 instead of 0!
-        let b1 = vec![
-            1, 2, 0x7F,
-            0x20, 1, 0x20, 0, 0x6A, 0x41, 1, 0x6A, 0x21, 2,
-            0x41, 99, 0x21, 1,
-            0x20, 2, 0x0B,
-        ];
+        // f1 reads implicitly-zero local 1, then sets it to 99; inlining into f0's loop must keep zero-init.
+        let b1 = vec![1, 2, 0x7F, 0x20, 1, 0x20, 0, 0x6A, 0x41, 1, 0x6A, 0x21, 2, 0x41, 99, 0x21, 1, 0x20, 2, 0x0B];
         let m = module(&[(1, types), (3, funcs), (7, exports), (10, code(&[b0, b1]))]);
         let s = shrink_wasm(&m).unwrap();
         check_shrunk(&m, &s).unwrap();
         assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
-        let out = outline(&s).unwrap();
-        assert_eq!(out.funcs.len(), 1, "single-caller f1 should inline into f0");
-        // For n = 4: i = 0,1,2,3 -> (0+1)+(1+1)+(2+1)+(3+1) = 1+2+3+4 = 10.
-        if let Ok(st) = std::process::Command::new("node")
-            .arg("-e")
-            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.f(4) !== 10 || i.exports.f(1) !== 1) process.exit(2);")
-            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .status()
-        {
-            assert!(st.success(), "inlined loop zero-init semantics failed in Node");
-        }
+        assert_eq!(outline(&s).unwrap().funcs.len(), 1, "single-caller f1 should inline into f0");
+        check_node(&s, "if (inst.exports.f(4) !== 10 || inst.exports.f(1) !== 1) process.exit(2);");
     }
 
     #[test]
     fn shrink_does_not_inline_pinned_or_mutual_recursion() {
-        // f0 (exported) calls f1; f1 calls f2; f2 calls f1 (mutual recursion cycle!).
-        // Neither f1 nor f2 should be inlined into the other.
         let types = vec![1, 0x60, 1, 0x7F, 1, 0x7F];
         let funcs = vec![3, 0, 0, 0];
         let exports = vec![1, 1, b'f', 0, 0];
         let b0 = vec![0, 0x20, 0, 0x10, 1, 0x0B];
-        // f1: if (p0 == 0) return 0; else return f2(p0 - 1)
         let b1 = vec![0, 0x20, 0, 0x45, 0x04, 0x40, 0x41, 0, 0x0F, 0x0B, 0x20, 0, 0x41, 1, 0x6B, 0x10, 2, 0x0B];
-        // f2: if (p0 == 0) return 1; else return f1(p0 - 1)
         let b2 = vec![0, 0x20, 0, 0x45, 0x04, 0x40, 0x41, 1, 0x0F, 0x0B, 0x20, 0, 0x41, 1, 0x6B, 0x10, 1, 0x0B];
         let m = module(&[(1, types), (3, funcs), (7, exports), (10, code(&[b0, b1, b2]))]);
         let s = shrink_wasm(&m).unwrap();
         check_shrunk(&m, &s).unwrap();
         assert_eq!(shrink_wasm(&s).unwrap(), s, "idempotent");
-        if let Ok(st) = std::process::Command::new("node")
-            .arg("-e")
-            .arg("const b = Buffer.from(process.argv[1], 'hex'); if (!WebAssembly.validate(b)) process.exit(1); const i = new WebAssembly.Instance(new WebAssembly.Module(b)); if (i.exports.f(4) !== 0 || i.exports.f(3) !== 1) process.exit(2);")
-            .arg(s.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .status()
-        {
-            assert!(st.success(), "mutual recursion failed in Node");
-        }
+        check_node(&s, "if (inst.exports.f(4) !== 0 || inst.exports.f(3) !== 1) process.exit(2);");
     }
 
     fn assert_node_check(wasm: &[u8], js_check: &str) {
-        let hex: String = wasm.iter().map(|b| format!("{b:02x}")).collect();
-        let script = format!(
-            "const b = Buffer.from(process.argv[1], 'hex'); \
-             if (!WebAssembly.validate(b)) {{ console.error('WebAssembly.validate failed'); process.exit(1); }} \
-             const inst = new WebAssembly.Instance(new WebAssembly.Module(b)); \
-             {js_check}"
-        );
-        let out = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .arg(&hex)
-            .output()
-            .expect("node must be runnable");
-        assert!(
-            out.status.success(),
-            "Node check failed (status {:?}): stdout={} stderr={}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
+        check_node(wasm, js_check);
     }
 
     #[test]

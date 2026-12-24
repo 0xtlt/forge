@@ -1,42 +1,45 @@
-//! Path installs build the package at the manifest, even at a workspace root.
+//! `forge install --path`: workspace root package, package Cargo config, and inline `install.root`.
 
-use std::fs;
+mod common;
+
+use common::{Sandbox, stderr, stdout};
 use std::process::Command;
 
 #[test]
-fn installs_the_root_when_only_a_child_is_a_default_member() {
-    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("forge-install-workspace-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::create_dir_all(dir.join("child/src")).unwrap();
-    fs::create_dir_all(dir.join("old/src")).unwrap();
-    fs::write(dir.join("Cargo.toml"), "\
-[package]
-name = 'app'
-version = '0.1.0'
-edition = '2021'
+fn path_install_root_member_package_config_and_inline_install_root() {
+    let exe_name = format!("app{}", std::env::consts::EXE_SUFFIX);
 
-[dependencies]
-old = { package = 'app', path = 'old' }
+    // 1. At a workspace root whose default-members only names a child, installs the root package.
+    let sb = Sandbox::new("install-ws");
+    sb.write_files(
+        "ws",
+        &[
+            ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nold={package='app',path='old'}\n[workspace]\nmembers=['child']\ndefault-members=['child']\nexclude=['old']\n"),
+            ("src/main.rs", "fn main() { println!(\"root\"); }"),
+            ("child/Cargo.toml", "[package]\nname='child'\nversion='0.1.0'\nedition='2021'\n"),
+            ("child/src/main.rs", "compile_error!(\"unexpected default member\");"),
+            ("old/Cargo.toml", "[package]\nname='app'\nversion='0.0.1'\nedition='2021'\n"),
+            ("old/src/lib.rs", ""),
+        ],
+    );
+    let target = sb.join("target");
+    let out = sb.run_forge(&sb.join("ws"), &["install", "--llvm", "--offline", "--path", ".", "--root", "installed"], &[("CARGO_TARGET_DIR", target.to_str().unwrap())]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&Command::new(sb.join("ws/installed/bin").join(&exe_name)).output().unwrap()).trim(), "root");
 
-[workspace]
-members = ['child']
-default-members = ['child']
-exclude = ['old']
-").unwrap();
-    fs::write(dir.join("src/main.rs"), "fn main() { println!(\"root\"); }").unwrap();
-    fs::write(dir.join("child/Cargo.toml"), "[package]\nname='child'\nversion='0.1.0'\nedition='2021'\n").unwrap();
-    fs::write(dir.join("child/src/main.rs"), "compile_error!(\"unexpected default member\");").unwrap();
-    fs::write(dir.join("old/Cargo.toml"), "[package]\nname='app'\nversion='0.0.1'\nedition='2021'\n").unwrap();
-    fs::write(dir.join("old/src/lib.rs"), "").unwrap();
+    // 2. Path installs read the package's `.cargo/config.toml`, not the caller's.
+    sb.write_crate("project/app", "app", "src/main.rs", r#"fn main() { println!("{}", env!("FORGE_FIXTURE_ORIGIN")); }"#, "");
+    sb.write("project/.cargo/config.toml", "[env]\nFORGE_FIXTURE_ORIGIN='package'\n");
+    sb.write("caller/.cargo/config.toml", "[env]\nFORGE_FIXTURE_ORIGIN='caller'\n");
+    let out = sb.run_forge(&sb.join("caller"), &["install", "--llvm", "--offline", "--path", "../project/app", "--root", "installed"], &[("CARGO_TARGET_DIR", target.to_str().unwrap())]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&Command::new(sb.join("caller/installed/bin").join(&exe_name)).output().unwrap()).trim(), "package");
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forge")).current_dir(&dir)
-        .args(["install", "--llvm", "--offline", "--path", ".", "--root", "installed"])
-        .env("FORGE_HOME", dir.join("home")).env_remove("FORGE_CARGO_INSTALL")
-        .env("CARGO_TARGET_DIR", dir.join("target")).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let exe = dir.join("installed/bin").join(format!("app{}", std::env::consts::EXE_SUFFIX));
-    assert_eq!(String::from_utf8(Command::new(exe).output().unwrap().stdout).unwrap().trim(), "root");
-    fs::remove_dir_all(dir).unwrap();
+    // 3. Inline `install = { root = 'installed' }` selects the install root instead of CARGO_HOME.
+    let inline = sb.write_crate("inline", "app", "src/main.rs", "fn main() {}\n", "");
+    sb.write("inline/.cargo/config.toml", "install = { root = 'installed' }\n");
+    let cargo_home = sb.join("cargo-home");
+    let out = sb.run_forge(&inline, &["install", "--llvm", "--offline", "--path", "."], &[("CARGO_HOME", cargo_home.to_str().unwrap()), ("CARGO_TARGET_DIR", target.to_str().unwrap())]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(inline.join("installed/bin").join(&exe_name).is_file() && inline.join("installed/.crates2.json").is_file() && !cargo_home.join(".crates2.json").exists());
 }

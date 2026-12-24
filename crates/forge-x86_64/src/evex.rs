@@ -1,16 +1,4 @@
 //! The EVEX instruction table.
-//!
-//! One [`EvexOp`] per instruction form: its opcode map, mandatory prefix,
-//! `W` bit and opcode byte, where its operands go, the tuple type that sets
-//! its `disp8*N` scale, the vector lengths and masking it allows and the
-//! CPU feature it needs. [`EvexOp::encode`] turns a row and its operands
-//! into bytes with the primitives of [`crate::encode`].
-//!
-//! [`ALL`] lists every row. The encoding tests walk it, so a row cannot be
-//! added without being compared with the assembler.
-//!
-//! Nothing selects these instructions yet: the table is the encoder half
-//! of the AVX-512 support.
 
 use crate::X86Features;
 use crate::encode::{self, EvexRm, Mask, Mem, NONE, VecLen, VexMap, VexPp};
@@ -248,15 +236,6 @@ impl EvexOp {
         self.tuple.disp8_scale(ll, self.w, bcst)
     }
 
-    /// Number of lanes a `{1toN}` broadcast of the memory operand fills.
-    pub const fn bcst_lanes(&self, ll: VecLen) -> u32 {
-        let full = match self.tuple {
-            Tuple::Half => ll.bytes() / 2,
-            _ => ll.bytes(),
-        };
-        full / if self.w { 8 } else { 4 }
-    }
-
     /// Whether `a` is a combination of operands this form can encode.
     pub fn accepts(&self, a: &EvexArgs) -> bool {
         let f = &self.form;
@@ -288,11 +267,6 @@ impl EvexOp {
     }
 
     /// Appends the instruction to `code`.
-    ///
-    /// Returns the byte offset of the 32-bit displacement for a
-    /// RIP-relative memory operand (`Mem::base == NONE`), or `0` otherwise.
-    /// That displacement counts from the end of the instruction, which
-    /// lies one byte further when the form has an immediate.
     pub fn encode(&self, code: &mut Vec<u8>, a: EvexArgs) -> usize {
         // A real check, not a debug one: operands out of range would set
         // the wrong prefix bits, and `{k0}{z}` or a stray mask would change
@@ -387,7 +361,7 @@ const WIDE: u8 = L256 | L512;
 
 use Feature::{Bf16, Bw, Cd, Dq, F, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
-use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
+use Tuple::{EighthMem, Full, FullMem, HalfMem, Mem128, QuarterMem, Scalar, Tuple4};
 use VexMap::{Of, Of3a, Of38};
 use VexPp::{None as NP, P66, PF2, PF3};
 
@@ -428,18 +402,10 @@ evex_ops! {
     VMOVDQU32_ST = "vmovdqu32", Of, PF3, W0, 0x7F, STORE, FullMem, F, ANY, MK, NB;
     VMOVDQU64 = "vmovdqu64", Of, PF3, W1, 0x6F, RM, FullMem, F, ANY, MZ, NB;
     VMOVDQU64_ST = "vmovdqu64", Of, PF3, W1, 0x7F, STORE, FullMem, F, ANY, MK, NB;
-    VMOVDQA32 = "vmovdqa32", Of, P66, W0, 0x6F, RM, FullMem, F, ANY, MZ, NB;
-    VMOVDQA32_ST = "vmovdqa32", Of, P66, W0, 0x7F, STORE, FullMem, F, ANY, MK, NB;
     VMOVDQA64 = "vmovdqa64", Of, P66, W1, 0x6F, RM, FullMem, F, ANY, MZ, NB;
-    VMOVDQA64_ST = "vmovdqa64", Of, P66, W1, 0x7F, STORE, FullMem, F, ANY, MK, NB;
     VMOVUPS = "vmovups", Of, NP, W0, 0x10, RM, FullMem, F, ANY, MZ, NB;
     VMOVUPS_ST = "vmovups", Of, NP, W0, 0x11, STORE, FullMem, F, ANY, MK, NB;
     VMOVAPS = "vmovaps", Of, NP, W0, 0x28, RM, FullMem, F, ANY, MZ, NB;
-    VMOVAPS_ST = "vmovaps", Of, NP, W0, 0x29, STORE, FullMem, F, ANY, MK, NB;
-    VMOVUPD = "vmovupd", Of, P66, W1, 0x10, RM, FullMem, F, ANY, MZ, NB;
-    VMOVUPD_ST = "vmovupd", Of, P66, W1, 0x11, STORE, FullMem, F, ANY, MK, NB;
-    VMOVAPD = "vmovapd", Of, P66, W1, 0x28, RM, FullMem, F, ANY, MZ, NB;
-    VMOVAPD_ST = "vmovapd", Of, P66, W1, 0x29, STORE, FullMem, F, ANY, MK, NB;
 
     // ---- integer add, subtract, multiply
     VPADDB = "vpaddb", Of, P66, W0, 0xFC, RVM, FullMem, Bw, ANY, MZ, NB;
@@ -465,11 +431,8 @@ evex_ops! {
     VPAVGW = "vpavgw", Of, P66, W0, 0xE3, RVM, FullMem, Bw, ANY, MZ, NB;
 
     // ---- bitwise
-    VPANDD = "vpandd", Of, P66, W0, 0xDB, RVM, Full, F, ANY, MZ, BC;
     VPANDQ = "vpandq", Of, P66, W1, 0xDB, RVM, Full, F, ANY, MZ, BC;
-    VPANDND = "vpandnd", Of, P66, W0, 0xDF, RVM, Full, F, ANY, MZ, BC;
     VPANDNQ = "vpandnq", Of, P66, W1, 0xDF, RVM, Full, F, ANY, MZ, BC;
-    VPORD = "vpord", Of, P66, W0, 0xEB, RVM, Full, F, ANY, MZ, BC;
     VPORQ = "vporq", Of, P66, W1, 0xEB, RVM, Full, F, ANY, MZ, BC;
     VPXORD = "vpxord", Of, P66, W0, 0xEF, RVM, Full, F, ANY, MZ, BC;
     VPXORQ = "vpxorq", Of, P66, W1, 0xEF, RVM, Full, F, ANY, MZ, BC;
@@ -501,10 +464,6 @@ evex_ops! {
     VPMAXUW = "vpmaxuw", Of38, P66, W0, 0x3E, RVM, FullMem, Bw, ANY, MZ, NB;
     VPMAXUD = "vpmaxud", Of38, P66, W0, 0x3F, RVM, Full, F, ANY, MZ, BC;
     VPMAXUQ = "vpmaxuq", Of38, P66, W1, 0x3F, RVM, Full, F, ANY, MZ, BC;
-    VPABSB = "vpabsb", Of38, P66, W0, 0x1C, RM, FullMem, Bw, ANY, MZ, NB;
-    VPABSW = "vpabsw", Of38, P66, W0, 0x1D, RM, FullMem, Bw, ANY, MZ, NB;
-    VPABSD = "vpabsd", Of38, P66, W0, 0x1E, RM, Full, F, ANY, MZ, BC;
-    VPABSQ = "vpabsq", Of38, P66, W1, 0x1F, RM, Full, F, ANY, MZ, BC;
 
     // ---- shifts by the count in an xmm register
     VPSLLW = "vpsllw", Of, P66, W0, 0xF1, RVX, Mem128, Bw, ANY, MZ, NB;
@@ -571,16 +530,10 @@ evex_ops! {
 
     // ---- conversions between integer and float lanes
     VCVTDQ2PS = "vcvtdq2ps", Of, NP, W0, 0x5B, RM, Full, F, ANY, MZ, BC;
-    VCVTPS2DQ = "vcvtps2dq", Of, P66, W0, 0x5B, RM, Full, F, ANY, MZ, BC;
-    VCVTTPS2DQ = "vcvttps2dq", Of, PF3, W0, 0x5B, RM, Full, F, ANY, MZ, BC;
     VCVTUDQ2PS = "vcvtudq2ps", Of, PF2, W0, 0x7A, RM, Full, F, ANY, MZ, BC;
     VCVTTPS2UDQ = "vcvttps2udq", Of, NP, W0, 0x78, RM, Full, F, ANY, MZ, BC;
     VCVTQQ2PD = "vcvtqq2pd", Of, PF3, W1, 0xE6, RM, Full, Dq, ANY, MZ, BC;
     VCVTUQQ2PD = "vcvtuqq2pd", Of, PF3, W1, 0x7A, RM, Full, Dq, ANY, MZ, BC;
-    VCVTTPD2QQ = "vcvttpd2qq", Of, P66, W1, 0x7A, RM, Full, Dq, ANY, MZ, BC;
-    VCVTTPD2UQQ = "vcvttpd2uqq", Of, P66, W1, 0x78, RM, Full, Dq, ANY, MZ, BC;
-    VCVTDQ2PD = "vcvtdq2pd", Of, PF3, W0, 0xE6, rm_from(Opd::Half, RmKind::Any), Half, F, ANY, MZ, BC;
-    VCVTUDQ2PD = "vcvtudq2pd", Of, PF3, W0, 0x7A, rm_from(Opd::Half, RmKind::Any), Half, F, ANY, MZ, BC;
 
     // ---- compares into an opmask register; the immediate is the predicate
     VPCMPB = "vpcmpb", Of3a, P66, W0, 0x3F, KVMI, FullMem, Bw, ANY, MK, NB;
@@ -620,18 +573,11 @@ evex_ops! {
     VPBROADCASTD_R = "vpbroadcastd", Of38, P66, W0, 0x7C, rm_from(Opd::Gpr32, RmKind::Reg), Scalar(4), F, ANY, MZ, NB;
     VPBROADCASTQ_R = "vpbroadcastq", Of38, P66, W1, 0x7C, rm_from(Opd::Gpr64, RmKind::Reg), Scalar(8), F, ANY, MZ, NB;
     VBROADCASTI32X4 = "vbroadcasti32x4", Of38, P66, W0, 0x5A, R_MEM, Tuple4, F, WIDE, MZ, NB;
-    VBROADCASTI64X2 = "vbroadcasti64x2", Of38, P66, W1, 0x5A, R_MEM, Tuple2, Dq, WIDE, MZ, NB;
-    VBROADCASTI32X8 = "vbroadcasti32x8", Of38, P66, W0, 0x5B, R_MEM, Tuple8, Dq, L512, MZ, NB;
-    VBROADCASTI64X4 = "vbroadcasti64x4", Of38, P66, W1, 0x5B, R_MEM, Tuple4, F, L512, MZ, NB;
 
     // ---- insert and extract 128/256-bit blocks
     VINSERTI32X4 = "vinserti32x4", Of3a, P66, W0, 0x38, rvmi_from(Opd::Xmm), Tuple4, F, WIDE, MZ, NB;
-    VINSERTI64X2 = "vinserti64x2", Of3a, P66, W1, 0x38, rvmi_from(Opd::Xmm), Tuple2, Dq, WIDE, MZ, NB;
-    VINSERTI32X8 = "vinserti32x8", Of3a, P66, W0, 0x3A, rvmi_from(Opd::Ymm), Tuple8, Dq, L512, MZ, NB;
     VINSERTI64X4 = "vinserti64x4", Of3a, P66, W1, 0x3A, rvmi_from(Opd::Ymm), Tuple4, F, L512, MZ, NB;
     VEXTRACTI32X4 = "vextracti32x4", Of3a, P66, W0, 0x39, mri_to(Opd::Xmm), Tuple4, F, WIDE, MZ, NB;
-    VEXTRACTI64X2 = "vextracti64x2", Of3a, P66, W1, 0x39, mri_to(Opd::Xmm), Tuple2, Dq, WIDE, MZ, NB;
-    VEXTRACTI32X8 = "vextracti32x8", Of3a, P66, W0, 0x3B, mri_to(Opd::Ymm), Tuple8, Dq, L512, MZ, NB;
     VEXTRACTI64X4 = "vextracti64x4", Of3a, P66, W1, 0x3B, mri_to(Opd::Ymm), Tuple4, F, L512, MZ, NB;
 
     // ---- shuffles inside each 128-bit lane
@@ -711,20 +657,6 @@ evex_ops! {
     VPMOVUSDW = "vpmovusdw", Of38, PF3, W0, 0x13, mr_to(Opd::Half), HalfMem, F, ANY, MZ, NB;
     VPMOVUSWB = "vpmovuswb", Of38, PF3, W0, 0x10, mr_to(Opd::Half), HalfMem, Bw, ANY, MZ, NB;
 
-    // ---- widening moves: zero and sign extension
-    VPMOVZXBW = "vpmovzxbw", Of38, P66, W0, 0x30, rm_from(Opd::Half, RmKind::Any), HalfMem, Bw, ANY, MZ, NB;
-    VPMOVZXBD = "vpmovzxbd", Of38, P66, W0, 0x31, rm_from(Opd::Xmm, RmKind::Any), QuarterMem, F, ANY, MZ, NB;
-    VPMOVZXBQ = "vpmovzxbq", Of38, P66, W0, 0x32, rm_from(Opd::Xmm, RmKind::Any), EighthMem, F, ANY, MZ, NB;
-    VPMOVZXWD = "vpmovzxwd", Of38, P66, W0, 0x33, rm_from(Opd::Half, RmKind::Any), HalfMem, F, ANY, MZ, NB;
-    VPMOVZXWQ = "vpmovzxwq", Of38, P66, W0, 0x34, rm_from(Opd::Xmm, RmKind::Any), QuarterMem, F, ANY, MZ, NB;
-    VPMOVZXDQ = "vpmovzxdq", Of38, P66, W0, 0x35, rm_from(Opd::Half, RmKind::Any), HalfMem, F, ANY, MZ, NB;
-    VPMOVSXBW = "vpmovsxbw", Of38, P66, W0, 0x20, rm_from(Opd::Half, RmKind::Any), HalfMem, Bw, ANY, MZ, NB;
-    VPMOVSXBD = "vpmovsxbd", Of38, P66, W0, 0x21, rm_from(Opd::Xmm, RmKind::Any), QuarterMem, F, ANY, MZ, NB;
-    VPMOVSXBQ = "vpmovsxbq", Of38, P66, W0, 0x22, rm_from(Opd::Xmm, RmKind::Any), EighthMem, F, ANY, MZ, NB;
-    VPMOVSXWD = "vpmovsxwd", Of38, P66, W0, 0x23, rm_from(Opd::Half, RmKind::Any), HalfMem, F, ANY, MZ, NB;
-    VPMOVSXWQ = "vpmovsxwq", Of38, P66, W0, 0x24, rm_from(Opd::Xmm, RmKind::Any), QuarterMem, F, ANY, MZ, NB;
-    VPMOVSXDQ = "vpmovsxdq", Of38, P66, W0, 0x25, rm_from(Opd::Half, RmKind::Any), HalfMem, F, ANY, MZ, NB;
-
     // ---- float fused multiply-add: `213` multiplies the destination by
     // `vvvv` and adds `r/m`, `231` adds the product of `vvvv` and `r/m` to
     // the destination
@@ -763,237 +695,93 @@ mod tests {
         EvexArgs { ll, reg, vvvv, rm: RegMem::Reg(rm), mask: Mask::NONE, bcst: false, imm: 0 }
     }
 
-    fn bytes(op: &EvexOp, a: EvexArgs) -> Vec<u8> {
+    fn enc_len(op: &EvexOp, ll: VecLen, bcst: bool, disp: i32) -> usize {
         let mut code = Vec::new();
-        op.encode(&mut code, a);
-        code
-    }
-
-    /// The reference vectors of the design note, which the assembler
-    /// comparison in `tests/evex_encoding.rs` confirms.
-    #[test]
-    fn reference_vectors() {
-        use VecLen::{L256, L512};
-        assert_eq!(bytes(&VPXORQ, rr(L512, 0, 1, 2)), [0x62, 0xF1, 0xF5, 0x48, 0xEF, 0xC2]);
-        let load = |disp| EvexArgs { rm: RegMem::Mem(Mem::base(0, disp)), ..rr(L512, 0, 0, 0) };
-        assert_eq!(bytes(&VMOVDQU64, load(0)), [0x62, 0xF1, 0xFE, 0x48, 0x6F, 0x00]);
-        assert_eq!(bytes(&VMOVDQU64, load(64)), [0x62, 0xF1, 0xFE, 0x48, 0x6F, 0x40, 0x01]);
-        assert_eq!(
-            bytes(&VPCLMULQDQ, EvexArgs { imm: 0x11, ..rr(L512, 0, 1, 2) }),
-            [0x62, 0xF3, 0x75, 0x48, 0x44, 0xC2, 0x11]
-        );
-        assert_eq!(
-            bytes(&VPTERNLOGQ, EvexArgs { imm: 0x96, ..rr(L512, 0, 1, 2) }),
-            [0x62, 0xF3, 0xF5, 0x48, 0x25, 0xC2, 0x96]
-        );
-        assert_eq!(bytes(&VPMADD52LUQ, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x28, 0xB4, 0xC2]);
-        assert_eq!(bytes(&VPERMB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x48, 0x8D, 0xC2]);
-        assert_eq!(bytes(&VPERMI2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x75, 0xC2]);
-        assert_eq!(bytes(&VPERMT2B, rr(L256, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x28, 0x7D, 0xC2]);
-        assert_eq!(bytes(&VPMULTISHIFTQB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0xF5, 0x48, 0x83, 0xC2]);
-        assert_eq!(
-            bytes(&VPMULTISHIFTQB, EvexArgs { rm: RegMem::Mem(Mem::base(0, 0)), bcst: true, ..rr(L512, 0, 1, 0) }),
-            [0x62, 0xF2, 0xF5, 0x58, 0x83, 0x00]
-        );
-        assert_eq!(
-            bytes(&VPBLENDMD, EvexArgs { mask: Mask::merge(1), ..rr(L512, 0, 1, 2) }),
-            [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
-        );
-        assert_eq!(bytes(&VPADDD, rr(L512, 16, 17, 18)), [0x62, 0xA1, 0x75, 0x40, 0xFE, 0xC2]);
+        let vvvv = u8::from(op.form.vvvv.is_some());
+        op.encode(&mut code, EvexArgs { rm: RegMem::Mem(Mem::base(0, disp)), bcst, ..rr(ll, 0, vvvv, 0) });
+        code.len()
     }
 
     #[test]
-    fn bf16_dot_register_and_memory_reference_vectors() {
-        let r = rr(VecLen::L512, 23, 26, 29);
-        assert_eq!(bytes(&VDPBF16PS, r), [0x62, 0x82, 0x2e, 0x40, 0x52, 0xfd]);
-        let m = |d, bcst| EvexArgs { rm: RegMem::Mem(Mem::base(10, d)), bcst, ..r };
-        assert_eq!(bytes(&VDPBF16PS, m(64, false)), [0x62, 0xc2, 0x2e, 0x40, 0x52, 0x7a, 1]);
-        assert_eq!(bytes(&VDPBF16PS, m(4, true)), [0x62, 0xc2, 0x2e, 0x50, 0x52, 0x7a, 1]);
-    }
-
-    #[test]
-    fn disp8_is_used_only_for_exact_multiples_of_the_tuple_size() {
-        let len = |op: &EvexOp, ll, bcst, disp| {
-            let a = EvexArgs { rm: RegMem::Mem(Mem::base(0, disp)), bcst, ..rr(ll, 0, if op.form.vvvv.is_some() { 1 } else { 0 }, 0) };
-            bytes(op, a).len()
-        };
-        // prefix (4) + opcode + ModRM, then 0, 1 or 4 displacement bytes.
+    fn disp8_scale_and_validation() {
         for (ll, n) in [(VecLen::L128, 16), (VecLen::L256, 32), (VecLen::L512, 64)] {
-            assert_eq!(VMOVDQU64.disp8_scale(ll, false), n as u32);
-            assert_eq!(len(&VMOVDQU64, ll, false, 0), 6);
-            for disp in [n, -n, 127 * n, -128 * n] {
-                assert_eq!(len(&VMOVDQU64, ll, false, disp), 7, "{ll:?} {disp}");
-            }
-            for disp in [1, n - 1, n + 1, 128 * n, -129 * n, n / 2] {
-                assert_eq!(len(&VMOVDQU64, ll, false, disp), 10, "{ll:?} {disp}");
-            }
-            // A broadcast operand counts in elements, whatever the length.
-            assert_eq!(VPADDD.disp8_scale(ll, true), 4);
-            assert_eq!(VPADDQ.disp8_scale(ll, true), 8);
-            assert_eq!(len(&VPADDD, ll, true, 4 * 127), 7);
-            assert_eq!(len(&VPADDD, ll, true, 4 * 128), 10);
-            assert_eq!(len(&VPADDD, ll, true, 6), 10);
-            assert_eq!(len(&VPADDQ, ll, true, 4), 10);
+            assert_eq!((VMOVDQU64.disp8_scale(ll, false), enc_len(&VMOVDQU64, ll, false, 0)), (n as u32, 6));
+            for d in [n, -n, 127 * n, -128 * n] { assert_eq!(enc_len(&VMOVDQU64, ll, false, d), 7, "{ll:?} {d}"); }
+            for d in [1, n - 1, n + 1, 128 * n, -129 * n, n / 2] { assert_eq!(enc_len(&VMOVDQU64, ll, false, d), 10, "{ll:?} {d}"); }
+            assert_eq!((VPADDD.disp8_scale(ll, true), VPADDQ.disp8_scale(ll, true)), (4, 8));
+            assert_eq!((enc_len(&VPADDD, ll, true, 4 * 127), enc_len(&VPADDD, ll, true, 4 * 128), enc_len(&VPADDD, ll, true, 6), enc_len(&VPADDQ, ll, true, 4)), (7, 10, 10, 10));
         }
-        // Tuples that do not follow the vector length.
-        assert_eq!(VPSLLD.disp8_scale(VecLen::L512, false), 16);
-        assert_eq!(VPBROADCASTB.disp8_scale(VecLen::L512, false), 1);
-        assert_eq!(VPBROADCASTQ.disp8_scale(VecLen::L128, false), 8);
-        assert_eq!(VBROADCASTI32X4.disp8_scale(VecLen::L512, false), 16);
-        assert_eq!(VBROADCASTI64X4.disp8_scale(VecLen::L512, false), 32);
-        assert_eq!(VINSERTI64X2.disp8_scale(VecLen::L256, false), 16);
-        assert_eq!(VEXTRACTI32X8.disp8_scale(VecLen::L512, false), 32);
-        assert_eq!(VPMOVQB.disp8_scale(VecLen::L512, false), 8);
-        assert_eq!(VPMOVZXBD.disp8_scale(VecLen::L256, false), 8);
-        assert_eq!(VCVTDQ2PD.disp8_scale(VecLen::L512, false), 32);
-        assert_eq!(VCVTDQ2PD.disp8_scale(VecLen::L512, true), 4);
-    }
-
-    #[test]
-    fn invalid_operands_are_rejected() {
+        for (op, ll, want) in [(&VPSLLD, VecLen::L512, 16), (&VPBROADCASTB, VecLen::L512, 1), (&VPBROADCASTQ, VecLen::L128, 8),
+            (&VBROADCASTI32X4, VecLen::L512, 16), (&VINSERTI32X4, VecLen::L256, 16), (&VEXTRACTI64X4, VecLen::L512, 32),
+            (&VPMOVQB, VecLen::L512, 8), (&VPMOVDB, VecLen::L256, 8)] {
+            assert_eq!(op.disp8_scale(ll, false), want, "{}", op.name);
+        }
         let ok = rr(VecLen::L512, 31, 31, 31);
-        assert!(VPADDD.accepts(&ok));
-        assert!(!VPADDD.accepts(&EvexArgs { reg: 32, ..ok }));
-        assert!(!VPADDD.accepts(&EvexArgs { vvvv: 32, ..ok }));
-        assert!(!VPADDD.accepts(&EvexArgs { rm: RegMem::Reg(32), ..ok }));
-        // A broadcast needs a memory operand and a form that has one.
-        assert!(!VPADDD.accepts(&EvexArgs { bcst: true, ..ok }));
         let mem = EvexArgs { rm: RegMem::Mem(Mem::base(0, 0)), ..ok };
-        assert!(VPADDD.accepts(&EvexArgs { bcst: true, ..mem }));
-        assert!(!VPADDB.accepts(&EvexArgs { bcst: true, ..mem }));
-        // rsp is never an index register.
-        assert!(!VPADDD.accepts(&EvexArgs { rm: RegMem::Mem(Mem { base: 0, index: 4, shift: 0, disp: 0 }), ..ok }));
-        // Masking: none, merge only, and never zeroing into memory.
-        assert!(!VPSADBW.accepts(&EvexArgs { mask: Mask::merge(1), ..ok }));
-        assert!(!VPCLMULQDQ.accepts(&EvexArgs { mask: Mask::merge(1), ..ok }));
-        assert!(VPCMPD.accepts(&EvexArgs { reg: 7, mask: Mask::merge(7), ..ok }));
-        assert!(!VPCMPD.accepts(&EvexArgs { reg: 7, mask: Mask::zero(7), ..ok }));
-        assert!(!VPCMPD.accepts(&EvexArgs { reg: 8, ..ok }));
-        let store = EvexArgs { vvvv: 0, ..mem };
-        assert!(VMOVDQU64_ST.accepts(&EvexArgs { mask: Mask::merge(1), ..store }));
-        assert!(!VMOVDQU64_ST.accepts(&EvexArgs { mask: Mask::zero(1), ..store }));
-        assert!(VPCOMPRESSD.accepts(&EvexArgs { vvvv: 0, mask: Mask::zero(1), ..ok }));
-        assert!(!VPCOMPRESSD.accepts(&EvexArgs { mask: Mask::zero(1), ..store }));
-        // A store has no register form, a broadcast from a general register no memory form.
-        assert!(!VMOVDQU64_ST.accepts(&EvexArgs { vvvv: 0, ..ok }));
-        assert!(!VPBROADCASTD_R.accepts(&store));
-        assert!(!VPBROADCASTD_R.accepts(&EvexArgs { vvvv: 0, rm: RegMem::Reg(16), ..ok }));
-        // An operand the form does not have must be left at zero.
-        assert!(!VMOVDQU64.accepts(&ok));
-        // Lengths the form does not exist at.
-        assert!(!VBROADCASTI64X4.accepts(&EvexArgs { ll: VecLen::L256, ..store }));
-        assert!(!VPERMD.accepts(&rr(VecLen::L128, 0, 1, 2)));
-    }
-
-    /// `encode` checks its operands in every build, not only with debug
-    /// assertions: an operand it cannot encode is a panic, never bytes.
-    #[test]
-    #[should_panic(expected = "invalid operands")]
-    fn encode_rejects_zeroing_without_a_mask() {
-        let mut code = Vec::new();
-        VPADDD.encode(&mut code, EvexArgs { mask: Mask { k: 0, zeroing: true }, ..rr(VecLen::L512, 0, 1, 2) });
+        let st = EvexArgs { vvvv: 0, ..mem };
+        for (op, args, want) in [
+            (&VPADDD, ok, true), (&VPADDD, EvexArgs { reg: 32, ..ok }, false), (&VPADDD, EvexArgs { vvvv: 32, ..ok }, false),
+            (&VPADDD, EvexArgs { rm: RegMem::Reg(32), ..ok }, false), (&VPADDD, EvexArgs { bcst: true, ..ok }, false),
+            (&VPADDD, EvexArgs { bcst: true, ..mem }, true), (&VPADDB, EvexArgs { bcst: true, ..mem }, false),
+            (&VPADDD, EvexArgs { rm: RegMem::Mem(Mem { base: 0, index: 4, shift: 0, disp: 0 }), ..ok }, false),
+            (&VPSADBW, EvexArgs { mask: Mask::merge(1), ..ok }, false), (&VPCLMULQDQ, EvexArgs { mask: Mask::merge(1), ..ok }, false),
+            (&VPCMPD, EvexArgs { reg: 7, mask: Mask::merge(7), ..ok }, true), (&VPCMPD, EvexArgs { reg: 7, mask: Mask::zero(7), ..ok }, false),
+            (&VPCMPD, EvexArgs { reg: 8, ..ok }, false), (&VMOVDQU64_ST, EvexArgs { mask: Mask::merge(1), ..st }, true),
+            (&VMOVDQU64_ST, EvexArgs { mask: Mask::zero(1), ..st }, false), (&VPCOMPRESSD, EvexArgs { vvvv: 0, mask: Mask::zero(1), ..ok }, true),
+            (&VPCOMPRESSD, EvexArgs { mask: Mask::zero(1), ..st }, false), (&VMOVDQU64_ST, EvexArgs { vvvv: 0, ..ok }, false),
+            (&VPBROADCASTD_R, st, false), (&VPBROADCASTD_R, EvexArgs { vvvv: 0, rm: RegMem::Reg(16), ..ok }, false),
+            (&VMOVDQU64, ok, false), (&VEXTRACTI64X4, EvexArgs { ll: VecLen::L256, ..st }, false), (&VPERMD, rr(VecLen::L128, 0, 1, 2), false),
+        ] {
+            assert_eq!(op.accepts(&args), want, "{}", op.name);
+        }
+        let panics = |want: &str, f: fn()| {
+            let err = std::panic::catch_unwind(f).unwrap_err();
+            let msg = err.downcast_ref::<String>().map(|s| s.as_str()).or_else(|| err.downcast_ref::<&str>().copied()).unwrap_or("");
+            assert!(msg.contains(want), "expected `{want}`, got `{msg}`");
+        };
+        panics("invalid operands", || { VPADDD.encode(&mut Vec::new(), EvexArgs { mask: Mask { k: 0, zeroing: true }, ..rr(VecLen::L512, 0, 1, 2) }); });
+        panics("invalid operands", || { VPADDD.encode(&mut Vec::new(), rr(VecLen::L512, 32, 1, 2)); });
+        panics("invalid operands", || { VMOVDQU64.encode(&mut Vec::new(), EvexArgs { rm: RegMem::Mem(Mem::base(16, 0)), ..rr(VecLen::L512, 0, 0, 0) }); });
+        panics("zeroing needs a write mask", || encode::evex_rr(&mut Vec::new(), VexMap::Of, VexPp::P66, false, VecLen::L512, 0xFE, 0, 1, 2, Mask { k: 0, zeroing: true }));
+        panics("opmask operand out of range", || encode::kmov_kg(&mut Vec::new(), encode::KWidth::W, 8, 0));
     }
 
     #[test]
-    #[should_panic(expected = "invalid operands")]
-    fn encode_rejects_a_register_past_its_field() {
-        let mut code = Vec::new();
-        VPADDD.encode(&mut code, rr(VecLen::L512, 32, 1, 2));
-    }
-
-    #[test]
-    #[should_panic(expected = "invalid operands")]
-    fn encode_rejects_an_extended_base_register() {
-        let mut code = Vec::new();
-        VMOVDQU64.encode(&mut code, EvexArgs { rm: RegMem::Mem(Mem::base(16, 0)), ..rr(VecLen::L512, 0, 0, 0) });
-    }
-
-    #[test]
-    #[should_panic(expected = "zeroing needs a write mask")]
-    fn prefix_rejects_zeroing_without_a_mask() {
-        let mut code = Vec::new();
-        encode::evex_rr(&mut code, VexMap::Of, VexPp::P66, false, VecLen::L512, 0xFE, 0, 1, 2, Mask { k: 0, zeroing: true });
-    }
-
-    #[test]
-    #[should_panic(expected = "opmask operand out of range")]
-    fn kmov_rejects_an_opmask_past_k7() {
-        let mut code = Vec::new();
-        encode::kmov_kg(&mut code, encode::KWidth::W, 8, 0);
-    }
-
-    #[test]
-    fn features_gate_each_form() {
-        let f = X86Features::from_names(["avx512f"]);
-        assert!(VPADDD.enabled(VecLen::L512, &f));
-        assert!(!VPADDD.enabled(VecLen::L256, &f), "below 512 bits needs avx512vl");
-        assert!(!VPADDB.enabled(VecLen::L512, &f));
-        assert!(!VPMULLQ.enabled(VecLen::L512, &f));
-        assert!(!VPMADD52LUQ.enabled(VecLen::L512, &f));
-        assert!(!VPCLMULQDQ.enabled(VecLen::L512, &f));
-        assert!(!VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512bw"])), "byte permutes need avx512vbmi");
-        assert!(VPERMB.enabled(VecLen::L512, &X86Features::from_names(["avx512vbmi"])));
-        assert!(!VPMULTISHIFTQB.enabled(VecLen::L128, &X86Features::from_names(["avx512vbmi"])));
-        assert!(!VPOPCNTD.enabled(VecLen::L512, &f), "packed popcount needs avx512vpopcntdq");
-        let popcntdq = X86Features::from_names(["avx512vpopcntdq"]);
-        assert!(VPOPCNTQ.enabled(VecLen::L512, &popcntdq));
-        assert!(!VPOPCNTQ.enabled(VecLen::L256, &popcntdq), "packed popcount below 512 bits needs avx512vl");
-        assert!(!VDPBF16PS.enabled(VecLen::L512, &f));
-        assert!(VDPBF16PS.enabled(VecLen::L512, &X86Features::from_names(["avx512bf16"])));
-        assert!(!VDPBF16PS.enabled(VecLen::L256, &X86Features::from_names(["avx512bf16"])));
-        assert!(!VPLZCNTD.enabled(VecLen::L512, &f));
-        assert!(VPLZCNTD.enabled(VecLen::L512, &X86Features::from_names(["avx512cd"])));
-        assert!(!VPLZCNTD.enabled(VecLen::L256, &X86Features::from_names(["avx512cd"])));
-        let all = X86Features::from_names([
-            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd",
-        ]);
-        for op in ALL {
+    fn features_and_table_consistency() {
+        let f512 = X86Features::from_names(["avx512f"]);
+        let vbmi = X86Features::from_names(["avx512vbmi"]);
+        let pop = X86Features::from_names(["avx512vpopcntdq"]);
+        let bf16 = X86Features::from_names(["avx512bf16"]);
+        let cd = X86Features::from_names(["avx512cd"]);
+        for (op, ll, f, want) in [
+            (&VPADDD, VecLen::L512, &f512, true), (&VPADDD, VecLen::L256, &f512, false),
+            (&VPADDB, VecLen::L512, &f512, false), (&VPMULLQ, VecLen::L512, &f512, false),
+            (&VPMADD52LUQ, VecLen::L512, &f512, false), (&VPCLMULQDQ, VecLen::L512, &f512, false),
+            (&VPERMB, VecLen::L512, &X86Features::from_names(["avx512bw"]), false), (&VPERMB, VecLen::L512, &vbmi, true),
+            (&VPMULTISHIFTQB, VecLen::L128, &vbmi, false), (&VPOPCNTD, VecLen::L512, &f512, false),
+            (&VPOPCNTQ, VecLen::L512, &pop, true), (&VPOPCNTQ, VecLen::L256, &pop, false),
+            (&VDPBF16PS, VecLen::L512, &f512, false), (&VDPBF16PS, VecLen::L512, &bf16, true), (&VDPBF16PS, VecLen::L256, &bf16, false),
+            (&VPLZCNTD, VecLen::L512, &f512, false), (&VPLZCNTD, VecLen::L512, &cd, true), (&VPLZCNTD, VecLen::L256, &cd, false),
+            (&VPCLMULQDQ, VecLen::L256, &X86Features::from_names(["vpclmulqdq", "avx2"]), false),
+        ] {
+            assert_eq!(op.enabled(ll, f), want, "{} {ll:?}", op.name);
+        }
+        let all = X86Features::from_names(["avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd"]);
+        for (i, op) in ALL.iter().enumerate() {
             for ll in VecLen::ALL {
                 assert_eq!(op.enabled(ll, &all), op.has_len(ll), "{} {ll:?}", op.name);
-                assert!(!op.enabled(ll, &X86Features::default()), "{} without avx512f", op.name);
+                assert!(!op.enabled(ll, &X86Features::default()), "{}", op.name);
             }
-        }
-        // VPCLMULQDQ without AVX512F is the VEX form only.
-        assert!(!VPCLMULQDQ.enabled(VecLen::L256, &X86Features::from_names(["vpclmulqdq", "avx2"])));
-    }
-
-    #[test]
-    fn packed_popcnt_opcode_and_w_bit() {
-        for (op, ll, p1, p2) in [
-            (&VPOPCNTQ, VecLen::L128, 0xfd, 0x08),
-            (&VPOPCNTQ, VecLen::L256, 0xfd, 0x28),
-            (&VPOPCNTD, VecLen::L512, 0x7d, 0x48),
-        ] {
-            let mut bytes = Vec::new();
-            op.encode(&mut bytes, EvexArgs {
-                ll, reg: 1, vvvv: 0, rm: RegMem::Reg(2), mask: Mask::NONE, bcst: false, imm: 0,
-            });
-            assert_eq!(bytes, [0x62, 0xf2, p1, p2, 0x55, 0xca]);
-        }
-    }
-
-    #[test]
-    fn table_rows_are_consistent() {
-        for op in ALL {
-            assert!(op.lens != 0 && op.lens & !ANY == 0, "{}", op.name);
-            // Only the tuples with an element form can broadcast.
-            assert_eq!(op.bcst, matches!(op.tuple, Tuple::Full | Tuple::Half), "{}", op.name);
-            let f = &op.form;
-            match f.dst {
-                Dst::Reg => assert!(matches!(f.reg, RegSlot::Opd(_)), "{}", op.name),
-                Dst::Rm => assert!(matches!(f.reg, RegSlot::Opd(_)) && f.vvvv.is_none(), "{}", op.name),
-                Dst::Vvvv => assert!(matches!(f.reg, RegSlot::Digit(0..=7)) && f.vvvv.is_some(), "{}", op.name),
+            assert!(op.lens != 0 && op.lens & !ANY == 0 && op.bcst == matches!(op.tuple, Tuple::Full | Tuple::Half), "{}", op.name);
+            match op.form.dst {
+                Dst::Reg => assert!(matches!(op.form.reg, RegSlot::Opd(_)), "{}", op.name),
+                Dst::Rm => assert!(matches!(op.form.reg, RegSlot::Opd(_)) && op.form.vvvv.is_none(), "{}", op.name),
+                Dst::Vvvv => assert!(matches!(op.form.reg, RegSlot::Digit(0..=7)) && op.form.vvvv.is_some(), "{}", op.name),
             }
-        }
-        // Two rows may share a mnemonic, never an encoding.
-        for (i, a) in ALL.iter().enumerate() {
             for b in &ALL[i + 1..] {
-                let same = (a.map, a.pp, a.w, a.opcode) == (b.map, b.pp, b.w, b.opcode);
-                let digits = match (a.form.reg, b.form.reg) {
-                    (RegSlot::Digit(x), RegSlot::Digit(y)) => x != y,
-                    _ => false,
-                };
-                assert!(!same || digits, "{} and {} share an encoding", a.name, b.name);
+                let same = (op.map, op.pp, op.w, op.opcode) == (b.map, b.pp, b.w, b.opcode);
+                let digits = matches!((op.form.reg, b.form.reg), (RegSlot::Digit(x), RegSlot::Digit(y)) if x != y);
+                assert!(!same || digits, "{} and {} share an encoding", op.name, b.name);
             }
         }
     }

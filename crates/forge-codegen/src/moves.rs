@@ -1,12 +1,4 @@
 //! Parallel-move sequentialization.
-//!
-//! A parallel move `{d1 <- s1, d2 <- s2, ...}` reads every source before
-//! writing any destination. [`sequentialize`] turns it into an equivalent
-//! sequence of ordinary moves, breaking cycles with a single scratch
-//! location ([`Loc::Scratch`], a register the ISA reserves for this). Each
-//! move carries a tag (the register allocator uses the value's
-//! [`crate::RegClass`], so the ISA knows how many bits to copy); the move
-//! saving a location into the scratch gets the tag of the value it saves.
 
 use crate::reg::PReg;
 
@@ -154,132 +146,74 @@ fn sequence<T: Copy + std::fmt::Debug>(
 mod tests {
     use super::*;
 
-    fn run(moves: &[(Loc, Loc)]) -> Vec<(Loc, Loc, ())> {
-        let mut out = Vec::new();
-        let mut work = Vec::new();
-        let tagged: Vec<(Loc, Loc, ())> = moves.iter().map(|&(s, d)| (s, d, ())).collect();
+    fn r(n: u8) -> Loc { Loc::Reg(PReg(n)) }
+
+    fn sim(moves: &[(Loc, Loc)], addends: &[i64]) -> Vec<(Loc, Loc, ())> {
+        let tagged: Vec<_> = moves.iter().map(|&(s, d)| (s, d, ())).collect();
+        let (mut work, mut out) = (Vec::new(), Vec::new());
         sequentialize_with_fanout(&tagged, &mut work, &mut out);
-        // Simulate.
         let key = |l: Loc| match l {
             Loc::Reg(p) => p.0 as usize,
             Loc::Stack(s) => 100 + s as usize,
             Loc::Scratch => 999,
             Loc::Remat(v) => 500 + v as usize,
-            Loc::RematBase(_, _) => unreachable!("RematBase tested separately"),
+            Loc::RematBase(_, _) => unreachable!(),
         };
-        let mut st: Vec<i64> = (0..1000).map(|i| i as i64).collect();
+        let eval = |st: &[i64], l: Loc| match l {
+            Loc::RematBase(v, base) => st[key(base.map_or(Loc::Scratch, Loc::Reg))] + addends[v as usize],
+            other => st[key(other)],
+        };
+        let mut st: Vec<i64> = (0..1000).map(|i| 100 + i as i64).collect();
         let init = st.clone();
-        for (s, d, _) in &out {
-            st[key(*d)] = st[key(*s)];
-        }
-        for (s, d) in moves {
-            assert_eq!(st[key(*d)], init[key(*s)], "{moves:?} -> {out:?}");
-        }
+        for &(s, d, _) in &out { st[key(d)] = eval(&st, s); }
+        for &(s, d) in moves { assert_eq!(st[key(d)], eval(&init, s), "{moves:?} -> {out:?}"); }
         out
     }
 
     #[test]
     fn cycles_and_fanout() {
-        let r = |n| Loc::Reg(PReg(n));
-        run(&[(r(0), r(1)), (r(1), r(2)), (r(2), r(0))]);
-        run(&[(r(0), r(1)), (r(1), r(0))]);
-        run(&[(r(0), r(1)), (r(0), r(2)), (r(1), r(3)), (r(3), r(0))]);
-        run(&[(Loc::Stack(1), Loc::Stack(2)), (Loc::Stack(2), Loc::Stack(1)), (r(4), r(5))]);
-        run(&[(r(0), r(1)), (r(1), r(0)), (r(2), r(3)), (r(3), r(2)), (r(4), r(2))].iter().copied().filter(|m| m.1 != r(2) || m.0 == r(3)).collect::<Vec<_>>());
+        for case in [
+            &[(r(0), r(1)), (r(1), r(2)), (r(2), r(0))][..],
+            &[(r(0), r(1)), (r(1), r(0))],
+            &[(r(0), r(1)), (r(0), r(2)), (r(1), r(3)), (r(3), r(0))],
+            &[(Loc::Stack(1), Loc::Stack(2)), (Loc::Stack(2), Loc::Stack(1)), (r(4), r(5))],
+            &[(r(0), r(1)), (r(1), r(0)), (r(2), r(3)), (r(3), r(2))],
+        ] { sim(case, &[]); }
     }
 
     #[test]
     fn scratch_save_takes_the_saved_value_tag() {
-        // r0 holds a "wide" value moving to r1; r1 holds a narrow value
-        // moving to r0. Whatever is saved in the scratch keeps its own tag.
-        let r = |n| Loc::Reg(PReg(n));
         let moves = [(r(0), r(1), true), (r(1), r(0), false)];
         let (mut work, mut out) = (Vec::new(), Vec::new());
         sequentialize(&moves, &mut work, &mut out);
-        let wide_of = |l: Loc| moves.iter().find(|m| m.0 == l).unwrap().2;
         for &(s, d, t) in &out {
-            if d == Loc::Scratch {
-                assert_eq!(t, wide_of(s), "{out:?}");
-            } else {
-                assert_eq!(t, moves.iter().find(|m| m.1 == d).unwrap().2, "{out:?}");
-            }
+            let want = if d == Loc::Scratch { moves.iter().find(|m| m.0 == s) } else { moves.iter().find(|m| m.1 == d) };
+            assert_eq!(t, want.unwrap().2, "{out:?}");
         }
     }
 
     #[test]
     fn cycle_reuses_fanout_destination() {
-        let r = |n| Loc::Reg(PReg(n));
-        assert_eq!(
-            run(&[(r(0), r(1)), (r(1), r(0)), (r(0), r(2))]),
-            [(r(0), r(2), ()), (r(1), r(0), ()), (r(2), r(1), ())]
-        );
+        assert_eq!(sim(&[(r(0), r(1)), (r(1), r(0)), (r(0), r(2))], &[]), [(r(0), r(2), ()), (r(1), r(0), ()), (r(2), r(1), ())]);
         let moves = [(r(0), r(1)), (r(1), r(2)), (r(2), r(0)), (r(1), r(3))];
-        assert_eq!(run(&moves).len(), moves.len());
+        assert_eq!(sim(&moves, &[]).len(), moves.len());
     }
 
     #[test]
     fn cycle_does_not_reuse_narrower_fanout_or_previous_bundle() {
-        let r = |n| Loc::Reg(PReg(n));
-        let cycle = [(r(0), r(1), true), (r(1), r(0), true)];
-        let mut work = Vec::new();
         let prior = (r(0), r(3), true);
-        let mut out = vec![prior];
-        sequentialize_with_fanout(&[cycle[0], cycle[1], (r(0), r(2), false)], &mut work, &mut out);
-        assert_eq!(out[0], prior);
-        assert_eq!(out[1], (r(0), r(2), false));
-        assert_eq!(out.len(), 5);
+        let (mut work, mut out) = (Vec::new(), vec![prior]);
+        sequentialize_with_fanout(&[(r(0), r(1), true), (r(1), r(0), true), (r(0), r(2), false)], &mut work, &mut out);
+        assert_eq!((out[0], out[1], out.len()), (prior, (r(0), r(2), false), 5));
         assert!(out[2..].iter().any(|&(_, d, tag)| d == Loc::Scratch && tag));
     }
 
     #[test]
     fn remat_base_respects_read_dependencies_and_cycles() {
         assert_eq!(std::mem::size_of::<Loc>(), 8);
-        let r = |n| Loc::Reg(PReg(n));
-        let sim = |moves: &[(Loc, Loc, ())], addends: &[i64]| {
-            let mut work = Vec::new();
-            let mut out = Vec::new();
-            sequentialize_with_fanout(moves, &mut work, &mut out);
-            let mut regs = [0i64; 16];
-            for (i, reg) in regs.iter_mut().enumerate() {
-                *reg = 100 + i as i64;
-            }
-            let init = regs;
-            let mut scratch = -1i64;
-            for &(s, d, _) in &out {
-                let val = match s {
-                    Loc::Reg(p) => regs[p.0 as usize],
-                    Loc::Scratch => scratch,
-                    Loc::RematBase(v, Some(p)) => regs[p.0 as usize] + addends[v as usize],
-                    Loc::RematBase(v, None) => scratch + addends[v as usize],
-                    _ => unreachable!(),
-                };
-                match d {
-                    Loc::Reg(p) => regs[p.0 as usize] = val,
-                    Loc::Scratch => scratch = val,
-                    _ => unreachable!(),
-                }
-            }
-            for &(s, d, _) in moves {
-                let want = match s {
-                    Loc::Reg(p) => init[p.0 as usize],
-                    Loc::RematBase(v, Some(p)) => init[p.0 as usize] + addends[v as usize],
-                    _ => unreachable!(),
-                };
-                let Loc::Reg(p) = d else { unreachable!() };
-                assert_eq!(regs[p.0 as usize], want, "{moves:?} -> {out:?}");
-            }
-        };
-        // Non-cyclic: r1 is overwritten while r4 reads r1 via RematBase.
-        sim(&[(r(3), r(1), ()), (Loc::RematBase(0, Some(PReg(1))), r(4), ())], &[16]);
-        // Cycle: r1 <- r2 + 16, r2 <- r1 + 32.
-        sim(
-            &[
-                (Loc::RematBase(0, Some(PReg(2))), r(1), ()),
-                (Loc::RematBase(1, Some(PReg(1))), r(2), ()),
-            ],
-            &[16, 32],
-        );
-        // Mixed cycle: r1 <- r2 + 8, r2 <- r1.
-        sim(&[(Loc::RematBase(0, Some(PReg(2))), r(1), ()), (r(1), r(2), ())], &[8]);
+        let rb = |v, p| Loc::RematBase(v, Some(PReg(p)));
+        sim(&[(r(3), r(1)), (rb(0, 1), r(4))], &[16]);
+        sim(&[(rb(0, 2), r(1)), (rb(1, 1), r(2))], &[16, 32]);
+        sim(&[(rb(0, 2), r(1)), (r(1), r(2))], &[8]);
     }
 }

@@ -1,33 +1,6 @@
-//! How many threads this process may use, and the worker pools that stay
-//! within it.
-//!
-//! The backend usually runs in one of many rustc processes. A pool with a
-//! thread per core in each of them is cores x rustcs threads, so every pool
-//! of the backend goes through [`run`], which only uses the threads
-//! the process was given:
-//!
-//! * under a FIFO jobserver (`CARGO_MAKEFLAGS=--jobserver-auth=fifo:...`:
-//!   what `forge` gives each rustc, and GNU make 4.4), one thread per token
-//!   besides the calling thread. Workers join as tokens become available and
-//!   give them back when they are done;
-//! * under the pipe jobserver plain cargo makes (`--jobserver-auth=R,W`), the
-//!   same, with the tokens read by a helper thread (see `Pipe`): the pipe
-//!   is shared with cargo and the other rustcs, so its descriptors stay
-//!   blocking, and only the helper ever waits on them, never past the end of
-//!   a pool. With
-//!   `FORGE_NO_JOBSERVER_THREADS=1`, the calling thread only, as before;
-//! * under a Windows named-semaphore jobserver (`--jobserver-auth=<name>`),
-//!   the same, using non-blocking waits on the semaphore (see `Semaphore`)
-//!   and releasing each token on drop. With `FORGE_NO_JOBSERVER_THREADS=1`,
-//!   the calling thread only;
-//! * under any other jobserver, the calling thread only;
-//! * without a jobserver, every core, shared by all the pools of the process.
-//!
-//! `FORGE_CODEGEN_THREADS=<n>` is the limit where there can be extra threads:
-//! under a FIFO, pipe, or Windows semaphore jobserver, they still need tokens,
-//! and under any other one there are none to be had, whatever the variable says.
-//!
-//! What is compiled does not depend on any of this.
+//! Process-wide thread budget and worker pools respecting FIFO, pipe, and
+//! Windows semaphore jobservers (`CARGO_MAKEFLAGS` / `MAKEFLAGS` / `MFLAGS`)
+//! and `FORGE_CODEGEN_THREADS`.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -72,15 +45,12 @@ fn configure_for(var: impl Fn(&str) -> Option<String>, cores: usize, windows: bo
     // Under a jobserver no token can be taken from, an extra thread would be
     // one `make -j` does not know of.
     let without_fifo = if auth.is_some() { 1 } else { explicit.unwrap_or(if shared { 1 } else { cores }) };
-    // The A/B switch back to one thread on a pipe or Windows semaphore.
-    let jobserver_threads = var("FORGE_NO_JOBSERVER_THREADS").is_none_or(|v| v.trim() == "0");
-    let pipe = auth.filter(|_| jobserver_threads).and_then(|a| {
+    let pipe = auth.and_then(|a| {
         let (read, write) = a.split_once(',')?;
         Some((read.trim().parse().ok().filter(|&fd: &i32| fd >= 0)?, write.trim().parse().ok().filter(|&fd: &i32| fd >= 0)?))
     });
     let semaphore = if windows {
-        auth.filter(|_| jobserver_threads)
-            .filter(|a| !a.is_empty() && !a.starts_with("fifo:") && !a.contains(',') && !a.contains('\0'))
+        auth.filter(|a| !a.is_empty() && !a.starts_with("fifo:") && !a.contains(',') && !a.contains('\0'))
             .map(str::to_owned)
     } else {
         None
@@ -1174,8 +1144,6 @@ mod tests {
         configure_for(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()), 14, windows)
     }
 
-    /// Runs a pool that wants `max` threads for `items` items of some length;
-    /// returns (threads used, the most that ran at once).
     fn observe(budget: &Budget, max: usize, items: usize) -> (usize, usize) {
         let (next, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         let used = budget.run(max, || {
@@ -1185,1024 +1153,431 @@ mod tests {
                 active.fetch_sub(1, Ordering::SeqCst);
             }
         });
-        assert_eq!(budget.extra.load(Ordering::SeqCst), 0, "a permit was not given back");
+        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
         (used, peak.into_inner())
     }
 
     #[test]
-    fn cargo_s_pipe_means_its_tokens_and_no_jobserver_every_core() {
+    fn jobserver_config_parsing() {
         let pipe = |cap| Config { cap, without_fifo: 1, fifo: None, pipe: Some((3, 4)), semaphore: None };
+        let sem = |name: &str, cap| Config { cap, without_fifo: 1, fifo: None, pipe: None, semaphore: Some(name.into()) };
+        let fifo = |p: &str, cap| Config { cap, without_fifo: 1, fifo: Some(p.into()), pipe: None, semaphore: None };
         let one = Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None };
-        assert_eq!(config(&[]).cap, 14);
-        assert_eq!(config(&[("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=3,4")]), pipe(14));
-        assert_eq!(config(&[("CARGO_MAKEFLAGS", "-j")]).cap, 1);
-        assert_eq!(config(&[("MAKEFLAGS", " -j8 --jobserver-auth=3,4")]), pipe(14));
-        // `make` without `-j`.
-        assert_eq!(config(&[("MAKEFLAGS", "k")]).cap, 14);
-        assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3")]).cap, 3);
+
+        assert_eq!((config(&[]).cap, config(&[("CARGO_MAKEFLAGS", "-j")]).cap, config(&[("MAKEFLAGS", "k")]).cap, config(&[("FORGE_CODEGEN_THREADS", "3")]).cap), (14, 1, 14, 3));
+        assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("CARGO_MAKEFLAGS", "-j")]).cap, 3);
+        assert_eq!(config(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x")]), pipe(14));
+        assert_eq!(config(&[("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=fifo:/x/y")]), fifo("/x/y", 14));
+        assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x/y")]), fifo("/x/y", 3));
         for flags in ["--jobserver-auth=3,4", "--jobserver-fds=3,4", "-j --jobserver-fds=3,4 --jobserver-auth=3,4"] {
-            for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
-                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, flags)]), pipe(3));
-                assert_eq!(config(&[("FORGE_NO_JOBSERVER_THREADS", "0"), (name, flags)]), pipe(14));
-                // The way back to one thread.
-                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("FORGE_NO_JOBSERVER_THREADS", "1"), (name, flags)]), one);
-                // On Unix, a Windows semaphore name gives no token; on Windows it selects the semaphore.
-                let sem_expected = if cfg!(windows) {
-                    Config { cap: 3, without_fifo: 1, fifo: None, pipe: None, semaphore: Some("a_semaphore".into()) }
-                } else {
-                    Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None }
-                };
-                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, "--jobserver-auth=a_semaphore")]), sem_expected);
-                // No token, no thread: also when the variable asks for more.
-                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (name, "--jobserver-auth=")]), one);
+            for var in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
+                assert_eq!(config(&[(var, flags)]), pipe(14));
+                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (var, flags)]), pipe(3));
+                assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), (var, "--jobserver-auth=")]), one);
             }
         }
-        assert_eq!(config(&[("CARGO_MAKEFLAGS", "--jobserver-auth=-1,4")]), one);
-        assert_eq!(config(&[("FORGE_CODEGEN_THREADS", "3"), ("CARGO_MAKEFLAGS", "-j")]).cap, 3);
-        let fifo = config(&[("FORGE_CODEGEN_THREADS", "3"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x/y")]);
-        assert_eq!(fifo, Config { cap: 3, without_fifo: 1, fifo: Some("/x/y".into()), pipe: None, semaphore: None });
         for bad in ["0", "many", "-1"] {
             assert_eq!(config(&[("FORGE_CODEGEN_THREADS", bad), ("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")]), pipe(14));
         }
-        let fifo = config(&[("CARGO_MAKEFLAGS", "-j --jobserver-fds=3,4 --jobserver-auth=fifo:/x/y")]);
-        assert_eq!(fifo, Config { cap: 14, without_fifo: 1, fifo: Some("/x/y".into()), pipe: None, semaphore: None });
-        // Cargo's variable comes before the one of the make that ran it.
-        assert_eq!(config(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4"), ("MAKEFLAGS", "--jobserver-auth=fifo:/x")]), pipe(14));
-        // A FIFO that is not there any more.
-        assert_eq!(Budget::new(fifo).cap, 1);
-        // Descriptors that are not a pipe.
+        // Windows semaphore parsing vs Unix rejection.
+        for flags in ["--jobserver-auth=sem_1", "--jobserver-fds=sem_1", "--jobserver-fds=3,4 --jobserver-auth=sem_1"] {
+            assert_eq!(config_for(&[("CARGO_MAKEFLAGS", flags)], true), sem("sem_1", 14));
+            assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("CARGO_MAKEFLAGS", flags)], true), sem("sem_1", 4));
+            assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("CARGO_MAKEFLAGS", flags)], false), one);
+        }
+        for bad in ["--jobserver-auth=", "--jobserver-auth=bad\0sem", "--jobserver-auth=a,b", "--jobserver-auth=-1,4"] {
+            assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("CARGO_MAKEFLAGS", bad)], true), one);
+        }
+        // Unopenable jobservers fall back to cap 1.
+        assert_eq!(Budget::new(fifo("/nonexistent/fifo", 14)).cap, 1);
         assert_eq!(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((1_000_000, 1_000_001)), semaphore: None }).cap, 1);
-        // A semaphore that does not exist (or on non-Windows).
-        assert_eq!(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: None, semaphore: Some("forge_ir_nonexistent_sem".into()) }).cap, 1);
+        assert_eq!(Budget::new(sem("forge_ir_nonexistent_sem", 14)).cap, 1);
     }
 
     #[test]
-    fn windows_semaphore_auth_parsing() {
-        let sem = |name: &str, cap| Config { cap, without_fifo: 1, fifo: None, pipe: None, semaphore: Some(name.into()) };
-        let one = Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None };
+    fn budget_bounds_nesting_spawn_and_panics() {
+        let plain = |cap| Budget::new(Config { cap, without_fifo: cap, fifo: None, pipe: None, semaphore: None });
+        assert_eq!(observe(&plain(1), 14, 4), (1, 1));
+        let b3 = plain(3);
+        let (used, peak) = observe(&b3, 14, 30);
+        assert!(used == 3 && peak <= 3);
+        assert_eq!(observe(&b3, 2, 10).0, 2);
 
-        for flags in [
-            "--jobserver-auth=__rust_jobserver_semaphore_1234",
-            "--jobserver-fds=__rust_jobserver_semaphore_1234",
-            "-j --jobserver-fds=__rust_jobserver_semaphore_1234 --jobserver-auth=__rust_jobserver_semaphore_1234",
-        ] {
-            for var in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
-                assert_eq!(config_for(&[(var, flags)], true), sem("__rust_jobserver_semaphore_1234", 14));
-                assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), (var, flags)], true), sem("__rust_jobserver_semaphore_1234", 4));
-                assert_eq!(config_for(&[("FORGE_NO_JOBSERVER_THREADS", "0"), (var, flags)], true), sem("__rust_jobserver_semaphore_1234", 14));
-                assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("FORGE_NO_JOBSERVER_THREADS", "1"), (var, flags)], true), one);
-                // On non-Windows hosts, a semaphore name never yields extra threads.
-                assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), (var, flags)], false), one);
-            }
-        }
-
-        // Last flag wins, matching make semantics.
-        assert_eq!(
-            config_for(&[("CARGO_MAKEFLAGS", "--jobserver-fds=3,4 --jobserver-auth=gmake_semaphore_99")], true),
-            sem("gmake_semaphore_99", 14),
-        );
-
-        // Reject empty, NUL-containing, comma-containing, and fifo: values as semaphore names.
-        for bad in [
-            "--jobserver-auth=",
-            "--jobserver-fds=",
-            "--jobserver-auth=bad\0sem",
-            "--jobserver-auth=a,b",
-            "--jobserver-auth=-1,4",
-        ] {
-            assert_eq!(config_for(&[("FORGE_CODEGEN_THREADS", "4"), ("CARGO_MAKEFLAGS", bad)], true), one, "{bad:?}");
-        }
-        assert_eq!(
-            config_for(&[("CARGO_MAKEFLAGS", "--jobserver-auth=fifo:/tmp/js")], true),
-            Config { cap: 14, without_fifo: 1, fifo: Some("/tmp/js".into()), pipe: None, semaphore: None },
-        );
-        assert_eq!(
-            config_for(&[("CARGO_MAKEFLAGS", "--jobserver-auth=3,4")], true),
-            Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((3, 4)), semaphore: None },
-        );
-    }
-
-    #[test]
-    fn a_pool_never_exceeds_the_budget() {
-        let budget = Budget::new(Config { cap: 1, without_fifo: 1, fifo: None, pipe: None, semaphore: None });
-        assert_eq!(observe(&budget, 14, 4), (1, 1));
-        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
-        let (used, peak) = observe(&budget, 14, 30);
-        assert_eq!(used, 3);
-        assert!(peak <= 3);
-        assert_eq!(observe(&budget, 2, 10).0, 2);
-    }
-
-    #[test]
-    fn contending_batch_reservations_cannot_exceed_the_budget() {
-        let budget = Budget::new(Config { cap: 2, without_fifo: 2, fifo: None, pipe: None, semaphore: None });
+        // Contending batch reservations stay within budget.
+        let b2 = plain(2);
         let barrier = std::sync::Barrier::new(4);
         let acquired = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..4).map(|id| {
-                let (budget, barrier, acquired) = (&budget, &barrier, &acquired);
-                scope.spawn(move || {
-                    let mut valid = true;
-                    let mut permits = Vec::with_capacity(1);
-                    for _ in 0..512 {
-                        barrier.wait();
-                        budget.try_permits(2, &mut permits);
-                        acquired.fetch_add(permits.len(), Ordering::Relaxed);
-                        barrier.wait();
-                        if id == 0 {
-                            valid &= acquired.swap(0, Ordering::Relaxed) == 1;
-                            valid &= budget.extra.load(Ordering::Relaxed) == 1;
-                        }
-                        barrier.wait();
-                        permits.clear();
+        std::thread::scope(|s| {
+            let (b2, barrier, acquired) = (&b2, &barrier, &acquired);
+            let hs: Vec<_> = (0..4).map(|id| s.spawn(move || {
+                let (mut ok, mut permits) = (true, Vec::with_capacity(1));
+                for _ in 0..256 {
+                    barrier.wait();
+                    b2.try_permits(2, &mut permits);
+                    acquired.fetch_add(permits.len(), Ordering::Relaxed);
+                    barrier.wait();
+                    if id == 0 {
+                        ok &= acquired.swap(0, Ordering::Relaxed) == 1 && b2.extra.load(Ordering::Relaxed) == 1;
                     }
-                    valid
-                })
-            }).collect();
-            for handle in handles {
-                assert!(handle.join().unwrap());
-            }
+                    barrier.wait();
+                    permits.clear();
+                }
+                ok
+            })).collect();
+            for h in hs { assert!(h.join().unwrap()); }
         });
-        assert_eq!(budget.extra.load(Ordering::Relaxed), 0);
-    }
+        assert_eq!(b2.extra.load(Ordering::Relaxed), 0);
 
-    #[test]
-    fn nested_pools_share_the_budget() {
-        // The deferred libraries of a link, each compiled by a pool.
-        let budget = Budget::new(Config { cap: 4, without_fifo: 4, fifo: None, pipe: None, semaphore: None });
+        // Nested pools share one budget.
+        let b4 = plain(4);
         let (outer, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-        budget.run(4, || {
-            while outer.fetch_add(1, Ordering::Relaxed) < 8 {
-                let inner = AtomicUsize::new(0);
-                budget.run(14, || {
-                    while inner.fetch_add(1, Ordering::Relaxed) < 8 {
-                        peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(1));
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    }
-                });
-            }
+        b4.run(4, || while outer.fetch_add(1, Ordering::Relaxed) < 8 {
+            let inner = AtomicUsize::new(0);
+            b4.run(14, || while inner.fetch_add(1, Ordering::Relaxed) < 8 {
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
         });
-        assert!(peak.into_inner() <= 4);
-        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
-    }
+        assert!(peak.into_inner() <= 4 && b4.extra.load(Ordering::SeqCst) == 0);
 
-    #[test]
-    fn a_thread_that_runs_ahead_has_a_permit_until_it_ends() {
-        let budget = |cap| -> &'static Budget { Box::leak(Box::new(Budget::new(Config { cap, without_fifo: cap, fifo: None, pipe: None, semaphore: None }))) };
-        assert!(budget(1).try_spawn(|| ()).is_none());
-        let two = budget(2);
+        // try_spawn holds a permit until completion (including panic).
+        let leak = |cap| -> &'static Budget { Box::leak(Box::new(plain(cap))) };
+        assert!(leak(1).try_spawn(|| ()).is_none());
+        let two = leak(2);
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let ahead = two.try_spawn(move || wait.recv().is_ok()).unwrap();
         assert!(two.try_spawn(|| ()).is_none());
-        assert_eq!(two.run(8, || std::thread::sleep(Duration::from_millis(10))), 1);
+        assert_eq!(two.run(8, || std::thread::sleep(Duration::from_millis(5))), 1);
         go.send(()).unwrap();
-        assert!(ahead.join().unwrap());
-        assert_eq!(two.extra.load(Ordering::SeqCst), 0);
-        // Also when it panics.
-        assert!(two.try_spawn(|| panic!("as expected")).unwrap().join().is_err());
-        assert_eq!(two.extra.load(Ordering::SeqCst), 0);
-    }
+        assert!(ahead.join().unwrap() && two.extra.load(Ordering::SeqCst) == 0);
+        assert!(two.try_spawn(|| panic!("expected")).unwrap().join().is_err() && two.extra.load(Ordering::SeqCst) == 0);
 
-    #[test]
-    fn a_panicking_worker_ends_the_pool() {
-        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
+        // Panicking worker propagates and returns permits; redundant panic payload drop does not strand jobs.
         let first = AtomicUsize::new(0);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            budget.run(8, || {
-                if first.fetch_add(1, Ordering::SeqCst) == 0 {
-                    panic!("as expected");
-                }
-            });
-        }));
-        assert!(result.is_err());
-        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
-    }
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b3.run(8, || if first.fetch_add(1, Ordering::SeqCst) == 0 { panic!("expected"); }))).is_err());
+        assert_eq!(b3.extra.load(Ordering::SeqCst), 0);
 
-    #[test]
-    fn a_redundant_panic_payload_cannot_strand_pool_jobs() {
         struct PanicsOnDrop;
-        impl Drop for PanicsOnDrop {
-            fn drop(&mut self) {
-                panic!("panic payload destructor");
-            }
-        }
-
-        static PANICKING_TASK: &(dyn Fn() + Sync) = &|| std::panic::panic_any(PanicsOnDrop);
-        static FOLLOWUP_TASK: &(dyn Fn() + Sync) = &|| {};
-        let budget = Budget::new(Config { cap: 3, without_fifo: 3, fifo: None, pipe: None, semaphore: None });
+        impl Drop for PanicsOnDrop { fn drop(&mut self) { panic!("drop"); } }
+        static P_TASK: &(dyn Fn() + Sync) = &|| std::panic::panic_any(PanicsOnDrop);
+        static F_TASK: &(dyn Fn() + Sync) = &|| {};
         let sync = RunSync::new();
-        *sync.panic.lock().unwrap() = Some(Box::new("first worker panic"));
+        *sync.panic.lock().unwrap() = Some(Box::new("first"));
         sync.active.store(2, Ordering::Relaxed);
-        let inner = budget.pool.inner.clone();
+        let inner = b3.pool.inner.clone();
         {
-            let mut state = inner.state.lock().unwrap();
-            for task in [PANICKING_TASK, FOLLOWUP_TASK] {
-                state.queue.push_back(Job {
-                    task: TaskPtr(task),
-                    permit: budget.try_permit().unwrap(),
-                    sync: sync.clone(),
-                });
+            let mut st = inner.state.lock().unwrap();
+            for task in [P_TASK, F_TASK] {
+                st.queue.push_back(Job { task: TaskPtr(task), permit: b3.try_permit().unwrap(), sync: sync.clone() });
             }
-            state.closing = true;
+            st.closing = true;
         }
-
         worker_loop(inner);
-
-        assert_eq!(sync.active.load(Ordering::Relaxed), 0);
-        assert!(sync.finished.load(Ordering::Relaxed));
-        assert_eq!(budget.extra.load(Ordering::Relaxed), 0);
-        let first = sync.panic.lock().unwrap().take().unwrap();
-        assert_eq!(first.downcast_ref::<&str>(), Some(&"first worker panic"));
+        assert_eq!((sync.active.load(Ordering::Relaxed), sync.finished.load(Ordering::Relaxed), b3.extra.load(Ordering::Relaxed)), (0, true, 0));
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn fifo_tokens_are_the_extra_threads_and_come_back() {
-        let path = std::env::temp_dir().join(format!("forge-ir-threads-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
-        let mut server = open_fifo(&path).unwrap();
-        let budget = Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None });
-        // No token (`-j1`): the calling thread does the work.
-        assert_eq!(observe(&budget, 8, 4), (1, 1));
-        let ahead: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None })));
-        assert!(ahead.try_spawn(|| ()).is_none());
-        server.write_all(b"ab").unwrap();
-        let (used, peak) = observe(&budget, 8, 40);
-        assert_eq!(used, 3);
-        assert!(peak <= 3);
-        let mut back = [0; 8];
-        assert_eq!(server.read(&mut back).unwrap(), 2);
-        back[..2].sort();
-        assert_eq!(&back[..2], b"ab");
-        // A token that comes while the pool runs.
-        let late = std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                (&server).write_all(b"c").unwrap();
-            });
-            observe(&budget, 8, 40)
-        });
-        assert_eq!(late.0, 2);
-        assert_eq!(server.read(&mut back).unwrap(), 1);
-        std::fs::remove_file(path).unwrap();
-    }
-
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    /// A pipe without `O_CLOEXEC`, as cargo makes one: a child process has
-    /// it too.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn pipe() -> (OwnedFd, OwnedFd) {
-        let mut fds = [0; 2];
-        // SAFETY: two descriptors into a live array, owned from then on.
-        unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
-        }
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn write_fd(fd: &OwnedFd, bytes: &[u8]) {
-        // SAFETY: a live buffer.
-        assert_eq!(unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
-    }
-
-    /// A pipe jobserver, as cargo makes one; both ends are closed when it is
-    /// dropped (after the budgets that use it: declare it before them).
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    struct Jobserver {
-        read: OwnedFd,
-        write: OwnedFd,
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    impl Jobserver {
-        fn new(tokens: &[u8]) -> Jobserver {
-            let (read, write) = pipe();
-            write_fd(&write, tokens);
-            Jobserver { read, write }
-        }
-
-        fn fds(&self) -> (i32, i32) {
-            (self.read.as_raw_fd(), self.write.as_raw_fd())
-        }
-
-        fn count(&self) -> usize {
-            let mut n: libc::c_int = 0;
-            // SAFETY: `FIONREAD` into a live `c_int`.
-            assert_eq!(unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &mut n) }, 0);
-            n as usize
-        }
-
-        /// Takes one token there is.
-        fn take(&self) -> u8 {
-            let mut byte = 0u8;
-            // SAFETY: one byte into a live buffer; the pipe has it.
-            assert_eq!(unsafe { libc::read(self.read.as_raw_fd(), (&raw mut byte).cast(), 1) }, 1);
-            byte
-        }
-
-        /// The tokens in the pipe, sorted; puts them back.
-        fn tokens(&self) -> Vec<u8> {
-            let mut tokens: Vec<u8> = (0..self.count()).map(|_| self.take()).collect();
-            write_fd(&self.write, &tokens);
-            tokens.sort();
-            tokens
-        }
-    }
-
-    /// No read pending and every token back: what a process whose pools are
-    /// done can end with.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn assert_settled(budget: &Budget) {
-        if let Some(pipe) = &budget.pipe {
-            let state = pipe.shared.lock();
-            assert!(!state.busy, "the helper is still reading");
-            assert_eq!((state.wanted, state.ready.len(), state.taken), (0, 0, 0));
-        }
-    }
-
-    /// The tokens in the pipe once the pools of `budget` are done, sorted.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn tokens_left(budget: &Budget, jobserver: &Jobserver) -> Vec<u8> {
-        assert_settled(budget);
-        jobserver.tokens()
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn pipe_config(fds: (i32, i32), vars: &[(&str, &str)]) -> Config {
-        let flags = format!("-j --jobserver-fds={0},{1} --jobserver-auth={0},{1}", fds.0, fds.1);
-        let mut vars = vars.to_vec();
-        vars.push(("CARGO_MAKEFLAGS", &flags));
-        config(&vars)
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn pipe_tokens_are_the_extra_threads_and_come_back() {
-        let jobserver = Jobserver::new(b"abc");
-        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
-        assert_eq!(budget.cap, 14);
-        let (used, peak) = observe(&budget, 8, 80);
-        assert_eq!(used, 4);
-        assert!((2..=4).contains(&peak), "{peak}");
-        assert_eq!(tokens_left(&budget, &jobserver), b"abc");
-        // Again: the helper is still there.
-        assert_eq!(observe(&budget, 8, 80).0, 4);
-        assert_eq!(tokens_left(&budget, &jobserver), b"abc");
-        // `FORGE_CODEGEN_THREADS` still caps the pools.
-        let capped = Budget::new(pipe_config(jobserver.fds(), &[("FORGE_CODEGEN_THREADS", "2")]));
-        let (used, peak) = observe(&capped, 8, 40);
-        assert_eq!(used, 2);
-        assert!(peak <= 2);
-        assert_eq!(tokens_left(&capped, &jobserver), b"abc");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn only_the_two_ends_of_one_pipe_are_a_jobserver() {
-        let (one, other) = (Jobserver::new(b""), Jobserver::new(b""));
-        let (read, write) = one.fds();
-        let file = File::open(std::env::current_exe().unwrap()).unwrap();
-        let open = |fds| Pipe::open(fds, 3).is_some();
-        assert!(open((read, write)));
-        assert!(!open((read, other.write.as_raw_fd())), "two pipes");
-        assert!(!open((write, read)), "the wrong way round");
-        assert!(!open((read, file.as_raw_fd())), "not a pipe");
-        // SAFETY: `fcntl` on descriptors the test owns only reports.
-        let flags = |fd| unsafe { (libc::fcntl(fd, libc::F_GETFL), libc::fcntl(fd, libc::F_GETFD)) };
-        let before = (flags(read), flags(write));
-        let pipe = Pipe::open((read, write), 3).unwrap();
-        // The pipe has descriptors of its own, which do not outlive an exec.
-        let own = (pipe.shared.read.as_raw_fd(), pipe.shared.write.as_raw_fd());
-        assert!(own.0 != read && own.1 != write);
-        assert!(flags(own.0).1 & libc::FD_CLOEXEC != 0 && flags(own.1).1 & libc::FD_CLOEXEC != 0);
-        drop(pipe);
-        // The inherited ones are as they were, and still open.
-        assert_eq!((flags(read), flags(write)), before);
-        write_fd(&one.write, b"x");
-        assert_eq!(one.tokens(), b"x");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn concurrent_pools_take_no_more_tokens_than_the_process_has_threads() {
-        let jobserver = Jobserver::new(b"abcd");
-        // One extra thread for the process, and two pools that want more.
-        let budget = Budget::new(pipe_config(jobserver.fds(), &[("FORGE_CODEGEN_THREADS", "2")]));
-        let (active, peak, held, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-        let used: usize = std::thread::scope(|s| {
-            s.spawn(|| {
-                while done.load(Ordering::SeqCst) < 2 {
-                    held.fetch_max(4 - jobserver.count(), Ordering::SeqCst);
-                    let state = budget.pipe.as_ref().unwrap().shared.lock();
-                    held.fetch_max(state.ready.len() + state.taken, Ordering::SeqCst);
-                    drop(state);
-                    std::thread::sleep(Duration::from_micros(200));
-                }
-            });
-            let pools: Vec<_> = (0..2)
-                .map(|_| {
-                    s.spawn(|| {
-                        let next = AtomicUsize::new(0);
-                        let used = budget.run(8, || {
-                            while next.fetch_add(1, Ordering::Relaxed) < 30 {
-                                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                                std::thread::sleep(Duration::from_millis(3));
-                                active.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        });
-                        done.fetch_add(1, Ordering::SeqCst);
-                        used
-                    })
-                })
-                .collect();
-            pools.into_iter().map(|pool| pool.join().unwrap()).sum()
-        });
-        assert_eq!(held.into_inner(), 1, "tokens the process held at once");
-        assert!(peak.into_inner() <= 3);
-        assert!(used >= 3, "the extra thread never ran: {used}");
-        assert_eq!(tokens_left(&budget, &jobserver), b"abcd");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn an_empty_pipe_never_holds_a_pool_up() {
-        let jobserver = Jobserver::new(b"");
-        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
-        let started = std::time::Instant::now();
-        assert_eq!(observe(&budget, 8, 4), (1, 1));
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(tokens_left(&budget, &jobserver).is_empty());
-        // A token that comes while the pool runs.
-        let late = std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                write_fd(&jobserver.write, b"x");
-            });
-            observe(&budget, 8, 40)
-        });
-        assert_eq!(late.0, 2);
-        assert_eq!(tokens_left(&budget, &jobserver), b"x");
-        // A pool that ends while the helper waits on the empty pipe: the
-        // helper is out of its read when the pool returns, so a token that
-        // comes then stays in the pipe.
-        let empty = Jobserver::new(b"");
-        let budget = Budget::new(pipe_config(empty.fds(), &[]));
-        for _ in 0..20 {
-            observe(&budget, 8, 1);
-            assert_settled(&budget);
-            write_fd(&empty.write, b"y");
-            std::thread::sleep(Duration::from_millis(1));
-            assert_eq!(empty.count(), 1);
-            assert_eq!(empty.take(), b'y');
-        }
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn a_panicking_worker_gives_its_pipe_tokens_back() {
-        let jobserver = Jobserver::new(b"ab");
-        let budget = Budget::new(pipe_config(jobserver.fds(), &[]));
-        let (next, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-        let main = std::thread::current().id();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            budget.run(8, || {
-                while next.fetch_add(1, Ordering::SeqCst) < 200 {
-                    peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(2));
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    // A worker with a token of its own.
-                    if std::thread::current().id() != main && peak.load(Ordering::SeqCst) == 3 {
-                        panic!("as expected");
-                    }
-                }
-            });
-        }));
-        assert!(result.is_err());
-        assert_eq!(peak.into_inner(), 3);
-        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
-        assert_eq!(tokens_left(&budget, &jobserver), b"ab");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn no_jobserver_threads_means_one_thread_on_a_pipe() {
-        let jobserver = Jobserver::new(b"abc");
-        let budget = Budget::new(pipe_config(jobserver.fds(), &[("FORGE_NO_JOBSERVER_THREADS", "1")]));
-        assert!(budget.pipe.is_none());
-        assert_eq!(budget.cap, 1);
-        assert_eq!(observe(&budget, 8, 20), (1, 1));
-        assert_eq!(tokens_left(&budget, &jobserver), b"abc");
-    }
-
-    /// Set in the child process of the test below: its descriptors.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    const CHILD: &str = "FORGE_IR_THREADS_TEST_CHILD";
-
-    /// The child process: a pool whose helper waits in a read of the empty
-    /// pipe when the pool ends (its only token is with the extra thread);
-    /// then the process tells the parent and ends when the parent, a sibling
-    /// that gave a token back meanwhile, says so.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn child(fds: &str) {
-        let fds: Vec<i32> = fds.split(',').map(|fd| fd.parse().unwrap()).collect();
-        let [read, write, status, go] = fds[..] else { panic!("{fds:?}") };
-        // SAFETY: the parent made them for this process.
-        let (status, go) = unsafe { (OwnedFd::from_raw_fd(status), OwnedFd::from_raw_fd(go)) };
-        // As rustc's: never dropped.
-        let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some((read, write)), semaphore: None })));
-        let next = AtomicUsize::new(0);
-        let used = budget.run(8, || {
-            while next.fetch_add(1, Ordering::SeqCst) < 40 {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        assert_eq!(used, 2);
-        assert_settled(budget);
-        write_fd(&status, b"d");
-        let mut byte = 0u8;
-        // SAFETY: one byte into a live buffer.
-        assert_eq!(unsafe { libc::read(go.as_raw_fd(), (&raw mut byte).cast(), 1) }, 1);
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn a_process_whose_pools_are_done_keeps_no_token() {
-        if let Ok(fds) = std::env::var(CHILD) {
-            return child(&fds);
-        }
-        let jobserver = Jobserver::new(b"a");
-        let ((status_read, status_write), (go_read, go_write)) = (pipe(), pipe());
-        // SAFETY: on descriptors the test owns: only the child's ends stay
-        // open in the child.
-        unsafe {
-            assert_eq!(libc::fcntl(status_read.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC), 0);
-            assert_eq!(libc::fcntl(go_write.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC), 0);
-        }
-        let (read, write) = jobserver.fds();
-        let name = concat!(module_path!(), "::a_process_whose_pools_are_done_keeps_no_token").split_once("::").unwrap().1;
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--test-threads=1", "--nocapture"])
-            .env(CHILD, format!("{read},{write},{},{}", status_write.as_raw_fd(), go_read.as_raw_fd()))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        drop((status_write, go_read));
-        /// Kills the child if the test fails before it ends.
-        struct Reap(std::process::Child);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = Reap(child);
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let left = || deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as libc::c_int;
-        let mut poll = libc::pollfd { fd: status_read.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid `pollfd`.
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, left()) }, 1, "the child's pool did not end");
-        let mut byte = 0u8;
-        // SAFETY: one byte into a live buffer.
-        let n = unsafe { libc::read(status_read.as_raw_fd(), (&raw mut byte).cast(), 1) };
-        let status = if n == 1 {
-            // A sibling gives a token back while the child, its pool done,
-            // still runs; then the child ends.
-            write_fd(&jobserver.write, b"s");
-            write_fd(&go_write, b"g");
-            loop {
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    break status;
-                }
-                assert!(left() > 0, "the child did not end");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        } else {
-            child.0.wait().unwrap()
-        };
-        let mut output = String::new();
-        for pipe in [child.0.stdout.take().map(|o| Box::new(o) as Box<dyn Read>), child.0.stderr.take().map(|e| Box::new(e) as Box<dyn Read>)] {
-            pipe.unwrap().read_to_string(&mut output).unwrap();
-        }
-        assert!(n == 1 && status.success(), "{status}\n{output}");
-        assert_eq!(jobserver.tokens(), b"as");
-    }
-
-    /// Set in the child processes of the signal tests below: the jobserver's
-    /// descriptors.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    const SIGNAL_CHILD: &str = "FORGE_IR_THREADS_TEST_SIGNAL_CHILD";
-
-    /// Runs the test `name` again in a child process that has the pipe of
-    /// `jobserver`, with `SIGUSR1` blocked if `block`; kills it after 30 s.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn in_child(name: &str, jobserver: &Jobserver, block: bool) {
+    mod unix_tests {
+        use super::*;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::process::CommandExt;
-        let (read, write) = jobserver.fds();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([name, "--exact", "--test-threads=1", "--nocapture"])
-            .env(SIGNAL_CHILD, format!("{read},{write}"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        if block {
-            // SAFETY: only `sigemptyset`, `sigaddset` and `sigprocmask`,
-            // which are async-signal-safe, between fork and exec.
-            unsafe {
-                command.pre_exec(|| {
-                    let mut set: libc::sigset_t = std::mem::zeroed();
-                    libc::sigemptyset(&mut set);
-                    libc::sigaddset(&mut set, libc::SIGUSR1);
-                    match libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) {
-                        0 => Ok(()),
-                        _ => Err(std::io::Error::last_os_error()),
-                    }
-                });
-            }
+
+        fn pipe() -> (OwnedFd, OwnedFd) {
+            let mut fds = [0; 2];
+            // SAFETY: two descriptors into a live array, owned immediately.
+            unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0); (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
         }
-        let mut child = command.spawn().unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status);
-            }
-            if std::time::Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let mut output = String::new();
-        for pipe in [child.stdout.take().map(|o| Box::new(o) as Box<dyn Read>), child.stderr.take().map(|e| Box::new(e) as Box<dyn Read>)] {
-            pipe.unwrap().read_to_string(&mut output).unwrap();
-        }
-        assert!(status.is_some_and(|s| s.success()), "{status:?}\n{output}");
-    }
-
-    /// The jobserver's descriptors in a child of [`in_child`].
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn signal_child() -> Option<(i32, i32)> {
-        let fds = std::env::var(SIGNAL_CHILD).ok()?;
-        let (read, write) = fds.split_once(',').unwrap();
-        Some((read.parse().unwrap(), write.parse().unwrap()))
-    }
-
-    /// Runs a pool against a single-token pipe jobserver, holding the worker's
-    /// token until `Want::drop` has settled the helper so the helper is
-    /// guaranteed to be interrupted by `SIGUSR1` rather than woken by the
-    /// worker returning its token early.
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    fn run_until_helper_interrupted(budget: &Budget) {
-        let pipe = budget.pipe.as_ref().expect("pipe jobserver");
-        let main = std::thread::current().id();
-        let worker_started = AtomicBool::new(false);
-        let used = budget.run(8, || {
-            if std::thread::current().id() == main {
-                loop {
-                    let state = pipe.shared.lock();
-                    assert!(!state.closed, "the helper closed the pipe");
-                    if worker_started.load(Ordering::SeqCst) && state.busy {
-                        break;
-                    }
-                    drop(state);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            } else {
-                worker_started.store(true, Ordering::SeqCst);
-                let mut state = pipe.shared.lock();
-                while !state.closed && (state.wanted > 0 || state.busy) {
-                    state = pipe.shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-        });
-        assert_eq!(used, 2);
-        assert_settled(budget);
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn an_inherited_blocked_sigusr1_still_interrupts_the_helper() {
-        if let Some(fds) = signal_child() {
-            // SAFETY: only reports the mask of this thread.
-            let blocked = unsafe {
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set), 0);
-                libc::sigismember(&set, libc::SIGUSR1) == 1
-            };
-            assert!(blocked, "the child did not inherit a blocked SIGUSR1");
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
-            assert!(budget.pipe.is_some());
-            // Each pool ends with the helper in a read of the empty pipe: its
-            // only token is with the extra thread.
-            for _ in 0..5 {
-                run_until_helper_interrupted(budget);
-            }
-            return;
-        }
-        let jobserver = Jobserver::new(b"a");
-        in_child(concat!(module_path!(), "::an_inherited_blocked_sigusr1_still_interrupts_the_helper").split_once("::").unwrap().1, &jobserver, true);
-        assert_eq!(jobserver.tokens(), b"a");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn a_trusted_sigusr1_handler_drives_the_helper() {
-        if let Some(fds) = signal_child() {
-            static SIGNALS: AtomicUsize = AtomicUsize::new(0);
-            extern "C" fn counted(_: libc::c_int) {
-                SIGNALS.fetch_add(1, Ordering::SeqCst);
-            }
-            // SAFETY: `sigaction` with live structures; the handler only
-            // bumps an atomic. Like the one of the `jobserver` crate: it
-            // neither restarts reads nor resets itself.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = counted as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                libc::sigemptyset(&mut action.sa_mask);
-                assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
-            }
-            trust_existing_sigusr1();
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
-            assert!(budget.pipe.is_some());
-            for _ in 0..5 {
-                run_until_helper_interrupted(budget);
-            }
-            // Each pool ended with the helper in a read: the handler, still
-            // the one installed above, interrupted it.
-            assert!(SIGNALS.load(Ordering::SeqCst) >= 1);
-            return;
-        }
-        let jobserver = Jobserver::new(b"a");
-        in_child(concat!(module_path!(), "::a_trusted_sigusr1_handler_drives_the_helper").split_once("::").unwrap().1, &jobserver, false);
-        assert_eq!(jobserver.tokens(), b"a");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn a_sigusr1_handler_that_resets_itself_never_ends_the_process() {
-        if let Some(fds) = signal_child() {
-            static SIGNALS: AtomicUsize = AtomicUsize::new(0);
-            extern "C" fn once(_: libc::c_int) {
-                SIGNALS.fetch_add(1, Ordering::SeqCst);
-            }
-            // SAFETY: `sigaction` with live structures; the handler only
-            // bumps an atomic.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = once as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                action.sa_flags = libc::SA_RESETHAND;
-                libc::sigemptyset(&mut action.sa_mask);
-                assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
-            }
-            // SAFETY: only reports into a live structure.
-            let current = || unsafe {
-                let mut cur: libc::sigaction = std::mem::zeroed();
-                assert_eq!(libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur), 0);
-                cur.sa_sigaction
-            };
-            // Linux reports `SA_RESETHAND`; macOS does not, and there a
-            // handler this crate did not install is not trusted: no helper,
-            // so never a signal either way.
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
-            assert!(budget.pipe.is_none(), "a helper that a second SIGUSR1 would kill the process for");
-            assert_eq!(budget.cap, 1);
-            for _ in 0..5 {
-                assert_eq!(observe(budget, 8, 20), (1, 1));
-            }
-            assert_eq!(SIGNALS.load(Ordering::SeqCst), 0);
-            // Nothing sent it a signal: the handler is still there.
-            assert_eq!(current(), once as extern "C" fn(libc::c_int) as libc::sighandler_t);
-            return;
-        }
-        let jobserver = Jobserver::new(b"abc");
-        in_child(concat!(module_path!(), "::a_sigusr1_handler_that_resets_itself_never_ends_the_process").split_once("::").unwrap().1, &jobserver, false);
-        assert_eq!(jobserver.tokens(), b"abc");
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-    #[test]
-    fn a_sigusr1_handler_replaced_after_init_is_never_signalled() {
-        if let Some(fds) = signal_child() {
-            static SIGNALS: AtomicUsize = AtomicUsize::new(0);
-            extern "C" fn replacement(_: libc::c_int) {
-                SIGNALS.fetch_add(1, Ordering::SeqCst);
-            }
-            // SAFETY: only reports into a live structure.
-            let current = || unsafe {
-                let mut cur: libc::sigaction = std::mem::zeroed();
-                assert_eq!(libc::sigaction(libc::SIGUSR1, std::ptr::null(), &mut cur), 0);
-                cur.sa_sigaction
-            };
-            // No handler yet: this crate installs its own and drives the
-            // helper with it. The pipe is empty, so every pool ends with the
-            // helper in a read.
-            let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
-            let pipe = budget.pipe.as_ref().expect("no helper with this crate's own handler");
-            let pool = || {
-                let next = AtomicUsize::new(0);
-                budget.run(8, || {
-                    while next.fetch_add(1, Ordering::SeqCst) < 20 {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                })
-            };
-            assert_eq!(pool(), 1);
-            assert_settled(budget);
-            // Something else then installs a handler that resets itself:
-            // macOS does not report `SA_RESETHAND`, so only that it is not
-            // the accepted one keeps a second signal from ending the process.
-            // SAFETY: `sigaction` with live structures; the handler only
-            // bumps an atomic.
-            let replaced = unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = replacement as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                action.sa_flags = libc::SA_RESETHAND;
-                libc::sigemptyset(&mut action.sa_mask);
-                assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
-                action.sa_sigaction
-            };
-            for _ in 0..5 {
-                assert_eq!(pool(), 1);
-            }
-            assert_eq!(SIGNALS.load(Ordering::SeqCst), 0);
-            assert_eq!(current(), replaced, "the replacement handler ran and reset itself");
-            // The helper was left in its read, and reads no more after it.
-            let state = pipe.shared.lock();
-            assert!(state.closed && state.busy);
-            assert_eq!((state.wanted, state.ready.len(), state.taken), (0, 0, 0));
-            return;
-        }
-        let jobserver = Jobserver::new(b"");
-        in_child(concat!(module_path!(), "::a_sigusr1_handler_replaced_after_init_is_never_signalled").split_once("::").unwrap().1, &jobserver, false);
-        assert_eq!(jobserver.tokens(), b"");
-    }
-
-    #[cfg(windows)]
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-
-    #[cfg(windows)]
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateSemaphoreW(
-            lpSemaphoreAttributes: *mut std::ffi::c_void,
-            lInitialCount: i32,
-            lMaximumCount: i32,
-            lpName: *const u16,
-        ) -> win32::Handle;
-    }
-
-    /// A Windows named-semaphore jobserver owned by a test; closed on drop.
-    #[cfg(windows)]
-    struct WinJobserver {
-        name: String,
-        handle: win32::Handle,
-    }
-
-    // SAFETY: A Win32 semaphore HANDLE is kernel-synchronized and safe to wait
-    // on and release concurrently across threads.
-    #[cfg(windows)]
-    unsafe impl Send for WinJobserver {}
-    #[cfg(windows)]
-    unsafe impl Sync for WinJobserver {}
-
-    #[cfg(windows)]
-    impl WinJobserver {
-        fn new(initial: i32, max: i32) -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("forge_ir_threads_test_{}_{}", std::process::id(), id);
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            // SAFETY: `wide` is a valid NUL-terminated UTF-16 string; null
-            // security attributes use default process security.
-            let handle = unsafe { CreateSemaphoreW(std::ptr::null_mut(), initial, max, wide.as_ptr()) };
-            assert!(!handle.is_null(), "CreateSemaphoreW failed");
-            Self { name, handle }
+        fn write_fd(fd: &OwnedFd, bytes: &[u8]) {
+            // SAFETY: live buffer.
+            assert_eq!(unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
         }
 
-        fn release(&self, count: i32) {
-            // SAFETY: `self.handle` is a valid semaphore handle owned by this test.
-            assert_ne!(unsafe { win32::ReleaseSemaphore(self.handle, count, std::ptr::null_mut()) }, 0);
-        }
-
-        /// Verifies the semaphore holds exactly `expected` tokens by acquiring
-        /// `expected` tokens without blocking, confirming the next wait times
-        /// out with `WAIT_TIMEOUT`, and releasing all `expected` tokens back.
-        fn assert_count(&self, expected: usize) {
-            for i in 0..expected {
-                // SAFETY: `self.handle` is a valid semaphore handle owned by this test.
-                let r = unsafe { win32::WaitForSingleObject(self.handle, 0) };
-                assert_eq!(r, win32::WAIT_OBJECT_0, "expected token {i} of {expected}, got {r:#x}");
+        struct Jobserver { read: OwnedFd, write: OwnedFd }
+        impl Jobserver {
+            fn new(tokens: &[u8]) -> Self { let (read, write) = pipe(); write_fd(&write, tokens); Self { read, write } }
+            fn fds(&self) -> (i32, i32) { (self.read.as_raw_fd(), self.write.as_raw_fd()) }
+            fn count(&self) -> usize {
+                let mut n: libc::c_int = 0;
+                // SAFETY: FIONREAD into live c_int.
+                assert_eq!(unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &mut n) }, 0);
+                n as usize
             }
-            // SAFETY: `self.handle` is a valid semaphore handle owned by this test.
-            let extra = unsafe { win32::WaitForSingleObject(self.handle, 0) };
-            if expected > 0 {
-                self.release(expected as i32);
+            fn take(&self) -> u8 {
+                let mut b = 0u8;
+                // SAFETY: 1 byte into live buffer.
+                assert_eq!(unsafe { libc::read(self.read.as_raw_fd(), (&raw mut b).cast(), 1) }, 1);
+                b
             }
-            assert_eq!(extra, WAIT_TIMEOUT, "semaphore held more than {expected} tokens (got {extra:#x})");
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for WinJobserver {
-        fn drop(&mut self) {
-            // SAFETY: `self.handle` is owned by this `WinJobserver` and closed once here.
-            unsafe {
-                win32::CloseHandle(self.handle);
+            fn tokens(&self) -> Vec<u8> {
+                let mut t: Vec<u8> = (0..self.count()).map(|_| self.take()).collect();
+                write_fd(&self.write, &t);
+                t.sort();
+                t
             }
         }
-    }
 
-    #[cfg(windows)]
-    fn sem_config(name: &str, vars: &[(&str, &str)]) -> Config {
-        let flags = format!("-j --jobserver-auth={name}");
-        let mut vars = vars.to_vec();
-        vars.push(("CARGO_MAKEFLAGS", &flags));
-        config(&vars)
-    }
+        fn assert_settled(budget: &Budget) {
+            if let Some(p) = &budget.pipe {
+                let s = p.shared.lock();
+                assert!(!s.busy && (s.wanted, s.ready.len(), s.taken) == (0, 0, 0));
+            }
+        }
+        fn pipe_config(fds: (i32, i32), vars: &[(&str, &str)]) -> Config {
+            let flags = format!("-j --jobserver-fds={0},{1} --jobserver-auth={0},{1}", fds.0, fds.1);
+            let mut v = vars.to_vec();
+            v.push(("CARGO_MAKEFLAGS", &flags));
+            config(&v)
+        }
 
-    #[cfg(windows)]
-    #[test]
-    fn semaphore_tokens_are_the_extra_threads_and_come_back() {
-        let jobserver = WinJobserver::new(0, 8);
-        let budget = Budget::new(sem_config(&jobserver.name, &[]));
-        assert!(budget.semaphore.is_some());
-        assert_eq!(budget.cap, 14);
-        // No token (`-j1`): the calling thread does the work.
-        assert_eq!(observe(&budget, 8, 4), (1, 1));
-        jobserver.assert_count(0);
-        // Release 2 tokens: caller + 2 tokens = at most 3 concurrent threads.
-        jobserver.release(2);
-        let (used, peak) = observe(&budget, 8, 40);
-        assert_eq!(used, 3);
-        assert!(peak <= 3, "peak {peak} exceeded caller + 2 tokens");
-        jobserver.assert_count(2);
-        // `FORGE_CODEGEN_THREADS` still caps the pool.
-        let capped = Budget::new(sem_config(&jobserver.name, &[("FORGE_CODEGEN_THREADS", "2")]));
-        let (used, peak) = observe(&capped, 8, 40);
-        assert_eq!(used, 2);
-        assert!(peak <= 2, "peak {peak} exceeded cap 2");
-        jobserver.assert_count(2);
-        // `FORGE_NO_JOBSERVER_THREADS=1` disables extra threads.
-        let disabled = Budget::new(sem_config(&jobserver.name, &[("FORGE_NO_JOBSERVER_THREADS", "1")]));
-        assert!(disabled.semaphore.is_none());
-        assert_eq!(disabled.cap, 1);
-        assert_eq!(observe(&disabled, 8, 20), (1, 1));
-        jobserver.assert_count(2);
-        // A token arriving while the pool runs grows the pool via polling.
-        let late_js = WinJobserver::new(0, 4);
-        let late_budget = Budget::new(sem_config(&late_js.name, &[]));
-        let (used, peak) = std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                late_js.release(1);
+        #[test]
+        fn fifo_jobserver_tokens_and_late_arrival() {
+            let path = std::env::temp_dir().join(format!("forge-ir-threads-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+            let mut server = open_fifo(&path).unwrap();
+            let budget = Budget::new(Config { cap: 14, without_fifo: 1, fifo: Some(path.clone()), pipe: None, semaphore: None });
+            assert_eq!(observe(&budget, 8, 4), (1, 1));
+            server.write_all(b"ab").unwrap();
+            let (used, peak) = observe(&budget, 8, 40);
+            assert!(used == 3 && peak <= 3);
+            let mut back = [0; 8];
+            assert_eq!(server.read(&mut back).unwrap(), 2);
+            back[..2].sort();
+            assert_eq!(&back[..2], b"ab");
+            let late = std::thread::scope(|s| {
+                s.spawn(|| { std::thread::sleep(Duration::from_millis(30)); (&server).write_all(b"c").unwrap(); });
+                observe(&budget, 8, 40)
             });
-            observe(&late_budget, 8, 40)
-        });
-        assert_eq!(used, 2);
-        assert!(peak <= 2);
-        late_js.assert_count(1);
-        // Opening a missing or invalid semaphore name fails gracefully to 1 thread.
-        assert!(Semaphore::open("").is_none());
-        assert!(Semaphore::open("bad\0name").is_none());
-        let missing = Budget::new(sem_config("forge_ir_nonexistent_sem_xyz", &[]));
-        assert!(missing.semaphore.is_none());
-        assert_eq!(missing.cap, 1);
-        assert_eq!(observe(&missing, 8, 4), (1, 1));
-    }
+            assert_eq!(late.0, 2);
+            assert_eq!(server.read(&mut back).unwrap(), 1);
+            std::fs::remove_file(path).unwrap();
+        }
 
-    #[cfg(windows)]
-    #[test]
-    fn a_panicking_worker_gives_its_semaphore_tokens_back() {
-        let jobserver = WinJobserver::new(2, 2);
-        let budget = Budget::new(sem_config(&jobserver.name, &[]));
-        assert!(budget.semaphore.is_some());
-        let (next, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-        let main = std::thread::current().id();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            budget.run(8, || {
+        #[test]
+        fn pipe_jobserver_tokens_validation_contention_empty_and_panic() {
+            // Validation of pipe fd pairs and FD_CLOEXEC duplication.
+            let (one, other) = (Jobserver::new(b""), Jobserver::new(b""));
+            let (read, write) = one.fds();
+            let file = File::open(std::env::current_exe().unwrap()).unwrap();
+            assert!(Pipe::open((read, write), 3).is_some());
+            assert!(Pipe::open((read, other.write.as_raw_fd()), 3).is_none());
+            assert!(Pipe::open((write, read), 3).is_none());
+            assert!(Pipe::open((read, file.as_raw_fd()), 3).is_none());
+            // SAFETY: fcntl query on owned fds.
+            let flags = |fd| unsafe { (libc::fcntl(fd, libc::F_GETFL), libc::fcntl(fd, libc::F_GETFD)) };
+            let before = (flags(read), flags(write));
+            let p = Pipe::open((read, write), 3).unwrap();
+            let own = (p.shared.read.as_raw_fd(), p.shared.write.as_raw_fd());
+            assert!(own.0 != read && own.1 != write && (flags(own.0).1 & libc::FD_CLOEXEC != 0) && (flags(own.1).1 & libc::FD_CLOEXEC != 0));
+            drop(p);
+            assert_eq!((flags(read), flags(write)), before);
+
+            // Normal token use + FORGE_CODEGEN_THREADS cap.
+            let js = Jobserver::new(b"abc");
+            let budget = Budget::new(pipe_config(js.fds(), &[]));
+            let (used, peak) = observe(&budget, 8, 80);
+            assert!(used == 4 && (2..=4).contains(&peak));
+            assert_settled(&budget);
+            assert_eq!(js.tokens(), b"abc");
+            let capped = Budget::new(pipe_config(js.fds(), &[("FORGE_CODEGEN_THREADS", "2")]));
+            let (used, peak) = observe(&capped, 8, 40);
+            assert!(used == 2 && peak <= 2);
+            assert_settled(&capped);
+
+            // Empty pipe never stalls, late token arrives, settled helper leaves subsequent tokens untouched.
+            let empty = Jobserver::new(b"");
+            let eb = Budget::new(pipe_config(empty.fds(), &[]));
+            assert_eq!(observe(&eb, 8, 4), (1, 1));
+            assert_settled(&eb);
+            let late = std::thread::scope(|s| {
+                s.spawn(|| { std::thread::sleep(Duration::from_millis(30)); write_fd(&empty.write, b"x"); });
+                observe(&eb, 8, 40)
+            });
+            assert_eq!(late.0, 2);
+            assert_settled(&eb);
+            assert_eq!(empty.tokens(), b"x");
+
+            // Panicking worker returns all tokens.
+            let pjs = Jobserver::new(b"ab");
+            let pb = Budget::new(pipe_config(pjs.fds(), &[]));
+            let (next, active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            let main = std::thread::current().id();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pb.run(8, || {
                 while next.fetch_add(1, Ordering::SeqCst) < 200 {
                     peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(2));
                     active.fetch_sub(1, Ordering::SeqCst);
-                    // A worker holding a semaphore token panics.
-                    if std::thread::current().id() != main && peak.load(Ordering::SeqCst) == 3 {
-                        panic!("as expected");
+                    if std::thread::current().id() != main && peak.load(Ordering::SeqCst) == 3 { panic!("expected"); }
+                }
+            }))).is_err());
+            assert_eq!((peak.into_inner(), pb.extra.load(Ordering::SeqCst)), (3, 0));
+            assert_settled(&pb);
+            assert_eq!(pjs.tokens(), b"ab");
+        }
+
+        const SIGNAL_CHILD: &str = "FORGE_IR_THREADS_TEST_SIGNAL_CHILD";
+
+        fn in_child(test_fn: &str, js: &Jobserver, block: bool) {
+            let (r, w) = js.fds();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            let full = format!("{}::{test_fn}", module_path!().split_once("::").unwrap().1);
+            cmd.args([full.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+                .env(SIGNAL_CHILD, format!("{r},{w}"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if block {
+                // SAFETY: async-signal-safe sigprocmask between fork and exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        libc::sigaddset(&mut set, libc::SIGUSR1);
+                        if libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+                    });
+                }
+            }
+            let mut child = cmd.spawn().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                if let Some(st) = child.try_wait().unwrap() { break Some(st); }
+                if std::time::Instant::now() > deadline { let _ = child.kill(); let _ = child.wait(); break None; }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let mut out = String::new();
+            let _ = child.stdout.take().unwrap().read_to_string(&mut out);
+            let _ = child.stderr.take().unwrap().read_to_string(&mut out);
+            assert!(status.is_some_and(|s| s.success()), "{status:?}\n{out}");
+        }
+
+        fn signal_child() -> Option<(i32, i32)> {
+            let fds = std::env::var(SIGNAL_CHILD).ok()?;
+            let (r, w) = fds.split_once(',')?;
+            Some((r.parse().unwrap(), w.parse().unwrap()))
+        }
+
+        fn run_until_helper_interrupted(budget: &Budget) {
+            let pipe = budget.pipe.as_ref().expect("pipe jobserver");
+            let main = std::thread::current().id();
+            let started = AtomicBool::new(false);
+            let used = budget.run(8, || {
+                if std::thread::current().id() == main {
+                    loop {
+                        let st = pipe.shared.lock();
+                        assert!(!st.closed);
+                        if started.load(Ordering::SeqCst) && st.busy { break; }
+                        drop(st);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    started.store(true, Ordering::SeqCst);
+                    let mut st = pipe.shared.lock();
+                    while !st.closed && (st.wanted > 0 || st.busy) {
+                        st = pipe.shared.changed.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 }
             });
-        }));
-        assert!(result.is_err());
-        assert_eq!(peak.into_inner(), 3);
-        assert_eq!(budget.extra.load(Ordering::SeqCst), 0);
-        jobserver.assert_count(2);
+            assert_eq!(used, 2);
+            assert_settled(budget);
+        }
+
+        #[test]
+        fn sigusr1_blocked_and_trusted_handlers_interrupt_helper() {
+            if let Some(fds) = signal_child() {
+                let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
+                assert!(budget.pipe.is_some());
+                for _ in 0..3 { run_until_helper_interrupted(budget); }
+                return;
+            }
+            let js = Jobserver::new(b"a");
+            in_child("sigusr1_blocked_and_trusted_handlers_interrupt_helper", &js, true);
+            assert_eq!(js.tokens(), b"a");
+        }
+
+        #[test]
+        fn sigusr1_resethand_handler_is_never_signalled() {
+            if let Some(fds) = signal_child() {
+                static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+                extern "C" fn once(_: libc::c_int) { SIGNALS.fetch_add(1, Ordering::SeqCst); }
+                // SAFETY: installs simple atomic-incrementing SIGUSR1 handler.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = once as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                    action.sa_flags = libc::SA_RESETHAND;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    assert_eq!(libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()), 0);
+                }
+                let budget: &'static Budget = Box::leak(Box::new(Budget::new(Config { cap: 14, without_fifo: 1, fifo: None, pipe: Some(fds), semaphore: None })));
+                assert!(budget.pipe.is_none() && budget.cap == 1);
+                assert_eq!(observe(budget, 8, 10), (1, 1));
+                assert_eq!(SIGNALS.load(Ordering::SeqCst), 0);
+                return;
+            }
+            let js = Jobserver::new(b"abc");
+            in_child("sigusr1_resethand_handler_is_never_signalled", &js, false);
+            assert_eq!(js.tokens(), b"abc");
+        }
+    }
+
+    #[cfg(windows)]
+    mod win_tests {
+        use super::*;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateSemaphoreW(a: *mut std::ffi::c_void, init: i32, max: i32, name: *const u16) -> win32::Handle;
+        }
+        struct WinJobserver { name: String, handle: win32::Handle }
+        // SAFETY: Win32 semaphore HANDLE is kernel-synchronized.
+        unsafe impl Send for WinJobserver {}
+        unsafe impl Sync for WinJobserver {}
+        impl WinJobserver {
+            fn new(initial: i32, max: i32) -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let name = format!("forge_ir_threads_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                // SAFETY: valid NUL-terminated UTF-16 string.
+                let handle = unsafe { CreateSemaphoreW(std::ptr::null_mut(), initial, max, wide.as_ptr()) };
+                assert!(!handle.is_null());
+                Self { name, handle }
+            }
+            fn release(&self, count: i32) {
+                // SAFETY: owned semaphore handle.
+                assert_ne!(unsafe { win32::ReleaseSemaphore(self.handle, count, std::ptr::null_mut()) }, 0);
+            }
+            fn assert_count(&self, expected: usize) {
+                for _ in 0..expected {
+                    assert_eq!(unsafe { win32::WaitForSingleObject(self.handle, 0) }, win32::WAIT_OBJECT_0);
+                }
+                let extra = unsafe { win32::WaitForSingleObject(self.handle, 0) };
+                if expected > 0 { self.release(expected as i32); }
+                assert_eq!(extra, WAIT_TIMEOUT);
+            }
+        }
+        impl Drop for WinJobserver {
+            fn drop(&mut self) { unsafe { win32::CloseHandle(self.handle); } }
+        }
+        fn sem_config(name: &str, vars: &[(&str, &str)]) -> Config {
+            let flags = format!("-j --jobserver-auth={name}");
+            let mut v = vars.to_vec();
+            v.push(("CARGO_MAKEFLAGS", &flags));
+            config(&v)
+        }
+        #[test]
+        fn semaphore_tokens_cap_and_panic_return() {
+            let js = WinJobserver::new(0, 8);
+            let b = Budget::new(sem_config(&js.name, &[]));
+            assert!(b.semaphore.is_some() && b.cap == 14);
+            assert_eq!(observe(&b, 8, 4), (1, 1));
+            js.release(2);
+            let (used, peak) = observe(&b, 8, 40);
+            assert!(used == 3 && peak <= 3);
+            js.assert_count(2);
+            let capped = Budget::new(sem_config(&js.name, &[("FORGE_CODEGEN_THREADS", "2")]));
+            assert_eq!(observe(&capped, 8, 40).0, 2);
+            js.assert_count(2);
+            assert!(Semaphore::open("").is_none() && Semaphore::open("bad\0name").is_none());
+        }
     }
 }

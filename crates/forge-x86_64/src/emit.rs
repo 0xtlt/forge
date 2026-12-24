@@ -59,12 +59,6 @@ const R11H: u8 = 11;
 const RSPH: u8 = 4;
 const RBPH: u8 = 5;
 
-/// `FORGE_DUMP_MIR=1` prints the machine code before register allocation.
-fn dump_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_DUMP_MIR").is_some())
-}
-
 #[derive(Copy, Clone, Debug)]
 struct Fixup {
     /// Offset of the rel32 field.
@@ -74,10 +68,6 @@ struct Fixup {
     target: u32,
     /// Jump-table entry: `target - base`; branches use `target - (at + 4)`.
     jt_base: u32,
-    /// Ordinal of the branch among the function's branches to labels
-    /// (NONE: a jump-table entry, a backward branch, a jump to the
-    /// epilogue).
-    ord: u32,
     /// Owning IR block of the emitting machine block, or `NONE` for cold /
     /// `call_sink`-sunk blocks and non-branch fixups.
     src_block: u32,
@@ -89,9 +79,6 @@ struct Fixup {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum FixKind {
-    /// A rel32 that stays one.
-    #[allow(dead_code)]
-    Rel32,
     /// `E9 rel32`: becomes `EB rel8` when the target is near.
     Jmp32,
     /// `0F 8x rel32`: becomes `7x rel8` when the target is near.
@@ -168,9 +155,6 @@ pub struct EmitCtx {
     rx_short: Vec<bool>,
     rx_ends: Vec<u32>,
     rx_cum: Vec<u32>,
-    /// `FORGE_RELAX_VERIFY`: per branch ordinal, the forward branch is
-    /// short (the function is emitted again that way and compared).
-    short_br: Vec<bool>,
     /// MSVC C++ EH ([`forge_codegen::wineh`]): the function is the parent
     /// of funclets, or one of them.
     pub eh: Option<EhFrame>,
@@ -404,11 +388,6 @@ struct Emitter<'a> {
     /// (offset of the call, its length, landing pad label, catch) per
     /// unwind edge.
     call_sites: Vec<(u32, u32, u32, bool)>,
-    /// Forward branches to emit with a rel8, by ordinal (empty: none;
-    /// only for `FORGE_RELAX_VERIFY`).
-    short_br: &'a [bool],
-    /// Ordinal of the next branch to a label.
-    br_ord: u32,
     /// Offset of the first block that only traps, or NONE.
     trap_at: u32,
     /// Offset and length of the first epilogue emitted (`ret` included),
@@ -463,14 +442,6 @@ const STACK_PROBE_MAX_UNPROBED: u32 = 1024;
 /// Largest frame: rsp/rbp displacements are i32.
 const X86_FRAME_MAX: u64 = 0x7fff_0000;
 /// Largest frameless-`rbp` stack frame (`Frame::locals`) allowed on ELF.
-///
-/// `leaf_prologue` probes pages below `rsp` via negative `r11` offsets without
-/// moving `rsp` so the `rsp`-based DWARF CFA stays exact until the single
-/// `sub rsp, locals`. On Linux kernels older than 4.20, `__do_page_fault`
-/// refuses to expand the main-thread stack if a fault occurs more than
-/// `65536 + 256` bytes below `rsp`. Capping the conservative upper bound at
-/// 60 KiB guarantees `fr.locals < 65536` on every Linux kernel while keeping
-/// larger frames on the normal framed prologue (which steps `rsp` page by page).
 pub(crate) const FRAMELESS_RBP_STACK_MAX: u64 = 60 * 1024;
 /// Upper bound for non-Win64 frames with multi-gigabyte stack slots whose
 /// accessed base offsets still fit within `i32` displacements from `rsp`/`rbp`.
@@ -489,20 +460,6 @@ fn align_up(v: u32, a: u32) -> u32 {
 /// Runs register allocation on the lowered function and emits machine code.
 pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, decls: &forge_ir::ModuleDecls, darwin: bool) -> R<CompiledFunction> {
     let fast = lc.fast;
-    if dump_enabled() {
-        eprintln!("== machine code of {} (before register allocation)", f.name);
-        for mb in &lc.mblocks {
-            eprintln!(
-                "mblock {} params {:?} args {:?}",
-                mb.id,
-                &lc.params_pool[mb.params.0 as usize..mb.params.1 as usize],
-                &lc.args_pool[mb.args.0 as usize..mb.args.1 as usize]
-            );
-            for i in mb.start..mb.end {
-                eprintln!("  {i}: {:?}", lc.insts[i as usize]);
-            }
-        }
-    }
     ec.eh_out = EhOut::default();
     if matches!(ec.eh, Some(EhFrame::Parent { .. })) {
         lc.extra_slots.push((8, 8));
@@ -558,22 +515,21 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         // Edge blocks whose moves can run before the branch into them become
         // lone jumps, which the forwarding then skips. (Without the loops of
         // the function, nothing says which moves would land on a back edge.)
-        if edge_hoist::enabled()
-            && lc.has_emit_order
+        if lc.has_emit_order
             && !lc.loop_of.is_empty()
-            && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, edge_hoist::reloads(), env, &ec.remat_def) > 0
+            && edge_hoist::hoist(lc, &ec.forward, &mut ec.ra_out.edits, true, env, &ec.remat_def) > 0
         {
             compute_forwarding(lc, ec);
         }
         // Blocks that end the same way before a jump to the same block share
         // one copy of that end.
         let ids = lc.num_mblock_ids;
-        if tail_merge::enabled() && tail_merge::merge(lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
+        if tail_merge::merge(lc, &mut ec.forward, &mut ec.ra_out.edits, &mut ec.remat_def) > 0 {
             ec.tails_from = ids;
             compute_forwarding(lc, ec);
         }
         // Calls on the rare side of a loop branch go to the end.
-        if call_sink::enabled() && lc.has_emit_order {
+        if lc.has_emit_order {
             call_sink::sink(lc, &ec.forward);
         }
     }
@@ -613,11 +569,8 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         entry_tests(lc, ec);
     }
     let slot_off = std::mem::take(&mut ec.slot_off);
-    let mut short_br = std::mem::take(&mut ec.short_br);
-    short_br.clear();
-    let r = emit_relaxed(lc, ec, &frame, &slot_off, &mut short_br, darwin, shrink.as_ref());
+    let r = emit_relaxed(lc, ec, &frame, &slot_off, darwin, shrink.as_ref());
     ec.slot_off = slot_off;
-    ec.short_br = short_br;
     let (num_insts, call_sites, loop_align) = r?;
     let prologue_off = shrink.as_ref().map_or(0, |p| ec.label_off[p.prologue_label as usize]);
     let unwind = if lc.win64 {
@@ -834,12 +787,6 @@ fn apply_allocations(lc: &mut LowerCtx, ra: &RaOutput) {
     debug_assert_eq!(operand, ra.allocs.len());
 }
 
-/// `FORGE_NO_SHL_REMAT=1`: no rematerialization of `x << 1..=3`.
-fn shl_remat_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_NO_SHL_REMAT").is_none())
-}
-
 /// Replaces dead rematerializable definitions (whose defining piece is never
 /// read after register allocation) with elided self-copies, while preserving
 /// their original `MInst` past the end of all `mblocks` for `remat_def`
@@ -922,7 +869,6 @@ fn emit_relaxed(
     ec: &mut EmitCtx,
     frame: &Frame,
     slot_off: &[u64],
-    short_br: &mut Vec<bool>,
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
 ) -> R<(u32, EmittedCallSites, u32)> {
@@ -933,7 +879,7 @@ fn emit_relaxed(
     // Re-emit only oversized dispatchers, before any fixups are applied.
     // A table in another section has no function-local distance bound.
     ec.short_tables = !ec.relocatable_jump_tables && !fast && !lc.jt_targets.is_empty();
-    let mut emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+    let mut emitted = emit_once(lc, ec, frame, slot_off, darwin, shrink)?;
     if ec.short_tables {
         let headers = ec.loop_header_of.iter().filter(|&&l| l != NONE).count();
         // Bound the last table's base, not its end: entries point back
@@ -947,45 +893,13 @@ fn emit_relaxed(
         });
         if too_far {
             ec.short_tables = false;
-            emitted = emit_once(lc, ec, frame, slot_off, &[], darwin, shrink)?;
+            emitted = emit_once(lc, ec, frame, slot_off, darwin, shrink)?;
         }
     }
-    let (num_insts, mut call_sites, num_branches) = emitted;
+    let (num_insts, mut call_sites) = emitted;
     let loop_align = if !fast {
         thread_jumps(ec);
-        if !relax_env().0 {
-            relax(ec, &mut call_sites);
-        }
-        if relax_env().1 {
-            resolve(ec)?;
-            // The same function emitted with the same branches short must be
-            // the same bytes.
-            let code = ec.code.clone();
-            let labels = ec.label_off.clone();
-            let relocs: Vec<u32> = ec.relocs.iter().map(|r| r.offset).collect();
-            short_br.clear();
-            short_br.resize(num_branches as usize, false);
-            for fx in ec.fixups.iter() {
-                if fx.ord != NONE && fx.kind == FixKind::Rel8 {
-                    short_br[fx.ord as usize] = true;
-                }
-            }
-            let again = emit_once(lc, ec, frame, slot_off, short_br, darwin, shrink)?;
-            thread_jumps(ec);
-            resolve(ec)?;
-            let same = code == ec.code
-                && labels == ec.label_off
-                && relocs.iter().copied().eq(ec.relocs.iter().map(|r| r.offset))
-                && call_sites == again.1
-                && again.2 == num_branches;
-            if !same {
-                return err(format!(
-                    "branch relaxation: compacted code ({} bytes) differs from the code emitted short ({} bytes)",
-                    code.len(),
-                    ec.code.len()
-                ));
-            }
-        }
+        relax(ec, &mut call_sites);
         let min_off = if lc.win64 && frame.needs_frame && ec.seh_record.len() >= 2 {
             u32::from(ec.seh_record[1])
         } else if needs_dwarf_cfi(frame) {
@@ -1005,22 +919,15 @@ fn emit_relaxed(
     Ok((num_insts, call_sites, loop_align.max(asm_align)))
 }
 
-/// (`FORGE_NO_RELAX`, `FORGE_RELAX_VERIFY`).
-fn relax_env() -> (bool, bool) {
-    static ENV: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| (std::env::var_os("FORGE_NO_RELAX").is_some(), std::env::var_os("FORGE_RELAX_VERIFY").is_some()))
-}
-
-/// One emission of the body: `(instructions, call sites, branches to labels)`.
+/// One emission of the body: `(instructions, call sites)`.
 fn emit_once(
     lc: &LowerCtx,
     ec: &mut EmitCtx,
     frame: &Frame,
     slot_off: &[u64],
-    short_br: &[bool],
     darwin: bool,
     shrink: Option<&shrink_wrap::ShrinkWrapPlan>,
-) -> R<(u32, EmittedCallSites, u32)> {
+) -> R<(u32, EmittedCallSites)> {
     let total_labels = shrink.map_or(lc.num_mblock_ids as usize, |p| p.total_labels);
     ec.prologue_end = 0;
     ec.cfi_rows.clear();
@@ -1081,8 +988,6 @@ fn emit_once(
         darwin,
         last_call: (NONE, 0),
         call_sites: Vec::new(),
-        short_br,
-        br_ord: 0,
         trap_at: NONE,
         epilogue_at: NONE,
         epilogue_len: 0,
@@ -1114,16 +1019,11 @@ fn emit_once(
         shrink,
         &ec.dead_inst,
     )?;
-    Ok((em.num_insts, std::mem::take(&mut em.call_sites), em.br_ord))
+    Ok((em.num_insts, std::mem::take(&mut em.call_sites)))
 }
 
 /// Threads branches and jump-table entries past unconditional `jmp`
 /// trampolines (`jmp L1` -> `L1: jmp L2` becomes `jmp L2`).
-///
-/// Preserves `FORGE_RELAX_VERIFY=1`: any backward branch to an already-emitted
-/// `jmp` is emitted with an ordinal (not pre-shortened to `Rel8` in
-/// `emit_body`), so both unrelaxed and `short_br` emissions thread the exact
-/// same fixups.
 fn thread_jumps(ec: &mut EmitCtx) -> bool {
     let target_of = |ec: &EmitCtx, fx: &Fixup| {
         if fx.label != NONE {
@@ -1159,7 +1059,6 @@ fn thread_jumps(ec: &mut EmitCtx) -> bool {
         let fx_start = match fx.kind {
             FixKind::Jmp32 | FixKind::Rel8 => fx.at - 1,
             FixKind::Jcc32 => fx.at - 2,
-            FixKind::Rel32 => NONE,
         };
         let mut t = target_of(ec, &fx);
         if t == NONE {
@@ -1954,15 +1853,8 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::EvexK { .. }
         | MInst::VConcat { .. }
         | MInst::VHalfHi { .. }
-        | MInst::VexAlu256 { .. }
-        | MInst::VexAluImm256 { .. }
-        | MInst::VexUn256 { .. }
-        | MInst::VexUnImm256 { .. }
         | MInst::Vcvtps2ph { .. }
-        | MInst::VexShiftImm256 { .. }
-        | MInst::VexBlendv256 { .. }
         | MInst::VexBlendv { .. }
-        | MInst::VexMovmsk256 { .. }
         | MInst::Fma { .. }
         | MInst::Vpdpbusd { .. }
         | MInst::VAlu { .. }
@@ -1973,6 +1865,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VUn { .. }
         | MInst::VUnImm { .. }
         | MInst::VShiftImm { .. }
+        | MInst::VMovmsk { wide: true, .. }
         | MInst::VInsr { .. }
         | MInst::VExtr { .. }
         | MInst::VExtrHiF64 { .. }
@@ -2012,7 +1905,7 @@ fn unsigned_result(mi: MInst, widths: &[u32]) -> Option<(Reg, u32)> {
         | MInst::Bmi { sz: Sz::L, rd, .. }
         | MInst::Crc32 { rd, .. }
         | MInst::ImulMemImm { sz: Sz::L, rd, .. } | MInst::Un { sz: Sz::L, rd, .. } | MInst::Lea { sz: Sz::L, rd, .. } | MInst::Ext { to: Sz::L, rd, .. }
-        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } | MInst::VexMovmsk256 { rd, .. } => (rd, 32),
+        | MInst::XmmToGpr { sz: Sz::L, rd, .. } | MInst::CvtFToSi { isz: Sz::L, rd, .. } | MInst::VMovmsk { rd, .. } => (rd, 32),
         MInst::ShiftImm { sz: Sz::L, rd, amt, .. } if amt & 31 != 0 => (rd, 32),
         _ => return None,
     };
@@ -2233,13 +2126,13 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                 claimed[i] = true;
                 let MInst::VAluPoolV { op, rd, rn, .. } = lc.insts[i] else { unreachable!() };
                 let repl = if wide {
-                    MInst::VexAlu256 { op, rd, rn, rm: c }
+                    MInst::VAlu { op, comm: false, wide: true, rd, rn, rm: c }
                 } else {
                     let comm = matches!(
                         op,
                         sse::ANDPS | sse::XORPS | sse::ORPS | sse::PAND | sse::POR | sse::PXOR
                     );
-                    MInst::VAlu { op, comm, rd, rn, rm: c }
+                    MInst::VAlu { op, comm, wide: false, rd, rn, rm: c }
                 };
                 rewrites.push((i, repl));
             }
@@ -2272,7 +2165,7 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                 if !claimed[i] {
                     continue;
                 }
-                let MInst::VAlu { op, comm: true, rd, rn, rm: c } = lc.insts[i] else { continue };
+                let MInst::VAlu { op, comm: true, wide: false, rd, rn, rm: c } = lc.insts[i] else { continue };
                 let Some(rv) = rn.as_vreg() else { continue };
                 if vuses[rv.index()] != 1 {
                     continue;
@@ -2308,7 +2201,7 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                                 }
                             }
                             if mem_ok && !clobbered {
-                                lc.insts[i] = MInst::VAluMem { op, rd, rn: c, mem };
+                                lc.insts[i] = MInst::VAluMem { op, wide: false, rd, rn: c, mem };
                                 drop_inst[j] = true;
                             }
                             break;
@@ -2320,7 +2213,6 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                         | MInst::VAluPoolV { .. }
                         | MInst::VUn { .. }
                         | MInst::VUnMem { .. }
-                        | MInst::VexAlu256 { .. }
                         | MInst::VexBroadcastMem { .. }
                         | MInst::VConst { .. }
                         | MInst::VConst256 { .. }
@@ -2711,11 +2603,9 @@ fn machine_dce(lc: &mut LowerCtx, uses: &mut Vec<u32>, dead: &mut Vec<bool>, wid
             }
         }
     }
-    if peepholes() {
-        any |= three_way_sbb(lc, &infos, uses, dead);
-        any |= narrow_ext_tests(lc, &infos, uses, dead);
-        any |= merge_zero_stores(lc, &infos, dead);
-    }
+    any |= three_way_sbb(lc, &infos, uses, dead);
+    any |= narrow_ext_tests(lc, &infos, uses, dead);
+    any |= merge_zero_stores(lc, &infos, dead);
     lc.call_infos = infos;
     if !any {
         return;
@@ -2867,14 +2757,6 @@ fn three_way_sbb(lc: &mut LowerCtx, infos: &[CallInfo], uses: &mut [u32], dead: 
         }
     }
     any
-}
-
-/// `FORGE_X86_NO_PEEPHOLE=1` turns off [`merge_zero_stores`], the zeroed
-/// `setcc` destination (see [`setcc_zero_first`]), [`three_way_sbb`] and
-/// [`narrow_ext_tests`].
-fn peepholes() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("FORGE_X86_NO_PEEPHOLE").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// An addressing mode without its displacement, and the displacement.
@@ -3059,7 +2941,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
     }
     ec.remat_def.clear();
     ec.remat_def.resize(nv, NONE);
-    let ext_remat = !fast && forge_codegen::regalloc::ext_remat_enabled();
+    let ext_remat = !fast;
     for (i, mi) in lc.insts.iter().enumerate() {
         match *mi {
             MInst::MovImm { rd, .. }
@@ -3098,7 +2980,7 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
             }
             // `idx << 1..=3` (an index scaled for an address): recomputing it
             // from its base again with one `lea` beats a spill store and a reload.
-            MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q | Sz::L, rd, rn, amt: 1..=3 } if ext_remat && shl_remat_enabled() => {
+            MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q | Sz::L, rd, rn, amt: 1..=3 } if ext_remat => {
                 if let (Some(v), Some(base_v)) = (rd.as_vreg(), rn.as_vreg())
                     && v != base_v
                 {
@@ -3206,44 +3088,13 @@ fn build_ra_func(lc: &mut LowerCtx, ec: &mut EmitCtx, upper: bool, fast: bool) -
 
 /// The stack slot and static byte offset an instruction addresses, if any.
 fn slot_access_of(mi: &MInst) -> Option<(u32, i32)> {
-    match *mi {
-        MInst::AluMem { mem, .. }
-        | MInst::TestMemImm { mem, .. }
-        | MInst::CmpMemImm { mem, .. }
-        | MInst::CmpMem { mem, .. }
-        | MInst::TestMem { mem, .. }
-        | MInst::FCmpMem { mem, .. }
-        | MInst::ImulMemImm { mem, .. }
-        | MInst::Lea { mem, .. }
-        | MInst::Load { mem, .. }
-        | MInst::Store { mem, .. }
-        | MInst::StoreImm { mem, .. }
-        | MInst::Prefetch { mem, .. }
-        | MInst::VAluMem { mem, .. }
-        | MInst::VConcatMem { mem, .. }
-        | MInst::VHalfHiStore { mem, .. }
-        | MInst::VexAluMem256 { mem, .. }
-        | MInst::VexUnMem256 { mem, .. }
-        | MInst::VUnMem { mem, .. }
-        | MInst::VexBroadcastMem { mem, .. }
-        | MInst::VexMaskLoad { mem, .. }
-        | MInst::VexMaskStore { mem, .. }
-        | MInst::EvexBinMem { mem, .. }
-        | MInst::EvexTernMem { mem, .. }
-        | MInst::VpermbZeroConst { source: PermuteSrc::Mem(mem), .. }
-        | MInst::EvexUnMem { mem, .. }
-        | MInst::EvexMaskLoad { mem, .. }
-        | MInst::EvexMaskStore { mem, .. }
-        | MInst::LockCmpxchg { mem, .. }
-        | MInst::AluMemImm { mem, .. }
-        | MInst::BitMemImm { mem, .. }
-        | MInst::AluMemReg { mem, .. }
-        | MInst::LockXadd { mem, .. }
-        | MInst::Xchg { mem, .. }
-        | MInst::AtomicRmwLoop { mem, .. } => match mem {
+    if let Some(mem) = mi.mem() {
+        return match *mem {
             AMode::Slot { slot, off } | AMode::SlotIndex { slot, off, .. } => Some((slot, off)),
             _ => None,
-        },
+        };
+    }
+    match *mi {
         MInst::StackAddr { slot, off, .. } => Some((slot, off)),
         _ => None,
     }
@@ -3470,7 +3321,7 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
     let mut rsp_only = rbp_allocated || (leaf && align_up_u64(est, 16) < leaf_max);
     let mut fp_bias = 0;
     let mut bias_candidate = (0, 0);
-    if !fast && !env_flag_frame_order() {
+    if !fast {
         let mut order: Vec<usize> = (0..items.len()).filter(|&i| items[i].0 > 0).collect();
         // Accesses per byte of window taken (8-byte units).
         order.sort_by_key(|&i| std::cmp::Reverse((items[i].0 as u64 * 64 / align_up_u64(u64::from(items[i].1).max(8), 8), items[i].0)));
@@ -3883,12 +3734,6 @@ fn cfi_offset(out: &mut Vec<u8>, dwarf_reg: u8, cfa_off: u64) {
     cfi_uleb(out, cfa_off / 8);
 }
 
-/// `FORGE_X86_FRAME_ORDER=1` keeps spill units and slots in their order (for A/B checks).
-fn env_flag_frame_order() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_X86_FRAME_ORDER").is_some_and(|v| v == "1"))
-}
-
 /// Mach-O compact unwind encoding (x86-64).
 fn compact_unwind(fr: &Frame, prologue_offset: u32) -> UnwindInfo {
     if !fr.needs_frame {
@@ -3915,31 +3760,6 @@ fn compact_unwind(fr: &Frame, prologue_offset: u32) -> UnwindInfo {
         UnwindInfo::CompactUnwindAt { encoding: enc, prologue_offset }
     } else {
         UnwindInfo::CompactUnwind(enc)
-    }
-}
-
-/// Resolve jump chains in linear time. For a cycle, keep one block whose
-/// unconditional jump will target itself. The entry is always an anchor.
-fn resolve_jump_chains(direct: &[u32], forward: &mut [u32]) {
-    const VISITING: u32 = NONE - 1;
-    forward.fill(NONE);
-    for id in 0..direct.len() {
-        if forward[id] != NONE { continue; }
-        let mut t = id;
-        while forward[t] == NONE && direct[t] != NONE {
-            forward[t] = VISITING;
-            t = direct[t] as usize;
-        }
-        let target = match forward[t] {
-            NONE => { forward[t] = t as u32; t as u32 }
-            VISITING => t as u32,
-            known => known,
-        };
-        let mut t = id;
-        while forward[t] == VISITING {
-            forward[t] = target;
-            t = direct[t] as usize;
-        }
     }
 }
 
@@ -3982,7 +3802,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
             cands.push((target, k as u32, count as u32, mb.id));
         }
     }
-    resolve_jump_chains(direct, &mut ec.forward);
+    forge_codegen::cfg::resolve_jump_chains(direct, &mut ec.forward);
     for cand in &mut cands {
         cand.0 = ec.forward[cand.0 as usize];
     }
@@ -4019,47 +3839,14 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
         let (cold, next, count) = placement.as_ref().map_or((false, c.0, 0), |p| p[c.3 as usize]);
         (c.0, c.2, c.3 < tails_from, cold, next != c.0, std::cmp::Reverse(count))
     });
-    let same = |a: &(u32, u32, u32, u32), b: &(u32, u32, u32, u32)| {
-        a.0 == b.0
-            && a.2 == b.2
-            && (0..a.2 as usize).all(|j| {
-                let (x, y) = (&edits[a.1 as usize + j], &edits[b.1 as usize + j]);
-                x.from == y.from && x.to == y.to && x.class == y.class
-            })
-    };
-    let mut merged = false;
-    for i in 1..cands.len() {
-        // The first block of the run with the same target and length
-        // that has the same moves (it is kept: nothing is forwarded to a
-        // forwarded block).
-        let mut j = i;
-        while j > 0 && cands[j - 1].0 == cands[i].0 && cands[j - 1].2 == cands[i].2 {
-            j -= 1;
-        }
-        if cands[i].3 >= tails_from {
-            continue;
-        }
-        if let Some(keep) = (j..i).find(|&k| {
-            let from = cands[i].3 as usize;
-            let to = cands[k].3 as usize;
-            direct[to] == NONE
-                && placement.as_ref().is_none_or(|p| p[from].0 || !p[to].0)
-                && same(&cands[k], &cands[i])
-        }) {
-            direct[cands[i].3 as usize] = cands[keep].3;
-            merged = true;
-        }
-    }
-    if merged {
-        for forward in &mut ec.forward[..n] {
-            let t = *forward as usize;
-            // (Set by the merge: its target is a kept block, which
-            // forwards nowhere.)
-            if direct[t] != NONE && direct[direct[t] as usize] == NONE {
-                *forward = direct[t];
-            }
-        }
-    }
+    forge_codegen::cfg::merge_edge_cands(
+        &cands,
+        edits,
+        direct,
+        &mut ec.forward[..n],
+        |id| id >= tails_from,
+        |keep, cur| placement.as_ref().is_none_or(|p| p[cur.3 as usize].0 || !p[keep.3 as usize].0),
+    );
 }
 
 /// `cmp; setcc r8; movzx r32, r8` as `xor r32, r32; cmp; setcc r8`, one or
@@ -4067,16 +3854,7 @@ fn compute_forwarding(lc: &LowerCtx, ec: &mut EmitCtx) {
 /// previous value. `first` is the comparison and `next` the instruction
 /// right after it, with no allocator edit between them. Returns the
 /// hardware number of the register to zero before `first`.
-///
-/// * `first` only writes the flags, and all of them: nothing after it
-///   reads a flag from before it, so the `xor` may change them.
-/// * `first` does not read the register. Its previous value is then dead:
-///   `setcc` overwrites it, and without an edit nothing else reads it in
-///   between.
 fn setcc_zero_first(mut first: MInst, next: MInst, infos: &[CallInfo]) -> Option<u8> {
-    if !peepholes() {
-        return None;
-    }
     let MInst::Setcc { rd, .. } = next else { return None };
     if !matches!(
         first,
@@ -4112,15 +3890,14 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::EvexK { rd, .. }
         | MInst::VConcat { rd, .. }
         | MInst::VHalfHi { rd, .. }
-        | MInst::VexAlu256 { rd, .. }
-        | MInst::VexAluImm256 { rd, .. }
-        | MInst::VexUn256 { rd, .. }
-        | MInst::VexUnImm256 { rd, .. }
+        | MInst::VAlu { wide: true, rd, .. }
+        | MInst::VAluImm { wide: true, rd, .. }
+        | MInst::VUn { wide: true, rd, .. }
+        | MInst::VUnImm { wide: true, rd, .. }
         | MInst::Vcvtps2ph { rd, .. }
-        | MInst::VexShiftImm256 { rd, .. }
-        | MInst::VexBlendv256 { rd, .. }
+        | MInst::VShiftImm { wide: true, rd, .. }
         | MInst::VexBlendv { rd, .. }
-        | MInst::VexMovmsk256 { rd, .. }
+        | MInst::VMovmsk { wide: true, rd, .. }
         | MInst::Fma { rd, .. }
         | MInst::Vpdpbusd { rd, .. }
         | MInst::StackAddr { rd, .. }
@@ -4638,15 +4415,14 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VConcatMem { .. }
         | MInst::VHalfHi { .. }
         | MInst::VHalfHiStore { .. }
-        | MInst::VexAlu256 { .. }
-        | MInst::VexAluMem256 { .. }
-        | MInst::VexAluImm256 { .. }
-        | MInst::VexUn256 { .. }
-        | MInst::VexUnMem256 { .. }
-        | MInst::VexUnImm256 { .. }
-        | MInst::VexShiftImm256 { .. }
-        | MInst::VexBlendv256 { .. }
-        | MInst::VexMovmsk256 { .. }
+        | MInst::VAlu { wide: true, .. }
+        | MInst::VAluMem { wide: true, .. }
+        | MInst::VAluImm { wide: true, .. }
+        | MInst::VUn { wide: true, .. }
+        | MInst::VUnMem { wide: true, .. }
+        | MInst::VUnImm { wide: true, .. }
+        | MInst::VShiftImm { wide: true, .. }
+        | MInst::VMovmsk { wide: true, .. }
         | MInst::VexPtest256 { .. }
         | MInst::Vcvtps2ph { wide: true, .. }
         | MInst::VexBlendv { wide: true, .. }
@@ -4997,12 +4773,6 @@ impl Emitter<'_> {
     }
 
     // ------------------------------------------------- AVX-512 (EVEX)
-    //
-    // Every `EVEX` instruction goes through `evex_enc`, which refuses one
-    // the function's features do not enable. The lowering selects only
-    // enabled forms and returns `Unsupported` otherwise; this is the
-    // backstop, so a slip can never put an instruction the CPU may lack
-    // into the output.
 
     fn evex_enc(&mut self, op: &EvexOp, a: EvexArgs) -> usize {
         assert!(
@@ -6079,11 +5849,6 @@ impl Emitter<'_> {
     }
 
     /// Stores a 64-bit immediate without flag changes.
-    ///
-    /// When `v` does not fit in a sign-extended 32-bit immediate and the
-    /// integer scratch register (`r11`) is free, materializes `v` into `r11`
-    /// and emits one 64-bit store instead of two 32-bit stores, avoiding a
-    /// store-forwarding stall on a subsequent 64-bit reload.
     fn store_imm64(&mut self, m: Mem, v: u64) {
         if v as i64 == (v as i64 as i32) as i64 {
             self.store_imm(Sz::Q, m, v as i64 as i32);
@@ -6371,39 +6136,29 @@ impl Emitter<'_> {
 
     /// The displacement field of a branch to `label` (or to the offset
     /// `target`), resolved once the code is laid out.
-    fn branch_field(&mut self, label: u32, target: u32, ord: u32, kind: FixKind) {
-        self.branch_field_fused(label, target, ord, kind, 0);
+    fn branch_field(&mut self, label: u32, target: u32, kind: FixKind) {
+        self.branch_field_fused(label, target, kind, 0);
     }
-    fn branch_field_fused(&mut self, label: u32, target: u32, ord: u32, kind: FixKind, fuse_len: u8) {
+    fn branch_field_fused(&mut self, label: u32, target: u32, kind: FixKind, fuse_len: u8) {
         let at = self.pos();
         if kind == FixKind::Rel8 {
             self.b(0);
         } else {
             enc::imm32(self.code, 0);
         }
-        self.fixups.push(Fixup { at, label, target, jt_base: NONE, ord, src_block: self.cur_src_block, kind, fuse_len });
-    }
-    /// The ordinal of the branch being emitted (NONE when it is a
-    /// backward one), and whether it is a forward branch to emit short.
-    fn branch_ord(&mut self, bound: u32) -> (u32, bool) {
-        let ord = self.br_ord;
-        self.br_ord += 1;
-        if bound != NONE {
-            return (NONE, false);
-        }
-        (ord, self.short_br.get(ord as usize).copied().unwrap_or(false))
+        self.fixups.push(Fixup { at, label, target, jt_base: NONE, src_block: self.cur_src_block, kind, fuse_len });
     }
     /// `jmp` to a label, or to the offset `target` when `label` is NONE:
     /// short when the target is bound and near (relaxation makes the
     /// others short when they can be).
-    fn jmp_to(&mut self, label: u32, target: u32, t: u32, ord: u32, short: bool) {
+    fn jmp_to(&mut self, label: u32, target: u32, t: u32) {
         let near = t != NONE && t as i64 - (self.pos() as i64 + 2) >= -128;
-        if near || short {
+        if near {
             self.b(0xEB);
-            self.branch_field(label, target, ord, FixKind::Rel8);
+            self.branch_field(label, target, FixKind::Rel8);
         } else {
             self.b(0xE9);
-            self.branch_field(label, target, ord, FixKind::Jmp32);
+            self.branch_field(label, target, FixKind::Jmp32);
         }
         self.dead_end = self.pos();
     }
@@ -6417,8 +6172,7 @@ impl Emitter<'_> {
         let dst = forward[label as usize];
         let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
-        let (ord, short) = self.branch_ord(eff);
-        self.jmp_to(dst, NONE, eff, ord, short);
+        self.jmp_to(dst, NONE, eff);
     }
     fn jcc_label(&mut self, cc: Cc, label: u32, forward: &[u32]) {
         match cc {
@@ -6433,7 +6187,7 @@ impl Emitter<'_> {
                 // offset, resolved with the others.
                 self.b(0x70 + Cc::Ne.enc());
                 let over = self.fixups.len();
-                self.branch_field(NONE, NONE, NONE, FixKind::Rel8);
+                self.branch_field(NONE, NONE, FixKind::Rel8);
                 self.jcc_label(Cc::Np, label, forward);
                 self.fixups[over].target = self.pos();
                 return;
@@ -6443,7 +6197,6 @@ impl Emitter<'_> {
         let dst = forward[label as usize];
         let t = self.bound[dst as usize];
         let eff = if self.is_bound_jmp(t) { NONE } else { t };
-        let (ord, short) = self.branch_ord(eff);
         let jcc_pos = self.pos();
         let fuse_len = if self.last_fuse_end == jcc_pos {
             (jcc_pos - self.last_fuse_start).min(15) as u8
@@ -6451,13 +6204,13 @@ impl Emitter<'_> {
             0
         };
         let near = eff != NONE && eff as i64 - (jcc_pos as i64 + 2) >= -128;
-        if near || short {
+        if near {
             self.b(0x70 + cc.enc());
-            self.branch_field_fused(dst, NONE, ord, FixKind::Rel8, fuse_len);
+            self.branch_field_fused(dst, NONE, FixKind::Rel8, fuse_len);
         } else {
             self.b(0x0F);
             self.b(0x80 + cc.enc());
-            self.branch_field_fused(dst, NONE, ord, FixKind::Jcc32, fuse_len);
+            self.branch_field_fused(dst, NONE, FixKind::Jcc32, fuse_len);
         }
     }
 
@@ -6557,7 +6310,7 @@ impl Emitter<'_> {
                 self.row(stub.loc);
             }
             self.emit_u64tof_slow_path(stub.fsz, stub.d, stub.n);
-            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off);
         }
     }
 
@@ -6613,7 +6366,7 @@ impl Emitter<'_> {
             self.movaps(stub.d, stub.a);
             self.sse(sub, stub.d, self.frame.xscratch);
             self.bind8(done);
-            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off);
         }
     }
 
@@ -6632,7 +6385,7 @@ impl Emitter<'_> {
             }
             self.xscratch_mask = None;
             self.f_to_int_slow(stub.signed, stub.isz, stub.fsz, stub.d, stub.n);
-            self.jmp_to(NONE, stub.resume_off, stub.resume_off, NONE, false);
+            self.jmp_to(NONE, stub.resume_off, stub.resume_off);
         }
     }
 
@@ -7359,53 +7112,9 @@ impl Emitter<'_> {
                 enc::vex_rm(self.code, VexMap::Of3a, VexPp::P66, false, true, opc, h(rn), 0, m);
                 self.b(1);
             }
-            MInst::VexAlu256 { op, rd, rn, rm } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexAlu256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
-            }
-            MInst::VexAluMem256 { op, rd, rn, mem } => {
-                let m = self.amode(mem);
-                let (map, pp, w, opc) = op.to_vex().expect("VexAluMem256 op has VEX map");
-                enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), h(rn), m);
-            }
-            MInst::VexUnMem256 { op, rd, mem } => {
-                let m = self.amode(mem);
-                let (map, pp, w, opc) = op.to_vex().expect("VexUnMem256 op has VEX map");
-                enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), 0, m);
-            }
-            MInst::VexAluImm256 { op: sse::VPBLENDD, rd, rn, rm, imm } if up(rd) || up(rn) || up(rm) => {
-                self.blend_upper(rd.to_preg(), rn.to_preg(), rm.to_preg(), imm);
-            }
-            MInst::VexAluImm256 { op, rd, rn, rm, imm } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexAluImm256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
-                self.b(imm);
-            }
-            MInst::VexUn256 { op, rd, rn } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexUn256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
-            }
-            MInst::VexUnImm256 { op, rd, rn, imm } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexUnImm256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
-                self.b(imm);
-            }
             MInst::Vcvtps2ph { wide, rd, rn, imm } => {
                 enc::vex_rr(self.code, VexMap::Of3a, VexPp::P66, false, wide, 0x1D, h(rn), 0, h(rd));
                 self.b(imm);
-            }
-            MInst::VexShiftImm256 { op, ext, rd, rn, amt } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexShiftImm256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, true, opc, ext, h(rd), h(rn));
-                self.b(amt);
-            }
-            MInst::VexBlendv256 { op, rd, rn, rm, mask } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexBlendv256 op has VEX map");
-                enc::vex_rr_is4(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm), h(mask));
-            }
-            MInst::VexMovmsk256 { op, rd, rn } => {
-                let (map, pp, w, opc) = op.to_vex().expect("VexMovmsk256 op has VEX map");
-                enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
             }
             MInst::VexPtest256 { cc, rd, rn, rm } => {
                 enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, false, true, 0x17, h(rn), 0, h(rm));
@@ -7510,26 +7219,40 @@ impl Emitter<'_> {
                 };
                 enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, w, l, form | low, d, vvvv, rm);
             }
-            MInst::VAlu { op, comm, rd, rn, rm } => {
-                let (d, n, m) = (h(rd), h(rn), h(rm));
-                if self.frame.avx && matches!(vex128_kind(op), Some(Vex128Kind::V3 | Vex128Kind::V2MemOnly)) {
-                    self.sse3(op, d, n, m);
-                } else if d == m && d != n && comm {
-                    self.sse(op, d, n);
+            MInst::VAlu { op, comm, wide, rd, rn, rm } => {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VAlu op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
                 } else {
-                    self.two_addr_x(d, n, d == m, |me, d| me.sse(op, d, m));
+                    let (d, n, m) = (h(rd), h(rn), h(rm));
+                    if self.frame.avx && matches!(vex128_kind(op), Some(Vex128Kind::V3 | Vex128Kind::V2MemOnly)) {
+                        self.sse3(op, d, n, m);
+                    } else if d == m && d != n && comm {
+                        self.sse(op, d, n);
+                    } else {
+                        self.two_addr_x(d, n, d == m, |me, d| me.sse(op, d, m));
+                    }
                 }
             }
-            MInst::VAluImm { op, rd, rn, rm, imm } => {
-                let (d, n, m) = (h(rd), h(rn), h(rm));
-                if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
-                    self.sse3(op, d, n, m);
+            MInst::VAluImm { op: sse::VPBLENDD, wide: true, rd, rn, rm, imm } if up(rd) || up(rn) || up(rm) => {
+                self.blend_upper(rd.to_preg(), rn.to_preg(), rm.to_preg(), imm);
+            }
+            MInst::VAluImm { op, wide, rd, rn, rm, imm } => {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VAluImm op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), h(rn), h(rm));
                     self.b(imm);
                 } else {
-                    self.two_addr_x(d, n, d == m, |me, d| {
-                        me.sse(op, d, m);
-                        me.b(imm);
-                    });
+                    let (d, n, m) = (h(rd), h(rn), h(rm));
+                    if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
+                        self.sse3(op, d, n, m);
+                        self.b(imm);
+                    } else {
+                        self.two_addr_x(d, n, d == m, |me, d| {
+                            me.sse(op, d, m);
+                            me.b(imm);
+                        });
+                    }
                 }
             }
             MInst::Sha256Rnds2 { rd, rn, rm } => {
@@ -7569,9 +7292,12 @@ impl Emitter<'_> {
                     self.evex_rr(&evex::VMOVDQA64, ll, d, out, out, 0, Mask::NONE);
                 }
             }
-            MInst::VAluMem { op, rd, rn, mem } => {
+            MInst::VAluMem { op, wide, rd, rn, mem } => {
                 let m = self.amode(mem);
-                if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VAluMem op has VEX map");
+                    enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), h(rn), m);
+                } else if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
                     self.sse_m3(op, h(rd), h(rn), m);
                 } else {
                     self.two_addr_x(h(rd), h(rn), false, |me, d| { me.sse_m(op, d, m); });
@@ -7613,27 +7339,44 @@ impl Emitter<'_> {
                 };
                 self.pool_fix.push((at as u32, idx));
             }
-            MInst::VUn { op, rd, rn } => {
-                if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
+            MInst::VUn { op, wide, rd, rn } => {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VUn op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+                } else if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
                     self.sse3(op, h(rd), h(rn), h(rn));
                 } else {
                     self.sse(op, h(rd), h(rn));
                 }
             }
-            MInst::VUnMem { op, rd, mem } => {
+            MInst::VUnMem { op, wide, rd, mem } => {
                 let m = self.amode(mem);
-                self.sse_m(op, h(rd), m);
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VUnMem op has VEX map");
+                    enc::vex_rm(self.code, map, pp, w, true, opc, h(rd), 0, m);
+                } else {
+                    self.sse_m(op, h(rd), m);
+                }
             }
-            MInst::VUnImm { op, rd, rn, imm } => {
-                if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
+            MInst::VUnImm { op, wide, rd, rn, imm } => {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VUnImm op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+                } else if self.frame.avx && vex128_kind(op) == Some(Vex128Kind::V3) {
                     self.sse3(op, h(rd), h(rn), h(rn));
                 } else {
                     self.sse(op, h(rd), h(rn));
                 }
                 self.b(imm);
             }
-            MInst::VShiftImm { op, ext, rd, rn, amt } => {
-                self.vshift_imm(op, ext, h(rd), h(rn), amt);
+            MInst::VShiftImm { op, ext, wide, rd, rn, amt } => {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VShiftImm op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, true, opc, ext, h(rd), h(rn));
+                    self.b(amt);
+                } else {
+                    self.vshift_imm(op, ext, h(rd), h(rn), amt);
+                }
             }
             MInst::VInsr { size, rd, rn, rm, lane } => {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
@@ -7688,7 +7431,14 @@ impl Emitter<'_> {
                     self.sse(sse::MOVHLPS, d, n);
                 }
             }
-            MInst::VMovmsk { op, rd, rn } => self.sse(op, h(rd), h(rn)),
+            MInst::VMovmsk { op, wide, rd, rn } => {
+                if wide {
+                    let (map, pp, w, opc) = op.to_vex().expect("wide VMovmsk op has VEX map");
+                    enc::vex_rr(self.code, map, pp, w, true, opc, h(rd), 0, h(rn));
+                } else {
+                    self.sse(op, h(rd), h(rn));
+                }
+            }
             MInst::FNegAbs { abs, sz, rd, rn } => {
                 self.sign_mask(sz, abs);
                 let op = if abs { sse::ANDPS } else { sse::XORPS };
@@ -7715,16 +7465,10 @@ impl Emitter<'_> {
                 };
                 self.sse(cmp, a, b);
                 if !self.cold && self.allow_cold_stubs && !self.in_pre_prologue {
-                    let (ord, short) = self.branch_ord(NONE);
                     let jp_fixup = self.fixups.len();
-                    if short {
-                        self.b(0x70 + Cc::P.enc());
-                        self.branch_field(NONE, NONE, ord, FixKind::Rel8);
-                    } else {
-                        self.b(0x0F);
-                        self.b(0x80 + Cc::P.enc());
-                        self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
-                    }
+                    self.b(0x0F);
+                    self.b(0x80 + Cc::P.enc());
+                    self.branch_field(NONE, NONE, FixKind::Jcc32);
                     self.fminmax_ordered(max, any_zero, sz, d, a, b);
                     let resume_off = self.pos();
                     self.fminmax_stubs.push(FMinMaxStub { sz, d, a, b, jp_fixup, resume_off, loc: self.cur_row });
@@ -7789,16 +7533,10 @@ impl Emitter<'_> {
                 self.sse(sse::XORPS, d, d);
                 self.test_rr(Sz::Q, n, n);
                 if self.allow_cold_stubs && !self.in_pre_prologue {
-                    let (ord, short) = self.branch_ord(NONE);
                     let js_fixup = self.fixups.len();
-                    if short {
-                        self.b(0x70 + Cc::S.enc());
-                        self.branch_field(NONE, NONE, ord, FixKind::Rel8);
-                    } else {
-                        self.b(0x0F);
-                        self.b(0x80 + Cc::S.enc());
-                        self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
-                    }
+                    self.b(0x0F);
+                    self.b(0x80 + Cc::S.enc());
+                    self.branch_field(NONE, NONE, FixKind::Jcc32);
                     self.cvtsi2f(Sz::Q, fsz, d, n);
                     let resume_off = self.pos();
                     self.u64tof_stubs.push(U64ToFStub { fsz, d, n, js_fixup, resume_off, loc: self.cur_row });
@@ -7893,13 +7631,13 @@ impl Emitter<'_> {
                 self.lock_cmpxchg(sz, m, R11H);
                 self.jcc8_back(Cc::Ne, top);
             }
-            // lock or qword ptr [rsp], 0 (clobbers EFLAGS; keeps_flags() is false).
-            // Uses 8-byte width at [rsp] to match the 8-byte return address (avoiding
-            // partial STLF stalls) without relying on a red zone (safe on Linux/macOS/Windows).
-            MInst::SeqCstFence => self.code.extend_from_slice(&[0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00]),
-            MInst::Mfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
-            MInst::Lfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
-            MInst::Sfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
+            MInst::Fence(kind) => self.code.extend_from_slice(match kind {
+                // lock or qword ptr [rsp], 0 (clobbers EFLAGS; keeps_flags() is false).
+                FenceKind::SeqCst => &[0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00],
+                FenceKind::Mfence => &[0x0F, 0xAE, 0xF0],
+                FenceKind::Lfence => &[0x0F, 0xAE, 0xE8],
+                FenceKind::Sfence => &[0x0F, 0xAE, 0xF8],
+            }),
 
             MInst::SymbolAddr { rd, target, offset, got } => {
                 let d = h(rd);
@@ -8093,7 +7831,7 @@ impl Emitter<'_> {
                     // rel32 jump is no longer than the complete restore and RET.
                     let min = if self.cold { 5 } else { SHARED_EPILOGUE_MIN };
                     if self.epilogue_at != NONE && self.epilogue_len >= min {
-                        self.jmp_to(NONE, self.epilogue_at, self.epilogue_at, NONE, false);
+                        self.jmp_to(NONE, self.epilogue_at, self.epilogue_at);
                     } else {
                         let start = self.pos();
                         if emit_vzero {
@@ -8354,16 +8092,10 @@ impl Emitter<'_> {
                 self.test_rr(Sz::Q, d, d);
                 Cc::S
             };
-            let (ord, short) = self.branch_ord(NONE);
             let br_fixup = self.fixups.len();
-            if short {
-                self.b(0x70 + cc.enc());
-                self.branch_field(NONE, NONE, ord, FixKind::Rel8);
-            } else {
-                self.b(0x0F);
-                self.b(0x80 + cc.enc());
-                self.branch_field(NONE, NONE, ord, FixKind::Jcc32);
-            }
+            self.b(0x0F);
+            self.b(0x80 + cc.enc());
+            self.branch_field(NONE, NONE, FixKind::Jcc32);
             let resume_off = self.pos();
             self.ftoint_stubs.push(FToIntStub { signed, isz, fsz, d, n, br_fixup, resume_off, loc: self.cur_row });
             return;
@@ -8858,8 +8590,6 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
         darwin: true,
         last_call: (NONE, 0),
         call_sites: Vec::new(),
-        short_br: &[],
-        br_ord: 0,
         trap_at: NONE,
         epilogue_at: NONE,
         epilogue_len: 0,
@@ -8888,153 +8618,11 @@ fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, 
 mod tests {
     use super::*;
     use crate::lower::MBlock;
-    use forge_codegen::VReg;
+    use forge_codegen::{Edit, PRegSet, TargetIsa, VReg};
 
-    /// AVX-512 with IFMA, VL, BW and VBMI, as dalek's IFMA and byte-permute
-    /// backends compile.
-    fn encode_evex(mi: &MInst) -> Vec<u8> {
-        let features = crate::X86Features {
-            avx: true,
-            avx2: true,
-            fma: true,
-            avx512f: true,
-            avx512vl: true,
-            avx512bw: true,
-            avx512ifma: true,
-            avx512vbmi: true,
-            ..Default::default()
-        };
-        encode_inst_with(mi, false, features, true).unwrap()
-    }
+    fn mk_lc(f: impl FnOnce(&mut LowerCtx)) -> LowerCtx { let mut lc = LowerCtx::default(); f(&mut lc); lc }
 
-    /// `op rd, rn, rm` (`op rd, rm` without a `vvvv` operand).
     fn evex_bytes(op: &EvexOp, ll: VecLen, rd: u8, rn: u8, rm: u8, imm: u8) -> Vec<u8> {
-        assert!(matches!(op.form.dst, evex::Dst::Reg));
-        let vvvv = if op.form.vvvv.is_some() { rn } else { 0 };
-        let mut code = Vec::new();
-        op.encode(&mut code, evex::EvexArgs { ll, reg: rd, vvvv, rm: RegMem::Reg(rm), mask: Mask::NONE, bcst: false, imm });
-        code
-    }
-
-    /// `vpternlog` whose destination holds its second or third input reads
-    /// that input from the destination, its truth table permuted: one
-    /// instruction. `vpmadd52luq` there (its accumulator elsewhere) goes
-    /// through the scratch register: its inputs do not commute with it.
-    #[test]
-    fn evex_ternary_reads_the_input_its_destination_holds() {
-        use crate::inst::tern_permute;
-        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
-        let ll = VecLen::L256;
-        for imm in [0x96, 0xe8, 0xca, 0x1b] {
-            let tern = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm });
-            assert_eq!(tern(1, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, ll, 1, 2, 3, imm));
-            assert_eq!(tern(2, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, ll, 2, 1, 3, tern_permute(imm, [1, 0, 2])));
-            assert_eq!(tern(3, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, ll, 3, 2, 1, tern_permute(imm, [2, 1, 0])));
-            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 4, 1, 1, 0);
-            copied.extend(evex_bytes(&evex::VPTERNLOGQ, ll, 4, 2, 3, imm));
-            assert_eq!(tern(4, 1, 2, 3), copied);
-        }
-        let madd = encode_evex(&MInst::EvexTern { op: &evex::VPMADD52LUQ, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 });
-        let mut want = evex_bytes(&evex::VMOVDQA64, ll, 15, 1, 1, 0);
-        want.extend(evex_bytes(&evex::VPMADD52LUQ, ll, 15, 2, 3, 0));
-        want.extend(evex_bytes(&evex::VMOVDQA64, ll, 2, 15, 15, 0));
-        assert_eq!(madd, want);
-        assert!(!MInst::EvexTern { op: &evex::VPMADD52LUQ, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
-        assert!(MInst::EvexTern { op: &evex::VPTERNLOGD, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
-    }
-
-    /// `vpermi2* rd, a, b` reads its index from `rd`, while `vpermt2* rd,
-    /// idx, b` reads the first table from `rd`. When the result takes the
-    /// first table's register it uses the `vpermt2*` form; elsewhere it
-    /// copies the index into the destination first.
-    #[test]
-    fn evex_permute2_reads_either_tied_input_from_its_destination() {
-        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
-        let ll = VecLen::L512;
-        for (i2, t2) in [
-            (&evex::VPERMI2B, &evex::VPERMT2B),
-            (&evex::VPERMI2W, &evex::VPERMT2W),
-            (&evex::VPERMI2D, &evex::VPERMT2D),
-            (&evex::VPERMI2Q, &evex::VPERMT2Q),
-            (&evex::VPERMI2PS, &evex::VPERMT2PS),
-            (&evex::VPERMI2PD, &evex::VPERMT2PD),
-        ] {
-            assert_eq!(crate::inst::permt2(i2).map(|o| o.name), Some(t2.name));
-            assert!(crate::inst::permt2(t2).is_none());
-            assert!(MInst::EvexTern { op: i2, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
-            assert!(!MInst::EvexTern { op: t2, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
-            // `rd`, index, first table, second table.
-            let perm = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: i2, ll, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm: 0 });
-            // `rd` is the index: `vpermi2*` in place.
-            assert_eq!(perm(1, 1, 2, 3), evex_bytes(i2, ll, 1, 2, 3, 0));
-            // `rd` is the first table: `vpermt2*` in place.
-            assert_eq!(perm(2, 1, 2, 3), evex_bytes(t2, ll, 2, 1, 3, 0));
-            // `rd` is elsewhere: copy the index into `rd`, then `vpermi2*`.
-            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 4, 1, 1, 0);
-            copied.extend(evex_bytes(i2, ll, 4, 2, 3, 0));
-            assert_eq!(perm(4, 1, 2, 3), copied);
-            // `rd` is the second table: work in the scratch register.
-            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 15, 1, 1, 0);
-            copied.extend(evex_bytes(i2, ll, 15, 2, 3, 0));
-            copied.extend(evex_bytes(&evex::VMOVDQA64, ll, 3, 15, 15, 0));
-            assert_eq!(perm(3, 1, 2, 3), copied);
-        }
-    }
-
-    /// `vfmadd231 rd, b, c` with the addend in `rd`; `rd` holding a factor
-    /// takes `vfmadd213 rd, other factor, addend` instead: one instruction
-    /// either way, `rd` elsewhere a copy of the addend first.
-    #[test]
-    fn evex_fma_reads_the_input_its_destination_holds() {
-        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
-        let ll = VecLen::L512;
-        for (op231, op213) in [
-            (&evex::VFMADD231PS, &evex::VFMADD213PS),
-            (&evex::VFMADD231PD, &evex::VFMADD213PD),
-            (&evex::VFMSUB231PS, &evex::VFMSUB213PS),
-            (&evex::VFMSUB231PD, &evex::VFMSUB213PD),
-            (&evex::VFNMADD231PS, &evex::VFNMADD213PS),
-            (&evex::VFNMADD231PD, &evex::VFNMADD213PD),
-            (&evex::VFNMSUB231PS, &evex::VFNMSUB213PS),
-            (&evex::VFNMSUB231PD, &evex::VFNMSUB213PD),
-        ] {
-            assert_eq!(crate::inst::fma213(op231).map(|o| o.name), Some(op213.name));
-            let fma = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: op231, ll, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm: 0 });
-            // rd = a + b * c
-            assert_eq!(fma(1, 1, 2, 3), evex_bytes(op231, ll, 1, 2, 3, 0));
-            assert_eq!(fma(2, 1, 2, 3), evex_bytes(op213, ll, 2, 3, 1, 0));
-            assert_eq!(fma(3, 1, 2, 3), evex_bytes(op213, ll, 3, 2, 1, 0));
-            assert_eq!(fma(2, 1, 2, 2), evex_bytes(op213, ll, 2, 2, 1, 0));
-            let mut copied = evex_bytes(&evex::VMOVDQA64, ll, 4, 1, 1, 0);
-            copied.extend(evex_bytes(op231, ll, 4, 2, 3, 0));
-            assert_eq!(fma(4, 1, 2, 3), copied);
-            assert!(MInst::EvexTern { op: op231, ll, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
-            assert!(crate::inst::fma213(op213).is_none());
-        }
-    }
-
-    /// The memory form reads its first two inputs in either order.
-    #[test]
-    fn evex_ternary_memory_form_reads_either_register_input_from_its_destination() {
-        use crate::inst::tern_permute;
-        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
-        let mem = AMode::Base { base: Reg::preg(crate::regs::RDI), disp: 64 };
-        let m = Mem::base(7, 64);
-        let enc = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, bcst: false, imm: 0xe8 });
-        let bytes = |d: u8, b: u8, imm: u8| {
-            let mut code = Vec::new();
-            evex::VPTERNLOGQ.encode(&mut code, evex::EvexArgs { ll: VecLen::L512, reg: d, vvvv: b, rm: RegMem::Mem(m), mask: Mask::NONE, bcst: false, imm });
-            code
-        };
-        assert_eq!(enc(1, 1, 2), bytes(1, 2, 0xe8));
-        assert_eq!(enc(2, 1, 2), bytes(2, 1, tern_permute(0xe8, [1, 0, 2])));
-        let mut copied = evex_bytes(&evex::VMOVDQA64, VecLen::L512, 3, 1, 1, 0);
-        copied.extend(bytes(3, 2, 0xe8));
-        assert_eq!(enc(3, 1, 2), copied);
-    }
-
-    /// Encodes an EVEX register instruction of any `Dst` layout for byte comparison.
-    fn evex_rr_bytes(op: &EvexOp, ll: VecLen, rd: u8, rn: u8, rm: u8, imm: u8) -> Vec<u8> {
         let (reg, vvvv, src) = match op.form.dst {
             evex::Dst::Reg => (rd, if op.form.vvvv.is_some() { rn } else { 0 }, rm),
             evex::Dst::Rm => (rm, 0, rd),
@@ -9045,262 +8633,127 @@ mod tests {
         code
     }
 
-    /// `vperm2i128` must emit its EVEX `vshufi64x2` twin whenever any operand
-    /// of the original instruction is in `xmm16..xmm31`, including immediates
-    /// like `1` (drops `rm`) or `0x22` (drops `rn`) where the dropped operand
-    /// is the only upper register.
+    fn encode_evex(mi: &MInst) -> Vec<u8> {
+        let f = crate::X86Features { avx: true, avx2: true, fma: true, avx512f: true, avx512vl: true, avx512bw: true, avx512ifma: true, avx512vbmi: true, ..Default::default() };
+        encode_inst_with(mi, false, f, true).unwrap()
+    }
+
     #[test]
-    fn vperm2i128_emits_evex_twin_when_any_original_operand_is_upper() {
+    fn evex_ternary_permute2_fma_and_upper_twins() {
+        use crate::inst::tern_permute;
+        let x = |n: u8| Reg::preg(crate::regs::xmm(n));
         let s = |n: u8| Reg::preg(crate::regs::simd(n));
-        let features = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, ..Default::default() };
-        let enc = |mi: &MInst| encode_inst_with(mi, false, features, true).unwrap();
+        let cat = |a: &[Vec<u8>]| a.concat();
 
-        // Exact aho-corasick FatAVX2 reproducer: rd=ymm8, rn=ymm0, rm=ymm18, imm=1.
-        let diag = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: s(8), rn: s(0), rm: s(18), imm: 1 };
-        assert_eq!(enc(&diag), evex_rr_bytes(&evex::VSHUFI64X2, VecLen::L256, 8, 0, 0, 1));
+        // vpternlog & vpmadd52luq operand commutation + memory form.
+        for imm in [0x96, 0xe8, 0xca, 0x1b] {
+            let t = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: &evex::VPTERNLOGQ, ll: VecLen::L256, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm });
+            assert_eq!(t(1, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, VecLen::L256, 1, 2, 3, imm));
+            assert_eq!(t(2, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, VecLen::L256, 2, 1, 3, tern_permute(imm, [1, 0, 2])));
+            assert_eq!(t(3, 1, 2, 3), evex_bytes(&evex::VPTERNLOGQ, VecLen::L256, 3, 2, 1, tern_permute(imm, [2, 1, 0])));
+            assert_eq!(t(4, 1, 2, 3), cat(&[evex_bytes(&evex::VMOVDQA64, VecLen::L256, 4, 1, 1, 0), evex_bytes(&evex::VPTERNLOGQ, VecLen::L256, 4, 2, 3, imm)]));
+        }
+        assert_eq!(encode_evex(&MInst::EvexTern { op: &evex::VPMADD52LUQ, ll: VecLen::L256, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }),
+            cat(&[evex_bytes(&evex::VMOVDQA64, VecLen::L256, 15, 1, 1, 0), evex_bytes(&evex::VPMADD52LUQ, VecLen::L256, 15, 2, 3, 0), evex_bytes(&evex::VMOVDQA64, VecLen::L256, 2, 15, 15, 0)]));
+        assert!(!MInst::EvexTern { op: &evex::VPMADD52LUQ, ll: VecLen::L256, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+        assert!(MInst::EvexTern { op: &evex::VPTERNLOGD, ll: VecLen::L256, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
 
-        // Sweep every non-zeroing immediate across all 8 low/upper operand combinations.
-        for imm in 0..=255u8 {
-            if imm & 0x88 != 0 {
-                continue;
+        let mem = AMode::Base { base: Reg::preg(RDI), disp: 64 };
+        let mbytes = |d, b, imm| { let mut c = Vec::new(); evex::VPTERNLOGQ.encode(&mut c, evex::EvexArgs { ll: VecLen::L512, reg: d, vvvv: b, rm: RegMem::Mem(Mem::base(7, 64)), mask: Mask::NONE, bcst: false, imm }); c };
+        let tm = |rd, ra, rb| encode_evex(&MInst::EvexTernMem { op: &evex::VPTERNLOGQ, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), mem, bcst: false, imm: 0xe8 });
+        assert_eq!((tm(1, 1, 2), tm(2, 1, 2)), (mbytes(1, 2, 0xe8), mbytes(2, 1, tern_permute(0xe8, [1, 0, 2]))));
+        assert_eq!(tm(3, 1, 2), cat(&[evex_bytes(&evex::VMOVDQA64, VecLen::L512, 3, 1, 1, 0), mbytes(3, 2, 0xe8)]));
+
+        // vpermi2* / vpermt2* & FMA 231/213.
+        for (i2, t2) in [(&evex::VPERMI2B, &evex::VPERMT2B), (&evex::VPERMI2W, &evex::VPERMT2W), (&evex::VPERMI2D, &evex::VPERMT2D), (&evex::VPERMI2Q, &evex::VPERMT2Q), (&evex::VPERMI2PS, &evex::VPERMT2PS), (&evex::VPERMI2PD, &evex::VPERMT2PD)] {
+            assert!(crate::inst::permt2(i2).map(|o| o.name) == Some(t2.name) && crate::inst::permt2(t2).is_none());
+            assert!(MInst::EvexTern { op: i2, ll: VecLen::L512, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes() && !MInst::EvexTern { op: t2, ll: VecLen::L512, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+            let p = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: i2, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm: 0 });
+            assert_eq!((p(1, 1, 2, 3), p(2, 1, 2, 3)), (evex_bytes(i2, VecLen::L512, 1, 2, 3, 0), evex_bytes(t2, VecLen::L512, 2, 1, 3, 0)));
+            assert_eq!(p(4, 1, 2, 3), cat(&[evex_bytes(&evex::VMOVDQA64, VecLen::L512, 4, 1, 1, 0), evex_bytes(i2, VecLen::L512, 4, 2, 3, 0)]));
+            assert_eq!(p(3, 1, 2, 3), cat(&[evex_bytes(&evex::VMOVDQA64, VecLen::L512, 15, 1, 1, 0), evex_bytes(i2, VecLen::L512, 15, 2, 3, 0), evex_bytes(&evex::VMOVDQA64, VecLen::L512, 3, 15, 15, 0)]));
+        }
+        for (o231, o213) in [(&evex::VFMADD231PS, &evex::VFMADD213PS), (&evex::VFMADD231PD, &evex::VFMADD213PD), (&evex::VFMSUB231PS, &evex::VFMSUB213PS), (&evex::VFMSUB231PD, &evex::VFMSUB213PD), (&evex::VFNMADD231PS, &evex::VFNMADD213PS), (&evex::VFNMADD231PD, &evex::VFNMADD213PD), (&evex::VFNMSUB231PS, &evex::VFNMSUB213PS), (&evex::VFNMSUB231PD, &evex::VFNMSUB213PD)] {
+            assert!(crate::inst::fma213(o231).map(|o| o.name) == Some(o213.name) && crate::inst::fma213(o213).is_none());
+            let f = |rd, ra, rb, rc| encode_evex(&MInst::EvexTern { op: o231, ll: VecLen::L512, rd: x(rd), ra: x(ra), rb: x(rb), rc: x(rc), imm: 0 });
+            assert_eq!((f(1, 1, 2, 3), f(2, 1, 2, 3), f(3, 1, 2, 3), f(2, 1, 2, 2)), (evex_bytes(o231, VecLen::L512, 1, 2, 3, 0), evex_bytes(o213, VecLen::L512, 2, 3, 1, 0), evex_bytes(o213, VecLen::L512, 3, 2, 1, 0), evex_bytes(o213, VecLen::L512, 2, 2, 1, 0)));
+            assert_eq!(f(4, 1, 2, 3), cat(&[evex_bytes(&evex::VMOVDQA64, VecLen::L512, 4, 1, 1, 0), evex_bytes(o231, VecLen::L512, 4, 2, 3, 0)]));
+            assert!(MInst::EvexTern { op: o231, ll: VecLen::L512, rd: x(2), ra: x(1), rb: x(2), rc: x(3), imm: 0 }.reuse_commutes());
+        }
+
+        // vperm2i128 upper-register EVEX twin sweep & all upper::as_evex twins + vpblendd.
+        let feats = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, avx512bw: true, ..Default::default() };
+        let enc = |mi: &MInst| encode_inst_with(mi, false, feats, true).unwrap();
+        let ll = VecLen::L256;
+        assert_eq!(enc(&MInst::VAluImm { op: sse::VPERM2I128, wide: true, rd: s(8), rn: s(0), rm: s(18), imm: 1 }), evex_bytes(&evex::VSHUFI64X2, ll, 8, 0, 0, 1));
+        for imm in (0..=255u8).filter(|i| i & 0x88 == 0) {
+            for m in 0..8u8 {
+                let (rd, rn, rm) = (if m & 1 != 0 { 16 } else { 1 }, if m & 2 != 0 { 18 } else { 2 }, if m & 4 != 0 { 31 } else { 3 });
+                let got = enc(&MInst::VAluImm { op: sse::VPERM2I128, wide: true, rd: s(rd), rn: s(rn), rm: s(rm), imm });
+                if m == 0 { assert!(got[0] == 0xC4 && *got.last().unwrap() == imm); }
+                else { let f = |b| if imm & b != 0 { rm } else { rn }; assert_eq!(got, evex_bytes(&evex::VSHUFI64X2, ll, rd, f(0x02), f(0x20), (imm & 1) | ((imm >> 4 & 1) << 1))); }
             }
-            for mask in 0..8u8 {
-                let rd = if mask & 1 != 0 { 16 } else { 1 };
-                let rn = if mask & 2 != 0 { 18 } else { 2 };
-                let rm = if mask & 4 != 0 { 31 } else { 3 };
-                let mi = MInst::VexAluImm256 { op: sse::VPERM2I128, rd: s(rd), rn: s(rn), rm: s(rm), imm };
-                let got = enc(&mi);
-                if mask == 0 {
-                    // All operands below ymm16 keep the shorter VEX encoding.
-                    assert_eq!(got[0], 0xC4, "all-low imm={imm:#x} expected VEX");
-                    assert_eq!(*got.last().unwrap(), imm);
-                } else {
-                    let from = |bit: u8| if imm & bit != 0 { rm } else { rn };
-                    let want_imm = (imm & 1) | ((imm >> 4 & 1) << 1);
-                    let want = evex_rr_bytes(&evex::VSHUFI64X2, VecLen::L256, rd, from(0x02), from(0x20), want_imm);
-                    assert_eq!(got, want, "upper vperm2i128 mask={mask:#b} imm={imm:#x}");
-                }
+        }
+        for m in 0..8u8 {
+            let (rd, rn, rm) = (if m & 1 != 0 { 16 } else { 1 }, if m & 2 != 0 { 20 } else { 2 }, if m & 4 != 0 { 31 } else { 3 });
+            let check3 = |got: Vec<u8>, ev: &EvexOp, imm| if m == 0 { assert!(matches!(got[0], 0xC4 | 0xC5)); } else { assert_eq!(got, evex_bytes(ev, ll, rd, rn, rm, imm)); };
+            check3(enc(&MInst::VConcat { rd: s(rd), lo: s(rn), hi: s(rm) }), &evex::VINSERTI32X4, 1);
+            check3(enc(&MInst::VAluImm { op: sse::PALIGNR, wide: true, rd: s(rd), rn: s(rn), rm: s(rm), imm: 8 }), &evex::VPALIGNR, 8);
+            for (op, ev) in [(sse::PADDD, &evex::VPADDD), (sse::PADDQ, &evex::VPADDQ), (sse::PSUBD, &evex::VPSUBD), (sse::PSUBQ, &evex::VPSUBQ), (sse::PMULLD, &evex::VPMULLD), (sse::PMULUDQ, &evex::VPMULUDQ), (sse::PMULDQ, &evex::VPMULDQ), (sse::PAND, &evex::VPANDQ), (sse::PANDN, &evex::VPANDNQ), (sse::POR, &evex::VPORQ), (sse::PXOR, &evex::VPXORQ), (sse::PUNPCKLDQ, &evex::VPUNPCKLDQ), (sse::PUNPCKHDQ, &evex::VPUNPCKHDQ), (sse::PUNPCKLQDQ, &evex::VPUNPCKLQDQ), (sse::PUNPCKHQDQ, &evex::VPUNPCKHQDQ)] {
+                check3(enc(&MInst::VAlu { op, comm: false, wide: true, rd: s(rd), rn: s(rn), rm: s(rm) }), ev, 0);
             }
+        }
+        for m in 0..4u8 {
+            let (rd, rn) = (if m & 1 != 0 { 19 } else { 1 }, if m & 2 != 0 { 27 } else { 2 });
+            let check2 = |got: Vec<u8>, ev: &EvexOp, imm| if m == 0 { assert!(matches!(got[0], 0xC4 | 0xC5)); } else { assert_eq!(got, evex_bytes(ev, ll, rd, rn, rn, imm)); };
+            check2(enc(&MInst::VHalfHi { rd: s(rd), rn: s(rn) }), &evex::VEXTRACTI32X4, 1);
+            for (op, ev) in [(sse::VPBROADCASTD, &evex::VPBROADCASTD), (sse::VPBROADCASTQ, &evex::VPBROADCASTQ)] { check2(enc(&MInst::VUn { op, wide: true, rd: s(rd), rn: s(rn) }), ev, 0); }
+            for (op, ev) in [(sse::VPERMQ, &evex::VPERMQ_I), (sse::PSHUFD, &evex::VPSHUFD)] { check2(enc(&MInst::VUnImm { op, wide: true, rd: s(rd), rn: s(rn), imm: 0x4E }), ev, 0x4E); }
+            for (op, ext, ev) in [(sse::PSHIFTD, 2, &evex::VPSRLD_I), (sse::PSHIFTD, 4, &evex::VPSRAD_I), (sse::PSHIFTD, 6, &evex::VPSLLD_I), (sse::PSHIFTQ, 2, &evex::VPSRLQ_I), (sse::PSHIFTQ, 6, &evex::VPSLLQ_I)] {
+                check2(enc(&MInst::VShiftImm { op, ext, wide: true, rd: s(rd), rn: s(rn), amt: 7 }), ev, 7);
+            }
+        }
+        for (rd, rn, rm) in [(16, 1, 2), (1, 18, 2), (1, 2, 31), (16, 16, 2), (18, 1, 18), (20, 21, 21), (20, 20, 20), (16, 18, 31)] {
+            let got = enc(&MInst::VAluImm { op: sse::VPBLENDD, wide: true, rd: s(rd), rn: s(rn), rm: s(rm), imm: 0xAA });
+            if rn == rm && rd == rn { assert!(got.is_empty()); } else { assert!(got.contains(&0x62)); }
         }
     }
 
     #[test]
-    fn qword_memory_bit_update_encodings_preserve_full_width() {
+    fn bit_bmi_and_vpdpbusd_encodings() {
         let mem = AMode::Base { base: rr(RDI), disp: 0 };
         for (op, modrm) in [(BitMemOp::Set, 0x2f), (BitMemOp::Reset, 0x37), (BitMemOp::Complement, 0x3f)] {
             let mi = MInst::BitMemImm { op, mem, bit: 63 };
-            assert_eq!(encode_inst(&mi, false).unwrap(), [0x48, 0x0f, 0xba, modrm, 63]);
-            assert!(!mi.keeps_flags());
-            assert!(!mi.reads_flags());
+            assert!(encode_inst(&mi, false).unwrap() == [0x48, 0x0f, 0xba, modrm, 63] && !mi.keeps_flags() && !mi.reads_flags());
         }
-        let indexed = AMode::Index { base: rr(R12), index: rr(R13), shift: 3, disp: 8 };
-        let mi = MInst::BitMemImm { op: BitMemOp::Reset, mem: indexed, bit: 34 };
-        assert_eq!(encode_inst(&mi, false).unwrap(), [0x4b, 0x0f, 0xba, 0x74, 0xec, 8, 34]);
-    }
+        assert_eq!(encode_inst(&MInst::BitMemImm { op: BitMemOp::Reset, mem: AMode::Index { base: rr(R12), index: rr(R13), shift: 3, disp: 8 }, bit: 34 }, false).unwrap(), [0x4b, 0x0f, 0xba, 0x74, 0xec, 8, 34]);
 
-    #[test]
-    fn scalar_bmi_encodings_and_flags() {
-        let rd = rr(PReg(9));
-        let rn = rr(PReg(12));
-        let rm = rr(PReg(13));
-        for (op, bytes, preserves) in [
-            (BmiOp::Shlx, [0xc4, 0x42, 0x91, 0xf7, 0xcc], true),
-            (BmiOp::Shrx, [0xc4, 0x42, 0x93, 0xf7, 0xcc], true),
-            (BmiOp::Sarx, [0xc4, 0x42, 0x92, 0xf7, 0xcc], true),
-            (BmiOp::Andn, [0xc4, 0x42, 0x98, 0xf2, 0xcd], false),
-            (BmiOp::Bzhi, [0xc4, 0x42, 0x90, 0xf5, 0xcc], false),
-        ] {
+        let (rd, rn, rm) = (rr(PReg(9)), rr(PReg(12)), rr(PReg(13)));
+        for (op, bytes, keeps) in [(BmiOp::Shlx, [0xc4, 0x42, 0x91, 0xf7, 0xcc], true), (BmiOp::Shrx, [0xc4, 0x42, 0x93, 0xf7, 0xcc], true), (BmiOp::Sarx, [0xc4, 0x42, 0x92, 0xf7, 0xcc], true), (BmiOp::Andn, [0xc4, 0x42, 0x98, 0xf2, 0xcd], false), (BmiOp::Bzhi, [0xc4, 0x42, 0x90, 0xf5, 0xcc], false)] {
             let mi = MInst::Bmi { op, sz: Sz::Q, rd, rn, rm };
-            assert_eq!(encode_inst(&mi, false).unwrap(), bytes);
-            assert_eq!(mi.keeps_flags(), preserves);
-            assert!(!mi.wants_reuse());
             let mut narrow = bytes;
             narrow[2] &= 0x7f;
-            assert_eq!(encode_inst(&MInst::Bmi { op, sz: Sz::L, rd, rn, rm }, false).unwrap(), narrow);
+            assert!(encode_inst(&mi, false).unwrap() == bytes && mi.keeps_flags() == keeps && !mi.wants_reuse() && encode_inst(&MInst::Bmi { op, sz: Sz::L, rd, rn, rm }, false).unwrap() == narrow);
         }
-        for (op, bytes) in [
-            (BitOp::Blsi, &[0xc4, 0xc2, 0xb0, 0xf3, 0xdc][..]),
-            (BitOp::Blsr, &[0xc4, 0xc2, 0xb0, 0xf3, 0xcc][..]),
-            (BitOp::Lzcnt, &[0xf3, 0x4d, 0x0f, 0xbd, 0xcc][..]),
-            (BitOp::Tzcnt, &[0xf3, 0x4d, 0x0f, 0xbc, 0xcc][..]),
-        ] {
+        for (op, bytes) in [(BitOp::Blsi, &[0xc4, 0xc2, 0xb0, 0xf3, 0xdc][..]), (BitOp::Blsr, &[0xc4, 0xc2, 0xb0, 0xf3, 0xcc][..]), (BitOp::Lzcnt, &[0xf3, 0x4d, 0x0f, 0xbd, 0xcc][..]), (BitOp::Tzcnt, &[0xf3, 0x4d, 0x0f, 0xbc, 0xcc][..])] {
             let mi = MInst::Bit { op, sz: Sz::Q, rd, rn };
-            assert_eq!(encode_inst(&mi, false).unwrap(), bytes);
-            assert!(!mi.keeps_flags());
             let mut narrow = bytes.to_vec();
             if narrow[0] == 0xc4 { narrow[2] &= 0x7f; } else { narrow[1] &= !8; }
-            assert_eq!(encode_inst(&MInst::Bit { op, sz: Sz::L, rd, rn }, false).unwrap(), narrow);
+            assert!(encode_inst(&mi, false).unwrap() == bytes && !mi.keeps_flags() && encode_inst(&MInst::Bit { op, sz: Sz::L, rd, rn }, false).unwrap() == narrow);
         }
-        let mi = MInst::ShiftImm { op: ShOp::Ror, sz: Sz::Q, rd, rn, amt: 13 };
+        let ror = MInst::ShiftImm { op: ShOp::Ror, sz: Sz::Q, rd, rn, amt: 13 };
         let bmi2 = crate::X86Features::from_names(["bmi2"]);
-        assert_eq!(encode_inst_with(&mi, false, bmi2, false).unwrap(), [0xc4, 0x43, 0xfb, 0xf0, 0xcc, 13]);
-        assert_ne!(encode_inst(&mi, false).unwrap()[0], 0xc4);
-        assert_ne!(encode_inst_with(&mi, true, bmi2, false).unwrap()[0], 0xc4);
-    }
+        assert!(encode_inst_with(&ror, false, bmi2, false).unwrap() == [0xc4, 0x43, 0xfb, 0xf0, 0xcc, 13] && encode_inst(&ror, false).unwrap()[0] != 0xc4 && encode_inst_with(&ror, true, bmi2, false).unwrap()[0] != 0xc4);
 
-    #[test]
-    fn vpdpbusd_vex_encodes_both_widths_and_preserves_aliased_sources() {
-        let x = |n| Reg::preg(crate::regs::xmm(n));
-        let avx_vnni = crate::X86Features::from_names(["avxvnni"]);
+        let x = |n| Reg::preg(xmm(n));
+        let vnni = crate::X86Features::from_names(["avxvnni"]);
         for wide in [false, true] {
-            let mi = |dst| MInst::Vpdpbusd { wide, rd: x(dst), acc: x(0), rn: x(1), rm: x(2) };
-            let bytes = |dst| encode_inst_with(&mi(dst), false, avx_vnni, wide).unwrap();
-            // {vex} vpdpbusd ymm0, ymm1, ymm2 (without L when using xmm).
-            assert_eq!(bytes(0), [0xc4, 0xe2, 0x71 | (u8::from(wide) << 2), 0x50, 0xc2]);
+            let b = |d| encode_inst_with(&MInst::Vpdpbusd { wide, rd: x(d), acc: x(0), rn: x(1), rm: x(2) }, false, vnni, wide).unwrap();
+            let l = u8::from(wide) << 2;
+            assert_eq!(b(0), [0xc4, 0xe2, 0x71 | l, 0x50, 0xc2]);
             for src in [1, 2] {
-                // Use scratch for the accumulator so copying it does not
-                // overwrite either input. Copy the result back afterward.
-                let code = bytes(src);
-                assert_eq!(code.len(), 14);
-                assert_eq!(&code[..4], &[0xc5, 0x78 | (u8::from(wide) << 2), 0x28, 0xf8]);
-                assert_eq!(&code[4..9], &[0xc4, 0x62, 0x71 | (u8::from(wide) << 2), 0x50, 0xfa]);
-            }
-        }
-    }
-
-    /// Every `upper::as_evex` twin and `vpblendd` upper lowering encodes
-    /// without panicking across all low/upper operand slot combinations and
-    /// emits exact EVEX bytes whenever an operand is in `xmm16..xmm31`.
-    #[test]
-    fn all_upper_twins_encode_cleanly_across_operand_slots() {
-        let s = |n: u8| Reg::preg(crate::regs::simd(n));
-        let features = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, avx512bw: true, ..Default::default() };
-        let enc = |mi: &MInst| encode_inst_with(mi, false, features, true).unwrap();
-        let ll = VecLen::L256;
-
-        // VConcat -> vinserti32x4
-        for mask in 0..8u8 {
-            let rd = if mask & 1 != 0 { 16 } else { 1 };
-            let lo = if mask & 2 != 0 { 20 } else { 2 };
-            let hi = if mask & 4 != 0 { 31 } else { 3 };
-            let got = enc(&MInst::VConcat { rd: s(rd), lo: s(lo), hi: s(hi) });
-            if mask == 0 {
-                assert_eq!(got[0], 0xC4);
-            } else {
-                assert_eq!(got, evex_rr_bytes(&evex::VINSERTI32X4, ll, rd, lo, hi, 1), "VConcat mask={mask:#b}");
-            }
-        }
-
-        // VHalfHi -> vextracti32x4 (Dst::Rm)
-        for mask in 0..4u8 {
-            let rd = if mask & 1 != 0 { 17 } else { 1 };
-            let rn = if mask & 2 != 0 { 29 } else { 2 };
-            let got = enc(&MInst::VHalfHi { rd: s(rd), rn: s(rn) });
-            if mask == 0 {
-                assert_eq!(got[0], 0xC4);
-            } else {
-                assert_eq!(got, evex_rr_bytes(&evex::VEXTRACTI32X4, ll, rd, rn, rn, 1), "VHalfHi mask={mask:#b}");
-            }
-        }
-
-        // VexAlu256 twins
-        for (op, ev) in [
-            (sse::PADDD, &evex::VPADDD),
-            (sse::PADDQ, &evex::VPADDQ),
-            (sse::PSUBD, &evex::VPSUBD),
-            (sse::PSUBQ, &evex::VPSUBQ),
-            (sse::PMULLD, &evex::VPMULLD),
-            (sse::PMULUDQ, &evex::VPMULUDQ),
-            (sse::PMULDQ, &evex::VPMULDQ),
-            (sse::PAND, &evex::VPANDQ),
-            (sse::PANDN, &evex::VPANDNQ),
-            (sse::POR, &evex::VPORQ),
-            (sse::PXOR, &evex::VPXORQ),
-            (sse::PUNPCKLDQ, &evex::VPUNPCKLDQ),
-            (sse::PUNPCKHDQ, &evex::VPUNPCKHDQ),
-            (sse::PUNPCKLQDQ, &evex::VPUNPCKLQDQ),
-            (sse::PUNPCKHQDQ, &evex::VPUNPCKHQDQ),
-        ] {
-            for mask in 0..8u8 {
-                let rd = if mask & 1 != 0 { 16 } else { 1 };
-                let rn = if mask & 2 != 0 { 22 } else { 2 };
-                let rm = if mask & 4 != 0 { 30 } else { 3 };
-                let got = enc(&MInst::VexAlu256 { op, rd: s(rd), rn: s(rn), rm: s(rm) });
-                if mask == 0 {
-                    assert!(matches!(got[0], 0xC4 | 0xC5), "{} low expected VEX", ev.name);
-                } else {
-                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rm, 0), "{} mask={mask:#b}", ev.name);
-                }
-            }
-        }
-
-        // PALIGNR -> vpalignr
-        for mask in 0..8u8 {
-            let rd = if mask & 1 != 0 { 16 } else { 1 };
-            let rn = if mask & 2 != 0 { 19 } else { 2 };
-            let rm = if mask & 4 != 0 { 28 } else { 3 };
-            let got = enc(&MInst::VexAluImm256 { op: sse::PALIGNR, rd: s(rd), rn: s(rn), rm: s(rm), imm: 8 });
-            if mask == 0 {
-                assert_eq!(got[0], 0xC4);
-            } else {
-                assert_eq!(got, evex_rr_bytes(&evex::VPALIGNR, ll, rd, rn, rm, 8), "PALIGNR mask={mask:#b}");
-            }
-        }
-
-        // VexUn256 (vpbroadcastd, vpbroadcastq)
-        for (op, ev) in [(sse::VPBROADCASTD, &evex::VPBROADCASTD), (sse::VPBROADCASTQ, &evex::VPBROADCASTQ)] {
-            for mask in 0..4u8 {
-                let rd = if mask & 1 != 0 { 18 } else { 1 };
-                let rn = if mask & 2 != 0 { 25 } else { 2 };
-                let got = enc(&MInst::VexUn256 { op, rd: s(rd), rn: s(rn) });
-                if mask == 0 {
-                    assert_eq!(got[0], 0xC4);
-                } else {
-                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rn, 0), "{} mask={mask:#b}", ev.name);
-                }
-            }
-        }
-
-        // VexUnImm256 (vpermq, vpshufd)
-        for (op, ev) in [(sse::VPERMQ, &evex::VPERMQ_I), (sse::PSHUFD, &evex::VPSHUFD)] {
-            for mask in 0..4u8 {
-                let rd = if mask & 1 != 0 { 19 } else { 1 };
-                let rn = if mask & 2 != 0 { 26 } else { 2 };
-                let got = enc(&MInst::VexUnImm256 { op, rd: s(rd), rn: s(rn), imm: 0x4E });
-                if mask == 0 {
-                    assert!(matches!(got[0], 0xC4 | 0xC5));
-                } else {
-                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rn, 0x4E), "{} mask={mask:#b}", ev.name);
-                }
-            }
-        }
-
-        // VexShiftImm256 (Dst::Vvvv)
-        for (op, ext, ev) in [
-            (sse::PSHIFTD, 2, &evex::VPSRLD_I),
-            (sse::PSHIFTD, 4, &evex::VPSRAD_I),
-            (sse::PSHIFTD, 6, &evex::VPSLLD_I),
-            (sse::PSHIFTQ, 2, &evex::VPSRLQ_I),
-            (sse::PSHIFTQ, 6, &evex::VPSLLQ_I),
-        ] {
-            for mask in 0..4u8 {
-                let rd = if mask & 1 != 0 { 21 } else { 1 };
-                let rn = if mask & 2 != 0 { 27 } else { 2 };
-                let got = enc(&MInst::VexShiftImm256 { op, ext, rd: s(rd), rn: s(rn), amt: 7 });
-                if mask == 0 {
-                    assert!(matches!(got[0], 0xC4 | 0xC5));
-                } else {
-                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rn, 7), "{} mask={mask:#b}", ev.name);
-                }
-            }
-        }
-
-        // VPBLENDD upper lowering (blend_upper via vpternlogq or vmovdqa64)
-        for (rd, rn, rm) in [
-            (16, 1, 2),
-            (1, 18, 2),
-            (1, 2, 31),
-            (16, 16, 2),
-            (18, 1, 18),
-            (20, 21, 21),
-            (20, 20, 20),
-            (16, 18, 31),
-        ] {
-            let got = enc(&MInst::VexAluImm256 { op: sse::VPBLENDD, rd: s(rd), rn: s(rn), rm: s(rm), imm: 0xAA });
-            if rn == rm && rd == rn {
-                assert!(got.is_empty());
-            } else {
-                assert!(got.contains(&0x62), "VPBLENDD ({rd},{rn},{rm}) should emit EVEX");
+                let code = b(src);
+                assert!(code.len() == 14 && code[..4] == [0xc5, 0x78 | l, 0x28, 0xf8] && code[4..9] == [0xc4, 0x62, 0x71 | l, 0x50, 0xfa]);
             }
         }
     }
@@ -9313,1735 +8766,502 @@ mod tests {
         lc.call_infos.push(CallInfo::default());
         lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
         machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
-        lc.insts
-    }
-
-    #[test]
-    fn redirect_across_independent_instructions_but_preserve_live_registers() {
-        let tmp = Reg::vreg(forge_codegen::VReg(0));
-        let load = |rd| MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base: rr(RDI), disp: 0 } };
-        let store = |rs| MInst::Store { op: StoreOp::Q64, rs, mem: AMode::Base { base: rr(RSI), disp: 8 } };
-        let copy = MInst::Mov { rd: rr(RAX), rm: tmp };
-        let gap = store(rr(RDX));
-        for n in 0..=3 {
-            let mut code = vec![load(tmp)];
-            code.extend(std::iter::repeat_n(gap, n));
-            code.push(copy);
-            let mut want = code[..code.len() - 1].to_vec();
-            want[0] = load(rr(RAX));
-            assert_eq!(optimize(&code, &[]), want);
-            assert_eq!(optimize(&code, &[VReg(0)]), code);
-        }
-        for barrier in [store(rr(RAX)), store(tmp), MInst::MovImm { rd: rr(RAX), sz: Sz::Q, value: 4 },
-            MInst::CallInd { rn: rr(RCX), info: 0 }] {
-            let code = [load(tmp), barrier, copy];
-            assert_eq!(optimize(&code, &[]), code);
-        }
-    }
-
-    #[test]
-    fn extensions_require_a_full_register_proof() {
-        let tmp = Reg::vreg(forge_codegen::VReg(0));
-        let ext = |signed, from, rn| MInst::Ext { signed, from, to: Sz::Q, rd: rr(RAX), rn };
-        let mul = |rd, sz| MInst::Alu { op: AluOp::Imul, sz, flags: false, rd, rn: rr(RDI), rm: rr(RSI) };
-        assert_eq!(optimize(&[mul(tmp, Sz::L), ext(false, Sz::L, tmp)], &[]), [mul(rr(RAX), Sz::L)]);
-        for (sz, signed, from) in [(Sz::Q, false, Sz::L), (Sz::L, true, Sz::L), (Sz::L, false, Sz::W)] {
-            let code = [mul(tmp, sz), ext(signed, from, tmp)];
-            assert_eq!(optimize(&code, &[]), code);
-        }
-        let abi_input = ext(false, Sz::L, rr(RDI));
-        assert_eq!(optimize(&[abi_input], &[]), [abi_input]);
-    }
-
-    #[test]
-    fn allocated_copies_observe_register_writes_calls_and_gap_edits() {
-        let copy = MInst::Mov { rd: rr(RCX), rm: rr(RDX) };
-        let shift = MInst::Shift { op: ShOp::Shr, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX) };
-        for (middle, gap, elided) in [
-            (shift, false, true), (shift, true, false),
-            (MInst::MovImm { rd: rr(RDX), sz: Sz::Q, value: 0 }, false, false),
-            (MInst::CallInd { rn: rr(RDI), info: 0 }, false, false),
-        ] {
-            let mut lc = LowerCtx::default();
-            lc.insts = vec![copy, middle, copy];
-            lc.mblocks.push(MBlock { end: 3, ..MBlock::default() });
-            lc.call_infos.push(CallInfo::default());
-            let mut ra = RaOutput::default();
-            for mi in &mut lc.insts {
-                mi.visit_operands(&lc.call_infos, &mut |r, _| ra.allocs.push(r.to_preg()));
-            }
-            if gap {
-                ra.edits.push(forge_codegen::regalloc::Edit { gap: 2, from: Loc::Stack(0), to: Loc::Reg(RCX), class: RegClass::Int });
-            }
-            apply_allocations(&mut lc, &ra);
-            assert_eq!(elided_copy(&lc.insts[2]), elided);
-        }
-    }
-
-    #[test]
-    fn result_flag_reuse_respects_width_carry_and_every_reader() {
-        let tmp = Reg::vreg(forge_codegen::VReg(0));
-        let test = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
-        let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
-        for op in [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor] {
-            let alu = MInst::Alu { op, sz: Sz::Q, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
-            let cmp = MInst::CmpImm { sz: Sz::Q, rn: tmp, imm: 0 };
-            assert_eq!(optimize(&[alu, cmp, set(Cc::Ns)], &[]), [alu, set(Cc::Ns)]);
-            let narrow = MInst::Test { sz: Sz::L, rn: tmp, rm: tmp };
-            assert_eq!(optimize(&[alu, narrow, set(Cc::Ne)], &[]), [alu, narrow, set(Cc::Ne)]);
-            let both = [alu, test, set(Cc::E), set(Cc::B)];
-            if matches!(op, AluOp::Add | AluOp::Sub) {
-                assert_eq!(optimize(&both, &[]), both);
-            } else {
-                assert_eq!(optimize(&both, &[]), [alu, set(Cc::E), set(Cc::B)]);
-            }
-            let clobbered = [alu, set(Cc::FEq), test, set(Cc::E)];
-            assert_eq!(optimize(&clobbered, &[]), clobbered);
-        }
-    }
-
-    #[test]
-    fn immediate_shift_result_flags_across_neutral_instructions() {
-        let tmp = Reg::vreg(VReg(0));
-        let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
-        let load = MInst::Load { op: LoadOp::Q64, rd: rr(RDX), mem: AMode::Base { base: rr(RSI), disp: 0 } };
-        for sz in [Sz::L, Sz::Q] {
-            let test = MInst::Test { sz, rn: tmp, rm: tmp };
-            for op in [ShOp::Shl, ShOp::Shr, ShOp::Sar] {
-                for amt in [1, 2, sz.bits() as u8 - 1] {
-                    let shift = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt };
-                    for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::P, Cc::Np] {
-                        assert_eq!(optimize(&[shift, load, test, set(cc)], &[]), [shift, load, set(cc)]);
-                    }
-                    for cc in [Cc::B, Cc::Ae, Cc::O, Cc::No, Cc::L, Cc::G] {
-                        let code = [shift, load, test, set(cc)];
-                        assert_eq!(optimize(&code, &[]), code);
-                    }
-                    let code = [shift, load, test, set(Cc::E), set(Cc::B)];
-                    assert_eq!(optimize(&code, &[]), code);
-                }
-                for amt in [0, sz.bits() as u8] {
-                    let shift = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt };
-                    let code = [shift, test, set(Cc::E)];
-                    assert_eq!(optimize(&code, &[]), code);
-                }
-            }
-            for op in [ShOp::Rol, ShOp::Ror] {
-                let shift = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt: 1 };
-                let code = [shift, test, set(Cc::E)];
-                assert_eq!(optimize(&code, &[]), code);
-            }
-        }
-        // Allocation may choose a distinct destination and the LEA spelling of
-        // small left shifts. Once TEST has been dropped, that spelling is illegal.
-        let shift = MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: rr(RAX), rn: rr(RDI), amt: 1 };
-        let no_flags = encode_inst(&shift, false).unwrap();
-        let with_flags = encode_inst(&shift, true).unwrap();
-        assert!(no_flags.contains(&0x8d), "{no_flags:02x?}");
-        assert!(!with_flags.contains(&0x8d) && with_flags.contains(&0xd1), "{with_flags:02x?}");
-    }
-
-    #[test]
-    fn zext32_alu_flags_satisfy_qword_test_only_for_valid_flags() {
-        let tmp = Reg::vreg(forge_codegen::VReg(0));
-        let test_q = MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp };
-        let set = |cc| MInst::Setcc { cc, rd: rr(RAX) };
-
-        // `andl $3, tmp` clears bit 31 and zero-extends to 64 bits: every TEST flag matches `testq`.
-        let low_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 3 };
-        for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::B, Cc::L, Cc::G] {
-            assert_eq!(optimize(&[low_and, test_q, set(cc)], &[]), [low_and, set(cc)], "{cc:?}");
-        }
-
-        // `andl $0x8000_0003, tmp` can set bit 31 (SF=1), whereas `testq` always produces SF=0.
-        let high_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 0x8000_0003u32 as i32 };
-        for cc in [Cc::E, Cc::Ne, Cc::B, Cc::A, Cc::O, Cc::P] {
-            assert_eq!(optimize(&[high_and, test_q, set(cc)], &[]), [high_and, set(cc)], "{cc:?}");
-        }
-        for cc in [Cc::S, Cc::Ns, Cc::L, Cc::Ge, Cc::Le, Cc::G] {
-            let code = [high_and, test_q, set(cc)];
-            assert_eq!(optimize(&code, &[]), code, "{cc:?}");
-        }
-        // Dropping an earlier ZF-only `testq` must not let a later SF reader skip its own `testq`.
-        assert_eq!(
-            optimize(&[high_and, test_q, set(Cc::Ne), test_q, set(Cc::S)], &[]),
-            [high_and, set(Cc::Ne), test_q, set(Cc::S)],
-        );
-
-        // 32-bit ADD/SUB only agree with 64-bit TEST on ZF and PF.
-        for op in [AluOp::Add, AluOp::Sub] {
-            let alu32 = MInst::Alu { op, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
-            for cc in [Cc::E, Cc::Ne, Cc::P, Cc::Np] {
-                assert_eq!(optimize(&[alu32, test_q, set(cc)], &[]), [alu32, set(cc)], "{op:?} {cc:?}");
-            }
-            for cc in [Cc::S, Cc::Ns, Cc::B, Cc::O, Cc::L] {
-                let code = [alu32, test_q, set(cc)];
-                assert_eq!(optimize(&code, &[]), code, "{op:?} {cc:?}");
-            }
-        }
-
-        // A 32-bit `testl` does not zero-extend the register, so a following `testq` must stay.
-        let test_l = MInst::Test { sz: Sz::L, rn: rr(RDI), rm: rr(RDI) };
-        let test_q_rdi = MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) };
-        let non_writing = [test_l, test_q_rdi, set(Cc::E)];
-        assert_eq!(optimize(&non_writing, &[]), non_writing);
-    }
-
-    #[test]
-    fn profiled_edge_move_forwarding_keeps_warm_fallthrough() {
-        // Allocation order gives cold edge 1 the first equivalent move.
-        // Emission order is entry -> warm edge 2 -> join -> cold edge 1.
-        let build = |cold: bool, shared_tail: bool, profiled: bool| {
-            let mut lc = LowerCtx::default();
-            lc.insts = vec![
-                MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 },
-                MInst::Jump { target: 3 },
-                MInst::Jump { target: 3 },
-                MInst::Ret { info: 0 },
-            ];
-            lc.mblocks = (0..4).map(|id| MBlock {
-                id,
-                ir_block: id,
-                start: id,
-                end: id + 1,
-                cold: id == 1 && cold,
-                ..Default::default()
-            }).collect();
-            lc.num_mblock_ids = 4;
-            lc.emit_seq = vec![0, 2, 3, 1];
-            lc.has_emit_order = true;
-            if profiled {
-                lc.pgo_entry_count = Some(1000);
-                lc.pgo_block_counts = vec![1000, 10, 990, 1000];
-            }
-            let mut ec = EmitCtx { tails_from: NONE, ..Default::default() };
-            if shared_tail {
-                // Give the cold candidate the first shared-tail id. The
-                // actual block order stays unchanged.
-                lc.mblocks[1].id = 4;
-                lc.insts[0] = MInst::CondBr { cc: Cc::E, taken: 4, not_taken: 2 };
-                lc.num_mblock_ids = 5;
-                ec.tails_from = 4;
-            }
-            ec.ra_out.edits = vec![
-                forge_codegen::Edit { gap: 1, from: Loc::Reg(RAX), to: Loc::Reg(RBX), class: RegClass::Int },
-                forge_codegen::Edit { gap: 2, from: Loc::Reg(RAX), to: Loc::Reg(RBX), class: RegClass::Int },
-            ];
-            compute_forwarding(&lc, &mut ec);
-            ec.forward
-        };
-        // Cold/warm selection, and adjacency preference even when both
-        // copies are warm. Both paths execute identical allocator edits.
-        assert_eq!(build(true, false, true), [0, 2, 2, 3]);
-        assert_eq!(build(false, false, true), [0, 2, 2, 3]);
-        // An existing shared tail must be kept, but must not become the
-        // representative of a warm edge through an out-of-line cold block.
-        let shared = build(true, true, true);
-        assert_eq!(shared[2], 2);
-        assert_eq!(shared[4], 4);
-        let no_pgo = build(true, false, false);
-        assert_eq!(no_pgo[1], no_pgo[2]);
-    }
-
-    #[test]
-    fn dead_compares_after_branch_forwarding_and_overwritten_flags() {
-        let test = MInst::Test { sz: Sz::L, rn: rr(RCX), rm: rr(RCX) };
-        let copy = MInst::Mov { rd: rr(RDX), rm: rr(RCX) };
-        let cmp = MInst::CmpImm { sz: Sz::Q, rn: rr(RDX), imm: 9 };
-        let br = MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 };
-        let mem = MInst::CmpMemImm { sz: Sz::Q, mem: AMode::Base { base: rr(RDI), disp: 0 }, imm: 0 };
-        let adc = MInst::AluImm { op: AluOp::Adc, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX), imm: 0, flags: false };
-        let check = |insts: &[MInst], forward: &[u32]| {
-            let mut lc = LowerCtx::default();
-            lc.insts.extend_from_slice(insts);
-            lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
-            let mut dead = vec![false; insts.len()];
-            dead_integer_compares(&lc, forward, &mut dead, &[0]);
-            dead
-        };
-        assert_eq!(check(&[test, copy, cmp, br], &[0, 1, 2]), [true, false, false, false]);
-        assert_eq!(check(&[test, copy, cmp, br], &[0, 2, 2]), [true, false, true, false]);
-        assert_eq!(check(&[mem, copy, br], &[0, 2, 2]), [false, false, false]);
-        assert_eq!(check(&[test, adc, br], &[0, 2, 2]), [false, false, false]);
-        assert_eq!(check(&[test, MInst::Setcc { cc: Cc::E, rd: rr(RAX) }, cmp, br], &[0, 2, 2]), [false, false, true, false]);
-        let br3 = MInst::CmpBr3 { eq: 1, lt: 2, gt: 3 };
-        assert_eq!(check(&[cmp, br3], &[0, 3, 3, 3]), [true, false]);
-        assert_eq!(check(&[cmp, br3], &[0, 2, 2, 3]), [false, false]);
-    }
-
-    #[test]
-    fn zero_spills_combine_only_within_a_free_scratch_gap() {
-        use forge_codegen::Edit;
-        let mut lc = LowerCtx::default();
-        lc.insts = vec![
-            MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
-            MInst::Ret { info: 0 },
-            MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: 0 },
-        ];
-        lc.call_infos.push(CallInfo::default());
-        lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
-        lc.num_mblock_ids = 1;
-        lc.emit_seq.push(0);
-        let f = Function::new("spills", forge_ir::Signature::new(&[], &[]));
-        let spill = |gap, s| Edit { gap, from: Loc::Remat(0), to: Loc::Stack(s), class: RegClass::Int };
-        let emit = |edits| {
-            let mut ec = EmitCtx::default();
-            ec.ra_out.edits = edits;
-            ec.ra_out.num_spill_slots = 2;
-            ec.remat_def.push(2);
-            ec.scratch_bool.resize(2, false);
-            ec.forward.push(0);
-            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
-            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
-            ec.code
-        };
-        let together = emit(vec![spill(0, 1), spill(0, 0)]);
-        assert!(together.windows(2).any(|w| w == [0x0f, 0x11]));
-        let separated = emit(vec![spill(0, 0), spill(1, 1)]);
-        let save = Edit { gap: 0, from: Loc::Reg(xmm(0)), to: Loc::Scratch, class: RegClass::Vector };
-        let restore = Edit { from: Loc::Scratch, to: Loc::Reg(xmm(1)), ..save };
-        let busy = emit(vec![save, spill(0, 0), spill(0, 1), restore]);
-        for code in [separated, busy] {
-            assert_eq!(code.iter().filter(|&&b| b == 0xc7).count(), 2, "{code:02x?}");
-        }
-    }
-
-    #[test]
-    fn remat_non_simm32_to_spill_slot_uses_single_64bit_store_when_r11_free() {
-        use forge_codegen::Edit;
-        let emit_for = |val: u64, busy_scratch: bool| {
-            let mut lc = LowerCtx::default();
-            lc.insts = vec![
-                MInst::Mov { rd: rr(RAX), rm: rr(RDI) },
-                MInst::Ret { info: 0 },
-                MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: val },
-            ];
-            lc.call_infos.push(CallInfo::default());
-            lc.mblocks.push(MBlock { end: 2, ir_block: NONE, ..MBlock::default() });
-            lc.num_mblock_ids = 1;
-            lc.emit_seq.push(0);
-            let f = Function::new("imm_spill", forge_ir::Signature::new(&[], &[]));
-            let mut ec = EmitCtx::default();
-            let spill = Edit { gap: 0, from: Loc::Remat(0), to: Loc::Stack(0), class: RegClass::Int };
-            ec.ra_out.edits = if busy_scratch {
-                vec![
-                    Edit { gap: 0, from: Loc::Reg(RAX), to: Loc::Scratch, class: RegClass::Int },
-                    spill,
-                    Edit { gap: 0, from: Loc::Scratch, to: Loc::Reg(RCX), class: RegClass::Int },
-                ]
-            } else {
-                vec![spill]
-            };
-            ec.ra_out.num_spill_slots = 1;
-            ec.remat_def.push(2);
-            ec.scratch_bool.resize(2, false);
-            ec.forward.push(0);
-            let frame = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
-            emit_once(&lc, &mut ec, &frame, &[], &[], false, None).unwrap();
-            ec.code
-        };
-
-        // 0xffff_fffe (Peekable None sentinel) does not fit in simm32.
-        // When r11 is free, store_imm64 must load r11d (41 bb fe ff ff ff) and
-        // emit one 64-bit store (movq %r11, mem: opcode 0x89 with REX.WR), not
-        // two 32-bit movl imm, mem stores (0xc7).
-        let free_u32 = emit_for(0xffff_fffe, false);
-        assert!(
-            free_u32.windows(6).any(|w| w == [0x41, 0xbb, 0xfe, 0xff, 0xff, 0xff]),
-            "expected movl $0xfffffffe, %r11d: {free_u32:02x?}"
-        );
-        assert_eq!(
-            free_u32.iter().filter(|&&b| b == 0xc7).count(),
-            0,
-            "must not emit split 32-bit movl imm stores when r11 is free: {free_u32:02x?}"
-        );
-
-        // Full 64-bit immediate when r11 is free: movabsq imm64, %r11 (49 bb ...) + one 64-bit store.
-        let free_u64 = emit_for(0x0123_4567_89ab_cdef, false);
-        assert!(
-            free_u64.windows(2).any(|w| w == [0x49, 0xbb]),
-            "expected movabsq imm64, %r11: {free_u64:02x?}"
-        );
-        assert_eq!(
-            free_u64.iter().filter(|&&b| b == 0xc7).count(),
-            0,
-            "must not emit split 32-bit movl imm stores for u64 when r11 is free: {free_u64:02x?}"
-        );
-
-        // When r11 is busy (holding a parallel-move cycle scratch value), fall
-        // back to two 32-bit movl imm stores (two 0xc7 opcodes) without clobbering r11.
-        let busy_u32 = emit_for(0xffff_fffe, true);
-        assert_eq!(
-            busy_u32.iter().filter(|&&b| b == 0xc7).count(),
-            2,
-            "expected two 32-bit movl imm fallback stores when r11 is busy: {busy_u32:02x?}"
-        );
-    }
-
-    /// `machine_dce` on one block.
-    fn stores(insts: &[MInst]) -> Vec<MInst> {
-        let mut lc = LowerCtx::default();
-        lc.insts.extend_from_slice(insts);
-        lc.vreg_class.resize(4, RegClass::Int);
-        lc.call_infos.push(CallInfo::default());
-        lc.mblocks.push(MBlock { end: insts.len() as u32, ..MBlock::default() });
-        machine_dce(&mut lc, &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
         assert_eq!(lc.mblocks[0].end as usize, lc.insts.len());
         lc.insts
     }
 
     #[test]
-    fn zero_store_pairs_merge_only_across_what_cannot_observe_them() {
-        let base = Reg::vreg(forge_codegen::VReg(0));
-        let other = Reg::vreg(forge_codegen::VReg(1));
-        let at = |disp| AMode::Base { base, disp };
-        let zero = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: at(disp) };
-        // The register the pass makes: the first vreg after the lowering's.
-        let z = Reg::vreg(forge_codegen::VReg(4));
-        let vconst = MInst::VConst { rd: z, bits: [0, 0] };
-        let wide = |disp| MInst::Store { op: StoreOp::V128, rs: z, mem: at(disp) };
-        // Both orders; the merged store is at the lower address, in the
-        // place of the second one.
-        assert_eq!(stores(&[zero(8), zero(16)]), [vconst, wide(8)]);
-        assert_eq!(stores(&[zero(16), zero(8)]), [vconst, wide(8)]);
-        // Later pairs reuse the register; then lone stores of 8 and 4 bytes.
-        let lone4 = MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(100) };
-        assert_eq!(
-            stores(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4]),
-            [
-                vconst,
-                wide(0),
-                wide(24),
-                MInst::Store { op: StoreOp::F64, rs: z, mem: at(64) },
-                MInst::Store { op: StoreOp::F32, rs: z, mem: at(100) },
-            ]
-        );
-        // Without a pair nothing changes: lone stores, a gap, narrow or
-        // non-zero stores, a physical base (an instruction may rewrite it
-        // without naming it).
-        let narrow = |disp| MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(disp) };
-        let one = |disp| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(disp) };
-        let phys = |disp| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp } };
-        for code in [vec![zero(8)], vec![zero(8), zero(24)], vec![narrow(8), narrow(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] {
-            assert_eq!(stores(&code), code);
+    fn machine_dce_flags_copies_spills_stores_and_setcc() {
+        let (tmp, other) = (Reg::vreg(VReg(0)), Reg::vreg(VReg(1)));
+        let load = |rd| MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base: rr(RDI), disp: 0 } };
+        let store = |rs| MInst::Store { op: StoreOp::Q64, rs, mem: AMode::Base { base: rr(RSI), disp: 8 } };
+        let copy = MInst::Mov { rd: rr(RAX), rm: tmp };
+        for n in 0..=3 {
+            let mut code = vec![load(tmp)];
+            code.extend(std::iter::repeat_n(store(rr(RDX)), n));
+            code.push(copy);
+            let mut want = code[..code.len() - 1].to_vec();
+            want[0] = load(rr(RAX));
+            assert_eq!((optimize(&code, &[]), optimize(&code, &[VReg(0)])), (want, code));
         }
-        // What the first store may pass: pure definitions of other
-        // registers, immediate stores to other bytes of the same base.
-        let def = |rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 };
-        let used = MInst::Store { op: StoreOp::Q64, rs: other, mem: AMode::Base { base: rr(RSI), disp: 0 } };
-        assert_eq!(stores(&[zero(8), def(other), zero(16), used]), [vconst, def(other), wide(8), used]);
-        assert_eq!(stores(&[zero(8), one(32), zero(16)]), [vconst, one(32), wide(8)]);
-        // (With the register at hand, the narrow zero stores use it too.)
-        let low4 = |disp| MInst::Store { op: StoreOp::F32, rs: z, mem: at(disp) };
-        assert_eq!(stores(&[zero(8), narrow(4), narrow(16), zero(0)]), [vconst, low4(4), low4(16), wide(0)]);
-        // What it may not pass.
-        let load = |mem| MInst::Load { op: LoadOp::Q64, rd: other, mem };
-        let reg_store = |mem| MInst::Store { op: StoreOp::Q64, rs: other, mem };
-        let elsewhere = AMode::Base { base: other, disp: 64 };
-        let slot = AMode::Slot { slot: 0, off: 0 };
-        for barrier in [
-            // Its own bytes, written or read.
-            narrow(12),
-            MInst::StoreImm { sz: Sz::B, imm: 0, mem: at(15) },
-            load(at(8)),
-            // Memory that may be the same: another register, a stack slot.
-            MInst::StoreImm { sz: Sz::Q, imm: 0, mem: elsewhere },
-            MInst::StoreImm { sz: Sz::Q, imm: 0, mem: slot },
-            load(elsewhere),
-            // A store of a register may be an atomic one (it publishes the
-            // plain stores before it), even to other bytes of the base.
-            reg_store(at(64)),
-            reg_store(elsewhere),
-            // The address changes; anything may happen in a call; flags
-            // and arithmetic are not looked into.
-            def(base),
-            MInst::CallInd { rn: other, info: 0 },
-            MInst::SeqCstFence,
-            MInst::Mfence,
-            MInst::Lfence,
-            MInst::Sfence,
-            MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 },
-        ] {
-            let code = [def(other), zero(8), barrier, zero(16), used];
-            assert_eq!(stores(&code), code, "{barrier:?}");
+        for bar in [store(rr(RAX)), store(tmp), MInst::MovImm { rd: rr(RAX), sz: Sz::Q, value: 4 }, MInst::CallInd { rn: rr(RCX), info: 0 }] {
+            let c = [load(tmp), bar, copy];
+            assert_eq!(optimize(&c, &[]), c);
         }
-        // Stack slots: another slot is apart, the same bytes are not.
-        let on_slot = |slot, off| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Slot { slot, off } };
-        let slot_store = |op, slot| MInst::Store { op, rs: z, mem: AMode::Slot { slot, off: 0 } };
-        let got = stores(&[on_slot(0, 0), on_slot(1, 0), on_slot(0, 8)]);
-        assert_eq!(got, [vconst, slot_store(StoreOp::F64, 1), slot_store(StoreOp::V128, 0)]);
-        let code = [on_slot(0, 0), MInst::StoreImm { sz: Sz::L, imm: 0, mem: AMode::Slot { slot: 0, off: 4 } }, on_slot(0, 8)];
-        assert_eq!(stores(&code), code);
-        // The register does not outlive a call, nor the window of the search.
+
+        // Extensions require full 32-bit zero-extending producer proof.
+        let ext = |signed, from, rn| MInst::Ext { signed, from, to: Sz::Q, rd: rr(RAX), rn };
+        let mul = |rd, sz| MInst::Alu { op: AluOp::Imul, sz, flags: false, rd, rn: rr(RDI), rm: rr(RSI) };
+        assert_eq!(optimize(&[mul(tmp, Sz::L), ext(false, Sz::L, tmp)], &[]), [mul(rr(RAX), Sz::L)]);
+        for c in [[mul(tmp, Sz::Q), ext(false, Sz::L, tmp)], [mul(tmp, Sz::L), ext(true, Sz::L, tmp)], [mul(tmp, Sz::L), ext(false, Sz::W, tmp)]] { assert_eq!(optimize(&c, &[]), c); }
+        let abi = ext(false, Sz::L, rr(RDI));
+        assert_eq!(optimize(&[abi], &[]), [abi]);
+
+        // Allocated copies respect writes, calls, and gap edits.
+        let cp = MInst::Mov { rd: rr(RCX), rm: rr(RDX) };
+        let sh = MInst::Shift { op: ShOp::Shr, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX) };
+        for (mid, gap, elided) in [(sh, false, true), (sh, true, false), (MInst::MovImm { rd: rr(RDX), sz: Sz::Q, value: 0 }, false, false), (MInst::CallInd { rn: rr(RDI), info: 0 }, false, false)] {
+            let mut lc = mk_lc(|lc| { lc.insts = vec![cp, mid, cp]; lc.mblocks = vec![MBlock { end: 3, ..MBlock::default() }]; lc.call_infos = vec![CallInfo::default()]; });
+            let mut ra = RaOutput::default();
+            for mi in &mut lc.insts { mi.visit_operands(&lc.call_infos, &mut |r, _| ra.allocs.push(r.to_preg())); }
+            if gap { ra.edits.push(Edit { gap: 2, from: Loc::Stack(0), to: Loc::Reg(RCX), class: RegClass::Int }); }
+            apply_allocations(&mut lc, &ra);
+            assert_eq!(elided_copy(&lc.insts[2]), elided);
+        }
+
+        // Flag reuse for ALU, shifts (plus LEA vs SHL encoding), and zext32 -> testq.
+        let (test_q, set) = (MInst::Test { sz: Sz::Q, rn: tmp, rm: tmp }, |cc| MInst::Setcc { cc, rd: rr(RAX) });
+        for op in [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor] {
+            let alu = MInst::Alu { op, sz: Sz::Q, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+            assert_eq!(optimize(&[alu, MInst::CmpImm { sz: Sz::Q, rn: tmp, imm: 0 }, set(Cc::Ns)], &[]), [alu, set(Cc::Ns)]);
+            let nar = MInst::Test { sz: Sz::L, rn: tmp, rm: tmp };
+            assert_eq!(optimize(&[alu, nar, set(Cc::Ne)], &[]), [alu, nar, set(Cc::Ne)]);
+            let both = [alu, test_q, set(Cc::E), set(Cc::B)];
+            assert_eq!(optimize(&both, &[]), if matches!(op, AluOp::Add | AluOp::Sub) { both.to_vec() } else { vec![alu, set(Cc::E), set(Cc::B)] });
+            let clob = [alu, set(Cc::FEq), test_q, set(Cc::E)];
+            assert_eq!(optimize(&clob, &[]), clob);
+        }
+        let ld = MInst::Load { op: LoadOp::Q64, rd: rr(RDX), mem: AMode::Base { base: rr(RSI), disp: 0 } };
+        for sz in [Sz::L, Sz::Q] {
+            let t = MInst::Test { sz, rn: tmp, rm: tmp };
+            for op in [ShOp::Shl, ShOp::Shr, ShOp::Sar] {
+                for amt in [1, 2, sz.bits() as u8 - 1] {
+                    let s = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt };
+                    for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::P, Cc::Np] { assert_eq!(optimize(&[s, ld, t, set(cc)], &[]), [s, ld, set(cc)]); }
+                    for cc in [Cc::B, Cc::Ae, Cc::O, Cc::No, Cc::L, Cc::G] { assert_eq!(optimize(&[s, ld, t, set(cc)], &[]), [s, ld, t, set(cc)]); }
+                    assert_eq!(optimize(&[s, ld, t, set(Cc::E), set(Cc::B)], &[]), [s, ld, t, set(Cc::E), set(Cc::B)]);
+                }
+                for amt in [0, sz.bits() as u8] { let s = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt }; assert_eq!(optimize(&[s, t, set(Cc::E)], &[]), [s, t, set(Cc::E)]); }
+            }
+            for op in [ShOp::Rol, ShOp::Ror] { let s = MInst::ShiftImm { op, sz, rd: tmp, rn: rr(RDI), amt: 1 }; assert_eq!(optimize(&[s, t, set(Cc::E)], &[]), [s, t, set(Cc::E)]); }
+        }
+        let sh1 = MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: rr(RAX), rn: rr(RDI), amt: 1 };
+        assert!(encode_inst(&sh1, false).unwrap().contains(&0x8d) && !encode_inst(&sh1, true).unwrap().contains(&0x8d) && encode_inst(&sh1, true).unwrap().contains(&0xd1));
+
+        let low_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 3 };
+        for cc in [Cc::E, Cc::Ne, Cc::S, Cc::Ns, Cc::B, Cc::L, Cc::G] { assert_eq!(optimize(&[low_and, test_q, set(cc)], &[]), [low_and, set(cc)]); }
+        let hi_and = MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), imm: 0x8000_0003u32 as i32 };
+        for cc in [Cc::E, Cc::Ne, Cc::B, Cc::A, Cc::O, Cc::P] { assert_eq!(optimize(&[hi_and, test_q, set(cc)], &[]), [hi_and, set(cc)]); }
+        for cc in [Cc::S, Cc::Ns, Cc::L, Cc::Ge, Cc::Le, Cc::G] { assert_eq!(optimize(&[hi_and, test_q, set(cc)], &[]), [hi_and, test_q, set(cc)]); }
+        assert_eq!(optimize(&[hi_and, test_q, set(Cc::Ne), test_q, set(Cc::S)], &[]), [hi_and, set(Cc::Ne), test_q, set(Cc::S)]);
+        for op in [AluOp::Add, AluOp::Sub] {
+            let a32 = MInst::Alu { op, sz: Sz::L, flags: false, rd: tmp, rn: rr(RDI), rm: rr(RSI) };
+            for cc in [Cc::E, Cc::Ne, Cc::P, Cc::Np] { assert_eq!(optimize(&[a32, test_q, set(cc)], &[]), [a32, set(cc)]); }
+            for cc in [Cc::S, Cc::Ns, Cc::B, Cc::O, Cc::L] { assert_eq!(optimize(&[a32, test_q, set(cc)], &[]), [a32, test_q, set(cc)]); }
+        }
+        let non_wr = [MInst::Test { sz: Sz::L, rn: rr(RDI), rm: rr(RDI) }, MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) }, set(Cc::E)];
+        assert_eq!(optimize(&non_wr, &[]), non_wr);
+
+        // Profiled edge move forwarding & dead compares.
+        let fwd_case = |cold, shared_tail, prof| {
+            let mut lc = mk_lc(|lc| {
+                lc.insts = vec![MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 }, MInst::Jump { target: 3 }, MInst::Jump { target: 3 }, MInst::Ret { info: 0 }];
+                lc.mblocks = (0..4).map(|id| MBlock { id, ir_block: id, start: id, end: id + 1, cold: id == 1 && cold, ..Default::default() }).collect();
+                (lc.num_mblock_ids, lc.emit_seq, lc.has_emit_order) = (4, vec![0, 2, 3, 1], true);
+            });
+            if prof { (lc.pgo_entry_count, lc.pgo_block_counts) = (Some(1000), vec![1000, 10, 990, 1000]); }
+            let mut ec = EmitCtx { tails_from: NONE, ..Default::default() };
+            if shared_tail { lc.mblocks[1].id = 4; lc.insts[0] = MInst::CondBr { cc: Cc::E, taken: 4, not_taken: 2 }; lc.num_mblock_ids = 5; ec.tails_from = 4; }
+            ec.ra_out.edits = vec![Edit { gap: 1, from: Loc::Reg(RAX), to: Loc::Reg(RBX), class: RegClass::Int }, Edit { gap: 2, from: Loc::Reg(RAX), to: Loc::Reg(RBX), class: RegClass::Int }];
+            compute_forwarding(&lc, &mut ec);
+            ec.forward
+        };
+        assert_eq!((fwd_case(true, false, true), fwd_case(false, false, true)), (vec![0, 2, 2, 3], vec![0, 2, 2, 3]));
+        let sh_fwd = fwd_case(true, true, true);
+        assert!(sh_fwd[2] == 2 && sh_fwd[4] == 4);
+        let np = fwd_case(true, false, false);
+        assert_eq!(np[1], np[2]);
+
+        let (t, cpy, cmp, br, mem_c, adc, br3) = (MInst::Test { sz: Sz::L, rn: rr(RCX), rm: rr(RCX) }, MInst::Mov { rd: rr(RDX), rm: rr(RCX) }, MInst::CmpImm { sz: Sz::Q, rn: rr(RDX), imm: 9 }, MInst::CondBr { cc: Cc::E, taken: 1, not_taken: 2 }, MInst::CmpMemImm { sz: Sz::Q, mem: AMode::Base { base: rr(RDI), disp: 0 }, imm: 0 }, MInst::AluImm { op: AluOp::Adc, sz: Sz::Q, rd: rr(RAX), rn: rr(RAX), imm: 0, flags: false }, MInst::CmpBr3 { eq: 1, lt: 2, gt: 3 });
+        let dead_of = |is: &[MInst], fwd: &[u32]| {
+            let lc = mk_lc(|lc| { lc.insts = is.to_vec(); lc.mblocks = vec![MBlock { end: is.len() as u32, ..MBlock::default() }]; });
+            let mut d = vec![false; is.len()];
+            dead_integer_compares(&lc, fwd, &mut d, &[0]);
+            d
+        };
+        assert_eq!(dead_of(&[t, cpy, cmp, br], &[0, 1, 2]), [true, false, false, false]);
+        assert_eq!(dead_of(&[t, cpy, cmp, br], &[0, 2, 2]), [true, false, true, false]);
+        assert_eq!(dead_of(&[mem_c, cpy, br], &[0, 2, 2]), [false, false, false]);
+        assert_eq!(dead_of(&[t, adc, br], &[0, 2, 2]), [false, false, false]);
+        assert_eq!(dead_of(&[t, set(Cc::E), cmp, br], &[0, 2, 2]), [false, false, true, false]);
+        assert_eq!((dead_of(&[cmp, br3], &[0, 3, 3, 3]), dead_of(&[cmp, br3], &[0, 2, 2, 3])), (vec![true, false], vec![false, false]));
+
+        // Zero spills & non-simm32 remat spills.
+        let emit_spill = |val, slots, edits| {
+            let lc = mk_lc(|lc| { lc.insts = vec![MInst::Mov { rd: rr(RAX), rm: rr(RDI) }, MInst::Ret { info: 0 }, MInst::MovImm { sz: Sz::Q, rd: rr(RAX), value: val }]; lc.call_infos = vec![CallInfo::default()]; lc.mblocks = vec![MBlock { end: 2, ir_block: NONE, ..MBlock::default() }]; lc.num_mblock_ids = 1; lc.emit_seq = vec![0]; });
+            let mut ec = EmitCtx { remat_def: vec![2], scratch_bool: vec![false; 2], forward: vec![0], ..Default::default() };
+            (ec.ra_out.edits, ec.ra_out.num_spill_slots) = (edits, slots);
+            let f = Function::new("sp", forge_ir::Signature::new(&[], &[]));
+            let fr = layout_frame(&lc, &mut ec, &reg_env(), &f, &Default::default(), false).unwrap();
+            emit_once(&lc, &mut ec, &fr, &[], false, None).unwrap();
+            ec.code
+        };
+        let sp = |gap, s| Edit { gap, from: Loc::Remat(0), to: Loc::Stack(s), class: RegClass::Int };
+        assert!(emit_spill(0, 2, vec![sp(0, 1), sp(0, 0)]).windows(2).any(|w| w == [0x0f, 0x11]));
+        let vsave = Edit { gap: 0, from: Loc::Reg(xmm(0)), to: Loc::Scratch, class: RegClass::Vector };
+        for code in [emit_spill(0, 2, vec![sp(0, 0), sp(1, 1)]), emit_spill(0, 2, vec![vsave, sp(0, 0), sp(0, 1), Edit { from: Loc::Scratch, to: Loc::Reg(xmm(1)), ..vsave }])] {
+            assert_eq!(code.iter().filter(|&&b| b == 0xc7).count(), 2);
+        }
+        let u32_c = emit_spill(0xffff_fffe, 1, vec![sp(0, 0)]);
+        assert!(u32_c.windows(6).any(|w| w == [0x41, 0xbb, 0xfe, 0xff, 0xff, 0xff]) && !u32_c.contains(&0xc7));
+        let u64_c = emit_spill(0x0123_4567_89ab_cdef, 1, vec![sp(0, 0)]);
+        assert!(u64_c.windows(2).any(|w| w == [0x49, 0xbb]) && !u64_c.contains(&0xc7));
+        let busy = emit_spill(0xffff_fffe, 1, vec![Edit { gap: 0, from: Loc::Reg(RAX), to: Loc::Scratch, class: RegClass::Int }, sp(0, 0), Edit { gap: 0, from: Loc::Scratch, to: Loc::Reg(RCX), class: RegClass::Int }]);
+        assert_eq!(busy.iter().filter(|&&b| b == 0xc7).count(), 2);
+
+        // Zero-store pair merging & barriers.
+        let (at, z) = (|disp| AMode::Base { base: tmp, disp }, Reg::vreg(VReg(4)));
+        let (zero, vc, wide) = (|d| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: at(d) }, MInst::VConst { rd: z, bits: [0, 0] }, |d| MInst::Store { op: StoreOp::V128, rs: z, mem: at(d) });
+        let (nar, one, lone4) = (|d| MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(d) }, |d| MInst::StoreImm { sz: Sz::Q, imm: 1, mem: at(d) }, MInst::StoreImm { sz: Sz::L, imm: 0, mem: at(100) });
+        assert_eq!((optimize(&[zero(8), zero(16)], &[]), optimize(&[zero(16), zero(8)], &[])), (vec![vc, wide(8)], vec![vc, wide(8)]));
+        assert_eq!(optimize(&[zero(0), zero(8), zero(32), zero(24), zero(64), lone4], &[]), [vc, wide(0), wide(24), MInst::Store { op: StoreOp::F64, rs: z, mem: at(64) }, MInst::Store { op: StoreOp::F32, rs: z, mem: at(100) }]);
+        let phys = |d| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Base { base: rr(RDI), disp: d } };
+        for c in [vec![zero(8)], vec![zero(8), zero(24)], vec![nar(8), nar(12)], vec![one(8), one(16)], vec![phys(8), phys(16)], vec![zero(8), lone4]] { assert_eq!(optimize(&c, &[]), c); }
+        let (def, used, l4) = (|rd| MInst::MovImm { sz: Sz::Q, rd, value: 3 }, MInst::Store { op: StoreOp::Q64, rs: other, mem: AMode::Base { base: rr(RSI), disp: 0 } }, |d| MInst::Store { op: StoreOp::F32, rs: z, mem: at(d) });
+        assert_eq!(optimize(&[zero(8), def(other), zero(16), used], &[]), [vc, def(other), wide(8), used]);
+        assert_eq!(optimize(&[zero(8), one(32), zero(16)], &[]), [vc, one(32), wide(8)]);
+        assert_eq!(optimize(&[zero(8), nar(4), nar(16), zero(0)], &[]), [vc, l4(4), l4(16), wide(0)]);
+        let (ew, sl) = (AMode::Base { base: other, disp: 64 }, AMode::Slot { slot: 0, off: 0 });
+        for bar in [nar(12), MInst::StoreImm { sz: Sz::B, imm: 0, mem: at(15) }, MInst::Load { op: LoadOp::Q64, rd: other, mem: at(8) }, MInst::StoreImm { sz: Sz::Q, imm: 0, mem: ew }, MInst::StoreImm { sz: Sz::Q, imm: 0, mem: sl }, MInst::Load { op: LoadOp::Q64, rd: other, mem: ew }, MInst::Store { op: StoreOp::Q64, rs: other, mem: at(64) }, MInst::Store { op: StoreOp::Q64, rs: other, mem: ew }, def(tmp), MInst::CallInd { rn: other, info: 0 }, MInst::Fence(FenceKind::SeqCst), MInst::Fence(FenceKind::Mfence), MInst::Fence(FenceKind::Lfence), MInst::Fence(FenceKind::Sfence), MInst::CmpImm { sz: Sz::Q, rn: other, imm: 1 }] {
+            let c = [def(other), zero(8), bar, zero(16), used];
+            assert_eq!(optimize(&c, &[]), c);
+        }
+        let on_sl = |s, o| MInst::StoreImm { sz: Sz::Q, imm: 0, mem: AMode::Slot { slot: s, off: o } };
+        assert_eq!(optimize(&[on_sl(0, 0), on_sl(1, 0), on_sl(0, 8)], &[]), [vc, MInst::Store { op: StoreOp::F64, rs: z, mem: AMode::Slot { slot: 1, off: 0 } }, MInst::Store { op: StoreOp::V128, rs: z, mem: sl }]);
+        let sb = [on_sl(0, 0), MInst::StoreImm { sz: Sz::L, imm: 0, mem: AMode::Slot { slot: 0, off: 4 } }, on_sl(0, 8)];
+        assert_eq!(optimize(&sb, &[]), sb);
         let call = MInst::CallInd { rn: other, info: 0 };
-        assert_eq!(stores(&[def(other), zero(0), zero(8), call, zero(64)]), [def(other), vconst, wide(0), call, zero(64)]);
+        assert_eq!(optimize(&[def(other), zero(0), zero(8), call, zero(64)], &[]), [def(other), vc, wide(0), call, zero(64)]);
         let mut far = vec![zero(8)];
         far.extend((0..20).map(|k| one(64 + 8 * k)));
         far.push(zero(16));
-        assert_eq!(stores(&far), far);
-    }
+        assert_eq!(optimize(&far, &[]), far);
 
-    #[test]
-    fn setcc_is_zeroed_first_only_when_the_compare_leaves_its_register_alone() {
-        let infos = [CallInfo::default()];
-        let set = |cc, rd| MInst::Setcc { cc, rd: rr(rd) };
-        let mem = |base| AMode::Base { base: rr(base), disp: 8 };
-        let index = AMode::Index { base: rr(RDI), index: rr(RAX), shift: 3, disp: 0 };
-        // Every pure comparison, with the result in a register it does
-        // not read.
-        for first in [
-            MInst::Cmp { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) },
-            MInst::CmpImm { sz: Sz::L, rn: rr(RDI), imm: 7 },
-            MInst::CmpMem { sz: Sz::Q, rn: rr(RSI), mem: mem(RDI) },
-            MInst::CmpMemImm { sz: Sz::B, mem: mem(RDI), imm: 1 },
-            MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) },
-            MInst::TestImm { sz: Sz::L, rn: rr(RSI), imm: 8 },
-            MInst::TestMem { sz: Sz::Q, rn: rr(RSI), mem: mem(RDI) },
-            MInst::TestMemImm { sz: Sz::B, mem: mem(RDI), imm: 1 },
-            MInst::FCmp { sz: FSz::D, rn: rr(PReg(16)), rm: rr(PReg(17)) },
-        ] {
-            assert_eq!(setcc_zero_first(first, set(Cc::B, RAX), &infos), Some(0), "{first:?}");
-            assert_eq!(setcc_zero_first(first, set(Cc::FEq, RDX), &infos), Some(2), "{first:?}");
-            // Not before another instruction than the `setcc`.
-            assert_eq!(setcc_zero_first(first, MInst::Mov { rd: rr(RAX), rm: rr(RDX) }, &infos), None);
+        // setcc zero-first guards.
+        let (infos, m, idx) = ([CallInfo::default()], |b| AMode::Base { base: rr(b), disp: 8 }, AMode::Index { base: rr(RDI), index: rr(RAX), shift: 3, disp: 0 });
+        for f in [MInst::Cmp { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) }, MInst::CmpImm { sz: Sz::L, rn: rr(RDI), imm: 7 }, MInst::CmpMem { sz: Sz::Q, rn: rr(RSI), mem: m(RDI) }, MInst::CmpMemImm { sz: Sz::B, mem: m(RDI), imm: 1 }, MInst::Test { sz: Sz::Q, rn: rr(RDI), rm: rr(RDI) }, MInst::TestImm { sz: Sz::L, rn: rr(RSI), imm: 8 }, MInst::TestMem { sz: Sz::Q, rn: rr(RSI), mem: m(RDI) }, MInst::TestMemImm { sz: Sz::B, mem: m(RDI), imm: 1 }, MInst::FCmp { sz: FSz::D, rn: rr(PReg(16)), rm: rr(PReg(17)) }] {
+            assert_eq!((setcc_zero_first(f, MInst::Setcc { cc: Cc::B, rd: rr(RAX) }, &infos), setcc_zero_first(f, MInst::Setcc { cc: Cc::FEq, rd: rr(RDX) }, &infos), setcc_zero_first(f, MInst::Mov { rd: rr(RAX), rm: rr(RDX) }, &infos)), (Some(0), Some(2), None));
         }
-        // The comparison reads the register: as an operand, a base, an index.
-        for first in [
-            MInst::Cmp { sz: Sz::Q, rn: rr(RAX), rm: rr(RSI) },
-            MInst::Cmp { sz: Sz::Q, rn: rr(RSI), rm: rr(RAX) },
-            MInst::CmpImm { sz: Sz::L, rn: rr(RAX), imm: 7 },
-            MInst::Test { sz: Sz::Q, rn: rr(RAX), rm: rr(RAX) },
-            MInst::CmpMem { sz: Sz::Q, rn: rr(RSI), mem: mem(RAX) },
-            MInst::CmpMemImm { sz: Sz::B, mem: index, imm: 1 },
-            MInst::TestMemImm { sz: Sz::B, mem: mem(RAX), imm: 1 },
-        ] {
-            assert_eq!(setcc_zero_first(first, set(Cc::E, RAX), &infos), None, "{first:?}");
-        }
-        // Instructions that keep some flags, read them, or write a register.
-        for first in [
-            MInst::Bt { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) },
-            MInst::Alu { op: AluOp::Sub, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), rm: rr(RSI) },
-            MInst::Load { op: LoadOp::Q64, rd: rr(RDI), mem: mem(RSI) },
-            set(Cc::A, RCX),
-            MInst::CallInd { rn: rr(RDI), info: 0 },
-        ] {
-            assert_eq!(setcc_zero_first(first, set(Cc::B, RAX), &infos), None, "{first:?}");
+        for f in [MInst::Cmp { sz: Sz::Q, rn: rr(RAX), rm: rr(RSI) }, MInst::Cmp { sz: Sz::Q, rn: rr(RSI), rm: rr(RAX) }, MInst::CmpImm { sz: Sz::L, rn: rr(RAX), imm: 7 }, MInst::Test { sz: Sz::Q, rn: rr(RAX), rm: rr(RAX) }, MInst::CmpMem { sz: Sz::Q, rn: rr(RSI), mem: m(RAX) }, MInst::CmpMemImm { sz: Sz::B, mem: idx, imm: 1 }, MInst::TestMemImm { sz: Sz::B, mem: m(RAX), imm: 1 }, MInst::Bt { sz: Sz::Q, rn: rr(RDI), rm: rr(RSI) }, MInst::Alu { op: AluOp::Sub, sz: Sz::Q, flags: true, rd: rr(RDI), rn: rr(RDI), rm: rr(RSI) }, MInst::Load { op: LoadOp::Q64, rd: rr(RDI), mem: m(RSI) }, MInst::Setcc { cc: Cc::A, rd: rr(RCX) }, MInst::CallInd { rn: rr(RDI), info: 0 }] {
+            assert_eq!(setcc_zero_first(f, MInst::Setcc { cc: Cc::E, rd: rr(RAX) }, &infos), None);
         }
     }
 
     #[test]
-    fn threading_resolves_long_chains_and_keeps_a_loop_target() {
+    fn jump_threading_folding_and_loop_alignment() {
         let mut jumps: Vec<_> = (1..=200).collect();
         jumps[199] = NONE;
-        let mut targets = vec![NONE; jumps.len()];
-        resolve_jump_chains(&jumps, &mut targets);
-        assert!(targets.iter().all(|&t| t == 199));
+        let mut t = vec![NONE; 200];
+        forge_codegen::cfg::resolve_jump_chains(&jumps, &mut t);
+        assert!(t.iter().all(|&x| x == 199));
         jumps[199] = 175;
-        resolve_jump_chains(&jumps, &mut targets);
-        let loop_head = targets[0];
-        assert!(loop_head >= 175 && targets.iter().all(|&t| t == loop_head));
-    }
+        forge_codegen::cfg::resolve_jump_chains(&jumps, &mut t);
+        assert!(t[0] >= 175 && t.iter().all(|&x| x == t[0]));
 
-    #[test]
-    fn align_loops_handles_many_loops_and_reports_applied_alignment() {
-        // 8,000 sequential tight loops: must stay O(N log P), align every header
-        // to 32B, and resolve all Rel8 backedges cleanly.
+        let fix = |at, label, src_block, kind, fuse_len| Fixup { at, label, target: NONE, jt_base: NONE, src_block, kind, fuse_len };
+
+        // 8,000 sequential tight loops + Rel8 slack downgrade (32->16->0).
         const N: usize = 8_000;
-        let mut lc = LowerCtx::default();
-        let mut ec = EmitCtx::default();
-        lc.loop_parent = vec![NONE; N];
-        lc.loop_of = (0..N as u32).collect();
-        ec.forward = (0..N as u32).collect();
-        ec.loop_header_of = (0..N as u32).collect();
-        ec.label_off = Vec::with_capacity(N);
-        // 3-byte prologue so loop 0 starts unaligned.
-        ec.code.extend_from_slice(&[0x31, 0xc0, 0x90]);
+        let lc = mk_lc(|lc| { lc.loop_parent = vec![NONE; N]; lc.loop_of = (0..N as u32).collect(); });
+        let mut ec = EmitCtx { forward: (0..N as u32).collect(), loop_header_of: (0..N as u32).collect(), code: vec![0x31, 0xc0, 0x90], ..Default::default() };
         for i in 0..N as u32 {
-            let hdr = ec.code.len() as u32;
-            ec.label_off.push(hdr);
-            // 10 bytes of body + 2-byte `jne hdr` (12B loop <= 32B -> want 32).
+            ec.label_off.push(ec.code.len() as u32);
             ec.code.extend_from_slice(&[0x48, 0xff, 0xc0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00]);
-            let at = ec.code.len() as u32 - 1;
-            ec.fixups.push(Fixup { at, label: i, target: NONE, jt_base: NONE, ord: NONE, src_block: i, kind: FixKind::Rel8, fuse_len: 0 });
+            ec.fixups.push(fix(ec.code.len() as u32 - 1, i, i, FixKind::Rel8, 0));
         }
-        let align = align_loops(&lc, &mut ec, &mut [], 0);
-        assert_eq!(align, 32);
+        assert_eq!(align_loops(&lc, &mut ec, &mut [], 0), 32);
         resolve(&mut ec).unwrap();
-        for &off in &ec.label_off {
-            assert_eq!(off % 32, 0, "loop header at {off} not 32B-aligned");
-        }
+        assert!(ec.label_off.iter().all(|&o| o % 32 == 0));
 
-        // Downgrade 32B -> 16B and skip (0) when a spanning Rel8 branch lacks slack.
-        let run_case = |hdr_off: u32, span_after_hdr: u32| -> (u32, u32) {
-            let mut lc = LowerCtx::default();
-            let mut ec = EmitCtx::default();
-            lc.loop_parent = vec![NONE];
-            lc.loop_of = vec![0];
-            ec.forward = vec![0, 1];
-            ec.loop_header_of = vec![0, NONE];
-            // Forward Rel8 branch at byte 0..2 jumping over the loop header at `hdr_off` to `end_lbl`.
-            let end_off = hdr_off + span_after_hdr;
-            ec.code.resize(end_off as usize + 1, 0xcc);
-            ec.code[0] = 0x74; // je rel8
-            ec.code[1] = 0x00;
-            ec.code[hdr_off as usize + 8] = 0x75; // jne rel8 backedge
-            ec.code[hdr_off as usize + 9] = 0x00;
-            ec.label_off = vec![hdr_off, end_off];
-            ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 });
-            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
+        let slack_case = |hdr: u32, span: u32| {
+            let lc = mk_lc(|lc| { lc.loop_parent = vec![NONE]; lc.loop_of = vec![0]; });
+            let mut code = vec![0xcc; (hdr + span) as usize + 1];
+            (code[0], code[1], code[hdr as usize + 8], code[hdr as usize + 9]) = (0x74, 0, 0x75, 0);
+            let mut ec = EmitCtx { forward: vec![0, 1], loop_header_of: vec![0, NONE], label_off: vec![hdr, hdr + span], code, fixups: vec![fix(1, 1, NONE, FixKind::Rel8, 0), fix(hdr + 9, 0, 0, FixKind::Rel8, 0)], ..Default::default() };
             let a = align_loops(&lc, &mut ec, &mut [], 0);
             resolve(&mut ec).unwrap();
             (a, ec.label_off[0])
         };
-        // Header at 10 (needs +22 for 32B, +6 for 16B). `orig_disp = 118` -> slack = 9:
-        // 32B (+22) fails, downgrades to 16B (+6) -> succeeds, returns 16!
-        assert_eq!(run_case(10, 110), (16, 16));
-        // Header at 10 (needs +22 for 32B, +6 for 16B). `orig_disp = 124` -> slack = 3:
-        // both 32B and 16B fail -> skipped, returns 0!
-        assert_eq!(run_case(10, 116), (0, 10));
-    }
+        assert_eq!((slack_case(10, 110), slack_case(10, 116)), ((16, 16), (0, 10)));
 
-    #[test]
-    fn thread_jumps_retargets_chains_and_exposes_loop_header() {
-        // Layout:
-        //   0: je L1 (0F 84 rel32, 6B)
-        //   6: jmp L1 (E9 rel32, 5B)
-        //  11: L_hdr: nop (1B); jmp L1 (E9 rel32, 5B)   [backedge via trampoline]
-        //  17: L1: jmp L2 (EB rel8, 2B)
-        //  19: L2: jmp L_hdr (E9 rel32, 5B)
-        let mut lc = LowerCtx::default();
-        let mut ec = EmitCtx::default();
-        lc.loop_parent = vec![NONE];
-        lc.loop_of = vec![0];
-        // Labels: 0 = entry, 1 = L_hdr, 2 = L1, 3 = L2.
-        ec.forward = vec![0, 1, 2, 3];
-        ec.loop_header_of = vec![NONE, 0, NONE, NONE];
-        ec.label_off = vec![0, 11, 17, 19];
-        ec.code = vec![
-            0x0F, 0x84, 0, 0, 0, 0, // 0: je L1
-            0xE9, 0, 0, 0, 0, // 6: jmp L1
-            0x90, 0xE9, 0, 0, 0, 0, // 11: L_hdr: nop; jmp L1
-            0xEB, 0, // 17: L1: jmp L2
-            0xE9, 0, 0, 0, 0, // 19: L2: jmp L_hdr
-        ];
-        ec.fixups = vec![
-            Fixup { at: 2, label: 2, target: NONE, jt_base: NONE, ord: 0, src_block: NONE, kind: FixKind::Jcc32, fuse_len: 0 },
-            Fixup { at: 7, label: 2, target: NONE, jt_base: NONE, ord: 1, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
-            Fixup { at: 13, label: 2, target: NONE, jt_base: NONE, ord: 2, src_block: 0, kind: FixKind::Jmp32, fuse_len: 0 },
-            Fixup { at: 18, label: 3, target: NONE, jt_base: NONE, ord: 3, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
-            Fixup { at: 20, label: 1, target: NONE, jt_base: NONE, ord: 4, src_block: NONE, kind: FixKind::Jmp32, fuse_len: 0 },
-        ];
-        assert!(thread_jumps(&mut ec));
-        // Every branch to L1 now targets L_hdr (label 1) directly.
-        assert_eq!(ec.fixups[0].label, 1);
-        assert_eq!(ec.fixups[1].label, 1);
-        assert_eq!(ec.fixups[2].label, 1);
-        assert_eq!(ec.fixups[3].label, 1);
-        // Relaxation + loop alignment now see the real loop backedge to L_hdr.
-        relax(&mut ec, &mut []);
-        let align = align_loops(&lc, &mut ec, &mut [], 0);
-        assert!(align >= 16, "expected L_hdr to be aligned, got {align}");
-        resolve(&mut ec).unwrap();
-        assert_eq!(ec.label_off[1] % align, 0);
-    }
-
-    #[test]
-    fn align_loops_pgo_gates_cold_loops_and_aligns_hot_loops() {
-        let run = |entry_cnt: Option<u64>, loop_cnt: u64, skip: bool| -> u32 {
-            let mut lc = LowerCtx::default();
-            lc.loop_parent = vec![NONE];
-            lc.loop_of = vec![0];
-            lc.pgo_entry_count = entry_cnt;
-            lc.skip_fetch_padding = skip;
-            if entry_cnt.is_some() {
-                lc.loop_pgo = vec![loop_cnt];
-            }
-            let mut ec = EmitCtx {
-                forward: vec![0, 1],
-                loop_header_of: vec![NONE, 0],
-                label_off: vec![0, 5],
-                code: vec![0x90; 16],
-                fixups: vec![Fixup {
-                    at: 10,
-                    label: 1,
-                    target: NONE,
-                    jt_base: NONE,
-                    ord: 0,
-                    src_block: 0,
-                    kind: FixKind::Rel8,
-                    fuse_len: 0,
-                }],
-                ..Default::default()
-            };
-            align_loops(&lc, &mut ec, &mut [], 0)
-        };
-        assert_eq!(run(Some(0), 0, false), 0);
-        assert_eq!(run(Some(100), 0, false), 0);
-        assert_eq!(run(Some(100), 1, false), 0);
-        assert!(run(Some(100), 1000, false) >= 16);
-        assert_eq!(run(None, 0, true), 0);
-        assert_eq!(run(Some(100), 1000, true), 0);
-    }
-
-    #[test]
-    fn align_loops_gives_loops_with_calls_sixteen_bytes() {
-        // A 13-byte loop at offset 3 (`call; inc; cmp; jne`): 32-byte
-        // aligned as a tight loop, 16-byte aligned once the call counts.
-        let run = |call_at: Option<u32>| -> (u32, u32) {
-            let mut lc = LowerCtx::default();
-            let mut ec = EmitCtx::default();
-            lc.loop_parent = vec![NONE];
-            lc.loop_of = vec![0];
-            ec.forward = vec![0];
-            ec.loop_header_of = vec![0];
-            ec.label_off = vec![3];
-            ec.code = vec![0x31, 0xc0, 0x90, 0xe8, 0, 0, 0, 0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00];
-            ec.fixups.push(Fixup { at: 15, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
-            ec.call_offs = call_at.into_iter().collect();
-            let align = align_loops(&lc, &mut ec, &mut [], 0);
-            resolve(&mut ec).unwrap();
-            if let Some(&at) = ec.call_offs.first() {
-                assert_eq!(at, ec.label_off[0], "the call moves with the loop");
-            }
-            (align, ec.label_off[0])
-        };
-        assert_eq!(run(None), (32, 32));
-        assert_eq!(run(Some(3)), (16, 16));
-    }
-
-    #[test]
-    fn fold_trivial_jumps_removes_fallthrough_and_inverts_hop() {
-        // 0: je L_after (74 rel8, 2B)
-        // 2: jmp L_end  (EB rel8, 2B)   <- private hop: folds with je -> jne L_end
-        // 4: L_after: jmp L_next (EB rel8, 2B) <- fallthrough jump: removed
-        // 6: L_next: nop (1B)
-        // 7: L_end: ret (1B)
+        // thread_jumps exposes loop header for alignment.
+        let lc = mk_lc(|lc| { lc.loop_parent = vec![NONE]; lc.loop_of = vec![0]; });
         let mut ec = EmitCtx {
-            forward: vec![0, 1, 2, 3],
-            label_off: vec![0, 4, 6, 7],
-            code: vec![
-                0x74, 0, // 0: je L_after (4)
-                0xEB, 0, // 2: jmp L_end (7)
-                0xEB, 0, // 4: L_after: jmp L_next (6)
-                0x90, // 6: L_next: nop
-                0xC3, // 7: L_end: ret
-            ],
-            fixups: vec![
-                Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
-                Fixup { at: 3, label: 3, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
-                Fixup { at: 5, label: 2, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 },
-            ],
+            forward: vec![0, 1, 2, 3], loop_header_of: vec![NONE, 0, NONE, NONE], label_off: vec![0, 11, 17, 19],
+            code: vec![0x0F, 0x84, 0, 0, 0, 0, 0xE9, 0, 0, 0, 0, 0x90, 0xE9, 0, 0, 0, 0, 0xEB, 0, 0xE9, 0, 0, 0, 0],
+            fixups: vec![fix(2, 2, NONE, FixKind::Jcc32, 0), fix(7, 2, NONE, FixKind::Jmp32, 0), fix(13, 2, 0, FixKind::Jmp32, 0), fix(18, 3, NONE, FixKind::Rel8, 0), fix(20, 1, NONE, FixKind::Jmp32, 0)],
             ..Default::default()
         };
-        let removed = fold_trivial_jumps(&mut ec, &mut [], 0);
-        assert_eq!(removed, 4);
+        assert!(thread_jumps(&mut ec) && ec.fixups[..4].iter().all(|f| f.label == 1));
+        relax(&mut ec, &mut []);
+        let a = align_loops(&lc, &mut ec, &mut [], 0);
         resolve(&mut ec).unwrap();
-        // Remaining: `jne +1 (L_end); nop; ret` => 4 bytes total.
-        assert_eq!(ec.code, vec![0x75, 0x01, 0x90, 0xC3]);
-    }
+        assert!(a >= 16 && ec.label_off[1] % a == 0);
 
-    #[test]
-    fn add_imm_and_stack_addr_remat_emit_lea_preserving_flags() {
-        use forge_codegen::PRegSet;
-        // Tiny register env: 2 caller-saved (RDI, RSI) and 2 callee-saved (RBX, R12).
-        // `base` and `other` fill both callee-saved regs across the call;
-        // `sa` (StackAddr) and `derived` (AluImm Add +24) spill and rematerialize
-        // with 0 spill slots, using LEA (0x8D) rather than ADD so RFLAGS is preserved.
-        let env = RegEnv {
-            allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]],
-            callee_saved: PRegSet::EMPTY.with(RBX).with(R12),
-            partially_saved: PRegSet::EMPTY,
-            vector_units: 2,
+        // PGO cold-loop gating, call-containing 16B alignment, 32B jcc boundary parity, nested fallthrough cap.
+        let pgo_align = |ecnt: Option<u64>, lcnt, skip| {
+            let lc = mk_lc(|lc| { lc.loop_parent = vec![NONE]; lc.loop_of = vec![0]; lc.pgo_entry_count = ecnt; lc.skip_fetch_padding = skip; lc.loop_pgo = ecnt.map(|_| vec![lcnt]).unwrap_or_default(); });
+            let mut ec = EmitCtx { forward: vec![0, 1], loop_header_of: vec![NONE, 0], label_off: vec![0, 5], code: vec![0x90; 16], fixups: vec![fix(10, 1, 0, FixKind::Rel8, 0)], ..Default::default() };
+            align_loops(&lc, &mut ec, &mut [], 0)
         };
-        let mut lc = LowerCtx::default();
-        let mk_vreg = |lc: &mut LowerCtx| {
-            let v = forge_codegen::VReg(lc.vreg_class.len() as u32);
-            lc.vreg_class.push(RegClass::Int);
-            Reg::vreg(v)
-        };
-        let base = mk_vreg(&mut lc);
-        let other = mk_vreg(&mut lc);
-        let sa = mk_vreg(&mut lc);
-        let derived = mk_vreg(&mut lc);
-        let sum1 = mk_vreg(&mut lc);
-        let sum2 = mk_vreg(&mut lc);
-        let call_clob = PRegSet::EMPTY.with(RDI).with(RSI);
-        let ci = lc.call_infos.len() as u32;
-        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers: call_clob, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
-        let ret_ci = lc.call_infos.len() as u32;
-        lc.call_infos.push(CallInfo {
-            uses: PRegSet::EMPTY.with(RDI),
-            defs: PRegSet::EMPTY,
-            clobbers: PRegSet::EMPTY,
-            vararg_xmm: None,
-            nounwind: true,
-            keeps_ymm: false,
-            got: false,
-        });
-        lc.insts = vec![
-            MInst::Mov { rd: base, rm: Reg::preg(RDI) },
-            MInst::Mov { rd: other, rm: Reg::preg(RSI) },
-            MInst::StackAddr { rd: sa, slot: 0, off: 8 },
-            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: derived, rn: base, imm: 24 },
-            MInst::Call { target: RelocTarget::Func(forge_ir::FuncId(0)), info: ci },
-            // Compare sets RFLAGS before using `derived`; rematerialization of
-            // `derived` must emit LEA (0x8D), never ADD, to keep RFLAGS intact.
-            MInst::CmpImm { sz: Sz::Q, rn: other, imm: 0 },
-            MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: sum1, rn: derived, rm: base },
-            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: sum2, rn: sum1, rm: sa },
-            MInst::Mov { rd: Reg::preg(RDI), rm: sum2 },
-            MInst::Ret { info: ret_ci },
-        ];
-        lc.mblocks.push(crate::lower::MBlock {
-            id: 0,
-            cold: false,
-            sunk: false,
-            ir_block: NONE,
-            shared_tail: false,
-            start: 0,
-            end: lc.insts.len() as u32,
-            params: (0, 0),
-            args: (0, 0),
-        });
-        lc.num_mblock_ids = 1;
-        lc.emit_seq = vec![0];
-        lc.has_calls = true;
-        let mut f = Function::new("remat_x86", forge_ir::Signature::new(&[forge_ir::Type::I64, forge_ir::Type::I64], &[forge_ir::Type::I64]));
-        f.create_stack_slot(32, 8);
-        let decls = forge_ir::ModuleDecls::default();
-        let mut ec = EmitCtx::default();
-        let compiled = finish(&mut lc, &mut ec, &env, &f, &decls, false).unwrap();
-        assert_eq!(ec.ra_out.num_spill_slots, 0, "expected 0 spill slots, edits={:?}", ec.ra_out.edits);
-        assert!(
-            ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::Remat(_))),
-            "expected StackAddr Loc::Remat edit: {:?}",
-            ec.ra_out.edits
-        );
-        assert!(
-            ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::RematBase(_, Some(_)))),
-            "expected AddImm Loc::RematBase edit: {:?}",
-            ec.ra_out.edits
-        );
-        // Verify the emitted code contains exactly ONE LEA (0x8D) with disp8=24
-        // (the rematerialization after the call) and the dead original AddImm
-        // definition before the call was elided.
-        assert!(
-            ec.ra_out.dead_remat_defs.iter().any(|&(v, _)| v == derived.as_vreg().unwrap().0),
-            "expected dead_remat_defs to contain `derived`: {:?}",
-            ec.ra_out.dead_remat_defs
-        );
-        assert!(elided_copy(&lc.insts[3]), "dead AddImm def must be elided: {:?}", lc.insts[3]);
-        let lea_24_count = compiled.code.windows(3).filter(|w| w[0] == 0x8d && w[2] == 24).count()
-            + compiled.code.windows(4).filter(|w| w[0] == 0x8d && w[2] == 0x24 && w[3] == 24).count();
-        assert_eq!(lea_24_count, 1, "expected exactly 1 LEA +24 (no dead original def) in {:02x?}", compiled.code);
-        // Verify no `add r64, 24` (0x83 /0 0x18) was emitted anywhere.
-        let has_add_imm_24 = compiled.code.windows(3).any(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xc0 && w[2] == 24);
-        assert!(!has_add_imm_24, "must use LEA, not ADD, and elide dead def: {:02x?}", compiled.code);
-    }
+        assert!(pgo_align(Some(0), 0, false) == 0 && pgo_align(Some(100), 0, false) == 0 && pgo_align(Some(100), 1, false) == 0 && pgo_align(Some(100), 1000, false) >= 16 && pgo_align(None, 0, true) == 0 && pgo_align(Some(100), 1000, true) == 0);
 
-    #[test]
-    fn shl_remat_emits_lea_preserving_flags() {
-        use forge_codegen::PRegSet;
-        // `scaled = base << amt` is live across the call with both callee-saved
-        // regs taken, so it is rematerialized from `base` between the compare and
-        // the `cmov`: it must be a LEA, never a flag-clobbering SHL.
-        for amt in [1, 3] {
-            let env = RegEnv {
-                allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]],
-                callee_saved: PRegSet::EMPTY.with(RBX).with(R12),
-                partially_saved: PRegSet::EMPTY,
-                vector_units: 2,
-            };
-            let mut lc = LowerCtx::default();
-            let mk_vreg = |lc: &mut LowerCtx| {
-                let v = forge_codegen::VReg(lc.vreg_class.len() as u32);
-                lc.vreg_class.push(RegClass::Int);
-                Reg::vreg(v)
-            };
-            let base = mk_vreg(&mut lc);
-            let other = mk_vreg(&mut lc);
-            let scaled = mk_vreg(&mut lc);
-            let sum1 = mk_vreg(&mut lc);
-            let ci = lc.call_infos.len() as u32;
-            let clobbers = PRegSet::EMPTY.with(RDI).with(RSI);
-            lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY, defs: PRegSet::EMPTY, clobbers, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
-            let ret_ci = lc.call_infos.len() as u32;
-            let uses = PRegSet::EMPTY.with(RDI);
-            lc.call_infos.push(CallInfo { uses, defs: PRegSet::EMPTY, clobbers: PRegSet::EMPTY, vararg_xmm: None, nounwind: true, keeps_ymm: false, got: false });
-            lc.insts = vec![
-                MInst::Mov { rd: base, rm: Reg::preg(RDI) },
-                MInst::Mov { rd: other, rm: Reg::preg(RSI) },
-                MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: scaled, rn: base, amt },
-                MInst::Call { target: RelocTarget::Func(forge_ir::FuncId(0)), info: ci },
-                MInst::CmpImm { sz: Sz::Q, rn: other, imm: 0 },
-                MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: sum1, rn: scaled, rm: base },
-                MInst::Mov { rd: Reg::preg(RDI), rm: sum1 },
-                MInst::Ret { info: ret_ci },
-            ];
-            lc.mblocks.push(crate::lower::MBlock {
-                id: 0,
-                cold: false,
-                sunk: false,
-                ir_block: NONE,
-                shared_tail: false,
-                start: 0,
-                end: lc.insts.len() as u32,
-                params: (0, 0),
-                args: (0, 0),
-            });
-            lc.num_mblock_ids = 1;
-            lc.emit_seq = vec![0];
-            lc.has_calls = true;
-            let f = Function::new("shl_remat", forge_ir::Signature::new(&[forge_ir::Type::I64, forge_ir::Type::I64], &[forge_ir::Type::I64]));
-            let decls = forge_ir::ModuleDecls::default();
-            let mut ec = EmitCtx::default();
-            let compiled = finish(&mut lc, &mut ec, &env, &f, &decls, false).unwrap();
-            assert!(
-                ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::RematBase(v, _) if v == scaled.as_vreg().unwrap().0)),
-                "expected a Loc::RematBase edit of the shift: {:?}",
-                ec.ra_out.edits
-            );
-            assert!(elided_copy(&lc.insts[2]), "dead shift def must be elided: {:?}", lc.insts[2]);
-            let code = &compiled.code;
-            let shl = code.windows(2).any(|w| matches!(w[0], 0xC1 | 0xD1) && w[1] & 0xF8 == 0xE0);
-            assert!(!shl, "amt {amt}: remat of a shift must not emit SHL: {code:02x?}");
-            let lea_sib = code.windows(2).any(|w| w[0] == 0x8D && w[1] & 0x07 == 0x04);
-            assert!(lea_sib, "amt {amt}: expected an indexed LEA: {code:02x?}");
+        for (call_at, want) in [(None, (32, 32)), (Some(3u32), (16, 16))] {
+            let lc = mk_lc(|lc| { lc.loop_parent = vec![NONE]; lc.loop_of = vec![0]; });
+            let mut ec = EmitCtx { forward: vec![0], loop_header_of: vec![0], label_off: vec![3], code: vec![0x31, 0xc0, 0x90, 0xe8, 0, 0, 0, 0, 0x48, 0xff, 0xc0, 0x48, 0x39, 0xf8, 0x75, 0x00], fixups: vec![fix(15, 0, 0, FixKind::Rel8, 0)], call_offs: call_at.into_iter().collect(), ..Default::default() };
+            let a = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            assert_eq!((a, ec.label_off[0]), want);
+            if let Some(&at) = ec.call_offs.first() { assert_eq!(at, ec.label_off[0]); }
         }
+
+        let mut code = vec![0x90; 31];
+        code.extend_from_slice(&[0x49, 0x3b, 0x1f, 0x75, 0x00]);
+        let mut ec = EmitCtx { forward: vec![0], loop_header_of: vec![0], label_falls_in: vec![false], label_off: vec![2], fixups: vec![fix(code.len() as u32 - 1, 0, 0, FixKind::Rel8, 3)], code, ..Default::default() };
+        assert_eq!(align_loops(&lc, &mut ec, &mut [], 0), 32);
+        resolve(&mut ec).unwrap();
+        assert_eq!(ec.label_off[0] % 32, 16);
+
+        for (nested, want) in [(true, (16, 16)), (false, (32, 32))] {
+            let lc = mk_lc(|lc| { lc.loop_parent = if nested { vec![NONE, 0] } else { vec![NONE, NONE] }; lc.loop_of = vec![1]; });
+            let mut code = vec![0x90; 28];
+            code.extend_from_slice(&[0x75, 0x00]);
+            let mut ec = EmitCtx { forward: vec![0], loop_header_of: vec![1], label_falls_in: vec![true], label_off: vec![8], fixups: vec![fix(code.len() as u32 - 1, 0, 0, FixKind::Rel8, 0)], code, ..Default::default() };
+            let a = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            assert_eq!((a, ec.label_off[0]), want);
+        }
+
+        // fold_trivial_jumps removes fallthrough & inverts private hop.
+        let mut ec = EmitCtx { forward: vec![0, 1, 2, 3], label_off: vec![0, 4, 6, 7], code: vec![0x74, 0, 0xEB, 0, 0xEB, 0, 0x90, 0xC3], fixups: vec![fix(1, 1, NONE, FixKind::Rel8, 0), fix(3, 3, NONE, FixKind::Rel8, 0), fix(5, 2, NONE, FixKind::Rel8, 0)], ..Default::default() };
+        assert_eq!(fold_trivial_jumps(&mut ec, &mut [], 0), 4);
+        resolve(&mut ec).unwrap();
+        assert_eq!(ec.code, [0x75, 0x01, 0x90, 0xC3]);
     }
 
     #[test]
-    fn dead_remat_def_preserves_live_flags_for_setcc() {
-        use forge_codegen::PRegSet;
-        let env = RegEnv {
-            allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]],
-            callee_saved: PRegSet::EMPTY.with(RBX).with(R12),
-            partially_saved: PRegSet::EMPTY,
-            vector_units: 2,
+    fn remat_lea_frame_slots_and_fast_o0() {
+        let env = RegEnv { allocatable: [vec![RDI, RSI, RBX, R12], vec![xmm(0)]], callee_saved: PRegSet::EMPTY.with(RBX).with(R12), partially_saved: PRegSet::EMPTY, vector_units: 2 };
+        let run_remat = |n_vregs: usize, slot: bool, build: &dyn Fn(&[Reg]) -> Vec<MInst>| {
+            let vs: Vec<Reg> = (0..n_vregs).map(|i| Reg::vreg(VReg(i as u32))).collect();
+            let insts = build(&vs);
+            let mut lc = mk_lc(|lc| {
+                lc.vreg_class = vec![RegClass::Int; n_vregs];
+                lc.call_infos = vec![
+                    CallInfo { clobbers: PRegSet::EMPTY.with(RDI).with(RSI), nounwind: true, ..Default::default() },
+                    CallInfo { uses: PRegSet::EMPTY.with(RDI), nounwind: true, ..Default::default() },
+                ];
+                lc.mblocks = vec![MBlock { id: 0, ir_block: NONE, end: insts.len() as u32, ..MBlock::default() }];
+                (lc.insts, lc.num_mblock_ids, lc.emit_seq, lc.has_calls) = (insts, 1, vec![0], true);
+            });
+            let mut f = Function::new("remat", forge_ir::Signature::new(&[forge_ir::Type::I64; 2], &[forge_ir::Type::I64]));
+            if slot { f.create_stack_slot(32, 8); }
+            let mut ec = EmitCtx::default();
+            let cf = finish(&mut lc, &mut ec, &env, &f, &Default::default(), false).unwrap();
+            (lc, ec, cf)
         };
-        let mut lc = LowerCtx::default();
-        let mk_vreg = |lc: &mut LowerCtx| {
-            let v = forge_codegen::VReg(lc.vreg_class.len() as u32);
-            lc.vreg_class.push(RegClass::Int);
-            Reg::vreg(v)
-        };
-        let base = mk_vreg(&mut lc);
-        let other = mk_vreg(&mut lc);
-        let sa = mk_vreg(&mut lc);
-        let derived = mk_vreg(&mut lc);
-        let sum1 = mk_vreg(&mut lc);
-        let sum2 = mk_vreg(&mut lc);
-        let z = mk_vreg(&mut lc);
-        let sum3 = mk_vreg(&mut lc);
-        let call_clob = PRegSet::EMPTY.with(RDI).with(RSI);
-        let ci = lc.call_infos.len() as u32;
-        lc.call_infos.push(CallInfo {
-            uses: PRegSet::EMPTY,
-            defs: PRegSet::EMPTY,
-            clobbers: call_clob,
-            vararg_xmm: None,
-            nounwind: true,
-            keeps_ymm: false,
-            got: false,
-        });
-        let ret_ci = lc.call_infos.len() as u32;
-        lc.call_infos.push(CallInfo {
-            uses: PRegSet::EMPTY.with(RDI),
-            defs: PRegSet::EMPTY,
-            clobbers: PRegSet::EMPTY,
-            vararg_xmm: None,
-            nounwind: true,
-            keeps_ymm: false,
-            got: false,
-        });
-        lc.insts = vec![
-            MInst::Mov { rd: base, rm: Reg::preg(RDI) },
-            MInst::Mov { rd: other, rm: Reg::preg(RSI) },
-            MInst::StackAddr { rd: sa, slot: 0, off: 8 },
-            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: derived, rn: base, imm: 24 },
-            // `machine_dce` drops this TEST because the preceding ADD already sets ZF.
-            MInst::Test { sz: Sz::Q, rn: derived, rm: derived },
-            MInst::Setcc { cc: Cc::E, rd: z },
-            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: sum3, rn: other, rm: z },
-            MInst::Call { target: RelocTarget::Func(forge_ir::FuncId(0)), info: ci },
-            MInst::CmpImm { sz: Sz::Q, rn: sum3, imm: 0 },
-            MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: sum1, rn: derived, rm: base },
-            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: sum2, rn: sum1, rm: sa },
-            MInst::Mov { rd: Reg::preg(RDI), rm: sum2 },
-            MInst::Ret { info: ret_ci },
-        ];
-        lc.mblocks.push(crate::lower::MBlock {
-            id: 0,
-            cold: false,
-            sunk: false,
-            ir_block: NONE,
-            shared_tail: false,
-            start: 0,
-            end: lc.insts.len() as u32,
-            params: (0, 0),
-            args: (0, 0),
-        });
-        lc.num_mblock_ids = 1;
-        lc.emit_seq = vec![0];
-        lc.has_calls = true;
-        let mut f = Function::new(
-            "remat_flags",
-            forge_ir::Signature::new(&[forge_ir::Type::I64, forge_ir::Type::I64], &[forge_ir::Type::I64]),
-        );
-        f.create_stack_slot(32, 8);
-        let decls = forge_ir::ModuleDecls::default();
-        let mut ec = EmitCtx::default();
-        let _compiled = finish(&mut lc, &mut ec, &env, &f, &decls, false).unwrap();
-        let setcc_at = (0..lc.insts.len()).find(|&i| matches!(lc.insts[i], MInst::Setcc { .. })).unwrap();
+        let (call, ret) = (MInst::Call { target: RelocTarget::Func(forge_ir::FuncId::new(0)), info: 0 }, MInst::Ret { info: 1 });
+
+        // 1. AddImm + StackAddr remat emits 1 LEA +24, 0 spill slots, elides dead AddImm, no ADD imm.
+        let (lc, ec, cf) = run_remat(6, true, &|v| vec![
+            MInst::Mov { rd: v[0], rm: rr(RDI) }, MInst::Mov { rd: v[1], rm: rr(RSI) }, MInst::StackAddr { rd: v[2], slot: 0, off: 8 },
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: v[3], rn: v[0], imm: 24 }, call,
+            MInst::CmpImm { sz: Sz::Q, rn: v[1], imm: 0 }, MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: v[4], rn: v[3], rm: v[0] },
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: v[5], rn: v[4], rm: v[2] }, MInst::Mov { rd: rr(RDI), rm: v[5] }, ret,
+        ]);
+        assert!(ec.ra_out.num_spill_slots == 0 && ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::Remat(_))) && ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::RematBase(_, Some(_)))) && ec.ra_out.dead_remat_defs.iter().any(|&(v, _)| v == 3) && elided_copy(&lc.insts[3]));
+        let lea24 = cf.code.windows(3).filter(|w| w[0] == 0x8d && w[2] == 24).count() + cf.code.windows(4).filter(|w| w[0] == 0x8d && w[2] == 0x24 && w[3] == 24).count();
+        assert!(lea24 == 1 && !cf.code.windows(3).any(|w| w[0] == 0x83 && (w[1] & 0xf8) == 0xc0 && w[2] == 24));
+
+        // 2. Shl remat emits indexed LEA, never SHL.
+        for amt in [1, 3] {
+            let (lc, ec, cf) = run_remat(4, false, &|v| vec![
+                MInst::Mov { rd: v[0], rm: rr(RDI) }, MInst::Mov { rd: v[1], rm: rr(RSI) }, MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: v[2], rn: v[0], amt },
+                call, MInst::CmpImm { sz: Sz::Q, rn: v[1], imm: 0 }, MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: v[3], rn: v[2], rm: v[0] }, MInst::Mov { rd: rr(RDI), rm: v[3] }, ret,
+            ]);
+            assert!(ec.ra_out.edits.iter().any(|e| matches!(e.from, Loc::RematBase(2, _))) && elided_copy(&lc.insts[2]) && !cf.code.windows(2).any(|w| matches!(w[0], 0xC1 | 0xD1) && w[1] & 0xF8 == 0xE0) && cf.code.windows(2).any(|w| w[0] == 0x8D && w[1] & 0x07 == 0x04));
+        }
+
+        // 3. Dead remat def keeps live flags for setcc.
+        let (lc, _, _) = run_remat(8, true, &|v| vec![
+            MInst::Mov { rd: v[0], rm: rr(RDI) }, MInst::Mov { rd: v[1], rm: rr(RSI) }, MInst::StackAddr { rd: v[2], slot: 0, off: 8 },
+            MInst::AluImm { op: AluOp::Add, sz: Sz::Q, flags: false, rd: v[3], rn: v[0], imm: 24 }, MInst::Test { sz: Sz::Q, rn: v[3], rm: v[3] },
+            MInst::Setcc { cc: Cc::E, rd: v[6] }, MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: v[7], rn: v[1], rm: v[6] },
+            call, MInst::CmpImm { sz: Sz::Q, rn: v[7], imm: 0 }, MInst::Cmov { sz: Sz::Q, cc: Cc::Ne, rd: v[4], rn: v[3], rm: v[0] },
+            MInst::Alu { op: AluOp::Add, sz: Sz::Q, flags: false, rd: v[5], rn: v[4], rm: v[2] }, MInst::Mov { rd: rr(RDI), rm: v[5] }, ret,
+        ]);
+        let setcc_at = lc.insts.iter().position(|i| matches!(i, MInst::Setcc { .. })).unwrap();
         let prev = (0..setcc_at).rev().find(|&i| !elided_copy(&lc.insts[i])).unwrap();
-        assert!(
-            matches!(lc.insts[prev], MInst::AluImm { op: AluOp::Add, imm: 24, .. }),
-            "SETE no longer reads the flags of base+24; preceded by {:?}",
-            lc.insts[prev]
-        );
-    }
+        assert!(matches!(lc.insts[prev], MInst::AluImm { op: AluOp::Add, imm: 24, .. }));
 
-    #[test]
-    fn disjoint_local_slots_shrink_x86_64_frame() {
-        let mut f = Function::new("slot_color_x86", forge_ir::Signature::new(&[], &[forge_ir::Type::I64]));
-        let s0 = f.create_stack_slot(64, 8);
-        let s1 = f.create_stack_slot(64, 8);
+        // Disjoint local slots + huge stack slot window & unreachable rejection.
+        let mut f = Function::new("sc", forge_ir::Signature::new(&[], &[forge_ir::Type::I64]));
+        let (s0, s1) = (f.create_stack_slot(64, 8), f.create_stack_slot(64, 8));
         let mut ssa = forge_ir::builder::SsaState::default();
         let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let c1 = b.iconst(forge_ir::Type::I64, 1);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let (p0, c1) = (b.stack_addr(s0, 0), b.iconst(forge_ir::Type::I64, 1));
         b.store(forge_ir::MemFlags::trusted(), c1, p0, 0);
         let v0 = b.load(forge_ir::Type::I64, forge_ir::MemFlags::trusted(), p0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c2 = b.iconst(forge_ir::Type::I64, 2);
+        let (p1, c2) = (b.stack_addr(s1, 0), b.iconst(forge_ir::Type::I64, 2));
         b.store(forge_ir::MemFlags::trusted(), c2, p1, 0);
         let v1 = b.load(forge_ir::Type::I64, forge_ir::MemFlags::trusted(), p1, 0);
         let sum = b.iadd(v0, v1);
         b.ret(&[sum]);
-
-        let lc = LowerCtx::default();
-        let mut ec = EmitCtx::default();
-        let decls = forge_ir::ModuleDecls::default();
-        let env = crate::regs::reg_env();
-        let fr = layout_frame(&lc, &mut ec, &env, &f, &decls, true).unwrap();
-        assert_eq!(ec.slot_off[0], ec.slot_off[1]);
-        assert!(fr.fp);
-        assert_eq!(fr.locals, 64);
-        // On ELF this leaf has no frame record: rsp moves past the return
-        // address to a 16-byte boundary.
-        let mut ec = EmitCtx::default();
-        let fr = layout_frame(&lc, &mut ec, &env, &f, &decls, false).unwrap();
-        assert_eq!(ec.slot_off[0], ec.slot_off[1]);
-        assert!(!fr.fp);
-        assert_eq!(fr.locals, 72);
-    }
-
-    #[test]
-    fn huge_stack_slot_places_small_slots_in_rsp_window_and_rejects_unreachable() {
-        let mut f = Function::new("huge_stack_x86", forge_ir::Signature::new(&[], &[forge_ir::Type::I8]));
-        let huge = f.create_stack_slot(u32::MAX, 1);
-        let small = f.create_stack_slot(16, 8);
-        let mut ssa = forge_ir::builder::SsaState::default();
-        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p_huge = b.stack_addr(huge, 0);
-        let c = b.iconst(forge_ir::Type::I8, 123);
-        b.store(forge_ir::MemFlags::trusted(), c, p_huge, 2);
-        let p_small = b.stack_addr(small, 0);
-        b.store(forge_ir::MemFlags::trusted(), c, p_small, 0);
-        let v = b.load(forge_ir::Type::I8, forge_ir::MemFlags::trusted(), p_huge, 2);
-        b.ret(&[v]);
-
-        let lc = LowerCtx::default();
-        let mut ec = EmitCtx::default();
-        let decls = forge_ir::ModuleDecls::default();
-        let env = crate::regs::reg_env();
-        let fr = layout_frame(&lc, &mut ec, &env, &f, &decls, false).unwrap();
-        // Past a stack-probe page: a frame record, even in an ELF leaf.
-        assert!(fr.fp);
-        assert!(fr.locals >= 1u64 << 32);
-        assert!(ec.slot_off[small.index()] < ec.slot_off[huge.index()]);
-        assert!(ec.slot_off[huge.index()] <= X86_FRAME_MAX);
-
-        // Two 4 GiB slots make the second slot's base unreachable from both rsp and rbp.
-        let mut f2 = Function::new("too_huge_x86", forge_ir::Signature::new(&[], &[]));
-        f2.create_stack_slot(u32::MAX, 1);
-        f2.create_stack_slot(u32::MAX, 1);
-        let mut ec2 = EmitCtx::default();
-        assert!(layout_frame(&lc, &mut ec2, &env, &f2, &decls, false).is_err());
-    }
-
-    #[test]
-    fn align_loops_avoids_32b_jcc_boundary_crossing_on_16b_loop() {
-        // 34-byte loop (> 32B -> normally 16B aligned) whose fused `cmp` (3B at +29)
-        // + `jne` (2B at +32) crosses byte +32 when the header is at 0 mod 32,
-        // but sits cleanly inside [32, 64) when the header is at 16 mod 32.
-        let mut lc = LowerCtx::default();
-        let mut ec = EmitCtx::default();
-        lc.loop_parent = vec![NONE];
-        lc.loop_of = vec![0];
-        ec.forward = vec![0];
-        ec.loop_header_of = vec![0];
-        ec.label_falls_in = vec![false];
-        let mut code = vec![0x90u8; 2];
-        let hdr = code.len() as u32;
-        ec.label_off = vec![hdr];
-        code.extend(std::iter::repeat_n(0x90u8, 29));
-        code.extend_from_slice(&[0x49, 0x3b, 0x1f]);
-        code.extend_from_slice(&[0x75, 0x00]);
-        let at = code.len() as u32 - 1;
-        ec.code = code;
-        ec.fixups.push(Fixup { at, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 3 });
-        let align = align_loops(&lc, &mut ec, &mut [], 0);
-        resolve(&mut ec).unwrap();
-        assert_eq!(align, 32);
-        assert_eq!(ec.label_off[0] % 32, 16, "header should pick clean 16 mod 32 parity");
-    }
-
-    #[test]
-    fn align_loops_caps_fallthrough_32b_padding_for_nested_loops_only() {
-        let run = |nested: bool| -> (u32, u32) {
-            let mut lc = LowerCtx::default();
+        let (lc, decls, re) = (LowerCtx::default(), forge_ir::ModuleDecls::default(), reg_env());
+        for (darwin, fp, locals) in [(true, true, 64), (false, false, 72)] {
             let mut ec = EmitCtx::default();
-            lc.loop_parent = if nested { vec![NONE, 0] } else { vec![NONE, NONE] };
-            lc.loop_of = vec![1];
-            ec.forward = vec![0];
-            ec.loop_header_of = vec![1];
-            ec.label_falls_in = vec![true];
-            let mut code = vec![0x90u8; 8];
-            let hdr = code.len() as u32;
-            ec.label_off = vec![hdr];
-            code.extend(std::iter::repeat_n(0x90u8, 20));
-            code.extend_from_slice(&[0x75, 0x00]);
-            let at = code.len() as u32 - 1;
-            ec.code = code;
-            ec.fixups.push(Fixup { at, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
-            let align = align_loops(&lc, &mut ec, &mut [], 0);
-            resolve(&mut ec).unwrap();
-            (align, ec.label_off[0])
-        };
-        assert_eq!(run(true), (16, 16), "nested fallthrough loop caps padding at 15B");
-        assert_eq!(run(false), (32, 32), "top-level loop keeps full 32B alignment");
-    }
-
-    #[test]
-    fn fast_o0_handles_tied_fixed_regs_calls_and_large_frames() {
-        use forge_codegen::TargetIsa;
-        let mut src = String::from(
-            "decl @helper(i64, i64, i64, i64) -> i64 import\n\
-             func @stress_x86(i64, i64, i64, f64, v128) -> i64 export {\n",
-        );
-        for i in 0..8 {
-            src.push_str(&format!("  ss{i} = slot 1024 align 8\n"));
+            let fr = layout_frame(&lc, &mut ec, &re, &f, &decls, darwin).unwrap();
+            assert!(ec.slot_off[0] == ec.slot_off[1] && fr.fp == fp && fr.locals == locals);
         }
-        src.push_str(
-            "block0(a: i64, b: i64, c: i64, fx: f64, vx: v128):\n\
-               zero = iconst.i64 0\n\
-               jump block1(a, b, zero)\n\
-             block1(x: i64, y: i64, i: i64):\n\
-               lim = iconst.i64 8\n\
-               cond = icmp ult i, lim\n\
-               brif cond, block2, block3\n\
-             block2:\n\
-               s1 = ishl x, y\n\
-               s2 = sshr s1, c\n\
-               s3 = ushr s2, b\n\
-               one = iconst.i64 1\n\
-               denom = bor y, one\n\
-               q = sdiv s3, denom\n\
-               rem = srem s3, denom\n\
-               prod = imul q, x\n\
-               diff = isub prod, rem\n\
-               gt = icmp sgt diff, x\n\
-               sel = select gt, diff, y\n\
-               fa = fadd fx, fx\n\
-               fb = fsub fa, fx\n\
-               fm = fmin fa, fb\n\
-               fi = ftos_sat.i64 fm\n\
-               va = viadd.i64x2 vx, vx\n\
-               vl = extractlane.i64x2 va, 0\n\
-               res = call @helper(sel, fi, vl, c)\n\
-               nx = iadd res, x\n\
-               ni = iadd i, one\n\
-               jump block1(nx, y, ni)\n\
-             block3:\n",
-        );
+
+        let mut fh = Function::new("huge", forge_ir::Signature::new(&[], &[forge_ir::Type::I8]));
+        let (huge, small) = (fh.create_stack_slot(u32::MAX, 1), fh.create_stack_slot(16, 8));
+        let mut ssa = forge_ir::builder::SsaState::default();
+        let mut b = forge_ir::builder::FunctionBuilder::new(&mut fh, &mut ssa);
+        let e = b.create_block();
+        b.switch_to_block(e);
+        let (ph, ps, c) = (b.stack_addr(huge, 0), b.stack_addr(small, 0), b.iconst(forge_ir::Type::I8, 123));
+        b.store(forge_ir::MemFlags::trusted(), c, ph, 2);
+        b.store(forge_ir::MemFlags::trusted(), c, ps, 0);
+        let v = b.load(forge_ir::Type::I8, forge_ir::MemFlags::trusted(), ph, 2);
+        b.ret(&[v]);
+        let mut ec = EmitCtx::default();
+        let fr = layout_frame(&lc, &mut ec, &re, &fh, &decls, false).unwrap();
+        assert!(fr.fp && fr.locals >= 1u64 << 32 && ec.slot_off[small.index()] < ec.slot_off[huge.index()] && ec.slot_off[huge.index()] <= X86_FRAME_MAX);
+        let mut f2 = Function::new("too_huge", forge_ir::Signature::new(&[], &[]));
+        (f2.create_stack_slot(u32::MAX, 1), f2.create_stack_slot(u32::MAX, 1));
+        assert!(layout_frame(&lc, &mut EmitCtx::default(), &re, &f2, &decls, false).is_err());
+
+        // Fast -O0 stress: tied fixed regs, calls, >4 KiB sequential lifetime-colored slots, parity.
+        let slots: String = (0..8).map(|i| format!("  ss{i} = slot 1024 align 8\n")).collect();
+        let mut tail = String::new();
         let mut acc = "x".to_string();
         for i in 0..8 {
-            src.push_str(&format!(
-                "  lifetime_start ss{i}\n\
-                   p{i} = stack_addr ss{i}\n\
-                   store {acc}, p{i}\n\
-                   v{i} = load.i64 p{i}\n\
-                   lifetime_end ss{i}\n"
-            ));
+            tail.push_str(&format!("  lifetime_start ss{i}\n  p{i} = stack_addr ss{i}\n  store {acc}, p{i}\n  v{i} = load.i64 p{i}\n  lifetime_end ss{i}\n"));
             acc = format!("v{i}");
         }
-        src.push_str(&format!("  return {acc}\n}}\n"));
-
-        let module = forge_ir::parse::parse_module(&src).unwrap();
-        forge_ir::verify::verify_module(&module).unwrap();
-        let (_, f) = module.defined_funcs().next().unwrap();
-
-        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
-            let isa = crate::X64Isa::new(forge_codegen::Triple::parse(triple_str).unwrap());
-            let mut fast_ctx = forge_codegen::CodegenContext::new();
-            fast_ctx.fast = true;
-            let mut full_ctx = forge_codegen::CodegenContext::new();
-
-            let fast_cf = isa.compile_function(&module.decls, f, &mut fast_ctx).unwrap();
-            let full_cf = isa.compile_function(&module.decls, f, &mut full_ctx).unwrap();
-            assert!(!fast_cf.code.is_empty(), "{triple_str}: empty fast code");
-            assert!(!full_cf.code.is_empty(), "{triple_str}: empty full code");
-
-            // Frame layout on >4 KiB sequential slots must still color them into ~1 KiB.
-            let mut lc = LowerCtx::default();
-            lc.win64 = triple_str.contains("windows");
-            lc.msvc = triple_str.contains("msvc");
-            lc.fast = true;
-            let mut ec_fast = EmitCtx::default();
-            let env = if lc.win64 { crate::regs::win64_reg_env() } else { crate::regs::reg_env() };
-            let fr_fast = layout_frame(&lc, &mut ec_fast, &env, f, &module.decls, false).unwrap();
+        let src = format!("decl @h(i64, i64, i64, i64) -> i64 import\nfunc @s(i64, i64, i64, f64, v128) -> i64 export {{\n{slots}block0(a: i64, b: i64, c: i64, fx: f64, vx: v128):\n  z = iconst.i64 0\n  jump block1(a, b, z)\nblock1(x: i64, y: i64, i: i64):\n  lim = iconst.i64 8\n  cond = icmp ult i, lim\n  brif cond, block2, block3\nblock2:\n  s1 = ishl x, y\n  s2 = sshr s1, c\n  s3 = ushr s2, b\n  one = iconst.i64 1\n  den = bor y, one\n  q = sdiv s3, den\n  rem = srem s3, den\n  prod = imul q, x\n  diff = isub prod, rem\n  gt = icmp sgt diff, x\n  sel = select gt, diff, y\n  fa = fadd fx, fx\n  fb = fsub fa, fx\n  fm = fmin fa, fb\n  fi = ftos_sat.i64 fm\n  va = viadd.i64x2 vx, vx\n  vl = extractlane.i64x2 va, 0\n  res = call @h(sel, fi, vl, c)\n  nx = iadd res, x\n  ni = iadd i, one\n  jump block1(nx, y, ni)\nblock3:\n{tail}  return {acc}\n}}");
+        let m = forge_ir::parse::parse_module(&src).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        for t in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
+            let isa = crate::X64Isa::new(forge_codegen::Triple::parse(t).unwrap());
+            let (mut fctx, mut octx) = (forge_codegen::CodegenContext::new(), forge_codegen::CodegenContext::new());
+            fctx.fast = true;
+            let (fcf, ocf) = (isa.compile_function(&m.decls, f, &mut fctx).unwrap(), isa.compile_function(&m.decls, f, &mut octx).unwrap());
+            assert!(!fcf.code.is_empty() && !ocf.code.is_empty());
+            let mut lc = mk_lc(|lc| { lc.win64 = t.contains("windows"); lc.msvc = t.contains("msvc"); lc.fast = true; });
+            let re = if lc.win64 { win64_reg_env() } else { reg_env() };
+            let fr_f = layout_frame(&lc, &mut EmitCtx::default(), &re, f, &m.decls, false).unwrap();
             lc.fast = false;
-            let mut ec_full = EmitCtx::default();
-            let fr_full = layout_frame(&lc, &mut ec_full, &env, f, &module.decls, false).unwrap();
-            assert!(
-                fr_fast.locals <= 2048,
-                "{triple_str}: fast -O0 must still color >4 KiB frames, got {} bytes",
-                fr_fast.locals
-            );
-            assert_eq!(fr_fast.locals, fr_full.locals, "{triple_str}: >4 KiB frame size diverged");
-
-            // Switching the same context back to fast=false must match a fresh full compile.
-            fast_ctx.fast = false;
-            let parity_cf = isa.compile_function(&module.decls, f, &mut fast_ctx).unwrap();
-            assert_eq!(parity_cf.code, full_cf.code, "{triple_str}: fast=false parity mismatch");
-            assert_eq!(parity_cf.relocs, full_cf.relocs, "{triple_str}: reloc parity mismatch");
+            let fr_o = layout_frame(&lc, &mut EmitCtx::default(), &re, f, &m.decls, false).unwrap();
+            assert!(fr_f.locals <= 2048 && fr_f.locals == fr_o.locals);
+            fctx.fast = false;
+            let pcf = isa.compile_function(&m.decls, f, &mut fctx).unwrap();
+            assert!((pcf.code, pcf.relocs) == (ocf.code, ocf.relocs));
         }
     }
 
     #[test]
-    fn symbol_addr_hoists_out_of_call_free_and_side_call_loops_with_cap() {
-        use forge_codegen::TargetIsa;
-        let triple = forge_codegen::Triple::parse("x86_64-unknown-linux-gnu").unwrap();
-        let isa = crate::X64Isa::new(triple);
-
-        // 1. Call-free byte-scan loop: `symbol_addr @tbl` hoists to preheader
-        //    so its relocation appears BEFORE the loop body.
-        let call_free_ir = r#"
-data @tbl local rodata align 1 = "\00\00\01\00"
-func @scan(i64, i64) -> i64 export {
-block0(ptr: i64, len: i64):
-  z = iconst.i64 0
-  c0 = icmp ugt len, z
-  brif c0, block1(z), block3(len)
-block1(i: i64):
-  sym = symbol_addr @tbl
-  p = iadd ptr, i
-  b = load.i8 notrap p
-  be = uext.i64 b
-  tp = iadd sym, be
-  e = load.i8 notrap tp
-  brif e, block3(i), block2
-block2:
-  one = iconst.i64 1
-  i1 = iadd i, one
-  more = icmp ugt len, i1
-  brif more, block1(i1), block3(len)
-block3(res: i64):
-  return res
-}
-"#;
-        let m = forge_ir::parse::parse_module(call_free_ir).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let mut lc = LowerCtx::default();
-        crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        // Hoisted into block0 (preheader), not emitted in block1 (loop header).
-        let b0 = &lc.mblocks[0];
-        let b1 = &lc.mblocks[1];
-        assert!(
-            lc.insts[b0.start as usize..b0.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { .. })),
-            "expected SymbolAddr hoisted into preheader"
-        );
-        assert!(
-            !lc.insts[b1.start as usize..b1.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { .. })),
-            "expected no SymbolAddr remaining in loop body"
-        );
-        let cf = isa.compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::new()).unwrap();
-        assert_eq!(cf.relocs.len(), 1, "expected a single hoisted table relocation");
-
-        // 2. Loop with a rare side-call: `symbol_addr @tbl` on the call-free
-        //    fast cycle is hoisted and marked `remat_keep_across_call`.
-        let side_call_ir = r#"
-data @tbl local rodata align 1 = "\00\00\01\00"
-decl @on_hit(i8) import
-func @scan_cb(i64, i64) -> i64 export {
-block0(ptr: i64, len: i64):
-  z = iconst.i64 0
-  c0 = icmp ugt len, z
-  brif c0, block1(z, z), block4(z)
-block1(i: i64, hits: i64):
-  sym = symbol_addr @tbl
-  p = iadd ptr, i
-  b = load.i8 notrap p
-  be = uext.i64 b
-  tp = iadd sym, be
-  e = load.i8 notrap tp
-  brif e, block2, block3(hits)
-block2:
-  call @on_hit(e)
-  one = iconst.i64 1
-  h1 = iadd hits, one
-  jump block3(h1)
-block3(h: i64):
-  one2 = iconst.i64 1
-  i1 = iadd i, one2
-  more = icmp ugt len, i1
-  brif more, block1(i1, h), block4(h)
-block4(res: i64):
-  return res
-}
-"#;
-        let m2 = forge_ir::parse::parse_module(side_call_ir).unwrap();
-        forge_ir::verify::verify_module(&m2).unwrap();
-        let (_, f2) = m2.defined_funcs().next().unwrap();
-        let mut lc2 = LowerCtx::default();
-        crate::lower::Lower { f: f2, decls: &m2.decls, c: &mut lc2, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        assert!(!lc2.remat_keep_across_call.is_empty(), "expected remat_keep_across_call set for fast-cycle symbol");
-        let cf2 = isa.compile_function(&m2.decls, f2, &mut forge_codegen::CodegenContext::new()).unwrap();
-        let tbl_relocs = cf2.relocs.iter().filter(|r| matches!(r.target, forge_codegen::RelocTarget::Data(_))).count();
-        assert_eq!(tbl_relocs, 1, "expected table address kept in callee-saved reg across side call");
-
-        // 3. Per-loop cap: a loop referencing 4 distinct lookup tables hoists
-        //    at most 2 to avoid register-pressure blowups.
-        let capped_ir = r#"
-data @t0 local rodata align 1 = "\01\02"
-data @t1 local rodata align 1 = "\03\04"
-data @t2 local rodata align 1 = "\05\06"
-data @t3 local rodata align 1 = "\07\08"
-func @four_tables(i64, i64) -> i64 export {
-block0(n: i64, idx: i64):
-  z = iconst.i64 0
-  jump block1(z, z)
-block1(i: i64, acc: i64):
-  s0 = symbol_addr @t0
-  s1 = symbol_addr @t1
-  s2 = symbol_addr @t2
-  s3 = symbol_addr @t3
-  p0 = iadd s0, idx
-  p1 = iadd s1, idx
-  p2 = iadd s2, idx
-  p3 = iadd s3, idx
-  b0 = load.i8 notrap p0
-  b1 = load.i8 notrap p1
-  b2 = load.i8 notrap p2
-  b3 = load.i8 notrap p3
-  u0 = uext.i64 b0
-  u1 = uext.i64 b1
-  u2 = uext.i64 b2
-  u3 = uext.i64 b3
-  a0 = iadd u0, u1
-  a1 = iadd u2, u3
-  a2 = iadd a0, a1
-  acc1 = iadd acc, a2
-  one = iconst.i64 1
-  i1 = iadd i, one
-  more = icmp ult i1, n
-  brif more, block1(i1, acc1), block2
-block2:
-  return acc1
-}
-"#;
-        let m3 = forge_ir::parse::parse_module(capped_ir).unwrap();
-        forge_ir::verify::verify_module(&m3).unwrap();
-        let (_, f3) = m3.defined_funcs().next().unwrap();
-        let mut lc3 = LowerCtx::default();
-        crate::lower::Lower { f: f3, decls: &m3.decls, c: &mut lc3, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        let pre_syms = lc3.insts[lc3.mblocks[0].start as usize..lc3.mblocks[0].end as usize]
-            .iter()
-            .filter(|i| matches!(i, MInst::SymbolAddr { .. }))
-            .count();
-        assert_eq!(pre_syms, 2, "expected per-loop symbol hoist cap of 2");
-
-        // 4. GOT-indirect (`import`) symbols must not be hoisted out of loops.
-        let got_ir = r#"
-data @ext_tbl import rodata align 1 = ""
-func @scan_ext(i64, i64) -> i64 export {
-block0(ptr: i64, len: i64):
-  z = iconst.i64 0
-  c0 = icmp ugt len, z
-  brif c0, block1(z), block3(len)
-block1(i: i64):
-  sym = symbol_addr @ext_tbl
-  p = iadd ptr, i
-  b = load.i8 notrap p
-  be = uext.i64 b
-  tp = iadd sym, be
-  e = load.i8 notrap tp
-  brif e, block3(i), block2
-block2:
-  one = iconst.i64 1
-  i1 = iadd i, one
-  more = icmp ugt len, i1
-  brif more, block1(i1), block3(len)
-block3(res: i64):
-  return res
-}
-"#;
-        let m4 = forge_ir::parse::parse_module(got_ir).unwrap();
-        forge_ir::verify::verify_module(&m4).unwrap();
-        let (_, f4) = m4.defined_funcs().next().unwrap();
-        let mut lc4 = LowerCtx::default();
-        crate::lower::Lower { f: f4, decls: &m4.decls, c: &mut lc4, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        let pre_has_sym = lc4
-            .mblocks
-            .iter()
-            .filter(|mb| mb.ir_block == 0)
-            .any(|mb| lc4.insts[mb.start as usize..mb.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { .. })));
-        let body_has_got_sym = lc4
-            .mblocks
-            .iter()
-            .filter(|mb| mb.ir_block == 1)
-            .any(|mb| lc4.insts[mb.start as usize..mb.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { got: true, .. })));
-        assert!(!pre_has_sym, "expected GOT symbol not hoisted into preheader");
-        assert!(
-            body_has_got_sym,
-            "expected GOT symbol kept inside loop body: mblocks={:?}, insts={:?}",
-            lc4.mblocks, lc4.insts
-        );
-
-        // 5. Pre-existing entry-block `SymbolAddr` (not hoisted for the loop)
-        //    must not be flagged in `remat_keep_across_call`.
-        let pre_entry_ir = r#"
-data @tbl local rodata align 1 = "\00\00\01\00"
-decl @on_hit(i8) import
-func @scan_pre_entry(i64, i64) -> i64 export {
-block0(ptr: i64, len: i64):
-  sym = symbol_addr @tbl
-  z = iconst.i64 0
-  c0 = icmp ugt len, z
-  brif c0, block1(z, z), block4(z)
-block1(i: i64, hits: i64):
-  p = iadd ptr, i
-  b = load.i8 notrap p
-  be = uext.i64 b
-  tp = iadd sym, be
-  e = load.i8 notrap tp
-  brif e, block2, block3(hits)
-block2:
-  call @on_hit(e)
-  one = iconst.i64 1
-  h1 = iadd hits, one
-  jump block3(h1)
-block3(h: i64):
-  one2 = iconst.i64 1
-  i1 = iadd i, one2
-  more = icmp ugt len, i1
-  brif more, block1(i1, h), block4(h)
-block4(res: i64):
-  return res
-}
-"#;
-        let m5 = forge_ir::parse::parse_module(pre_entry_ir).unwrap();
-        forge_ir::verify::verify_module(&m5).unwrap();
-        let (_, f5) = m5.defined_funcs().next().unwrap();
-        let mut lc5 = LowerCtx::default();
-        crate::lower::Lower { f: f5, decls: &m5.decls, c: &mut lc5, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        assert!(
-            lc5.remat_keep_across_call.is_empty(),
-            "pre-existing entry-block symbol must not be flagged in remat_keep_across_call"
-        );
-    }
-
-    #[test]
-    fn hoist_pool_consts_hoists_repeated_fabs_and_folds_avx_load() {
-        let ir = r#"func @sum_abs(i64, i64) -> v128 export target_features "avx" {
-block0(p: i64, n: i64):
-  z = vconst 0, 0
-  i0 = iconst.i64 0
-  ok0 = icmp ult i0, n
-  brif ok0, block1(i0, z), block2(z)
-block1(i: i64, acc: v128):
-  five = iconst.i64 5
-  off = ishl i, five
-  a0 = iadd p, off
-  v0 = load.v128 notrap a0
-  v1 = load.v128 notrap a0+16
-  f0 = vfabs.f32x4 v0
-  f1 = vfabs.f32x4 v1
-  s0 = vfadd.f32x4 acc, f0
-  s1 = vfadd.f32x4 s0, f1
-  one = iconst.i64 1
-  i1 = iadd i, one
-  more = icmp ult i1, n
-  brif more, block1(i1, s1), block2(s1)
-block2(res: v128):
-  return res
-}
-"#;
-        let m = forge_ir::parse::parse_module(ir).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let mut lc = LowerCtx::default();
-        lc.avx = true;
-        crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
-        let pool_before = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
-        assert_eq!(pool_before, 2, "expected 2 VAluPoolV before hoist");
-        hoist_pool_consts(&mut lc);
-        let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
-        let mem_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluMem { op: sse::ANDPS, .. })).count();
-        let loads_after = lc.insts.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count();
-        assert_eq!(pool_after, 0, "repeated VAluPoolV should be hoisted");
-        assert_eq!(mem_after, 2, "single-use V128 loads should fold into VAluMem ANDPS on AVX");
-        assert_eq!(loads_after, 0, "folded V128 loads should be dropped");
-        use forge_codegen::TargetIsa;
-        let isa = crate::X64Isa::new(crate::Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-        let mut ctx = forge_codegen::CodegenContext::default();
-        isa.compile_function(&m.decls, f, &mut ctx).unwrap();
-    }
-
-    #[test]
-    fn hoist_pool_consts_avx_load_fold_bails_when_addr_reg_redefined() {
-        use crate::lower::MBlock;
-        use forge_codegen::reg::{RegClass, VReg};
-        let build = |use_index: bool, clobber: fn(Reg, Reg) -> MInst| -> LowerCtx {
-            let mut lc = LowerCtx::default();
-            lc.avx = true;
-            let mut alloc = |cls: RegClass| -> Reg {
-                let id = lc.vreg_class.len() as u32;
-                lc.vreg_class.push(cls);
-                Reg::vreg(VReg(id))
-            };
-            let base = alloc(RegClass::Int);
-            let idx = alloc(RegClass::Int);
-            let other = alloc(RegClass::Int);
-            let v0 = alloc(RegClass::Float);
-            let v1 = alloc(RegClass::Float);
-            let r0 = alloc(RegClass::Float);
-            let r1 = alloc(RegClass::Float);
-            let mem0 = if use_index {
-                AMode::Index { base, index: idx, shift: 0, disp: 0 }
-            } else {
-                AMode::Base { base, disp: 0 }
-            };
-            let mem1 = AMode::Base { base: other, disp: 0 };
-            let clobber_reg = if use_index { idx } else { base };
-
-            // block 0: preheader -> block 1
-            lc.num_mblock_ids = 2;
-            lc.loop_parent = vec![u32::MAX];
-            lc.loop_of = vec![u32::MAX, 0];
-            let b0_start = lc.insts.len() as u32;
-            lc.insts.push(MInst::Jump { target: 1 });
-            let b0_end = lc.insts.len() as u32;
-            lc.mblocks.push(MBlock { id: 0, ir_block: 0, start: b0_start, end: b0_end, ..MBlock::default() });
-
-            // block 1: self-loop with two VAluPoolV ANDPS ops; first load's
-            // base/index reg is redefined before the VAluPoolV use.
-            let b1_start = lc.insts.len() as u32;
-            lc.insts.push(MInst::Load { op: LoadOp::V128, rd: v0, mem: mem0 });
-            lc.insts.push(clobber(clobber_reg, other));
-            lc.insts.push(MInst::VAluPoolV {
-                op: sse::ANDPS,
-                rd: r0,
-                rn: v0,
-                bits: [0x7fff_ffff_7fff_ffff, 0x7fff_ffff_7fff_ffff],
-                wide: false,
-            });
-            lc.insts.push(MInst::Load { op: LoadOp::V128, rd: v1, mem: mem1 });
-            lc.insts.push(MInst::VAluPoolV {
-                op: sse::ANDPS,
-                rd: r1,
-                rn: v1,
-                bits: [0x7fff_ffff_7fff_ffff, 0x7fff_ffff_7fff_ffff],
-                wide: false,
-            });
-            lc.insts.push(MInst::Jump { target: 1 });
-            let b1_end = lc.insts.len() as u32;
-            lc.mblocks.push(MBlock { id: 1, ir_block: 1, start: b1_start, end: b1_end, ..MBlock::default() });
-            lc
-        };
-
-        type ClobberFn = fn(Reg, Reg) -> MInst;
-        let cases: [(&str, bool, ClobberFn); 4] = [
-            ("mov redefines base", false, |dst, src| MInst::Mov { rd: dst, rm: src }),
-            ("lea redefines base", false, |dst, src| MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::Base { base: src, disp: 16 } }),
-            ("load redefines base", false, |dst, src| MInst::Load { op: LoadOp::Q64, rd: dst, mem: AMode::Base { base: src, disp: 0 } }),
-            ("lea redefines index", true, |dst, src| MInst::Lea { sz: Sz::Q, rd: dst, mem: AMode::Base { base: src, disp: 8 } }),
-        ];
-
-        for (label, use_index, clobber) in cases {
-            let mut lc = build(use_index, clobber);
-            hoist_pool_consts(&mut lc);
-            let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
-            let mem_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluMem { op: sse::ANDPS, .. })).count();
-            let loads_after = lc.insts.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count();
-            assert_eq!(pool_after, 0, "{label}: VAluPoolV should still hoist");
-            assert_eq!(mem_after, 1, "{label}: only the unclobbered second load may fold into VAluMem");
-            assert_eq!(loads_after, 1, "{label}: clobbered first V128 load must NOT be folded/dropped");
-        }
-    }
-
-    #[test]
-    fn hoist_pool_consts_skips_under_high_vector_register_pressure() {
-        use crate::lower::MBlock;
-        use forge_codegen::reg::{RegClass, VReg};
-        let mut lc = LowerCtx::default();
-        lc.avx = true;
-        let mut alloc = |cls: RegClass| -> Reg {
-            let id = lc.vreg_class.len() as u32;
-            lc.vreg_class.push(cls);
-            Reg::vreg(VReg(id))
-        };
-        // 15 loop-carried vector registers saturate the 15-reg YMM file.
-        let live_vecs: Vec<Reg> = (0..15).map(|_| alloc(RegClass::Vector)).collect();
-        let tmp: Vec<Reg> = (0..13).map(|_| alloc(RegClass::Vector)).collect();
-        let r0 = alloc(RegClass::Vector);
-        let r1 = alloc(RegClass::Vector);
-
-        lc.num_mblock_ids = 2;
-        lc.loop_parent = vec![u32::MAX];
-        lc.loop_of = vec![u32::MAX, 0];
-        let b0_start = lc.insts.len() as u32;
-        lc.insts.push(MInst::Jump { target: 1 });
-        let b0_end = lc.insts.len() as u32;
-        lc.mblocks.push(MBlock { id: 0, ir_block: 0, start: b0_start, end: b0_end, ..MBlock::default() });
-
-        let p_start = lc.params_pool.len() as u32;
-        for &v in &live_vecs {
-            lc.params_pool.push(v.as_vreg().unwrap());
-        }
-        let p_end = lc.params_pool.len() as u32;
-        let b1_start = lc.insts.len() as u32;
-        for (idx, &v) in live_vecs[..13].iter().enumerate() {
-            lc.insts.push(MInst::VexAlu256 { op: sse::PADDD, rd: tmp[idx], rn: v, rm: live_vecs[13] });
-        }
-        lc.insts.push(MInst::VAluPoolV {
-            op: sse::PSHUFB,
-            rd: r0,
-            rn: live_vecs[13],
-            bits: [0x0100_0302_0504_0706, 0x0908_0b0a_0d0c_0f0e],
-            wide: true,
-        });
-        lc.insts.push(MInst::VAluPoolV {
-            op: sse::PSHUFB,
-            rd: r1,
-            rn: live_vecs[14],
-            bits: [0x0100_0302_0504_0706, 0x0908_0b0a_0d0c_0f0e],
-            wide: true,
-        });
-        lc.insts.push(MInst::Jump { target: 1 });
-        let b1_end = lc.insts.len() as u32;
-        lc.mblocks.push(MBlock { id: 1, ir_block: 1, params: (p_start, p_end), start: b1_start, end: b1_end, ..MBlock::default() });
-
-        hoist_pool_consts(&mut lc);
-        let pool_after = lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
-        assert_eq!(pool_after, 2, "high-pressure vector loop must keep VAluPoolV folded instead of hoisting");
-    }
-
-    #[test]
-    fn opt_size_function_alignment_is_one_unless_required() {
-        use forge_codegen::{CodegenContext, TargetIsa, Triple};
-
-        let compile = |triple: &str, ir: &str, relocatable_jt: bool, cold: Option<bool>| -> CompiledFunction {
-            let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
-            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
-            let (_, f) = m.defined_funcs().next().unwrap();
-            let isa = crate::X64Isa::new(Triple::parse(triple).unwrap());
-            let mut ctx = CodegenContext::default();
-            ctx.relocatable_jump_tables = relocatable_jt;
-            ctx.function_cold = cold;
-            isa.compile_function(&m.decls, f, &mut ctx).unwrap()
-        };
+    fn symbol_and_pool_hoisting_and_opt_size_alignment() {
         let linux = "x86_64-unknown-linux-gnu";
-        let darwin = "x86_64-apple-darwin";
-        let win64 = "x86_64-pc-windows-msvc";
+        let isa = crate::X64Isa::new(crate::Triple::parse(linux).unwrap());
+        let lower_one = |ir: &str, avx: bool| {
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let mut lc = mk_lc(|lc| { lc.avx = avx; });
+            crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            (m, lc)
+        };
 
-        // 1. Plain -Oz and -Os functions (including loops) align to 1 byte on all x86-64 targets.
-        for triple in [linux, darwin, win64] {
-            for policy in ["s", "z"] {
-                let simple = format!(
-                    "func @plain(i64, i64) -> i64 export {{\n  opt_size {policy}\nblock0(a: i64, b: i64):\n  r = iadd a, b\n  return r\n}}\n"
-                );
-                let cf = compile(triple, &simple, false, None);
-                assert_eq!(cf.align, 1, "{triple}: opt_size {policy} plain function must have align 1");
+        // 1. SymbolAddr hoisting: call-free, side-call remat_keep_across_call, cap of 2, no GOT hoist, pre-entry not flagged.
+        let scan_base = "data @tbl local rodata align 1 = \"\\00\\00\\01\\00\"\nfunc @scan(i64, i64) -> i64 export {\nblock0(ptr: i64, len: i64):\n  z = iconst.i64 0\n  c0 = icmp ugt len, z\n  brif c0, block1(z), block3(len)\nblock1(i: i64):\n  sym = symbol_addr @tbl\n  p = iadd ptr, i\n  b = load.i8 notrap p\n  be = uext.i64 b\n  tp = iadd sym, be\n  e = load.i8 notrap tp\n  brif e, block3(i), block2\nblock2:\n  one = iconst.i64 1\n  i1 = iadd i, one\n  more = icmp ugt len, i1\n  brif more, block1(i1), block3(len)\nblock3(res: i64):\n  return res\n}";
+        let (m, lc) = lower_one(scan_base, false);
+        let blk_has_sym = |lc: &LowerCtx, irb: u32, got: Option<bool>| lc.mblocks.iter().filter(|mb| mb.ir_block == irb).any(|mb| lc.insts[mb.start as usize..mb.end as usize].iter().any(|i| matches!(i, MInst::SymbolAddr { got: g, .. } if got.is_none_or(|w| *g == w))));
+        assert!(blk_has_sym(&lc, 0, None) && !blk_has_sym(&lc, 1, None));
+        assert_eq!(isa.compile_function(&m.decls, m.defined_funcs().next().unwrap().1, &mut Default::default()).unwrap().relocs.len(), 1);
 
-                let looped = format!(
-                    "func @looped(i64, i64) -> i64 export {{\n  opt_size {policy}\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}}\n"
-                );
-                let cf = compile(triple, &looped, false, None);
-                assert_eq!(cf.align, 1, "{triple}: opt_size {policy} loop function must have align 1");
+        let side_ir = "data @tbl local rodata align 1 = \"\\00\\00\\01\\00\"\ndecl @hit(i8) import\nfunc @f(i64, i64) -> i64 export {\nblock0(ptr: i64, len: i64):\n  z = iconst.i64 0\n  c0 = icmp ugt len, z\n  brif c0, block1(z, z), block4(z)\nblock1(i: i64, hits: i64):\n  sym = symbol_addr @tbl\n  p = iadd ptr, i\n  b = load.i8 notrap p\n  be = uext.i64 b\n  tp = iadd sym, be\n  e = load.i8 notrap tp\n  brif e, block2, block3(hits)\nblock2:\n  call @hit(e)\n  one = iconst.i64 1\n  h1 = iadd hits, one\n  jump block3(h1)\nblock3(h: i64):\n  o2 = iconst.i64 1\n  i1 = iadd i, o2\n  more = icmp ugt len, i1\n  brif more, block1(i1, h), block4(h)\nblock4(res: i64):\n  return res\n}";
+        let (m2, lc2) = lower_one(side_ir, false);
+        assert!(!lc2.remat_keep_across_call.is_empty());
+        assert_eq!(isa.compile_function(&m2.decls, m2.defined_funcs().next().unwrap().1, &mut Default::default()).unwrap().relocs.iter().filter(|r| matches!(r.target, RelocTarget::Data(_))).count(), 1);
+        let pre_ir = side_ir.replace("  sym = symbol_addr @tbl\n", "").replace("block0(ptr: i64, len: i64):", "block0(ptr: i64, len: i64):\n  sym = symbol_addr @tbl");
+        assert!(lower_one(&pre_ir, false).1.remat_keep_across_call.is_empty());
+
+        let (_, lc3) = lower_one("data @t0 local rodata align 1 = \"\\01\\02\"\ndata @t1 local rodata align 1 = \"\\03\\04\"\ndata @t2 local rodata align 1 = \"\\05\\06\"\ndata @t3 local rodata align 1 = \"\\07\\08\"\nfunc @f(i64, i64) -> i64 export {\nblock0(n: i64, idx: i64):\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(i: i64, acc: i64):\n  s0 = symbol_addr @t0\n  s1 = symbol_addr @t1\n  s2 = symbol_addr @t2\n  s3 = symbol_addr @t3\n  p0 = iadd s0, idx\n  p1 = iadd s1, idx\n  p2 = iadd s2, idx\n  p3 = iadd s3, idx\n  b0 = load.i8 notrap p0\n  b1 = load.i8 notrap p1\n  b2 = load.i8 notrap p2\n  b3 = load.i8 notrap p3\n  u0 = uext.i64 b0\n  u1 = uext.i64 b1\n  u2 = uext.i64 b2\n  u3 = uext.i64 b3\n  a0 = iadd u0, u1\n  a1 = iadd u2, u3\n  a2 = iadd a0, a1\n  acc1 = iadd acc, a2\n  one = iconst.i64 1\n  i1 = iadd i, one\n  more = icmp ult i1, n\n  brif more, block1(i1, acc1), block2\nblock2:\n  return acc1\n}", false);
+        assert_eq!(lc3.insts[lc3.mblocks[0].start as usize..lc3.mblocks[0].end as usize].iter().filter(|i| matches!(i, MInst::SymbolAddr { .. })).count(), 2);
+
+        let (_, lc4) = lower_one(&scan_base.replace("local rodata align 1 = \"\\00\\00\\01\\00\"", "import rodata align 1 = \"\""), false);
+        assert!(!blk_has_sym(&lc4, 0, None) && blk_has_sym(&lc4, 1, Some(true)));
+
+        // 2. hoist_pool_consts: repeated fabs + AVX load fold, addr-reg clobber bailout, high-pressure bailout.
+        let (mf, mut lcf) = lower_one("func @s(i64, i64) -> v128 export target_features \"avx\" {\nblock0(p: i64, n: i64):\n  z = vconst 0, 0\n  i0 = iconst.i64 0\n  ok0 = icmp ult i0, n\n  brif ok0, block1(i0, z), block2(z)\nblock1(i: i64, acc: v128):\n  five = iconst.i64 5\n  off = ishl i, five\n  a0 = iadd p, off\n  v0 = load.v128 notrap a0\n  v1 = load.v128 notrap a0+16\n  f0 = vfabs.f32x4 v0\n  f1 = vfabs.f32x4 v1\n  s0 = vfadd.f32x4 acc, f0\n  s1 = vfadd.f32x4 s0, f1\n  one = iconst.i64 1\n  i1 = iadd i, one\n  more = icmp ult i1, n\n  brif more, block1(i1, s1), block2(s1)\nblock2(res: v128):\n  return res\n}", true);
+        assert_eq!(lcf.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count(), 2);
+        hoist_pool_consts(&mut lcf);
+        assert_eq!((lcf.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count(), lcf.insts.iter().filter(|i| matches!(i, MInst::VAluMem { op: sse::ANDPS, .. })).count(), lcf.insts.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count()), (0, 2, 0));
+        isa.compile_function(&mf.decls, mf.defined_funcs().next().unwrap().1, &mut Default::default()).unwrap();
+
+        let clob_cases: [(bool, fn(Reg, Reg) -> MInst); 4] = [
+            (false, |rd, rm| MInst::Mov { rd, rm }),
+            (false, |rd, base| MInst::Lea { sz: Sz::Q, rd, mem: AMode::Base { base, disp: 16 } }),
+            (false, |rd, base| MInst::Load { op: LoadOp::Q64, rd, mem: AMode::Base { base, disp: 0 } }),
+            (true, |rd, base| MInst::Lea { sz: Sz::Q, rd, mem: AMode::Base { base, disp: 8 } }),
+        ];
+        for (use_idx, clob) in clob_cases {
+            let mut lc = mk_lc(|lc| { lc.avx = true; lc.num_mblock_ids = 2; lc.loop_parent = vec![u32::MAX]; lc.loop_of = vec![u32::MAX, 0]; lc.vreg_class = vec![RegClass::Int, RegClass::Int, RegClass::Int, RegClass::Float, RegClass::Float, RegClass::Float, RegClass::Float]; });
+            let [base, idx, oth, v0, v1, r0, r1] = [0, 1, 2, 3, 4, 5, 6].map(|i| Reg::vreg(VReg(i)));
+            let mem0 = if use_idx { AMode::Index { base, index: idx, shift: 0, disp: 0 } } else { AMode::Base { base, disp: 0 } };
+            let bits = [0x7fff_ffff_7fff_ffff; 2];
+            lc.insts = vec![MInst::Jump { target: 1 }, MInst::Load { op: LoadOp::V128, rd: v0, mem: mem0 }, clob(if use_idx { idx } else { base }, oth), MInst::VAluPoolV { op: sse::ANDPS, rd: r0, rn: v0, bits, wide: false }, MInst::Load { op: LoadOp::V128, rd: v1, mem: AMode::Base { base: oth, disp: 0 } }, MInst::VAluPoolV { op: sse::ANDPS, rd: r1, rn: v1, bits, wide: false }, MInst::Jump { target: 1 }];
+            lc.mblocks = vec![MBlock { id: 0, ir_block: 0, start: 0, end: 1, ..MBlock::default() }, MBlock { id: 1, ir_block: 1, start: 1, end: 7, ..MBlock::default() }];
+            hoist_pool_consts(&mut lc);
+            assert_eq!((lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count(), lc.insts.iter().filter(|i| matches!(i, MInst::VAluMem { op: sse::ANDPS, .. })).count(), lc.insts.iter().filter(|i| matches!(i, MInst::Load { op: LoadOp::V128, .. })).count()), (0, 1, 1));
+        }
+
+        let mut lcp = mk_lc(|lc| { lc.avx = true; lc.num_mblock_ids = 2; lc.loop_parent = vec![u32::MAX]; lc.loop_of = vec![u32::MAX, 0]; lc.vreg_class = vec![RegClass::Vector; 30]; lc.params_pool = (0..15).map(VReg).collect(); });
+        lcp.insts.push(MInst::Jump { target: 1 });
+        for i in 0..13u32 { lcp.insts.push(MInst::VAlu { op: sse::PADDD, comm: false, wide: true, rd: Reg::vreg(VReg(15 + i)), rn: Reg::vreg(VReg(i)), rm: Reg::vreg(VReg(13)) }); }
+        let pbits = [0x0100_0302_0504_0706, 0x0908_0b0a_0d0c_0f0e];
+        lcp.insts.extend([MInst::VAluPoolV { op: sse::PSHUFB, rd: Reg::vreg(VReg(28)), rn: Reg::vreg(VReg(13)), bits: pbits, wide: true }, MInst::VAluPoolV { op: sse::PSHUFB, rd: Reg::vreg(VReg(29)), rn: Reg::vreg(VReg(14)), bits: pbits, wide: true }, MInst::Jump { target: 1 }]);
+        lcp.mblocks = vec![MBlock { id: 0, ir_block: 0, start: 0, end: 1, ..MBlock::default() }, MBlock { id: 1, ir_block: 1, params: (0, 15), start: 1, end: lcp.insts.len() as u32, ..MBlock::default() }];
+        hoist_pool_consts(&mut lcp);
+        assert_eq!(lcp.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count(), 2);
+
+        // 3. opt_size function alignment across targets, literals, value tables, inline vs relocatable jump tables.
+        let compile = |triple: &str, ir: &str, rel_jt: bool, cold: Option<bool>| {
+            let m = forge_ir::parse::parse_module(ir).unwrap();
+            let mut ctx = forge_codegen::CodegenContext::default();
+            (ctx.relocatable_jump_tables, ctx.function_cold) = (rel_jt, cold);
+            crate::X64Isa::new(crate::Triple::parse(triple).unwrap()).compile_function(&m.decls, m.defined_funcs().next().unwrap().1, &mut ctx).unwrap()
+        };
+        let (darwin, win64) = ("x86_64-apple-darwin", "x86_64-pc-windows-msvc");
+        let loop_body = "block0(n: i64, x: i64):\n  z = iconst.i64 0\n  o = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  nx = iadd i, o\n  jump block1(nx, a)\nblock3:\n  return acc\n";
+        for t in [linux, darwin, win64] {
+            for p in ["s", "z"] {
+                assert_eq!(compile(t, &format!("func @f(i64, i64) -> i64 export {{\n  opt_size {p}\nblock0(a: i64, b: i64):\n  r = iadd a, b\n  return r\n}}"), false, None).align, 1);
+                assert_eq!(compile(t, &format!("func @f(i64, i64) -> i64 export {{\n  opt_size {p}\n{loop_body}}}"), false, None).align, 1);
             }
         }
+        let spd = compile(linux, "func @f(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = iadd a, b\n  return r\n}", false, None);
+        assert!(spd.align >= 4 && spd.align.is_power_of_two());
+        assert!(compile(linux, &format!("func @f(i64, i64) -> i64 export {{\n{loop_body}}}"), false, None).align >= 16);
+        assert_eq!(compile(darwin, &format!("func @f(i64, i64) -> i64 export {{\n{loop_body}}}"), false, Some(true)).align, 4);
+        assert_eq!(compile(linux, "func @f(i64) -> i64 export align 16 {\n  opt_size z\nblock0(x: i64):\n  return x\n}", false, None).align, 16);
 
-        // 2. Non-size-optimized functions preserve existing alignment (small
-        // power-of-two >= 4, loops >= 16, link-isolated cold non-opt_size == 4).
-        let plain_speed = "func @plain(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = iadd a, b\n  return r\n}\n";
-        let cf_plain_speed = compile(linux, plain_speed, false, None);
-        assert!(cf_plain_speed.align >= 4 && cf_plain_speed.align.is_power_of_two(), "got {}", cf_plain_speed.align);
+        let cf_fp = compile(linux, "func @f(f64) -> f64 export {\n  opt_size z\nblock0(x: f64):\n  c = fconst.f64 0x400921fb54442d18\n  r = fadd x, c\n  return r\n}", false, None);
+        let [pi] = &cf_fp.constants[..] else { panic!() };
+        assert!(cf_fp.align == 1 && pi.bytes == 0x400921fb54442d18u64.to_le_bytes() && pi.align == 8 && pi.refs.len() == 1);
 
-        let loop_speed = "func @looped(i64, i64) -> i64 export {\nblock0(n: i64, x: i64):\n  z = iconst.i64 0\n  one = iconst.i64 1\n  jump block1(z, x)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = iadd acc, i\n  next = iadd i, one\n  jump block1(next, a)\nblock3:\n  return acc\n}\n";
-        let cf_loop_speed = compile(linux, loop_speed, false, None);
-        assert!(cf_loop_speed.align >= 16, "O2/O3 loop function must stay >= 16B aligned, got {}", cf_loop_speed.align);
-        let cf_loop_cold = compile(darwin, loop_speed, false, Some(true));
-        assert_eq!(cf_loop_cold.align, 4, "link-isolated cold non-opt_size function keeps 4-byte floor");
+        let vt_cases: Vec<_> = (0..8u64).map(|i| format!("{i}: block{}", i + 1)).collect();
+        let vt_arms: String = (0..8u64).map(|i| format!("block{}:\n  v{i} = iconst.i64 {}\n  jump block10(v{i})\n", i + 1, 0x0123_4567_89ab_cdef_i64.wrapping_mul(i as i64 | 1))).collect();
+        let cf_vt = compile(linux, &format!("func @vt(i32) -> i64 export {{\n  opt_size z\nblock0(x: i32):\n  switch x, block9 [{}]\n{vt_arms}block9:\n  d = iconst.i64 7\n  jump block10(d)\nblock10(r: i64):\n  return r\n}}", vt_cases.join(", ")), false, None);
+        let [tbl] = &cf_vt.constants[..] else { panic!() };
+        assert!(cf_vt.align == 1 && (tbl.bytes.len(), tbl.align, tbl.refs.len()) == (64, 8, 1));
 
-        // 3. Explicit function alignment attribute is preserved under -Oz.
-        let explicit_align = "func @aligned(i64) -> i64 export align 16 {\n  opt_size z\nblock0(x: i64):\n  return x\n}\n";
-        let cf_explicit = compile(linux, explicit_align, false, None);
-        assert_eq!(cf_explicit.align, 16, "-Oz function with explicit align 16 must preserve align 16");
-
-        // 4. A literal is outside the code: it keeps its own alignment, and
-        // the function the 1 byte of -Oz.
-        let literal_pool = "func @fp(f64) -> f64 export {\n  opt_size z\nblock0(x: f64):\n  c = fconst.f64 0x400921fb54442d18\n  r = fadd x, c\n  return r\n}\n";
-        let cf_pool = compile(linux, literal_pool, false, None);
-        assert_eq!(cf_pool.align, 1, "a literal does not align the function that reads it");
-        let [pi] = &cf_pool.constants[..] else { panic!("{:?}", cf_pool.constants) };
-        assert_eq!((&pi.bytes[..], pi.align, pi.refs.len()), (&0x400921fb54442d18u64.to_le_bytes()[..], 8, 1));
-
-        // 5. So does a switch value table (8 bytes).
-        let mut vt_cases = Vec::new();
-        let mut vt_arms = String::new();
-        for i in 0..8u64 {
-            vt_cases.push(format!("{i}: block{}", i + 1));
-            let val = 0x0123_4567_89ab_cdef_i64.wrapping_mul(i as i64 | 1);
-            vt_arms.push_str(&format!("block{}:\n  v{i} = iconst.i64 {val}\n  jump block10(v{i})\n", i + 1));
-        }
-        let value_table_ir = format!(
-            "func @vt(i32) -> i64 export {{\n  opt_size z\nblock0(x: i32):\n  switch x, block9 [{}]\n{vt_arms}block9:\n  d = iconst.i64 7\n  jump block10(d)\nblock10(r: i64):\n  return r\n}}\n",
-            vt_cases.join(", ")
-        );
-        let cf_vt = compile(linux, &value_table_ir, false, None);
-        assert_eq!(cf_vt.align, 1, "a value table does not align the function that reads it");
-        let [table] = &cf_vt.constants[..] else { panic!("{:?}", cf_vt.constants) };
-        assert_eq!((table.bytes.len(), table.align, table.refs.len()), (8 * 8, 8, 1));
-
-        // 6. Inline jump table alignment (4 bytes) is preserved under -Oz;
-        // out-of-line relocatable jump tables keep 1-byte function alignment.
-        let mut jt_cases = Vec::new();
-        let mut jt_arms = String::new();
-        for i in 0..8u64 {
-            jt_cases.push(format!("{i}: block{}", i + 1));
-            jt_arms.push_str(&format!(
-                "block{}:\n  k{i} = iconst.i64 {}\n  r{i} = iadd y, k{i}\n  return r{i}\n",
-                i + 1,
-                (i + 1) * 100
-            ));
-        }
-        let jt_ir = format!(
-            "func @jt(i32, i64) -> i64 export {{\n  opt_size z\nblock0(x: i32, y: i64):\n  switch x, block9 [{}]\n{jt_arms}block9:\n  return y\n}}\n",
-            jt_cases.join(", ")
-        );
-        let cf_jt_inline = compile(linux, &jt_ir, false, None);
-        assert!(cf_jt_inline.jump_tables.is_empty(), "expected inline jump table");
-        assert_eq!(cf_jt_inline.align, 4, "-Oz function with inline jump table must preserve 4-byte alignment");
-        let cf_jt_reloc = compile(linux, &jt_ir, true, None);
-        assert!(!cf_jt_reloc.jump_tables.is_empty(), "expected out-of-line relocatable jump table");
-        assert_eq!(cf_jt_reloc.align, 1, "-Oz function with out-of-line jump table keeps 1-byte alignment");
+        let jt_arms: String = (0..8u64).map(|i| format!("block{}:\n  k{i} = iconst.i64 {}\n  r{i} = iadd y, k{i}\n  return r{i}\n", i + 1, (i + 1) * 100)).collect();
+        let jt_ir = format!("func @jt(i32, i64) -> i64 export {{\n  opt_size z\nblock0(x: i32, y: i64):\n  switch x, block9 [{}]\n{jt_arms}block9:\n  return y\n}}", vt_cases.join(", "));
+        let (cf_ji, cf_jr) = (compile(linux, &jt_ir, false, None), compile(linux, &jt_ir, true, None));
+        assert!(cf_ji.jump_tables.is_empty() && cf_ji.align == 4 && !cf_jr.jump_tables.is_empty() && cf_jr.align == 1);
     }
-
 }

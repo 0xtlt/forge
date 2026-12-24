@@ -1,28 +1,8 @@
 //! # forge-aarch64
-//!
-//! The AArch64 backend of Forge (Apple arm64 / DarwinPCS first; AAPCS64
-//! ELF targets share almost everything).
-//!
-//! Pipeline per function: (i128 legalization) -> instruction selection
-//! ([`lower`]) -> register allocation (`forge_codegen::regalloc`) -> frame
-//! layout and encoding ([`emit`]). See `README.md` for the invariants.
 
 /// Shared registry of `__forge_a64_*` backend pseudo-op intrinsics and the
 /// `__forge_a64_asm_` inline-assembly prefix.
-///
-/// Calls to imported functions with this prefix are single aarch64
-/// instructions the backend emits in place of the call: CRC32 and crypto
-/// extensions, raw encodings, vector load/stores, and inline assembly.
 pub use forge_ir::a64_intrinsic::{A64_ASM_PREFIX, A64_INTRINSIC_PREFIX};
-
-/// `FORGE_NO_NARROW_PEEPHOLE=1` turns off the narrow-operation cleanups:
-/// the bit-width tracking that drops redundant `uxtb` / `uxth`
-/// (`lower::Lower::known_width`), the merging of adjacent zero stores and
-/// the `and` + `cbz` / `cbnz` to `tbz` / `tbnz` fold.
-pub(crate) fn narrow_peephole() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("FORGE_NO_NARROW_PEEPHOLE").is_ok_and(|v| v != "0"))
-}
 
 pub mod abi;
 pub mod emit;
@@ -32,7 +12,6 @@ pub mod lower;
 pub mod regs;
 
 use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, TargetIsa, Triple};
-use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
 /// The AArch64 ISA.
@@ -57,7 +36,6 @@ pub struct Aarch64Isa {
     /// x18 is free for the program: Linux, but not Android (shadow call
     /// stack); Darwin and Windows reserve it.
     x18: bool,
-    ra_options: RaOptions,
 }
 
 #[derive(Default)]
@@ -87,13 +65,7 @@ impl Aarch64Isa {
         };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18, ra_options: RaOptions::default() }
-    }
-
-    /// The register allocator's opt-in choices.
-    pub fn with_ra_options(mut self, options: RaOptions) -> Self {
-        self.ra_options = options;
-        self
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
     }
 }
 
@@ -105,7 +77,7 @@ impl TargetIsa for Aarch64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4 | self.ra_options.cache_bits() << 8)
+        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
     }
     fn dot_product(&self) -> bool {
         self.dotprod
@@ -149,7 +121,6 @@ impl TargetIsa for Aarch64Isa {
         let canary_slot = protected.as_ref().map(|(_, slot)| slot.0);
         let func = protected.as_ref().map_or(func, |(f, _)| f);
         let mut s = ctx.take_isa_scratch::<Scratch>();
-        s.emit.regalloc.set_options(self.ra_options);
         let r = (|| {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;
@@ -174,53 +145,11 @@ pub fn isa(triple: Triple) -> Box<dyn TargetIsa> {
     Box::new(Aarch64Isa::new(triple))
 }
 
-/// `FORGE_NO_TAIL_CALLS=1` keeps calls in tail position as `bl` + `ret`.
-pub(crate) fn no_tail_calls() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("FORGE_NO_TAIL_CALLS").is_ok_and(|v| v != "0"))
-}
-
 #[cfg(test)]
-mod bitwise_select_tests {
+mod tests {
     use super::*;
 
-    /// The vector `and`/`bic`/`orr` and `bsl`/`bit`/`bif` (16B) of the code
-    /// of `src`'s function, without optimization.
-    fn ops(src: &str) -> (usize, usize) {
-        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
-        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
-        let words: Vec<u32> = code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        // `mov` (`orr` of one register) is a copy, not logic.
-        let mov = |w: u32| w & 0xffe0_fc00 == 0x4ea0_1c00 && (w >> 16) & 31 == (w >> 5) & 31;
-        let logic = words.iter().filter(|&&w| matches!(w & 0xffe0_fc00, 0x4e20_1c00 | 0x4e60_1c00 | 0x4ea0_1c00) && !mov(w)).count();
-        let select = words.iter().filter(|&&w| matches!(w & 0xffe0_fc00, 0x6e60_1c00 | 0x6ea0_1c00 | 0x6ee0_1c00)).count();
-        (logic, select)
-    }
-
-    #[test]
-    fn and_or_select_is_one_bsl() {
-        // `vbslq_u8` as stdarch writes it (no instcombine at -O0), and the
-        // other operand orders.
-        for (t1, t2, or) in [
-            ("vband.i8x16 m, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
-            ("vband.i32x4 a, m", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
-            ("vband.i64x2 m, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
-        ] {
-            let src = format!(
-                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}\n  return r\n}}\n"
-            );
-            assert_eq!(ops(&src), (0, 1), "{src}");
-        }
-        // An AND that lives on keeps the three instructions.
-        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}\n";
-        assert_eq!(ops(src).1, 0, "{src}");
-    }
-
-    /// The code words of `src`'s function.
-    fn words(src: &str) -> Vec<u32> {
+    fn compile_words(src: &str) -> Vec<u32> {
         let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
         let (_, f) = m.defined_funcs().next().unwrap();
@@ -229,29 +158,23 @@ mod bitwise_select_tests {
         code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
     }
 
-    /// `eor` (16B) words of `words`.
-    fn eors(words: &[u32]) -> usize {
-        words.iter().filter(|&&w| w & 0xffe0_fc00 == 0x6e20_1c00).count()
+    fn vec_ops(w: &[u32]) -> (usize, usize, usize) {
+        let mov = |x: u32| x & 0xffe0_fc00 == 0x4ea0_1c00 && (x >> 16) & 31 == (x >> 5) & 31;
+        let logic = w.iter().filter(|&&x| matches!(x & 0xffe0_fc00, 0x4e20_1c00 | 0x4e60_1c00 | 0x4ea0_1c00) && !mov(x)).count();
+        let select = w.iter().filter(|&&x| matches!(x & 0xffe0_fc00, 0x6e60_1c00 | 0x6ea0_1c00 | 0x6ee0_1c00)).count();
+        let eors = w.iter().filter(|&&x| x & 0xffe0_fc00 == 0x6e20_1c00).count();
+        (logic, select, eors)
     }
 
-    /// Runs `words` (16B `and`/`bic`/`orr`/`orn`/`eor`/`bsl`/`bit`/`bif`,
-    /// then `ret`) on `v`: v0 at `ret`.
-    fn run(words: &[u32], mut v: [u128; 32]) -> u128 {
+    fn sim_vec(words: &[u32], mut v: [u128; 32]) -> u128 {
         for &w in words {
-            if w == 0xd65f_03c0 {
-                return v[0];
-            }
+            if w == 0xd65f_03c0 { return v[0]; }
             let (d, n, m) = ((w & 31) as usize, ((w >> 5) & 31) as usize, ((w >> 16) & 31) as usize);
             let (vd, vn, vm) = (v[d], v[n], v[m]);
             v[d] = match w & 0xffe0_fc00 {
-                0x4e20_1c00 => vn & vm,
-                0x4e60_1c00 => vn & !vm,
-                0x4ea0_1c00 => vn | vm,
-                0x4ee0_1c00 => vn | !vm,
-                0x6e20_1c00 => vn ^ vm,
-                0x6e60_1c00 => (vd & vn) | (!vd & vm),
-                0x6ea0_1c00 => (vn & vm) | (vd & !vm),
-                0x6ee0_1c00 => (vd & vm) | (vn & !vm),
+                0x4e20_1c00 => vn & vm, 0x4e60_1c00 => vn & !vm, 0x4ea0_1c00 => vn | vm, 0x4ee0_1c00 => vn | !vm,
+                0x6e20_1c00 => vn ^ vm, 0x6e60_1c00 => (vd & vn) | (!vd & vm),
+                0x6ea0_1c00 => (vn & vm) | (vd & !vm), 0x6ee0_1c00 => (vd & vm) | (vn & !vm),
                 _ => panic!("unexpected word {w:08x} in {words:08x?}"),
             };
         }
@@ -259,11 +182,17 @@ mod bitwise_select_tests {
     }
 
     #[test]
-    fn xor_masked_merge_is_one_bsl() {
-        const RET: u32 = 0xd65f_03c0;
-        // `y ^ (m & (x ^ y))` (`subtle`'s `conditional_select`) is `x` where
-        // `m` is set and `y` elsewhere: one select, and the result is that
-        // merge for whichever parameter the mask, `x` and `y` come in.
+    fn bitwise_select_and_xor_masked_merge() {
+        for (t1, t2, or) in [
+            ("vband.i8x16 m, a", "vband.i8x16 b, n", "vbor.i8x16 t1, t2"),
+            ("vband.i32x4 a, m", "vband.i32x4 n, b", "vbor.i32x4 t2, t1"),
+            ("vband.i64x2 m, a", "vband.i16x8 n, b", "vbor.i8x16 t2, t1"),
+        ] {
+            let src = format!("func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = {t1}\n  t2 = {t2}\n  r = {or}\n  return r\n}}");
+            assert_eq!(vec_ops(&compile_words(&src)), (0, 1, 0), "{src}");
+        }
+        assert_eq!(vec_ops(&compile_words("func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, a: v128, b: v128):\n  n = vbnot.i8x16 m\n  t1 = vband.i8x16 m, a\n  t2 = vband.i8x16 n, b\n  o = vbor.i8x16 t1, t2\n  r = vbxor.i8x16 o, t1\n  return r\n}")).1, 0);
+
         let (mv, xv, yv) = (0x00ff_f0f0_1234_5678_9abc_def0_0f0f_ff00u128, 0x1111_2222_3333_4444_5555_6666_7777_8888u128, 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_9999u128);
         for (params, d, a, r) in [
             ("m: v128, x: v128, y: v128", "vbxor.i8x16 x, y", "vband.i8x16 m, d", "vbxor.i8x16 y, a"),
@@ -272,161 +201,67 @@ mod bitwise_select_tests {
             ("y: v128, x: v128, m: v128", "vbxor.i8x16 x, y", "vband.i8x16 m, d", "vbxor.i16x8 y, a"),
             ("y: v128, m: v128, x: v128", "vbxor.i8x16 y, x", "vband.i8x16 m, d", "vbxor.i8x16 a, y"),
         ] {
-            let src = format!(
-                "func @f(v128, v128, v128) -> v128 export {{\nblock0({params}):\n  d = {d}\n  a = {a}\n  r = {r}\n  return r\n}}\n"
-            );
-            let w = words(&src);
-            assert_eq!(ops(&src), (0, 1), "{src}");
-            assert_eq!(eors(&w), 0, "{src}");
+            let w = compile_words(&format!("func @f(v128, v128, v128) -> v128 export {{\nblock0({params}):\n  d = {d}\n  a = {a}\n  r = {r}\n  return r\n}}"));
+            assert_eq!(vec_ops(&w), (0, 1, 0));
             let mut regs = [0u128; 32];
-            for (k, name) in params.split(", ").map(|p| &p[..1]).enumerate() {
-                regs[k] = match name {
-                    "m" => mv,
-                    "x" => xv,
-                    _ => yv,
-                };
-            }
-            assert_eq!(run(&w, regs), (xv & mv) | (yv & !mv), "{src}\n{w:08x?}");
+            for (k, name) in params.split(", ").map(|p| &p[..1]).enumerate() { regs[k] = match name { "m" => mv, "x" => xv, _ => yv }; }
+            assert_eq!(sim_vec(&w, regs), (xv & mv) | (yv & !mv));
         }
-        // With the mask in v0 the result is clang's (-O2) for the same NEON
-        // source, `bsl.16b v0, v1, v2`.
-        let src = "func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, x: v128, y: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 y, a\n  return r\n}\n";
-        assert_eq!(words(src), [0x6e62_1c20, RET]);
-    }
-
-    #[test]
-    fn xor_masked_merge_with_a_shared_part_stays() {
-        // The inner XOR, or the AND, also read elsewhere: no select, and
-        // the shared value is still computed.
+        assert_eq!(compile_words("func @f(v128, v128, v128) -> v128 export {\nblock0(m: v128, x: v128, y: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 y, a\n  return r\n}"), [0x6e62_1c20, 0xd65f_03c0]);
         for extra in ["vbxor.i8x16 r, d", "vbxor.i8x16 r, a"] {
-            let src = format!(
-                "func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, x: v128, y: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 y, a\n  s = {extra}\n  return s\n}}\n"
-            );
-            let w = words(&src);
-            assert_eq!(ops(&src).1, 0, "{src}");
-            assert!(eors(&w) >= 3, "{src}");
+            let (_, sel, eors) = vec_ops(&compile_words(&format!("func @f(v128, v128, v128) -> v128 export {{\nblock0(m: v128, x: v128, y: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 y, a\n  s = {extra}\n  return s\n}}")));
+            assert!(sel == 0 && eors >= 3);
         }
-        // The outer XOR reads neither side of the inner one: not a merge.
-        let src = "func @f(v128, v128, v128, v128) -> v128 export {\nblock0(m: v128, x: v128, y: v128, z: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 z, a\n  return r\n}\n";
-        assert_eq!(ops(src).1, 0, "{src}");
-        assert_eq!(eors(&words(src)), 2, "{src}");
-    }
-}
-
-#[cfg(test)]
-mod link_register_tests {
-    use super::*;
-
-    /// `stp x29, x30, [sp...]` (`load` false) or `ldp x29, x30, [sp...]`,
-    /// any offset and indexing: the frame record.
-    fn fp_lr_pair(w: u32, load: bool) -> bool {
-        w & 0x7fff == 0x7bfd && (w >> 24) & 0xfe == 0xa8 && (w >> 22) & 1 == u32::from(load)
-    }
-
-    fn words(src: &str) -> Vec<u32> {
-        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
-        let (_, f) = m.defined_funcs().next().unwrap();
-        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
-        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
-        code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
-    }
-
-    /// Words that write x30 as a data register: 64-bit loads (`ldr`, `ldp`
-    /// first or second register) and data processing with Rd = 30.
-    fn lr_defs(w: &[u32]) -> usize {
-        w.iter()
-            .filter(|&&w| {
-                let ldr = w & 0xffc0_0000 == 0xf940_0000 && w & 31 == 30;
-                let ldp = w & 0xfe40_0000 == 0xa840_0000 && (w & 31 == 30 || (w >> 10) & 31 == 30) && w & 31 != 29;
-                let dp = matches!((w >> 25) & 15, 5 | 13) && w & 31 == 30 || (w >> 26) & 7 == 4 && w & 31 == 30;
-                ldr || ldp || dp
-            })
-            .count()
-    }
-
-    /// Loads `n` words from `p`, then stores them to `q` in the opposite
-    /// order: all `n` are live at once.
-    fn reversed_copy(n: usize) -> String {
-        let mut s = String::from("func @f(i64, i64) export {\nblock0(p: i64, q: i64):\n");
-        for i in 0..n {
-            s += &format!("  v{i} = load.i64 p+{}\n", 8 * i);
-        }
-        for i in (0..n).rev() {
-            s += &format!("  v{i}x = imul v{i}, v{i}\n  store v{i}x, q+{}\n", 8 * (n - 1 - i));
-        }
-        s + "  return\n}\n"
+        let (_, sel, eors) = vec_ops(&compile_words("func @f(v128, v128, v128, v128) -> v128 export {\nblock0(m: v128, x: v128, y: v128, z: v128):\n  d = vbxor.i8x16 x, y\n  a = vband.i8x16 m, d\n  r = vbxor.i8x16 z, a\n  return r\n}"));
+        assert_eq!((sel, eors), (0, 2));
     }
 
     #[test]
-    fn lr_holds_a_value_under_pressure_and_the_frame_record_keeps_it() {
-        let w = words(&reversed_copy(29));
-        assert!(lr_defs(&w) > 0, "x30 unused under pressure: {w:08x?}");
-        assert!(w.iter().any(|&w| fp_lr_pair(w, false)), "no frame record: {w:08x?}");
-        assert!(w.iter().any(|&w| fp_lr_pair(w, true)), "x30 not restored: {w:08x?}");
-    }
-
-    #[test]
-    fn a_leaf_with_free_registers_leaves_lr_and_the_frame_alone() {
-        let w = words(&reversed_copy(8));
-        assert_eq!(lr_defs(&w), 0, "{w:08x?}");
-        assert!(!w.iter().any(|&w| fp_lr_pair(w, false) || fp_lr_pair(w, true)), "frame in a small leaf: {w:08x?}");
-        assert_eq!(*w.last().unwrap(), 0xd65f_03c0);
-    }
-
-    #[test]
-    fn lr_is_the_last_allocatable_register() {
+    fn link_register_allocation_and_frame_record() {
+        let fp_lr = |w: u32, load: bool| w & 0x7fff == 0x7bfd && (w >> 24) & 0xfe == 0xa8 && (w >> 22) & 1 == u32::from(load);
+        let lr_defs = |w: &[u32]| w.iter().filter(|&&w| {
+            (w & 0xffc0_0000 == 0xf940_0000 && w & 31 == 30)
+                || (w & 0xfe40_0000 == 0xa840_0000 && (w & 31 == 30 || (w >> 10) & 31 == 30) && w & 31 != 29)
+                || ((matches!((w >> 25) & 15, 5 | 13) || (w >> 26) & 7 == 4) && w & 31 == 30)
+        }).count();
+        let rev_copy = |n: usize| {
+            let mut s = String::from("func @f(i64, i64) export {\nblock0(p: i64, q: i64):\n");
+            for i in 0..n { s += &format!("  v{i} = load.i64 p+{}\n", 8 * i); }
+            for i in (0..n).rev() { s += &format!("  v{i}x = imul v{i}, v{i}\n  store v{i}x, q+{}\n", 8 * (n - 1 - i)); }
+            s + "  return\n}"
+        };
+        let hi = compile_words(&rev_copy(29));
+        assert!(lr_defs(&hi) > 0 && hi.iter().any(|&w| fp_lr(w, false)) && hi.iter().any(|&w| fp_lr(w, true)));
+        let lo = compile_words(&rev_copy(8));
+        assert!(lr_defs(&lo) == 0 && !lo.iter().any(|&w| fp_lr(w, false) || fp_lr(w, true)) && *lo.last().unwrap() == 0xd65f_03c0);
         for x18 in [false, true] {
             let env = regs::reg_env(x18);
-            assert_eq!(env.allocatable[0].last(), Some(&regs::LR));
-            assert!(!env.callee_saved.contains(regs::LR));
-            assert!(regs::caller_saved(x18).contains(regs::LR));
+            assert!(env.allocatable[0].last() == Some(&regs::LR) && !env.callee_saved.contains(regs::LR) && regs::caller_saved(x18).contains(regs::LR));
         }
-        assert!(regs::is_ra_preg(regs::LR));
-        assert!(!regs::is_ra_preg(regs::FP));
-    }
-}
-
-#[cfg(test)]
-mod wide_vector_tests {
-    use super::*;
-
-    #[test]
-    fn v256_functions_return_unsupported() {
-        let srcs = [
-            "func @v256_param(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}\n",
-            "func @v256_concat(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
-            "func @v256_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}\n",
-            "func @v256_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v256 p\n  store v0, p\n  return\n}\n",
-        ];
-        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
-        let mut ctx = CodegenContext::default();
-        for src in srcs {
-            let m = forge_ir::parse::parse_module(src).unwrap();
-            let (_, f) = m.defined_funcs().next().unwrap();
-            let err = isa.compile_function(&m.decls, f, &mut ctx).unwrap_err();
-            assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
-        }
+        assert!(regs::is_ra_preg(regs::LR) && !regs::is_ra_preg(regs::FP));
     }
 
     #[test]
-    fn v512_functions_return_unsupported() {
-        let srcs = [
-            "func @v512_param(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}\n",
-            "func @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
-            "func @v512_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
-            "func @v512_mask(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
-            "func @v512_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
-        ];
+    fn wide_vectors_v256_and_v512_return_unsupported() {
         let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
         let mut ctx = CodegenContext::default();
-        for src in srcs {
+        for (src, needle) in [
+            ("func @v(v256) -> v256 export {\nblock0(v0: v256):\n  return v0\n}", ""),
+            ("func @v(v128) -> v128 export {\nblock0(v0: v128):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}", ""),
+            ("func @v(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x8 v0\n  v2 = viadd.i32x8 v1, v1\n  v3 = extractlane.i32x8 v2, 7\n  return v3\n}", ""),
+            ("func @v(i64) export {\nblock0(p: i64):\n  v0 = load.v256 p\n  store v0, p\n  return\n}", ""),
+            ("func @v(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}", "v512"),
+            ("func @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}", "v512"),
+            ("func @v(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}", "v512"),
+            ("func @v(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}", "v512"),
+            ("func @v(i64) export {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}", "v512"),
+        ] {
             let m = forge_ir::parse::parse_module(src).unwrap();
-            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            if !needle.is_empty() { forge_ir::verify::verify_module(&m).unwrap(); }
             let (_, f) = m.defined_funcs().next().unwrap();
             match isa.compile_function(&m.decls, f, &mut ctx) {
-                Err(CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{why}"),
-                other => panic!("expected Unsupported, got {other:?}\n{src}"),
+                Err(CodegenError::Unsupported(why)) => assert!(why.contains(needle), "{why}"),
+                other => panic!("expected Unsupported, got {other:?}"),
             }
         }
     }

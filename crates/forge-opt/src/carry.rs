@@ -1,48 +1,30 @@
-//! Store-to-load forwarding from one trip of a loop to the next
-//! (`carry_store`).
+//! Store-to-load forwarding across loop iterations (`carry_store`).
 //!
 //! ```text
 //! p:  store x0, row                      p:  store x0, row
 //!     jump h(0)                              jump h(0, x0)
 //! h(i):                                  h(i, c):
-//!     ...                                    ...
-//!     c = load row + 4 * i                   (the load is gone)
-//!     y = f(c, ...)                          y = f(c, ...)
-//!     store y, row + 4 * (i + 1)             store y, row + 4 * (i + 1)
-//!     jump h(i + 1)                          jump h(i + 1, y)
+//!     c = load row + 4 * i       =>          y = f(c, ...)
+//!     y = f(c, ...)                          store y, row + 4 * (i + 1)
+//!     store y, row + 4 * (i + 1)             jump h(i + 1, y)
+//!     jump h(i + 1)
 //! ```
-//! A loop that reads the element its previous trip wrote (the 2-row
-//! Wagner-Fischer DP `cur[i + 1] = min(prev[i + 1] + 1, cur[i] + 1, ...)`,
-//! prefix sums `out[i] = out[i - 1] + a[i]`, linear recurrences over an
-//! array) carries the value through memory: every trip waits for the store
-//! of the previous one to forward to its load, on the path that goes from
-//! trip to trip. The value is passed in a new header parameter instead, and
-//! the load goes.
 //!
-//! The load `L` and the store `S` qualify when:
-//! * the loop has one preheader (its only predecessor outside the loop)
-//!   and one latch;
-//! * `S` is the only instruction of the loop that may write memory (no
-//!   call, no other store, no atomic or fence), and its block dominates
-//!   the latch: every trip that goes on to the next one ran it;
-//! * `L` never runs after `S` in a trip: `L`'s block cannot be reached
-//!   from `S`'s without going round the loop (or is it, `L` first), and
-//!   both are in no inner loop;
-//! * as sums of `coefficient * value` and a constant (through `iadd`,
-//!   `isub`, `ishl`/`imul` by constants and `nonnull`, wrapping like the
-//!   addresses), the address of `L` with the header's parameters replaced by
-//!   what the latch passes them is the address of `S`, and both have the
-//!   same type: what `L` reads in a trip is what `S` wrote in the one
-//!   before, and nothing wrote it since;
-//! * on the way in, the location `L` reads on the first trip was last
-//!   stored or loaded, with the same type, in the preheader (or in a chain
-//!   of single predecessors above it) with nothing that may write it in
-//!   between: that value is the parameter's first. No load is added where
-//!   the program had none.
+//! Loops reading the element written on the previous trip (DP rows, prefix sums,
+//! linear recurrences) carry the value in a new header parameter instead of
+//! forwarding through memory.
 //!
-//! Addresses only made of values defined before the loop and the header's
-//! parameters are compared, so both sides are evaluated with the same
-//! values for every trip.
+//! Requirements:
+//! * single preheader and single latch;
+//! * `S` is the loop's sole memory write (no calls/atomics/fences/other stores),
+//!   not in an inner loop, and dominates the latch;
+//! * `L` (also outside inner loops) cannot run after `S` in the same trip;
+//! * affine addresses of `L` (with header params substituted by latch args) and
+//!   `S` match with the same type, built only from loop-invariant values and
+//!   header params;
+//! * initial value for the first trip comes from the last same-type load/store
+//!   to `L`'s entry address in the preheader chain with no intervening write;
+//!   no new load is introduced where the program had none.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -50,17 +32,12 @@ use smallvec::SmallVec;
 use crate::PassCtx;
 use crate::util::*;
 
-/// Terms of an address sum.
 const MAX_TERMS: usize = 6;
-/// Instructions an address is followed through.
 pub(crate) const MAX_WALK: u32 = 32;
-/// Single-predecessor blocks above the preheader searched for the first
-/// value.
+/// Single-predecessor blocks above the preheader searched for the initial value.
 const MAX_UP: usize = 4;
 
-/// `sum(coef * atom) + k`, wrapping at 64 bits (the values are at most 64
-/// bits wide and every operation followed wraps the same way at their
-/// width).
+/// Affine sum `sum(coef * atom) + k`, wrapping mod 2^64.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Lin {
     pub(crate) terms: SmallVec<[(Value, u64); MAX_TERMS]>,
@@ -109,8 +86,7 @@ impl Lin {
     }
 }
 
-/// `v` as a [`Lin`], down to the values no followed operation computes.
-/// `None` when the walk is too long or a term too many.
+/// Decomposes `v` into a [`Lin`] within `budget` steps.
 pub(crate) fn lin(f: &Function, v: Value, budget: &mut u32) -> Option<Lin> {
     let v = f.resolve(v);
     if let Some((ty, bits)) = iconst_of(f, v) {
@@ -155,8 +131,7 @@ fn addr_lin(f: &Function, addr: Value, offset: i32) -> Option<Lin> {
     Some(l.sorted())
 }
 
-/// `l` with each parameter of `h` replaced by `args`, the values an edge
-/// passes them.
+/// Substitutes `h`'s block parameters in `l` with `args`.
 fn substitute(f: &Function, l: &Lin, h: Block, args: &[Value]) -> Option<Lin> {
     let mut out = Lin { terms: SmallVec::new(), k: l.k };
     for &(v, c) in &l.terms {
@@ -171,8 +146,7 @@ fn substitute(f: &Function, l: &Lin, h: Block, args: &[Value]) -> Option<Lin> {
     Some(out.sorted())
 }
 
-/// Whether two accesses of `sa` and `sb` bytes at `a` and `b` are apart:
-/// same terms, constants at least the larger size away (both ways round).
+/// True when accesses of `sa`/`sb` bytes at `a`/`b` are provably disjoint.
 fn apart(a: &Lin, sa: u64, b: &Lin, sb: u64) -> bool {
     a.terms == b.terms && {
         let d = b.k.wrapping_sub(a.k);
@@ -272,8 +246,7 @@ fn plan(f: &Function) -> Option<Plan> {
         if back.iter().any(|&(t, e)| f.list(edge(f, t, e).args) != &latch_args[..]) {
             continue;
         }
-        // The blocks a trip can reach after the store without going round:
-        // a load there may run after it in the same trip.
+        // Blocks reachable after the store within the same trip.
         after.clear();
         work.clear();
         work.extend(cfg.succs(sb).iter().copied());
@@ -282,8 +255,7 @@ fn plan(f: &Function) -> Option<Plan> {
                 work.extend(cfg.succs(b).iter().copied());
             }
         }
-        // Loads before the store in the trip, of the location the store
-        // writes for the next one.
+        // Loads before the store reading what the store wrote on the previous trip.
         let mut loads: SmallVec<[(Block, Inst); 2]> = SmallVec::new();
         let mut al: Option<Lin> = None;
         for &b in &l.blocks {
@@ -327,8 +299,7 @@ fn plan(f: &Function) -> Option<Plan> {
     None
 }
 
-/// The value the location `want` (of type `ty`) holds at the end of `b`:
-/// the last store or load of it, with nothing that may write it after.
+/// Value at `want` (type `ty`) at the end of `b` from the last load/store.
 fn first_value(f: &Function, cfg: &forge_ir::analysis::Cfg, mut b: Block, want: &Lin, ty: Type) -> Option<Value> {
     let size = u64::from(ty.bytes());
     for up in 0..=MAX_UP {
@@ -353,8 +324,7 @@ fn first_value(f: &Function, cfg: &forge_ir::analysis::Cfg, mut b: Block, want: 
                 _ => {}
             }
         }
-        // Up through a single predecessor, while the location does not
-        // depend on this block's parameters.
+        // Walk single-predecessor chain while `want` doesn't use `b`'s params.
         if up == MAX_UP {
             break;
         }

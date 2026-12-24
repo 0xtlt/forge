@@ -7,6 +7,189 @@ use forge_ir::analysis::{Cfg, DomTree, LoopInfo, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
 
+/// Thread-local scratch buffer pool with capacity-bounded recycling on drop.
+pub(crate) struct ScratchPool<T: Default + 'static>(RefCell<T>);
+
+impl<T: Default + 'static> Default for ScratchPool<T> {
+    fn default() -> Self {
+        Self(RefCell::new(T::default()))
+    }
+}
+
+impl<T: Default + 'static> ScratchPool<T> {
+    pub(crate) const fn from(val: T) -> Self {
+        Self(RefCell::new(val))
+    }
+
+    #[inline]
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
+        self.0.borrow_mut()
+    }
+
+    #[inline]
+    pub(crate) fn take(pool: &'static std::thread::LocalKey<Self>, keep: fn(&mut T) -> bool) -> ScratchGuard<T> {
+        let val = pool.try_with(|s| std::mem::take(&mut *s.0.borrow_mut())).unwrap_or_default();
+        ScratchGuard { pool, keep, val }
+    }
+}
+
+pub(crate) struct ScratchGuard<T: Default + 'static> {
+    pool: &'static std::thread::LocalKey<ScratchPool<T>>,
+    keep: fn(&mut T) -> bool,
+    val: T,
+}
+
+impl<T: Default + 'static> std::ops::Deref for ScratchGuard<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.val
+    }
+}
+
+impl<T: Default + 'static> std::ops::DerefMut for ScratchGuard<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.val
+    }
+}
+
+impl<T: Default + 'static> Drop for ScratchGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if (self.keep)(&mut self.val) {
+            let val = std::mem::take(&mut self.val);
+            let _ = self.pool.try_with(|s| *s.0.borrow_mut() = val);
+        }
+    }
+}
+
+/// Drops `v`'s backing buffer if it grew past `max`, otherwise clears it.
+#[inline]
+pub(crate) fn trim_vec<T>(v: &mut Vec<T>, max: usize) {
+    if v.capacity() > max {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+/// Strips `nonnull` markers from `v` (resolving aliases, bounded for cycles).
+#[inline]
+pub fn strip_nonnull(f: &Function, mut v: Value) -> Value {
+    v = f.resolve(v);
+    for _ in 0..64 {
+        let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) else { break };
+        v = f.resolve(arg);
+    }
+    v
+}
+
+/// Peels `nonnull` markers and constant `iadd`/`isub` offsets from `v`.
+pub fn peel_addr_offset(f: &Function, mut v: Value) -> (Value, i64) {
+    let mut off = 0i64;
+    for _ in 0..8 {
+        v = strip_nonnull(f, v);
+        let Some(&InstData::Binary { op, args: [a, b] }) = f.value_inst_data(v) else { break };
+        let ty = f.value_type(v);
+        match op {
+            BinaryOp::Iadd => {
+                if let Some((_, k)) = iconst_of(f, b) {
+                    off = off.wrapping_add(sext(ty, k) as i64);
+                    v = a;
+                } else if let Some((_, k)) = iconst_of(f, a) {
+                    off = off.wrapping_add(sext(ty, k) as i64);
+                    v = b;
+                } else {
+                    break;
+                }
+            }
+            BinaryOp::Isub => {
+                let Some((_, k)) = iconst_of(f, b) else { break };
+                off = off.wrapping_sub(sext(ty, k) as i64);
+                v = a;
+            }
+            _ => break,
+        }
+    }
+    (strip_nonnull(f, v), off)
+}
+
+/// Remaps the inline (non-list) operands of `d` in place.
+/// Exhaustive so any new instruction kind must explicitly handle its operands.
+#[inline(always)]
+pub(crate) fn remap_fixed(d: &mut InstData, mut mv: impl FnMut(Value) -> Value) {
+    match d {
+        InstData::Unary { arg, .. }
+        | InstData::Splat { arg, .. }
+        | InstData::ExtractLane { arg, .. }
+        | InstData::VUnary { arg, .. }
+        | InstData::VReduce { arg, .. }
+        | InstData::VBitmask { arg, .. }
+        | InstData::VHalf { arg, .. } => *arg = mv(*arg),
+        InstData::VSelect { args } => {
+            for a in args.iter_mut() {
+                *a = mv(*a);
+            }
+        }
+        InstData::Binary { args, .. }
+        | InstData::Overflow { args, .. }
+        | InstData::Icmp { args, .. }
+        | InstData::Fcmp { args, .. }
+        | InstData::InsertLane { args, .. }
+        | InstData::VBinary { args, .. }
+        | InstData::VIcmp { args, .. }
+        | InstData::VFcmp { args, .. }
+        | InstData::Shuffle { args, .. }
+        | InstData::VConcat { args } => {
+            args[0] = mv(args[0]);
+            args[1] = mv(args[1]);
+        }
+        InstData::Select { cond, args } => {
+            *cond = mv(*cond);
+            args[0] = mv(args[0]);
+            args[1] = mv(args[1]);
+        }
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = mv(*addr),
+        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
+            *value = mv(*value);
+            *addr = mv(*addr);
+        }
+        InstData::AtomicRmw { addr, value, .. } => {
+            *addr = mv(*addr);
+            *value = mv(*value);
+        }
+        InstData::AtomicCas { addr, expected, replacement, .. } => {
+            *addr = mv(*addr);
+            *expected = mv(*expected);
+            *replacement = mv(*replacement);
+        }
+        InstData::MemOp { args, .. } => {
+            for a in args.iter_mut() {
+                *a = mv(*a);
+            }
+        }
+        InstData::Iconst { .. }
+        | InstData::Fconst { .. }
+        | InstData::Vconst { .. }
+        | InstData::VariadicStart
+        | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
+        | InstData::SymbolAddr { .. }
+        | InstData::TlsAddr { .. }
+        | InstData::Fence { .. }
+        | InstData::LandingPad
+        | InstData::Trap { .. }
+        | InstData::Call { .. }
+        | InstData::CallIndirect { .. }
+        | InstData::Jump { .. }
+        | InstData::Brif { .. }
+        | InstData::Switch { .. }
+        | InstData::Invoke { .. }
+        | InstData::Return { .. } => {}
+    }
+}
+
 /// Combines `(opt_cap, opt_size)` across source functions for a shared helper
 /// or canonical merged body.
 ///
@@ -836,7 +1019,7 @@ struct UnreachScratch {
 }
 
 thread_local! {
-    static UNREACH_SCRATCH: RefCell<UnreachScratch> = const { RefCell::new(UnreachScratch { seen: Vec::new(), stack: Vec::new() }) };
+    static UNREACH_SCRATCH: ScratchPool<UnreachScratch> = const { ScratchPool::from(UnreachScratch { seen: Vec::new(), stack: Vec::new() }) };
 }
 
 /// Removes blocks not reachable from the entry. Returns true if any was removed.
@@ -847,72 +1030,63 @@ pub fn remove_unreachable_blocks(f: &mut Function) -> bool {
     let entry = f.layout[0];
     let nb = f.blocks.len();
     let words = nb.div_ceil(64);
-    let remove = |f: &mut Function, sc: &mut UnreachScratch| {
-        sc.seen.clear();
-        sc.seen.resize(words, 0);
-        sc.stack.clear();
-        let UnreachScratch { seen, stack } = sc;
-        let e = entry.index();
-        seen[e >> 6] |= 1u64 << (e & 63);
-        stack.push(entry);
-        let mut seen_count = 1usize;
-        macro_rules! visit {
-            ($blk:expr) => {{
-                let idx = $blk.index();
-                let w = &mut seen[idx >> 6];
-                let bit = 1u64 << (idx & 63);
-                if *w & bit == 0 {
-                    *w |= bit;
-                    seen_count += 1;
-                    stack.push($blk);
+    let mut sc = ScratchPool::take(&UNREACH_SCRATCH, |sc| sc.seen.capacity() <= 1024 && sc.stack.capacity() <= 1 << 16);
+    sc.seen.clear();
+    sc.seen.resize(words, 0);
+    sc.stack.clear();
+    let UnreachScratch { seen, stack } = &mut *sc;
+    let e = entry.index();
+    seen[e >> 6] |= 1u64 << (e & 63);
+    stack.push(entry);
+    let mut seen_count = 1usize;
+    macro_rules! visit {
+        ($blk:expr) => {{
+            let idx = $blk.index();
+            let w = &mut seen[idx >> 6];
+            let bit = 1u64 << (idx & 63);
+            if *w & bit == 0 {
+                *w |= bit;
+                seen_count += 1;
+                stack.push($blk);
+            }
+        }};
+    }
+    while let Some(b) = stack.pop() {
+        if let Some(t) = f.terminator(b) {
+            match *f.inst(t) {
+                InstData::Jump { dest } => visit!(dest.block),
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    visit!(then_dest.block);
+                    visit!(else_dest.block);
                 }
-            }};
-        }
-        while let Some(b) = stack.pop() {
-            if let Some(t) = f.terminator(b) {
-                match *f.inst(t) {
-                    InstData::Jump { dest } => visit!(dest.block),
-                    InstData::Brif { then_dest, else_dest, .. } => {
-                        visit!(then_dest.block);
-                        visit!(else_dest.block);
-                    }
-                    InstData::Invoke { normal, unwind, .. } => {
-                        visit!(normal.block);
-                        visit!(unwind.block);
-                    }
-                    InstData::Switch { table, .. } => {
-                        let sw = &f.switches[table.index()];
-                        for &(_, bc) in &sw.cases {
-                            visit!(bc.block);
-                        }
-                        visit!(sw.default.block);
-                    }
-                    _ => {}
+                InstData::Invoke { normal, unwind, .. } => {
+                    visit!(normal.block);
+                    visit!(unwind.block);
                 }
+                InstData::Switch { table, .. } => {
+                    let sw = &f.switches[table.index()];
+                    for &(_, bc) in &sw.cases {
+                        visit!(bc.block);
+                    }
+                    visit!(sw.default.block);
+                }
+                _ => {}
             }
         }
-        let before = f.layout.len();
-        if before == nb && seen_count == before {
-            return false;
-        }
-        f.layout.retain(|b| {
-            let idx = b.index();
-            seen[idx >> 6] & (1u64 << (idx & 63)) != 0
-        });
-        let changed = f.layout.len() != before;
-        if changed {
-            pipe_fast_mark_cfg_dirty();
-        }
-        changed
-    };
-    UNREACH_SCRATCH.try_with(|s| {
-        let mut sc = s.borrow_mut();
-        let changed = remove(f, &mut sc);
-        if sc.seen.capacity() > 1024 || sc.stack.capacity() > 1 << 16 {
-            *sc = UnreachScratch::default();
-        }
-        changed
-    }).unwrap_or_else(|_| remove(f, &mut UnreachScratch::default()))
+    }
+    let before = f.layout.len();
+    if before == nb && seen_count == before {
+        return false;
+    }
+    f.layout.retain(|b| {
+        let idx = b.index();
+        seen[idx >> 6] & (1u64 << (idx & 63)) != 0
+    });
+    let changed = f.layout.len() != before;
+    if changed {
+        pipe_fast_mark_cfg_dirty();
+    }
+    changed
 }
 
 /// The analyses of one control-flow graph, shared by the passes that run on
@@ -1176,112 +1350,48 @@ fn res_in_place_bloom(values: &[ValueData], v: &mut Value, bloom: u64) {
     }
 }
 
-#[inline]
-fn res_list(values: &[ValueData], pool: &mut [Value], l: ValueList) {
-    for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
-        res_in_place(values, v);
-    }
-}
-
-#[inline]
-fn res_list_bloom(values: &[ValueData], pool: &mut [Value], l: ValueList, bloom: u64) {
-    for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
-        res_in_place_bloom(values, v, bloom);
+#[inline(always)]
+fn resolve_args_with(f: &mut Function, inst: Inst, r: impl Fn(&[ValueData], &mut Value)) {
+    let Function { insts, values, pool, switches, .. } = f;
+    let mut rlist = |l: ValueList| {
+        for v in &mut pool[l.start as usize..(l.start + l.len) as usize] {
+            r(values, v);
+        }
+    };
+    match &mut insts[inst.index()] {
+        InstData::Call { args, .. } | InstData::Return { args } => rlist(*args),
+        InstData::CallIndirect { callee, args, .. } => {
+            r(values, callee);
+            rlist(*args);
+        }
+        InstData::Jump { dest } => rlist(dest.args),
+        InstData::Brif { cond, then_dest, else_dest } => {
+            r(values, cond);
+            rlist(then_dest.args);
+            rlist(else_dest.args);
+        }
+        InstData::Switch { arg, table } => {
+            r(values, arg);
+            let t = &switches[table.index()];
+            for (_, bc) in &t.cases {
+                rlist(bc.args);
+            }
+            rlist(t.default.args);
+        }
+        InstData::Invoke { normal, unwind, .. } => {
+            rlist(normal.args);
+            rlist(unwind.args);
+        }
+        d => remap_fixed(d, |mut v| {
+            r(values, &mut v);
+            v
+        }),
     }
 }
 
 /// Resolves the operands of `inst` in place (no allocation).
 pub fn resolve_args(f: &mut Function, inst: Inst) {
-    let Function { insts, values, pool, switches, .. } = f;
-    let r = |v: &mut Value| res_in_place(values, v);
-    match &mut insts[inst.index()] {
-        InstData::Iconst { .. }
-        | InstData::Fconst { .. }
-        | InstData::VariadicStart
-        | InstData::StackAddr { .. }
-        | InstData::Lifetime { .. }
-        | InstData::SymbolAddr { .. }
-        | InstData::TlsAddr { .. }
-        | InstData::Fence { .. }
-        | InstData::Vconst { .. }
-        | InstData::LandingPad
-        | InstData::Trap { .. } => {}
-        InstData::Unary { arg, .. }
-        | InstData::Splat { arg, .. }
-        | InstData::ExtractLane { arg, .. }
-        | InstData::VUnary { arg, .. }
-        | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. }
-        | InstData::VHalf { arg, .. } => r(arg),
-        InstData::VSelect { args } => {
-            for a in args.iter_mut() {
-                r(a);
-            }
-        }
-        InstData::Binary { args, .. }
-        | InstData::Overflow { args, .. }
-        | InstData::Icmp { args, .. }
-        | InstData::Fcmp { args, .. }
-        | InstData::InsertLane { args, .. }
-        | InstData::VBinary { args, .. }
-        | InstData::VIcmp { args, .. }
-        | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. }
-        | InstData::VConcat { args } => {
-            let [a, b] = args;
-            r(a);
-            r(b);
-        }
-        InstData::Select { cond, args } => {
-            r(cond);
-            let [a, b] = args;
-            r(a);
-            r(b);
-        }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => r(addr),
-        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
-            r(value);
-            r(addr);
-        }
-        InstData::AtomicRmw { addr, value, .. } => {
-            r(addr);
-            r(value);
-        }
-        InstData::AtomicCas { addr, expected, replacement, .. } => {
-            r(addr);
-            r(expected);
-            r(replacement);
-        }
-        InstData::MemOp { args, .. } => {
-            for a in args.iter_mut() {
-                r(a);
-            }
-        }
-        InstData::Call { args, .. } => res_list(values, pool, *args),
-        InstData::CallIndirect { callee, args, .. } => {
-            r(callee);
-            res_list(values, pool, *args);
-        }
-        InstData::Jump { dest } => res_list(values, pool, dest.args),
-        InstData::Brif { cond, then_dest, else_dest } => {
-            r(cond);
-            res_list(values, pool, then_dest.args);
-            res_list(values, pool, else_dest.args);
-        }
-        InstData::Switch { arg, table } => {
-            r(arg);
-            let t = &switches[table.index()];
-            for (_, bc) in &t.cases {
-                res_list(values, pool, bc.args);
-            }
-            res_list(values, pool, t.default.args);
-        }
-        InstData::Return { args } => res_list(values, pool, *args),
-        InstData::Invoke { normal, unwind, .. } => {
-            res_list(values, pool, normal.args);
-            res_list(values, pool, unwind.args);
-        }
-    }
+    resolve_args_with(f, inst, res_in_place);
 }
 
 /// Resolves the operands of `inst` in place, skipping `f.values` lookups
@@ -1291,96 +1401,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
     if bloom == 0 {
         return;
     }
-    let Function { insts, values, pool, switches, .. } = f;
-    let r = |v: &mut Value| res_in_place_bloom(values, v, bloom);
-    match &mut insts[inst.index()] {
-        InstData::Iconst { .. }
-        | InstData::Fconst { .. }
-        | InstData::VariadicStart
-        | InstData::StackAddr { .. }
-        | InstData::Lifetime { .. }
-        | InstData::SymbolAddr { .. }
-        | InstData::TlsAddr { .. }
-        | InstData::Fence { .. }
-        | InstData::Vconst { .. }
-        | InstData::LandingPad
-        | InstData::Trap { .. } => {}
-        InstData::Unary { arg, .. }
-        | InstData::Splat { arg, .. }
-        | InstData::ExtractLane { arg, .. }
-        | InstData::VUnary { arg, .. }
-        | InstData::VReduce { arg, .. }
-        | InstData::VBitmask { arg, .. }
-        | InstData::VHalf { arg, .. } => r(arg),
-        InstData::VSelect { args } => {
-            for a in args.iter_mut() {
-                r(a);
-            }
-        }
-        InstData::Binary { args, .. }
-        | InstData::Overflow { args, .. }
-        | InstData::Icmp { args, .. }
-        | InstData::Fcmp { args, .. }
-        | InstData::InsertLane { args, .. }
-        | InstData::VBinary { args, .. }
-        | InstData::VIcmp { args, .. }
-        | InstData::VFcmp { args, .. }
-        | InstData::Shuffle { args, .. }
-        | InstData::VConcat { args } => {
-            let [a, b] = args;
-            r(a);
-            r(b);
-        }
-        InstData::Select { cond, args } => {
-            r(cond);
-            let [a, b] = args;
-            r(a);
-            r(b);
-        }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => r(addr),
-        InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
-            r(value);
-            r(addr);
-        }
-        InstData::AtomicRmw { addr, value, .. } => {
-            r(addr);
-            r(value);
-        }
-        InstData::AtomicCas { addr, expected, replacement, .. } => {
-            r(addr);
-            r(expected);
-            r(replacement);
-        }
-        InstData::MemOp { args, .. } => {
-            for a in args.iter_mut() {
-                r(a);
-            }
-        }
-        InstData::Call { args, .. } => res_list_bloom(values, pool, *args, bloom),
-        InstData::CallIndirect { callee, args, .. } => {
-            r(callee);
-            res_list_bloom(values, pool, *args, bloom);
-        }
-        InstData::Jump { dest } => res_list_bloom(values, pool, dest.args, bloom),
-        InstData::Brif { cond, then_dest, else_dest } => {
-            r(cond);
-            res_list_bloom(values, pool, then_dest.args, bloom);
-            res_list_bloom(values, pool, else_dest.args, bloom);
-        }
-        InstData::Switch { arg, table } => {
-            r(arg);
-            let t = &switches[table.index()];
-            for (_, bc) in &t.cases {
-                res_list_bloom(values, pool, bc.args, bloom);
-            }
-            res_list_bloom(values, pool, t.default.args, bloom);
-        }
-        InstData::Return { args } => res_list_bloom(values, pool, *args, bloom),
-        InstData::Invoke { normal, unwind, .. } => {
-            res_list_bloom(values, pool, normal.args, bloom);
-            res_list_bloom(values, pool, unwind.args, bloom);
-        }
-    }
+    resolve_args_with(f, inst, |values, v| res_in_place_bloom(values, v, bloom));
 }
 
 /// The invariant every pass maintains: no placed instruction has an

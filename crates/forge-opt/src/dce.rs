@@ -52,21 +52,7 @@ struct DceScratch {
 }
 
 thread_local! {
-    static DCE_SCRATCH: std::cell::RefCell<DceScratch> = std::cell::RefCell::new(DceScratch::default());
-}
-
-fn recycle_scratch(sc: DceScratch) {
-    if sc.arg_heads.capacity() <= 1 << 16
-        && sc.arg_lists.capacity() <= 1 << 16
-        && sc.live_val.capacity() <= 1 << 16
-        && sc.live_inst.capacity() <= 1 << 16
-        && sc.work.capacity() <= 1 << 16
-        && sc.unmarked_blocks.capacity() <= 1 << 16
-        && sc.param_blocks.capacity() <= 1 << 16
-        && sc.overflow_blocks.capacity() <= 1 << 16
-    {
-        let _ = DCE_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
+    static DCE_SCRATCH: crate::util::ScratchPool<DceScratch> = crate::util::ScratchPool::default();
 }
 
 #[inline]
@@ -98,14 +84,21 @@ fn dce_with(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
     if f.layout.len() == 1 && matches!(f.block_insts(entry), [t] if f.inst(*t).is_terminator()) {
         return false;
     }
-    let mut sc = DCE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
-    let changed = if crate::util::pipe_operands_resolved(f) || !f.has_aliases() {
+    let mut sc = crate::util::ScratchPool::take(&DCE_SCRATCH, |sc| {
+        sc.arg_heads.capacity() <= 1 << 16
+            && sc.arg_lists.capacity() <= 1 << 16
+            && sc.live_val.capacity() <= 1 << 16
+            && sc.live_inst.capacity() <= 1 << 16
+            && sc.work.capacity() <= 1 << 16
+            && sc.unmarked_blocks.capacity() <= 1 << 16
+            && sc.param_blocks.capacity() <= 1 << 16
+            && sc.overflow_blocks.capacity() <= 1 << 16
+    });
+    if crate::util::pipe_operands_resolved(f) || !f.has_aliases() {
         dce_inner::<true>(f, decls, entry, &mut sc)
     } else {
         dce_inner::<false>(f, decls, entry, &mut sc)
-    };
-    recycle_scratch(sc);
-    changed
+    }
 }
 
 /// Unified reverse-layout sweep + residual worklist DCE.

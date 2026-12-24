@@ -9,7 +9,7 @@
 
 use smallvec::SmallVec;
 
-use crate::encode::{ValType, op, sleb32, sleb64, uleb32};
+use crate::encode::{Reader, ValType, op, scalar_valtype, sleb32, sleb64, uleb32, uleb64};
 use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
 
 /// Signature arity `(num_params, num_results)` of a Wasm function type.
@@ -94,77 +94,6 @@ enum WInst {
     },
 }
 
-fn valtype_from_byte(b: u8) -> Option<ValType> {
-    match b {
-        0x7F => Some(ValType::I32),
-        0x7E => Some(ValType::I64),
-        0x7D => Some(ValType::F32),
-        0x7C => Some(ValType::F64),
-        0x7B => Some(ValType::V128),
-        _ => None,
-    }
-}
-
-struct Reader<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-
-impl<'a> Reader<'a> {
-    #[inline]
-    fn done(&self) -> bool {
-        self.p >= self.b.len()
-    }
-    #[inline]
-    fn byte(&mut self) -> Option<u8> {
-        let v = *self.b.get(self.p)?;
-        self.p += 1;
-        Some(v)
-    }
-    #[inline]
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.p.checked_add(n).filter(|&e| e <= self.b.len())?;
-        let s = &self.b[self.p..end];
-        self.p = end;
-        Some(s)
-    }
-    fn u64(&mut self) -> Option<u64> {
-        let mut v: u64 = 0;
-        for i in 0..10 {
-            let b = self.byte()?;
-            if i == 9 && (b & 0x7F) > 1 {
-                return None;
-            }
-            v |= ((b & 0x7F) as u64).checked_shl(7 * i).unwrap_or(0);
-            if b & 0x80 == 0 {
-                return Some(v);
-            }
-        }
-        None
-    }
-    fn u32(&mut self) -> Option<u32> {
-        u32::try_from(self.u64()?).ok()
-    }
-    fn sleb(&mut self) -> Option<i128> {
-        let mut v: i128 = 0;
-        let mut shift = 0;
-        loop {
-            let b = self.byte()?;
-            v |= ((b & 0x7F) as i128) << shift;
-            shift += 7;
-            if b & 0x80 == 0 {
-                if b & 0x40 != 0 {
-                    v |= -1i128 << shift;
-                }
-                return Some(v);
-            }
-            if shift >= 70 {
-                return None;
-            }
-        }
-    }
-}
-
 /// Decode a function body into `(non_param_locals, instrs)` (excluding the
 /// final function-closing `end`). Returns `None` if the body uses features this
 /// optimizer intentionally leaves untouched (e.g. `try_table`, multi-value
@@ -173,12 +102,12 @@ fn decode_body(
     body: &[u8],
     type_arities: &[FuncArity],
 ) -> Option<(Vec<ValType>, Vec<WInst>)> {
-    let mut r = Reader { b: body, p: 0 };
-    let groups = r.u32()?;
+    let mut r = Reader::new(body);
+    let groups = r.u32().ok()?;
     let mut locals = Vec::new();
     for _ in 0..groups {
-        let n = r.u32()? as usize;
-        let vt = valtype_from_byte(r.byte()?)?;
+        let n = r.u32().ok()? as usize;
+        let vt = scalar_valtype(r.byte().ok()?)?;
         if locals.len().saturating_add(n) > 8192 {
             return None;
         }
@@ -189,16 +118,16 @@ fn decode_body(
     let mut depth = 0usize;
     while !r.done() {
         let start = r.p;
-        let opc = r.byte()?;
+        let opc = r.byte().ok()?;
         let inst = match opc {
             0x00 => WInst::Unreachable,
             0x01 => WInst::Nop,
             0x02..=0x04 => {
-                let bt_byte = r.byte()?;
+                let bt_byte = r.byte().ok()?;
                 let bt = if bt_byte == op::BLOCK_VOID {
                     BlockTy::Void
                 } else {
-                    BlockTy::Val(valtype_from_byte(bt_byte)?)
+                    BlockTy::Val(scalar_valtype(bt_byte)?)
                 };
                 depth += 1;
                 match opc {
@@ -218,23 +147,22 @@ fn decode_body(
                 depth -= 1;
                 WInst::End
             }
-            0x0C => WInst::Br(r.u32()?),
-            0x0D => WInst::BrIf(r.u32()?),
+            0x0C => WInst::Br(r.u32().ok()?),
+            0x0D => WInst::BrIf(r.u32().ok()?),
             0x0E => {
-                let n = r.u32()? as usize;
+                let n = r.u32().ok()? as usize;
                 let mut targets = SmallVec::with_capacity(n);
                 for _ in 0..n {
-                    targets.push(r.u32()?);
+                    targets.push(r.u32().ok()?);
                 }
-                let def = r.u32()?;
-                WInst::BrTable(targets, def)
+                WInst::BrTable(targets, r.u32().ok()?)
             }
             0x0F => WInst::Return,
-            0x10 => WInst::Call(r.u32()?),
-            0x12 => WInst::ReturnCall(r.u32()?),
+            0x10 => WInst::Call(r.u32().ok()?),
+            0x12 => WInst::ReturnCall(r.u32().ok()?),
             0x11 | 0x13 => {
-                let tidx = r.u32()? as usize;
-                let _tbl = r.u32()?;
+                let tidx = r.u32().ok()? as usize;
+                let _tbl = r.u32().ok()?;
                 let arity = *type_arities.get(tidx)?;
                 let pops = u8::try_from(arity.params.checked_add(1)?).ok()?;
                 let pushes = u8::try_from(arity.results).ok()?;
@@ -247,70 +175,48 @@ fn decode_body(
             }
             0x1A => WInst::Drop,
             0x1B => WInst::Select,
-            0x20 => WInst::LocalGet(r.u32()?),
-            0x21 => WInst::LocalSet(r.u32()?),
-            0x22 => WInst::LocalTee(r.u32()?),
-            0x23 => WInst::GlobalGet(r.u32()?),
-            0x24 => WInst::GlobalSet(r.u32()?),
+            0x20 => WInst::LocalGet(r.u32().ok()?),
+            0x21 => WInst::LocalSet(r.u32().ok()?),
+            0x22 => WInst::LocalTee(r.u32().ok()?),
+            0x23 => WInst::GlobalGet(r.u32().ok()?),
+            0x24 => WInst::GlobalSet(r.u32().ok()?),
             0x28..=0x35 => {
-                let align = r.u32()?;
-                let mem = if align & 0x40 != 0 { Some(r.u32()?) } else { None };
-                let offset = r.u64()?;
+                let (align, mem, offset) = r.memarg().ok()?;
                 WInst::Load { opc, align, mem, offset }
             }
             0x36..=0x3E => {
-                let align = r.u32()?;
-                let mem = if align & 0x40 != 0 { Some(r.u32()?) } else { None };
-                let offset = r.u64()?;
+                let (align, mem, offset) = r.memarg().ok()?;
                 WInst::Store { opc, align, mem, offset }
             }
-            0x3F => {
-                let _m = r.u32()?;
-                WInst::Opaque { bytes: SmallVec::from_slice(&body[start..r.p]), pops: 0, pushes: 1, is_exit: false }
+            0x3F | 0x40 => {
+                let _m = r.u32().ok()?;
+                WInst::Opaque {
+                    bytes: SmallVec::from_slice(&body[start..r.p]),
+                    pops: u8::from(opc == 0x40),
+                    pushes: 1,
+                    is_exit: false,
+                }
             }
-            0x40 => {
-                let _m = r.u32()?;
-                WInst::Opaque { bytes: SmallVec::from_slice(&body[start..r.p]), pops: 1, pushes: 1, is_exit: false }
-            }
-            0x41 => {
-                let v = i32::try_from(r.sleb()?).ok()?;
-                WInst::I32Const(v)
-            }
-            0x42 => {
-                let v = i64::try_from(r.sleb()?).ok()?;
-                WInst::I64Const(v)
-            }
-            0x43 => {
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(r.take(4)?);
-                WInst::F32Const(arr)
-            }
-            0x44 => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(r.take(8)?);
-                WInst::F64Const(arr)
-            }
+            0x41 => WInst::I32Const(i32::try_from(r.sleb().ok()?).ok()?),
+            0x42 => WInst::I64Const(i64::try_from(r.sleb().ok()?).ok()?),
+            0x43 => WInst::F32Const(r.take(4).ok()?.try_into().ok()?),
+            0x44 => WInst::F64Const(r.take(8).ok()?.try_into().ok()?),
             0x45..=0xC4 => WInst::Plain(opc),
             0xFC => {
-                let sub = r.u32()?;
+                let sub = r.u32().ok()?;
                 let (pops, pushes) = match sub {
                     0..=7 => (1, 1),
-                    8 => {
-                        r.u32()?;
-                        r.u32()?;
+                    8 | 10 => {
+                        r.u32().ok()?;
+                        r.u32().ok()?;
                         (3, 0)
                     }
                     9 => {
-                        r.u32()?;
+                        r.u32().ok()?;
                         (0, 0)
                     }
-                    10 => {
-                        r.u32()?;
-                        r.u32()?;
-                        (3, 0)
-                    }
                     11 => {
-                        r.u32()?;
+                        r.u32().ok()?;
                         (3, 0)
                     }
                     _ => return None,
@@ -321,10 +227,7 @@ fn decode_body(
         };
         instrs.push(inst);
     }
-    if depth != 0 {
-        return None;
-    }
-    Some((locals, instrs))
+    (depth == 0).then_some((locals, instrs))
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -338,7 +241,6 @@ enum StackFrameKind {
 #[derive(Copy, Clone, Debug)]
 struct StackFrame {
     kind: StackFrameKind,
-    start_arity: usize,
     end_arity: usize,
     height: usize,
     unreachable: bool,
@@ -349,15 +251,10 @@ impl StackFrame {
     #[inline]
     fn label_arity(self) -> usize {
         match self.kind {
-            StackFrameKind::Loop => self.start_arity,
+            StackFrameKind::Loop => 0,
             StackFrameKind::Func | StackFrameKind::Block | StackFrameKind::If => self.end_arity,
         }
     }
-}
-
-#[inline]
-fn is_any_valtype_byte(b: u8) -> bool {
-    matches!(b, 0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F | 0x69)
 }
 
 #[inline]
@@ -385,566 +282,6 @@ fn stack_push_n(height: &mut usize, n: usize) -> bool {
     true
 }
 
-/// Conservative raw-byte WebAssembly operand-stack-height checker.
-///
-/// Tracks exact operand stack heights and control frames (including polymorphic
-/// stacks after `unreachable`/`br`/`br_table`/`return`/`return_call*`, and
-/// empty, single-valtype, and type-indexed block types). Bails out (`false`) on
-/// any unknown/unrecognized opcode or stack imbalance.
-///
-/// When `require_no_excess_branches` is `true`, also returns `false` if ANY
-/// branch (`br`, `br_if`, `br_table`, `return`, `return_call`,
-/// `return_call_indirect`) has operand stack height above the target frame's
-/// entry height strictly greater than the target label's arity (meaning the
-/// branch would silently discard extra operands on the stack).
-pub(crate) fn check_body_stack_heights(
-    body: &[u8],
-    result_count: usize,
-    type_arities: &[FuncArity],
-    func_arities: &[FuncArity],
-    require_no_excess_branches: bool,
-) -> bool {
-    let mut r = Reader { b: body, p: 0 };
-    let Some(groups) = r.u32() else { return false };
-    for _ in 0..groups {
-        if r.u32().is_none() {
-            return false;
-        }
-        let Some(vt) = r.byte() else { return false };
-        if !is_any_valtype_byte(vt) {
-            return false;
-        }
-    }
-
-    let mut frames: Vec<StackFrame> = vec![StackFrame {
-        kind: StackFrameKind::Func,
-        start_arity: 0,
-        end_arity: result_count,
-        height: 0,
-        unreachable: false,
-        has_else: false,
-    }];
-    let mut height: usize = 0;
-
-    macro_rules! skip_memarg {
-        () => {{
-            let Some(align) = r.u32() else { return false };
-            if align & 0x40 != 0 && r.u32().is_none() {
-                return false;
-            }
-            if r.u64().is_none() {
-                return false;
-            }
-        }};
-    }
-
-    macro_rules! pop {
-        ($n:expr) => {{
-            let Some(cur) = frames.last() else { return false };
-            if !stack_pop_n(&mut height, cur, $n) {
-                return false;
-            }
-        }};
-    }
-
-    macro_rules! push {
-        ($n:expr) => {{
-            if !stack_push_n(&mut height, $n) {
-                return false;
-            }
-        }};
-    }
-
-    while !r.done() {
-        let Some(opc) = r.byte() else { return false };
-        match opc {
-            0x00 => {
-                // unreachable
-                let Some(cur) = frames.last_mut() else { return false };
-                cur.unreachable = true;
-                height = cur.height;
-            }
-            0x01 => {} // nop
-            0x02..=0x04 => {
-                // block / loop / if
-                let Some(&b) = body.get(r.p) else { return false };
-                let (start_arity, end_arity) = if b == op::BLOCK_VOID {
-                    r.p += 1;
-                    (0, 0)
-                } else if is_any_valtype_byte(b) {
-                    r.p += 1;
-                    (0, 1)
-                } else {
-                    let Some(s) = r.sleb() else { return false };
-                    if s < 0 {
-                        return false;
-                    }
-                    let Ok(tidx) = usize::try_from(s) else { return false };
-                    let Some(a) = type_arities.get(tidx) else { return false };
-                    (a.params, a.results)
-                };
-                if opc == 0x04 {
-                    pop!(1);
-                }
-                pop!(start_arity);
-                let kind = match opc {
-                    0x02 => StackFrameKind::Block,
-                    0x03 => StackFrameKind::Loop,
-                    _ => StackFrameKind::If,
-                };
-                frames.push(StackFrame {
-                    kind,
-                    start_arity,
-                    end_arity,
-                    height,
-                    unreachable: false,
-                    has_else: false,
-                });
-                push!(start_arity);
-            }
-            0x05 => {
-                // else
-                let Some(cur) = frames.last_mut() else { return false };
-                if cur.kind != StackFrameKind::If || cur.has_else {
-                    return false;
-                }
-                let end_arity = cur.end_arity;
-                let start_arity = cur.start_arity;
-                let base = cur.height;
-                if !stack_pop_n(&mut height, cur, end_arity) {
-                    return false;
-                }
-                if height != base {
-                    return false;
-                }
-                cur.has_else = true;
-                cur.unreachable = false;
-                push!(start_arity);
-            }
-            0x0B => {
-                // end
-                let Some(frame) = frames.pop() else { return false };
-                if frame.kind == StackFrameKind::If && !frame.has_else && frame.start_arity != frame.end_arity {
-                    return false;
-                }
-                if !stack_pop_n(&mut height, &frame, frame.end_arity) {
-                    return false;
-                }
-                if height != frame.height {
-                    return false;
-                }
-                push!(frame.end_arity);
-                if frames.is_empty() {
-                    return r.done();
-                }
-            }
-            0x0C => {
-                // br
-                let Some(d) = r.u32() else { return false };
-                let Some(t_idx) = frames.len().checked_sub(1 + d as usize) else { return false };
-                let target_height = frames[t_idx].height;
-                let label_arity = frames[t_idx].label_arity();
-                pop!(label_arity);
-                let Some(cur) = frames.last_mut() else { return false };
-                if require_no_excess_branches {
-                    if !cur.unreachable && height > target_height {
-                        return false;
-                    }
-                    if cur.unreachable && height > cur.height {
-                        return false;
-                    }
-                }
-                cur.unreachable = true;
-                height = cur.height;
-            }
-            0x0D => {
-                // br_if
-                let Some(d) = r.u32() else { return false };
-                let Some(t_idx) = frames.len().checked_sub(1 + d as usize) else { return false };
-                let target_height = frames[t_idx].height;
-                let label_arity = frames[t_idx].label_arity();
-                pop!(1);
-                pop!(label_arity);
-                let Some(cur) = frames.last() else { return false };
-                if require_no_excess_branches {
-                    if !cur.unreachable && height > target_height {
-                        return false;
-                    }
-                    if cur.unreachable && height > cur.height {
-                        return false;
-                    }
-                }
-                push!(label_arity);
-            }
-            0x0E => {
-                // br_table
-                let Some(n) = r.u32() else { return false };
-                let n = n as usize;
-                let mut targets: SmallVec<[u32; 8]> = SmallVec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    let Some(d) = r.u32() else { return false };
-                    targets.push(d);
-                }
-                let Some(def) = r.u32() else { return false };
-                pop!(1);
-                let Some(def_idx) = frames.len().checked_sub(1 + def as usize) else { return false };
-                let arity = frames[def_idx].label_arity();
-                for &d in &targets {
-                    let Some(t_idx) = frames.len().checked_sub(1 + d as usize) else { return false };
-                    if frames[t_idx].label_arity() != arity {
-                        return false;
-                    }
-                }
-                pop!(arity);
-                let Some(cur_unr) = frames.last().map(|f| f.unreachable) else { return false };
-                let Some(cur_base) = frames.last().map(|f| f.height) else { return false };
-                if require_no_excess_branches {
-                    if !cur_unr {
-                        for &d in targets.iter().chain(std::iter::once(&def)) {
-                            let t_idx = frames.len() - 1 - d as usize;
-                            if height > frames[t_idx].height {
-                                return false;
-                            }
-                        }
-                    } else if height > cur_base {
-                        return false;
-                    }
-                }
-                let Some(cur) = frames.last_mut() else { return false };
-                cur.unreachable = true;
-                height = cur.height;
-            }
-            0x0F => {
-                // return
-                let label_arity = frames[0].end_arity;
-                pop!(label_arity);
-                let Some(cur) = frames.last_mut() else { return false };
-                if require_no_excess_branches {
-                    if !cur.unreachable && height > 0 {
-                        return false;
-                    }
-                    if cur.unreachable && height > cur.height {
-                        return false;
-                    }
-                }
-                cur.unreachable = true;
-                height = cur.height;
-            }
-            0x10 => {
-                // call
-                let Some(f) = r.u32() else { return false };
-                let Some(a) = func_arities.get(f as usize) else { return false };
-                pop!(a.params);
-                push!(a.results);
-            }
-            0x11 => {
-                // call_indirect
-                let Some(tidx) = r.u32() else { return false };
-                if r.u32().is_none() {
-                    return false;
-                }
-                let Some(a) = type_arities.get(tidx as usize) else { return false };
-                let Some(pops) = a.params.checked_add(1) else { return false };
-                pop!(pops);
-                push!(a.results);
-            }
-            0x12 => {
-                // return_call
-                let Some(f) = r.u32() else { return false };
-                let Some(a) = func_arities.get(f as usize) else { return false };
-                if a.results != result_count {
-                    return false;
-                }
-                pop!(a.params);
-                let Some(cur) = frames.last_mut() else { return false };
-                if require_no_excess_branches {
-                    if !cur.unreachable && height > 0 {
-                        return false;
-                    }
-                    if cur.unreachable && height > cur.height {
-                        return false;
-                    }
-                }
-                cur.unreachable = true;
-                height = cur.height;
-            }
-            0x13 => {
-                // return_call_indirect
-                let Some(tidx) = r.u32() else { return false };
-                if r.u32().is_none() {
-                    return false;
-                }
-                let Some(a) = type_arities.get(tidx as usize) else { return false };
-                if a.results != result_count {
-                    return false;
-                }
-                let Some(pops) = a.params.checked_add(1) else { return false };
-                pop!(pops);
-                let Some(cur) = frames.last_mut() else { return false };
-                if require_no_excess_branches {
-                    if !cur.unreachable && height > 0 {
-                        return false;
-                    }
-                    if cur.unreachable && height > cur.height {
-                        return false;
-                    }
-                }
-                cur.unreachable = true;
-                height = cur.height;
-            }
-            0x1A => pop!(1), // drop
-            0x1B => {
-                // select
-                pop!(3);
-                push!(1);
-            }
-            0x1C => {
-                // typed select
-                let Some(n) = r.u32() else { return false };
-                if n != 1 {
-                    return false;
-                }
-                let Some(vt) = r.byte() else { return false };
-                if !is_any_valtype_byte(vt) {
-                    return false;
-                }
-                pop!(3);
-                push!(1);
-            }
-            0x20 | 0x23 => {
-                // local.get / global.get
-                if r.u32().is_none() {
-                    return false;
-                }
-                push!(1);
-            }
-            0x21 | 0x24 => {
-                // local.set / global.set
-                if r.u32().is_none() {
-                    return false;
-                }
-                pop!(1);
-            }
-            0x22 | 0x25 => {
-                // local.tee / table.get
-                if r.u32().is_none() {
-                    return false;
-                }
-                pop!(1);
-                push!(1);
-            }
-            0x26 => {
-                // table.set
-                if r.u32().is_none() {
-                    return false;
-                }
-                pop!(2);
-            }
-            0x28..=0x35 => {
-                skip_memarg!();
-                pop!(1);
-                push!(1);
-            }
-            0x36..=0x3E => {
-                skip_memarg!();
-                pop!(2);
-            }
-            0x3F => {
-                // memory.size
-                if r.u32().is_none() {
-                    return false;
-                }
-                push!(1);
-            }
-            0x40 => {
-                // memory.grow
-                if r.u32().is_none() {
-                    return false;
-                }
-                pop!(1);
-                push!(1);
-            }
-            0x41 | 0x42 => {
-                if r.sleb().is_none() {
-                    return false;
-                }
-                push!(1);
-            }
-            0x43 => {
-                if r.take(4).is_none() {
-                    return false;
-                }
-                push!(1);
-            }
-            0x44 => {
-                if r.take(8).is_none() {
-                    return false;
-                }
-                push!(1);
-            }
-            // Unary numeric/conversion/sign-ext ops (1 -> 1)
-            0x45 | 0x50 | 0x67..=0x69 | 0x79..=0x7B | 0x8B..=0x91 | 0x99..=0x9F | 0xA7..=0xC4 => {
-                pop!(1);
-                push!(1);
-            }
-            // Binary numeric/comparison ops (2 -> 1)
-            0x46..=0x4F | 0x51..=0x66 | 0x6A..=0x78 | 0x7C..=0x8A | 0x92..=0x98 | 0xA0..=0xA6 => {
-                pop!(2);
-                push!(1);
-            }
-            0xD0 => {
-                // ref.null
-                let Some(ht) = r.byte() else { return false };
-                if !matches!(ht, 0x70 | 0x6F | 0x69) {
-                    return false;
-                }
-                push!(1);
-            }
-            0xD1 => {
-                // ref.is_null
-                pop!(1);
-                push!(1);
-            }
-            0xD2 => {
-                // ref.func
-                if r.u32().is_none() {
-                    return false;
-                }
-                push!(1);
-            }
-            0xFC => {
-                let Some(sub) = r.u32() else { return false };
-                let (pops, pushes) = match sub {
-                    0..=7 => (1, 1),
-                    8 | 10 | 12 | 14 => {
-                        if r.u32().is_none() || r.u32().is_none() {
-                            return false;
-                        }
-                        (3, 0)
-                    }
-                    9 | 13 => {
-                        if r.u32().is_none() {
-                            return false;
-                        }
-                        (0, 0)
-                    }
-                    11 | 17 => {
-                        if r.u32().is_none() {
-                            return false;
-                        }
-                        (3, 0)
-                    }
-                    15 => {
-                        if r.u32().is_none() {
-                            return false;
-                        }
-                        (2, 1)
-                    }
-                    16 => {
-                        if r.u32().is_none() {
-                            return false;
-                        }
-                        (0, 1)
-                    }
-                    _ => return false,
-                };
-                pop!(pops);
-                push!(pushes);
-            }
-            0xFD => {
-                let Some(sub) = r.u32() else { return false };
-                let (pops, pushes) = match sub {
-                    0..=10 | 92 | 93 => {
-                        skip_memarg!();
-                        (1, 1)
-                    }
-                    11 => {
-                        skip_memarg!();
-                        (2, 0)
-                    }
-                    12 => {
-                        if r.take(16).is_none() {
-                            return false;
-                        }
-                        (0, 1)
-                    }
-                    13 => {
-                        if r.take(16).is_none() {
-                            return false;
-                        }
-                        (2, 1)
-                    }
-                    14 | 35..=76 | 78..=81 => (2, 1),
-                    15..=20 | 77 | 83 => (1, 1),
-                    21 | 22 | 24 | 25 | 27 | 29 | 31 | 33 => {
-                        if r.byte().is_none() {
-                            return false;
-                        }
-                        (1, 1)
-                    }
-                    23 | 26 | 28 | 30 | 32 | 34 => {
-                        if r.byte().is_none() {
-                            return false;
-                        }
-                        (2, 1)
-                    }
-                    82 | 0x105..=0x10C | 0x113 => (3, 1),
-                    84..=87 => {
-                        skip_memarg!();
-                        if r.byte().is_none() {
-                            return false;
-                        }
-                        (2, 1)
-                    }
-                    88..=91 => {
-                        skip_memarg!();
-                        if r.byte().is_none() {
-                            return false;
-                        }
-                        (2, 0)
-                    }
-                    // Conservatively bail out on any other SIMD subopcode.
-                    _ => return false,
-                };
-                pop!(pops);
-                push!(pushes);
-            }
-            0xFE => {
-                let Some(sub) = r.u32() else { return false };
-                let (pops, pushes) = match sub {
-                    0x00 | 0x1E..=0x47 => {
-                        skip_memarg!();
-                        (2, 1)
-                    }
-                    0x01 | 0x02 | 0x48..=0x4E => {
-                        skip_memarg!();
-                        (3, 1)
-                    }
-                    0x03 => {
-                        if r.byte().is_none() {
-                            return false;
-                        }
-                        (0, 0)
-                    }
-                    0x10..=0x16 => {
-                        skip_memarg!();
-                        (1, 1)
-                    }
-                    0x17..=0x1D => {
-                        skip_memarg!();
-                        (2, 0)
-                    }
-                    _ => return false,
-                };
-                pop!(pops);
-                push!(pushes);
-            }
-            _ => return false,
-        }
-    }
-    false
-}
-
 /// Compute `(height_before, frame_base_before, unreachable_before)` for each
 /// instruction in a decoded `WInst` stream. Returns `None` if invalid.
 fn compute_inst_heights(
@@ -954,7 +291,6 @@ fn compute_inst_heights(
 ) -> Option<Vec<(usize, usize, bool)>> {
     let mut frames: Vec<StackFrame> = vec![StackFrame {
         kind: StackFrameKind::Func,
-        start_arity: 0,
         end_arity: result_count,
         height: 0,
         unreachable: false,
@@ -973,37 +309,16 @@ fn compute_inst_heights(
                 height = top.height;
             }
             WInst::Block(bt) => {
-                frames.push(StackFrame {
-                    kind: StackFrameKind::Block,
-                    start_arity: 0,
-                    end_arity: bt.arity(),
-                    height,
-                    unreachable: false,
-                    has_else: false,
-                });
+                frames.push(StackFrame { kind: StackFrameKind::Block, end_arity: bt.arity(), height, unreachable: false, has_else: false });
             }
             WInst::Loop(bt) => {
-                frames.push(StackFrame {
-                    kind: StackFrameKind::Loop,
-                    start_arity: 0,
-                    end_arity: bt.arity(),
-                    height,
-                    unreachable: false,
-                    has_else: false,
-                });
+                frames.push(StackFrame { kind: StackFrameKind::Loop, end_arity: bt.arity(), height, unreachable: false, has_else: false });
             }
             WInst::If(bt) => {
                 if !stack_pop_n(&mut height, frames.last()?, 1) {
                     return None;
                 }
-                frames.push(StackFrame {
-                    kind: StackFrameKind::If,
-                    start_arity: 0,
-                    end_arity: bt.arity(),
-                    height,
-                    unreachable: false,
-                    has_else: false,
-                });
+                frames.push(StackFrame { kind: StackFrameKind::If, end_arity: bt.arity(), height, unreachable: false, has_else: false });
             }
             WInst::Else => {
                 let top = frames.last_mut()?;
@@ -1172,26 +487,24 @@ fn plain_op_types(opc: u8) -> Option<(ValType, Option<ValType>, ValType)> {
     })
 }
 
-/// Post-rewrite stack-balance and operand-type validation safety net.
+/// Stack-balance, operand-type, and excess-branch validator on decoded bodies.
 ///
-/// Verifies exact WebAssembly stack balance, block-type matching, local bounds,
-/// and operand types across every instruction, `else`, `end`, `br`, `br_if`,
-/// `br_table`, and `return`. If this ever returns `false`, the caller discards
-/// the rewrite and keeps the original body verbatim.
-fn validate_rewritten_body(
-    body: &[u8],
+/// Returns `None` if the decoded body has invalid stack heights, block types,
+/// local indices, or operand types. Returns `Some(no_excess_branches)`, where
+/// `no_excess_branches` is `true` iff no branch (`br`, `br_if`, `br_table`,
+/// `return`, `return_call`, `return_call_indirect`) discards excess operands
+/// above its target frame's entry height.
+fn validate_decoded_body(
+    locals: &[ValType],
+    instrs: &[WInst],
     param_types: &[ValType],
     result_types: &[ValType],
-    type_arities: &[FuncArity],
     func_arities: &[FuncArity],
-) -> bool {
+) -> Option<bool> {
     let result_count = result_types.len();
-    let Some((locals, instrs)) = decode_body(body, type_arities) else {
-        return false;
-    };
     let mut all_locals = Vec::with_capacity(param_types.len() + locals.len());
     all_locals.extend_from_slice(param_types);
-    all_locals.extend_from_slice(&locals);
+    all_locals.extend_from_slice(locals);
 
     #[derive(Copy, Clone)]
     struct VFrame {
@@ -1210,6 +523,13 @@ fn validate_rewritten_body(
         has_else: false,
     }];
     let mut stack: Vec<VTy> = Vec::new();
+    let mut no_excess = true;
+
+    let note_excess = |no_excess: &mut bool, stack_len: usize, cur: &VFrame, target_height: usize| {
+        if (!cur.unreachable && stack_len > target_height) || (cur.unreachable && stack_len > cur.height) {
+            *no_excess = false;
+        }
+    };
 
     let pop_ty = |stack: &mut Vec<VTy>, frame: &VFrame, expected: VTy| -> Option<VTy> {
         if stack.len() == frame.height {
@@ -1242,309 +562,238 @@ fn validate_rewritten_body(
         }
     };
 
-    for inst in &instrs {
+    for inst in instrs {
         match inst {
             WInst::Unreachable => {
-                let Some(cur) = frames.last_mut() else { return false };
+                let cur = frames.last_mut()?;
                 cur.unreachable = true;
                 stack.truncate(cur.height);
             }
             WInst::Nop => {}
-            WInst::Block(bt) => {
-                frames.push(VFrame {
-                    kind: StackFrameKind::Block,
-                    bt: *bt,
-                    height: stack.len(),
-                    unreachable: false,
-                    has_else: false,
-                });
-            }
-            WInst::Loop(bt) => {
-                frames.push(VFrame {
-                    kind: StackFrameKind::Loop,
-                    bt: *bt,
-                    height: stack.len(),
-                    unreachable: false,
-                    has_else: false,
-                });
-            }
+            WInst::Block(bt) => frames.push(VFrame { kind: StackFrameKind::Block, bt: *bt, height: stack.len(), unreachable: false, has_else: false }),
+            WInst::Loop(bt) => frames.push(VFrame { kind: StackFrameKind::Loop, bt: *bt, height: stack.len(), unreachable: false, has_else: false }),
             WInst::If(bt) => {
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Known(ValType::I32)).is_none() {
-                    return false;
-                }
-                frames.push(VFrame {
-                    kind: StackFrameKind::If,
-                    bt: *bt,
-                    height: stack.len(),
-                    unreachable: false,
-                    has_else: false,
-                });
+                pop_ty(&mut stack, frames.last()?, VTy::Known(ValType::I32))?;
+                frames.push(VFrame { kind: StackFrameKind::If, bt: *bt, height: stack.len(), unreachable: false, has_else: false });
             }
             WInst::Else => {
-                let Some(cur) = frames.last_mut() else { return false };
+                let cur = frames.last_mut()?;
                 if cur.kind != StackFrameKind::If || cur.has_else {
-                    return false;
+                    return None;
                 }
-                if let BlockTy::Val(vt) = cur.bt
-                    && pop_ty(&mut stack, cur, VTy::Known(vt)).is_none()
-                {
-                    return false;
+                if let BlockTy::Val(vt) = cur.bt {
+                    pop_ty(&mut stack, cur, VTy::Known(vt))?;
                 }
                 if stack.len() != cur.height {
-                    return false;
+                    return None;
                 }
                 cur.has_else = true;
                 cur.unreachable = false;
             }
             WInst::End => {
                 if frames.len() <= 1 {
-                    return false;
+                    return None;
                 }
-                let Some(frame) = frames.pop() else { return false };
+                let frame = frames.pop()?;
                 if frame.kind == StackFrameKind::If && !frame.has_else && frame.bt != BlockTy::Void {
-                    return false;
+                    return None;
                 }
-                if let BlockTy::Val(vt) = frame.bt
-                    && pop_ty(&mut stack, &frame, VTy::Known(vt)).is_none()
-                {
-                    return false;
+                if let BlockTy::Val(vt) = frame.bt {
+                    pop_ty(&mut stack, &frame, VTy::Known(vt))?;
                 }
                 if stack.len() != frame.height {
-                    return false;
+                    return None;
                 }
                 if let BlockTy::Val(vt) = frame.bt {
                     stack.push(VTy::Known(vt));
                 }
             }
             WInst::Br(d) => {
-                let Some(t_idx) = frames.len().checked_sub(1 + *d as usize) else { return false };
-                let target = frames[t_idx];
+                let target = frames[frames.len().checked_sub(1 + *d as usize)?];
                 let arity = label_arity(&target);
-                let Some(cur) = frames.last() else { return false };
+                let cur = frames.last()?;
                 if arity == 1 {
-                    if pop_ty(&mut stack, cur, label_single_ty(&target)).is_none() {
-                        return false;
-                    }
+                    pop_ty(&mut stack, cur, label_single_ty(&target))?;
                 } else if arity > 1 {
                     for &rt in result_types.iter().rev() {
-                        if pop_ty(&mut stack, cur, VTy::Known(rt)).is_none() {
-                            return false;
-                        }
+                        pop_ty(&mut stack, cur, VTy::Known(rt))?;
                     }
                 }
-                let Some(cur) = frames.last_mut() else { return false };
+                let cur = frames.last_mut()?;
+                note_excess(&mut no_excess, stack.len(), cur, target.height);
                 cur.unreachable = true;
                 stack.truncate(cur.height);
             }
             WInst::BrIf(d) => {
-                let Some(t_idx) = frames.len().checked_sub(1 + *d as usize) else { return false };
-                let target = frames[t_idx];
+                let target = frames[frames.len().checked_sub(1 + *d as usize)?];
                 let arity = label_arity(&target);
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Known(ValType::I32)).is_none() {
-                    return false;
-                }
-                if arity == 1 {
-                    let Some(ty) = pop_ty(&mut stack, cur, label_single_ty(&target)) else {
-                        return false;
-                    };
+                let cur = frames.last()?;
+                pop_ty(&mut stack, cur, VTy::Known(ValType::I32))?;
+                if arity == 0 {
+                    note_excess(&mut no_excess, stack.len(), cur, target.height);
+                } else if arity == 1 {
+                    let ty = pop_ty(&mut stack, cur, label_single_ty(&target))?;
+                    note_excess(&mut no_excess, stack.len(), cur, target.height);
                     stack.push(ty);
-                } else if arity > 1 {
+                } else {
                     let mut popped: SmallVec<[VTy; 4]> = SmallVec::with_capacity(arity);
                     for &rt in result_types.iter().rev() {
-                        let Some(ty) = pop_ty(&mut stack, cur, VTy::Known(rt)) else {
-                            return false;
-                        };
-                        popped.push(ty);
+                        popped.push(pop_ty(&mut stack, cur, VTy::Known(rt))?);
                     }
+                    note_excess(&mut no_excess, stack.len(), cur, target.height);
                     for ty in popped.into_iter().rev() {
                         stack.push(ty);
                     }
                 }
             }
             WInst::BrTable(ts, def) => {
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Known(ValType::I32)).is_none() {
-                    return false;
-                }
-                let Some(def_idx) = frames.len().checked_sub(1 + *def as usize) else { return false };
+                let cur = *frames.last()?;
+                pop_ty(&mut stack, &cur, VTy::Known(ValType::I32))?;
+                let def_idx = frames.len().checked_sub(1 + *def as usize)?;
                 let arity = label_arity(&frames[def_idx]);
                 let mut unified_single = label_single_ty(&frames[def_idx]);
                 for &d in ts {
-                    let Some(t_idx) = frames.len().checked_sub(1 + d as usize) else { return false };
-                    let tf = &frames[t_idx];
+                    let tf = &frames[frames.len().checked_sub(1 + d as usize)?];
                     if label_arity(tf) != arity {
-                        return false;
+                        return None;
                     }
                     if arity == 1 {
                         match (unified_single, label_single_ty(tf)) {
-                            (VTy::Known(a), VTy::Known(b)) if a != b => return false,
+                            (VTy::Known(a), VTy::Known(b)) if a != b => return None,
                             (VTy::Any, VTy::Known(b)) => unified_single = VTy::Known(b),
                             _ => {}
                         }
                     }
                 }
                 if arity == 1 {
-                    if pop_ty(&mut stack, cur, unified_single).is_none() {
-                        return false;
-                    }
+                    pop_ty(&mut stack, &cur, unified_single)?;
                 } else if arity > 1 {
                     for &rt in result_types.iter().rev() {
-                        if pop_ty(&mut stack, cur, VTy::Known(rt)).is_none() {
-                            return false;
-                        }
+                        pop_ty(&mut stack, &cur, VTy::Known(rt))?;
                     }
                 }
-                let Some(cur) = frames.last_mut() else { return false };
+                if !cur.unreachable {
+                    for &d in ts.iter().chain(std::iter::once(def)) {
+                        if stack.len() > frames[frames.len() - 1 - d as usize].height {
+                            no_excess = false;
+                        }
+                    }
+                } else if stack.len() > cur.height {
+                    no_excess = false;
+                }
+                let cur = frames.last_mut()?;
                 cur.unreachable = true;
                 stack.truncate(cur.height);
             }
             WInst::Return => {
-                let Some(cur) = frames.last() else { return false };
+                let cur = frames.last()?;
                 for &rt in result_types.iter().rev() {
-                    if pop_ty(&mut stack, cur, VTy::Known(rt)).is_none() {
-                        return false;
-                    }
+                    pop_ty(&mut stack, cur, VTy::Known(rt))?;
                 }
-                let Some(cur) = frames.last_mut() else { return false };
+                let cur = frames.last_mut()?;
+                note_excess(&mut no_excess, stack.len(), cur, 0);
                 cur.unreachable = true;
                 stack.truncate(cur.height);
             }
             WInst::Call(f) => {
-                let Some(a) = func_arities.get(*f as usize) else { return false };
-                let Some(cur) = frames.last() else { return false };
+                let a = func_arities.get(*f as usize)?;
+                let cur = frames.last()?;
                 for _ in 0..a.params {
-                    if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                        return false;
-                    }
+                    pop_ty(&mut stack, cur, VTy::Any)?;
                 }
                 for _ in 0..a.results {
                     stack.push(VTy::Any);
                 }
             }
             WInst::ReturnCall(f) => {
-                let Some(a) = func_arities.get(*f as usize) else { return false };
+                let a = func_arities.get(*f as usize)?;
                 if a.results != result_count {
-                    return false;
+                    return None;
                 }
-                let Some(cur) = frames.last() else { return false };
+                let cur = frames.last()?;
                 for _ in 0..a.params {
-                    if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                        return false;
-                    }
+                    pop_ty(&mut stack, cur, VTy::Any)?;
                 }
-                let Some(cur) = frames.last_mut() else { return false };
+                let cur = frames.last_mut()?;
+                note_excess(&mut no_excess, stack.len(), cur, 0);
                 cur.unreachable = true;
                 stack.truncate(cur.height);
             }
             WInst::Drop => {
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                    return false;
-                }
+                pop_ty(&mut stack, frames.last()?, VTy::Any)?;
             }
             WInst::Select => {
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Known(ValType::I32)).is_none() {
-                    return false;
-                }
-                let Some(t2) = pop_ty(&mut stack, cur, VTy::Any) else { return false };
-                let Some(t1) = pop_ty(&mut stack, cur, t2) else { return false };
+                let cur = frames.last()?;
+                pop_ty(&mut stack, cur, VTy::Known(ValType::I32))?;
+                let t2 = pop_ty(&mut stack, cur, VTy::Any)?;
+                let t1 = pop_ty(&mut stack, cur, t2)?;
                 stack.push(t1);
             }
-            WInst::LocalGet(x) => {
-                let Some(&vt) = all_locals.get(*x as usize) else { return false };
-                stack.push(VTy::Known(vt));
-            }
+            WInst::LocalGet(x) => stack.push(VTy::Known(*all_locals.get(*x as usize)?)),
             WInst::LocalSet(x) => {
-                let Some(&vt) = all_locals.get(*x as usize) else { return false };
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Known(vt)).is_none() {
-                    return false;
-                }
+                pop_ty(&mut stack, frames.last()?, VTy::Known(*all_locals.get(*x as usize)?))?;
             }
             WInst::LocalTee(x) => {
-                let Some(&vt) = all_locals.get(*x as usize) else { return false };
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Known(vt)).is_none() {
-                    return false;
-                }
+                let vt = *all_locals.get(*x as usize)?;
+                pop_ty(&mut stack, frames.last()?, VTy::Known(vt))?;
                 stack.push(VTy::Known(vt));
             }
             WInst::GlobalGet(_) => stack.push(VTy::Any),
             WInst::GlobalSet(_) => {
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                    return false;
-                }
+                pop_ty(&mut stack, frames.last()?, VTy::Any)?;
             }
             WInst::Load { opc, .. } => {
-                let Some(cur) = frames.last() else { return false };
-                if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                    return false;
-                }
+                pop_ty(&mut stack, frames.last()?, VTy::Any)?;
                 let res = match *opc {
                     0x28 | 0x2C..=0x2F => ValType::I32,
                     0x29 | 0x30..=0x35 => ValType::I64,
                     0x2A => ValType::F32,
                     0x2B => ValType::F64,
-                    _ => return false,
+                    _ => return None,
                 };
                 stack.push(VTy::Known(res));
             }
             WInst::Store { opc, .. } => {
-                let Some(cur) = frames.last() else { return false };
+                let cur = frames.last()?;
                 let val_ty = match *opc {
                     0x36 | 0x3A | 0x3B => ValType::I32,
                     0x37 | 0x3C..=0x3E => ValType::I64,
                     0x38 => ValType::F32,
                     0x39 => ValType::F64,
-                    _ => return false,
+                    _ => return None,
                 };
-                if pop_ty(&mut stack, cur, VTy::Known(val_ty)).is_none() {
-                    return false;
-                }
-                if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                    return false;
-                }
+                pop_ty(&mut stack, cur, VTy::Known(val_ty))?;
+                pop_ty(&mut stack, cur, VTy::Any)?;
             }
             WInst::I32Const(_) => stack.push(VTy::Known(ValType::I32)),
             WInst::I64Const(_) => stack.push(VTy::Known(ValType::I64)),
             WInst::F32Const(_) => stack.push(VTy::Known(ValType::F32)),
             WInst::F64Const(_) => stack.push(VTy::Known(ValType::F64)),
             WInst::Plain(opc) => {
-                let Some((in1, in2, out)) = plain_op_types(*opc) else { return false };
-                let Some(cur) = frames.last() else { return false };
-                if let Some(t2) = in2
-                    && pop_ty(&mut stack, cur, VTy::Known(t2)).is_none()
-                {
-                    return false;
+                let (in1, in2, out) = plain_op_types(*opc)?;
+                let cur = frames.last()?;
+                if let Some(t2) = in2 {
+                    pop_ty(&mut stack, cur, VTy::Known(t2))?;
                 }
-                if pop_ty(&mut stack, cur, VTy::Known(in1)).is_none() {
-                    return false;
-                }
+                pop_ty(&mut stack, cur, VTy::Known(in1))?;
                 stack.push(VTy::Known(out));
             }
             WInst::Opaque { pops, pushes, is_exit, .. } => {
-                let Some(cur) = frames.last() else { return false };
+                let cur = frames.last()?;
                 if *is_exit {
                     if *pushes as usize != result_count {
-                        return false;
+                        return None;
                     }
                     for _ in 0..*pops {
-                        if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                            return false;
-                        }
+                        pop_ty(&mut stack, cur, VTy::Any)?;
                     }
-                    let Some(cur) = frames.last_mut() else { return false };
+                    let cur = frames.last_mut()?;
+                    note_excess(&mut no_excess, stack.len(), cur, 0);
                     cur.unreachable = true;
                     stack.truncate(cur.height);
                 } else {
                     for _ in 0..*pops {
-                        if pop_ty(&mut stack, cur, VTy::Any).is_none() {
-                            return false;
-                        }
+                        pop_ty(&mut stack, cur, VTy::Any)?;
                     }
                     for _ in 0..*pushes {
                         stack.push(VTy::Any);
@@ -1555,15 +804,13 @@ fn validate_rewritten_body(
     }
 
     if frames.len() != 1 {
-        return false;
+        return None;
     }
     let func_frame = frames[0];
     for &rt in result_types.iter().rev() {
-        if pop_ty(&mut stack, &func_frame, VTy::Known(rt)).is_none() {
-            return false;
-        }
+        pop_ty(&mut stack, &func_frame, VTy::Known(rt))?;
     }
-    stack.is_empty()
+    stack.is_empty().then_some(no_excess)
 }
 
 /// Exact `(pops, pushes)` for any straight-line (non-control) instruction.
@@ -3497,18 +2744,6 @@ fn encode_for_compact(instrs: &[WInst]) -> CompactEncoded {
     (code, ops, ctl, targets, cmps, zeros)
 }
 
-fn uleb64(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
-}
-
 fn encode_locals_and_code(locals: &[ValType], code: &[u8]) -> Vec<u8> {
     let mut runs: Vec<(u32, ValType)> = Vec::new();
     for &vt in locals {
@@ -4312,15 +3547,10 @@ pub(crate) fn optimize_body(
     type_arities: &[FuncArity],
     func_arities: &[FuncArity],
 ) -> Option<Vec<u8>> {
-    let result_count = result_types.len();
-    // Bail out conservatively if any reachable branch discards extra operands
-    // on the operand stack or if stack heights cannot be proven exact.
-    if !check_body_stack_heights(body, result_count, type_arities, func_arities, true) {
+    let (orig_locals_vec, orig_instrs_vec) = decode_body(body, type_arities)?;
+    if validate_decoded_body(&orig_locals_vec, &orig_instrs_vec, param_types, result_types, func_arities) != Some(true) {
         return None;
     }
-    // Only optimize bodies whose parameters are standard scalar/vector types
-    // understood by `locals::compact`.
-    let (orig_locals_vec, orig_instrs_vec) = decode_body(body, type_arities)?;
     optimize_decoded_body(body, orig_locals_vec, orig_instrs_vec, param_types, result_types, type_arities, func_arities)
 }
 
@@ -4411,14 +3641,12 @@ fn optimize_decoded_body(
             &all_types,
         );
         let cand_body = encode_locals_and_code(&compacted.locals, &compacted.code);
-        if !validate_rewritten_body(&cand_body, param_types, result_types, type_arities, func_arities)
-            || !check_body_stack_heights(&cand_body, result_count, type_arities, func_arities, true)
-        {
-            break;
-        }
         let Some((cand_locals, cand_instrs)) = decode_body(&cand_body, type_arities) else {
             break;
         };
+        if validate_decoded_body(&cand_locals, &cand_instrs, param_types, result_types, func_arities) != Some(true) {
+            break;
+        }
         let cand_score = score(&cand_body, cand_locals.len(), cand_instrs.len());
         if cand_score < best_score {
             best_body = cand_body;
@@ -4447,24 +3675,21 @@ pub(crate) fn exact_forwarding_target(body: &[u8], num_params: usize) -> Option<
     if num_params == 0 {
         return None;
     }
-    let mut r = Reader { b: body, p: 0 };
-    if r.u32()? != 0 {
+    let mut r = Reader::new(body);
+    if r.u32().ok()? != 0 {
         return None;
     }
     for p in 0..num_params as u32 {
-        if r.byte()? != op::LOCAL_GET || r.u32()? != p {
+        if r.byte().ok()? != op::LOCAL_GET || r.u32().ok()? != p {
             return None;
         }
     }
-    let opc = r.byte()?;
+    let opc = r.byte().ok()?;
     if opc != op::CALL && opc != op::RETURN_CALL {
         return None;
     }
-    let target = r.u32()?;
-    if r.byte()? != op::END || !r.done() {
-        return None;
-    }
-    Some(target)
+    let target = r.u32().ok()?;
+    (r.byte().ok()? == op::END && r.done()).then_some(target)
 }
 
 /// Count how many trailing parameters (`num_params - k .. num_params`) of
@@ -4557,12 +3782,10 @@ pub(crate) fn insert_drops_before_calls(
     while pass_local_peepholes(&mut out) {
         peep_changed = true;
     }
+    let no_excess = validate_decoded_body(&locals, &out, param_types, result_types, func_arities)?;
     let (code, ops, ctl, targets, cmps, zeros) = encode_for_compact(&out);
     let raw = encode_locals_and_code(&locals, &code);
-    if !validate_rewritten_body(&raw, param_types, result_types, type_arities, func_arities) {
-        return None;
-    }
-    if peep_changed && check_body_stack_heights(&raw, result_types.len(), type_arities, func_arities, true) {
+    if peep_changed && no_excess {
         let mut all_types = Vec::with_capacity(param_types.len() + locals.len());
         all_types.extend_from_slice(param_types);
         all_types.extend_from_slice(&locals);
@@ -4579,8 +3802,9 @@ pub(crate) fn insert_drops_before_calls(
         );
         let cand = encode_locals_and_code(&compacted.locals, &compacted.code);
         if cand.len() < raw.len()
-            && validate_rewritten_body(&cand, param_types, result_types, type_arities, func_arities)
-            && check_body_stack_heights(&cand, result_types.len(), type_arities, func_arities, true)
+            && decode_body(&cand, type_arities).is_some_and(|(cl, ci)| {
+                validate_decoded_body(&cl, &ci, param_types, result_types, func_arities) == Some(true)
+            })
         {
             return Some(cand);
         }
@@ -4590,33 +3814,33 @@ pub(crate) fn insert_drops_before_calls(
 
 /// Return the number of non-parameter locals declared by `body`.
 pub(crate) fn body_local_count(body: &[u8]) -> Option<usize> {
-    let mut r = Reader { b: body, p: 0 };
-    let groups = r.u32()?;
+    let mut r = Reader::new(body);
+    let groups = r.u32().ok()?;
     let mut total = 0usize;
     for _ in 0..groups {
-        let n = r.u32()? as usize;
-        let _vt = valtype_from_byte(r.byte()?)?;
+        let n = r.u32().ok()? as usize;
+        let _vt = scalar_valtype(r.byte().ok()?)?;
         total = total.checked_add(n)?;
     }
     Some(total)
 }
 
 /// Check whether `body` is eligible for single-caller inlining. Returns
-/// `Some((num_locals, num_instrs))` if the body decodes cleanly, contains no
-/// tail-call opcodes (`return_call` / `return_call_indirect`), uses only scalar
-/// zero-initializable locals, and either returns `<= 1` value or (for
-/// multi-value returns) has no `return` and no branch targeting the function
-/// label (so no typed block wrapper is needed).
+/// `Some((num_locals, num_instrs))` if the body decodes cleanly with no
+/// excess-operand branches, contains no tail calls, uses only scalar
+/// zero-initializable locals, and either returns `<= 1` value or has no
+/// `return` / function-depth branch.
 pub(crate) fn is_inlineable_callee(
     body: &[u8],
-    num_results: usize,
+    param_types: &[ValType],
+    result_types: &[ValType],
     type_arities: &[FuncArity],
     func_arities: &[FuncArity],
 ) -> Option<(usize, usize)> {
-    if !check_body_stack_heights(body, num_results, type_arities, func_arities, true) {
+    let (locals, instrs) = decode_body(body, type_arities)?;
+    if validate_decoded_body(&locals, &instrs, param_types, result_types, func_arities) != Some(true) {
         return None;
     }
-    let (locals, instrs) = decode_body(body, type_arities)?;
     if !locals
         .iter()
         .all(|vt| matches!(vt, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64))
@@ -4638,7 +3862,7 @@ pub(crate) fn is_inlineable_callee(
             _ => {}
         }
     }
-    if cur_depth != 0 || (num_results > 1 && needs_wrapper) {
+    if cur_depth != 0 || (result_types.len() > 1 && needs_wrapper) {
         return None;
     }
     Some((locals.len(), instrs.len()))
@@ -4659,10 +3883,10 @@ pub(crate) fn inline_callees_into(
     type_arities: &[FuncArity],
     func_arities: &[FuncArity],
 ) -> Option<(Vec<u8>, usize, bool)> {
-    if !check_body_stack_heights(caller_body, caller_results.len(), type_arities, func_arities, true) {
+    let (mut caller_locals, caller_instrs) = decode_body(caller_body, type_arities)?;
+    if validate_decoded_body(&caller_locals, &caller_instrs, caller_params, caller_results, func_arities) != Some(true) {
         return None;
     }
-    let (mut caller_locals, caller_instrs) = decode_body(caller_body, type_arities)?;
     let mut out = Vec::with_capacity(caller_instrs.len() * 2);
     let mut any_inlined = false;
 
@@ -4670,10 +3894,10 @@ pub(crate) fn inline_callees_into(
         if let WInst::Call(f) = inst
             && let Some(&(c_body, c_params, c_results)) = callees.get(&f)
         {
-            if !check_body_stack_heights(c_body, c_results.len(), type_arities, func_arities, true) {
+            let (c_locals, c_instrs) = decode_body(c_body, type_arities)?;
+            if validate_decoded_body(&c_locals, &c_instrs, c_params, c_results, func_arities) != Some(true) {
                 return None;
             }
-            let (c_locals, c_instrs) = decode_body(c_body, type_arities)?;
             let base_loc = (caller_params.len() + caller_locals.len()) as u32;
             caller_locals.extend_from_slice(c_params);
             caller_locals.extend_from_slice(&c_locals);
@@ -4749,14 +3973,10 @@ pub(crate) fn inline_callees_into(
         return None;
     }
 
+    let no_excess = validate_decoded_body(&caller_locals, &out, caller_params, caller_results, func_arities)?;
     let (code, _, _, _, _, _) = encode_for_compact(&out);
     let raw = encode_locals_and_code(&caller_locals, &code);
-    if !validate_rewritten_body(&raw, caller_params, caller_results, type_arities, func_arities) {
-        return None;
-    }
-    // `raw` was built from exact-height caller and callee bodies, and
-    // `optimize_decoded_body` validates any improved candidate before returning it.
-    let (best, optimized) = if check_body_stack_heights(&raw, caller_results.len(), type_arities, func_arities, true) {
+    let (best, optimized) = if no_excess {
         (
             optimize_decoded_body(
                 &raw,
@@ -5065,180 +4285,55 @@ mod tests {
     }
 
     #[test]
-    fn stack_height_prepass_accepts_normal_polymorphic_and_rejects_excess_branches() {
-        let panic_arities = [
-            FuncArity { params: 1, results: 1 }, // f0: caller
-            FuncArity { params: 2, results: 0 }, // f1: panic(ptr, len)
-        ];
+    fn decoded_validator_accepts_normal_polymorphic_and_rejects_excess_branches() {
+        let panic_arities = [FuncArity { params: 1, results: 1 }, FuncArity { params: 2, results: 0 }];
+        let check_decoded = |body: &[u8], params: &[ValType], results: &[ValType], funcs: &[FuncArity]| {
+            let (locs, ins) = decode_body(body, &[]).unwrap();
+            validate_decoded_body(&locs, &ins, params, results, funcs)
+        };
 
-        // Normal Rust/Forge function with duplicated panic tails + polymorphic dead code
-        // after `unreachable` + nested `block (result i32)` with `br 1` inside an `if`:
-        // MUST be accepted by the pre-pass AND optimized (panic tails factored, dead code stripped).
-        let normal_rust_body = encode_body(
-            &[],
-            &[
-                WInst::I32Const(10),
-                WInst::Block(BlockTy::Val(ValType::I32)),
-                WInst::LocalGet(0),
-                WInst::If(BlockTy::Void),
-                WInst::I32Const(42),
-                WInst::Br(1),
-                WInst::I32Const(99), // dead code after `br`
-                WInst::Drop,
-                WInst::End,
-                WInst::LocalGet(0),
-                WInst::I32Const(5),
-                WInst::Plain(op::I32_EQ),
-                WInst::If(BlockTy::Void),
-                WInst::I32Const(100),
-                WInst::I32Const(12),
-                WInst::Call(1),
-                WInst::Unreachable,
-                WInst::End,
-                WInst::I32Const(100),
-                WInst::I32Const(12),
-                WInst::Call(1),
-                WInst::Unreachable,
-                WInst::End,
-                WInst::Plain(op::I32_ADD),
-            ],
-        );
-        assert!(
-            check_body_stack_heights(&normal_rust_body, 1, &[], &panic_arities, true),
-            "normal Rust/Forge polymorphic panic-tail function must pass stack-height pre-pass"
-        );
-        let opt = optimize_body(
-            &normal_rust_body,
-            &[ValType::I32],
-            &[ValType::I32],
-            &[],
-            &panic_arities,
-        )
-        .expect("normal Rust/Forge function must still be optimized");
+        // Normal polymorphic panic-tail function passes and optimizes.
+        let normal_rust_body = encode_body(&[], &[
+            WInst::I32Const(10), WInst::Block(BlockTy::Val(ValType::I32)), WInst::LocalGet(0),
+            WInst::If(BlockTy::Void), WInst::I32Const(42), WInst::Br(1), WInst::I32Const(99), WInst::Drop, WInst::End,
+            WInst::LocalGet(0), WInst::I32Const(5), WInst::Plain(op::I32_EQ),
+            WInst::If(BlockTy::Void), WInst::I32Const(100), WInst::I32Const(12), WInst::Call(1), WInst::Unreachable, WInst::End,
+            WInst::I32Const(100), WInst::I32Const(12), WInst::Call(1), WInst::Unreachable, WInst::End,
+            WInst::Plain(op::I32_ADD),
+        ]);
+        assert_eq!(check_decoded(&normal_rust_body, &[ValType::I32], &[ValType::I32], &panic_arities), Some(true));
+        let opt = optimize_body(&normal_rust_body, &[ValType::I32], &[ValType::I32], &[], &panic_arities).unwrap();
         assert!(opt.len() < normal_rust_body.len());
 
-        // Normal function with duplicated top-level panic tails at stack height 0:
-        // panic-tail factoring must still fire and reduce size.
-        let factorable_panics = encode_body(
-            &[],
-            &[
-                WInst::LocalGet(0),
-                WInst::If(BlockTy::Void),
-                WInst::I32Const(10000),
-                WInst::I32Const(120),
-                WInst::Call(1),
-                WInst::Unreachable,
-                WInst::End,
-                WInst::LocalGet(0),
-                WInst::I32Const(1),
-                WInst::Plain(op::I32_EQ),
-                WInst::If(BlockTy::Void),
-                WInst::I32Const(10000),
-                WInst::I32Const(120),
-                WInst::Call(1),
-                WInst::Unreachable,
-                WInst::End,
-                WInst::LocalGet(0),
-                WInst::I32Const(2),
-                WInst::Plain(op::I32_EQ),
-                WInst::If(BlockTy::Void),
-                WInst::I32Const(10000),
-                WInst::I32Const(120),
-                WInst::Call(1),
-                WInst::Unreachable,
-                WInst::End,
-                WInst::LocalGet(0),
-            ],
-        );
-        assert!(check_body_stack_heights(&factorable_panics, 1, &[], &panic_arities, true));
-        let opt_panics = optimize_body(
-            &factorable_panics,
-            &[ValType::I32],
-            &[ValType::I32],
-            &[],
-            &panic_arities,
-        )
-        .expect("duplicated height-0 panic tails must still factor");
-        assert!(opt_panics.len() < factorable_panics.len());
+        // Duplicated top-level panic tails factor into a single call.
+        let panic_tail = [WInst::I32Const(10000), WInst::I32Const(120), WInst::Call(1), WInst::Unreachable, WInst::End];
+        let mut pf = vec![WInst::LocalGet(0), WInst::If(BlockTy::Void)];
+        pf.extend_from_slice(&panic_tail);
+        for k in [1, 2] {
+            pf.extend_from_slice(&[WInst::LocalGet(0), WInst::I32Const(k), WInst::Plain(op::I32_EQ), WInst::If(BlockTy::Void)]);
+            pf.extend_from_slice(&panic_tail);
+        }
+        pf.push(WInst::LocalGet(0));
+        let factorable_panics = encode_body(&[], &pf);
+        assert_eq!(check_decoded(&factorable_panics, &[ValType::I32], &[ValType::I32], &panic_arities), Some(true));
+        let opt_panics = optimize_body(&factorable_panics, &[ValType::I32], &[ValType::I32], &[], &panic_arities).unwrap();
         let (_, opt_panic_instrs) = decode_body(&opt_panics, &[]).unwrap();
-        assert_eq!(
-            opt_panic_instrs.iter().filter(|w| **w == WInst::Call(1)).count(),
-            1,
-            "all 3 duplicated panic tails should factor into a single call"
-        );
+        assert!(opt_panics.len() < factorable_panics.len() && opt_panic_instrs.iter().filter(|w| **w == WInst::Call(1)).count() == 1);
 
-        // Excess-operand `br_if` must be rejected by `require_no_excess_branches = true`
-        // while accepted by `require_no_excess_branches = false`.
-        let excess_br_if = encode_body(
-            &[],
-            &[
-                WInst::Block(BlockTy::Val(ValType::I32)),
-                WInst::I32Const(99),
-                WInst::I32Const(42),
-                WInst::LocalGet(0),
-                WInst::BrIf(0),
-                WInst::Drop,
-                WInst::Drop,
-                WInst::I32Const(7),
-                WInst::End,
-            ],
-        );
-        assert!(!check_body_stack_heights(&excess_br_if, 1, &[], &[], true));
-        assert!(check_body_stack_heights(&excess_br_if, 1, &[], &[], false));
-        assert!(optimize_body(&excess_br_if, &[ValType::I32], &[ValType::I32], &[], &[]).is_none());
+        // Excess-operand br_if, br_table, and return return Some(false) and are skipped by optimize_body.
+        for excess in [
+            vec![WInst::Block(BlockTy::Val(ValType::I32)), WInst::I32Const(99), WInst::I32Const(42), WInst::LocalGet(0), WInst::BrIf(0), WInst::Drop, WInst::Drop, WInst::I32Const(7), WInst::End],
+            vec![WInst::Block(BlockTy::Void), WInst::I32Const(11), WInst::Block(BlockTy::Void), WInst::LocalGet(0), WInst::BrTable(SmallVec::from_slice(&[0]), 1), WInst::End, WInst::Drop, WInst::End, WInst::I32Const(0)],
+            vec![WInst::I64Const(1), WInst::Block(BlockTy::Void), WInst::I32Const(42), WInst::Return, WInst::End, WInst::Drop, WInst::I32Const(0)],
+        ] {
+            let body = encode_body(&[], &excess);
+            assert_eq!(check_decoded(&body, &[ValType::I32], &[ValType::I32], &[]), Some(false));
+            assert!(optimize_body(&body, &[ValType::I32], &[ValType::I32], &[], &[]).is_none());
+        }
 
-        // Excess-operand `br_table` must be rejected.
-        let excess_br_table = encode_body(
-            &[],
-            &[
-                WInst::Block(BlockTy::Void),
-                WInst::I32Const(11),
-                WInst::Block(BlockTy::Void),
-                WInst::LocalGet(0),
-                WInst::BrTable(SmallVec::from_slice(&[0]), 1),
-                WInst::End,
-                WInst::Drop,
-                WInst::End,
-                WInst::I32Const(0),
-            ],
-        );
-        assert!(!check_body_stack_heights(&excess_br_table, 1, &[], &[], true));
-        assert!(check_body_stack_heights(&excess_br_table, 1, &[], &[], false));
-
-        // Excess-operand `return` inside a nested block must be rejected.
-        let excess_ret = encode_body(
-            &[],
-            &[
-                WInst::I64Const(1),
-                WInst::Block(BlockTy::Void),
-                WInst::I32Const(42),
-                WInst::Return,
-                WInst::End,
-                WInst::Drop,
-                WInst::I32Const(0),
-            ],
-        );
-        assert!(!check_body_stack_heights(&excess_ret, 1, &[], &[], true));
-        assert!(check_body_stack_heights(&excess_ret, 1, &[], &[], false));
-
-        // Type-indexed multi-value block (`block (type 0)` where type 0 is `(i32) -> (i32, i32)`)
-        // and typed select (`0x1C 0x01 0x7F`) are accurately tracked; unknown opcodes bail out.
-        let mv_types = [FuncArity { params: 1, results: 2 }];
-        // local.get 0; block (type 0): local.get 0; end; i32.add; end
-        let mv_body = vec![0, 0x20, 0, 0x02, 0x00, 0x20, 0, 0x0B, 0x6A, 0x0B];
-        assert!(check_body_stack_heights(&mv_body, 1, &mv_types, &[], true));
-        // typed select: i32.const 1; i32.const 2; local.get 0; select (result i32); end
-        let typed_sel = vec![0, 0x41, 1, 0x41, 2, 0x20, 0, 0x1C, 0x01, 0x7F, 0x0B];
-        assert!(check_body_stack_heights(&typed_sel, 1, &[], &[], true));
-        // unknown opcode 0x06 must bail out conservatively.
-        let unknown_op = vec![0, 0x06, 0x40, 0x0B, 0x0B];
-        assert!(!check_body_stack_heights(&unknown_op, 0, &[], &[], true));
-
-        // Post-rewrite validator rejects invalid stack balance and type mismatches.
-        let invalid_extra_val = encode_body(&[], &[WInst::I32Const(1), WInst::I32Const(2)]);
-        assert!(!validate_rewritten_body(&invalid_extra_val, &[], &[ValType::I32], &[], &[]));
-        let invalid_type_mismatch = encode_body(&[], &[WInst::I64Const(1)]);
-        assert!(!validate_rewritten_body(&invalid_type_mismatch, &[], &[ValType::I32], &[], &[]));
+        // Invalid stack balance and type mismatches return None.
+        assert_eq!(validate_decoded_body(&[], &[WInst::I32Const(1), WInst::I32Const(2)], &[], &[ValType::I32], &[]), None);
+        assert_eq!(validate_decoded_body(&[], &[WInst::I64Const(1)], &[], &[ValType::I32], &[]), None);
     }
 
     #[test]

@@ -5,11 +5,11 @@
 //! t: x = ...; jump j(x)   =>   v = select c, x, y; jump j(v)
 //! e: y = ...; jump j(y)
 //! ```
-//! Applies when the side blocks have a single predecessor, are not cold,
-//! contain at most a few pure instructions, and the join receives at most a
-//! few differing values. Triangles (`brif c, t, j` with `t: ...; jump j`)
-//! are handled the same way. A private return arm can also be paired with
-//! a shared bare return whose operands are available on the branch edge.
+//! Converts non-cold side blocks that are small and safe to speculate (pure
+//! ops, dereferenceable/covered/previously-loaded scalars), pairs private
+//! return arms with private or bare shared returns, and folds pointer-select
+//! swaps (`swap_loads`), SIB load diamonds (`select_load_arms`), and late
+//! single-bit constant address-displacement diamonds (`bit_const_diamond`).
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -20,13 +20,11 @@ use crate::util::*;
 
 const MAX_ROUNDS: usize = 6;
 /// Rounds beyond `MAIN_ROUNDS` only flatten loop-internal float diamonds so
-/// multi-arm float ladders (e.g. piecewise `lerp`/`smoothstep`) finish without
-/// changing integer branch flattening behavior.
+/// multi-arm float ladders finish without changing integer flattening.
 const MAIN_ROUNDS: usize = 3;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    // Converting an inner diamond can make the one around it convertible
-    // (`if x == y { if z ^ x { c } else { b } } else { a }`).
+    // Converting an inner diamond can make its enclosing diamond convertible.
     let mut a = cx.level == crate::OptLevel::O3
         && cx.decls.x86_64
         && f.opt_size.level() == 0
@@ -50,8 +48,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     a | b
 }
 
-/// A condition that tests a single bit of an integer, including sign
-/// comparisons. Returns (input, bit number, true when that bit is set).
+/// Matches a single-bit test (including sign compares); returns `(input, bit, set_when_true)`.
 fn tested_bit(f: &Function, cond: Value) -> Option<(Value, u32, bool)> {
     let band = |v: Value| -> Option<(Value, u32)> {
         let InstData::Binary { op: BinaryOp::Band, args: [a, b] } = *f.value_inst_data(v)? else { return None };
@@ -77,12 +74,10 @@ fn tested_bit(f: &Function, cond: Value) -> Option<(Value, u32, bool)> {
     }
 }
 
-/// Late tail merging may expose a two-way constant displacement diamond
-/// after ordinary if-conversion has already run. If the two offsets differ
-/// by a power of two and the guard tests one input bit, move that bit directly
-/// to the offset's bit position instead of comparing and branching.
-/// The selected displacement is still the same constant on each original
-/// edge; no load executes earlier or on an additional path.
+/// Folds a two-way constant address-displacement diamond guarded by one input
+/// bit (exposed by late tail merging) into shift+mask arithmetic when the
+/// offsets differ by a power of two. The selected displacement matches each
+/// original edge and no load executes earlier or on an additional path.
 pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
     if cx.level != crate::OptLevel::O3 || !cx.decls.x86_64
         || f.opt_size.level() != 0 || !f.pgo_block_counts.is_empty() || f.layout.len() < 4
@@ -97,8 +92,7 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     let uses = use_counts(f);
-    // Only private literal-producing arms with no side effects, passing a
-    // single literal to their common join.
+    // Private side-effect-free arms passing one constant to a common join.
     let arm = |f: &Function, dest: BlockCall, head: Block| -> Option<(Block, u64)> {
         let b = dest.block;
         if b == head || b == entry || f.blocks[b.index()].cold
@@ -130,8 +124,7 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
         { continue; }
         let p = f.block_params(j)[0];
         if f.value_type(p) != Type::I64 || uses[p.index()] != 1 { continue; }
-        // This is an address-selection optimization, not a blanket policy
-        // to replace arbitrary predictable branches with arithmetic.
+        // Restrict to address selection, not arbitrary predictable branches.
         let address = f.block_insts(j).iter().find_map(|&i| {
             let InstData::Binary { op: BinaryOp::Iadd, args: [u,v] } = *f.inst(i) else { return None };
             let (u,v) = (f.resolve(u), f.resolve(v));
@@ -166,10 +159,8 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
             let (i,v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: v }, Type::I64);
             seq.push(i); v
         } else { v };
-        // For a new carry-containing offset pair, pass just the variable
-        // delta to the private join. Reassociate its unique address user
-        // to (base + delta) + common so the backend can use a single LEA
-        // even when the address is kept across multiple memory accesses.
+        // For carry-containing offset pairs, pass only the delta and reassociate
+        // to `(base + delta) + common` so the backend can fold it into one LEA.
         let carry = (a ^ b) != diff;
         if carry {
             let (ki, k) = make_const(f, Type::I64, u128::from(common)).unwrap();
@@ -191,9 +182,6 @@ pub fn bit_const_diamond(f: &mut Function, cx: &PassCtx) -> bool {
         for &i in &seq { f.copy_loc(term, i); }
         let pos = f.block_insts(h).len()-1;
         f.blocks[h.index()].insts.splice(pos..pos+1, seq);
-        if std::env::var_os("FORGE_BIT_DIAMOND_STATS").is_some() {
-            eprintln!("bit-const-diamond {}: bit {} -> {}, offsets {a}/{b}", f.name, source_bit, diff.trailing_zeros());
-        }
         changed = true;
     }
     if changed {
@@ -217,8 +205,7 @@ struct LoadArm {
     end: LoadArmEnd,
 }
 
-/// Match a private side block that does nothing except compute a constant
-/// displacement, load one scalar and return or pass it to a common join.
+/// Matches a private arm computing a constant displacement, loading one scalar, and returning/jumping.
 fn load_arm(f: &Function, b: Block) -> Option<LoadArm> {
     if f.blocks[b.index()].cold || !f.block_params(b).is_empty() {
         return None;
@@ -260,10 +247,9 @@ fn load_arm(f: &Function, b: Block) -> Option<LoadArm> {
     Some(LoadArm { base, offset: off, ty, flags, end })
 }
 
-/// Convert a private two-way load diamond to a single conditional address
-/// followed by a load. Unlike speculation of both loads, this still accesses
-/// exactly one original address even when the other address would trap.
-/// Restrict to nearby offsets that can use an x86 SIB scale.
+/// Converts a private two-way load diamond whose offset delta fits an x86 SIB
+/// scale (`1 | 2 | 4 | 8`) into a conditional address + single load, never
+/// speculating the untaken address even when it would trap.
 fn select_load_arms(f: &mut Function) -> bool {
     if f.layout.len() < 3 { return false; }
     let Some(entry) = f.entry_block() else { return false };
@@ -342,9 +328,7 @@ fn select_load_arms(f: &mut Function) -> bool {
 
 type Address = (Value, i64);
 
-/// `addr` as `c ? p : q` with `p`, `q` as (base, constant offset): a select
-/// of pointers, or a base plus a select of constants (what instcombine makes
-/// of `c ? base + k1 : base + k2`).
+/// Matches `c ? p : q` as `(cond, (base, off), (base, off))` for pointer or offset selects.
 fn select_addr(f: &Function, addr: Value) -> Option<(Value, Address, Address)> {
     match *f.value_inst_data(addr)? {
         InstData::Select { cond, args: [p, q] } => Some((f.resolve(cond), (f.resolve(p), 0), (f.resolve(q), 0))),
@@ -363,10 +347,9 @@ fn select_addr(f: &Function, addr: Value) -> Option<(Value, Address, Address)> {
     }
 }
 
-/// A conditional swap through pointers, `x = *(c ? q : p); y = *(c ? p : q)`
-/// (sorting networks: `swap_if_less`), loads both `p` and `q` either way:
-/// load them first and select the values, so the loads do not wait for the
-/// compare.
+/// Rewrites a pointer-select swap `x = *(c ? q : p); y = *(c ? p : q)`
+/// (sorting networks) into unconditional loads of `p` and `q` followed by
+/// `select`s so neither load waits on the compare.
 fn swap_loads(f: &mut Function) -> bool {
     let mut has_select = false;
     for &b in &f.layout {
@@ -400,8 +383,7 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             };
-            // This rewrite selects loaded scalar values. V128 requires a
-            // vector mask and VSelect, not the scalar Select formed below.
+            // Scalar Select does not support v128 (which requires VSelect).
             if flags.contains(MemFlags::VOLATILE) || ty.is_vector() {
                 k += 1;
                 continue;
@@ -412,9 +394,8 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             };
-            // The partner load, with nothing writing memory or synchronizing
-            // (an acquire load or fence) in between: the rewrite reads both
-            // pointers at the first load.
+            // Find partner load with no intervening memory write, call, or
+            // sync barrier (acquire load/fence), since both load at `i1`.
             let mut partner = None;
             for (j, &i2) in f.blocks[b.index()].insts.iter().enumerate().skip(k + 1) {
                 let d = *f.inst(i2);
@@ -438,14 +419,12 @@ fn swap_loads(f: &mut Function) -> bool {
                 k += 1;
                 continue;
             };
-            // Each pointer is read by one of the two loads whatever `c` is:
-            // keep only the guarantees both loads had.
+            // Both pointers are loaded regardless of `c`; intersect load flags.
             let flags = flags.common(fl2);
             let (li_p, vp) = make1(f, InstData::Load { ty, flags, addr: p.0, offset: op }, ty);
             let (li_q, vq) = make1(f, InstData::Load { ty, flags, addr: q.0, offset: oq }, ty);
             let (s1, v1) = make1(f, InstData::Select { cond, args: [vq, vp] }, ty);
             let (s2, v2) = make1(f, InstData::Select { cond, args: [vp, vq] }, ty);
-            // x = *(c ? p : q) = c ? *p : *q ; y = *(c ? q : p)
             f.insts[s1.index()] = InstData::Select { cond, args: [vp, vq] };
             f.insts[s2.index()] = InstData::Select { cond, args: [vq, vp] };
             let r1 = f.first_result(i1);
@@ -465,29 +444,25 @@ fn swap_loads(f: &mut Function) -> bool {
 }
 
 const MAX_SIDE_INSTS: usize = 3;
-/// Pure-only private side blocks may hold one extra instruction (e.g. an inner
-/// `ifconv` result `icmp + bxor + select` feeding an enclosing range check).
+/// Pure private side blocks allow one extra op (e.g. an inner `ifconv` result).
 const MAX_PURE_SIDE_INSTS: usize = 4;
-/// Inside a loop, pure float diamonds/triangles that flatten into `select`
-/// chains (e.g. piecewise `lerp` / `smoothstep` / multi-arm clamps) unblock
-/// the loop vectorizer, which requires a single block chain. Integer diamonds
-/// keep the standard `MAX_PURE_SIDE_INSTS` budget so predictable scalar
-/// decoder/scanner loops do not turn cheap branches into heavy select chains.
+/// Loop-internal pure float diamonds/triangles get a widened budget so
+/// piecewise float ladders flatten into a single chain for `loop_vectorize`.
+/// Integer diamonds keep `MAX_PURE_SIDE_INSTS` so predictable scalar decoders
+/// do not turn cheap branches into heavy select chains.
 const MAX_LOOP_PURE_SIDE_INSTS: usize = 10;
 const MAX_LOOP_SHARED_PURE_INSTS: usize = 5;
 const MAX_LOOP_DIAMOND_COST: usize = 14;
 const MAX_SELECTS: usize = 3;
 const MAX_LOOP_SELECTS: usize = 4;
 
-/// Whether a branch is a float diamond/triangle: its condition is a floating-point
-/// compare (`fcmp`) or at least one differing selected result is `f32`/`f64`.
+/// True if `cond` is an `fcmp` or any differing selected result is floating-point.
 fn is_float_diamond(f: &Function, cond: Value, a: &[Value], b: &[Value]) -> bool {
     matches!(f.value_inst_data(f.resolve(cond)), Some(InstData::Fcmp { .. }))
         || a.iter().zip(b).any(|(&x, &y)| x != y && f.value_type(x).is_float())
 }
 
-/// Pure and safe to speculate unconditionally (`NonNull` is UB on zero and
-/// must never be speculated across a guard).
+/// Pure and safe to speculate (`NonNull` is UB on zero; `TlsAddr` is expensive).
 fn speculatable_pure(d: &InstData) -> bool {
     d.is_pure()
         && !matches!(
@@ -496,8 +471,7 @@ fn speculatable_pure(d: &InstData) -> bool {
         )
 }
 
-/// Weighted cost of a pure instruction when deciding whether to speculate a
-/// loop-internal branch arm.
+/// Weighted cost of a pure instruction for loop-internal speculation.
 fn pure_weight(d: &InstData) -> usize {
     match d {
         InstData::Iconst { .. }
@@ -528,10 +502,8 @@ fn is_in_loop(f: &Function, b: Block, cache: &mut Option<Option<BitSet>>) -> boo
     set.as_ref().is_some_and(|s| s.contains(b.index()))
 }
 
-/// If `b` is a candidate side block, returns its jump target, whether it is
-/// shared with other predecessors (`npreds[b] > 1`, meaning it must be cloned
-/// rather than moved into `h`), its weighted pure instruction cost, and
-/// whether it relied on the widened loop-float pure budget.
+/// Returns `(dest, shared, weight, widened)` if `b` is a speculatable side block.
+/// Shared blocks (`npreds > 1`) are cloned instead of moved into `h`.
 #[allow(clippy::too_many_arguments)]
 fn side_block(
     f: &Function,
@@ -559,11 +531,9 @@ fn side_block(
     let all_pure = body.iter().all(|&i| speculatable_pure(f.inst(i)));
     let weight = if all_pure { body.iter().map(|&i| pure_weight(f.inst(i))).sum() } else { non_const };
     if shared {
-        // Cloning a shared side block duplicates its instructions into `h`,
-        // so keep it tiny and free of dominance-dependent loads. Also verify
-        // that none of `b`'s parameters or defined values escape `b` (e.g.
-        // when `b` is a loop header dominating `h` and `dest.block`): bypassing
-        // `b` on one edge would leave those dominating values stale.
+        // Keep cloned shared blocks tiny and free of dominance-dependent loads;
+        // also verify no param/result escapes `b` (e.g. a loop header dominating
+        // `h` and `dest.block`), where bypassing `b` would leave uses stale.
         let widened = if non_const <= MAX_SIDE_INSTS && body.len() <= MAX_SIDE_INSTS + 3 {
             false
         } else if all_pure
@@ -628,8 +598,7 @@ fn side_block(
     Some((dest, false, weight, widened))
 }
 
-/// Reference argument guarantees hold throughout this function, including
-/// paths on which the original conditional load was not executed.
+/// True if `i` loads within a function-wide `deref_args`/`ro_args` byte range.
 fn dereferenceable_load(f: &Function, i: Inst) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
@@ -645,16 +614,14 @@ fn dereferenceable_load(f: &Function, i: Inst) -> bool {
     })
 }
 
-/// Whether `[off, off + size)` stays inside `[base, base + len)` without
-/// wrapping the offset arithmetic: a wrapped end must not look in range.
+/// True if `[off, off + size)` lies in `[base, base + len)` without i64 wrap.
 fn within(off: i64, size: i64, base: i64, len: i64) -> bool {
     base <= off && off.checked_add(size).zip(base.checked_add(len)).is_some_and(|(end, limit)| end <= limit)
 }
 
-/// A load that may run early: the join block loads a range covering it
-/// before any side effect, so if it could fault the program faults anyway
-/// (e.g. `(a.0, a.1) < (b.0, b.1)` on slice elements that are then copied
-/// as a whole).
+/// True if `i` is an in-bounds stack load or is covered by a load/copy in
+/// `join` before any side effect, so faulting early cannot introduce a new
+/// fault (e.g. tuple comparison on slice elements copied right after).
 fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     use crate::alias::{Base, decompose};
     let InstData::Load { ty, flags, addr, offset } = *f.inst(i) else { return false };
@@ -670,8 +637,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     if let Base::Slot(s) = b1 {
         return within(o1, s1, 0, f.slots[s.index()].size as i64);
     }
-    // Follow unconditional jumps from the join (inlined comparators end in
-    // a block that jumps on to the code using the result).
+    // Follow unconditional jumps from the join.
     let mut blk = join;
     for _ in 0..4 {
         let insts = f.block_insts(blk);
@@ -684,8 +650,7 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
                         return true;
                     }
                 }
-                // A copy reads its source before writing anything (e.g. the
-                // element moved into the scratch buffer of a partition).
+                // A copy reads its source before writing anything.
                 InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, src, n] } => {
                     let (b2, o2) = decompose(f, src, 0);
                     return crate::util::iconst_of(f, n)
@@ -708,16 +673,11 @@ fn covered_load(f: &Function, i: Inst, join: Block) -> bool {
     false
 }
 
-/// The CFG and dominator tree of the function, computed on first use and
-/// dropped by the caller whenever it changes the function.
 type Analyses = std::rc::Rc<crate::util::Analyses>;
 
-/// A load that may run at the end of `h` because the same bytes were
-/// already read on every path to `h`, by a load in a dominator of `h`, and
-/// no call (which could free them) lies on any path from that load to `h`
-/// (e.g. the pivot of a partition, read once before the loop and compared
-/// field by field in it).
-/// The analyses are shared between queries.
+/// True if the bytes of load `i` were already read on every path to `h` by a
+/// load in a dominator of `h` with no intervening call or sync barrier (which
+/// could free or publish changes to the memory). Analyses are shared across queries.
 fn loaded_before_cached(f: &Function, i: Inst, h: Block, an: &mut Option<Analyses>) -> bool {
     if !matches!(*f.inst(i), InstData::Load { flags, ty, .. } if !flags.contains(MemFlags::VOLATILE) && !ty.is_vector()) {
         return false;
@@ -738,8 +698,7 @@ pub(crate) fn loaded_before_in(f: &Function, cfg: &forge_ir::analysis::Cfg, dt: 
         return false;
     }
     let s1 = ty.bytes() as i64;
-    // A call, or a synchronizing atomic: either may let another thread
-    // free or change what the earlier load read.
+    // Calls or synchronizing atomics may free or publish changes to the memory.
     let is_call = |j: &Inst| f.inst(*j).is_call() || f.inst(*j).is_sync_barrier();
     let mut d = Some(h);
     for _ in 0..64 {
@@ -790,8 +749,7 @@ pub fn ifconv(f: &mut Function) -> bool {
     ifconv_where(f, None, false)
 }
 
-/// [`ifconv`] of the branches that end one of `blocks` (by index), as many
-/// rounds as [`run`] makes. Operands are left with no alias.
+/// Runs [`ifconv`] only on branches ending blocks in `blocks`, leaving no aliases.
 pub(crate) fn run_in(f: &mut Function, blocks: &BitSet) -> bool {
     let mut changed = false;
     for round in 0..MAX_ROUNDS {
@@ -885,8 +843,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
                 continue;
             }
             for (side, bc) in [(tb, then_dest), (eb, else_dest)] {
-                // A shared return keeps its parameters for the remaining edges.
-                // Its return operands on this edge were translated by subst.
+                // Shared returns keep their params for other edges; `subst` translated ours.
                 if npreds[side.index()] > 1 {
                     continue;
                 }
@@ -934,8 +891,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         }
         let ts = side_block(f, tb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
         let es = side_block(f, eb, &npreds, h, entry, &mut an, &mut uses_cache, &mut loop_blocks);
-        // (join, then-side info, else-side info, combined weight, any_widened)
-        // Each side is `Option<(Block, BlockCall /* jump dest */, bool /* shared */)>`.
+        // `(join, then_side, else_side, total_weight, any_widened)` where each side is `(blk, dest, shared)`.
         let (join, t_side, e_side, total_weight, any_widened) = match (ts, es) {
             (Some((tj, tsh, tw, twid)), Some((ej, esh, ew, ewid))) if tj.block == ej.block => {
                 (tj.block, Some((tb, tj, tsh)), Some((eb, ej, esh)), tw + ew, twid || ewid)
@@ -963,10 +919,8 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
         if any_widened && (!is_float || total_weight > MAX_LOOP_DIAMOND_COST) {
             continue;
         }
-        // Note: cloning a shared side only replaces values defined inside that
-        // side (so two operands equal in preview stay distinct after cloning,
-        // while differing types/vectors remain identical). Check the upper bound
-        // on selects and vector selects conservatively.
+        // Cloning a shared side replaces only values defined inside it, so
+        // pre-check select count and vector-select constraints conservatively.
         let nsel = targs_preview.iter().zip(&eargs_preview).filter(|(a, b)| a != b).count();
         let max_sel = if nsel > MAX_SELECTS && is_float && is_in_loop(f, h, &mut loop_blocks) {
             MAX_LOOP_SELECTS
@@ -1001,8 +955,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
                 join_delta -= 1;
                 res
             } else {
-                // Clone `s`'s body into `moved` without touching `s`, leaving it
-                // intact for its remaining predecessor(s).
+                // Clone `s`'s body into `moved`, leaving `s` intact for other preds.
                 let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
                 let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(s));
                 let args: SmallVec<[Value; 4]> = f.list(bc.args).iter().map(|&v| f.resolve(v)).collect();
@@ -1065,8 +1018,7 @@ fn ifconv_where(f: &mut Function, only: Option<&BitSet>, float_loop_only: bool) 
     changed
 }
 
-/// At least one return must be private: it moves into the head. A shared
-/// return stays in place and supplies only its operands on this edge.
+/// Matches two return arms where at least one is private (shared arm must be bare).
 fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Option<(ValueList, ValueList)> {
     let arm = |b: Block| {
         let n = npreds[b.index()];
@@ -1087,8 +1039,7 @@ fn return_arms(f: &Function, h: Block, t: Block, e: Block, npreds: &[u32]) -> Op
     if private == (true, true) && tb.len().max(eb.len()) <= MAX_SIDE_INSTS {
         return insts.all(|&i| speculatable_pure(f.inst(i)) || dereferenceable_load(f, i)).then_some((ta, ea));
     }
-    // Across a shared exit, or when small immediates pushed an arm over
-    // its usual limit, bound the cost of executing both sides together.
+    // Bound combined work across a shared exit or when immediates exceed MAX_SIDE_INSTS.
     if tb.len() + eb.len() > MAX_SIDE_INSTS + 2 {
         return None;
     }
@@ -1121,235 +1072,152 @@ fn subst(f: &Function, s: Block, branch_args: ValueList, join_args: ValueList) -
         .collect()
 }
 
-
 #[cfg(test)]
-mod bit_diamond_tests {
+mod tests {
     use super::*;
-    use forge_interp::{Interpreter, Val};
+    use crate::OptLevel;
+    use crate::test_util::{body, check_buf_kernel, count_ops, interp_check, interp_check_i64, parse, run_pass_fn, text};
+    use forge_interp::Val;
+    use forge_ir::verify::verify_module;
 
-    const DIAMOND: &str = r#"
-func @get(i64, i32) -> i32 export {
-block0(base: i64, id: i32):
-  mask = iconst.i32 2147483648
-  c = band id, mask
-  brif c, block1, block2
-block1:
-  a = iconst.i64 856
-  jump block3(a)
-block2:
-  b = iconst.i64 888
-  jump block3(b)
-block3(off: i64):
-  p = iadd base, off
-  result = load.i32 p
-  return result
-}
-"#;
+    fn run_ifconv(src: &str) -> (Module, Module, bool) {
+        let orig = parse(src);
+        let mut m = orig.clone();
+        let changed = ifconv(m.bodies.iter_mut().flatten().next().unwrap());
+        verify_module(&m).unwrap();
+        (orig, m, changed)
+    }
 
-    fn optimize(m: &mut Module, level: crate::OptLevel) -> bool {
+    fn run_bit_diamond(src: &str, x86: bool, level: OptLevel) -> (Module, Module, bool) {
+        let mut orig = parse(src);
+        orig.decls.x86_64 = x86;
+        let mut m = orig.clone();
         let id = m.decls.func_by_name("get").unwrap();
-        let changed = bit_const_diamond(m.bodies[id.index()].as_mut().unwrap(), &PassCtx { decls: &m.decls, level, attrs: None });
-        forge_ir::verify::verify_module(m).unwrap();
-        changed
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level, attrs: None };
+        let changed = bit_const_diamond(m.bodies[id.index()].as_mut().unwrap(), &cx);
+        verify_module(&m).unwrap();
+        (orig, m, changed)
     }
 
     #[test]
-    fn bit_diamond_selects_the_same_address_for_both_signs_and_inversions() {
-        let conds = [
+    fn bit_const_diamond_positive_carry_and_negative_cases() {
+        const DIAMOND: &str = "func @get(i64, i32) -> i32 export {\n\
+            block0(base: i64, id: i32):\n  mask = iconst.i32 2147483648\n  c = band id, mask\n  brif c, block1, block2\n\
+            block1:\n  a = iconst.i64 856\n  jump block3(a)\n\
+            block2:\n  b = iconst.i64 888\n  jump block3(b)\n\
+            block3(off: i64):\n  p = iadd base, off\n  result = load.i32 p\n  return result\n}\n";
+
+        let mut buf = vec![0u8; 896];
+        for (off, val) in [(856usize, 0x1234_5678u32), (888, 0xfeed_beef)] {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for cond in [
             "mask = iconst.i32 2147483648\n  c = band id, mask",
             "zero = iconst.i32 0\n  c = icmp slt id, zero",
             "zero = iconst.i32 0\n  c = icmp sge id, zero",
             "mask = iconst.i32 2147483648\n  bits = band id, mask\n  zero = iconst.i32 0\n  c = icmp eq bits, zero",
             "mask = iconst.i32 256\n  c = band id, mask",
-        ];
-        for cond in conds {
-            for swap in [false,true] {
+        ] {
+            for swap in [false, true] {
                 let src = DIAMOND.replace("mask = iconst.i32 2147483648\n  c = band id, mask", cond);
-                let src = if swap { src.replace("856","999").replace("888","856").replace("999","888") } else { src };
-                let mut orig = forge_ir::parse::parse_module(&src).unwrap();
-                orig.decls.x86_64 = true;
-                let mut opt = orig.clone();
-                assert!(optimize(&mut opt, crate::OptLevel::O3), "{src}");
-                let f = opt.body(opt.decls.func_by_name("get").unwrap()).unwrap();
-                assert!(!f.layout_insts().any(|(_,i)| matches!(f.inst(i), InstData::Brif { .. })), "{opt}");
-                assert_eq!(f.layout_insts().filter(|&(_,i)| matches!(f.inst(i), InstData::Load { .. })).count(),1);
-                let mut a = Interpreter::new(&orig);
-                let mut b = Interpreter::new(&opt);
-                let pa = a.mem.malloc(896).unwrap();
-                let pb = b.mem.malloc(896).unwrap();
-                for (off,val) in [(856,0x12345678),(888,0xfeedbeef)] {
-                    a.mem.write_uint(pa+off,4,val).unwrap();
-                    b.mem.write_uint(pb+off,4,val).unwrap();
-                }
-                for id in [0,1,255,256,257,0x7fff_ffff,0x8000_0000,0x8000_0001,0xffff_ffff] {
-                    let args = |p| [Val::u64(p),Val::new(Type::I32,id)];
-                    assert_eq!(a.call("get",&args(pa)),b.call("get",&args(pb)), "{src} id={id}");
+                let src = if swap { src.replace("856", "999").replace("888", "856").replace("999", "888") } else { src };
+                let (orig, opt, changed) = run_bit_diamond(&src, true, OptLevel::O3);
+                assert!(changed, "{src}");
+                let f = body(&opt, "get");
+                assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Brif { .. })), "{opt}");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+                for id in [0u128, 1, 255, 256, 257, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_ffff] {
+                    check_buf_kernel(&orig, &opt, "get", &[buf.as_slice()], |p| vec![Val::u64(p[0]), Val::new(Type::I32, id)]);
                 }
             }
         }
-    }
 
-    #[test]
-    fn bit_diamond_folds_single_bit_arithmetic_delta_with_carry() {
-        let src = DIAMOND.replace("856", "1648").replace("888", "1712")
+        // Single-bit arithmetic delta with carry (1648 vs 1712) feeding multiple loads.
+        let carry_base = DIAMOND
+            .replace("856", "1648")
+            .replace("888", "1712")
             .replace("return result", "other = load.i32 p+4\n  sum = iadd result, other\n  return sum");
+        let mut cbuf = vec![0u8; 1720];
+        for (off, val) in [(1648usize, 10u32), (1652, 20), (1712, 40), (1716, 80)] {
+            cbuf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
         for swap in [false, true] {
-            let src = if swap { src.replace("1648", "9999").replace("1712", "1648").replace("9999", "1712") } else { src.clone() };
-            let mut orig = forge_ir::parse::parse_module(&src).unwrap();
-            orig.decls.x86_64 = true;
-            let mut opt = orig.clone();
-            assert!(optimize(&mut opt, crate::OptLevel::O3));
-            let f = opt.body(opt.decls.func_by_name("get").unwrap()).unwrap();
-            assert!(!f.layout_insts().any(|(_,i)| matches!(f.inst(i), InstData::Brif { .. })));
-            let mut a = Interpreter::new(&orig);
-            let mut b = Interpreter::new(&opt);
-            let pa = a.mem.malloc(1720).unwrap();
-            let pb = b.mem.malloc(1720).unwrap();
-            for (off,val) in [(1648,10),(1652,20),(1712,40),(1716,80)] {
-                a.mem.write_uint(pa+off,4,val).unwrap();
-                b.mem.write_uint(pb+off,4,val).unwrap();
-            }
-            for id in [0,1,0x7fff_ffff,0x8000_0000,0xffff_ffff] {
-                let args = |p| [Val::u64(p),Val::new(Type::I32,id)];
-                assert_eq!(a.call("get",&args(pa)), b.call("get",&args(pb)));
+            let src = if swap {
+                carry_base.replace("1648", "9999").replace("1712", "1648").replace("9999", "1712")
+            } else {
+                carry_base.clone()
+            };
+            let (orig, opt, changed) = run_bit_diamond(&src, true, OptLevel::O3);
+            assert!(changed);
+            let f = body(&opt, "get");
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Brif { .. })));
+            for id in [0u128, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+                check_buf_kernel(&orig, &opt, "get", &[cbuf.as_slice()], |p| vec![Val::u64(p[0]), Val::new(Type::I32, id)]);
             }
         }
-    }
 
-    #[test]
-    fn bit_diamond_keeps_other_targets_and_non_address_or_multi_bit_constants() {
-        let mut m = forge_ir::parse::parse_module(DIAMOND).unwrap();
-        assert!(!optimize(&mut m, crate::OptLevel::O3));
-        m.decls.x86_64 = true;
-        assert!(!optimize(&mut m, crate::OptLevel::O2));
-        let srcs = [
+        // Negative gates: non-x86_64, O2, multi-bit mask, non-pow2 diff, low source bit, non-const arm, non-addr use.
+        assert!(!run_bit_diamond(DIAMOND, false, OptLevel::O3).2);
+        assert!(!run_bit_diamond(DIAMOND, true, OptLevel::O2).2);
+        for src in [
             DIAMOND.replace("2147483648", "2147483649"),
             DIAMOND.replace("888", "900"),
             DIAMOND.replace("2147483648", "1"),
             DIAMOND.replace("a = iconst.i64 856", "a = load.i64 base+8"),
             DIAMOND.replace("p = iadd base, off\n  result = load.i32 p", "result = trunc.i32 off"),
-        ];
-        for src in srcs {
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            m.decls.x86_64 = true;
-            assert!(!optimize(&mut m, crate::OptLevel::O3), "{src}");
+        ] {
+            assert!(!run_bit_diamond(&src, true, OptLevel::O3).2, "{src}");
         }
     }
-}
-
-#[cfg(test)]
-mod load_select_tests {
-    use super::*;
-
-    const DIAMOND: &str = r#"
-func @f(i64, i8) -> i64 export {
-block0(p: i64, c: i8):
-  brif c, block1, block2
-block1:
-  a = load.i64 p+8
-  return a
-block2:
-  b = load.i64 p+16
-  return b
-}
-"#;
 
     #[test]
-    fn choose_address_reads_only_one_original_load() {
-        let mut m = forge_ir::parse::parse_module(DIAMOND).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.bodies[id.index()].as_mut().unwrap();
-        assert!(select_load_arms(f));
-        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
-        assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Brif { .. })));
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn choose_address_can_forward_one_load_to_a_join() {
-        let src = DIAMOND.replace("return a", "jump block3(a)")
+    fn select_load_arms_positive_and_negative_cases() {
+        const DIAMOND: &str = "func @f(i64, i8) -> i64 export {\nblock0(p: i64, c: i8):\n  brif c, block1, block2\n\
+            block1:\n  a = load.i64 p+8\n  return a\nblock2:\n  b = load.i64 p+16\n  return b\n}\n";
+        let join = DIAMOND
+            .replace("return a", "jump block3(a)")
             .replace("return b", "jump block3(b)\nblock3(v: i64):\n  return v");
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.bodies[id.index()].as_mut().unwrap();
-        assert!(select_load_arms(f));
-        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn choose_address_respects_profile_bias_and_volatile_accesses() {
-        let mut m = forge_ir::parse::parse_module(DIAMOND).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let f = m.bodies[id.index()].as_mut().unwrap();
-        f.pgo_block_counts = vec![1000, 999, 1];
-        assert!(!select_load_arms(f));
-        let src = DIAMOND.replace("load.i64 p+8", "load.i64 volatile p+8");
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        assert!(!select_load_arms(m.bodies[id.index()].as_mut().unwrap()));
-    }
-
-    #[test]
-    fn choose_address_rejects_large_displacement_delta() {
-        let src = DIAMOND.replace("p+16", "p+24");
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        assert!(!select_load_arms(m.bodies[id.index()].as_mut().unwrap()));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_interp::{Val, check_refines, run_outcome};
-
-    const SHARED_RETURN: &str = r#"
-func @f(i8, i8, i64, i64) -> i64, i64 export {
-block0(outer: i8, inner: i8, x: i64, y: i64):
-  brif outer, block1, block3(y, x)
-block1:
-  brif inner, block2(y), block3(x, y)
-block2(p: i64):
-  one = iconst.i64 1
-  sum = iadd p, one
-  return sum, y
-block3(a: i64, b: i64):
-  return b, a
-}
-"#;
-
-    #[test]
-    fn tls_addr_is_not_speculated() {
-        assert!(!speculatable_pure(&InstData::TlsAddr { data: forge_ir::DataId::new(0) }));
-        assert!(speculatable_pure(&InstData::Iconst { ty: forge_ir::Type::I64, imm: 1 }));
-    }
-
-    #[test]
-    fn shared_return_keeps_other_edges_and_reorders_results() {
-        for branch in ["block2(y), block3(x, y)", "block3(x, y), block2(y)"] {
-            let src = SHARED_RETURN.replace("block2(y), block3(x, y)", branch);
-            let orig = forge_ir::parse::parse_module(&src).unwrap();
-            let mut m = orig.clone();
-            let id = m.decls.func_by_name("f").unwrap();
-            let f = m.bodies[id.index()].as_mut().unwrap();
-            assert!(ifconv(f));
-            let text = forge_ir::print::function_to_string(f, None);
-            assert_eq!(text.matches("brif ").count(), 1, "{text}");
-            assert_eq!(text.matches("select ").count(), 2, "{text}");
-            assert_eq!(text.matches("return ").count(), 2, "{text}");
-            forge_ir::verify::verify_module(&m).unwrap();
-            for outer in [0, 1] {
-                for inner in [0, -1] {
-                    let args = [Val::i8(outer), Val::i8(inner), Val::i64(7), Val::i64(-1)];
-                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
-                }
+        for (src, pgo, expect) in [
+            (DIAMOND.to_string(), None, true),
+            (join, None, true),
+            (DIAMOND.to_string(), Some(vec![1000, 999, 1]), false),
+            (DIAMOND.replace("load.i64 p+8", "load.i64 volatile p+8"), None, false),
+            (DIAMOND.replace("p+16", "p+24"), None, false),
+        ] {
+            let mut m = parse(&src);
+            let f = m.bodies[0].as_mut().unwrap();
+            if let Some(counts) = pgo {
+                f.pgo_block_counts = counts;
+            }
+            assert_eq!(select_load_arms(f), expect, "{src}");
+            verify_module(&m).unwrap();
+            if expect {
+                let f = body(&m, "f");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. })).count(), 1);
+                assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Brif { .. })));
             }
         }
     }
 
     #[test]
-    fn shared_return_only_speculates_cheap_private_integer_work() {
+    fn return_arms_and_shared_return_cases() {
+        const SHARED_RETURN: &str = "func @f(i8, i8, i64, i64) -> i64, i64 export {\n\
+            block0(outer: i8, inner: i8, x: i64, y: i64):\n  brif outer, block1, block3(y, x)\n\
+            block1:\n  brif inner, block2(y), block3(x, y)\n\
+            block2(p: i64):\n  one = iconst.i64 1\n  sum = iadd p, one\n  return sum, y\n\
+            block3(a: i64, b: i64):\n  return b, a\n}\n";
+        let sr_cases: Vec<Vec<Val>> = [0i8, 1]
+            .into_iter()
+            .flat_map(|o| [0i8, -1].into_iter().map(move |i| vec![Val::i8(o), Val::i8(i), Val::i64(7), Val::i64(-1)]))
+            .collect();
+        for branch in ["block2(y), block3(x, y)", "block3(x, y), block2(y)"] {
+            let (orig, m, changed) = run_ifconv(&SHARED_RETURN.replace("block2(y), block3(x, y)", branch));
+            assert!(changed);
+            let ir = text(&m, "f");
+            assert_eq!((count_ops(&ir, "brif "), count_ops(&ir, "select "), count_ops(&ir, "return ")), (1, 2, 2), "{ir}");
+            interp_check(&orig, &m, "f", &sr_cases);
+        }
         for (from, to) in [
             ("block2(p: i64):", "block2(p: i64): cold"),
             ("iadd p, one", "load.i64 p"),
@@ -1358,137 +1226,70 @@ block3(a: i64, b: i64):
             ("sum = iadd", "store one, p\n  sum = iadd"),
             ("return b, a", "diff = isub b, a\n  return diff, a"),
         ] {
-            let src = SHARED_RETURN.replace(from, to);
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            forge_ir::verify::verify_module(&m).unwrap();
-            let f = m.bodies[0].as_mut().unwrap();
-            assert!(!ifconv(f), "{src}");
+            assert!(!run_ifconv(&SHARED_RETURN.replace(from, to)).2, "{from} -> {to}");
         }
-    }
 
-    #[test]
-    fn two_shared_returns_keep_their_original_return_sites() {
-        let mut m = forge_ir::parse::parse_module(r#"
-func @f(i8, i8, i64, i64) -> i64 export {
-block0(a: i8, b: i8, x: i64, y: i64):
-  brif a, block1, block2
-block1:
-  brif b, block3(x), block4(y)
-block2:
-  brif b, block3(y), block4(x)
-block3(p: i64):
-  return p
-block4(q: i64):
-  return q
-}
-"#).unwrap();
-        assert!(!ifconv(m.bodies[0].as_mut().unwrap()));
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
+        // Two shared returns must keep their return sites.
+        assert!(
+            !run_ifconv(
+                "func @f(i8, i8, i64, i64) -> i64 export {\nblock0(a: i8, b: i8, x: i64, y: i64):\n  brif a, block1, block2\n\
+                 block1:\n  brif b, block3(x), block4(y)\nblock2:\n  brif b, block3(y), block4(x)\n\
+                 block3(p: i64):\n  return p\nblock4(q: i64):\n  return q\n}\n"
+            )
+            .2
+        );
 
-    #[test]
-    fn return_diamond_budgets_small_literals_and_work_on_both_sides() {
-        let src = r#"
-func @f(i8, i64) -> i64 export {
-block0(cond: i8, x: i64):
-  brif cond, block1, block2
-block1:
-  one = iconst.i64 1
-  inc = iadd x, one
-  seven = iconst.i64 7
-  masked = band inc, seven
-  return masked
-block2:
-  diff = isub x, x
-  return diff
-}
-"#;
+        // Return diamond budgets small literals and total work across both arms.
+        let ret_diamond = "func @f(i8, i64) -> i64 export {\nblock0(cond: i8, x: i64):\n  brif cond, block1, block2\n\
+            block1:\n  one = iconst.i64 1\n  inc = iadd x, one\n  seven = iconst.i64 7\n  masked = band inc, seven\n  return masked\n\
+            block2:\n  diff = isub x, x\n  return diff\n}\n";
+        let rd_cases: Vec<Vec<Val>> = [0i8, 3]
+            .into_iter()
+            .flat_map(|c| [0i64, 6, 7, i64::MAX, -1].into_iter().map(move |x| vec![Val::i8(c), Val::i64(x)]))
+            .collect();
         for (other, expect) in [
             ("diff = isub x, x", true),
             ("diff = load.i64 x", false),
             ("tmp = iadd x, x\n  diff = bxor x, tmp", false),
         ] {
-            let orig = forge_ir::parse::parse_module(&src.replace("diff = isub x, x", other)).unwrap();
-            let mut m = orig.clone();
-            let id = m.decls.func_by_name("f").unwrap();
-            let f = m.bodies[id.index()].as_mut().unwrap();
-            assert_eq!(ifconv(f), expect);
-            forge_ir::verify::verify_module(&m).unwrap();
+            let (orig, m, changed) = run_ifconv(&ret_diamond.replace("diff = isub x, x", other));
+            assert_eq!(changed, expect);
             if expect {
-                assert_eq!(m.body(id).unwrap().layout.len(), 1);
-                for cond in [0, 3] {
-                    for x in [0, 6, 7, i64::MAX, -1] {
-                        let args = [Val::i8(cond), Val::i64(x)];
-                        check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
-                    }
-                }
+                assert_eq!(body(&m, "f").layout.len(), 1);
+                interp_check(&orig, &m, "f", &rd_cases);
             }
         }
     }
 
+    /// Load speculation safety: TLS refusal, `deref_args`, `bool` flag dropping,
+    /// `loaded_before_in` and `swap_loads` sync barriers, and i64 offset wrap/overflow.
     #[test]
-    fn reference_fields_can_be_compared_without_short_circuit_branches() {
+    fn load_speculation_barriers_and_overflow_safety() {
+        assert!(!speculatable_pure(&InstData::TlsAddr { data: DataId::new(0) }));
+        assert!(speculatable_pure(&InstData::Iconst { ty: Type::I64, imm: 1 }));
+
         for (bytes, flags, expected) in [(16, "notrap", true), (8, "notrap", false), (16, "notrap volatile", false)] {
-            let src = format!(r#"
-func @f(i64, i64) -> i8 export {{
-  deref_args 0 {bytes} 1 {bytes}
-block0(v0: i64, v1: i64):
-  v2 = load.i64 notrap v0
-  v3 = load.i64 notrap v1
-  v4 = icmp eq v2, v3
-  brif v4, block1, block2
-block1:
-  v5 = load.i64 {flags} v0+8
-  v6 = load.i64 {flags} v1+8
-  v7 = icmp eq v5, v6
-  return v7
-block2:
-  v8 = iconst.i8 0
-  return v8
-}}
-"#);
-            let mut module = forge_ir::parse::parse_module(&src).unwrap();
-            let f = module.bodies[0].as_mut().unwrap();
-            assert_eq!(ifconv(f), expected, "{src}");
-            forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+            let src = format!(
+                "func @f(i64, i64) -> i8 export {{\n  deref_args 0 {bytes} 1 {bytes}\n\
+                 block0(v0: i64, v1: i64):\n  v2 = load.i64 notrap v0\n  v3 = load.i64 notrap v1\n  v4 = icmp eq v2, v3\n  brif v4, block1, block2\n\
+                 block1:\n  v5 = load.i64 {flags} v0+8\n  v6 = load.i64 {flags} v1+8\n  v7 = icmp eq v5, v6\n  return v7\n\
+                 block2:\n  v8 = iconst.i8 0\n  return v8\n}}\n"
+            );
+            assert_eq!(run_ifconv(&src).2, expected, "{src}");
         }
-    }
 
-    /// The side block's load runs unconditionally once it is a select arm:
-    /// it can no longer promise a `bool`.
-    #[test]
-    fn a_speculated_bool_load_drops_its_range() {
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f(i64, i64) -> i64 export {
-  ro_args 0 3
-  deref_args 0 3
-block0(v0: i64, v1: i64):
-  v2 = iconst.i8 0
-  v3 = load.i16 notrap readonly v0
-  v8 = iconst.i16 7
-  v4 = icmp eq v3, v8
-  brif v4, block1, block2(v2)
-block1:
-  v5 = load.i8 notrap readonly bool v0+1
-  jump block2(v5)
-block2(v6: i8):
-  v7 = uext.i64 v6
-  return v7
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        assert!(ifconv(f));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
-        let text = forge_ir::print::function_to_string(f, None);
-        assert!(text.contains("select"), "{text}");
-        assert!(!text.contains("bool"), "{text}");
-    }
+        // Speculated conditional `bool` load must drop its `bool` range flag.
+        let (_, m_bool, ch_bool) = run_ifconv(
+            "func @f(i64, i64) -> i64 export {\n  ro_args 0 3\n  deref_args 0 3\n\
+             block0(v0: i64, v1: i64):\n  v2 = iconst.i8 0\n  v3 = load.i16 notrap readonly v0\n  v8 = iconst.i16 7\n  v4 = icmp eq v3, v8\n  brif v4, block1, block2(v2)\n\
+             block1:\n  v5 = load.i8 notrap readonly bool v0+1\n  jump block2(v5)\n\
+             block2(v6: i8):\n  v7 = uext.i64 v6\n  return v7\n}\n",
+        );
+        assert!(ch_bool);
+        let ir_bool = text(&m_bool, "f");
+        assert!(ir_bool.contains("select") && !ir_bool.contains("bool"), "{ir_bool}");
 
-    /// An earlier load proves a place readable only while no other thread
-    /// can have freed it since: a synchronizing atomic between the two
-    /// loads (in the earlier load's block or on the way) breaks the proof.
-    #[test]
-    fn loaded_before_stops_at_synchronizing_atomics() {
+        // `loaded_before_in` stops at any synchronizing atomic or fence.
         for (barrier, ok) in [
             ("", true),
             ("v9 = atomic_load.i64 relaxed v1", true),
@@ -1500,41 +1301,20 @@ block2(v6: i8):
             ("v9 = atomic_rmw.i64 add acqrel v1, v1", false),
             ("v9 = atomic_cas.i64 seqcst v1, v1, v1", false),
         ] {
-            for in_first_block in [true, false] {
-                let (b0, b1) = if in_first_block { (barrier, "") } else { ("", barrier) };
-                let src = format!(r#"
-func @f(i64, i64) -> i64 export {{
-block0(v0: i64, v1: i64):
-  v2 = load.i64 v0
-  {b0}
-  jump block1
-block1:
-  {b1}
-  jump block2
-block2:
-  jump block3
-block3:
-  v3 = load.i64 v0
-  v4 = iadd v2, v3
-  return v4
-}}
-"#);
-                let m = forge_ir::parse::parse_module(&src).unwrap();
-                let f = m.bodies.iter().flatten().next().unwrap();
+            for in_first in [true, false] {
+                let (b0, b1) = if in_first { (barrier, "") } else { ("", barrier) };
+                let src = format!(
+                    "func @f(i64, i64) -> i64 export {{\nblock0(v0: i64, v1: i64):\n  v2 = load.i64 v0\n  {b0}\n  jump block1\n\
+                     block1:\n  {b1}\n  jump block2\nblock2:\n  jump block3\nblock3:\n  v3 = load.i64 v0\n  v4 = iadd v2, v3\n  return v4\n}}\n"
+                );
+                let m = parse(&src);
+                let f = body(&m, "f");
                 let ana = crate::util::analyses_dom(f);
-                // `h` is where the load at the head of the next block moves.
-                let h = f.layout[2];
-                let i = f.block_insts(f.layout[3])[0];
-                assert_eq!(loaded_before_in(f, &ana.cfg, ana.dt(), i, h), ok, "{src}");
+                assert_eq!(loaded_before_in(f, &ana.cfg, ana.dt(), f.block_insts(f.layout[3])[0], f.layout[2]), ok, "{src}");
             }
         }
-    }
 
-    /// Both loads are read where the first one was: an acquire load or a
-    /// fence between them would let the second read data before it is
-    /// published.
-    #[test]
-    fn swap_loads_stop_at_sync_barriers() {
+        // `swap_loads` stops at sync barriers and refuses overflowing i64 offsets.
         for (barrier, swapped) in [
             ("", true),
             ("v9 = atomic_load.i64 relaxed v2", true),
@@ -1542,412 +1322,127 @@ block3:
             ("fence acquire", false),
             ("fence seqcst", false),
         ] {
-            let src = format!(r#"
-func @f(i8, i64, i64) -> i64 export {{
-block0(v0: i8, v1: i64, v2: i64):
-  v3 = select v0, v1, v2
-  v4 = load.i64 v3
-  {barrier}
-  v5 = select v0, v2, v1
-  v6 = load.i64 v5
-  v7 = iadd v4, v6
-  return v7
-}}
-"#);
-            let mut module = forge_ir::parse::parse_module(&src).unwrap();
-            let f = module.bodies[0].as_mut().unwrap();
-            assert_eq!(swap_loads(f), swapped, "{src}");
-            forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+            let src = format!(
+                "func @f(i8, i64, i64) -> i64 export {{\nblock0(v0: i8, v1: i64, v2: i64):\n\
+                 v3 = select v0, v1, v2\n  v4 = load.i64 v3\n  {barrier}\n  v5 = select v0, v2, v1\n  v6 = load.i64 v5\n  v7 = iadd v4, v6\n  return v7\n}}\n"
+            );
+            let mut m = parse(&src);
+            assert_eq!(swap_loads(m.bodies[0].as_mut().unwrap()), swapped, "{src}");
+            verify_module(&m).unwrap();
+        }
+        let mut m_ovf = parse(
+            "func @f(i8, i64) -> i64 export {\nblock0(c: i8, p: i64):\n  big = iconst.i64 9223372036854775807\n  zero = iconst.i64 0\n\
+             s = select c, big, zero\n  a = iadd p, s\n  x = load.i64 notrap a+1\n\
+             t = select c, zero, big\n  b = iadd p, t\n  y = load.i64 notrap b+1\n  r = iadd x, y\n  return r\n}\n",
+        );
+        assert!(!swap_loads(m_ovf.bodies[0].as_mut().unwrap()));
+        verify_module(&m_ovf).unwrap();
+
+        // Wrapped side-load offsets (pointer and stack slot) are never covered by the join load.
+        let mut m_wrap = parse(
+            "func @f(i8, i64) -> i64 export {\nblock0(c: i8, p: i64):\n  brif c, block1, block2\n\
+             block1:\n  big = iconst.i64 9223372036854775800\n  at = iadd p, big\n  v = load.i64 at\n  jump block3\n\
+             block2:\n  jump block3\nblock3:\n  j = load.i64 notrap p\n  return j\n}\n\
+             func @g(i8) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(c: i8):\n  s = stack_addr ss0\n  brif c, block1, block2\n\
+             block1:\n  big = iconst.i64 9223372036854775800\n  at = iadd s, big\n  v = load.i64 at\n  jump block3\n\
+             block2:\n  jump block3\nblock3:\n  j = load.i64 notrap s\n  return j\n}\n",
+        );
+        for f in m_wrap.bodies.iter_mut().flatten() {
+            assert!(!ifconv(f));
         }
     }
 
-    /// A wrapped offset must not look like it stays inside the join's load:
-    /// `p + 2^63 - 8` names memory far away, so the join's 8 bytes at `p` do
-    /// not prove the side load readable. Same for a stack slot.
     #[test]
-    fn a_wrapped_side_load_offset_is_not_covered_by_the_join_load() {
-        let mut m = forge_ir::parse::parse_module(
-            r#"
-func @f(i8, i64) -> i64 export {
-block0(c: i8, p: i64):
-  brif c, block1, block2
-block1:
-  big = iconst.i64 9223372036854775800
-  at = iadd p, big
-  v = load.i64 at
-  jump block3
-block2:
-  jump block3
-block3:
-  j = load.i64 notrap p
-  return j
-}
-func @g(i8) -> i64 export {
-  ss0 = slot 8 align 8
-block0(c: i8):
-  s = stack_addr ss0
-  brif c, block1, block2
-block1:
-  big = iconst.i64 9223372036854775800
-  at = iadd s, big
-  v = load.i64 at
-  jump block3
-block2:
-  jump block3
-block3:
-  j = load.i64 notrap s
-  return j
-}
-"#,
-        )
-        .unwrap();
-        for f in m.bodies.iter_mut().flatten() {
-            assert!(!ifconv(f), "{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
-        }
-    }
-
-    /// `1 + i64::MAX` wraps i64: the load offsets are not the ones the select
-    /// arms name, so the pair is left alone.
-    #[test]
-    fn a_swap_offset_that_overflows_i64_is_not_swapped() {
-        let mut m = forge_ir::parse::parse_module(
-            r#"
-func @f(i8, i64) -> i64 export {
-block0(c: i8, p: i64):
-  big = iconst.i64 9223372036854775807
-  zero = iconst.i64 0
-  s = select c, big, zero
-  a = iadd p, s
-  x = load.i64 notrap a+1
-  t = select c, zero, big
-  b = iadd p, t
-  y = load.i64 notrap b+1
-  r = iadd x, y
-  return r
-}
-"#,
-        )
-        .unwrap();
-        let f = m.bodies[0].as_mut().unwrap();
-        assert!(!swap_loads(f));
-        forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
-    }
-
-    /// Range-table binary search comparator (`if x < lo -> shared; else if x > hi -> shared; else -> join(0)`):
-    /// cloning the tiny shared pure block lets both branches if-convert to `select`.
-    #[test]
-    fn if_converts_chained_range_check_with_shared_side_block() {
-        let orig = forge_ir::parse::parse_module(
-            r#"
-func @range_step(i32, i32, i32, i64) -> i64 export {
-block0(x: i32, lo: i32, hi: i32, half: i64):
-  c1 = icmp ult x, lo
-  brif c1, block2, block1
-block1:
-  c2 = icmp ugt x, hi
-  brif c2, block2, block3
-block2:
-  gt = icmp ugt x, hi
-  one = iconst.i8 1
-  r = bxor gt, one
-  jump block4(r)
-block3:
-  z = iconst.i8 0
-  jump block4(z)
-block4(flag: i8):
-  z64 = iconst.i64 0
-  add = select flag, z64, half
-  return add
-}
-"#,
-        )
-        .unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("range_step").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(id).unwrap();
-        assert_eq!(f.layout.len(), 1, "expected branchless single block:\n{}", forge_ir::print::function_to_string(f, Some(&m.decls)));
+    fn shared_side_blocks_and_loop_diamonds() {
+        // Chained range check with tiny shared pure block flattens into one branchless block.
+        let range_src = "func @range_step(i32, i32, i32, i64) -> i64 export {\n\
+            block0(x: i32, lo: i32, hi: i32, half: i64):\n  c1 = icmp ult x, lo\n  brif c1, block2, block1\n\
+            block1:\n  c2 = icmp ugt x, hi\n  brif c2, block2, block3\n\
+            block2:\n  gt = icmp ugt x, hi\n  one = iconst.i8 1\n  r = bxor gt, one\n  jump block4(r)\n\
+            block3:\n  z = iconst.i8 0\n  jump block4(z)\n\
+            block4(flag: i8):\n  z64 = iconst.i64 0\n  add = select flag, z64, half\n  return add\n}\n";
+        let (orig, m, changed) = run_pass_fn(range_src, "range_step", "ifconv", OptLevel::O3);
+        assert!(changed);
+        assert_eq!(body(&m, "range_step").layout.len(), 1, "{}", text(&m, "range_step"));
+        let mut rcases = Vec::new();
         for lo in [0u32, 10, 100] {
             for hi in [lo, lo + 5] {
                 for x in [0u32, lo.saturating_sub(1), lo, lo + 2, hi, hi + 1, u32::MAX] {
-                    let args = [Val::i32(x as i32), Val::i32(lo as i32), Val::i32(hi as i32), Val::u64(42)];
-                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                    rcases.push(vec![Val::i32(x as i32), Val::i32(lo as i32), Val::i32(hi as i32), Val::u64(42)]);
                 }
             }
         }
-    }
+        interp_check(&orig, &m, "range_step", &rcases);
 
-    #[test]
-    fn shared_side_block_with_escaping_def_is_not_if_converted() {
-        let orig = forge_ir::parse::parse_module(
-            r#"
-func @loop_dom(i64, i64) -> i64 export {
-block0(n: i64, init: i64):
-  z = iconst.i64 0
-  jump block1(z, init)
-block1(i: i64, acc: i64):
-  one = iconst.i64 1
-  i1 = iadd i, one
-  c1 = icmp ult i, n
-  brif c1, block2, block3(acc)
-block2:
-  acc1 = iadd acc, i1
-  c2 = icmp ult i1, n
-  brif c2, block1(i1, acc1), block3(acc1)
-block3(res: i64):
-  return res
-}
-"#,
-        )
-        .unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("loop_dom").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        let _ = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        for n in [0i64, 1, 2, 5] {
-            let args = [Val::i64(n), Val::i64(10)];
-            check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
-        }
-    }
+        // Shared side block with escaping def (`i1` dominating `block2`) must remain valid and refine.
+        let esc_src = "func @loop_dom(i64, i64) -> i64 export {\n\
+            block0(n: i64, init: i64):\n  z = iconst.i64 0\n  jump block1(z, init)\n\
+            block1(i: i64, acc: i64):\n  one = iconst.i64 1\n  i1 = iadd i, one\n  c1 = icmp ult i, n\n  brif c1, block2, block3(acc)\n\
+            block2:\n  acc1 = iadd acc, i1\n  c2 = icmp ult i1, n\n  brif c2, block1(i1, acc1), block3(acc1)\n\
+            block3(res: i64):\n  return res\n}\n";
+        let (orig_e, m_e, _) = run_pass_fn(esc_src, "loop_dom", "ifconv", OptLevel::O3);
+        interp_check_i64(&orig_e, &m_e, "loop_dom", &[&[0, 10], &[1, 10], &[2, 10], &[5, 10]]);
 
-    /// Issue #191 `interpolate(a, x, y)`: `if a == 0.0 { x } else if a == 1.0 { y } else { x + a * (y - x) }`.
-    /// Inside a loop, the outer branch sees a 5-instruction pure arm after the
-    /// inner diamond flattens and must still if-convert so `loop_vectorize` sees
-    /// a single chain, while preserving exact IEEE-754 `NaN` / `-0.0` semantics.
-    #[test]
-    fn loop_lerp_float_diamond_flattens_and_preserves_ieee754() {
-        let src = r#"
-func @lerp_loop(i64, i64, i64, i64) export {
-block0(buf: i64, a_ptr: i64, b_ptr: i64, n: i64):
-  zero = iconst.i64 0
-  jump block1(zero)
-block1(i: i64):
-  go = icmp ult i, n
-  brif go, block2, block7
-block2:
-  sh = iconst.i64 2
-  off = ishl i, sh
-  pbuf = iadd buf, off
-  pa = iadd a_ptr, off
-  pb = iadd b_ptr, off
-  al = load.f32 notrap pbuf
-  x = load.f32 notrap pa
-  y = load.f32 notrap pb
-  f0 = fconst.f32 0x0
-  is0 = fcmp eq al, f0
-  brif is0, block6(x), block3
-block3:
-  f1 = fconst.f32 0x3f800000
-  is1 = fcmp eq al, f1
-  brif is1, block6(y), block4
-block4:
-  diff = fsub y, x
-  prod = fmul al, diff
-  res = fadd x, prod
-  jump block6(res)
-block6(v: f32):
-  store notrap v, pbuf
-  one = iconst.i64 1
-  next = iadd i, one
-  jump block1(next)
-block7:
-  return
-}
-func @drive(f32, f32, f32) -> i32 export {
-  ss0 = slot 4 align 4
-  ss1 = slot 4 align 4
-  ss2 = slot 4 align 4
-block0(al: f32, x: f32, y: f32):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  p2 = stack_addr ss2
-  store al, p0
-  store x, p1
-  store y, p2
-  one = iconst.i64 1
-  call @lerp_loop(p0, p1, p2, one)
-  out = load.f32 p0
-  bits = bitcast.i32 out
-  return bits
-}
-"#;
-        let orig = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&orig).unwrap();
-        let mut m = orig.clone();
-        let id = m.decls.func_by_name("lerp_loop").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
-        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
-        forge_ir::verify::verify_module(&m).unwrap();
-        let text = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
-        // Only the loop header branch remains; both float diamonds became `select`.
-        assert_eq!(text.matches("brif ").count(), 1, "{text}");
-        assert_eq!(text.matches("select ").count(), 2, "{text}");
-
-        let drive = orig.decls.func_by_name("drive").unwrap();
-        let vals = [0.0f32, -0.0, 1.0, 0.5, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-        for al in vals {
+        // Loop float lerp diamond flattens both branches while preserving exact IEEE-754 bits.
+        let lerp_src = "func @lerp_loop(i64, i64, i64, i64) export {\n\
+            block0(buf: i64, a_ptr: i64, b_ptr: i64, n: i64):\n  zero = iconst.i64 0\n  jump block1(zero)\n\
+            block1(i: i64):\n  go = icmp ult i, n\n  brif go, block2, block7\n\
+            block2:\n  sh = iconst.i64 2\n  off = ishl i, sh\n  pbuf = iadd buf, off\n  pa = iadd a_ptr, off\n  pb = iadd b_ptr, off\n  al = load.f32 notrap pbuf\n  x = load.f32 notrap pa\n  y = load.f32 notrap pb\n  f0 = fconst.f32 0x0\n  is0 = fcmp eq al, f0\n  brif is0, block6(x), block3\n\
+            block3:\n  f1 = fconst.f32 0x3f800000\n  is1 = fcmp eq al, f1\n  brif is1, block6(y), block4\n\
+            block4:\n  diff = fsub y, x\n  prod = fmul al, diff\n  res = fadd x, prod\n  jump block6(res)\n\
+            block6(v: f32):\n  store notrap v, pbuf\n  one = iconst.i64 1\n  next = iadd i, one\n  jump block1(next)\n\
+            block7:\n  return\n}\n";
+        let (orig_l, m_l, ch_l) = run_pass_fn(lerp_src, "lerp_loop", "ifconv", OptLevel::O2);
+        assert!(ch_l);
+        let ir_l = text(&m_l, "lerp_loop");
+        assert_eq!((count_ops(&ir_l, "brif "), count_ops(&ir_l, "select ")), (1, 2), "{ir_l}");
+        for al in [0.0f32, -0.0, 1.0, 0.5, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for x in [0.0f32, -0.0, 2.0, f32::NAN] {
                 for y in [0.0f32, -0.0, 5.0, f32::NAN] {
-                    let args = [
-                        Val::new(Type::F32, al.to_bits() as u128),
-                        Val::new(Type::F32, x.to_bits() as u128),
-                        Val::new(Type::F32, y.to_bits() as u128),
-                    ];
-                    check_refines(&run_outcome(&orig, drive, &args, 500), &run_outcome(&m, drive, &args, 500))
-                        .unwrap_or_else(|e| panic!("al={al:?} x={x:?} y={y:?}: {e}"));
+                    let (b0, b1, b2) = (al.to_le_bytes(), x.to_le_bytes(), y.to_le_bytes());
+                    check_buf_kernel(&orig_l, &m_l, "lerp_loop", &[b0.as_slice(), b1.as_slice(), b2.as_slice()], |p| {
+                        vec![Val::u64(p[0]), Val::u64(p[1]), Val::u64(p[2]), Val::i64(1)]
+                    });
                 }
             }
         }
-    }
 
-    /// Loop-expanded pure budget must still never speculate trapping ops
-    /// (`sdiv`/`udiv`), `nonnull`, unproven loads, or heavy multi-`fdiv` arms.
-    #[test]
-    fn loop_ifconv_refuses_trapping_nonnull_and_heavy_fdiv() {
-        let base = r#"
-func @f(i64, i64, i64) -> i64 export {
-block0(n: i64, a: i64, b: i64):
-  z = iconst.i64 0
-  jump block1(z, a)
-block1(i: i64, acc: i64):
-  go = icmp ult i, n
-  brif go, block2, block6
-block2:
-  c = icmp ne b, z
-  brif c, block3, block4
-block3:
-  BODY
-  jump block5(r)
-block4:
-  jump block5(acc)
-block5(v: i64):
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni, v)
-block6:
-  return acc
-}
-"#;
-        for body in [
+        // Acyclic fdiv diamond stays within MAX_PURE_SIDE_INSTS (not capped by loop weight).
+        assert!(
+            run_ifconv(
+                "func @f(i8, f64, f64) -> f64 export {\nblock0(c: i8, a: f64, b: f64):\n  brif c, block1, block2\n\
+                 block1:\n  x1 = fdiv a, b\n  x2 = fdiv x1, b\n  jump block3(x2)\n\
+                 block2:\n  y1 = fdiv b, a\n  y2 = fdiv y1, a\n  jump block3(y2)\nblock3(r: f64):\n  return r\n}\n"
+            )
+            .2
+        );
+
+        // Loop-expanded budget still refuses trapping ops, nonnull, unproven loads, 5-op int arms, and heavy fdiv.
+        let int_loop = "func @f(i64, i64, i64) -> i64 export {\n\
+            block0(n: i64, a: i64, b: i64):\n  z = iconst.i64 0\n  jump block1(z, a)\n\
+            block1(i: i64, acc: i64):\n  go = icmp ult i, n\n  brif go, block2, block6\n\
+            block2:\n  c = icmp ne b, z\n  brif c, block3, block4\n\
+            block3:\n  BODY\n  jump block5(r)\nblock4:\n  jump block5(acc)\n\
+            block5(v: i64):\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni, v)\nblock6:\n  return acc\n}\n";
+        for arm_body in [
             "r = sdiv acc, b",
             "r = udiv acc, b",
             "r = nonnull.i64 b",
             "r = load.i64 b",
             "fa = bitcast.f64 acc\n  fb = bitcast.f64 b\n  d1 = fdiv fa, fb\n  d2 = fdiv d1, fb\n  d3 = fdiv d2, fb\n  r = bitcast.i64 d3",
+            "k1 = iconst.i64 3\n  t1 = ishl acc, k1\n  t2 = bxor t1, b\n  t3 = iadd t2, i\n  t4 = imul t3, b\n  r = isub t4, acc",
         ] {
-            let src = base.replace("BODY", body);
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            forge_ir::verify::verify_module(&m).unwrap();
-            let f = m.bodies[0].as_mut().unwrap();
-            assert!(!ifconv(f), "must not speculate:\n{src}");
+            assert!(!run_ifconv(&int_loop.replace("BODY", arm_body)).2, "must not speculate:\n{arm_body}");
         }
-    }
-
-    /// Acyclic diamonds keep their original instruction-count budget (not
-    /// gated by the loop-only `MAX_LOOP_DIAMOND_COST` weighted cap).
-    #[test]
-    fn acyclic_diamond_not_capped_by_loop_weight() {
-        let src = r#"
-func @f(i8, f64, f64) -> f64 export {
-block0(c: i8, a: f64, b: f64):
-  brif c, block1, block2
-block1:
-  x1 = fdiv a, b
-  x2 = fdiv x1, b
-  jump block3(x2)
-block2:
-  y1 = fdiv b, a
-  y2 = fdiv y1, a
-  jump block3(y2)
-block3(r: f64):
-  return r
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.bodies[0].as_mut().unwrap();
-        assert!(ifconv(f), "acyclic diamond within MAX_PURE_SIDE_INSTS should still convert");
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    /// Integer-only loop diamonds keep the original `MAX_PURE_SIDE_INSTS = 4`
-    /// budget so predictable scalar decoder/scanner loops (e.g. inflate,
-    /// strings) do not flatten into heavy unconditional select chains, while
-    /// float diamonds still respect `MAX_LOOP_PURE_SIDE_INSTS` (rejecting heavy
-    /// `fdiv` chains).
-    #[test]
-    fn loop_integer_diamond_keeps_standard_budget_and_float_fdiv_stays_capped() {
-        let int_loop = r#"
-func @decode_step(i64, i64, i64) -> i64 export {
-block0(n: i64, a: i64, b: i64):
-  z = iconst.i64 0
-  jump block1(z, a)
-block1(i: i64, acc: i64):
-  go = icmp ult i, n
-  brif go, block2, block6
-block2:
-  c = icmp ne b, z
-  brif c, block3, block4
-block3:
-  k1 = iconst.i64 3
-  t1 = ishl acc, k1
-  t2 = bxor t1, b
-  t3 = iadd t2, i
-  t4 = imul t3, b
-  r = isub t4, acc
-  jump block5(r)
-block4:
-  jump block5(acc)
-block5(v: i64):
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni, v)
-block6:
-  return acc
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(int_loop).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.bodies[0].as_mut().unwrap();
-        assert!(!ifconv(f), "5-op integer loop diamond must not use widened float budget");
-
-        let heavy_float_fdiv = r#"
-func @heavy_fdiv(i64, f64, f64) -> f64 export {
-block0(n: i64, a: f64, b: f64):
-  z = iconst.i64 0
-  jump block1(z, a)
-block1(i: i64, acc: f64):
-  go = icmp ult i, n
-  brif go, block2, block6
-block2:
-  fz = fconst.f64 0x0
-  c = fcmp gt acc, fz
-  brif c, block3, block4
-block3:
-  d1 = fdiv acc, b
-  d2 = fdiv d1, b
-  d3 = fdiv d2, b
-  s1 = fadd d3, b
-  r = fmul s1, acc
-  jump block5(r)
-block4:
-  jump block5(acc)
-block5(v: f64):
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni, v)
-block6:
-  return acc
-}
-"#;
-        let mut m2 = forge_ir::parse::parse_module(heavy_float_fdiv).unwrap();
-        forge_ir::verify::verify_module(&m2).unwrap();
-        let f2 = m2.bodies[0].as_mut().unwrap();
-        assert!(!ifconv(f2), "float loop diamond exceeding weighted fdiv cap must not flatten");
+        assert!(
+            !run_ifconv(
+                "func @heavy_fdiv(i64, f64, f64) -> f64 export {\nblock0(n: i64, a: f64, b: f64):\n  z = iconst.i64 0\n  jump block1(z, a)\n\
+                 block1(i: i64, acc: f64):\n  go = icmp ult i, n\n  brif go, block2, block6\n\
+                 block2:\n  fz = fconst.f64 0x0\n  c = fcmp gt acc, fz\n  brif c, block3, block4\n\
+                 block3:\n  d1 = fdiv acc, b\n  d2 = fdiv d1, b\n  d3 = fdiv d2, b\n  s1 = fadd d3, b\n  r = fmul s1, acc\n  jump block5(r)\n\
+                 block4:\n  jump block5(acc)\nblock5(v: f64):\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni, v)\nblock6:\n  return acc\n}\n"
+            )
+            .2
+        );
     }
 }

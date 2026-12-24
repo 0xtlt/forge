@@ -1,5 +1,5 @@
-//! A fill in a counted loop that does other work is done before the loop
-//! (`loop_fill`).
+//! Hoists a constant-length byte fill out of a counted loop into a preheader
+//! `memset` (`loop_fill`).
 //!
 //! ```text
 //! p: jump h(0)                            p: memset a, 0, 64
@@ -8,41 +8,21 @@
 //!       store n + 1, a+64                       store n + 1, a+64
 //!       brif (i == 63), e, h(i + 1)             brif (i == 63), e, h(i + 1)
 //! ```
-//! An array built one element at a time behind a guard that counts the
-//! elements written so far (`core::array::from_fn`, the `ArrayBuilder` of
-//! `generic-array`, an `ArrayVec` filled in a loop) stores to `a + i` and to
-//! the count on every turn. The address of the element varies, so the
-//! array stays in memory, and the count with it: `[0u8; 64]` built this
-//! way costs 64 turns of a load, an add and two stores. [`crate::idiom`]
-//! turns a loop into a `memset` only when the fill is all the loop does.
-//! Here the loop stays, without the fill: `sroa` then takes the count out
-//! of memory and `deadloop` removes what is left of the loop.
 //!
-//! A single-block loop `h` qualifies when:
-//! * it is entered from one block, which ends in a jump to it, and it
-//!   leaves by its own `brif` only: no call but a pure backend instruction,
-//!   no atomic, fence, volatile access or instruction that may trap (where
-//!   an access out of bounds is a trap the host observes, with 32-bit
-//!   pointers, every access is `notrap` and there is no memory operation).
-//!   Every turn the loop was going to make, it makes;
-//! * the `brif` tests a value that gains a constant per turn against one
-//!   that does not change, and the number of turns `t` is a constant: for
-//!   `!=`, the distance between the two (constants, or addresses off one
-//!   base) is a multiple of the step; for an ordered test, both are
-//!   constants and the count is reached before the value wraps;
-//! * some stores write one loop-invariant byte (an `i8` defined outside the
-//!   loop, or a constant whose bytes are all equal) to addresses that gain
-//!   `s` bytes per turn, and together they cover exactly `s` adjacent bytes
-//!   on each turn (one `s`-byte store, or the word stores of an `s`-byte
-//!   element): the loop writes the `t * s` bytes from where they start;
-//! * no other load, store or memory operation of the loop may touch those
-//!   bytes ([`AliasInfo`]), so nothing in the loop can tell when they are
-//!   written.
+//! Unlike [`crate::idiom`], the loop itself may do other work (e.g. an array
+//! builder updating a count in memory); hoisting the fill lets `sroa` and
+//! `deadloop` simplify what remains.
 //!
-//! The stores then become one `memset` at the end of the entering block.
-//! With a constant length, the bytes are in bounds of what the loop wrote
-//! anyway, and a fill that the loop does not finish (a fault in the middle)
-//! does not return either way.
+//! Requirements for a single-block loop `h`:
+//! * single jump preheader, exiting only via `h`'s `brif`; no non-intrinsic
+//!   calls, atomics, fences, volatiles, or trapping ops (for `ptr32`, all
+//!   loads/stores must be `notrap` and no `MemOp`s);
+//! * latch test yields a constant non-wrapping trip count `t`;
+//! * stores write one loop-invariant byte covering `s` adjacent bytes per turn
+//!   at stride `+s`, and no other memory op in `h` may alias the `t * s` range.
+//!
+//! Soundness: with constant `t * s`, the hoisted `memset` writes only bytes
+//! the loop already wrote; a faulting unfinished loop does not return either way.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -60,8 +40,7 @@ const MAX_FILL: u64 = 1 << 30;
 const MAX_FILLS: usize = 4;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    // Single-block loops that store: the terminator is a `brif` with one
-    // side back to the block.
+    // Single-block loops whose `brif` loops back and that contain a store.
     let heads: SmallVec<[Block; 4]> = f
         .layout
         .iter()
@@ -90,8 +69,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if changed.is_empty() {
         return false;
     }
-    // The addresses of the stores that went away: an unused `a + i` would
-    // still keep the slot `a` in memory.
+    // Drop dead address arithmetic so freed stack slots can promote via `sroa`.
     let mut uses = f.use_counts();
     for h in changed {
         let insts = f.block_insts(h).to_vec();
@@ -107,9 +85,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     true
 }
 
-/// A value of the loop that is linear in the turns: `base + first` on the
-/// first turn (`first` alone without a base), and `step` more on every turn
-/// after it. All modulo the width of the value.
+/// Loop-linear value `base + first + turn * step` (wrapping at value width).
 #[derive(Copy, Clone)]
 struct Linear {
     base: Option<Value>,
@@ -182,12 +158,8 @@ impl Counted<'_> {
     }
 }
 
-/// How many times a loop runs whose only exit is a test at its end: it
-/// stays while `x cc y`, where `x` is `x0` on the first turn and gains
-/// `step` per turn, and `y` does not change. `diff` is `y - x0` when it is
-/// known (also for two addresses off one base); `consts` the two values
-/// when they are constants. `None` when the count is not known, or when
-/// `x` would wrap before the loop leaves.
+/// Constant trip count for a latch-tested `x cc y` loop (`step` per turn,
+/// `diff = y - x0` or constant `(x0, y)`), or `None` if unknown or wrapping.
 fn trips(ty: Type, cc: IntCC, step: i64, diff: Option<i64>, consts: Option<(i64, i64)>) -> Option<u64> {
     if !ty.is_int() || ty.bits() > 64 || step == 0 {
         return None;
@@ -195,8 +167,7 @@ fn trips(ty: Type, cc: IntCC, step: i64, diff: Option<i64>, consts: Option<(i64,
     let step = sext(ty, step as u128);
     let mag = step.unsigned_abs();
     match cc {
-        // It leaves on the turn `x == y`: the distance the steps cover up
-        // to there, modulo the width, in the direction of the steps.
+        // Exits when `x == y`: modular distance in step direction must divide evenly.
         IntCC::Ne => {
             let d = diff?;
             let ahead = mask(ty, if step > 0 { d as u128 } else { (d as u128).wrapping_neg() });
@@ -213,8 +184,7 @@ fn trips(ty: Type, cc: IntCC, step: i64, diff: Option<i64>, consts: Option<(i64,
             } else {
                 (0, mask(ty, u128::MAX) as i128)
             };
-            // The first value that fails the test, `limit` in the direction
-            // of the steps, must be reached without wrapping.
+            // First failing value `limit` must be reached without wrapping.
             let (up, limit) = match cc {
                 IntCC::Ult | IntCC::Slt => (true, y),
                 IntCC::Ule | IntCC::Sle => (true, y + 1),
@@ -269,8 +239,7 @@ fn find(f: &Function, cx: &PassCtx, h: Block) -> Option<Fill> {
         return None;
     }
     let lp = Counted { h, params, back, entry };
-    // Nothing but the test ends the loop, and nothing in it waits on
-    // another thread or is observed in the order it happens.
+    // Loop may only exit via latch and contain no volatile, trapping, or sync ops.
     let mut mem: SmallVec<[Inst; 16]> = SmallVec::new();
     for &i in body {
         match *f.inst(i) {
@@ -297,9 +266,7 @@ fn find(f: &Function, cx: &PassCtx, h: Block) -> Option<Fill> {
         if lx.step == 0 || ly.step != 0 {
             return None;
         }
-        // Where each is on the first turn: a constant, or an offset from
-        // what its address is made of. Only pointer-typed bases go through
-        // `decompose`, which normalises offsets to pointer width.
+        // Initial value: constant or pointer-width base+offset via `decompose`.
         let place = |l: Linear| match l.base {
             None => Some((None, l.first)),
             Some(b) if f.value_type(b) == pty => match decompose(f, b, l.first) {
@@ -313,8 +280,7 @@ fn find(f: &Function, cx: &PassCtx, h: Block) -> Option<Fill> {
         let consts = (px.0.is_none() && py.0.is_none()).then_some((px.1, py.1));
         trips(ty, cc, lx.step, diff, consts)
     })?;
-    // The stores of one byte to addresses that move up, by what they start
-    // from, the byte and the distance per turn.
+    // Candidate stores writing a loop-invariant byte at positive stride.
     struct Cand {
         inst: Inst,
         byte: FillByte,
@@ -366,9 +332,7 @@ fn find(f: &Function, cx: &PassCtx, h: Block) -> Option<Fill> {
         if range.base == Base::Unknown {
             continue;
         }
-        // Nothing else in the loop reads or writes those bytes. Another
-        // fill off the same base covers, over all the turns, the bytes from
-        // its first to the end of its last.
+        // Reject if any other memory op in the loop may alias the filled range.
         let apart = |i: Inst, addr: Value, off: i64, size: u64| !alias.may_alias_at(h, i, &loc(f, addr, off, size), &range);
         let (lo, hi) = (i128::from(group[0].off), i128::from(group[0].off) + i128::from(len));
         let beside = |o: &Cand| {
@@ -426,331 +390,164 @@ fn apply(f: &mut Function, h: Block, fill: &Fill) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_interp::{Interpreter, Val};
-    use forge_ir::{parse::parse_module, verify::verify_module};
+    use crate::OptLevel;
+    use crate::test_util::{body, check_shared_buf_kernel, fill_bytes, opt, parse, run_pass_fn};
+    use forge_interp::Val;
 
-    /// `[0u8; 64]` written one byte per turn into `base`, behind a count of
-    /// the bytes written so far that lives in memory.
-    const BUILDER: &str = "decl @sink(i64) import nounwind
-func @f(ptr, i8) -> i64 export {
-  ss0 = slot 8 align 8
-block0(base: ptr, byte: i8):
-  zero = iconst.i64 0
-  c64 = iconst.i64 64
-  cnt = stack_addr ss0
-  store notrap zero, cnt
-  jump block1(zero)
-block1(i: i64):
-  k = iconst.i8 0
-  addr = iadd base, i
-  store notrap k, addr
-  one = iconst.i64 1
-  n = load.i64 notrap cnt
-  n1 = iadd n, one
-  store notrap n1, cnt
-  last = iconst.i64 63
-  done = icmp eq i, last
-  next = iadd i, one
-  brif done, block2, block1(next)
-block2:
-  r = load.i64 notrap cnt
-  return r
-}";
+    const BUILDER: &str = "\
+decl @sink(i64) import nounwind\nfunc @f(ptr, i8) -> i64 export {\n  ss0 = slot 8 align 8\n\
+block0(base: ptr, byte: i8):\n  zero = iconst.i64 0\n  c64 = iconst.i64 64\n  cnt = stack_addr ss0\n  store notrap zero, cnt\n  jump block1(zero)\n\
+block1(i: i64):\n  k = iconst.i8 0\n  addr = iadd base, i\n  store notrap k, addr\n  one = iconst.i64 1\n  n = load.i64 notrap cnt\n  n1 = iadd n, one\n  store notrap n1, cnt\n  last = iconst.i64 63\n  done = icmp eq i, last\n  next = iadd i, one\n  brif done, block2, block1(next)\n\
+block2:\n  r = load.i64 notrap cnt\n  return r\n}";
 
-    /// The same array as eight-byte halves of a 16-byte element, behind a
-    /// pointer that walks to the end of the array.
-    const WALK: &str = "func @f(ptr, i8) -> i64 export {
-  ss0 = slot 8 align 8
-block0(base: ptr, byte: i8):
-  cnt = stack_addr ss0
-  zero = iconst.i64 0
-  c64 = iconst.i64 64
-  end = iadd base, c64
-  store notrap zero, cnt
-  jump block1(base)
-block1(p: ptr):
-  store notrap zero, p
-  store notrap zero, p+8
-  one = iconst.i64 1
-  n = load.i64 notrap cnt
-  n1 = iadd n, one
-  store notrap n1, cnt
-  c16 = iconst.i64 16
-  q = iadd p, c16
-  more = icmp ne q, end
-  brif more, block1(q), block2
-block2:
-  r = load.i64 notrap cnt
-  return r
-}";
+    const WALK: &str = "\
+func @f(ptr, i8) -> i64 export {\n  ss0 = slot 8 align 8\n\
+block0(base: ptr, byte: i8):\n  cnt = stack_addr ss0\n  zero = iconst.i64 0\n  c64 = iconst.i64 64\n  end = iadd base, c64\n  store notrap zero, cnt\n  jump block1(base)\n\
+block1(p: ptr):\n  store notrap zero, p\n  store notrap zero, p+8\n  one = iconst.i64 1\n  n = load.i64 notrap cnt\n  n1 = iadd n, one\n  store notrap n1, cnt\n  c16 = iconst.i64 16\n  q = iadd p, c16\n  more = icmp ne q, end\n  brif more, block1(q), block2\n\
+block2:\n  r = load.i64 notrap cnt\n  return r\n}";
 
-    fn pass(src: &str) -> (bool, Module) {
-        let mut m = parse_module(src).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        let changed = run(m.bodies[id.index()].as_mut().unwrap(), &cx);
-        verify_module(&m).unwrap();
-        (changed, m)
+    fn ops(m: &Module, op: &str) -> usize {
+        body(m, "f").layout_insts().filter(|&(_, i)| body(m, "f").inst(i).opcode_name() == op).count()
     }
 
-    fn count(m: &Module, op: &str) -> usize {
-        let f = m.bodies[m.decls.func_by_name("f").unwrap().index()].as_ref().unwrap();
-        f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count()
-    }
-
-    /// What `@f` returns and leaves in 160 bytes around `base`.
-    fn observe(m: &Module, byte: u8) -> (u64, Vec<u8>) {
-        let mut vm = Interpreter::new(m);
-        let buf = vm.mem.malloc(160).unwrap();
-        for (i, b) in vm.mem.slice_mut(buf, 160).unwrap().iter_mut().enumerate() {
-            *b = 0x40 | i as u8 & 0x3f;
+    fn check_buf(before: &Module, after: &Module, bytes: &[u8]) {
+        let init = fill_bytes(1, 160);
+        for &b in bytes {
+            check_shared_buf_kernel(before, after, "f", &init, |p| vec![Val::ptr(p + 32), Val::i8(b as i8)]);
         }
-        let r = vm.call("f", &[Val::ptr(buf + 32), Val::i8(byte as i8)]).unwrap()[0].as_u64();
-        (r, vm.mem.slice(buf, 160).unwrap().to_vec())
     }
 
-    /// The pass takes a fill of `len` bytes out of the loop of `src`, which
-    /// then does what it did.
     fn filled(src: &str, len: u64) -> Module {
-        let (changed, m) = pass(src);
+        let (orig, m, changed) = run_pass_fn(src, "f", "loop_fill", OptLevel::O3);
         assert!(changed, "{src}");
-        let f = m.bodies[m.decls.func_by_name("f").unwrap().index()].as_ref().unwrap();
-        let lens: Vec<u128> = f
-            .block_insts(f.layout[0])
-            .iter()
-            .filter_map(|&i| match *f.inst(i) {
-                InstData::MemOp { kind: MemOpKind::Set, args: [_, _, n] } => Some(iconst_of(f, n).unwrap().1),
-                _ => None,
-            })
-            .collect();
+        let f = body(&m, "f");
+        let lens: Vec<u128> = f.block_insts(f.layout[0]).iter().filter_map(|&i| match *f.inst(i) {
+            InstData::MemOp { kind: MemOpKind::Set, args: [_, _, n] } => Some(iconst_of(f, n).unwrap().1),
+            _ => None,
+        }).collect();
         assert_eq!(lens, [u128::from(len)], "{f}");
-        let orig = parse_module(src).unwrap();
-        for byte in [0, 0x5a, 0xff] {
-            assert_eq!(observe(&orig, byte), observe(&m, byte), "{f}");
-        }
+        check_buf(&orig, &m, &[0, 0x5a, 0xff]);
         m
     }
 
     fn kept(src: &str) {
-        assert!(!pass(src).0, "{src}");
+        assert!(!run_pass_fn(src, "f", "loop_fill", OptLevel::O3).2, "{src}");
     }
 
     #[test]
-    fn a_fill_leaves_the_loop_that_counts_its_elements() {
+    fn fills_and_rejections() {
         let m = filled(BUILDER, 64);
-        // The store and its address are gone from the loop; the count stays.
-        assert_eq!((count(&m, "store"), count(&m, "load"), count(&m, "brif")), (2, 2, 1));
-        assert_eq!(count(&m, "iadd"), 2);
-        assert_eq!(observe(&m, 0).0, 64);
-        // A byte that is the same on every turn, known only when it runs.
-        filled(&BUILDER.replace("store notrap k, addr", "store notrap byte, addr"), 64);
-        // Words that fill a 16-byte element, up to an end address.
-        let m = filled(WALK, 64);
-        assert_eq!(count(&m, "store"), 2);
-        // The count just past the bytes that are filled.
-        filled(&BUILDER.replace("cnt = stack_addr ss0", "cnt = iadd base, c64"), 64);
-        // What is left is a loop that only counts: gone at O2.
-        let mut m = parse_module(&BUILDER.replace("return r", "return zero")).unwrap();
-        crate::optimize_module(&mut m, crate::OptLevel::O2);
-        verify_module(&m).unwrap();
-        assert_eq!((count(&m, "brif"), count(&m, "load")), (0, 0));
-        assert_eq!(observe(&m, 0), observe(&parse_module(&BUILDER.replace("return r", "return zero")).unwrap(), 0));
-    }
+        assert_eq!((ops(&m, "store"), ops(&m, "load"), ops(&m, "brif"), ops(&m, "iadd")), (2, 2, 1, 2));
+        assert_eq!(ops(&filled(WALK, 64), "store"), 2);
 
-    #[test]
-    fn the_turns_come_from_the_test_that_ends_the_loop() {
-        // `i + 1 < 10`, two bytes per turn at `base + 2 * i`.
         let scaled = BUILDER
             .replace("k = iconst.i8 0\n  addr = iadd base, i", "k = iconst.i16 0x0707\n  sh = iconst.i64 1\n  idx = ishl i, sh\n  addr = iadd base, idx")
             .replace("done = icmp eq i, last\n  next = iadd i, one\n  brif done, block2, block1(next)", "next = iadd i, one\n  ten = iconst.i64 10\n  more = icmp ult next, ten\n  brif more, block1(next), block2");
-        filled(&scaled, 20);
-        // A count that goes down to zero beside the pointer that goes up.
         let down = WALK
             .replace("jump block1(base)", "jump block1(base, c64)")
             .replace("block1(p: ptr):", "block1(p: ptr, left: i64):")
             .replace("more = icmp ne q, end\n  brif more, block1(q), block2", "c8 = iconst.i64 8\n  rest = isub left, c8\n  more = icmp ne rest, zero\n  brif more, block1(q, rest), block2");
-        filled(&down, 128);
-        // The fill starts where the walk does.
-        filled(&WALK.replace("jump block1(base)", "c32 = iconst.i64 32\n  from = iadd base, c32\n  jump block1(from)"), 32);
-        // A bound that is not known, a step that jumps over it, a test that
-        // the first value already fails in the other direction.
-        kept(&BUILDER.replace("  last = iconst.i64 63\n", "").replace("  jump block1(zero)", "  last = load.i64 notrap base+80\n  jump block1(zero)"));
-        kept(&BUILDER.replace("next = iadd i, one", "two = iconst.i64 2\n  next = iadd i, two"));
-        kept(&WALK.replace("end = iadd base, c64", "c60 = iconst.i64 60\n  end = iadd base, c60"));
-        kept(&scaled.replace("icmp ult next, ten", "icmp ugt next, ten"));
-        // An end address off another base.
-        kept(&WALK.replace("end = iadd base, c64", "end = load.i64 notrap base+80"));
-    }
+        for (src, len) in [
+            (BUILDER.replace("store notrap k, addr", "store notrap byte, addr"), 64),
+            (BUILDER.replace("cnt = stack_addr ss0", "cnt = iadd base, c64"), 64),
+            (BUILDER.replace("n1 = iadd n, one", "old = load.i8 notrap base+70\n  n1 = iadd n, one"), 64),
+            (scaled.clone(), 20),
+            (down, 128),
+            (WALK.replace("jump block1(base)", "c32 = iconst.i64 32\n  from = iadd base, c32\n  jump block1(from)"), 32),
+        ] {
+            filled(&src, len);
+        }
 
-    #[test]
-    fn what_the_loop_could_observe_keeps_the_fill_in_it() {
-        // The count overlaps the last bytes; it is behind a pointer that may
-        // point anywhere.
-        kept(&BUILDER.replace("cnt = stack_addr ss0", "c56 = iconst.i64 57\n  cnt = iadd base, c56"));
-        kept(&BUILDER.replace("cnt = stack_addr ss0", "cnt = load.i64 notrap base+72"));
-        // A read of the bytes, a copy out of them, a fill over them.
-        kept(&BUILDER.replace("n1 = iadd n, one", "old = load.i8 notrap base+70\n  n1 = iadd n, one").replace("base+70", "base+63"));
-        filled(&BUILDER.replace("n1 = iadd n, one", "old = load.i8 notrap base+70\n  n1 = iadd n, one"), 64);
-        kept(&BUILDER.replace("n1 = iadd n, one", "memcpy cnt, base, one\n  n1 = iadd n, one"));
-        kept(&BUILDER.replace("n1 = iadd n, one", "memset base, byte, n\n  n1 = iadd n, one"));
-        // Volatile accesses happen when the program says.
-        kept(&BUILDER.replace("store notrap k, addr", "store volatile k, addr"));
-        kept(&BUILDER.replace("load.i64 notrap cnt\n  n1", "load.i64 volatile cnt\n  n1"));
-        // A call may not return, or may look at the bytes; a division may trap.
-        kept(&BUILDER.replace("n1 = iadd n, one", "call @sink(n)\n  n1 = iadd n, one"));
-        kept(&BUILDER.replace("n1 = iadd n, one", "t = udiv n, i\n  n1 = iadd n, one"));
-        // A second way into the loop, with part of the fill skipped.
-        kept(&BUILDER.replace("jump block1(zero)", "brif byte, block1(zero), block1(c64)"));
-    }
-
-    #[test]
-    fn stores_that_do_not_cover_every_byte_stay() {
-        // One byte in two, a value that changes, halves that overlap, halves
-        // with a hole between them.
-        kept(&BUILDER.replace("addr = iadd base, i", "idx = ishl i, one0\n  addr = iadd base, idx").replace("  jump block1(zero)", "  one0 = iconst.i64 1\n  jump block1(zero)"));
-        kept(&BUILDER.replace("store notrap k, addr", "store notrap i, addr"));
-        kept(&WALK.replace("store notrap zero, p+8", "store notrap zero, p+4"));
-        kept(&WALK.replace("store notrap zero, p+8", "store.i32 notrap zero32, p+12").replace("  jump block1(base)", "  zero32 = iconst.i32 0\n  jump block1(base)"));
-        // Bytes of a constant that differ.
-        kept(&WALK.replace("store notrap zero, p+8", "store notrap c64, p+8"));
-        // Two fills of one loop, of different bytes: one `memset` each.
-        let two = WALK.replace("store notrap zero, p+8", "store notrap ones, p+8").replace("  jump block1(base)", "  ones = iconst.i64 -1\n  jump block1(base)");
-        kept(&two);
+        // Remaining count-only loop disappears at O2; two disjoint fills emit two memsets.
+        let zero_ret = BUILDER.replace("return r", "return zero");
+        let m_o2 = opt(&zero_ret, OptLevel::O2);
+        assert_eq!((ops(&m_o2, "brif"), ops(&m_o2, "load")), (0, 0));
+        check_buf(&parse(&zero_ret), &m_o2, &[0]);
         let apart = BUILDER.replace("store notrap k, addr", "store notrap k, addr\n  store notrap byte, addr+64");
-        let (changed, m) = pass(&apart);
+        let (orig_apart, m_apart, changed) = run_pass_fn(&apart, "f", "loop_fill", OptLevel::O3);
         assert!(changed);
-        assert_eq!((count(&m, "memset"), count(&m, "store")), (2, 2));
-        for byte in [0, 0x5a] {
-            assert_eq!(observe(&parse_module(&apart).unwrap(), byte), observe(&m, byte));
+        assert_eq!((ops(&m_apart, "memset"), ops(&m_apart, "store")), (2, 2));
+        check_buf(&orig_apart, &m_apart, &[0, 0x5a]);
+
+        // Reject unknown/misaligned bounds, aliasing, effects, traps, multi-entry, gaps, and mixed bytes.
+        for bad in [
+            BUILDER.replace("  last = iconst.i64 63\n", "").replace("  jump block1(zero)", "  last = load.i64 notrap base+80\n  jump block1(zero)"),
+            BUILDER.replace("next = iadd i, one", "two = iconst.i64 2\n  next = iadd i, two"),
+            WALK.replace("end = iadd base, c64", "c60 = iconst.i64 60\n  end = iadd base, c60"),
+            scaled.replace("icmp ult next, ten", "icmp ugt next, ten"),
+            WALK.replace("end = iadd base, c64", "end = load.i64 notrap base+80"),
+            BUILDER.replace("cnt = stack_addr ss0", "c56 = iconst.i64 57\n  cnt = iadd base, c56"),
+            BUILDER.replace("cnt = stack_addr ss0", "cnt = load.i64 notrap base+72"),
+            BUILDER.replace("n1 = iadd n, one", "old = load.i8 notrap base+63\n  n1 = iadd n, one"),
+            BUILDER.replace("n1 = iadd n, one", "memcpy cnt, base, one\n  n1 = iadd n, one"),
+            BUILDER.replace("n1 = iadd n, one", "memset base, byte, n\n  n1 = iadd n, one"),
+            BUILDER.replace("store notrap k, addr", "store volatile k, addr"),
+            BUILDER.replace("load.i64 notrap cnt\n  n1", "load.i64 volatile cnt\n  n1"),
+            BUILDER.replace("n1 = iadd n, one", "call @sink(n)\n  n1 = iadd n, one"),
+            BUILDER.replace("n1 = iadd n, one", "t = udiv n, i\n  n1 = iadd n, one"),
+            BUILDER.replace("jump block1(zero)", "brif byte, block1(zero), block1(c64)"),
+            BUILDER.replace("addr = iadd base, i", "idx = ishl i, one0\n  addr = iadd base, idx").replace("  jump block1(zero)", "  one0 = iconst.i64 1\n  jump block1(zero)"),
+            BUILDER.replace("store notrap k, addr", "store notrap i, addr"),
+            WALK.replace("store notrap zero, p+8", "store notrap zero, p+4"),
+            WALK.replace("store notrap zero, p+8", "store.i32 notrap zero32, p+12").replace("  jump block1(base)", "  zero32 = iconst.i32 0\n  jump block1(base)"),
+            WALK.replace("store notrap zero, p+8", "store notrap c64, p+8"),
+            WALK.replace("store notrap zero, p+8", "store notrap ones, p+8").replace("  jump block1(base)", "  ones = iconst.i64 -1\n  jump block1(base)"),
+        ] {
+            kept(&bad);
         }
     }
 
     #[test]
     fn ptr32_fills_need_accesses_that_cannot_trap() {
-        let src = "ptr32
-func @f(i32, i8) -> i32 export {
-  ss0 = slot 4 align 4
-block0(base: i32, byte: i8):
-  cnt = stack_addr ss0
-  zero = iconst.i32 0
-  store notrap zero, cnt
-  jump block1(zero)
-block1(i: i32):
-  addr = iadd base, i
-  store notrap byte, addr-2
-  one = iconst.i32 1
-  n = load.i32 notrap cnt
-  n1 = iadd n, one
-  store notrap n1, cnt
-  last = iconst.i32 15
-  done = icmp eq i, last
-  next = iadd i, one
-  brif done, block2, block1(next)
-block2:
-  r = load.i32 notrap cnt
-  return r
-}";
-        let (changed, m) = pass(src);
+        let src = "ptr32\nfunc @f(i32, i8) -> i32 export {\n  ss0 = slot 4 align 4\n\
+            block0(base: i32, byte: i8):\n  cnt = stack_addr ss0\n  zero = iconst.i32 0\n  store notrap zero, cnt\n  jump block1(zero)\n\
+            block1(i: i32):\n  addr = iadd base, i\n  store notrap byte, addr-2\n  one = iconst.i32 1\n\
+              n = load.i32 notrap cnt\n  n1 = iadd n, one\n  store notrap n1, cnt\n  last = iconst.i32 15\n\
+              done = icmp eq i, last\n  next = iadd i, one\n  brif done, block2, block1(next)\n\
+            block2:\n  r = load.i32 notrap cnt\n  return r\n}";
+        let (_, m, changed) = run_pass_fn(src, "f", "loop_fill", OptLevel::O3);
         assert!(changed);
-        let f = m.bodies[0].as_ref().unwrap();
-        let [dst, _, len] = f
-            .layout_insts()
-            .find_map(|(_, i)| match *f.inst(i) {
-                InstData::MemOp { kind: MemOpKind::Set, args } => Some(args),
-                _ => None,
-            })
-            .unwrap();
+        let f = body(&m, "f");
+        let [dst, _, len] = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::MemOp { kind: MemOpKind::Set, args } => Some(args),
+            _ => None,
+        }).unwrap();
         assert_eq!((f.value_type(dst), f.value_type(len), iconst_of(f, len).unwrap().1), (Type::I32, Type::I32, 16));
         assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Iconst { ty: Type::I32, imm: 0xffff_fffe })), "{f}");
-        kept(&src.replace("store notrap byte", "store byte"));
-        kept(&src.replace("n = load.i32 notrap cnt", "n = load.i32 cnt"));
-        // An offset that wraps around 2^32 aliases `base + i`; `beside` must
-        // compare wrapped offsets rather than raw 64-bit sums.
-        kept(
-            "ptr32
-func @f(i32, i8) -> i32 export {
-  ss0 = slot 4 align 4
-block0(base: i32, byte: i8):
-  cnt = stack_addr ss0
-  zero = iconst.i32 0
-  store notrap zero, cnt
-  jump block1(zero)
-block1(i: i32):
-  addr = iadd base, i
-  min = iconst.i32 -2147483648
-  far = iadd addr, min
-  k = iconst.i8 0
-  store notrap k, far-2147483648
-  store notrap byte, addr-2
-  one = iconst.i32 1
-  n = load.i32 notrap cnt
-  n1 = iadd n, one
-  store notrap n1, cnt
-  last = iconst.i32 15
-  done = icmp eq i, last
-  next = iadd i, one
-  brif done, block2, block1(next)
-block2:
-  r = load.i32 notrap cnt
-  return r
-}",
-        );
-        // An i64 counter on ptr32 must not have its bound truncated to 32 bits.
-        kept(
-            "ptr32
-func @f(i32, i64) export {
-block0(base: i32, n: i64):
-  delta = iconst.i64 4294967312
-  bound = iadd n, delta
-  jump block1(n, base)
-block1(i: i64, p: i32):
-  k = iconst.i8 0
-  store notrap k, p
-  one32 = iconst.i32 1
-  p1 = iadd p, one32
-  one64 = iconst.i64 1
-  i1 = iadd i, one64
-  done = icmp eq i, bound
-  brif done, block2, block1(i1, p1)
-block2:
-  return
-}",
-        );
+        for bad in [
+            src.replace("store notrap byte", "store byte"),
+            src.replace("n = load.i32 notrap cnt", "n = load.i32 cnt"),
+            // Offset wrapping 2^32 aliases `base + i`; i64 counter must not truncate bound.
+            src.replace("  store notrap byte, addr-2", "  min = iconst.i32 -2147483648\n  far = iadd addr, min\n  k = iconst.i8 0\n  store notrap k, far-2147483648\n  store notrap byte, addr-2"),
+            "ptr32\nfunc @f(i32, i64) export {\nblock0(base: i32, n: i64):\n  delta = iconst.i64 4294967312\n  bound = iadd n, delta\n  jump block1(n, base)\nblock1(i: i64, p: i32):\n  k = iconst.i8 0\n  store notrap k, p\n  one32 = iconst.i32 1\n  p1 = iadd p, one32\n  one64 = iconst.i64 1\n  i1 = iadd i, one64\n  done = icmp eq i, bound\n  brif done, block2, block1(i1, p1)\nblock2:\n  return\n}".to_string(),
+        ] {
+            kept(&bad);
+        }
     }
 
     #[test]
     fn trip_counts() {
         use IntCC::*;
-        let ne = |ty, step, diff| trips(ty, Ne, step, Some(diff), None);
-        assert_eq!(ne(Type::I64, 1, 63), Some(64));
-        assert_eq!(ne(Type::I64, 16, 48), Some(4));
-        assert_eq!(ne(Type::I64, -1, -64), Some(65));
-        assert_eq!(ne(Type::I64, 1, 0), Some(1));
-        // The step never lands on the bound before it wraps.
-        assert_eq!(ne(Type::I64, 2, 63), None);
-        assert_eq!(ne(Type::I64, -16, 60), None);
-        // `250u8` up to `4u8`, through zero.
-        assert_eq!(ne(Type::I8, 1, 4 - 250), Some(11));
+        for (ty, step, diff, want) in [
+            (Type::I64, 1, 63, Some(64)), (Type::I64, 16, 48, Some(4)), (Type::I64, -1, -64, Some(65)),
+            (Type::I64, 1, 0, Some(1)), (Type::I64, 2, 63, None), (Type::I64, -16, 60, None),
+            (Type::I8, 1, 4 - 250, Some(11)),
+        ] {
+            assert_eq!(trips(ty, Ne, step, Some(diff), None), want);
+        }
         assert_eq!(trips(Type::I64, Ne, 1, None, Some((0, 63))), None);
-        let ord = |ty, cc, step, x0, y| trips(ty, cc, step, None, Some((x0, y)));
-        assert_eq!(ord(Type::I64, Ult, 1, 1, 10), Some(10));
-        assert_eq!(ord(Type::I64, Ult, 3, 0, 10), Some(5));
-        assert_eq!(ord(Type::I64, Ule, 3, 0, 9), Some(5));
-        assert_eq!(ord(Type::I64, Slt, 1, -3, 2), Some(6));
-        assert_eq!(ord(Type::I64, Ugt, -1, 10, 0), Some(11));
-        assert_eq!(ord(Type::I64, Sge, -2, 5, -5), Some(7));
-        assert_eq!(ord(Type::I64, Ult, 1, 10, 5), Some(1));
-        // The value wraps before the test fails, or never fails.
-        assert_eq!(ord(Type::I8, Ult, 100, 0, 250), None);
-        assert_eq!(ord(Type::I8, Ult, 100, 0, 150), Some(3));
-        assert_eq!(ord(Type::I64, Ule, 1, 0, -1), None);
-        assert_eq!(ord(Type::I8, Sle, 1, 0, 127), None);
-        assert_eq!(ord(Type::I64, Uge, -1, 10, 0), None);
-        assert_eq!(ord(Type::I8, Sgt, -100, 100, -120), None);
-        // Steps away from the bound, no step, a test for equality.
-        assert_eq!(ord(Type::I64, Ult, -1, 5, 10), None);
-        assert_eq!(ord(Type::I64, Ugt, 1, 5, 0), None);
-        assert_eq!(ord(Type::I64, Ult, 0, 0, 10), None);
         assert_eq!(trips(Type::I64, Eq, 1, Some(3), Some((0, 3))), None);
+        for (ty, cc, step, x0, y, want) in [
+            (Type::I64, Ult, 1, 1, 10, Some(10)), (Type::I64, Ult, 3, 0, 10, Some(5)),
+            (Type::I64, Ule, 3, 0, 9, Some(5)), (Type::I64, Slt, 1, -3, 2, Some(6)),
+            (Type::I64, Ugt, -1, 10, 0, Some(11)), (Type::I64, Sge, -2, 5, -5, Some(7)),
+            (Type::I64, Ult, 1, 10, 5, Some(1)), (Type::I8, Ult, 100, 0, 250, None),
+            (Type::I8, Ult, 100, 0, 150, Some(3)), (Type::I64, Ule, 1, 0, -1, None),
+            (Type::I8, Sle, 1, 0, 127, None), (Type::I64, Uge, -1, 10, 0, None),
+            (Type::I8, Sgt, -100, 100, -120, None), (Type::I64, Ult, -1, 5, 10, None),
+            (Type::I64, Ugt, 1, 5, 0, None), (Type::I64, Ult, 0, 0, 10, None),
+        ] {
+            assert_eq!(trips(ty, cc, step, None, Some((x0, y))), want);
+        }
     }
 }

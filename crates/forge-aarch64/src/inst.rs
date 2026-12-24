@@ -1,10 +1,4 @@
 //! AArch64 machine instructions (before and after register allocation).
-//!
-//! Instructions are created with virtual registers by `lower.rs`; after
-//! allocation, `visit_operands` rewrites them in place to physical
-//! registers and `emit.rs` encodes them. A few variants are pseudo
-//! instructions expanded at emission time using the reserved scratch
-//! registers x16/x17 (constant materialization, CAS, memcpy, ...).
 
 use forge_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
 

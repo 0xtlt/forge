@@ -1,51 +1,4 @@
 //! Bounded pre-RA list scheduling of hot integer code.
-//!
-//! Runs on virtual registers, after `machine_dce` and before register
-//! allocation. Each block of a loop that is not cold is cut into regions at
-//! every
-//! instruction outside a small whitelist (calls, atomics, fences, compiler
-//! barriers, inline assembly, traps, terminators, float and vector
-//! arithmetic, anything that names a physical register other than the zero
-//! register): those never move, and nothing moves across them. A region
-//! holds at most [`MAX_REGION`] instructions, so the O(k²) dependence graph
-//! and list scheduler cost little.
-//!
-//! Inside a region an instruction waits for every earlier instruction that
-//! it depends on:
-//!
-//! * registers: read after write, write after read, write after write;
-//! * NZCV: flag writers (`adds`/`subs`/`ands`, `ccmp`) and readers (`csel`,
-//!   `ccmp`, `adc`/`sbc`) keep their order; an ALU instruction whose result a compare
-//!   of the region reads counts as a flag writer, so no flag reader or
-//!   writer lands between the two, and the compare goes right after it
-//!   when it can (`alu_compare_at` folds the two);
-//! * memory: a load (a GOT address load included) never crosses a store, a
-//!   store never crosses a load or another store (volatile accesses are
-//!   already fenced by `CompilerBarrier`, a region boundary);
-//! * `add/sub rn, rn, #imm` stays after the accesses based on `rn` before
-//!   it (post-index writeback).
-//!
-//! A ready long-latency instruction (load, multiply, divide, CRC) goes
-//! first, the one with the longest latency path to the end of the region
-//! before the others; the other instructions keep their original order
-//! (a full critical-path list schedule, which also sinks stores and
-//! interleaves ALU chains, measured 2.4% more cycles than none on an Apple
-//! core, against 4.7% fewer for this one). Within two bounds: an
-//! instruction moves up at most [`MAX_HOIST`] places, and the number of
-//! live values of each register bank may not exceed the peak of the
-//! original order by more than [`PRESSURE_SLACK`] (a result nothing reads
-//! counts only at the instruction that writes it). Where no candidate fits,
-//! the earliest instruction in the original order goes next; when that
-//! fallback still goes over the cap, the original order stays. The new
-//! order is kept only when a
-//! dual-issue in-order model of the region finishes at least
-//! [`MIN_GAIN`] cycles sooner: every change of order also changes the
-//! allocator's choices, which costs more than a cycle or two of latency on
-//! a wide out-of-order core.
-//!
-//! No side table of `LowerCtx` is indexed by instruction position: calls
-//! (and with them `call_infos` / `call_locs`) never move, and block ranges
-//! keep their bounds. `FORGE_NO_INT_SCHED=1` turns the pass off.
 
 use forge_codegen::{Reg, RegClass};
 
@@ -663,329 +616,139 @@ mod tests {
     use crate::regs::{xr, zr};
     use forge_codegen::VReg;
 
-    fn v(n: u32) -> Reg {
-        Reg::vreg(VReg(n))
-    }
-    fn ld(rd: u32, base: u32, off: i64) -> MInst {
-        MInst::Load { op: LoadOp::X64, rd: v(rd), mem: AMode::RegOff { rn: v(base), off } }
-    }
-    fn st(rt: u32, base: u32) -> MInst {
-        MInst::Store { op: StoreOp::X64, rt: v(rt), mem: AMode::RegOff { rn: v(base), off: 0 } }
-    }
-    fn add(rd: u32, rn: u32, rm: u32) -> MInst {
-        MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm) }
-    }
-    fn addi(rd: u32, rn: u32, imm: u16) -> MInst {
-        MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: v(rd), rn: v(rn), imm, lsl12: false }
-    }
-    fn mul(rd: u32, rn: u32, rm: u32) -> MInst {
-        MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm), ra: zr() }
-    }
-    fn cmp(rn: u32, rm: u32) -> MInst {
-        MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: v(rn), rm: v(rm) }
-    }
-    fn csel(rd: u32, rn: u32, rm: u32) -> MInst {
-        MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: Cond::Lt, rd: v(rd), rn: v(rn), rm: v(rm) }
-    }
+    fn v(n: u32) -> Reg { Reg::vreg(VReg(n)) }
+    fn ld(rd: u32, base: u32, off: i64) -> MInst { MInst::Load { op: LoadOp::X64, rd: v(rd), mem: AMode::RegOff { rn: v(base), off } } }
+    fn ldp(rd1: u32, rd2: u32, base: u32) -> MInst { MInst::LoadPair { op: LoadOp::X64, rd1: v(rd1), rd2: v(rd2), mem: AMode::RegOff { rn: v(base), off: 0 } } }
+    fn st(rt: u32, base: u32) -> MInst { MInst::Store { op: StoreOp::X64, rt: v(rt), mem: AMode::RegOff { rn: v(base), off: 0 } } }
+    fn alu(op: AluOp, rd: Reg, rn: u32, rm: u32) -> MInst { MInst::AluRRR { op, sz: Size::X, rd, rn: v(rn), rm: v(rm) } }
+    fn add(rd: u32, rn: u32, rm: u32) -> MInst { alu(AluOp::Add, v(rd), rn, rm) }
+    fn addi(rd: u32, rn: u32, imm: u16) -> MInst { MInst::AluRRImm12 { op: AluOp::Add, sz: Size::X, rd: v(rd), rn: v(rn), imm, lsl12: false } }
+    fn mul(rd: u32, rn: u32, rm: u32) -> MInst { MInst::AluRRRR { op: Alu3Op::Madd, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm), ra: zr() } }
+    fn cmp(rn: u32, rm: u32) -> MInst { alu(AluOp::Subs, zr(), rn, rm) }
+    fn csel(rd: u32, rn: u32, rm: u32) -> MInst { MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: Cond::Lt, rd: v(rd), rn: v(rn), rm: v(rm) } }
 
-    /// Schedules `insts` as one hot block; every vreg has `nuses` reads in
-    /// the whole function (default: those of the block, plus one for the
-    /// listed live-out vregs).
     fn run(insts: &[MInst], live_out: &[u32]) -> Vec<MInst> {
-        let mut out = insts.to_vec();
-        let mut uses = vec![0u32; 64];
-        for mi in insts {
-            if let Some(n) = node_of(mi) {
-                for r in n.uses() {
-                    uses[r.as_vreg().unwrap().index()] += 1;
-                }
-            }
-        }
-        for &l in live_out {
-            uses[l as usize] += 1;
-        }
-        let classes = vec![RegClass::Int; 64];
+        let (mut out, mut uses) = (insts.to_vec(), vec![0u32; 64]);
+        for mi in insts { if let Some(n) = node_of(mi) { for r in n.uses() { uses[r.as_vreg().unwrap().index()] += 1; } } }
+        for &l in live_out { uses[l as usize] += 1; }
         let mb = [MBlock { id: 0, start: 0, end: out.len() as u32, ..Default::default() }];
-        schedule(&mut out, &mut [], &mb, &[true], &uses, &classes, &mut Scratch::default());
+        schedule(&mut out, &mut [], &mb, &[true], &uses, &[RegClass::Int; 64], &mut Scratch::default());
         out
     }
 
-    fn pos(out: &[MInst], mi: MInst) -> usize {
-        out.iter().position(|x| *x == mi).unwrap()
-    }
-
-    fn assert_permutation(a: &[MInst], b: &[MInst]) {
+    fn pos(out: &[MInst], mi: MInst) -> usize { out.iter().position(|x| *x == mi).unwrap() }
+    fn assert_perm(a: &[MInst], b: &[MInst]) {
         assert_eq!(a.len(), b.len());
-        for x in a {
-            assert_eq!(a.iter().filter(|y| *y == x).count(), b.iter().filter(|y| *y == x).count());
-        }
+        for x in a { assert_eq!(a.iter().filter(|y| *y == x).count(), b.iter().filter(|y| *y == x).count()); }
     }
 
-    /// Two load chains: the second chain's first load moves up next to the
-    /// first one.
     #[test]
-    fn interleaves_independent_load_chains() {
+    fn interleaving_hazards_flags_carry_and_folded_alu() {
         let src = [ld(10, 1, 0), add(11, 10, 3), ld(12, 11, 0), ld(20, 2, 0), add(21, 20, 3), ld(22, 21, 0), add(30, 12, 22)];
         let out = run(&src, &[30]);
-        assert_permutation(&src, &out);
-        assert!(pos(&out, ld(20, 2, 0)) < pos(&out, add(11, 10, 3)), "{out:?}");
-        assert_eq!(*out.last().unwrap(), add(30, 12, 22));
-    }
+        assert_perm(&src, &out);
+        assert!(pos(&out, ld(20, 2, 0)) < pos(&out, add(11, 10, 3)) && *out.last().unwrap() == add(30, 12, 22));
 
-    #[test]
-    fn keeps_raw_war_waw() {
-        // v11 read (WAR) before being redefined; v10 written twice (WAW).
         let src = [ld(10, 1, 0), add(12, 11, 3), ld(11, 2, 0), ld(10, 4, 0), add(13, 10, 11)];
         let out = run(&src, &[12, 13]);
-        assert_permutation(&src, &out);
-        assert!(pos(&out, add(12, 11, 3)) < pos(&out, ld(11, 2, 0)));
-        assert!(pos(&out, ld(10, 1, 0)) < pos(&out, ld(10, 4, 0)));
-        assert!(pos(&out, ld(10, 4, 0)) < pos(&out, add(13, 10, 11)));
-        assert!(pos(&out, ld(11, 2, 0)) < pos(&out, add(13, 10, 11)));
-    }
+        assert_perm(&src, &out);
+        let p = |m| pos(&out, m);
+        assert!(p(add(12, 11, 3)) < p(ld(11, 2, 0)) && p(ld(10, 1, 0)) < p(ld(10, 4, 0)) && p(ld(10, 4, 0)) < p(add(13, 10, 11)) && p(ld(11, 2, 0)) < p(add(13, 10, 11)));
 
-    #[test]
-    fn serializes_flags() {
-        // cmp v1, v2 ; csel ; [loads] ; cmp v3, v4 ; csel: the second
-        // compare may not move above the first csel.
-        let src = [
-            cmp(1, 2),
-            csel(10, 5, 6),
-            add(16, 5, 6),
-            add(17, 16, 6),
-            add(18, 17, 6),
-            ld(11, 7, 0),
-            ld(12, 11, 0),
-            cmp(3, 4),
-            csel(13, 5, 6),
-            add(14, 12, 13),
-        ];
+        let src = [cmp(1, 2), csel(10, 5, 6), add(16, 5, 6), add(17, 16, 6), add(18, 17, 6), ld(11, 7, 0), ld(12, 11, 0), cmp(3, 4), csel(13, 5, 6), add(14, 12, 13)];
         let out = run(&src, &[10, 14, 18]);
-        assert_permutation(&src, &out);
+        assert_perm(&src, &out);
         let (c1, s1, c2, s2) = (pos(&out, cmp(1, 2)), pos(&out, csel(10, 5, 6)), pos(&out, cmp(3, 4)), pos(&out, csel(13, 5, 6)));
-        assert!(c1 < s1 && s1 < c2 && c2 < s2, "{out:?}");
-        // The loads still move up.
-        assert_eq!(pos(&out, ld(11, 7, 0)), 0, "{out:?}");
-    }
+        assert!(c1 < s1 && s1 < c2 && c2 < s2 && pos(&out, ld(11, 7, 0)) == 0);
 
-    #[test]
-    fn keeps_carry_reads_after_their_flag_writer() {
-        // adds v1 ; adc v2 ; [loads] ; adds v3 ; adc v4 (two 128-bit sums):
-        // each `adc` reads the carry of the `adds` before it, so the second
-        // `adds` may not move above the first `adc`.
-        let adds = |rd, rn, rm| MInst::AluRRR { op: AluOp::Adds, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm) };
-        let adc = |rd, rn, rm| MInst::AluRRR { op: AluOp::Adc, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm) };
-        let src = [
-            adds(1, 5, 6),
-            adc(2, 7, 8),
-            add(16, 5, 6),
-            add(17, 16, 6),
-            ld(11, 9, 0),
-            ld(12, 11, 0),
-            adds(3, 12, 6),
-            adc(4, 7, 12),
-            add(14, 3, 4),
-        ];
+        let (adds, adc) = (|d, n, m| alu(AluOp::Adds, v(d), n, m), |d, n, m| alu(AluOp::Adc, v(d), n, m));
+        let src = [adds(1, 5, 6), adc(2, 7, 8), add(16, 5, 6), add(17, 16, 6), ld(11, 9, 0), ld(12, 11, 0), adds(3, 12, 6), adc(4, 7, 12), add(14, 3, 4)];
         let out = run(&src, &[1, 2, 14, 17]);
-        assert_permutation(&src, &out);
+        assert_perm(&src, &out);
         let (a1, c1, a2, c2) = (pos(&out, adds(1, 5, 6)), pos(&out, adc(2, 7, 8)), pos(&out, adds(3, 12, 6)), pos(&out, adc(4, 7, 12)));
-        assert!(a1 < c1 && c1 < a2 && a2 < c2, "{out:?}");
-        assert_eq!(pos(&out, ld(11, 9, 0)), 0, "{out:?}");
-    }
+        assert!(a1 < c1 && c1 < a2 && a2 < c2 && pos(&out, ld(11, 9, 0)) == 0);
 
-    #[test]
-    fn keeps_folded_alu_next_to_its_compare_chain() {
-        // `v10 = v1 + v2; cmp v10, v3` folds into `adds`: the add joins the
-        // flag chain, so it cannot move above the earlier csel.
-        let src = [
-            cmp(5, 6),
-            csel(20, 5, 6),
-            add(30, 5, 6),
-            add(31, 30, 6),
-            add(32, 31, 6),
-            add(33, 32, 6),
-            ld(11, 7, 0),
-            add(10, 1, 2),
-            cmp(10, 3),
-            csel(21, 11, 10),
-        ];
+        let src = [cmp(5, 6), csel(20, 5, 6), add(30, 5, 6), add(31, 30, 6), add(32, 31, 6), add(33, 32, 6), ld(11, 7, 0), add(10, 1, 2), cmp(10, 3), csel(21, 11, 10)];
         let out = run(&src, &[20, 21, 33]);
-        assert_ne!(out, src);
-        assert!(pos(&out, csel(20, 5, 6)) < pos(&out, add(10, 1, 2)), "{out:?}");
-        assert_eq!(pos(&out, add(10, 1, 2)) + 1, pos(&out, cmp(10, 3)), "{out:?}");
+        assert!(out != src && pos(&out, csel(20, 5, 6)) < pos(&out, add(10, 1, 2)) && pos(&out, add(10, 1, 2)) + 1 == pos(&out, cmp(10, 3)));
     }
 
     #[test]
-    fn keeps_memory_order() {
-        // Store, then a load: the load may not move above the store (even
-        // though the chain after it is long), nor the second store above
-        // the load or the first store.
+    fn memory_order_boundaries_got_writeback_and_block_locs() {
         let src = [ld(10, 1, 0), st(10, 2), ld(11, 3, 0), ld(12, 11, 0), st(12, 4), mul(13, 12, 12)];
         let out = run(&src, &[13]);
-        assert_permutation(&src, &out);
-        let p = |m| pos(&out, m);
-        assert!(p(ld(10, 1, 0)) < p(st(10, 2)));
-        assert!(p(st(10, 2)) < p(ld(11, 3, 0)));
-        assert!(p(ld(12, 11, 0)) < p(st(12, 4)));
-        // Loads among loads are free: the independent load moves up.
-        let src = [ld(10, 1, 0), mul(11, 10, 10), mul(12, 11, 11), ld(13, 2, 0), mul(15, 13, 13), add(14, 12, 15)];
-        let out = run(&src, &[14]);
-        assert!(pos(&out, ld(13, 2, 0)) < pos(&out, mul(12, 11, 11)), "{out:?}");
-    }
+        assert_perm(&src, &out);
+        assert!(pos(&out, ld(10, 1, 0)) < pos(&out, st(10, 2)) && pos(&out, st(10, 2)) < pos(&out, ld(11, 3, 0)) && pos(&out, ld(12, 11, 0)) < pos(&out, st(12, 4)));
+        let out = run(&[ld(10, 1, 0), mul(11, 10, 10), mul(12, 11, 11), ld(13, 2, 0), mul(15, 13, 13), add(14, 12, 15)], &[14]);
+        assert!(pos(&out, ld(13, 2, 0)) < pos(&out, mul(12, 11, 11)));
 
-    #[test]
-    fn calls_and_physical_registers_are_boundaries() {
         let call = MInst::Call { target: forge_codegen::RelocTarget::Func(forge_ir::FuncId(0)), info: 0 };
         let mov_arg = MInst::Mov { rd: xr(0), rm: v(10) };
         let src = [add(5, 1, 2), add(6, 5, 2), mov_arg, call, ld(10, 1, 0), ld(11, 10, 0), mul(13, 11, 11), ld(12, 2, 0), mul(14, 12, 12)];
         let out = run(&src, &[6, 13, 14]);
-        // Nothing crosses the call or the copy into x0.
-        assert_eq!(out[2], mov_arg);
-        assert_eq!(out[3], call);
-        assert_permutation(&src[..2], &out[..2]);
-        assert_permutation(&src[4..], &out[4..]);
-        // After the call, the independent load moves up past the chain.
-        assert!(pos(&out, ld(12, 2, 0)) < pos(&out, mul(13, 11, 11)), "{out:?}");
-        for b in [MInst::CompilerBarrier, MInst::Fence { ld: false }, MInst::Trap { code: 0, after_noreturn: false }] {
+        assert_eq!((out[2], out[3]), (mov_arg, call));
+        assert_perm(&src[..2], &out[..2]);
+        assert_perm(&src[4..], &out[4..]);
+        assert!(pos(&out, ld(12, 2, 0)) < pos(&out, mul(13, 11, 11)));
+        for b in [MInst::CompilerBarrier, MInst::Fence { ld: false }, MInst::Trap { code: 0, after_noreturn: false }, MInst::Raw { enc: 0, regs: [v(1); 4], shifts: [0; 4], n: 1, ndef: 0, tied: 0 }] {
             assert!(node_of(&b).is_none());
         }
-        assert!(node_of(&MInst::Raw { enc: 0, regs: [v(1); 4], shifts: [0; 4], n: 1, ndef: 0, tied: 0 }).is_none());
-    }
 
-    #[test]
-    fn unselected_blocks_and_block_ranges_stay() {
+        let got = MInst::SymbolAddr { rd: v(10), target: forge_codegen::RelocTarget::Func(forge_ir::FuncId(0)), offset: 0, got: true };
+        assert!(node_of(&got).unwrap().mem == Mem::Load);
+        let out = run(&[ld(1, 2, 0), mul(3, 1, 1), mul(4, 3, 3), st(4, 5), got, ld(11, 10, 0), mul(12, 11, 11), add(13, 12, 4)], &[13]);
+        assert!(pos(&out, st(4, 5)) < pos(&out, got));
+
+        let out = run(&[ld(10, 1, 0), mul(11, 10, 10), addi(2, 1, 8), ld(12, 2, 0), add(13, 11, 12)], &[13]);
+        assert!(pos(&out, ld(10, 1, 0)) < pos(&out, addi(2, 1, 8)));
+
         let blk = [ld(10, 1, 0), add(11, 10, 3), ld(12, 11, 0), ld(20, 2, 0), add(21, 20, 3), ld(22, 21, 0), add(30, 12, 22)];
-        let mut insts: Vec<MInst> = blk.iter().chain(blk.iter()).copied().collect();
-        let orig = insts.clone();
-        // The source location of each instruction: its place.
-        let mut locs: Vec<u64> = (0..14).collect();
-        let uses = vec![2u32; 64];
+        let mut insts: Vec<MInst> = blk.iter().chain(&blk).copied().collect();
+        let (orig, mut locs) = (insts.clone(), (0..14u64).collect::<Vec<_>>());
         let mbs = [MBlock { id: 0, start: 0, end: 7, ..Default::default() }, MBlock { id: 1, start: 7, end: 14, ..Default::default() }];
-        let n = schedule(&mut insts, &mut locs, &mbs, &[true, false], &uses, &[RegClass::Int; 64], &mut Scratch::default());
-        assert_eq!(n, 1);
-        assert_permutation(&orig[..7], &insts[..7]);
-        assert_ne!(orig[..7], insts[..7]);
-        assert_eq!(orig[7..], insts[7..]);
-        // The locations moved with the instructions.
-        for (mi, &at) in insts.iter().zip(&locs) {
-            assert_eq!(*mi, orig[at as usize]);
-        }
+        assert_eq!(schedule(&mut insts, &mut locs, &mbs, &[true, false], &vec![2u32; 64], &[RegClass::Int; 64], &mut Scratch::default()), 1);
+        assert_perm(&orig[..7], &insts[..7]);
+        assert!(orig[..7] != insts[..7] && orig[7..] == insts[7..]);
+        for (mi, &at) in insts.iter().zip(&locs) { assert_eq!(*mi, orig[at as usize]); }
     }
 
     #[test]
-    fn writeback_bump_stays_after_its_access() {
-        // ldr v10, [v1]; ... v1' = v1 + 8 feeding the next load: the bump
-        // has a long chain but stays after the access it folds into.
-        let src = [ld(10, 1, 0), mul(11, 10, 10), addi(2, 1, 8), ld(12, 2, 0), add(13, 11, 12)];
-        let out = run(&src, &[13]);
-        assert!(pos(&out, ld(10, 1, 0)) < pos(&out, addi(2, 1, 8)), "{out:?}");
-    }
-
-    #[test]
-    fn pressure_cap_keeps_original_peak() {
-        // Eight independent loads, each squared into an accumulator right
-        // away (no store orders them): hoisting all of them would hold
-        // eight values at once.
+    fn pressure_cap_small_gains_cycle_model_and_determinism() {
         let mut src = Vec::new();
         for i in 0..8 {
-            src.push(ld(10 + i, 1, 8 * i64::from(i)));
-            src.push(mul(20 + i, 10 + i, 10 + i));
-            src.push(add(30 + i, if i == 0 { 3 } else { 29 + i }, 20 + i));
+            src.extend([ld(10 + i, 1, 8 * i64::from(i)), mul(20 + i, 10 + i, 10 + i), add(30 + i, if i == 0 { 3 } else { 29 + i }, 20 + i)]);
         }
         let out = run(&src, &[37]);
-        assert_permutation(&src, &out);
-        let uses = |r: u32| out.iter().map(|m| node_of(m).unwrap().uses().iter().filter(|u| **u == v(r)).count() as u32).sum::<u32>();
-        // Live-in: the base v1 and the accumulator's start v3.
-        let mut live = 2i32;
-        let mut peak = live;
-        let mut left: Vec<u32> = (0..64).map(uses).collect();
+        assert_perm(&src, &out);
+        let mut left: Vec<u32> = (0..64).map(|r| out.iter().map(|m| node_of(m).unwrap().uses().iter().filter(|u| **u == v(r)).count() as u32).sum()).collect();
+        let (mut live, mut peak) = (2i32, 2i32);
         for m in &out {
             let n = node_of(m).unwrap();
             live += n.defs().len() as i32;
-            for r in n.uses() {
-                let i = r.as_vreg().unwrap().index();
-                left[i] -= 1;
-                if left[i] == 0 {
-                    live -= 1;
-                }
-            }
+            for r in n.uses() { let i = r.as_vreg().unwrap().index(); left[i] -= 1; if left[i] == 0 { live -= 1; } }
             peak = peak.max(live);
         }
-        // The original order holds the base, the accumulator and one load.
-        assert!(peak <= 3 + PRESSURE_SLACK, "peak {peak}: {out:?}");
-    }
+        assert!(peak <= 3 + PRESSURE_SLACK, "peak {peak}");
 
-    #[test]
-    fn fallback_over_the_cap_keeps_the_original_order() {
-        // Hoisting the load first leaves only `v3 = v2 + v0` ready, which
-        // no longer fits: the fallback would raise the peak by one.
-        let src = [add(3, 2, 0), add(5, 3, 0), add(7, 2, 3), ld(9, 2, 0)];
-        assert_eq!(run(&src, &[5, 7, 9]), src);
-    }
+        // Fallback over cap, dead pair result, small gains keep original order.
+        let s1 = [add(3, 2, 0), add(5, 3, 0), add(7, 2, 3), ld(9, 2, 0)];
+        let s2 = [mul(3, 2, 2), add(5, 1, 3), ldp(7, 8, 2), ldp(9, 10, 7)];
+        let s3 = [ld(10, 1, 0), ld(11, 10, 0), mul(13, 11, 11), ld(12, 2, 0)];
+        assert_eq!((run(&s1, &[5, 7, 9]), run(&s2, &[5, 9, 10]), run(&s3, &[12, 13])), (s1.to_vec(), s2.to_vec(), s3.to_vec()));
 
-    fn ldp(rd1: u32, rd2: u32, base: u32) -> MInst {
-        MInst::LoadPair { op: LoadOp::X64, rd1: v(rd1), rd2: v(rd2), mem: AMode::RegOff { rn: v(base), off: 0 } }
-    }
-
-    #[test]
-    fn dead_pair_result_does_not_raise_the_cap() {
-        // v8 is never read: it holds a register only at its `ldp`, so the
-        // original peak leaves no room to hoist the `ldp` chain above the
-        // multiply.
-        let src = [mul(3, 2, 2), add(5, 1, 3), ldp(7, 8, 2), ldp(9, 10, 7)];
-        assert_eq!(run(&src, &[5, 9, 10]), src);
-    }
-
-    #[test]
-    fn got_address_does_not_cross_a_store() {
-        let got = MInst::SymbolAddr { rd: v(10), target: forge_codegen::RelocTarget::Func(forge_ir::FuncId(0)), offset: 0, got: true };
-        assert!(node_of(&got).unwrap().mem == Mem::Load);
-        let src = [ld(1, 2, 0), mul(3, 1, 1), mul(4, 3, 3), st(4, 5), got, ld(11, 10, 0), mul(12, 11, 11), add(13, 12, 4)];
-        let out = run(&src, &[13]);
-        assert!(pos(&out, st(4, 5)) < pos(&out, got), "{out:?}");
-    }
-
-    #[test]
-    fn small_gains_keep_the_original_order() {
-        // The independent load would issue one cycle sooner: not worth it.
-        let src = [ld(10, 1, 0), ld(11, 10, 0), mul(13, 11, 11), ld(12, 2, 0)];
-        assert_eq!(run(&src, &[12, 13]), src);
-    }
-
-    #[test]
-    fn model_counts_latency_and_issue_width() {
         let nodes: Vec<Node> = [ld(10, 1, 0), add(11, 10, 3), ld(20, 2, 0), add(21, 20, 3)].iter().map(|m| node_of(m).unwrap()).collect();
-        let raw = [0u64, 1, 0, 1 << 2];
-        let mut d = Vec::new();
-        // ld; add (waits 4); ld (pairs with the add); add (waits 4).
-        assert_eq!(model_cycles(&[0, 1, 2, 3], &nodes, &raw, &mut d), 9);
-        // Both loads issue together.
-        assert_eq!(model_cycles(&[0, 2, 1, 3], &nodes, &raw, &mut d), 5);
-    }
+        let (raw, mut d) = ([0u64, 1, 0, 1 << 2], Vec::new());
+        assert_eq!((model_cycles(&[0, 1, 2, 3], &nodes, &raw, &mut d), model_cycles(&[0, 2, 1, 3], &nodes, &raw, &mut d)), (9, 5));
 
-    #[test]
-    fn deterministic_and_bounded() {
-        let mut src = Vec::new();
-        for i in 0..100u32 {
-            src.push(ld(100 + i, i % 7, i64::from(i) * 8));
-            src.push(add(200 + i, 100 + i, (i + 3) % 7));
-        }
-        let mut uses = vec![1u32; 512];
-        uses[..7].fill(200);
-        let classes = vec![RegClass::Int; 512];
+        let src: Vec<MInst> = (0..100u32).flat_map(|i| [ld(100 + i, i % 7, i64::from(i) * 8), add(200 + i, 100 + i, (i + 3) % 7)]).collect();
+        let mut uses = vec![1u32; 512]; uses[..7].fill(200);
         let mb = [MBlock { id: 0, start: 0, end: src.len() as u32, ..Default::default() }];
-        let mut a = src.clone();
-        let mut b = src.clone();
-        schedule(&mut a, &mut [], &mb, &[true], &uses, &classes, &mut Scratch::default());
-        let mut s = Scratch::default();
-        schedule(&mut b, &mut [], &mb, &[true], &uses, &classes, &mut s);
+        let (mut a, mut b, mut s) = (src.clone(), src.clone(), Scratch::default());
+        schedule(&mut a, &mut [], &mb, &[true], &uses, &[RegClass::Int; 512], &mut Scratch::default());
+        schedule(&mut b, &mut [], &mb, &[true], &uses, &[RegClass::Int; 512], &mut s);
         assert_eq!(a, b);
-        assert_permutation(&src, &a);
-        // Nothing leaves its region of MAX_REGION instructions.
-        for (c, chunk) in src.chunks(MAX_REGION).enumerate() {
-            assert_permutation(chunk, &a[c * MAX_REGION..c * MAX_REGION + chunk.len()]);
-        }
-        // Scratch counters are back to zero.
+        assert_perm(&src, &a);
+        for (c, chunk) in src.chunks(MAX_REGION).enumerate() { assert_perm(chunk, &a[c * MAX_REGION..c * MAX_REGION + chunk.len()]); }
         assert!(s.remaining.iter().chain(s.region_uses.iter()).all(|&x| x == 0));
     }
 }

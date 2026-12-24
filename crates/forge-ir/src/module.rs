@@ -246,56 +246,36 @@ pub struct FuncDecl {
     pub linkage: Linkage,
     pub inline: InlineHint,
     pub cold: bool,
-    /// The function never returns (e.g. panics); calls to it end a path.
     pub noreturn: bool,
-    /// Calls of the function never unwind (see [`ModuleDecls::unwind`]).
     pub nounwind: bool,
-    /// Drop glue (`drop_in_place::<T>`): it destroys the value its
-    /// argument points to, and is called wherever such a value dies.
     pub drop_glue: bool,
-    /// Bitmask of parameters (`0..NOCAPTURE_MAX_ARGS`) proven not to capture their pointer
-    /// argument (populated by `forge-opt::fnattr` alongside ABI `nocapture`).
+    /// Bitmask of leading parameters (`0..NOCAPTURE_MAX_ARGS`) proven non-capturing.
     #[serde(skip)]
     pub nocapture: u32,
-    /// Explicit host import, independent of the linker symbol name.
     #[serde(skip)]
     pub wasm_import: Option<Box<WasmImport>>,
-    /// Per-function target features enabled beyond the compilation baseline
-    /// (`#[target_feature(enable = "...")]`), sorted and deduplicated.
-    /// A callee may be inlined into a caller only when every feature required
-    /// by the callee is also enabled on the caller.
+    /// Per-function target features enabled beyond the compilation baseline, sorted and deduplicated.
     #[serde(skip)]
     pub target_features: Option<Box<TargetFeatures>>,
-    /// True when the function has explicit per-function `#[target_feature]`
-    /// attributes (as opposed to session-wide features such as
-    /// `-C target-cpu=x86-64-v3` copied onto every function).
+    /// True when the function has explicit per-function `#[target_feature]` attributes.
     #[serde(skip)]
     pub explicit_target_features: bool,
-    /// Explicit minimum function code alignment in bytes (`#[align(N)]`), or
-    /// `0` when unspecified (use the backend default).
+    /// Explicit minimum code alignment in bytes (`0` = backend default).
     #[serde(default)]
     pub align: u32,
 }
 
 impl FuncDecl {
-    /// Target features required by this function beyond the baseline.
     #[inline]
     pub fn target_features(&self) -> &[String] {
         self.target_features.as_deref().map_or(&[], TargetFeatures::as_slice)
     }
 
-    /// True when every target feature required by `self` (as a callee) is also
-    /// enabled on `caller` (directly or via target-feature implication),
-    /// allowing `self` to be inlined into `caller`.
     #[inline]
     pub fn target_features_compatible_with(&self, caller: &FuncDecl) -> bool {
         self.target_features_compatible_with_arch(caller, None)
     }
 
-    /// Like [`Self::target_features_compatible_with`], taking an optional
-    /// target architecture to resolve shared feature names such as `"aes"`
-    /// (`sse2` on x86-64, `neon` on aarch64) and `"sm4"` (`avx2` on x86-64,
-    /// `neon` on aarch64).
     #[inline]
     pub fn target_features_compatible_with_arch(&self, caller: &FuncDecl, arch: Option<TargetArch>) -> bool {
         match (&self.target_features, &caller.target_features) {
@@ -754,95 +734,45 @@ const FILE_BITS: u32 = 28;
 const LINE_BITS: u32 = 24;
 const COL_BITS: u32 = 12;
 
-/// A location of the format before columns (32 bits: file index in 14
-/// bits, line in 18) as a [`pack_loc`] location, without a column. The
-/// sidecars and the text written then are still read.
-#[inline]
-pub fn legacy_loc(old: u32) -> u64 {
-    if old == 0 { 0 } else { pack_loc(old >> 18, old & ((1 << 18) - 1), 0) }
-}
-
 /// File index, line and column of a [`pack_loc`] location.
 #[inline]
 pub fn unpack_loc(loc: u64) -> (u32, u32, u32) {
     ((loc >> (LINE_BITS + COL_BITS)) as u32, (loc >> COL_BITS) as u32 & ((1 << LINE_BITS) - 1), loc as u32 & ((1 << COL_BITS) - 1))
 }
 
-/// Declarations of everything a module can reference. Shared read-only by
-/// all function compilations, so codegen can run on many threads at once.
+/// Read-only module declarations shared across parallel function compilations.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct ModuleDecls {
     pub funcs: Vec<FuncDecl>,
     pub datas: Vec<DataDecl>,
-    /// Alternate symbols aliasing an existing data definition.
     #[serde(skip)]
     pub data_aliases: Vec<DataAlias>,
-    /// Panics unwind (`panic=unwind`): a call may leave its caller through
-    /// an unwind edge ([`InstData::Invoke`](crate::InstData::Invoke)) or,
-    /// without one, straight out of the function, unless the callee is
-    /// `nounwind`. When false (the default) no call unwinds.
     pub unwind: bool,
-    /// A `trap` right after the call of a `noreturn` function takes no
-    /// code (what LLVM does for Rust: `NoTrapAfterNoreturn`). When false
-    /// (the default) a callee that returns anyway runs into the trap.
     pub no_trap_after_noreturn: bool,
-    /// `trap 1` marks a point the program never reaches (Rust's
-    /// `unreachable`): a `switch` whose default only is that trap need not
-    /// test for it. When false (the default) the trap is reached.
     pub unreachable_traps: bool,
-    /// Floating-point `fadd` and `fmul` may commute their operands even when
-    /// both could be NaN (Rust RFC 3514 leaves arithmetic NaN sign and
-    /// payload unspecified). When false (the default), strict IEEE-754
-    /// destination-NaN ordering is preserved unless an operand is known
-    /// non-NaN.
+    /// Allow commuting `fadd`/`fmul` operands when both could be NaN (Rust RFC 3514).
     #[serde(skip)]
     pub commute_float_nans: bool,
-    /// `fmin` and `fmax` of two zeros of opposite signs may give either one
-    /// (Rust's `f32::min` and `f32::max`). When false (the default), -0 is
-    /// less than +0. Only x86-64 reads it: the instructions of the other
-    /// targets order the zeros.
+    /// Allow `fmin`/`fmax` of `-0.0` and `+0.0` to return either zero.
     #[serde(skip)]
     pub unordered_float_zeros: bool,
-    /// The personality routine of functions with landing pads
-    /// (`rust_eh_personality` when not set).
     pub personality: Option<FuncId>,
-    /// The module is a whole program (the whole-program mode linked every
-    /// Rust crate into it): interprocedural passes that only pay off with
-    /// most functions local run.
     pub whole_program: bool,
-    /// After [`merge_modules`], by function: the number (in the merge) of
-    /// the module its body comes from; [`HOME_SHARED`] when several modules
-    /// had a body for it (copies of an `#[inline]` function, weak
-    /// duplicates); `u32::MAX` without a body. Empty otherwise. See
-    /// [`ModuleDecls::from_another_module`].
+    /// Origin module index per function after [`merge_modules`] (`HOME_SHARED` if multiple, `u32::MAX` if decl-only).
     pub home: Vec<u32>,
-    /// Whether pointers in this module are 32-bit (`Type::I32`) instead of 64-bit (`Type::I64`).
     #[serde(skip)]
     pub ptr_32: bool,
-    /// wasm32: the optional WebAssembly features the module may use, the
-    /// enabled target features among [`WasmFeatures::ALL`]. They agree with
-    /// `cfg(target_feature)`. See [`ModuleDecls::wasm_simd`] for
-    /// [`WasmFeatures::SIMD128`].
     #[serde(skip)]
     pub wasm_features: WasmFeatures,
-    /// Enables x86-64-specific cost decisions in the optimizer.
     #[serde(skip)]
     pub x86_64: bool,
-    /// Marks an AArch64 target (used for arch-specific target-feature
-    /// implications such as `aes -> neon` and `sm4 -> neon`).
     #[serde(skip)]
     pub aarch64: bool,
-    /// The backend sums bytes into 32-bit lanes in one instruction (AArch64
-    /// DotProd). Set from the target by the driver, off otherwise.
     #[serde(skip)]
     pub dot_product: bool,
-    /// Unwinding goes through MSVC C++ EH funclets (`*-windows-msvc`): the
-    /// backend runs handler and cleanup code as separate funclets
-    /// (`forge_codegen::wineh`), and the optimizer keeps to the shapes they
-    /// can express.
+    /// Unwinding uses MSVC C++ EH funclets (`*-windows-msvc`).
     #[serde(skip)]
     pub msvc_eh: bool,
-    /// Source-level debug information (`-Cdebuginfo`); `None` without it.
     pub debug: Option<Box<DebugInfo>>,
     #[serde(skip)]
     func_names: NameIndex,
@@ -1260,17 +1190,17 @@ fn remap_body(
     }
 }
 
-/// Whether the calls of a symbol that two modules declare never unwind.
-/// `kept` is the declaration that stays; each one comes with whether calls
-/// unwind in its module ([`ModuleDecls::unwind`]).
-///
-/// A strong definition knows its body and settles it. Any other declaration
-/// only speaks for the calls of its own module: one crate may call an
-/// `extern "C-unwind"` function that another one declares `extern "C"`, and
-/// the landing pads of the first must stay. One declaration that may unwind
-/// is therefore enough. A weak definition is no better than an import here:
-/// the linker may pick another one that unwinds. A module where calls do not
-/// unwind leaves `nounwind` unset, which says nothing.
+/// Merge `replacement` over existing declaration `ed`, inheriting conservative flags.
+fn merge_decl_over(mut replacement: FuncDecl, ed: &FuncDecl, unwinds: bool, out_unwinds: bool) -> FuncDecl {
+    replacement.noreturn = merged_noreturn(&replacement, ed);
+    replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
+    replacement.cold |= ed.cold;
+    replacement.drop_glue |= ed.drop_glue;
+    replacement.align = replacement.align.max(ed.align);
+    replacement
+}
+
+/// Strong definitions settle `nounwind`; otherwise any unwinding module without `nounwind` wins.
 fn merged_nounwind((kept, kept_unwinds): (&FuncDecl, bool), (other, other_unwinds): (&FuncDecl, bool)) -> bool {
     if kept.linkage.is_strong_definition() {
         return kept.nounwind;
@@ -1279,9 +1209,6 @@ fn merged_nounwind((kept, kept_unwinds): (&FuncDecl, bool), (other, other_unwind
     !may_unwind && (kept.nounwind || other.nounwind)
 }
 
-/// Like [`merged_nounwind`], for `noreturn`: a crate that only calls the
-/// symbol where it diverges may declare it `-> !`, and another one read what
-/// the call wrote. Left unset, it always means that calls may return.
 fn merged_noreturn(kept: &FuncDecl, other: &FuncDecl) -> bool {
     kept.noreturn && (other.noreturn || kept.linkage.is_strong_definition())
 }
@@ -1394,13 +1321,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             home[e.index()] = HOME_SHARED;
                         } else if defined {
                             let ed = &mut out.decls.funcs[e.index()];
-                            let mut replacement = d;
-                            replacement.noreturn = merged_noreturn(&replacement, ed);
-                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
-                            replacement.cold |= ed.cold;
-                            replacement.drop_glue |= ed.drop_glue;
-                            replacement.align = replacement.align.max(ed.align);
-                            *ed = replacement;
+                            *ed = merge_decl_over(d, ed, unwinds, out_unwinds);
                             keep[i] = true;
                         }
                         e
@@ -1459,19 +1380,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                     } else if d.linkage.supersedes(el) {
                         let ed = &mut out.decls.funcs[e.index()];
                         if !el.is_definition() {
-                            let mut replacement = d;
-                            replacement.noreturn = merged_noreturn(&replacement, ed);
-                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
-                            replacement.cold |= ed.cold;
-                            replacement.drop_glue |= ed.drop_glue;
-                            replacement.align = replacement.align.max(ed.align);
-                            *ed = replacement;
+                            *ed = merge_decl_over(d, ed, unwinds, out_unwinds);
                         } else if !defined && edef {
-                            // The earlier body stays: this copy is a declaration
-                            // without one (a strong reference next to a weak
-                            // definition), so only the symbol's linkage changes.
-                            // The signature, target features and other attributes
-                            // describe the kept body, and the inliner gates on them.
+                            // Earlier body stays; only upgrade linkage.
                             ed.noreturn = merged_noreturn(ed, &d);
                             ed.nounwind = merged_nounwind((ed, out_unwinds), (&d, unwinds));
                             ed.linkage = d.linkage;
@@ -1479,10 +1390,6 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                             if defined
                                 && let Some(debug) = out.decls.debug.as_deref_mut()
                             {
-                                // The debug entry must describe the prevailing
-                                // body: this module brings one. A
-                                // declaration-only duplicate leaves the earlier
-                                // body (and its entry) in place.
                                 debug.funcs.retain(|df| df.func != e);
                             }
                             *ed = d;
@@ -1490,18 +1397,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                         keep[i] = defined;
                         e
                     } else {
-                        // A duplicate definition: one body stays, the first
-                        // one - unless only this module brought a body. The
-                        // linkages need not match: a declaration of one
-                        // linkage and the body under another name one symbol.
                         if defined && !edef {
                             let ed = &mut out.decls.funcs[e.index()];
-                            let mut replacement = d;
-                            replacement.noreturn = merged_noreturn(&replacement, ed);
-                            replacement.nounwind = merged_nounwind((&replacement, unwinds), (ed, out_unwinds));
-                            replacement.cold |= ed.cold;
-                            replacement.drop_glue |= ed.drop_glue;
-                            replacement.align = replacement.align.max(ed.align);
+                            let mut replacement = merge_decl_over(d, ed, unwinds, out_unwinds);
                             if el.supersedes(replacement.linkage) {
                                 replacement.linkage = el;
                             }
@@ -1635,42 +1533,32 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
             }
             _ => false,
         };
+        let remap_one = |id: FuncId, body: &mut Function, placed: &mut BitSet| {
+            remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mismatched_in, placed);
+            if remap_debug_locs {
+                for l in body.locs.iter_mut().filter(|l| **l != 0) {
+                    let (file, line, col) = unpack_loc(*l);
+                    let mapped = file_map.get(file as usize).copied().unwrap_or(u32::MAX);
+                    *l = pack_loc(mapped, line, col);
+                }
+            } else if !body.locs.is_empty() {
+                body.locs = Vec::new();
+            }
+        };
         if kept.len() >= 128 && crate::threads::limit() > 1 {
-            let funcs = &out.decls.funcs;
-            let file_map_ref = &file_map;
-            let mismatched_ref = &mismatched_in;
             let num_chunks = kept.len().div_ceil(32);
             let chunks = Mutex::new(kept.chunks_mut(32));
             crate::threads::run(num_chunks, || {
                 let mut local_placed = BitSet::default();
-                loop {
-                    let Some(chunk) = chunks.lock().unwrap().next() else { break };
+                while let Some(chunk) = chunks.lock().unwrap().next() {
                     for (id, body) in chunk {
-                        remap_body(body, &funcs[id.index()].name, &fmap, &dmap, identity_map, mismatched_ref, &mut local_placed);
-                        if remap_debug_locs {
-                            for l in body.locs.iter_mut().filter(|l| **l != 0) {
-                                let (file, line, col) = unpack_loc(*l);
-                                let mapped = file_map_ref.get(file as usize).copied().unwrap_or(u32::MAX);
-                                *l = pack_loc(mapped, line, col);
-                            }
-                        } else if !body.locs.is_empty() {
-                            body.locs = Vec::new();
-                        }
+                        remap_one(*id, body, &mut local_placed);
                     }
                 }
             });
         } else {
             for (id, body) in &mut kept {
-                remap_body(body, &out.decls.funcs[id.index()].name, &fmap, &dmap, identity_map, &mismatched_in, &mut placed);
-                if remap_debug_locs {
-                    for l in body.locs.iter_mut().filter(|l| **l != 0) {
-                        let (file, line, col) = unpack_loc(*l);
-                        let mapped = file_map.get(file as usize).copied().unwrap_or(u32::MAX);
-                        *l = pack_loc(mapped, line, col);
-                    }
-                } else if !body.locs.is_empty() {
-                    body.locs = Vec::new();
-                }
+                remap_one(*id, body, &mut placed);
             }
         }
         if !superseded.is_empty() {

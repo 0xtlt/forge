@@ -1,46 +1,8 @@
 //! Lifetime-based coloring of local IR [`StackSlot`]s.
-//!
-//! Assigns non-interfering local stack slots to shared frame color groups so
-//! backends lay out one stack region per group instead of one per IR slot.
-//!
-//! Soundness invariants:
-//! * Any slot whose address escapes (passed to a non-`sret`/non-`byref` call,
-//!   stored to memory, compared with `icmp`, converted, returned, merged in a
-//!   `select` or block parameter with another origin, etc.) is treated as live
-//!   from its `StackAddr` through every reachable program point (including
-//!   around loops).
-//! * Non-escaping slots are tracked with exact forward reachability
-//!   (`touched_before`) intersected with backward liveness (`used_after`) over
-//!   the full CFG, respecting loop back-edges and unwind edges.
-//! * A write kills a slot for backward liveness only when it provably
-//!   overwrites every byte `[0, size)` before any read (either a single full
-//!   `Store`/`MemOp` or, for `size <= 64`, a set of stores in the same block
-//!   covering all bytes before any read or invoking call).
-//! * Two slots accessed by the same instruction (e.g. `memcpy(dst, src)` or
-//!   `call(sret, byref)`) always interfere.
-//! * The stack-protector canary slot, zero-sized slots, small volatile-accessed
-//!   slots (`size <= 64`), and slots unreferenced in the IR layout are never
-//!   merged with any other slot.
-//! * An escaped slot with [`InstData::Lifetime`] markers (a *scoped* slot,
-//!   from MIR `StorageLive`/`StorageDead`) is live from its
-//!   `lifetime_start`, or any use of it, up to its `lifetime_end`, instead
-//!   of from its `StackAddr` on: the IR may not touch a dead slot through
-//!   any pointer. Its `StackAddr` (which passes hoist and share) starts
-//!   nothing, and a direct access or use of its address outside the
-//!   markers starts its lifetime again there. Of a non-escaping slot only
-//!   the `lifetime_start` counts: nothing reads what the slot held before
-//!   it (as after a full overwrite, which partial stores never are); its
-//!   exact liveness does the rest, and its `lifetime_end` adds nothing.
 
 use forge_ir::analysis::{Cfg, reverse_postorder};
 use forge_ir::*;
 use smallvec::SmallVec;
-
-/// `FORGE_NO_SLOT_COLOR=1` disables local IR stack-slot lifetime coloring.
-pub fn slot_color_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_NO_SLOT_COLOR").is_none())
-}
 
 /// Result of coloring local IR stack slots `0..f.slots.len()`.
 #[derive(Clone, Debug)]
@@ -138,8 +100,7 @@ pub fn color_stack_slots(
     let nb = f.blocks.len();
     let max_words = MAX_BLOCK_WORDS / nb.max(1);
     let slot_cap = MAX_SLOTS.min(max_words.saturating_mul(64));
-    if !slot_color_enabled()
-        || nslots < 2
+    if nslots < 2
         || nslots >= ORIG_MULTI as usize
         || f.layout.is_empty()
         || slot_cap < 2
@@ -1054,1202 +1015,500 @@ mod tests {
     use super::*;
     use forge_ir::builder::{FunctionBuilder, SsaState};
 
-    fn make_decls() -> ModuleDecls {
-        ModuleDecls::default()
+    struct SlotFn { decls: ModuleDecls, f: Function, ssa: SsaState, cur: Block }
+
+    impl SlotFn {
+        fn new(name: &str, params: &[Type], rets: &[Type]) -> (Self, Vec<Value>) {
+            let mut f = Function::new(name, Signature::new(params, rets));
+            let entry = f.append_block();
+            let ps = params.iter().map(|&t| f.append_block_param(entry, t)).collect();
+            (Self { decls: ModuleDecls::default(), f, ssa: SsaState::default(), cur: entry }, ps)
+        }
+        fn i64(name: &str) -> Self { Self::new(name, &[], &[Type::I64]).0 }
+        fn b(&mut self) -> FunctionBuilder<'_> { let mut b = FunctionBuilder::new(&mut self.f, &mut self.ssa); b.switch_to_block(self.cur); b }
+        fn decl(&mut self, name: &str, params: &[Type], rets: &[Type]) -> FuncId { self.decls.declare_func(name, Signature::new(params, rets), Linkage::Import) }
+        fn decl_sret(&mut self, name: &str) -> FuncId {
+            let mut sig = Signature::new(&[], &[]);
+            sig.params.push(AbiParam { ty: Type::I64, purpose: ArgPurpose::StructReturn, ..AbiParam::new(Type::I64) });
+            self.decls.declare_func(name, sig, Linkage::Import)
+        }
+        fn slot(&mut self, sz: u32, align: u32) -> StackSlot { self.f.create_stack_slot(sz, align) }
+        fn slots(&mut self, n: usize, sz: u32, align: u32) -> Vec<StackSlot> { (0..n).map(|_| self.slot(sz, align)).collect() }
+        fn blk(&mut self) -> Block { self.f.append_block() }
+        fn blk_p(&mut self, tys: &[Type]) -> (Block, Vec<Value>) { let b = self.blk(); let ps = tys.iter().map(|&t| self.f.append_block_param(b, t)).collect(); (b, ps) }
+        fn at(&mut self, b: Block) { self.cur = b; }
+        fn addr(&mut self, s: StackSlot) -> Value { self.b().stack_addr(s, 0) }
+        fn k(&mut self, v: i64) -> Value { self.b().iconst(Type::I64, v) }
+        fn k32(&mut self, v: i64) -> Value { self.b().iconst(Type::I32, v) }
+        fn st(&mut self, v: Value, p: Value, off: i32) { self.b().store(MemFlags::trusted(), v, p, off); }
+        fn st_k(&mut self, k: i64, p: Value, off: i32) { let v = self.k(k); self.st(v, p, off); }
+        fn ld(&mut self, p: Value, off: i32) -> Value { self.b().load(Type::I64, MemFlags::trusted(), p, off) }
+        fn st_ld(&mut self, s: StackSlot, v: Value) -> Value { let p = self.addr(s); self.st(v, p, 0); self.ld(p, 0) }
+        fn st_ld_k(&mut self, s: StackSlot, k: i64) -> Value { let v = self.k(k); self.st_ld(s, v) }
+        fn add(&mut self, a: Value, b: Value) -> Value { self.b().iadd(a, b) }
+        fn add_ret(&mut self, a: Value, b: Value) { let s = self.add(a, b); self.ret(&[s]); }
+        fn lt(&mut self, a: Value, b: Value) -> Value { self.b().icmp(IntCC::Ult, a, b) }
+        fn life(&mut self, start: bool, s: StackSlot) { self.b().lifetime(if start { LifetimeKind::Start } else { LifetimeKind::End }, s); }
+        fn call(&mut self, f: FuncId, args: &[Value], rets: &[Type]) -> Option<Value> {
+            let mut b = self.b();
+            let i = b.call(f, args, rets);
+            (!rets.is_empty()).then(|| b.func.first_result(i))
+        }
+        fn jmp(&mut self, to: Block, args: &[Value]) { self.b().jump(to, args); }
+        fn brif(&mut self, c: Value, t: Block, ta: &[Value], e: Block, ea: &[Value]) { self.b().brif(c, t, ta, e, ea); }
+        fn ret(&mut self, vs: &[Value]) { self.b().ret(vs); }
+        fn color(&self) -> SlotColoring {
+            let sizes: Vec<u32> = self.f.slots.iter().map(|s| s.size).collect();
+            let aligns: Vec<u32> = self.f.slots.iter().map(|s| s.align).collect();
+            color_stack_slots(&self.f, &self.decls, None, &sizes, &aligns)
+        }
+        fn rev_chain(&mut self, n: usize, mut step: impl FnMut(&mut Self)) {
+            let (dead, chain) = (self.blk(), (0..n).map(|_| self.blk()).collect::<Vec<_>>());
+            self.jmp(chain[n - 1], &[]);
+            self.at(dead); let z = self.k(0); self.ret(&[z]);
+            for i in (1..n).rev() { self.at(chain[i]); step(self); self.jmp(chain[i - 1], &[]); }
+            self.at(chain[0]);
+        }
     }
 
     #[test]
     fn disjoint_same_block_slots_share_one_group() {
-        let mut f = Function::new("disjoint", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(16, 8);
-        let s1 = f.create_stack_slot(16, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let c1 = b.iconst(Type::I64, 11);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c2 = b.iconst(Type::I64, 22);
-        b.store(MemFlags::trusted(), c2, p1, 0);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let sum = b.iadd(v0, v1);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
-        assert_eq!(c.groups.len(), 1);
-        assert_eq!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("disjoint");
+        let (s0, s1) = (g.slot(16, 8), g.slot(16, 8));
+        let (v0, v1) = (g.st_ld_k(s0, 11), g.st_ld_k(s1, 22));
+        g.add_ret(v0, v1);
+        let c = g.color();
+        assert_eq!((c.groups.len(), c.group_of[0]), (1, c.group_of[1]));
     }
 
     #[test]
     fn disjoint_slots_in_a_function_with_more_blocks_than_the_old_cap_share() {
-        // The per-block slot bitsets are one word per block here: a long
-        // chain of blocks with two slots stays far inside the word budget,
-        // where a flat block-count cap gave every slot its own group.
-        let mut f = Function::new("many_blocks", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(8, 8);
-        let s1 = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let c1 = b.iconst(Type::I64, 11);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let n: usize = 2100;
-        let chain: Vec<Block> = (0..n).map(|_| b.create_block()).collect();
-        b.jump(chain[0], &[]);
-        for i in 0..n - 1 {
-            b.switch_to_block(chain[i]);
-            b.jump(chain[i + 1], &[]);
-        }
-        b.switch_to_block(chain[n - 1]);
-        let p1 = b.stack_addr(s1, 0);
-        let c2 = b.iconst(Type::I64, 22);
-        b.store(MemFlags::trusted(), c2, p1, 0);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let sum = b.iadd(v0, v1);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
-        assert_eq!(c.groups.len(), 1);
-        assert_eq!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("many_blocks");
+        let (s0, s1) = (g.slot(8, 8), g.slot(8, 8));
+        let v0 = g.st_ld_k(s0, 11);
+        let chain: Vec<Block> = (0..2100).map(|_| g.blk()).collect();
+        g.jmp(chain[0], &[]);
+        for w in chain.windows(2) { g.at(w[0]); g.jmp(w[1], &[]); }
+        g.at(*chain.last().unwrap());
+        let v1 = g.st_ld_k(s1, 22);
+        g.add_ret(v0, v1);
+        let c = g.color();
+        assert_eq!((c.groups.len(), c.group_of[0]), (1, c.group_of[1]));
     }
 
     #[test]
     fn overlapping_same_block_slots_do_not_share() {
-        let mut f = Function::new("overlap", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(8, 8);
-        let s1 = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c1 = b.iconst(Type::I64, 11);
-        let c2 = b.iconst(Type::I64, 22);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        b.store(MemFlags::trusted(), c2, p1, 0);
-        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let sum = b.iadd(v0, v1);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
-        assert_eq!(c.groups.len(), 2);
-        assert_ne!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("overlap");
+        let (s0, s1) = (g.slot(8, 8), g.slot(8, 8));
+        let (p0, p1) = (g.addr(s0), g.addr(s1));
+        g.st_k(11, p0, 0); g.st_k(22, p1, 0);
+        let (v0, v1) = (g.ld(p0, 0), g.ld(p1, 0));
+        g.add_ret(v0, v1);
+        let c = g.color();
+        assert!(c.groups.len() == 2 && c.group_of[0] != c.group_of[1]);
     }
 
     #[test]
     fn loop_carried_slot_does_not_share_with_loop_local_slot() {
-        let mut f = Function::new("loop_carry", Signature::new(&[Type::I64], &[Type::I64]));
-        let s0 = f.create_stack_slot(8, 8);
-        let s1 = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let n = b.append_block_param(entry, Type::I64);
-        let header = b.create_block();
-        let i = b.append_block_param(header, Type::I64);
-        let exit = b.create_block();
-
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let zero = b.iconst(Type::I64, 0);
-        b.store(MemFlags::trusted(), zero, p0, 0);
-        b.jump(header, &[zero]);
-
-        b.switch_to_block(header);
-        // s1 is written while s0 is live across the loop back-edge.
-        let acc = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let next_acc = b.iadd(acc, i);
-        b.store(MemFlags::trusted(), next_acc, p0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        b.store(MemFlags::trusted(), i, p1, 0);
-        let tmp = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let one = b.iconst(Type::I64, 1);
-        let next_i = b.iadd(tmp, one);
-        let cond = b.icmp(IntCC::Ult, next_i, n);
-        b.brif(cond, header, &[next_i], exit, &[]);
-
-        b.switch_to_block(exit);
-        let res = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        b.ret(&[res]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
-        assert_eq!(c.groups.len(), 2);
-        assert_ne!(c.group_of[0], c.group_of[1]);
+        let (mut g, ps) = SlotFn::new("loop_carry", &[Type::I64], &[Type::I64]);
+        let (s0, s1, (hdr, hps), exit) = (g.slot(8, 8), g.slot(8, 8), g.blk_p(&[Type::I64]), g.blk());
+        let (p0, z) = (g.addr(s0), g.k(0));
+        g.st(z, p0, 0); g.jmp(hdr, &[z]);
+        g.at(hdr);
+        let acc = g.ld(p0, 0);
+        let next_acc = g.add(acc, hps[0]);
+        g.st(next_acc, p0, 0);
+        let (tmp, one) = (g.st_ld(s1, hps[0]), g.k(1));
+        let next_i = g.add(tmp, one);
+        let cond = g.lt(next_i, ps[0]);
+        g.brif(cond, hdr, &[next_i], exit, &[]);
+        g.at(exit); let res = g.ld(p0, 0); g.ret(&[res]);
+        let c = g.color();
+        assert!(c.groups.len() == 2 && c.group_of[0] != c.group_of[1]);
     }
 
     #[test]
     fn escaped_slot_held_across_call_does_not_share() {
-        let mut decls = ModuleDecls::default();
-        let ext_fn = decls.declare_func("ext_capture", Signature::new(&[Type::I64], &[]), Linkage::Import);
-        let ext_use = decls.declare_func("ext_use", Signature::new(&[], &[Type::I64]), Linkage::Import);
-
-        let mut f = Function::new("escaped", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(8, 8);
-        let s1 = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let c1 = b.iconst(Type::I64, 42);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        b.call(ext_fn, &[p0], &[]);
-        // s1 is non-escaping, used after ext_capture(p0) and before ext_use()
-        let p1 = b.stack_addr(s1, 0);
-        let c2 = b.iconst(Type::I64, 99);
-        b.store(MemFlags::trusted(), c2, p1, 0);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let call_i = b.call(ext_use, &[], &[Type::I64]);
-        let r0 = b.func.first_result(call_i);
-        let sum = b.iadd(v1, r0);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &decls, None, &[8, 8], &[8, 8]);
-        assert_eq!(c.groups.len(), 2);
-        assert_ne!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("escaped");
+        let (ext, ext_use) = (g.decl("ext_capture", &[Type::I64], &[]), g.decl("ext_use", &[], &[Type::I64]));
+        let (s0, s1) = (g.slot(8, 8), g.slot(8, 8));
+        let p0 = g.addr(s0); g.st_k(42, p0, 0); g.call(ext, &[p0], &[]);
+        let (v1, r0) = (g.st_ld_k(s1, 99), g.call(ext_use, &[], &[Type::I64]).unwrap());
+        g.add_ret(v1, r0);
+        let c = g.color();
+        assert!(c.groups.len() == 2 && c.group_of[0] != c.group_of[1]);
     }
 
     #[test]
     fn pointer_comparison_escapes_slots() {
-        let mut f = Function::new("ptr_cmp", Signature::new(&[], &[Type::I8]));
-        let s0 = f.create_stack_slot(8, 8);
-        let s1 = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let eq = b.icmp(IntCC::Eq, p0, p1);
-        b.ret(&[eq]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
-        assert_eq!(c.groups.len(), 2);
-        assert_ne!(c.group_of[0], c.group_of[1]);
+        let (mut g, _) = SlotFn::new("ptr_cmp", &[], &[Type::I8]);
+        let (s0, s1) = (g.slot(8, 8), g.slot(8, 8));
+        let (p0, p1) = (g.addr(s0), g.addr(s1));
+        let eq = g.b().icmp(IntCC::Eq, p0, p1);
+        g.ret(&[eq]);
+        let c = g.color();
+        assert!(c.groups.len() == 2 && c.group_of[0] != c.group_of[1]);
     }
 
     #[test]
     fn disjoint_full_killed_slots_inside_loop_share() {
-        let mut f = Function::new("loop_disjoint", Signature::new(&[Type::I64], &[Type::I64]));
-        let s0 = f.create_stack_slot(16, 8);
-        let s1 = f.create_stack_slot(16, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let n = b.append_block_param(entry, Type::I64);
-        let header = b.create_block();
-        let i = b.append_block_param(header, Type::I64);
-        let acc = b.append_block_param(header, Type::I64);
-        let exit = b.create_block();
-        let out = b.append_block_param(exit, Type::I64);
-
-        b.switch_to_block(entry);
-        let zero = b.iconst(Type::I64, 0);
-        b.jump(header, &[zero, zero]);
-
-        b.switch_to_block(header);
-        // Full 16-byte init of s0 (two 8-byte stores covering [0..16))
-        let p0 = b.stack_addr(s0, 0);
-        b.store(MemFlags::trusted(), i, p0, 0);
-        b.store(MemFlags::trusted(), acc, p0, 8);
-        let a0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let a1 = b.load(Type::I64, MemFlags::trusted(), p0, 8);
-        let t0 = b.iadd(a0, a1);
-        // Full 16-byte init of s1 (two 8-byte stores covering [0..16))
-        let p1 = b.stack_addr(s1, 0);
-        b.store(MemFlags::trusted(), t0, p1, 0);
-        b.store(MemFlags::trusted(), i, p1, 8);
-        let b0 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let b1 = b.load(Type::I64, MemFlags::trusted(), p1, 8);
-        let next_acc = b.iadd(b0, b1);
-        let one = b.iconst(Type::I64, 1);
-        let next_i = b.iadd(i, one);
-        let cond = b.icmp(IntCC::Ult, next_i, n);
-        b.brif(cond, header, &[next_i, next_acc], exit, &[next_acc]);
-
-        b.switch_to_block(exit);
-        b.ret(&[out]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
-        assert_eq!(c.groups.len(), 1);
-        assert_eq!(c.group_of[0], c.group_of[1]);
+        let (mut g, ps) = SlotFn::new("loop_disjoint", &[Type::I64], &[Type::I64]);
+        let (s0, s1, (hdr, hps), (exit, eps)) = (g.slot(16, 8), g.slot(16, 8), g.blk_p(&[Type::I64, Type::I64]), g.blk_p(&[Type::I64]));
+        let z = g.k(0); g.jmp(hdr, &[z, z]);
+        g.at(hdr);
+        let p0 = g.addr(s0); g.st(hps[0], p0, 0); g.st(hps[1], p0, 8);
+        let (a0, a1) = (g.ld(p0, 0), g.ld(p0, 8));
+        let t0 = g.add(a0, a1);
+        let p1 = g.addr(s1); g.st(t0, p1, 0); g.st(hps[0], p1, 8);
+        let (b0, b1) = (g.ld(p1, 0), g.ld(p1, 8));
+        let (next_acc, one) = (g.add(b0, b1), g.k(1));
+        let next_i = g.add(hps[0], one);
+        let cond = g.lt(next_i, ps[0]);
+        g.brif(cond, hdr, &[next_i, next_acc], exit, &[next_acc]);
+        g.at(exit); g.ret(&[eps[0]]);
+        let c = g.color();
+        assert_eq!((c.groups.len(), c.group_of[0]), (1, c.group_of[1]));
     }
 
     #[test]
     fn alignment_preserved_when_merging_disjoint_slots() {
-        let mut f = Function::new("align_merge", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(16, 4);
-        let s1 = f.create_stack_slot(16, 16);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let c1 = b.iconst(Type::I64, 1);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c2 = b.iconst(Type::I64, 2);
-        b.store(MemFlags::trusted(), c2, p1, 0);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let sum = b.iadd(v0, v1);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[4, 16]);
-        assert_eq!(c.groups.len(), 1);
-        assert_eq!(c.groups[0], (16, 16));
+        let mut g = SlotFn::i64("align_merge");
+        let (s0, s1) = (g.slot(16, 4), g.slot(16, 16));
+        let (v0, v1) = (g.st_ld_k(s0, 1), g.st_ld_k(s1, 2));
+        g.add_ret(v0, v1);
+        assert_eq!(g.color().groups, [(16, 16)]);
     }
 
     #[test]
     fn same_instruction_memcpy_slots_do_not_share() {
-        let mut f = Function::new("memcpy_overlap", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(16, 8);
-        let s1 = f.create_stack_slot(16, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c1 = b.iconst(Type::I64, 7);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        let len = b.iconst(Type::I64, 16);
-        b.memop(MemOpKind::Copy, p1, p0, len);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        b.ret(&[v1]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
-        assert_eq!(c.groups.len(), 2);
-        assert_ne!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("memcpy_overlap");
+        let (s0, s1) = (g.slot(16, 8), g.slot(16, 8));
+        let (p0, p1, len) = (g.addr(s0), g.addr(s1), g.k(16));
+        g.st_k(7, p0, 0); g.b().memop(MemOpKind::Copy, p1, p0, len);
+        let v1 = g.ld(p1, 0); g.ret(&[v1]);
+        let c = g.color();
+        assert!(c.groups.len() == 2 && c.group_of[0] != c.group_of[1]);
     }
 
     #[test]
     fn sret_nocapture_disjoint_slots_share() {
-        let mut decls = ModuleDecls::default();
-        let mut sig = Signature::new(&[], &[]);
-        sig.params.push(AbiParam { ty: Type::I64, purpose: ArgPurpose::StructReturn, ..AbiParam::new(Type::I64) });
-        let make_pair = decls.declare_func("make_pair", sig, Linkage::Import);
-
-        let mut f = Function::new("sret_disjoint", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(24, 8);
-        let s1 = f.create_stack_slot(24, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        b.call(make_pair, &[p0], &[]);
-        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        b.call(make_pair, &[p1], &[]);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let sum = b.iadd(v0, v1);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &decls, None, &[24, 24], &[8, 8]);
-        assert_eq!(c.groups.len(), 1);
-        assert_eq!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("sret_disjoint");
+        let make = g.decl_sret("make_pair");
+        let (s0, s1) = (g.slot(24, 8), g.slot(24, 8));
+        let p0 = g.addr(s0); g.call(make, &[p0], &[]); let v0 = g.ld(p0, 0);
+        let p1 = g.addr(s1); g.call(make, &[p1], &[]); let v1 = g.ld(p1, 0);
+        g.add_ret(v0, v1);
+        let c = g.color();
+        assert_eq!((c.groups.len(), c.group_of[0]), (1, c.group_of[1]));
     }
 
     #[test]
     fn forward_dataflow_unconverged_reverse_chain_does_not_merge() {
-        let mut decls = ModuleDecls::default();
-        let escape_fn = decls.declare_func("escape_ptr", Signature::new(&[Type::I64], &[]), Linkage::Import);
-        let h_fn = decls.declare_func("h", Signature::new(&[], &[Type::I64]), Linkage::Import);
-
-        let mut f = Function::new("rev_chain_unconverged", Signature::new(&[], &[Type::I64]));
-        let s_a = f.create_stack_slot(8, 8);
-        let s_c = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-
-        // Create entry, an unreachable block (forcing `order` to fall back to `f.layout`),
-        // and 40 blocks laid out in reverse execution order: entry -> chain[39] -> ... -> chain[0].
-        let entry = b.create_block();
-        let dead = b.create_block();
-        let chain: Vec<Block> = (0..40).map(|_| b.create_block()).collect();
-
-        b.switch_to_block(entry);
-        let p_a = b.stack_addr(s_a, 0);
-        let c1 = b.iconst(Type::I64, 42);
-        b.store(MemFlags::trusted(), c1, p_a, 0);
-        b.call(escape_fn, &[p_a], &[]);
-        b.jump(chain[39], &[]);
-
-        b.switch_to_block(dead);
-        let zero = b.iconst(Type::I64, 0);
-        b.ret(&[zero]);
-
-        for i in (1..40).rev() {
-            b.switch_to_block(chain[i]);
-            b.jump(chain[i - 1], &[]);
-        }
-
-        b.switch_to_block(chain[0]);
-        let p_c = b.stack_addr(s_c, 0);
-        let c2 = b.iconst(Type::I64, 99);
-        b.store(MemFlags::trusted(), c2, p_c, 0);
-        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
-        let call_h = b.call(h_fn, &[], &[Type::I64]);
-        let r_h = b.func.first_result(call_h);
-        let sum = b.iadd(v_c, r_h);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &decls, None, &[8, 8], &[8, 8]);
+        let mut g = SlotFn::i64("rev_chain_unconverged");
+        let (esc, h) = (g.decl("escape_ptr", &[Type::I64], &[]), g.decl("h", &[], &[Type::I64]));
+        let (s_a, s_c) = (g.slot(8, 8), g.slot(8, 8));
+        let p_a = g.addr(s_a); g.st_k(42, p_a, 0); g.call(esc, &[p_a], &[]);
+        g.rev_chain(40, |_| {});
+        let (v_c, r_h) = (g.st_ld_k(s_c, 99), g.call(h, &[], &[Type::I64]).unwrap());
+        g.add_ret(v_c, r_h);
+        let c = g.color();
         assert_ne!(c.group_of[0], c.group_of[1]);
     }
 
     #[test]
     fn sret_does_not_full_kill_preserved_tail_bytes() {
-        let mut decls = ModuleDecls::default();
-        let mut sig = Signature::new(&[], &[]);
-        sig.params.push(AbiParam { ty: Type::I64, purpose: ArgPurpose::StructReturn, ..AbiParam::new(Type::I64) });
-        let make8 = decls.declare_func("make8", sig, Linkage::Import);
-
-        let mut f = Function::new("sret_partial_preserve", Signature::new(&[], &[Type::I64]));
-        let big = f.create_stack_slot(16, 8);
-        let tmp = f.create_stack_slot(16, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-
-        let p_big = b.stack_addr(big, 0);
-        let c1 = b.iconst(Type::I64, 0x1111);
-        b.store(MemFlags::trusted(), c1, p_big, 8);
-
-        let p_tmp = b.stack_addr(tmp, 0);
-        let c2 = b.iconst(Type::I64, 0x2222);
-        b.store(MemFlags::trusted(), c2, p_tmp, 0);
-        let v_tmp = b.load(Type::I64, MemFlags::trusted(), p_tmp, 0);
-
-        b.call(make8, &[p_big], &[]);
-        let v_big_tail = b.load(Type::I64, MemFlags::trusted(), p_big, 8);
-        let sum = b.iadd(v_tmp, v_big_tail);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &decls, None, &[16, 16], &[8, 8]);
+        let mut g = SlotFn::i64("sret_partial_preserve");
+        let make8 = g.decl_sret("make8");
+        let (big, tmp) = (g.slot(16, 8), g.slot(16, 8));
+        let p_big = g.addr(big); g.st_k(0x1111, p_big, 8);
+        let v_tmp = g.st_ld_k(tmp, 0x2222);
+        g.call(make8, &[p_big], &[]);
+        let tail = g.ld(p_big, 8);
+        g.add_ret(v_tmp, tail);
+        let c = g.color();
         assert_ne!(c.group_of[0], c.group_of[1]);
     }
 
     #[test]
     fn provenance_unconverged_nonnull_chain_does_not_merge() {
-        let mut f = Function::new("prov_unconverged", Signature::new(&[], &[Type::I64]));
-        let s_a = f.create_stack_slot(8, 8);
-        let s_c = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-
-        // Create entry, an unreachable block (forcing `order` to fall back to `f.layout`),
-        // and 16 blocks laid out in reverse execution order: entry -> chain[15] -> ... -> chain[0].
-        // Each block wraps the pointer to `s_a` in `UnaryOp::NonNull`, requiring >8 provenance
-        // propagation rounds to reach `chain[0]`.
-        let entry = b.create_block();
-        let dead = b.create_block();
-        let chain: Vec<Block> = (0..16).map(|_| b.create_block()).collect();
-
-        b.switch_to_block(entry);
-        let p_a = b.stack_addr(s_a, 0);
-        let c1 = b.iconst(Type::I64, 42);
-        b.store(MemFlags::trusted(), c1, p_a, 0);
-        b.jump(chain[15], &[]);
-
-        b.switch_to_block(dead);
-        let zero = b.iconst(Type::I64, 0);
-        b.ret(&[zero]);
-
-        let mut p = p_a;
-        for i in (1..16).rev() {
-            b.switch_to_block(chain[i]);
-            p = b.unary(UnaryOp::NonNull, Type::I64, p);
-            b.jump(chain[i - 1], &[]);
-        }
-
-        b.switch_to_block(chain[0]);
-        p = b.unary(UnaryOp::NonNull, Type::I64, p);
-        let p_c = b.stack_addr(s_c, 0);
-        let c2 = b.iconst(Type::I64, 99);
-        b.store(MemFlags::trusted(), c2, p_c, 0);
-        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
-        let v_a = b.load(Type::I64, MemFlags::trusted(), p, 0);
-        let sum = b.iadd(v_c, v_a);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
+        let mut g = SlotFn::i64("prov_unconverged");
+        let (s_a, s_c) = (g.slot(8, 8), g.slot(8, 8));
+        let mut p = g.addr(s_a); g.st_k(42, p, 0);
+        g.rev_chain(16, |g| p = g.b().unary(UnaryOp::NonNull, Type::I64, p));
+        p = g.b().unary(UnaryOp::NonNull, Type::I64, p);
+        let (v_c, v_a) = (g.st_ld_k(s_c, 99), g.ld(p, 0));
+        g.add_ret(v_c, v_a);
+        let c = g.color();
         assert_ne!(c.group_of[0], c.group_of[1]);
     }
 
-    /// The dataflow rounds look again only at the blocks next to one that
-    /// changed. Here the blocks are walked in layout order (an unreachable
-    /// block keeps the reverse postorder from covering the layout), against
-    /// the flow, so the sets take a round per block to cross the chain and
-    /// then go around the loop: `a` is live across it and keeps apart from
-    /// `b`; `c`, written once `a` is read for the last time, shares with one
-    /// of them.
     #[test]
     fn dirty_block_rounds_carry_liveness_through_a_reversed_chain_and_a_loop() {
-        let mut f = Function::new("reversed_loop", Signature::new(&[Type::I64], &[Type::I64]));
-        let s_a = f.create_stack_slot(8, 8);
-        let s_b = f.create_stack_slot(8, 8);
-        let s_c = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let n = b.append_block_param(entry, Type::I64);
-        let dead = b.create_block();
-        let chain: Vec<Block> = (0..12).map(|_| b.create_block()).collect();
-        let header = b.create_block();
-        let i = b.append_block_param(header, Type::I64);
-        let body = b.create_block();
-        let exit = b.create_block();
-
-        b.switch_to_block(entry);
-        let p_a = b.stack_addr(s_a, 0);
-        let k7 = b.iconst(Type::I64, 7);
-        b.store(MemFlags::trusted(), k7, p_a, 0);
-        b.jump(chain[11], &[]);
-
-        b.switch_to_block(dead);
-        let zero = b.iconst(Type::I64, 0);
-        b.ret(&[zero]);
-
-        for k in (1..12).rev() {
-            b.switch_to_block(chain[k]);
-            b.jump(chain[k - 1], &[]);
-        }
-        b.switch_to_block(chain[0]);
-        let z = b.iconst(Type::I64, 0);
-        b.jump(header, &[z]);
-
-        b.switch_to_block(header);
-        let more = b.icmp(IntCC::Ult, i, n);
-        b.brif(more, body, &[], exit, &[]);
-
-        b.switch_to_block(body);
-        let p_b = b.stack_addr(s_b, 0);
-        b.store(MemFlags::trusted(), i, p_b, 0);
-        let v_b = b.load(Type::I64, MemFlags::trusted(), p_b, 0);
-        let one = b.iconst(Type::I64, 1);
-        let next = b.iadd(v_b, one);
-        b.jump(header, &[next]);
-
-        b.switch_to_block(exit);
-        let v_a = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
-        let p_c = b.stack_addr(s_c, 0);
-        b.store(MemFlags::trusted(), v_a, p_c, 0);
-        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
-        b.ret(&[v_c]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8, 8], &[8, 8, 8]);
-        assert_ne!(c.group_of[0], c.group_of[1], "a is live across the loop that uses b");
-        assert_eq!(c.groups.len(), 2, "{:?}", c.group_of);
+        let (mut g, ps) = SlotFn::new("reversed_loop", &[Type::I64], &[Type::I64]);
+        let s = g.slots(3, 8, 8);
+        let p_a = g.addr(s[0]); g.st_k(7, p_a, 0);
+        g.rev_chain(12, |_| {});
+        let ((hdr, hps), body, exit) = (g.blk_p(&[Type::I64]), g.blk(), g.blk());
+        let z = g.k(0); g.jmp(hdr, &[z]);
+        g.at(hdr); let more = g.lt(hps[0], ps[0]); g.brif(more, body, &[], exit, &[]);
+        g.at(body); let (v_b, one) = (g.st_ld(s[1], hps[0]), g.k(1)); let next = g.add(v_b, one); g.jmp(hdr, &[next]);
+        g.at(exit); let v_a = g.ld(p_a, 0); let v_c = g.st_ld(s[2], v_a); g.ret(&[v_c]);
+        let c = g.color();
+        assert!(c.group_of[0] != c.group_of[1] && c.groups.len() == 2, "{:?}", c.group_of);
     }
 
-    /// The bytes a block's stores cover are counted per block: a slot that
-    /// one block overwrites in full with two halves, and the next one with
-    /// one half only, is still read there through the other half, so it
-    /// stays live from the first block into the second and keeps apart from
-    /// `b`, which lives in between.
     #[test]
     fn covered_bytes_of_one_block_do_not_complete_a_store_of_the_next() {
-        let mut f = Function::new("halves", Signature::new(&[], &[Type::I64]));
-        let s_a = f.create_stack_slot(8, 8);
-        let s_b = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let first = b.create_block();
-        let second = b.create_block();
-
-        b.switch_to_block(first);
-        let p_a = b.stack_addr(s_a, 0);
-        let lo = b.iconst(Type::I32, 1);
-        let hi = b.iconst(Type::I32, 2);
-        b.store(MemFlags::trusted(), lo, p_a, 0);
-        b.store(MemFlags::trusted(), hi, p_a, 4);
-        let whole = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
-        let p_b = b.stack_addr(s_b, 0);
-        b.store(MemFlags::trusted(), whole, p_b, 0);
-        let v_b = b.load(Type::I64, MemFlags::trusted(), p_b, 0);
-        b.jump(second, &[]);
-
-        b.switch_to_block(second);
-        let lo2 = b.iconst(Type::I32, 3);
-        b.store(MemFlags::trusted(), lo2, p_a, 0);
-        let again = b.load(Type::I64, MemFlags::trusted(), p_a, 0);
-        let sum = b.iadd(again, v_b);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8, 8], &[8, 8]);
+        let mut g = SlotFn::i64("halves");
+        let (s_a, s_b, second) = (g.slot(8, 8), g.slot(8, 8), g.blk());
+        let (p_a, lo, hi) = (g.addr(s_a), g.k32(1), g.k32(2));
+        g.st(lo, p_a, 0); g.st(hi, p_a, 4);
+        let whole = g.ld(p_a, 0);
+        let v_b = g.st_ld(s_b, whole);
+        g.jmp(second, &[]);
+        g.at(second); let lo2 = g.k32(3); g.st(lo2, p_a, 0);
+        let again = g.ld(p_a, 0);
+        g.add_ret(again, v_b);
+        let c = g.color();
         assert_ne!(c.group_of[0], c.group_of[1]);
     }
 
-    /// One block that overwrites, then reads, forty slots one after the
-    /// other (half of them in two halves): the first kills are met from the
-    /// last one on the way back, and the forty share one group.
     #[test]
     fn many_slots_killed_in_turn_in_one_block_share_one_group() {
-        let n = 40;
-        let mut f = Function::new("in_turn", Signature::new(&[], &[Type::I64]));
-        let slots: Vec<StackSlot> = (0..n).map(|_| f.create_stack_slot(8, 8)).collect();
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let mut acc = b.iconst(Type::I64, 0);
+        let mut g = SlotFn::i64("in_turn");
+        let slots = g.slots(40, 8, 8);
+        let mut acc = g.k(0);
         for (k, &s) in slots.iter().enumerate() {
-            let p = b.stack_addr(s, 0);
-            if k % 2 == 0 {
-                let v = b.iconst(Type::I64, k as i64);
-                b.store(MemFlags::trusted(), v, p, 0);
-            } else {
-                let lo = b.iconst(Type::I32, k as i64);
-                b.store(MemFlags::trusted(), lo, p, 4);
-                b.store(MemFlags::trusted(), lo, p, 0);
-            }
-            let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
-            acc = b.iadd(acc, v);
+            let p = g.addr(s);
+            if k % 2 == 0 { g.st_k(k as i64, p, 0); }
+            else { let lo = g.k32(k as i64); g.st(lo, p, 4); g.st(lo, p, 0); }
+            let v = g.ld(p, 0); acc = g.add(acc, v);
         }
-        b.ret(&[acc]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &vec![8; n], &vec![8; n]);
-        assert_eq!(c.groups.len(), 1, "{:?}", c.group_of);
+        g.ret(&[acc]);
+        assert_eq!(g.color().groups.len(), 1);
     }
 
-    /// A function without a loop settles its pointer origins in one round
-    /// (debug builds run the second one and check it changes nothing): a
-    /// pointer to `a` merged with itself at a join stays `a`'s and lets `a`
-    /// share with `c`, while a join of pointers to `b` and `d` lets both
-    /// escape: written through the join, they stay live to the end and
-    /// keep apart from `e`, used after it.
     #[test]
     fn loop_free_pointer_origins_settle_in_one_round() {
-        let mut f = Function::new("diamonds", Signature::new(&[Type::I64], &[Type::I64]));
-        let s_a = f.create_stack_slot(8, 8);
-        let s_b = f.create_stack_slot(8, 8);
-        let s_c = f.create_stack_slot(8, 8);
-        let s_d = f.create_stack_slot(8, 8);
-        let s_e = f.create_stack_slot(8, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let x = b.append_block_param(entry, Type::I64);
-        let left = b.create_block();
-        let right = b.create_block();
-        let join = b.create_block();
-        let q = b.append_block_param(join, Type::I64);
-        let left2 = b.create_block();
-        let right2 = b.create_block();
-        let join2 = b.create_block();
-        let r = b.append_block_param(join2, Type::I64);
-
-        b.switch_to_block(entry);
-        let p_a = b.stack_addr(s_a, 0);
-        b.brif(x, left, &[], right, &[]);
-        b.switch_to_block(left);
-        b.jump(join, &[p_a]);
-        b.switch_to_block(right);
-        b.jump(join, &[p_a]);
-
-        b.switch_to_block(join);
-        b.store(MemFlags::trusted(), x, q, 0);
-        let v_a = b.load(Type::I64, MemFlags::trusted(), q, 0);
-        let p_c = b.stack_addr(s_c, 0);
-        b.store(MemFlags::trusted(), v_a, p_c, 0);
-        let v_c = b.load(Type::I64, MemFlags::trusted(), p_c, 0);
-        b.brif(v_c, left2, &[], right2, &[]);
-
-        b.switch_to_block(left2);
-        let p_b = b.stack_addr(s_b, 0);
-        b.jump(join2, &[p_b]);
-        b.switch_to_block(right2);
-        let p_d = b.stack_addr(s_d, 0);
-        b.jump(join2, &[p_d]);
-
-        b.switch_to_block(join2);
-        b.store(MemFlags::trusted(), v_c, r, 0);
-        let p_e = b.stack_addr(s_e, 0);
-        b.store(MemFlags::trusted(), x, p_e, 0);
-        let v_e = b.load(Type::I64, MemFlags::trusted(), p_e, 0);
-        let v_r = b.load(Type::I64, MemFlags::trusted(), r, 0);
-        let sum = b.iadd(v_e, v_r);
-        b.ret(&[sum]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[8; 5], &[8; 5]);
-        assert_eq!(c.group_of[0], c.group_of[2], "a and c are live one after the other");
-        assert_ne!(c.group_of[1], c.group_of[4], "b escapes and is live where e is");
-        assert_ne!(c.group_of[3], c.group_of[4], "d escapes and is live where e is");
+        let (mut g, ps) = SlotFn::new("diamonds", &[Type::I64], &[Type::I64]);
+        let s = g.slots(5, 8, 8);
+        let (l1, r1, (j1, q)) = (g.blk(), g.blk(), g.blk_p(&[Type::I64]));
+        let (l2, r2, (j2, r)) = (g.blk(), g.blk(), g.blk_p(&[Type::I64]));
+        let p_a = g.addr(s[0]);
+        g.brif(ps[0], l1, &[], r1, &[]);
+        for b in [l1, r1] { g.at(b); g.jmp(j1, &[p_a]); }
+        g.at(j1); g.st(ps[0], q[0], 0);
+        let v_a = g.ld(q[0], 0);
+        let v_c = g.st_ld(s[2], v_a);
+        g.brif(v_c, l2, &[], r2, &[]);
+        g.at(l2); let p_b = g.addr(s[1]); g.jmp(j2, &[p_b]);
+        g.at(r2); let p_d = g.addr(s[3]); g.jmp(j2, &[p_d]);
+        g.at(j2); g.st(v_c, r[0], 0);
+        let (v_e, v_r) = (g.st_ld(s[4], ps[0]), g.ld(r[0], 0));
+        g.add_ret(v_e, v_r);
+        let c = g.color();
+        assert!(c.group_of[0] == c.group_of[2] && c.group_of[1] != c.group_of[4] && c.group_of[3] != c.group_of[4]);
     }
 
-    /// `ext_capture(p)` keeps `p`: the slot escapes.
-    fn capture_decls() -> (ModuleDecls, FuncId) {
-        let mut decls = ModuleDecls::default();
-        let ext = decls.declare_func("ext_capture", Signature::new(&[Type::I64], &[]), Linkage::Import);
-        (decls, ext)
-    }
-
-    /// Two escaped 64-byte slots, each filled and handed to `ext_capture`;
-    /// their addresses are made up front (as `licm` and `hoist` leave
-    /// them). `scopes(b, s0, s1, phase)` adds markers: phase 0 before the
-    /// first slot's use, 1 between the uses, 2 after the second's.
-    fn two_escaped_uses(scopes: impl Fn(&mut FunctionBuilder, StackSlot, StackSlot, u32)) -> (Function, ModuleDecls) {
-        let (decls, ext) = capture_decls();
-        let mut f = Function::new("scoped", Signature::new(&[], &[]));
-        let s0 = f.create_stack_slot(64, 8);
-        let s1 = f.create_stack_slot(64, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c = b.iconst(Type::I64, 7);
-        scopes(&mut b, s0, s1, 0);
-        b.store(MemFlags::trusted(), c, p0, 0);
-        b.call(ext, &[p0], &[]);
-        scopes(&mut b, s0, s1, 1);
-        b.store(MemFlags::trusted(), c, p1, 0);
-        b.call(ext, &[p1], &[]);
-        scopes(&mut b, s0, s1, 2);
-        b.ret(&[]);
-        (f, decls)
+    fn two_escaped_uses(scopes: impl Fn(&mut SlotFn, StackSlot, StackSlot, u32)) -> SlotColoring {
+        let (mut g, _) = SlotFn::new("scoped", &[], &[]);
+        let ext = g.decl("ext_capture", &[Type::I64], &[]);
+        let (s0, s1) = (g.slot(64, 8), g.slot(64, 8));
+        let (p0, p1, c) = (g.addr(s0), g.addr(s1), g.k(7));
+        scopes(&mut g, s0, s1, 0); g.st(c, p0, 0); g.call(ext, &[p0], &[]);
+        scopes(&mut g, s0, s1, 1); g.st(c, p1, 0); g.call(ext, &[p1], &[]);
+        scopes(&mut g, s0, s1, 2); g.ret(&[]);
+        g.color()
     }
 
     #[test]
     fn escaped_slots_in_disjoint_scopes_share() {
-        let (f, decls) = two_escaped_uses(|b, s0, s1, phase| match phase {
-            0 => b.lifetime(LifetimeKind::Start, s0),
-            1 => {
-                b.lifetime(LifetimeKind::End, s0);
-                b.lifetime(LifetimeKind::Start, s1);
-            }
-            _ => b.lifetime(LifetimeKind::End, s1),
+        let c = two_escaped_uses(|g, s0, s1, ph| match ph {
+            0 => g.life(true, s0),
+            1 => { g.life(false, s0); g.life(true, s1); }
+            _ => g.life(false, s1),
         });
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
-        assert_eq!(c.group_of[0], c.group_of[1], "s0 ends before s1 starts");
+        assert_eq!(c.group_of[0], c.group_of[1]);
     }
 
     #[test]
     fn escaped_slots_without_markers_or_in_overlapping_scopes_do_not_share() {
-        let (f, decls) = two_escaped_uses(|_, _, _, _| {});
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
-        assert_ne!(c.group_of[0], c.group_of[1], "an unscoped escaped slot lives on");
-        let (f, decls) = two_escaped_uses(|b, s0, s1, phase| match phase {
-            0 => {
-                b.lifetime(LifetimeKind::Start, s0);
-                b.lifetime(LifetimeKind::Start, s1);
-            }
-            1 => {}
-            _ => {
-                b.lifetime(LifetimeKind::End, s1);
-                b.lifetime(LifetimeKind::End, s0);
-            }
-        });
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
-        assert_ne!(c.group_of[0], c.group_of[1], "nested scopes");
-        // Only the second slot is scoped: the first one, escaped, lives on.
-        let (f, decls) = two_escaped_uses(|b, _, s1, phase| match phase {
-            1 => b.lifetime(LifetimeKind::Start, s1),
-            2 => b.lifetime(LifetimeKind::End, s1),
-            _ => {}
-        });
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
-        assert_ne!(c.group_of[0], c.group_of[1], "s0 has no end");
+        let check = |f: fn(&mut SlotFn, StackSlot, StackSlot, u32)| { let c = two_escaped_uses(f); assert_ne!(c.group_of[0], c.group_of[1]); };
+        check(|_, _, _, _| {});
+        check(|g, s0, s1, ph| match ph { 0 => { g.life(true, s0); g.life(true, s1); } 2 => { g.life(false, s1); g.life(false, s0); } _ => {} });
+        check(|g, _, s1, ph| match ph { 1 => g.life(true, s1), 2 => g.life(false, s1), _ => {} });
     }
 
     #[test]
     fn access_after_the_end_of_a_scope_keeps_the_slot_live() {
-        // A pass that moved an access past the end (or a scope without a
-        // start) only makes the slot live again from that access.
-        let (decls, ext) = capture_decls();
-        let mut f = Function::new("late", Signature::new(&[], &[Type::I64]));
-        let s0 = f.create_stack_slot(64, 8);
-        let s1 = f.create_stack_slot(64, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        let c = b.iconst(Type::I64, 7);
-        b.lifetime(LifetimeKind::Start, s0);
-        b.store(MemFlags::trusted(), c, p0, 0);
-        b.call(ext, &[p0], &[]);
-        b.lifetime(LifetimeKind::End, s0);
-        b.lifetime(LifetimeKind::Start, s1);
-        b.store(MemFlags::trusted(), c, p1, 0);
-        b.call(ext, &[p1], &[]);
-        let late = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        b.lifetime(LifetimeKind::End, s1);
-        b.ret(&[late]);
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
-        assert_ne!(c.group_of[0], c.group_of[1]);
+        let mut g = SlotFn::i64("late");
+        let ext = g.decl("ext_capture", &[Type::I64], &[]);
+        let (s0, s1) = (g.slot(64, 8), g.slot(64, 8));
+        let (p0, p1, c) = (g.addr(s0), g.addr(s1), g.k(7));
+        g.life(true, s0); g.st(c, p0, 0); g.call(ext, &[p0], &[]); g.life(false, s0);
+        g.life(true, s1); g.st(c, p1, 0); g.call(ext, &[p1], &[]);
+        let late = g.ld(p0, 0);
+        g.life(false, s1); g.ret(&[late]);
+        let col = g.color();
+        assert_ne!(col.group_of[0], col.group_of[1]);
     }
 
     #[test]
     fn scopes_inside_a_loop_share() {
-        // The shape of two inlined calls in a loop body: each slot lives
-        // from its start to its end on every turn, not around the loop.
-        let (decls, ext) = capture_decls();
-        let mut f = Function::new("loop_scopes", Signature::new(&[Type::I64], &[]));
-        let s0 = f.create_stack_slot(64, 8);
-        let s1 = f.create_stack_slot(64, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let n = b.append_block_param(entry, Type::I64);
-        let header = b.create_block();
-        let exit = b.create_block();
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        b.jump(header, &[]);
-        b.switch_to_block(header);
-        b.lifetime(LifetimeKind::Start, s0);
-        b.store(MemFlags::trusted(), n, p0, 0);
-        b.call(ext, &[p0], &[]);
-        b.lifetime(LifetimeKind::End, s0);
-        b.lifetime(LifetimeKind::Start, s1);
-        b.store(MemFlags::trusted(), n, p1, 8);
-        b.call(ext, &[p1], &[]);
-        b.lifetime(LifetimeKind::End, s1);
-        b.brif(n, header, &[], exit, &[]);
-        b.switch_to_block(exit);
-        b.ret(&[]);
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
+        let (mut g, ps) = SlotFn::new("loop_scopes", &[Type::I64], &[]);
+        let ext = g.decl("ext_capture", &[Type::I64], &[]);
+        let (s0, s1, hdr, exit) = (g.slot(64, 8), g.slot(64, 8), g.blk(), g.blk());
+        let (p0, p1) = (g.addr(s0), g.addr(s1));
+        g.jmp(hdr, &[]);
+        g.at(hdr);
+        for (s, p, off) in [(s0, p0, 0), (s1, p1, 8)] { g.life(true, s); g.st(ps[0], p, off); g.call(ext, &[p], &[]); g.life(false, s); }
+        g.brif(ps[0], hdr, &[], exit, &[]);
+        g.at(exit); g.ret(&[]);
+        let c = g.color();
         assert_eq!(c.group_of[0], c.group_of[1]);
     }
 
     #[test]
     fn a_start_ends_what_a_nonescaping_slot_held_on_the_last_turn() {
-        // Partial stores never kill a slot's contents: without the starts,
-        // what each slot holds is read on the next turn as far as the
-        // reads can tell, and both slots stay live around the loop.
         for scoped in [false, true] {
-            let mut f = Function::new("partial", Signature::new(&[Type::I64], &[Type::I64]));
-            let s0 = f.create_stack_slot(16, 8);
-            let s1 = f.create_stack_slot(16, 8);
-            let mut ssa = SsaState::default();
-            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-            let entry = b.create_block();
-            let n = b.append_block_param(entry, Type::I64);
-            let header = b.create_block();
-            let acc = b.append_block_param(header, Type::I64);
-            let exit = b.create_block();
-            b.switch_to_block(entry);
-            let p0 = b.stack_addr(s0, 0);
-            let p1 = b.stack_addr(s1, 0);
-            b.jump(header, &[n]);
-            b.switch_to_block(header);
-            if scoped {
-                b.lifetime(LifetimeKind::Start, s0);
-            }
-            b.store(MemFlags::trusted(), acc, p0, 0);
-            let x = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-            if scoped {
-                b.lifetime(LifetimeKind::End, s0);
-                b.lifetime(LifetimeKind::Start, s1);
-            }
-            b.store(MemFlags::trusted(), x, p1, 8);
-            let y = b.load(Type::I64, MemFlags::trusted(), p1, 8);
-            if scoped {
-                b.lifetime(LifetimeKind::End, s1);
-            }
-            b.brif(y, header, &[y], exit, &[]);
-            b.switch_to_block(exit);
-            b.ret(&[y]);
-            let c = color_stack_slots(&f, &make_decls(), None, &[16, 16], &[8, 8]);
+            let (mut g, ps) = SlotFn::new("partial", &[Type::I64], &[Type::I64]);
+            let (s0, s1, (hdr, hps), exit) = (g.slot(16, 8), g.slot(16, 8), g.blk_p(&[Type::I64]), g.blk());
+            let (p0, p1) = (g.addr(s0), g.addr(s1));
+            g.jmp(hdr, &[ps[0]]);
+            g.at(hdr);
+            if scoped { g.life(true, s0); }
+            g.st(hps[0], p0, 0); let x = g.ld(p0, 0);
+            if scoped { g.life(false, s0); g.life(true, s1); }
+            g.st(x, p1, 8); let y = g.ld(p1, 8);
+            if scoped { g.life(false, s1); }
+            g.brif(y, hdr, &[y], exit, &[]);
+            g.at(exit); g.ret(&[y]);
+            let c = g.color();
             assert_eq!(c.group_of[0] == c.group_of[1], scoped, "scoped: {scoped}");
         }
     }
 
-    /// Naive reference model of the liveness: a slot is live from its first
-    /// access to its last, so two slots interfere exactly when their
-    /// intervals overlap. Plain `O(n^2)` intervals, independent of the
-    /// word-indexed bitset.
-    fn naive_interference(lifetimes: &[(usize, usize, usize)]) -> Vec<(usize, usize)> {
-        let mut pairs = Vec::new();
-        for (i, &(s, lo, hi)) in lifetimes.iter().enumerate() {
-            for &(t, lo2, hi2) in &lifetimes[i + 1..] {
-                if lo <= hi2 && lo2 <= hi {
-                    pairs.push((s, t));
-                }
-            }
-        }
-        pairs
-    }
-
-    /// More live slots at once than a bitset word holds: 130 slots whose
-    /// lifetimes come from a table, checked against the naive model above.
-    /// Slots 0..=64 and 128 are all live together across the slot-64 word
-    /// boundary, and slot 70 comes and goes inside slot 6's lifetime: a clear
-    /// of the wrong word (slot 70's end clearing slot 6) would drop a pair the
-    /// model says overlaps and let a later slot reuse live memory. Slot 65,
-    /// disjoint from everything, still reuses a group: the optimisation fires.
     #[test]
     fn crossing_a_bitset_word_keeps_live_slots_apart() {
         let n = 130;
-        // (slot, first access, last access): one store at the first, one load
-        // at the last, so the slot is live in between.
-        let mut lifetimes: Vec<(usize, usize, usize)> = Vec::new();
-        for s in 0..65 {
-            lifetimes.push((s, s, 300 + s));
-        }
-        lifetimes.push((128, 65, 365));
-        // In the second word, inside slot 6's lifetime.
-        lifetimes.push((129, 70, 80));
-        lifetimes.push((70, 100, 110));
-        // After every other lifetime: genuinely disjoint.
-        lifetimes.push((65, 400, 410));
-        // Every other slot stays referenced (hence active, so a slot is a
-        // bitset index) in a disjoint tail.
-        let mut t = 500;
-        for s in (65..n).filter(|s| ![65, 70, 128, 129].contains(s)) {
-            lifetimes.push((s, t, t + 1));
-            t += 2;
-        }
-        assert_eq!(lifetimes.len(), n);
-
-        let mut events: Vec<(usize, usize, bool)> = Vec::new(); // (time, slot, load)
-        for &(s, lo, hi) in &lifetimes {
-            events.push((lo, s, false));
-            events.push((hi, s, true));
-        }
+        let mut lifetimes: Vec<(usize, usize, usize)> = (0..65).map(|s| (s, s, 300 + s)).collect();
+        lifetimes.extend([(128, 65, 365), (129, 70, 80), (70, 100, 110), (65, 400, 410)]);
+        for (idx, s) in (65..n).filter(|s| ![65, 70, 128, 129].contains(s)).enumerate() { lifetimes.push((s, 500 + 2 * idx, 501 + 2 * idx)); }
+        let mut events: Vec<_> = lifetimes.iter().flat_map(|&(s, lo, hi)| [(lo, s, false), (hi, s, true)]).collect();
         events.sort_unstable_by_key(|e| e.0);
-
-        let mut f = Function::new("cross_word", Signature::new(&[], &[Type::I64]));
-        let slots: Vec<StackSlot> = (0..n).map(|_| f.create_stack_slot(8, 8)).collect();
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let mut acc = b.iconst(Type::I64, 0);
+        let mut g = SlotFn::i64("cross_word");
+        let (slots, mut acc) = (g.slots(n, 8, 8), g.k(0));
         for &(_, s, load) in &events {
-            let p = b.stack_addr(slots[s], 0);
-            if load {
-                let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
-                acc = b.iadd(acc, v);
-            } else {
-                let v = b.iconst(Type::I64, s as i64);
-                b.store(MemFlags::trusted(), v, p, 0);
+            let p = g.addr(slots[s]);
+            if load { let v = g.ld(p, 0); acc = g.add(acc, v); } else { g.st_k(s as i64, p, 0); }
+        }
+        g.ret(&[acc]);
+        let c = g.color();
+        for (i, &(a, lo, hi)) in lifetimes.iter().enumerate() {
+            for &(d, lo2, hi2) in &lifetimes[i + 1..] {
+                if lo <= hi2 && lo2 <= hi { assert_ne!(c.group_of[a], c.group_of[d], "overlapping {a} and {d}"); }
             }
         }
-        b.ret(&[acc]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &vec![8; n], &vec![8; n]);
-        for (a, d) in naive_interference(&lifetimes) {
-            assert_ne!(c.group_of[a], c.group_of[d], "overlapping slots {a} and {d} share group {}", c.group_of[a]);
-        }
-        // Slot 70's end does not clear slot 6: slot 6 is still live, and slot
-        // 129 is touched only in between.
-        assert_ne!(c.group_of[6], c.group_of[70]);
-        assert_ne!(c.group_of[6], c.group_of[129]);
-        // The optimisation still fires for a disjoint slot.
-        assert_eq!(c.group_of[65], c.group_of[0]);
-        assert!(c.groups.len() < n, "{} groups", c.groups.len());
+        assert!(c.group_of[6] != c.group_of[70] && c.group_of[6] != c.group_of[129] && c.group_of[65] == c.group_of[0] && c.groups.len() < n);
     }
 
     #[test]
     fn disjoint_48_arms_over_slot_cap_still_color_large_slots() {
-        // 48 disjoint switch arms, each with 2 large 32 KiB escaped scoped
-        // structs plus 24 small 8-byte slots (1,248 active slots total,
-        // exceeding `MAX_SLOTS = 1024`). The 96 large slots must still be
-        // prioritized into the coloring budget and collapse to 2 groups
-        // (64 KiB total instead of 3 MiB), while excluded small slots keep
-        // their own singleton groups.
-        let (decls, ext) = capture_decls();
-        let arms = 48usize;
-        let small_per_arm = 24usize;
-        let mut f = Function::new("big_match_over_cap", Signature::new(&[Type::I64], &[Type::I64]));
-        let mut big_a = Vec::with_capacity(arms);
-        let mut big_b = Vec::with_capacity(arms);
-        let mut smalls = Vec::with_capacity(arms * small_per_arm);
-        for _ in 0..arms {
-            big_a.push(f.create_stack_slot(32768, 8));
-            big_b.push(f.create_stack_slot(32768, 8));
-            for _ in 0..small_per_arm {
-                smalls.push(f.create_stack_slot(8, 8));
-            }
-        }
-        assert!(f.slots.len() > MAX_SLOTS);
-        let sizes: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
-        let aligns: Vec<u32> = f.slots.iter().map(|s| s.align).collect();
-
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let discr = b.append_block_param(entry, Type::I64);
-        let exit = b.create_block();
-        let res = b.append_block_param(exit, Type::I64);
-        let arm_blocks: Vec<Block> = (0..arms).map(|_| b.create_block()).collect();
-
-        let default_blk = b.create_block();
-        b.switch_to_block(entry);
-        let cases: Vec<(u64, Block)> = arm_blocks.iter().enumerate().map(|(k, &blk)| (k as u64, blk)).collect();
-        b.switch(discr, &cases, default_blk);
-        b.switch_to_block(default_blk);
-        let zero = b.iconst(Type::I64, 0);
-        b.jump(exit, &[zero]);
-
+        let (mut g, ps) = SlotFn::new("big_match_over_cap", &[Type::I64], &[Type::I64]);
+        let ext = g.decl("ext_capture", &[Type::I64], &[]);
+        let (arms, small_per) = (48usize, 24usize);
+        let (mut big_a, mut big_b, mut smalls) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..arms { big_a.push(g.slot(32768, 8)); big_b.push(g.slot(32768, 8)); smalls.extend(g.slots(small_per, 8, 8)); }
+        assert!(g.f.slots.len() > MAX_SLOTS);
+        let ((exit, eps), def_blk, arm_blks) = (g.blk_p(&[Type::I64]), g.blk(), (0..arms).map(|_| g.blk()).collect::<Vec<_>>());
+        let cases: Vec<_> = arm_blks.iter().enumerate().map(|(k, &b)| (k as u64, b)).collect();
+        g.b().switch(ps[0], &cases, def_blk);
+        g.at(def_blk); let z = g.k(0); g.jmp(exit, &[z]);
         for k in 0..arms {
-            b.switch_to_block(arm_blocks[k]);
-            let sa = big_a[k];
-            let sb = big_b[k];
-            b.lifetime(LifetimeKind::Start, sa);
-            b.lifetime(LifetimeKind::Start, sb);
-            let pa = b.stack_addr(sa, 0);
-            let pb = b.stack_addr(sb, 0);
-            b.call(ext, &[pa], &[]);
-            b.call(ext, &[pb], &[]);
-            let va = b.load(Type::I64, MemFlags::trusted(), pa, 0);
-            let vb = b.load(Type::I64, MemFlags::trusted(), pb, 0);
-            let mut acc = b.iadd(va, vb);
-            for j in 0..small_per_arm {
-                let ss = smalls[k * small_per_arm + j];
-                let ps = b.stack_addr(ss, 0);
-                b.store(MemFlags::trusted(), acc, ps, 0);
-                let vs = b.load(Type::I64, MemFlags::trusted(), ps, 0);
-                acc = b.iadd(acc, vs);
-            }
-            b.lifetime(LifetimeKind::End, sb);
-            b.lifetime(LifetimeKind::End, sa);
-            b.jump(exit, &[acc]);
+            g.at(arm_blks[k]);
+            let (sa, sb) = (big_a[k], big_b[k]);
+            g.life(true, sa); g.life(true, sb);
+            let (pa, pb) = (g.addr(sa), g.addr(sb));
+            g.call(ext, &[pa], &[]); g.call(ext, &[pb], &[]);
+            let (va, vb) = (g.ld(pa, 0), g.ld(pb, 0));
+            let mut acc = g.add(va, vb);
+            for &ss in &smalls[k * small_per..(k + 1) * small_per] { let vs = g.st_ld(ss, acc); acc = g.add(acc, vs); }
+            g.life(false, sb); g.life(false, sa); g.jmp(exit, &[acc]);
         }
-
-        b.switch_to_block(exit);
-        b.ret(&[res]);
-
-        let c = color_stack_slots(&f, &decls, None, &sizes, &aligns);
-        let big_bytes: u64 = c.groups.iter().filter(|&&(sz, _)| sz >= 32768).map(|&(sz, _)| u64::from(sz)).sum();
-        assert_eq!(big_bytes, 65536, "96 disjoint 32 KiB slots should share 2 groups (64 KiB), got {big_bytes}");
-        for k in 0..arms {
-            assert_ne!(c.group_of[big_a[k].index()], c.group_of[big_b[k].index()], "arm {k} live pair overlaps");
-        }
+        g.at(exit); g.ret(&[eps[0]]);
+        let c = g.color();
+        assert_eq!(c.groups.iter().filter(|&&(sz, _)| sz >= 32768).map(|&(sz, _)| u64::from(sz)).sum::<u64>(), 65536);
+        for k in 0..arms { assert_ne!(c.group_of[big_a[k].index()], c.group_of[big_b[k].index()]); }
     }
 
     #[test]
     fn large_slot_merged_with_excluded_small_slot_in_select_still_escapes() {
-        // Even when a small slot falls outside the `MAX_SLOTS` coloring cap,
-        // provenance Step 1 must still mark a large slot escaped when their
-        // addresses meet in a `select`, preventing the large slot from
-        // sharing memory with a subsequent live large slot.
-        let mut f = Function::new("esc_over_cap", Signature::new(&[Type::I64], &[Type::I64]));
-        let big0 = f.create_stack_slot(4096, 8);
-        let big1 = f.create_stack_slot(4096, 8);
-        let mut smalls = Vec::with_capacity(MAX_SLOTS + 16);
-        for _ in 0..MAX_SLOTS + 16 {
-            smalls.push(f.create_stack_slot(8, 8));
-        }
-        let sizes: Vec<u32> = f.slots.iter().map(|s| s.size).collect();
-        let aligns: Vec<u32> = f.slots.iter().map(|s| s.align).collect();
-
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let cond = b.append_block_param(entry, Type::I64);
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(big0, 0);
-        let p_small = b.stack_addr(*smalls.last().unwrap(), 0);
-        let c1 = b.iconst(Type::I64, 11);
-        b.store(MemFlags::trusted(), c1, p0, 0);
-        b.store(MemFlags::trusted(), c1, p_small, 0);
-        // `select` mixes `big0` and an excluded small slot: `big0` escapes.
-        let chosen = b.select(cond, p0, p_small);
-        // Keep all small slots referenced so `smalls.last()` is excluded by cap.
+        let (mut g, ps) = SlotFn::new("esc_over_cap", &[Type::I64], &[Type::I64]);
+        let (big0, big1, smalls) = (g.slot(4096, 8), g.slot(4096, 8), g.slots(MAX_SLOTS + 16, 8, 8));
+        let (p0, p_sm, c1) = (g.addr(big0), g.addr(*smalls.last().unwrap()), g.k(11));
+        g.st(c1, p0, 0); g.st(c1, p_sm, 0);
+        let chosen = g.b().select(ps[0], p0, p_sm);
         let mut acc = c1;
-        for &ss in &smalls[..smalls.len() - 1] {
-            let ps = b.stack_addr(ss, 0);
-            b.store(MemFlags::trusted(), acc, ps, 0);
-            let vs = b.load(Type::I64, MemFlags::trusted(), ps, 0);
-            acc = b.iadd(acc, vs);
-        }
-        // `big1` is written and read before `chosen` is read.
-        let p1 = b.stack_addr(big1, 0);
-        let c2 = b.iconst(Type::I64, 22);
-        b.store(MemFlags::trusted(), c2, p1, 0);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        let v_chosen = b.load(Type::I64, MemFlags::trusted(), chosen, 0);
-        let out = b.iadd(v1, v_chosen);
-        let out = b.iadd(out, acc);
-        b.ret(&[out]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &sizes, &aligns);
+        for &ss in &smalls[..smalls.len() - 1] { let vs = g.st_ld(ss, acc); acc = g.add(acc, vs); }
+        let (v1, vc) = (g.st_ld_k(big1, 22), g.ld(chosen, 0));
+        let s1 = g.add(v1, vc);
+        g.add_ret(s1, acc);
+        let c = g.color();
         assert_ne!(c.group_of[big0.index()], c.group_of[big1.index()]);
     }
 
     #[test]
     fn slot_read_in_unwind_pad_does_not_share_with_invoke_slot() {
-        let mut decls = ModuleDecls::default();
-        decls.unwind = true;
-        let thrower = decls.declare_func("thrower", Signature::new(&[Type::I64, Type::I64], &[]), Linkage::Import);
-
-        let mut f = Function::new("unwind_interfere", Signature::new(&[Type::I64], &[Type::I64]));
-        let s0 = f.create_stack_slot(64, 8);
-        let s1 = f.create_stack_slot(64, 8);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let x = b.append_block_param(entry, Type::I64);
-        let normal = b.create_block();
-        let pad = b.create_block();
-
-        b.switch_to_block(entry);
-        let p0 = b.stack_addr(s0, 0);
-        b.store(MemFlags::trusted(), x, p0, 0);
-        let p1 = b.stack_addr(s1, 0);
-        b.call(thrower, &[p1, x], &[]);
-        b.invoke(normal, pad, true);
-
-        b.switch_to_block(normal);
-        let v1 = b.load(Type::I64, MemFlags::trusted(), p1, 0);
-        b.ret(&[v1]);
-
-        b.switch_to_block(pad);
-        let _lp = b.landingpad();
-        let v0 = b.load(Type::I64, MemFlags::trusted(), p0, 0);
-        b.ret(&[v0]);
-
-        let c = color_stack_slots(&f, &decls, None, &[64, 64], &[8, 8]);
-        assert_ne!(c.group_of[0], c.group_of[1], "s0 is live across invoke into unwind pad");
+        let (mut g, ps) = SlotFn::new("unwind_interfere", &[Type::I64], &[Type::I64]);
+        g.decls.unwind = true;
+        let thrower = g.decl("thrower", &[Type::I64, Type::I64], &[]);
+        let (s0, s1, normal, pad) = (g.slot(64, 8), g.slot(64, 8), g.blk(), g.blk());
+        let (p0, p1) = (g.addr(s0), g.addr(s1));
+        g.st(ps[0], p0, 0); g.call(thrower, &[p1, ps[0]], &[]); g.b().invoke(normal, pad, true);
+        g.at(normal); let v1 = g.ld(p1, 0); g.ret(&[v1]);
+        g.at(pad); let _ = g.b().landingpad(); let v0 = g.ld(p0, 0); g.ret(&[v0]);
+        let c = g.color();
+        assert_ne!(c.group_of[0], c.group_of[1]);
     }
 
     #[test]
     fn debug_vars_pin_only_their_own_function_and_slots() {
         let mut decls = ModuleDecls::default();
-        let big_id = decls.declare_func("big_frame", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Export);
-        let other_id = decls.declare_func("other_fn", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Export);
-        let mixed_id = decls.declare_func("mixed_frame", Signature::new(&[Type::I64], &[Type::I64]), Linkage::Export);
-
-        let build_sequential_big = |name: &str, extra_debug_slots: usize| {
-            let mut f = Function::new(name, Signature::new(&[Type::I64], &[Type::I64]));
-            let mut big_slots = Vec::new();
-            for _ in 0..8 {
-                big_slots.push(f.create_stack_slot(1024, 8));
-            }
-            let mut dbg_slots = Vec::new();
-            for _ in 0..extra_debug_slots {
-                dbg_slots.push(f.create_stack_slot(8, 8));
-            }
-            let mut ssa = SsaState::default();
-            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-            let entry = b.create_block();
-            let mut acc = b.append_block_param(entry, Type::I64);
-            b.switch_to_block(entry);
-            for s in &dbg_slots {
-                let p = b.stack_addr(*s, 0);
-                b.store(MemFlags::trusted(), acc, p, 0);
-                acc = b.load(Type::I64, MemFlags::trusted(), p, 0);
-            }
-            for s in &big_slots {
-                let p = b.stack_addr(*s, 0);
-                b.lifetime(LifetimeKind::Start, *s);
-                b.store(MemFlags::trusted(), acc, p, 0);
-                let v = b.load(Type::I64, MemFlags::trusted(), p, 0);
-                b.lifetime(LifetimeKind::End, *s);
-                acc = b.iadd(acc, v);
-            }
-            b.ret(&[acc]);
-            f
+        let sig = || Signature::new(&[Type::I64], &[Type::I64]);
+        let (big_id, other_id, mixed_id) = (
+            decls.declare_func("big_frame", sig(), Linkage::Export),
+            decls.declare_func("other_fn", sig(), Linkage::Export),
+            decls.declare_func("mixed_frame", sig(), Linkage::Export),
+        );
+        let dv = |func, name: &str, slot| DebugVar { func, name: name.into(), type_name: "i64".into(), type_size: 8, type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: false, slot: Some(slot), offset: 0 };
+        decls.debug = Some(Box::new(DebugInfo { producer: "test".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], vars: vec![dv(other_id, "x", 0), dv(mixed_id, "d0", 8), dv(mixed_id, "d1", 9)], ..Default::default() }));
+        let build = |name: &str, extra: usize| {
+            let (mut g, ps) = SlotFn::new(name, &[Type::I64], &[Type::I64]);
+            g.decls = decls.clone();
+            let (bigs, dbgs, mut acc) = (g.slots(8, 1024, 8), g.slots(extra, 8, 8), ps[0]);
+            for s in dbgs { acc = g.st_ld(s, acc); }
+            for s in bigs { g.life(true, s); let v = g.st_ld(s, acc); g.life(false, s); acc = g.add(acc, v); }
+            g.ret(&[acc]);
+            g.color()
         };
-
-        let dv = |func, name: &str, slot| DebugVar {
-            func,
-            name: name.into(),
-            type_name: "i64".into(),
-            type_size: 8,
-            type_kind: DebugTypeKind::Signed,
-            file: 0,
-            line: 1,
-            arg: false,
-            slot: Some(slot),
-            offset: 0,
-        };
-        decls.debug = Some(Box::new(DebugInfo {
-            producer: "test".into(),
-            name: "u".into(),
-            comp_dir: "/".into(),
-            files: vec!["a.rs".into()],
-            funcs: Vec::new(),
-            vars: vec![
-                dv(other_id, "x", 0),
-                dv(mixed_id, "d0", 8),
-                dv(mixed_id, "d1", 9),
-            ],
-            ..Default::default()
-        }));
-
-        // `big_frame` has NO debug vars of its own even though `other_fn` and
-        // `mixed_frame` do: all 8 x 1 KiB non-overlapping slots share 1 group.
-        let big = build_sequential_big("big_frame", 0);
-        let sizes = vec![1024; 8];
-        let aligns = vec![8; 8];
-        let c_big = color_stack_slots(&big, &decls, None, &sizes, &aligns);
-        let total_big: u32 = c_big.groups.iter().map(|g| g.0).sum();
-        assert_eq!(total_big, 1024, "unrelated big_frame must share all 8 x 1 KiB slots");
-        assert_eq!(big_id.index(), 0);
-
-        // `mixed_frame` pins ONLY slots 8 and 9 (its own debug vars); slots 0..8
-        // still collapse into 1 x 1 KiB group!
-        let mixed = build_sequential_big("mixed_frame", 2);
-        let mixed_sizes = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 8, 8];
-        let mixed_aligns = [8; 10];
-        let c_mixed = color_stack_slots(&mixed, &decls, None, &mixed_sizes, &mixed_aligns);
-        assert_ne!(c_mixed.group_of[8], c_mixed.group_of[9], "debug slots must stay distinct");
-        let total_mixed: u32 = c_mixed.groups.iter().map(|g| g.0).sum();
-        assert_eq!(total_mixed, 1024 + 8 + 8, "non-debug 1 KiB slots must still share");
+        assert_eq!((big_id.index(), build("big_frame", 0).groups.iter().map(|g| g.0).sum::<u32>()), (0, 1024));
+        let c = build("mixed_frame", 2);
+        assert!(c.group_of[8] != c.group_of[9] && c.groups.iter().map(|g| g.0).sum::<u32>() == 1040);
     }
 
     #[test]
     fn small_volatile_slots_do_not_share_frame_space() {
-        let mut f = Function::new("volatile_barriers", Signature::new(&[Type::V128, Type::I64], &[Type::V128]));
-        let s_in = f.create_stack_slot(16, 16);
-        let s_ptr = f.create_stack_slot(8, 8);
-        let s_out = f.create_stack_slot(16, 16);
-        let s_norm_a = f.create_stack_slot(16, 16);
-        let s_norm_b = f.create_stack_slot(16, 16);
-        let mut ssa = SsaState::default();
-        let mut b = FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let v_in = b.append_block_param(entry, Type::V128);
-        let ptr_in = b.append_block_param(entry, Type::I64);
-        b.switch_to_block(entry);
-
-        // Sequential non-overlapping volatile barriers of mixed sizes (16B, 8B, 16B).
-        let p_in = b.stack_addr(s_in, 0);
-        b.store(MemFlags::trusted(), v_in, p_in, 0);
-        let v1 = b.load(Type::V128, MemFlags::VOLATILE, p_in, 0);
-
-        let p_ptr = b.stack_addr(s_ptr, 0);
-        b.store(MemFlags::trusted(), ptr_in, p_ptr, 0);
-        let _p1 = b.load(Type::I64, MemFlags::VOLATILE, p_ptr, 0);
-
-        let p_out = b.stack_addr(s_out, 0);
-        b.store(MemFlags::trusted(), v1, p_out, 0);
-        let v2 = b.load(Type::V128, MemFlags::VOLATILE, p_out, 0);
-
-        // Sequential non-overlapping non-volatile slots still share one frame slot.
-        let p_na = b.stack_addr(s_norm_a, 0);
-        b.store(MemFlags::trusted(), v2, p_na, 0);
-        let v3 = b.load(Type::V128, MemFlags::trusted(), p_na, 0);
-
-        let p_nb = b.stack_addr(s_norm_b, 0);
-        b.store(MemFlags::trusted(), v3, p_nb, 0);
-        let v4 = b.load(Type::V128, MemFlags::trusted(), p_nb, 0);
-
-        b.ret(&[v4]);
-
-        let c = color_stack_slots(&f, &make_decls(), None, &[16, 8, 16, 16, 16], &[16, 8, 16, 16, 16]);
-        assert_ne!(c.group_of[0], c.group_of[1], "16B and 8B volatile slots must not share");
-        assert_ne!(c.group_of[0], c.group_of[2], "independent 16B volatile slots must not share");
-        assert_ne!(c.group_of[1], c.group_of[2], "8B and 16B volatile slots must not share");
-        assert_ne!(c.group_of[0], c.group_of[3], "volatile slot must not share with non-volatile slot");
-        assert_eq!(c.group_of[3], c.group_of[4], "non-overlapping non-volatile slots must still share");
+        let (mut g, ps) = SlotFn::new("volatile_barriers", &[Type::V128, Type::I64], &[Type::V128]);
+        let [s_in, s_ptr, s_out, s_na, s_nb] = [g.slot(16, 16), g.slot(8, 8), g.slot(16, 16), g.slot(16, 16), g.slot(16, 16)];
+        let mut rw = |s, val, ty, flags| { let p = g.addr(s); g.st(val, p, 0); g.b().load(ty, flags, p, 0) };
+        let v1 = rw(s_in, ps[0], Type::V128, MemFlags::VOLATILE);
+        let _ = rw(s_ptr, ps[1], Type::I64, MemFlags::VOLATILE);
+        let v2 = rw(s_out, v1, Type::V128, MemFlags::VOLATILE);
+        let v3 = rw(s_na, v2, Type::V128, MemFlags::trusted());
+        let v4 = rw(s_nb, v3, Type::V128, MemFlags::trusted());
+        g.ret(&[v4]);
+        let c = g.color();
+        for (a, b) in [(0, 1), (0, 2), (1, 2), (0, 3)] { assert_ne!(c.group_of[a], c.group_of[b]); }
+        assert_eq!(c.group_of[3], c.group_of[4]);
     }
 }

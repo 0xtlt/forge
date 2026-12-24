@@ -1,14 +1,6 @@
 //! Lower the vectorizer's fully used three- and four-field 32-bit
 //! deinterleaves. The permutation is bitwise, so this works for integer
 //! and float records.
-//!
-//! Three fields always become LD3.4S. Four fields first look at what
-//! consumes them. Q-form LD4.4S is no faster than the two LDP and eight
-//! ZIPs it replaces on current cores, and slower on short loops and on a
-//! plain AoS to SoA split, so it is chosen only in a size-optimized
-//! function, where it saves code. Common arithmetic on the fields is
-//! instead computed from the four row loads with half the shuffles or none
-//! (see [`Recipe`]). Everything else keeps the generic shuffles.
 use super::*;
 
 pub(super) struct Strided {

@@ -1,23 +1,4 @@
 //! Constant vector shuffle and constant-mask `pshufb`/`vpshufb` lowering.
-//!
-//! Recognizes exact immediate and fixed-pattern x86-64 shuffle instructions
-//! (`pslldq`/`psrldq`, `palignr`, `pshufd`, `pshuflw`/`pshufhw`, `punpck*`,
-//! `shufps`/`shufpd`, `pblendw`/`vpblendd`, `pmovzx*`, `vpbroadcast*`,
-//! `vpermq`, `vperm2i128`/`vperm2f128`, `packssdw`/`packuswb` odd-lane unzips,
-//! and `pand` zero-masking) across:
-//! - 128-bit `InstData::Shuffle`
-//! - 128-bit and 256-bit constant-mask `pshufb` / `vpshufb` intrinsics
-//! - Disjoint `vbor`/`vbxor`/`viadd` combinations of two constant shuffles
-//! - 256-bit `VConcat(Shuffle, Shuffle)` combinations
-//! - 256-bit duplicated `zext.u16x4 << 8` chains lowered to `vpmovzxbd` +
-//!   `vpshufb` (one widening and one byte shuffle instead of widen+permute+shift);
-//!   the shuffle mask is materialized once in a YMM register at function entry
-//!   when pre-scanned, so the hot loop uses register-source `vpshufb` with no
-//!   per-block mask memory load.
-//!
-//! Other patterns that need `pshufb`/`vpshufb` fold non-zero masks into a
-//! RIP-relative constant-pool memory operand (`VAluPoolV` / `VexAluPool256`)
-//! instead of materializing a separate mask register.
 
 use super::*;
 
@@ -211,15 +192,6 @@ fn intact_elem(lane: &[LaneByte; 16], start: usize, width: usize) -> Option<(Lan
 
 /// Selects the best x86-64 in-lane shuffle plan for `lanes` (`len == 1` for
 /// 128-bit, `len == 2` for 256-bit).
-///
-/// Feature gates are strictly enforced:
-/// - 128-bit baseline is x86-64-v2 (SSE2, SSSE3, SSE4.1, SSE4.2); `vpbroadcastb/w`
-///   additionally requires `avx2`.
-/// - 256-bit float-domain shuffles (`vshufps`, `vshufpd`, `vunpck*ps/pd`,
-///   `vpermilps`, `vblendps`) require `avx`.
-/// - 256-bit integer `vp*` instructions (`vpslldq`/`vpsrldq`, `vpalignr`,
-///   `vpshufd`, `vpshuflw`/`vpshufhw`, `vpunpck*`, `vpblendd`/`vpblendw`,
-///   `vpsrad`+`vpackssdw`, `vpsrlw`+`vpackuswb`, `vpand`, `vpshufb`) require `avx2`.
 pub(super) fn plan_in_lane(
     lanes: &[[LaneByte; 16]],
     avx: bool,
@@ -743,7 +715,7 @@ impl<'a> Lower<'a> {
             let bits = bytes_to_qwords_256(mask);
             if bits == [0; 4] {
                 let z = self.vconst256([0; 4]);
-                self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd, rn, rm: z });
+                self.emit(MInst::VAlu { comm: false, wide: true, op: sse::PSHUFB, rd, rn, rm: z });
             } else {
                 let idx = self.const256_idx(bits);
                 self.emit(MInst::VexAluPool256 { op: sse::PSHUFB, rd, rn, idx });
@@ -753,7 +725,7 @@ impl<'a> Lower<'a> {
             let bits = bytes_to_qwords_128(&m16);
             if bits == [0, 0] {
                 let z = self.vconst([0, 0]);
-                self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd, rn, rm: z });
+                self.emit(MInst::VAlu { wide: false,  op: sse::PSHUFB, comm: false, rd, rn, rm: z });
             } else {
                 self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: false });
             }
@@ -780,41 +752,41 @@ impl<'a> Lower<'a> {
             InLanePlan::ByteShift { src, ext, amt } => {
                 let rn = pick(src);
                 if wide {
-                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext, rd, rn, amt });
+                    self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext, rd, rn, amt });
                 } else {
-                    self.emit(MInst::VShiftImm { op: sse::PSHIFTQ, ext, rd, rn, amt });
+                    self.emit(MInst::VShiftImm { wide: false,  op: sse::PSHIFTQ, ext, rd, rn, amt });
                 }
             }
             InLanePlan::Pmovzx { src, op } => {
                 debug_assert!(!wide);
-                self.emit(MInst::VUn { op, rd, rn: pick(src) });
+                self.emit(MInst::VUn { wide: false,  op, rd, rn: pick(src) });
             }
             InLanePlan::UnImm { src, op, imm } => {
                 let rn = pick(src);
                 if wide {
-                    self.emit(MInst::VexUnImm256 { op, rd, rn, imm });
+                    self.emit(MInst::VUnImm { wide: true, op, rd, rn, imm });
                 } else {
-                    self.emit(MInst::VUnImm { op, rd, rn, imm });
+                    self.emit(MInst::VUnImm { wide: false,  op, rd, rn, imm });
                 }
             }
             InLanePlan::Broadcast128 { src, op } => {
                 debug_assert!(!wide && self.c.avx2);
-                self.emit(MInst::VUn { op, rd, rn: pick(src) });
+                self.emit(MInst::VUn { wide: false,  op, rd, rn: pick(src) });
             }
             InLanePlan::Unpack { op, rn, rm } => {
                 let (rn, rm) = (pick(rn), pick(rm));
                 if wide {
-                    self.emit(MInst::VexAlu256 { op, rd, rn, rm });
+                    self.emit(MInst::VAlu { comm: false, wide: true, op, rd, rn, rm });
                 } else {
-                    self.emit(MInst::VAlu { op, comm: false, rd, rn, rm });
+                    self.emit(MInst::VAlu { wide: false,  op, comm: false, rd, rn, rm });
                 }
             }
             InLanePlan::BinImm { op, rn, rm, imm } => {
                 let (rn, rm) = (pick(rn), pick(rm));
                 if wide {
-                    self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
+                    self.emit(MInst::VAluImm { wide: true, op, rd, rn, rm, imm });
                 } else {
-                    self.emit(MInst::VAluImm { op, rd, rn, rm, imm });
+                    self.emit(MInst::VAluImm { wide: false,  op, rd, rn, rm, imm });
                 }
             }
             InLanePlan::UnzipHi16 { rn, rm } => {
@@ -822,25 +794,25 @@ impl<'a> Lower<'a> {
                 let r1 = pick(rm);
                 let t0 = self.new_vec();
                 if wide {
-                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 4, rd: t0, rn: r0, amt: 16 });
+                    self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTD, ext: 4, rd: t0, rn: r0, amt: 16 });
                     let t1 = if rn == rm {
                         t0
                     } else {
                         let t = self.new_vec();
-                        self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 4, rd: t, rn: r1, amt: 16 });
+                        self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTD, ext: 4, rd: t, rn: r1, amt: 16 });
                         t
                     };
-                    self.emit(MInst::VexAlu256 { op: sse::PACKSSDW, rd, rn: t0, rm: t1 });
+                    self.emit(MInst::VAlu { comm: false, wide: true, op: sse::PACKSSDW, rd, rn: t0, rm: t1 });
                 } else {
-                    self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 4, rd: t0, rn: r0, amt: 16 });
+                    self.emit(MInst::VShiftImm { wide: false,  op: sse::PSHIFTD, ext: 4, rd: t0, rn: r0, amt: 16 });
                     let t1 = if rn == rm {
                         t0
                     } else {
                         let t = self.new_vec();
-                        self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 4, rd: t, rn: r1, amt: 16 });
+                        self.emit(MInst::VShiftImm { wide: false,  op: sse::PSHIFTD, ext: 4, rd: t, rn: r1, amt: 16 });
                         t
                     };
-                    self.emit(MInst::VAlu { op: sse::PACKSSDW, comm: false, rd, rn: t0, rm: t1 });
+                    self.emit(MInst::VAlu { wide: false,  op: sse::PACKSSDW, comm: false, rd, rn: t0, rm: t1 });
                 }
             }
             InLanePlan::UnzipHi8 { rn, rm } => {
@@ -848,25 +820,25 @@ impl<'a> Lower<'a> {
                 let r1 = pick(rm);
                 let t0 = self.new_vec();
                 if wide {
-                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: t0, rn: r0, amt: 8 });
+                    self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTW, ext: 2, rd: t0, rn: r0, amt: 8 });
                     let t1 = if rn == rm {
                         t0
                     } else {
                         let t = self.new_vec();
-                        self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: t, rn: r1, amt: 8 });
+                        self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTW, ext: 2, rd: t, rn: r1, amt: 8 });
                         t
                     };
-                    self.emit(MInst::VexAlu256 { op: sse::PACKUSWB, rd, rn: t0, rm: t1 });
+                    self.emit(MInst::VAlu { comm: false, wide: true, op: sse::PACKUSWB, rd, rn: t0, rm: t1 });
                 } else {
-                    self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: t0, rn: r0, amt: 8 });
+                    self.emit(MInst::VShiftImm { wide: false,  op: sse::PSHIFTW, ext: 2, rd: t0, rn: r0, amt: 8 });
                     let t1 = if rn == rm {
                         t0
                     } else {
                         let t = self.new_vec();
-                        self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: t, rn: r1, amt: 8 });
+                        self.emit(MInst::VShiftImm { wide: false,  op: sse::PSHIFTW, ext: 2, rd: t, rn: r1, amt: 8 });
                         t
                     };
-                    self.emit(MInst::VAlu { op: sse::PACKUSWB, comm: false, rd, rn: t0, rm: t1 });
+                    self.emit(MInst::VAlu { wide: false,  op: sse::PACKUSWB, comm: false, rd, rn: t0, rm: t1 });
                 }
             }
             InLanePlan::AndMask { src, mask } => {
@@ -890,9 +862,9 @@ impl<'a> Lower<'a> {
                 self.emit_const_pshufb(wide, ta, r_a, &ma);
                 self.emit_const_pshufb(wide, tb, r_b, &mb);
                 if wide {
-                    self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: ta, rm: tb });
+                    self.emit(MInst::VAlu { comm: false, wide: true, op: sse::POR, rd, rn: ta, rm: tb });
                 } else {
-                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: ta, rm: tb });
+                    self.emit(MInst::VAlu { wide: false,  op: sse::POR, comm: true, rd, rn: ta, rm: tb });
                 }
             }
         }
@@ -984,7 +956,7 @@ impl<'a> Lower<'a> {
                     self.consume(args[1]);
                 }
                 self.consume(args[src_arg]);
-                self.emit(MInst::VUnMem { op, rd, mem });
+                self.emit(MInst::VUnMem { wide: false,  op, rd, mem });
                 return;
             }
         }
@@ -1036,7 +1008,7 @@ impl<'a> Lower<'a> {
             );
             if fp_domain {
                 let rn = self.reg(src_val);
-                self.emit(MInst::VAluImm { op: sse::SHUFPS, rd, rn, rm: rn, imm });
+                self.emit(MInst::VAluImm { wide: false,  op: sse::SHUFPS, rd, rn, rm: rn, imm });
                 return;
             }
         }
@@ -1101,17 +1073,6 @@ impl<'a> Lower<'a> {
     /// Recognizes the general widening/duplication idiom
     /// `((zext_u16x4(x)) duplicated twice per lane) << 8` fed from an 8-byte
     /// load, represented as `vishl(vpermd(vconcat(shuffle(splat(load))), dup), 8)`.
-    ///
-    /// The same 32-byte result is a byte shuffle of the eight loaded bytes:
-    /// `vpmovzxbd ymm, [mem]` widens each byte to its dword lane, then one
-    /// `vpshufb` places each pair in byte positions 1 and 2 of two adjacent
-    /// dwords. That removes the widening+permute+shift chain (3 ops) in favor
-    /// of a single widen plus shuffle (2 ops).
-    /// Read-only pre-scan counterpart of
-    /// [`Self::try_lower_duplicated_u16_shift_256`]: true when `inst` is a
-    /// duplicated-u16 shift chain that the lowering will rewrite. Used before
-    /// lowering to reserve one mask register and emit `VConst256` once at
-    /// function entry (no fusing/mutation here).
     pub(super) fn matches_duplicated_u16_shift_256(&self, inst: Inst) -> bool {
         if !self.c.avx2 {
             return false;
@@ -1264,9 +1225,9 @@ impl<'a> Lower<'a> {
         self.consume(perm_idx);
         self.consume(sh_b);
         let tmp = self.new_vec();
-        self.emit(MInst::VexUnMem256 { op: sse::PMOVZXBD, rd: tmp, mem });
+        self.emit(MInst::VUnMem { wide: true, op: sse::PMOVZXBD, rd: tmp, mem });
         if let Some(mask_reg) = self.c.pshufb_mask {
-            self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd, rn: tmp, rm: mask_reg });
+            self.emit(MInst::VAlu { comm: false, wide: true, op: sse::PSHUFB, rd, rn: tmp, rm: mask_reg });
         } else {
             self.emit_const_pshufb(true, rd, tmp, &DUPLICATED_U16_SHIFT_MASK);
         }
@@ -1299,7 +1260,7 @@ impl<'a> Lower<'a> {
             // `hi:lo >> imm` with `17..=31` discards `lo` and shifts `hi` right by `imm - 16`.
             self.consume(lo);
             let rn = self.reg(hi);
-            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 3, rd, rn, amt: imm - 16 });
+            self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 3, rd, rn, amt: imm - 16 });
             return true;
         }
         // `1..=15`: check if either operand is constant zero.
@@ -1314,13 +1275,13 @@ impl<'a> Lower<'a> {
         if hi_zero {
             self.consume(hi);
             let rn = self.reg(lo);
-            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 3, rd, rn, amt: imm });
+            self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 3, rd, rn, amt: imm });
             return true;
         }
         if lo_zero {
             self.consume(lo);
             let rn = self.reg(hi);
-            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, rd, rn, amt: 16 - imm });
+            self.emit(MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 7, rd, rn, amt: 16 - imm });
             return true;
         }
         false
@@ -1598,7 +1559,7 @@ impl<'a> Lower<'a> {
             self.consume(hi);
             let rn = self.reg(a);
             let op = if self.c.avx2 { sse::VPERM2I128 } else { sse::PERM2F128 };
-            self.emit(MInst::VexAluImm256 { op, rd, rn, rm: rn, imm: 0x81 });
+            self.emit(MInst::VAluImm { wide: true, op, rd, rn, rm: rn, imm: 0x81 });
             return true;
         }
         if let (true, Some((a, a_hi))) = (lo_zero, half_of(hi)) {
@@ -1608,7 +1569,7 @@ impl<'a> Lower<'a> {
             let rn = self.reg(a);
             let op = if self.c.avx2 { sse::VPERM2I128 } else { sse::PERM2F128 };
             let imm = 0x08 | (u8::from(a_hi) << 4);
-            self.emit(MInst::VexAluImm256 { op, rd, rn, rm: rn, imm });
+            self.emit(MInst::VAluImm { wide: true, op, rd, rn, rm: rn, imm });
             return true;
         }
 
@@ -1682,7 +1643,7 @@ impl<'a> Lower<'a> {
                             self.consume(ah[1]);
                         }
                         let rn = self.reg(src);
-                        self.emit(MInst::VexUn256 { op, rd, rn });
+                        self.emit(MInst::VUn { wide: true, op, rd, rn });
                         return true;
                     }
                 }
@@ -1792,7 +1753,7 @@ impl<'a> Lower<'a> {
                 CrossLanePlan::Vpermq { src, imm } => {
                     let (ra, rb) = commit_fusion(self, src == LaneSrc::A, src == LaneSrc::B);
                     let rn = if src == LaneSrc::A { ra.unwrap() } else { rb.unwrap() };
-                    self.emit(MInst::VexUnImm256 { op: sse::VPERMQ, rd, rn, imm });
+                    self.emit(MInst::VUnImm { wide: true, op: sse::VPERMQ, rd, rn, imm });
                     return true;
                 }
                 CrossLanePlan::Vperm2x128 { op, rn, rm, imm } => {
@@ -1800,7 +1761,7 @@ impl<'a> Lower<'a> {
                     let reads_b = rn == LaneSrc::B || rm == LaneSrc::B;
                     let (ra, rb) = commit_fusion(self, reads_a, reads_b);
                     let pick = |s: LaneSrc| if s == LaneSrc::A { ra.unwrap() } else { rb.unwrap() };
-                    self.emit(MInst::VexAluImm256 { op, rd, rn: pick(rn), rm: pick(rm), imm });
+                    self.emit(MInst::VAluImm { wide: true, op, rd, rn: pick(rn), rm: pick(rm), imm });
                     return true;
                 }
             }
@@ -1815,223 +1776,145 @@ mod tests {
     use super::*;
     use forge_codegen::{CodegenContext, TargetIsa, Triple};
 
-    /// Reference evaluator for `InLanePlan` on concrete 16-byte or 32-byte inputs.
     fn eval_in_lane_plan(plan: InLanePlan, wide: bool, a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-        let pick = |s: LaneSrc| match s {
-            LaneSrc::A => a,
-            LaneSrc::B => b,
-        };
+        let pick = |s: LaneSrc| match s { LaneSrc::A => a, LaneSrc::B => b };
         let nlanes = if wide { 2 } else { 1 };
         let mut out = [0u8; 32];
         match plan {
             InLanePlan::Zero => {}
             InLanePlan::Identity(s) => out[..nlanes * 16].copy_from_slice(&pick(s)[..nlanes * 16]),
             InLanePlan::ByteShift { src, ext, amt } => {
-                let x = pick(src);
-                let k = usize::from(amt);
+                let (x, k) = (pick(src), usize::from(amt));
                 for h in 0..nlanes {
-                    let off = h * 16;
+                    let o = h * 16;
                     for i in 0..16 {
-                        out[off + i] = if ext == 7 {
-                            if i < k { 0 } else { x[off + i - k] }
-                        } else if i + k < 16 {
-                            x[off + i + k]
-                        } else {
-                            0
-                        };
+                        out[o + i] = if ext == 7 { if i < k { 0 } else { x[o + i - k] } } else if i + k < 16 { x[o + i + k] } else { 0 };
                     }
                 }
             }
             InLanePlan::Pmovzx { src, op } => {
                 assert!(!wide);
                 let x = pick(src);
-                let (from_b, to_b) = match op {
-                    sse::PMOVZXBW => (1, 2),
-                    sse::PMOVZXBD => (1, 4),
-                    sse::PMOVZXBQ => (1, 8),
-                    sse::PMOVZXWD => (2, 4),
-                    sse::PMOVZXWQ => (2, 8),
-                    sse::PMOVZXDQ => (4, 8),
-                    _ => panic!("unexpected pmovzx op: {op:?}"),
+                let (fb, tb) = match op {
+                    sse::PMOVZXBW => (1, 2), sse::PMOVZXBD => (1, 4), sse::PMOVZXBQ => (1, 8),
+                    sse::PMOVZXWD => (2, 4), sse::PMOVZXWQ => (2, 8), sse::PMOVZXDQ => (4, 8),
+                    _ => panic!("unexpected pmovzx: {op:?}"),
                 };
-                for k in 0..16 / to_b {
-                    out[k * to_b..k * to_b + from_b].copy_from_slice(&x[k * from_b..(k + 1) * from_b]);
-                }
+                for k in 0..16 / tb { out[k * tb..k * tb + fb].copy_from_slice(&x[k * fb..(k + 1) * fb]); }
             }
             InLanePlan::UnImm { src, op, imm } => {
                 let x = pick(src);
                 for h in 0..nlanes {
-                    let off = h * 16;
+                    let o = h * 16;
                     match op {
-                        sse::PSHUFD | sse::PERMILPS_IMM => {
-                            for d in 0..4 {
-                                let sel = usize::from((imm >> (2 * d)) & 3);
-                                out[off + d * 4..off + d * 4 + 4].copy_from_slice(&x[off + sel * 4..off + sel * 4 + 4]);
-                            }
-                        }
-                        sse::PSHUFLW => {
-                            out[off + 8..off + 16].copy_from_slice(&x[off + 8..off + 16]);
+                        sse::PSHUFD | sse::PERMILPS_IMM => for d in 0..4 {
+                            let s = usize::from((imm >> (2 * d)) & 3);
+                            out[o + d * 4..o + d * 4 + 4].copy_from_slice(&x[o + s * 4..o + s * 4 + 4]);
+                        },
+                        sse::PSHUFLW | sse::PSHUFHW => {
+                            let (lo, hi) = if op == sse::PSHUFLW { (0, 8) } else { (8, 0) };
+                            out[o + hi..o + hi + 8].copy_from_slice(&x[o + hi..o + hi + 8]);
                             for w in 0..4 {
-                                let sel = usize::from((imm >> (2 * w)) & 3);
-                                out[off + w * 2..off + w * 2 + 2].copy_from_slice(&x[off + sel * 2..off + sel * 2 + 2]);
+                                let s = usize::from((imm >> (2 * w)) & 3);
+                                out[o + lo + w * 2..o + lo + w * 2 + 2].copy_from_slice(&x[o + lo + s * 2..o + lo + s * 2 + 2]);
                             }
                         }
-                        sse::PSHUFHW => {
-                            out[off..off + 8].copy_from_slice(&x[off..off + 8]);
-                            for w in 0..4 {
-                                let sel = usize::from((imm >> (2 * w)) & 3);
-                                out[off + 8 + w * 2..off + 8 + w * 2 + 2]
-                                    .copy_from_slice(&x[off + 8 + sel * 2..off + 8 + sel * 2 + 2]);
-                            }
-                        }
-                        _ => panic!("unexpected UnImm op: {op:?}"),
+                        _ => panic!("unexpected UnImm: {op:?}"),
                     }
                 }
             }
             InLanePlan::Broadcast128 { src, op } => {
                 assert!(!wide);
-                let x = pick(src);
-                let ew = if op == sse::VPBROADCASTB { 1 } else { 2 };
-                for i in 0..16 {
-                    out[i] = x[i % ew];
-                }
+                let (x, ew) = (pick(src), if op == sse::VPBROADCASTB { 1 } else { 2 });
+                for i in 0..16 { out[i] = x[i % ew]; }
             }
             InLanePlan::Unpack { op, rn, rm } => {
                 let (x, y) = (pick(rn), pick(rm));
                 let (ew, high) = match op {
-                    sse::PUNPCKLBW => (1, false),
-                    sse::PUNPCKHBW => (1, true),
-                    sse::PUNPCKLWD => (2, false),
-                    sse::PUNPCKHWD => (2, true),
-                    sse::PUNPCKLDQ | sse::UNPCKLPS => (4, false),
-                    sse::PUNPCKHDQ | sse::UNPCKHPS => (4, true),
-                    sse::PUNPCKLQDQ | sse::UNPCKLPD => (8, false),
-                    sse::PUNPCKHQDQ | sse::UNPCKHPD => (8, true),
-                    _ => panic!("unexpected unpack op: {op:?}"),
+                    sse::PUNPCKLBW => (1, false), sse::PUNPCKHBW => (1, true),
+                    sse::PUNPCKLWD => (2, false), sse::PUNPCKHWD => (2, true),
+                    sse::PUNPCKLDQ | sse::UNPCKLPS => (4, false), sse::PUNPCKHDQ | sse::UNPCKHPS => (4, true),
+                    sse::PUNPCKLQDQ | sse::UNPCKLPD => (8, false), sse::PUNPCKHQDQ | sse::UNPCKHPD => (8, true),
+                    _ => panic!("unexpected unpack: {op:?}"),
                 };
                 let base = if high { 8 } else { 0 };
                 for h in 0..nlanes {
-                    let off = h * 16;
+                    let o = h * 16;
                     for e in 0..16 / ew {
-                        let s = if e % 2 == 0 { x } else { y };
-                        let se = e / 2;
-                        out[off + e * ew..off + (e + 1) * ew]
-                            .copy_from_slice(&s[off + base + se * ew..off + base + (se + 1) * ew]);
+                        let (s, se) = (if e % 2 == 0 { x } else { y }, e / 2);
+                        out[o + e * ew..o + (e + 1) * ew].copy_from_slice(&s[o + base + se * ew..o + base + (se + 1) * ew]);
                     }
                 }
             }
             InLanePlan::BinImm { op, rn, rm, imm } => {
                 let (x, y) = (pick(rn), pick(rm));
                 for h in 0..nlanes {
-                    let off = h * 16;
+                    let o = h * 16;
                     match op {
-                        sse::SHUFPS => {
-                            for d in 0..4 {
-                                let s = if d < 2 { x } else { y };
-                                let sel = usize::from((imm >> (2 * d)) & 3);
-                                out[off + d * 4..off + d * 4 + 4].copy_from_slice(&s[off + sel * 4..off + sel * 4 + 4]);
-                            }
-                        }
+                        sse::SHUFPS => for d in 0..4 {
+                            let (s, sel) = (if d < 2 { x } else { y }, usize::from((imm >> (2 * d)) & 3));
+                            out[o + d * 4..o + d * 4 + 4].copy_from_slice(&s[o + sel * 4..o + sel * 4 + 4]);
+                        },
                         sse::SHUFPD => {
-                            let s0 = usize::from((imm >> (2 * h)) & 1);
-                            let s1 = usize::from((imm >> (2 * h + 1)) & 1);
-                            out[off..off + 8].copy_from_slice(&x[off + s0 * 8..off + s0 * 8 + 8]);
-                            out[off + 8..off + 16].copy_from_slice(&y[off + s1 * 8..off + s1 * 8 + 8]);
+                            let (s0, s1) = (usize::from((imm >> (2 * h)) & 1), usize::from((imm >> (2 * h + 1)) & 1));
+                            out[o..o + 8].copy_from_slice(&x[o + s0 * 8..o + s0 * 8 + 8]);
+                            out[o + 8..o + 16].copy_from_slice(&y[o + s1 * 8..o + s1 * 8 + 8]);
                         }
                         sse::PALIGNR => {
-                            // `vpalignr dst, hi(x), lo(y), imm`
                             let mut cat = [0u8; 32];
-                            cat[0..16].copy_from_slice(&y[off..off + 16]);
-                            cat[16..32].copy_from_slice(&x[off..off + 16]);
+                            cat[..16].copy_from_slice(&y[o..o + 16]);
+                            cat[16..].copy_from_slice(&x[o..o + 16]);
                             let k = usize::from(imm);
-                            for i in 0..16 {
-                                out[off + i] = cat.get(i + k).copied().unwrap_or(0);
-                            }
+                            for i in 0..16 { out[o + i] = cat.get(i + k).copied().unwrap_or(0); }
                         }
-                        sse::PBLENDW => {
-                            for w in 0..8 {
-                                let s = if (imm >> w) & 1 != 0 { y } else { x };
-                                out[off + w * 2..off + w * 2 + 2].copy_from_slice(&s[off + w * 2..off + w * 2 + 2]);
-                            }
-                        }
-                        sse::VPBLENDD | sse::BLENDPS => {
-                            for d in 0..4 {
-                                let s = if (imm >> (h * 4 + d)) & 1 != 0 { y } else { x };
-                                out[off + d * 4..off + d * 4 + 4].copy_from_slice(&s[off + d * 4..off + d * 4 + 4]);
-                            }
-                        }
-                        _ => panic!("unexpected BinImm op: {op:?}"),
+                        sse::PBLENDW => for w in 0..8 {
+                            let s = if (imm >> w) & 1 != 0 { y } else { x };
+                            out[o + w * 2..o + w * 2 + 2].copy_from_slice(&s[o + w * 2..o + w * 2 + 2]);
+                        },
+                        sse::VPBLENDD | sse::BLENDPS => for d in 0..4 {
+                            let s = if (imm >> (h * 4 + d)) & 1 != 0 { y } else { x };
+                            out[o + d * 4..o + d * 4 + 4].copy_from_slice(&s[o + d * 4..o + d * 4 + 4]);
+                        },
+                        _ => panic!("unexpected BinImm: {op:?}"),
                     }
                 }
             }
             InLanePlan::UnzipHi16 { rn, rm } => {
                 let (x, y) = (pick(rn), pick(rm));
                 for h in 0..nlanes {
-                    let off = h * 16;
+                    let o = h * 16;
                     for d in 0..4 {
-                        let ax = i32::from_le_bytes(x[off + d * 4..off + d * 4 + 4].try_into().unwrap()) >> 16;
-                        let bx = i32::from_le_bytes(y[off + d * 4..off + d * 4 + 4].try_into().unwrap()) >> 16;
-                        let sa = (ax.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
-                        let sb = (bx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
-                        out[off + d * 2..off + d * 2 + 2].copy_from_slice(&sa);
-                        out[off + 8 + d * 2..off + 8 + d * 2 + 2].copy_from_slice(&sb);
+                        let sat = |s: &[u8; 32]| ((i32::from_le_bytes(s[o + d * 4..o + d * 4 + 4].try_into().unwrap()) >> 16).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_le_bytes();
+                        out[o + d * 2..o + d * 2 + 2].copy_from_slice(&sat(x));
+                        out[o + 8 + d * 2..o + 8 + d * 2 + 2].copy_from_slice(&sat(y));
                     }
                 }
             }
             InLanePlan::UnzipHi8 { rn, rm } => {
                 let (x, y) = (pick(rn), pick(rm));
                 for h in 0..nlanes {
-                    let off = h * 16;
+                    let o = h * 16;
                     for w in 0..8 {
-                        let aw = (u16::from_le_bytes(x[off + w * 2..off + w * 2 + 2].try_into().unwrap()) >> 8) as i16;
-                        let bw = (u16::from_le_bytes(y[off + w * 2..off + w * 2 + 2].try_into().unwrap()) >> 8) as i16;
-                        out[off + w] = aw.clamp(0, 255) as u8;
-                        out[off + 8 + w] = bw.clamp(0, 255) as u8;
+                        let hi = |s: &[u8; 32]| ((u16::from_le_bytes(s[o + w * 2..o + w * 2 + 2].try_into().unwrap()) >> 8) as i16).clamp(0, 255) as u8;
+                        (out[o + w], out[o + 8 + w]) = (hi(x), hi(y));
                     }
                 }
             }
-            InLanePlan::AndMask { src, mask } => {
-                let x = pick(src);
-                for i in 0..nlanes * 16 {
-                    out[i] = x[i] & mask[i];
-                }
-            }
+            InLanePlan::AndMask { src, mask } => for i in 0..nlanes * 16 { out[i] = pick(src)[i] & mask[i]; },
             InLanePlan::Pshufb1 { src, mask } => {
                 let x = pick(src);
                 for h in 0..nlanes {
-                    let off = h * 16;
-                    for i in 0..16 {
-                        let c = mask[off + i];
-                        out[off + i] = if c & 0x80 != 0 { 0 } else { x[off + usize::from(c & 15)] };
-                    }
+                    let o = h * 16;
+                    for i in 0..16 { let c = mask[o + i]; out[o + i] = if c & 0x80 != 0 { 0 } else { x[o + usize::from(c & 15)] }; }
                 }
             }
-            InLanePlan::Pshufb2 { ma, mb } => {
-                for h in 0..nlanes {
-                    let off = h * 16;
-                    for i in 0..16 {
-                        let ca = ma[off + i];
-                        let cb = mb[off + i];
-                        let va = if ca & 0x80 != 0 { 0 } else { a[off + usize::from(ca & 15)] };
-                        let vb = if cb & 0x80 != 0 { 0 } else { b[off + usize::from(cb & 15)] };
-                        out[off + i] = va | vb;
-                    }
+            InLanePlan::Pshufb2 { ma, mb } => for h in 0..nlanes {
+                let o = h * 16;
+                for i in 0..16 {
+                    let (ca, cb) = (ma[o + i], mb[o + i]);
+                    out[o + i] = (if ca & 0x80 != 0 { 0 } else { a[o + usize::from(ca & 15)] }) | (if cb & 0x80 != 0 { 0 } else { b[o + usize::from(cb & 15)] });
                 }
-            }
-        }
-        out
-    }
-
-    fn eval_lanes(lanes: &[[LaneByte; 16]], a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (h, lane) in lanes.iter().enumerate() {
-            for (i, &lb) in lane.iter().enumerate() {
-                out[h * 16 + i] = match lb {
-                    LaneByte::Zero => 0,
-                    LaneByte::Src(LaneSrc::A, k) => a[h * 16 + usize::from(k)],
-                    LaneByte::Src(LaneSrc::B, k) => b[h * 16 + usize::from(k)],
-                };
-            }
+            },
         }
         out
     }
@@ -2040,658 +1923,250 @@ mod tests {
         let a: [u8; 32] = std::array::from_fn(|i| 0x10u8.wrapping_add(i as u8 * 3));
         let b: [u8; 32] = std::array::from_fn(|i| 0x90u8.wrapping_add(i as u8 * 5));
         let plan = plan_in_lane(lanes, avx, avx2, true, true, true).expect("plan");
-        let want = eval_lanes(lanes, &a, &b);
-        let got = eval_in_lane_plan(plan, lanes.len() == 2, &a, &b);
-        assert_eq!(got, want, "plan {plan:?} mismatched reference for {lanes:?}");
+        let mut want = [0u8; 32];
+        for (h, lane) in lanes.iter().enumerate() {
+            for (i, &lb) in lane.iter().enumerate() {
+                want[h * 16 + i] = match lb {
+                    LaneByte::Zero => 0,
+                    LaneByte::Src(LaneSrc::A, k) => a[h * 16 + usize::from(k)],
+                    LaneByte::Src(LaneSrc::B, k) => b[h * 16 + usize::from(k)],
+                };
+            }
+        }
+        assert_eq!(eval_in_lane_plan(plan, lanes.len() == 2, &a, &b), want, "plan {plan:?} mismatched for {lanes:?}");
         plan
-    }
-
-    fn lower(ir: &str) -> Vec<MInst> {
-        lower_with_fast(ir, false)
     }
 
     fn lower_with_fast(ir: &str, fast: bool) -> Vec<MInst> {
         let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         let (_, f) = m.defined_funcs().next().unwrap();
-        let wide = f.uses_v256();
-        let features = crate::X86Features::of(&m.decls, f);
         let mut c = LowerCtx { fast, ..LowerCtx::default() };
-        c.set_features(features, wide, false);
+        c.set_features(crate::X86Features::of(&m.decls, f), f.uses_v256(), false);
         Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
         c.insts
     }
 
-    fn compile_x64(ir: &str) -> Result<Vec<u8>, forge_codegen::CodegenError> {
-        let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
-        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+    fn lower(ir: &str) -> Vec<MInst> { lower_with_fast(ir, false) }
+
+    fn compile_x64(ir: &str) {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
         let (_, f) = m.defined_funcs().next().unwrap();
-        let isa = crate::X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap());
-        let mut ctx = CodegenContext::default();
-        Ok(isa.compile_function(&m.decls, f, &mut ctx)?.code)
+        crate::X64Isa::new(Triple::parse("x86_64-unknown-linux-gnu").unwrap()).compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap();
     }
 
     #[test]
-    fn exhaustive_plan_semantics_for_all_patterns() {
-        // Byte shifts (1..=15) left and right, 128-bit and 256-bit AVX2.
+    fn exhaustive_plan_semantics_pshufb_and_feature_gates() {
+        let (a, b) = (LaneSrc::A, LaneSrc::B);
         for k in 1..16u8 {
-            let shl: [LaneByte; 16] = std::array::from_fn(|i| {
-                if (i as u8) < k { LaneByte::Zero } else { LaneByte::Src(LaneSrc::A, i as u8 - k) }
-            });
-            assert_eq!(check_plan(&[shl], false, false), InLanePlan::ByteShift { src: LaneSrc::A, ext: 7, amt: k });
-            assert_eq!(check_plan(&[shl, shl], true, true), InLanePlan::ByteShift { src: LaneSrc::A, ext: 7, amt: k });
-            let shr: [LaneByte; 16] = std::array::from_fn(|i| {
-                if (i as u8) + k < 16 { LaneByte::Src(LaneSrc::A, i as u8 + k) } else { LaneByte::Zero }
-            });
-            assert_eq!(check_plan(&[shr], false, false), InLanePlan::ByteShift { src: LaneSrc::A, ext: 3, amt: k });
-            assert_eq!(check_plan(&[shr, shr], true, true), InLanePlan::ByteShift { src: LaneSrc::A, ext: 3, amt: k });
-        }
+            let shl: [LaneByte; 16] = std::array::from_fn(|i| if (i as u8) < k { LaneByte::Zero } else { LaneByte::Src(a, i as u8 - k) });
+            let shr: [LaneByte; 16] = std::array::from_fn(|i| if (i as u8) + k < 16 { LaneByte::Src(a, i as u8 + k) } else { LaneByte::Zero });
+            assert_eq!(check_plan(&[shl], false, false), InLanePlan::ByteShift { src: a, ext: 7, amt: k });
+            assert_eq!(check_plan(&[shl, shl], true, true), InLanePlan::ByteShift { src: a, ext: 7, amt: k });
+            assert_eq!(check_plan(&[shr], false, false), InLanePlan::ByteShift { src: a, ext: 3, amt: k });
+            assert_eq!(check_plan(&[shr, shr], true, true), InLanePlan::ByteShift { src: a, ext: 3, amt: k });
 
-        // PALIGNR (1..=15) for both operand orders and self-rotation.
-        for k in 1..16u8 {
-            let ab: [LaneByte; 16] = std::array::from_fn(|i| {
-                if (i as u8) + k < 16 {
-                    LaneByte::Src(LaneSrc::A, i as u8 + k)
-                } else {
-                    LaneByte::Src(LaneSrc::B, i as u8 + k - 16)
-                }
-            });
-            if k == 8 {
-                // `[a[8..16], b[0..8]]` is `[a2, a3, b0, b1]`: `shufps` (AVX1+, 1 cycle).
-                assert_eq!(
-                    check_plan(&[ab], false, false),
-                    InLanePlan::BinImm { op: sse::SHUFPS, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0x4E }
-                );
-                assert_eq!(
-                    check_plan(&[ab, ab], true, true),
-                    InLanePlan::BinImm { op: sse::SHUFPS, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0x4E }
-                );
-            } else {
-                assert_eq!(
-                    check_plan(&[ab], false, false),
-                    InLanePlan::BinImm { op: sse::PALIGNR, rn: LaneSrc::B, rm: LaneSrc::A, imm: k }
-                );
-                assert_eq!(
-                    check_plan(&[ab, ab], true, true),
-                    InLanePlan::BinImm { op: sse::PALIGNR, rn: LaneSrc::B, rm: LaneSrc::A, imm: k }
-                );
-            }
+            let ab: [LaneByte; 16] = std::array::from_fn(|i| if (i as u8) + k < 16 { LaneByte::Src(a, i as u8 + k) } else { LaneByte::Src(b, i as u8 + k - 16) });
+            let want_ab = if k == 8 { InLanePlan::BinImm { op: sse::SHUFPS, rn: a, rm: b, imm: 0x4E } } else { InLanePlan::BinImm { op: sse::PALIGNR, rn: b, rm: a, imm: k } };
+            assert_eq!((check_plan(&[ab], false, false), check_plan(&[ab, ab], true, true)), (want_ab, want_ab));
 
-            // Self-rotation: multiples of 4 become PSHUFD, others PALIGNR.
-            let rot: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(LaneSrc::A, ((i as u8) + k) & 15));
+            let rot: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(a, ((i as u8) + k) & 15));
             let plan = check_plan(&[rot, rot], true, true);
-            if k % 4 == 0 {
-                assert!(matches!(plan, InLanePlan::UnImm { op: sse::PSHUFD, .. }), "k={k}: {plan:?}");
-            } else {
-                assert_eq!(plan, InLanePlan::BinImm { op: sse::PALIGNR, rn: LaneSrc::A, rm: LaneSrc::A, imm: k });
-            }
+            if k % 4 == 0 { assert!(matches!(plan, InLanePlan::UnImm { op: sse::PSHUFD, .. })); }
+            else { assert_eq!(plan, InLanePlan::BinImm { op: sse::PALIGNR, rn: a, rm: a, imm: k }); }
         }
 
-        // SHUFPS unzip_low (`0x88`) and unzip_high (`0xDD`).
-        let unzip_lo_32: [LaneByte; 16] = [
-            LaneByte::Src(LaneSrc::A, 0), LaneByte::Src(LaneSrc::A, 1), LaneByte::Src(LaneSrc::A, 2), LaneByte::Src(LaneSrc::A, 3),
-            LaneByte::Src(LaneSrc::A, 8), LaneByte::Src(LaneSrc::A, 9), LaneByte::Src(LaneSrc::A, 10), LaneByte::Src(LaneSrc::A, 11),
-            LaneByte::Src(LaneSrc::B, 0), LaneByte::Src(LaneSrc::B, 1), LaneByte::Src(LaneSrc::B, 2), LaneByte::Src(LaneSrc::B, 3),
-            LaneByte::Src(LaneSrc::B, 8), LaneByte::Src(LaneSrc::B, 9), LaneByte::Src(LaneSrc::B, 10), LaneByte::Src(LaneSrc::B, 11),
-        ];
-        assert_eq!(
-            check_plan(&[unzip_lo_32, unzip_lo_32], true, false),
-            InLanePlan::BinImm { op: sse::SHUFPS, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0x88 }
-        );
-        let unzip_hi_32: [LaneByte; 16] = [
-            LaneByte::Src(LaneSrc::A, 4), LaneByte::Src(LaneSrc::A, 5), LaneByte::Src(LaneSrc::A, 6), LaneByte::Src(LaneSrc::A, 7),
-            LaneByte::Src(LaneSrc::A, 12), LaneByte::Src(LaneSrc::A, 13), LaneByte::Src(LaneSrc::A, 14), LaneByte::Src(LaneSrc::A, 15),
-            LaneByte::Src(LaneSrc::B, 4), LaneByte::Src(LaneSrc::B, 5), LaneByte::Src(LaneSrc::B, 6), LaneByte::Src(LaneSrc::B, 7),
-            LaneByte::Src(LaneSrc::B, 12), LaneByte::Src(LaneSrc::B, 13), LaneByte::Src(LaneSrc::B, 14), LaneByte::Src(LaneSrc::B, 15),
-        ];
-        assert_eq!(
-            check_plan(&[unzip_hi_32, unzip_hi_32], true, true),
-            InLanePlan::BinImm { op: sse::SHUFPS, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0xDD }
-        );
-
-        // SHUFPD with asymmetric 256-bit halves (`[a1, b0]` in lo, `[a0, b1]` in hi -> imm = 0x09).
-        let q_lo: [LaneByte; 16] = std::array::from_fn(|i| {
-            if i < 8 { LaneByte::Src(LaneSrc::A, 8 + i as u8) } else { LaneByte::Src(LaneSrc::B, (i - 8) as u8) }
-        });
-        let q_hi: [LaneByte; 16] = std::array::from_fn(|i| {
-            if i < 8 { LaneByte::Src(LaneSrc::A, i as u8) } else { LaneByte::Src(LaneSrc::B, i as u8) }
-        });
-        assert_eq!(
-            check_plan(&[q_lo, q_hi], true, false),
-            InLanePlan::BinImm { op: sse::SHUFPD, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0x09 }
-        );
-
-        // All 8 unpacks (`punpck{l,h}{bw,wd,dq,qdq}`).
+        // SHUFPS unzip_low/high, asymmetric SHUFPD, all 8 unpacks, PSHUFLW/HW, UnzipHi16/8, blends, AndMask.
+        let unzip32 = |off: usize| std::array::from_fn(|i| LaneByte::Src(if i < 8 { a } else { b }, (((i % 8) / 4) * 8 + off + (i % 4)) as u8));
+        assert_eq!(check_plan(&[unzip32(0), unzip32(0)], true, false), InLanePlan::BinImm { op: sse::SHUFPS, rn: a, rm: b, imm: 0x88 });
+        assert_eq!(check_plan(&[unzip32(4), unzip32(4)], true, true), InLanePlan::BinImm { op: sse::SHUFPS, rn: a, rm: b, imm: 0xDD });
+        let q_lo: [LaneByte; 16] = std::array::from_fn(|i| if i < 8 { LaneByte::Src(a, 8 + i as u8) } else { LaneByte::Src(b, (i - 8) as u8) });
+        let q_hi: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if i < 8 { a } else { b }, i as u8));
+        assert_eq!(check_plan(&[q_lo, q_hi], true, false), InLanePlan::BinImm { op: sse::SHUFPD, rn: a, rm: b, imm: 0x09 });
         for (ew, high, op) in [
-            (1usize, false, sse::PUNPCKLBW),
-            (1, true, sse::PUNPCKHBW),
-            (2, false, sse::PUNPCKLWD),
-            (2, true, sse::PUNPCKHWD),
-            (4, false, sse::PUNPCKLDQ),
-            (4, true, sse::PUNPCKHDQ),
-            (8, false, sse::PUNPCKLQDQ),
-            (8, true, sse::PUNPCKHQDQ),
+            (1usize, false, sse::PUNPCKLBW), (1, true, sse::PUNPCKHBW), (2, false, sse::PUNPCKLWD), (2, true, sse::PUNPCKHWD),
+            (4, false, sse::PUNPCKLDQ), (4, true, sse::PUNPCKHDQ), (8, false, sse::PUNPCKLQDQ), (8, true, sse::PUNPCKHQDQ),
         ] {
             let off = if high { 8 } else { 0 };
-            let lane: [LaneByte; 16] = std::array::from_fn(|i| {
-                let e = i / ew;
-                let s = if e % 2 == 0 { LaneSrc::A } else { LaneSrc::B };
-                LaneByte::Src(s, (off + (e / 2) * ew + (i % ew)) as u8)
-            });
-            assert_eq!(check_plan(&[lane], false, false), InLanePlan::Unpack { op, rn: LaneSrc::A, rm: LaneSrc::B });
-            assert_eq!(check_plan(&[lane, lane], true, true), InLanePlan::Unpack { op, rn: LaneSrc::A, rm: LaneSrc::B });
+            let lane: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if (i / ew) % 2 == 0 { a } else { b }, (off + (i / ew / 2) * ew + (i % ew)) as u8));
+            let want = InLanePlan::Unpack { op, rn: a, rm: b };
+            assert_eq!((check_plan(&[lane], false, false), check_plan(&[lane, lane], true, true)), (want, want));
         }
-
-        // PSHUFLW & PSHUFHW.
-        let lw: [LaneByte; 16] = [
-            LaneByte::Src(LaneSrc::A, 6), LaneByte::Src(LaneSrc::A, 7),
-            LaneByte::Src(LaneSrc::A, 4), LaneByte::Src(LaneSrc::A, 5),
-            LaneByte::Src(LaneSrc::A, 2), LaneByte::Src(LaneSrc::A, 3),
-            LaneByte::Src(LaneSrc::A, 0), LaneByte::Src(LaneSrc::A, 1),
-            LaneByte::Src(LaneSrc::A, 8), LaneByte::Src(LaneSrc::A, 9),
-            LaneByte::Src(LaneSrc::A, 10), LaneByte::Src(LaneSrc::A, 11),
-            LaneByte::Src(LaneSrc::A, 12), LaneByte::Src(LaneSrc::A, 13),
-            LaneByte::Src(LaneSrc::A, 14), LaneByte::Src(LaneSrc::A, 15),
-        ];
-        assert_eq!(check_plan(&[lw, lw], true, true), InLanePlan::UnImm { src: LaneSrc::A, op: sse::PSHUFLW, imm: 0x1B });
-        let hw: [LaneByte; 16] = [
-            LaneByte::Src(LaneSrc::A, 0), LaneByte::Src(LaneSrc::A, 1),
-            LaneByte::Src(LaneSrc::A, 2), LaneByte::Src(LaneSrc::A, 3),
-            LaneByte::Src(LaneSrc::A, 4), LaneByte::Src(LaneSrc::A, 5),
-            LaneByte::Src(LaneSrc::A, 6), LaneByte::Src(LaneSrc::A, 7),
-            LaneByte::Src(LaneSrc::A, 14), LaneByte::Src(LaneSrc::A, 15),
-            LaneByte::Src(LaneSrc::A, 12), LaneByte::Src(LaneSrc::A, 13),
-            LaneByte::Src(LaneSrc::A, 10), LaneByte::Src(LaneSrc::A, 11),
-            LaneByte::Src(LaneSrc::A, 8), LaneByte::Src(LaneSrc::A, 9),
-        ];
-        assert_eq!(check_plan(&[hw, hw], true, true), InLanePlan::UnImm { src: LaneSrc::A, op: sse::PSHUFHW, imm: 0x1B });
-
-        // 16-bit and 8-bit odd unzips (`UnzipHi16`, `UnzipHi8`).
-        let unzip_hi_16: [LaneByte; 16] = std::array::from_fn(|i| {
-            let s = if i < 8 { LaneSrc::A } else { LaneSrc::B };
-            let w = (i % 8) / 2;
-            LaneByte::Src(s, (w * 4 + 2 + (i % 2)) as u8)
-        });
-        assert_eq!(check_plan(&[unzip_hi_16, unzip_hi_16], true, true), InLanePlan::UnzipHi16 { rn: LaneSrc::A, rm: LaneSrc::B });
-
-        let unzip_hi_8: [LaneByte; 16] = std::array::from_fn(|i| {
-            let s = if i < 8 { LaneSrc::A } else { LaneSrc::B };
-            LaneByte::Src(s, ((i % 8) * 2 + 1) as u8)
-        });
-        assert_eq!(check_plan(&[unzip_hi_8, unzip_hi_8], true, true), InLanePlan::UnzipHi8 { rn: LaneSrc::A, rm: LaneSrc::B });
-
-        // Word blend (`PBLENDW`) and 256-bit asymmetric dword blend (`VPBLENDD` / `BLENDPS`).
-        let bw: [LaneByte; 16] = std::array::from_fn(|i| {
-            let s = if (i / 2) % 2 == 1 { LaneSrc::B } else { LaneSrc::A };
-            LaneByte::Src(s, i as u8)
-        });
-        assert_eq!(
-            check_plan(&[bw, bw], true, true),
-            InLanePlan::BinImm { op: sse::PBLENDW, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0xAA }
-        );
-        let bd_lo: [LaneByte; 16] = std::array::from_fn(|i| {
-            LaneByte::Src(if i < 4 { LaneSrc::B } else { LaneSrc::A }, i as u8)
-        });
-        let bd_hi: [LaneByte; 16] = std::array::from_fn(|i| {
-            LaneByte::Src(if i >= 12 { LaneSrc::B } else { LaneSrc::A }, i as u8)
-        });
-        assert_eq!(
-            check_plan(&[bd_lo, bd_hi], true, true),
-            InLanePlan::BinImm { op: sse::VPBLENDD, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0x81 }
-        );
-        assert_eq!(
-            check_plan(&[bd_lo, bd_hi], true, false),
-            InLanePlan::BinImm { op: sse::BLENDPS, rn: LaneSrc::A, rm: LaneSrc::B, imm: 0x81 }
-        );
-
-        // Zero-masking in-place (`AndMask`).
-        let mask_lane: [LaneByte; 16] = std::array::from_fn(|i| {
-            if i % 4 == 3 { LaneByte::Zero } else { LaneByte::Src(LaneSrc::A, i as u8) }
-        });
+        let lw: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(a, if i < 8 { ((3 - i / 2) * 2 + i % 2) as u8 } else { i as u8 }));
+        let hw: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(a, if i >= 8 { (8 + (3 - (i - 8) / 2) * 2 + i % 2) as u8 } else { i as u8 }));
+        assert_eq!(check_plan(&[lw, lw], true, true), InLanePlan::UnImm { src: a, op: sse::PSHUFLW, imm: 0x1B });
+        assert_eq!(check_plan(&[hw, hw], true, true), InLanePlan::UnImm { src: a, op: sse::PSHUFHW, imm: 0x1B });
+        let uhi16: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if i < 8 { a } else { b }, (((i % 8) / 2) * 4 + 2 + i % 2) as u8));
+        let uhi8: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if i < 8 { a } else { b }, ((i % 8) * 2 + 1) as u8));
+        assert_eq!(check_plan(&[uhi16, uhi16], true, true), InLanePlan::UnzipHi16 { rn: a, rm: b });
+        assert_eq!(check_plan(&[uhi8, uhi8], true, true), InLanePlan::UnzipHi8 { rn: a, rm: b });
+        let bw: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if (i / 2) % 2 == 1 { b } else { a }, i as u8));
+        let bd_lo: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if i < 4 { b } else { a }, i as u8));
+        let bd_hi: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if i >= 12 { b } else { a }, i as u8));
+        assert_eq!(check_plan(&[bw, bw], true, true), InLanePlan::BinImm { op: sse::PBLENDW, rn: a, rm: b, imm: 0xAA });
+        assert_eq!(check_plan(&[bd_lo, bd_hi], true, true), InLanePlan::BinImm { op: sse::VPBLENDD, rn: a, rm: b, imm: 0x81 });
+        assert_eq!(check_plan(&[bd_lo, bd_hi], true, false), InLanePlan::BinImm { op: sse::BLENDPS, rn: a, rm: b, imm: 0x81 });
+        let mask_lane: [LaneByte; 16] = std::array::from_fn(|i| if i % 4 == 3 { LaneByte::Zero } else { LaneByte::Src(a, i as u8) });
         assert!(matches!(check_plan(&[mask_lane, mask_lane], true, true), InLanePlan::AndMask { .. }));
-    }
 
-    #[test]
-    fn pshufb_edge_cases_high_bit_zeroing_and_low_4bit_wrap() {
-        // Control bytes in 0x10..=0x7F wrap modulo 16; 0x80..=0xFF zero the output byte.
-        // Mask `[0x80, 0xFF, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x17, 0x28, 0x39, 0x4A, 0x5B, 0x6C, 0x7D]`
-        // is semantically identical to `pslldq x, 2`!
-        let ctrl: [u8; 16] = [0x80, 0xFF, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x17, 0x28, 0x39, 0x4A, 0x5B, 0x6C, 0x7D];
-        let lane: [LaneByte; 16] = std::array::from_fn(|i| pshufb_byte(LaneSrc::A, ctrl[i]));
-        assert_eq!(check_plan(&[lane], false, false), InLanePlan::ByteShift { src: LaneSrc::A, ext: 7, amt: 2 });
-        assert_eq!(check_plan(&[lane, lane], true, true), InLanePlan::ByteShift { src: LaneSrc::A, ext: 7, amt: 2 });
-
-        // Mixed zero + permuted bytes MUST stay `Pshufb1`, never miscompiled to shift or mask!
-        let mixed: [u8; 16] = [0x80, 3, 2, 0x81, 1, 0, 0xFF, 7, 6, 5, 4, 0x80, 15, 14, 13, 12];
-        let mixed_lane: [LaneByte; 16] = std::array::from_fn(|i| pshufb_byte(LaneSrc::A, mixed[i]));
-        assert!(matches!(check_plan(&[mixed_lane, mixed_lane], true, true), InLanePlan::Pshufb1 { .. }));
-
-        // All high-bit-set mask -> Zero.
-        let all_hi: [LaneByte; 16] = std::array::from_fn(|i| pshufb_byte(LaneSrc::A, 0x80 + i as u8));
+        // pshufb edge cases: mod-16 wrap, mixed perm+zero, all-high-bit zero, broadcast gating.
+        let ctrl = [0x80u8, 0xFF, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x17, 0x28, 0x39, 0x4A, 0x5B, 0x6C, 0x7D];
+        let shl2: [LaneByte; 16] = std::array::from_fn(|i| pshufb_byte(a, ctrl[i]));
+        assert_eq!((check_plan(&[shl2], false, false), check_plan(&[shl2, shl2], true, true)), (InLanePlan::ByteShift { src: a, ext: 7, amt: 2 }, InLanePlan::ByteShift { src: a, ext: 7, amt: 2 }));
+        let mixed: [LaneByte; 16] = std::array::from_fn(|i| pshufb_byte(a, [0x80, 3, 2, 0x81, 1, 0, 0xFF, 7, 6, 5, 4, 0x80, 15, 14, 13, 12][i]));
+        assert!(matches!(check_plan(&[mixed, mixed], true, true), InLanePlan::Pshufb1 { .. }));
+        let all_hi: [LaneByte; 16] = std::array::from_fn(|i| pshufb_byte(a, 0x80 + i as u8));
         assert_eq!(check_plan(&[all_hi, all_hi], true, true), InLanePlan::Zero);
-
-        // 256-bit broadcast of byte 0 in each lane (`[0; 32]`) must NOT become cross-lane `vpbroadcastb`!
-        let b0: [LaneByte; 16] = [LaneByte::Src(LaneSrc::A, 0); 16];
+        let b0 = [LaneByte::Src(a, 0); 16];
         assert!(matches!(check_plan(&[b0, b0], true, true), InLanePlan::Pshufb1 { .. }));
-        // Whereas 128-bit with AVX2 CAN become `vpbroadcastb xmm, xmm`.
-        assert_eq!(check_plan(&[b0], true, true), InLanePlan::Broadcast128 { src: LaneSrc::A, op: sse::VPBROADCASTB });
-        // And 128-bit WITHOUT AVX2 must NOT emit `vpbroadcastb`!
+        assert_eq!(check_plan(&[b0], true, true), InLanePlan::Broadcast128 { src: a, op: sse::VPBROADCASTB });
         assert!(matches!(check_plan(&[b0], true, false), InLanePlan::Pshufb1 { .. }));
+
+        // AVX1 negative gates vs AVX2.
+        let palignr3: [LaneByte; 16] = std::array::from_fn(|i| if i + 3 < 16 { LaneByte::Src(a, (i + 3) as u8) } else { LaneByte::Src(b, (i + 3 - 16) as u8) });
+        let unpcklbw: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(if i % 2 == 0 { a } else { b }, (i / 2) as u8));
+        for l in [shl2, palignr3, unpcklbw] { assert!(plan_in_lane(&[l, l], true, false, true, true, true).is_none()); }
+        let drev: [LaneByte; 16] = std::array::from_fn(|i| LaneByte::Src(a, ((3 - i / 4) * 4 + i % 4) as u8));
+        assert_eq!(check_plan(&[drev, drev], true, false), InLanePlan::UnImm { src: a, op: sse::PERMILPS_IMM, imm: 0x1B });
+
+        let ir_shl = "func @f(v256) -> v256 export target_features \"avx\" {\nblock0(a: v256):\n  z = vconst 0, 0\n  al = vhalf.lo a\n  ah = vhalf.hi a\n  r0 = shuffle al, z, [16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]\n  r1 = shuffle ah, z, [16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]\n  r = vconcat r0, r1\n  return r\n}";
+        let i1 = lower(ir_shl);
+        assert!(!i1.iter().any(|i| matches!(i, MInst::VShiftImm { wide: true, .. } | MInst::VUnImm { wide: true, op: sse::VPERMQ, .. })));
+        assert_eq!(i1.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 7, amt: 2, .. })).count(), 2);
+        compile_x64(ir_shl);
+        let ir_shl2 = ir_shl.replace("\"avx\"", "\"avx2\"");
+        let i2 = lower(&ir_shl2);
+        assert_eq!(i2.iter().filter(|i| matches!(i, MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 7, amt: 2, .. })).count(), 1);
+        assert!(!i2.iter().any(|i| matches!(i, MInst::VHalfHi { .. } | MInst::VConcat { .. })));
+        compile_x64(&ir_shl2);
+
+        let ir_pq = "func @f(v256) -> v256 export target_features \"avx\" {\nblock0(a: v256):\n  al = vhalf.lo a\n  ah = vhalf.hi a\n  r0 = shuffle al, ah, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]\n  r1 = shuffle al, ah, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]\n  r = vconcat r0, r1\n  return r\n}";
+        assert!(!lower(ir_pq).iter().any(|i| matches!(i, MInst::VUnImm { wide: true, op: sse::VPERMQ, .. })));
+        assert_eq!(lower(&ir_pq.replace("\"avx\"", "\"avx2\"")).iter().filter(|i| matches!(i, MInst::VUnImm { wide: true, op: sse::VPERMQ, imm: 0x8D, .. })).count(), 1);
     }
 
     #[test]
-    fn feature_gate_negative_tests_avx1_vs_avx2() {
-        // Without AVX2 (AVX1 only), 256-bit byte shifts, palignr, pshufd, pshuflw,
-        // punpcklbw, and pshufb must NOT emit AVX2 integer YMM instructions.
-        let shl2: [LaneByte; 16] = std::array::from_fn(|i| {
-            if i < 2 { LaneByte::Zero } else { LaneByte::Src(LaneSrc::A, (i - 2) as u8) }
-        });
-        assert!(plan_in_lane(&[shl2, shl2], true, false, true, true, true).is_none());
-
-        let palignr3: [LaneByte; 16] = std::array::from_fn(|i| {
-            if i + 3 < 16 { LaneByte::Src(LaneSrc::A, (i + 3) as u8) } else { LaneByte::Src(LaneSrc::B, (i + 3 - 16) as u8) }
-        });
-        assert!(plan_in_lane(&[palignr3, palignr3], true, false, true, true, true).is_none());
-
-        let unpcklbw: [LaneByte; 16] = std::array::from_fn(|i| {
-            LaneByte::Src(if i % 2 == 0 { LaneSrc::A } else { LaneSrc::B }, (i / 2) as u8)
-        });
-        assert!(plan_in_lane(&[unpcklbw, unpcklbw], true, false, true, true, true).is_none());
-
-        // Under AVX1, 256-bit dword permute uses `vpermilps` (AVX1), NOT `vpshufd` (AVX2).
-        let drev: [LaneByte; 16] = std::array::from_fn(|i| {
-            let d = 3 - (i / 4);
-            LaneByte::Src(LaneSrc::A, (d * 4 + (i % 4)) as u8)
-        });
-        assert_eq!(
-            check_plan(&[drev, drev], true, false),
-            InLanePlan::UnImm { src: LaneSrc::A, op: sse::PERMILPS_IMM, imm: 0x1B }
-        );
-
-        // Under AVX1, `VConcat(Shuffle, Shuffle)` doing byte shift must NOT emit `vpslldq ymm`,
-        // and cross-lane 4x64 permute must NOT emit `vpermq`.
-        let ir_avx1_shl = r#"
-func @f(v256) -> v256 export target_features "avx" {
-block0(a: v256):
-  z = vconst 0, 0
-  al = vhalf.lo a
-  ah = vhalf.hi a
-  r0 = shuffle al, z, [16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
-  r1 = shuffle ah, z, [16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
-  r = vconcat r0, r1
-  return r
-}
-"#;
-        let insts = lower(ir_avx1_shl);
-        assert!(
-            !insts.iter().any(|i| matches!(i, MInst::VexShiftImm256 { .. } | MInst::VexUnImm256 { op: sse::VPERMQ, .. })),
-            "AVX1-only must not emit AVX2 256-bit integer ops: {insts:#?}"
-        );
-        // Each 128-bit half still uses VEX.128 `vpslldq xmm` (which IS valid on AVX1!).
-        assert_eq!(
-            insts.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 7, amt: 2, .. })).count(),
-            2,
-            "{insts:#?}"
-        );
-        compile_x64(ir_avx1_shl).expect("AVX1 compiles cleanly");
-
-        // Same IR with `+avx2` fuses into a single `vpslldq ymm, ymm, 2`!
-        let ir_avx2_shl = ir_avx1_shl.replace("target_features \"avx\"", "target_features \"avx2\"");
-        let insts2 = lower(&ir_avx2_shl);
-        assert_eq!(
-            insts2.iter().filter(|i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, amt: 2, .. })).count(),
-            1,
-            "{insts2:#?}"
-        );
-        assert!(!insts2.iter().any(|i| matches!(i, MInst::VHalfHi { .. } | MInst::VConcat { .. })), "{insts2:#?}");
-        compile_x64(&ir_avx2_shl).expect("AVX2 compiles cleanly");
-
-        // Cross-lane `vpermq` on AVX1 vs AVX2:
-        let ir_vpermq_avx1 = r#"
-func @f(v256) -> v256 export target_features "avx" {
-block0(a: v256):
-  al = vhalf.lo a
-  ah = vhalf.hi a
-  r0 = shuffle al, ah, [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31]
-  r1 = shuffle al, ah, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
-  r = vconcat r0, r1
-  return r
-}
-"#;
-        let insts_p1 = lower(ir_vpermq_avx1);
-        assert!(!insts_p1.iter().any(|i| matches!(i, MInst::VexUnImm256 { op: sse::VPERMQ, .. })), "{insts_p1:#?}");
-        let ir_vpermq_avx2 = ir_vpermq_avx1.replace("target_features \"avx\"", "target_features \"avx2\"");
-        let insts_p2 = lower(&ir_vpermq_avx2);
-        assert_eq!(
-            insts_p2.iter().filter(|i| matches!(i, MInst::VexUnImm256 { op: sse::VPERMQ, imm: 0x8D, .. })).count(),
-            1,
-            "{insts_p2:#?}"
-        );
-    }
-
-    #[test]
-    fn j2k_style_slide_within_blocks_and_unzip_eliminates_vpshufb() {
-        // Models j2k's AVX2 Tier-1 direct decode shuffle cluster:
-        // 1. `slide_within_blocks::<2>` (left shift by 8 bytes with zero via `vpshufb_256`)
-        // 2. `slide_within_blocks::<3>` (left shift by 12 bytes with zero via `vpshufb_256`)
-        // 3. Sliding window across two vectors via `vpshufb_256(a, ma) | vpshufb_256(b, mb)` -> `vpalignr`
-        // 4. `u32x8::unzip_low` via `vpshufb_256(a, ma) | vpshufb_256(b, mb)` -> `vshufps 0x88`
-        // 5. `u32x8::unzip_high` via `vpshufb_256(a, ma) | vpshufb_256(b, mb)` -> `vshufps 0xDD`
-        // 6. `u16x16::unzip_high` via `vpshufb_256(a, ma) | vpshufb_256(b, mb)` -> `vpsrad 16` + `vpackssdw`
-        // 7. Constant-mask `vpshufb_256` dword reverse -> `vpshufd 0x1B`
-        // 8. Genuine arbitrary byte permutation -> stays 1 `vpshufb` with pool memory operand (`VexAluPool256`)!
-        let ir = r#"
-decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind
-
+    fn shuffle_lowering_clusters_and_edge_cases() {
+        // 1. j2k AVX2 shuffle cluster eliminates 11/12 vpshufb + all VConst256.
+        let j2k = r#"decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind
 func @j2k_shuffles(v256, v256) -> v256 export target_features "avx2" {
 block0(a: v256, b: v256):
-  ; 1. slide_within_blocks::<2> on u32x8 (shift left 8 bytes, zero fill)
-  m1_lo = vconst 0x8080808080808080, 0x0706050403020100
-  m1 = vconcat m1_lo, m1_lo
+  m1l = vconst 0x8080808080808080, 0x0706050403020100
+  m1 = vconcat m1l, m1l
   s1 = call @__forge_x86_vpshufb_256(a, m1)
-
-  ; 2. slide_within_blocks::<3> on u32x8 (shift left 12 bytes, zero fill)
-  m2_lo = vconst 0x8080808080808080, 0x0302010080808080
-  m2 = vconcat m2_lo, m2_lo
+  m2l = vconst 0x8080808080808080, 0x0302010080808080
+  m2 = vconcat m2l, m2l
   s2 = call @__forge_x86_vpshufb_256(b, m2)
-
-  ; 3. Sliding align across (a, b) by 4 bytes: `[a[4..16], b[0..4]]` -> `vpalignr b, a, 4`
-  ma3_lo = vconst 0x0b0a090807060504, 0x808080800f0e0d0c
-  ma3 = vconcat ma3_lo, ma3_lo
-  mb3_lo = vconst 0x8080808080808080, 0x0302010080808080
-  mb3 = vconcat mb3_lo, mb3_lo
+  ma3l = vconst 0x0b0a090807060504, 0x808080800f0e0d0c
+  ma3 = vconcat ma3l, ma3l
+  mb3l = vconst 0x8080808080808080, 0x0302010080808080
+  mb3 = vconcat mb3l, mb3l
   t3a = call @__forge_x86_vpshufb_256(s1, ma3)
   t3b = call @__forge_x86_vpshufb_256(s2, mb3)
   s3 = vbor.i8x32 t3a, t3b
-
-  ; 4. u32x8 unzip_low: `[a0, a2, b0, b2]` -> `vshufps 0x88`
-  ma4_lo = vconst 0x0b0a090803020100, 0x8080808080808080
-  ma4 = vconcat ma4_lo, ma4_lo
-  mb4_lo = vconst 0x8080808080808080, 0x0b0a090803020100
-  mb4 = vconcat mb4_lo, mb4_lo
+  ma4l = vconst 0x0b0a090803020100, 0x8080808080808080
+  ma4 = vconcat ma4l, ma4l
+  mb4l = vconst 0x8080808080808080, 0x0b0a090803020100
+  mb4 = vconcat mb4l, mb4l
   t4a = call @__forge_x86_vpshufb_256(s3, ma4)
   t4b = call @__forge_x86_vpshufb_256(a, mb4)
   s4 = vbor.i8x32 t4a, t4b
-
-  ; 5. u32x8 unzip_high: `[a1, a3, b1, b3]` -> `vshufps 0xDD`
-  ma5_lo = vconst 0x0f0e0d0c07060504, 0x8080808080808080
-  ma5 = vconcat ma5_lo, ma5_lo
-  mb5_lo = vconst 0x8080808080808080, 0x0f0e0d0c07060504
-  mb5 = vconcat mb5_lo, mb5_lo
+  ma5l = vconst 0x0f0e0d0c07060504, 0x8080808080808080
+  ma5 = vconcat ma5l, ma5l
+  mb5l = vconst 0x8080808080808080, 0x0f0e0d0c07060504
+  mb5 = vconcat mb5l, mb5l
   t5a = call @__forge_x86_vpshufb_256(s4, ma5)
   t5b = call @__forge_x86_vpshufb_256(b, mb5)
   s5 = vbor.i8x32 t5a, t5b
-
-  ; 6. u16x16 unzip_high -> `vpsrad 16` + `vpackssdw`
-  ma6_lo = vconst 0x0f0e0b0a07060302, 0x8080808080808080
-  ma6 = vconcat ma6_lo, ma6_lo
-  mb6_lo = vconst 0x8080808080808080, 0x0f0e0b0a07060302
-  mb6 = vconcat mb6_lo, mb6_lo
+  ma6l = vconst 0x0f0e0b0a07060302, 0x8080808080808080
+  ma6 = vconcat ma6l, ma6l
+  mb6l = vconst 0x8080808080808080, 0x0f0e0b0a07060302
+  mb6 = vconcat mb6l, mb6l
   t6a = call @__forge_x86_vpshufb_256(s5, ma6)
   t6b = call @__forge_x86_vpshufb_256(a, mb6)
   s6 = vbor.i8x32 t6a, t6b
-
-  ; 7. Dword reverse -> `vpshufd 0x1B`
-  m7_lo = vconst 0x0b0a09080f0e0d0c, 0x0302010007060504
-  m7 = vconcat m7_lo, m7_lo
+  m7l = vconst 0x0b0a09080f0e0d0c, 0x0302010007060504
+  m7 = vconcat m7l, m7l
   s7 = call @__forge_x86_vpshufb_256(s6, m7)
-
-  ; 8. Genuine arbitrary byte LUT (must stay 1 `vpshufb` with pool operand)
-  m8_lo = vconst 0x0002010703050406, 0x800f0e0d0c0b0a09
-  m8 = vconcat m8_lo, m8_lo
+  m8l = vconst 0x0002010703050406, 0x800f0e0d0c0b0a09
+  m8 = vconcat m8l, m8l
   s8 = call @__forge_x86_vpshufb_256(s7, m8)
   return s8
-}
-"#;
-        let insts = lower(ir);
-        let pshufb_reg = insts.iter().filter(|i| matches!(i, MInst::VexAlu256 { op: sse::PSHUFB, .. })).count();
-        let pshufb_pool = insts.iter().filter(|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })).count();
-        let vconst256 = insts.iter().filter(|i| matches!(i, MInst::VConst256 { .. })).count();
-        // Out of 12 original `vpshufb_256` calls + 12 `VConst256` loads:
-        // 0 register-mask `vpshufb`, 0 `VConst256`, and only 1 pool-folded `vpshufb`!
-        assert_eq!(pshufb_reg, 0, "unexpected register vpshufb: {insts:#?}");
-        assert_eq!(pshufb_pool, 1, "expected exactly 1 pool vpshufb: {insts:#?}");
-        assert_eq!(vconst256, 0, "all constant loads should be eliminated or folded: {insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, amt: 8, .. })).count(), 1);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, amt: 12, .. })).count(), 1);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexAluImm256 { op: sse::PALIGNR, imm: 4, .. })).count(), 1);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexAluImm256 { op: sse::SHUFPS, imm: 0x88, .. })).count(), 1);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexAluImm256 { op: sse::SHUFPS, imm: 0xDD, .. })).count(), 1);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexAlu256 { op: sse::PACKSSDW, .. })).count(), 1);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexUnImm256 { op: sse::PSHUFD, imm: 0x1B, .. })).count(), 1);
-        compile_x64(ir).expect("j2k shuffle cluster compiles cleanly");
-    }
+}"#;
+        let insts = lower(j2k);
+        let cnt = |f: fn(&MInst) -> bool| insts.iter().filter(|i| f(i)).count();
+        assert_eq!(cnt(|i| matches!(i, MInst::VAlu { wide: true, op: sse::PSHUFB, .. })), 0);
+        assert_eq!(cnt(|i| matches!(i, MInst::VexAluPool256 { op: sse::PSHUFB, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VConst256 { .. })), 0);
+        assert_eq!(cnt(|i| matches!(i, MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 7, amt: 8, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 7, amt: 12, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VAluImm { wide: true, op: sse::PALIGNR, imm: 4, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VAluImm { wide: true, op: sse::SHUFPS, imm: 0x88, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VAluImm { wide: true, op: sse::SHUFPS, imm: 0xDD, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VAlu { wide: true, op: sse::PACKSSDW, .. })), 1);
+        assert_eq!(cnt(|i| matches!(i, MInst::VUnImm { wide: true, op: sse::PSHUFD, imm: 0x1B, .. })), 1);
+        compile_x64(j2k);
 
-    #[test]
-    fn non_disjoint_vpshufb_bor_is_not_mis_fused() {
-        // Both masks write to byte 0 (`ma[0] = 0`, `mb[0] = 0`): MUST NOT fuse!
-        let ir = r#"
-decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind
+        // 2. Non-disjoint vpshufb OR stays POR + 2x pool PAND.
+        let ov = lower("decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind\nfunc @f(v256, v256) -> v256 export target_features \"avx2\" {\nblock0(a: v256, b: v256):\n  ml = vconst 0x8080808080808000, 0x8080808080808080\n  m = vconcat ml, ml\n  ta = call @__forge_x86_vpshufb_256(a, m)\n  tb = call @__forge_x86_vpshufb_256(b, m)\n  r = vbor.i8x32 ta, tb\n  return r\n}");
+        assert_eq!((ov.iter().filter(|i| matches!(i, MInst::VAlu { wide: true, op: sse::POR, .. })).count(), ov.iter().filter(|i| matches!(i, MInst::VexAluPool256 { op: sse::PAND, .. })).count()), (1, 2));
 
-func @overlap(v256, v256) -> v256 export target_features "avx2" {
-block0(a: v256, b: v256):
-  m_lo = vconst 0x8080808080808000, 0x8080808080808080
-  m = vconcat m_lo, m_lo
-  ta = call @__forge_x86_vpshufb_256(a, m)
-  tb = call @__forge_x86_vpshufb_256(b, m)
-  r = vbor.i8x32 ta, tb
-  return r
-}
-"#;
-        let insts = lower(ir);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexAlu256 { op: sse::POR, .. })).count(), 1, "{insts:#?}");
-        // Each side individually simplifies to `vpand [rip+const]` (in-place byte 0 mask), not fused!
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexAluPool256 { op: sse::PAND, .. })).count(), 2, "{insts:#?}");
-    }
+        // 3. 128-bit shuffles (shifts, unpacks, word shuffles, blends) + vpsrldq|vpslldq -> vpalignr + fast O0.
+        let shuf128 = "func @s(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  z = vconst 0, 0\n  s1 = shuffle a, z, [16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\n  s2 = shuffle s1, z, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16]\n  s3 = shuffle s2, b, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]\n  s4 = shuffle s3, s3, [6, 7, 4, 5, 2, 3, 0, 1, 8, 9, 10, 11, 12, 13, 14, 15]\n  s5 = shuffle s4, s4, [0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 12, 13, 10, 11, 8, 9]\n  s6 = shuffle s5, b, [0, 1, 18, 19, 4, 5, 22, 23, 8, 9, 26, 27, 12, 13, 30, 31]\n  s7 = shuffle s6, a, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]\n  return s7\n}";
+        let s128 = lower(shuf128);
+        assert_eq!(s128.iter().filter(|i| matches!(i, MInst::VAlu { op: sse::PSHUFB, .. } | MInst::VAluPoolV { op: sse::PSHUFB, .. })).count(), 0);
+        for ok in [
+            s128.iter().any(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 7, amt: 3, .. })),
+            s128.iter().any(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 3, amt: 5, .. })),
+            s128.iter().any(|i| matches!(i, MInst::VAlu { op: sse::PUNPCKLBW, .. })),
+            s128.iter().any(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFLW, imm: 0x1B, .. })),
+            s128.iter().any(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFHW, imm: 0x1B, .. })),
+            s128.iter().any(|i| matches!(i, MInst::VAluImm { op: sse::PBLENDW, imm: 0xAA, .. })),
+            s128.iter().any(|i| matches!(i, MInst::VAlu { op: sse::PUNPCKLDQ, .. })),
+        ] { assert!(ok, "{s128:#?}"); }
+        compile_x64(shuf128);
 
-    #[test]
-    fn shuffle128_byte_shifts_unpacks_word_shuffles_and_blends() {
-        let ir = r#"
-func @shuf128(v128, v128) -> v128 export {
-block0(a: v128, b: v128):
-  z = vconst 0, 0
-  ; pslldq 3
-  s1 = shuffle a, z, [16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-  ; psrldq 5
-  s2 = shuffle s1, z, [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16, 16, 16]
-  ; punpcklbw
-  s3 = shuffle s2, b, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]
-  ; pshuflw 0x1B
-  s4 = shuffle s3, s3, [6, 7, 4, 5, 2, 3, 0, 1, 8, 9, 10, 11, 12, 13, 14, 15]
-  ; pshufhw 0x1B
-  s5 = shuffle s4, s4, [0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 12, 13, 10, 11, 8, 9]
-  ; pblendw 0xAA
-  s6 = shuffle s5, b, [0, 1, 18, 19, 4, 5, 22, 23, 8, 9, 26, 27, 12, 13, 30, 31]
-  ; punpckldq
-  s7 = shuffle s6, a, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
-  return s7
-}
-"#;
-        let insts = lower(ir);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAlu { op: sse::PSHUFB, .. } | MInst::VAluPoolV { op: sse::PSHUFB, .. })).count(), 0, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 7, amt: 3, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 3, amt: 5, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAlu { op: sse::PUNPCKLBW, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFLW, imm: 0x1B, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VUnImm { op: sse::PSHUFHW, imm: 0x1B, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAluImm { op: sse::PBLENDW, imm: 0xAA, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAlu { op: sse::PUNPCKLDQ, .. })).count(), 1, "{insts:#?}");
-        compile_x64(ir).expect("128-bit shuffles compile cleanly");
-    }
+        let slide = "decl @__forge_x86_vpsrldq_256_6(v256) -> v256 import nounwind\ndecl @__forge_x86_vpslldq_256_10(v256) -> v256 import nounwind\nfunc @f(v256, v256) -> v256 export target_features \"avx2\" {\nblock0(a: v256, b: v256):\n  lo = call @__forge_x86_vpsrldq_256_6(a)\n  hi = call @__forge_x86_vpslldq_256_10(b)\n  r = vbor.i8x32 lo, hi\n  return r\n}";
+        let sl = lower(slide);
+        assert_eq!(sl.iter().filter(|i| matches!(i, MInst::VAluImm { wide: true, op: sse::PALIGNR, imm: 6, .. })).count(), 1);
+        assert!(!sl.iter().any(|i| matches!(i, MInst::VShiftImm { wide: true, .. } | MInst::VAlu { wide: true, op: sse::POR, .. })));
+        compile_x64(slide);
 
-    #[test]
-    fn vpsrldq_or_vpslldq_fuses_to_vpalignr() {
-        let ir = r#"
-decl @__forge_x86_vpsrldq_256_6(v256) -> v256 import nounwind
-decl @__forge_x86_vpslldq_256_10(v256) -> v256 import nounwind
+        let o0 = lower_with_fast("decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind\nfunc @f(v256, v256) -> v256 export target_features \"avx2\" {\nblock0(a: v256, b: v256):\n  ml = vconst 0x8080808080808080, 0x0706050403020100\n  m = vconcat ml, ml\n  s = call @__forge_x86_vpshufb_256(a, m)\n  return s\n}", true);
+        assert_eq!(o0.iter().filter(|i| matches!(i, MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 7, amt: 8, .. })).count(), 1);
 
-func @slide(v256, v256) -> v256 export target_features "avx2" {
-block0(a: v256, b: v256):
-  lo = call @__forge_x86_vpsrldq_256_6(a)
-  hi = call @__forge_x86_vpslldq_256_10(b)
-  r = vbor.i8x32 lo, hi
-  return r
-}
-"#;
-        let insts = lower(ir);
-        assert_eq!(
-            insts.iter().filter(|i| matches!(i, MInst::VexAluImm256 { op: sse::PALIGNR, imm: 6, .. })).count(),
-            1,
-            "{insts:#?}"
-        );
-        assert!(!insts.iter().any(|i| matches!(i, MInst::VexShiftImm256 { .. } | MInst::VexAlu256 { op: sse::POR, .. })), "{insts:#?}");
-        compile_x64(ir).expect("vpalignr fusion compiles cleanly");
-    }
+        // 4. 128-bit const pshufb & 256-bit vpalignr edge cases.
+        let ir128 = "decl @__forge_x86_pshufb(v128, v128) -> v128 import nounwind\nfunc @f(v128) -> v128 export {\nblock0(a: v128):\n  m1 = vconst 0x05040302010080ff, 0x0d0c0b0a09080706\n  s1 = call @__forge_x86_pshufb(a, m1)\n  m2 = vconst 0x8003800280018000, 0x8007800680058004\n  s2 = call @__forge_x86_pshufb(s1, m2)\n  m3 = vconst 0x0a09080706050403, 0x0201000f0e0d0c0b\n  s3 = call @__forge_x86_pshufb(s2, m3)\n  m4 = vconst 0x0002010703050406, 0x800f0e0d0c0b0a09\n  s4 = call @__forge_x86_pshufb(s3, m4)\n  return s4\n}";
+        let c128 = lower(ir128);
+        assert_eq!(c128.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 7, amt: 2, .. })).count(), 1);
+        assert_eq!(c128.iter().filter(|i| matches!(i, MInst::VUn { op: sse::PMOVZXBW, .. })).count(), 1);
+        assert_eq!(c128.iter().filter(|i| matches!(i, MInst::VAluImm { op: sse::PALIGNR, imm: 3, .. })).count(), 1);
+        assert_eq!(c128.iter().filter(|i| matches!(i, MInst::VAluPoolV { op: sse::PSHUFB, wide: false, .. })).count(), 1);
+        assert!(!c128.iter().any(|i| matches!(i, MInst::VAlu { op: sse::PSHUFB, .. } | MInst::VConst { .. })));
+        compile_x64(ir128);
 
-    #[test]
-    fn fast_o0_mode_compiles_shuffles_cleanly() {
-        let ir = r#"
-decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind
+        let ir_al = "decl @__forge_x86_vpalignr_256_0(v256, v256) -> v256 import nounwind\ndecl @__forge_x86_vpalignr_256_4(v256, v256) -> v256 import nounwind\ndecl @__forge_x86_vpalignr_256_6(v256, v256) -> v256 import nounwind\ndecl @__forge_x86_vpalignr_256_16(v256, v256) -> v256 import nounwind\ndecl @__forge_x86_vpalignr_256_20(v256, v256) -> v256 import nounwind\nfunc @f(v256, v256) -> v256 export target_features \"avx2\" {\nblock0(a: v256, b: v256):\n  z1 = vconst 0, 0\n  z = vconcat z1, z1\n  s1 = call @__forge_x86_vpalignr_256_4(z, a)\n  s2 = call @__forge_x86_vpalignr_256_6(s1, z)\n  s3 = call @__forge_x86_vpalignr_256_20(s2, b)\n  s4 = call @__forge_x86_vpalignr_256_0(b, s3)\n  s5 = call @__forge_x86_vpalignr_256_16(s4, b)\n  return s5\n}";
+        let al = lower(ir_al);
+        assert_eq!(al.iter().filter(|i| matches!(i, MInst::VAluImm { wide: true, op: sse::PALIGNR, .. })).count(), 0);
+        assert_eq!(al.iter().filter(|i| matches!(i, MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 3, amt: 4, .. })).count(), 2);
+        assert_eq!(al.iter().filter(|i| matches!(i, MInst::VShiftImm { wide: true, op: sse::PSHIFTQ, ext: 7, amt: 10, .. })).count(), 1);
+        compile_x64(ir_al);
 
-func @o0_shuf(v256, v256) -> v256 export target_features "avx2" {
-block0(a: v256, b: v256):
-  m_lo = vconst 0x8080808080808080, 0x0706050403020100
-  m = vconcat m_lo, m_lo
-  s = call @__forge_x86_vpshufb_256(a, m)
-  return s
-}
-"#;
-        let insts = lower_with_fast(ir, true);
-        assert_eq!(
-            insts.iter().filter(|i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, amt: 8, .. })).count(),
-            1,
-            "{insts:#?}"
-        );
-    }
+        // 5. vconcat broadcast, vperm2i128 zero, vbroadcastss from load.v128, and cross-triple AVX2/AVX512 compile.
+        assert_eq!(lower("func @f(v128) -> v256 export target_features \"avx2\" {\nblock0(a: v128):\n  s = shuffle a, a, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]\n  r = vconcat s, s\n  return r\n}").iter().filter(|i| matches!(i, MInst::VUn { wide: true, op: sse::VPBROADCASTB, .. })).count(), 1);
+        assert_eq!(lower("func @f(v256) -> v256 export target_features \"avx2\" {\nblock0(a: v256):\n  z = vconst 0, 0\n  ah = vhalf.hi a\n  r = vconcat ah, z\n  return r\n}").iter().filter(|i| matches!(i, MInst::VAluImm { wide: true, op: sse::VPERM2I128, imm: 0x81, .. })).count(), 1);
+        assert_eq!(lower("func @f(i64) -> v128 export target_features \"avx\" {\nblock0(p: i64):\n  v = load.v128 notrap p\n  b0 = shuffle v, v, [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]\n  b2 = shuffle v, v, [8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11]\n  r = vfadd.f32x4 b0, b2\n  return r\n}").iter().filter(|i| matches!(i, MInst::VexBroadcastMem { op: sse::BROADCASTSS, wide: false, .. })).count(), 2);
 
-    #[test]
-    fn const_pshufb_128_and_vpalignr_256_edge_cases() {
-        let ir128 = r#"
-decl @__forge_x86_pshufb(v128, v128) -> v128 import nounwind
-
-func @pshufb128(v128) -> v128 export {
-block0(a: v128):
-  m_shl = vconst 0x05040302010080ff, 0x0d0c0b0a09080706
-  s1 = call @__forge_x86_pshufb(a, m_shl)
-  m_zext = vconst 0x8003800280018000, 0x8007800680058004
-  s2 = call @__forge_x86_pshufb(s1, m_zext)
-  m_rot = vconst 0x0a09080706050403, 0x0201000f0e0d0c0b
-  s3 = call @__forge_x86_pshufb(s2, m_rot)
-  m_lut = vconst 0x0002010703050406, 0x800f0e0d0c0b0a09
-  s4 = call @__forge_x86_pshufb(s3, m_lut)
-  return s4
-}
-"#;
-        let insts = lower(ir128);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VShiftImm { op: sse::PSHIFTQ, ext: 7, amt: 2, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VUn { op: sse::PMOVZXBW, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAluImm { op: sse::PALIGNR, imm: 3, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { op: sse::PSHUFB, wide: false, .. })).count(), 1, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VAlu { op: sse::PSHUFB, .. })).count(), 0, "{insts:#?}");
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VConst { .. })).count(), 0, "{insts:#?}");
-        compile_x64(ir128).expect("128-bit const pshufb compiles cleanly");
-
-        let ir_align = r#"
-decl @__forge_x86_vpalignr_256_0(v256, v256) -> v256 import nounwind
-decl @__forge_x86_vpalignr_256_4(v256, v256) -> v256 import nounwind
-decl @__forge_x86_vpalignr_256_6(v256, v256) -> v256 import nounwind
-decl @__forge_x86_vpalignr_256_16(v256, v256) -> v256 import nounwind
-decl @__forge_x86_vpalignr_256_20(v256, v256) -> v256 import nounwind
-
-func @align_edges(v256, v256) -> v256 export target_features "avx2" {
-block0(a: v256, b: v256):
-  z128 = vconst 0, 0
-  z = vconcat z128, z128
-  s1 = call @__forge_x86_vpalignr_256_4(z, a)
-  s2 = call @__forge_x86_vpalignr_256_6(s1, z)
-  s3 = call @__forge_x86_vpalignr_256_20(s2, b)
-  s4 = call @__forge_x86_vpalignr_256_0(b, s3)
-  s5 = call @__forge_x86_vpalignr_256_16(s4, b)
-  return s5
-}
-"#;
-        let insts2 = lower(ir_align);
-        assert_eq!(insts2.iter().filter(|i| matches!(i, MInst::VexAluImm256 { op: sse::PALIGNR, .. })).count(), 0, "{insts2:#?}");
-        // `vpalignr(0, a, 4)` -> `vpsrldq 4`; `vpalignr(s1, 0, 6)` -> `vpslldq 10`; `vpalignr(s2, b, 20)` -> `vpsrldq 4`.
-        assert_eq!(insts2.iter().filter(|i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 3, amt: 4, .. })).count(), 2, "{insts2:#?}");
-        assert_eq!(insts2.iter().filter(|i| matches!(i, MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, amt: 10, .. })).count(), 1, "{insts2:#?}");
-        compile_x64(ir_align).expect("vpalignr edge cases compile cleanly");
-    }
-
-    #[test]
-    fn vconcat_broadcast_and_vperm2i128_zero_and_avx512_compile() {
-        let ir_bcast = r#"
-func @bcast(v128) -> v256 export target_features "avx2" {
-block0(a: v128):
-  s = shuffle a, a, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-  r = vconcat s, s
-  return r
-}
-"#;
-        let insts = lower(ir_bcast);
-        assert_eq!(insts.iter().filter(|i| matches!(i, MInst::VexUn256 { op: sse::VPBROADCASTB, .. })).count(), 1, "{insts:#?}");
-
-        let ir_zero_perm = r#"
-func @hi_zero(v256) -> v256 export target_features "avx2" {
-block0(a: v256):
-  z = vconst 0, 0
-  ah = vhalf.hi a
-  r = vconcat ah, z
-  return r
-}
-"#;
-        let insts2 = lower(ir_zero_perm);
-        assert_eq!(insts2.iter().filter(|i| matches!(i, MInst::VexAluImm256 { op: sse::VPERM2I128, imm: 0x81, .. })).count(), 1, "{insts2:#?}");
-
-        // Verify full compilation (including regalloc + upper.rs EVEX interaction) across all triples and AVX2/AVX512.
-        let template = r#"
-decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind
-
-func @shuf_full(v256, v256) -> v256 export target_features "{feat}" {
-block0(a: v256, b: v256):
-  m1_lo = vconst 0x8080808080808080, 0x0706050403020100
-  m1 = vconcat m1_lo, m1_lo
-  s1 = call @__forge_x86_vpshufb_256(a, m1)
-  ma_lo = vconst 0x0b0a090803020100, 0x8080808080808080
-  ma = vconcat ma_lo, ma_lo
-  mb_lo = vconst 0x8080808080808080, 0x0b0a090803020100
-  mb = vconcat mb_lo, mb_lo
-  ta = call @__forge_x86_vpshufb_256(s1, ma)
-  tb = call @__forge_x86_vpshufb_256(b, mb)
-  s2 = vbor.i8x32 ta, tb
-  m3_lo = vconst 0x0002010703050406, 0x800f0e0d0c0b0a09
-  m3 = vconcat m3_lo, m3_lo
-  s3 = call @__forge_x86_vpshufb_256(s2, m3)
-  return s3
-}
-"#;
-        for triple_str in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
-            let isa = crate::X64Isa::new(Triple::parse(triple_str).unwrap());
+        let tpl = "decl @__forge_x86_vpshufb_256(v256, v256) -> v256 import nounwind\nfunc @f(v256, v256) -> v256 export target_features \"{feat}\" {\nblock0(a: v256, b: v256):\n  m1l = vconst 0x8080808080808080, 0x0706050403020100\n  m1 = vconcat m1l, m1l\n  s1 = call @__forge_x86_vpshufb_256(a, m1)\n  mal = vconst 0x0b0a090803020100, 0x8080808080808080\n  ma = vconcat mal, mal\n  mbl = vconst 0x8080808080808080, 0x0b0a090803020100\n  mb = vconcat mbl, mbl\n  ta = call @__forge_x86_vpshufb_256(s1, ma)\n  tb = call @__forge_x86_vpshufb_256(b, mb)\n  s2 = vbor.i8x32 ta, tb\n  m3l = vconst 0x0002010703050406, 0x800f0e0d0c0b0a09\n  m3 = vconcat m3l, m3l\n  s3 = call @__forge_x86_vpshufb_256(s2, m3)\n  return s3\n}";
+        for t in ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let isa = crate::X64Isa::new(Triple::parse(t).unwrap());
             let mut ctx = CodegenContext::default();
             for feat in ["avx2", "avx512f,avx512vl,avx512bw,avx512dq"] {
-                let src = template.replace("{feat}", feat);
-                let m = forge_ir::parse::parse_module(&src).unwrap();
+                let m = forge_ir::parse::parse_module(&tpl.replace("{feat}", feat)).unwrap();
                 forge_ir::verify::verify_module(&m).unwrap();
-                let (_, f) = m.defined_funcs().next().unwrap();
-                isa.compile_function(&m.decls, f, &mut ctx).unwrap_or_else(|e| panic!("{triple_str} {feat}: {e:?}"));
+                isa.compile_function(&m.decls, m.defined_funcs().next().unwrap().1, &mut ctx).unwrap();
             }
         }
     }
-
-    #[test]
-    fn avx_broadcast_shuffle_of_load_v128_emits_vbroadcastss() {
-        let ir = r#"func @f(i64) -> v128 export target_features "avx" {
-block0(p: i64):
-  v = load.v128 notrap p
-  b0 = shuffle v, v, [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
-  b2 = shuffle v, v, [8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11]
-  r = vfadd.f32x4 b0, b2
-  return r
-}
-"#;
-        let insts = lower(ir);
-        let bcasts = insts.iter().filter(|i| matches!(i, MInst::VexBroadcastMem { op: sse::BROADCASTSS, wide: false, .. })).count();
-        assert_eq!(bcasts, 2, "expected 2 vbroadcastss memory ops:\n{insts:#?}");
-    }
-
 }

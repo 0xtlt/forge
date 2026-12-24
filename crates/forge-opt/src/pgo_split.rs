@@ -1,30 +1,15 @@
 //! Intra-function PGO Hot/Cold Splitting.
 //!
 //! Outlines maximal single-entry zero-count cold regions from hot functions
-//! (`pgo_entry_count > 0`) into separate internal cold functions (`*.cold.<N>`)
-//! placed in the cold text section (`__TEXT,__text_cold` on Mach-O,
-//! `.text.unlikely.<sym>` on ELF, `.text$z` on COFF).
-//!
-//! Handles both:
-//! * **Terminal cold regions** (panics, assertions, error returns, traps) with
-//!   zero normal edges back to hot code.
-//! * **Rejoining SESE cold regions** (slow paths, `Vec::grow`, cold `match`
-//!   arms) whose normal exits all target a single hot merge block with scalar
+//! (`pgo_entry_count > 0`) into internal `*.cold.<N>` helpers in the cold text section:
+//! * **Terminal regions** (panics, error returns, traps) with no normal edges back to hot code.
+//! * **Rejoining SESE regions** whose normal exits target one hot merge block with scalar
 //!   register-returnable block parameters.
 //!
-//! Unwinding soundness: `LandingPad`, `VariadicStart`, `_Unwind_Resume`, and
-//! inline assembly calls are never outlined. When a cold region contains
-//! `Invoke` instructions whose unwind edges all target a single common landing
-//! pad outside the region, the outlined helper uses ordinary `Call`s (with
-//! `nounwind = false`) and the caller's stub calls the helper via `Invoke`
-//! targeting that landing pad. Every `*.cold.<N>` function is a standard
-//! function with standard prologue/epilogue/FDE/compact-unwind and normal
-//! `bl`/`call rel32` calls, eliminating cross-section branch-range hazards on
-//! AArch64 (`b.cond`/`tbz`/`cbz`) and x86-64.
-//!
-//! The name says where the code is from. Later passes can still merge or
-//! rename `<fn>` and its fragments, so the object writer decides the final
-//! symbol: `<fn>.cold.<N>` only while `<fn>` exists and alone enters it.
+//! Unwinding soundness: `LandingPad`, `VariadicStart`, `_Unwind_Resume`, and inline-asm
+//! calls are never outlined. Cold regions whose `Invoke` unwind edges share one external
+//! landing pad outline as plain `Call`s (`nounwind = false`) invoked from the caller stub.
+//! Final cold symbol names are settled by the object writer after merging/renaming.
 
 use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge_ir::*;
@@ -33,11 +18,9 @@ use smallvec::SmallVec;
 
 /// Minimum live instructions in a cold region to justify outlining.
 const MIN_REGION_INSTS: usize = 10;
-/// Maximum live-in arguments passed from the hot caller to `*.cold.<N>`.
-/// Capped at 6 to bound stub-call overhead; targets with fewer argument
-/// registers pass the remainder on the stack.
+/// Cap live-in arguments passed from the hot caller to `*.cold.<N>`.
 const MAX_OUTLINE_ARGS: usize = 6;
-/// Maximum live-in arguments for a rejoining SESE region (keeps hot regalloc pressure low).
+/// Cap live-in arguments for a rejoining SESE region (bounds hot regalloc pressure).
 const MAX_REJOIN_ARGS: usize = 4;
 /// Maximum integer/pointer return values for a rejoining SESE region.
 const MAX_REJOIN_INT_RETS: usize = 4;
@@ -50,11 +33,6 @@ pub struct PgoSplitStats {
     pub funcs_split: usize,
     pub regions_outlined: usize,
     pub insts_moved: usize,
-}
-
-fn disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FORGE_NO_PGO_SPLIT").is_some_and(|v| v != "0"))
 }
 
 #[inline]
@@ -87,7 +65,7 @@ enum ExitKind {
     Return,
     /// No normal edges leave `R` and no `Return` instructions exist (trap / noreturn).
     Diverge,
-    /// All normal edges leaving `R` target a single block `X` outside `R`, and `R` has no `Return`.
+    /// All normal exits target one outside block `X`, with no `Return`.
     Rejoin(Block),
 }
 
@@ -98,26 +76,22 @@ struct RegionPlan {
     outside_unwind: Option<(Block, bool)>,
     /// Live-in values defined outside `R` (excluding rematerializable constants/symbols).
     live_ins: Vec<Value>,
-    /// Caller stack slots referenced via `StackAddr` inside `R` that are also used
-    /// outside `R` (or in non-diverging regions); passed as extra `PTR` arguments.
+    /// Caller stack slots passed as extra `PTR` arguments.
     shared_slots: SmallVec<[StackSlot; 4]>,
-    /// Rematerializable values defined outside `R` that are cloned into `c_entry`.
+    /// Rematerializable values defined outside `R` cloned into `c_entry`.
     remats: Vec<Value>,
-    /// Stack slots used exclusively inside `R` (moved into `*.cold.<N>` for diverging
-    /// regions with no outside unwind edge).
+    /// Cold-only stack slots moved into `*.cold.<N>` (diverging, no outside unwind).
     private_slots: SmallVec<[StackSlot; 2]>,
-    /// Number of non-trivial instructions moved out of the hot function.
     moved_insts: usize,
     /// Whether the outlined helper can safely be marked `nounwind`.
     nounwind: bool,
 }
 
-/// Outlines qualifying zero-count cold regions from hot functions across `m`,
-/// skipping `OptSize::MinSize` (`-Oz`) functions while preserving splitting for
-/// `OptSize::None` and `OptSize::Size` (`-Os`) functions.
+/// Outlines qualifying zero-count cold regions from hot functions across `m`
+/// (skips `OptSize::MinSize`, still splits `OptSize::None` and `OptSize::Size`).
 pub fn run(m: &mut Module) -> PgoSplitStats {
     let mut stats = PgoSplitStats::default();
-    if disabled() || m.decls.ptr_32 {
+    if m.decls.ptr_32 {
         return stats;
     }
 
@@ -145,9 +119,8 @@ pub fn run(m: &mut Module) -> PgoSplitStats {
         return stats;
     }
 
-    // Prove which local defined functions cannot unwind so plain calls to
-    // non-unwinding local helpers (e.g. trivial drop glue on a cold return path)
-    // do not falsely block outlining a cold region with an `Invoke`.
+    // Prove local `nounwind` so non-unwinding helpers (e.g. trivial drop glue)
+    // do not block outlining a cold region with an `Invoke`.
     let proven_nounwind = if m.decls.unwind {
         crate::fnattr::solve_nounwind(&m.bodies, &m.decls, true, &[])
     } else {
@@ -239,11 +212,9 @@ fn find_cold_regions(f: &Function, decls: &ModuleDecls, proven_nounwind: &[bool]
         return Vec::new();
     };
     let nb = f.blocks.len();
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
-    let li = LoopInfo::compute(f, &cfg, &dt);
+    let ana = crate::util::analyses_loops(f);
+    let (cfg, dt, li) = (&ana.cfg, ana.dt(), ana.li());
 
-    // Precompute defining block for every value and StackAddr counts per slot.
     let mut home = vec![Block::INVALID; f.values.len()];
     let mut slot_uses = vec![0u32; f.slots.len()];
     let mut is_pad_block = vec![false; nb];
@@ -291,9 +262,8 @@ fn find_cold_regions(f: &Function, decls: &ModuleDecls, proven_nounwind: &[bool]
         }
     }
 
-    // Never turn a frameless leaf function (no calls and no stack slots) into a
-    // non-leaf function: inserting a cold `Call` would force frame prologue/epilogue
-    // saves on every hot execution and undo `fastpath` frameless splits.
+    // Keep frameless leaf functions frameless: inserting a cold `Call` would add
+    // prologue/epilogue saves on every hot execution and undo `fastpath` splits.
     if !has_any_call && f.slots.is_empty() {
         return Vec::new();
     }
@@ -343,9 +313,8 @@ fn find_cold_regions(f: &Function, decls: &ModuleDecls, proven_nounwind: &[bool]
     plans
 }
 
-/// If `pad` is a trivial split landing pad (`lp = landingpad; jump target(lp)` with
-/// no other instructions), returns `Some(target)` so multiple `Invoke`s in a cold region
-/// that unwind to equivalent forwarding pads can share one pad at the stub call site.
+/// If `pad` only forwards `landingpad` to `target`, returns `Some(target)` so
+/// multiple cold `Invoke`s unwinding to equivalent pads can share one stub pad.
 fn trivial_pad_target(f: &Function, pad: Block) -> Option<Block> {
     if !f.block_params(pad).is_empty() {
         return None;
@@ -384,8 +353,7 @@ fn try_build_region(
 ) -> Option<RegionPlan> {
     let nb = f.blocks.len();
 
-    // Collect `R`: all zero-count non-pad blocks in `root`'s dominator subtree
-    // reachable through zero-count non-pad dominator paths.
+    // Collect zero-count non-pad blocks reachable in `root`'s dominator subtree.
     let mut in_r = vec![false; nb];
     let mut blocks = Vec::new();
     let mut work = vec![root];
@@ -418,12 +386,10 @@ fn try_build_region(
             }
         }
     }
-    // Root itself must have at least one predecessor outside `R` (so it's reachable from outside).
     if !cfg.preds(root).iter().any(|&p| !in_r[p.index()]) {
         return None;
     }
 
-    // Classify exits, check unwind compatibility, count instructions & check `nounwind`.
     let mut has_return = false;
     let mut rejoin_target: Option<Block> = None;
     // `(representative_pad, catch, optional_canonical_forwarding_target)`
@@ -514,10 +480,8 @@ fn try_build_region(
         }
     }
 
-    // If the outlined helper will be invoked with an outside landing pad, every call
-    // that can unwind inside `R` MUST be covered by an `Invoke` targeting that pad;
-    // a plain unwinding `Call` / `CallIndirect` would otherwise be misrouted into the
-    // stub's landing pad instead of unwinding straight through the caller.
+    // With an outside landing pad, every unwinding call in `R` must be covered by an
+    // `Invoke` to that pad; a plain unwinding call would otherwise be misrouted into it.
     if outside_unwind.is_some() && has_plain_unwinding_call {
         return None;
     }
@@ -527,12 +491,10 @@ fn try_build_region(
         (true, None) => ExitKind::Return,
         (false, None) => ExitKind::Diverge,
         (false, Some(x)) => {
-            // Do not insert a rejoining `Call` inside a hot loop: it clobbers all
-            // caller-saved registers across loop-carried live values.
+            // Avoid a rejoining `Call` inside a hot loop (clobbers caller-saved regs).
             if li.block_loop[root.index()].is_some() {
                 return None;
             }
-            // Check that `X`'s block params fit comfortably in portable scalar return regs.
             let mut n_int = 0usize;
             let mut n_fp = 0usize;
             for &p in f.block_params(x) {
@@ -577,14 +539,9 @@ fn try_build_region(
         }
     }
 
-    // Partition stack slots referenced via `StackAddr` inside `R`:
-    // - For diverging regions (`ExitKind::Diverge`) with no outside unwind edge, slots
-    //   referenced ONLY inside `R` move directly into `*.cold.<N>` (reducing caller frame
-    //   size too). When `outside_unwind.is_some()`, a cold-only slot's address can escape
-    //   (e.g. via a shared slot) and be read by the caller's landing pad after `*.cold.<N>`
-    //   unwinds, so it MUST stay in the caller's frame.
-    // - All other slots referenced via `StackAddr` inside `R` stay in the caller and
-    //   their base address is passed as a `PTR` argument to `*.cold.<N>`.
+    // Cold-only stack slots move into `*.cold.<N>` only for diverging regions with
+    // no outside unwind edge; with an outside landing pad a cold-only slot's address
+    // may escape and be read after unwind. All other slots pass as `PTR` arguments.
     let mut private_slots: SmallVec<[StackSlot; 2]> = SmallVec::new();
     let mut shared_slots: SmallVec<[StackSlot; 4]> = SmallVec::new();
     if !f.slots.is_empty() {
@@ -612,7 +569,6 @@ fn try_build_region(
         }
     }
 
-    // Collect live-ins (values defined outside `R` used inside `R`, plus `root`'s block params).
     let mut live_ins: Vec<Value> = Vec::new();
     let mut remats: Vec<Value> = Vec::new();
     let mut seen_in: FxHashSet<Value> = FxHashSet::default();
@@ -666,7 +622,6 @@ fn try_build_region(
     if total_args > max_args {
         return None;
     }
-    // Profitability guard: must save substantially more instructions than the stub call adds.
     let stub_cost = 2 + total_args + shared_slots.len();
     if moved_insts < stub_cost + 6 {
         return None;
@@ -725,9 +680,8 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
         slot_map.push((slot, ns));
     }
 
-    // Dedicated entry block `c_entry` holds function params + rematerialized constants
-    // and jumps to cloned `plan.entry` (preserving entry-has-no-predecessors even if
-    // `plan.entry` is a cold loop header).
+    // Dedicated `c_entry` holds params + remats and jumps to cloned `plan.entry`
+    // (preserving entry-has-no-predecessors if `plan.entry` is a cold loop header).
     let c_entry = cold.append_block();
     let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
     for &lv in &plan.live_ins {
@@ -746,7 +700,6 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
         vmap.insert(rv, cold.first_result(ni));
     }
 
-    // Create cloned blocks for every block in `plan.blocks`.
     let mut bmap: FxHashMap<Block, Block> = FxHashMap::default();
     for &b in &plan.blocks {
         let nb = cold.append_block();
@@ -759,15 +712,13 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
         }
     }
 
-    // Forward `plan.entry`'s block params from `c_entry` -> `bmap[plan.entry]`.
     let c_root = bmap[&plan.entry];
     let root_param_args: SmallVec<[Value; 4]> = f
         .block_params(plan.entry)
         .iter()
         .map(|&p| vmap[&f.resolve(p)])
         .collect();
-    // Now rebind `plan.entry`'s block params inside the cloned body to `c_root`'s params
-    // so loop backedges to `c_root` read the updated phi values!
+    // Rebind `plan.entry`'s params to `c_root` so loop backedges read updated phis.
     for (&old_p, &new_p) in f.block_params(plan.entry).iter().zip(cold.block_params(c_root).iter()) {
         vmap.insert(f.resolve(old_p), new_p);
     }
@@ -814,9 +765,8 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
                 }
                 continue;
             }
-            // Lifetime markers stay with the caller's slots, which
-            // `rewrite_caller_for_region` unscopes; a moved slot is unscoped
-            // in `*.cold.<N>`.
+            // Lifetime markers stay with caller slots (unscoped by
+            // `rewrite_caller_for_region`); moved slots are unscoped in `*.cold.<N>`.
             if matches!(f.inst(oi), InstData::Lifetime { .. }) {
                 continue;
             }
@@ -892,7 +842,6 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
                 InstData::StackAddr { slot: ns, offset }
             }
             mut d => {
-                // Remap fixed value operands via `cold.map_args` after writing.
                 cold.insts[ni.index()] = d;
                 cold.map_args(ni, &map_val);
                 d = cold.insts[ni.index()];
@@ -915,9 +864,7 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
 }
 
 fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncId) {
-    // The region's lifetime markers go with it: the caller's slots they
-    // were about are made unscoped (`*.cold.<N>` reaches them through
-    // pointers, wherever they begin or end).
+    // Unscope caller slots whose lifetime markers moved into `*.cold.<N>`.
     let mut unscope: SmallVec<[StackSlot; 4]> = SmallVec::new();
     for &b in &plan.blocks {
         for &i in f.block_insts(b) {
@@ -1015,7 +962,6 @@ fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncI
     f.blocks[stub.index()].insts.push(term_inst);
     f.blocks[stub.index()].cold = true;
 
-    // Drop outlined non-entry blocks from `f.layout` and `f.emit_order`.
     let mut dropped = vec![false; f.blocks.len()];
     for &b in &plan.blocks {
         if b != stub {
@@ -1033,14 +979,46 @@ fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncI
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{body, parse};
     use forge_interp::{Interpreter, Trap, Val};
-    use forge_ir::parse::parse_module;
     use forge_ir::verify::verify_module;
+
+    fn cold_alu(p: &str, inp: &str, aux: &str, k: i64) -> String {
+        format!(
+            "  {p}0 = iconst.i64 {k}\n  {p}1 = iadd {inp}, {p}0\n  {p}2 = imul {p}1, {p}0\n  {p}3 = bxor {p}2, {aux}\n  {p}4 = iadd {p}3, {p}1\n  {p}5 = imul {p}4, {p}0\n  {p}6 = isub {p}5, {inp}\n  {p}7 = iadd {p}6, {p}3\n  {p}8 = bxor {p}7, {p}5\n  {p}9 = iadd {p}8, {p}0"
+        )
+    }
+
+    fn set_pgo(m: &mut Module, name: &str, entry: u64, by_layout: &[u64]) {
+        let fid = m.decls.func_by_name(name).unwrap();
+        let f = m.bodies[fid.index()].as_mut().unwrap();
+        f.pgo_entry_count = Some(entry);
+        let mut counts = vec![0u64; f.blocks.len()];
+        for (i, &b) in f.layout.iter().enumerate() {
+            counts[b.index()] = by_layout[i];
+        }
+        f.pgo_block_counts = counts;
+    }
+
+    fn split(m: &mut Module) -> PgoSplitStats {
+        let stats = run(m);
+        verify_module(m).unwrap();
+        stats
+    }
+
+    fn cold_call_fn(name: &str, opt_size: &str, callee: &str, hot_body: &str, k: i64) -> String {
+        let alu = cold_alu("a", "x", "x", k);
+        format!(
+            "func @{name}(i64, i8) -> i64 export {{\n{opt_size}block0(x: i64, fail: i8):\n  brif fail, block1, block2\nblock1:\n{alu}\n  r = call @{callee}(a9)\n  return r\nblock2:\n{hot_body}\n}}\n"
+        )
+    }
 
     #[test]
     fn outlines_terminal_and_rejoining_cold_regions_preserving_semantics() {
-        let ir = r#"
-func @hot_with_cold_regions(i64, i8, i8) -> i64 export {
+        let (alu1, alu3) = (cold_alu("a", "v0", "x", 3), cold_alu("b", "w0", "x", 7));
+        let ir = format!(
+            r#"
+func @hot_with_cold_regions(i64, i8, i8) -> i64 export {{
   ss0 = slot 8 align 8
 block0(x: i64, slow_rejoin: i8, slow_ret: i8):
   p0 = stack_addr ss0
@@ -1049,16 +1027,7 @@ block0(x: i64, slow_rejoin: i8, slow_ret: i8):
 block1:
   p1 = stack_addr ss0
   v0 = load.i64 p1
-  k1 = iconst.i64 3
-  a1 = iadd v0, k1
-  a2 = imul a1, k1
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k1
-  a6 = isub a5, v0
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k1
+{alu1}
   store a9, p1
   jump block2
 block2:
@@ -1066,51 +1035,31 @@ block2:
 block3:
   p3 = stack_addr ss0
   w0 = load.i64 p3
-  c1 = iconst.i64 7
-  b1 = imul w0, c1
-  b2 = iadd b1, x
-  b3 = bxor b2, c1
-  b4 = imul b3, c1
-  b5 = iadd b4, b1
-  b6 = isub b5, w0
-  b7 = bxor b6, b2
-  b8 = imul b7, c1
-  b9 = iadd b8, b4
+{alu3}
   return b9
 block4:
   p4 = stack_addr ss0
   r = load.i64 p4
   return r
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
+}}
+"#
+        );
+        let mut m = parse(&ir);
         let eval = |m: &Module| -> Vec<i64> {
             let mut interp = Interpreter::new(m);
             [(5, 0, 0), (5, 1, 0), (5, 0, 1), (5, 1, 1)]
                 .into_iter()
                 .map(|(x, r1, r2)| {
-                    interp
-                        .call("hot_with_cold_regions", &[Val::i64(x), Val::i8(r1), Val::i8(r2)])
-                        .unwrap()[0]
-                        .bits as i64
+                    interp.call("hot_with_cold_regions", &[Val::i64(x), Val::i8(r1), Val::i8(r2)]).unwrap()[0].bits as i64
                 })
                 .collect()
         };
         let expected = eval(&m);
-        let fid = m.decls.func_by_name("hot_with_cold_regions").unwrap();
-        let insts_before = m.body(fid).unwrap().num_live_insts();
-        {
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.pgo_entry_count = Some(5000);
-            // block0, block2, block4 are hot; block1 (rejoin) and block3 (return) are cold (0).
-            f.pgo_block_counts = vec![5000, 0, 5000, 0, 5000];
-        }
-        let stats = run(&mut m);
-        verify_module(&m).unwrap();
-        assert_eq!(stats.funcs_split, 1);
-        assert_eq!(stats.regions_outlined, 2, "expected both rejoining & returning cold regions outlined");
-        let insts_after = m.body(fid).unwrap().num_live_insts();
-        assert!(insts_after < insts_before, "hot function must shrink: {insts_before} -> {insts_after}");
+        let insts_before = body(&m, "hot_with_cold_regions").num_live_insts();
+        set_pgo(&mut m, "hot_with_cold_regions", 5000, &[5000, 0, 5000, 0, 5000]);
+        let stats = split(&mut m);
+        assert_eq!((stats.funcs_split, stats.regions_outlined), (1, 2));
+        assert!(body(&m, "hot_with_cold_regions").num_live_insts() < insts_before);
 
         let cold_helpers: Vec<_> = m
             .defined_funcs()
@@ -1126,23 +1075,16 @@ block4:
 
     #[test]
     fn outlines_cold_region_with_invoke_preserving_unwind_landing_pad() {
-        let ir = r#"
+        let alu = cold_alu("a", "x", "x", 5);
+        let ir = format!(
+            r#"
 unwind
 decl @cold_throw(i64) -> i64 import
-func @hot_unwind(i64, i8) -> i64 export {
+func @hot_unwind(i64, i8) -> i64 export {{
 block0(x: i64, fail: i8):
   brif fail, block1, block4
 block1:
-  k = iconst.i64 5
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
+{alu}
   r = call @cold_throw(a9)
   invoke block2(r), catch block3
 block2(rv: i64):
@@ -1152,25 +1094,16 @@ block3:
   return lp
 block4:
   return x
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        let fid = m.decls.func_by_name("hot_unwind").unwrap();
-        {
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.pgo_entry_count = Some(1000);
-            // block0 and block4 hot; block1, block2, block3 cold.
-            f.pgo_block_counts = vec![1000, 0, 0, 0, 1000];
-        }
+}}
+"#
+        );
+        let mut m = parse(&ir);
+        set_pgo(&mut m, "hot_unwind", 1000, &[1000, 0, 0, 0, 1000]);
         let run_cases = |m: &Module| -> Vec<i64> {
             let mut interp = Interpreter::new(m);
             interp.register_host("cold_throw", |_, args| {
                 let v = args[0].bits as i64;
-                if v % 2 == 0 {
-                    Ok(vec![Val::i64(v + 1)])
-                } else {
-                    Err(Trap::Unwind(777))
-                }
+                if v % 2 == 0 { Ok(vec![Val::i64(v + 1)]) } else { Err(Trap::Unwind(777)) }
             });
             [(10, 0), (10, 1), (11, 1)]
                 .into_iter()
@@ -1179,33 +1112,24 @@ block4:
         };
         let expected = run_cases(&m);
         assert!(expected.contains(&777), "unwind catch path must trigger in test");
-        let stats = run(&mut m);
-        verify_module(&m).unwrap();
-        assert_eq!(stats.regions_outlined, 1);
+        assert_eq!(split(&mut m).regions_outlined, 1);
         assert_eq!(run_cases(&m), expected);
     }
 
     #[test]
-    fn skips_region_mixing_plain_unwinding_call_and_invoke() {
-        let ir = r#"
+    fn skips_region_mixing_plain_unwinding_call_or_indirect_and_invoke() {
+        let alu = cold_alu("a", "z", "x", 5);
+        let direct_ir = format!(
+            r#"
 unwind
 decl @maythrow(i64) -> i64 import
 decl @cold_throw(i64) -> i64 import
-func @hot_route(i64, i8) -> i64 export {
+func @hot_route(i64, i8) -> i64 export {{
 block0(x: i64, fail: i8):
   brif fail, block1, block4
 block1:
   z = call @maythrow(x)
-  k = iconst.i64 5
-  a1 = iadd z, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
+{alu}
   jump block5(a9)
 block5(w: i64):
   r = call @cold_throw(w)
@@ -1217,10 +1141,10 @@ block3:
   return lp
 block4:
   return x
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        verify_module(&m).unwrap();
+}}
+"#
+        );
+        let mut m = parse(&direct_ir);
         let eval = |m: &Module| -> Vec<Result<i64, Trap>> {
             let mut interp = Interpreter::new(m);
             interp.register_host("maythrow", |_, a| {
@@ -1230,90 +1154,35 @@ block4:
             interp.register_host("cold_throw", |_, a| Ok(vec![Val::i64(a[0].bits as i64 + 1)]));
             [(13i64, 1i8), (12, 1), (13, 0)]
                 .into_iter()
-                .map(|(x, fl)| {
-                    interp
-                        .call("hot_route", &[Val::i64(x), Val::i8(fl)])
-                        .map(|r| r[0].bits as i64)
-                })
+                .map(|(x, fl)| interp.call("hot_route", &[Val::i64(x), Val::i8(fl)]).map(|r| r[0].bits as i64))
                 .collect()
         };
         let before = eval(&m);
         assert_eq!(before[0], Err(Trap::Unwind(555)), "plain call must unwind out of hot_route");
-        {
-            let fid = m.decls.func_by_name("hot_route").unwrap();
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            let by_layout = [1000, 0, 0, 0, 0, 1000];
-            for (i, &b) in f.layout.iter().enumerate() {
-                counts[b.index()] = by_layout[i];
-            }
-            f.pgo_block_counts = counts;
-        }
-        let stats = run(&mut m);
-        verify_module(&m).unwrap();
-        assert_eq!(stats.regions_outlined, 0, "must not misroute plain call unwind into stub invoke");
+        set_pgo(&mut m, "hot_route", 1000, &[1000, 0, 0, 0, 0, 1000]);
+        assert_eq!(split(&mut m).regions_outlined, 0, "must not misroute plain call unwind into stub invoke");
         assert_eq!(eval(&m), before);
-    }
 
-    #[test]
-    fn skips_region_mixing_plain_call_indirect_and_invoke() {
-        let ir = r#"
-unwind
-decl @cold_throw(i64) -> i64 import
-func @hot_indirect(i64, i64, i8) -> i64 export {
-  sig0 = (i64) -> i64
-block0(fp: i64, x: i64, fail: i8):
-  brif fail, block1, block4
-block1:
-  z = call_indirect sig0, fp(x)
-  k = iconst.i64 5
-  a1 = iadd z, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
-  jump block5(a9)
-block5(w: i64):
-  r = call @cold_throw(w)
-  invoke block2(r), catch block3
-block2(rv: i64):
-  return rv
-block3:
-  lp = landingpad
-  return lp
-block4:
-  return x
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        verify_module(&m).unwrap();
-        {
-            let fid = m.decls.func_by_name("hot_indirect").unwrap();
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            let by_layout = [1000, 0, 0, 0, 0, 1000];
-            for (i, &b) in f.layout.iter().enumerate() {
-                counts[b.index()] = by_layout[i];
-            }
-            f.pgo_block_counts = counts;
-        }
-        let stats = run(&mut m);
-        verify_module(&m).unwrap();
-        assert_eq!(stats.regions_outlined, 0, "must not misroute plain call_indirect unwind");
+        let indirect_ir = direct_ir
+            .replace("decl @maythrow(i64) -> i64 import\n", "")
+            .replace(
+                "func @hot_route(i64, i8) -> i64 export {\nblock0(x: i64, fail: i8):",
+                "func @hot_indirect(i64, i64, i8) -> i64 export {\n  sig0 = (i64) -> i64\nblock0(fp: i64, x: i64, fail: i8):",
+            )
+            .replace("z = call @maythrow(x)", "z = call_indirect sig0, fp(x)");
+        let mut m2 = parse(&indirect_ir);
+        set_pgo(&mut m2, "hot_indirect", 1000, &[1000, 0, 0, 0, 0, 1000]);
+        assert_eq!(split(&mut m2).regions_outlined, 0, "must not misroute plain call_indirect unwind");
     }
 
     #[test]
     fn keeps_cold_only_slot_in_caller_when_diverging_region_unwinds_to_pad() {
-        let ir = r#"
+        let alu = cold_alu("a", "x", "x", 5);
+        let ir = format!(
+            r#"
 unwind
 decl @thrower(i64) -> i64 import
-func @hot_priv(i64, i8) -> i64 export {
+func @hot_priv(i64, i8) -> i64 export {{
   ss0 = slot 8 align 8
   ss1 = slot 8 align 8
 block0(x: i64, fail: i8):
@@ -1323,16 +1192,7 @@ block0(x: i64, fail: i8):
   brif fail, block1, block4
 block1:
   p1 = stack_addr ss1
-  k = iconst.i64 5
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
+{alu}
   store a9, p1
   q0 = stack_addr ss0
   store p1, q0
@@ -1348,243 +1208,80 @@ block3:
   return val
 block4:
   return x
-}
-"#;
-        let mut m = parse_module(ir).unwrap();
-        verify_module(&m).unwrap();
+}}
+"#
+        );
+        let mut m = parse(&ir);
         let eval = |m: &Module| -> Vec<Result<i64, Trap>> {
             let mut interp = Interpreter::new(m);
             interp.register_host("thrower", |_, _| Err(Trap::Unwind(777)));
             [(3i64, 1i8), (3, 0)]
                 .into_iter()
-                .map(|(x, fl)| {
-                    interp
-                        .call("hot_priv", &[Val::i64(x), Val::i8(fl)])
-                        .map(|r| r[0].bits as i64)
-                })
+                .map(|(x, fl)| interp.call("hot_priv", &[Val::i64(x), Val::i8(fl)]).map(|r| r[0].bits as i64))
                 .collect()
         };
         let before = eval(&m);
         assert!(before[0].is_ok(), "landing pad must read valid value from ss1");
-        {
-            let fid = m.decls.func_by_name("hot_priv").unwrap();
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            let by_layout = [1000, 0, 0, 0, 1000];
-            for (i, &b) in f.layout.iter().enumerate() {
-                counts[b.index()] = by_layout[i];
-            }
-            f.pgo_block_counts = counts;
-        }
-        let stats = run(&mut m);
-        verify_module(&m).unwrap();
-        assert_eq!(stats.regions_outlined, 1, "region still outlines with shared caller slot");
-        let cid = m.decls.func_by_name("hot_priv.cold.0").unwrap();
-        assert!(m.body(cid).unwrap().slots.is_empty(), "cold helper must not privatize ss1");
+        set_pgo(&mut m, "hot_priv", 1000, &[1000, 0, 0, 0, 1000]);
+        assert_eq!(split(&mut m).regions_outlined, 1, "region still outlines with shared caller slot");
+        assert!(body(&m, "hot_priv.cold.0").slots.is_empty(), "cold helper must not privatize ss1");
         assert_eq!(eval(&m), before);
     }
 
     #[test]
     fn skips_forge_cold_helpers_as_split_targets_and_callees() {
-        let make_ir = |func_name: &str, callee_name: &str| {
-            format!(
-                r#"
-decl @{callee_name}(i64) -> i64 import
-func @{func_name}(i64, i8) -> i64 export {{
-block0(x: i64, fail: i8):
-  brif fail, block1, block2
-block1:
-  k = iconst.i64 5
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
-  r = call @{callee_name}(a9)
-  return r
-block2:
-  return x
-}}
-"#
-            )
-        };
-        let run_case = |func_name: &str, callee_name: &str| -> PgoSplitStats {
-            let mut m = parse_module(&make_ir(func_name, callee_name)).unwrap();
-            verify_module(&m).unwrap();
-            let fid = m.decls.func_by_name(func_name).unwrap();
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            let by_layout = [1000, 0, 1000];
-            for (i, &b) in f.layout.iter().enumerate() {
-                counts[b.index()] = by_layout[i];
-            }
-            f.pgo_block_counts = counts;
-            let stats = run(&mut m);
-            verify_module(&m).unwrap();
-            stats
-        };
-
-        // Baseline: normal names outline the cold region.
-        assert_eq!(run_case("hot_fn", "cold_sink").regions_outlined, 1);
-
-        // Standalone forge cold helpers must neither be split nor re-outlined as callees.
-        for helper in ["forge_cold_return_0", "forge_cold_args_0"] {
-            assert_eq!(
-                run_case(helper, "cold_sink").regions_outlined,
-                0,
-                "{helper} must not be split by pgo_split"
+        for (func_name, callee_name, want) in [
+            ("hot_fn", "cold_sink", 1),
+            ("forge_cold_return_0", "cold_sink", 0),
+            ("hot_fn", "forge_cold_return_0", 0),
+            ("forge_cold_args_0", "cold_sink", 0),
+            ("hot_fn", "forge_cold_args_0", 0),
+        ] {
+            let ir = format!(
+                "decl @{callee_name}(i64) -> i64 import\n{}",
+                cold_call_fn(func_name, "", callee_name, "  return x", 5)
             );
-            assert_eq!(
-                run_case("hot_fn", helper).regions_outlined,
-                0,
-                "cold block calling {helper} must not be re-outlined by pgo_split"
-            );
+            let mut m = parse(&ir);
+            set_pgo(&mut m, func_name, 1000, &[1000, 0, 1000]);
+            assert_eq!(split(&mut m).regions_outlined, want, "{func_name} -> {callee_name}");
         }
     }
 
     #[test]
     fn skips_minsize_functions_while_splitting_speed_functions() {
-        let ir = r#"
-decl @cold_sink(i64) -> i64 import
-func @hot_fn(i64, i8) -> i64 export {
-block0(x: i64, fail: i8):
-  brif fail, block1, block2
-block1:
-  k = iconst.i64 5
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
-  r = call @cold_sink(a9)
-  return r
-block2:
-  return x
-}
-"#;
-        let run_direct = |opt_size: OptSize| -> (PgoSplitStats, bool) {
-            let mut m = parse_module(ir).unwrap();
-            verify_module(&m).unwrap();
+        let single_ir = format!(
+            "decl @cold_sink(i64) -> i64 import\n{}",
+            cold_call_fn("hot_fn", "", "cold_sink", "  return x", 5)
+        );
+        for (opt_size, want_split) in [
+            (OptSize::None, true),
+            (OptSize::Size, true),
+            (OptSize::MinSize, false),
+        ] {
+            let mut m = parse(&single_ir);
             let fid = m.decls.func_by_name("hot_fn").unwrap();
-            let f = m.bodies[fid.index()].as_mut().unwrap();
-            f.opt_size = opt_size;
-            f.pgo_entry_count = Some(1000);
-            let mut counts = vec![0u64; f.blocks.len()];
-            let by_layout = [1000, 0, 1000];
-            for (i, &b) in f.layout.iter().enumerate() {
-                counts[b.index()] = by_layout[i];
-            }
-            f.pgo_block_counts = counts;
-            let stats = run(&mut m);
-            verify_module(&m).unwrap();
-            (stats, m.decls.func_by_name("hot_fn.cold.0").is_some())
-        };
+            m.bodies[fid.index()].as_mut().unwrap().opt_size = opt_size;
+            set_pgo(&mut m, "hot_fn", 1000, &[1000, 0, 1000]);
+            let stats = split(&mut m);
+            let n = usize::from(want_split);
+            assert_eq!((stats.funcs_split, stats.regions_outlined), (n, n), "{opt_size:?}");
+            assert_eq!(m.decls.func_by_name("hot_fn.cold.0").is_some(), want_split, "{opt_size:?}");
+        }
 
-        let (speed_stats, speed_has_cold) = run_direct(OptSize::None);
-        assert_eq!(speed_stats.funcs_split, 1, "OptSize::None hot function must still split");
-        assert_eq!(speed_stats.regions_outlined, 1);
-        assert!(speed_has_cold);
-
-        // `pgo_split` only skips `-Oz` (`OptSize::MinSize`); `-Os` (`OptSize::Size`) still splits.
-        let (size_stats, size_has_cold) = run_direct(OptSize::Size);
-        assert_eq!(size_stats.funcs_split, 1, "OptSize::Size (-Os) hot function must still split");
-        assert_eq!(size_stats.regions_outlined, 1);
-        assert!(size_has_cold);
-
-        let (minsize_stats, minsize_has_cold) = run_direct(OptSize::MinSize);
-        assert_eq!(minsize_stats.funcs_split, 0, "OptSize::MinSize hot function must not split");
-        assert_eq!(minsize_stats.regions_outlined, 0);
-        assert!(!minsize_has_cold);
-
-        // Mixed-profile module under Default/Size policy splits OptSize::None and OptSize::Size
-        // while skipping OptSize::MinSize; whole-module MinSize policy (-Oz) skips splitting on all functions.
-        let mixed_ir = r#"
-decl @hot_work(i64) -> i64 import
-decl @cold_sink(i64) -> i64 import
-func @hot_speed(i64, i8) -> i64 export {
-block0(x: i64, fail: i8):
-  brif fail, block1, block2
-block1:
-  k = iconst.i64 5
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
-  r = call @cold_sink(a9)
-  return r
-block2:
-  h = call @hot_work(x)
-  return h
-}
-func @hot_size(i64, i8) -> i64 export {
-  opt_size s
-block0(x: i64, fail: i8):
-  brif fail, block1, block2
-block1:
-  k = iconst.i64 6
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
-  r = call @cold_sink(a9)
-  return r
-block2:
-  h = call @hot_work(x)
-  return h
-}
-func @hot_minsize(i64, i8) -> i64 export {
-  opt_size z
-block0(x: i64, fail: i8):
-  brif fail, block1, block2
-block1:
-  k = iconst.i64 7
-  a1 = iadd x, k
-  a2 = imul a1, k
-  a3 = bxor a2, x
-  a4 = iadd a3, a1
-  a5 = imul a4, k
-  a6 = isub a5, x
-  a7 = iadd a6, a3
-  a8 = bxor a7, a5
-  a9 = iadd a8, k
-  r = call @cold_sink(a9)
-  return r
-block2:
-  h = call @hot_work(x)
-  return h
-}
-"#;
-        let run_pipeline = |policy: crate::InlinePolicy| -> (bool, bool, bool) {
-            let mut m = parse_module(mixed_ir).unwrap();
+        let mixed_ir = format!(
+            "decl @hot_work(i64) -> i64 import\ndecl @cold_sink(i64) -> i64 import\n{}{}{}",
+            cold_call_fn("hot_speed", "", "cold_sink", "  h = call @hot_work(x)\n  return h", 5),
+            cold_call_fn("hot_size", "  opt_size s\n", "cold_sink", "  h = call @hot_work(x)\n  return h", 6),
+            cold_call_fn("hot_minsize", "  opt_size z\n", "cold_sink", "  h = call @hot_work(x)\n  return h", 7),
+        );
+        for (policy, want) in [
+            (crate::InlinePolicy::Default, (true, true, false)),
+            (crate::InlinePolicy::Size, (true, true, false)),
+            (crate::InlinePolicy::MinSize, (false, false, false)),
+        ] {
+            let mut m = parse(&mixed_ir);
             for name in ["hot_speed", "hot_size", "hot_minsize"] {
-                let fid = m.decls.func_by_name(name).unwrap();
-                let f = m.bodies[fid.index()].as_mut().unwrap();
-                f.pgo_entry_count = Some(1000);
-                let mut counts = vec![0u64; f.blocks.len()];
-                for (i, &b) in f.layout.iter().enumerate() {
-                    counts[b.index()] = [1000, 0, 1000][i];
-                }
-                f.pgo_block_counts = counts;
+                set_pgo(&mut m, name, 1000, &[1000, 0, 1000]);
             }
             crate::optimize_module_hooked_for_target(
                 &mut m,
@@ -1594,27 +1291,12 @@ block2:
                 policy,
             );
             verify_module(&m).unwrap();
-            (
+            let got = (
                 m.decls.func_by_name("hot_speed.cold.0").is_some(),
                 m.decls.func_by_name("hot_size.cold.0").is_some(),
                 m.decls.func_by_name("hot_minsize.cold.0").is_some(),
-            )
-        };
-
-        assert_eq!(
-            run_pipeline(crate::InlinePolicy::Default),
-            (true, true, false),
-            "mixed module at O2 must split OptSize::None and OptSize::Size and skip OptSize::MinSize"
-        );
-        assert_eq!(
-            run_pipeline(crate::InlinePolicy::Size),
-            (true, true, false),
-            "Size (-Os) policy must still split non-MinSize functions and skip OptSize::MinSize"
-        );
-        assert_eq!(
-            run_pipeline(crate::InlinePolicy::MinSize),
-            (false, false, false),
-            "whole-module MinSize (-Oz) must skip pgo_split on all functions"
-        );
+            );
+            assert_eq!(got, want, "{policy:?}");
+        }
     }
 }

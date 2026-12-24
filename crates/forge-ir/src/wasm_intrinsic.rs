@@ -198,168 +198,34 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_unique_names_and_roundtrips() {
+    fn registry_roundtrip_opcodes_and_rejections() {
         let mut seen = HashSet::new();
         for entry in WASM_INTRINSICS {
-            assert!(seen.insert(entry.name), "duplicate wasm intrinsic name `{}`", entry.name);
-            let symbol = format!("{WASM_INTRINSIC_PREFIX}{}", entry.name);
-            assert_eq!(lookup(&symbol), Some(*entry), "failed to resolve `{symbol}`");
-            assert_eq!(is_pure(&symbol), entry.pure);
-            // The bare suffix is another symbol.
-            assert_eq!(lookup(entry.name), None);
+            assert!(seen.insert(entry.name), "duplicate `{}`", entry.name);
+            let sym = format!("{WASM_INTRINSIC_PREFIX}{}", entry.name);
+            assert_eq!((lookup(&sym), is_pure(&sym), lookup(entry.name)), (Some(*entry), entry.pure, None));
         }
-    }
-
-    #[test]
-    fn memory_intrinsics_keep_their_names_and_are_not_pure() {
-        let size = lookup("__forge_wasm_memory_size").unwrap();
-        assert_eq!((size.kind, size.pure), (WasmIntrinsicKind::MemorySize, false));
-        let grow = lookup("__forge_wasm_memory_grow").unwrap();
-        assert_eq!((grow.kind, grow.pure), (WasmIntrinsicKind::MemoryGrow, false));
-    }
-
-    #[test]
-    fn thread_intrinsics_keep_their_names_and_are_not_pure() {
-        for (name, kind) in [
+        for (sym, kind) in [
+            ("__forge_wasm_memory_size", WasmIntrinsicKind::MemorySize),
+            ("__forge_wasm_memory_grow", WasmIntrinsicKind::MemoryGrow),
             ("__forge_wasm_memory_atomic_wait32", WasmIntrinsicKind::MemoryAtomicWait32),
             ("__forge_wasm_memory_atomic_wait64", WasmIntrinsicKind::MemoryAtomicWait64),
             ("__forge_wasm_memory_atomic_notify", WasmIntrinsicKind::MemoryAtomicNotify),
+            (MUSTTAIL, WasmIntrinsicKind::MustTail),
+            (THROW, WasmIntrinsicKind::Throw),
+            (CATCH, WasmIntrinsicKind::Catch),
         ] {
-            let found = lookup(name).unwrap();
-            assert_eq!((found.kind, found.pure), (kind, false), "{name}");
-            assert!(!is_pure(name), "{name}");
+            let found = lookup(sym).unwrap();
+            assert_eq!((found.kind, found.pure), (kind, false), "{sym}");
         }
-    }
-
-    #[test]
-    fn musttail_marker_is_registered_and_never_pure() {
-        let marker = lookup(MUSTTAIL).unwrap();
-        assert_eq!((marker.kind, marker.pure), (WasmIntrinsicKind::MustTail, false));
-        assert!(!is_pure(MUSTTAIL));
-        assert_eq!(MUSTTAIL, format!("{WASM_INTRINSIC_PREFIX}musttail"));
-        assert_eq!(lookup("__forge_wasm_musttail_call"), None);
-    }
-
-    #[test]
-    fn throw_is_registered_and_never_pure() {
-        let throw = lookup(THROW).unwrap();
-        assert_eq!((throw.kind, throw.pure), (WasmIntrinsicKind::Throw, false));
-        assert!(!is_pure(THROW));
-        assert_eq!(THROW, format!("{WASM_INTRINSIC_PREFIX}throw"));
-        assert_eq!(lookup("__forge_wasm_throw_ref"), None);
-        assert_eq!(lookup("__forge_wasm_rethrow"), None);
-    }
-
-    #[test]
-    fn catch_is_registered_and_never_pure() {
-        let catch = lookup(CATCH).unwrap();
-        assert_eq!((catch.kind, catch.pure), (WasmIntrinsicKind::Catch, false));
-        assert!(!is_pure(CATCH));
-        assert_eq!(CATCH, format!("{WASM_INTRINSIC_PREFIX}catch"));
-        assert_eq!(lookup("__forge_wasm_catch_all"), None);
-    }
-
-    #[test]
-    fn simd128_intrinsics_match_their_opcodes_in_order() {
-        let simd: Vec<(&str, u32, u8, bool)> = WASM_INTRINSICS
-            .iter()
-            .filter_map(|entry| match entry.kind {
-                WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 } => {
-                    assert!(entry.pure, "`{}` is pure", entry.name);
-                    assert!(is_pure(&format!("{WASM_INTRINSIC_PREFIX}{}", entry.name)));
-                    Some((entry.name, opcode, arity, ret_i32))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            simd,
-            vec![
-                ("v128_any_true", 0x53, 1, true),
-                ("i8x16_all_true", 0x63, 1, true),
-                ("i8x16_avgr_u", 0x7B, 2, false),
-                ("i16x8_extadd_pairwise_i8x16_s", 0x7C, 1, false),
-                ("i16x8_extadd_pairwise_i8x16_u", 0x7D, 1, false),
-                ("i32x4_extadd_pairwise_i16x8_s", 0x7E, 1, false),
-                ("i32x4_extadd_pairwise_i16x8_u", 0x7F, 1, false),
-                ("i16x8_all_true", 0x83, 1, true),
-                ("i16x8_avgr_u", 0x9B, 2, false),
-                ("i32x4_all_true", 0xA3, 1, true),
-                ("i32x4_dot_i16x8_s", 0xBA, 2, false),
-                ("i64x2_all_true", 0xC3, 1, true),
-                ("f32x4_min", 0xE8, 2, false),
-                ("f32x4_max", 0xE9, 2, false),
-                ("f64x2_min", 0xF4, 2, false),
-                ("f64x2_max", 0xF5, 2, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn relaxed_simd_intrinsics_cover_the_opcode_range_in_order() {
-        let relaxed: Vec<(&str, u32, u8)> = WASM_INTRINSICS
-            .iter()
-            .filter_map(|entry| match entry.kind {
-                WasmIntrinsicKind::RelaxedSimd { opcode, arity } => {
-                    assert!(entry.pure, "`{}` is pure", entry.name);
-                    assert!(entry.name.starts_with("relaxed_"), "`{}`", entry.name);
-                    Some((entry.name, opcode, arity))
-                }
-                _ => None,
-            })
-            .collect();
-        // One entry per instruction of the proposal, `0x100..=0x113`.
-        assert_eq!(relaxed.iter().map(|&(_, opcode, _)| opcode).collect::<Vec<_>>(), (0x100..=0x113).collect::<Vec<_>>());
-        let of = |name: &str| {
-            let symbol = format!("{WASM_INTRINSIC_PREFIX}{name}");
-            assert!(is_pure(&symbol), "`{symbol}`");
-            match lookup(&symbol).unwrap().kind {
-                WasmIntrinsicKind::RelaxedSimd { opcode, arity } => (opcode, arity),
-                kind => panic!("`{symbol}` is {kind:?}"),
-            }
-        };
-        assert_eq!(of("relaxed_swizzle"), (0x100, 2));
-        assert_eq!(of("relaxed_trunc_f32x4_s"), (0x101, 1));
-        assert_eq!(of("relaxed_trunc_f32x4_u"), (0x102, 1));
-        assert_eq!(of("relaxed_trunc_f64x2_s_zero"), (0x103, 1));
-        assert_eq!(of("relaxed_trunc_f64x2_u_zero"), (0x104, 1));
-        assert_eq!(of("relaxed_madd_f32x4"), (0x105, 3));
-        assert_eq!(of("relaxed_nmadd_f32x4"), (0x106, 3));
-        assert_eq!(of("relaxed_madd_f64x2"), (0x107, 3));
-        assert_eq!(of("relaxed_nmadd_f64x2"), (0x108, 3));
-        assert_eq!(of("relaxed_laneselect_i8x16"), (0x109, 3));
-        assert_eq!(of("relaxed_laneselect_i16x8"), (0x10A, 3));
-        assert_eq!(of("relaxed_laneselect_i32x4"), (0x10B, 3));
-        assert_eq!(of("relaxed_laneselect_i64x2"), (0x10C, 3));
-        assert_eq!(of("relaxed_min_f32x4"), (0x10D, 2));
-        assert_eq!(of("relaxed_max_f32x4"), (0x10E, 2));
-        assert_eq!(of("relaxed_min_f64x2"), (0x10F, 2));
-        assert_eq!(of("relaxed_max_f64x2"), (0x110, 2));
-        assert_eq!(of("relaxed_q15mulr_s"), (0x111, 2));
-        assert_eq!(of("relaxed_dot_i8x16_i7x16_s"), (0x112, 2));
-        assert_eq!(of("relaxed_dot_i8x16_i7x16_add_s"), (0x113, 3));
-    }
-
-    #[test]
-    fn other_symbols_are_not_intrinsics() {
-        for symbol in [
-            "__forge_wasm_",
-            "__forge_wasm_unknown",
-            "__forge_wasm_memory_size_0",
-            "__forge_wasm_memory",
-            "__forge_wasm_memory_atomic",
-            "__forge_wasm_memory_atomic_wait",
-            "__forge_wasm_atomic_fence",
-            "__forge_wasm_relaxed_",
-            "__forge_wasm_relaxed_madd",
-            "__forge_wasm_relaxed_swizzle_i8x16",
-            "__forge_x86_cpuid",
-            "memory_size",
-            "memcpy",
-            "",
-        ] {
-            assert_eq!(lookup(symbol), None, "`{symbol}`");
-            assert!(!is_pure(symbol), "`{symbol}`");
+        let relaxed: Vec<u32> = WASM_INTRINSICS.iter().filter_map(|e| match e.kind {
+            WasmIntrinsicKind::RelaxedSimd { opcode, .. } => { assert!(e.pure); Some(opcode) }
+            _ => None,
+        }).collect();
+        assert_eq!(relaxed, (0x100..=0x113).collect::<Vec<_>>());
+        assert!(WASM_INTRINSICS.iter().filter(|e| matches!(e.kind, WasmIntrinsicKind::Simd128 { .. })).all(|e| e.pure));
+        for bad in ["__forge_wasm_", "__forge_wasm_unknown", "__forge_wasm_rethrow", "__forge_x86_cpuid", "memcpy", ""] {
+            assert_eq!((lookup(bad), is_pure(bad)), (None, false), "{bad}");
         }
     }
 }

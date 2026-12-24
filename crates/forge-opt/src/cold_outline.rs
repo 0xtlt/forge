@@ -1,8 +1,7 @@
-//! Share repeated setup and a terminal cold call after all inlining decisions.
+//! Shares repeated cold-path setup and terminal cold calls across functions.
 //!
-//! The helper receives addresses for slots that must stay in the caller and
-//! forwards the final call's results. The caller keeps the original call instruction and its
-//! terminator, including both edges when the call can unwind.
+//! Outlined helpers take addresses for caller-owned slots and forward call
+//! results; callers keep the original call instruction and terminator edges.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -125,9 +124,8 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
     let (_, body) = insts.split_last()?;
     let call = body[call_pos];
     let (prefix, suffix) = body.split_at(call_pos);
-    // A lifetime marker stays in the caller, where its slot is, in its
-    // place among the accesses: the region starts after any, and none may
-    // follow the call.
+    // Lifetime markers stay in the caller's frame among slot accesses, so the
+    // outlined region starts after any marker and none may follow the call.
     if suffix[1..].iter().any(|&i| f.inst_results(i).any(|v| outside[v.index()]) || matches!(f.inst(i), InstData::Lifetime { .. })) {
         return None;
     }
@@ -155,8 +153,7 @@ fn candidate(fid: FuncId, f: &Function, b: Block, call_pos: usize, callee: FuncI
     if insts.len() - start < MIN_INSTS {
         return None;
     }
-    // Find stack slots referenced solely within `body[start..]` whose
-    // addresses do not escape outside this block: move them into the helper.
+    // Move non-escaping stack slots used solely inside `body[start..]` into the helper.
     let mut private_slots: SmallVec<[StackSlot; 2]> = SmallVec::new();
     if !f.slots.is_empty() {
         let mut local_counts: SmallVec<[(StackSlot, u32); 4]> = SmallVec::new();
@@ -274,9 +271,8 @@ impl Group {
         (cost.saturating_sub(call_cost) * nsites).saturating_sub(cost + 8)
     }
 
-    // Differing literals stay in their caller and become helper parameters.
-    // Instruction positions are in the cloned suffix, which omits caller-owned
-    // stack addresses. Shared literals still have one copy in the helper.
+    // Differing literals stay in callers as helper params; positions index the
+    // cloned suffix (excluding caller-owned stack addresses).
     fn bind_literals(&mut self, m: &Module, mask: u64) {
         let bound = |k| mask & (1u64 << k) != 0;
         for s in &mut self.sites {
@@ -504,147 +500,84 @@ pub fn run(m: &mut Module) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{body, parse};
     use forge_interp::{Interpreter, Trap, Val};
+
+    fn outline(m: &mut Module) -> bool {
+        let changed = run(m);
+        forge_ir::verify::verify_module(m).unwrap();
+        changed
+    }
+
+    fn total_insts(m: &Module) -> usize {
+        m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum()
+    }
+
+    fn build_sites(header: &str, count: usize, site: impl Fn(usize) -> String) -> Module {
+        let mut src = String::from(header);
+        for n in 0..count {
+            src += &site(n);
+        }
+        parse(&src)
+    }
 
     #[test]
     fn different_panic_locations_share_a_suffix_and_keep_each_catch() {
-        let mut src = String::from(r#"
-unwind
-decl @panic_at(i64, ptr) import cold
-func @prepare(i64) -> i64 local nounwind {
-block0(v0: i64):
-  v1 = iadd v0, v0
-  return v1
-}
-"#);
-        for n in 0..4 {
-            src += &format!(r#"
-data @loc{n} local rodata align 1 = "{n}"
-func @site{n}(i64, i8) -> i64 export {{
-block0(v0: i64, v1: i8):
-  brif v1, block1, block2
-block1:
-  return v0
-block2: cold
-  v2 = call @prepare(v0)
-  v3 = iconst.i64 7
-  v4 = iadd v2, v3
-  v5 = imul v4, v3
-  v6 = bxor v5, v3
-  v7 = iadd v6, v3
-  v8 = symbol_addr @loc{n}
-  call @panic_at(v7, v8)
-  invoke block3, catch block4
-block3:
-  trap 1
-block4:
-  v9 = landingpad
-  return v9
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        let mut m = build_sites(
+            "unwind\ndecl @panic_at(i64, ptr) import cold\nfunc @prepare(i64) -> i64 local nounwind {\nblock0(v0: i64):\n  v1 = iadd v0, v0\n  return v1\n}\n",
+            4,
+            |n| format!(
+                "data @loc{n} local rodata align 1 = \"{n}\"\nfunc @site{n}(i64, i8) -> i64 export {{\nblock0(v0: i64, v1: i8):\n  brif v1, block1, block2\nblock1:\n  return v0\nblock2: cold\n  v2 = call @prepare(v0)\n  v3 = iconst.i64 7\n  v4 = iadd v2, v3\n  v5 = imul v4, v3\n  v6 = bxor v5, v3\n  v7 = iadd v6, v3\n  v8 = symbol_addr @loc{n}\n  call @panic_at(v7, v8)\n  invoke block3, catch block4\nblock3:\n  trap 1\nblock4:\n  v9 = landingpad\n  return v9\n}}\n"
+            ),
+        );
         let outcomes = |m: &Module| {
             let mut interp = Interpreter::new(m);
             interp.register_host("panic_at", |_, args| Err(Trap::Unwind(args[0].bits as u64 + args[1].bits as u64)));
-            (0..4).flat_map(|n| [0, 1].map(|path| {
-                interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i8(path)]).unwrap()
-            })).collect::<Vec<_>>()
+            (0..4).flat_map(|n| [0, 1].map(|path| interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i8(path)]).unwrap())).collect::<Vec<_>>()
         };
-        let size = |m: &Module| m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>();
         let before = outcomes(&m);
         assert_ne!(before[0], before[2]);
-        let old_size = size(&m);
-        let old_funcs = m.defined_funcs().count();
-        assert!(run(&mut m));
-        forge_ir::verify::verify_module(&m).unwrap();
+        let (old_size, old_funcs) = (total_insts(&m), m.defined_funcs().count());
+        assert!(outline(&mut m));
         assert_eq!(outcomes(&m), before);
         assert_eq!(m.defined_funcs().count(), old_funcs + 1);
-        assert_eq!(size(&m), old_size - 16);
-        assert!(!run(&mut m));
+        assert_eq!(total_insts(&m), old_size - 16);
+        assert!(!outline(&mut m));
     }
 
     #[test]
-    fn varying_integer_and_symbol_literals_stay_in_their_switch_arms() {
-        let mut src = String::from("decl @report(i64, i64, ptr) -> i64 import cold nounwind\n");
-        for n in 0..6 {
-            src += &format!(r#"
-data @loc{n} local rodata align 1 = "{n}"
-func @site{n}(i64, i64) -> i64 export {{
-  ss0 = slot 8 align 8
-block0(x: i64, tag: i64):
-  switch tag, block1 [0: block2, 1: block3]
-block1:
-  return x
-block2: cold
-  ptr = stack_addr ss0
-  store x, ptr
-  a = load.i64 ptr
-  k = iconst.i64 7
-  b = iadd a, k
-  c = imul b, k
-  d = bxor c, k
-  e = imul d, b
-  line = iconst.i64 {n}
-  loc = symbol_addr @loc{n}
-  r = call @report(e, line, loc)
-  return r
-block3:
-  jump block2
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+    fn varying_literals_and_outlier_patterns_form_profitable_helpers() {
+        let mut m = build_sites("decl @report(i64, i64, ptr) -> i64 import cold nounwind\n", 6, |n| format!(
+            "data @loc{n} local rodata align 1 = \"{n}\"\nfunc @site{n}(i64, i64) -> i64 export {{\n  ss0 = slot 8 align 8\nblock0(x: i64, tag: i64):\n  switch tag, block1 [0: block2, 1: block3]\nblock1:\n  return x\nblock2: cold\n  ptr = stack_addr ss0\n  store x, ptr\n  a = load.i64 ptr\n  k = iconst.i64 7\n  b = iadd a, k\n  c = imul b, k\n  d = bxor c, k\n  e = imul d, b\n  line = iconst.i64 {n}\n  loc = symbol_addr @loc{n}\n  r = call @report(e, line, loc)\n  return r\nblock3:\n  jump block2\n}}\n"
+        ));
         let outcomes = |m: &Module| {
             let mut interp = Interpreter::new(m);
             interp.register_host("report", |_, args| Ok(vec![Val::i64((args[0].bits + args[1].bits + args[2].bits) as i64)]));
-            (0..6).flat_map(|n| [0, 1, 2].map(|tag| {
-                interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i64(tag)]).unwrap()
-            })).collect::<Vec<_>>()
+            (0..6).flat_map(|n| [0, 1, 2].map(|tag| interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i64(tag)]).unwrap())).collect::<Vec<_>>()
         };
         let before = outcomes(&m);
         assert_ne!(before[0], before[3]);
-        let old_size: usize = m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum();
-        assert!(run(&mut m));
-        forge_ir::verify::verify_module(&m).unwrap();
+        let old_size = total_insts(&m);
+        assert!(outline(&mut m));
         assert_eq!(m.defined_funcs().count(), 7);
         let helper = m.defined_funcs().last().unwrap().1;
-        assert_eq!(helper.sig.params.len(), 3);
-        assert_eq!(helper.slots.len(), 1);
+        assert_eq!((helper.sig.params.len(), helper.slots.len()), (3, 1));
         assert_eq!(helper.insts.iter().filter(|d| matches!(d, InstData::Iconst { imm: 7, .. })).count(), 1);
         assert!(!helper.insts.iter().any(|d| matches!(d, InstData::SymbolAddr { .. })));
-        assert!(m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>() < old_size);
+        assert!(total_insts(&m) < old_size);
         assert_eq!(outcomes(&m), before);
-    }
 
-    #[test]
-    fn an_extra_literal_pattern_does_not_discard_a_profitable_group() {
-        let mut src = String::from("decl @stop(i64, i64, i64) import noreturn\n");
-        for n in 0..7 {
-            let b = if n < 6 { 20 } else { 21 };
-            let c = if n < 6 { 30 } else { 31 };
-            src += &format!(r#"
-func @site{n}(i64, i64) -> i64 export {{
-block0(x: i64, hot: i64):
-  brif hot, block1, block2
-block1:
-  return x
-block2: cold
-  a = iconst.i64 {n}
-  b = iconst.i64 {b}
-  c = iconst.i64 {c}
-  r = iadd x, a
-  call @stop(r, b, c)
-  trap 1
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        assert!(run(&mut m));
-        forge_ir::verify::verify_module(&m).unwrap();
+        // Site 6's differing literals must not discard the profitable group (sites 0..6).
+        let mut m = build_sites("decl @stop(i64, i64, i64) import noreturn\n", 7, |n| {
+            let (b, c) = if n < 6 { (20, 30) } else { (21, 31) };
+            format!(
+                "func @site{n}(i64, i64) -> i64 export {{\nblock0(x: i64, hot: i64):\n  brif hot, block1, block2\nblock1:\n  return x\nblock2: cold\n  a = iconst.i64 {n}\n  b = iconst.i64 {b}\n  c = iconst.i64 {c}\n  r = iadd x, a\n  call @stop(r, b, c)\n  trap 1\n}}\n"
+            )
+        });
+        assert!(outline(&mut m));
         let stop = m.decls.func_by_name("stop").unwrap();
         for n in 0..7 {
-            let f = m.body(m.decls.func_by_name(&format!("site{n}")).unwrap()).unwrap();
+            let f = body(&m, &format!("site{n}"));
             assert_eq!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == stop)), n == 6);
         }
         assert_eq!(m.defined_funcs().count(), 8);
@@ -652,49 +585,14 @@ block2: cold
 
     #[test]
     fn slots_captured_as_derived_pointers_stay_in_the_caller_frame() {
-        for (setup, capture) in [
-            ("", "call @capture(q)"),
-            ("cell = symbol_addr @saved", "store q, cell"),
-        ] {
-            let mut src = String::from(r#"
-data @saved local data align 8 zero 8
-decl @report(i64) import cold nounwind
-func @capture(ptr) local nounwind {
-block0(p: ptr):
-  cell = symbol_addr @saved
-  store p, cell
-  return
-}
-"#);
-            for n in 0..4 {
-                src += &format!(r#"
-func @site{n}(i64) -> i64 export {{
-  ss0 = slot 16 align 8
-block0(x: i64):
-  brif x, block1, block2
-block1:
-  return x
-block2: cold
-  p = stack_addr ss0
-  k = iconst.i64 8
-  q = iadd p, k
-  value = iconst.i64 41
-  store value, q
-  {setup}
-  {capture}
-  y = iadd x, k
-  z = imul y, y
-  call @report(z)
-  jump block3
-block3:
-  loc = symbol_addr @saved
-  saved = load.ptr loc
-  result = load.i64 saved
-  return result
-}}
-"#);
-            }
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        for (setup, capture) in [("", "call @capture(q)"), ("cell = symbol_addr @saved", "store q, cell")] {
+            let mut m = build_sites(
+                "data @saved local data align 8 zero 8\ndecl @report(i64) import cold nounwind\nfunc @capture(ptr) local nounwind {\nblock0(p: ptr):\n  cell = symbol_addr @saved\n  store p, cell\n  return\n}\n",
+                4,
+                |n| format!(
+                    "func @site{n}(i64) -> i64 export {{\n  ss0 = slot 16 align 8\nblock0(x: i64):\n  brif x, block1, block2\nblock1:\n  return x\nblock2: cold\n  p = stack_addr ss0\n  k = iconst.i64 8\n  q = iadd p, k\n  value = iconst.i64 41\n  store value, q\n  {setup}\n  {capture}\n  y = iadd x, k\n  z = imul y, y\n  call @report(z)\n  jump block3\nblock3:\n  loc = symbol_addr @saved\n  saved = load.ptr loc\n  result = load.i64 saved\n  return result\n}}\n"
+                ),
+            );
             let check = |m: &Module| {
                 let mut interp = Interpreter::new(m);
                 interp.register_host("report", |_, _| Ok(vec![]));
@@ -702,422 +600,149 @@ block3:
                     assert_eq!(interp.call(format!("site{n}").as_str(), &[Val::i64(0)]).unwrap(), [Val::i64(41)]);
                 }
             };
-            forge_ir::verify::verify_module(&m).unwrap();
             check(&m);
-            assert!(run(&mut m));
-            forge_ir::verify::verify_module(&m).unwrap();
+            assert!(outline(&mut m));
             let (id, helper) = m.defined_funcs().find(|(id, _)| m.decls.func(*id).name.starts_with("__forge_cold_")).unwrap();
             assert!(helper.slots.is_empty(), "{m}");
             for n in 0..4 {
-                let site = m.body(m.decls.func_by_name(&format!("site{n}")).unwrap()).unwrap();
-                assert!(site.layout_insts().any(|(_, i)| matches!(site.inst(i), InstData::StackAddr { .. })), "{m}");
-                assert!(site.layout_insts().any(|(_, i)| matches!(*site.inst(i), InstData::Call { callee, .. } if callee == id)), "{m}");
+                let site = body(&m, &format!("site{n}"));
+                assert!(site.layout_insts().any(|(_, i)| matches!(site.inst(i), InstData::StackAddr { .. })));
+                assert!(site.layout_insts().any(|(_, i)| matches!(*site.inst(i), InstData::Call { callee, .. } if callee == id)));
             }
             check(&m);
         }
     }
 
     #[test]
-    fn nounwind_drop_suffixes_are_outlined_only_from_cleanup_paths() {
+    fn cleanup_drops_and_returning_cold_calls_preserve_edges_and_names() {
+        // Nounwind drops outline only from unwind cleanup paths.
         for cleanup in [false, true] {
-            let mut src = String::from("unwind\ndecl @throw(i64) import\ndecl @drop(i64) import nounwind\n");
-            let entry = if cleanup {
-                "call @throw(x)\n  invoke block1, catch block2"
+            let (entry, pad) = if cleanup {
+                ("call @throw(x)\n  invoke block1, catch block2", "exc = landingpad\n  ")
             } else {
-                "brif x, block1, block2"
+                ("brif x, block1, block2", "")
             };
-            let pad = if cleanup { "exc = landingpad\n  " } else { "" };
-            for n in 0..4 {
-                src += &format!(r#"
-func @site{n}(i64) -> i64 export {{
-block0(x: i64):
-  {entry}
-block1:
-  return x
-block2: cold
-  {pad}k = iconst.i64 7
-  a = iadd x, k
-  b = imul a, k
-  c = isub b, x
-  d = imul c, a
-  call @drop(d)
-  return x
-}}
-"#);
-            }
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            assert_eq!(run(&mut m), cleanup);
-            forge_ir::verify::verify_module(&m).unwrap();
+            let mut m = build_sites("unwind\ndecl @throw(i64) import\ndecl @drop(i64) import nounwind\n", 4, |n| format!(
+                "func @site{n}(i64) -> i64 export {{\nblock0(x: i64):\n  {entry}\nblock1:\n  return x\nblock2: cold\n  {pad}k = iconst.i64 7\n  a = iadd x, k\n  b = imul a, k\n  c = isub b, x\n  d = imul c, a\n  call @drop(d)\n  return x\n}}\n"
+            ));
+            assert_eq!(outline(&mut m), cleanup);
             assert_eq!(m.defined_funcs().count(), if cleanup { 5 } else { 4 });
             if cleanup {
                 let mut interp = Interpreter::new(&m);
-                interp.register_host("throw", |_, args| {
-                    if args[0].bits == 0 { Ok(vec![]) } else { Err(Trap::Unwind(17)) }
-                });
-                interp.register_host("drop", |_, args| {
-                    assert_eq!(args, [Val::i64(670)]);
-                    Ok(vec![])
-                });
+                interp.register_host("throw", |_, a| if a[0].bits == 0 { Ok(vec![]) } else { Err(Trap::Unwind(17)) });
+                interp.register_host("drop", |_, a| { assert_eq!(a, [Val::i64(670)]); Ok(vec![]) });
                 for x in [0, 3] {
                     assert_eq!(interp.call("site0", &[Val::i64(x)]).unwrap(), [Val::i64(x)]);
                 }
             }
         }
-    }
 
-    #[test]
-    fn returning_cold_calls_keep_their_results_and_normal_edge_arguments() {
+        // Returning cold calls keep results, normal/unwind edges, and tail-callable prefix on return.
         let invoke = "invoke block3(v3, v10), catch block4\nblock3(v11: i64, v12: i64):\n  v13 = iadd v11, v12\n  return v13\nblock4:\n  v14 = landingpad\n  return v14";
-        for end in [invoke, "return v10"] {
-            let mut src = String::from("unwind\ndecl @check(i64, i8) -> i64 import cold\n");
-            for n in 0..4 {
-                src += &format!(r#"
-func @test{n}(i64, i8, i8) -> i64 export {{
-block0(v0: i64, v1: i8, v2: i8):
-  brif v1, block1, block2
-block1:
-  return v0
-block2: cold
-  v3 = iadd v0, v0
-  v4 = iconst.i64 7
-  v5 = imul v3, v4
-  v6 = iadd v5, v4
-  v7 = bxor v6, v4
-  v8 = imul v7, v4
-  v9 = isub v8, v4
-  v10 = call @check(v9, v2)
-  {end}
-}}
-"#);
-            }
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        for (end, prefix) in [(invoke, "__forge_cold_"), ("return v10", "forge_cold_return_")] {
+            let mut m = build_sites("unwind\ndecl @check(i64, i8) -> i64 import cold\n", 4, |n| format!(
+                "func @test{n}(i64, i8, i8) -> i64 export {{\nblock0(v0: i64, v1: i8, v2: i8):\n  brif v1, block1, block2\nblock1:\n  return v0\nblock2: cold\n  v3 = iadd v0, v0\n  v4 = iconst.i64 7\n  v5 = imul v3, v4\n  v6 = iadd v5, v4\n  v7 = bxor v6, v4\n  v8 = imul v7, v4\n  v9 = isub v8, v4\n  v10 = call @check(v9, v2)\n  {end}\n}}\n"
+            ));
             let run_paths = |m: &Module| {
                 let mut interp = Interpreter::new(m);
-                interp.register_host("check", |_, args| {
-                    if args[1].bits == 0 { Ok(vec![args[0]]) } else { Err(Trap::Unwind(91)) }
-                });
-                [(0, 0), (0, 1), (1, 0)].map(|(fast, throw)| {
-                    interp.call("test0", &[Val::i64(5), Val::i8(fast), Val::i8(throw)])
-                })
+                interp.register_host("check", |_, a| if a[1].bits == 0 { Ok(vec![a[0]]) } else { Err(Trap::Unwind(91)) });
+                [(0, 0), (0, 1), (1, 0)].map(|(fast, throw)| interp.call("test0", &[Val::i64(5), Val::i8(fast), Val::i8(throw)]))
             };
             let before = run_paths(&m);
             assert!(before[0].is_ok());
             assert_eq!(before[1], if end == invoke { Ok(vec![Val::i64(91)]) } else { Err(Trap::Unwind(91)) });
-            let old_size: usize = m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum();
-            assert!(run(&mut m));
-            forge_ir::verify::verify_module(&m).unwrap();
-            let expected_prefix = if end == "return v10" { "forge_cold_return_" } else { "__forge_cold_" };
-            let helper = m
-                .defined_funcs()
-                .find(|(id, _)| m.decls.func(*id).name.starts_with(expected_prefix))
-                .expect("outlined helper created");
+            let old_size = total_insts(&m);
+            assert!(outline(&mut m));
+            let helper = m.defined_funcs().find(|(id, _)| m.decls.func(*id).name.starts_with(prefix)).expect("outlined helper");
             assert!(!m.decls.func(helper.0).name.contains(".cold"));
-            assert!(m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>() < old_size);
+            assert!(total_insts(&m) < old_size);
             assert_eq!(run_paths(&m), before);
-            assert!(!run(&mut m));
+            assert!(!outline(&mut m));
         }
     }
 
     #[test]
-    fn short_noreturn_paths_must_pay_for_a_helper_with_matching_features() {
-        let mut src = String::from("decl @stop(i64) import noreturn\n");
-        for n in 0..4 {
-            src += &format!(r#"
-func @site{n}(i64, i8) -> i64 export {{
-block0(v0: i64, v1: i8):
-  brif v1, block1, block2
-block1:
-  return v0
-block2: cold
-  v2 = iconst.i64 3
-  v3 = iadd v0, v2
-  v4 = imul v3, v2
-  v5 = bxor v4, v2
-  call @stop(v5)
-  trap 1
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+    fn feature_flags_and_opt_meta_constrain_and_propagate_to_helpers() {
+        let short_sites = |attrs: [&str; 4]| build_sites("decl @stop(i64) import noreturn\n", 4, |n| format!(
+            "func @f{n}(i64, i8) -> i64 export {{\n{}block0(v0: i64, v1: i8):\n  brif v1, block1, block2\nblock1:\n  return v0\nblock2: cold\n  v2 = iconst.i64 3\n  v3 = iadd v0, v2\n  v4 = imul v3, v2\n  v5 = bxor v4, v2\n  call @stop(v5)\n  trap 1\n}}\n",
+            attrs[n]
+        ));
+
+        // aarch64_fp16 mismatch prevents outlining; matching all 4 outlines.
+        let mut m = short_sites([""; 4]);
         for (n, f) in m.bodies.iter_mut().flatten().enumerate() {
             f.aarch64_fp16 = Some(n < 2);
         }
-        assert!(!run(&mut m));
+        assert!(!outline(&mut m));
         for f in m.bodies.iter_mut().flatten() {
             f.aarch64_fp16 = Some(false);
         }
-        assert!(run(&mut m));
+        assert!(outline(&mut m));
         let helper = m.defined_funcs().last().unwrap().1;
-        assert_eq!(helper.aarch64_fp16, Some(false));
-        assert_eq!(helper.num_live_insts(), 6);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
+        assert_eq!((helper.aarch64_fp16, helper.num_live_insts()), (Some(false), 6));
 
-    #[test]
-    fn distinct_target_features_do_not_share_outlined_cold_helpers() {
-        let mut src = String::from("decl @stop(i64) import noreturn\n");
-        for n in 0..4 {
-            src += &format!(r#"
-func @f{n}(i64, i8) -> i64 export {{
-block0(v0: i64, v1: i8):
-  brif v1, block1, block2
-block1:
-  return v0
-block2: cold
-  v2 = iconst.i64 3
-  v3 = iadd v0, v2
-  v4 = imul v3, v2
-  v5 = bxor v4, v2
-  call @stop(v5)
-  trap 1
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        // Distinct target_features do not share a helper.
+        let mut m = short_sites([""; 4]);
         for n in 0..2 {
             let id = m.decls.func_by_name(&format!("f{n}")).unwrap();
             m.decls.funcs[id.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
         }
-        assert!(!run(&mut m), "2 sites per feature set is below the outlining threshold");
+        assert!(!outline(&mut m));
         for n in 2..4 {
             let id = m.decls.func_by_name(&format!("f{n}")).unwrap();
             m.decls.funcs[id.index()].target_features = TargetFeatures::new(vec!["aes".into()]);
         }
-        assert!(run(&mut m), "4 sites with matching target_features should outline");
-        let (helper_id, _) = m.defined_funcs().last().unwrap();
-        assert_eq!(m.decls.func(helper_id).target_features(), &["aes"]);
-        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(outline(&mut m));
+        assert_eq!(m.decls.func(m.defined_funcs().last().unwrap().0).target_features(), &["aes"]);
+
+        // opt_cap / opt_size propagation: all -Oz keeps MinSize+cap; mixed falls back to None/0.
+        let oz = "  opt_cap 2\n  opt_size z\n";
+        for (second, expected) in [(oz, (2, OptSize::MinSize)), ("", (0, OptSize::None))] {
+            let mut m = short_sites([oz, second, oz, oz]);
+            assert!(outline(&mut m));
+            let (_, helper) = m.defined_funcs().find(|(id, _)| m.decls.func(*id).name.starts_with("__forge_cold_")).unwrap();
+            assert_eq!((helper.opt_cap, helper.opt_size), expected);
+        }
     }
 
     #[test]
-    fn inline_asm_calls_are_never_outlined() {
-        let mut src = String::from(r#"
-decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind
-decl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind
-decl @stop(i64) import noreturn
-"#);
-        for n in 0..6 {
-            src += &format!(r#"
-data @loc{n} local rodata align 8 = "\0{n}\00\00\00\00\00\00\00"
-func @site_sym{n}(i64, i8) -> i64 export {{
-block0(v0: i64, v1: i8):
-  brif v1, block1, block2
-block1:
-  return v0
-block2: cold
-  k = iconst.i64 7
-  a = iadd v0, k
-  sym = symbol_addr @loc{n}
-  r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sym)
-  b = iadd a, r
-  call @stop(b)
-  trap 1
-}}
-func @site_rip{n}(i64, i8) -> i64 export {{
-block0(v0: i64, v1: i8):
-  brif v1, block1, block2
-block1:
-  return v0
-block2: cold
-  k = iconst.i64 7
-  a = iadd v0, k
-  r = call @__forge_x86_asm_488d0500000000_oq0()
-  b = iadd a, r
-  call @stop(b)
-  trap 1
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
-        let before_funcs = m.defined_funcs().count();
-        assert!(!run(&mut m), "{m}");
-        assert_eq!(m.defined_funcs().count(), before_funcs);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn sret_cold_calls_followed_by_result_copies_are_outlined() {
-        let mut src = String::from(r#"
-func @make_err(ptr, i64) local cold nounwind {
-block0(out: ptr, code: i64):
-  k1 = iconst.i64 1
-  k8 = iconst.i64 8
-  store k1, out
-  p1 = iadd out, k8
-  store code, p1
-  return
-}
-"#);
-        for n in 0..4 {
-            src += &format!(r#"
-func @site{n}(i64, i8) -> i64 export {{
-  ss0 = slot 16 align 8
-  ss1 = slot 16 align 8
-block0(x: i64, err: i8):
-  brif err, block2, block1
-block1:
-  dst0 = stack_addr ss1
-  z = iconst.i64 0
-  store z, dst0
-  k8 = iconst.i64 8
-  dst1 = iadd dst0, k8
-  store x, dst1
-  jump block3
-block2: cold
-  k7 = iconst.i64 7
-  a = iadd x, k7
-  b = imul a, k7
-  c = bxor b, k7
-  sret = stack_addr ss0
-  call @make_err(sret, c)
-  w0 = load.i64 sret
-  off8 = iconst.i64 8
-  sret1 = iadd sret, off8
-  w1 = load.i64 sret1
-  dst = stack_addr ss1
-  store w0, dst
-  dst_hi = iadd dst, off8
-  store w1, dst_hi
-  jump block3
-block3:
-  p = stack_addr ss1
-  r0 = load.i64 p
-  s8 = iconst.i64 8
-  p1 = iadd p, s8
-  r1 = load.i64 p1
-  sum = iadd r0, r1
-  return sum
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+    fn sret_post_call_copies_outline_while_inline_asm_escaping_and_unwinding_suffixes_do_not() {
+        let mut m = build_sites(
+            "func @make_err(ptr, i64) local cold nounwind {\nblock0(out: ptr, code: i64):\n  k1 = iconst.i64 1\n  k8 = iconst.i64 8\n  store k1, out\n  p1 = iadd out, k8\n  store code, p1\n  return\n}\n",
+            4,
+            |n| format!(
+                "func @site{n}(i64, i8) -> i64 export {{\n  ss0 = slot 16 align 8\n  ss1 = slot 16 align 8\nblock0(x: i64, err: i8):\n  brif err, block2, block1\nblock1:\n  dst0 = stack_addr ss1\n  z = iconst.i64 0\n  store z, dst0\n  k8 = iconst.i64 8\n  dst1 = iadd dst0, k8\n  store x, dst1\n  jump block3\nblock2: cold\n  k7 = iconst.i64 7\n  a = iadd x, k7\n  b = imul a, k7\n  c = bxor b, k7\n  sret = stack_addr ss0\n  call @make_err(sret, c)\n  w0 = load.i64 sret\n  off8 = iconst.i64 8\n  sret1 = iadd sret, off8\n  w1 = load.i64 sret1\n  dst = stack_addr ss1\n  store w0, dst\n  dst_hi = iadd dst, off8\n  store w1, dst_hi\n  jump block3\nblock3:\n  p = stack_addr ss1\n  r0 = load.i64 p\n  s8 = iconst.i64 8\n  p1 = iadd p, s8\n  r1 = load.i64 p1\n  sum = iadd r0, r1\n  return sum\n}}\n"
+            ),
+        );
         let outcomes = |m: &Module| {
             let mut interp = Interpreter::new(m);
-            (0..4).flat_map(|n| [0, 1].map(|err| {
-                interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i8(err)]).unwrap()
-            })).collect::<Vec<_>>()
+            (0..4).flat_map(|n| [0, 1].map(|err| interp.call(format!("site{n}").as_str(), &[Val::i64(11), Val::i8(err)]).unwrap())).collect::<Vec<_>>()
         };
-        let before = outcomes(&m);
-        let old_size: usize = m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum();
-        let old_funcs = m.defined_funcs().count();
-        assert!(run(&mut m));
-        forge_ir::verify::verify_module(&m).unwrap();
+        let (before, old_size, old_funcs) = (outcomes(&m), total_insts(&m), m.defined_funcs().count());
+        assert!(outline(&mut m));
         assert_eq!(m.defined_funcs().count(), old_funcs + 1);
-        assert!(m.defined_funcs().map(|(_, f)| f.num_live_insts()).sum::<usize>() < old_size);
+        assert!(total_insts(&m) < old_size);
         assert_eq!(outcomes(&m), before);
-        assert!(!run(&mut m));
-    }
+        assert!(!outline(&mut m));
 
-    #[test]
-    fn cold_calls_with_escaping_suffix_or_unwinding_suffix_are_not_outlined() {
-        let mut escaping_src = String::from("decl @fill(ptr, i64) import cold nounwind\n");
-        for n in 0..4 {
-            escaping_src += &format!(r#"
-func @escape{n}(i64, i8) -> i64 export {{
-  ss0 = slot 8 align 8
-block0(x: i64, err: i8):
-  brif err, block2, block1
-block1:
-  return x
-block2: cold
-  k7 = iconst.i64 7
-  a = iadd x, k7
-  b = imul a, k7
-  c = bxor b, k7
-  p = stack_addr ss0
-  call @fill(p, c)
-  v = load.i64 p
-  r = iadd v, k7
-  return r
-}}
-"#);
+        // Negatives: inline asm calls, escaping post-call value, and unwinding post-call suffix.
+        let mut asm = build_sites(
+            "decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\ndecl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind\ndecl @stop(i64) import noreturn\n",
+            6,
+            |n| format!(
+                "data @loc{n} local rodata align 8 = \"\\0{n}\\00\\00\\00\\00\\00\\00\\00\"\nfunc @site_sym{n}(i64, i8) -> i64 export {{\nblock0(v0: i64, v1: i8):\n  brif v1, block1, block2\nblock1:\n  return v0\nblock2: cold\n  k = iconst.i64 7\n  a = iadd v0, k\n  sym = symbol_addr @loc{n}\n  r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sym)\n  b = iadd a, r\n  call @stop(b)\n  trap 1\n}}\nfunc @site_rip{n}(i64, i8) -> i64 export {{\nblock0(v0: i64, v1: i8):\n  brif v1, block1, block2\nblock1:\n  return v0\nblock2: cold\n  k = iconst.i64 7\n  a = iadd v0, k\n  r = call @__forge_x86_asm_488d0500000000_oq0()\n  b = iadd a, r\n  call @stop(b)\n  trap 1\n}}\n"
+            ),
+        );
+        let mut escaping = build_sites("decl @fill(ptr, i64) import cold nounwind\n", 4, |n| format!(
+            "func @escape{n}(i64, i8) -> i64 export {{\n  ss0 = slot 8 align 8\nblock0(x: i64, err: i8):\n  brif err, block2, block1\nblock1:\n  return x\nblock2: cold\n  k7 = iconst.i64 7\n  a = iadd x, k7\n  b = imul a, k7\n  c = bxor b, k7\n  p = stack_addr ss0\n  call @fill(p, c)\n  v = load.i64 p\n  r = iadd v, k7\n  return r\n}}\n"
+        ));
+        let mut unwinding = build_sites("unwind\ndecl @fill_or_throw(ptr, i64) import cold\n", 4, |n| format!(
+            "func @unwind{n}(i64, i8) -> i64 export {{\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\nblock0(x: i64, err: i8):\n  brif err, block2, block1\nblock1:\n  dst0 = stack_addr ss1\n  store x, dst0\n  jump block3\nblock2: cold\n  k7 = iconst.i64 7\n  a = iadd x, k7\n  b = imul a, k7\n  c = bxor b, k7\n  p = stack_addr ss0\n  call @fill_or_throw(p, c)\n  v = load.i64 p\n  dst = stack_addr ss1\n  store v, dst\n  jump block3\nblock3:\n  q = stack_addr ss1\n  res = load.i64 q\n  return res\n}}\n"
+        ));
+        for (name, m) in [("asm", &mut asm), ("escaping", &mut escaping), ("unwinding", &mut unwinding)] {
+            let before = m.defined_funcs().count();
+            assert!(!outline(m), "{name}");
+            assert_eq!(m.defined_funcs().count(), before, "{name}");
         }
-        let mut m = forge_ir::parse::parse_module(&escaping_src).unwrap();
-        let before_funcs = m.defined_funcs().count();
-        assert!(!run(&mut m));
-        assert_eq!(m.defined_funcs().count(), before_funcs);
-        forge_ir::verify::verify_module(&m).unwrap();
-
-        let mut unwind_src = String::from("unwind\ndecl @fill_or_throw(ptr, i64) import cold\n");
-        for n in 0..4 {
-            unwind_src += &format!(r#"
-func @unwind{n}(i64, i8) -> i64 export {{
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-block0(x: i64, err: i8):
-  brif err, block2, block1
-block1:
-  dst0 = stack_addr ss1
-  store x, dst0
-  jump block3
-block2: cold
-  k7 = iconst.i64 7
-  a = iadd x, k7
-  b = imul a, k7
-  c = bxor b, k7
-  p = stack_addr ss0
-  call @fill_or_throw(p, c)
-  v = load.i64 p
-  dst = stack_addr ss1
-  store v, dst
-  jump block3
-block3:
-  q = stack_addr ss1
-  res = load.i64 q
-  return res
-}}
-"#);
-        }
-        let mut m = forge_ir::parse::parse_module(&unwind_src).unwrap();
-        let before_funcs = m.defined_funcs().count();
-        assert!(!run(&mut m));
-        assert_eq!(m.defined_funcs().count(), before_funcs);
-        forge_ir::verify::verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn outlined_helper_propagates_opt_size_and_opt_cap() {
-        let make = |second_attr: &str| {
-            let mut src = String::from("decl @panic_code(i64) import cold noreturn\n");
-            for (n, attr) in [
-                (0, "  opt_cap 2\n  opt_size z\n"),
-                (1, second_attr),
-                (2, "  opt_cap 2\n  opt_size z\n"),
-                (3, "  opt_cap 2\n  opt_size z\n"),
-            ] {
-                src += &format!(
-                    r#"
-func @f{n}(i64, i8) -> i64 export {{
-{attr}block0(x: i64, err: i8):
-  brif err, block2, block1
-block1:
-  return x
-block2: cold
-  k7 = iconst.i64 7
-  a = iadd x, k7
-  b = imul a, k7
-  c = bxor b, k7
-  d = iadd c, k7
-  e = imul d, k7
-  f = bxor e, k7
-  call @panic_code(f)
-  trap 1
-}}
-"#
-                );
-            }
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            assert!(run(&mut m));
-            forge_ir::verify::verify_module(&m).unwrap();
-            m.defined_funcs()
-                .find(|(id, _)| m.decls.func(*id).name.starts_with("__forge_cold_"))
-                .map(|(_, f)| (f.opt_cap, f.opt_size))
-                .expect("expected outlined cold helper")
-        };
-
-        // All -Oz sites keep MinSize + opt_cap 2 on the outlined helper.
-        assert_eq!(make("  opt_cap 2\n  opt_size z\n"), (2, OptSize::MinSize));
-        // Mixed -Oz + uncapped -O3 sites avoid degrading the shared helper.
-        assert_eq!(make(""), (0, OptSize::None));
     }
 }

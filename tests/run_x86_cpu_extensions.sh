@@ -10,20 +10,9 @@
 # but F16C, which follows AVX.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}
-PLUGIN=${PLUGIN:-$ROOT/target-plugin/release/librustc_codegen_forge.dylib}
-OUT=${OUT:-$ROOT/target-tests/x86-cpu-extensions}
-TARGET=${TARGET:-x86_64-apple-darwin}
 . "$ROOT/tests/x86_host.sh"
-mkdir -p "$OUT"
-
-# `build OPT NAME TEST [RUSTC ARGS...]`
-build() {
-    opt=$1 name=$2 test=$3
-    shift 3
-    "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
-        "$ROOT/tests/rust/$test.rs" -o "$OUT/$name"
-}
+x86_init x86-cpu-extensions
+SRC="$ROOT/tests/rust/x86_cpu_extensions.rs"
 
 # Forge lowers wrapping AVX-VNNI byte dot products natively (VPDPBUSD) and
 # emulates the remaining VNNI forms. On CPUs with AVX-VNNI both LLVM and Forge
@@ -35,19 +24,18 @@ if host_has avx512_vnni avx512vl; then
     vnni=--emulated
 fi
 for opt in ${OPTS:-0 1 2 3}; do
-    build "$opt" "llvm-$opt" x86_cpu_extensions
-    build "$opt" "forge-$opt" x86_cpu_extensions "-Zcodegen-backend=$PLUGIN"
+    x86_compile llvm "$opt" "$SRC" "$OUT/llvm-$opt"
+    x86_compile forge "$opt" "$SRC" "$OUT/forge-$opt"
     "$OUT/llvm-$opt" > "$OUT/llvm-$opt.txt"
     # shellcheck disable=SC2086 # $vnni is empty or one word
     "$OUT/forge-$opt" $vnni > "$OUT/forge-$opt.txt"
     cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"
     echo "x86-64 extensions $TARGET O$opt: LLVM and Forge match ($(head -n 1 "$OUT/forge-$opt.txt"))"
-    build "$opt" "cmpxchg16b-$opt" x86_cmpxchg16b "-Zcodegen-backend=$PLUGIN"
+    x86_compile forge "$opt" "$ROOT/tests/rust/x86_cmpxchg16b.rs" "$OUT/cmpxchg16b-$opt"
     echo "x86-64 core::arch cmpxchg16b $TARGET O$opt: $("$OUT/cmpxchg16b-$opt")"
 done
 
-FORGE_X86_EXPOSE=avx,avx2,fma,avx512 "$HOME/.cargo/bin/rustc" "+$TOOLCHAIN" --edition=2021 --target "$TARGET" \
-    -Copt-level=2 "-Zcodegen-backend=$PLUGIN" "$ROOT/tests/rust/x86_cpu_extensions.rs" -o "$OUT/forge-rollback-2"
+x86_compile forge 2 "$SRC" "$OUT/forge-rollback-2" FORGE_X86_EXPOSE=avx,avx2,fma,avx512
 "$OUT/forge-rollback-2" > "$OUT/forge-rollback-2.txt"
 detected=$(head -n 1 "$OUT/forge-rollback-2.txt")
 case "$(printf %s "$detected" | sed 's/ f16c=[01]//')" in

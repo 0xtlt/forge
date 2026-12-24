@@ -41,11 +41,6 @@ const BUDGET: u32 = 48;
 /// Bit per result lane that is 0 or 1 on every return.
 type RetBool = u8;
 
-fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("FORGE_NO_BOOLMASK").is_none())
-}
-
 /// Proves values of one function to be 0 or 1.
 struct Prover<'a> {
     f: &'a Function,
@@ -162,7 +157,7 @@ fn strip_with(f: &mut Function, ret_bool: &dyn Fn(FuncId) -> RetBool, params: u6
 
 /// The masks of `f` that its own code proves redundant.
 pub fn strip(f: &mut Function) -> bool {
-    enabled() && strip_with(f, &|_| 0, 0)
+    strip_with(f, &|_| 0, 0)
 }
 
 /// The result lanes of `f` that are 0 or 1 on every return, given the
@@ -298,9 +293,6 @@ fn solve_params(m: &Module, ret: &[RetBool]) -> Vec<u64> {
 /// Removes the masks that the calls of the module prove redundant; marks
 /// the functions it changed in `touched` and returns their number.
 pub fn run(m: &mut Module, touched: &mut BitSet) -> usize {
-    if !enabled() {
-        return 0;
-    }
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     // Nothing to do without a mask of something the function did not

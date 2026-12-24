@@ -2,7 +2,7 @@
 //! A compact set of possible selector values propagates along CFG edges;
 //! skip only pure guards whose outcomes are proven on the incoming edge.
 
-use forge_ir::analysis::{Cfg, DomTree};
+use forge_ir::analysis::DomTree;
 use forge_ir::*;
 use smallvec::SmallVec;
 
@@ -140,8 +140,8 @@ fn thread_equality_chain(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let uses = crate::util::use_counts(f);
-    let cfg = Cfg::compute(f);
-    let dt = DomTree::compute(f, &cfg);
+    let ana = crate::util::analyses_dom(f);
+    let (cfg, dt) = (&ana.cfg, ana.dt());
     let guard = |b: Block| -> Option<(Value, u64, Inst, BlockCall, BlockCall)> {
         let t = f.terminator(b)?;
         let InstData::Brif {

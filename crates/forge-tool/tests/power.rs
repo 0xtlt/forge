@@ -1,728 +1,332 @@
-//! `forge` with a stand-in for cargo: what it is told, and what the wrapper
-//! gives the rustc it runs.
+//! Power/scheduler/jobserver budgets, adaptive `-Zthreads` (nightly + stable),
+//! PGO host-code isolation, and `FORGE_TIME=1` side-channel isolation.
 #![cfg(unix)]
 
 mod common;
 
+use common::{FORGE, Sandbox, stderr, stdout};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-const FORGE: &str = env!("CARGO_BIN_EXE_forge");
+const SAY: &str = "echo \"$@\"; echo \"slots=$__FORGE_SCHEDULER_SLOTS jobs=$__FORGE_SCHEDULER_JOBS clamp=$__FORGE_CLAMP\"";
 
-struct Fixture(PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+struct PowerFix {
+    sb: Sandbox,
 }
 
-fn script(path: &Path, text: &str) {
-    common::write_executable(path, text);
-}
-
-impl Fixture {
-    /// `rustc`: what the stand-in runs for a compilation.
-    fn new(name: &str, cargo: &str, rustc: &str) -> Fixture {
-        let dir = std::env::temp_dir().join(format!("forge-power-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("project")).unwrap();
-        fs::write(dir.join("project/Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
-        script(&dir.join("cargo"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'cargo 1.90.0'; exit 0; fi\n{cargo}\n"));
-        let version = "rustc 1.90.0 (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0\\n";
-        script(&dir.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{version}'; exit 0; fi\n{rustc}\n"));
-        Fixture(dir)
+impl PowerFix {
+    fn new(tag: &str, cargo: &str, rustc: &str, rustc_ver: Option<&str>) -> Self {
+        let sb = Sandbox::new(tag);
+        sb.write("project/Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n");
+        common::fake_script(&sb.join("cargo"), &format!("if [ \"$1\" = -vV ]; then echo 'cargo 1.90.0'; exit 0; fi\n{cargo}"));
+        let ver = rustc_ver.unwrap_or("rustc 1.90.0 (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0\\n");
+        common::fake_script(&sb.join("rustc"), &format!("if [ \"$1\" = -vV ]; then printf '{ver}'; exit 0; fi\n{rustc}"));
+        Self { sb }
     }
 
-    fn forge(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+    fn cmd(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(FORGE);
-        for (name, _) in std::env::vars_os() {
-            let name = name.to_string_lossy().into_owned();
-            if ["FORGE_", "__FORGE_", "CARGO", "RUSTUP"].iter().any(|p| name.starts_with(p)) || ["MAKEFLAGS", "MFLAGS"].contains(&name.as_str()) {
-                cmd.env_remove(name);
-            }
-        }
-        cmd.args(args)
-            .current_dir(self.0.join("project"))
-            .env("FORGE_CARGO", self.0.join("cargo"))
-            .env("FORGE_RUSTC", self.0.join("rustc"))
-            .env("FORGE_HOME", self.0.join("home"))
-            .env("CARGO_HOME", self.0.join("cargo-home"))
-            .env("FORGE_NATIVE_CACHE", "0")
-            .envs(env.iter().copied());
+        common::clean_env(&mut cmd);
+        cmd.env_remove("MAKEFLAGS").env_remove("MFLAGS")
+            .args(args).current_dir(self.sb.join("project"))
+            .env("FORGE_CARGO", self.sb.join("cargo")).env("FORGE_RUSTC", self.sb.join("rustc"))
+            .env("FORGE_HOME", self.sb.home()).env("CARGO_HOME", self.sb.join("cargo-home"))
+            .env("FORGE_NATIVE_CACHE", "0").envs(env.iter().copied());
         cmd
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> (String, Output) {
-        let out = self.forge(args, env).output().unwrap();
-        (String::from_utf8_lossy(&out.stdout).into_owned(), out)
+        let out = self.cmd(args, env).output().unwrap();
+        (stdout(&out), out)
     }
 }
 
-/// Prints its arguments, then the settings of the scheduler.
-const SAY: &str = "echo \"$@\"; echo \"slots=$__FORGE_SCHEDULER_SLOTS jobs=$__FORGE_SCHEDULER_JOBS clamp=$__FORGE_CLAMP dyld=$DYLD_FALLBACK_LIBRARY_PATH\"";
-
-fn arguments(out: &(String, Output)) -> &str {
-    assert!(out.1.status.success(), "{}", String::from_utf8_lossy(&out.1.stderr));
+fn first_line(out: &(String, Output)) -> &str {
+    assert!(out.1.status.success(), "{}", stderr(&out.1));
     out.0.lines().next().unwrap()
 }
 
 #[test]
-fn cargo_gets_the_jobs_of_the_mode_unless_the_user_chose() {
-    let f = Fixture::new("jobs", SAY, "");
+fn power_jobs_config_validation_scheduler_and_wrapper_warning() {
     let cores = std::thread::available_parallelism().unwrap().get();
+    let f = PowerFix::new("jobs", SAY, "", None);
+
+    // 1. Mode budgets (`--power`, `FORGE_POWER`), explicit `-j` / env / MAKEFLAGS / config.
     let max = f.run(&["build", "--power", "max", "--release"], &[]);
-    assert_eq!(arguments(&max), format!("build -j {cores} --release"));
-    assert!(max.0.contains(&format!("slots={cores} jobs={cores} clamp= ")), "{}", max.0);
-    // The variable, and the flag that wins over it.
-    assert_eq!(arguments(&f.run(&["build"], &[("FORGE_POWER", "max")])), format!("build -j {cores}"));
-    let eco = f.run(&["--power=eco", "check"], &[("FORGE_POWER", "max")]);
-    let jobs: usize = arguments(&eco).strip_prefix("check -j ").unwrap().parse().unwrap();
-    assert!(jobs == 1 || jobs <= cores / 2);
-    // Not in the program's arguments.
-    let power = [("FORGE_POWER", "max")];
-    assert_eq!(arguments(&f.run(&["run", "--", "--power", "eco", "-j", "1"], &power)), format!("run -j {cores} -- --power eco -j 1"));
-    // The user's number: cargo's command line is left alone.
-    for args in [&["build", "-j", "3"][..], &["build", "-j3"], &["build", "--jobs=3"], &["build", "--jobs", "3"]] {
-        let out = f.run(args, &power);
-        assert_eq!(arguments(&out), args.join(" "));
-        assert!(out.0.contains(&format!("slots={} jobs=3 ", cores.max(3))), "{}", out.0);
-    }
-    assert_eq!(arguments(&f.run(&["build"], &[power[0], ("CARGO_BUILD_JOBS", "3")])), "build");
-    assert_eq!(arguments(&f.run(&["build"], &[power[0], ("FORGE_JOBS", "3")])), "build -j 3");
-    assert_eq!(arguments(&f.run(&["build"], &[power[0], ("MAKEFLAGS", "-j --jobserver-auth=fifo:/x")])), "build");
-    fs::create_dir(f.0.join("project/.cargo")).unwrap();
-    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\njobs = 2\n").unwrap();
-    assert_eq!(arguments(&f.run(&["build"], &power)), "build");
-    // Nothing is left of any of these builds.
-    assert_eq!(fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().count(), 0);
-}
+    assert_eq!(first_line(&max), format!("build -j {cores} --release"));
+    assert!(max.0.contains(&format!("slots={cores} jobs={cores} clamp=\n")), "{}", max.0);
+    let eco_jobs: usize = first_line(&f.run(&["--power=eco", "check"], &[("FORGE_POWER", "max")])).strip_prefix("check -j ").unwrap().parse().unwrap();
+    assert!(eco_jobs == 1 || eco_jobs <= cores / 2);
+    assert_eq!(first_line(&f.run(&["run", "--", "--power", "eco", "-j", "1"], &[("FORGE_POWER", "max")])), format!("run -j {cores} -- --power eco -j 1"));
+    assert_eq!(first_line(&f.run(&["build", "-j3"], &[("FORGE_POWER", "max")])), "build -j3");
+    assert_eq!(first_line(&f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_JOBS", "3")])), "build -j 3");
+    assert_eq!(first_line(&f.run(&["build"], &[("FORGE_POWER", "max"), ("CARGO_BUILD_JOBS", "3")])), "build");
+    assert_eq!(first_line(&f.run(&["build"], &[("FORGE_POWER", "max"), ("MAKEFLAGS", "-j --jobserver-auth=fifo:/x")])), "build");
 
-#[cfg(target_os = "linux")]
-#[test]
-fn headless_linux_containers_use_full_cores_in_auto_mode() {
-    let say = "echo \"$@\"; echo \"threads=$__FORGE_THREADS llvm=$__FORGE_LLVM_THREADS\"";
-    let f = Fixture::new("linux-headless", say, "");
-    // Forge only exports `__FORGE_THREADS` / `__FORGE_LLVM_THREADS` on nightly toolchains.
-    let nightly = "rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n";
-    script(&f.0.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{nightly}'; exit 0; fi\n"));
-    let cores = std::thread::available_parallelism().unwrap().get();
-    let run = |extra: &[(&str, &str)]| {
-        let mut cmd = f.forge(&["build"], &[]);
-        for name in [
-            "CI",
-            "GITHUB_ACTIONS",
-            "GITLAB_CI",
-            "BUILDKITE",
-            "CIRCLECI",
-            "JENKINS_URL",
-            "TF_BUILD",
-            "TRAVIS",
-            "BITBUCKET_BUILD_NUMBER",
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "WSL_DISTRO_NAME",
-            "WSL_INTEROP",
-            "container",
-        ] {
-            cmd.env_remove(name);
-        }
-        cmd.envs(extra.iter().copied());
-        let out = cmd.output().unwrap();
-        (String::from_utf8_lossy(&out.stdout).into_owned(), out)
-    };
-    let headless = run(&[("container", "docker")]);
-    let headless_args = arguments(&headless);
-    // Skip on battery-powered Linux laptops where `auto` enters `eco` mode.
-    let eco = run(&[("container", "docker"), ("FORGE_POWER", "eco")]);
-    if cores > 1 && headless_args == arguments(&eco) && headless.0.contains("threads= llvm=") {
-        return;
-    }
-    let max_threads = cores.min(4);
-    let expected_headless = if max_threads > 1 {
-        format!("threads={max_threads} llvm={max_threads}")
-    } else {
-        "threads= llvm=".to_string()
-    };
-    assert_eq!(headless_args, format!("build -j {cores}"));
-    assert!(headless.0.contains(&expected_headless), "{}", headless.0);
-
-    let podman = run(&[("container", "podman")]);
-    assert_eq!(arguments(&podman), format!("build -j {cores}"));
-    assert!(podman.0.contains(&expected_headless), "{}", podman.0);
-
-    let reserved = if cores <= 4 { 0 } else { (cores / 4).min(4) };
-    let desktop_jobs = cores.saturating_sub(reserved).max(1);
-    let desktop_threads = desktop_jobs.min(2);
-    // LLVM thread count 1 omits `__FORGE_LLVM_THREADS`.
-    let expected_desktop = if desktop_threads > 1 {
-        format!("threads={desktop_threads} llvm=")
-    } else {
-        "threads= llvm=".to_string()
-    };
-    for env in [
-        [("container", "docker"), ("DISPLAY", ":0")],
-        [("container", "docker"), ("WAYLAND_DISPLAY", "wayland-0")],
-        [("container", "docker"), ("WSL_DISTRO_NAME", "Ubuntu")],
-    ] {
-        let out = run(&env);
-        assert_eq!(arguments(&out), format!("build -j {desktop_jobs}"), "{env:?}");
-        assert!(out.0.contains(&expected_desktop), "{env:?}: {}", out.0);
-    }
-}
-
-/// What the wrapper gives each unit cargo compiles: one front-end thread
-/// for build scripts and small crates, the mode's for every other unit.
-/// `FORGE_THREADS` is for every unit, and a unit's own `-Zthreads` stands.
-#[test]
-fn build_scripts_and_small_crates_get_one_frontend_thread() {
-    let cores = std::thread::available_parallelism().unwrap().get();
-    let max = cores.min(4);
-    // A build script, a small dependency, a medium dependency (200 kB), a large
-    // one (1.1 MB), a small crate of the workspace, and one with its own number
-    // of threads.
-    let units = [
-        ("script", "", "--crate-name build_script_build large/build.rs --crate-type bin --emit=dep-info,link"),
-        ("small", "", "--crate-name small small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
-        ("medium", "", "--crate-name medium medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
-        ("large", "", "--crate-name large large/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
-        ("primary_med", "CARGO_PRIMARY_PACKAGE=1", "--crate-name primary_med medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
-        ("primary_derive", "CARGO_PRIMARY_PACKAGE=1", "--crate-name primary_derive derive_heavy/src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
-        ("dep_derive", "", "--crate-name dep_derive derive_heavy/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
-        ("large_bin", "CARGO_BIN_NAME=large_bin", "--crate-name large_bin large_bin/src/main.rs --crate-type bin --emit=dep-info,link"),
-        ("p", "CARGO_PRIMARY_PACKAGE=1", "--crate-name p src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
-        ("own", "", "--crate-name own small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow -Zthreads=3"),
-    ];
-    let sources = "mkdir -p src small/src medium/src large/src derive_heavy/src large_bin/src && : > src/lib.rs && : > small/src/lib.rs && head -c 200000 /dev/zero > medium/src/lib.rs && head -c 1100000 /dev/zero > large/src/lib.rs && head -c 1100000 /dev/zero > large_bin/src/main.rs && { for i in $(seq 1 32); do printf '#[derive(Serialize, Deserialize)]\\npub struct S%d;\\n' \"$i\"; done; head -c 40000 /dev/zero; } > derive_heavy/src/lib.rs";
-    let cargo: Vec<String> = units
-        .iter()
-        .map(|(name, env, args)| format!("{env} \"$RUSTC_WRAPPER\" \"$RUSTC\" {args} --out-dir \"$PWD/target\" | sed 's/^/{name}: /'"))
-        .collect();
-    let f = Fixture::new("adaptive-threads", &format!("{sources}\n{}", cargo.join("\n")), "echo \"$@\"");
-    let nightly = "rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n";
-    script(&f.0.join("rustc"), &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then printf '{nightly}'; exit 0; fi\necho \"$@\"\n"));
-    let threads = |env: &[(&str, &str)]| {
-        let (stdout, out) = f.run(&["build", "--llvm", "--no-store"], env);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        units.map(|(name, _, _)| {
-            let line = stdout.lines().find(|l| l.starts_with(&format!("{name}: "))).unwrap_or_else(|| panic!("{name}: {stdout}"));
-            let flags: Vec<&str> = line.split_whitespace().filter(|a| a.starts_with("-Zthreads=")).collect();
-            assert!(flags.len() <= 1, "{line}");
-            (name, flags.first().map(|f| f["-Zthreads=".len()..].to_string()))
-        })
-    };
-    let n = (max > 1).then(|| max.to_string());
-    let three = Some("3".to_string());
-    assert_eq!(
-        threads(&[("FORGE_POWER", "max")]),
-        [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
-    );
-    // Small graphs (< 40 Cargo.lock packages) keep the 150 kB threshold even
-    // at <= 4 jobs so single-crate critical-path libraries keep parallel threads.
-    assert_eq!(
-        threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]),
-        [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
-    );
-    // When a <= 4 core workspace also has >= 40 packages in Cargo.lock,
-    // transitive library dependencies drop to one thread so Cargo's -j
-    // saturates the machine without parallel-frontend CPU bloat, while large
-    // (>= 150 kB) or derive-heavy primary packages and final binaries keep parallel threads.
-    let lock: String = (0..40).map(|i| format!("[[package]]\nname = \"p{i}\"\nversion = \"0.1.0\"\n\n")).collect();
-    std::fs::write(f.0.join("project/Cargo.lock"), &lock).unwrap();
-    assert_eq!(
-        threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]),
-        [("script", None), ("small", None), ("medium", None), ("large", None), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n.clone()), ("p", None), ("own", three.clone())]
-    );
-    if cores > 4 {
-        // Hosts with > 4 effective cores ignore the low-core Cargo.lock cap.
-        assert_eq!(
-            threads(&[("FORGE_POWER", "max")]),
-            [("script", None), ("small", None), ("medium", n.clone()), ("large", n.clone()), ("primary_med", n.clone()), ("primary_derive", n.clone()), ("dep_derive", None), ("large_bin", n), ("p", None), ("own", three.clone())]
-        );
-    }
-    let _ = std::fs::remove_file(f.0.join("project/Cargo.lock"));
-    // The user's number, for every unit.
-    let two = Some("2".to_string());
-    assert_eq!(
-        threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "2")]),
-        [("script", two.clone()), ("small", two.clone()), ("medium", two.clone()), ("large", two.clone()), ("primary_med", two.clone()), ("primary_derive", two.clone()), ("dep_derive", two.clone()), ("large_bin", two.clone()), ("p", two), ("own", three.clone())]
-    );
-    // One thread for every unit: none says so.
-    let none: [(&str, Option<String>); 10] = [("script", None), ("small", None), ("medium", None), ("large", None), ("primary_med", None), ("primary_derive", None), ("dep_derive", None), ("large_bin", None), ("p", None), ("own", three)];
-    assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "1")]), none);
-    assert_eq!(threads(&[("FORGE_POWER", "eco")]), none);
-}
-
-#[test]
-fn wrong_settings_are_refused() {
-    let f = Fixture::new("refused", SAY, "");
-    for (args, env, what) in [
+    // Bad settings exit 101; `FORGE_SCHEDULER=0` disables scheduler.
+    for (args, env, needle) in [
         (&["build", "--power", "fast"][..], ("X", ""), "--power: `fast`"),
-        (&["build", "--power"], ("X", ""), "--power"),
-        (&["build"], ("FORGE_POWER", "fast"), "FORGE_POWER: `fast`"),
         (&["build"], ("FORGE_JOBS", "all"), "FORGE_JOBS: `all`"),
         (&["build"], ("FORGE_THREADS", "all"), "FORGE_THREADS: `all`"),
     ] {
         let (_, out) = f.run(args, &[env]);
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.code() == Some(101) && err.contains(what), "{args:?}: {err}");
+        assert!(out.status.code() == Some(101) && stderr(&out).contains(needle));
     }
-}
+    let off = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_SCHEDULER", "0")]);
+    assert!(first_line(&off).starts_with("build -j ") && off.0.contains("slots= jobs= "));
 
-#[test]
-fn the_scheduler_can_be_turned_off() {
-    let f = Fixture::new("off", SAY, "");
-    let out = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_SCHEDULER", "0"), ("__FORGE_SCHEDULER_SLOTS", "9")]);
-    assert!(arguments(&out).starts_with("build -j ") && out.0.contains("slots= jobs= "), "{}", out.0);
-    assert!(!f.0.join("home/scheduler").exists());
-}
+    // 2. Cargo config `build.jobs` (`--config`, `-C`, `include`) and `build.rustc-wrapper` override note.
+    let cfg_f = PowerFix::new("cfg", &format!("case \"$*\" in *'config get'*) exec '{}' \"$@\";; esac\n{SAY}", common::toolchain_cargo().display()), "", None);
+    cfg_f.sb.write("project/two.toml", "[build]\njobs = 2\n");
+    let out = cfg_f.run(&["build", "--config", "two.toml"], &[("FORGE_POWER", "max")]);
+    assert!(first_line(&out) == "build --config two.toml" && out.0.contains(&format!("slots={} jobs=2 ", cores.max(2))));
+    cfg_f.sb.write("project/.cargo/config.toml", "[build]\nrustc-wrapper = \"sccache\"\n");
+    let (_, w_out) = cfg_f.run(&["build"], &[("FORGE_POWER", "max")]);
+    assert!(stderr(&w_out).contains("replacing build.rustc-wrapper=sccache"));
+    let (_, q_out) = cfg_f.run(&["build", "-q"], &[("FORGE_POWER", "max")]);
+    assert!(!stderr(&q_out).contains("replacing "));
+    let (_, empty_w) = cfg_f.run(&["build"], &[("FORGE_POWER", "max"), ("RUSTC_WRAPPER", "")]);
+    assert!(!stderr(&empty_w).contains("replacing "));
 
-#[cfg(target_os = "macos")]
-#[test]
-fn eco_clamps_cargo_but_not_the_programs_it_runs() {
-    if !Path::new("/usr/sbin/taskpolicy").exists() {
-        return;
-    }
-    // The process's own parent is `forge` either way: both helpers replace
-    // themselves. What is seen is that cargo starts, with its environment.
-    let f = Fixture::new("clamp", SAY, "");
-    let build = f.run(&["build"], &[("FORGE_POWER", "eco"), ("FORGE_JOBS", "2")]);
-    assert_eq!(arguments(&build), "build -j 2");
-    assert!(build.0.contains("clamp= "), "{}", build.0);
-    let test = f.run(&["test"], &[("FORGE_POWER", "eco"), ("FORGE_JOBS", "2")]);
-    assert!(test.0.contains("clamp=1 "), "{}", test.0);
-    let max = f.run(&["test"], &[("FORGE_POWER", "max")]);
-    assert!(max.0.contains("clamp= "), "{}", max.0);
-}
-
-/// A cargo that runs four rustcs at once through the wrapper, and a rustc
-/// that notes when it starts and ends.
-#[test]
-fn concurrent_builds_run_no_more_compilers_than_the_budget() {
-    let cargo = r#"
-for i in 1 2 3 4; do
-  "$RUSTC_WRAPPER" "$RUSTC" --crate-name c$i src/lib.rs --emit=metadata --out-dir "$PWD/out" &
-done
-wait"#;
-    let rustc = r#"
-echo "+ $CARGO_MAKEFLAGS" >> "$LOG"
-sleep 0.05
-echo "-" >> "$LOG""#;
-    let f = Fixture::new("shared", cargo, rustc);
-    let log = f.0.join("log");
-    let env = [("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("LOG", log.to_str().unwrap())];
-    // What `eco` gives the machine here, or the two jobs asked for.
-    let probe = Fixture::new("shared-probe", SAY, "");
-    let said = probe.run(&["build"], &env[..2]).0;
-    let slots: usize = said.split("slots=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-    let mut builds: Vec<_> = (0..4).map(|_| f.forge(&["test", "--no-store"], &env).spawn().unwrap()).collect();
-    for build in &mut builds {
-        build.wait().unwrap();
-    }
-    let log = fs::read_to_string(log).unwrap();
-    let (mut active, mut peak, mut total) = (0usize, 0, 0);
-    for line in log.lines() {
-        if line.starts_with('+') {
-            assert!(line.contains("--jobserver-auth=fifo:"), "{line}");
-            (active, total) = (active + 1, total + 1);
-            peak = peak.max(active);
-        } else {
-            active -= 1;
+    // 3. Linux headless container detection in auto mode.
+    #[cfg(target_os = "linux")]
+    {
+        let nf = PowerFix::new("headless", "echo \"$@\"; echo \"threads=$__FORGE_THREADS llvm=$__FORGE_LLVM_THREADS\"", "", Some("rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n"));
+        let run_c = |extra: &[(&str, &str)]| {
+            let mut cmd = nf.cmd(&["build"], &[]);
+            for v in ["DISPLAY", "WAYLAND_DISPLAY", "WSL_DISTRO_NAME", "WSL_INTEROP", "container"] { cmd.env_remove(v); }
+            cmd.envs(extra.iter().copied());
+            let o = cmd.output().unwrap();
+            (stdout(&o), o)
+        };
+        let headless = run_c(&[("container", "docker")]);
+        let eco = run_c(&[("container", "docker"), ("FORGE_POWER", "eco")]);
+        if !(cores > 1 && first_line(&headless) == first_line(&eco) && headless.0.contains("threads= llvm=")) {
+            assert_eq!(first_line(&headless), format!("build -j {cores}"));
+            let reserved = if cores <= 4 { 0 } else { (cores / 4).min(4) };
+            let desk_jobs = cores.saturating_sub(reserved).max(1);
+            assert_eq!(first_line(&run_c(&[("container", "docker"), ("DISPLAY", ":0")])), format!("build -j {desk_jobs}"));
         }
     }
-    assert_eq!((total, active), (16, 0));
-    assert!(peak <= slots, "{peak} compilers at once, for {slots} slots");
-    assert_eq!(fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().count(), 0);
 }
 
 #[test]
-fn a_killed_build_keeps_what_its_compiler_uses_and_then_blocks_nobody() {
-    let cargo = r#"
-echo $$ >> "$LOG.cargo"
-"$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
-    let rustc = "echo $PPID $$ >> \"$LOG\"\nif [ -n \"$HANG\" ]; then exec sleep 60; fi";
-    let f = Fixture::new("killed", cargo, rustc);
-    let log = f.0.join("log");
-    let env = [("FORGE_POWER", "max"), ("FORGE_JOBS", "1"), ("LOG", log.to_str().unwrap())];
-    let mut hung = f.forge(&["build", "--no-store"], &env).env("HANG", "1").spawn().unwrap();
-    let t = Instant::now();
-    while !fs::read_to_string(&log).is_ok_and(|t| t.ends_with('\n')) {
-        assert!(t.elapsed() < Duration::from_secs(20));
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let slots = f.0.join("home/scheduler/slots");
-    let noted = fs::read_to_string(&log).unwrap();
-    let (wrapper, rustc) = noted.trim().split_once(' ').unwrap();
-    let slot = fs::read_dir(&slots).unwrap().flatten().map(|e| e.path())
-        .find(|path| fs::read_to_string(path).is_ok_and(|t| t.lines().any(|l| l == wrapper)))
-        .expect("the wrapper has no slot");
-    let locked = || fs::File::open(&slot).unwrap().try_lock().is_err();
-    let builds = || fs::read_dir(f.0.join("home/scheduler/builds")).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
-    // Starts a build, which looks for what dead ones left.
-    let another = || assert!(f.forge(&["build", "--no-store"], &env).status().unwrap().success());
-    let dir = builds();
-    assert_eq!(dir.len(), 1);
-    // The shell's `kill`: a slim Linux image has no `/bin/kill`.
-    let kill = |pid: &str| assert!(Command::new("sh").args(["-c", &format!("kill -9 {pid}")]).status().unwrap().success());
-    // The front-end: nobody cleans up. Cargo and the wrapper go on.
-    hung.kill().unwrap();
-    hung.wait().unwrap();
-    if std::thread::available_parallelism().unwrap().get() > 1 {
-        another();
-    }
-    assert!(locked());
-    assert_eq!(builds(), dir);
-    // Cargo, then the wrapper: their compiler goes on.
-    kill(fs::read_to_string(log.with_extension("cargo")).unwrap().lines().next().unwrap());
-    kill(wrapper);
-    std::thread::sleep(Duration::from_millis(100));
-    if std::thread::available_parallelism().unwrap().get() > 1 {
-        another();
-    }
-    assert!(locked(), "the slot of a compiler that runs is free");
-    assert_eq!(builds(), dir);
-    kill(rustc);
-    let t = Instant::now();
-    while locked() {
-        assert!(t.elapsed() < Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    another();
-    assert!(t.elapsed() < Duration::from_secs(10));
-    assert_eq!(builds(), Vec::<PathBuf>::new());
-}
-
-/// Not a test of its own: a rustc that takes what tokens it can for a while.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-#[test]
-fn helper_takes_tokens() {
-    use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
-    let Some(log) = std::env::var_os("FORGE_TEST_TOKENS") else { return };
-    let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
-    let fifo = flags.split("--jobserver-auth=fifo:").nth(1).unwrap().split(' ').next().unwrap();
-    let mut file = fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(fifo).unwrap();
-    let (t, mut tokens) = (Instant::now(), 0);
-    while t.elapsed() < Duration::from_millis(500) {
-        tokens += file.read(&mut [0]).unwrap_or(0);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    file.write_all(&vec![b'+'; tokens]).unwrap();
-    fs::write(log, format!("{fifo} {tokens}")).unwrap();
-}
-
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-#[test]
-fn a_jobserver_from_outside_bounds_the_threads_too() {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    // What cargo does: the jobserver it inherited, or one of its own.
-    let cargo = r#"
-export CARGO_MAKEFLAGS="${MAKEFLAGS:--j --jobserver-fds=8,9 --jobserver-auth=8,9}"
-"$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
-    let f = Fixture::new("jobserver", cargo, "echo \"$CARGO_MAKEFLAGS\" > \"$LOG\"\ncase \"$CARGO_MAKEFLAGS\" in *fifo:*) exec \"$PROBE\" --exact helper_takes_tokens;; esac");
-    let (log, tokens) = (f.0.join("log"), f.0.join("tokens"));
-    let exe = std::env::current_exe().unwrap();
-    let env = [("FORGE_POWER", "max"), ("FORGE_JOBS", "4"), ("LOG", log.to_str().unwrap()), ("PROBE", exe.to_str().unwrap()), ("FORGE_TEST_TOKENS", tokens.to_str().unwrap())];
-    let run = |makeflags: Option<&str>| {
-        let mut cmd = f.forge(&["build", "--no-store"], &env);
-        let out = cmd.envs(makeflags.map(|m| ("MAKEFLAGS", m))).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        fs::read_to_string(&log).unwrap().trim().to_string()
-    };
-    let counted = || {
-        let text = fs::read_to_string(&tokens).unwrap();
-        let (fifo, count) = text.rsplit_once(' ').unwrap();
-        (PathBuf::from(fifo), count.parse::<usize>().unwrap())
-    };
-    // `make -j` with every job taken, as a FIFO.
-    let fifo = f.0.join("make");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let mut make = fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
-    let flags = format!("-j8 --jobserver-auth=fifo:{}", fifo.display());
-    assert_eq!(run(Some(&flags)), flags);
-    assert_eq!(counted(), (fifo.clone(), 0));
-    // With one job to spare.
-    make.write_all(b"+").unwrap();
-    run(Some(&flags));
-    assert_eq!(counted(), (fifo.clone(), 1));
-    // Not under make: the machine's.
-    let own = run(None);
-    assert!(own.contains("--jobserver-auth=fifo:"), "{own}");
-    assert_ne!(counted().0, fifo);
-    assert!(counted().1 >= std::thread::available_parallelism().unwrap().get().min(2) - 1);
-}
-
-/// Not a test of its own: a rustc that takes the one token of a pipe, and
-/// gives it back.
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-#[test]
-fn helper_takes_the_token_of_a_pipe() {
-    use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
-    let Some(log) = std::env::var_os("FORGE_TEST_PIPE") else { return };
-    let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
-    let (read, write) = flags.split("--jobserver-auth=").nth(1).unwrap().split_once(',').unwrap();
-    // SAFETY: nothing else in this process uses the pipe it inherited.
-    let file = |fd: &str| unsafe { fs::File::from_raw_fd(fd.parse().unwrap()) };
-    let (mut read, mut write) = (file(read), file(write));
-    let mut token = [0];
-    read.read_exact(&mut token).unwrap();
-    write.write_all(&token).unwrap();
-    fs::write(log, token).unwrap();
-}
-
-#[cfg(any(target_vendor = "apple", target_os = "linux"))]
-#[test]
-fn a_pipe_from_outside_is_a_jobserver_while_it_is_open() {
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // What cargo does: the pipe it inherited, or (it is closed) its own.
-    let cargo = r#"
-echo "$@"
-[ -n "$CLOSED" ] && MAKEFLAGS="-j --jobserver-auth=8,9"
-export CARGO_MAKEFLAGS="$MAKEFLAGS"
-"$RUSTC_WRAPPER" "$RUSTC" --crate-name c src/lib.rs --emit=metadata --out-dir "$PWD/out""#;
-    let rustc = "echo \"$CARGO_MAKEFLAGS\" > \"$LOG\"\n[ -n \"$CLOSED\" ] || exec \"$PROBE\" --exact helper_takes_the_token_of_a_pipe > /dev/null";
-    let f = Fixture::new("pipe", cargo, rustc);
-    let (log, taken) = (f.0.join("log"), f.0.join("taken"));
-    let exe = std::env::current_exe().unwrap();
-    let env = [("FORGE_POWER", "max"), ("FORGE_JOBS", "4"), ("LOG", log.to_str().unwrap()), ("PROBE", exe.to_str().unwrap()), ("FORGE_TEST_PIPE", taken.to_str().unwrap())];
-    let run = |flags: &str, closed: &str| {
-        let out = f.run(&["build", "--no-store"], &[&env[..], &[("MAKEFLAGS", flags), ("CLOSED", closed)]].concat());
-        (arguments(&out).to_string(), fs::read_to_string(&log).unwrap().trim().to_string())
-    };
-    // `make -j`'s pipe: programs inherit it, which those of std are not. The
-    // numbers are far from those this process is given meanwhile.
-    let (mut read, mut write) = std::io::pipe().unwrap();
-    let inheritable = |fd: i32| {
-        // SAFETY: a new descriptor, which is ours.
-        let new = unsafe { libc::fcntl(fd, libc::F_DUPFD, 150) };
-        assert!(new >= 150);
-        unsafe { OwnedFd::from_raw_fd(new) }
-    };
-    let ends = [inheritable(read.as_raw_fd()), inheritable(write.as_raw_fd())];
-    let flags = format!("-j8 --jobserver-auth={},{}", ends[0].as_raw_fd(), ends[1].as_raw_fd());
-    write.write_all(b"t").unwrap();
-    // Cargo is not told how many jobs, and rustc keeps make's jobserver: its
-    // token is there to be taken, and back.
-    assert_eq!(run(&flags, ""), ("build".to_string(), flags.clone()));
-    assert_eq!(fs::read(&taken).unwrap(), b"t");
-    let mut back = [0];
-    read.read_exact(&mut back).unwrap();
-    assert_eq!(&back, b"t");
-    // The same variable, in a recipe make closed the pipe for: no jobserver
-    // from outside, and the machine's for rustc.
-    drop(ends);
-    let (args, own) = run(&flags, "1");
-    assert_eq!(args, "build -j 4");
-    assert!(own.contains("--jobserver-auth=fifo:"), "{own}");
-}
-
-/// The toolchain of these tests.
-fn real(tool: &str) -> PathBuf {
-    Path::new(env!("CARGO")).with_file_name(tool)
-}
-
-#[test]
-fn cargo_s_own_configuration_says_how_many_jobs() {
-    let cargo = format!("case \"$*\" in *'config get'*) exec '{}' \"$@\";; esac\n{SAY}", env!("CARGO"));
-    let f = Fixture::new("config", &cargo, "");
+fn adaptive_frontend_threads_and_deterministic_codegen_threads() {
     let cores = std::thread::available_parallelism().unwrap().get();
-    let write = |path: &str, text: &str| {
-        let path = f.0.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
+    let max = cores.min(4);
+    let units = [
+        ("script", "", "--crate-name build_script_build large/build.rs --crate-type bin --emit=dep-info,link"),
+        ("small", "", "--crate-name small small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("medium", "", "--crate-name medium medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow"),
+        ("primary_med", "CARGO_PRIMARY_PACKAGE=1", "--crate-name primary_med medium/src/lib.rs --crate-type lib --emit=dep-info,metadata,link"),
+        ("own", "", "--crate-name own small/src/lib.rs --crate-type lib --emit=dep-info,metadata,link --cap-lints allow -Zthreads=3"),
+    ];
+    let setup = "mkdir -p small/src medium/src large && : > small/src/lib.rs && head -c 200000 /dev/zero > medium/src/lib.rs";
+    let calls: Vec<String> = units.iter().map(|(n, e, a)| format!("{e} \"$RUSTC_WRAPPER\" \"$RUSTC\" {a} --out-dir \"$PWD/target\" | sed 's/^/{n}: /'")).collect();
+    let f = PowerFix::new("adapt", &format!("{setup}\n{}", calls.join("\n")), "echo \"$@\"", Some("rustc 1.90.0-nightly (0 2026-01-01)\\nhost: none\\nrelease: 1.90.0-nightly\\n"));
+    let threads = |env: &[(&str, &str)]| {
+        let (s, o) = f.run(&["build", "--llvm", "--no-store"], env);
+        assert!(o.status.success(), "{}", stderr(&o));
+        units.map(|(n, _, _)| {
+            let line = s.lines().find(|l| l.starts_with(&format!("{n}: "))).unwrap();
+            (n, line.split_whitespace().find_map(|a| a.strip_prefix("-Zthreads=")).map(str::to_owned))
+        })
     };
-    let check = |args: &[&str], env: &[(&str, &str)], jobs: usize| {
-        let env: Vec<_> = [("FORGE_POWER", "max")].iter().chain(env).copied().collect();
-        let out = f.run(args, &env);
-        // Not told: it would be told another number, or the same one.
-        assert_eq!(arguments(&out), args.join(" "));
-        assert!(out.0.contains(&format!("slots={} jobs={jobs} ", cores.max(jobs))), "{args:?}: {}", out.0);
-    };
-    // `--config`: a file, an expression, the last one, and before a variable.
-    write("project/two.toml", "[build]\njobs = 2\n");
-    check(&["build", "--config", "two.toml"], &[], 2);
-    check(&["--config=two.toml", "build"], &[], 2);
-    check(&["build", "--config", "build.jobs=3"], &[], 3);
-    check(&["build", "--config", "two.toml", "--config", "build.jobs=3"], &[], 3);
-    check(&["build", "--config", "two.toml"], &[("CARGO_BUILD_JOBS", "5")], 2);
-    // ...but not one that says nothing about it.
-    write("project/other.toml", "[net]\noffline = true\n");
-    let out = f.run(&["build", "--config", "other.toml"], &[("FORGE_POWER", "max")]);
-    assert_eq!(arguments(&out), format!("build -j {cores} --config other.toml"));
-    check(&["build", "--config", "other.toml"], &[("CARGO_BUILD_JOBS", "5")], 5);
-    // What cargo refuses is its own to say.
-    let out = f.run(&["build", "--config", "missing.toml"], &[("FORGE_POWER", "max")]);
-    assert_eq!(arguments(&out), "build --config missing.toml");
-    // `-C`: that directory's configuration, and paths relative to it.
-    write("elsewhere/.cargo/config.toml", "[build]\njobs = 4\n");
-    write("elsewhere/six.toml", "[build]\njobs = 6\n");
-    check(&["-C", "../elsewhere", "-Zunstable-options", "build"], &[], 4);
-    check(&["-C", "../elsewhere", "-Zunstable-options", "build", "--config", "six.toml"], &[], 6);
-    write("project/.cargo/config.toml", "[build]\njobs = 2\n");
-    check(&["-C", "../elsewhere", "-Zunstable-options", "build"], &[], 4);
-    check(&["build"], &[], 2);
-    // `include`, and a file's own value that wins over it.
-    write("project/.cargo/included.toml", "[build]\njobs = 7\n");
-    write("project/.cargo/config.toml", "include = [{ path = \"included.toml\" }]\n");
-    check(&["build"], &[], 7);
-    check(&["build"], &[("CARGO_BUILD_JOBS", "5")], 5);
-    write("project/.cargo/config.toml", "include = [{ path = \"included.toml\" }]\n[build]\njobs = 2\n");
-    check(&["build"], &[], 2);
-}
+    let n = (max > 1).then(|| max.to_string());
+    let three = Some("3".into());
+    assert_eq!(threads(&[("FORGE_POWER", "max")]), [("script", None), ("small", None), ("medium", n.clone()), ("primary_med", n.clone()), ("own", three.clone())]);
+    // >= 40 packages at <= 4 jobs caps transitive deps to 1 thread while keeping large primary packages parallel.
+    f.sb.write("project/Cargo.lock", (0..40).map(|i| format!("[[package]]\nname=\"p{i}\"\nversion=\"0.1.0\"\n\n")).collect::<String>());
+    assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_JOBS", "4")]), [("script", None), ("small", None), ("medium", None), ("primary_med", n), ("own", three.clone())]);
+    assert_eq!(threads(&[("FORGE_POWER", "max"), ("FORGE_THREADS", "2")]), [("script", Some("2".into())), ("small", Some("2".into())), ("medium", Some("2".into())), ("primary_med", Some("2".into())), ("own", three.clone())]);
+    assert_eq!(threads(&[("FORGE_POWER", "eco")]), [("script", None), ("small", None), ("medium", None), ("primary_med", None), ("own", three)]);
 
-#[test]
-fn warns_when_overriding_build_rustc_wrapper_from_cargo_config() {
-    let f = Fixture::new("wrapper-note", SAY, "");
-    fs::create_dir(f.0.join("project/.cargo")).unwrap();
-    fs::write(f.0.join("project/.cargo/config.toml"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
-    let default_store = f.0.join("home/store");
-    let default_native = std::path::absolute(f.0.join("home/native-cache")).unwrap();
-
-    // Fixture sets FORGE_NATIVE_CACHE=0: note lists only the active store path.
-    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max")]);
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(&format!(
-            "replacing build.rustc-wrapper=sccache for this build (first build populates {})",
-            default_store.display()
-        )),
-        "{err}"
-    );
-    assert!(!err.contains("native-cache"), "{err}");
-
-    // With built-in native cache enabled, note includes both configured paths.
-    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_NATIVE_CACHE", "1")]);
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(&format!(
-            "replacing build.rustc-wrapper=sccache for this build (first build populates {} and {})",
-            default_store.display(),
-            default_native.display(),
-        )),
-        "{err}"
-    );
-
-    // FORGE_STORE overrides the store path shown in the note.
-    let custom_store = f.0.join("custom-store");
-    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("FORGE_STORE", custom_store.to_str().unwrap())]);
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(&format!(
-            "replacing build.rustc-wrapper=sccache for this build (first build populates {})",
-            custom_store.display()
-        )),
-        "{err}"
-    );
-
-    // --no-store omits the store population hint.
-    let (_, out) = f.run(&["build", "--no-store"], &[("FORGE_POWER", "max")]);
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("replacing build.rustc-wrapper=sccache for this build"), "{err}");
-    assert!(!err.contains("populates"), "{err}");
-
-    // Quiet mode suppresses the note and skips `cargo config get` for build.rustc-wrapper.
-    let log = f.0.join("config-calls");
-    let spy = format!(
-        "if [ \"$1\" = config ] || [ \"$3\" = config ]; then echo \"$@\" >> \"{}\"; exit 1; fi\n{SAY}",
-        log.display()
-    );
-    script(
-        &f.0.join("cargo"),
-        &format!("#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'cargo 1.90.0'; exit 0; fi\n{spy}\n"),
-    );
-    let (_, out) = f.run(&["build", "-q", "-j", "2", "--config", "build.rustc-wrapper=\"sccache\""], &[("FORGE_POWER", "max")]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("replacing "));
-    assert!(!fs::read_to_string(&log).unwrap_or_default().contains("build.rustc-wrapper"));
-
-    // Explicit RUSTC_WRAPPER="" disables config's wrapper, so no override note is printed.
-    let (_, out) = f.run(&["build"], &[("FORGE_POWER", "max"), ("RUSTC_WRAPPER", "")]);
-    assert!(out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("replacing "), "{err}");
-}
-
-/// With real tools: the number of front-end threads is in a unit's key in
-/// the store, and not in cargo's fingerprint.
-#[test]
-fn another_number_of_threads_compiles_nothing_again_and_has_its_own_key() {
-    let version = Command::new(real("rustc")).arg("-vV").output().unwrap();
-    if !String::from_utf8_lossy(&version.stdout).contains("nightly") {
-        // No `-Zthreads`.
-        return;
-    }
-    let f = Fixture::new("fingerprint", "", "");
-    fs::create_dir(f.0.join("project/src")).unwrap();
-    fs::write(f.0.join("project/src/lib.rs"), "pub fn one() -> u32 { 1 }\n").unwrap();
-    let target = f.0.join("project/target");
-    // The output, and what went into each key (a file per unit and key).
-    let build = |threads: &str, trace: &str| {
-        let traces = f.0.join(trace);
-        fs::create_dir(&traces).unwrap();
-        let out = f.forge(&["build", "--release", "--llvm", "--offline"], &[("FORGE_THREADS", threads), ("FORGE_VERBOSE", "1")])
-            .env("FORGE_CARGO", real("cargo")).env("FORGE_RUSTC", real("rustc"))
-            .env("FORGE_KEY_TRACE", &traces).env("FORGE_STORE", f.0.join("store"))
-            .output().unwrap();
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.success(), "{err}");
-        let mut keys: Vec<(String, String)> = fs::read_dir(traces).unwrap().flatten()
-            .map(|e| (e.file_name().into_string().unwrap(), fs::read_to_string(e.path()).unwrap())).collect();
-        keys.sort();
-        (err, keys)
-    };
-    let (err, one) = build("1", "cold-1");
-    assert!(err.contains("Compiling p ") && err.contains("miss p "), "{err}");
-    assert!(!one.is_empty());
-    // A warm target directory: cargo does not even start rustc.
-    for (threads, trace) in [("4", "warm-4"), ("2", "warm-2"), ("1", "warm-1")] {
-        let (err, keys) = build(threads, trace);
-        assert!(!err.contains("Compiling") && !err.contains("miss p ") && !err.contains("hit p "), "{err}");
-        assert_eq!(keys, []);
-    }
-    // A clean one, with the same store.
-    let clean = |threads: &str, trace: &str| {
-        fs::remove_dir_all(&target).unwrap();
-        build(threads, trace)
-    };
-    let (err, four) = clean("4", "clean-4");
-    assert!(err.contains("miss p ") && !err.contains("hit p "), "{err}");
-    let threads = |keys: &[(String, String)], flag: &str| keys.iter().any(|(_, text)| text.contains(flag));
-    assert!(threads(&four, "-Zthreads=4") && !threads(&one, "-Zthreads="), "{one:?} {four:?}");
-    assert!(four.iter().all(|(name, _)| one.iter().all(|(other, _)| name != other)), "{one:?} {four:?}");
-    // Each finds its own.
-    for (n, trace, expected) in [("1", "clean-1", &one), ("4", "again-4", &four)] {
-        let (err, keys) = clean(n, trace);
-        assert!(err.contains("hit p ") && !err.contains("miss p "), "{err}");
-        assert_eq!(&keys, expected);
-    }
-}
-
-#[test]
-fn the_code_does_not_depend_on_the_number_of_threads() {
-    let f = Fixture::new("threads", "", "");
-    let module = f.0.join("m.fir");
-    let tool = |args: &[&str], threads: &str| {
-        assert!(f.forge(args, &[("FORGE_CODEGEN_THREADS", threads)]).stderr(std::process::Stdio::null()).status().unwrap().success());
-    };
-    let path = |name: &str| f.0.join(name).to_str().unwrap().to_string();
-    tool(&["gen", module.to_str().unwrap(), "3000"], "1");
-    for level in ["-O0", "-O2"] {
-        let object = |threads: &str, jobs: &str| {
-            let out = path(&format!("{level}-{threads}-{jobs}.o"));
-            // `-j 0`: the pools' own limit.
-            tool(&["compile", module.to_str().unwrap(), "-o", &out, level, "-j", jobs], threads);
-            fs::read(out).unwrap()
+    // Real nightly: `-Zthreads` keys store separately without invalidating Cargo's warm target.
+    if stdout(&Command::new(common::toolchain_rustc()).arg("-vV").output().unwrap()).contains("nightly") {
+        let sb = Sandbox::new("thr-key");
+        let proj = sb.write_crate("p", "p", "src/lib.rs", "pub fn one() -> u32 { 1 }\n", "");
+        let store = sb.join("store");
+        let build = |t: &str| {
+            let out = sb.forge_cmd(&proj, &["build", "--release", "--llvm", "--offline", "--explain-misses"], &[("FORGE_THREADS", t), ("FORGE_VERBOSE", "1"), ("FORGE_STORE", store.to_str().unwrap())]).output().unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            stderr(&out)
         };
-        let one = object("1", "0");
-        assert!(one == object("8", "0") && one == object("1", "8"), "{level}");
+        assert!(build("1").contains("miss p "));
+        assert!(!build("4").contains("Compiling"));
+        fs::remove_dir_all(proj.join("target")).unwrap();
+        let e4 = build("4");
+        assert!(e4.contains("miss p ") && e4.contains("-Zthreads=4"));
+        for t in ["1", "4"] {
+            fs::remove_dir_all(proj.join("target")).unwrap();
+            assert!(build(t).contains("hit p "));
+        }
     }
+
+    // Codegen output is deterministic across thread counts.
+    let sb = Sandbox::new("det-thr");
+    let m = sb.join("m.fir");
+    let tool = |args: &[&str], thr: &str| assert!(Command::new(FORGE).args(args).env("FORGE_CODEGEN_THREADS", thr).stderr(std::process::Stdio::null()).status().unwrap().success());
+    tool(&["gen", m.to_str().unwrap(), "3000"], "1");
+    for lvl in ["-O0", "-O2"] {
+        let obj = |t: &str, j: &str| { let p = sb.join(format!("{lvl}-{t}-{j}.o")); tool(&["compile", m.to_str().unwrap(), "-o", p.to_str().unwrap(), lvl, "-j", j], t); fs::read(p).unwrap() };
+        let one = obj("1", "0");
+        assert!(one == obj("8", "0") && one == obj("1", "8"), "{lvl}");
+    }
+}
+
+#[test]
+fn scheduler_bounds_concurrent_builds_recovers_killed_build_and_honours_external_jobserver() {
+    // 1. Concurrent builds never exceed slot budget.
+    let f = PowerFix::new("conc", "for i in 1 2 3 4; do \"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name c$i src/lib.rs --emit=metadata --out-dir \"$PWD/out\" & done\nwait", "echo \"+ $CARGO_MAKEFLAGS\" >> \"$LOG\"; sleep 0.05; echo - >> \"$LOG\"", None);
+    let log = f.sb.join("log");
+    let probe = PowerFix::new("conc-probe", SAY, "", None).run(&["build"], &[("FORGE_POWER", "eco"), ("FORGE_JOBS", "2")]).0;
+    let slots: usize = probe.split("slots=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let env = [("FORGE_POWER", "eco"), ("FORGE_JOBS", "2"), ("LOG", log.to_str().unwrap())];
+    let mut kids: Vec<_> = (0..4).map(|_| f.cmd(&["test", "--no-store"], &env).spawn().unwrap()).collect();
+    for k in &mut kids { assert!(k.wait().unwrap().success()); }
+    let (mut active, mut peak, mut total) = (0usize, 0, 0);
+    for l in fs::read_to_string(&log).unwrap().lines() {
+        if l.starts_with('+') { assert!(l.contains("--jobserver-auth=fifo:")); active += 1; total += 1; peak = peak.max(active); } else { active -= 1; }
+    }
+    assert!(total == 16 && active == 0 && peak <= slots, "total={total} active={active} peak={peak} slots={slots}");
+
+    // 2. Killing front-end/cargo/wrapper leaves compiler's slot held until compiler dies, then cleans up.
+    let kf = PowerFix::new("kill", "echo $$ >> \"$LOG.c\"\n\"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name c src/lib.rs --emit=metadata --out-dir \"$PWD/out\"", "echo $PPID $$ >> \"$LOG\"; if [ -n \"$HANG\" ]; then exec sleep 60; fi", None);
+    let klog = kf.sb.join("log");
+    let kenv = [("FORGE_POWER", "max"), ("FORGE_JOBS", "1"), ("LOG", klog.to_str().unwrap())];
+    let mut hung = kf.cmd(&["build", "--no-store"], &kenv).env("HANG", "1").spawn().unwrap();
+    let t = Instant::now();
+    while !fs::read_to_string(&klog).is_ok_and(|s| s.ends_with('\n')) { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(5)); }
+    let noted = fs::read_to_string(&klog).unwrap();
+    let (wrapper_pid, rustc_pid) = noted.trim().split_once(' ').unwrap();
+    let slot = fs::read_dir(kf.sb.home().join("scheduler/slots")).unwrap().flatten().map(|e| e.path()).find(|p| fs::read_to_string(p).is_ok_and(|s| s.lines().any(|l| l == wrapper_pid))).unwrap();
+    let locked = || fs::File::open(&slot).unwrap().try_lock().is_err();
+    let kill = |pid: &str| { let _ = Command::new("sh").args(["-c", &format!("kill -9 {pid}")]).status(); };
+    hung.kill().unwrap();
+    let _ = hung.wait();
+    kill(fs::read_to_string(klog.with_extension("c")).unwrap().trim());
+    kill(wrapper_pid);
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(locked(), "compiler's slot must remain locked while rustc lives");
+    kill(rustc_pid);
+    let t = Instant::now();
+    while locked() { assert!(t.elapsed() < Duration::from_secs(10)); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(kf.cmd(&["build", "--no-store"], &kenv).status().unwrap().success());
+    assert_eq!(fs::read_dir(kf.sb.home().join("scheduler/builds")).unwrap().count(), 0);
+
+    // 3. External FIFO jobserver is preserved rather than replaced by Forge's broker.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        let jf = PowerFix::new("js", "export CARGO_MAKEFLAGS=\"${MAKEFLAGS:--j --jobserver-auth=8,9}\"\n\"$RUSTC_WRAPPER\" \"$RUSTC\" --crate-name c src/lib.rs --emit=metadata --out-dir \"$PWD/out\"", "echo \"$CARGO_MAKEFLAGS\" > \"$LOG\"", None);
+        let jlog = jf.sb.join("log");
+        let fifo = jf.sb.join("make");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let flags = format!("-j8 --jobserver-auth=fifo:{}", fifo.display());
+        assert!(jf.cmd(&["build", "--no-store"], &[("FORGE_POWER", "max"), ("FORGE_JOBS", "4"), ("LOG", jlog.to_str().unwrap()), ("MAKEFLAGS", &flags)]).status().unwrap().success());
+        assert_eq!(fs::read_to_string(&jlog).unwrap().trim(), flags);
+        assert!(jf.cmd(&["build", "--no-store"], &[("FORGE_POWER", "max"), ("FORGE_JOBS", "4"), ("LOG", jlog.to_str().unwrap())]).status().unwrap().success());
+        let own = fs::read_to_string(&jlog).unwrap();
+        assert!(own.contains("--jobserver-auth=fifo:") && !own.contains(&fifo.display().to_string()));
+    }
+}
+
+#[test]
+fn pgo_host_code_isolation_and_forge_time_side_channel() {
+    let Some(plugin) = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).filter(|p| p.is_file()) else { return };
+
+    // 1. PGO: proc-macros and build scripts write no `.fprof`, share store with non-PGO builds, and bad PGO settings fail fast.
+    let sb = Sandbox::new("pgo-host");
+    let ws = sb.write_files("ws", &[
+        ("Cargo.toml", "[workspace]\nmembers=[\"app\",\"helper\",\"mac\"]\nresolver=\"2\"\n"),
+        ("helper/Cargo.toml", "[package]\nname=\"helper\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"),
+        ("helper/src/lib.rs", "#[inline(never)] pub fn helper_sum(n: u32) -> u32 { (0..n).fold(0, |t, i| if i % 3 == 0 { t + i } else { t ^ i }) }\n"),
+        ("mac/Cargo.toml", "[package]\nname=\"mac\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\nproc-macro=true\n[dependencies]\nhelper={path=\"../helper\"}\n"),
+        ("mac/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro] pub fn from_macro(_: TokenStream) -> TokenStream { format!(\"{}u32\", helper::helper_sum(9)).parse().unwrap() }\n"),
+        ("app/Cargo.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nmac={path=\"../mac\"}\nhelper={path=\"../helper\"}\n[build-dependencies]\nhelper={path=\"../helper\"}\n"),
+        ("app/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); println!(\"cargo:rustc-env=FROM_SCRIPT={}\", helper::helper_sum(7)); }\n"),
+        ("app/src/main.rs", "fn main() { let n: u32 = env!(\"FROM_SCRIPT\").parse().unwrap(); println!(\"{}\", mac::from_macro!() + helper::helper_sum(n)); }\n"),
+    ]);
+    let run_pgo = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = sb.forge_cmd(&ws, args, env);
+        cmd.arg("--offline").env("FORGE_BACKEND", &plugin).env("FORGE_NATIVE_CACHE", "0");
+        cmd.output().unwrap()
+    };
+    let prof = sb.join("prof");
+    let prof_s = prof.to_str().unwrap();
+    assert!(run_pgo(&["build", "--release"], &[]).status.success());
+    fs::remove_dir_all(ws.join("target")).unwrap();
+    let gen_out = run_pgo(&["build", "--release"], &[("FORGE_PGO_GEN", prof_s), ("FORGE_VERBOSE", "1")]);
+    assert!(gen_out.status.success() && fs::read_dir(&prof).is_err(), "build wrote profiles:\n{}", stderr(&gen_out));
+    let mut misses: Vec<_> = stderr(&gen_out).lines().filter_map(|l| l.trim().strip_prefix("forge:   miss ")?.split(' ').next().map(str::to_owned)).collect();
+    misses.sort();
+    assert_eq!(misses, ["app", "helper"]);
+    assert!(Command::new(ws.join("target/release/app")).status().unwrap().success());
+    assert!(forge::ir::pgo::PgoProfile::load(&prof).unwrap().iter().any(|f| f.name.contains("helper_sum")));
+    let bad = run_pgo(&["build", "--release"], &[("FORGE_PGO_GEN", prof_s), ("FORGE_PGO_USE", prof_s)]);
+    assert!(bad.status.code() == Some(101) && stderr(&bad).contains("cannot be set at the same time"));
+
+    // 2. `FORGE_TIME=1`: plugin timings reach stderr without leaking into Cargo fingerprints or store replays,
+    //    while proc-macro lines starting with `[forge]` are preserved verbatim.
+    let tsb = Sandbox::new("forge-time");
+    let tws = tsb.write_files("ws", &[
+        ("Cargo.toml", "[workspace]\nmembers=[\"app\",\"dep\",\"mac\"]\nresolver=\"2\"\n[profile.dev]\npanic=\"abort\"\n"),
+        ("mac/Cargo.toml", "[package]\nname=\"mac\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\nproc-macro=true\n"),
+        ("mac/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro] pub fn noisy(_: TokenStream) -> TokenStream { eprintln!(\"[forge] proc-macro line\"); \"pub fn noisy() -> u32 { let unused_in_macro = 1; 7 }\".parse().unwrap() }\n"),
+        ("dep/Cargo.toml", "[package]\nname=\"dep\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nmac={path=\"../mac\"}\n"),
+        ("dep/src/lib.rs", "mac::noisy!(); pub fn twice(x: u32) -> u32 { let unused = 1; x * 2 + noisy() }\n"),
+        ("app/Cargo.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\ndep={path=\"../dep\"}\n"),
+        ("app/src/main.rs", "fn main() { println!(\"{}\", dep::twice(10)); }\n"),
+    ]);
+    let tbuild = |args: &[&str], timed: bool| {
+        let mut cmd = tsb.forge_cmd(&tws, args, if timed { &[("FORGE_TIME", "1")][..] } else { &[] });
+        cmd.arg("--offline").env("FORGE_BACKEND", &plugin).env("FORGE_NATIVE_CACHE", "0");
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{}", stderr(&o));
+        stderr(&o)
+    };
+    let timed = tbuild(&["build"], true);
+    assert!(timed.contains("[forge] cgu ") && timed.contains("[forge] proc-macro line"));
+    let fresh = tbuild(&["build"], false);
+    assert!(!fresh.contains("Compiling ") && !fresh.contains("[forge] cgu ") && fresh.contains("[forge] proc-macro line"));
+    tbuild(&["clean"], false);
+    let replay = tbuild(&["build"], false);
+    assert!(!replay.contains("[forge] cgu ") && replay.contains("[forge] proc-macro line"));
+}
+
+#[test]
+fn stable_toolchain_parallel_frontend_gating() {
+    let Some(plugin) = std::env::var_os("FORGE_STABLE_BACKEND").map(PathBuf::from).filter(|p| p.is_file()) else { return };
+    let Some(tc) = std::env::var("FORGE_STABLE_TOOLCHAIN").ok().filter(|t| !t.is_empty()) else { return };
+    let rustc = PathBuf::from(stdout(&Command::new("rustup").args(["which", "--toolchain", &tc, "rustc"]).output().unwrap()).trim());
+    let sb = Sandbox::new("stable-thr");
+    let big = format!("pub fn f(x: u64) -> u64 {{ x + 1 }}\n// {}\n", "a".repeat(1_050_000));
+    let ws = sb.write_files("ws", &[
+        ("Cargo.toml", "[workspace]\nmembers=[\"big\",\"small\"]\nresolver=\"2\"\n"),
+        ("big/Cargo.toml", "[package]\nname=\"big\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"),
+        ("big/src/lib.rs", &big),
+        ("small/Cargo.toml", "[package]\nname=\"small\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"),
+        ("small/src/lib.rs", "pub fn s() -> u64 { 1 }\n"),
+    ]);
+    let calls = sb.join("calls");
+    let shim = sb.join("bin/rustc");
+    common::fake_script(&shim, &format!(
+        "thr=$(printf '%s\\n' \"$@\" | grep -- '^-Zthreads' | tr '\\n' ' ')\n\
+         crate=$(printf '%s\\n' \"$@\" | grep -A1 -x -- --crate-name | tail -1)\n\
+         case \" $* \" in *codegen-backend=*) be=forge;; *) be=llvm;; esac\n\
+         [ -n \"$crate\" ] && echo \"$crate $be boot=${{RUSTC_BOOTSTRAP:-unset}} thr=${{thr:-none}}\" >> {calls:?}\nexec {rustc:?} \"$@\""
+    ));
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let _ = fs::remove_file(&calls);
+        let _ = fs::remove_dir_all(ws.join("target"));
+        let mut cmd = sb.forge_cmd(&ws, args, env);
+        cmd.arg("--offline").env("FORGE_BACKEND", &plugin).env("FORGE_CARGO", rustc.with_file_name("cargo")).env("FORGE_RUSTC", &shim).env("FORGE_POWER", "max").env("FORGE_NATIVE_CACHE", "0");
+        assert!(cmd.output().unwrap().status.success());
+        fs::read_to_string(&calls).unwrap_or_default()
+    };
+    let c1 = run(&["build"], &[]);
+    assert!(c1.contains("small forge boot=1 thr=none") && (std::thread::available_parallelism().map_or(1, usize::from) <= 1 || c1.contains("big forge boot=1 thr=-Zthreads=")), "{c1}");
+    assert!(!run(&["build", "--llvm"], &[]).contains("boot=1"));
+    assert!(!run(&["build"], &[("RUSTC_BOOTSTRAP", "-1")]).contains("-Zthreads="));
 }

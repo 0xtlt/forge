@@ -447,92 +447,38 @@ impl VecShape {
     /// Total width of the vector: 128, 256 or 512.
     #[inline]
     pub fn bits(self) -> u32 {
-        match self {
-            VecShape::I8x16
-            | VecShape::I16x8
-            | VecShape::I32x4
-            | VecShape::I64x2
-            | VecShape::F32x4
-            | VecShape::F64x2 => 128,
-            VecShape::I8x32
-            | VecShape::I16x16
-            | VecShape::I32x8
-            | VecShape::I64x4
-            | VecShape::F32x8
-            | VecShape::F64x4 => 256,
-            VecShape::I8x64
-            | VecShape::I16x32
-            | VecShape::I32x16
-            | VecShape::I64x8
-            | VecShape::F32x16
-            | VecShape::F64x8 => 512,
-        }
+        128 << (self as usize / 6)
     }
     #[inline]
     pub fn vec_type(self) -> Type {
-        match self.bits() {
-            128 => Type::V128,
-            256 => Type::V256,
-            _ => Type::V512,
-        }
+        [Type::V128, Type::V256, Type::V512][self as usize / 6]
     }
     /// The shape of `bits` total width (128, 256 or 512) whose lanes are `lane`.
     pub fn with_lane(lane: Type, bits: u32) -> Option<VecShape> {
-        Some(match (lane, bits) {
-            (Type::I8, 128) => VecShape::I8x16,
-            (Type::I16, 128) => VecShape::I16x8,
-            (Type::I32, 128) => VecShape::I32x4,
-            (Type::I64, 128) => VecShape::I64x2,
-            (Type::F32, 128) => VecShape::F32x4,
-            (Type::F64, 128) => VecShape::F64x2,
-            (Type::I8, 256) => VecShape::I8x32,
-            (Type::I16, 256) => VecShape::I16x16,
-            (Type::I32, 256) => VecShape::I32x8,
-            (Type::I64, 256) => VecShape::I64x4,
-            (Type::F32, 256) => VecShape::F32x8,
-            (Type::F64, 256) => VecShape::F64x4,
-            (Type::I8, 512) => VecShape::I8x64,
-            (Type::I16, 512) => VecShape::I16x32,
-            (Type::I32, 512) => VecShape::I32x16,
-            (Type::I64, 512) => VecShape::I64x8,
-            (Type::F32, 512) => VecShape::F32x16,
-            (Type::F64, 512) => VecShape::F64x8,
+        let col = match lane {
+            Type::I8 => 0, Type::I16 => 1, Type::I32 => 2, Type::I64 => 3, Type::F32 => 4, Type::F64 => 5,
             _ => return None,
-        })
+        };
+        let row = match bits { 128 => 0, 256 => 6, 512 => 12, _ => return None };
+        Some(VecShape::WIRE[row + col])
     }
     /// The 128-bit shape with the same lane type (identity for 128-bit shapes).
     #[inline]
     pub fn half(self) -> VecShape {
-        match self.lane_ty() {
-            Type::I8 => VecShape::I8x16,
-            Type::I16 => VecShape::I16x8,
-            Type::I32 => VecShape::I32x4,
-            Type::I64 => VecShape::I64x2,
-            Type::F32 => VecShape::F32x4,
-            _ => VecShape::F64x2,
-        }
+        VecShape::WIRE[self as usize % 6]
     }
-    /// The shape one width step down with the same lane type (512 to 256,
-    /// 256 to 128), or `None` for a 128-bit shape.
     #[inline]
     pub fn narrower(self) -> Option<VecShape> {
-        VecShape::with_lane(self.lane_ty(), self.bits() / 2)
+        (self as usize >= 6).then(|| VecShape::WIRE[self as usize - 6])
     }
-    /// The shape one width step up with the same lane type (128 to 256,
-    /// 256 to 512), or `None` for a 512-bit shape.
     #[inline]
     pub fn wider(self) -> Option<VecShape> {
-        VecShape::with_lane(self.lane_ty(), self.bits() * 2)
+        (self as usize + 6 < VecShape::WIRE.len()).then(|| VecShape::WIRE[self as usize + 6])
     }
+    #[inline]
     pub fn lane_ty(self) -> Type {
-        match self {
-            VecShape::I8x16 | VecShape::I8x32 | VecShape::I8x64 => Type::I8,
-            VecShape::I16x8 | VecShape::I16x16 | VecShape::I16x32 => Type::I16,
-            VecShape::I32x4 | VecShape::I32x8 | VecShape::I32x16 => Type::I32,
-            VecShape::I64x2 | VecShape::I64x4 | VecShape::I64x8 => Type::I64,
-            VecShape::F32x4 | VecShape::F32x8 | VecShape::F32x16 => Type::F32,
-            VecShape::F64x2 | VecShape::F64x4 | VecShape::F64x8 => Type::F64,
-        }
+        const LANES: [Type; 6] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64];
+        LANES[self as usize % 6]
     }
     #[inline]
     pub fn lane_bits(self) -> u32 {
@@ -546,55 +492,28 @@ impl VecShape {
     pub fn is_float(self) -> bool {
         self.lane_ty().is_float()
     }
-    /// The shape whose lanes are `lane` (128 / lane bits of them).
     pub fn from_lane(lane: Type) -> Option<VecShape> {
         VecShape::with_lane(lane, 128)
     }
     /// Integer lanes of the same width (identity for integer shapes).
     pub fn as_int(self) -> VecShape {
-        match self {
-            VecShape::F32x4 => VecShape::I32x4,
-            VecShape::F64x2 => VecShape::I64x2,
-            VecShape::F32x8 => VecShape::I32x8,
-            VecShape::F64x4 => VecShape::I64x4,
-            VecShape::F32x16 => VecShape::I32x16,
-            VecShape::F64x8 => VecShape::I64x8,
-            s => s,
-        }
+        if self as usize % 6 >= 4 { VecShape::WIRE[self as usize - 2] } else { self }
     }
     /// Float lanes of the same width, if there is such a shape.
     pub fn as_float(self) -> Option<VecShape> {
-        match self {
-            VecShape::I32x4 | VecShape::F32x4 => Some(VecShape::F32x4),
-            VecShape::I64x2 | VecShape::F64x2 => Some(VecShape::F64x2),
-            VecShape::I32x8 | VecShape::F32x8 => Some(VecShape::F32x8),
-            VecShape::I64x4 | VecShape::F64x4 => Some(VecShape::F64x4),
-            VecShape::I32x16 | VecShape::F32x16 => Some(VecShape::F32x16),
-            VecShape::I64x8 | VecShape::F64x8 => Some(VecShape::F64x8),
+        match self as usize % 6 {
+            2 | 3 => Some(VecShape::WIRE[self as usize + 2]),
+            4 | 5 => Some(self),
             _ => None,
         }
     }
     pub fn name(self) -> &'static str {
-        match self {
-            VecShape::I8x16 => "i8x16",
-            VecShape::I16x8 => "i16x8",
-            VecShape::I32x4 => "i32x4",
-            VecShape::I64x2 => "i64x2",
-            VecShape::F32x4 => "f32x4",
-            VecShape::F64x2 => "f64x2",
-            VecShape::I8x32 => "i8x32",
-            VecShape::I16x16 => "i16x16",
-            VecShape::I32x8 => "i32x8",
-            VecShape::I64x4 => "i64x4",
-            VecShape::F32x8 => "f32x8",
-            VecShape::F64x4 => "f64x4",
-            VecShape::I8x64 => "i8x64",
-            VecShape::I16x32 => "i16x32",
-            VecShape::I32x16 => "i32x16",
-            VecShape::I64x8 => "i64x8",
-            VecShape::F32x16 => "f32x16",
-            VecShape::F64x8 => "f64x8",
-        }
+        const NAMES: [&str; 18] = [
+            "i8x16", "i16x8", "i32x4", "i64x2", "f32x4", "f64x2",
+            "i8x32", "i16x16", "i32x8", "i64x4", "f32x8", "f64x4",
+            "i8x64", "i16x32", "i32x16", "i64x8", "f32x16", "f64x8",
+        ];
+        NAMES[self as usize]
     }
     pub fn from_name(s: &str) -> Option<VecShape> {
         VecShape::WIRE.iter().copied().find(|v| v.name() == s)

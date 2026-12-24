@@ -1,17 +1,5 @@
 //! Lowering of the AVX-512 `__forge_x86_*` pseudo-ops (the `Evex*` kinds of
 //! [`crate::X86IntrinsicKind`]).
-//!
-//! Each pseudo-op is one `EVEX` instruction at the width of its name's
-//! suffix. An integer mask operand is moved into the opmask scratch `k1`
-//! by the same machine instruction (`MInst::EvexK`, `MInst::EvexMaskLoad`,
-//! `MInst::EvexMaskStore`, or `MInst::EvexToGpr` for a compare that
-//! produces one), so `k1` is never live between machine instructions and
-//! no other opmask register is used.
-//!
-//! A pseudo-op is lowered only when the function enables every feature of
-//! its registry entry (`X86IntrinsicSpec::req`) and of the instruction
-//! itself; anything else is `CodegenError::Unsupported`, never an
-//! instruction the CPU may lack.
 
 use super::*;
 use crate::encode::{KWidth, VecLen};
@@ -423,9 +411,6 @@ impl<'a> Lower<'a> {
     /// Bitwise vector select under AVX-512F (+ AVX-512VL for 128/256-bit):
     /// * `a ^ ((a ^ b) & m)` -> `vpternlogq $0xb8` (or `$0xd8` if `m` folds from memory)
     /// * `(b & m) | (a & ~m)` -> `vpternlogq $0xb8` (or `$0xd8` if `m` folds from memory)
-    ///
-    /// With `(A, B, C) = (a, m, b)`: `(~B & A) | (B & C)` has truth table `0xB8`.
-    /// With `(A, B, C) = (a, b, m)`: `(~C & A) | (C & B)` has truth table `0xD8`.
     pub(super) fn fuse_bitselect(&mut self, inst: Inst, op: BinaryOp, bits: u32, args: [Value; 2], rd: Reg) -> bool {
         let f = &self.c.features;
         if !f.avx512f || (bits != 512 && !f.avx512vl) || crate::no_v512() {
@@ -811,19 +796,13 @@ mod tests {
     use super::*;
     use crate::{X86ImmKind, X86_INTRINSIC_PREFIX, X86_INTRINSICS};
 
-    /// Parameter and result types of an `Evex*` pseudo-op.
     pub(crate) fn evex_sig(spec: &X86IntrinsicSpec) -> (Vec<Type>, Vec<Type>) {
         let bits = spec.evex_bits().unwrap();
         let v = vec_type(bits);
         let base = &spec.name[..spec.name.len() - 4];
         let s = select(spec.kind, base).unwrap_or_else(|| panic!("no instruction for `{}`", spec.name));
         let lanes = bits / s.lane;
-        let m = match lanes {
-            0..=8 => Type::I8,
-            9..=16 => Type::I16,
-            17..=32 => Type::I32,
-            _ => Type::I64,
-        };
+        let m = match lanes { 0..=8 => Type::I8, 9..=16 => Type::I16, 17..=32 => Type::I32, _ => Type::I64 };
         match spec.kind {
             K::EvexBinary | K::EvexBinaryImm => (vec![v, v], vec![v]),
             K::EvexUnary | K::EvexUnaryImm => (vec![v], vec![v]),
@@ -832,10 +811,7 @@ mod tests {
             K::EvexCmpMask => (vec![v, v], vec![m]),
             K::EvexBlendMask => (vec![m, v, v], vec![v]),
             K::EvexCompress | K::EvexExpand | K::EvexUnaryMask | K::EvexPermuteZero => (vec![v, v, m], vec![v]),
-            K::EvexNarrow => {
-                let out = vec_type((lanes * narrow_out_bits(base)).max(128));
-                (vec![v, out, m], vec![out])
-            }
+            K::EvexNarrow => { let out = vec_type((lanes * narrow_out_bits(base)).max(128)); (vec![v, out, m], vec![out]) }
             K::EvexMaskLoad => (vec![Type::PTR, m, v], vec![v]),
             K::EvexMaskStore => (vec![Type::PTR, m, v], vec![]),
             _ => unreachable!(),
@@ -844,36 +820,29 @@ mod tests {
 
     fn features(req: X86Req) -> crate::X86Features {
         crate::X86Features {
-            avx: true,
-            avx2: true,
-            fma: true,
-            f16c: true,
-            avx512f: req.avx512f(),
-            avx512bw: req.avx512bw(),
-            avx512dq: req.avx512dq(),
-            avx512vl: req.avx512vl(),
-            avx512ifma: req.avx512ifma(),
-            vpclmulqdq: req.vpclmulqdq(),
-            avx512vbmi: req.avx512vbmi(),
-            avx512vpopcntdq: req.avx512vpopcntdq(),
-            avx512bf16: req.avx512bf16(),
-            avx512cd: req.avx512cd(),
+            avx: true, avx2: true, fma: true, f16c: true,
+            avx512f: req.avx512f(), avx512bw: req.avx512bw(), avx512dq: req.avx512dq(), avx512vl: req.avx512vl(),
+            avx512ifma: req.avx512ifma(), vpclmulqdq: req.vpclmulqdq(), avx512vbmi: req.avx512vbmi(),
+            avx512vpopcntdq: req.avx512vpopcntdq(), avx512bf16: req.avx512bf16(), avx512cd: req.avx512cd(),
             ..Default::default()
         }
     }
 
     fn lower_with(f: &Function, decls: &ModuleDecls, feat: crate::X86Features) -> R<super::super::LowerCtx> {
         let mut c = super::super::LowerCtx {
-            avx: feat.avx,
-            avx2: feat.avx2,
-            fma: feat.fma,
-            ymm: feat.avx && f.uses_v256(),
-            zmm: feat.avx512f && f.uses_v512(),
-            features: feat,
-            ..Default::default()
+            avx: feat.avx, avx2: feat.avx2, fma: feat.fma,
+            ymm: feat.avx && f.uses_v256(), zmm: feat.avx512f && f.uses_v512(),
+            features: feat, ..Default::default()
         };
         Lower { f, decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run()?;
         Ok(c)
+    }
+
+    fn lower_ir(ir: &str, req: X86Req) -> Vec<MInst> {
+        let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        lower_with(f, &m.decls, features(req)).unwrap().insts
     }
 
     fn one_call(sym: &str, params: &[Type], returns: &[Type]) -> (Function, ModuleDecls) {
@@ -893,405 +862,130 @@ mod tests {
         (f, decls)
     }
 
-    /// Every AVX-512 pseudo-op lowers to one EVEX machine instruction with
-    /// exactly the features of its entry, and is `Unsupported` when any one
-    /// of them is missing.
     #[test]
     fn every_evex_pseudo_op_lowers_only_with_its_features() {
         let mut n = 0;
         for spec in X86_INTRINSICS.iter().filter(|s| s.req != X86Req::NONE) {
             n += 1;
-            let sym = match spec.imm {
-                X86ImmKind::None => format!("{X86_INTRINSIC_PREFIX}{}", spec.name),
-                _ => format!("{X86_INTRINSIC_PREFIX}{}_1", spec.name),
-            };
+            let sym = if matches!(spec.imm, X86ImmKind::None) { format!("{X86_INTRINSIC_PREFIX}{}", spec.name) } else { format!("{X86_INTRINSIC_PREFIX}{}_1", spec.name) };
             let (params, returns) = evex_sig(spec);
             let (f, decls) = one_call(&sym, &params, &returns);
-            let c = lower_with(&f, &decls, features(spec.req)).unwrap_or_else(|e| panic!("`{sym}`: {e}"));
-            assert!(!c.has_calls, "`{sym}` must not call");
-            let evex: Vec<&MInst> = c
-                .insts
-                .iter()
-                .filter(|i| {
-                    matches!(
-                        i,
-                        MInst::Evex { .. }
-                            | MInst::EvexTern { .. }
-                            | MInst::EvexToGpr { .. }
-                            | MInst::EvexK { .. }
-                            | MInst::EvexMaskLoad { .. }
-                            | MInst::EvexMaskStore { .. }
-                    )
-                })
-                .collect();
-            assert_eq!(evex.len(), 1, "`{sym}`: {:?}", c.insts);
-            let memory = matches!(evex[0], MInst::EvexMaskLoad { .. } | MInst::EvexMaskStore { .. });
-            assert_eq!(memory, !spec.pure, "`{sym}`");
-
-            // Without any one of the features: a clean error.
             let all = features(spec.req);
-            let mut missing = Vec::new();
-            if spec.req.avx512f() {
-                missing.push(crate::X86Features { avx512f: false, ..all });
-            }
-            if spec.req.avx512bw() {
-                missing.push(crate::X86Features { avx512bw: false, ..all });
-            }
-            if spec.req.avx512vl() {
-                missing.push(crate::X86Features { avx512vl: false, ..all });
-            }
-            if spec.req.avx512ifma() {
-                missing.push(crate::X86Features { avx512ifma: false, ..all });
-            }
-            if spec.req.vpclmulqdq() {
-                missing.push(crate::X86Features { vpclmulqdq: false, ..all });
-            }
-            if spec.req.avx512vbmi() {
-                missing.push(crate::X86Features { avx512vbmi: false, ..all });
-            }
-            if spec.req.avx512vpopcntdq() {
-                missing.push(crate::X86Features { avx512vpopcntdq: false, ..all });
-            }
-            if spec.req.avx512bf16() {
-                missing.push(crate::X86Features { avx512bf16: false, ..all });
-            }
-            if spec.req.avx512cd() {
-                missing.push(crate::X86Features { avx512cd: false, ..all });
-            }
-            for feat in missing {
-                let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);
-                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}` without {feat:?}: {err:?}");
+            let c = lower_with(&f, &decls, all).unwrap_or_else(|e| panic!("`{sym}`: {e}"));
+            assert!(!c.has_calls, "`{sym}`");
+            let evex: Vec<&MInst> = c.insts.iter().filter(|i| matches!(i, MInst::Evex { .. } | MInst::EvexTern { .. } | MInst::EvexToGpr { .. } | MInst::EvexK { .. } | MInst::EvexMaskLoad { .. } | MInst::EvexMaskStore { .. })).collect();
+            assert_eq!(evex.len(), 1, "`{sym}`: {:?}", c.insts);
+            assert_eq!(matches!(evex[0], MInst::EvexMaskLoad { .. } | MInst::EvexMaskStore { .. }), !spec.pure, "`{sym}`");
+
+            for (need, drop) in [
+                (spec.req.avx512f(), crate::X86Features { avx512f: false, ..all }),
+                (spec.req.avx512bw(), crate::X86Features { avx512bw: false, ..all }),
+                (spec.req.avx512vl(), crate::X86Features { avx512vl: false, ..all }),
+                (spec.req.avx512ifma(), crate::X86Features { avx512ifma: false, ..all }),
+                (spec.req.vpclmulqdq(), crate::X86Features { vpclmulqdq: false, ..all }),
+                (spec.req.avx512vbmi(), crate::X86Features { avx512vbmi: false, ..all }),
+                (spec.req.avx512vpopcntdq(), crate::X86Features { avx512vpopcntdq: false, ..all }),
+                (spec.req.avx512bf16(), crate::X86Features { avx512bf16: false, ..all }),
+                (spec.req.avx512cd(), crate::X86Features { avx512cd: false, ..all }),
+            ] {
+                if need {
+                    assert!(matches!(lower_with(&f, &decls, drop), Err(CodegenError::Unsupported(_))), "`{sym}` without {drop:?}");
+                }
             }
         }
         assert!(n > 200);
     }
 
     #[test]
-    fn zero_padded_vpermb_folds_only_safe_full_vector_loads() {
+    fn evex_load_folding_masks_merges_and_vbmi() {
+        // vpermb zero-padded & vplzcntq load folding respect volatile & intervening stores.
         for (flags, effect, fold) in [("", "", true), ("volatile ", "", false), ("", "  store x, p\n", false)] {
-            let ir = format!(
-                "decl @__forge_x86_vpermb_zero_512(v512, v512, i64) -> v512 import\n\
-                 func @test(i64, v512, v512) -> v512 export {{\n\
-                 block0(p: i64, x: v512, idx: v512):\n  v = load.v512 {flags}p\n\
-                 {effect}  k = iconst.i64 0x7777777777777777\n\
-                   r = call @__forge_x86_vpermb_zero_512(v, idx, k)\n  return r\n}}"
-            );
-            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
-            let (_, f) = m.defined_funcs().next().unwrap();
-            let c = lower_with(f, &m.decls, features(X86Req::VBMI.with(X86Req::BW))).unwrap();
-            let operands: Vec<_> = c.insts.iter().filter_map(|i| match i {
-                MInst::VpermbZeroConst { source, mask, .. } => Some((source, mask)),
-                _ => None,
-            }).collect();
-            assert_eq!(operands.len(), 1, "{:?}", c.insts);
-            assert_eq!(*operands[0].1, 0x7777777777777777);
-            assert_eq!(matches!(operands[0].0, PermuteSrc::Mem(_)), fold);
+            let insts = lower_ir(&format!(
+                "decl @__forge_x86_vpermb_zero_512(v512, v512, i64) -> v512 import\nfunc @t(i64, v512, v512) -> v512 export {{\nblock0(p: i64, x: v512, idx: v512):\n  v = load.v512 {flags}p\n{effect}  k = iconst.i64 0x7777777777777777\n  r = call @__forge_x86_vpermb_zero_512(v, idx, k)\n  return r\n}}"
+            ), X86Req::VBMI.with(X86Req::BW));
+            let ops: Vec<_> = insts.iter().filter_map(|i| match i { MInst::VpermbZeroConst { source, mask, .. } => Some((source, *mask)), _ => None }).collect();
+            assert!(ops.len() == 1 && ops[0].1 == 0x7777777777777777 && matches!(ops[0].0, PermuteSrc::Mem(_)) == fold);
+
+            let insts = lower_ir(&format!(
+                "decl @__forge_x86_vplzcntq_256(v256) -> v256 import\nfunc @t(i64, v256) -> v256 export {{\nblock0(p: i64, x: v256):\n  v = load.v256 {flags}p\n{effect}  r = call @__forge_x86_vplzcntq_256(v)\n  return r\n}}"
+            ), X86Req::CD.with(X86Req::VL));
+            assert_eq!(insts.iter().any(|i| matches!(i, MInst::EvexUnMem { op, .. } if op.name == "vplzcntq")), fold);
+            assert_eq!(insts.iter().any(|i| matches!(i, MInst::Evex { op, .. } if op.name == "vplzcntq")), !fold);
         }
-    }
 
-    #[test]
-    fn packed_lzcnt_load_folding_preserves_memory_order() {
-        for (flags, store, fold) in [("", "", true), ("volatile ", "", false), ("", "  store x, p\n", false)] {
-            let ir = format!(
-                "decl @__forge_x86_vplzcntq_256(v256) -> v256 import\n\
-                 func @test(i64, v256) -> v256 export {{\n\
-                 block0(p: i64, x: v256):\n  v = load.v256 {flags}p\n\
-                 {store}  r = call @__forge_x86_vplzcntq_256(v)\n  return r\n}}"
-            );
-            let m = forge_ir::parse::parse_module(&ir).unwrap_or_else(|e| panic!("{e}: {ir}"));
-            let (_, f) = m.defined_funcs().next().unwrap();
-            let c = lower_with(f, &m.decls, features(X86Req::CD.with(X86Req::VL))).unwrap();
-            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::EvexUnMem { op, .. } if op.name == "vplzcntq")), fold, "{:?}", c.insts);
-            assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Evex { op, .. } if op.name == "vplzcntq")), !fold, "{:?}", c.insts);
-        }
-    }
+        // Blend/compress merge vs zero-fold, kmovb/kmovw, madd52, rndscale, masked load/store.
+        let low = |sym: &str, p: &[Type], r: &[Type], req: X86Req| { let (f, d) = one_call(sym, p, r); lower_with(&f, &d, features(req)).unwrap().insts };
+        assert!(low("__forge_x86_vpblendmd_512", &[Type::I16, Type::V512, Type::V512], &[Type::V512], X86Req::F).iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Blend, kw: KWidth::W, .. })));
+        assert!(low("__forge_x86_vpblendmb_512", &[Type::I64, Type::V512, Type::V512], &[Type::V512], X86Req::BW).iter().any(|i| matches!(i, MInst::EvexK { kw: KWidth::Q, .. })));
+        assert!(low("__forge_x86_vpcompressd_512", &[Type::V512, Type::V512, Type::I16], &[Type::V512], X86Req::F).iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Merge, .. })));
+        assert!(MInst::EvexK { op: &evex::VPCOMPRESSD, ll: VecLen::L512, kw: KWidth::W, mode: KMode::Merge, k: Reg::vreg(VReg(0)), rd: Reg::vreg(VReg(1)), src: Reg::vreg(VReg(2)), rn: Reg::vreg(VReg(3)), rm: Reg::vreg(VReg(3)), imm: 0 }.wants_reuse());
 
-    #[test]
-    fn masks_and_merges_pick_their_forms() {
-        // A blend reads its mask through k1 and does not tie its result.
-        let (f, decls) = one_call("__forge_x86_vpblendmd_512", &[Type::I16, Type::V512, Type::V512], &[Type::V512]);
-        let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Blend, kw: KWidth::W, .. })));
+        let zcomp = lower_ir("decl @__forge_x86_vpcompressd_512(v512, v512, i16) -> v512 import\nfunc @t(v512, i16) -> v512 export {\nblock0(a: v512, k: i16):\n  z = vconst 0, 0\n  z2 = vconcat z, z\n  z4 = vconcat z2, z2\n  r = call @__forge_x86_vpcompressd_512(a, z4, k)\n  return r\n}", X86Req::F);
+        assert!(zcomp.iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Zero, .. })) && !zcomp.iter().any(|i| matches!(i, MInst::VConst512 { .. })));
 
-        // 64 byte lanes travel in a 64-bit mask.
-        let (f, decls) = one_call("__forge_x86_vpblendmb_512", &[Type::I64, Type::V512, Type::V512], &[Type::V512]);
-        let c = lower_with(&f, &decls, features(X86Req::BW)).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexK { kw: KWidth::Q, .. })));
-
-        // A compress into a register source merges; into zero, it zeroes.
-        let sig = [Type::V512, Type::V512, Type::I16];
-        let (f, decls) = one_call("__forge_x86_vpcompressd_512", &sig, &[Type::V512]);
-        let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Merge, .. })));
-        assert!(MInst::EvexK {
-            op: &evex::VPCOMPRESSD,
-            ll: VecLen::L512,
-            kw: KWidth::W,
-            mode: KMode::Merge,
-            k: Reg::vreg(VReg(0)),
-            rd: Reg::vreg(VReg(1)),
-            src: Reg::vreg(VReg(2)),
-            rn: Reg::vreg(VReg(3)),
-            rm: Reg::vreg(VReg(3)),
-            imm: 0
-        }
-        .wants_reuse());
-
-        let mut decls = ModuleDecls::default();
-        let callee = decls.declare_func("__forge_x86_vpcompressd_512", Signature::new(&sig, &[Type::V512]), forge_ir::Linkage::Import);
-        let mut f = Function::new("test", Signature::new(&[Type::V512, Type::I16], &[Type::V512]));
-        let mut ssa = forge_ir::builder::SsaState::default();
-        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let a = b.append_block_param(entry, Type::V512);
-        let k = b.append_block_param(entry, Type::I16);
-        b.switch_to_block(entry);
-        let z = b.vconst(0);
-        let z = b.vconcat(z, z);
-        let z = b.vconcat(z, z);
-        let call = b.call(callee, &[a, z, k], &[Type::V512]);
-        let r = b.func.first_result(call);
-        b.ret(&[r]);
-        b.seal_all_blocks();
-        let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexK { mode: KMode::Zero, .. })), "{:?}", c.insts);
-        assert!(!c.insts.iter().any(|i| matches!(i, MInst::VConst512 { .. })), "the zero source is folded: {:?}", c.insts);
-    }
-
-    /// Up to eight lanes a compare reads `k1` back with `kmovb` only with
-    /// AVX512DQ, `kmovw` without it (the compare clears the bits above its
-    /// lanes, so both are exact).
-    #[test]
-    fn compare_masks_of_eight_lanes_use_kmovb_only_with_dq() {
-        let (f, decls) = one_call("__forge_x86_vpcmpq_mask_256_4", &[Type::V256, Type::V256], &[Type::I8]);
         let vl = X86Req::F.with(X86Req::VL);
-        let c = lower_with(&f, &decls, features(vl)).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::W, ll: VecLen::L256, .. })), "{:?}", c.insts);
-        assert!(!c.insts.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::B, .. })), "{:?}", c.insts);
-        let c = lower_with(&f, &decls, features(vl.with(X86Req::DQ))).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::B, ll: VecLen::L256, .. })), "{:?}", c.insts);
-    }
+        let cmp_vl = low("__forge_x86_vpcmpq_mask_256_4", &[Type::V256, Type::V256], &[Type::I8], vl);
+        assert!(cmp_vl.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::W, ll: VecLen::L256, .. })) && !cmp_vl.iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::B, .. })));
+        assert!(low("__forge_x86_vpcmpq_mask_256_4", &[Type::V256, Type::V256], &[Type::I8], vl.with(X86Req::DQ)).iter().any(|i| matches!(i, MInst::EvexToGpr { kw: KWidth::B, ll: VecLen::L256, .. })));
 
-    /// `vpmadd52{l,h}uq` accumulates into its first operand: one
-    /// `EvexTern` with the instruction of the name and no immediate.
-    #[test]
-    fn madd52_accumulates_into_its_first_operand() {
-        for (sym, ty, op, req) in [
-            ("__forge_x86_vpmadd52luq_512", Type::V512, &evex::VPMADD52LUQ, X86Req::IFMA),
-            ("__forge_x86_vpmadd52huq_256", Type::V256, &evex::VPMADD52HUQ, X86Req::IFMA.with(X86Req::VL)),
-            ("__forge_x86_vpmadd52luq_128", Type::V128, &evex::VPMADD52LUQ, X86Req::IFMA.with(X86Req::VL)),
+        for (sym, ty, name, req) in [
+            ("__forge_x86_vpmadd52luq_512", Type::V512, "vpmadd52luq", X86Req::IFMA),
+            ("__forge_x86_vpmadd52huq_256", Type::V256, "vpmadd52huq", X86Req::IFMA.with(X86Req::VL)),
+            ("__forge_x86_vpmadd52luq_128", Type::V128, "vpmadd52luq", X86Req::IFMA.with(X86Req::VL)),
         ] {
-            let (f, decls) = one_call(sym, &[ty, ty, ty], &[ty]);
-            let c = lower_with(&f, &decls, features(req)).unwrap();
-            let tern: Vec<_> = c.insts.iter().filter_map(|i| match i {
-                MInst::EvexTern { op: o, imm, ra, rb, rc, .. } => Some((*o, *imm, *ra, *rb, *rc)),
+            let insts = low(sym, &[ty, ty, ty], &[ty], req);
+            let tern: Vec<_> = insts.iter().filter_map(|i| match i { MInst::EvexTern { op, imm, ra, rb, rc, .. } => Some((op.name, *imm, *ra, *rb, *rc)), _ => None }).collect();
+            assert!(tern.len() == 1 && tern[0].0 == name && tern[0].1 == 0 && tern[0].2 != tern[0].3 && tern[0].3 != tern[0].4 && tern[0].2 != tern[0].4);
+        }
+
+        assert!(low("__forge_x86_vrndscaleps_512_33", &[Type::V512, Type::V512, Type::I16], &[Type::V512], X86Req::F).iter().any(|i| matches!(i, MInst::EvexK { op, mode: KMode::Merge, imm: 33, .. } if op.name == "vrndscaleps")));
+        let rnd = lower_ir("decl @__forge_x86_vrndscalepd_256_9(v256, v256, i8) -> v256 import\nfunc @t(v256, v256) -> v256 export {\nblock0(a: v256, src: v256):\n  k = iconst.i8 15\n  r = call @__forge_x86_vrndscalepd_256_9(a, src, k)\n  return r\n}", vl);
+        assert!(rnd.iter().any(|i| matches!(i, MInst::Evex { op, ll: VecLen::L256, imm: 9, .. } if op.name == "vrndscalepd")) && !rnd.iter().any(|i| matches!(i, MInst::EvexK { .. })));
+
+        let vbmi = X86Req::VBMI.with(X86Req::BW);
+        let op_shape = |sym: &str, ty: Type, n: usize, req: X86Req| {
+            let insts = low(&format!("__forge_x86_{sym}"), &vec![ty; n], &[ty], req);
+            let ops: Vec<_> = insts.iter().filter_map(|i| match i {
+                MInst::Evex { op, ll, rd, rn, rm, .. } => Some((op.name, *ll, vec![*rd, *rn, *rm])),
+                MInst::EvexTern { op, ll, rd, ra, rb, rc, .. } => Some((op.name, *ll, vec![*rd, *ra, *rb, *rc])),
                 _ => None,
             }).collect();
-            assert_eq!(tern.len(), 1, "`{sym}`: {:?}", c.insts);
-            let (o, imm, ra, rb, rc) = tern[0];
-            assert!(o.name == op.name && imm == 0, "`{sym}`: {} {imm}", o.name);
-            assert!(ra != rb && rb != rc && ra != rc, "`{sym}`: three distinct operands");
-        }
-    }
-
-    /// `vrndscale*` keeps its immediate (rounding and fraction bits) in its
-    /// merge-masked form and in the plain form a constant all-ones mask
-    /// gives.
-    #[test]
-    fn rndscale_keeps_its_immediate() {
-        let sig = [Type::V512, Type::V512, Type::I16];
-        let (f, decls) = one_call("__forge_x86_vrndscaleps_512_33", &sig, &[Type::V512]);
-        let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
-        let masked = |i: &MInst| matches!(i, MInst::EvexK { op, mode: KMode::Merge, imm: 33, .. } if op.name == "vrndscaleps");
-        assert!(c.insts.iter().any(masked), "{:?}", c.insts);
-
-        let mut decls = ModuleDecls::default();
-        let sig = Signature::new(&[Type::V256, Type::V256, Type::I8], &[Type::V256]);
-        let callee = decls.declare_func("__forge_x86_vrndscalepd_256_9", sig, forge_ir::Linkage::Import);
-        let mut f = Function::new("test", Signature::new(&[Type::V256, Type::V256], &[Type::V256]));
-        let mut ssa = forge_ir::builder::SsaState::default();
-        let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
-        let entry = b.create_block();
-        let a = b.append_block_param(entry, Type::V256);
-        let src = b.append_block_param(entry, Type::V256);
-        b.switch_to_block(entry);
-        let k = b.iconst(Type::I8, 0x0f);
-        let call = b.call(callee, &[a, src, k], &[Type::V256]);
-        let r = b.func.first_result(call);
-        b.ret(&[r]);
-        b.seal_all_blocks();
-        let c = lower_with(&f, &decls, features(X86Req::F.with(X86Req::VL))).unwrap();
-        let plain = |i: &MInst| matches!(i, MInst::Evex { op, ll: VecLen::L256, imm: 9, .. } if op.name == "vrndscalepd");
-        assert!(c.insts.iter().any(plain), "{:?}", c.insts);
-        assert!(!c.insts.iter().any(|i| matches!(i, MInst::EvexK { .. })), "{:?}", c.insts);
-    }
-
-    /// The AVX512-VBMI forms put their operands where their word or
-    /// unswapped siblings do: `vpermb` the index (the pseudo-op's second
-    /// operand) in `vvvv` like `vpermw`, `vpermi2b` the index in the
-    /// destination like `vpermi2w`, and `vpmultishiftqb` the control (its
-    /// first operand) in `vvvv` like `vpshufb` its table (`vpsllvw` its
-    /// data at 256 bits).
-    #[test]
-    fn vbmi_forms_take_their_operands_like_their_siblings() {
-        let vbmi = X86Req::VBMI.with(X86Req::BW);
-        let lower = |sym: &str, ty: Type, n: usize, req: X86Req| {
-            let (f, decls) = one_call(sym, &vec![ty; n], &[ty]);
-            let c = lower_with(&f, &decls, features(req)).unwrap_or_else(|e| panic!("`{sym}`: {e:?}"));
-            let ops: Vec<_> = c
-                .insts
-                .iter()
-                .filter_map(|i| match i {
-                    MInst::Evex { op, ll, rd, rn, rm, .. } => Some((op.name, *ll, vec![*rd, *rn, *rm])),
-                    MInst::EvexTern { op, ll, rd, ra, rb, rc, .. } => Some((op.name, *ll, vec![*rd, *ra, *rb, *rc])),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(ops.len(), 1, "`{sym}`: {:?}", c.insts);
+            assert_eq!(ops.len(), 1, "`{sym}`");
             ops.into_iter().next().unwrap()
         };
-        for (byte, sibling, ty, n, op, req) in [
+        for (byte, sib, ty, n, want, req) in [
             ("vpermvarb_512", "vpermvarw_512", Type::V512, 2, "vpermb", vbmi),
             ("vpermvarb_128", "vpermvarw_128", Type::V128, 2, "vpermb", vbmi.with(X86Req::VL)),
             ("vpermi2b_256", "vpermi2w_256", Type::V256, 3, "vpermi2b", vbmi.with(X86Req::VL)),
             ("vpmultishiftqb_512", "vpshufb_512", Type::V512, 2, "vpmultishiftqb", vbmi),
             ("vpmultishiftqb_256", "vpsllvw_256", Type::V256, 2, "vpmultishiftqb", vbmi.with(X86Req::VL)),
         ] {
-            let (name, ll, regs) = lower(&format!("__forge_x86_{byte}"), ty, n, req);
-            let (_, sibling_ll, sibling_regs) = lower(&format!("__forge_x86_{sibling}"), ty, n, req);
-            assert_eq!(name, op, "`{byte}`");
-            assert_eq!((ll, regs), (sibling_ll, sibling_regs), "`{byte}` and `{sibling}`");
+            let (name, ll, regs) = op_shape(byte, ty, n, req);
+            let (_, s_ll, s_regs) = op_shape(sib, ty, n, req);
+            assert_eq!((name, ll, regs), (want, s_ll, s_regs), "`{byte}`");
         }
+        assert!(low("__forge_x86_maskload_epi32_512", &[Type::PTR, Type::I16, Type::V512], &[Type::V512], X86Req::F).iter().any(|i| matches!(i, MInst::EvexMaskLoad { merge: true, .. })));
+        assert!(low("__forge_x86_maskstore_epi8_256", &[Type::PTR, Type::I32, Type::V256], &[], X86Req::BW.with(X86Req::VL)).iter().any(|i| matches!(i, MInst::EvexMaskStore { kw: KWidth::D, ll: VecLen::L256, .. })));
     }
 
     #[test]
-    fn masked_loads_and_stores_are_memory_operations() {
-        let (f, decls) = one_call("__forge_x86_maskload_epi32_512", &[Type::PTR, Type::I16, Type::V512], &[Type::V512]);
-        let c = lower_with(&f, &decls, features(X86Req::F)).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexMaskLoad { merge: true, .. })));
-        let (f, decls) = one_call("__forge_x86_maskstore_epi8_256", &[Type::PTR, Type::I32, Type::V256], &[]);
-        let c = lower_with(&f, &decls, features(X86Req::BW.with(X86Req::VL))).unwrap();
-        assert!(c.insts.iter().any(|i| matches!(i, MInst::EvexMaskStore { kw: KWidth::D, ll: VecLen::L256, .. })));
-    }
+    fn evex_lane_zero_pad_and_vpternlogq_fusions() {
+        let parts = lower_ir("func @parts(i64, i64) export target_features \"avx512f\" {\nblock0(p: i64, q: i64):\n  x = load.v512 p\n  l = vhalf.lo x\n  a = vhalf.lo l\n  b = vhalf.hi l\n  store a, q\n  store b, q+16\n  store x, q+32\n  return\n}", X86Req::F);
+        let src = parts.iter().find_map(|i| match *i { MInst::Load { op: LoadOp::V512, rd, .. } => Some(rd), _ => None }).unwrap();
+        assert!(parts.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, rs, .. } if *rs == src)) && !parts.iter().any(|i| matches!(i, MInst::VMov { .. })));
 
-    fn lower_foundation(ir: &str) -> Vec<MInst> {
-        let m = forge_ir::parse::parse_module(ir).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let (_, f) = m.defined_funcs().next().unwrap();
-        lower_with(f, &m.decls, features(X86Req::F)).unwrap().insts
-    }
+        let parity_ir = "func @parity(i64, v128, v128) -> v128 export target_features \"avx512f\" {\nblock0(p: i64, a: v128, b: v128):\n  z = load.v512 p\n  store z, p+64\n  c = vhalf.lo z\n  d = vhalf.lo c\n  x = vbxor.i32x4 a, d\n  y = vbxor.i32x4 x, b\n  return y\n}";
+        assert!(lower_ir(parity_ir, X86Req::F).iter().any(|i| matches!(i, MInst::EvexTern { ll: VecLen::L512, imm: 0x96, .. })));
+        assert!(!lower_ir(&parity_ir.replace("d = vhalf.lo c", "d = load.v128 p+128"), X86Req::F).iter().any(|i| matches!(i, MInst::EvexTernMem { .. } | MInst::EvexTern { .. })));
 
-    #[test]
-    fn shared_low_quarters_use_the_original_vector_register() {
-        let insts = lower_foundation(r#"
-func @parts(i64, i64) export target_features "avx512f" {
-block0(p: i64, q: i64):
-  x = load.v512 p
-  l = vhalf.lo x
-  a = vhalf.lo l
-  b = vhalf.hi l
-  store a, q
-  store b, q+16
-  store x, q+32
-  return
-}
-"#);
-        let src = insts.iter().find_map(|i| match *i {
-            MInst::Load { op: LoadOp::V512, rd, .. } => Some(rd),
-            _ => None,
-        }).unwrap();
-        assert!(insts.iter().any(|i| matches!(i, MInst::Store { op: StoreOp::V128, rs, .. } if *rs == src)), "{insts:#?}");
-        assert!(!insts.iter().any(|i| matches!(i, MInst::VMov { .. })), "{insts:#?}");
-    }
+        let pad_ir = "func @pad(i32) -> v512 export target_features \"avx512f\" {\nblock0(a: i32):\n  z = vconst 0, 0\n  x = uext.i64 a\n  zero = iconst.i64 0\n  l = insertlane.i64x2 z, x, 0\n  h = insertlane.i64x2 l, zero, 1\n  lo = vconcat h, z\n  hi = vconcat z, z\n  r = vconcat lo, hi\n  return r\n}";
+        let pad = lower_ir(pad_ir, X86Req::F);
+        assert!(pad.iter().any(|i| matches!(i, MInst::GprToXmm { sz: Sz::L, .. })) && !pad.iter().any(|i| matches!(i, MInst::VInsr { .. } | MInst::VConcat { .. } | MInst::Evex { .. })));
+        assert!(lower_ir(&pad_ir.replace("zero = iconst.i64 0", "zero = iconst.i64 1"), X86Req::F).iter().any(|i| matches!(i, MInst::VInsr { lane: 1, .. })));
 
-    #[test]
-    fn narrow_parity_in_wide_functions_never_widens_a_load() {
-        let ir = r#"
-func @parity(i64, v128, v128) -> v128 export target_features "avx512f" {
-block0(p: i64, a: v128, b: v128):
-  z = load.v512 p
-  store z, p+64
-  c = vhalf.lo z
-  d = vhalf.lo c
-  x = vbxor.i32x4 a, d
-  y = vbxor.i32x4 x, b
-  return y
-}
-"#;
-        let insts = lower_foundation(ir);
-        assert!(insts.iter().any(|i| matches!(i, MInst::EvexTern { ll: VecLen::L512, imm: 0x96, .. })), "{insts:#?}");
-        let insts = lower_foundation(&ir.replace("d = vhalf.lo c", "d = load.v128 p+128"));
-        assert!(!insts.iter().any(|i| matches!(i, MInst::EvexTernMem { .. } | MInst::EvexTern { .. })), "{insts:#?}");
-    }
-
-    #[test]
-    fn scalar_in_a_zero_padded_vector_uses_one_vex_move() {
-        let ir = r#"
-func @pad(i32) -> v512 export target_features "avx512f" {
-block0(a: i32):
-  z = vconst 0, 0
-  x = uext.i64 a
-  zero = iconst.i64 0
-  l = insertlane.i64x2 z, x, 0
-  h = insertlane.i64x2 l, zero, 1
-  lo = vconcat h, z
-  hi = vconcat z, z
-  result = vconcat lo, hi
-  return result
-}
-"#;
-        let insts = lower_foundation(ir);
-        assert!(insts.iter().any(|i| matches!(i, MInst::GprToXmm { sz: Sz::L, .. })), "{insts:#?}");
-        assert!(!insts.iter().any(|i| matches!(i, MInst::VInsr { .. } | MInst::VConcat { .. } | MInst::Evex { .. })), "{insts:#?}");
-        let nonzero = lower_foundation(&ir.replace("zero = iconst.i64 0", "zero = iconst.i64 1"));
-        assert!(nonzero.iter().any(|i| matches!(i, MInst::VInsr { lane: 1, .. })), "{nonzero:#?}");
-    }
-
-    #[test]
-    fn bitwise_select_fuses_to_vpternlogq_on_avx512() {
-        let src_xor = r#"
-func @sel_xor(v512, v512, v512) -> v512 export {
-block0(a: v512, b: v512, m: v512):
-  d = vbxor.i64x8 a, b
-  masked = vband.i64x8 d, m
-  r = vbxor.i64x8 a, masked
-  return r
-}
-"#;
-        let m = forge_ir::parse::parse_module(src_xor).unwrap();
-        let f = m.bodies.iter().flatten().next().unwrap();
-        let mut feat = features(X86Req::F);
-        feat.avx = true;
-        feat.avx2 = true;
-        let c = lower_with(f, &m.decls, feat).unwrap();
-        assert!(
-            c.insts.iter().any(|i| matches!(i, MInst::EvexTern { op, ll: VecLen::L512, imm: 0xb8 | 0xd8, .. } if op.name == "vpternlogq")),
-            "expected vpternlogq 0xb8/0xd8 for a ^ ((a ^ b) & m): {:?}",
-            c.insts
-        );
-
-        let src_andnot = r#"
-func @sel_or(v256, v256, v256) -> v256 export {
-block0(a: v256, b: v256, m: v256):
-  bm = vband.i64x4 b, m
-  k = iconst.i64 -1
-  ones = splat.i64x4 k
-  nm = vbxor.i64x4 m, ones
-  anm = vband.i64x4 a, nm
-  r = vbor.i64x4 bm, anm
-  return r
-}
-"#;
-        let m2 = forge_ir::parse::parse_module(src_andnot).unwrap();
-        let f2 = m2.bodies.iter().flatten().next().unwrap();
-        let mut feat2 = features(X86Req::F.with(X86Req::VL));
-        feat2.avx = true;
-        feat2.avx2 = true;
-        let c2 = lower_with(f2, &m2.decls, feat2).unwrap();
-        assert!(
-            c2.insts.iter().any(|i| matches!(i, MInst::EvexTern { op, ll: VecLen::L256, imm: 0xb8 | 0xd8, .. } if op.name == "vpternlogq")),
-            "expected vpternlogq 0xb8/0xd8 for (b & m) | (a & ~m): {:?}",
-            c2.insts
-        );
+        let sel_xor = lower_ir("func @sel_xor(v512, v512, v512) -> v512 export {\nblock0(a: v512, b: v512, m: v512):\n  d = vbxor.i64x8 a, b\n  k = vband.i64x8 d, m\n  r = vbxor.i64x8 a, k\n  return r\n}", X86Req::F);
+        assert!(sel_xor.iter().any(|i| matches!(i, MInst::EvexTern { op, ll: VecLen::L512, imm: 0xb8 | 0xd8, .. } if op.name == "vpternlogq")));
+        let sel_or = lower_ir("func @sel_or(v256, v256, v256) -> v256 export {\nblock0(a: v256, b: v256, m: v256):\n  bm = vband.i64x4 b, m\n  k = iconst.i64 -1\n  ones = splat.i64x4 k\n  nm = vbxor.i64x4 m, ones\n  anm = vband.i64x4 a, nm\n  r = vbor.i64x4 bm, anm\n  return r\n}", X86Req::F.with(X86Req::VL));
+        assert!(sel_or.iter().any(|i| matches!(i, MInst::EvexTern { op, ll: VecLen::L256, imm: 0xb8 | 0xd8, .. } if op.name == "vpternlogq")));
     }
 }

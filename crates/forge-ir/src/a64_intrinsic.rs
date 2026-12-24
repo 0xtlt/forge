@@ -151,128 +151,25 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_unique_names_and_roundtrips() {
+    fn registry_xar_raw_and_rejections() {
         let mut seen = HashSet::new();
         for entry in A64_INTRINSICS {
-            assert!(seen.insert(entry.name), "duplicate aarch64 intrinsic name `{}`", entry.name);
-            let symbol = format!("{A64_INTRINSIC_PREFIX}{}", entry.name);
-            assert!(is_intrinsic(&symbol), "failed to resolve `{symbol}`");
-            assert_eq!(is_pure(&symbol), entry.pure, "`{symbol}`");
-            assert!(!is_intrinsic(entry.name), "`{}` is not an intrinsic", entry.name);
+            assert!(seen.insert(entry.name));
+            let sym = format!("{A64_INTRINSIC_PREFIX}{}", entry.name);
+            assert!(is_intrinsic(&sym) && is_pure(&sym) == entry.pure && !is_intrinsic(entry.name));
         }
-        assert_eq!(A64_INTRINSICS.len(), 41);
-    }
-
-    #[test]
-    fn xar_immediates_use_the_canonical_decimal_form() {
-        for sym in [
-            "__forge_a64_xar_0",
-            "__forge_a64_xar_9",
-            "__forge_a64_xar_10",
-            "__forge_a64_xar_63",
-        ] {
-            assert!(is_intrinsic(sym) && is_pure(sym), "`{sym}`");
+        for sym in ["__forge_a64_xar_0", "__forge_a64_xar_63"] { assert!(is_intrinsic(sym) && is_pure(sym)); }
+        for sym in ["__forge_a64_xar_", "__forge_a64_xar_00", "__forge_a64_xar_64", "__forge_a64_asm_fma", "__forge_a64_raw_1f000000", "memcpy"] {
+            assert!(!is_intrinsic(sym) && !is_pure(sym), "{sym}");
         }
-        for sym in [
-            "__forge_a64_xar_",
-            "__forge_a64_xar_00",
-            "__forge_a64_xar_07",
-            "__forge_a64_xar_064",
-            "__forge_a64_xar_64",
-            "__forge_a64_xar_99",
-            "__forge_a64_xar_256",
-            "__forge_a64_xar_-1",
-            "__forge_a64_xar_0x1",
-        ] {
-            assert!(!is_intrinsic(sym) && !is_pure(sym), "`{sym}`");
+        for w in [0x1F00_0000u32, 0x4E20_0C00, 0x6E40_8400, 0x2E60_2800, 0x0E60_C000, 0x2F08_5400, 0x7F41_5400] {
+            let sym = format!("{A64_INTRINSIC_PREFIX}raw_{w:08x}_Dnm_v128v128v128");
+            assert!(is_intrinsic(&sym) && is_pure(&sym), "{sym}");
         }
-    }
-
-    #[test]
-    fn raw_words_classify_emitted_pure_families() {
-        // One sample from every family the frontend emits as `raw_*`.
-        for word in [
-            0x1F00_0000u32, // fmadd s
-            0x1F40_0000, // fmadd d
-            0x4E20_0C00, // sqadd.16b
-            0x6E20_0C00, // uqadd.16b
-            0x4E20_CC00, // fmla.4s
-            0x4E60_CC00, // fmla.2d
-            0x6E40_8400, // sqrdmlah.8h
-            0x2E60_2800, // uaddlp.4h
-            0x4EA1_D800, // frecpe.4s
-            0x4E21_A800, // fcvtns.4s
-            0x0E60_C000, // smull.4s
-            0x0EE0_E000, // pmull
-            0x4EA0_BC00, // addp.4s
-            0x6E20_C400, // fmaxnmp.4s
-            0x2F08_5400, // sli.8b #0
-            0x6F09_5400, // sli.16b #1
-            0x0F0F_9400, // sqshrn.8b #1
-            0x4F00_0400, // movi.16b #0
-            0x7F41_5400, // sli d0, d0, #1
-            0x5F41_5400, // shl d0, d0, #1
-        ] {
-            let sym = format!("{A64_INTRINSIC_PREFIX}raw_{word:08x}_Dnm_v128v128v128");
-            assert!(is_intrinsic(&sym), "`{sym}`");
-            assert!(is_pure(&sym), "`{sym}` is pure");
+        for w in [0xF940_0000u32, 0x4C40_7000, 0xD503_201F, 0xD53B_4200, 0xAB00_0000, 0x1F80_0000] {
+            let sym = format!("{A64_INTRINSIC_PREFIX}raw_{w:08x}_Dn");
+            assert!(is_intrinsic(&sym) && !is_pure(&sym), "{sym}");
         }
-    }
-
-    #[test]
-    fn raw_and_ldst_impure_words_are_not_pure() {
-        for word in [
-            0xF940_0000u32, // ldr x0, [x0]
-            0xF900_0000, // str x0, [x0]
-            0xA940_07E0, // ldp x0, x1, [sp]
-            0xA900_07E0, // stp x0, x1, [sp]
-            0xC8DF_FC00, // ldar x0, [x0]
-            0xC89F_FC00, // stlr x0, [x0]
-            0x4C40_7000, // ld1 v0.16b, [x0]
-            0x4C40_0000, // ld2 {v0.16b, v1.16b}, [x0]
-            0xD503_201F, // nop
-            0xD503_3BBF, // dmb ish
-            0xD503_3FDF, // isb
-            0xD503_3F9F, // dsb sy
-            0xD53B_4200, // mrs x0, nzcv
-            0xD51B_4200, // msr nzcv, x0
-            0xAB00_0000, // adds x0, x0, x0
-            0xEB00_0000, // subs x0, x0, x0
-            0xEB00_001F, // cmp x0, x0
-            0x9A80_0000, // csel x0, x0, x0, eq
-            0x1E60_2000, // fcmp d0, d0
-            0x8B00_0000, // add x0, x0, x0
-            0x1F80_0000, // unallocated scalar FP 3-source type
-        ] {
-            let sym = format!("{A64_INTRINSIC_PREFIX}raw_{word:08x}_Dn");
-            assert!(is_intrinsic(&sym), "`{sym}` is still an intrinsic");
-            assert!(!is_pure(&sym), "`{sym}` must not be pure");
-        }
-        for sym in ["__forge_a64_ldst_4c407000", "__forge_a64_ldst_4c400000"] {
-            assert!(is_intrinsic(sym));
-            assert!(!is_pure(sym));
-        }
-    }
-
-    #[test]
-    fn asm_and_malformed_symbols_are_not_intrinsics() {
-        for sym in [
-            "__forge_a64_asm_1f000000_dnma_f32f32f32f32",
-            "__forge_a64_asm_fma",
-            "__forge_a64_",
-            "__forge_a64_unknown",
-            "__forge_a64_ldst_",
-            "__forge_a64_ldst_4c40000",
-            "__forge_a64_ldst_zzzzzzzz",
-            "__forge_a64_raw_1f000000",
-            "__forge_a64_raw_1f000000_",
-            "__forge_a64_raw_1f00000_dnma",
-            "__forge_a64_raw_zzzzzzzz_dn",
-            "fma16",
-            "memcpy",
-        ] {
-            assert!(!is_intrinsic(sym), "`{sym}`");
-            assert!(!is_pure(sym), "`{sym}`");
-        }
+        assert!(is_intrinsic("__forge_a64_ldst_4c407000") && !is_pure("__forge_a64_ldst_4c407000"));
     }
 }

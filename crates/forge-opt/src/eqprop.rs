@@ -164,13 +164,19 @@ struct EqScratch {
 }
 
 thread_local! {
-    static EQ_SCRATCH: std::cell::RefCell<EqScratch> = std::cell::RefCell::new(EqScratch::default());
+    static EQ_SCRATCH: ScratchPool<EqScratch> = ScratchPool::default();
 }
 
-fn recycle_scratch(sc: EqScratch) {
-    if sc.uses.capacity() <= 1 << 16 && sc.stack.capacity() <= 1 << 16 {
-        let _ = EQ_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
+fn take_eq_scratch() -> ScratchGuard<EqScratch> {
+    ScratchPool::take(&EQ_SCRATCH, |sc| {
+        if sc.memo.capacity() > 1024 {
+            sc.memo = Default::default();
+        }
+        if sc.replacements.capacity() > 1024 {
+            sc.replacements = Default::default();
+        }
+        sc.uses.capacity() <= 1 << 16 && sc.stack.capacity() <= 1 << 16
+    })
 }
 
 fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
@@ -213,14 +219,13 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
     if facts.is_empty() {
         return false;
     }
-    let mut sc = EQ_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = take_eq_scratch();
     use_counts_into(f, &mut sc.uses);
     facts.retain(|&(_, x, cond, ..)| {
         let xr = f.resolve(x);
         sc.uses[xr.index()] > 1 || cond.is_some_and(|c| sc.uses[c.index()] > 1)
     });
     if facts.is_empty() {
-        recycle_scratch(sc);
         return false;
     }
     let ana = crate::util::analyses_dom(f);
@@ -318,13 +323,6 @@ fn eq_run(f: &mut Function, _cx: &PassCtx) -> bool {
             break;
         }
     }
-    if sc.memo.capacity() > 1024 {
-        sc.memo = Default::default();
-    }
-    if sc.replacements.capacity() > 1024 {
-        sc.replacements = Default::default();
-    }
-    recycle_scratch(sc);
     changed
 }
 
@@ -357,11 +355,10 @@ fn value_eq_run(f: &mut Function) -> bool {
         }
     }
     if facts.is_empty() { return false; }
-    let mut sc = EQ_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = take_eq_scratch();
     use_counts_into(f, &mut sc.uses);
     facts.retain(|&(_, from, _)| sc.uses[from.index()] > 1);
     if facts.is_empty() {
-        recycle_scratch(sc);
         return false;
     }
     let ana = analyses_dom(f);
@@ -394,7 +391,6 @@ fn value_eq_run(f: &mut Function) -> bool {
             sc.stack.extend(dt.children[b.index()].iter().copied());
         }
     }
-    recycle_scratch(sc);
     changed
 }
 
@@ -619,11 +615,10 @@ fn neq_switch_run(f: &mut Function) -> bool {
     if facts.is_empty() {
         return false;
     }
-    let mut sc = EQ_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = take_eq_scratch();
     use_counts_into(f, &mut sc.uses);
     facts.retain(|&(_, x, _)| sc.uses[x.index()] > 1);
     if facts.is_empty() {
-        recycle_scratch(sc);
         return false;
     }
     let ana = analyses_dom(f);
@@ -671,7 +666,6 @@ fn neq_switch_run(f: &mut Function) -> bool {
             break;
         }
     }
-    recycle_scratch(sc);
     changed
 }
 

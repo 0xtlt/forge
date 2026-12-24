@@ -422,36 +422,20 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let p = ptr.load_scalar(fx);
             match inner.backend_repr {
                 BackendRepr::Scalar(s) => {
-                    let ty = fx.scalar_ty(s);
-                    let v = fx.bcx.load(ty, MemFlags::VOLATILE, p, 0);
+                    let v = fx.bcx.load(fx.scalar_ty(s), MemFlags::VOLATILE, p, 0);
                     ret.write_cvalue(fx, CValue::by_val(v, inner));
                 }
                 BackendRepr::ScalarPair { a, b, b_offset } => {
-                    let (ta, tb) = (fx.scalar_ty(a), fx.scalar_ty(b));
-                    let va = fx.bcx.load(ta, MemFlags::VOLATILE, p, 0);
-                    let vb = fx.bcx.load(tb, MemFlags::VOLATILE, p, b_offset.bytes() as i32);
+                    let va = fx.bcx.load(fx.scalar_ty(a), MemFlags::VOLATILE, p, 0);
+                    let vb = fx.bcx.load(fx.scalar_ty(b), MemFlags::VOLATILE, p, b_offset.bytes() as i32);
                     ret.write_cvalue(fx, CValue::by_val_pair(va, vb, inner));
                 }
                 _ if inner.size.bytes() > 0 => {
                     let dst = if ret.try_to_ptr().is_some() { ret } else { CPlace::new_stack_slot(fx, inner) };
-                    let dst_addr = dst.to_ptr().get_addr(fx);
-                    let count = fx.bcx.iconst(fx.ptr_ty(), 1);
+                    let (dst_addr, count) = (dst.to_ptr().get_addr(fx), fx.bcx.iconst(fx.ptr_ty(), 1));
                     let align = if intrinsic == sym::unaligned_volatile_load { 1 } else { inner.align.bytes() };
-                    volatile::copy_with(
-                        &mut fx.bcx,
-                        false,
-                        dst_addr,
-                        p,
-                        count,
-                        inner.size.bytes(),
-                        align,
-                        MemFlags::VOLATILE,
-                        MemFlags::default(),
-                    );
-                    if ret.try_to_ptr().is_none() {
-                        let v = dst.to_cvalue(fx);
-                        ret.write_cvalue(fx, v);
-                    }
+                    volatile::copy_with(&mut fx.bcx, false, dst_addr, p, count, inner.size.bytes(), align, MemFlags::VOLATILE, MemFlags::default());
+                    if ret.try_to_ptr().is_none() { let v = dst.to_cvalue(fx); ret.write_cvalue(fx, v); }
                 }
                 _ => {}
             }
@@ -460,31 +444,16 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             args!(fx, args => (ptr, val));
             let p = ptr.load_scalar(fx);
             match val.layout().backend_repr {
-                BackendRepr::Scalar(_) => {
-                    let v = val.load_scalar(fx);
-                    fx.bcx.store(MemFlags::VOLATILE, v, p, 0);
-                }
+                BackendRepr::Scalar(_) => { let v = val.load_scalar(fx); fx.bcx.store(MemFlags::VOLATILE, v, p, 0); }
                 BackendRepr::ScalarPair { b_offset, .. } => {
                     let (a, b) = val.load_scalar_pair(fx);
                     fx.bcx.store(MemFlags::VOLATILE, a, p, 0);
                     fx.bcx.store(MemFlags::VOLATILE, b, p, b_offset.bytes() as i32);
                 }
                 _ if val.layout().size.bytes() > 0 => {
-                    let (src, _) = val.force_stack(fx);
-                    let src_addr = src.get_addr(fx);
-                    let count = fx.bcx.iconst(fx.ptr_ty(), 1);
+                    let (src_addr, count) = (val.force_stack(fx).0.get_addr(fx), fx.bcx.iconst(fx.ptr_ty(), 1));
                     let align = if intrinsic == sym::unaligned_volatile_store { 1 } else { val.layout().align.bytes() };
-                    volatile::copy_with(
-                        &mut fx.bcx,
-                        false,
-                        p,
-                        src_addr,
-                        count,
-                        val.layout().size.bytes(),
-                        align,
-                        MemFlags::default(),
-                        MemFlags::VOLATILE,
-                    );
+                    volatile::copy_with(&mut fx.bcx, false, p, src_addr, count, val.layout().size.bytes(), align, MemFlags::default(), MemFlags::VOLATILE);
                 }
                 _ => {}
             }
@@ -1263,21 +1232,13 @@ fn wide_rmw_value(fx: &mut FunctionCx<'_, '_, '_>, intrinsic: rustc_span::Symbol
     }
 }
 
-/// Float intrinsics on `f128` (`Type::V128`).
-fn quad_float_intrinsic<'tcx>(
-    fx: &mut FunctionCx<'_, '_, 'tcx>,
-    base: &str,
-    args: &[Spanned<Operand<'tcx>>],
-) -> Option<Value> {
+fn quad_float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, base: &str, args: &[Spanned<Operand<'tcx>>]) -> Option<Value> {
     let win64 = crate::is_win64(&fx.tcx.sess.target);
     let libcall = |fx: &mut FunctionCx<'_, '_, 'tcx>, sym_name: &str, nargs: usize| -> Value {
         if win64 {
-            let result = fx.create_stack_slot(16, 16);
-            let out = result.get_addr(fx);
+            let out = fx.create_stack_slot(16, 16).get_addr(fx);
             let mut vals = vec![out];
-            for a in &args[..nargs] {
-                vals.push(codegen_operand(fx, &a.node).force_stack(fx).0.get_addr(fx));
-            }
+            for a in &args[..nargs] { vals.push(codegen_operand(fx, &a.node).force_stack(fx).0.get_addr(fx)); }
             fx.lib_call(sym_name, &vec![Type::PTR; nargs + 1], &[], &vals);
             fx.bcx.load(Type::V128, MemFlags::NOTRAP, out, 0)
         } else {
@@ -1286,31 +1247,18 @@ fn quad_float_intrinsic<'tcx>(
         }
     };
     let minmax = |fx: &mut FunctionCx<'_, '_, 'tcx>, is_min: bool, propagate_nan: bool| -> Value {
-        let av = codegen_operand(fx, &args[0].node);
-        let bv = codegen_operand(fx, &args[1].node);
-        let a = av.load_scalar(fx);
-        let b = bv.load_scalar(fx);
-        let a_bits = fx.bitcast_to(a, Type::I128);
-        let b_bits = fx.bitcast_to(b, Type::I128);
-        let abs_mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
-        let inf = fx.iconst_bits(Type::I128, 0x7fffu128 << 112);
-        let a_abs = fx.bcx.band(a_bits, abs_mask);
-        let b_abs = fx.bcx.band(b_bits, abs_mask);
-        let a_nan = fx.bcx.icmp(IntCC::Ugt, a_abs, inf);
-        let b_nan = fx.bcx.icmp(IntCC::Ugt, b_abs, inf);
+        let (av, bv) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node));
+        let (a_val, b_val) = (av.load_scalar(fx), bv.load_scalar(fx));
+        let (a_bits, b_bits) = (fx.bitcast_to(a_val, Type::I128), fx.bitcast_to(b_val, Type::I128));
+        let (abs_mask, inf) = (fx.iconst_bits(Type::I128, u128::MAX >> 1), fx.iconst_bits(Type::I128, 0x7fffu128 << 112));
+        let (a_abs, b_abs) = (fx.bcx.band(a_bits, abs_mask), fx.bcx.band(b_bits, abs_mask));
+        let (a_nan, b_nan) = (fx.bcx.icmp(IntCC::Ugt, a_abs, inf), fx.bcx.icmp(IntCC::Ugt, b_abs, inf));
         let cmp = crate::num::quad_binop(fx, if is_min { BinOp::Lt } else { BinOp::Gt }, av, bv).load_scalar(fx);
-        let zero = fx.iconst_bits(Type::I128, 0);
-        let neg_zero = fx.iconst_bits(Type::I128, 1u128 << 127);
-        let signed_zero_pick_a = if is_min {
-            let a_nz = fx.bcx.icmp(IntCC::Eq, a_bits, neg_zero);
-            let b_pz = fx.bcx.icmp(IntCC::Eq, b_bits, zero);
-            fx.bcx.band(a_nz, b_pz)
-        } else {
-            let a_pz = fx.bcx.icmp(IntCC::Eq, a_bits, zero);
-            let b_nz = fx.bcx.icmp(IntCC::Eq, b_bits, neg_zero);
-            fx.bcx.band(a_pz, b_nz)
-        };
-        let pick_a = fx.bcx.bor(cmp, signed_zero_pick_a);
+        let (zero, neg_zero) = (fx.iconst_bits(Type::I128, 0), fx.iconst_bits(Type::I128, 1u128 << 127));
+        let (z_a, z_b) = if is_min { (neg_zero, zero) } else { (zero, neg_zero) };
+        let (za, zb) = (fx.bcx.icmp(IntCC::Eq, a_bits, z_a), fx.bcx.icmp(IntCC::Eq, b_bits, z_b));
+        let sz_pick_a = fx.bcx.band(za, zb);
+        let pick_a = fx.bcx.bor(cmp, sz_pick_a);
         let ordered = fx.bcx.select(pick_a, a_bits, b_bits);
         let res_bits = if propagate_nan {
             let any_nan = fx.bcx.bor(a_nan, b_nan);
@@ -1325,29 +1273,22 @@ fn quad_float_intrinsic<'tcx>(
     Some(match base {
         "fabs" => {
             let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
-            let bits = fx.bitcast_to(a, Type::I128);
-            let mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
+            let (bits, mask) = (fx.bitcast_to(a, Type::I128), fx.iconst_bits(Type::I128, u128::MAX >> 1));
             let cleared = fx.bcx.band(bits, mask);
             fx.bitcast_to(cleared, Type::V128)
         }
         "copysign" => {
-            let a = codegen_operand(fx, &args[0].node).load_scalar(fx);
-            let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
-            let a_bits = fx.bitcast_to(a, Type::I128);
-            let b_bits = fx.bitcast_to(b, Type::I128);
-            let mag_mask = fx.iconst_bits(Type::I128, u128::MAX >> 1);
-            let sign_mask = fx.iconst_bits(Type::I128, 1u128 << 127);
-            let mag = fx.bcx.band(a_bits, mag_mask);
-            let sign = fx.bcx.band(b_bits, sign_mask);
+            let (a, b) = (codegen_operand(fx, &args[0].node).load_scalar(fx), codegen_operand(fx, &args[1].node).load_scalar(fx));
+            let (a_bits, b_bits) = (fx.bitcast_to(a, Type::I128), fx.bitcast_to(b, Type::I128));
+            let (mag_mask, sign_mask) = (fx.iconst_bits(Type::I128, u128::MAX >> 1), fx.iconst_bits(Type::I128, 1u128 << 127));
+            let (mag, sign) = (fx.bcx.band(a_bits, mag_mask), fx.bcx.band(b_bits, sign_mask));
             let combined = fx.bcx.bor(mag, sign);
             fx.bitcast_to(combined, Type::V128)
         }
         "powi" => {
             let b = codegen_operand(fx, &args[1].node).load_scalar(fx);
             if win64 {
-                let a = codegen_operand(fx, &args[0].node).force_stack(fx).0.get_addr(fx);
-                let result = fx.create_stack_slot(16, 16);
-                let out = result.get_addr(fx);
+                let (a, out) = (codegen_operand(fx, &args[0].node).force_stack(fx).0.get_addr(fx), fx.create_stack_slot(16, 16).get_addr(fx));
                 fx.lib_call("__powitf2", &[Type::PTR, Type::PTR, Type::I32], &[], &[out, a, b]);
                 fx.bcx.load(Type::V128, MemFlags::NOTRAP, out, 0)
             } else {
@@ -1360,9 +1301,7 @@ fn quad_float_intrinsic<'tcx>(
         "minimum" => minmax(fx, true, true),
         "maximum" => minmax(fx, false, true),
         "fmuladd" => {
-            let a = codegen_operand(fx, &args[0].node);
-            let b = codegen_operand(fx, &args[1].node);
-            let c = codegen_operand(fx, &args[2].node);
+            let (a, b, c) = (codegen_operand(fx, &args[0].node), codegen_operand(fx, &args[1].node), codegen_operand(fx, &args[2].node));
             let prod = crate::num::quad_binop(fx, BinOp::Mul, a, b);
             crate::num::quad_binop(fx, BinOp::Add, prod, c).load_scalar(fx)
         }
@@ -1848,20 +1787,10 @@ mod volatile {
     #[cfg(all(test, feature = "backend"))]
     mod tests {
         use super::*;
+        use crate::test_support::{ScratchDir, forge_rustc, plugin, run_ok};
         use forge_ir::{Function, InstData, Linkage, MemOpKind, Module, Signature};
 
-        #[derive(Debug, PartialEq)]
-        struct Counts {
-            loads: usize,
-            stores: usize,
-            memops: usize,
-        }
-
-        /// Optimizes a function that runs `op(bcx, dst, src, count)` on a
-        /// `size`-byte local overwritten right after and never read, with
-        /// the memory of a `noalias` argument as the other operand. Counts
-        /// its volatile accesses and memory operations.
-        fn optimized(size: u32, count: Option<i64>, op: impl Fn(&mut FunctionBuilder<'_>, Value, Value, Value)) -> Counts {
+        fn optimized(size: u32, count: Option<i64>, op: impl Fn(&mut FunctionBuilder<'_>, Value, Value, Value)) -> (usize, usize, usize) {
             let sig = Signature::new(&[Type::PTR, Type::PTR], &[]);
             let mut m = Module::new();
             let id = m.declare_func("f", sig.clone(), Linkage::Export);
@@ -1870,15 +1799,13 @@ mod volatile {
             let mut ssa = forge_ir::builder::SsaState::default();
             let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
             let entry = bcx.create_block();
-            let src = bcx.append_block_param(entry, Type::PTR);
-            let n = bcx.append_block_param(entry, Type::PTR);
+            let (src, n_p) = (bcx.append_block_param(entry, Type::PTR), bcx.append_block_param(entry, Type::PTR));
             bcx.switch_to_block(entry);
             bcx.seal_block(entry);
             let dst = bcx.stack_addr(slot, 0);
-            let n = count.map_or(n, |c| bcx.iconst(Type::PTR, c));
+            let n = count.map_or(n_p, |c| bcx.iconst(Type::PTR, c));
             op(&mut bcx, dst, src, n);
-            let zero = bcx.iconst(Type::I8, 0);
-            let len = bcx.iconst(Type::PTR, size.into());
+            let (zero, len) = (bcx.iconst(Type::I8, 0), bcx.iconst(Type::PTR, size.into()));
             bcx.memop(MemOpKind::Set, dst, zero, len);
             bcx.ret(&[]);
             bcx.finalize();
@@ -1887,228 +1814,103 @@ mod volatile {
             forge_ir::verify::verify_module(&m).unwrap();
             forge::optimize_module(&mut m, forge::OptLevel::O3);
             forge_ir::verify::verify_module(&m).unwrap();
-            let mut c = Counts { loads: 0, stores: 0, memops: 0 };
+            let (mut l, mut s, mut o) = (0, 0, 0);
             for f in m.bodies.iter().flatten() {
-                for &b in &f.layout {
-                    for &i in f.block_insts(b) {
-                        match *f.inst(i) {
-                            InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.loads += 1,
-                            InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => c.stores += 1,
-                            InstData::MemOp { .. } => c.memops += 1,
-                            _ => {}
-                        }
+                for (_, i) in f.layout_insts() {
+                    match *f.inst(i) {
+                        InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => l += 1,
+                        InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => s += 1,
+                        InstData::MemOp { .. } => o += 1,
+                        _ => {}
                     }
                 }
             }
-            c
+            (l, s, o)
         }
 
         #[test]
-        fn dead_bulk_operations_survive_only_as_volatile() {
-            // The optimizer does delete the ordinary operations.
-            let plain = |kind| {
-                optimized(64, Some(24), move |b, d, s, n| {
-                    let s = if kind == MemOpKind::Set { b.iconst(Type::I8, 7) } else { s };
-                    b.memop(kind, d, s, n);
-                })
-            };
+        fn volatile_bulk_pieces_steps_and_asymmetric_flags() {
             for kind in [MemOpKind::Copy, MemOpKind::Move, MemOpKind::Set] {
-                assert_eq!(plain(kind), Counts { loads: 0, stores: 0, memops: 0 });
+                assert_eq!(optimized(64, Some(24), move |b, d, s, n| { let v = if kind == MemOpKind::Set { b.iconst(Type::I8, 7) } else { s }; b.memop(kind, d, v, n); }), (0, 0, 0));
             }
-            for overlap in [false, true] {
-                let c = optimized(64, Some(27), |b, d, s, n| copy(b, overlap, d, s, n, 1, 1));
-                assert_eq!(c, Counts { loads: 5, stores: 5, memops: 0 });
-                let c = optimized(64, Some(3), |b, d, s, n| copy(b, overlap, d, s, n, 12, 4));
-                assert_eq!(c, Counts { loads: 5, stores: 5, memops: 0 });
-                // Runtime and large constant extents: loops. The overwriting
-                // memset may stay after one, nothing else.
+            for ov in [false, true] {
+                assert_eq!(optimized(64, Some(27), |b, d, s, n| copy(b, ov, d, s, n, 1, 1)), (5, 5, 0));
+                assert_eq!(optimized(64, Some(3), |b, d, s, n| copy(b, ov, d, s, n, 12, 4)), (5, 5, 0));
                 for (elem, align) in [(1, 1), (4, 4), (12, 4), (16, 8)] {
                     for count in [None, Some(4096)] {
-                        let c = optimized(1 << 16, count, |b, d, s, n| copy(b, overlap, d, s, n, elem, align));
-                        assert!(c.loads >= 1 && c.loads == c.stores && c.memops <= 1, "{c:?}");
+                        let (l, s, o) = optimized(1 << 16, count, |b, d, s, n| copy(b, ov, d, s, n, elem, align));
+                        assert!(l >= 1 && l == s && o <= 1);
                     }
                 }
             }
-            let byte = |b: &mut FunctionBuilder<'_>| b.iconst(Type::I8, 7);
-            let c = optimized(64, Some(27), |b, d, _, n| { let v = byte(b); set(b, d, v, n, 1, 1) });
-            assert_eq!(c, Counts { loads: 0, stores: 5, memops: 0 });
+            assert_eq!(optimized(64, Some(27), |b, d, _, n| { let v = b.iconst(Type::I8, 7); set(b, d, v, n, 1, 1) }), (0, 5, 0));
             for count in [None, Some(4096)] {
-                let c = optimized(1 << 16, count, |b, d, _, n| { let v = byte(b); set(b, d, v, n, 2, 2) });
-                assert!(c.loads == 0 && c.stores >= 1 && c.memops <= 1, "{c:?}");
+                let (l, s, o) = optimized(1 << 16, count, |b, d, _, n| { let v = b.iconst(Type::I8, 7); set(b, d, v, n, 2, 2) });
+                assert!(l == 0 && s >= 1 && o <= 1);
             }
-        }
-
-        #[test]
-        fn empty_bulk_operations_access_nothing() {
             for (count, elem) in [(Some(0), 8), (None, 0), (Some(5), 0)] {
-                let none = Counts { loads: 0, stores: 0, memops: 0 };
-                assert_eq!(optimized(64, count, |b, d, s, n| copy(b, true, d, s, n, elem, 1)), none);
-                assert_eq!(optimized(64, count, |b, d, s, n| copy(b, false, d, s, n, elem, 1)), none);
-                assert_eq!(optimized(64, count, |b, d, _, n| { let v = b.iconst(Type::I8, 7); set(b, d, v, n, elem, 1) }), none);
+                assert_eq!(optimized(64, count, |b, d, s, n| copy(b, true, d, s, n, elem, 1)), (0, 0, 0));
+                assert_eq!(optimized(64, count, |b, d, s, n| copy(b, false, d, s, n, elem, 1)), (0, 0, 0));
+                assert_eq!(optimized(64, count, |b, d, _, n| { let v = b.iconst(Type::I8, 7); set(b, d, v, n, elem, 1) }), (0, 0, 0));
             }
-        }
-
-        #[test]
-        fn pieces_and_steps_cover_every_byte_once() {
             for n in 0..=INLINE_BYTES {
                 let mut end = 0;
-                for (off, ty) in pieces(n) {
-                    assert_eq!(off as u64, end);
-                    end += u64::from(ty.bytes());
-                }
+                for (off, ty) in pieces(n) { assert_eq!(off as u64, end); end += u64::from(ty.bytes()); }
                 assert_eq!(end, n);
             }
             for elem in 1..=40u64 {
                 for align in [1, 2, 4, 8, 16].into_iter().filter(|a| elem.is_multiple_of(*a)) {
-                    // What the last step leaves must be nothing.
                     assert!(elem.is_multiple_of(steps(None, elem, align).last().unwrap()));
-                    for count in 0..40 {
-                        assert!((elem * count).is_multiple_of(steps(Some(count as i64), elem, align).last().unwrap()));
-                    }
+                    for count in 0..40 { assert!((elem * count).is_multiple_of(steps(Some(count as i64), elem, align).last().unwrap())); }
                 }
             }
-        }
-
-        #[test]
-        fn asymmetric_volatile_flags_survive_when_the_other_side_is_dead() {
             for elem in [24u64, 80] {
-                let read = optimized(80, Some(1), |b, d, s, n| {
-                    copy_with(b, false, d, s, n, elem, 8, MemFlags::VOLATILE, MemFlags::default());
-                });
-                assert!(read.loads >= 1 && read.stores == 0 && read.memops == 0, "elem={elem}: {read:?}");
-                let write = optimized(80, Some(1), |b, d, s, n| {
-                    copy_with(b, false, s, d, n, elem, 8, MemFlags::default(), MemFlags::VOLATILE);
-                });
-                assert!(write.stores >= 1 && write.memops == 0, "elem={elem}: {write:?}");
+                let (l, s, o) = optimized(80, Some(1), |b, d, s, n| copy_with(b, false, d, s, n, elem, 8, MemFlags::VOLATILE, MemFlags::default()));
+                assert!(l >= 1 && s == 0 && o == 0);
+                let (_, s, o) = optimized(80, Some(1), |b, d, s, n| copy_with(b, false, s, d, n, elem, 8, MemFlags::default(), MemFlags::VOLATILE));
+                assert!(s >= 1 && o == 0);
             }
         }
 
         #[test]
         fn volatile_load_and_store_of_non_scalars_stay_volatile() {
-            let lib_name = if cfg!(target_os = "windows") {
-                "rustc_codegen_forge.dll"
-            } else if cfg!(target_os = "macos") {
-                "librustc_codegen_forge.dylib"
-            } else {
-                "librustc_codegen_forge.so"
-            };
-            let plugin = std::env::var_os("FORGE_BACKEND")
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    let exe = std::env::current_exe().ok()?;
-                    exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
-                })
-                .or_else(|| {
-                    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../target-plugin/release")
-                        .join(lib_name);
-                    p.is_file().then_some(p)
-                });
-            let Some(plugin) = plugin.filter(|p| p.is_file()) else {
-                eprintln!("skipped: {lib_name} not built yet");
-                return;
-            };
-            let dir = std::env::temp_dir().join(format!("forge-vol-nonscalar-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let rs = dir.join("probe.rs");
-            let obj = dir.join("probe.o");
-            std::fs::write(
-                &rs,
-                r#"
+            let Some(plugin) = plugin() else { return };
+            let dir = ScratchDir::new("vol-nonscalar");
+            let rs = dir.write("probe.rs", r#"
 use std::ptr::{read_volatile, write_volatile};
-
-#[unsafe(no_mangle)]
-pub unsafe fn vol_read_pair(p: *const (u64, u64)) -> u64 {
-    let _ = unsafe { read_volatile(p) };
-    42
-}
-
-#[unsafe(no_mangle)]
-pub unsafe fn vol_write_pair(p: *mut (u64, u64)) {
-    unsafe {
-        write_volatile(p, (10, 20));
-        write_volatile(p, (30, 40));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe fn vol_read_mem(p: *const [u64; 3]) -> u64 {
-    let _ = unsafe { read_volatile(p) };
-    42
-}
-
-#[unsafe(no_mangle)]
-pub unsafe fn vol_write_mem(p: *mut [u64; 3]) {
-    unsafe {
-        write_volatile(p, [1, 2, 3]);
-        write_volatile(p, [4, 5, 6]);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe fn vol_read_large(p: *const [u8; 80]) -> u64 {
-    let _ = unsafe { read_volatile(p) };
-    42
-}
-
-#[unsafe(no_mangle)]
-pub unsafe fn vol_write_large(p: *mut [u8; 80], v: &[u8; 80]) {
-    unsafe { write_volatile(p, *v) };
-}
-"#,
-            )
-            .unwrap();
-            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-            let out = std::process::Command::new(&rustc)
-                .env("FORGE_DUMP_MODULE", "1")
-                .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
-                .arg(format!("-Zcodegen-backend={}", plugin.display()))
-                .args(["--crate-type=lib", "--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--emit=obj"])
-                .arg(&rs)
-                .arg("-o")
-                .arg(&obj)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
+#[unsafe(no_mangle)] pub unsafe fn vol_read_pair(p: *const (u64, u64)) -> u64 { let _ = unsafe { read_volatile(p) }; 42 }
+#[unsafe(no_mangle)] pub unsafe fn vol_write_pair(p: *mut (u64, u64)) { unsafe { write_volatile(p, (10, 20)); write_volatile(p, (30, 40)); } }
+#[unsafe(no_mangle)] pub unsafe fn vol_read_mem(p: *const [u64; 3]) -> u64 { let _ = unsafe { read_volatile(p) }; 42 }
+#[unsafe(no_mangle)] pub unsafe fn vol_write_mem(p: *mut [u64; 3]) { unsafe { write_volatile(p, [1, 2, 3]); write_volatile(p, [4, 5, 6]); } }
+#[unsafe(no_mangle)] pub unsafe fn vol_read_large(p: *const [u8; 80]) -> u64 { let _ = unsafe { read_volatile(p) }; 42 }
+#[unsafe(no_mangle)] pub unsafe fn vol_write_large(p: *mut [u8; 80], v: &[u8; 80]) { unsafe { write_volatile(p, *v) }; }
+"#);
+            let out = run_ok(
+                forge_rustc(&plugin).env("FORGE_DUMP_MODULE", "1").env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+                    .args(["--crate-type=lib", "--edition=2024", "-Copt-level=3", "-Cpanic=abort", "--emit=obj"])
+                    .arg(&rs).arg("-o").arg(dir.join("probe.o")),
+                "vol-nonscalar",
+            );
             let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "rustc failed:\n{stderr}");
-
-            // Extract dumped module body and optimize at O3 so dead non-volatile
-            // operations are eliminated just as in real builds.
-            let banner = "; ===== module ";
-            let ir = stderr
-                .split_once(banner)
-                .and_then(|(_, rest)| rest.split_once('\n'))
-                .map(|(_, body)| body)
-                .unwrap_or_else(|| panic!("missing module dump:\n{stderr}"));
-            let mut m = forge_ir::parse::parse_module(ir).expect("dumped IR parses");
+            let ir = stderr.split_once("; ===== module ").and_then(|(_, r)| r.split_once('\n')).unwrap().1;
+            let mut m = forge_ir::parse::parse_module(ir).unwrap();
             forge::optimize_module(&mut m, forge::OptLevel::O3);
-
             let counts = |name: &str| {
-                let id = m.decls.func_by_name(name).unwrap_or_else(|| panic!("missing {name}"));
-                let f = m.bodies[id.index()].as_ref().unwrap();
-                let (mut loads, mut stores) = (0usize, 0usize);
-                for &b in &f.layout {
-                    for &i in f.block_insts(b) {
-                        match *f.inst(i) {
-                            InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => loads += 1,
-                            InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => stores += 1,
-                            _ => {}
-                        }
+                let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+                let (mut l, mut s) = (0, 0);
+                for (_, i) in f.layout_insts() {
+                    match *f.inst(i) {
+                        InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE) => l += 1,
+                        InstData::Store { flags, .. } if flags.contains(MemFlags::VOLATILE) => s += 1,
+                        _ => {}
                     }
                 }
-                (loads, stores)
+                (l, s)
             };
-
-            assert_eq!(counts("vol_read_pair"), (2, 0));
-            assert_eq!(counts("vol_write_pair"), (0, 4));
-            assert_eq!(counts("vol_read_mem"), (3, 0));
-            assert_eq!(counts("vol_write_mem"), (0, 6));
-            let (l, s) = counts("vol_read_large");
-            assert!(l >= 1 && s == 0, "vol_read_large: ({l}, {s})");
-            let (l, s) = counts("vol_write_large");
-            assert!(l == 0 && s >= 1, "vol_write_large: ({l}, {s})");
+            assert_eq!((counts("vol_read_pair"), counts("vol_write_pair"), counts("vol_read_mem"), counts("vol_write_mem")), ((2, 0), (0, 4), (3, 0), (0, 6)));
+            let (rl, rs) = counts("vol_read_large");
+            let (wl, ws) = counts("vol_write_large");
+            assert!(rl >= 1 && rs == 0 && wl == 0 && ws >= 1);
         }
     }
 }

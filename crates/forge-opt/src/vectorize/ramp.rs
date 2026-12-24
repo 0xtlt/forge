@@ -68,7 +68,7 @@ fn match_ramp(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Ramp> {
     if next.len() != 2 {
         return None;
     }
-    let pn = crate::unroll::strip_nonnull(f, next[pi]);
+    let pn = strip_nonnull(f, next[pi]);
     let vn = f.resolve(next[vi]);
     let other = |r: Value, base: Value| {
         let InstData::Binary {
@@ -78,10 +78,7 @@ fn match_ramp(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Ramp> {
         else {
             return None;
         };
-        let (x, y) = (
-            crate::unroll::strip_nonnull(f, x),
-            crate::unroll::strip_nonnull(f, y),
-        );
+        let (x, y) = (strip_nonnull(f, x), strip_nonnull(f, y));
         if x == base {
             Some(y)
         } else if y == base {
@@ -103,10 +100,7 @@ fn match_ramp(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Ramp> {
     if (if invert { cc.inverse() } else { cc }) != IntCC::Ne {
         return None;
     }
-    let (x, y) = (
-        crate::unroll::strip_nonnull(f, x),
-        crate::unroll::strip_nonnull(f, y),
-    );
+    let (x, y) = (strip_nonnull(f, x), strip_nonnull(f, y));
     let tested = if bottom { pn } else { p };
     let bound = if x == tested {
         y
@@ -137,7 +131,7 @@ fn match_ramp(f: &Function, cfg: &Cfg, chain: &[Block]) -> Option<Ramp> {
                     offset,
                     flags: fl,
                 } => {
-                    let addr = crate::unroll::strip_nonnull(f, addr);
+                    let addr = strip_nonnull(f, addr);
                     if bb != b
                         || f.resolve(value) != v
                         || !((addr == p && offset == 0) || (addr == pn && offset == -4))
@@ -452,11 +446,12 @@ pub(super) fn run(f: &mut Function, wide: bool) -> bool {
     if cands.is_empty() {
         return false;
     }
-    let mut cfg = Cfg::compute(f);
+    let mut ana = analyses(f);
     for chain in cands {
-        if let Some(r) = match_ramp(f, &cfg, &chain) {
+        if let Some(r) = match_ramp(f, &ana.cfg, &chain) {
+            drop(ana);
             transform(f, r, wide);
-            cfg = Cfg::compute(f);
+            ana = analyses(f);
             changed = true;
         }
     }

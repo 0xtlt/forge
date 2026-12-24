@@ -1,5 +1,4 @@
-//! Let an object cache intercept compiler names resolved through Cargo's
-//! PATH: ccache, or the built-in one (see `native_objects.rs`) without it.
+//! Intercept compiler names on Cargo's PATH via ccache or the built-in object cache (`native_objects.rs`).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -8,22 +7,26 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::native_objects;
+use crate::binfmt::{BinaryFormat, parse_dynamic_deps};
 use crate::hash::Hasher;
+use crate::native_objects;
 
 const DRIVERS: &[&str] = &["cc", "c++", "clang", "clang++", "gcc", "g++"];
 const CHECK: &str = "forge-ccache-compiler-check";
 const CHECK_COMMAND: &str = "forge-ccache-compiler-check %compiler%";
 const WRAPPERS: &str = "__FORGE_NATIVE_WRAPPERS";
-/// The directory, below the Forge home's `cache`, of the alias directories.
 pub(super) const WRAPPER_DIR: &str = "native-wrappers";
-/// What the environment says about the toolchain.
 pub(super) const TOOL_ENV: [&[&str]; 2] = [crate::wrapper::APPLE_TOOL_ENV, &["TOOLCHAINS", "DRIVERKIT_DEPLOYMENT_TARGET"]];
 const XCODE_DEVELOPER: &str = "__FORGE_NATIVE_DEVELOPER_DIR";
 const XCODE_SDK: &str = "__FORGE_NATIVE_SDKROOT";
+const RESPECTS_CACHE_FILE: &str = "ccache-respects";
+const MAX_RESPECTS_ENTRIES: usize = 16;
+const BINARY_HASH_CACHE_FILE: &str = "native-binary-hashes";
+const MAX_BINARY_HASH_ENTRIES: usize = 64;
+const BINARY_HASH_BUF_SIZE: usize = 64 * 1024;
+const MAX_TOOLCHAIN_SHARED_LIBS: usize = 32;
 
 pub(super) fn find(path: &[PathBuf], name: &OsStr) -> Option<PathBuf> {
     path.iter()
@@ -40,14 +43,11 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
         cmd.env("PATH", path);
         return None;
     }
-    let dirs: Vec<_> = std::env::split_paths(&path)
-        .filter(|dir| Some(dir.as_os_str()) != inherited.as_deref())
-        .collect();
+    let dirs: Vec<_> = std::env::split_paths(&path).filter(|d| Some(d.as_os_str()) != inherited.as_deref()).collect();
     let path = if inherited.is_some() {
         cmd.env_remove(WRAPPERS);
         if std::env::var_os("CCACHE_COMPILERCHECK").as_deref() == Some(OsStr::new(CHECK_COMMAND)) {
-            cmd.env_remove("CCACHE_COMPILERCHECK")
-                .env_remove("CCACHE_NODIRECT");
+            cmd.env_remove("CCACHE_COMPILERCHECK").env_remove("CCACHE_NODIRECT");
         }
         std::env::join_paths(&dirs).unwrap_or(path)
     } else {
@@ -69,9 +69,8 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
         && let Some(wrappers) = make_wrappers(&dirs, &cache)
         && let Ok(path) = std::env::join_paths(std::iter::once(&wrappers).chain(&dirs))
     {
-        // Preprocess even on hits so the appearance of a previously absent
-        // header affects the result. The check identifies the Xcode compiler
-        // behind /usr/bin/cc without bypassing that launcher's SDK selection.
+        // Preprocess on hits so newly appearing headers invalidate; compilercheck
+        // identifies the Xcode compiler without bypassing /usr/bin/cc's SDK selection.
         cmd.env(WRAPPERS, wrappers)
             .env("PATH", path)
             .env("CCACHE_NODIRECT", "1")
@@ -87,17 +86,32 @@ pub(super) fn configure(cmd: &mut Command, path: OsString, no_store: bool) -> Op
 }
 
 pub(super) fn hash_metadata(hash: &mut Hasher, md: &fs::Metadata) {
-    for value in [
-        md.dev(),
-        md.ino(),
-        md.size(),
-        md.mtime() as u64,
-        md.mtime_nsec() as u64,
-        md.ctime() as u64,
-        md.ctime_nsec() as u64,
-    ] {
-        hash.field(value.to_le_bytes());
+    for v in [md.dev(), md.ino(), md.size(), md.mtime() as u64, md.mtime_nsec() as u64, md.ctime() as u64, md.ctime_nsec() as u64] {
+        hash.field(v.to_le_bytes());
     }
+}
+
+fn kv_cache_get(file: &Path, key: &str, valid: impl Fn(&str) -> bool) -> Option<String> {
+    fs::read_to_string(file).ok()?.lines().find_map(|line| {
+        let (k, v) = line.split_once('\t')?;
+        (k == key && valid(v)).then(|| v.to_string())
+    })
+}
+
+fn kv_cache_put(file: &Path, key: &str, value: &str, max: usize, valid: impl Fn(&str) -> bool) {
+    let mut entries = Vec::with_capacity(max);
+    entries.push(format!("{key}\t{value}"));
+    if let Ok(existing) = fs::read_to_string(file) {
+        for line in existing.lines() {
+            if entries.len() >= max {
+                break;
+            }
+            if let Some((k, v)) = line.split_once('\t') && k != key && valid(v) {
+                entries.push(format!("{k}\t{v}"));
+            }
+        }
+    }
+    let _ = crate::store::write_private_file_atomic(file, format!("{}\n", entries.join("\n")).as_bytes());
 }
 
 fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
@@ -108,32 +122,30 @@ fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
     hash_metadata(&mut hash, &md);
     hash.field(path.as_encoded_bytes());
     let mut env_vars: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(k, _)| {
-            k.to_str().is_some_and(|name| {
-                name.starts_with("CCACHE_") || matches!(name, "HOME" | "XDG_CONFIG_HOME")
-            })
-        })
+        .filter(|(k, _)| k.to_str().is_some_and(|n| n.starts_with("CCACHE_") || matches!(n, "HOME" | "XDG_CONFIG_HOME")))
         .collect();
     env_vars.sort_unstable();
     for (k, v) in &env_vars {
         hash.field(k.as_encoded_bytes());
         hash.field(v.as_encoded_bytes());
     }
-    let mut config_paths: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("CCACHE_CONFIGPATH") {
-        config_paths.push(PathBuf::from(p));
-    }
-    if let Some(p) = std::env::var_os("CCACHE_DIR") {
-        config_paths.push(PathBuf::from(p).join("ccache.conf"));
-    }
-    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME") {
-        config_paths.push(PathBuf::from(p).join("ccache/ccache.conf"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        config_paths.push(home.join(".config/ccache/ccache.conf"));
-        config_paths.push(home.join("Library/Preferences/ccache/ccache.conf"));
-        config_paths.push(home.join(".ccache/ccache.conf"));
+    let mut config_paths: Vec<PathBuf> = [
+        ("CCACHE_CONFIGPATH", ""),
+        ("CCACHE_DIR", "ccache.conf"),
+        ("XDG_CONFIG_HOME", "ccache/ccache.conf"),
+    ]
+    .into_iter()
+    .filter_map(|(var, rel)| {
+        let p = PathBuf::from(std::env::var_os(var)?);
+        Some(if rel.is_empty() { p } else { p.join(rel) })
+    })
+    .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        config_paths.extend([
+            home.join(".config/ccache/ccache.conf"),
+            home.join("Library/Preferences/ccache/ccache.conf"),
+            home.join(".ccache/ccache.conf"),
+        ]);
     }
     config_paths.push(PathBuf::from("/etc/ccache.conf"));
     if let Some(prefix) = canon.parent().and_then(Path::parent) {
@@ -152,25 +164,11 @@ fn respects_path_cache_key(cache: &Path, path: &OsStr) -> Option<String> {
     Some(hash.hex())
 }
 
-const RESPECTS_CACHE_FILE: &str = "ccache-respects";
-const MAX_RESPECTS_ENTRIES: usize = 16;
-const BINARY_HASH_CACHE_FILE: &str = "native-binary-hashes";
-const MAX_BINARY_HASH_ENTRIES: usize = 64;
-const BINARY_HASH_BUF_SIZE: usize = 64 * 1024;
-
 pub(super) fn binary_content_hash(path: &Path, file: &mut fs::File) -> Option<String> {
-    let cache_dir = crate::store::forge_home().join("cache");
-    binary_content_hash_in(path, file, &cache_dir, SystemTime::now())
+    binary_content_hash_in(path, file, &crate::store::forge_home().join("cache"), SystemTime::now())
 }
 
-fn binary_content_hash_in(
-    path: &Path,
-    file: &mut fs::File,
-    cache_dir: &Path,
-    started: SystemTime,
-) -> Option<String> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
+fn binary_content_hash_in(path: &Path, file: &mut fs::File, cache_dir: &Path, started: SystemTime) -> Option<String> {
     let md = file.metadata().ok()?;
     if !md.is_file() {
         return None;
@@ -182,17 +180,8 @@ fn binary_content_hash_in(
     hash_metadata(&mut key_h, &md);
     let memo_key = key_h.hex();
     let cache_file = cache_dir.join(BINARY_HASH_CACHE_FILE);
-    if settled
-        && let Ok(text) = fs::read_to_string(&cache_file)
-    {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('\t')
-                && k == memo_key
-                && crate::store::valid_blob_id(v)
-            {
-                return Some(v.to_string());
-            }
-        }
+    if settled && let Some(v) = kv_cache_get(&cache_file, &memo_key, crate::store::valid_blob_id) {
+        return Some(v);
     }
 
     file.seek(SeekFrom::Start(0)).ok()?;
@@ -205,462 +194,18 @@ fn binary_content_hash_in(
         }
         hasher.update(&buf[..n]);
     }
-    let after = crate::store::FileIdentity::from_file(file)?;
-    if after != before {
+    if crate::store::FileIdentity::from_file(file)? != before {
         return None;
     }
     let digest = hasher.finalize().to_hex().to_string();
-
     if settled {
-        let mut entries = Vec::with_capacity(MAX_BINARY_HASH_ENTRIES);
-        entries.push(format!("{memo_key}\t{digest}"));
-        if let Ok(existing) = fs::read_to_string(&cache_file) {
-            for line in existing.lines() {
-                if entries.len() >= MAX_BINARY_HASH_ENTRIES {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once('\t')
-                    && k != memo_key
-                    && crate::store::valid_blob_id(v)
-                {
-                    entries.push(format!("{k}\t{v}"));
-                }
-            }
-        }
-        let body = format!("{}\n", entries.join("\n"));
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let tmp = cache_dir.join(format!(".{BINARY_HASH_CACHE_FILE}.tmp.{}.{seq}", std::process::id()));
-        if crate::store::with_private_parent(&tmp, || fs::write(&tmp, &body)).is_ok()
-            && fs::rename(&tmp, &cache_file).is_err()
-        {
-            let _ = fs::remove_file(&tmp);
-        }
+        kv_cache_put(&cache_file, &memo_key, &digest, MAX_BINARY_HASH_ENTRIES, crate::store::valid_blob_id);
     }
     Some(digest)
 }
 
-const MAX_TOOLCHAIN_SHARED_LIBS: usize = 32;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BinaryFormat {
-    Elf,
-    MachO,
-}
-
-struct NeededLib {
-    name: String,
-    weak: bool,
-}
-
-struct DynamicDeps {
-    format: BinaryFormat,
-    needed: Vec<NeededLib>,
-    rpaths: Vec<String>,
-    runpaths: Vec<String>,
-}
-
-fn read_up_to(file: &mut fs::File, max_len: usize) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(max_len.min(4096));
-    let mut chunk = [0u8; 4096];
-    while buf.len() < max_len {
-        let to_read = (max_len - buf.len()).min(chunk.len());
-        let n = file.read(&mut chunk[..to_read]).ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Some(buf)
-}
-
-fn read_cstr_from_slice(bytes: &[u8]) -> Option<String> {
-    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let s = std::str::from_utf8(&bytes[..end]).ok()?;
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-fn read_cstr_at(file: &mut fs::File, base_off: u64, max_strsz: u64, str_off: u64) -> Option<String> {
-    if str_off >= max_strsz {
-        return None;
-    }
-    let pos = base_off.checked_add(str_off)?;
-    let limit = usize::try_from((max_strsz - str_off).min(4096)).ok()?;
-    file.seek(SeekFrom::Start(pos)).ok()?;
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 256];
-    while out.len() < limit {
-        let to_read = (limit - out.len()).min(chunk.len());
-        let n = file.read(&mut chunk[..to_read]).ok()?;
-        if n == 0 {
-            break;
-        }
-        if let Some(nul) = chunk[..n].iter().position(|&b| b == 0) {
-            out.extend_from_slice(&chunk[..nul]);
-            let s = std::str::from_utf8(&out).ok()?;
-            return (!s.is_empty()).then(|| s.to_string());
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
-    None
-}
-
-fn parse_dynamic_deps(file: &mut fs::File) -> Option<DynamicDeps> {
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).ok()?;
-    match magic {
-        [0x7f, b'E', b'L', b'F'] => parse_elf_deps(file),
-        [0xCA, 0xFE, 0xBA, 0xBE] | [0xCA, 0xFE, 0xBA, 0xBF] => parse_fat_macho_deps(file, magic),
-        [0xFE, 0xED, 0xFA, 0xCE]
-        | [0xCE, 0xFA, 0xED, 0xFE]
-        | [0xFE, 0xED, 0xFA, 0xCF]
-        | [0xCF, 0xFA, 0xED, 0xFE] => parse_thin_macho_deps(file, 0),
-        _ => None,
-    }
-}
-
-fn parse_elf_deps(file: &mut fs::File) -> Option<DynamicDeps> {
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut hdr = [0u8; 64];
-    file.read_exact(&mut hdr[..52]).ok()?;
-    let is_64 = match hdr[4] {
-        1 => false,
-        2 => {
-            file.read_exact(&mut hdr[52..64]).ok()?;
-            true
-        }
-        _ => return None,
-    };
-    let big_endian = match hdr[5] {
-        1 => false,
-        2 => true,
-        _ => return None,
-    };
-    let u16_at = |b: &[u8], off: usize| -> u16 {
-        let arr: [u8; 2] = [b[off], b[off + 1]];
-        if big_endian { u16::from_be_bytes(arr) } else { u16::from_le_bytes(arr) }
-    };
-    let u32_at = |b: &[u8], off: usize| -> u32 {
-        let arr: [u8; 4] = [b[off], b[off + 1], b[off + 2], b[off + 3]];
-        if big_endian { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
-    };
-    let u64_at = |b: &[u8], off: usize| -> u64 {
-        let arr: [u8; 8] = [
-            b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
-        ];
-        if big_endian { u64::from_be_bytes(arr) } else { u64::from_le_bytes(arr) }
-    };
-
-    let (phoff, shoff, phentsize, phnum, shentsize, shnum) = if is_64 {
-        (
-            u64_at(&hdr, 32),
-            u64_at(&hdr, 40),
-            usize::from(u16_at(&hdr, 54)),
-            usize::from(u16_at(&hdr, 56)),
-            usize::from(u16_at(&hdr, 58)),
-            usize::from(u16_at(&hdr, 60)),
-        )
-    } else {
-        (
-            u64::from(u32_at(&hdr, 28)),
-            u64::from(u32_at(&hdr, 32)),
-            usize::from(u16_at(&hdr, 42)),
-            usize::from(u16_at(&hdr, 44)),
-            usize::from(u16_at(&hdr, 46)),
-            usize::from(u16_at(&hdr, 48)),
-        )
-    };
-
-    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
-    let mut dyn_seg: Option<(u64, u64)> = None;
-    let min_phent = if is_64 { 56 } else { 32 };
-    if phoff > 0 && phnum > 0 {
-        if phnum > 1024 || phentsize < min_phent || phentsize > 1024 {
-            return None;
-        }
-        let table_len = phnum.checked_mul(phentsize)?;
-        file.seek(SeekFrom::Start(phoff)).ok()?;
-        let mut ph_bytes = vec![0u8; table_len];
-        file.read_exact(&mut ph_bytes).ok()?;
-        for chunk in ph_bytes.chunks_exact(phentsize) {
-            let p_type = u32_at(chunk, 0);
-            let (p_offset, p_vaddr, p_filesz) = if is_64 {
-                (u64_at(chunk, 8), u64_at(chunk, 16), u64_at(chunk, 32))
-            } else {
-                (
-                    u64::from(u32_at(chunk, 4)),
-                    u64::from(u32_at(chunk, 8)),
-                    u64::from(u32_at(chunk, 16)),
-                )
-            };
-            match p_type {
-                1 => loads.push((p_vaddr, p_offset, p_filesz)),
-                2 => dyn_seg = Some((p_offset, p_filesz)),
-                _ => {}
-            }
-        }
-    }
-
-    let Some((dyn_offset, dyn_filesz)) = dyn_seg else {
-        return Some(DynamicDeps {
-            format: BinaryFormat::Elf,
-            needed: Vec::new(),
-            rpaths: Vec::new(),
-            runpaths: Vec::new(),
-        });
-    };
-
-    let entry_size = if is_64 { 16 } else { 8 };
-    let dyn_len = usize::try_from(dyn_filesz.min(1024 * 1024)).ok()?;
-    file.seek(SeekFrom::Start(dyn_offset)).ok()?;
-    let dyn_bytes = read_up_to(file, dyn_len)?;
-
-    let mut needed_offs = Vec::new();
-    let mut rpath_offs = Vec::new();
-    let mut runpath_offs = Vec::new();
-    let mut strtab_vaddr: Option<u64> = None;
-    let mut strsz: Option<u64> = None;
-
-    for chunk in dyn_bytes.chunks_exact(entry_size) {
-        let (tag, val) = if is_64 {
-            (u64_at(chunk, 0), u64_at(chunk, 8))
-        } else {
-            (u64::from(u32_at(chunk, 0)), u64::from(u32_at(chunk, 4)))
-        };
-        match tag {
-            0 => break,                        // DT_NULL
-            1 => needed_offs.push(val),        // DT_NEEDED
-            5 => strtab_vaddr = Some(val),     // DT_STRTAB
-            10 => strsz = Some(val),           // DT_STRSZ
-            15 => rpath_offs.push(val),        // DT_RPATH
-            29 => runpath_offs.push(val),      // DT_RUNPATH
-            _ => {}
-        }
-    }
-
-    if needed_offs.is_empty() {
-        return Some(DynamicDeps {
-            format: BinaryFormat::Elf,
-            needed: Vec::new(),
-            rpaths: Vec::new(),
-            runpaths: Vec::new(),
-        });
-    }
-
-    let mut strtab_loc: Option<(u64, u64)> = strtab_vaddr.and_then(|vaddr| {
-        loads.iter().find_map(|&(seg_vaddr, seg_off, seg_filesz)| {
-            let rel = vaddr.checked_sub(seg_vaddr)?;
-            if rel < seg_filesz {
-                let avail = seg_filesz - rel;
-                let max_sz = strsz.map_or(avail, |s| s.min(avail));
-                Some((seg_off.checked_add(rel)?, max_sz))
-            } else {
-                None
-            }
-        })
-    });
-
-    // Fallback to section headers if PT_LOAD did not cover DT_STRTAB.
-    let min_shent = if is_64 { 64 } else { 40 };
-    if strtab_loc.is_none()
-        && shoff > 0
-        && shnum > 0
-        && shnum <= 4096
-        && shentsize >= min_shent
-        && shentsize <= 1024
-        && let Some(sh_len) = shnum.checked_mul(shentsize)
-        && file.seek(SeekFrom::Start(shoff)).is_ok()
-    {
-        let mut sh_bytes = vec![0u8; sh_len];
-        if file.read_exact(&mut sh_bytes).is_ok() {
-            for chunk in sh_bytes.chunks_exact(shentsize) {
-                let sh_type = u32_at(chunk, 4);
-                if sh_type == 6 {
-                    // SHT_DYNAMIC
-                    let sh_link = usize::try_from(u32_at(chunk, if is_64 { 40 } else { 24 })).ok();
-                    if let Some(link) = sh_link
-                        && link < shnum
-                    {
-                        let str_sh = &sh_bytes[link * shentsize..(link + 1) * shentsize];
-                        let (off, sz) = if is_64 {
-                            (u64_at(str_sh, 24), u64_at(str_sh, 32))
-                        } else {
-                            (u64::from(u32_at(str_sh, 16)), u64::from(u32_at(str_sh, 20)))
-                        };
-                        strtab_loc = Some((off, strsz.map_or(sz, |s| s.min(sz))));
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    let (strtab_off, max_strsz) = strtab_loc?;
-    let mut needed = Vec::with_capacity(needed_offs.len());
-    for off in needed_offs {
-        if let Some(name) = read_cstr_at(file, strtab_off, max_strsz, off) {
-            needed.push(NeededLib { name, weak: false });
-        }
-    }
-    let mut rpaths = Vec::new();
-    for off in rpath_offs {
-        if let Some(raw) = read_cstr_at(file, strtab_off, max_strsz, off) {
-            rpaths.extend(raw.split(':').filter(|s| !s.is_empty()).map(str::to_string));
-        }
-    }
-    let mut runpaths = Vec::new();
-    for off in runpath_offs {
-        if let Some(raw) = read_cstr_at(file, strtab_off, max_strsz, off) {
-            runpaths.extend(raw.split(':').filter(|s| !s.is_empty()).map(str::to_string));
-        }
-    }
-
-    Some(DynamicDeps { format: BinaryFormat::Elf, needed, rpaths, runpaths })
-}
-
-fn parse_fat_macho_deps(file: &mut fs::File, magic: [u8; 4]) -> Option<DynamicDeps> {
-    let is_64 = magic[3] == 0xBF;
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut hdr = [0u8; 8];
-    file.read_exact(&mut hdr).ok()?;
-    let nfat = usize::try_from(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]])).ok()?;
-    if nfat == 0 || nfat > 32 {
-        return None;
-    }
-    let entry_size = if is_64 { 32 } else { 20 };
-    let mut arch_bytes = vec![0u8; nfat.checked_mul(entry_size)?];
-    file.read_exact(&mut arch_bytes).ok()?;
-
-    let mut slices = Vec::with_capacity(nfat);
-    for chunk in arch_bytes.chunks_exact(entry_size) {
-        let cputype = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let offset = if is_64 {
-            u64::from_be_bytes([
-                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
-            ])
-        } else {
-            u64::from(u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]))
-        };
-        slices.push((cputype, offset));
-    }
-
-    let host_cputype: Option<u32> = if cfg!(target_arch = "aarch64") {
-        Some(0x0100_000C)
-    } else if cfg!(target_arch = "x86_64") {
-        Some(0x0100_0007)
-    } else {
-        None
-    };
-
-    if let Some(target) = host_cputype
-        && let Some(&(_, offset)) = slices.iter().find(|&&(cpu, _)| cpu == target)
-    {
-        return parse_thin_macho_deps(file, offset);
-    }
-
-    let mut merged = DynamicDeps {
-        format: BinaryFormat::MachO,
-        needed: Vec::new(),
-        rpaths: Vec::new(),
-        runpaths: Vec::new(),
-    };
-    let mut parsed_any = false;
-    for &(_, offset) in &slices {
-        if let Some(deps) = parse_thin_macho_deps(file, offset) {
-            parsed_any = true;
-            merged.needed.extend(deps.needed);
-            merged.rpaths.extend(deps.rpaths);
-        }
-    }
-    parsed_any.then_some(merged)
-}
-
-fn parse_thin_macho_deps(file: &mut fs::File, slice_offset: u64) -> Option<DynamicDeps> {
-    file.seek(SeekFrom::Start(slice_offset)).ok()?;
-    let mut hdr = [0u8; 32];
-    file.read_exact(&mut hdr[..28]).ok()?;
-    let (is_64, big_endian) = match [hdr[0], hdr[1], hdr[2], hdr[3]] {
-        [0xFE, 0xED, 0xFA, 0xCE] => (false, true),
-        [0xCE, 0xFA, 0xED, 0xFE] => (false, false),
-        [0xFE, 0xED, 0xFA, 0xCF] => {
-            file.read_exact(&mut hdr[28..32]).ok()?;
-            (true, true)
-        }
-        [0xCF, 0xFA, 0xED, 0xFE] => {
-            file.read_exact(&mut hdr[28..32]).ok()?;
-            (true, false)
-        }
-        _ => return None,
-    };
-    let u32_at = |b: &[u8], off: usize| -> u32 {
-        let arr: [u8; 4] = [b[off], b[off + 1], b[off + 2], b[off + 3]];
-        if big_endian { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) }
-    };
-    let header_size = if is_64 { 32u64 } else { 28u64 };
-    let ncmds = usize::try_from(u32_at(&hdr, 16)).ok()?;
-    let sizeofcmds = usize::try_from(u32_at(&hdr, 20)).ok()?;
-    if ncmds > 4096 || sizeofcmds > 4 * 1024 * 1024 {
-        return None;
-    }
-
-    file.seek(SeekFrom::Start(slice_offset.checked_add(header_size)?)).ok()?;
-    let mut cmds = vec![0u8; sizeofcmds];
-    file.read_exact(&mut cmds).ok()?;
-
-    let mut needed = Vec::new();
-    let mut rpaths = Vec::new();
-    let mut off = 0usize;
-    for _ in 0..ncmds {
-        if off + 8 > cmds.len() {
-            break;
-        }
-        let cmd = u32_at(&cmds, off);
-        let cmdsize = usize::try_from(u32_at(&cmds, off + 4)).ok()?;
-        if cmdsize < 8 || off + cmdsize > cmds.len() {
-            break;
-        }
-        match cmd {
-            // LC_LOAD_DYLIB | LC_REEXPORT_DYLIB | LC_LAZY_LOAD_DYLIB | LC_LOAD_UPWARD_DYLIB
-            0x0000_000C | 0x8000_001F | 0x0000_0020 | 0x8000_0023 if cmdsize >= 24 => {
-                let str_off = usize::try_from(u32_at(&cmds, off + 8)).ok()?;
-                if str_off >= 24
-                    && str_off < cmdsize
-                    && let Some(name) = read_cstr_from_slice(&cmds[off + str_off..off + cmdsize])
-                {
-                    needed.push(NeededLib { name, weak: false });
-                }
-            }
-            // LC_LOAD_WEAK_DYLIB
-            0x8000_0018 if cmdsize >= 24 => {
-                let str_off = usize::try_from(u32_at(&cmds, off + 8)).ok()?;
-                if str_off >= 24
-                    && str_off < cmdsize
-                    && let Some(name) = read_cstr_from_slice(&cmds[off + str_off..off + cmdsize])
-                {
-                    needed.push(NeededLib { name, weak: true });
-                }
-            }
-            // LC_RPATH
-            0x8000_001C if cmdsize >= 12 => {
-                let str_off = usize::try_from(u32_at(&cmds, off + 8)).ok()?;
-                if str_off >= 12
-                    && str_off < cmdsize
-                    && let Some(path) = read_cstr_from_slice(&cmds[off + str_off..off + cmdsize])
-                {
-                    rpaths.push(path);
-                }
-            }
-            _ => {}
-        }
-        off += cmdsize;
-    }
-
-    Some(DynamicDeps {
-        format: BinaryFormat::MachO,
-        needed,
-        rpaths,
-        runpaths: Vec::new(),
-    })
+fn is_file(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| m.is_file())
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -668,11 +213,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
+            Component::ParentDir if out.pop() => {}
             other => out.push(other.as_os_str()),
         }
     }
@@ -681,25 +222,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 
 fn is_compiler_backend_lib(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("libllvm")
-        || lower.starts_with("libclang")
-        || lower.starts_with("liblto")
-        || lower.starts_with("libmlir")
-        || lower.starts_with("libpolly")
-        || lower.starts_with("libbfd")
-        || lower.starts_with("libopcodes")
+    ["libllvm", "libclang", "liblto", "libmlir", "libpolly", "libbfd", "libopcodes"]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 fn is_system_lib_dir(dir: &Path) -> bool {
     let norm = fs::canonicalize(dir).unwrap_or_else(|_| lexical_normalize(dir));
-    let s = norm.to_string_lossy();
-    let trimmed = s.trim_end_matches('/');
-    matches!(trimmed, "/lib" | "/lib64" | "/usr/lib" | "/usr/lib64")
-        || trimmed.starts_with("/System/Library/")
-        || trimmed
-            .strip_prefix("/usr/lib/")
-            .or_else(|| trimmed.strip_prefix("/lib/"))
-            .is_some_and(|sub| !sub.contains('/') && sub.contains("-linux-"))
+    crate::util::is_system_lib_path(&norm, true)
 }
 
 fn expand_elf_rpath_entry(raw: &str, origin: &Path) -> Vec<PathBuf> {
@@ -719,37 +249,22 @@ fn expand_elf_rpath_entry(raw: &str, origin: &Path) -> Vec<PathBuf> {
 }
 
 fn expand_macho_path(raw: &str, loader_dir: &Path, exec_dir: &Path) -> Option<PathBuf> {
-    if let Some(rest) = raw.strip_prefix("@loader_path") {
-        if rest.is_empty() {
-            return Some(loader_dir.to_path_buf());
+    for (prefix, base) in [("@loader_path", loader_dir), ("@executable_path", exec_dir)] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return if rest.is_empty() { Some(base.to_path_buf()) } else { rest.strip_prefix('/').map(|r| base.join(r)) };
         }
-        return rest.strip_prefix('/').map(|rel| loader_dir.join(rel));
-    }
-    if let Some(rest) = raw.strip_prefix("@executable_path") {
-        if rest.is_empty() {
-            return Some(exec_dir.to_path_buf());
-        }
-        return rest.strip_prefix('/').map(|rel| exec_dir.join(rel));
     }
     Some(PathBuf::from(raw))
 }
 
 fn host_linux_multiarch() -> Option<&'static str> {
-    if cfg!(target_arch = "x86_64") {
-        Some("x86_64-linux-gnu")
-    } else if cfg!(target_arch = "aarch64") {
-        Some("aarch64-linux-gnu")
-    } else if cfg!(target_arch = "riscv64") {
-        Some("riscv64-linux-gnu")
-    } else if cfg!(target_arch = "s390x") {
-        Some("s390x-linux-gnu")
-    } else if cfg!(target_arch = "arm") {
-        Some("arm-linux-gnueabihf")
-    } else if cfg!(target_arch = "x86") {
-        Some("i386-linux-gnu")
-    } else {
-        None
-    }
+    if cfg!(target_arch = "x86_64") { Some("x86_64-linux-gnu") }
+    else if cfg!(target_arch = "aarch64") { Some("aarch64-linux-gnu") }
+    else if cfg!(target_arch = "riscv64") { Some("riscv64-linux-gnu") }
+    else if cfg!(target_arch = "s390x") { Some("s390x-linux-gnu") }
+    else if cfg!(target_arch = "arm") { Some("arm-linux-gnueabihf") }
+    else if cfg!(target_arch = "x86") { Some("i386-linux-gnu") }
+    else { None }
 }
 
 fn ld_so_conf_dirs() -> Vec<PathBuf> {
@@ -757,35 +272,24 @@ fn ld_so_conf_dirs() -> Vec<PathBuf> {
         if depth > 2 {
             return;
         }
-        let Ok(text) = fs::read_to_string(path) else {
-            return;
-        };
+        let Ok(text) = fs::read_to_string(path) else { return };
         let base_dir = path.parent().unwrap_or_else(|| Path::new("/etc"));
         for raw_line in text.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            if let Some(pattern) = line.strip_prefix("include").and_then(|s| s.strip_prefix(char::is_whitespace)) {
-                let pattern = pattern.trim();
-                let full = if Path::new(pattern).is_absolute() {
-                    PathBuf::from(pattern)
-                } else {
-                    base_dir.join(pattern)
-                };
+            if let Some(pat) = line.strip_prefix("include").and_then(|s| s.strip_prefix(char::is_whitespace)) {
+                let pat = pat.trim();
+                let full = if Path::new(pat).is_absolute() { PathBuf::from(pat) } else { base_dir.join(pat) };
                 if let Some(file_pat) = full.file_name().and_then(|s| s.to_str())
-                    && file_pat.contains('*')
+                    && let Some((prefix, suffix)) = file_pat.split_once('*')
                     && let Some(parent) = full.parent()
                     && let Ok(entries) = fs::read_dir(parent)
                 {
-                    let (prefix, suffix) = file_pat.split_once('*').unwrap_or(("", ""));
                     let mut matches: Vec<PathBuf> = entries
-                        .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
-                        })
+                        .filter_map(|e| Some(e.ok()?.path()))
+                        .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix)))
                         .collect();
                     matches.sort();
                     for m in matches {
@@ -807,15 +311,8 @@ fn ld_so_conf_dirs() -> Vec<PathBuf> {
 }
 
 fn is_under_non_system_prefix(path: &Path, root_prefix: Option<&Path>) -> bool {
-    let Some(prefix) = root_prefix else {
-        return false;
-    };
-    let s = prefix.to_string_lossy();
-    let trimmed = s.trim_end_matches('/');
-    if matches!(trimmed, "" | "/" | "/usr" | "/usr/local") {
-        return false;
-    }
-    path.starts_with(prefix)
+    let Some(prefix) = root_prefix else { return false };
+    !matches!(prefix.to_string_lossy().trim_end_matches('/'), "" | "/" | "/usr" | "/usr/local") && path.starts_with(prefix)
 }
 
 fn env_lib_paths(var: &str) -> Vec<PathBuf> {
@@ -832,16 +329,20 @@ fn push_prefix_lib_dirs(prefix: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Discover and content-hash toolchain-local and compiler-backend shared
-/// libraries (such as `libLLVM.so` / `libclang-cpp.so` / `libLLVM.dylib`)
-/// referenced by `binary`. Each discovered library's digest is memoized in
-/// `cache_dir` alongside the driver binary itself.
-pub(super) fn toolchain_shared_lib_hashes(
-    binary: &Path,
-    file: &mut fs::File,
-) -> Option<Vec<(PathBuf, String)>> {
-    let cache_dir = crate::store::forge_home().join("cache");
-    toolchain_shared_lib_hashes_in(binary, file, &cache_dir, SystemTime::now())
+fn backend_prefix_dirs(cur: &Path, cur_prefix: Option<&Path>, root_prefix: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![cur.to_path_buf()];
+    if let Some(p) = cur_prefix {
+        push_prefix_lib_dirs(p, &mut dirs);
+    }
+    if let Some(p) = root_prefix && Some(p) != cur_prefix {
+        push_prefix_lib_dirs(p, &mut dirs);
+    }
+    dirs
+}
+
+/// Content-hash toolchain-local and compiler-backend shared libraries referenced by `binary`.
+pub(super) fn toolchain_shared_lib_hashes(binary: &Path, file: &mut fs::File) -> Option<Vec<(PathBuf, String)>> {
+    toolchain_shared_lib_hashes_in(binary, file, &crate::store::forge_home().join("cache"), SystemTime::now())
 }
 
 fn toolchain_shared_lib_hashes_in(
@@ -850,231 +351,118 @@ fn toolchain_shared_lib_hashes_in(
     cache_dir: &Path,
     started: SystemTime,
 ) -> Option<Vec<(PathBuf, String)>> {
-    let Some(root_deps) = parse_dynamic_deps(root_file) else {
-        return Some(Vec::new());
-    };
-    let Some(root_dir) = root_binary.parent() else {
+    let (Some(root_deps), Some(root_dir)) = (parse_dynamic_deps(root_file), root_binary.parent()) else {
         return Some(Vec::new());
     };
     let root_prefix = root_dir.parent();
-
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    visited.insert(root_binary.to_path_buf());
-    let mut found_libs: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut queue: VecDeque<(PathBuf, DynamicDeps)> = VecDeque::new();
-
+    let mut visited = HashSet::from([root_binary.to_path_buf()]);
+    let mut found_libs = BTreeMap::new();
     let inherited_rpaths: Vec<PathBuf> = match root_deps.format {
-        BinaryFormat::Elf => {
-            if root_deps.runpaths.is_empty() {
-                root_deps
-                    .rpaths
-                    .iter()
-                    .flat_map(|r| expand_elf_rpath_entry(r, root_dir))
-                    .collect()
-            } else {
-                Vec::new()
-            }
+        BinaryFormat::Elf if root_deps.runpaths.is_empty() => {
+            root_deps.rpaths.iter().flat_map(|r| expand_elf_rpath_entry(r, root_dir)).collect()
         }
-        BinaryFormat::MachO => root_deps
-            .rpaths
-            .iter()
-            .filter_map(|r| expand_macho_path(r, root_dir, root_dir))
-            .collect(),
+        BinaryFormat::Elf => Vec::new(),
+        BinaryFormat::MachO => root_deps.rpaths.iter().filter_map(|r| expand_macho_path(r, root_dir, root_dir)).collect(),
     };
-
     let ld_library_path = env_lib_paths("LD_LIBRARY_PATH");
     let dyld_library_path = env_lib_paths("DYLD_LIBRARY_PATH");
     let mut ld_conf_cache: Option<Vec<PathBuf>> = None;
-
-    queue.push_back((root_binary.to_path_buf(), root_deps));
+    let mut queue = VecDeque::from([(root_binary.to_path_buf(), root_deps)]);
 
     while let Some((current_path, deps)) = queue.pop_front() {
-        let Some(current_dir) = current_path.parent() else {
-            continue;
-        };
+        let Some(current_dir) = current_path.parent() else { continue };
         let current_prefix = current_dir.parent();
 
         for dep in &deps.needed {
-            let basename = Path::new(&dep.name)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&dep.name);
+            let basename = Path::new(&dep.name).file_name().and_then(|s| s.to_str()).unwrap_or(&dep.name);
             let is_backend = is_compiler_backend_lib(basename);
 
-            let resolved_cand: Option<PathBuf> = match deps.format {
-                BinaryFormat::Elf => {
-                    if dep.name.contains('/') {
-                        let cand = if Path::new(&dep.name).is_absolute() {
-                            PathBuf::from(&dep.name)
-                        } else {
-                            current_dir.join(&dep.name)
-                        };
-                        if fs::metadata(&cand).is_ok_and(|m| m.is_file())
-                            && (is_backend || !cand.parent().is_some_and(is_system_lib_dir))
-                        {
-                            Some(cand)
-                        } else {
-                            None
-                        }
-                    } else {
-                        // ELF dynamic loader search order: DT_RPATH (if no DT_RUNPATH),
-                        // LD_LIBRARY_PATH, DT_RUNPATH, then sibling/system dirs for backend libs.
-                        let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
-                        if deps.runpaths.is_empty() {
-                            for raw in &deps.rpaths {
-                                for d in expand_elf_rpath_entry(raw, current_dir) {
-                                    dirs.push((d, true));
-                                }
-                            }
-                            for d in &inherited_rpaths {
-                                dirs.push((d.clone(), true));
-                            }
-                        }
-                        for d in &ld_library_path {
-                            dirs.push((d.clone(), false));
-                        }
-                        for raw in &deps.runpaths {
-                            for d in expand_elf_rpath_entry(raw, current_dir) {
-                                dirs.push((d, true));
-                            }
-                        }
-                        let mut hit: Option<PathBuf> = None;
-                        for (dir, explicit_rpath) in &dirs {
-                            let cand = dir.join(&dep.name);
-                            if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                if is_backend || (*explicit_rpath && !is_system_lib_dir(dir)) {
-                                    hit = Some(cand);
-                                }
-                                break;
-                            }
-                        }
-                        if hit.is_none() && is_backend {
-                            let mut extra = vec![current_dir.to_path_buf()];
-                            if let Some(p) = current_prefix {
-                                push_prefix_lib_dirs(p, &mut extra);
-                            }
-                            if let Some(p) = root_prefix
-                                && Some(p) != current_prefix
-                            {
-                                push_prefix_lib_dirs(p, &mut extra);
-                            }
-                            if let Some(multi) = host_linux_multiarch() {
-                                extra.push(PathBuf::from("/usr/lib").join(multi));
-                                extra.push(PathBuf::from("/lib").join(multi));
-                            }
-                            for std_dir in ["/usr/lib64", "/usr/lib", "/lib64", "/lib"] {
-                                extra.push(PathBuf::from(std_dir));
-                            }
-                            for dir in &extra {
-                                let cand = dir.join(&dep.name);
-                                if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                    hit = Some(cand);
-                                    break;
-                                }
-                            }
-                            if hit.is_none() {
-                                let conf_dirs = ld_conf_cache.get_or_insert_with(ld_so_conf_dirs);
-                                for dir in conf_dirs.iter() {
-                                    let cand = dir.join(&dep.name);
-                                    if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                        hit = Some(cand);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        hit
-                    }
+            let resolved_cand = match deps.format {
+                BinaryFormat::Elf if dep.name.contains('/') => {
+                    let cand = if Path::new(&dep.name).is_absolute() { PathBuf::from(&dep.name) } else { current_dir.join(&dep.name) };
+                    (is_file(&cand) && (is_backend || !cand.parent().is_some_and(is_system_lib_dir))).then_some(cand)
                 }
-                BinaryFormat::MachO => {
-                    if dep.name.starts_with("@loader_path") || dep.name.starts_with("@executable_path") {
-                        expand_macho_path(&dep.name, current_dir, root_dir).filter(|cand| {
-                            fs::metadata(cand).is_ok_and(|m| m.is_file())
-                                && (is_backend || !cand.parent().is_some_and(is_system_lib_dir))
+                BinaryFormat::Elf => {
+                    // ELF search order: DT_RPATH (if no DT_RUNPATH), LD_LIBRARY_PATH, DT_RUNPATH, then fallback dirs for backend libs.
+                    let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+                    if deps.runpaths.is_empty() {
+                        dirs.extend(deps.rpaths.iter().flat_map(|r| expand_elf_rpath_entry(r, current_dir)).map(|d| (d, true)));
+                        dirs.extend(inherited_rpaths.iter().cloned().map(|d| (d, true)));
+                    }
+                    dirs.extend(ld_library_path.iter().cloned().map(|d| (d, false)));
+                    dirs.extend(deps.runpaths.iter().flat_map(|r| expand_elf_rpath_entry(r, current_dir)).map(|d| (d, true)));
+                    let mut hit = dirs
+                        .iter()
+                        .find_map(|(d, exp)| {
+                            let c = d.join(&dep.name);
+                            is_file(&c).then_some((c, d, *exp))
                         })
-                    } else if let Some(rel) = dep.name.strip_prefix("@rpath/") {
-                        let mut hit = None;
-                        for dir in &dyld_library_path {
-                            for cand in [dir.join(rel), dir.join(basename)] {
-                                if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                    if is_backend || !is_system_lib_dir(dir) {
-                                        hit = Some(cand);
-                                    }
-                                    break;
-                                }
-                            }
-                            if hit.is_some() {
-                                break;
-                            }
+                        .and_then(|(c, d, exp)| (is_backend || (exp && !is_system_lib_dir(d))).then_some(c));
+                    if hit.is_none() && is_backend {
+                        let mut extra = backend_prefix_dirs(current_dir, current_prefix, root_prefix);
+                        if let Some(m) = host_linux_multiarch() {
+                            extra.extend([PathBuf::from("/usr/lib").join(m), PathBuf::from("/lib").join(m)]);
                         }
-                        if hit.is_none() {
-                            let mut rpaths: Vec<PathBuf> = deps
-                                .rpaths
+                        extra.extend(["/usr/lib64", "/usr/lib", "/lib64", "/lib"].map(PathBuf::from));
+                        hit = extra.iter().map(|d| d.join(&dep.name)).find(|c| is_file(c)).or_else(|| {
+                            ld_conf_cache.get_or_insert_with(ld_so_conf_dirs).iter().map(|d| d.join(&dep.name)).find(|c| is_file(c))
+                        });
+                    }
+                    hit
+                }
+                BinaryFormat::MachO if dep.name.starts_with("@loader_path") || dep.name.starts_with("@executable_path") => {
+                    expand_macho_path(&dep.name, current_dir, root_dir)
+                        .filter(|c| is_file(c) && (is_backend || !c.parent().is_some_and(is_system_lib_dir)))
+                }
+                BinaryFormat::MachO if dep.name.starts_with("@rpath/") => {
+                    let rel = &dep.name["@rpath/".len()..];
+                    dyld_library_path
+                        .iter()
+                        .find_map(|d| {
+                            let c = [d.join(rel), d.join(basename)].into_iter().find(|c| is_file(c))?;
+                            (is_backend || !is_system_lib_dir(d)).then_some(c)
+                        })
+                        .or_else(|| {
+                            deps.rpaths
                                 .iter()
                                 .filter_map(|r| expand_macho_path(r, current_dir, root_dir))
-                                .collect();
-                            rpaths.extend(inherited_rpaths.iter().cloned());
-                            for dir in &rpaths {
-                                let cand = dir.join(rel);
-                                if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                    if is_backend || !is_system_lib_dir(dir) {
-                                        hit = Some(cand);
-                                    }
-                                    break;
-                                }
-                            }
-                        }
-                        if hit.is_none() && is_backend {
-                            let mut extra = vec![current_dir.to_path_buf()];
-                            if let Some(p) = current_prefix {
-                                push_prefix_lib_dirs(p, &mut extra);
-                            }
-                            if let Some(p) = root_prefix
-                                && Some(p) != current_prefix
-                            {
-                                push_prefix_lib_dirs(p, &mut extra);
-                            }
-                            for dir in &extra {
-                                let cand = dir.join(rel);
-                                if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                    hit = Some(cand);
-                                    break;
-                                }
-                            }
-                        }
-                        hit
-                    } else if Path::new(&dep.name).is_absolute() {
-                        let mut hit = None;
-                        if is_backend {
-                            for dir in &dyld_library_path {
-                                let cand = dir.join(basename);
-                                if fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
-                                    hit = Some(cand);
-                                    break;
-                                }
-                            }
-                        }
-                        if hit.is_none() {
-                            let cand = PathBuf::from(&dep.name);
-                            if fs::metadata(&cand).is_ok_and(|m| m.is_file())
+                                .chain(inherited_rpaths.iter().cloned())
+                                .find_map(|d| {
+                                    let c = d.join(rel);
+                                    is_file(&c).then_some((c, d))
+                                })
+                                .and_then(|(c, d)| (is_backend || !is_system_lib_dir(&d)).then_some(c))
+                        })
+                        .or_else(|| {
+                            is_backend
+                                .then(|| {
+                                    backend_prefix_dirs(current_dir, current_prefix, root_prefix)
+                                        .into_iter()
+                                        .map(|d| d.join(rel))
+                                        .find(|c| is_file(c))
+                                })
+                                .flatten()
+                        })
+                }
+                BinaryFormat::MachO if Path::new(&dep.name).is_absolute() => {
+                    let cand = PathBuf::from(&dep.name);
+                    is_backend
+                        .then(|| dyld_library_path.iter().map(|d| d.join(basename)).find(|c| is_file(c)))
+                        .flatten()
+                        .or_else(|| {
+                            (is_file(&cand)
                                 && (is_backend
                                     || (!cand.parent().is_some_and(is_system_lib_dir)
-                                        && is_under_non_system_prefix(&cand, root_prefix)))
-                            {
-                                hit = Some(cand);
-                            }
-                        }
-                        hit
-                    } else {
-                        None
-                    }
+                                        && is_under_non_system_prefix(&cand, root_prefix))))
+                            .then_some(cand)
+                        })
                 }
+                BinaryFormat::MachO => None,
             };
 
             let Some(cand) = resolved_cand else {
+                // Fail closed if a required compiler backend library cannot be resolved.
                 if is_backend && !dep.weak {
-                    // Fail closed if a required compiler backend shared library
-                    // cannot be resolved on disk.
                     return None;
                 }
                 continue;
@@ -1100,59 +488,23 @@ fn toolchain_shared_lib_hashes_in(
 }
 
 fn respects_path(cache: &Path, path: &OsStr) -> bool {
-    let cache_dir = crate::store::forge_home().join("cache");
-    respects_path_in(cache, path, &cache_dir)
+    respects_path_in(cache, path, &crate::store::forge_home().join("cache"))
 }
 
 fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
     let key = respects_path_cache_key(cache, path);
     let cache_file = cache_dir.join(RESPECTS_CACHE_FILE);
-    if let Some(key) = key.as_deref()
-        && let Ok(text) = fs::read_to_string(&cache_file)
-    {
-        for line in text.lines() {
-            if let Some((k, v)) = line.split_once('\t')
-                && k == key
-            {
-                match v {
-                    "1" => return true,
-                    "0" => return false,
-                    _ => {}
-                }
-            }
-        }
+    let valid = |v: &str| matches!(v, "0" | "1");
+    if let Some(key) = key.as_deref() && let Some(v) = kv_cache_get(&cache_file, key, valid) {
+        return v == "1";
     }
-    // These settings override standard ccache compiler lookup. Keep explicit
-    // ccache configurations in charge instead of installing aliases.
+    // Keep explicit ccache compiler/path configs in charge instead of installing aliases.
     let mut cmd = Command::new(cache);
     cmd.env("PATH", path).args(["--get-config=compiler", "--get-config=path"]);
-    let Ok(out) = crate::child::output(&mut cmd) else {
-        return false;
-    };
+    let Ok(out) = crate::child::output(&mut cmd) else { return false };
     let ok = out.status.success() && out.stdout == b"\n\n";
-    if out.status.success()
-        && let Some(key) = key
-    {
-        let mut entries = Vec::with_capacity(MAX_RESPECTS_ENTRIES);
-        entries.push(format!("{key}\t{}", ok as u8));
-        if let Ok(existing) = fs::read_to_string(&cache_file) {
-            for line in existing.lines() {
-                if entries.len() >= MAX_RESPECTS_ENTRIES {
-                    break;
-                }
-                if let Some((k, v)) = line.split_once('\t')
-                    && k != key
-                    && matches!(v, "0" | "1")
-                {
-                    entries.push(format!("{k}\t{v}"));
-                }
-            }
-        }
-        let body = format!("{}\n", entries.join("\n"));
-        let tmp = cache_dir.join(format!("{RESPECTS_CACHE_FILE}.tmp.{}", std::process::id()));
-        if crate::store::with_private_parent(&tmp, || fs::write(&tmp, &body)).is_ok() {
-            let _ = fs::rename(&tmp, &cache_file);
-        }
+    if out.status.success() && let Some(key) = key {
+        kv_cache_put(&cache_file, &key, if ok { "1" } else { "0" }, MAX_RESPECTS_ENTRIES, valid);
     }
     ok
 }
@@ -1164,39 +516,27 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
         .iter()
         .copied()
         .filter(|name| {
-            let Some(compiler) = find(path, name.as_ref()).and_then(|p| p.canonicalize().ok())
-            else {
-                return false;
-            };
-            compiler != cache_binary && compiler_file(&compiler).is_some()
+            find(path, name.as_ref())
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|c| c != cache_binary && compiler_file(&c).is_some())
         })
         .collect();
     if drivers.is_empty() {
         return None;
     }
-    // Stable paths keep PATH lookups reproducible across runs. ccache can
-    // recognize its own symlinks and skip them when explicitly invoked.
     let mut hash = Hasher::derive_key("forge store v2 native wrapper dir");
     hash.field(executable.as_os_str().as_encoded_bytes());
     hash.field(cache.as_os_str().as_encoded_bytes());
     for driver in &drivers {
         hash.field(driver);
     }
-    let dir = std::path::absolute(crate::store::forge_home())
-        .ok()?
-        .join("cache")
-        .join(WRAPPER_DIR)
-        .join(hash.hex());
+    let dir = std::path::absolute(crate::store::forge_home()).ok()?.join("cache").join(WRAPPER_DIR).join(hash.hex());
     let fresh = match crate::store::with_private_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(_) => return None,
     };
-    for (name, target) in drivers
-        .into_iter()
-        .map(|name| (name, cache))
-        .chain([(CHECK, executable.as_path())])
-    {
+    for (name, target) in drivers.into_iter().map(|n| (n, cache)).chain([(CHECK, executable.as_path())]) {
         if !ensure_alias(&dir.join(name), target, fresh) {
             return None;
         }
@@ -1206,13 +546,10 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
 
 fn ensure_alias(link: &Path, target: &Path, fresh: bool) -> bool {
     let matches = || fs::read_link(link).is_ok_and(|p| p == target);
-    // Warm directories normally need a single readlink. Another process
-    // may be populating a new directory at the same time.
     (!fresh && matches()) || symlink(target, link).is_ok() || matches()
 }
 
-/// Script-based launchers can dispatch to a compiler whose identity we
-/// cannot check. Keep them in charge.
+/// Reject compiler wrappers and shebang scripts whose target identity cannot be checked.
 fn compiler_file(path: &Path) -> Option<fs::File> {
     if matches!(
         path.file_name()?.to_str()?,
@@ -1223,10 +560,7 @@ fn compiler_file(path: &Path) -> Option<fs::File> {
     let mut magic = [0; 2];
     let mut file = fs::File::open(path).ok()?;
     file.read_exact(&mut magic).ok()?;
-    if &magic == b"#!" {
-        return None;
-    }
-    Some(file)
+    (&magic != b"#!").then_some(file)
 }
 
 fn pinned_xcode() -> Option<(OsString, OsString)> {
@@ -1237,15 +571,12 @@ fn pinned_xcode() -> Option<(OsString, OsString)> {
     {
         return None;
     }
-    let developer = std::env::var_os("DEVELOPER_DIR")?;
-    let sdk = std::env::var_os("SDKROOT")?;
-    (Path::new(&developer).is_absolute() && Path::new(&sdk).is_absolute())
-        .then_some((developer, sdk))
+    let (developer, sdk) = (std::env::var_os("DEVELOPER_DIR")?, std::env::var_os("SDKROOT")?);
+    (Path::new(&developer).is_absolute() && Path::new(&sdk).is_absolute()).then_some((developer, sdk))
 }
 
 fn session_cc() -> Option<PathBuf> {
     let (developer, sdk) = pinned_xcode()?;
-    // Cargo and build scripts can override the toolchain environment.
     if std::env::var_os(XCODE_DEVELOPER).as_ref() != Some(&developer)
         || std::env::var_os(XCODE_SDK).as_ref() != Some(&sdk)
         || !Path::new(&sdk).is_dir()
@@ -1255,10 +586,7 @@ fn session_cc() -> Option<PathBuf> {
     let session = PathBuf::from(std::env::var_os("__FORGE_SESSION")?);
     let tools = fs::read_to_string(crate::wrapper::link_tools_file(&session)).ok()?;
     let cc = Path::new(&developer).join("Toolchains/XcodeDefault.xctoolchain/usr/bin/cc");
-    // The linker lookup runs in parallel with Cargo and may not be ready.
-    (Path::new(tools.lines().next()?) == cc)
-        .then(|| cc.canonicalize().ok())
-        .flatten()
+    (Path::new(tools.lines().next()?) == cc).then(|| cc.canonicalize().ok()).flatten()
 }
 
 #[cfg(target_os = "macos")]
@@ -1266,8 +594,6 @@ fn xcode_sdk_identity(root: &Path, hash: &mut Hasher) -> Option<()> {
     let canonical = root.canonicalize().ok()?;
     hash.field(root.as_os_str().as_encoded_bytes());
     hash.field(canonical.as_os_str().as_encoded_bytes());
-    // Xcode can replace an SDK at the same path. ccache preprocesses the
-    // headers; include the SDK release and system build read by the driver.
     let mut settings = false;
     for name in ["SDKSettings.json", "SDKSettings.plist", "System/Library/CoreServices/SystemVersion.plist"] {
         hash.field(name);
@@ -1284,13 +610,11 @@ fn xcode_sdk_identity(root: &Path, hash: &mut Hasher) -> Option<()> {
 }
 
 pub(super) fn compiler_identity(compiler: &Path) -> Option<String> {
-    let cache_dir = crate::store::forge_home().join("cache");
-    compiler_identity_in(compiler, &cache_dir, SystemTime::now())
+    compiler_identity_in(compiler, &crate::store::forge_home().join("cache"), SystemTime::now())
 }
 
 fn compiler_identity_in(compiler: &Path, cache_dir: &Path, started: SystemTime) -> Option<String> {
-    let resolved = if cfg!(target_os = "macos") && compiler.parent() == Some(Path::new("/usr/bin"))
-    {
+    let resolved = if cfg!(target_os = "macos") && compiler.parent() == Some(Path::new("/usr/bin")) {
         (compiler == Path::new("/usr/bin/cc"))
             .then(session_cc)
             .flatten()
@@ -1309,9 +633,9 @@ fn compiler_identity_in(compiler: &Path, cache_dir: &Path, started: SystemTime) 
     if compiler.parent() == Some(Path::new("/usr/bin"))
         || resolved.ancestors().any(|p| p.extension() == Some(OsStr::new("xctoolchain")))
     {
-        // Query the implicit SDK without setting SDKROOT for the actual
-        // compilation: setting it can change the resulting object bytes.
-        let root = std::env::var_os("SDKROOT").map(PathBuf::from)
+        // Query implicit SDK without setting SDKROOT (which can alter output object bytes).
+        let root = std::env::var_os("SDKROOT")
+            .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| crate::front::xcrun(&["--show-sdk-path"]).map(PathBuf::from))?;
         xcode_sdk_identity(&root, &mut hash)?;
@@ -1325,309 +649,152 @@ fn compiler_identity_in(compiler: &Path, cache_dir: &Path, started: SystemTime) 
     }
     for &name in TOOL_ENV.iter().flat_map(|names| names.iter()) {
         hash.field(name);
-        hash.field(
-            std::env::var_os(name)
-                .unwrap_or_default()
-                .as_encoded_bytes(),
-        );
+        hash.field(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
     }
     Some(hash.hex())
 }
 
-/// Called by ccache with the original compiler path, where a failed check
-/// makes ccache run the compiler without using the cache, or in the place of
-/// a compiler. A build script can keep an alias's path (CMake does) and run
-/// it in another environment: it is always a compiler.
 pub(super) fn run(argv0: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Option<u8> {
     let name = Path::new(argv0).file_name()?;
     if DRIVERS.iter().any(|driver| name == *driver) {
         return Some(native_objects::run(name, &args.collect::<Vec<_>>()));
     }
-    if Path::new(argv0).file_name()? != CHECK || std::env::var_os(WRAPPERS).is_none() {
+    if name != CHECK || std::env::var_os(WRAPPERS).is_none() {
         return None;
     }
-    let identity = args.next().and_then(|path| compiler_identity(Path::new(&path)));
-    let Some(identity) = identity else {
+    let Some(identity) = args.next().and_then(|path| compiler_identity(Path::new(&path))) else {
         return Some(1);
     };
     println!("{identity}");
     Some(0)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    #[test]
-    fn native_aliases_can_be_reused_and_never_replace_a_different_link() {
-        let dir = crate::store::test_dir("native-alias");
-        let alias = dir.join("cc");
-        let cache = dir.join("ccache");
-        assert!(ensure_alias(&alias, &cache, true));
-        assert!(ensure_alias(&alias, &cache, false));
-        assert!(ensure_alias(&alias, &cache, true), "another process installed the same alias");
-        assert!(!ensure_alias(&alias, &dir.join("other"), false));
-        assert_eq!(fs::read_link(alias).unwrap(), cache);
-        fs::remove_dir_all(dir).unwrap();
+    fn replace(path: &Path, bytes: &[u8]) {
+        let copy = path.with_extension("copy");
+        fs::write(&copy, bytes).unwrap();
+        fs::rename(&copy, path).unwrap();
     }
 
     #[test]
-    fn unrelated_invocations_keep_all_their_arguments() {
+    fn aliases_unrelated_run_and_respects_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::store::test_dir("native-alias-respects");
+        let (alias, cache) = (dir.join("cc"), dir.join("ccache-target"));
+        assert!(ensure_alias(&alias, &cache, true) && ensure_alias(&alias, &cache, false) && ensure_alias(&alias, &cache, true));
+        assert!(!ensure_alias(&alias, &dir.join("other"), false) && fs::read_link(alias).unwrap() == cache);
+
         let mut args = std::iter::once(OsString::from("build"));
-        assert!(run(OsStr::new("forge"), &mut args).is_none());
-        assert_eq!(args.next().as_deref(), Some(OsStr::new("build")));
+        assert!(run(OsStr::new("forge"), &mut args).is_none() && args.next().as_deref() == Some(OsStr::new("build")));
+
+        let (cache_dir, log, fake) = (dir.join("cache"), dir.join("calls"), dir.join("ccache"));
+        let write_fake = |dst: &Path, out: &str| {
+            fs::write(dst, format!("#!/bin/sh\necho call >> '{}'\nprintf '{out}'\n", log.display())).unwrap();
+            fs::set_permissions(dst, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_fake(&fake, "\\n\\n");
+        let path = OsStr::new("/usr/bin:/bin");
+        assert!(respects_path_in(&fake, path, &cache_dir) && respects_path_in(&fake, path, &cache_dir));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        let replaced = dir.join("ccache.new");
+        write_fake(&replaced, "custom\\n\\n");
+        fs::rename(&replaced, &fake).unwrap();
+        assert!(!respects_path_in(&fake, path, &cache_dir) && !respects_path_in(&fake, path, &cache_dir));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+        for i in 0..24 { assert!(!respects_path_in(&fake, &OsString::from(format!("/usr/bin:/bin:/opt/p{i}")), &cache_dir)); }
+        let files: Vec<_> = fs::read_dir(&cache_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(files, vec![OsString::from(RESPECTS_CACHE_FILE)]);
+        assert_eq!(fs::read_to_string(cache_dir.join(RESPECTS_CACHE_FILE)).unwrap().lines().count(), MAX_RESPECTS_ENTRIES);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn sdk_replacement_at_the_same_path_changes_native_identity() {
         let sdk = crate::store::test_dir("sdk-identity");
-        let fingerprint = || {
-            let mut hash = Hasher::derive_key("forge store v2 xcode sdk identity test");
-            xcode_sdk_identity(&sdk, &mut hash)?;
-            Some(hash.hex())
-        };
-        assert!(fingerprint().is_none());
-        let settings = sdk.join("SDKSettings.json");
-        fs::write(&settings, b"SDK build A").unwrap();
-        let first = fingerprint().unwrap();
-        fs::write(settings, b"SDK build B").unwrap();
-        assert_ne!(fingerprint().unwrap(), first);
+        let fp = || { let mut h = Hasher::derive_key("forge store v2 xcode sdk identity test"); xcode_sdk_identity(&sdk, &mut h)?; Some(h.hex()) };
+        assert!(fp().is_none());
+        fs::write(sdk.join("SDKSettings.json"), b"SDK build A").unwrap();
+        let first = fp().unwrap();
+        fs::write(sdk.join("SDKSettings.json"), b"SDK build B").unwrap();
+        assert_ne!(fp().unwrap(), first);
         fs::remove_dir_all(sdk).unwrap();
     }
 
     #[test]
-    fn respects_path_caches_and_invalidates_on_binary_change() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::store::test_dir("ccache-respects");
-        let cache_dir = dir.join("cache");
-        let log = dir.join("calls");
-        let fake = dir.join("ccache");
-        let write_fake = |out: &str| {
-            fs::write(&fake, format!("#!/bin/sh\necho call >> '{}'\nprintf '{out}'\n", log.display())).unwrap();
-            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        write_fake("\\n\\n");
-        let path = OsStr::new("/usr/bin:/bin");
-        assert!(respects_path_in(&fake, path, &cache_dir));
-        assert!(respects_path_in(&fake, path, &cache_dir));
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-
-        // Replacing the binary changes its identity metadata and invalidates the cache.
-        let replaced = dir.join("ccache.new");
-        fs::write(&replaced, format!("#!/bin/sh\necho call >> '{}'\nprintf 'custom\\n\\n'\n", log.display())).unwrap();
-        fs::set_permissions(&replaced, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::rename(&replaced, &fake).unwrap();
-        assert!(!respects_path_in(&fake, path, &cache_dir));
-        assert!(!respects_path_in(&fake, path, &cache_dir));
-        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
-
-        // Distinct PATH values share one bounded cache file instead of
-        // accumulating per-key files on disk.
-        for i in 0..24 {
-            let p = OsString::from(format!("/usr/bin:/bin:/opt/p{i}"));
-            assert!(!respects_path_in(&fake, &p, &cache_dir));
-        }
-        let cache_files: Vec<_> = fs::read_dir(&cache_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(cache_files, vec![OsString::from(RESPECTS_CACHE_FILE)]);
-        let recorded = fs::read_to_string(cache_dir.join(RESPECTS_CACHE_FILE)).unwrap();
-        assert_eq!(recorded.lines().count(), MAX_RESPECTS_ENTRIES);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn compiler_identity_is_stable_across_inode_changes_and_invalidates_on_content_change() {
-        let dir = crate::store::test_dir("compiler-identity-content");
-        let bin = dir.join("fake-cc");
-        let copy = dir.join("fake-cc.copy");
-        fs::write(&bin, b"\x7fELFfake-compiler-v1").unwrap();
-        let ino1 = fs::metadata(&bin).unwrap().ino();
-        let id1 = compiler_identity(&bin).unwrap();
-
-        // Replacing the file with identical bytes gives a fresh inode and
-        // ctime (as happens across ephemeral container overlayfs mounts); the
-        // portable compiler identity must remain identical.
-        fs::write(&copy, b"\x7fELFfake-compiler-v1").unwrap();
-        fs::rename(&copy, &bin).unwrap();
-        let ino2 = fs::metadata(&bin).unwrap().ino();
-        assert_ne!(ino2, ino1);
-        assert_eq!(compiler_identity(&bin).unwrap(), id1);
-
-        // Changing even a single byte (same length) must invalidate the identity.
-        fs::write(&copy, b"\x7fELFfake-compiler-v2").unwrap();
-        fs::rename(&copy, &bin).unwrap();
+    fn identity_and_binary_hash_memo_semantics() {
+        let dir = crate::store::test_dir("binary-hash-memo");
+        let (cache_dir, bin, cache_file) = (dir.join("cache"), dir.join("tool"), dir.join("cache").join(BINARY_HASH_CACHE_FILE));
+        fs::write(&bin, b"\x7fELFbinary-payload-1").unwrap();
+        let (ino1, id1) = (fs::metadata(&bin).unwrap().ino(), compiler_identity(&bin).unwrap());
+        replace(&bin, b"\x7fELFbinary-payload-1");
+        assert!(fs::metadata(&bin).unwrap().ino() != ino1 && compiler_identity(&bin).unwrap() == id1);
+        replace(&bin, b"\x7fELFbinary-payload-2");
         assert_ne!(compiler_identity(&bin).unwrap(), id1);
 
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn binary_content_hash_memoizes_settled_files_and_bounds_cache() {
-        use std::time::Duration;
-
-        let dir = crate::store::test_dir("binary-hash-memo");
-        let cache_dir = dir.join("cache");
-        let bin = dir.join("tool");
-        let payload = b"\x7fELFbinary-payload-1";
-        fs::write(&bin, payload).unwrap();
-
-        // Unsettled files still return the exact BLAKE3 content hash without
-        // writing a potentially racy memo entry.
-        let expected = blake3::hash(payload).to_hex().to_string();
-        let cache_file = cache_dir.join(BINARY_HASH_CACHE_FILE);
-        let got = binary_content_hash_in(
-            &bin,
-            &mut fs::File::open(&bin).unwrap(),
-            &cache_dir,
-            SystemTime::UNIX_EPOCH,
-        )
-        .unwrap();
-        assert_eq!(got, expected);
-        assert!(!cache_file.exists(), "unsettled file must not write a memo entry");
-
-        // Once settled (past the 2s coarse-filesystem settle margin), the memo
-        // entry is written and reused, and a replacement binary immediately
-        // computes the new digest.
-        let settled_now = SystemTime::now() + Duration::from_secs(10);
-        let got_settled =
-            binary_content_hash_in(&bin, &mut fs::File::open(&bin).unwrap(), &cache_dir, settled_now).unwrap();
-        assert_eq!(got_settled, expected);
-        assert_eq!(fs::read_to_string(&cache_file).unwrap().lines().count(), 1);
-        let got_cached =
-            binary_content_hash_in(&bin, &mut fs::File::open(&bin).unwrap(), &cache_dir, settled_now).unwrap();
-        assert_eq!(got_cached, expected);
-
-        let payload2 = b"\x7fELFbinary-payload-2";
-        fs::write(&bin, payload2).unwrap();
-        let got2 = binary_content_hash_in(
-            &bin,
-            &mut fs::File::open(&bin).unwrap(),
-            &cache_dir,
-            SystemTime::now() + Duration::from_secs(10),
-        )
-        .unwrap();
-        assert_eq!(got2, blake3::hash(payload2).to_hex().to_string());
-
-        // Distinct settled files share one bounded memo file.
-        let mut files = Vec::new();
+        let hash = |p: &Path, now| binary_content_hash_in(p, &mut fs::File::open(p).unwrap(), &cache_dir, now).unwrap();
+        let exp = blake3::hash(b"\x7fELFbinary-payload-2").to_hex().to_string();
+        assert!(hash(&bin, SystemTime::UNIX_EPOCH) == exp && !cache_file.exists());
+        let settled = SystemTime::now() + Duration::from_secs(10);
+        assert!(hash(&bin, settled) == exp && fs::read_to_string(&cache_file).unwrap().lines().count() == 1 && hash(&bin, settled) == exp);
+        fs::write(&bin, b"\x7fELFbinary-payload-3").unwrap();
+        assert_eq!(hash(&bin, SystemTime::now() + Duration::from_secs(10)), blake3::hash(b"\x7fELFbinary-payload-3").to_hex().to_string());
+        let batch = SystemTime::now() + Duration::from_secs(10);
         for i in 0..(MAX_BINARY_HASH_ENTRIES + 8) {
             let p = dir.join(format!("bin-{i}"));
             fs::write(&p, format!("\x7fELFtool-{i}")).unwrap();
-            files.push(p);
+            let _ = hash(&p, batch);
         }
-        let batch_settled = SystemTime::now() + Duration::from_secs(10);
-        for p in &files {
-            assert!(
-                binary_content_hash_in(p, &mut fs::File::open(p).unwrap(), &cache_dir, batch_settled).is_some()
-            );
-        }
-        let recorded = fs::read_to_string(&cache_file).unwrap();
-        assert_eq!(recorded.lines().count(), MAX_BINARY_HASH_ENTRIES);
+        assert_eq!(fs::read_to_string(&cache_file).unwrap().lines().count(), MAX_BINARY_HASH_ENTRIES);
         fs::remove_dir_all(dir).unwrap();
     }
 
-    fn build_synthetic_elf64(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
+    fn synthetic_elf64(needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
         let mut strtab = vec![0u8];
-        let mut push_str = |s: &str| -> u64 {
-            let off = strtab.len() as u64;
-            strtab.extend_from_slice(s.as_bytes());
-            strtab.push(0);
-            off
-        };
-        let needed_offs: Vec<u64> = needed.iter().map(|s| push_str(s)).collect();
-        let runpath_off = runpath.map(&mut push_str);
-
-        // Layout: [0..64] Ehdr | [64..176] 2 Phdrs | [176..dyn_end] PT_DYNAMIC | [strtab_off..] DT_STRTAB
-        let ehdr_size = 64u64;
-        let phdr_size = 56u64;
-        let phnum = 2u16;
-        let dyn_off = ehdr_size + u64::from(phnum) * phdr_size;
-        let dyn_count = needed_offs.len() + usize::from(runpath_off.is_some()) + 3;
-        let dyn_size = (dyn_count as u64) * 16;
-        let strtab_off = dyn_off + dyn_size;
-        let total_size = strtab_off + (strtab.len() as u64);
-
-        let mut img = vec![0u8; total_size as usize];
-        // ELF64 little-endian header
-        img[0..4].copy_from_slice(b"\x7fELF");
-        img[4] = 2; // ELFCLASS64
-        img[5] = 1; // ELFDATA2LSB
-        img[6] = 1; // EV_CURRENT
-        img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        img[32..40].copy_from_slice(&ehdr_size.to_le_bytes()); // e_phoff
-        img[52..54].copy_from_slice(&(ehdr_size as u16).to_le_bytes()); // e_ehsize
-        img[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes()); // e_phentsize
-        img[56..58].copy_from_slice(&phnum.to_le_bytes()); // e_phnum
-
-        // Phdr 0: PT_LOAD covering the entire file at vaddr 0x1000
-        let base_vaddr = 0x1000u64;
-        let p0 = ehdr_size as usize;
-        img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        img[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
-        img[p0 + 16..p0 + 24].copy_from_slice(&base_vaddr.to_le_bytes()); // p_vaddr
-        img[p0 + 32..p0 + 40].copy_from_slice(&total_size.to_le_bytes()); // p_filesz
-        img[p0 + 40..p0 + 48].copy_from_slice(&total_size.to_le_bytes()); // p_memsz
-
-        // Phdr 1: PT_DYNAMIC
-        let p1 = (ehdr_size + phdr_size) as usize;
-        img[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
-        img[p1 + 8..p1 + 16].copy_from_slice(&dyn_off.to_le_bytes()); // p_offset
-        img[p1 + 16..p1 + 24].copy_from_slice(&(base_vaddr + dyn_off).to_le_bytes()); // p_vaddr
-        img[p1 + 32..p1 + 40].copy_from_slice(&dyn_size.to_le_bytes()); // p_filesz
-        img[p1 + 40..p1 + 48].copy_from_slice(&dyn_size.to_le_bytes()); // p_memsz
-
-        // Dynamic entries
-        let mut cursor = dyn_off as usize;
-        let mut write_dyn = |tag: u64, val: u64| {
-            img[cursor..cursor + 8].copy_from_slice(&tag.to_le_bytes());
-            img[cursor + 8..cursor + 16].copy_from_slice(&val.to_le_bytes());
-            cursor += 16;
-        };
-        for off in needed_offs {
-            write_dyn(1, off); // DT_NEEDED
+        let mut push_s = |s: &str| { let o = strtab.len() as u64; strtab.extend_from_slice(s.as_bytes()); strtab.push(0); o };
+        let needed_offs: Vec<u64> = needed.iter().map(|s| push_s(s)).collect();
+        let runpath_off = runpath.map(&mut push_s);
+        let (ehdr, phdr, dyn_off, base) = (64u64, 56u64, 176u64, 0x1000u64);
+        let dyn_sz = ((needed_offs.len() + usize::from(runpath_off.is_some()) + 3) as u64) * 16;
+        let (strtab_off, total) = (dyn_off + dyn_sz, dyn_off + dyn_sz + strtab.len() as u64);
+        let mut img = vec![0u8; total as usize];
+        let put = |b: &mut [u8], at: usize, src: &[u8]| b[at..at + src.len()].copy_from_slice(src);
+        put(&mut img, 0, b"\x7fELF\x02\x01\x01");
+        for (at, v) in [(16, 3u16), (52, ehdr as u16), (54, phdr as u16), (56, 2u16)] { put(&mut img, at, &v.to_le_bytes()); }
+        put(&mut img, 32, &ehdr.to_le_bytes());
+        for (idx, ty, off, va, sz) in [(0usize, 1u32, 0, base, total), (1, 2, dyn_off, base + dyn_off, dyn_sz)] {
+            let p = ehdr as usize + idx * phdr as usize;
+            put(&mut img, p, &ty.to_le_bytes());
+            for (d, v) in [(8, off), (16, va), (32, sz), (40, sz)] { put(&mut img, p + d, &v.to_le_bytes()); }
         }
-        if let Some(off) = runpath_off {
-            write_dyn(29, off); // DT_RUNPATH
+        let mut dyns: Vec<(u64, u64)> = needed_offs.into_iter().map(|o| (1, o)).collect();
+        if let Some(o) = runpath_off { dyns.push((29, o)); }
+        dyns.extend([(5, base + strtab_off), (10, strtab.len() as u64), (0, 0)]);
+        for (i, (t, v)) in dyns.into_iter().enumerate() {
+            put(&mut img, dyn_off as usize + i * 16, &t.to_le_bytes());
+            put(&mut img, dyn_off as usize + i * 16 + 8, &v.to_le_bytes());
         }
-        write_dyn(5, base_vaddr + strtab_off); // DT_STRTAB
-        write_dyn(10, strtab.len() as u64); // DT_STRSZ
-        write_dyn(0, 0); // DT_NULL
-
-        img[strtab_off as usize..].copy_from_slice(&strtab);
+        put(&mut img, strtab_off as usize, &strtab);
         img
     }
 
-    fn build_synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
-        let mut cmds = Vec::new();
-        let mut ncmds = 0u32;
-        for &name in dylibs {
-            let raw_len = 24 + name.len() + 1;
-            let cmdsize = (raw_len + 7) & !7;
-            let start = cmds.len();
-            cmds.resize(start + cmdsize, 0);
-            cmds[start..start + 4].copy_from_slice(&0x0000_000Cu32.to_le_bytes()); // LC_LOAD_DYLIB
-            cmds[start + 4..start + 8].copy_from_slice(&(cmdsize as u32).to_le_bytes());
-            cmds[start + 8..start + 12].copy_from_slice(&24u32.to_le_bytes()); // name.offset
-            cmds[start + 24..start + 24 + name.len()].copy_from_slice(name.as_bytes());
-            ncmds += 1;
-        }
-        for &path in rpaths {
-            let raw_len = 12 + path.len() + 1;
-            let cmdsize = (raw_len + 7) & !7;
-            let start = cmds.len();
-            cmds.resize(start + cmdsize, 0);
-            cmds[start..start + 4].copy_from_slice(&0x8000_001Cu32.to_le_bytes()); // LC_RPATH
-            cmds[start + 4..start + 8].copy_from_slice(&(cmdsize as u32).to_le_bytes());
-            cmds[start + 8..start + 12].copy_from_slice(&12u32.to_le_bytes()); // path.offset
-            cmds[start + 12..start + 12 + path.len()].copy_from_slice(path.as_bytes());
-            ncmds += 1;
+    fn synthetic_macho64(dylibs: &[&str], rpaths: &[&str]) -> Vec<u8> {
+        let (mut cmds, mut ncmds) = (Vec::new(), 0u32);
+        for (id, hdr, items) in [(0x0000_000Cu32, 24usize, dylibs), (0x8000_001Cu32, 12, rpaths)] {
+            for &s in items {
+                let (sz, at) = ((hdr + s.len() + 1 + 7) & !7, cmds.len());
+                cmds.resize(at + sz, 0);
+                for (d, v) in [(0, id), (4, sz as u32), (8, hdr as u32)] { cmds[at + d..at + d + 4].copy_from_slice(&v.to_le_bytes()); }
+                cmds[at + hdr..at + hdr + s.len()].copy_from_slice(s.as_bytes());
+                ncmds += 1;
+            }
         }
         let mut img = vec![0u8; 32 + cmds.len()];
-        img[0..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64 LE
+        img[0..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]);
         img[16..20].copy_from_slice(&ncmds.to_le_bytes());
         img[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
         img[32..].copy_from_slice(&cmds);
@@ -1635,94 +802,35 @@ mod tests {
     }
 
     #[test]
-    fn compiler_identity_hashes_elf_toolchain_shared_libs_and_memoizes() {
-        use std::time::Duration;
-
-        let dir = crate::store::test_dir("compiler-identity-elf-shlibs");
-        let cache_dir = dir.join("cache");
-        let bin_dir = dir.join("bin");
-        let lib_dir = dir.join("lib");
+    fn compiler_identity_tracks_elf_and_macho_shared_libs() {
+        let settled = SystemTime::now() + Duration::from_secs(10);
+        let check_lib = |clang: &Path, cache_dir: &Path, lib: &Path, v1: &[u8], v2: &[u8]| {
+            let id1 = compiler_identity_in(clang, cache_dir, settled).unwrap();
+            let old_ino = fs::metadata(lib).unwrap().ino();
+            replace(lib, v1);
+            assert!(fs::metadata(lib).unwrap().ino() != old_ino && compiler_identity_in(clang, cache_dir, settled).unwrap() == id1);
+            replace(lib, v2);
+            assert_ne!(compiler_identity_in(clang, cache_dir, settled).unwrap(), id1);
+        };
+        let dir = crate::store::test_dir("compiler-identity-shlibs");
+        let (cache_dir, bin_dir, lib_dir) = (dir.join("cache"), dir.join("bin"), dir.join("lib"));
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(&lib_dir).unwrap();
 
-        let clang = bin_dir.join("clang");
-        let libclang = lib_dir.join("libclang-cpp.so.18");
-        let libllvm = lib_dir.join("libLLVM.so.18");
-
-        // Driver -> libclang-cpp.so.18 -> libLLVM.so.18 (plus a system libc decoy).
-        fs::write(&clang, build_synthetic_elf64(&["libclang-cpp.so.18", "libc.so.6"], Some("$ORIGIN/../lib"))).unwrap();
-        fs::write(&libclang, build_synthetic_elf64(&["libLLVM.so.18"], Some("$ORIGIN"))).unwrap();
-        fs::write(&libllvm, b"\x7fELFllvm-codegen-v1").unwrap();
-
-        let settled_now = SystemTime::now() + Duration::from_secs(10);
-        let id1 = compiler_identity_in(&clang, &cache_dir, settled_now).unwrap();
-
-        // Driver + both transitive shared libraries must be memoized in the binary hash cache.
-        let memo_text = fs::read_to_string(cache_dir.join(BINARY_HASH_CACHE_FILE)).unwrap();
-        assert_eq!(memo_text.lines().count(), 3);
-
-        // Replacing libLLVM.so.18 with identical bytes (new inode/ctime) keeps identity stable.
-        let libllvm_copy = lib_dir.join("libLLVM.so.18.copy");
-        let old_ino = fs::metadata(&libllvm).unwrap().ino();
-        fs::write(&libllvm_copy, b"\x7fELFllvm-codegen-v1").unwrap();
-        fs::rename(&libllvm_copy, &libllvm).unwrap();
-        assert_ne!(fs::metadata(&libllvm).unwrap().ino(), old_ino);
-        assert_eq!(compiler_identity_in(&clang, &cache_dir, settled_now).unwrap(), id1);
-
-        // Changing a single byte in libLLVM.so.18 must invalidate compiler_identity
-        // even though the driver binary itself is untouched.
-        fs::write(&libllvm_copy, b"\x7fELFllvm-codegen-v2").unwrap();
-        fs::rename(&libllvm_copy, &libllvm).unwrap();
-        let id2 = compiler_identity_in(&clang, &cache_dir, settled_now).unwrap();
-        assert_ne!(id2, id1);
-
-        // Removing a required compiler backend library fails closed rather than
-        // risking a false cache hit.
+        let (elf_cc, libclang, libllvm) = (bin_dir.join("clang-elf"), lib_dir.join("libclang-cpp.so.18"), lib_dir.join("libLLVM.so.18"));
+        fs::write(&elf_cc, synthetic_elf64(&["libclang-cpp.so.18", "libc.so.6"], Some("$ORIGIN/../lib"))).unwrap();
+        fs::write(&libclang, synthetic_elf64(&["libLLVM.so.18"], Some("$ORIGIN"))).unwrap();
+        fs::write(&libllvm, b"\x7fELFllvm-v1").unwrap();
+        let _ = compiler_identity_in(&elf_cc, &cache_dir, settled).unwrap();
+        assert_eq!(fs::read_to_string(cache_dir.join(BINARY_HASH_CACHE_FILE)).unwrap().lines().count(), 3);
+        check_lib(&elf_cc, &cache_dir, &libllvm, b"\x7fELFllvm-v1", b"\x7fELFllvm-v2");
         fs::remove_file(&libllvm).unwrap();
-        assert!(compiler_identity_in(&clang, &cache_dir, settled_now).is_none());
+        assert!(compiler_identity_in(&elf_cc, &cache_dir, settled).is_none());
 
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn compiler_identity_hashes_macho_toolchain_shared_libs() {
-        use std::time::Duration;
-
-        let dir = crate::store::test_dir("compiler-identity-macho-shlibs");
-        let cache_dir = dir.join("cache");
-        let bin_dir = dir.join("bin");
-        let lib_dir = dir.join("lib");
-        fs::create_dir_all(&bin_dir).unwrap();
-        fs::create_dir_all(&lib_dir).unwrap();
-
-        let clang = bin_dir.join("clang");
-        let libllvm = lib_dir.join("libLLVM.dylib");
-        fs::write(
-            &clang,
-            build_synthetic_macho64(
-                &["@rpath/libLLVM.dylib", "/usr/lib/libSystem.B.dylib"],
-                &["@loader_path/../lib"],
-            ),
-        )
-        .unwrap();
-        fs::write(&libllvm, b"macho-llvm-backend-v1").unwrap();
-
-        let settled_now = SystemTime::now() + Duration::from_secs(10);
-        let id1 = compiler_identity_in(&clang, &cache_dir, settled_now).unwrap();
-
-        // Re-inoding libLLVM.dylib with identical bytes preserves compiler identity.
-        let copy = lib_dir.join("libLLVM.dylib.copy");
-        let old_ino = fs::metadata(&libllvm).unwrap().ino();
-        fs::write(&copy, b"macho-llvm-backend-v1").unwrap();
-        fs::rename(&copy, &libllvm).unwrap();
-        assert_ne!(fs::metadata(&libllvm).unwrap().ino(), old_ino);
-        assert_eq!(compiler_identity_in(&clang, &cache_dir, settled_now).unwrap(), id1);
-
-        // Updating libLLVM.dylib bytes invalidates compiler identity.
-        fs::write(&copy, b"macho-llvm-backend-v2").unwrap();
-        fs::rename(&copy, &libllvm).unwrap();
-        assert_ne!(compiler_identity_in(&clang, &cache_dir, settled_now).unwrap(), id1);
-
+        let (macho_cc, dylib) = (bin_dir.join("clang-macho"), lib_dir.join("libLLVM.dylib"));
+        fs::write(&macho_cc, synthetic_macho64(&["@rpath/libLLVM.dylib", "/usr/lib/libSystem.B.dylib"], &["@loader_path/../lib"])).unwrap();
+        fs::write(&dylib, b"macho-llvm-v1").unwrap();
+        check_lib(&macho_cc, &cache_dir, &dylib, b"macho-llvm-v1", b"macho-llvm-v2");
         fs::remove_dir_all(dir).unwrap();
     }
 }

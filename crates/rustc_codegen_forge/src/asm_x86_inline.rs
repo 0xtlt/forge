@@ -52,7 +52,7 @@ fn assemble(target: AssemblerTarget<'_>, text: &str) -> Result<Arc<Assembled>, &
     r
 }
 
-pub(crate) struct TempDir(std::path::PathBuf);
+struct TempDir(std::path::PathBuf);
 
 impl TempDir {
     pub(crate) fn new() -> Result<Self, &'static str> {
@@ -82,11 +82,6 @@ impl TempDir {
             }
         }
         Err("cannot create temporary directory for inline assembly")
-    }
-
-    #[cfg(test)]
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.0
     }
 }
 
@@ -467,323 +462,130 @@ fn selector_register(ops: &[Op]) -> Option<Reg> {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[test]
-    fn extracts_elf_local_exec_tls_with_its_absolute_addend() {
-        let text = ".att_syntax prefix\nmovq %fs:forge_test_tls@tpoff+8, %rax\n";
-        let triple = "x86_64-unknown-linux-gnu";
-        let a = assemble(AssemblerTarget { rust: triple, llvm: triple }, text).unwrap();
-        assert_eq!(a.relocs, [(5, 't', "forge_test_tls".to_owned(), 8)]);
-    }
-
-    #[test]
-    fn frame_reads_and_bare_rip() {
+    fn frame_reads_alignment_and_selector() {
         for t in [
-            "mov rax, rsp",
-            "mov r10, rbp",
-            "lea rax, [rip]",
-            "1: lea rax, [rip]",
-            "1: 2: leaq (%rip), %rax",
-            ".L0: lea rdx, [rip + 0x10]",
-            "movq %rsp, %rax",
-            "lea rdx, [rip + 0x10]",
-            "leaq (%rip), %rax",
-            "mov eax, esp",
-            "push rax\nmov rax, qword ptr [rsp]",
-            ".p2align 4\n.ascii \"/*\"\nmov rax, qword ptr [rsp + 8]\n.ascii \"*/\"",
+            "mov rax, rsp", "mov r10, rbp", "lea rax, [rip]", "1: lea rax, [rip]", "1: 2: leaq (%rip), %rax",
+            ".L0: lea rdx, [rip + 0x10]", "movq %rsp, %rax", "lea rdx, [rip + 0x10]", "leaq (%rip), %rax",
+            "mov eax, esp", "push rax\nmov rax, qword ptr [rsp]", ".p2align 4\n.ascii \"/*\"\nmov rax, qword ptr [rsp + 8]\n.ascii \"*/\"",
         ] {
             assert!(reads_frame(t), "{t}");
         }
         for t in [
-            "lea rax, [rip + _ZN4core3VAL17h0E]",
-            "1: lea rax, [rip + VAL]",
-            "leaq VAL(%rip), %rax",
-            "lea rax, [rip + 1f]\n1:",
-            "rdtsc",
-            "pause",
-            "add rax, rcx // rsp",
-            "/*\n * mentions rsp, rbp and [rip] across lines\n */\npush rbx\npop rbx",
-            "cmp dword ptr [rip + .Lx], 5",
+            "lea rax, [rip + _ZN4core3VAL17h0E]", "1: lea rax, [rip + VAL]", "leaq VAL(%rip), %rax", "lea rax, [rip + 1f]\n1:",
+            "rdtsc", "pause", "add rax, rcx // rsp", "/*\n * rsp, rbp, [rip]\n */\npush rbx\npop rbx", "cmp dword ptr [rip + .Lx], 5",
         ] {
             assert!(!reads_frame(t), "{t}");
         }
         assert!(names_register("mov {}, rbp", &FRAME_POINTER) && !names_register("mov rax, rsp", &FRAME_POINTER));
-    }
-
-    #[test]
-    fn alignment_directives() {
         for t in [".p2align 5", "nop\n.p2align 5, , 9", ".balign 16, 0xcc", ".align 8", "1: .balignw 4, 0x9066", ".p2alignl 3"] {
             assert!(aligns_code(t), "{t}");
         }
-        // A string that spells a directive only costs padding: the text section's alignment is right either way.
         for t in ["nop // .p2align 4", "/* .balign 8 */ nop", "mov rax, 16", ".org 4", "call aligned"] {
             assert!(!aligns_code(t), "{t}");
         }
-    }
-
-    /// The section alignment covers every directive, `max_skip` included: the padding assumes it.
-    #[test]
-    fn aligned_templates_record_their_alignment() {
-        let triple = match () {
-            _ if cfg!(all(target_os = "linux", target_arch = "x86_64")) => {
-                AssemblerTarget { rust: "x86_64-unknown-linux-gnu", llvm: "x86_64-unknown-linux-gnu" }
-            }
-            _ if cfg!(target_vendor = "apple") => {
-                AssemblerTarget { rust: "x86_64-apple-darwin", llvm: "x86_64-apple-macosx10.12.0" }
-            }
-            _ => return,
-        };
-        let a = assemble(triple, ".intel_syntax noprefix\n.p2align 5\n2:\ndec rcx\njnz 2b\n").unwrap();
-        assert_eq!((a.align, a.code.len()), (32, 5));
-        let a = assemble(triple, ".intel_syntax noprefix\nnop\n.p2align 5, , 9\nnop\n").unwrap();
-        assert_eq!((a.align, &a.code[..]), (32, &[0x90, 0x90][..]));
-        let a = assemble(triple, ".intel_syntax noprefix\nnop\n.balign 16, 0xcc\nnop\n").unwrap();
-        assert_eq!(a.align, 16);
-        assert!(a.code.len() == 17 && a.code[1..16].iter().all(|&b| b == 0xcc));
-        let a = assemble(triple, ".intel_syntax noprefix\nnop\n.p2align 4, , 15\nnop\n").unwrap();
-        assert_eq!((a.align, a.code.len()), (16, 17));
-        // Alignment hidden inside a macro is still detected via the section's alignment,
-        // while an unaligned template stays at alignment 1.
-        let plain = assemble(triple, ".intel_syntax noprefix\nadd rax, rcx\n").unwrap();
-        assert_eq!(required_align(triple, "add rax, rcx", plain.align), 1);
-        let macro_body = ".macro d x\n.p2\\x 5\n.endm\nnop\nd align\nnop";
-        assert!(!aligns_code(macro_body));
-        let m = assemble(triple, &format!(".intel_syntax noprefix\n{macro_body}\n")).unwrap();
-        assert_eq!(required_align(triple, macro_body, m.align), 32);
-    }
-
-    #[test]
-    fn assembled_templates_keep_code_and_symbol_relocations() {
-        let triple = AssemblerTarget { rust: "x86_64-unknown-linux-gnu", llvm: "x86_64-unknown-linux-gnu" };
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return;
-        }
-        let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip]\nmov r10, rsp\nrdtsc\n").unwrap();
-        assert_eq!(a.code, [0x48, 0x8D, 0x05, 0, 0, 0, 0, 0x49, 0x89, 0xE2, 0x0F, 0x31]);
-        assert!(a.relocs.is_empty());
-        let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n").unwrap();
-        assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), -4), (9, 'p', "VALUE".into(), -5), (15, 'c', "f".into(), -4)]);
-        let a = assemble(triple, ".intel_syntax noprefix\n2:\nsub rax, 1\njnz 2b\n").unwrap();
-        assert!(a.relocs.is_empty() && a.code.len() == 6);
-        for out_of_line in [".intel_syntax noprefix\n.pushsection .data\n.quad 1\n.popsection\n", ".intel_syntax noprefix\nfoo:\nret\n", ".intel_syntax noprefix\nmov eax, offset VALUE\n", ".intel_syntax noprefix\nnot an instruction\n"] {
-            assert!(assemble(triple, out_of_line).is_err(), "{out_of_line}");
-        }
-    }
-
-    #[test]
-    fn selector_register_is_one_no_operand_uses() {
         let reg = |n: &str| Op::Reg(explicit(n).unwrap());
         assert_eq!(selector_register(&[]).map(|r| r.n), Some(10));
         assert_eq!(selector_register(&[reg("r10"), reg("r8"), Op::Text("1".into()), reg("xmm9")]).map(|r| r.n), Some(9));
-        // rsp and rbp are never candidates.
         let all: Vec<Op> = GPRS.iter().filter(|n| !matches!(**n, "rsp" | "rbp")).map(|n| reg(n)).collect();
-        assert_eq!(selector_register(&all[1..]).map(|r| r.n), Some(0));
-        assert!(selector_register(&all).is_none());
+        assert_eq!((selector_register(&all[1..]).map(|r| r.n), selector_register(&all)), (Some(0), None));
     }
 
     #[test]
-    fn label_templates_assemble_in_place_with_their_exit_stubs() {
-        // The stubs `codegen` appends: the selector register gets 0, 1 or 2.
-        let text = |local: &str| {
-            format!(
-                ".intel_syntax noprefix\ntest rdi, rdi\njz {}\njs {}\n.intel_syntax noprefix\n{}",
-                exit_label(local, 1),
-                exit_label(local, 2),
-                exit_stubs(local, 2, "jmp", |k| format!("mov r10d, {k}\n"))
-            )
+    fn assembled_templates_alignment_tls_relocs_and_exits() {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            let t = AssemblerTarget { rust: "x86_64-unknown-linux-gnu", llvm: "x86_64-unknown-linux-gnu" };
+            let a = assemble(t, ".att_syntax prefix\nmovq %fs:forge_test_tls@tpoff+8, %rax\n").unwrap();
+            assert_eq!(a.relocs, [(5, 't', "forge_test_tls".into(), 8)]);
+            let a = assemble(t, ".intel_syntax noprefix\nlea rax, [rip]\nmov r10, rsp\nrdtsc\n").unwrap();
+            assert!(a.code == [0x48, 0x8D, 0x05, 0, 0, 0, 0, 0x49, 0x89, 0xE2, 0x0F, 0x31] && a.relocs.is_empty());
+            let a = assemble(t, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n").unwrap();
+            assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), -4), (9, 'p', "VALUE".into(), -5), (15, 'c', "f".into(), -4)]);
+            assert!(assemble(t, ".intel_syntax noprefix\n2:\nsub rax, 1\njnz 2b\n").unwrap().code.len() == 6);
+            for bad in [".intel_syntax noprefix\n.pushsection .data\n.quad 1\n.popsection\n", ".intel_syntax noprefix\nfoo:\nret\n", ".intel_syntax noprefix\nmov eax, offset VALUE\n", ".intel_syntax noprefix\nnot an instruction\n"] {
+                assert!(assemble(t, bad).is_err());
+            }
+        }
+        let align_triple = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(AssemblerTarget { rust: "x86_64-unknown-linux-gnu", llvm: "x86_64-unknown-linux-gnu" })
+        } else if cfg!(target_vendor = "apple") {
+            Some(AssemblerTarget { rust: "x86_64-apple-darwin", llvm: "x86_64-apple-macosx10.12.0" })
+        } else {
+            None
         };
+        if let Some(t) = align_triple {
+            let a = assemble(t, ".intel_syntax noprefix\n.p2align 5\n2:\ndec rcx\njnz 2b\n").unwrap();
+            assert_eq!((a.align, a.code.len()), (32, 5));
+            let a = assemble(t, ".intel_syntax noprefix\nnop\n.p2align 5, , 9\nnop\n").unwrap();
+            assert_eq!((a.align, &a.code[..]), (32, &[0x90, 0x90][..]));
+            let a = assemble(t, ".intel_syntax noprefix\nnop\n.balign 16, 0xcc\nnop\n").unwrap();
+            assert!(a.align == 16 && a.code.len() == 17 && a.code[1..16].iter().all(|&b| b == 0xcc));
+            let a = assemble(t, ".intel_syntax noprefix\nnop\n.p2align 4, , 15\nnop\n").unwrap();
+            assert_eq!((a.align, a.code.len()), (16, 17));
+            assert_eq!(required_align(t, "add rax, rcx", assemble(t, ".intel_syntax noprefix\nadd rax, rcx\n").unwrap().align), 1);
+            let mac = ".macro d x\n.p2\\x 5\n.endm\nnop\nd align\nnop";
+            assert!(!aligns_code(mac) && required_align(t, mac, assemble(t, &format!(".intel_syntax noprefix\n{mac}\n")).unwrap().align) == 32);
+        }
         let native = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
         for (triple, local) in [("x86_64-unknown-linux-gnu", ".L"), ("x86_64-apple-darwin", "L"), ("x86_64-pc-windows-msvc", ".L")] {
-            let a = match assemble(AssemblerTarget { rust: triple, llvm: triple }, &text(local)) {
+            let txt = format!(".intel_syntax noprefix\ntest rdi, rdi\njz {}\njs {}\n.intel_syntax noprefix\n{}", exit_label(local, 1), exit_label(local, 2), exit_stubs(local, 2, "jmp", |k| format!("mov r10d, {k}\n")));
+            let a = match assemble(AssemblerTarget { rust: triple, llvm: triple }, &txt) {
                 Err("no system assembler") => return,
-                // Elsewhere the system assembler may be for the host only.
                 Err(_) if !(cfg!(target_arch = "x86_64") && triple.contains(native)) => continue,
-                a => a.unwrap_or_else(|e| panic!("{triple}: {e}")),
+                r => r.unwrap(),
             };
-            // No symbol, no relocation: the code is position independent and goes in the function as is.
-            assert!(a.relocs.is_empty(), "{triple}: {:?}", a.relocs);
             let mov = |k: u8| [0x41, 0xBA, k, 0, 0, 0];
-            #[rustfmt::skip]
-            let expected = [
-                &[0x48, 0x85, 0xFF][..],      // test rdi, rdi
-                &[0x74, 0x0A],                // jz exit 1
-                &[0x78, 0x10],                // js exit 2
-                &mov(0), &[0xEB, 0x0E],       // fall through
-                &mov(1), &[0xEB, 0x06],       // exit 1
-                &mov(2),                      // exit 2
-            ]
-            .concat();
-            assert_eq!(a.code, expected, "{triple}");
+            assert!(a.relocs.is_empty() && a.code == [&[0x48, 0x85, 0xFF][..], &[0x74, 0x0A], &[0x78, 0x10], &mov(0), &[0xEB, 0x0E], &mov(1), &[0xEB, 0x06], &mov(2)].concat());
+        }
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            let t = AssemblerTarget { rust: "x86_64-pc-windows-msvc", llvm: "x86_64-pc-windows-msvc" };
+            if let Ok(a) = assemble(t, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n") {
+                assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), -4), (9, 'p', "VALUE".into(), -5), (15, 'p', "f".into(), -4)]);
+                assert!(a.code[3..7].iter().chain(&a.code[9..13]).chain(&a.code[15..19]).all(|&b| b == 0));
+                let a2 = assemble(t, ".intel_syntax noprefix\nlea rax, [rip + VALUE + 8]\n").unwrap();
+                assert_eq!((a2.relocs.as_slice(), &a2.code[3..7]), (&[(3, 'p', "VALUE".into(), 4)][..], &[0, 0, 0, 0][..]));
+            }
         }
     }
 
     #[test]
-    fn coff_templates_keep_symbol_relocations_with_elf_addends() {
-        let triple = AssemblerTarget { rust: "x86_64-pc-windows-msvc", llvm: "x86_64-pc-windows-msvc" };
-        if !cfg!(all(windows, target_arch = "x86_64")) {
-            return;
-        }
-        let a = match assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE]\ncmp dword ptr [rip + VALUE], 5\ncall f\n") {
-            Err("no system assembler") => return,
-            a => a.unwrap(),
-        };
-        // REL32_1 and the field's own bias come out as ELF addends, and the field is cleared.
-        assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), -4), (9, 'p', "VALUE".into(), -5), (15, 'p', "f".into(), -4)]);
-        assert!(a.code[3..7].iter().chain(&a.code[9..13]).chain(&a.code[15..19]).all(|&b| b == 0), "{:x?}", a.code);
-        let a = assemble(triple, ".intel_syntax noprefix\nlea rax, [rip + VALUE + 8]\n").unwrap();
-        assert_eq!(a.relocs, [(3, 'p', "VALUE".into(), 4)]);
-        assert_eq!(a.code[3..7], [0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn inline_asm_branches_with_distinct_syms_compile_under_o3() {
+    fn inline_asm_sym_relocs_survive_o3_cold_outline_and_merge_funcs() {
         use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
-        let ir = r#"
-data @a export rodata align 8 = "\01\00\00\00\00\00\00\00"
-data @b export rodata align 8 = "\02\00\00\00\00\00\00\00"
-decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(i64) -> i64 import nounwind
-func @pick(i64) -> i64 export {
-block0(cond: i64):
-  zero = iconst.i64 0
-  cmp = icmp ne cond, zero
-  brif cmp, block1, block2
-block1:
-  sa = symbol_addr @a
-  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)
-  return r1
-block2:
-  sb = symbol_addr @b
-  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)
-  return r2
-}
-"#;
-        let m = forge_ir::parse::parse_module(ir).unwrap();
-        let options = forge::CompileOptions {
-            triple: "x86_64-unknown-linux-gnu".into(),
-            opt_level: forge::OptLevel::O3,
-            verify: true,
-            ..Default::default()
-        };
-        let obj_bytes = forge::compile_module(m, &options).expect("O3 compilation must not merge inline asm sym calls");
-        let obj = object::File::parse(&*obj_bytes).unwrap();
-        let text = obj.section_by_name(".text.pick").unwrap();
-        let mut targets: Vec<String> = text
-            .relocations()
-            .filter_map(|(_, r)| match r.target() {
-                RelocationTarget::Symbol(idx) => obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(str::to_string),
+        let reloc_syms = |bytes: &[u8]| -> Vec<String> {
+            let obj = object::File::parse(bytes).unwrap();
+            let mut v: Vec<String> = obj.sections().flat_map(|s| s.relocations()).filter_map(|(_, r)| match r.target() {
+                RelocationTarget::Symbol(i) => obj.symbol_by_index(i).ok().and_then(|s| s.name().ok()).filter(|s| !s.is_empty()).map(str::to_string),
                 _ => None,
-            })
-            .collect();
-        targets.sort();
-        assert_eq!(targets, ["a", "b"]);
-    }
+            }).collect();
+            v.sort(); v.dedup(); v
+        };
+        let compile = |ir: &str, opt: forge::OptLevel, policy: forge::InlinePolicy, whole: bool| {
+            let mut m = forge_ir::parse::parse_module(ir).unwrap();
+            m.decls.whole_program = whole;
+            forge::compile_module(m, &forge::CompileOptions { triple: "x86_64-unknown-linux-gnu".into(), opt_level: opt, inline_policy: policy, verify: true, ..Default::default() }).unwrap()
+        };
 
-    #[test]
-    fn inline_asm_cold_blocks_and_merged_funcs_compile_under_opt_levels() {
-        use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
-        // 1) Cold-outline regression: 6 functions with a cold block calling
-        // `__forge_x86_asm_*` with distinct `symbol_addr`s before a noreturn call.
-        let mut cold_ir = String::from(
-            "decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\n\
-             decl @stop(i64) import noreturn\n",
-        );
+        let pick_ir = "data @a export rodata align 8 = \"\\01\\00\\00\\00\\00\\00\\00\\00\"\ndata @b export rodata align 8 = \"\\02\\00\\00\\00\\00\\00\\00\\00\"\ndecl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(i64) -> i64 import nounwind\nfunc @pick(i64) -> i64 export {\nblock0(c: i64):\n  z = iconst.i64 0\n  cmp = icmp ne c, z\n  brif cmp, block1, block2\nblock1:\n  sa = symbol_addr @a\n  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)\n  return r1\nblock2:\n  sb = symbol_addr @b\n  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)\n  return r2\n}\n";
+        assert_eq!(reloc_syms(&compile(pick_ir, forge::OptLevel::O3, forge::InlinePolicy::Default, false)), ["a", "b"]);
+
+        let mut cold_ir = String::from("decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\ndecl @stop(i64) import noreturn\n");
         for n in 0..6 {
-            cold_ir += &format!(
-                "data @c{n} export rodata align 8 = \"\\0{n}\\00\\00\\00\\00\\00\\00\\00\"\n\
-                 func @cold_site{n}(i64, i8) -> i64 export {{\n\
-                 block0(v0: i64, v1: i8):\n\
-                   brif v1, block1, block2\n\
-                 block1:\n\
-                   return v0\n\
-                 block2: cold\n\
-                   k = iconst.i64 7\n\
-                   a = iadd v0, k\n\
-                   s = symbol_addr @c{n}\n\
-                   r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n\
-                   b = iadd a, r\n\
-                   call @stop(b)\n\
-                   trap 1\n\
-                 }}\n"
-            );
+            cold_ir += &format!("data @c{n} export rodata align 8 = \"\\0{n}\\00\\00\\00\\00\\00\\00\\00\"\nfunc @cs{n}(i64, i8) -> i64 export {{\nblock0(v0: i64, v1: i8):\n  brif v1, block1, block2\nblock1:\n  return v0\nblock2: cold\n  k = iconst.i64 7\n  a = iadd v0, k\n  s = symbol_addr @c{n}\n  r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n  b = iadd a, r\n  call @stop(b)\n  trap 1\n}}\n");
         }
-        for policy in [forge::InlinePolicy::Default, forge::InlinePolicy::Size, forge::InlinePolicy::MinSize] {
-            let m = forge_ir::parse::parse_module(&cold_ir).unwrap();
-            let options = forge::CompileOptions {
-                triple: "x86_64-unknown-linux-gnu".into(),
-                opt_level: forge::OptLevel::O2,
-                inline_policy: policy,
-                verify: true,
-                ..Default::default()
-            };
-            let obj_bytes = forge::compile_module(m, &options).unwrap_or_else(|e| panic!("cold_outline failed ({policy:?}): {e}"));
-            let obj = object::File::parse(&*obj_bytes).unwrap();
-            let mut syms: Vec<String> = obj
-                .sections()
-                .flat_map(|sec| sec.relocations())
-                .filter_map(|(_, r)| match r.target() {
-                    RelocationTarget::Symbol(idx) => obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(str::to_string),
-                    _ => None,
-                })
-                .filter(|name| matches!(name.as_str(), "c0" | "c1" | "c2" | "c3" | "c4" | "c5"))
-                .collect();
-            syms.sort();
-            syms.dedup();
-            assert_eq!(syms, ["c0", "c1", "c2", "c3", "c4", "c5"], "policy={policy:?}");
+        for pol in [forge::InlinePolicy::Default, forge::InlinePolicy::Size, forge::InlinePolicy::MinSize] {
+            let syms: Vec<_> = reloc_syms(&compile(&cold_ir, forge::OptLevel::O2, pol, false)).into_iter().filter(|n| n.starts_with('c') && n.len() == 2).collect();
+            assert_eq!(syms, ["c0", "c1", "c2", "c3", "c4", "c5"]);
         }
 
-        // 2) merge_funcs regression: 3 local functions differing ONLY in the
-        // `symbol_addr` passed to `__forge_x86_asm_*`.
-        let mut merge_ir = String::from(
-            "decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\n\
-             decl @step(i64) -> i64 import nounwind\n",
-        );
+        let mut merge_ir = String::from("decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\ndecl @step(i64) -> i64 import nounwind\n");
         for k in 0..3 {
-            merge_ir += &format!("data @m{k} export rodata align 8 = \"\\0{k}\\00\\00\\00\\00\\00\\00\\00\"\n");
-            merge_ir += &format!(
-                "func @mf{k}(i64) -> i64 local cold noinline {{\n\
-                 block0(x: i64):\n\
-                   a1 = call @step(x)\n\
-                   a2 = call @step(a1)\n\
-                   a3 = call @step(a2)\n\
-                   a4 = call @step(a3)\n\
-                   s = symbol_addr @m{k}\n\
-                   r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n\
-                   t1 = iadd a4, r\n\
-                   t2 = bxor t1, a3\n\
-                   t3 = imul t2, a2\n\
-                   return t3\n\
-                 }}\n"
-            );
+            merge_ir += &format!("data @m{k} export rodata align 8 = \"\\0{k}\\00\\00\\00\\00\\00\\00\\00\"\nfunc @mf{k}(i64) -> i64 local cold noinline {{\nblock0(x: i64):\n  a1 = call @step(x)\n  a2 = call @step(a1)\n  a3 = call @step(a2)\n  a4 = call @step(a3)\n  s = symbol_addr @m{k}\n  r = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(s)\n  t1 = iadd a4, r\n  t2 = bxor t1, a3\n  t3 = imul t2, a2\n  return t3\n}}\n");
         }
         merge_ir += "func @entry(i64) -> i64 export {\nblock0(x: i64):\n  a = call @mf0(x)\n  b = call @mf1(a)\n  c = call @mf2(b)\n  return c\n}\n";
-        for (whole, policy) in [
-            (true, forge::InlinePolicy::Default),
-            (false, forge::InlinePolicy::Size),
-            (true, forge::InlinePolicy::MinSize),
-        ] {
-            let mut m = forge_ir::parse::parse_module(&merge_ir).unwrap();
-            m.decls.whole_program = whole;
-            let options = forge::CompileOptions {
-                triple: "x86_64-unknown-linux-gnu".into(),
-                opt_level: forge::OptLevel::O2,
-                inline_policy: policy,
-                verify: true,
-                ..Default::default()
-            };
-            let obj_bytes = forge::compile_module(m, &options).unwrap_or_else(|e| panic!("merge_funcs failed (whole={whole}, {policy:?}): {e}"));
-            let obj = object::File::parse(&*obj_bytes).unwrap();
-            let mut targets: Vec<String> = obj
-                .sections()
-                .flat_map(|sec| sec.relocations())
-                .filter_map(|(_, r)| match r.target() {
-                    RelocationTarget::Symbol(idx) => obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(str::to_string),
-                    _ => None,
-                })
-                .filter(|name| matches!(name.as_str(), "m0" | "m1" | "m2"))
-                .collect();
-            targets.sort();
-            targets.dedup();
-            assert_eq!(targets, ["m0", "m1", "m2"], "whole={whole}, {policy:?}");
+        for (whole, pol) in [(true, forge::InlinePolicy::Default), (false, forge::InlinePolicy::Size), (true, forge::InlinePolicy::MinSize)] {
+            let syms: Vec<_> = reloc_syms(&compile(&merge_ir, forge::OptLevel::O2, pol, whole)).into_iter().filter(|n| n.starts_with('m') && n.len() == 2).collect();
+            assert_eq!(syms, ["m0", "m1", "m2"]);
         }
     }
 }

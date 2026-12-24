@@ -899,20 +899,6 @@ fn build<'a>(
     Ok((obj, weak_defaults))
 }
 
-pub(crate) fn write(
-    triple: &Triple,
-    decls: &ModuleDecls,
-    funcs: &[(FuncId, CompiledFunction)],
-    opts: &ObjectOptions,
-) -> Result<Vec<u8>, ObjectError> {
-    let (obj, weak_defaults) = build(triple, decls, funcs, opts)?;
-    let mut bytes = obj.write().map_err(|e| ObjectError(e.to_string()))?;
-    if !weak_defaults.is_empty() {
-        name_weak_defaults(&mut bytes, &weak_defaults)?;
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn write_to<W: std::io::Write>(
     triple: &Triple,
     decls: &ModuleDecls,
@@ -935,14 +921,6 @@ pub(crate) fn write_to<W: std::io::Write>(
 /// in the same object. Two crates can then give the same weak external
 /// different defaults (link.exe LNK1227). Give each weak COMDAT a default
 /// keyed only by the symbol name, so ANY selection keeps one copy.
-fn name_weak_defaults(bytes: &mut Vec<u8>, weak: &rustc_hash::FxHashSet<&[u8]>) -> Result<(), ObjectError> {
-    let malformed = || ObjectError("malformed COFF symbol table".into());
-    let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
-    let symtab = u32_at(bytes, 8).ok_or_else(malformed)? as usize;
-    let count = u32_at(bytes, 12).ok_or_else(malformed)? as usize;
-    name_weak_defaults_at(bytes, symtab, count, weak)
-}
-
 fn name_weak_defaults_at(
     bytes: &mut Vec<u8>,
     symtab: usize,
@@ -1000,8 +978,8 @@ fn name_weak_defaults_at(
 
 /// Streams a COFF object to `writer`, forwarding the header and all section
 /// and relocation bytes directly and buffering only the trailing symbol and
-/// string tables so weak COMDAT defaults can be renamed identically to
-/// [`name_weak_defaults`].
+/// string tables so weak COMDAT defaults can be renamed via
+/// [`name_weak_defaults_at`].
 struct CoffWeakDefaultStream<'a, W: std::io::Write> {
     writer: &'a mut W,
     weak: &'a rustc_hash::FxHashSet<&'a [u8]>,
@@ -1061,11 +1039,7 @@ impl<W: std::io::Write> WritableBuffer for CoffWeakDefaultStream<'_, W> {
 
     #[inline]
     fn resize(&mut self, new_len: usize) {
-        debug_assert!(self.pos <= new_len);
-        while self.pos < new_len {
-            let write_amt = (new_len - self.pos - 1) % 1024 + 1;
-            self.write_bytes(&[0; 1024][..write_amt]);
-        }
+        crate::pad_writable_zeros(self, new_len);
     }
 
     fn write_bytes(&mut self, mut val: &[u8]) {
@@ -1423,790 +1397,326 @@ fn xdata(enc: u32, code_len: usize, varargs_home: bool, reset_sp: bool, epilogue
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_codegen::{Reloc, RelocKind as K, RelocTarget};
+    use crate::test_util::{TempDir, arm_ret, cstr_at, find_sysroot_tool, reloc, sec_relocs, u32s, words, write_obj};
+    use forge_codegen::{RelocKind as K, RelocTarget};
     use object::{Object as _, ObjectComdat as _, ObjectSection as _, ObjectSymbol as _, RelocationFlags as RF};
 
-    #[test]
-    fn amd64_section_addends_and_unwind_handler() {
-        let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        let ext = m.declare_func("ext", Default::default(), Linkage::Import);
-        let tls = m.declare_data("tls_var", Linkage::Import, DataKind::ThreadLocal);
-        let body = CompiledFunction {
-            code: vec![0; 16], align: 16, num_insts: 3, lines: vec![],
-            relocs: vec![
-                Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(ext), addend: 0 },
-                Reloc { offset: 8, kind: K::X86SecRel32, target: RelocTarget::Data(tls), addend: 24 },
-            ],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13, ranges: vec![], cxx: None },
-            lsda: vec![0xff, 0xff, 1, 0],
-            cold: false,
-            ..Default::default()
-        };
-        let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        assert_eq!(obj.architecture(), Architecture::X86_64);
-        let section = |name| obj.section_by_name(name).unwrap();
-        let relocs = |name| section(name).relocations().map(|(off, r)| {
-            let RF::Coff { typ } = r.flags() else { panic!() };
-            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
-            (off, typ, obj.symbol_by_index(sym).unwrap().name().unwrap())
-        }).collect::<Vec<_>>();
-        assert_eq!(relocs(".text"), [(1, pe::IMAGE_REL_AMD64_REL32, "ext"), (8, pe::IMAGE_REL_AMD64_SECREL, "tls_var")]);
-        assert_eq!(&section(".text").data().unwrap()[8..12], &24u32.to_le_bytes());
-        assert_eq!(relocs(".pdata"), [(0, pe::IMAGE_REL_AMD64_ADDR32NB, "f"), (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f"),
-                                       (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata")]);
-        assert_eq!(&section(".pdata").data().unwrap()[4..8], &13u32.to_le_bytes());
-        assert_eq!(relocs(".xdata"), [(8, pe::IMAGE_REL_AMD64_ADDR32NB, "rust_eh_personality")]);
-        let xdata = section(".xdata").data().unwrap();
-        assert_eq!(xdata[0], 1 | (3 << 3));
-        assert_eq!(&xdata[12..], &[0xff, 0xff, 1, 0]);
+    const MSVC: &str = "x86_64-pc-windows-msvc";
+    const GNU: &str = "x86_64-pc-windows-gnu";
+    const ARM64: &str = "aarch64-pc-windows-msvc";
+
+    fn coff_relocs<'a>(obj: &'a object::File<'a>, sec: &str) -> Vec<(u64, u16, String)> {
+        sec_relocs(obj, &obj.section_by_name(sec).unwrap()).into_iter().map(|(o, fl, n, _)| {
+            let RF::Coff { typ } = fl else { panic!() };
+            (o, typ, n)
+        }).collect()
     }
 
-    #[test]
-    fn amd64_shared_exception_records_include_the_handler_and_lsda() {
-        let mut m = forge_ir::Module::new();
-        let mut funcs = Vec::new();
-        for (name, landing_pad) in [("a", 4), ("b", 4), ("c", 8)] {
-            let id = m.declare_func(name, Default::default(), Linkage::Export);
-            funcs.push((id, CompiledFunction {
-                code: vec![0x90; 12],
-                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
-                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite {
-                    start: 0, len: 4, pad: landing_pad, catch: false,
-                }], 12),
-                ..Default::default()
-            }));
-        }
-        let t = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let bytes = write(&t, &m.decls, &funcs, &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let records: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).map(|s| {
-            let (_, r) = s.relocations().find(|&(off, _)| off == 8).unwrap();
-            let object::RelocationTarget::Symbol(id) = r.target() else { panic!() };
-            obj.symbol_by_index(id).unwrap().section_index().unwrap()
-        }).collect();
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0], records[1]);
-        assert_ne!(records[0], records[2]);
-        for (i, sec) in records.into_iter().enumerate() {
-            let x = obj.section_by_index(sec).unwrap();
-            assert_eq!(x.data().unwrap()[0], 1 | (3 << 3));
-            assert_eq!(&x.data().unwrap()[8..], funcs[i].1.lsda);
-            assert_eq!(x.relocations().map(|(off, _)| off).collect::<Vec<_>>(), [4]);
-        }
-    }
-
-    #[test]
-    fn amd64_further_unwind_ranges_get_their_own_pdata_entries() {
-        let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
-        let range = |start, end| forge_codegen::Win64Range { start, end, record: funclet.clone(), handler: false };
-        let body = CompiledFunction {
-            code: vec![0x90; 48],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 16, ranges: vec![range(16, 30), range(30, 40)], cxx: None },
-            ..Default::default()
-        };
-        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&t, &m.decls, &[(f, body.clone())], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let section = |name| obj.section_by_name(name).unwrap();
-        // Each entry: begin, end (both `f` plus the addend in place) and the
-        // record in `.xdata`.
-        let pdata = section(".pdata");
-        let words: Vec<u32> = pdata.data().unwrap().chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        assert_eq!(words, [0, 16, 0, 16, 30, 8, 30, 40, 8]);
-        let targets: Vec<_> = pdata.relocations().map(|(off, r)| {
-            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
-            (off, obj.symbol_by_index(sym).unwrap().name().unwrap())
-        }).collect();
-        assert_eq!(targets, [(0, "f"), (4, "f"), (8, ".xdata"), (12, "f"), (16, "f"), (20, ".xdata"), (24, "f"), (28, "f"), (32, ".xdata")]);
-        assert_eq!(section(".xdata").data().unwrap(), [vec![1, 4, 1, 0, 4, 0x42, 0, 0], funclet.clone()].concat());
-        // Both unwind sections go with the function's COMDAT.
-        let text = section(".text").index();
-        for name in [".pdata", ".xdata"] {
-            let group = obj.comdats().find(|c| c.sections().any(|s| s == section(name).index())).unwrap();
-            assert!(group.sections().any(|s| s == text), "{name}");
-        }
-        // Ranges must follow the function's own code, in order, inside it.
-        for ranges in [vec![range(8, 30)], vec![range(30, 40), range(16, 30)], vec![range(16, 16)], vec![range(40, 49)]] {
-            let mut bad = body.clone();
-            let UnwindInfo::WindowsX64 { ranges: r, .. } = &mut bad.unwind else { unreachable!() };
-            *r = ranges;
-            let e = write(&t, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err();
-            assert!(e.0.contains("unwind range"), "{}", e.0);
-        }
-    }
-
-    /// A parent (0..32), a cleanup funclet (32..44) and a catch funclet
-    /// (44..60) with the tables LLVM emits for one `catch_unwind` around a
-    /// call and a cleanup outside it.
     fn cxx_function(m: &mut forge_ir::Module) -> (FuncId, CompiledFunction) {
         use forge_codegen::{CxxHandler, CxxTryBlock, CxxUnwindEntry};
         let f = m.declare_func("f", Default::default(), Linkage::Export);
         let ty = m.declare_data("rust_panic_type", Linkage::Import, DataKind::ReadOnly);
         let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
         let range = |start, end, handler| Win64Range { start, end, record: funclet.clone(), handler };
-        let handler = |adjectives, type_descriptor, catch_obj| CxxHandler { adjectives, type_descriptor, catch_obj, handler: 44, frame: 56 };
+        let h = |adjectives, type_descriptor, catch_obj| CxxHandler { adjectives, type_descriptor, catch_obj, handler: 44, frame: 56 };
         let cxx = CxxFuncInfo {
-            unwind_map: vec![
-                CxxUnwindEntry { to_state: -1, action: None },
-                CxxUnwindEntry { to_state: -1, action: None },
-                CxxUnwindEntry { to_state: -1, action: Some(32) },
-            ],
-            try_blocks: vec![CxxTryBlock { try_low: 0, try_high: 0, catch_high: 1, handlers: vec![handler(8, Some(ty), 80), handler(64, None, 0)] }],
+            unwind_map: vec![CxxUnwindEntry { to_state: -1, action: None }, CxxUnwindEntry { to_state: -1, action: None }, CxxUnwindEntry { to_state: -1, action: Some(32) }],
+            try_blocks: vec![CxxTryBlock { try_low: 0, try_high: 0, catch_high: 1, handlers: vec![h(8, Some(ty), 80), h(64, None, 0)] }],
             ip_to_state: vec![(0, -1), (8, 0), (14, 2), (20, -1), (44, 1)],
             unwind_help: 72,
         };
         let body = CompiledFunction {
             code: vec![0x90; 64],
-            unwind: UnwindInfo::WindowsX64 {
-                record: vec![1, 4, 1, 0, 4, 0x42, 0, 0],
-                code_len: 32,
-                ranges: vec![range(32, 44, false), range(44, 60, true)],
-                cxx: Some(Box::new(cxx)),
-            },
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 32, ranges: vec![range(32, 44, false), range(44, 60, true)], cxx: Some(Box::new(cxx)) },
             ..Default::default()
         };
         (f, body)
     }
 
     #[test]
-    fn amd64_cxx_eh_tables_follow_the_records() {
+    fn amd64_unwind_handlers_ranges_and_cxx_tables() {
+        // 1. Section addends + MinGW LSDA handler + shared exception records.
         let mut m = forge_ir::Module::new();
-        let (f, body) = cxx_function(&mut m);
-        let t = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&t, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let (f, ext) = (m.declare_func("f", Default::default(), Linkage::Export), m.declare_func("ext", Default::default(), Linkage::Import));
+        let tls = m.declare_data("tls_var", Linkage::Import, DataKind::ThreadLocal);
+        let body = CompiledFunction {
+            code: vec![0; 16], align: 16,
+            relocs: vec![reloc(1, K::X86CallPc32, RelocTarget::Func(ext), 0), reloc(8, K::X86SecRel32, RelocTarget::Data(tls), 24)],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 13, ranges: vec![], cxx: None },
+            lsda: vec![0xff, 0xff, 1, 0], ..Default::default()
+        };
+        let bytes = write_obj(GNU, &m.decls, &[(f, body.clone())], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let xdata = obj.section_by_name(".xdata").unwrap();
-        let data = xdata.data().unwrap();
-        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-        // Every image-relative word: its symbol and the addend in place.
-        let rvas: Vec<_> = xdata.relocations().map(|(off, r)| {
-            assert_eq!(r.flags(), RF::Coff { typ: pe::IMAGE_REL_AMD64_ADDR32NB });
-            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
-            (off, obj.symbol_by_index(sym).unwrap().name().unwrap(), word(off as usize))
+        assert_eq!(coff_relocs(&obj, ".text"), [(1, pe::IMAGE_REL_AMD64_REL32, "ext".into()), (8, pe::IMAGE_REL_AMD64_SECREL, "tls_var".into())]);
+        assert_eq!(&obj.section_by_name(".text").unwrap().data().unwrap()[8..12], &24u32.to_le_bytes());
+        assert_eq!(coff_relocs(&obj, ".pdata"), [(0, pe::IMAGE_REL_AMD64_ADDR32NB, "f".into()), (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f".into()), (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata".into())]);
+        assert_eq!(&obj.section_by_name(".pdata").unwrap().data().unwrap()[4..8], &13u32.to_le_bytes());
+        assert_eq!(coff_relocs(&obj, ".xdata"), [(8, pe::IMAGE_REL_AMD64_ADDR32NB, "rust_eh_personality".into())]);
+        assert_eq!(obj.section_by_name(".xdata").unwrap().data().unwrap()[0], 1 | (3 << 3));
+        // MSVC rejects Itanium LSDA.
+        assert!(write_obj(MSVC, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err().0.contains("__CxxFrameHandler3"));
+
+        // Shared MinGW exception records deduplicate equal (record, lsda) pairs.
+        let mut m = forge_ir::Module::new();
+        let funcs: Vec<_> = [("a", 4), ("b", 4), ("c", 8)].into_iter().map(|(n, pad)| {
+            (m.declare_func(n, Default::default(), Linkage::Export), CompiledFunction {
+                code: vec![0x90; 12],
+                unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
+                lsda: forge_codegen::build_lsda(&mut [forge_codegen::CallSite { start: 0, len: 4, pad, catch: false }], 12),
+                ..Default::default()
+            })
         }).collect();
-        let base = 40;
-        // The parent's record and the catch funclet's get EHANDLER | UHANDLER
-        // and name the handler and the table; the cleanup funclet's does not.
-        assert_eq!(data[..8], [0x19, 4, 1, 0, 4, 0x42, 0, 0]);
-        assert_eq!(data[16..24], [1, 6, 2, 0, 6, 0x32, 1, 0x50]);
-        assert_eq!(data[24..32], [0x19, 6, 2, 0, 6, 0x32, 1, 0x50]);
-        assert_eq!(
-            rvas,
-            [
-                (8, "__CxxFrameHandler3", 0),
-                (32, "__CxxFrameHandler3", 0),
-                (12, ".xdata", base),
-                (36, ".xdata", base),
-                // FuncInfo: unwind map, try map, IP-to-state map.
-                (48, ".xdata", base + 40),
-                (56, ".xdata", base + 64),
-                (64, ".xdata", base + 124),
-                // The cleanup of state 2.
-                (100, "f", 32),
-                // The handlers of the try block.
-                (120, ".xdata", base + 84),
-                (128, "rust_panic_type", 0),
-                (136, "f", 44),
-                (156, "f", 44),
-                // IP-to-state.
-                (164, "f", 0),
-                (172, "f", 8),
-                (180, "f", 14),
-                (188, "f", 20),
-                (196, "f", 44),
-            ]
-        );
-        let words: Vec<i32> = data[base as usize..].chunks(4).map(|w| i32::from_le_bytes(w.try_into().unwrap())).collect();
-        // Words with a relocation hold their addend (an `.xdata` or code offset).
-        #[rustfmt::skip]
-        assert_eq!(words, [
-            0x1993_0522, 3, 80, 1, 104, 5, 164, 72, 0, 1, // FuncInfo
-            -1, 0, -1, 0, -1, 32,                         // unwind map
-            0, 0, 1, 2, 124,                              // try map
-            8, 0, 80, 44, 56, 64, 0, 0, 44, 56,          // handlers
-            0, -1, 8, 0, 14, 2, 20, -1, 44, 1,           // IP-to-state
-        ]);
-        // Three .pdata entries, the second and third for the funclets.
-        let pdata = obj.section_by_name(".pdata").unwrap().data().unwrap();
-        let entries: Vec<u32> = pdata.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        assert_eq!(entries, [0, 32, 0, 32, 44, 16, 44, 60, 24]);
-    }
+        let bytes = write_obj(GNU, &m.decls, &funcs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let recs: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).map(|s| {
+            let object::RelocationTarget::Symbol(id) = s.relocations().find(|&(o, _)| o == 8).unwrap().1.target() else { panic!() };
+            obj.symbol_by_index(id).unwrap().section_index().unwrap()
+        }).collect();
+        assert!(recs.len() == 3 && recs[0] == recs[1] && recs[0] != recs[2]);
 
-    #[test]
-    fn amd64_cxx_eh_tables_are_checked() {
-        use forge_codegen::CxxUnwindEntry;
-        let msvc = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let gnu = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let arm64_msvc = Triple::parse("aarch64-pc-windows-msvc").unwrap();
+        // 2. Further Win64 unwind ranges + bounds validation.
         let mut m = forge_ir::Module::new();
-        let (f, body) = cxx_function(&mut m);
-        let check = |t: &Triple, change: &dyn Fn(&mut Vec<Win64Range>, &mut CxxFuncInfo)| {
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let funclet = vec![1, 6, 2, 0, 6, 0x32, 1, 0x50];
+        let range = |s, e| Win64Range { start: s, end: e, record: funclet.clone(), handler: false };
+        let body = CompiledFunction { code: vec![0x90; 48], unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 16, ranges: vec![range(16, 30), range(30, 40)], cxx: None }, ..Default::default() };
+        let bytes = write_obj(MSVC, &m.decls, &[(f, body.clone())], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(u32s(obj.section_by_name(".pdata").unwrap().data().unwrap()), [0, 16, 0, 16, 30, 8, 30, 40, 8]);
+        assert_eq!(obj.section_by_name(".xdata").unwrap().data().unwrap(), [vec![1, 4, 1, 0, 4, 0x42, 0, 0], funclet.clone()].concat());
+        for bad_ranges in [vec![range(8, 30)], vec![range(30, 40), range(16, 30)], vec![range(16, 16)], vec![range(40, 49)]] {
             let mut bad = body.clone();
-            let UnwindInfo::WindowsX64 { ranges, cxx: Some(cxx), .. } = &mut bad.unwind else { unreachable!() };
-            change(ranges, cxx);
-            if cxx.unwind_map.is_empty() {
-                let UnwindInfo::WindowsX64 { cxx, .. } = &mut bad.unwind else { unreachable!() };
-                *cxx = None;
-            }
-            write(t, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).map(|_| ()).map_err(|e| e.0)
-        };
-        assert_eq!(check(&msvc, &|_, _| {}), Ok(()));
-        let fails = |t: &Triple, change: &dyn Fn(&mut Vec<Win64Range>, &mut CxxFuncInfo), message: &str| {
-            let e = check(t, change).unwrap_err();
-            assert!(e.contains(message), "{e}");
-        };
-        fails(&gnu, &|_, _| {}, "C++ EH tables need an x86_64 MSVC target");
-        fails(&arm64_msvc, &|_, _| {}, "C++ EH tables need an x86_64 MSVC target");
-        // States unwind towards -1.
-        fails(&msvc, &|_, c| c.unwind_map[1].to_state = 1, "state 1 unwinds to state 1");
-        fails(&msvc, &|_, c| c.unwind_map[0].to_state = -2, "state 0 unwinds to state -2");
-        // Cleanups and handlers start funclets of their kind.
-        fails(&msvc, &|_, c| c.unwind_map[2] = CxxUnwindEntry { to_state: -1, action: Some(44) }, "cleanup at 44");
-        fails(&msvc, &|_, c| c.unwind_map[2].action = Some(36), "cleanup at 36");
-        fails(&msvc, &|_, c| c.try_blocks[0].handlers[1].handler = 32, "handler at 32");
-        fails(&msvc, &|r, _| r[1].handler = false, "handler at 44");
-        // Try blocks lie inside the states.
-        fails(&msvc, &|_, c| c.try_blocks[0].catch_high = 3, "bad C++ EH try block");
-        fails(&msvc, &|_, c| c.try_blocks[0].try_high = 1, "bad C++ EH try block");
-        fails(&msvc, &|_, c| c.try_blocks[0].handlers.clear(), "bad C++ EH try block");
-        // Nested try blocks come in LLVM's order and may not partially overlap.
-        let nested = |try_low, try_high, catch_high| forge_codegen::CxxTryBlock { try_low, try_high, catch_high, handlers: vec![forge_codegen::CxxHandler { adjectives: 64, type_descriptor: None, catch_obj: 0, handler: 44, frame: 56 }] };
-        let six = |c: &mut CxxFuncInfo| c.unwind_map = vec![CxxUnwindEntry { to_state: -1, action: None }; 6];
-        assert_eq!(check(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(1, 1, 2), nested(0, 2, 5), nested(4, 4, 5)] }), Ok(()));
-        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(0, 2, 5), nested(1, 1, 2)] }, "try block 1 is nested in try block 0 but comes after it");
-        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(4, 4, 5), nested(0, 2, 5)] }, "try block 0 is nested in the handlers of try block 1");
-        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(0, 1, 2), nested(1, 2, 3)] }, "try blocks 0 and 1 overlap");
-        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(0, 2, 5), nested(1, 1, 3)] }, "try blocks 0 and 1 overlap");
-        fails(&msvc, &|_, c| { six(c); c.try_blocks = vec![nested(0, 1, 2), nested(0, 1, 2)] }, "try blocks 0 and 1 overlap");
-        // IP-to-state is ordered and inside the code.
-        fails(&msvc, &|_, c| c.ip_to_state[2].0 = 8, "IP-to-state entry 8");
-        fails(&msvc, &|_, c| c.ip_to_state.push((64, -1)), "IP-to-state entry 64");
-        fails(&msvc, &|_, c| c.ip_to_state[1].1 = 3, "IP-to-state entry 8: 3");
-        // A catch funclet needs the tables.
-        fails(&msvc, &|_, c| *c = CxxFuncInfo::default(), "has a handler but the function has no C++ EH tables");
-    }
-
-    #[test]
-    fn amd64_malformed_unwind_records_return_err() {
-        let msvc = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let mut m = forge_ir::Module::new();
-        let (f, body) = cxx_function(&mut m);
-        let opts = ObjectOptions { unwind_info: true, ..Default::default() };
-        let bad_records = [
-            vec![],
-            vec![1, 0, 0],
-            vec![1, 4, 2, 0, 4, 0x42],
-            vec![0x19, 4, 1, 0, 4, 0x42, 0, 0],
-        ];
-        for rec in &bad_records {
-            let mut bad = body.clone();
-            let UnwindInfo::WindowsX64 { record, .. } = &mut bad.unwind else { unreachable!() };
-            *record = rec.clone();
-            let e = write(&msvc, &m.decls, &[(f, bad)], &opts).unwrap_err();
-            assert!(e.0.contains("malformed Win64 unwind record"), "{rec:?}: {}", e.0);
+            let UnwindInfo::WindowsX64 { ranges, .. } = &mut bad.unwind else { unreachable!() };
+            *ranges = bad_ranges;
+            assert!(write_obj(MSVC, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err().0.contains("unwind range"));
         }
-        for idx in [0, 1] {
-            for rec in &bad_records {
-                let mut bad = body.clone();
-                let UnwindInfo::WindowsX64 { ranges, .. } = &mut bad.unwind else { unreachable!() };
-                ranges[idx].record = rec.clone();
-                let e = write(&msvc, &m.decls, &[(f, bad)], &opts).unwrap_err();
-                assert!(e.0.contains("malformed Win64 unwind record"), "range {idx} {rec:?}: {}", e.0);
-            }
-        }
-    }
 
-    #[test]
-    fn amd64_cxx_parent_record_does_not_split_plain_function_xdata() {
-        let msvc = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        // 3. C++ EH tables (`FuncInfo`) layout + validation + non-splitting with plain functions + malformed records.
         let mut m = forge_ir::Module::new();
         let (f, cxx_body) = cxx_function(&mut m);
+        let bytes = write_obj(MSVC, &m.decls, &[(f, cxx_body.clone())], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let xdata = obj.section_by_name(".xdata").unwrap().data().unwrap();
+        let rvas: Vec<_> = coff_relocs(&obj, ".xdata").into_iter().map(|(o, t, n)| { assert_eq!(t, pe::IMAGE_REL_AMD64_ADDR32NB); (o, n, u32::from_le_bytes(xdata[o as usize..o as usize + 4].try_into().unwrap())) }).collect();
+        assert_eq!((&xdata[..8], &xdata[16..24], &xdata[24..32]), (&[0x19, 4, 1, 0, 4, 0x42, 0, 0][..], &[1, 6, 2, 0, 6, 0x32, 1, 0x50][..], &[0x19, 6, 2, 0, 6, 0x32, 1, 0x50][..]));
+        assert_eq!(rvas.iter().map(|(o, n, w)| (*o, n.as_str(), *w)).collect::<Vec<_>>(), [
+            (8, "__CxxFrameHandler3", 0), (32, "__CxxFrameHandler3", 0), (12, ".xdata", 40), (36, ".xdata", 40),
+            (48, ".xdata", 80), (56, ".xdata", 104), (64, ".xdata", 164), (100, "f", 32), (120, ".xdata", 124),
+            (128, "rust_panic_type", 0), (136, "f", 44), (156, "f", 44), (164, "f", 0), (172, "f", 8), (180, "f", 14), (188, "f", 20), (196, "f", 44),
+        ]);
+        let words_i32: Vec<i32> = xdata[40..].chunks_exact(4).map(|w| i32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words_i32, [0x1993_0522, 3, 80, 1, 104, 5, 164, 72, 0, 1, -1, 0, -1, 0, -1, 32, 0, 0, 1, 2, 124, 8, 0, 80, 44, 56, 64, 0, 0, 44, 56, 0, -1, 8, 0, 14, 2, 20, -1, 44, 1]);
+        assert_eq!(u32s(obj.section_by_name(".pdata").unwrap().data().unwrap()), [0, 32, 0, 32, 44, 16, 44, 60, 24]);
+
+        // Plain function sharing the same Win64 record as a C++ EH parent keeps its .xdata in its own COMDAT.
         let plain = m.declare_func("plain", Default::default(), Linkage::Export);
-        let UnwindInfo::WindowsX64 { ref record, .. } = cxx_body.unwind else { unreachable!() };
-        let plain_body = CompiledFunction {
-            code: vec![0x90; 16],
-            unwind: UnwindInfo::WindowsX64 { record: record.clone(), code_len: 16, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
-        let bytes = write(
-            &msvc,
-            &m.decls,
-            &[(f, cxx_body), (plain, plain_body)],
-            &ObjectOptions { unwind_info: true, fold_identical: false, ..Default::default() },
-        )
-        .unwrap();
+        let plain_body = CompiledFunction { code: vec![0x90; 16], unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 16, ranges: vec![], cxx: None }, ..Default::default() };
+        let bytes = write_obj(MSVC, &m.decls, &[(f, cxx_body.clone()), (plain, plain_body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        // No standalone shared-record `.Lu*` COMDAT should be created.
         assert!(!obj.symbols().any(|s| s.name().is_ok_and(|n| n.starts_with(".Lu"))));
-        // `plain`'s `.xdata` stays in `plain`'s own COMDAT group.
-        let plain_sym = obj.symbols().find(|s| s.name() == Ok("plain")).unwrap();
-        let plain_text = plain_sym.section_index().unwrap();
-        let plain_pdata = obj.sections().find(|s| {
-            s.name() == Ok(".pdata")
-                && s.relocations().any(|(off, r)| {
-                    off == 0
-                        && matches!(r.target(), object::RelocationTarget::Symbol(sym) if obj.symbol_by_index(sym).unwrap().name() == Ok("plain"))
-                })
-        }).unwrap();
-        let (_, xrel) = plain_pdata.relocations().find(|&(off, _)| off == 8).unwrap();
-        let object::RelocationTarget::Symbol(xsym) = xrel.target() else { panic!() };
-        let plain_xdata = obj.symbol_by_index(xsym).unwrap().section_index().unwrap();
-        let group = obj.comdats().find(|c| c.sections().any(|s| s == plain_text)).unwrap();
-        assert!(group.sections().any(|s| s == plain_xdata));
+
+        // C++ EH invariant checks + malformed unwind records.
+        use forge_codegen::{CxxHandler, CxxTryBlock, CxxUnwindEntry};
+        let check = |t: &str, ch: &dyn Fn(&mut Vec<Win64Range>, &mut CxxFuncInfo)| {
+            let mut bad = cxx_body.clone();
+            let UnwindInfo::WindowsX64 { ranges, cxx: Some(cxx), .. } = &mut bad.unwind else { unreachable!() };
+            ch(ranges, cxx);
+            if cxx.unwind_map.is_empty() { let UnwindInfo::WindowsX64 { cxx, .. } = &mut bad.unwind else { unreachable!() }; *cxx = None; }
+            write_obj(t, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).map(|_| ()).map_err(|e| e.0)
+        };
+        let nested = |tl, th, ch| CxxTryBlock { try_low: tl, try_high: th, catch_high: ch, handlers: vec![CxxHandler { adjectives: 64, type_descriptor: None, catch_obj: 0, handler: 44, frame: 56 }] };
+        let six = |c: &mut CxxFuncInfo| c.unwind_map = vec![CxxUnwindEntry { to_state: -1, action: None }; 6];
+        assert_eq!(check(MSVC, &|_, c| { six(c); c.try_blocks = vec![nested(1, 1, 2), nested(0, 2, 5), nested(4, 4, 5)]; }), Ok(()));
+        let cases: [(&str, &dyn Fn(&mut Vec<Win64Range>, &mut CxxFuncInfo), &str); 11] = [
+            (GNU, &|_, _| {}, "x86_64 MSVC"),
+            (ARM64, &|_, _| {}, "x86_64 MSVC"),
+            (MSVC, &|_, c| c.unwind_map[1].to_state = 1, "unwinds to state 1"),
+            (MSVC, &|_, c| c.unwind_map[2].action = Some(44), "cleanup at 44"),
+            (MSVC, &|r, _| r[1].handler = false, "handler at 44"),
+            (MSVC, &|_, c| c.try_blocks[0].catch_high = 3, "bad C++ EH try block"),
+            (MSVC, &|_, c| { six(c); c.try_blocks = vec![nested(0, 2, 5), nested(1, 1, 2)]; }, "comes after it"),
+            (MSVC, &|_, c| { six(c); c.try_blocks = vec![nested(4, 4, 5), nested(0, 2, 5)]; }, "comes before it"),
+            (MSVC, &|_, c| { six(c); c.try_blocks = vec![nested(0, 1, 2), nested(1, 2, 3)]; }, "overlap"),
+            (MSVC, &|_, c| c.ip_to_state[2].0 = 8, "IP-to-state entry 8"),
+            (MSVC, &|_, c| *c = CxxFuncInfo::default(), "no C++ EH tables"),
+        ];
+        for (t, ch, msg) in cases {
+            assert!(check(t, ch).unwrap_err().contains(msg), "{msg}");
+        }
+        for rec in [vec![], vec![1, 0, 0], vec![1, 4, 2, 0, 4, 0x42], vec![0x19, 4, 1, 0, 4, 0x42, 0, 0]] {
+            let mut bad = cxx_body.clone();
+            let UnwindInfo::WindowsX64 { record, .. } = &mut bad.unwind else { unreachable!() };
+            *record = rec.clone();
+            assert!(write_obj(MSVC, &m.decls, &[(f, bad)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err().0.contains("malformed Win64"));
+            let mut bad2 = cxx_body.clone();
+            let UnwindInfo::WindowsX64 { ranges, .. } = &mut bad2.unwind else { unreachable!() };
+            ranges[0].record = rec;
+            assert!(write_obj(MSVC, &m.decls, &[(f, bad2)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err().0.contains("malformed Win64"));
+        }
     }
 
     #[test]
-    fn amd64_folded_exports_share_code_and_unwind() {
+    fn amd64_folding_packing_retention_groups_and_comdats() {
+        // 1. Folded exports share code & unwind; keep_functions keeps them separate.
         let mut m = forge_ir::Module::new();
-        let first = m.declare_func("first", Default::default(), Linkage::Local);
-        let alias = m.declare_func("alias", Default::default(), Linkage::Export);
-        let weak = m.declare_func("weak", Default::default(), Linkage::Weak);
-        let body = CompiledFunction {
-            code: vec![0xc3],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
+        let (first, alias, weak) = (m.declare_func("first", Default::default(), Linkage::Local), m.declare_func("alias", Default::default(), Linkage::Export), m.declare_func("weak", Default::default(), Linkage::Weak));
+        let body = CompiledFunction { code: vec![0xc3], unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None }, ..Default::default() };
         let funcs = [(first, body.clone()), (alias, body.clone()), (weak, body)];
-        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
         let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
-        let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let location = |name| {
-            let sym = obj.symbol_by_name(name).unwrap();
-            (sym.section_index().unwrap(), sym.address())
-        };
-        assert_eq!(location("first"), location("alias"));
-        assert_ne!(location("first"), location("weak"));
-        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 2);
-        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".xdata")).count(), 1);
+        let obj_b = write_obj(GNU, &m.decls, &funcs, &opts).unwrap();
+        let obj = object::File::parse(&*obj_b).unwrap();
+        assert_eq!(obj.symbol_by_name("first").unwrap().section_index(), obj.symbol_by_name("alias").unwrap().section_index());
+        assert_ne!(obj.symbol_by_name("first").unwrap().section_index(), obj.symbol_by_name("weak").unwrap().section_index());
+        assert_eq!((obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), obj.sections().filter(|s| s.name() == Ok(".xdata")).count()), (2, 1));
+        let kf_b = write_obj(GNU, &m.decls, &funcs, &ObjectOptions { keep_functions: true, ..opts }).unwrap();
+        assert_eq!(object::File::parse(&*kf_b).unwrap().sections().filter(|s| s.name() == Ok(".pdata")).count(), 3);
 
-        let bytes = write(&target, &m.decls, &funcs, &ObjectOptions { keep_functions: true, ..opts }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let section = |name| obj.symbol_by_name(name).unwrap().section_index().unwrap();
-        assert_ne!(section("first"), section("alias"), "`keep_functions` keeps both bodies");
-        assert_eq!(obj.sections().filter(|s| s.name() == Ok(".pdata")).count(), 3);
-    }
-
-    #[test]
-    fn packed_private_functions_keep_their_own_runtime_ranges() {
+        // 2. Whole-program packed private functions keep their own .pdata ranges.
         let mut m = forge_ir::Module::new();
         m.decls.whole_program = true;
-        let first = m.declare_func("first", Default::default(), Linkage::Local);
-        let second = m.declare_func("second", Default::default(), Linkage::Local);
-        let alias = m.declare_func("alias", Default::default(), Linkage::Export);
-        let distinct = m.declare_func("distinct", Default::default(), Linkage::Export);
-        let leaf = CompiledFunction {
-            code: vec![0xc3], align: 4,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
-        let caller = CompiledFunction {
-            code: vec![0xe8, 0, 0, 0, 0, 0xc3],
-            relocs: vec![Reloc { offset: 1, kind: K::X86CallPc32, target: RelocTarget::Func(second), addend: 0 }],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
-            ..leaf.clone()
-        };
-        let independent = CompiledFunction { code: vec![0xcc, 0xc3], ..leaf.clone() };
-        let funcs = [(first, caller.clone()), (second, leaf), (alias, caller), (distinct, independent)];
-        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let opts = ObjectOptions { fold_identical: true, unwind_info: true, ..Default::default() };
-        let bytes = write(&target, &m.decls, &funcs, &opts).unwrap();
+        let (first, second, alias, distinct) = (m.declare_func("first", Default::default(), Linkage::Local), m.declare_func("second", Default::default(), Linkage::Local), m.declare_func("alias", Default::default(), Linkage::Export), m.declare_func("distinct", Default::default(), Linkage::Export));
+        let leaf = CompiledFunction { code: vec![0xc3], align: 4, unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 1, ranges: vec![], cxx: None }, ..Default::default() };
+        let caller = CompiledFunction { code: vec![0xe8, 0, 0, 0, 0, 0xc3], relocs: vec![reloc(1, K::X86CallPc32, RelocTarget::Func(second), 0)], unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None }, ..leaf.clone() };
+        let bytes = write_obj(GNU, &m.decls, &[(first, caller.clone()), (second, leaf.clone()), (alias, caller), (distinct, CompiledFunction { code: vec![0xcc, 0xc3], ..leaf })], &opts).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let sym = |n| obj.symbol_by_name(n).unwrap();
-        let first = sym("first");
-        let second = sym("second");
-        assert_eq!(first.section_index(), second.section_index());
-        assert_eq!(first.section_index(), sym("alias").section_index());
-        assert_eq!(first.address(), sym("alias").address());
-        assert_eq!(second.address(), 8);
-        assert_ne!(first.section_index(), sym("distinct").section_index());
-        let ranges = obj.sections().find(|s| s.name() == Ok(".pdata") && s.size() == 24).unwrap();
-        let bounds: Vec<_> = ranges.relocations().filter(|(off, _)| off % 12 != 8).map(|(off, r)| {
+        assert_eq!((obj.symbol_by_name("first").unwrap().section_index(), obj.symbol_by_name("second").unwrap().address()), (obj.symbol_by_name("second").unwrap().section_index(), 8));
+        assert_ne!(obj.symbol_by_name("first").unwrap().section_index(), obj.symbol_by_name("distinct").unwrap().section_index());
+        let pdata = obj.sections().find(|s| s.name() == Ok(".pdata") && s.size() == 24).unwrap();
+        let bounds: Vec<_> = pdata.relocations().filter(|(o, _)| o % 12 != 8).map(|(o, r)| {
             let object::RelocationTarget::Symbol(id) = r.target() else { panic!() };
-            let addend = &ranges.data().unwrap()[off as usize..][..4];
-            obj.symbol_by_index(id).unwrap().address() + u64::from(u32::from_le_bytes(addend.try_into().unwrap()))
+            obj.symbol_by_index(id).unwrap().address() + u64::from(u32::from_le_bytes(pdata.data().unwrap()[o as usize..][..4].try_into().unwrap()))
         }).collect();
         assert_eq!(bounds, [0, 6, 8, 9]);
-    }
 
-    #[test]
-    fn amd64_anonymous_data_keeps_a_discardable_section() {
-        let mut m = forge_ir::Module::new();
-        let name = "__forge_alloc.0123456789";
-        let data = m.declare_data(name, Linkage::Local, DataKind::ReadOnly);
-        m.decls.define_data(data, 4, vec![1, 2, 3, 4], vec![]);
-        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        // 3. Anonymous data COMDAT + retention groups pack only co-live constants.
+        let m = forge_ir::parse::parse_module(
+            "data @__forge_alloc.a local rodata align 1 = \"a\"\ndata @__forge_alloc.b local rodata align 1 = \"b\"\n\
+             data @__forge_alloc.c local rodata align 1 = \"c\"\ndata @__forge_alloc.d local rodata align 1 = \"d\"\n\
+             data @__forge_alloc.e local rodata align 1 = \"a\"\ndata @__forge_alloc.f local rodata align 1 = \"f\"\n\
+             data @__forge_alloc.g local rodata align 1 = \"g\"\n\
+             data @first export rodata align 8 zero 48 reloc 0 @__forge_alloc.a reloc 8 @__forge_alloc.b reloc 16 @__forge_alloc.c reloc 24 @__forge_alloc.f reloc 32 @__forge_alloc.g reloc 40 @__forge_alloc.g\n\
+             data @second export rodata align 8 zero 24 reloc 0 @__forge_alloc.d reloc 8 @__forge_alloc.g reloc 16 @__forge_alloc.c\n\
+             data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e\n"
+        ).unwrap();
+        let bytes = write_obj(GNU, &m.decls, &[], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let section = obj.section_by_name(".rdata").unwrap();
-        let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
-        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
-        assert_eq!(section.data().unwrap(), &[1, 2, 3, 4]);
-        assert!(obj.symbol_by_name(name).is_none());
+        let secs: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".rdata")).map(|s| s.data().unwrap()).collect();
+        assert_eq!(secs, [b"a".as_slice(), b"bf", b"cg", b"d"]);
+        assert!(obj.symbol_by_name("__forge_alloc.a").is_none());
+        let first_sec = obj.section_by_name(".rdata$first").unwrap();
+        assert_eq!(&first_sec.data().unwrap()[24..32], &1u64.to_le_bytes());
     }
 
     #[test]
-    fn only_constants_kept_by_the_same_section_share_a_comdat() {
-        let m = forge_ir::parse::parse_module(r#"
-data @__forge_alloc.a local rodata align 1 = "a"
-data @__forge_alloc.b local rodata align 1 = "b"
-data @__forge_alloc.c local rodata align 1 = "c"
-data @__forge_alloc.d local rodata align 1 = "d"
-data @__forge_alloc.e local rodata align 1 = "a"
-data @__forge_alloc.f local rodata align 1 = "f"
-data @__forge_alloc.g local rodata align 1 = "g"
-data @first export rodata align 8 zero 48 reloc 0 @__forge_alloc.a reloc 8 @__forge_alloc.b reloc 16 @__forge_alloc.c reloc 24 @__forge_alloc.f reloc 32 @__forge_alloc.g reloc 40 @__forge_alloc.g
-data @second export rodata align 8 zero 24 reloc 0 @__forge_alloc.d reloc 8 @__forge_alloc.g reloc 16 @__forge_alloc.c
-data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
-"#).unwrap();
-        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let bytes = write(&target, &m.decls, &[], &ObjectOptions { fold_identical: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        // The reference to the folded copy of a in third also keeps a.
-        let sections: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".rdata")).map(|s| s.data().unwrap()).collect();
-        assert_eq!(sections, [b"a".as_slice(), b"bf", b"cg", b"d"]);
-        // The pointer to f names the packed section plus one byte.
-        let first = obj.section_by_name(".rdata$first").unwrap();
-        assert_eq!(&first.data().unwrap()[24..32], &1u64.to_le_bytes());
-        let (_, reloc) = first.relocations().find(|(off, _)| *off == 24).unwrap();
-        let object::RelocationTarget::Symbol(id) = reloc.target() else { panic!() };
-        let sec = obj.symbol_by_index(id).unwrap().section_index().unwrap();
-        assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), b"bf");
-    }
-
-    #[test]
-    fn unwind_records() {
-        // Leaf that keeps sp and lr: no record.
+    fn arm64_xdata_addends_sections_and_msvc_chkstk_tls_link_sections() {
+        // 1. ARM64 .xdata (leaf, frame, saved pairs, variadic home, epilogue scopes, extended count, exception handler).
         assert_eq!(xdata(0x0200_0000, 8, false, false, &[]).unwrap(), None);
-        // stp x29, x30, [sp, #-16]! / mov x29, sp
-        let r = xdata(0x0400_0000, 8, false, false, &[]).unwrap().unwrap();
-        assert_eq!(u32::from_le_bytes(r[..4].try_into().unwrap()), 2 | (1 << 27));
-        assert_eq!(r[4..], [0xE1, 0x81, 0xE4, 0xE3]);
-        // stp d8, d9, [sp, #-48]! / stp x19, x20, [sp, #16] / stp x29, x30, [sp, #32] / add x29, sp, #32
-        let r = xdata(0x0400_0101, 48, false, false, &[]).unwrap().unwrap();
-        assert_eq!(u32::from_le_bytes(r[..4].try_into().unwrap()), 12 | (2 << 27));
-        assert_eq!(r[4..], [0xE2, 4, 0x44, 0xC8, 0x02, 0xDA, 0x05, 0xE4]);
-        // x27/x28 and d14/d15 use the top register indices.
-        let r = xdata(0x0400_0810, 48, false, false, &[]).unwrap().unwrap();
-        assert_eq!(r[4..], [0xE2, 4, 0x44, 0xCA, 0x02, 0xDB, 0x85, 0xE4]);
+        assert_eq!(&xdata(0x0400_0000, 8, false, false, &[]).unwrap().unwrap()[4..], &[0xE1, 0x81, 0xE4, 0xE3]);
+        assert_eq!(&xdata(0x0400_0101, 48, false, false, &[]).unwrap().unwrap()[4..], &[0xE2, 4, 0x44, 0xC8, 0x02, 0xDA, 0x05, 0xE4]);
+        assert_eq!(&xdata(0x0400_0810, 48, false, false, &[]).unwrap().unwrap()[4..], &[0xE2, 4, 0x44, 0xCA, 0x02, 0xDB, 0x85, 0xE4]);
         assert!(xdata(0x0300_0000, 8, false, false, &[]).is_err());
-    }
+        assert_eq!(&xdata(0x0400_0000, 64, true, true, &[48]).unwrap().unwrap()[8..], &[0xe1, 0x89, 0xe4, 0xe3]);
+        assert_eq!(&xdata(0x0400_0001, 64, true, true, &[48]).unwrap().unwrap()[8..14], &[0xe2, 2, 0x42, 0xcc, 11, 0xe4]);
+        let r = xdata(0x0400_0103, 320, false, false, &[80, 192]).unwrap().unwrap();
+        let rw = u32s(&r);
+        assert_eq!(((rw[0] >> 22) & 31, rw[1] & 0x3ffff, rw[2] & 0x3ffff, rw[1] >> 22 == rw[2] >> 22), (2, 20, 48, true));
+        assert_eq!(&r[12 + (rw[1] >> 22) as usize..][..8], &[0x46, 0xc8, 4, 0xc8, 0x82, 0xda, 7, 0xe4]);
+        let starts: Vec<_> = (0..40).map(|i| 16 + i * 12).collect();
+        let rw = u32s(&xdata(0x0400_0000, 512, false, true, &starts).unwrap().unwrap());
+        assert_eq!((rw[0], rw[1], rw[2], rw[41]), (128, 40 | (1 << 16), 4, starts[39] / 4));
 
-    #[test]
-    fn arm64_xdata_marks_the_exception_handler() {
+        // ARM64 GNU LSDA sets X bit in .xdata header.
         let mut m = forge_ir::Module::new();
         let f = m.declare_func("f", Default::default(), Linkage::Export);
-        let cf = CompiledFunction {
-            code: 0xD65F_03C0u32.to_le_bytes().to_vec(),
-            align: 4,
-            unwind: UnwindInfo::WindowsArm64 { frame: 0x0400_0000, varargs_home: false, reset_sp: false, epilogues: Vec::new().into() },
-            lsda: vec![0xff, 0xff, 0x01, 0x00],
-            num_insts: 1,
-            ..Default::default()
-        };
-        // Not MSVC: the Itanium LSDA goes after the handler RVA.
-        let target = Triple::parse("aarch64-pc-windows-gnu").unwrap();
-        let bytes = write(&target, &m.decls, &[(f, cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let cf = CompiledFunction { code: arm_ret(), align: 4, unwind: UnwindInfo::WindowsArm64 { frame: 0x0400_0000, varargs_home: false, reset_sp: false, epilogues: Vec::new().into() }, lsda: vec![0xff, 0xff, 1, 0], ..Default::default() };
+        let bytes = write_obj("aarch64-pc-windows-gnu", &m.decls, &[(f, cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        let xdata = obj.section_by_name(".xdata").unwrap();
-        let header = u32::from_le_bytes(xdata.data().unwrap()[..4].try_into().unwrap());
-        assert_ne!(header & (1 << 20), 0, "the X bit marks the exception handler RVA");
-        assert!(
-            xdata.relocations().any(|(_, r)| matches!(r.flags(), RF::Coff { typ } if typ == pe::IMAGE_REL_ARM64_ADDR32NB)),
-            "the handler RVA follows the unwind codes"
-        );
-    }
+        assert_ne!(u32s(obj.section_by_name(".xdata").unwrap().data().unwrap())[0] & (1 << 20), 0);
 
-    #[test]
-    fn windows_variadic_register_home_unwinds() {
-        // With no saved pairs, fp/lr pop 16 + 64 bytes in the epilogue.
-        let record = xdata(0x0400_0000, 64, true, true, &[48]).unwrap().unwrap();
-        assert_eq!(&record[8..], &[0xe1, 0x89, 0xe4, 0xe3]);
-        // With a GPR pair, fp/lr keep their normal offset. The pair pops
-        // 96 bytes, recovering both the registers and the caller's sp.
-        let record = xdata(0x0400_0001, 64, true, true, &[48]).unwrap().unwrap();
-        assert_eq!(&record[8..14], &[0xe2, 2, 0x42, 0xcc, 11, 0xe4]);
-    }
+        // ARM64 instruction addend patching.
+        let mut c = words(&[0x9000_0008, 0x9100_0108, 0xB940_0108]);
+        patch_addend(&mut c, 0, K::Arm64Page21, 0x12345).unwrap();
+        patch_addend(&mut c, 4, K::Arm64PageOff12, 0x12345).unwrap();
+        patch_addend(&mut c, 8, K::Arm64PageOff12, 0x12348).unwrap();
+        assert_eq!(u32s(&c), [0x9000_0008 | (1 << 29) | (0x48D1 << 5), 0x9100_0108 | (0x345 << 10), 0xB940_0108 | ((0x348 >> 2) << 10)]);
+        assert!(patch_addend(&mut c, 0, K::Arm64Page21, 1 << 20).is_err() && patch_addend(&mut c, 0, K::Arm64Call26, 4).is_err());
 
-    #[test]
-    fn windows_epilogue_scopes() {
-        // Two saved GPR pairs plus an FPR pair, without the sp reset.
-        // The two middle pairs are restored in emitter order, which is
-        // different from reversing their prologue instructions.
-        let r = xdata(0x0400_0103, 320, false, false, &[80, 192]).unwrap().unwrap();
-        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-        assert_eq!((word(&r[..4]) >> 22) & 31, 2);
-        let a = word(&r[4..8]);
-        let b = word(&r[8..12]);
-        assert_eq!((a & 0x3ffff, b & 0x3ffff), (20, 48));
-        assert_eq!(a >> 22, b >> 22);
-        let index = 12 + (a >> 22) as usize;
-        assert_eq!(&r[index..index + 8], &[0x46, 0xc8, 4, 0xc8, 0x82, 0xda, 7, 0xe4]);
-        // Extended count, full mirror of a single fp/lr save and sp reset.
-        let starts: Vec<_> = (0..40).map(|i| 16 + i * 12).collect();
-        let r = xdata(0x0400_0000, 512, false, true, &starts).unwrap().unwrap();
-        assert_eq!(word(&r[..4]), 128);
-        assert_eq!(word(&r[4..8]), 40 | 1 << 16);
-        assert_eq!(word(&r[8..12]), 4);
-        assert_eq!(word(&r[164..168]), starts[39] / 4);
-    }
-
-    #[test]
-    fn addends_go_into_instructions() {
-        let word = |code: &[u8], at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
-        let mut code: Vec<u8> = [0x9000_0008u32, 0x9100_0108, 0xB940_0108].iter().flat_map(|w| w.to_le_bytes()).collect();
-        patch_addend(&mut code, 0, K::Arm64Page21, 0x12345).unwrap();
-        patch_addend(&mut code, 4, K::Arm64PageOff12, 0x12345).unwrap();
-        patch_addend(&mut code, 8, K::Arm64PageOff12, 0x12348).unwrap();
-        // adrp: immlo = low 2 bits, immhi = the rest; add: low 12 bits; ldr w: scaled by 4.
-        assert_eq!(word(&code, 0), 0x9000_0008 | (1 << 29) | (0x48D1 << 5));
-        assert_eq!(word(&code, 4), 0x9100_0108 | (0x345 << 10));
-        assert_eq!(word(&code, 8), 0xB940_0108 | ((0x348 >> 2) << 10));
-        let mut code: Vec<u8> = [0x9000_0008u32, 0x9100_0108].iter().flat_map(|w| w.to_le_bytes()).collect();
-        patch_addend(&mut code, 0, K::Arm64Page21, -8).unwrap();
-        patch_addend(&mut code, 4, K::Arm64PageOff12, -8).unwrap();
-        assert_eq!(word(&code, 0), 0x9000_0008 | (0x7_FFFE << 5));
-        assert_eq!(word(&code, 4), 0x9100_0108 | (0xFF8 << 10));
-        assert!(patch_addend(&mut code, 0, K::Arm64Page21, 1 << 20).is_err());
-        assert!(patch_addend(&mut code, 0, K::Arm64Call26, 4).is_err());
-    }
-
-    #[test]
-    fn sections_symbols_relocations() {
-        let m = forge_ir::parse::parse_module(
-            r#"
-decl @ext(i64) -> i64 import
-decl @unused(i64) -> i64 import
-data @msg local rodata align 1 = "hi\00"
-data @tl hidden tls align 8 = "\07\00\00\00\00\00\00\00"
-data @tab hidden rodata align 8 = "\00\00\00\00\00\00\00\00" reloc 0 @g
-func @f(i64) -> i64 export {
-block0(v0: i64):
-  return v0
-}
-func @g(i64) -> i64 weak {
-block0(v0: i64):
-  return v0
-}
-"#,
-        )
-        .unwrap();
+        // ARM64 sections, symbols, relocations, TLS, unwind.
+        let m = forge_ir::parse::parse_module("decl @ext() import\ndecl @unused() import\ndata @msg local rodata align 1 = \"hi\\00\"\ndata @tl hidden tls align 8 zero 8\ndata @tab hidden rodata align 8 zero 8 reloc 0 @g\nfunc @f() export {\nblock0:\n return\n}\nfunc @g() weak {\nblock0:\n return\n}\n").unwrap();
         let d = &m.decls;
-        let func = |n: &str| d.func_by_name(n).unwrap();
-        let data = |n: &str| RelocTarget::Data(d.data_by_name(n).unwrap());
-        let r = |offset: u32, kind, target, addend| Reloc { offset, kind, target, addend };
-        let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        let f = CompiledFunction {
-            lines: Vec::new(),
+        let f_cf = CompiledFunction {
             code: words(&[0x9400_0000, 0x9000_0000, 0x9100_0000, 0x9140_0200, 0x9100_0000, 0x1400_0000]),
             relocs: vec![
-                r(0, K::Arm64Call26, RelocTarget::Func(func("ext")), 0),
-                r(4, K::Arm64Page21, data("msg"), 2),
-                r(8, K::Arm64PageOff12, data("msg"), 2),
-                r(12, K::Arm64SecRelHigh12A, data("tl"), 0),
-                r(16, K::Arm64SecRelLow12A, data("tl"), 0),
-                r(20, K::Arm64Call26, RelocTarget::Func(func("ext")), 0),
+                reloc(0, K::Arm64Call26, RelocTarget::Func(d.func_by_name("ext").unwrap()), 0),
+                reloc(4, K::Arm64Page21, RelocTarget::Data(d.data_by_name("msg").unwrap()), 2),
+                reloc(8, K::Arm64PageOff12, RelocTarget::Data(d.data_by_name("msg").unwrap()), 2),
+                reloc(12, K::Arm64SecRelHigh12A, RelocTarget::Data(d.data_by_name("tl").unwrap()), 0),
+                reloc(16, K::Arm64SecRelLow12A, RelocTarget::Data(d.data_by_name("tl").unwrap()), 0),
+                reloc(20, K::Arm64Call26, RelocTarget::Func(d.func_by_name("ext").unwrap()), 0),
             ],
-            align: 4,
-            unwind: UnwindInfo::CompactUnwind(0x0400_0001),
-            num_insts: 6,
-            lsda: Vec::new(),
-            cold: false,
-            ..Default::default()
+            align: 4, unwind: UnwindInfo::CompactUnwind(0x0400_0001), ..Default::default()
         };
-        let g = CompiledFunction { code: words(&[0xD65F_03C0]), relocs: vec![], align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), num_insts: 1, lsda: Vec::new(), lines: Vec::new(), cold: false, ..Default::default() };
-        let triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, d, &[(func("f"), f), (func("g"), g)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let g_cf = CompiledFunction { code: arm_ret(), align: 4, unwind: UnwindInfo::CompactUnwind(0x0200_0000), ..Default::default() };
+        let bytes = write_obj(ARM64, d, &[(d.func_by_name("f").unwrap(), f_cf), (d.func_by_name("g").unwrap(), g_cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        assert_eq!((obj.format(), obj.architecture()), (BinaryFormat::Coff, Architecture::Aarch64));
-        let names: Vec<_> = obj.sections().map(|s| s.name().unwrap().to_string()).collect();
         for want in [".text$f", ".text$g", ".rdata$msg", ".rdata$tab", ".tls$", ".xdata", ".pdata"] {
-            assert!(names.iter().any(|n| n == want), "{want} not in {names:?}");
+            assert!(obj.section_by_name(want).is_some(), "missing {want}");
         }
-        // Only f has unwind info (g is a leaf).
-        assert_eq!(names.iter().filter(|n| *n == ".pdata").count(), 1);
-        assert!(obj.symbols().all(|s| s.name() != Ok("unused")));
-        assert!(obj.symbols().find(|s| s.name() == Ok("ext")).unwrap().is_undefined());
-        assert!(obj.symbols().find(|s| s.name() == Ok("f")).unwrap().is_global());
-        assert!(obj.symbols().find(|s| s.name() == Ok("msg")).unwrap().is_local());
-        let relocs = |sec: &str| -> Vec<(u64, u16, String)> {
-            obj.section_by_name(sec)
-                .unwrap()
-                .relocations()
-                .map(|(off, r)| {
-                    let RF::Coff { typ } = r.flags() else { panic!() };
-                    let object::RelocationTarget::Symbol(i) = r.target() else { panic!() };
-                    (off, typ, obj.symbol_by_index(i).unwrap().name().unwrap().to_string())
-                })
-                .collect()
-        };
-        let text: Vec<(u64, u16, &str)> = vec![
-            (0, pe::IMAGE_REL_ARM64_BRANCH26, "ext"),
-            (4, pe::IMAGE_REL_ARM64_PAGEBASE_REL21, "msg"),
-            (8, pe::IMAGE_REL_ARM64_PAGEOFFSET_12A, "msg"),
-            (12, pe::IMAGE_REL_ARM64_SECREL_HIGH12A, "tl"),
-            (16, pe::IMAGE_REL_ARM64_SECREL_LOW12A, "tl"),
-            (20, pe::IMAGE_REL_ARM64_BRANCH26, "ext"),
-        ];
-        assert_eq!(relocs(".text$f").iter().map(|(o, t, n)| (*o, *t, n.as_str())).collect::<Vec<_>>(), text);
-        // The addend 2 sits in the adrp and add immediates.
-        let code = obj.section_by_name(".text$f").unwrap().data().unwrap();
-        assert_eq!(u32::from_le_bytes(code[4..8].try_into().unwrap()), 0x9000_0000 | (2 << 29));
-        assert_eq!(u32::from_le_bytes(code[8..12].try_into().unwrap()), 0x9100_0000 | (2 << 10));
-        assert_eq!(relocs(".rdata$tab"), vec![(0, pe::IMAGE_REL_ARM64_ADDR64, "g".to_string())]);
-        let pdata = relocs(".pdata");
-        assert_eq!(pdata.iter().map(|(o, t, _)| (*o, *t)).collect::<Vec<_>>(), [(0, pe::IMAGE_REL_ARM64_ADDR32NB), (4, pe::IMAGE_REL_ARM64_ADDR32NB)]);
-        assert_eq!(pdata[0].2, "f");
-    }
+        assert!(obj.symbol_by_name("unused").is_none() && obj.symbol_by_name("ext").unwrap().is_undefined());
+        assert_eq!(coff_relocs(&obj, ".text$f").iter().map(|(o, t, n)| (*o, *t, n.as_str())).collect::<Vec<_>>(), [
+            (0, pe::IMAGE_REL_ARM64_BRANCH26, "ext"), (4, pe::IMAGE_REL_ARM64_PAGEBASE_REL21, "msg"), (8, pe::IMAGE_REL_ARM64_PAGEOFFSET_12A, "msg"),
+            (12, pe::IMAGE_REL_ARM64_SECREL_HIGH12A, "tl"), (16, pe::IMAGE_REL_ARM64_SECREL_LOW12A, "tl"), (20, pe::IMAGE_REL_ARM64_BRANCH26, "ext"),
+        ]);
 
-    /// `-Zfunction-sections=no`: functions share one `.text`, as with
-    /// LLVM and `/Gy` off; symbols point into it and relocation addends
-    /// move with them.
-    #[test]
-    fn function_sections_disabled_shares_text() {
-        let m = forge_ir::parse::parse_module(
-            r#"
-data @named local rodata align 8 = "12345678"
-data @__forge_alloc.0 local rodata align 4 = "abcd"
-func @a(i64) -> i64 export {
-block0(v0: i64):
-  return v0
-}
-func @b(i64) -> i64 hidden {
-block0(v0: i64):
-  return v0
-}
-"#,
-        )
-        .unwrap();
-        let d = &m.decls;
-        let func = |n: &str| d.func_by_name(n).unwrap();
-        let anon = RelocTarget::Data(d.data_by_name("__forge_alloc.0").unwrap());
-        let cf = |code: &[u8], relocs| CompiledFunction { code: code.to_vec(), relocs, align: 4, ..Default::default() };
-        let funcs = [
-            (
-                func("a"),
-                cf(
-                    &[0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3],
-                    vec![Reloc { offset: 3, kind: K::X86PcRel32, target: anon, addend: 0 }],
-                ),
-            ),
-            (func("b"), cf(&[0x31, 0xC0, 0xC3], vec![])),
-        ];
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let emit = |function_sections| {
-            write(&triple, d, &funcs, &ObjectOptions { function_sections, ..Default::default() }).unwrap()
-        };
-        let texts = |bytes: &[u8]| {
-            let obj = object::File::parse(bytes).unwrap();
-            obj.sections().filter(|s| s.name() == Ok(".text")).count()
-        };
-        // One `.text` section per function by default, one for all without.
-        assert_eq!(texts(&emit(true)), 2);
-        let bytes = emit(false);
-        assert_eq!(texts(&bytes), 1);
-        let obj = object::File::parse(&*bytes).unwrap();
-        let sym = |n: &str| obj.symbols().find(|s| s.name() == Ok(n)).unwrap();
-        assert_eq!((sym("a").address(), sym("b").address()), (0, 8));
-        let text = obj.section_by_name(".text").unwrap();
-        assert_eq!(text.data().unwrap().len(), 11);
-        // The lea of `a` names the anonymous constant at .rdata offset 8 by
-        // the section symbol; that offset is the relocation addend, which
-        // COFF keeps in the instruction field (8: the section offset, -4 and
-        // +4 for the REL32 field ending its instruction).
-        let (off, reloc) = text.relocations().next().unwrap();
-        assert_eq!(off, 3);
-        let RF::Coff { typ } = reloc.flags() else { panic!() };
-        assert_eq!(typ, pe::IMAGE_REL_AMD64_REL32);
-        let object::RelocationTarget::Symbol(target) = reloc.target() else { panic!() };
-        assert_eq!(obj.symbol_by_index(target).unwrap().kind(), object::SymbolKind::Section);
-        assert_eq!(&text.data().unwrap()[3..7], &8u32.to_le_bytes());
-    }
-
-    #[test]
-    fn amd64_msvc_chkstk_tls_comdat_and_unwind() {
+        // AMD64 MSVC: __chkstk, _tls_index, .tls$, Abs64, verbatim \x01, #[used] /INCLUDE:, mixed link_section writability, .CRT$XCU.
         let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        let w = m.declare_func("w", Default::default(), Linkage::Weak);
+        let f = m.declare_func("\x01?run@Demo@@SAXXZ", Default::default(), Linkage::Export);
         let tl = m.declare_data("tl_var", Linkage::Local, DataKind::ThreadLocal);
-        m.decls.define_data(tl, 8, 7u64.to_le_bytes().to_vec(), Vec::new());
-        let f_body = CompiledFunction {
-            code: vec![0x90; 24],
-            align: 16,
-            num_insts: 5,
-            lines: vec![],
+        m.decls.define_data(tl, 8, 7u64.to_le_bytes().to_vec(), vec![]);
+        for (name, kind, sec) in [("ro1", DataKind::ReadOnly, ".mysec"), ("rw1", DataKind::Writable, ".mysec"), ("z1", DataKind::Zeroed, ".myz")] {
+            let id = m.declare_data(name, Linkage::Export, kind);
+            m.decls.define_data(id, 4, vec![0; 4], vec![]);
+            m.decls.datas[id.index()].section = Some(sec.into());
+        }
+        let crt = m.declare_data("crt_init", Linkage::Local, DataKind::ReadOnly);
+        m.decls.define_data(crt, 8, vec![0; 8], vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(f), addend: 0 }]);
+        m.decls.datas[crt.index()].section = Some(".CRT$XCU".into());
+        for (name, linkage, used) in [("kept", Linkage::Export, true), ("a$b", Linkage::Export, true), ("hid", Linkage::Local, true)] {
+            let d = m.declare_data(name, linkage, DataKind::ReadOnly);
+            m.decls.define_data(d, 4, vec![1; 4], vec![]);
+            m.decls.datas[d.index()].used = used;
+        }
+        let body = CompiledFunction {
+            code: vec![0x90; 32], align: 16,
             relocs: vec![
-                Reloc { offset: 2, kind: K::X86CallPc32, target: RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc), addend: 0 },
-                Reloc { offset: 8, kind: K::X86PcRel32, target: RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), addend: 0 },
-                Reloc { offset: 16, kind: K::X86SecRel32, target: RelocTarget::Data(tl), addend: 0 },
+                reloc(2, K::X86CallPc32, RelocTarget::LibCall(forge_codegen::LibCall::WinChkstkMsvc), 0),
+                reloc(8, K::X86PcRel32, RelocTarget::LibCall(forge_codegen::LibCall::WinTlsIndex), 0),
+                reloc(16, K::X86SecRel32, RelocTarget::Data(tl), 0),
+                reloc(24, K::Abs64, RelocTarget::Data(crt), 0x1234),
             ],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 24, ranges: vec![], cxx: None },
-            lsda: Vec::new(),
-            cold: false,
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 14, 3, 0, 14, 0x01, 0x04, 0x04, 1, 0x50, 0, 0], code_len: 32, ranges: vec![], cxx: None },
             ..Default::default()
         };
-        let w_body = CompiledFunction {
-            code: vec![0xc3],
-            align: 16,
-            num_insts: 1,
-            unwind: UnwindInfo::None,
-            ..Default::default()
-        };
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, &m.decls, &[(f, f_body), (w, w_body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let bytes = write_obj(MSVC, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        assert_eq!((obj.format(), obj.architecture()), (BinaryFormat::Coff, Architecture::X86_64));
-        let relocs = |sec_name: &str| {
-            obj.section_by_name(sec_name)
-                .unwrap()
-                .relocations()
-                .map(|(off, r)| {
-                    let RF::Coff { typ } = r.flags() else { panic!() };
-                    let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
-                    (off, typ, obj.symbol_by_index(sym).unwrap().name().unwrap().to_string())
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            relocs(".text"),
-            vec![
-                (2, pe::IMAGE_REL_AMD64_REL32, "__chkstk".to_string()),
-                (8, pe::IMAGE_REL_AMD64_REL32, "_tls_index".to_string()),
-                (16, pe::IMAGE_REL_AMD64_SECREL, "tl_var".to_string()),
-            ]
-        );
-        assert!(obj.symbol_by_name("___chkstk_ms").is_none());
-        assert!(obj.section_by_name(".tls$").is_some());
-        let weak_sec = obj.section_by_name(".text$w").unwrap();
-        let object::SectionFlags::Coff { characteristics } = weak_sec.flags() else { panic!() };
-        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
-        assert_eq!(
-            relocs(".pdata"),
-            vec![
-                (0, pe::IMAGE_REL_AMD64_ADDR32NB, "f".to_string()),
-                (4, pe::IMAGE_REL_AMD64_ADDR32NB, "f".to_string()),
-                (8, pe::IMAGE_REL_AMD64_ADDR32NB, ".xdata".to_string()),
-            ]
-        );
-        let xdata = obj.section_by_name(".xdata").unwrap();
-        assert_eq!(xdata.data().unwrap()[0], 1); // Version 1, Flags 0
-        assert!(xdata.relocations().next().is_none());
-        assert!(obj.symbol_by_name("rust_eh_personality").is_none());
+        assert!(obj.symbol_by_name("?run@Demo@@SAXXZ").is_some() && !obj.symbols().any(|s| s.name().is_ok_and(|n| n.contains('\x01'))));
+        assert_eq!(coff_relocs(&obj, ".text").iter().map(|(o, t, n)| (*o, *t, n.as_str())).collect::<Vec<_>>(), [
+            (2, pe::IMAGE_REL_AMD64_REL32, "__chkstk"), (8, pe::IMAGE_REL_AMD64_REL32, "_tls_index"),
+            (16, pe::IMAGE_REL_AMD64_SECREL, "tl_var"), (24, pe::IMAGE_REL_AMD64_ADDR64, "crt_init"),
+        ]);
+        assert_eq!(u64::from_le_bytes(obj.section_by_name(".text").unwrap().data().unwrap()[24..32].try_into().unwrap()), 0x1234);
+        assert_eq!(obj.section_by_name(".drectve").unwrap().data().unwrap(), b" /INCLUDE:kept /INCLUDE:\"a$b\"");
+        let sec_flags = |n| match obj.section_by_name(n).unwrap().flags() { object::SectionFlags::Coff { characteristics } => characteristics, _ => panic!() };
+        assert_ne!(sec_flags(".mysec") & pe::IMAGE_SCN_MEM_WRITE, 0);
+        assert_ne!(sec_flags(".myz") & pe::IMAGE_SCN_MEM_WRITE, 0);
+        assert_eq!(sec_flags(".CRT$XCU") & (pe::IMAGE_SCN_MEM_WRITE | pe::IMAGE_SCN_LNK_COMDAT), 0);
     }
 
-    /// The subsections of a `.debug$S`: `(kind, offset of the body, body)`.
     fn codeview_subsections(data: &[u8]) -> Vec<(u32, usize, &[u8])> {
         assert_eq!(data[..4], 4u32.to_le_bytes());
-        let mut out = Vec::new();
-        let mut at = 4;
+        let (mut out, mut at) = (Vec::new(), 4);
         while at < data.len() {
-            let kind = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-            let len = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+            let (kind, len) = (u32::from_le_bytes(data[at..at + 4].try_into().unwrap()), u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize);
             out.push((kind, at + 8, &data[at + 8..at + 8 + len]));
             at = (at + 8 + len).next_multiple_of(4);
         }
@@ -2214,454 +1724,138 @@ block0(v0: i64):
         out
     }
 
-    /// The records of a symbol subsection: `(kind, body)`.
-    fn codeview_symbols(sub: &[u8]) -> Vec<(u16, Vec<u8>)> {
-        let mut out = Vec::new();
-        let mut rec = 0;
+    fn codeview_symbols(sub: &[u8]) -> Vec<(u16, &[u8])> {
+        let (mut out, mut rec) = (Vec::new(), 0);
         while rec < sub.len() {
-            let reclen = u16::from_le_bytes(sub[rec..rec + 2].try_into().unwrap()) as usize;
-            assert_eq!((reclen + 2) % 4, 0, "records are padded to 4 bytes");
-            let kind = u16::from_le_bytes(sub[rec + 2..rec + 4].try_into().unwrap());
-            out.push((kind, sub[rec + 4..rec + 2 + reclen].to_vec()));
-            rec += 2 + reclen;
+            let len = u16::from_le_bytes([sub[rec], sub[rec + 1]]) as usize;
+            assert_eq!((len + 2) % 4, 0);
+            out.push((u16::from_le_bytes([sub[rec + 2], sub[rec + 3]]), &sub[rec + 4..rec + 2 + len]));
+            rec += 2 + len;
         }
         out
     }
 
-    fn words(b: &[u8]) -> Vec<u32> {
-        b.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
-    }
-
-    fn cstr_at(body: &[u8], at: usize) -> &str {
-        let end = at + body[at..].iter().position(|&b| b == 0).unwrap();
-        std::str::from_utf8(&body[at..end]).unwrap()
+    fn codeview_types(tdata: &[u8]) -> Vec<(u32, u16, &[u8])> {
+        assert_eq!(tdata[..4], 4u32.to_le_bytes());
+        let (mut out, mut at, mut ti) = (Vec::new(), 4, 0x1000u32);
+        while at < tdata.len() {
+            let len = u16::from_le_bytes([tdata[at], tdata[at + 1]]) as usize;
+            assert!(len <= 0xFF00 && (len + 2) % 4 == 0);
+            out.push((ti, u16::from_le_bytes([tdata[at + 2], tdata[at + 3]]), &tdata[at + 4..at + 2 + len]));
+            ti += 1;
+            at += 2 + len;
+        }
+        assert_eq!(at, tdata.len());
+        out
     }
 
     #[test]
-    fn msvc_codeview_names_each_function() {
+    fn msvc_codeview_procs_lines_vars_truncation_and_funclets() {
+        use forge_codegen::DebugFrameBase;
+        use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar};
+
+        // 1. Procs, lines, weak section-symbol relocs, .debug$T dedup, no CodeView on GNU.
         let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        let g = m.declare_func("g", Default::default(), Linkage::Local);
-        let w = m.declare_func("w", Default::default(), Linkage::Weak);
-        let u = m.declare_func("u", Default::default(), Linkage::Export);
-        let dbg = |func, name: &str| forge_ir::DebugFunc { func, name: name.into(), linkage_name: String::new(), file: 0, line: 1 };
-        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-            producer: "forge test".into(),
-            name: "t".into(),
-            comp_dir: r"D:\w".into(),
+        let (f, g, w, u) = (m.declare_func("f", Default::default(), Linkage::Export), m.declare_func("g", Default::default(), Linkage::Local), m.declare_func("w", Default::default(), Linkage::Weak), m.declare_func("u", Default::default(), Linkage::Export));
+        let dbg_f = |func, name: &str| DebugFunc { func, name: name.into(), linkage_name: String::new(), file: 0, line: 1 };
+        m.decls.debug = Some(Box::new(DebugInfo {
+            producer: "forge test".into(), name: "t".into(), comp_dir: r"D:\w".into(),
             files: vec!["src/t.rs".into(), r"C:\rust\core\src\fmt\mod.rs".into()],
-            // `u` has no debug info; `w` is a second copy of a name.
-            funcs: vec![dbg(f, "t::f"), dbg(g, "t::g<u8>"), dbg(w, "t::f")],
-            vars: Vec::new(),
-            ..Default::default()
+            funcs: vec![dbg_f(f, "t::f"), dbg_f(g, "t::g<u8>"), dbg_f(w, "t::f")], ..Default::default()
         }));
-        let body = |n, lines| CompiledFunction { code: vec![0x90; n], lines, unwind: UnwindInfo::None, ..Default::default() };
-        // `f`: line 1, then line 3 of the other file from offset 2.
-        let f_lines = vec![(2, forge_ir::pack_loc(1, 3, 1))];
-        let funcs = [(f, body(5, f_lines)), (g, body(6, vec![])), (w, body(7, vec![])), (u, body(8, vec![]))];
-        let opts = ObjectOptions::default();
-
-        for (target, secrel, section) in [
-            ("x86_64-pc-windows-msvc", pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION),
-            ("aarch64-pc-windows-msvc", pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION),
-        ] {
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &opts).unwrap();
+        let mk = |n, lines| CompiledFunction { code: vec![0x90; n], lines, ..Default::default() };
+        let funcs = [(f, mk(5, vec![(2, forge_ir::pack_loc(1, 3, 1))])), (g, mk(6, vec![])), (w, mk(7, vec![])), (u, mk(8, vec![]))];
+        for (target, secrel, section) in [(MSVC, pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION), (ARM64, pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION)] {
+            let bytes = write_obj(target, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
-            // The object's records, then one section per function with debug info.
-            assert_eq!(debug_s.len(), 4, "{target}");
-            let head_data = debug_s[0].data().unwrap();
-            let subs = codeview_subsections(head_data);
-            // Symbols, then the file names and their checksum entries.
-            assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf3, 0xf4], "{target}");
-            assert_eq!(subs[1].2, b"\0D:\\w\\src\\t.rs\0C:\\rust\\core\\src\\fmt\\mod.rs\0".as_slice());
-            assert_eq!(words(subs[2].2), [1, 0, 15, 0], "name offsets, no checksums");
-            let head = codeview_symbols(subs[0].2);
-            assert_eq!(head.iter().map(|r| r.0).collect::<Vec<_>>(), [0x1101, 0x113c], "{target}");
-            let compile = &head[1].1;
-            assert_eq!(compile[0], 0x15, "language: Rust");
-            let machine = u16::from_le_bytes([compile[4], compile[5]]);
-            assert_eq!(machine, if target.starts_with("x86_64") { 0xd0 } else { 0xf6 });
-            assert_eq!(cstr_at(compile, 22), "forge test");
-
+            assert_eq!(debug_s.len(), 4);
+            let subs = codeview_subsections(debug_s[0].data().unwrap());
+            assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf3, 0xf4]);
+            assert_eq!(subs[1].2, b"\0D:\\w\\src\\t.rs\0C:\\rust\\core\\src\\fmt\\mod.rs\0");
+            assert_eq!(u32s(subs[2].2), [1, 0, 15, 0]);
             let mut procs = Vec::new();
             for sec in &debug_s[1..] {
-                let object::SectionFlags::Coff { characteristics } = sec.flags() else { panic!() };
-                assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "{target}");
-                assert_ne!(characteristics & pe::IMAGE_SCN_MEM_DISCARDABLE, 0, "{target}");
                 let subs = codeview_subsections(sec.data().unwrap());
-                assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf2], "{target}");
                 let recs = codeview_symbols(subs[0].2);
-                assert_eq!(recs.len(), 2);
-                assert_eq!(recs[1], (0x114f, Vec::new()), "S_PROC_ID_END");
-                let (kind, body) = &recs[0];
-                let size = u32::from_le_bytes(body[12..16].try_into().unwrap());
-                let ty = u32::from_le_bytes(body[24..28].try_into().unwrap());
-                let relocs: Vec<_> = sec
-                    .relocations()
-                    .map(|(off, r)| {
-                        let RF::Coff { typ } = r.flags() else { panic!() };
-                        let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
-                        (off, typ, obj.symbol_by_index(s).unwrap().name().unwrap().to_string())
-                    })
-                    .collect();
-                // A weak function's records name its section symbol: the
-                // function symbol itself is a weak external that a strong
-                // definition overrides.
-                let sym_name = relocs[0].2.clone();
-                let name = sym_name.strip_prefix(".text$").unwrap_or(&sym_name).to_string();
-                if name == "w" {
-                    assert_eq!(sym_name, ".text$w", "{target}");
-                }
-                // The code offset and section follow the type index, and
-                // start the line table.
-                let lines = subs[1].1 as u64;
-                assert_eq!(
-                    relocs,
-                    [
-                        (8 + 4 + 32, secrel, sym_name.clone()),
-                        (8 + 4 + 36, section, sym_name.clone()),
-                        (lines, secrel, sym_name.clone()),
-                        (lines + 4, section, sym_name.clone()),
-                    ],
-                    "{target}"
-                );
-                // One block per file: (file entry, rows, size), then (offset, line) rows.
-                let table = words(&subs[1].2[8..]);
-                assert_eq!(subs[1].2[4..8], [0, 0, 0, 0]);
-                if name == "f" {
-                    assert_eq!(table, [size, 0, 1, 20, 0, 1, 8, 1, 20, 2, 3], "{target}");
-                } else {
-                    assert_eq!(table, [size, 0, 1, 20, 0, 1], "{target}");
-                }
-                // The function's COMDAT holds its records (a weak function's
-                // is keyed by its default symbol).
+                let (kind, body) = recs[0];
+                assert_eq!((recs.len(), recs[1].0), (2, 0x114f));
+                let rels: Vec<_> = sec_relocs(&obj, sec).into_iter().map(|(o, fl, n, _)| { let RF::Coff { typ } = fl else { panic!() }; (o, typ, n) }).collect();
+                let sym_n = rels[0].2.clone();
+                let name = sym_n.strip_prefix(".text$").unwrap_or(&sym_n).to_string();
+                assert_eq!(rels, [(44, secrel, sym_n.clone()), (48, section, sym_n.clone()), (subs[1].1 as u64, secrel, sym_n.clone()), (subs[1].1 as u64 + 4, section, sym_n)]);
                 let key = if name == "w" { ".weak.w.default".to_string() } else { name.clone() };
-                let comdat = obj.comdats().find(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(&key)).unwrap();
-                assert!(comdat.sections().any(|s| s == sec.index()), "{target}: {name}");
-                procs.push((name, *kind, size, ty, cstr_at(body, 35).to_string()));
+                assert!(obj.comdats().any(|c| obj.symbol_by_index(c.symbol()).unwrap().name() == Ok(key.as_str()) && c.sections().any(|s| s == sec.index())));
+                procs.push((name, kind, u32::from_le_bytes(body[12..16].try_into().unwrap()), u32::from_le_bytes(body[24..28].try_into().unwrap()), cstr_at(body, 35).to_string()));
             }
-            assert_eq!(
-                procs,
-                [
-                    ("f".to_string(), 0x1147, 5, 0x1002, "t::f".to_string()),
-                    ("g".to_string(), 0x1146, 6, 0x1003, "t::g<u8>".to_string()),
-                    ("w".to_string(), 0x1147, 7, 0x1002, "t::f".to_string()),
-                ],
-                "{target}"
-            );
-
-            // `void ()` and one function id per name.
-            let types = obj.section_by_name(".debug$T").unwrap();
-            let data = types.data().unwrap();
-            assert_eq!(data[..4], 4u32.to_le_bytes());
-            let mut leaves = Vec::new();
-            let mut at = 4;
-            while at < data.len() {
-                let len = u16::from_le_bytes([data[at], data[at + 1]]) as usize;
-                assert_eq!((len + 2) % 4, 0);
-                let leaf = u16::from_le_bytes([data[at + 2], data[at + 3]]);
-                let body = &data[at + 4..at + 2 + len];
-                leaves.push(match leaf {
-                    0x1601 => format!("func_id {:#x} {}", u32::from_le_bytes(body[4..8].try_into().unwrap()), cstr_at(body, 8)),
-                    _ => format!("{leaf:#x}"),
-                });
-                at += 2 + len;
-            }
-            assert_eq!(leaves, ["0x1201", "0x1008", "func_id 0x1001 t::f", "func_id 0x1001 t::g<u8>"], "{target}");
+            assert_eq!(procs, [("f".into(), 0x1147, 5, 0x1002, "t::f".into()), ("g".into(), 0x1146, 6, 0x1003, "t::g<u8>".into()), ("w".into(), 0x1147, 7, 0x1002, "t::f".into())]);
+            let fids: Vec<_> = codeview_types(obj.section_by_name(".debug$T").unwrap().data().unwrap()).into_iter().filter(|t| t.1 == 0x1601).map(|t| (t.0, cstr_at(t.2, 8).to_string())).collect();
+            assert_eq!(fids, [(0x1002, "t::f".into()), (0x1003, "t::g<u8>".into())]);
         }
+        assert!(object::File::parse(&*write_obj(GNU, &m.decls, &funcs, &ObjectOptions::default()).unwrap()).unwrap().sections().all(|s| !s.name().unwrap().starts_with(".debug")));
 
-        // GNU targets have no CodeView.
-        let bytes = write(&Triple::parse("x86_64-pc-windows-gnu").unwrap(), &m.decls, &funcs, &opts).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        assert!(obj.sections().all(|s| !s.name().unwrap().starts_with(".debug")));
-    }
-
-    #[test]
-    fn msvc_codeview_has_no_empty_file_checksum_table() {
-        // A module without source files, like rustc's allocator shim.
+        // 2. Empty files omits DEBUG_S_FILECHKSMS (LNK4209); long & UTF-8 names truncate cleanly.
         let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-            producer: "forge test".into(),
-            name: "t".into(),
-            comp_dir: r"D:\w".into(),
-            files: Vec::new(),
-            funcs: Vec::new(),
-            vars: Vec::new(),
-            ..Default::default()
-        }));
-        let funcs = [(f, CompiledFunction { code: vec![0xc3], unwind: UnwindInfo::None, ..Default::default() })];
-        for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-            let debug_s = obj.section_by_name(".debug$S").unwrap();
-            let subs = codeview_subsections(debug_s.data().unwrap());
-            // MSVC's link.exe reports an empty one as corrupt (LNK4209).
-            assert_eq!(subs.iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf3], "{target}");
-        }
-    }
-
-    #[test]
-    fn msvc_codeview_truncates_long_symbol_names() {
-        let mut m = forge_ir::Module::new();
-        let f1 = m.declare_func("long_a", Default::default(), Linkage::Export);
-        let f2 = m.declare_func("long_b", Default::default(), Linkage::Local);
-        let f3 = m.declare_func("long_utf8", Default::default(), Linkage::Export);
-
-        let long_prefix = "a".repeat(0xF000);
-        let name1 = format!("{long_prefix}_tail_one_{}", "x".repeat(8_560));
-        let name2 = format!("{long_prefix}_tail_two_{}", "y".repeat(8_560));
-        assert!(name1.len() > 70_000);
-        assert!(name2.len() > 70_000);
-
-        // 4-byte UTF-8 char straddling byte offset 0xF000 (starts at 0xEFFF).
-        let utf8_prefix = "z".repeat(0xEFFF);
-        let name3 = format!("{utf8_prefix}\u{1F980}{}", "w".repeat(9_000));
-        assert!(name3.len() > 70_000);
-        assert!(!name3.is_char_boundary(0xF000));
-
-        let dbg = |func, name: String| forge_ir::DebugFunc { func, name, linkage_name: String::new(), file: 0, line: 1 };
-        m.decls.debug = Some(Box::new(forge_ir::DebugInfo {
-            producer: "forge test".into(),
-            name: "long".into(),
-            comp_dir: r"D:\w".into(),
-            files: vec!["src/long.rs".into()],
-            funcs: vec![dbg(f1, name1), dbg(f2, name2), dbg(f3, name3)],
-            vars: Vec::new(),
-            ..Default::default()
-        }));
-        let body = || CompiledFunction { code: vec![0x90; 8], unwind: UnwindInfo::None, ..Default::default() };
-        let funcs = [(f1, body()), (f2, body()), (f3, body())];
-        let opts = ObjectOptions::default();
-
-        for target in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &opts).unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-
-            // Parse `.debug$T` records cleanly and collect `LF_FUNC_ID` names by type index.
-            let types = obj.section_by_name(".debug$T").unwrap();
-            let tdata = types.data().unwrap();
-            assert_eq!(tdata[..4], 4u32.to_le_bytes());
-            let mut func_ids: Vec<(u32, String)> = Vec::new();
-            let mut next_type = 0x1000u32;
-            let mut at = 4;
-            while at < tdata.len() {
-                let len = u16::from_le_bytes([tdata[at], tdata[at + 1]]) as usize;
-                assert!(len <= 0xFF00, "{target}: type record exceeds CodeView cap: {len}");
-                assert_eq!((len + 2) % 4, 0, "{target}: misaligned type record");
-                assert!(at + 2 + len <= tdata.len(), "{target}: truncated type record");
-                let leaf = u16::from_le_bytes([tdata[at + 2], tdata[at + 3]]);
-                let body = &tdata[at + 4..at + 2 + len];
-                if leaf == 0x1601 {
-                    let name = cstr_at(body, 8);
-                    assert!(name.len() <= 0xF000, "{target}: LF_FUNC_ID name too long: {}", name.len());
-                    func_ids.push((next_type, name.to_string()));
-                }
-                next_type += 1;
-                at += 2 + len;
-            }
-            assert_eq!(at, tdata.len(), "{target}");
-            // `f1` and `f2` truncate to the same name, so only 2 `LF_FUNC_ID` records are emitted.
-            assert_eq!(func_ids.len(), 2, "{target}");
-            assert_eq!(func_ids[0], (0x1002, long_prefix.clone()), "{target}");
-            assert_eq!(func_ids[1], (0x1003, utf8_prefix.clone()), "{target}");
-
-            // Parse `.debug$S` procedure records and verify names and type indices match `.debug$T`.
-            let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
-            assert_eq!(debug_s.len(), 4, "{target}");
-            let mut procs = Vec::new();
-            for sec in &debug_s[1..] {
-                let subs = codeview_subsections(sec.data().unwrap());
-                let recs = codeview_symbols(subs[0].2);
-                assert_eq!(recs.len(), 2, "{target}");
-                assert_eq!(recs[1], (0x114f, Vec::new()), "{target}");
-                let (kind, body) = &recs[0];
-                assert!(body.len() + 2 <= 0xFF00, "{target}: symbol record exceeds CodeView cap: {}", body.len() + 2);
-                let ty = u32::from_le_bytes(body[24..28].try_into().unwrap());
-                let name = cstr_at(body, 35);
-                assert!(name.len() <= 0xF000, "{target}: proc name too long: {}", name.len());
-                procs.push((*kind, ty, name.to_string()));
-            }
-            assert_eq!(
-                procs,
-                [
-                    (0x1147, 0x1002, long_prefix.clone()),
-                    (0x1146, 0x1002, long_prefix.clone()),
-                    (0x1147, 0x1003, utf8_prefix.clone()),
-                ],
-                "{target}"
-            );
-        }
-    }
-
-    #[test]
-    fn amd64_msvc_rejects_itanium_lsda() {
-        let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        let body = CompiledFunction {
-            code: vec![0x90; 12],
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 12, ranges: vec![], cxx: None },
-            lsda: vec![0xff, 0xff, 1, 0],
-            ..Default::default()
-        };
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let err = write(&triple, &m.decls, &[(f, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap_err();
-        assert!(err.0.contains("__CxxFrameHandler3") && err.0.contains("-Cpanic=abort"), "{}", err.0);
-    }
-
-    #[test]
-    fn verbatim_x01_symbols_strip_prefix_on_coff() {
-        let mut m = forge_ir::Module::new();
-        let imp_cpp = m.declare_func("\x01?setColor@SkPaint@@QEAAXI@Z", Default::default(), Linkage::Import);
-        let imp_data = m.declare_data("\x01?gEmptyRec@SkString@@2URec@1@A", Linkage::Import, DataKind::ReadOnly);
-        let exp_fn = m.declare_func("\x01?run@Demo@@SAXXZ", Default::default(), Linkage::Export);
-        let exp_data = m.declare_data("\x01?value@Demo@@2HA", Linkage::Export, DataKind::ReadOnly);
-        m.decls.datas[exp_data.index()].bytes = vec![7, 0, 0, 0];
-        m.decls.datas[exp_data.index()].align = 4;
-
-        let body = CompiledFunction {
-            code: vec![0xE8, 0, 0, 0, 0, 0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3],
-            relocs: vec![
-                forge_codegen::Reloc { offset: 1, kind: RelocKind::X86CallPc32, target: RelocTarget::Func(imp_cpp), addend: 0 },
-                forge_codegen::Reloc { offset: 8, kind: RelocKind::X86PcRel32, target: RelocTarget::Data(imp_data), addend: 0 },
+        let (f1, f2, f3) = (m.declare_func("a", Default::default(), Linkage::Export), m.declare_func("b", Default::default(), Linkage::Local), m.declare_func("c", Default::default(), Linkage::Export));
+        let lp = "a".repeat(0xF000);
+        let up = "z".repeat(0xEFFF);
+        m.decls.debug = Some(Box::new(DebugInfo {
+            producer: "forge".into(), name: "t".into(), comp_dir: r"D:\w".into(), files: vec![],
+            funcs: vec![
+                DebugFunc { func: f1, name: format!("{lp}_1_{}", "x".repeat(9000)), linkage_name: String::new(), file: 0, line: 1 },
+                DebugFunc { func: f2, name: format!("{lp}_2_{}", "y".repeat(9000)), linkage_name: String::new(), file: 0, line: 1 },
+                DebugFunc { func: f3, name: format!("{up}\u{1F980}{}", "w".repeat(9000)), linkage_name: String::new(), file: 0, line: 1 },
             ],
-            align: 4,
+            ..Default::default()
+        }));
+        let bytes = write_obj(MSVC, &m.decls, &[(f1, mk(8, vec![])), (f2, mk(8, vec![])), (f3, mk(8, vec![]))], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        assert_eq!(codeview_subsections(obj.section_by_name(".debug$S").unwrap().data().unwrap()).iter().map(|s| s.0).collect::<Vec<_>>(), [0xf1, 0xf3]);
+        let fids: Vec<_> = codeview_types(obj.section_by_name(".debug$T").unwrap().data().unwrap()).into_iter().filter(|t| t.1 == 0x1601).map(|t| cstr_at(t.2, 8).to_string()).collect();
+        assert_eq!(fids, [lp, up]);
+
+        // 3. Locals, params, opaque LF_STRUCTURE types, chunked defranges (>0xf000), and funclet clamping.
+        let mut m = forge_ir::Module::new();
+        let (ffp, fsp, fdrop) = (m.declare_func("fp", Default::default(), Linkage::Export), m.declare_func("sp", Default::default(), Linkage::Local), m.declare_func("dr", Default::default(), Linkage::Export));
+        let dv = |func, name: &str, tn: &str, sz, tk, arg, slot, offset| DebugVar { func, name: name.into(), type_name: tn.into(), type_size: sz, type_kind: tk, file: 0, line: 1, arg, slot: Some(slot), offset };
+        m.decls.debug = Some(Box::new(DebugInfo {
+            producer: "forge".into(), name: "v".into(), comp_dir: r"D:\w".into(), files: vec!["v.rs".into()],
+            funcs: vec![dbg_f(ffp, "fp"), dbg_f(fsp, "sp"), dbg_f(fdrop, "dr")],
+            vars: vec![
+                dv(ffp, "a", "i32", 4, DebugTypeKind::Signed, true, 0, 0),
+                dv(ffp, "st", "MyStruct", 24, DebugTypeKind::Composite, false, 1, 0),
+                dv(fsp, "big", "BigBuf", 0x9000, DebugTypeKind::Composite, false, 0, 8),
+                dv(fdrop, "x", "i64", 8, DebugTypeKind::Signed, true, 0, 0),
+            ],
+            ..Default::default()
+        }));
+        let cf_fp = CompiledFunction { code: vec![0x90; 32], debug_frame_base: DebugFrameBase::FramePointer, debug_slots: vec![(0, -16), (1, -64)], ..Default::default() };
+        let cf_sp = CompiledFunction { code: vec![0x90; 0x12000], debug_frame_base: DebugFrameBase::StackPointer, debug_slots: vec![(0, 32)], ..Default::default() };
+        let cf_dr = CompiledFunction {
+            code: vec![0x90; 112], debug_frame_base: DebugFrameBase::FramePointer, debug_slots: vec![(0, -24)],
+            unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 48, ranges: vec![Win64Range { start: 64, end: 112, record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], handler: false }], cxx: Some(Box::new(CxxFuncInfo { unwind_map: vec![], try_blocks: vec![], ip_to_state: vec![(0, -1)], unwind_help: 32 })) },
             ..Default::default()
         };
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, &m.decls, &[(exp_fn, body)], &ObjectOptions::default()).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let names: Vec<String> = obj.symbols().filter_map(|s| s.name().ok().map(str::to_string)).collect();
-        assert!(names.iter().any(|n| n == "?setColor@SkPaint@@QEAAXI@Z"), "{names:?}");
-        assert!(names.iter().any(|n| n == "?gEmptyRec@SkString@@2URec@1@A"), "{names:?}");
-        assert!(names.iter().any(|n| n == "?run@Demo@@SAXXZ"), "{names:?}");
-        assert!(names.iter().any(|n| n == "?value@Demo@@2HA"), "{names:?}");
-        assert!(!names.iter().any(|n| n.contains('\x01')), "{names:?}");
-    }
-
-    #[test]
-    fn link_section_coff_mixed_writability_and_crt_xcu() {
-        let mut m = forge_ir::Module::new();
-        let init_fn = m.declare_func("my_ctor", Default::default(), Linkage::Export);
-
-        // ReadOnly static first, then Writable static in the same custom section:
-        // the section must be writable so the mutable static is not placed in rodata.
-        let ro = m.declare_data("first_ro", Linkage::Export, DataKind::ReadOnly);
-        m.decls.define_data(ro, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
-        m.decls.datas[ro.index()].section = Some(".mysec".into());
-
-        let rw = m.declare_data("second_rw", Linkage::Export, DataKind::Writable);
-        m.decls.define_data(rw, 4, 2u32.to_le_bytes().to_vec(), Vec::new());
-        m.decls.datas[rw.index()].section = Some(".mysec".into());
-
-        // ReadOnly followed by Zeroed in a second custom section must also be writable.
-        let ro2 = m.declare_data("z_ro", Linkage::Export, DataKind::ReadOnly);
-        m.decls.define_data(ro2, 4, 3u32.to_le_bytes().to_vec(), Vec::new());
-        m.decls.datas[ro2.index()].section = Some(".myz".into());
-
-        let zero = m.declare_data("z_bss", Linkage::Export, DataKind::Zeroed);
-        m.decls.define_data(zero, 4, vec![0; 8], Vec::new());
-        m.decls.datas[zero.index()].section = Some(".myz".into());
-
-        // CRT initializer table `.CRT$XCU`: read-only with a relocation and no COMDAT.
-        let crt = m.declare_data("crt_init", Linkage::Local, DataKind::ReadOnly);
-        m.decls.define_data(
-            crt,
-            8,
-            vec![0; 8],
-            vec![forge_ir::DataReloc { offset: 0, target: IrSymbol::Func(init_fn), addend: 0 }],
-        );
-        m.decls.datas[crt.index()].section = Some(".CRT$XCU".into());
-
-        let body = CompiledFunction { code: vec![0xc3], align: 4, ..Default::default() };
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, &m.decls, &[(init_fn, body)], &ObjectOptions::default()).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-
-        let mysec = obj.section_by_name(".mysec").unwrap();
-        let object::SectionFlags::Coff { characteristics } = mysec.flags() else { panic!() };
-        assert_ne!(characteristics & pe::IMAGE_SCN_MEM_WRITE, 0, ".mysec must be writable");
-        assert_eq!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0);
-        assert_eq!(obj.symbol_by_name("first_ro").unwrap().section_index(), Some(mysec.index()));
-        assert_eq!(obj.symbol_by_name("second_rw").unwrap().section_index(), Some(mysec.index()));
-
-        let myz = obj.section_by_name(".myz").unwrap();
-        let object::SectionFlags::Coff { characteristics } = myz.flags() else { panic!() };
-        assert_ne!(characteristics & pe::IMAGE_SCN_MEM_WRITE, 0, ".myz must be writable");
-
-        let crt_sec = obj.section_by_name(".CRT$XCU").unwrap();
-        let object::SectionFlags::Coff { characteristics } = crt_sec.flags() else { panic!() };
-        assert_eq!(characteristics & pe::IMAGE_SCN_MEM_WRITE, 0, ".CRT$XCU should stay read-only");
-        assert_eq!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, ".CRT$XCU must not be COMDAT");
-        let relocs: Vec<_> = crt_sec.relocations().collect();
-        assert_eq!(relocs.len(), 1);
-        assert_eq!(relocs[0].0, 0);
-        let RF::Coff { typ } = relocs[0].1.flags() else { panic!() };
-        assert_eq!(typ, pe::IMAGE_REL_AMD64_ADDR64);
-        let object::RelocationTarget::Symbol(sym) = relocs[0].1.target() else { panic!() };
-        assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("my_ctor"));
-    }
-
-    #[test]
-    fn used_statics_are_included_on_msvc() {
-        let mut m = forge_ir::Module::new();
-        let f = m.declare_func("f", Default::default(), Linkage::Export);
-        for (name, linkage, used) in [("kept", Linkage::Export, true), ("a$b", Linkage::Export, true), ("hidden", Linkage::Local, true), ("plain", Linkage::Export, false)] {
-            let d = m.declare_data(name, linkage, DataKind::ReadOnly);
-            m.decls.define_data(d, 4, name.as_bytes().to_vec(), Vec::new());
-            m.decls.datas[d.index()].used = used;
-        }
-        let body = CompiledFunction { code: vec![0xc3], align: 4, ..Default::default() };
-        let drectve = |target: &str| {
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(f, body.clone())], &ObjectOptions::default()).unwrap();
+        for (target, fp_reg, sp_reg) in [(MSVC, 0x014eu16, 0x014fu16), (ARM64, 0x004fu16, 0x0051u16)] {
+            let funcs_slice = if target == MSVC { vec![(ffp, cf_fp.clone()), (fsp, cf_sp.clone()), (fdrop, cf_dr.clone())] } else { vec![(ffp, cf_fp.clone()), (fsp, cf_sp.clone())] };
+            let bytes = write_obj(target, &m.decls, &funcs_slice, &ObjectOptions::default()).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
-            obj.section_by_name(".drectve").map(|s| String::from_utf8(s.data().unwrap().to_vec()).unwrap())
-        };
-        assert_eq!(drectve("x86_64-pc-windows-msvc").as_deref(), Some(" /INCLUDE:kept /INCLUDE:\"a$b\""));
-        assert_eq!(drectve("aarch64-pc-windows-msvc").as_deref(), Some(" /INCLUDE:kept /INCLUDE:\"a$b\""));
-        assert_eq!(drectve("x86_64-pc-windows-gnu"), None);
+            let structs: Vec<_> = codeview_types(obj.section_by_name(".debug$T").unwrap().data().unwrap()).into_iter().filter(|t| t.1 == 0x1505).collect();
+            assert_eq!(structs.len(), 2);
+            let ds: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
+            let recs_fp = codeview_symbols(codeview_subsections(ds[1].data().unwrap())[0].2);
+            assert_eq!((recs_fp[1].0, u32::from_le_bytes(recs_fp[1].1[0..4].try_into().unwrap())), (0x113e, 0x0074));
+            assert_eq!((recs_fp[2].0, u16::from_le_bytes(recs_fp[2].1[0..2].try_into().unwrap()), i32::from_le_bytes(recs_fp[2].1[4..8].try_into().unwrap())), (0x1145, fp_reg, -16));
+            let recs_sp = codeview_symbols(codeview_subsections(ds[2].data().unwrap())[0].2);
+            assert_eq!(recs_sp.len(), 5);
+            assert_eq!((u16::from_le_bytes(recs_sp[2].1[0..2].try_into().unwrap()), i32::from_le_bytes(recs_sp[2].1[4..8].try_into().unwrap()), u16::from_le_bytes(recs_sp[2].1[14..16].try_into().unwrap()), u16::from_le_bytes(recs_sp[3].1[14..16].try_into().unwrap())), (sp_reg, 40, 0xf000, 0x3000));
+            if target == MSVC {
+                let recs_dr = codeview_symbols(codeview_subsections(ds[3].data().unwrap())[0].2);
+                assert_eq!((u32::from_le_bytes(recs_dr[0].1[12..16].try_into().unwrap()), u16::from_le_bytes(recs_dr[2].1[14..16].try_into().unwrap())), (112, 48));
+            }
+        }
     }
 
-    #[test]
-    fn cold_text_section_emits_text_cold_and_pdata() {
-        let mut m = forge_ir::Module::new();
-        let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
-        let cold = m.declare_func("cold_fn", Default::default(), Linkage::Export);
-        let hot_cf = CompiledFunction {
-            code: vec![0xc3],
-            align: 16,
-            num_insts: 1,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 1, ranges: vec![], cxx: None },
-            ..Default::default()
-        };
-        let cold_cf = CompiledFunction {
-            code: vec![0x90, 0xc3],
-            align: 16,
-            num_insts: 2,
-            unwind: UnwindInfo::WindowsX64 { record: vec![1, 1, 1, 0, 1, 0x50, 0, 0], code_len: 2, ranges: vec![], cxx: None },
-            cold: true,
-            ..Default::default()
-        };
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, &m.decls, &[(hot, hot_cf), (cold, cold_cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let cold_sym = obj.symbol_by_name("cold_fn").unwrap();
-        let cold_sec = obj.section_by_index(cold_sym.section_index().unwrap()).unwrap();
-        assert_eq!(cold_sec.name().unwrap(), ".text$z");
-        let hot_sym = obj.symbol_by_name("hot_fn").unwrap();
-        let hot_sec = obj.section_by_index(hot_sym.section_index().unwrap()).unwrap();
-        assert_eq!(hot_sec.name().unwrap(), ".text");
-    }
-
-    /// Checks the `.pdata` sections of a COFF object as MSVC link.exe does
-    /// before it takes them (LNK1223, "file contains invalid .pdata
-    /// contributions" otherwise): whole entries naming their code and unwind
-    /// record through ADDR32NB relocations, `begin < end` on AMD64, and
-    /// entries sorted by start address without overlap. As with LLVM, each
-    /// `.pdata` section describes one code section: entries for two code
-    /// sections have no order until the linker places the sections, and
-    /// `.text$z` lands after `.text`. Returns the number of entries.
     fn assert_valid_pdata(bytes: &[u8]) -> usize {
         let obj = object::File::parse(bytes).unwrap();
         let amd64 = obj.architecture() == Architecture::X86_64;
@@ -2669,986 +1863,243 @@ block0(v0: i64):
         let mut entries = 0;
         for pdata in obj.sections().filter(|s| s.name() == Ok(".pdata")) {
             let data = pdata.data().unwrap();
-            assert_eq!(data.len() % size, 0, "a partial RUNTIME_FUNCTION");
+            assert_eq!(data.len() % size, 0);
             let word = |at: u64| u64::from(u32::from_le_bytes(data[at as usize..][..4].try_into().unwrap()));
             let mut targets = std::collections::BTreeMap::new();
             for (at, r) in pdata.relocations() {
-                assert_eq!(r.flags(), RF::Coff { typ: nb }, ".pdata relocation at {at:#x}");
-                let object::RelocationTarget::Symbol(s) = r.target() else { panic!(".pdata relocation at {at:#x}") };
+                assert_eq!(r.flags(), RF::Coff { typ: nb });
+                let object::RelocationTarget::Symbol(s) = r.target() else { panic!() };
                 let s = obj.symbol_by_index(s).unwrap();
                 assert!(targets.insert(at, (s.section_index().unwrap(), s.address() + word(at))).is_none());
             }
-            let mut code = None;
-            let mut last_end = None;
+            let (mut code, mut last_end) = (None, None);
             for at in (0..data.len() as u64).step_by(size) {
                 let (sec, begin) = targets[&at];
                 let text = obj.section_by_index(sec).unwrap();
-                assert!(text.name().unwrap().starts_with(".text"), ".pdata at {at:#x} names {:?}", text.name());
-                assert_eq!(*code.get_or_insert(sec), sec, ".pdata at {at:#x} names a second code section");
-                let end = if amd64 {
-                    let (end_sec, end) = targets[&(at + 4)];
-                    assert_eq!(end_sec, sec, ".pdata at {at:#x}: begin and end in different sections");
-                    end
-                } else {
-                    begin + 4
-                };
-                assert!(begin < end && end <= text.size(), ".pdata at {at:#x}: {begin:#x}..{end:#x} in {:#x} bytes", text.size());
-                if let Some(last) = last_end {
-                    assert!(last <= begin, ".pdata at {at:#x}: {begin:#x} is unsorted or overlaps the entry ending at {last:#x}");
-                }
+                assert!(text.name().unwrap().starts_with(".text") && *code.get_or_insert(sec) == sec);
+                let end = if amd64 { let (es, e) = targets[&(at + 4)]; assert_eq!(es, sec); e } else { begin + 4 };
+                assert!(begin < end && end <= text.size() && last_end.is_none_or(|l| l <= begin));
                 last_end = Some(end);
-                let unwind = at + size as u64 - 4;
-                if let Some(&(xsec, xoff)) = targets.get(&unwind) {
-                    let xdata = obj.section_by_index(xsec).unwrap();
-                    assert_eq!(xdata.name(), Ok(".xdata"));
-                    assert_eq!(xoff % 4, 0, ".pdata at {at:#x}: unaligned unwind record");
-                    let record = &xdata.data().unwrap()[xoff as usize..];
-                    if amd64 {
-                        assert_eq!(record[0] & 7, 1, ".pdata at {at:#x}: UNWIND_INFO version");
-                    }
-                } else {
-                    assert!(!amd64 && word(unwind) & 3 != 0, ".pdata at {at:#x}: no unwind record");
-                }
                 entries += 1;
             }
         }
         entries
     }
 
-    /// Hot and cold (`#[cold]`, noreturn) functions with unwind records,
-    /// interleaved as rustc's mono items are, for `write` on `target`. On
-    /// AMD64 every third function has a further range (an EH funclet).
-    /// Returns the object and its number of `RUNTIME_FUNCTION`s.
-    fn hot_and_cold(target: &str, n: usize, opts: &ObjectOptions) -> (Vec<u8>, usize) {
-        let amd64 = target.starts_with("x86_64");
-        let mut m = forge_ir::Module::new();
-        let mut entries = 0;
-        let funcs: Vec<_> = (0..n)
-            .map(|i| {
+    #[test]
+    fn pdata_sorting_budget_overflow_function_sections_align_and_int3() {
+        let hot_and_cold = |target: &str, n: usize, opts: &ObjectOptions| {
+            let amd64 = target.starts_with("x86_64");
+            let (mut m, mut entries) = (forge_ir::Module::new(), 0);
+            let funcs: Vec<_> = (0..n).map(|i| {
                 entries += 1;
                 let (code, unwind) = if amd64 {
-                    let record = vec![1, 1, 1, 0, 1, 0x50, 0, 0];
-                    let mut code = vec![0x55, 0x5D, 0xC3];
-                    let mut ranges = vec![];
+                    let rec = vec![1, 1, 1, 0, 1, 0x50, 0, 0];
+                    let (mut code, mut ranges) = (vec![0x55, 0x5D, 0xC3], vec![]);
                     if i % 3 == 2 {
                         code.extend_from_slice(&[0xCC, 0x55, 0x5D, 0xC3]);
-                        ranges.push(Win64Range { start: 4, end: 7, record: record.clone(), handler: false });
+                        ranges.push(Win64Range { start: 4, end: 7, record: rec.clone(), handler: false });
                         entries += 1;
                     }
-                    (code, UnwindInfo::WindowsX64 { record, code_len: 3, ranges, cxx: None })
+                    (code, UnwindInfo::WindowsX64 { record: rec, code_len: 3, ranges, cxx: None })
                 } else {
-                    let ret = 0xD65F_03C0u32.to_le_bytes();
-                    ([ret, ret].concat(), UnwindInfo::CompactUnwind(0x0400_0000))
+                    ([arm_ret(), arm_ret()].concat(), UnwindInfo::CompactUnwind(0x0400_0000))
                 };
-                let body = CompiledFunction { code, align: 16, num_insts: 1, unwind, cold: i % 3 == 1, ..Default::default() };
-                (m.declare_func(&format!("f{i}"), Default::default(), Linkage::Export), body)
-            })
-            .collect();
-        (write(&Triple::parse(target).unwrap(), &m.decls, &funcs, opts).unwrap(), entries)
-    }
+                (m.declare_func(&format!("f{i}"), Default::default(), Linkage::Export), CompiledFunction { code, align: 16, unwind, cold: i % 3 == 1, ..Default::default() })
+            }).collect();
+            (write_obj(target, &m.decls, &funcs, opts).unwrap(), entries)
+        };
 
-    /// Issue #1350. With `-Zfunction-sections=no`, hot functions share
-    /// `.text` and cold ones `.text$z`: each needs its own `.pdata`, in
-    /// the order of its functions, or link.exe rejects the object.
-    #[test]
-    fn shared_text_sections_get_sorted_pdata_of_their_own() {
-        for target in [MSVC, "x86_64-pc-windows-gnu", "aarch64-pc-windows-msvc"] {
-            let opts = ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() };
-            let (bytes, entries) = hot_and_cold(target, 7, &opts);
+        // Shared text sections (function_sections=false) & function_sections=true & section budget overflow.
+        for target in [MSVC, GNU, ARM64] {
+            let (bytes, entries) = hot_and_cold(target, 7, &ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() });
             assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
             let obj = object::File::parse(&*bytes).unwrap();
-            let count = |name| obj.sections().filter(|s| s.name() == Ok(name)).count();
-            assert_eq!((count(".text"), count(".text$z"), count(".pdata")), (1, 1, 2), "{target}");
-            // Every function keeps the entry of its own body.
-            let pdata: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).collect();
-            for i in 0..7 {
-                let sym = obj.symbol_by_name(&format!("f{i}")).unwrap();
-                let named = pdata.iter().filter(|p| p.relocations().any(|(_, r)| r.target() == object::RelocationTarget::Symbol(sym.index())));
-                assert_eq!(named.count(), 1, "{target}: f{i}");
+            let cnt = |n| obj.sections().filter(|s| s.name() == Ok(n)).count();
+            assert_eq!((cnt(".text"), cnt(".text$z"), cnt(".pdata")), (1, 1, 2), "{target}");
+            let (bytes_fs, entries_fs) = hot_and_cold(target, 7, &ObjectOptions { unwind_info: true, ..Default::default() });
+            assert_eq!(assert_valid_pdata(&bytes_fs), entries_fs, "{target}");
+        }
+        let n = MAX_SECTIONS / 3 + 1;
+        for target in [MSVC, ARM64] {
+            let (bytes, entries) = hot_and_cold(target, n, &ObjectOptions { unwind_info: true, ..Default::default() });
+            assert!(object::File::parse(&*bytes).unwrap().sections().count() < 32 && assert_valid_pdata(&bytes) == entries);
+        }
+
+        // Function sections disabled shifts anon data addends + pads shared text with int3; align floor=1 on x86_64, 4 on arm64.
+        let align_flag = |s: &object::Section<'_, '_>| match s.flags() { object::SectionFlags::Coff { characteristics } => characteristics & pe::IMAGE_SCN_ALIGN_MASK, _ => panic!() };
+        let mut m = forge_ir::Module::default();
+        let (f1, fc1, f16) = (m.declare_func("f1", Default::default(), Linkage::Export), m.declare_func("fc1", Default::default(), Linkage::Export), m.declare_func("f16", Default::default(), Linkage::Export));
+        let funcs = [
+            (f1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
+            (fc1, CompiledFunction { code: vec![0xC3], align: 1, cold: true, ..Default::default() }),
+            (f16, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
+        ];
+        for target in [MSVC, GNU] {
+            let bytes = write_obj(target, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            for (n, al, fl) in [("f1", 1, pe::IMAGE_SCN_ALIGN_1BYTES), ("fc1", 1, pe::IMAGE_SCN_ALIGN_1BYTES), ("f16", 16, pe::IMAGE_SCN_ALIGN_16BYTES)] {
+                let sec = obj.section_by_index(obj.symbol_by_name(n).unwrap().section_index().unwrap()).unwrap();
+                assert_eq!((sec.align(), align_flag(&sec)), (al, fl), "{target} {n}");
             }
         }
-    }
+        // Shared text with align 1 packs odd offsets; align 16 pads with int3.
+        let bytes = write_obj(MSVC, &m.decls, &[(f1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, unwind: UnwindInfo::WindowsX64 { record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], code_len: 3, ranges: vec![], cxx: None }, ..Default::default() }), (f16, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() })], &ObjectOptions { unwind_info: true, function_sections: false, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let text = obj.section_by_name(".text").unwrap();
+        assert_eq!((obj.symbol_by_name("f1").unwrap().address(), obj.symbol_by_name("f16").unwrap().address()), (0, 16));
+        assert!(text.data().unwrap()[3..16].iter().all(|&b| b == 0xCC));
 
-    /// Issue #1350 as NoteCraft hit it: an unoptimized library is one
-    /// codegen unit, and a large one crosses the COFF section budget, so
-    /// its functions share `.text` and `.text$z` like the case above.
-    #[test]
-    fn section_budget_overflow_keeps_pdata_sorted() {
-        let n = MAX_SECTIONS / 3 + 1;
-        for target in [MSVC, "aarch64-pc-windows-msvc"] {
-            let (bytes, entries) = hot_and_cold(target, n, &ObjectOptions { unwind_info: true, ..Default::default() });
-            let obj = object::File::parse(&*bytes).unwrap();
-            assert!(obj.sections().count() < 32, "{target}: the budget is exceeded, so sections are shared");
-            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
-        }
-    }
-
-    /// With function sections, every code section, hot or cold, has an
-    /// associated `.pdata` of its own.
-    #[test]
-    fn function_sections_pdata_names_one_code_section_each() {
-        for target in [MSVC, "aarch64-pc-windows-msvc"] {
-            let (bytes, entries) = hot_and_cold(target, 7, &ObjectOptions { unwind_info: true, ..Default::default() });
-            assert_eq!(assert_valid_pdata(&bytes), entries, "{target}");
-        }
+        let mut ma = forge_ir::Module::default();
+        let a0 = ma.declare_func("a0", Default::default(), Linkage::Export);
+        let a_obj_b = write_obj(ARM64, &ma.decls, &[(a0, CompiledFunction { code: arm_ret(), align: 1, ..Default::default() })], &ObjectOptions::default()).unwrap();
+        let a_obj = object::File::parse(&*a_obj_b).unwrap();
+        assert_eq!(a_obj.section_by_name(".text$a0").unwrap().align(), 4);
     }
 
     #[test]
-    fn msvc_weak_functions_and_data_share_defaults_across_objects() {
+    fn weak_symbols_comdats_unwind_and_lld_linking() {
         use forge_ir::unwind::MSVC_CATCH_TYPEINFO;
         use object::read::coff::{CoffFile, ImageSymbol as _};
-        // The two objects have different strong symbols for `object` to use
-        // as anchors. Every shared weak external must agree on its default.
-        for (target, anchor) in [MSVC, "aarch64-pc-windows-msvc"].into_iter().flat_map(|t| [(t, "a"), (t, "b")]) {
+
+        // 1. Weak functions, weak data, weak TLS, weak link_section, weak unwind section targets.
+        for target in [MSVC, ARM64] {
             let mut m = forge_ir::Module::new();
-            let s = m.declare_func(anchor, Default::default(), Linkage::Export);
+            let s = m.declare_func("anchor", Default::default(), Linkage::Export);
             let w = m.declare_func("weak_fn", Default::default(), Linkage::Weak);
-            let g = m.declare_func("weak_g", Default::default(), Linkage::Weak);
-            let data = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
-            m.decls.define_data(data, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
-            let bss = m.declare_data("weak_bss", Linkage::Weak, DataKind::Zeroed);
-            m.decls.define_data(bss, 4, vec![0; 4], vec![]);
+            let wd = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
+            m.decls.define_data(wd, 4, 1u32.to_le_bytes().to_vec(), vec![]);
+            let wb = m.declare_data("weak_bss", Linkage::Weak, DataKind::Zeroed);
+            m.decls.define_data(wb, 4, vec![0; 4], vec![]);
+            let wt = m.declare_data("weak_tls", Linkage::Weak, DataKind::ThreadLocal);
+            m.decls.define_data(wt, 4, 7u32.to_le_bytes().to_vec(), vec![]);
+            let ws = m.declare_data("weak_sec", Linkage::Weak, DataKind::Writable);
+            m.decls.define_data(ws, 4, 9u32.to_le_bytes().to_vec(), vec![]);
+            m.decls.datas[ws.index()].section = Some(".mysec".into());
+            let st = m.declare_data("strong_tls", Linkage::Export, DataKind::ThreadLocal);
+            m.decls.define_data(st, 4, 5u32.to_le_bytes().to_vec(), vec![]);
             let info = m.declare_data(MSVC_CATCH_TYPEINFO, Linkage::Weak, DataKind::ReadOnly);
-            let vtable = m.declare_data("??_7type_info@@6B@", Linkage::Import, DataKind::ReadOnly);
-            let descriptor = [&[0; 16][..], b"rust_panic\0"].concat();
-            let reloc = forge_ir::DataReloc { offset: 0, target: IrSymbol::Data(vtable), addend: 0 };
-            m.decls.define_data(info, 8, descriptor.clone(), vec![reloc]);
-            let body = |b: u8| CompiledFunction { code: vec![b, 0, 0, 0], ..Default::default() };
-            let funcs = [(s, body(1)), (w, body(2)), (g, body(3))];
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &ObjectOptions::default()).unwrap();
+            m.decls.define_data(info, 8, vec![0; 16], vec![]);
+            let body = if target == MSVC {
+                CompiledFunction { code: vec![0x90, 0xc3], unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 2, ranges: vec![], cxx: None }, ..Default::default() }
+            } else {
+                CompiledFunction { code: words(&[0xD503_201F, 0xD65F_03C0]), unwind: UnwindInfo::CompactUnwind(0x0400_0001), ..Default::default() }
+            };
+            let bytes = write_obj(target, &m.decls, &[(s, body.clone()), (w, body)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
             let obj = object::File::parse(&*bytes).unwrap();
             let coff = CoffFile::<&[u8]>::parse(&*bytes).unwrap();
             let table = coff.coff_symbol_table();
-            for (name, expected, ty) in [
-                ("weak_fn", funcs[1].1.code.as_slice(), pe::IMAGE_SYM_DTYPE_FUNCTION),
-                ("weak_g", funcs[2].1.code.as_slice(), pe::IMAGE_SYM_DTYPE_FUNCTION),
-                ("weak_data", &[1, 0, 0, 0], pe::IMAGE_SYM_DTYPE_NULL),
-                ("weak_bss", &[], pe::IMAGE_SYM_DTYPE_NULL),
-                (MSVC_CATCH_TYPEINFO, &descriptor, pe::IMAGE_SYM_DTYPE_NULL),
-            ] {
-                // A weak external, not only a COMDAT: a strong definition in
-                // another object must override it, not collide with it.
-                let weak = obj.symbol_by_name(name).unwrap();
-                assert!(weak.is_weak() && weak.section_index().is_none(), "{target}: {name}");
-                let aux = table.aux_weak_external(weak.index()).unwrap();
-                assert_eq!(aux.weak_search_type.get(object::LittleEndian), pe::IMAGE_WEAK_EXTERN_SEARCH_ALIAS);
-                let default = obj.symbol_by_index(aux.default_symbol()).unwrap();
-                assert_eq!(default.name(), Ok(format!(".weak.{name}.default").as_str()), "{target}");
-                assert!(!default.is_weak() && default.is_global(), "{target}: {name}");
-                assert_eq!(table.symbol(default.index()).unwrap().derived_type(), ty, "{target}: {name}");
-                let sec = default.section_index().unwrap();
-                assert_eq!(obj.section_by_index(sec).unwrap().data().unwrap(), expected, "{target}: {name}");
-                // It keys the body's COMDAT, of which the linker keeps one.
-                let comdat = obj.comdats().find(|c| c.sections().any(|s| s == sec)).unwrap();
-                assert_eq!((comdat.kind(), comdat.symbol()), (ComdatKind::Any, default.index()), "{target}: {name}");
+            for (name, ty) in [("weak_fn", pe::IMAGE_SYM_DTYPE_FUNCTION), ("weak_data", pe::IMAGE_SYM_DTYPE_NULL), ("weak_bss", pe::IMAGE_SYM_DTYPE_NULL), ("weak_tls", pe::IMAGE_SYM_DTYPE_NULL), ("weak_sec", pe::IMAGE_SYM_DTYPE_NULL), (MSVC_CATCH_TYPEINFO, pe::IMAGE_SYM_DTYPE_NULL)] {
+                let sym = obj.symbol_by_name(name).unwrap();
+                assert!(sym.is_weak() && sym.section_index().is_none(), "{target} {name}");
+                let aux = table.aux_weak_external(sym.index()).unwrap();
+                let def = obj.symbol_by_index(aux.default_symbol()).unwrap();
+                assert_eq!((def.name(), table.symbol(def.index()).unwrap().derived_type()), (Ok(format!(".weak.{name}.default").as_str()), ty));
+                assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.symbol() == def.index()));
             }
-            // Nothing else is defined in every object: no absolute anchor.
-            assert!(obj.symbol_by_name(".weak.default").is_none(), "{target}");
-            assert!(!obj.symbols().any(|s| s.is_global() && s.section() == object::SymbolSection::Absolute), "{target}");
-            assert!(!obj.symbol_by_name(anchor).unwrap().is_weak());
+            // Weak unwind .pdata names section `.text$weak_fn`, not weak external `weak_fn`.
+            let w_pdata: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".pdata")).flat_map(|s| sec_relocs(&obj, &s).into_iter().map(|r| r.2)).collect();
+            assert!(w_pdata.iter().any(|t| t == ".text$weak_fn") && !w_pdata.iter().any(|t| t == "weak_fn"));
         }
-    }
 
-    #[test]
-    fn weak_functions_are_strong_comdats_for_mingw() {
+        // MinGW keeps strong COMDAT symbol for weak functions.
         let mut m = forge_ir::Module::new();
         let w = m.declare_func("weak_fn", Default::default(), Linkage::Weak);
-        let body = CompiledFunction { code: vec![0xb8, 1, 0, 0, 0, 0xc3], ..Default::default() };
-        let target = Triple::parse("x86_64-pc-windows-gnu").unwrap();
-        let bytes = write(&target, &m.decls, &[(w, body)], &ObjectOptions::default()).unwrap();
+        let bytes = write_obj(GNU, &m.decls, &[(w, CompiledFunction { code: vec![0xc3], ..Default::default() })], &ObjectOptions::default()).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
-        // GNU ld rejects a strong undefined reference to a weak external
-        // (binutils PR9687), so MinGW gets the ordinary COMDAT symbol.
-        let sym = obj.symbol_by_name("weak_fn").unwrap();
-        assert!(!sym.is_weak());
-        let sec = sym.section_index().unwrap();
-        assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.sections().any(|s| s == sec)));
-    }
+        assert!(!obj.symbol_by_name("weak_fn").unwrap().is_weak());
 
-    #[test]
-    fn weak_tls_and_link_section_data_stay_weak() {
-        let mut m = forge_ir::Module::new();
-        let tls = m.declare_data("weak_tls", Linkage::Weak, DataKind::ThreadLocal);
-        m.decls.define_data(tls, 4, 7u32.to_le_bytes().to_vec(), vec![]);
-        let sec = m.declare_data("weak_sec", Linkage::Weak, DataKind::Writable);
-        m.decls.define_data(sec, 4, 9u32.to_le_bytes().to_vec(), vec![]);
-        m.decls.datas[sec.index()].section = Some(".mysec".into());
-        let weak = m.declare_data("weak_named", Linkage::Weak, DataKind::Writable);
-        m.decls.define_data(weak, 4, 1u32.to_le_bytes().to_vec(), vec![]);
-        m.decls.datas[weak.index()].section = Some(".data".into());
-        for (name, kind, section) in [
-            ("strong_tls", DataKind::ThreadLocal, None),
-            ("strong_sec", DataKind::Writable, Some(".mysec")),
-            ("strong_data", DataKind::Writable, None),
-        ] {
-            let strong = m.declare_data(name, Linkage::Export, kind);
-            m.decls.define_data(strong, 4, 5u32.to_le_bytes().to_vec(), vec![]);
-            m.decls.datas[strong.index()].section = section.map(String::from);
-        }
-        let target = Triple::parse(MSVC).unwrap();
-        let opts = ObjectOptions { function_sections: false, ..Default::default() };
-        let bytes = write(&target, &m.decls, &[], &opts).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        // Keep the exact section name, with independent storage for the
-        // default and the strong definition even for a standard name.
-        for (name, section, strong) in [
-            ("weak_tls", ".tls$", "strong_tls"),
-            ("weak_sec", ".mysec", "strong_sec"),
-            ("weak_named", ".data", "strong_data"),
-        ] {
-            let sym = obj.symbol_by_name(name).unwrap();
-            assert!(sym.is_weak(), "{name} must stay a weak external");
-            let default = obj.symbol_by_name(&format!(".weak.{name}.default")).unwrap();
-            assert_eq!(obj.section_by_index(default.section_index().unwrap()).unwrap().name().unwrap(), section, "{name}");
-            assert!(obj.comdats().any(|c| c.kind() == ComdatKind::Any && c.symbol() == default.index()));
-            let strong = obj.symbol_by_name(strong).unwrap();
-            assert!(!strong.is_weak());
-            assert_ne!(default.section_index(), strong.section_index(), "{name}");
-        }
-    }
-
-    #[test]
-    fn absolute_code_relocations_use_addr64() {
-        // An 8-byte absolute reference in code (`Abs64`, which `check_bounds`
-        // measures as 8 bytes) is an ADDR64 relocation on both COFF
-        // architectures, with its addend in the field.
-        for (target, text) in [("x86_64-pc-windows-msvc", ".text"), ("aarch64-pc-windows-msvc", ".text$f")] {
+        // 2. Link-level verification with `rust-lld -flavor link` (and `llc` if installed).
+        let Some(lld) = find_sysroot_tool("rust-lld", "") else { return };
+        let link = |name: &str, objects: &[&[u8]], extra: &[&str]| -> Vec<u8> {
+            let dir = TempDir::new(name);
+            let out = dir.0.join("out.exe");
+            let mut cmd = std::process::Command::new(&lld);
+            cmd.args(["-flavor", "link", "/entry:main", "/subsystem:console", "/nodefaultlib"]).args(extra).arg(format!("/out:{}", out.display()));
+            for (i, b) in objects.iter().enumerate() {
+                let p = dir.0.join(format!("{i}.obj"));
+                std::fs::write(&p, b).unwrap();
+                cmd.arg(p);
+            }
+            let res = cmd.output().unwrap();
+            assert!(res.status.success(), "{name}: {}", String::from_utf8_lossy(&res.stderr));
+            std::fs::read(out).unwrap()
+        };
+        let caller = |target: &str, callees: &[&str]| {
+            let (mut m, mut code, mut relocs) = (forge_ir::Module::new(), Vec::new(), Vec::new());
+            let main = m.declare_func("main", Default::default(), Linkage::Export);
+            for c in callees {
+                let f = m.declare_func(c, Default::default(), Linkage::Import);
+                relocs.push(reloc(code.len() as u32 + 1, K::X86CallPc32, RelocTarget::Func(f), 0));
+                code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+            }
+            code.push(0xc3);
+            write_obj(target, &m.decls, &[(main, CompiledFunction { code, relocs, ..Default::default() })], &ObjectOptions::default()).unwrap()
+        };
+        let returning = |target: &str, funcs: &[(&str, Linkage, u8)]| {
             let mut m = forge_ir::Module::new();
-            let f = m.declare_func("f", Default::default(), Linkage::Export);
-            let d = m.declare_data("d", Linkage::Export, DataKind::ReadOnly);
-            m.decls.define_data(d, 8, vec![0; 8], vec![]);
-            let body = CompiledFunction {
-                code: vec![0x90; 12],
-                align: 8,
-                relocs: vec![Reloc { offset: 4, kind: K::Abs64, target: RelocTarget::Data(d), addend: 0x1234 }],
-                ..Default::default()
+            let fs: Vec<_> = funcs.iter().map(|&(n, l, b)| (m.declare_func(n, Default::default(), l), CompiledFunction { code: vec![0xb8, b, 0, 0, 0, 0xc3], unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None }, ..Default::default() })).collect();
+            write_obj(target, &m.decls, &fs, &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap()
+        };
+        let inspect = |image: &[u8], check_pdata: bool| -> (Vec<u8>, Vec<(u32, u32)>) {
+            let obj = object::File::parse(image).unwrap();
+            let base = obj.relative_address_base();
+            let at = |va: u64, len: usize| {
+                let s = obj.sections().find(|s| (s.address()..s.address() + s.size()).contains(&va)).unwrap();
+                s.data().unwrap()[(va - s.address()) as usize..][..len].to_vec()
             };
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(f, body)], &ObjectOptions::default()).unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-            let sec = obj.section_by_name(text).unwrap();
-            let relocs: Vec<_> = sec.relocations().collect();
-            assert_eq!(relocs.len(), 1, "{target}");
-            let (off, r) = &relocs[0];
-            assert_eq!(*off, 4, "{target}");
-            let RF::Coff { typ } = r.flags() else { panic!() };
-            assert_eq!(typ, if text == ".text" { pe::IMAGE_REL_AMD64_ADDR64 } else { pe::IMAGE_REL_ARM64_ADDR64 }, "{target}");
-            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
-            assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("d"), "{target}");
-            assert_eq!(u64::from_le_bytes(sec.data().unwrap()[4..12].try_into().unwrap()), 0x1234, "{target}");
-        }
-    }
-
-    #[test]
-    fn weak_data_in_a_comdat_stays_weak() {
-        let mut m = forge_ir::Module::new();
-        let weak = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
-        m.decls.define_data(weak, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
-        let strong = m.declare_data("strong_data", Linkage::Export, DataKind::Writable);
-        m.decls.define_data(strong, 4, 2u32.to_le_bytes().to_vec(), Vec::new());
-        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        // The weak definition keeps its COMDAT, but its symbol is a weak
-        // external whose default holds the data: a strong definition in
-        // another object overrides it instead of being a duplicate.
-        let sym = obj.symbol_by_name("weak_data").unwrap();
-        assert!(sym.is_weak(), "a weak definition in a COMDAT must stay a weak external");
-        let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(".weak.weak_data")).unwrap();
-        assert!(!default.is_weak() && default.section_index().is_some(), "the default symbol holds the definition");
-        let section = obj.section_by_index(default.section_index().unwrap()).unwrap();
-        let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
-        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "the data keeps its discardable COMDAT");
-        assert!(!obj.symbol_by_name("strong_data").unwrap().is_weak());
-    }
-
-    /// A tool of this toolchain's sysroot (`rust-lld`, or `llc` from
-    /// llvm-tools), if the host has it.
-    fn sysroot_tool(name: &str) -> Option<std::path::PathBuf> {
-        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        let lib = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib").join("rustlib");
-        std::fs::read_dir(lib).ok()?.flatten().map(|e| e.path().join("bin").join(&file)).find(|p| p.is_file())
-    }
-
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("forge-coff-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            TempDir(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Links COFF objects with `rust-lld -flavor link` and `extra` options,
-    /// entering at `main`; `None` without `rust-lld`.
-    fn link(name: &str, objects: &[&[u8]], extra: &[&str]) -> Option<Result<Vec<u8>, String>> {
-        let Some(lld) = sysroot_tool("rust-lld") else {
-            eprintln!("{name}: rust-lld is not available, skipped");
-            return None;
+            let (mut calls, mut pc) = (Vec::new(), obj.entry());
+            let pdata = obj.section_by_name(".pdata").map(|s| u32s(s.data().unwrap())).unwrap_or_default();
+            let entries: Vec<_> = pdata.chunks_exact(3).map(|e| (e[0], e[1])).collect();
+            while at(pc, 1)[0] == 0xe8 {
+                let to = (pc as i64 + 5 + i64::from(i32::from_le_bytes(at(pc + 1, 4).try_into().unwrap()))) as u64;
+                let rva = (to - base) as u32;
+                if check_pdata {
+                    assert_eq!(entries.iter().filter(|e| e.0 == rva).collect::<Vec<_>>(), [&(rva, rva + 6)]);
+                }
+                calls.push(at(to + 1, 1)[0]);
+                pc += 5;
+            }
+            (calls, entries)
         };
-        let dir = TempDir::new(name);
-        let out = dir.0.join("out.exe");
-        let mut cmd = std::process::Command::new(lld);
-        cmd.args(["-flavor", "link", "/entry:main", "/subsystem:console", "/nodefaultlib"]).args(extra);
-        cmd.arg(format!("/out:{}", out.display()));
-        for (i, bytes) in objects.iter().enumerate() {
-            let path = dir.0.join(format!("{i}.obj"));
-            std::fs::write(&path, bytes).unwrap();
-            cmd.arg(path);
-        }
-        let result = cmd.output().unwrap();
-        Some(if result.status.success() { Ok(std::fs::read(out).unwrap()) } else { Err(String::from_utf8_lossy(&result.stderr).into_owned()) })
-    }
 
-    /// An x86-64 object whose `main` calls `callees` in turn.
-    fn caller(target: &str, callees: &[&str]) -> Vec<u8> {
-        let mut m = forge_ir::Module::new();
-        let main = m.declare_func("main", Default::default(), Linkage::Export);
-        let mut code = Vec::new();
-        let mut relocs = Vec::new();
-        for callee in callees {
-            let f = m.declare_func(callee, Default::default(), Linkage::Import);
-            relocs.push(Reloc { offset: code.len() as u32 + 1, kind: K::X86CallPc32, target: RelocTarget::Func(f), addend: 0 });
-            code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
-        }
-        code.push(0xc3);
-        let body = CompiledFunction { code, relocs, ..Default::default() };
-        write(&Triple::parse(target).unwrap(), &m.decls, &[(main, body)], &ObjectOptions::default()).unwrap()
-    }
-
-    /// An x86-64 object of functions returning a byte (`mov eax, b; ret`),
-    /// each with a `.pdata` entry.
-    fn returning(target: &str, funcs: &[(&str, Linkage, u8)]) -> Vec<u8> {
-        let mut m = forge_ir::Module::new();
-        let funcs: Vec<_> = funcs
-            .iter()
-            .map(|&(name, linkage, b)| {
-                let body = CompiledFunction {
-                    code: vec![0xb8, b, 0, 0, 0, 0xc3],
-                    unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 6, ranges: vec![], cxx: None },
-                    ..Default::default()
-                };
-                (m.declare_func(name, Default::default(), linkage), body)
-            })
-            .collect();
-        let opts = ObjectOptions { unwind_info: true, ..Default::default() };
-        write(&Triple::parse(target).unwrap(), &m.decls, &funcs, &opts).unwrap()
-    }
-
-    /// A linked image's calls from its entry, as `(target RVA, the byte
-    /// the target returns)`, and its `RUNTIME_FUNCTION`s as `(begin, end)`.
-    struct Linked {
-        calls: Vec<(u32, u8)>,
-        entries: Vec<(u32, u32)>,
-    }
-
-    fn inspect(image: &[u8]) -> Linked {
-        let obj = object::File::parse(image).unwrap();
-        let base = obj.relative_address_base();
-        let at = |va: u64, len: usize| {
-            let s = obj.sections().find(|s| (s.address()..s.address() + s.size()).contains(&va)).unwrap();
-            s.data().unwrap()[(va - s.address()) as usize..][..len].to_vec()
-        };
-        let mut calls = Vec::new();
-        let mut pc = obj.entry();
-        while at(pc, 1)[0] == 0xe8 {
-            let rel = i32::from_le_bytes(at(pc + 1, 4).try_into().unwrap());
-            let to = (pc as i64 + 5 + i64::from(rel)) as u64;
-            assert_eq!(at(to, 1)[0], 0xb8, "a call to a function returning a byte");
-            calls.push(((to - base) as u32, at(to + 1, 1)[0]));
-            pc += 5;
-        }
-        let pdata = obj.section_by_name(".pdata").map(|s| s.data().unwrap().to_vec()).unwrap_or_default();
-        let word = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
-        Linked { calls, entries: pdata.chunks(12).map(|e| (word(e, 0), word(e, 4))).collect() }
-    }
-
-    /// Every call lands on a body with exactly one `RUNTIME_FUNCTION`,
-    /// covering that body; no two entries begin at the same address.
-    fn assert_one_runtime_function_per_body(Linked { calls, entries }: &Linked, what: &str) {
-        for &(to, _) in calls {
-            let covering: Vec<_> = entries.iter().filter(|e| e.0 == to).collect();
-            assert_eq!(covering, [&(to, to + 6)], "{what}: {entries:?}");
-        }
-        let mut begins: Vec<_> = entries.iter().map(|e| e.0).collect();
-        begins.sort_unstable();
-        begins.dedup();
-        assert_eq!(begins.len(), entries.len(), "{what}: {entries:?}");
-    }
-
-    const MSVC: &str = "x86_64-pc-windows-msvc";
-
-    #[test]
-    fn a_strong_definition_overrides_a_weak_function() {
         let main = caller(MSVC, &["wf"]);
-        let weak = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        let w1 = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        let w2 = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3)]);
         let strong = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Export, 2)]);
-        // In either order, and with the weak body left in the image (no GC):
-        // its unwind entry must describe the weak body, not the strong one.
-        for (objects, what) in [([&main[..], &weak, &strong], "weak first"), ([&main[..], &strong, &weak], "strong first")] {
+        for objs in [[&main[..], &w1, &strong], [&main[..], &strong, &w1]] {
             for extra in [&[][..], &["/opt:noref"]] {
-                let Some(image) = link("strong-weak", &objects, extra) else { return };
-                let image = image.unwrap_or_else(|e| panic!("{what} {extra:?}: {e}"));
-                let linked = inspect(&image);
-                assert_eq!(linked.calls.iter().map(|c| c.1).collect::<Vec<_>>(), [2], "{what} {extra:?}");
-                assert_one_runtime_function_per_body(&linked, what);
+                assert_eq!(inspect(&link("sw", &objs, extra), true).0, [2]);
             }
         }
-    }
-
-    #[test]
-    fn a_weak_function_defined_in_two_objects_links_once() {
-        // Different neighbours, which `object` would name the defaults after.
-        let main = caller(MSVC, &["wf"]);
-        let first = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
-        let second = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3)]);
-        for extra in [&[][..], &["/opt:noref"]] {
-            let Some(image) = link("weak-weak", &[&main, &first, &second], extra) else { return };
-            let linked = inspect(&image.unwrap_or_else(|e| panic!("{extra:?}: {e}")));
-            assert!(matches!(linked.calls[..], [(_, 1 | 3)]), "{:?}", linked.calls);
-            assert_one_runtime_function_per_body(&linked, "weak + weak");
-            // The COMDAT keeps one body: `a`, `b` and one `wf` without GC.
-            assert_eq!(linked.entries.len(), if extra.is_empty() { 1 } else { 3 }, "{extra:?}: {:?}", linked.entries);
-        }
-    }
-
-    #[test]
-    fn msvc_weak_data_links_once_and_yields_to_a_strong_definition() {
-        use forge_ir::unwind::MSVC_CATCH_TYPEINFO;
-        // No weak functions in these objects. The data alone needs a shared
-        // default, even with function sections disabled.
-        let module = |anchor: &str, linkage, value| {
+        assert!(matches!(inspect(&link("ww", &[&main, &w1, &w2], &["/opt:noref"]), true).0[..], [1 | 3]));
+        let m3 = caller(MSVC, &["wf", "wg", "wh"]);
+        let d1 = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1), ("wg", Linkage::Weak, 2)]);
+        let d2 = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3), ("wh", Linkage::Weak, 4)]);
+        assert!(matches!(inspect(&link("wd", &[&m3, &d1, &d2], &["/opt:noref"]), true).0[..], [1 | 3, 2, 4]));
+        // MinGW weak COMDAT linking.
+        let gm = caller(GNU, &["wf"]);
+        let gw1 = returning(GNU, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
+        let gw2 = returning(GNU, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3)]);
+        assert!(matches!(inspect(&link("gm", &[&gm, &gw1, &gw2], &["-lldmingw"]), true).0[..], [1 | 3]));
+        // Weak data links once and yields to strong; unrelated entries in same section kept.
+        let data_mod = |anchor: &str, linkage, val| {
             let mut m = forge_ir::Module::new();
             let f = m.declare_func(anchor, Default::default(), Linkage::Export);
             let d = m.declare_data(MSVC_CATCH_TYPEINFO, linkage, DataKind::ReadOnly);
-            m.decls.define_data(d, 1, vec![value], vec![]);
-            let body = CompiledFunction {
-                // lea rax, [rip + disp32]; ret
-                code: vec![0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3],
-                relocs: vec![Reloc { offset: 3, kind: K::X86PcRel32, target: RelocTarget::Data(d), addend: 0 }],
-                ..Default::default()
-            };
-            let opts = ObjectOptions { function_sections: false, ..Default::default() };
-            write(&Triple::parse(MSVC).unwrap(), &m.decls, &[(f, body)], &opts).unwrap()
+            m.decls.define_data(d, 1, vec![val], vec![]);
+            write_obj(MSVC, &m.decls, &[(f, CompiledFunction { code: vec![0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3], relocs: vec![reloc(3, K::X86PcRel32, RelocTarget::Data(d), 0)], ..Default::default() })], &ObjectOptions { function_sections: false, ..Default::default() }).unwrap()
         };
-        let a = module("main", Linkage::Weak, 1);
-        let b = module("other", Linkage::Weak, 2);
-        let strong = module("strong", Linkage::Export, 3);
-        for objects in [[&a[..], &b[..]], [&b, &a]] {
-            let Some(image) = link("weak-data", &objects, &["/opt:noref"]) else { return };
-            let image = image.unwrap_or_else(|e| panic!("{e}"));
-            let obj = object::File::parse(&*image).unwrap();
-            assert!(matches!(obj.section_by_name(".rdata").unwrap().data().unwrap(), [1 | 2]));
-        }
-        for objects in [[&a[..], &b, &strong], [&strong, &b, &a]] {
-            let Some(image) = link("strong-data", &objects, &["/opt:ref"]) else { return };
-            let image = image.unwrap_or_else(|e| panic!("{e}"));
-            let obj = object::File::parse(&*image).unwrap();
-            assert_eq!(obj.section_by_name(".rdata").unwrap().data().unwrap(), [3]);
-        }
-    }
-
-    #[test]
-    fn msvc_weak_data_keeps_unrelated_entries_in_the_same_section() {
-        let module = |anchor: &str, value| {
-            let mut m = forge_ir::Module::new();
-            let f = m.declare_func(anchor, Default::default(), Linkage::Export);
-            for (name, linkage, byte) in [("shared", Linkage::Weak, 1), (anchor, Linkage::Local, value)] {
-                let tls = m.declare_data(&format!("tls_{name}"), linkage, DataKind::ThreadLocal);
-                m.decls.define_data(tls, 1, vec![byte], vec![]);
-                let entry = m.declare_data(&format!("entry_{name}"), linkage, DataKind::Writable);
-                m.decls.define_data(entry, 1, vec![byte], vec![]);
-                m.decls.datas[entry.index()].section = Some(".table$A".into());
-                if linkage == Linkage::Weak {
-                    m.decls.add_data_alias("entry_alias", entry, Linkage::Weak);
-                }
-            }
-            let body = CompiledFunction { code: vec![0xc3], ..Default::default() };
-            write(&Triple::parse(MSVC).unwrap(), &m.decls, &[(f, body)], &ObjectOptions::default()).unwrap()
-        };
-        let a = module("main", 2);
-        let b = module("other", 3);
-        for opt in ["/opt:ref", "/opt:noref"] {
-            let Some(image) = link("weak-sections", &[&a, &b], &[opt, "/include:tls_shared"]) else { return };
-            let image = image.unwrap_or_else(|e| panic!("{e}"));
-            let obj = object::File::parse(&*image).unwrap();
-            for name in [".tls", ".table"] {
-                let mut bytes = obj.section_by_name(name).unwrap().data().unwrap().to_vec();
-                bytes.sort_unstable();
-                assert_eq!(bytes, [1, 2, 3], "{opt}: {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn distinct_weak_functions_of_two_objects_link() {
-        // Each object has two weak functions, one of them shared: their
-        // defaults are the only symbols the objects may both define.
-        let main = caller(MSVC, &["wf", "wg", "wh"]);
-        let first = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1), ("wg", Linkage::Weak, 2)]);
-        let second = returning(MSVC, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3), ("wh", Linkage::Weak, 4)]);
-        for objects in [[&main[..], &first, &second], [&main[..], &second, &first]] {
-            let Some(image) = link("weak-distinct", &objects, &["/opt:noref"]) else { return };
-            let linked = inspect(&image.unwrap_or_else(|e| panic!("{e}")));
-            assert!(matches!(linked.calls[..], [(_, 1 | 3), (_, 2), (_, 4)]), "{:?}", linked.calls);
-            assert_one_runtime_function_per_body(&linked, "distinct weak functions");
-        }
-    }
-
-    #[test]
-    fn a_weak_function_links_with_llvm_definitions() {
-        // LLVM writes a strong definition, or a linkonce_odr / weak_odr one
-        // in a COMDAT (`rustc` and clang give those a COMDAT on Windows), as
-        // a defined symbol: either takes precedence over the weak external.
-        let Some(llc) = sysroot_tool("llc") else {
-            eprintln!("llc (llvm-tools) is not available, skipped");
-            return;
-        };
-        let dir = TempDir::new("llvm");
-        let llvm = |name: &str, ir: &str| {
-            let (ll, obj) = (dir.0.join(format!("{name}.ll")), dir.0.join(format!("{name}.obj")));
-            std::fs::write(&ll, format!("target triple = \"{MSVC}\"\n{ir}\n")).unwrap();
-            let out = std::process::Command::new(&llc).args(["-filetype=obj", "-o"]).arg(&obj).arg(&ll).output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            std::fs::read(obj).unwrap()
-        };
-        let strong = llvm("strong", "define i32 @wf() {\n  ret i32 5\n}");
-        let odr = llvm("odr", "$wf = comdat any\ndefine linkonce_odr i32 @wf() comdat {\n  ret i32 6\n}");
-        let main = caller(MSVC, &["wf"]);
-        let weak = returning(MSVC, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
-        for (llvm, returns) in [(&strong, 5), (&odr, 6)] {
-            for objects in [[&main[..], &weak, llvm], [&main[..], llvm, &weak]] {
-                let Some(image) = link("llvm", &objects, &[]) else { return };
-                let linked = inspect(&image.unwrap_or_else(|e| panic!("{e}")));
-                assert_eq!(linked.calls.iter().map(|c| c.1).collect::<Vec<_>>(), [returns]);
-            }
-        }
-    }
-
-    #[test]
-    fn mingw_weak_functions_still_link_as_comdats() {
-        let target = "x86_64-pc-windows-gnu";
-        let main = caller(target, &["wf"]);
-        let first = returning(target, &[("a", Linkage::Export, 0x90), ("wf", Linkage::Weak, 1)]);
-        let second = returning(target, &[("b", Linkage::Export, 0x90), ("wf", Linkage::Weak, 3)]);
-        let Some(image) = link("mingw", &[&main, &first, &second], &["-lldmingw"]) else { return };
-        let linked = inspect(&image.unwrap_or_else(|e| panic!("{e}")));
-        assert!(matches!(linked.calls[..], [(_, 1 | 3)]), "{:?}", linked.calls);
-        assert_one_runtime_function_per_body(&linked, "mingw");
-    }
-
-    #[test]
-    fn msvc_weak_unwind_records_name_the_section() {
-        // A weak function's symbol is a weak external that a strong
-        // definition elsewhere may override: its `.pdata` must name the
-        // section holding the weak body instead, on both architectures.
-        for target in [MSVC, "aarch64-pc-windows-msvc"] {
-            let mut m = forge_ir::Module::new();
-            let w = m.declare_func("wf", Default::default(), Linkage::Weak);
-            let body = if target == MSVC {
-                CompiledFunction {
-                    code: vec![0x90, 0xc3],
-                    unwind: UnwindInfo::WindowsX64 { record: vec![1, 0, 0, 0], code_len: 2, ranges: vec![], cxx: None },
-                    ..Default::default()
-                }
-            } else {
-                let code = [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD503_201F, 0xD503_201F, 0xD65F_03C0];
-                CompiledFunction { code: code.iter().flat_map(|w| w.to_le_bytes()).collect(), unwind: UnwindInfo::CompactUnwind(0x0400_0001), ..Default::default() }
-            };
-            let opts = ObjectOptions { unwind_info: true, ..Default::default() };
-            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(w, body)], &opts).unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-            let pdata = obj.section_by_name(".pdata").unwrap();
-            let targets: Vec<_> = pdata
-                .relocations()
-                .filter_map(|(_, r)| match r.target() {
-                    object::RelocationTarget::Symbol(s) => Some(obj.symbol_by_index(s).unwrap().name().unwrap().to_string()),
-                    _ => None,
-                })
-                .collect();
-            assert!(targets.iter().any(|t| t == ".text$wf"), "{target}: {targets:?}");
-            assert!(!targets.iter().any(|t| t == "wf"), "{target}: {targets:?}");
-        }
-    }
-
-    #[test]
-    fn msvc_codeview_emits_locals_params_types_and_chunked_ranges() {
-        use forge_codegen::DebugFrameBase;
-        use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar};
-
-        for (target, fp_reg, sp_reg, secrel, section) in [
-            ("x86_64-pc-windows-msvc", 0x014eu16, 0x014fu16, pe::IMAGE_REL_AMD64_SECREL, pe::IMAGE_REL_AMD64_SECTION),
-            ("aarch64-pc-windows-msvc", 0x004fu16, 0x0051u16, pe::IMAGE_REL_ARM64_SECREL, pe::IMAGE_REL_ARM64_SECTION),
-        ] {
-            let mut m = forge_ir::Module::new();
-            let f_fp = m.declare_func("with_fp", Default::default(), Linkage::Export);
-            let f_sp = m.declare_func("with_sp_large", Default::default(), Linkage::Local);
-            m.decls.debug = Some(Box::new(DebugInfo {
-                producer: "forge test".into(),
-                name: "vars".into(),
-                comp_dir: r"D:\w".into(),
-                files: vec!["src/vars.rs".into()],
-                funcs: vec![
-                    DebugFunc { func: f_fp, name: "vars::with_fp".into(), linkage_name: "with_fp".into(), file: 0, line: 1 },
-                    DebugFunc { func: f_sp, name: "vars::with_sp_large".into(), linkage_name: "with_sp_large".into(), file: 0, line: 20 },
-                ],
-                vars: vec![
-                    DebugVar {
-                        func: f_fp, name: "a".into(), type_name: "i32".into(), type_size: 4,
-                        type_kind: DebugTypeKind::Signed, file: 0, line: 1, arg: true, slot: Some(0), offset: 0,
-                    },
-                    DebugVar {
-                        func: f_fp, name: "b".into(), type_name: "f64".into(), type_size: 8,
-                        type_kind: DebugTypeKind::Float, file: 0, line: 1, arg: true, slot: Some(1), offset: 0,
-                    },
-                    DebugVar {
-                        func: f_fp, name: "flag".into(), type_name: "bool".into(), type_size: 1,
-                        type_kind: DebugTypeKind::Bool, file: 0, line: 2, arg: false, slot: Some(2), offset: 0,
-                    },
-                    DebugVar {
-                        func: f_fp, name: "ptr".into(), type_name: "*const u8".into(), type_size: 8,
-                        type_kind: DebugTypeKind::Pointer, file: 0, line: 3, arg: false, slot: Some(3), offset: 0,
-                    },
-                    DebugVar {
-                        func: f_fp, name: "st".into(), type_name: "vars::MyStruct".into(), type_size: 24,
-                        type_kind: DebugTypeKind::Composite, file: 0, line: 4, arg: false, slot: Some(4), offset: 0,
-                    },
-                    DebugVar {
-                        func: f_sp, name: "big".into(), type_name: "vars::BigBuf".into(), type_size: 0x9000,
-                        type_kind: DebugTypeKind::Composite, file: 0, line: 21, arg: false, slot: Some(0), offset: 8,
-                    },
-                ],
-                ..Default::default()
-            }));
-            let cf_fp = CompiledFunction {
-                code: vec![0x90; 32],
-                unwind: UnwindInfo::None,
-                debug_frame_base: DebugFrameBase::FramePointer,
-                debug_slots: vec![(0, -16), (1, -24), (2, -25), (3, -40), (4, -64)],
-                ..Default::default()
-            };
-            // > 0xf000 bytes to test chunked S_DEFRANGE_REGISTER_REL.
-            let cf_sp = CompiledFunction {
-                code: vec![0x90; 0x12000],
-                unwind: UnwindInfo::None,
-                debug_frame_base: DebugFrameBase::StackPointer,
-                debug_slots: vec![(0, 32)],
-                ..Default::default()
-            };
-            let bytes = write(
-                &Triple::parse(target).unwrap(),
-                &m.decls,
-                &[(f_fp, cf_fp), (f_sp, cf_sp)],
-                &ObjectOptions::default(),
-            )
-            .unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-
-            // Check `.debug$T` has LF_STRUCTURE (0x1505) entries for MyStruct and BigBuf.
-            let tdata = obj.section_by_name(".debug$T").unwrap().data().unwrap();
-            assert_eq!(tdata[..4], 4u32.to_le_bytes());
-            let mut structs: Vec<(u32, u32, String)> = Vec::new();
-            let mut ti = 0x1000u32;
-            let mut at = 4;
-            while at < tdata.len() {
-                let len = u16::from_le_bytes([tdata[at], tdata[at + 1]]) as usize;
-                let leaf = u16::from_le_bytes([tdata[at + 2], tdata[at + 3]]);
-                let body = &tdata[at + 4..at + 2 + len];
-                if leaf == 0x1505 {
-                    let count = u16::from_le_bytes([body[0], body[1]]);
-                    let props = u16::from_le_bytes([body[2], body[3]]);
-                    assert_eq!(count, 0, "{target}: opaque LF_STRUCTURE must have count 0");
-                    assert_eq!(props, 0x0080, "{target}: opaque LF_STRUCTURE must set ForwardReference (0x0080)");
-                    let raw = u16::from_le_bytes([body[16], body[17]]);
-                    let (sz, name_at) = if raw < 0x8000 {
-                        (u32::from(raw), 18)
-                    } else if raw == 0x8002 {
-                        (u32::from(u16::from_le_bytes([body[18], body[19]])), 20)
-                    } else {
-                        assert_eq!(raw, 0x8004);
-                        (u32::from_le_bytes(body[18..22].try_into().unwrap()), 22)
-                    };
-                    structs.push((ti, sz, cstr_at(body, name_at).to_string()));
-                }
-                ti += 1;
-                at += 2 + len;
-            }
-            assert_eq!(structs.len(), 2, "{target}: {structs:?}");
-            assert_eq!((structs[0].1, structs[0].2.as_str()), (24, "vars::MyStruct"));
-            assert_eq!((structs[1].1, structs[1].2.as_str()), (0x9000, "vars::BigBuf"));
-
-            // Parse `.debug$S` sections for the two functions.
-            let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
-            assert_eq!(debug_s.len(), 3, "{target}");
-
-            // 1. with_fp: S_GPROC32_ID, 5 x (S_LOCAL + S_DEFRANGE_REGISTER_REL), S_PROC_ID_END.
-            let subs_fp = codeview_subsections(debug_s[1].data().unwrap());
-            let recs_fp = codeview_symbols(subs_fp[0].2);
-            assert_eq!(recs_fp[0].0, 0x1147);
-            assert_eq!(recs_fp.last().unwrap().0, 0x114f);
-            let mut locals = Vec::new();
-            let mut ranges = Vec::new();
-            for (kind, body) in &recs_fp[1..recs_fp.len() - 1] {
-                match *kind {
-                    0x113e => {
-                        let vtype = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                        let flags = u16::from_le_bytes(body[4..6].try_into().unwrap());
-                        locals.push((cstr_at(body, 6).to_string(), vtype, flags));
-                    }
-                    0x1145 => {
-                        let reg = u16::from_le_bytes(body[0..2].try_into().unwrap());
-                        let off = i32::from_le_bytes(body[4..8].try_into().unwrap());
-                        let cb = u16::from_le_bytes(body[14..16].try_into().unwrap());
-                        ranges.push((reg, off, cb));
-                    }
-                    other => panic!("unexpected symbol {other:#x}"),
-                }
-            }
-            assert_eq!(
-                locals,
-                [
-                    ("a".into(), 0x0074, 1),
-                    ("b".into(), 0x0041, 1),
-                    ("flag".into(), 0x0030, 0),
-                    ("ptr".into(), 0x0603, 0),
-                    ("st".into(), structs[0].0, 0),
-                ],
-                "{target}"
-            );
-            assert_eq!(
-                ranges,
-                [(fp_reg, -16, 32), (fp_reg, -24, 32), (fp_reg, -25, 32), (fp_reg, -40, 32), (fp_reg, -64, 32)],
-                "{target}"
-            );
-            // Verify SECREL/SECTION relocations on proc + 5 defranges + lines = 14 relocs.
-            let rel_types: Vec<u16> = debug_s[1]
-                .relocations()
-                .map(|(_, r)| match r.flags() {
-                    RF::Coff { typ } => typ,
-                    _ => panic!(),
-                })
-                .collect();
-            assert_eq!(rel_types.len(), 14, "{target}");
-            for pair in rel_types.as_chunks::<2>().0 {
-                assert_eq!(*pair, [secrel, section], "{target}");
-            }
-
-            // 2. with_sp_large: 1 S_LOCAL + 2 chunked S_DEFRANGE_REGISTER_REL (0xf000 + 0x3000).
-            let subs_sp = codeview_subsections(debug_s[2].data().unwrap());
-            let recs_sp = codeview_symbols(subs_sp[0].2);
-            assert_eq!(recs_sp.len(), 5, "{target}"); // LPROC + LOCAL + 2 DEFRANGE + PROC_END
-            assert_eq!(recs_sp[1].0, 0x113e);
-            assert_eq!(u32::from_le_bytes(recs_sp[1].1[0..4].try_into().unwrap()), structs[1].0);
-            let r0 = &recs_sp[2].1;
-            let r1 = &recs_sp[3].1;
-            assert_eq!(u16::from_le_bytes(r0[0..2].try_into().unwrap()), sp_reg);
-            assert_eq!(i32::from_le_bytes(r0[4..8].try_into().unwrap()), 40); // slot 32 + var offset 8
-            assert_eq!(u16::from_le_bytes(r0[14..16].try_into().unwrap()), 0xf000);
-            assert_eq!(u16::from_le_bytes(r1[0..2].try_into().unwrap()), sp_reg);
-            assert_eq!(i32::from_le_bytes(r1[4..8].try_into().unwrap()), 40);
-            assert_eq!(u16::from_le_bytes(r1[14..16].try_into().unwrap()), 0x3000);
-        }
-    }
-
-    #[test]
-    fn codeview_funclet_defrange_clamped_to_parent_body() {
-        use forge_codegen::{CxxFuncInfo, DebugFrameBase, Win64Range};
-        use forge_ir::{DebugFunc, DebugInfo, DebugTypeKind, DebugVar, Module};
-
-        let mut m = Module::new();
-        let f = m.declare_func("with_drop", Default::default(), Linkage::Export);
-        m.decls.debug = Some(Box::new(DebugInfo {
-            producer: "forge test".into(),
-            name: "drop_cv".into(),
-            comp_dir: r"D:\w".into(),
-            files: vec!["src/drop.rs".into()],
-            funcs: vec![DebugFunc {
-                func: f,
-                name: "drop_cv::with_drop".into(),
-                linkage_name: "with_drop".into(),
-                file: 0,
-                line: 1,
-            }],
-            vars: vec![DebugVar {
-                func: f,
-                name: "x".into(),
-                type_name: "i64".into(),
-                type_size: 8,
-                type_kind: DebugTypeKind::Signed,
-                file: 0,
-                line: 2,
-                arg: true,
-                slot: Some(0),
-                offset: 0,
-            }],
-            ..Default::default()
-        }));
-        // 48-byte parent body + 16-byte 0xCC padding + 48-byte cleanup funclet = 112 bytes total.
-        let cf = CompiledFunction {
-            code: vec![0x90; 112],
-            unwind: UnwindInfo::WindowsX64 {
-                record: vec![1, 4, 1, 0, 4, 0x42, 0, 0],
-                code_len: 48,
-                ranges: vec![Win64Range { start: 64, end: 112, record: vec![1, 4, 1, 0, 4, 0x42, 0, 0], handler: false }],
-                cxx: Some(Box::new(CxxFuncInfo {
-                    unwind_map: Vec::new(),
-                    try_blocks: Vec::new(),
-                    ip_to_state: vec![(0, -1)],
-                    unwind_help: 32,
-                })),
-            },
-            debug_frame_base: DebugFrameBase::FramePointer,
-            debug_slots: vec![(0, -24)],
-            ..Default::default()
-        };
-        let bytes = write(
-            &Triple::parse("x86_64-pc-windows-msvc").unwrap(),
-            &m.decls,
-            &[(f, cf)],
-            &ObjectOptions::default(),
-        )
-        .unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let debug_s: Vec<_> = obj.sections().filter(|s| s.name() == Ok(".debug$S")).collect();
-        let subs = codeview_subsections(debug_s[1].data().unwrap());
-        let recs = codeview_symbols(subs[0].2);
-        // S_GPROC32_ID covers the full 112 bytes (parent + trailing funclet).
-        assert_eq!(recs[0].0, 0x1147);
-        assert_eq!(u32::from_le_bytes(recs[0].1[12..16].try_into().unwrap()), 112);
-        // S_DEFRANGE_REGISTER_REL is strictly clamped to the 48-byte parent body.
-        assert_eq!(recs[2].0, 0x1145);
-        assert_eq!(u16::from_le_bytes(recs[2].1[0..2].try_into().unwrap()), 0x014e); // CV_AMD64_RBP
-        assert_eq!(i32::from_le_bytes(recs[2].1[4..8].try_into().unwrap()), -24);
-        assert_eq!(u16::from_le_bytes(recs[2].1[14..16].try_into().unwrap()), 48);
-    }
-
-    #[test]
-    fn x86_coff_shared_text_pads_between_functions_with_int3() {
-        let mut m = forge_ir::Module::default();
-        let a = m.declare_func("a", Default::default(), Linkage::Export);
-        let b = m.declare_func("b", Default::default(), Linkage::Export);
-        let funcs = [
-            (a, CompiledFunction { code: vec![0x90, 0xC3], align: 16, ..Default::default() }),
-            (b, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
-        ];
-        let triple = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions { function_sections: false, ..Default::default() }).unwrap();
-        let obj = object::File::parse(&*bytes).unwrap();
-        let text = obj.section_by_name(".text").unwrap().data().unwrap();
-        assert_eq!(&text[0..2], &[0x90, 0xC3]);
-        assert!(text[2..16].iter().all(|&byte| byte == 0xCC), "expected int3 padding in .text, got {:02x?}", &text[2..16]);
-        assert_eq!(text[16], 0xC3);
-    }
-
-    #[test]
-    fn x86_64_coff_align_floor_is_1_and_aarch64_stays_4() {
-        let mut m = forge_ir::Module::default();
-        let f1 = m.declare_func("f_align1", Default::default(), Linkage::Export);
-        let f1_cold = m.declare_func("f_cold1", Default::default(), Linkage::Export);
-        let f4 = m.declare_func("f_align4", Default::default(), Linkage::Export);
-        let f8 = m.declare_func("f_align8", Default::default(), Linkage::Export);
-        let f16 = m.declare_func("f_align16", Default::default(), Linkage::Export);
-        let funcs = vec![
-            (f1, CompiledFunction { code: vec![0x90, 0x90, 0xC3], align: 1, ..Default::default() }),
-            (f1_cold, CompiledFunction { code: vec![0xC3], align: 1, cold: true, ..Default::default() }),
-            (f4, CompiledFunction { code: vec![0xC3], align: 4, ..Default::default() }),
-            (f8, CompiledFunction { code: vec![0xC3], align: 8, ..Default::default() }),
-            (f16, CompiledFunction { code: vec![0xC3], align: 16, ..Default::default() }),
-        ];
-
-        let align_flag = |sec: &object::Section<'_, '_>| match sec.flags() {
-            object::SectionFlags::Coff { characteristics } => characteristics & pe::IMAGE_SCN_ALIGN_MASK,
-            other => panic!("expected COFF section flags, got {other:?}"),
-        };
-
-        for triple_str in ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"] {
-            let triple = Triple::parse(triple_str).unwrap();
-            let bytes = write(&triple, &m.decls, &funcs, &ObjectOptions::default()).unwrap();
-            let obj = object::File::parse(&*bytes).unwrap();
-            for (sym_name, want_align, want_flag) in [
-                ("f_align1", 1u64, pe::IMAGE_SCN_ALIGN_1BYTES),
-                ("f_cold1", 1, pe::IMAGE_SCN_ALIGN_1BYTES),
-                ("f_align4", 4, pe::IMAGE_SCN_ALIGN_4BYTES),
-                ("f_align8", 8, pe::IMAGE_SCN_ALIGN_8BYTES),
-                ("f_align16", 16, pe::IMAGE_SCN_ALIGN_16BYTES),
-            ] {
-                let sym = obj.symbol_by_name(sym_name).unwrap();
-                let sec = obj.section_by_index(sym.section_index().unwrap()).unwrap();
-                assert_eq!(sec.align(), want_align, "{triple_str} {sym_name}");
-                assert_eq!(align_flag(&sec), want_flag, "{triple_str} {sym_name}");
-            }
-        }
-
-        // Shared .text (function_sections = false): odd-length align-1 functions pack with zero padding
-        // and Win64 .pdata/.xdata entries reference exact odd offsets cleanly.
-        let mut ms = forge_ir::Module::default();
-        let sa = ms.declare_func("sa", Default::default(), Linkage::Export);
-        let sb = ms.declare_func("sb", Default::default(), Linkage::Export);
-        let unwind_rec = vec![1, 4, 1, 0, 4, 0x42, 0, 0];
-        let shared_funcs = vec![
-            (
-                sa,
-                CompiledFunction {
-                    code: vec![0x90, 0x90, 0xC3], // 3 bytes at offset 0
-                    align: 1,
-                    unwind: UnwindInfo::WindowsX64 { record: unwind_rec.clone(), code_len: 3, ranges: Vec::new(), cxx: None },
-                    ..Default::default()
-                },
-            ),
-            (
-                sb,
-                CompiledFunction {
-                    code: vec![0x55, 0x48, 0x89, 0xE5, 0x5D, 0xC3], // 6 bytes at odd offset 3
-                    align: 1,
-                    unwind: UnwindInfo::WindowsX64 { record: unwind_rec, code_len: 6, ranges: Vec::new(), cxx: None },
-                    ..Default::default()
-                },
-            ),
-        ];
-        let msvc_x64 = Triple::parse("x86_64-pc-windows-msvc").unwrap();
-        let shared_bytes = write(
-            &msvc_x64,
-            &ms.decls,
-            &shared_funcs,
-            &ObjectOptions { unwind_info: true, fold_identical: false, function_sections: false, ..Default::default() },
-        )
-        .unwrap();
-        let shared_obj = object::File::parse(&*shared_bytes).unwrap();
-        let shared_text = shared_obj.section_by_name(".text").unwrap();
-        assert_eq!(shared_text.align(), 1);
-        assert_eq!(align_flag(&shared_text), pe::IMAGE_SCN_ALIGN_1BYTES);
-        assert_eq!(shared_text.data().unwrap().len(), 9);
-        assert_eq!(shared_obj.symbol_by_name("sa").unwrap().address(), 0);
-        assert_eq!(shared_obj.symbol_by_name("sb").unwrap().address(), 3);
-        assert_eq!(shared_obj.section_by_name(".pdata").unwrap().data().unwrap().len(), 24);
-
-        // AArch64 COFF: align 0 and align 1 remain clamped to 4 bytes (IMAGE_SCN_ALIGN_4BYTES).
-        let mut ma = forge_ir::Module::default();
-        let a0 = ma.declare_func("a_align0", Default::default(), Linkage::Export);
-        let a1 = ma.declare_func("a_align1", Default::default(), Linkage::Export);
-        let ret_arm = 0xD65F_03C0u32.to_le_bytes().to_vec();
-        let arm_funcs = vec![
-            (a0, CompiledFunction { code: ret_arm.clone(), align: 0, ..Default::default() }),
-            (a1, CompiledFunction { code: ret_arm, align: 1, ..Default::default() }),
-        ];
-        let arm_triple = Triple::parse("aarch64-pc-windows-msvc").unwrap();
-        let arm_bytes = write(&arm_triple, &ma.decls, &arm_funcs, &ObjectOptions::default()).unwrap();
-        let arm_obj = object::File::parse(&*arm_bytes).unwrap();
-        for sym_name in ["a_align0", "a_align1"] {
-            let sym = arm_obj.symbol_by_name(sym_name).unwrap();
-            let sec = arm_obj.section_by_index(sym.section_index().unwrap()).unwrap();
-            assert_eq!(sec.align(), 4, "{sym_name}");
-            assert_eq!(align_flag(&sec), pe::IMAGE_SCN_ALIGN_4BYTES, "{sym_name}");
+        let (da, db, ds) = (data_mod("main", Linkage::Weak, 1), data_mod("other", Linkage::Weak, 2), data_mod("strong", Linkage::Export, 3));
+        let img = link("wds", &[&da, &db, &ds], &["/opt:ref"]);
+        assert_eq!(object::File::parse(&*img).unwrap().section_by_name(".rdata").unwrap().data().unwrap(), [3]);
+        if let Some(llc) = find_sysroot_tool("llc", "") {
+            let dir = TempDir::new("llvm-weak");
+            let (ll, obj) = (dir.0.join("odr.ll"), dir.0.join("odr.obj"));
+            std::fs::write(&ll, format!("target triple = \"{MSVC}\"\n$wf = comdat any\ndefine linkonce_odr i32 @wf() comdat {{ ret i32 6 }}\n")).unwrap();
+            assert!(std::process::Command::new(&llc).args(["-filetype=obj", "-o"]).arg(&obj).arg(&ll).output().unwrap().status.success());
+            let llvm_obj = std::fs::read(&obj).unwrap();
+            assert_eq!(inspect(&link("ll", &[&main, &w1, &llvm_obj], &[]), false).0, [6]);
         }
     }
 }

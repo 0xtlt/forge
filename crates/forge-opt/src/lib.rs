@@ -15,17 +15,6 @@
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
 //! * `FORGE_VECTORIZE=0`: keep `byte_pred`, `loop_vectorize`, `slp`, `slp_pairs` and `carry_lanes` out of the pipelines.
-//! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
-//!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
-//! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
-//! * `FORGE_NO_ADDR_SINK=1`: keep shared address computations where they are
-//!   on x86-64 ([`addr_sink`]).
-//! * `FORGE_NO_SRET_PROMOTE=1`: keep wasm32 `sret` results in memory
-//!   ([`sret_promote`]); `FORGE_SRET_RULE=all` promotes only callees all
-//!   of whose calls gain; `FORGE_PRINT_SRET=1` prints its decisions.
-//! * `FORGE_LATE_SINK=1`: sink pure instructions to the common dominator of
-//!   their uses in whole-program bodies ([`late_sink`]); `=all` in every
-//!   module.
 
 pub mod addr_sink;
 pub mod alias;
@@ -226,7 +215,6 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "append_copy", run: append_copy::run },
     Pass { name: "field_cursor", run: bump::field::run },
     Pass { name: "sink", run: sink::run },
-    Pass { name: "late_sink", run: late_sink::run },
     Pass { name: "return_const_sink", run: late_sink::return_constants },
     Pass { name: "fsched", run: fsched::run },
     Pass { name: "reassoc", run: reassoc::run },
@@ -663,7 +651,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "tail_dup",
             "addr_sink",
             "layout",
-            "late_sink",
             "compact",
         ],
         OptLevel::O3 => &[
@@ -765,7 +752,6 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             // branch orientation. The pass removes a block but preserves
             // the existing order of all surviving blocks.
             "hot_mask_pairs",
-            "late_sink",
             "return_const_sink",
             "compact",
         ],
@@ -786,51 +772,14 @@ pub(crate) struct Options {
     /// What a call that may unwind adds to the inlining cost of the body
     /// it is in (`FORGE_UNWIND_CALL_COST`, tuning).
     pub unwind_call_cost: Option<usize>,
-    /// Largest callee a library's body takes, in a whole program, at a call
-    /// its own crate could not inline (`FORGE_XCRATE_INLINE`, tuning; 0: none).
-    pub xcrate_inline: Option<usize>,
     /// Run the vectorizers in the pipelines (default; `FORGE_VECTORIZE=0` disables).
     pub vectorize: bool,
-    /// Charge shared inline copies against the caller's footprint budget
-    /// (default; `FORGE_NO_INLINE_FOOTPRINT=1` disables).
-    pub inline_footprint: bool,
-    /// Copies of large shared bodies need a specialization benefit at O3
-    /// (default; `FORGE_NO_INLINE_BENEFIT=1` disables).
-    pub inline_benefit: bool,
-    /// O3's tighter few-site inlining limits (default;
-    /// `FORGE_NO_FEW_SITES_LIMIT=1` restores the wider ones).
-    pub few_sites_limit: bool,
-    /// Alias analysis computes the lower bounds of addresses for every
-    /// pass, not only for LICM on a function with a loop pointer
-    /// (`FORGE_ALIAS_LB_EAGER=1`, A/B checks).
-    pub alias_lb_eager: bool,
-    /// Sink the stores every predecessor of a join makes to the same place
-    /// into the join (default; `FORGE_NO_STORE_SINK=1` disables).
-    pub store_sink: bool,
     /// Merge identical anonymous data (disabled by `FORGE_NO_CONST_MERGE`).
     pub const_merge: bool,
     /// Inlining scopes the callee's slots that have no lifetime markers to
     /// the inlined body (default; `FORGE_NO_LIFETIMES=1` disables, as it
     /// disables the frontend's markers).
     pub lifetimes: bool,
-    /// Move every constant test of a block param that only receives
-    /// three-way comparisons (`Ordering`s) to its incoming edges, as
-    /// compares of their operands (default; `FORGE_NO_THREEWAY_FOLD=1`
-    /// disables, see `instcombine::fold_ord_params`).
-    pub threeway_fold: bool,
-    /// Skip redundant passes across fixpoint boundaries, DCE-only changes
-    /// before CSE, and O3's post-loop-opt second scalar cleanup round when
-    /// no loop transformation fired (default; `FORGE_NO_ADAPTIVE_PIPE=1`
-    /// disables).
-    pub adaptive_pipe: bool,
-    /// Follow vtables and function pointers through joins, helper
-    /// parameters and results (default; `FORGE_NO_DEVIRT=1` disables, see
-    /// `devirt` and `ipcp`).
-    pub devirt: bool,
-    /// Lower dense constant-producing switches and equality chains to
-    /// lookup tables or branchless arithmetic (default;
-    /// `FORGE_NO_SWITCH_LUT=1` disables).
-    pub switch_lut: bool,
     steps: [PipelineStep; PASSES.len()],
 }
 
@@ -940,19 +889,9 @@ pub(crate) fn options() -> &'static Options {
             time: env("FORGE_OPT_TIME").is_some_and(|s| s != "0"),
             inline_threshold: env("FORGE_INLINE_THRESHOLD").and_then(|s| s.parse().ok()),
             unwind_call_cost: env("FORGE_UNWIND_CALL_COST").and_then(|s| s.parse().ok()),
-            xcrate_inline: env("FORGE_XCRATE_INLINE").and_then(|s| s.parse().ok()),
             vectorize: env("FORGE_VECTORIZE").is_none_or(|s| s != "0"),
-            inline_footprint: env("FORGE_NO_INLINE_FOOTPRINT").is_none_or(|s| s == "0"),
-            inline_benefit: env("FORGE_NO_INLINE_BENEFIT").is_none_or(|s| s == "0"),
-            few_sites_limit: env("FORGE_NO_FEW_SITES_LIMIT").is_none_or(|s| s == "0"),
-            alias_lb_eager: env("FORGE_ALIAS_LB_EAGER").is_some_and(|s| s != "0"),
-            store_sink: env("FORGE_NO_STORE_SINK").is_none_or(|s| s == "0"),
             const_merge: env("FORGE_NO_CONST_MERGE").is_none_or(|s| s == "0"),
             lifetimes: env("FORGE_NO_LIFETIMES").is_none_or(|s| s == "0"),
-            threeway_fold: env("FORGE_NO_THREEWAY_FOLD").is_none_or(|s| s == "0"),
-            adaptive_pipe: env("FORGE_NO_ADAPTIVE_PIPE").is_none_or(|s| s == "0"),
-            devirt: env("FORGE_NO_DEVIRT").is_none_or(|s| s == "0"),
-            switch_lut: env("FORGE_NO_SWITCH_LUT").is_none_or(|s| s == "0"),
             steps,
         }
     })
@@ -1206,8 +1145,7 @@ fn run_pipeline(
     let mut cached_flags: Option<FuncFlags> = None;
     // wasm32 vectorizes only with `simd128` enabled (`ModuleDecls::wasm_simd`).
     let vectorize = (!cx.decls.ptr_32 || cx.decls.wasm_simd()) && VECTORIZE_OVERRIDE.with(|o| o.get()).unwrap_or(opts.vectorize);
-    let adaptive = opts.adaptive_pipe;
-    if adaptive && initial_clean != 0 {
+    if initial_clean != 0 {
         let mut bits = initial_clean;
         while bits != 0 {
             let idx = bits.trailing_zeros() as usize;
@@ -1287,7 +1225,7 @@ fn run_pipeline(
         if step.is_slp {
             in_stage_d = false;
         }
-        if adaptive && step.is_sroa {
+        if step.is_sroa {
             watch_escapes = !func.slots.is_empty() && indices.clone().any(|i| steps[i].is_runroll);
             slot_escapes = None;
         }
@@ -1298,46 +1236,29 @@ fn run_pipeline(
             }
             continue;
         }
-        if adaptive {
-            if in_stage_d && !loop_xform_changed {
-                let skip = match step.stage_d_kind {
-                    1 => !new_slots,
-                    2 => !ifconv_changed && !new_slots && !stage_d_changed,
-                    3 => !ifconv_changed && !stage_d_changed,
-                    4 => !stage_d_changed,
-                    _ => false,
-                };
-                if skip {
-                    continue;
-                }
-            }
-            if step.is_cse && cse_clean_non_dce == non_dce_epoch {
+        if in_stage_d && !loop_xform_changed {
+            let skip = match step.stage_d_kind {
+                1 => !new_slots,
+                2 => !ifconv_changed && !new_slots && !stage_d_changed,
+                3 => !ifconv_changed && !stage_d_changed,
+                4 => !stage_d_changed,
+                _ => false,
+            };
+            if skip {
                 continue;
             }
-            if step.is_cfg_simplify && cfg_clean_epoch == cfg_epoch {
-                continue;
-            }
-            if step.is_compact && compact_clean_epoch == compact_epoch {
-                continue;
-            }
-            if step.is_sroa && slot_clean_epoch == slot_epoch {
-                continue;
-            }
-            if step.is_jump_thread && thread_clean_epoch == thread_epoch {
-                continue;
-            }
-            if step.is_memcpyopt && memcpyopt_clean_epoch == mem_epoch {
-                continue;
-            }
-            if step.is_dse && dse_clean_epoch == mem_epoch {
-                continue;
-            }
-            if step.is_heap2stack && heap2stack_clean_epoch == heap_epoch {
-                continue;
-            }
-            if step.is_heapfwd && heapfwd_clean_epoch == heap_epoch {
-                continue;
-            }
+        }
+        if (step.is_cse && cse_clean_non_dce == non_dce_epoch)
+            || (step.is_cfg_simplify && cfg_clean_epoch == cfg_epoch)
+            || (step.is_compact && compact_clean_epoch == compact_epoch)
+            || (step.is_sroa && slot_clean_epoch == slot_epoch)
+            || (step.is_jump_thread && thread_clean_epoch == thread_epoch)
+            || (step.is_memcpyopt && memcpyopt_clean_epoch == mem_epoch)
+            || (step.is_dse && dse_clean_epoch == mem_epoch)
+            || (step.is_heap2stack && heap2stack_clean_epoch == heap_epoch)
+            || (step.is_heapfwd && heapfwd_clean_epoch == heap_epoch)
+        {
+            continue;
         }
         if clean_at[idx] == epoch {
             if mark_stage_d {
@@ -1371,7 +1292,7 @@ fn run_pipeline(
         }
         alias::share(step.shares_alias);
         let made = (func.values.len(), func.insts.len());
-        let dce_cfg_sig = if adaptive && step.is_dce && cfg_clean_epoch == cfg_epoch {
+        let dce_cfg_sig = if step.is_dce && cfg_clean_epoch == cfg_epoch {
             let mut params = 0usize;
             let mut single = 0usize;
             for &b in &func.layout {
@@ -1433,7 +1354,7 @@ fn run_pipeline(
                 if step.dirties_heap {
                     heap_epoch += 1;
                 }
-                if adaptive && step.idempotent {
+                if step.idempotent {
                     clean_at[idx] = epoch;
                 }
                 if step.is_cse {
@@ -1532,28 +1453,20 @@ fn run_pipeline(
         }
     }
     let mut out_clean: PassMask = 0;
-    if adaptive {
-        for (idx, step) in steps.iter().enumerate() {
-            if noop_at[idx] == epoch
-                || (step.idempotent && clean_at[idx] == epoch)
-                || (step.is_cse && cse_clean_non_dce == non_dce_epoch)
-                || (step.is_cfg_simplify && cfg_clean_epoch == cfg_epoch)
-                || (step.is_compact && compact_clean_epoch == compact_epoch)
-                || (step.is_sroa && slot_clean_epoch == slot_epoch)
-                || (step.is_jump_thread && thread_clean_epoch == thread_epoch)
-                || (step.is_memcpyopt && memcpyopt_clean_epoch == mem_epoch)
-                || (step.is_dse && dse_clean_epoch == mem_epoch)
-                || (step.is_heap2stack && heap2stack_clean_epoch == heap_epoch)
-                || (step.is_heapfwd && heapfwd_clean_epoch == heap_epoch)
-            {
-                out_clean |= 1 << idx;
-            }
-        }
-    } else {
-        for (idx, _) in steps.iter().enumerate() {
-            if noop_at[idx] == epoch {
-                out_clean |= 1 << idx;
-            }
+    for (idx, step) in steps.iter().enumerate() {
+        if noop_at[idx] == epoch
+            || (step.idempotent && clean_at[idx] == epoch)
+            || (step.is_cse && cse_clean_non_dce == non_dce_epoch)
+            || (step.is_cfg_simplify && cfg_clean_epoch == cfg_epoch)
+            || (step.is_compact && compact_clean_epoch == compact_epoch)
+            || (step.is_sroa && slot_clean_epoch == slot_epoch)
+            || (step.is_jump_thread && thread_clean_epoch == thread_epoch)
+            || (step.is_memcpyopt && memcpyopt_clean_epoch == mem_epoch)
+            || (step.is_dse && dse_clean_epoch == mem_epoch)
+            || (step.is_heap2stack && heap2stack_clean_epoch == heap_epoch)
+            || (step.is_heapfwd && heapfwd_clean_epoch == heap_epoch)
+        {
+            out_clean |= 1 << idx;
         }
     }
     out_clean
@@ -1641,7 +1554,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             mod_phases.push((name, t0.elapsed().as_secs_f64() * 1e3));
         }
     };
-    if level >= OptLevel::O2 && options().switch_lut {
+    if level >= OptLevel::O2 {
         let t0 = timing.then(Instant::now);
         switch_lut::run(module);
         record("switch_lut(early)", t0);
@@ -1653,13 +1566,11 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
     inline::optimize_module_staged(module, level, after_inline, false, policy);
     record("inline+pipelines", t0);
     if level >= OptLevel::O2 {
-        if options().switch_lut {
-            let t0 = timing.then(Instant::now);
-            switch_lut::run(module);
-            record("switch_lut(late)", t0);
-            if options().verify_each {
-                forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
-            }
+        let t0 = timing.then(Instant::now);
+        switch_lut::run(module);
+        record("switch_lut(late)", t0);
+        if options().verify_each {
+            forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("switch_lut (late): {e}"));
         }
         // Apple arm64 already turns these bit steps into a single hardware CRC.
         if triple.starts_with("x86_64") || (triple.starts_with("aarch64") && triple.contains("linux")) {
@@ -1721,7 +1632,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
         let t0 = timing.then(Instant::now);
         merge_funcs::run_sized_inner(module, policy.size_level(), !did_direct_merge || pgo_did_split);
         record("merge_funcs", t0);
-        if options().switch_lut && level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
+        if level == OptLevel::O3 && policy.size_level() == 0 && module.decls.whole_program && !module.decls.ptr_32 {
             let t0 = timing.then(Instant::now);
             prefix_lut::run(module);
             record("prefix_lut", t0);
@@ -1746,7 +1657,7 @@ pub fn optimize_module_hooked_for_target(module: &mut Module, level: OptLevel, a
             forge_ir::verify::verify_module(module).unwrap_or_else(|e| panic!("late module optimization: {e}"));
         }
     }
-    if std::env::var_os("FORGE_NO_FNATTR").is_none() {
+    {
         let t0 = timing.then(Instant::now);
         fnattr::mark_nocapture(module);
         record("mark_nocapture", t0);
@@ -1775,11 +1686,7 @@ fn sret_promote_and_clean(module: &mut Module, level: OptLevel) {
     let decls = &module.decls;
     for id in touched {
         if let Some(f) = module.bodies[id.index()].as_mut() {
-            let before = f.slots.len();
             run_passes(SRET_CLEANUP, f, &PassCtx { decls, level: capped(level, f), attrs: None });
-            if std::env::var_os("FORGE_PRINT_SRET").is_some() {
-                eprintln!("sret_promote: {} keeps {} of {before} slots", f.name, f.slots.len());
-            }
         }
     }
 }
@@ -1814,6 +1721,9 @@ pub fn optimize_function(func: &mut Function, decls: &ModuleDecls, level: OptLev
     let (early, late) = pipeline_indices(level);
     run_pass_indices(early.iter().chain(late).copied(), func, &cx);
 }
+
+#[cfg(test)]
+pub(crate) mod test_util;
 
 #[cfg(test)]
 mod tests;

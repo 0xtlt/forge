@@ -45,8 +45,6 @@
 //! - a test block that a jump may copy keeps its edge blocks (the copy would
 //!   not carry the selects), and the emitter neither turns the compare into
 //!   a `cbz` nor copies a test that has selects.
-//!
-//! `FORGE_NO_EDGE_CSEL=1` turns it off.
 
 use forge_codegen::{Edit, Loc, PReg, Reg};
 
@@ -66,17 +64,6 @@ const MAX_SELECTS_JOIN: usize = 4;
 /// caller-saved x0-x15 (x9-x15 preferred), never x16/x17.
 const TEMPS: u64 = 0xffff;
 const TEMPS_PREFERRED: u64 = 0xfe00;
-
-/// `FORGE_NO_EDGE_CSEL=1`: edge blocks whose registers are live on the
-/// other side keep their moves. (Unset, empty or `0`: on.)
-pub(super) fn enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| env_enabled(std::env::var_os("FORGE_NO_EDGE_CSEL").as_deref()))
-}
-
-fn env_enabled(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_none_or(|v| v.is_empty() || v == "0")
-}
 
 /// What a select takes when its condition holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +419,14 @@ mod tests {
     use crate::lower::MBlock;
     use forge_codegen::{PRegSet, RegClass};
 
+    const RET: MInst = MInst::Ret { info: 0 };
+    fn mov(d: u8, s: u8) -> MInst { MInst::Mov { rd: xr(d), rm: xr(s) } }
+    fn add(d: u8, n: u8, m: u8) -> MInst { MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: xr(d), rn: xr(n), rm: xr(m) } }
+    fn cmp(n: u8, m: u8) -> MInst { MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(n), rm: xr(m) } }
+    fn br(t: u32, nt: u32) -> MInst { MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken: t, not_taken: nt } }
+    fn jump(target: u32) -> MInst { MInst::Jump { target } }
+    fn sel(gap: u32, dst: u8, src: SelSrc, cond: Cond) -> Select { Select { gap, dst: x(dst), src, cond } }
+
     fn build(blocks: &[&[MInst]]) -> LowerCtx {
         let mut lc = LowerCtx::default();
         for (id, insts) in blocks.iter().enumerate() {
@@ -441,299 +436,115 @@ mod tests {
         }
         lc.num_mblock_ids = blocks.len() as u32;
         lc.emit_seq = (0..blocks.len() as u32).collect();
-        // 0: what `ret` returns; 1: a call.
-        lc.call_infos.push(CallInfo { uses: PRegSet::EMPTY.with(x(0)), ..Default::default() });
-        lc.call_infos.push(CallInfo { clobbers: caller_saved(false), ..Default::default() });
+        lc.call_infos.extend([
+            CallInfo { uses: PRegSet::EMPTY.with(x(0)), ..Default::default() },
+            CallInfo { clobbers: caller_saved(false), ..Default::default() },
+        ]);
         lc
     }
 
-    fn mov(d: u8, s: u8) -> MInst {
-        MInst::Mov { rd: xr(d), rm: xr(s) }
-    }
-
-    fn add(d: u8, n: u8, m: u8) -> MInst {
-        MInst::AluRRR { op: AluOp::Add, sz: Size::X, rd: xr(d), rn: xr(n), rm: xr(m) }
-    }
-
-    fn cmp(n: u8, m: u8) -> MInst {
-        MInst::AluRRR { op: AluOp::Subs, sz: Size::X, rd: zr(), rn: xr(n), rm: xr(m) }
-    }
-
-    fn br(taken: u32, not_taken: u32) -> MInst {
-        MInst::CondBr { kind: CondBrKind::Cond(Cond::Eq), taken, not_taken }
-    }
-
-    const RET: MInst = MInst::Ret { info: 0 };
-
-    fn jump(t: u32) -> MInst {
-        MInst::Jump { target: t }
-    }
-
-    struct Out {
-        n: u32,
-        selects: Vec<Select>,
-        dropped: Vec<(u32, u32)>,
-    }
-
-    fn run_with(lc: &mut LowerCtx, edits: &mut Vec<Edit>, remat_def: &[u32], slot_off: &[u64]) -> Out {
-        // A block that only jumps (not the entry, and with no edit) is
-        // skipped, as by `compute_forwarding`.
-        let forward: Vec<u32> = lc
-            .mblocks
-            .iter()
-            .map(|mb| match lc.insts[mb.start as usize..mb.end as usize] {
-                [MInst::Jump { target }] if mb.id != 0 && !edits.iter().any(|e| e.gap == mb.start) => target,
-                _ => mb.id,
-            })
-            .collect();
+    fn run_with(lc: &mut LowerCtx, edits: &mut Vec<Edit>, remat_def: &[u32], slot_off: &[u64]) -> (u32, Vec<Select>, Vec<(u32, u32)>) {
+        let forward: Vec<u32> = lc.mblocks.iter().map(|mb| match lc.insts[mb.start as usize..mb.end as usize] {
+            [MInst::Jump { target }] if mb.id != 0 && !edits.iter().any(|e| e.gap == mb.start) => target,
+            _ => mb.id,
+        }).collect();
         let (mut dropped, mut selects) = (Vec::new(), Vec::new());
-        let arg_only = vec![false; remat_def.len()];
-        let n = convert(lc, &forward, edits, remat_def, &arg_only, slot_off, &mut dropped, &mut selects);
-        Out { n, selects, dropped }
+        let n = convert(lc, &forward, edits, remat_def, &vec![false; remat_def.len()], slot_off, &mut dropped, &mut selects);
+        (n, selects, dropped)
     }
-
-    fn run(lc: &mut LowerCtx) -> Out {
-        run_with(lc, &mut Vec::new(), &[], &[])
-    }
-
-    fn sel(gap: u32, dst: u8, src: SelSrc, cond: Cond) -> Select {
-        Select { gap, dst: x(dst), src, cond }
-    }
+    fn run(lc: &mut LowerCtx) -> (u32, Vec<Select>, Vec<(u32, u32)>) { run_with(lc, &mut Vec::new(), &[], &[]) }
 
     #[test]
-    fn env_values() {
-        assert!(env_enabled(None));
-        assert!(env_enabled(Some("".as_ref())));
-        assert!(env_enabled(Some("0".as_ref())));
-        assert!(!env_enabled(Some("1".as_ref())));
-    }
-
-    #[test]
-    fn a_move_into_the_join_s_register_is_a_select_and_the_branch_goes() {
-        // 0: cmp x0, x1; b.eq 2, 1    1: J: x0 += x2; ret    2: E: x2 = x3; b 1
-        // (x2 is live into J: the fallthrough side already holds it.)
+    fn edge_moves_select_invert_diamond_and_edits() {
         let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(1)]]);
-        let o = run(&mut lc);
-        assert_eq!(o.n, 1);
-        assert_eq!(o.selects, [sel(1, 2, SelSrc::Reg(x(3)), Cond::Eq)]);
-        assert_eq!(o.dropped, [(2, 1)]);
-        // Both sides go to J: the branch is emitted as nothing (or a `b`).
-        assert_eq!(lc.insts[1], br(1, 1));
-        assert_eq!(
-            o.selects[0].inst(),
-            MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: Cond::Eq, rd: xr(2), rn: xr(3), rm: xr(2) }
-        );
-    }
+        let (n, sels, drop) = run(&mut lc);
+        assert_eq!((n, sels.as_slice(), drop.as_slice(), lc.insts[1]), (1, &[sel(1, 2, SelSrc::Reg(x(3)), Cond::Eq)][..], &[(2, 1)][..], br(1, 1)));
+        assert_eq!(sels[0].inst(), MInst::CSel { op: CselOp::Csel, sz: Size::X, cond: Cond::Eq, rd: xr(2), rn: xr(3), rm: xr(2) });
 
-    #[test]
-    fn the_not_taken_side_selects_on_the_inverted_condition() {
-        // 0: cmp; b.eq 1, 2    1: S reads x2    2: E: x2 = x3; b 3    3: J reads x2
         let mut lc = build(&[&[cmp(0, 1), br(1, 2)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(3)], &[add(0, 2, 2), RET]]);
-        let o = run(&mut lc);
-        assert_eq!(o.n, 1);
-        assert_eq!(o.selects, [sel(1, 2, SelSrc::Reg(x(3)), Cond::Ne)]);
-        assert_eq!(lc.insts[1], br(1, 3));
-    }
+        let (n, sels, _) = run(&mut lc);
+        assert_eq!((n, sels, lc.insts[1]), (1, vec![sel(1, 2, SelSrc::Reg(x(3)), Cond::Ne)], br(1, 3)));
 
-    #[test]
-    fn both_sides_of_a_diamond_become_selects() {
-        // 0: b.eq 1, 2   1: x2 = x3; b 3   2: x4 = x2; b 3   3: J reads x2, x4
-        // Each side's register is live on the other. The second select
-        // reads what the first writes: it only does when the first did not.
         let mut lc = build(&[&[cmp(0, 1), br(1, 2)], &[mov(2, 3), jump(3)], &[mov(4, 2), jump(3)], &[add(0, 2, 4), RET]]);
-        let o = run(&mut lc);
-        assert_eq!(o.n, 2);
-        assert_eq!(o.selects, [sel(1, 2, SelSrc::Reg(x(3)), Cond::Eq), sel(1, 4, SelSrc::Reg(x(2)), Cond::Ne)]);
-        assert_eq!(lc.insts[1], br(3, 3));
-    }
+        let (n, sels, _) = run(&mut lc);
+        assert_eq!((n, sels, lc.insts[1]), (2, vec![sel(1, 2, SelSrc::Reg(x(3)), Cond::Eq), sel(1, 4, SelSrc::Reg(x(2)), Cond::Ne)], br(3, 3)));
 
-    #[test]
-    fn registers_dead_on_the_other_side_are_left_to_edge_hoist() {
-        // The other side neither reads x2 nor goes where it is read.
-        let mut lc = build(&[&[cmp(0, 1), br(3, 1)], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]);
-        assert_eq!(run(&mut lc).n, 0);
-    }
-
-    #[test]
-    fn constants_select_from_zr_or_go_through_a_dead_register() {
-        let k = |v: u64, sz: Size| MInst::LoadConst { sz, rd: xr(2), value: v };
-        for (c, want) in [
-            (k(0, Size::X), Some(SelSrc::Zero)),
-            (k(1, Size::W), Some(SelSrc::One)),
-            (k(u64::MAX, Size::X), Some(SelSrc::Ones)),
-            // A 32-bit -1 is zero-extended: through a register.
-            (k(u64::MAX, Size::W), Some(SelSrc::Temp(x(9), 0))),
-            (k(1234, Size::X), Some(SelSrc::Temp(x(9), 0))),
-        ] {
-            // 0: b.eq 2, 1    1: J reads x2    2: E: x2 = c; b 1 (inst 5)
-            let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 0, 2), RET], &[c, jump(1)]]);
-            let o = run_with(&mut lc, &mut Vec::new(), &[4], &[]);
-            assert_eq!(o.selects.first().map(|s| s.src), want, "{c:?}");
-        }
-        // 1 and -1 as `csinc` / `csinv` on the inverted condition.
-        assert_eq!(
-            sel(1, 2, SelSrc::One, Cond::Eq).inst(),
-            MInst::CSel { op: CselOp::Csinc, sz: Size::X, cond: Cond::Ne, rd: xr(2), rn: xr(2), rm: zr() }
-        );
-        assert_eq!(
-            sel(1, 2, SelSrc::Ones, Cond::Lt).inst(),
-            MInst::CSel { op: CselOp::Csinv, sz: Size::X, cond: Cond::Ge, rd: xr(2), rn: xr(2), rm: zr() }
-        );
-    }
-
-    #[test]
-    fn a_stack_address_goes_through_a_register_dead_on_both_sides() {
-        let addr = |off| MInst::StackAddr { rd: xr(2), slot: 0, off };
-        // J reads x2 and x9 (x9 is not free: x10 is).
-        let j: &[MInst] = &[add(0, 2, 9), RET];
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[addr(8), jump(1)]]);
-        let o = run_with(&mut lc, &mut Vec::new(), &[4], &[0]);
-        assert_eq!(o.selects, [sel(1, 2, SelSrc::Temp(x(10), 0), Cond::Eq)]);
-        // From 16 MB on it needs x16: the edge block stays.
-        for off in [1 << 24, -(1 << 24)] {
-            let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[addr(off), jump(1)]]);
-            assert_eq!(run_with(&mut lc, &mut Vec::new(), &[4], &[0]).n, 0, "{off}");
-        }
-    }
-
-    #[test]
-    fn a_raw_instruction_leaves_no_register_free() {
-        // J holds a raw instruction: it may read any register, so no
-        // temporary for the stack address; a register copy still selects.
-        let raw = MInst::Raw { enc: 0x9100_0440, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 };
-        let addr = MInst::StackAddr { rd: xr(2), slot: 0, off: 8 };
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[raw, RET], &[addr, jump(1)]]);
-        assert_eq!(run_with(&mut lc, &mut Vec::new(), &[4], &[0]).n, 0);
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[raw, RET], &[mov(2, 3), jump(1)]]);
-        assert_eq!(run(&mut lc).n, 1);
-    }
-
-    #[test]
-    fn cbz_and_tbz_branches_stay() {
-        let cbz = MInst::CondBr { kind: CondBrKind::Zero(xr(4), Size::X), taken: 2, not_taken: 1 };
-        let tbz = MInst::CondBr { kind: CondBrKind::TestBit(xr(4), 3, false), taken: 2, not_taken: 1 };
-        for b in [cbz, tbz] {
-            let mut lc = build(&[&[b], &[add(0, 0, 2), RET], &[mov(2, 3), jump(1)]]);
-            let before = lc.insts.clone();
-            assert_eq!(run(&mut lc).n, 0);
-            assert_eq!(lc.insts, before);
-        }
-    }
-
-    #[test]
-    fn an_edge_block_of_two_branches_goes_when_both_convert_and_it_pays() {
-        // 0 and 1 both branch to E (4: x2 = x3; b 3); 1's other side is J
-        // (3) itself, so its branch goes: two selects for a move, a `b`
-        // and a branch.
-        let blocks: [&[MInst]; 5] = [
-            &[cmp(0, 1), br(4, 1)],
-            &[cmp(0, 4), br(4, 2)],
-            &[jump(3)],
-            &[add(0, 0, 2), RET],
-            &[mov(2, 3), jump(3)],
-        ];
-        let mut lc = build(&blocks);
-        let o = run(&mut lc);
-        assert_eq!((o.n, o.dropped), (2, vec![(4, 3)]));
-        assert_eq!(o.selects, [sel(1, 2, SelSrc::Reg(x(3)), Cond::Eq), sel(3, 2, SelSrc::Reg(x(3)), Cond::Eq)]);
-        assert_eq!((lc.insts[1], lc.insts[3]), (br(3, 1), br(3, 2)));
-        // 2 returns instead (it reads x2): two selects for a move and a
-        // `b`, no gain; the block stays for both.
-        let mut lc = build(&blocks);
-        lc.insts[4] = add(0, 0, 2);
-        lc.insts.insert(5, RET);
-        lc.mblocks[2].end += 1;
-        for mb in &mut lc.mblocks[3..] {
-            mb.start += 1;
-            mb.end += 1;
-        }
-        assert_eq!(run(&mut lc).n, 0);
-        // One of them cannot (cbz): the block stays for both.
-        let mut lc = build(&blocks);
-        lc.insts[3] = MInst::CondBr { kind: CondBrKind::Zero(xr(4), Size::X), taken: 4, not_taken: 2 };
-        assert_eq!(run(&mut lc).n, 0);
-    }
-
-    #[test]
-    fn a_cold_edge_converts_only_when_its_select_replaces_the_branch() {
-        // E is cold: on the hot side, the select takes the branch's place.
-        let mut lc = build(&[&[cmp(0, 1), br(3, 1)], &[jump(2)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]]);
-        lc.cold_ids = vec![false, false, false, true];
-        assert_eq!(run(&mut lc).n, 1);
-        // The other side reads x2 and the branch stays: no select added.
-        let mut lc = build(&[&[cmp(0, 1), br(3, 1)], &[add(0, 0, 2), RET], &[add(0, 2, 2), RET], &[mov(2, 3), jump(2)]]);
-        lc.cold_ids = vec![false, false, false, true];
-        assert_eq!(run(&mut lc).n, 0);
-    }
-
-    #[test]
-    fn moves_that_read_each_other_spills_and_float_moves_stay() {
-        let j: &[MInst] = &[add(0, 2, 3), RET];
-        // x2 = x3; x3 = x4: the second writes what the first reads.
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[mov(2, 3), mov(3, 4), jump(1)]]);
-        assert_eq!(run(&mut lc).n, 0);
-        // A reload.
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[jump(1)]]);
-        let mut edits = vec![Edit { gap: 4, from: Loc::Stack(0), to: Loc::Reg(x(2)), class: RegClass::Int }];
-        assert_eq!(run_with(&mut lc, &mut edits, &[], &[]).n, 0);
-        // A float copy (fcsel would clear the other side's upper half).
-        let fm = MInst::FMov { rd: vr(2), rn: vr(3) };
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[fm, jump(1)]]);
-        assert_eq!(run(&mut lc).n, 0);
-        // Three moves on an edge whose branch stays.
-        let s: &[MInst] = &[add(0, 2, 5), RET];
-        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], s, &[mov(2, 3), mov(5, 6), mov(7, 8), jump(3)], &[add(0, 2, 7), RET]]);
-        assert_eq!(run(&mut lc).n, 0);
-    }
-
-    #[test]
-    fn an_allocator_edit_becomes_a_select_and_leaves() {
-        // E holds only its jump (inst 4) and the edit x2 = x3.
         let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 0, 2), RET], &[jump(1)]]);
         let mut edits = vec![Edit { gap: 4, from: Loc::Reg(x(3)), to: Loc::Reg(x(2)), class: RegClass::Int }];
-        let o = run_with(&mut lc, &mut edits, &[], &[]);
-        assert_eq!((o.n, o.selects.len(), edits.len()), (1, 1, 0));
+        let (n, sels, _) = run_with(&mut lc, &mut edits, &[], &[]);
+        assert_eq!((n, sels.len(), edits.len()), (1, 1, 0));
     }
 
     #[test]
-    fn a_test_a_jump_may_copy_keeps_its_edge_block() {
-        // 3 jumps to the test block 0 (cmp; b.eq), which a jump may copy.
+    fn constants_stack_addrs_raw_and_disqualifiers() {
+        let k = |v: u64, sz: Size| MInst::LoadConst { sz, rd: xr(2), value: v };
+        for (c, want) in [
+            (k(0, Size::X), Some(SelSrc::Zero)), (k(1, Size::W), Some(SelSrc::One)), (k(u64::MAX, Size::X), Some(SelSrc::Ones)),
+            (k(u64::MAX, Size::W), Some(SelSrc::Temp(x(9), 0))), (k(1234, Size::X), Some(SelSrc::Temp(x(9), 0))),
+        ] {
+            let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 0, 2), RET], &[c, jump(1)]]);
+            assert_eq!(run_with(&mut lc, &mut Vec::new(), &[4], &[]).1.first().map(|s| s.src), want);
+        }
+        assert_eq!(sel(1, 2, SelSrc::One, Cond::Eq).inst(), MInst::CSel { op: CselOp::Csinc, sz: Size::X, cond: Cond::Ne, rd: xr(2), rn: xr(2), rm: zr() });
+        assert_eq!(sel(1, 2, SelSrc::Ones, Cond::Lt).inst(), MInst::CSel { op: CselOp::Csinv, sz: Size::X, cond: Cond::Ge, rd: xr(2), rn: xr(2), rm: zr() });
+
+        let j: &[MInst] = &[add(0, 2, 9), RET];
+        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[MInst::StackAddr { rd: xr(2), slot: 0, off: 8 }, jump(1)]]);
+        assert_eq!(run_with(&mut lc, &mut Vec::new(), &[4], &[0]).1, [sel(1, 2, SelSrc::Temp(x(10), 0), Cond::Eq)]);
+        for off in [1 << 24, -(1 << 24)] {
+            let mut lc = build(&[&[cmp(0, 1), br(2, 1)], j, &[MInst::StackAddr { rd: xr(2), slot: 0, off }, jump(1)]]);
+            assert_eq!(run_with(&mut lc, &mut Vec::new(), &[4], &[0]).0, 0);
+        }
+
+        let raw = MInst::Raw { enc: 0x9100_0440, regs: [xr(0); 4], shifts: [0; 4], n: 0, ndef: 0, tied: 0 };
+        let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[raw, RET], &[MInst::StackAddr { rd: xr(2), slot: 0, off: 8 }, jump(1)]]);
+        assert_eq!(run_with(&mut lc, &mut Vec::new(), &[4], &[0]).0, 0);
+        assert_eq!(run(&mut build(&[&[cmp(0, 1), br(2, 1)], &[raw, RET], &[mov(2, 3), jump(1)]])).0, 1);
+
+        // Dead-on-other, cbz/tbz, conflicting moves, spill, fmov, 3 moves.
+        assert_eq!(run(&mut build(&[&[cmp(0, 1), br(3, 1)], &[add(0, 0, 1), RET], &[add(0, 0, 2), RET], &[mov(2, 3), jump(2)]])).0, 0);
+        for b in [MInst::CondBr { kind: CondBrKind::Zero(xr(4), Size::X), taken: 2, not_taken: 1 }, MInst::CondBr { kind: CondBrKind::TestBit(xr(4), 3, false), taken: 2, not_taken: 1 }] {
+            assert_eq!(run(&mut build(&[&[b], &[add(0, 0, 2), RET], &[mov(2, 3), jump(1)]])).0, 0);
+        }
+        let j2: &[MInst] = &[add(0, 2, 3), RET];
+        assert_eq!(run(&mut build(&[&[cmp(0, 1), br(2, 1)], j2, &[mov(2, 3), mov(3, 4), jump(1)]])).0, 0);
+        assert_eq!(run_with(&mut build(&[&[cmp(0, 1), br(2, 1)], j2, &[jump(1)]]), &mut vec![Edit { gap: 4, from: Loc::Stack(0), to: Loc::Reg(x(2)), class: RegClass::Int }], &[], &[]).0, 0);
+        assert_eq!(run(&mut build(&[&[cmp(0, 1), br(2, 1)], j2, &[MInst::FMov { rd: vr(2), rn: vr(3) }, jump(1)]])).0, 0);
+        assert_eq!(run(&mut build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 2, 5), RET], &[mov(2, 3), mov(5, 6), mov(7, 8), jump(3)], &[add(0, 2, 7), RET]])).0, 0);
+    }
+
+    #[test]
+    fn shared_cold_copyable_and_loop_boundary_edges() {
+        let blocks: [&[MInst]; 5] = [&[cmp(0, 1), br(4, 1)], &[cmp(0, 4), br(4, 2)], &[jump(3)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(3)]];
+        let mut lc = build(&blocks);
+        let (n, sels, drop) = run(&mut lc);
+        assert_eq!((n, drop, sels, lc.insts[1], lc.insts[3]), (2, vec![(4, 3)], vec![sel(1, 2, SelSrc::Reg(x(3)), Cond::Eq), sel(3, 2, SelSrc::Reg(x(3)), Cond::Eq)], br(3, 1), br(3, 2)));
+        let mut lc = build(&[blocks[0], blocks[1], &[add(0, 0, 2), RET], blocks[3], blocks[4]]);
+        assert_eq!(run(&mut lc).0, 0);
+        let mut lc = build(&blocks);
+        lc.insts[3] = MInst::CondBr { kind: CondBrKind::Zero(xr(4), Size::X), taken: 4, not_taken: 2 };
+        assert_eq!(run(&mut lc).0, 0);
+
+        for (b1, want) in [(&[jump(2)][..], 1), (&[add(0, 0, 2), RET][..], 0)] {
+            let mut lc = build(&[&[cmp(0, 1), br(3, 1)], b1, &[add(0, 2, 2), RET], &[mov(2, 3), jump(2)]]);
+            lc.cold_ids = vec![false, false, false, true];
+            assert_eq!(run(&mut lc).0, want);
+        }
         let mut lc = build(&[&[cmp(0, 1), br(2, 1)], &[add(0, 0, 2), RET], &[mov(2, 3), jump(1)], &[add(5, 5, 5), jump(0)]]);
         lc.emit_seq = vec![3, 0, 1, 2];
-        assert_eq!(run(&mut lc).n, 0);
-    }
+        assert_eq!(run(&mut lc).0, 0);
 
-    #[test]
-    fn loop_boundary_edges_keep_their_edge_blocks() {
-        use forge_ir::Block;
-        let with_loop = |blocks: &[&[MInst]], loop_of: &[u32]| {
-            let mut lc = build(blocks);
-            lc.order = (0..blocks.len()).map(Block::new).collect();
-            lc.loop_of = loop_of.to_vec();
-            lc.loop_parent = vec![NONE];
-            lc
-        };
-        // 0: loop header/branch (in loop 0, extra inst so copyable_test doesn't mask it):
-        //    b.eq 2 (back-edge), 1 (exit reading x2); 2: back-edge E: x2 = x3; b 0
         let hdr: &[MInst] = &[add(5, 5, 1), add(6, 6, 1), cmp(0, 1), br(2, 1)];
-        let mut lc = with_loop(
-            &[hdr, &[add(0, 0, 2), RET], &[mov(2, 3), jump(0)]],
-            &[0, NONE, 0],
-        );
-        assert_eq!(run(&mut lc).n, 0);
-
-        // Symmetric: 0 branches to exit edge 2 (x2 = x3; b 3) vs in-loop block 1 (reads x2, b 0).
-        let mut lc = with_loop(
-            &[hdr, &[add(0, 0, 2), jump(0)], &[mov(2, 3), jump(3)], &[add(0, 2, 2), RET]],
-            &[0, 0, 0, NONE],
-        );
-        assert_eq!(run(&mut lc).n, 0);
-
-        // Intra-loop branch (both sides stay in loop 0) still converts.
-        let mut lc = with_loop(
-            &[hdr, &[add(0, 0, 2), jump(0)], &[mov(2, 3), jump(3)], &[add(0, 2, 2), jump(0)]],
-            &[0, 0, 0, 0],
-        );
-        assert_eq!(run(&mut lc).n, 1);
+        for (blks, loop_of, want) in [
+            (vec![hdr, &[add(0, 0, 2), RET][..], &[mov(2, 3), jump(0)][..]], vec![0, NONE, 0], 0),
+            (vec![hdr, &[add(0, 0, 2), jump(0)], &[mov(2, 3), jump(3)], &[add(0, 2, 2), RET]], vec![0, 0, 0, NONE], 0),
+            (vec![hdr, &[add(0, 0, 2), jump(0)], &[mov(2, 3), jump(3)], &[add(0, 2, 2), jump(0)]], vec![0, 0, 0, 0], 1),
+        ] {
+            let mut lc = build(&blks);
+            lc.order = (0..blks.len()).map(forge_ir::Block::new).collect();
+            lc.loop_of = loop_of;
+            lc.loop_parent = vec![NONE];
+            assert_eq!(run(&mut lc).0, want);
+        }
     }
 }

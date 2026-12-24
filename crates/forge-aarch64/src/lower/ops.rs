@@ -3789,15 +3789,6 @@ pub(super) fn fsize(ty: Type) -> FSize {
 /// `bits`-bit values (32 or 64) and its immediate: `adds`/`subs` of `k`, or
 /// the opposite operation of `-k` when only that one fits (`x + (-1)`, a
 /// `checked_sub(1)` written as an add: `subs x, #1`, not `mov #-1; adds`).
-///
-/// For `k` neither 0 nor `2^(bits-1)`, `adds rn, #k` and `subs rn, #m` with
-/// `m = 2^bits - k` leave the same result and the same NZCV. `subs` is
-/// `AddWithCarry(rn, NOT(m), 1)` and `NOT(m) = k - 1`, so both compute the
-/// unsigned sum `UInt(rn) + k` (same result, N, Z and C) and the signed sum
-/// `SInt(rn) + SInt(k)` (`SInt(k - 1) + 1 = SInt(k)` unless `k = 2^(bits-1)`:
-/// same V). The same holds with the roles swapped (`subs rn, #k` against
-/// `adds rn, #m`), so the overflow condition of the operation (C for the
-/// unsigned ones, V for the signed ones) does not change.
 pub(super) fn overflow_imm(add: bool, k: u64, bits: u32) -> Option<(AluOp, (u16, bool))> {
     let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let k = k & mask;

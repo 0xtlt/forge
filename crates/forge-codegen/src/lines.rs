@@ -2,11 +2,6 @@
 //! one [`forge_ir::pack_loc`] location per machine instruction, in a table
 //! parallel to its instruction list (empty without debug info), and its
 //! emitter turns the changes of location into line-table rows.
-//!
-//! The table is best effort: a pass that removes instructions passes its
-//! mask to [`compact_locs`]; a table that no longer has the length of the
-//! instruction list is dropped, and the rows fall back to one per block
-//! and per call.
 
 /// After a pass removed the instructions `gone` marks (`now` are left):
 /// removes their entries from `locs`. Nothing to do without debug info

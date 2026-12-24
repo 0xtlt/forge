@@ -1,8 +1,4 @@
-//! Windows child processes that end with the process that started them.
-//!
-//! A job object holds a process tree with kill-on-close; the child is
-//! created suspended so it is in the job before its first instruction and
-//! resumed through its process handle.
+//! Windows job objects: creates children suspended, assigns kill-on-close, then resumes.
 
 use std::ffi::c_void;
 use std::io;
@@ -26,8 +22,6 @@ struct Limits {
 }
 
 const _: () = {
-    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION: the basic limits, IO_COUNTERS
-    // and four SIZE_Ts. The basic limits end on an 8-byte boundary.
     assert!(std::mem::offset_of!(Limits, flags) == 16);
     assert!(std::mem::offset_of!(Limits, io) == if cfg!(target_pointer_width = "64") { 64 } else { 48 });
     assert!(size_of::<Limits>() == if cfg!(target_pointer_width = "64") { 144 } else { 112 });
@@ -60,8 +54,6 @@ unsafe extern "system" {
     fn NtResumeProcess(process: *mut c_void) -> i32;
 }
 
-/// Starts `cmd` in a job of its own, which it is in before it runs: it is
-/// suspended until then. It does not run at all when this fails.
 pub(crate) fn spawn(cmd: &mut Command) -> io::Result<(Child, Job)> {
     let (child, handle, process) = spawn_in_job(cmd).map_err(|e| match e {
         SpawnError::Job(e) | SpawnError::Process(e) => e,
@@ -69,22 +61,18 @@ pub(crate) fn spawn(cmd: &mut Command) -> io::Result<(Child, Job)> {
     Ok((child, Job { handle, process }))
 }
 
-/// Tests and watch steps keep kill-on-close armed until the caller
-/// distinguishes a normal exit from a timeout or cancellation.
 pub(crate) struct GroupJob(OwnedHandle);
 
 impl GroupJob {
     pub(crate) fn spawn(cmd: &mut Command) -> io::Result<(Child, Option<Self>)> {
         match spawn_in_job(cmd) {
             Ok((child, handle, _)) => Ok((child, Some(Self(handle)))),
-            // An enclosing job may forbid nesting. Nothing ran in that
-            // case, so start normally and let Group stop the child alone.
+            // Enclosing job may forbid nesting; fall back to plain spawn.
             Err(SpawnError::Job(_)) => crate::child::spawn(cmd).map(|child| (child, None)),
             Err(SpawnError::Process(e)) => Err(e),
         }
     }
 
-    /// As in Job::drop, let shared linker servers outlive a completed build.
     pub(crate) fn finish(self) -> io::Result<()> {
         limit(&self.0, 0)
     }
@@ -97,8 +85,6 @@ impl GroupJob {
             if ids.is_empty() {
                 return Ok(());
             }
-            // Job accounting can reach zero before processes release their
-            // resources. Keep their handles across TerminateJobObject.
             let mut members = Vec::with_capacity(ids.len());
             for &pid in ids {
                 remaining_ms(deadline)?;
@@ -119,12 +105,10 @@ impl GroupJob {
                     _ => return Err(io::Error::last_os_error()),
                 }
             }
-            // A child being created during termination can join the job late.
         }
     }
 
     fn process_ids<'a>(&self, buffer: &'a mut Vec<usize>, deadline: Instant) -> io::Result<&'a [usize]> {
-        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORD counts, then ULONG_PTRs.
         const HEADER: usize = size_of::<[u32; 2]>() / size_of::<usize>();
         const MAX_WORDS: usize = 65_536;
         loop {
@@ -147,11 +131,8 @@ impl GroupJob {
             } else {
                 // SAFETY: the first two DWORDs fit and are aligned on both ABIs.
                 let [assigned, listed] = unsafe { *buffer.as_ptr().cast::<[u32; 2]>() };
-                // A short list fits even if the assigned count changed during the query.
                 if listed == assigned || (listed as usize) < buffer.len() - HEADER {
-                    return buffer[HEADER..]
-                        .get(..listed as usize)
-                        .ok_or_else(|| io::ErrorKind::InvalidData.into());
+                    return buffer[HEADER..].get(..listed as usize).ok_or_else(|| io::ErrorKind::InvalidData.into());
                 }
             }
             if buffer.len() >= MAX_WORDS {
@@ -166,12 +147,10 @@ impl GroupJob {
         let raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if raw.is_null() {
             let error = io::Error::last_os_error();
-            // The process may have exited since the query.
             return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) { Ok(None) } else { Err(error) };
         }
         // SAFETY: OpenProcess returned a new handle owned by us.
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
-        // A PID could have been reused. Never wait on an unrelated process.
         let mut member = 0;
         // SAFETY: both handles are live and member is writable.
         if unsafe { IsProcessInJob(process.as_raw_handle(), self.0.as_raw_handle(), &mut member) } == 0 {
@@ -200,10 +179,9 @@ fn spawn_in_job(cmd: &mut Command) -> Result<(Child, OwnedHandle, OwnedHandle), 
     let child = cmd.creation_flags(CREATE_SUSPENDED).spawn();
     cmd.creation_flags(0);
     let mut child = child.map_err(SpawnError::Process)?;
-    let assigned = assign(&handle, &child).map_err(SpawnError::Job);
-    let process = match assigned.and_then(|process| {
-        resume(&process).map_err(SpawnError::Process)?;
-        Ok(process)
+    let process = match assign(&handle, &child).map_err(SpawnError::Job).and_then(|p| {
+        resume(&p).map_err(SpawnError::Process)?;
+        Ok(p)
     }) {
         Ok(process) => process,
         Err(e) => {
@@ -228,14 +206,7 @@ fn create() -> io::Result<OwnedHandle> {
 fn limit(job: &OwnedHandle, flags: u32) -> io::Result<()> {
     let limits = Limits { flags, ..Limits::default() };
     // SAFETY: a valid handle, and the structure of this class.
-    let set = unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            EXTENDED_LIMIT_INFORMATION,
-            (&raw const limits).cast(),
-            size_of::<Limits>() as u32,
-        )
-    };
+    let set = unsafe { SetInformationJobObject(job.as_raw_handle(), EXTENDED_LIMIT_INFORMATION, (&raw const limits).cast(), size_of::<Limits>() as u32) };
     if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -248,20 +219,12 @@ fn assign(job: &OwnedHandle, child: &Child) -> io::Result<OwnedHandle> {
     Ok(process)
 }
 
-/// Resumes a suspended process through its handle. The child has only one
-/// thread before it runs.
 fn resume(process: &OwnedHandle) -> io::Result<()> {
     // SAFETY: a valid process handle owned by this process.
     let status = unsafe { NtResumeProcess(process.as_raw_handle()) };
-    if status >= 0 {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("cannot resume child process: NTSTATUS {status:#x}")))
-    }
+    if status >= 0 { Ok(()) } else { Err(io::Error::other(format!("cannot resume child process: NTSTATUS {status:#x}"))) }
 }
 
-/// What is in it ends with this process, or when this is dropped while the
-/// process it was made for runs.
 #[derive(Debug)]
 pub(crate) struct Job {
     handle: OwnedHandle,
@@ -272,7 +235,6 @@ impl Drop for Job {
     fn drop(&mut self) {
         // SAFETY: a valid handle.
         if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } == 0 {
-            // It ended. The servers of the linker live on.
             let _ = limit(&self.handle, 0);
         }
     }
@@ -283,18 +245,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_executable_is_a_process_error() {
-        let mut cmd = Command::new(r".\no-such-forge-tool-command.exe");
-        assert!(matches!(spawn_in_job(&mut cmd), Err(SpawnError::Process(e)) if e.kind() == io::ErrorKind::NotFound));
-    }
+    fn missing_executable_and_job_lifecycle() {
+        let mut missing = Command::new(r".\no-such-forge-tool-command.exe");
+        assert!(matches!(spawn_in_job(&mut missing), Err(SpawnError::Process(e)) if e.kind() == io::ErrorKind::NotFound));
 
-    #[test]
-    fn job_members_are_waited_on_even_when_the_list_grows() {
-        let mut cmd = Command::new("ping.exe");
-        cmd.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null());
-        let (mut child, job) = GroupJob::spawn(&mut cmd).unwrap();
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "exit 7"]);
+        let (mut child, job) = spawn(&mut cmd).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        drop(job);
+        assert_eq!(cmd.status().unwrap().code(), Some(7));
+
+        let mut ping = Command::new("ping.exe");
+        ping.args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null());
+        let (mut child, job) = GroupJob::spawn(&mut ping).unwrap();
         let job = job.unwrap();
-        let mut other = cmd.spawn().unwrap();
+        let mut other = ping.spawn().unwrap();
         assign(&job.0, &other).unwrap();
         let mut buffer = vec![0; size_of::<[u32; 2]>() / size_of::<usize>() + 1];
         let ids = job.process_ids(&mut buffer, Instant::now() + crate::child::KILL_WAIT).unwrap();
@@ -302,24 +268,11 @@ mod tests {
         assert!(job.member(std::process::id()).unwrap().is_none());
         job.terminate().unwrap();
         assert!(child.try_wait().unwrap().is_some() && other.try_wait().unwrap().is_some());
-    }
 
-    #[test]
-    fn a_process_runs_once_it_is_in_its_job_and_ends_with_it() {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "exit 7"]);
-        let (mut child, job) = spawn(&mut cmd).unwrap();
-        assert_eq!(child.wait().unwrap().code(), Some(7));
-        drop(job);
-        // The command is not left suspending what it starts.
-        assert_eq!(cmd.status().unwrap().code(), Some(7));
-        let mut cmd = Command::new("ping");
-        let cmd = cmd.args(["-n", "60", "127.0.0.1"]);
-        cmd.stdout(std::process::Stdio::null());
-        let (mut child, job) = spawn(cmd).unwrap();
+        let (mut child, job) = spawn(&mut ping).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(child.try_wait().unwrap().is_none());
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         drop(job);
         child.wait().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(20));

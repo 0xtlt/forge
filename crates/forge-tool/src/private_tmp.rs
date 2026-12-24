@@ -1,18 +1,7 @@
-//! Private temporary directories.
-//!
-//! A file at a predictable path in a shared temporary directory (`/tmp`)
-//! can be squatted by another local user: a symlink planted there sends a
-//! write to a file of the victim's choosing. A [`PrivateDir`] is created
-//! fresh (`mkdir` never follows a symlink and fails on any existing entry),
-//! readable by its owner only, and removed with its contents when dropped.
-//!
-//! On Unix the parent directory must also be safe to create in: private to
-//! the current user, or sticky and owned by root or the current user (like
-//! `/tmp`). Otherwise another user could rename the fresh directory away and
-//! put their own in its place.
+//! Owner-only temporary directories safe against symlink squatting in shared `/tmp`.
 
-use std::fs::{self, File};
 use std::collections::hash_map::RandomState;
+use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 #[cfg(unix)]
@@ -21,32 +10,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A fresh directory only its owner can open, removed on drop.
-///
-/// On Unix it is created with mode `0700` under a random name, in a parent
-/// that is either owned by the current user and not writable by group or
-/// others, or has the sticky bit set and is owned by root or the current
-/// user (like `/tmp`): no other user can then remove or replace the entry.
-/// A world- or group-writable parent without the sticky bit is refused with
-/// [`io::ErrorKind::PermissionDenied`].
-///
-/// On Windows no such check is made: [`std::env::temp_dir`] defaults to the
-/// per-user `%LOCALAPPDATA%\Temp`, and the directory relies on that
-/// directory's ACL. Forge's FIFO broker, the main user of this type, is
-/// Unix-only.
+/// Fresh owner-only (`0700`) directory under a safe parent, removed on drop.
 #[derive(Debug)]
 pub struct PrivateDir {
     path: PathBuf,
 }
 
 impl PrivateDir {
-    /// A new directory `forge-<tag>-…` in the system's temporary directory.
     pub fn new(tag: &str) -> io::Result<PrivateDir> {
         PrivateDir::new_in(&std::env::temp_dir(), tag)
     }
 
-    /// A new directory `forge-<tag>-…` in `parent`, under a name nobody
-    /// could have guessed ahead: never an entry that was already there.
     pub fn new_in(parent: &Path, tag: &str) -> io::Result<PrivateDir> {
         check_parent(parent)?;
         let mut last = None;
@@ -65,13 +39,11 @@ impl PrivateDir {
         &self.path
     }
 
-    /// Leave the directory and its contents on disk.
     pub fn keep(mut self) -> PathBuf {
         std::mem::take(&mut self.path)
     }
 
-    /// Creates the file `name` in the directory, failing if anything
-    /// (a symlink included) is already there.
+    /// Creates `name` with `O_CREAT|O_EXCL` (`0600` on Unix), refusing existing files or symlinks.
     pub fn create_file(&self, name: &str) -> io::Result<File> {
         let mut options = File::options();
         options.write(true).create_new(true);
@@ -83,19 +55,13 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
-        // Does not follow symlinks inside the directory.
         if !self.path.as_os_str().is_empty() {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
 
-/// Refuses a parent another user could rename entries out of: on Unix it
-/// must be a directory owned by the current user that no other user can
-/// write to (only root's group, gid 0, and on Linux this user's private
-/// group may, and in a Linux user namespace no group: see `trust.rs`), or a
-/// sticky directory owned by root or the current user. Symlinks to the
-/// parent are followed.
+/// Requires `parent` to be owned by euid with no untrusted writers, or sticky and owned by root/euid.
 #[cfg(unix)]
 fn check_parent(parent: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
@@ -103,12 +69,10 @@ fn check_parent(parent: &Path) -> io::Result<()> {
     if !meta.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("{} is not a directory", parent.display())));
     }
-    let mode = meta.mode();
-    let uid = meta.uid();
+    let (mode, uid) = (meta.mode(), meta.uid());
     let writers = crate::trust::Writers::current();
-    let euid = writers.euid;
-    let private = uid == euid && !writers.others_can_write(mode, meta.gid());
-    let sticky = mode & 0o1000 != 0 && (uid == 0 || uid == euid);
+    let private = uid == writers.euid && !writers.others_can_write(mode, meta.gid());
+    let sticky = mode & 0o1000 != 0 && (uid == 0 || uid == writers.euid);
     if private || sticky {
         Ok(())
     } else {
@@ -129,9 +93,7 @@ fn check_parent(_parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 128 unpredictable bits: from `/dev/urandom` on Unix, otherwise (or if
-/// that fails) from the per-process random keys of [`RandomState`] mixed
-/// with the process id, a counter and the time.
+/// 128 unpredictable bits from `/dev/urandom` on Unix, falling back to `RandomState` + pid/counter/time.
 pub(crate) fn random_u128() -> u128 {
     #[cfg(unix)]
     {
@@ -154,16 +116,11 @@ pub(crate) fn random_u128() -> u128 {
     (u128::from(half(0)) << 64) | u128::from(half(1))
 }
 
-/// `mkdir path` with mode `0700`: fails if `path` exists, even as a
-/// dangling symlink.
 fn create_private_dir(path: &Path) -> io::Result<()> {
-    let builder = fs::DirBuilder::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    let builder = {
-        let mut builder = builder;
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-    };
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)
 }
 
@@ -172,7 +129,6 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// A test parent directory private to the current user, whatever the umask.
     fn parent_dir(name: &str) -> PathBuf {
         let dir = crate::store::test_dir(name);
         #[cfg(unix)]
@@ -181,18 +137,19 @@ mod tests {
     }
 
     #[test]
-    fn private_dirs_are_fresh_owner_only_and_removed_on_drop() {
+    fn fresh_owner_only_and_removed_on_drop() {
         let parent = parent_dir("private-tmp-fresh");
-        let a = PrivateDir::new_in(&parent, "t").unwrap();
-        let b = PrivateDir::new_in(&parent, "t").unwrap();
+        let (a, b) = (PrivateDir::new_in(&parent, "t").unwrap(), PrivateDir::new_in(&parent, "t").unwrap());
         assert_ne!(a.path(), b.path());
         let meta = fs::symlink_metadata(a.path()).unwrap();
         assert!(meta.is_dir());
-        #[cfg(unix)]
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o700);
         a.create_file("x").unwrap().write_all(b"data").unwrap();
         #[cfg(unix)]
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(a.path().join("x")).unwrap().permissions()) & 0o777, 0o600);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(a.path().join("x")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let (pa, pb) = (a.path().to_path_buf(), b.path().to_path_buf());
         drop((a, b));
         assert!(!pa.exists() && !pb.exists());
@@ -201,48 +158,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn planted_symlinks_are_not_followed() {
-        let parent = parent_dir("private-tmp-symlink");
-        let victim = parent.join("victim");
+    fn symlinks_and_parent_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = parent_dir("private-tmp-unix");
+        let victim = root.join("victim");
         fs::write(&victim, b"keep").unwrap();
-        // A symlink squatting the directory's path: `mkdir` refuses it.
-        let squat = parent.join("squat");
+        let squat = root.join("squat");
         std::os::unix::fs::symlink(&victim, &squat).unwrap();
         assert_eq!(create_private_dir(&squat).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        // A symlink squatting a file's path: not opened through.
-        let dir = PrivateDir::new_in(&parent, "t").unwrap();
+        let dir = PrivateDir::new_in(&root, "t").unwrap();
         std::os::unix::fs::symlink(&victim, dir.path().join("out.o")).unwrap();
         assert_eq!(dir.create_file("out.o").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        // Removing the directory removes the symlink, not what it points to.
         drop(dir);
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
-        fs::remove_dir_all(&parent).unwrap();
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn shared_parents_need_the_sticky_bit() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = parent_dir("private-tmp-parent");
         let shared = root.join("shared");
         fs::create_dir(&shared).unwrap();
-        let set_mode = |mode| fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
-        // World-writable without the sticky bit: refused, nothing created.
-        set_mode(0o777);
+        let chmod = |mode| fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+        chmod(0o777);
         assert_eq!(PrivateDir::new_in(&shared, "t").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
-        // Group-writable: only by this user's private group (`umask 002`).
-        set_mode(0o775);
-        let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(&shared).unwrap());
+        chmod(0o775);
+        let gid = fs::metadata(&shared).unwrap().gid();
         match PrivateDir::new_in(&shared, "t") {
-            Ok(_dir) => assert!(crate::trust::Writers::current().group(gid), "group {gid} is not private"),
+            Ok(_) => assert!(crate::trust::Writers::current().group(gid)),
             Err(e) => assert!(e.kind() == io::ErrorKind::PermissionDenied && !crate::trust::Writers::current().group(gid), "{e}"),
         }
-        // Sticky like `/tmp`, or private to the owner: accepted.
-        set_mode(0o1777);
-        drop(PrivateDir::new_in(&shared, "t").unwrap());
-        set_mode(0o700);
-        drop(PrivateDir::new_in(&shared, "t").unwrap());
+        for mode in [0o1777, 0o700] {
+            chmod(mode);
+            drop(PrivateDir::new_in(&shared, "t").unwrap());
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }

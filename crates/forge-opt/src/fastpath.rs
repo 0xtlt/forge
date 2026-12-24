@@ -1,38 +1,16 @@
-//! Keep the way through a function that calls nothing free of a frame.
+//! Keep the frame-free fast path through a function free of a prologue/epilogue.
 //!
-//! A function that makes a call somewhere saves the link register and the
-//! callee-saved registers its values live in on every entry, also on the
-//! entries that return before any call: an iterator's `next` that hands out
-//! the next element and only refills on an empty buffer, a destructor that
-//! tests a tag first, a lookup whose miss allocates. This pass, run once
-//! per module after every inlining decision, splits such a function in two:
+//! Run once per module after inlining. Splits a function into:
+//! * the original function, keeping blocks that reach a `return` without needing
+//!   a frame (no calls, lowerings-to-calls, landing pads, or stack-slot uses);
+//!   exits to the remaining blocks become tail calls `return call @f.slow(..)`,
+//!   keeping this half a leaf;
+//! * `f.slow`, a copy entered at those exit targets (dispatched via a selector
+//!   when there are several) receiving live values as register parameters. Any
+//!   value re-defined in `f.slow` spills through a stack slot that `sroa`
+//!   promotes back to block parameters.
 //!
-//! * the function itself keeps the blocks that reach a `return` through
-//!   blocks that need no frame (no call, nothing that lowers to one, no
-//!   landing pad, and no stack-slot address use). Where they leave
-//!   for the rest, the block they enter becomes `return call @f.slow(..)`,
-//!   a tail call: this half is a leaf and its values stay in the registers
-//!   a call would clobber;
-//! * `f.slow` is a copy of the function entered at those blocks (a selector
-//!   says which, when there are several). The values that are live there
-//!   are its parameters. A value the copy defines again (the kept blocks of
-//!   a loop the rest comes back to are in both halves) goes through a stack
-//!   slot that `sroa` turns back into block params.
-//!
-//! The copy holds everything the entered blocks reach, so nothing ever
-//! comes back to the first half: what is duplicated is what both halves
-//! reach. Every kept block reaches a `return` without a frame, and every
-//! block the kept ones leave for needs one or is cold: no way that could
-//! have done without the frame pays for the split. A function is split
-//! when that costs little code ([`MAX_COST`]): one or two ways into the
-//! rest and nothing shared ([`MAX_SHARED`]). Larger splits pay too (an
-//! iterator whose refill comes back to the test of the fast way: all of the
-//! loop is in both halves), but measured on a real application they bought
-//! a quarter more run time for twenty times the code. Most splits that
-//! share a few instructions are a loop's entry test: the kept part is the
-//! loop that runs zero times, and the copy holds the test again (bench/
-//! realworld: 42 such splits, +860 bytes; none of `bench/programs` runs
-//! faster with them).
+//! Splits are bounded by [`MAX_COST`] and [`MAX_SHARED`].
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -40,12 +18,9 @@ use rustc_hash::FxHashMap;
 use crate::util::*;
 use crate::{OptLevel, PassCtx};
 
-/// What a split may add to the code: the instructions both halves hold,
-/// and three for each block of the rest the kept part enters (the tail
-/// call there, and its way into the copy).
+/// Max added cost: duplicated instructions plus 3 per entry target into `f.slow`.
 const MAX_COST: usize = 8;
-/// Instructions of the kept part that the rest comes back to, and that both
-/// halves therefore hold.
+/// Max kept-half instructions re-entered from `rest` (duplicated in both halves).
 const MAX_SHARED: usize = 0;
 /// What a split may cost: [`MAX_COST`] and [`MAX_SHARED`].
 #[derive(Clone, Copy)]
@@ -59,30 +34,6 @@ pub(crate) struct Budget {
 const MAX_REGS: usize = 8;
 const MAX_X86_SYSV_INT_REGS: usize = 6;
 
-/// `FORGE_FASTPATH_COST=<n>` (tuning): [`MAX_COST`].
-fn max_cost() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("FORGE_FASTPATH_COST").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_COST))
-}
-
-/// `FORGE_FASTPATH_SHARED=<n>` (tuning): [`MAX_SHARED`].
-fn max_shared() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("FORGE_FASTPATH_SHARED").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_SHARED))
-}
-
-/// `FORGE_FASTPATH_STATS=1` says what the pass did with each function.
-fn stats() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("FORGE_FASTPATH_STATS").is_ok_and(|v| v != "0"))
-}
-
-/// `FORGE_NO_FASTPATH=1` turns the pass off.
-fn disabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("FORGE_NO_FASTPATH").is_ok_and(|v| v != "0"))
-}
-
 /// `FORGE_NO_SHRINK_WRAP=1` disables machine-level shrink-wrapping (matching
 /// `forge-aarch64` / `forge-x86_64`), so `fastpath` keeps splitting trivial
 /// early-return guards when it is set.
@@ -91,9 +42,7 @@ pub(crate) fn shrink_wrap_env_enabled() -> bool {
     !*OFF.get_or_init(|| std::env::var_os("FORGE_NO_SHRINK_WRAP").is_some_and(|v| v != "0"))
 }
 
-/// Whether `f` will receive a stack-protector canary in codegen (matching
-/// `forge_codegen::stack_protect::needs_canary`), which disables machine
-/// shrink-wrapping.
+/// Mirrors `forge_codegen::stack_protect::needs_canary` (canaries disable shrink-wrapping).
 fn has_stack_canary(f: &Function) -> bool {
     if f.ptr_32 {
         return false;
@@ -106,17 +55,14 @@ fn has_stack_canary(f: &Function) -> bool {
     }
 }
 
-/// Whether machine-level shrink-wrapping is expected to run for `f` on the
-/// current target. When shrink-wrapping is disabled (Windows targets, variadic
-/// functions, stack-protector functions, or `FORGE_NO_SHRINK_WRAP=1`),
-/// `fastpath` keeps its existing `.slow` outlining behavior.
+/// Whether machine shrink-wrapping applies to `f`; when disabled (Win64, variadic,
+/// stack-protector, or `FORGE_NO_SHRINK_WRAP=1`), `fastpath` keeps `.slow` outlining.
 fn shrink_wrap_applies(f: &Function, target_shrink_wrap: bool) -> bool {
     target_shrink_wrap && f.sig.call_conv != forge_ir::CallConv::Win64 && f.sig.variadic_from.is_none() && !has_stack_canary(f)
 }
 
-/// May the code generator need a frame for `i`: a call, or what it lowers
-/// to one (memory operations, thread-local addresses, 128-bit arithmetic).
-/// A stack slot needs one where its address is used, see [`plan`].
+/// True if `i` requires a frame (calls, memops, TLS, landingpad, i128 ops);
+/// stack-slot address uses are checked separately in [`plan`].
 fn needs_frame(f: &Function, i: Inst) -> bool {
     match *f.inst(i) {
         InstData::Call { .. }
@@ -132,26 +78,20 @@ fn needs_frame(f: &Function, i: Inst) -> bool {
 }
 
 struct Plan {
-    /// The blocks of the rest the kept ones enter, in layout order.
+    /// Slow-path entry blocks, in layout order.
     targets: Vec<Block>,
-    /// Everything the targets reach.
+    /// Everything reachable from `targets`.
     rest: BitSet,
-    /// The parameters of the copy. The function's own come first, as its
-    /// signature has them: they are in the registers they travel in. The
-    /// others are shared by the targets, each of which hands over what is
-    /// live where it is entered.
+    /// Parameters of `f.slow` (original params first, then shared target slots).
     params: Vec<AbiParam>,
-    /// Per target: the values live there, each with its parameter.
+    /// Per target: `(value, param_index)` pairs live on entry.
     live: Vec<Vec<(Value, usize)>>,
-    /// Per target: the parameter of each of its block params.
+    /// Per target: `param_index` for each of its block params.
     xfer: Vec<Vec<usize>>,
-    /// Constants and addresses the kept part computes for the rest: the
-    /// copy computes them again where it uses them.
+    /// Kept-half constants/addresses rematerialized inside `f.slow`.
     remat: Vec<Value>,
-    /// Block of each value's definition.
+    /// Defining block of each kept-half value.
     home: Vec<Block>,
-    /// Instructions both halves hold, instructions kept, cold targets.
-    shape: (usize, usize, usize),
 }
 
 /// A value any block can compute again: a constant or an address.
@@ -355,12 +295,9 @@ fn rest_has_cycle(f: &Function, rest: &BitSet) -> bool {
     false
 }
 
-/// Reject splitting functions whose outlined `rest` is non-cold and whose kept
-/// half is merely a trivial early-return guard (returning void, constants, or
-/// unmodified parameters without performing real fast-path work). Outlining
-/// the common body into a distant `.slow` symbol hurts iTLB and adds a tail
-/// call on the hot path, while machine-level shrink-wrapping already avoids
-/// the prologue/epilogue on the early return in place.
+/// Rejects splitting when `rest` is non-cold and `keep` is only a trivial
+/// early-return guard: outlining the common body adds a hot tail call and hurts
+/// iTLB, whereas machine shrink-wrapping handles the early return in place.
 fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: &BitSet, rest: &BitSet, targets: &[Block]) -> bool {
     if targets.iter().all(|&t| target_is_cold(f, decls, t)) {
         return false;
@@ -377,9 +314,7 @@ fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: 
             }
         }
     }
-    // Find blocks in `keep` that cannot reach `targets` through `keep`:
-    // these execute exclusively on the early-return side (not shared setup
-    // before the guard branch).
+    // Blocks in `keep` that cannot reach `targets` (early-return-only blocks).
     let n = f.blocks.len();
     let mut reaches_rest = BitSet::new(n);
     let mut stack: Vec<usize> = Vec::new();
@@ -464,9 +399,7 @@ fn is_trivial_early_exit(f: &Function, decls: &ModuleDecls, entry: Block, keep: 
 
 fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win64: bool, shrink_wrap: bool, addresses: &mut bool) -> Result<Plan, &'static str> {
     let n = f.blocks.len();
-    // The blocks the entry reaches through blocks that need no frame and
-    // are not cold. Only those, and the ones they leave for, are looked at:
-    // most functions call something right away.
+    // Blocks reachable from `entry` through non-cold, frame-free blocks.
     let mut bad = BitSet::new(n);
     let mut clean = BitSet::new(n);
     let mut keep;
@@ -556,7 +489,6 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     if shrink_wrap_applies(f, shrink_wrap) && is_trivial_early_exit(f, decls, entry, &keep, &rest, &targets) {
         return Err("trivial early exit");
     }
-    let shape = (shared, keep.iter().map(|b| f.blocks[b].insts.len()).sum::<usize>(), targets.iter().filter(|t| f.blocks[t.index()].cold).count());
     // Where the kept blocks define each of their values.
     let mut home = vec![Block::INVALID; f.values.len()];
     for b in keep.iter() {
@@ -613,9 +545,7 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     if many {
         return Err("too many values");
     }
-    // Their liveness over the rest: a target is handed what is live where
-    // it is entered. (A value both halves define is dead from its
-    // definition in the copy up.)
+    // Backward liveness over `rest` (re-definitions inside `rest` kill upward liveness).
     let mut kills = vec![0u64; n];
     for (k, &v) in cands.iter().enumerate() {
         kills[home[v.index()].index()] |= 1 << k;
@@ -634,9 +564,7 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
             live_in[b.index()] = new;
         }
     }
-    // Parameters. The function's own keep their places; a target puts each
-    // other value it hands over in a parameter of its type that it does not
-    // use yet.
+    // Assign parameters: keep original param slots; pack remaining live/xfer values.
     let own = f.block_params(entry);
     if own.len() != f.sig.params.len() {
         return Err("parameters");
@@ -694,11 +622,9 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
     // parameter no target hands over goes first when there are too many.
     let fn_win64 = f.sig.call_conv == forge_ir::CallConv::Win64 || (win64 && f.sig.call_conv != forge_ir::CallConv::SysV64);
     let fits = |params: &[AbiParam]| {
-        // `ByVal` arguments travel on the caller's stack and cannot be
-        // forwarded as `ByVal` in a register-only tail call. Returning `false`
-        // forces the trim path below, where any kept `ByVal` parameter becomes
-        // an `ArgPurpose::Normal` pointer: the callee-owned stack copy remains
-        // valid across the tail-call `jmp`.
+        // `ByVal` travels on the caller's stack and cannot be tail-called directly;
+        // forcing the trim path turns kept `ByVal` params into `Normal` pointers
+        // whose callee-owned stack copy remains valid across the tail-call `jmp`.
         if params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. })) {
             return false;
         }
@@ -734,7 +660,7 @@ fn plan_in(f: &Function, decls: &ModuleDecls, entry: Block, budget: Budget, win6
             *j = renum[*j];
         }
     }
-    Ok(Plan { targets, rest, params, live, xfer, remat: again, home, shape })
+    Ok(Plan { targets, rest, params, live, xfer, remat: again, home })
 }
 
 fn zero(f: &mut Function, ty: Type, out: &mut Vec<Inst>) -> Value {
@@ -783,11 +709,8 @@ fn slow_half(f: &Function, p: &Plan, name: &str) -> (Function, bool) {
     let e = g.create_block();
     let ep: Vec<Value> = p.params.iter().map(|a| g.append_block_param(e, a.ty)).collect();
     let sel = (p.targets.len() > 1).then(|| g.append_block_param(e, Type::I32));
-    // A value the copy does not define again, in the same parameter
-    // wherever it is handed over, is that parameter. The others live in a
-    // stack slot of the copy: a target writes what it is entered with, a
-    // definition the copy has too writes again, the uses read. `sroa`
-    // makes block params of that.
+    // Values never redefined in `rest` with a single param slot map directly;
+    // others spill through temporary stack slots for `sroa` to reconstruct phis.
     let mut direct: FxHashMap<Value, Value> = FxHashMap::default();
     let mut slots: FxHashMap<Value, StackSlot> = FxHashMap::default();
     for &(v, j) in p.live.iter().flatten() {
@@ -980,9 +903,7 @@ fn passes_address(f: &Function) -> bool {
     })
 }
 
-/// Gives every edge that hands the address of a stack slot to its target a
-/// block of its own: the block then stands for the edge in the rest (the
-/// copy computes the address there), and the block the edge leaves can stay.
+/// Splits edges passing a `StackAddr` into trampoline blocks so predecessors stay frame-free.
 fn split_address_edges(f: &mut Function) -> bool {
     let mut changed = false;
     for k in 0..f.layout.len() {
@@ -1020,7 +941,7 @@ fn split_address_edges(f: &mut Function) -> bool {
 }
 
 pub fn run(m: &mut Module, level: OptLevel, win64: bool, target_shrink_wrap: bool) -> bool {
-    !disabled() && run_with(m, level, Budget { cost: max_cost(), shared: max_shared() }, win64, target_shrink_wrap && shrink_wrap_env_enabled())
+    run_with(m, level, Budget { cost: MAX_COST, shared: MAX_SHARED }, win64, target_shrink_wrap && shrink_wrap_env_enabled())
 }
 
 /// [`run`] with what a split may cost.
@@ -1037,7 +958,6 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
     if candidates.is_empty() {
         return false;
     }
-    let show_stats = stats();
     let analyze_one = |k: usize| {
         let f = m.bodies[k].as_ref().unwrap();
         let mut p = plan(f, &m.decls, budget, win64, shrink_wrap);
@@ -1079,30 +999,16 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
     // Debug info: where each function's entry is (built for the first split).
     let mut debug_at: Option<FxHashMap<FuncId, usize>> = None;
     for (k, planned) in candidates.into_iter().zip(plans) {
-        let (replacement, p) = match planned {
-            Ok(plan) => plan,
-            Err(why) => {
-                if show_stats {
-                    eprintln!("fastpath: {} left alone: {why}", m.bodies[k].as_ref().unwrap().name);
-                }
-                continue;
-            }
-        };
+        let Ok((replacement, p)) = planned else { continue };
         let id = FuncId::new(k);
         let name = format!("{}.slow", m.decls.func(id).name);
         if m.decls.func_by_name(&name).is_some() {
-            if show_stats {
-                eprintln!("fastpath: {} left alone: its name", m.bodies[k].as_ref().unwrap().name);
-            }
             continue;
         }
         let nounwind = m.decls.func(id).nounwind;
         let target_features = m.decls.func(id).target_features.clone();
         let mut f = replacement.unwrap_or_else(|| m.bodies[k].take().unwrap());
         m.bodies[k] = None;
-        if show_stats {
-            eprintln!("fastpath: {} split, targets {} cold {} shared {} kept {} of {} params {}", f.name, p.targets.len(), p.shape.2, p.shape.0, p.shape.1, f.num_live_insts(), p.params.len());
-        }
         let (mut g, slots) = slow_half(&f, &p, &name);
         if f.pgo_entry_count.is_some() {
             let slow_cnt: u64 = p
@@ -1119,9 +1025,7 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
         m.decls.funcs[slow.index()].inline = InlineHint::Never;
         m.decls.funcs[slow.index()].nounwind = nounwind;
         m.decls.funcs[slow.index()].target_features = target_features;
-        // Debug info: the slow half is code of the function it was split
-        // from (its instructions keep their locations): a line table for
-        // it too, under its own symbol.
+        // Clone debug entry so `f.slow` gets its own line table under the new symbol.
         if let Some(dbg) = m.decls.debug.as_deref_mut() {
             let at = debug_at.get_or_insert_with(|| dbg.funcs.iter().enumerate().map(|(i, d)| (d.func, i)).collect());
             if let Some(&i) = at.get(&id) {
@@ -1177,101 +1081,46 @@ pub(crate) fn run_with(m: &mut Module, level: OptLevel, budget: Budget, win64: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::parse;
 
     fn run_case(src: &str, x86_64: bool, win64: bool) -> (Module, bool) {
-        let mut m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let mut m = parse(src);
         m.decls.x86_64 = x86_64;
         let changed = run_with(&mut m, OptLevel::O3, Budget { cost: 8, shared: 8 }, win64, true);
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
         (m, changed)
     }
 
+    fn int_args_ir(n: usize, live_start: usize) -> String {
+        let work_tys = vec!["i64"; n - live_start].join(", ");
+        let fn_tys = vec!["i64"; n].join(", ");
+        let params = (0..n).map(|i| format!("v{i}: i64")).collect::<Vec<_>>().join(", ");
+        let args = (live_start..n).map(|i| format!("v{i}")).collect::<Vec<_>>().join(", ");
+        let last = n - 1;
+        format!(
+            "decl @work({work_tys}) -> i64 import\nfunc @f({fn_tys}) -> i64 export {{\nblock0({params}):\n  brif v0, block1, block2\nblock1:\n  a = iadd v1, v{last}\n  return a\nblock2:\n  r = call @work({args})\n  return r\n}}\n"
+        )
+    }
+
     #[test]
     fn fastpath_enforces_x86_sysv_6_int_cap_win64_4_cap_and_byval_trim() {
-        // 6 live int args: splits on SysV x86-64 (cap 6), rejected on Win64 (cap 4).
-        let six_live = r#"
-decl @work(i64, i64, i64, i64, i64, i64) -> i64 import
-func @six(i64, i64, i64, i64, i64, i64) -> i64 export {
-block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v1, v2
-  return a
-block2:
-  r = call @work(v0, v1, v2, v3, v4, v5)
-  return r
-}
-"#;
-        let (m, changed) = run_case(six_live, true, false);
-        assert!(changed, "6 live ints must split on SysV x86-64");
-        assert_eq!(m.decls.func(m.decls.func_by_name("six.slow").unwrap()).sig.params.len(), 6);
-        assert!(!run_case(six_live, true, true).1, "6 live ints must not split on Win64 (cap 4)");
-
-        // 7 live int args: rejected on SysV x86-64 (cap 6), splits on AArch64 (cap 8).
-        let seven_live = r#"
-decl @work(i64, i64, i64, i64, i64, i64, i64) -> i64 import
-func @seven(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
-block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v1, v2
-  return a
-block2:
-  r = call @work(v0, v1, v2, v3, v4, v5, v6)
-  return r
-}
-"#;
-        assert!(!run_case(seven_live, true, false).1, "7 live ints must not split on SysV x86-64");
-        assert!(run_case(seven_live, false, false).1, "7 live ints must still split on AArch64");
-
-        // 7 total int args with 1 dead in slow path: trims down to 6 and splits on SysV x86-64.
-        let seven_trims_to_six = r#"
-decl @work(i64, i64, i64, i64, i64, i64) -> i64 import
-func @trim6(i64, i64, i64, i64, i64, i64, i64) -> i64 export {
-block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v1, v6
-  return a
-block2:
-  r = call @work(v1, v2, v3, v4, v5, v6)
-  return r
-}
-"#;
-        let (m, changed) = run_case(seven_trims_to_six, true, false);
-        assert!(changed, "7 int args with 1 dead in slow path must trim to 6 on SysV x86-64");
-        assert_eq!(m.decls.func(m.decls.func_by_name("trim6.slow").unwrap()).sig.params.len(), 6);
-
-        // 4 live int args on Win64: fits (cap 4); 5 live int args on Win64: rejected.
-        let four_live = r#"
-decl @work(i64, i64, i64, i64) -> i64 import
-func @four(i64, i64, i64, i64) -> i64 export {
-block0(v0: i64, v1: i64, v2: i64, v3: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v1, v2
-  return a
-block2:
-  r = call @work(v0, v1, v2, v3)
-  return r
-}
-"#;
-        let five_live = r#"
-decl @work(i64, i64, i64, i64, i64) -> i64 import
-func @five(i64, i64, i64, i64, i64) -> i64 export {
-block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v1, v2
-  return a
-block2:
-  r = call @work(v0, v1, v2, v3, v4)
-  return r
-}
-"#;
-        assert!(run_case(four_live, true, true).1, "4 live ints must split on Win64");
-        assert!(!run_case(five_live, true, true).1, "5 live ints must not split on Win64");
-        assert!(run_case(five_live, true, false).1, "5 live ints must split on SysV x86-64");
+        // (n_params, live_start, x86_64, win64, expected_slow_params)
+        for (n, live_start, x86_64, win64, expect) in [
+            (6, 0, true, false, Some(6)),
+            (6, 0, true, true, None),
+            (7, 0, true, false, None),
+            (7, 0, false, false, Some(7)),
+            (7, 1, true, false, Some(6)),
+            (4, 0, true, true, Some(4)),
+            (5, 0, true, true, None),
+            (5, 0, true, false, Some(5)),
+        ] {
+            let (m, changed) = run_case(&int_args_ir(n, live_start), x86_64, win64);
+            assert_eq!(changed, expect.is_some(), "n={n} live_start={live_start} x86={x86_64} win64={win64}");
+            if let Some(k) = expect {
+                assert_eq!(m.decls.func(m.decls.func_by_name("f.slow").unwrap()).sig.params.len(), k);
+            }
+        }
 
         // `ByVal` forces the trim path and kept `ByVal` params become `Normal` pointers.
         let byval_case = r#"
@@ -1288,7 +1137,7 @@ block2:
 }
 "#;
         let (m, changed) = run_case(byval_case, true, false);
-        assert!(changed, "ByVal param should take trim path and split");
+        assert!(changed);
         let slow_sig = &m.decls.func(m.decls.func_by_name("with_byval.slow").unwrap()).sig;
         assert_eq!(slow_sig.params.len(), 2);
         assert!(slow_sig.params.iter().all(|p| p.purpose == ArgPurpose::Normal), "{slow_sig:?}");
@@ -1296,41 +1145,20 @@ block2:
 
     #[test]
     fn fastpath_skips_opt_size_functions_in_o3_module() {
-        let src = r#"
-decl @work(i64, i64) -> i64 import
-func @o3_fn(i64, i64) -> i64 export {
-block0(v0: i64, v1: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v0, v1
-  return a
-block2:
-  r = call @work(v0, v1)
-  return r
-}
-func @size_fn(i64, i64) -> i64 export {
-  opt_cap 2
-  opt_size s
-block0(v0: i64, v1: i64):
-  brif v0, block1, block2
-block1:
-  a = iadd v0, v1
-  return a
-block2:
-  r = call @work(v0, v1)
-  return r
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        let changed = run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, false);
-        assert!(changed);
-        assert!(m.decls.func_by_name("o3_fn.slow").is_some(), "O3 function should split");
-        assert!(m.decls.func_by_name("size_fn.slow").is_none(), "opt_size=s function must not split");
+        let body = "block0(v0: i64, v1: i64):\n  brif v0, block1, block2\nblock1:\n  a = iadd v0, v1\n  return a\nblock2:\n  r = call @work(v0, v1)\n  return r\n";
+        let src = format!(
+            "decl @work(i64, i64) -> i64 import\nfunc @o3_fn(i64, i64) -> i64 export {{\n{body}}}\nfunc @size_fn(i64, i64) -> i64 export {{\n  opt_cap 2\n  opt_size s\n{body}}}\n"
+        );
+        let mut m = parse(&src);
+        assert!(run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, false));
+        assert!(m.decls.func_by_name("o3_fn.slow").is_some());
+        assert!(m.decls.func_by_name("size_fn.slow").is_none());
     }
 
     #[test]
     fn trivial_const_store_early_exit_does_not_split_main_body() {
-        let src = r#"
+        let mut m = parse(
+            r#"
 decl @work(i64, i64) -> i64 import
 func @format_like(i64, i64) -> i64 export {
   opt_cap 2
@@ -1352,9 +1180,9 @@ block3(x: i64):
 block4:
   return x
 }
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
+"#,
+        );
         let _ = run_with(&mut m, OptLevel::O3, Budget { cost: MAX_COST, shared: MAX_SHARED }, false, true);
-        assert!(m.decls.func_by_name("format_like.slow").is_none(), "trivial const-store early exit must not banish main body to .slow");
+        assert!(m.decls.func_by_name("format_like.slow").is_none());
     }
 }

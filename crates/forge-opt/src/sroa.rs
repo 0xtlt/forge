@@ -1,23 +1,10 @@
 //! Scalar replacement of aggregates + mem2reg.
 //!
-//! A stack slot is promoted when its address is only used by non-volatile
-//! loads and stores (through constant offsets), or as a `memcpy`/`memmove`/
-//! `memset` operand with a small constant length; if the address escapes
-//! (passed to a call, stored, used as a block argument, ...), the blocks
-//! reachable from the escaping uses keep memory semantics and everything else
-//! is still promoted: on every edge entering that escaped region the promoted
-//! fields are stored back to the slot (within a bounded budget). Memory
-//! operations touching
-//! such slots are first expanded into loads/stores, chunked along the field
-//! boundaries of the slots involved. Accesses are then partitioned into
-//! fields: identical `(offset, size)` accesses form a field of that type
-//! (int/float punning via `bitcast`); overlapping accesses of different sizes
-//! form an integer field (≤ 8 bytes) accessed with shifts/masks
-//! (little-endian). An overlap too wide to represent stays in memory.
-//! Each representable field becomes an SSA variable: block params are
-//! placed at the iterated dominance frontier of its stores, pruned by
-//! liveness, and uses are renamed in one dominator-tree walk. Reads of
-//! never-written bytes produce zero.
+//! Promotes stack slots accessed via constant-offset non-volatile loads/stores or small
+//! constant-length memops (expanding them along field cuts). Escaping slots keep memory
+//! semantics only in blocks reachable from escapes, storing promoted fields back on entry
+//! edges (within budget). Overlapping accesses up to 8 bytes merge into shift/mask integer
+//! fields (little-endian); unwritten bytes read as zero.
 
 use std::collections::VecDeque;
 
@@ -32,9 +19,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    // Only a copy from a data symbol (whole, or a store of a piece loaded
-    // from one) can initialize a slot to constant data. Other copies need
-    // no whole-function constant-copy analysis.
+    // Constant-copy analysis is only needed if a slot copies from a data symbol.
     let c = f.layout_insts().any(|(_, i)| crate::slotfwd::is_const_copy_candidate(f, i)) && crate::slotfwd::const_copies(f, cx);
     let a = crate::slotfwd::run(f, cx);
     let changed = sroa_with_cx(f, cx) | a | c;
@@ -47,36 +32,18 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
 }
 
 const MAX_MEMOP_EXPAND: u64 = 128;
-/// Fixed-size `MemOp::Copy`/`Move`/`Set` touching a `Type::V256`-accessed slot
-/// (such as 4-way AVX2 ChaCha20's 256-byte `8 x v256` state) expand up to this
-/// many bytes (at most 8 `v256` loads + 8 `v256` stores).
+/// Max size for expanding `MemOp`s touching a `V256`-accessed slot (<= 8 `v256` chunks).
 const MAX_V256_MEMOP_EXPAND: u64 = 256;
-/// A copy or move of `MAX_MEMOP_EXPAND < len <= MAX_V256_MEMOP_EXPAND`
-/// bytes between two promotable slots without `Type::V256` accesses is
-/// expanded when it runs in a loop and the fields of both slots cut it into
-/// at most this many loads (and as many stores): a state of words passed by
-/// value from one temporary to the next (the 4-block ChaCha state of
-/// `rand_chacha`'s portable backend, 32 x `i64`, copied in and out of every
-/// double round), not a byte buffer. Outside a loop such a copy is a move
-/// of a large value (`syn`'s `Expr` from one temporary to the next): as
-/// pieces it would only go through 32 registers on its way to memory (and
-/// their spills), where the whole copy is a few 32-byte vector moves.
+/// Max pieces for expanding an in-loop slot-to-slot copy of `(MAX_MEMOP_EXPAND, MAX_V256_MEMOP_EXPAND]` bytes.
+/// Straight-line copies stay whole to avoid excessive register pressure.
 const MAX_WIDE_COPY_PIECES: usize = 32;
-/// Copies and fills of up to this many bytes are expanded on wasm32 even
-/// for slots that are only copied (see [`expand_memops`]): one `i64` load
-/// and store.
+/// Max bytes expanded on wasm32 even for copy-only slots (one `i64` load+store).
 const WASM_MEMOP_INLINE: u128 = 8;
-/// Field stores on the edges entering escaped regions (accesses x edges,
-/// over the slots promoted outside their escaped region) a function may
-/// have, in all and per instruction, before the slots that need more than
-/// `MAX_SLOT_STORE_BACKS` stay in memory.
+/// Per-function/per-inst store-back budget before heavy slots (> `MAX_SLOT_STORE_BACKS`) stay in memory.
 const MAX_STORE_BACKS: usize = 4096;
 const MAX_STORE_BACKS_PER_INST: usize = 16;
 
-/// Block params are indexed by `u16`: each promoted variable may add one
-/// param to a join block, so the promoted variables of a function plus the
-/// params a block already has must stay within the `u16::MAX + 1` indices
-/// `u16` can address. Past that, the remaining slots stay in memory.
+/// Cap promoted variables + existing block params to fit `u16` param indices.
 fn fits_param_budget(existing_max: usize, promoted: usize, new: usize) -> bool {
     const MAX_PARAMS: usize = u16::MAX as usize + 1;
     existing_max
@@ -86,33 +53,13 @@ fn fits_param_budget(existing_max: usize, promoted: usize, new: usize) -> bool {
 }
 
 const MAX_SLOT_STORE_BACKS: usize = 32;
-/// Field stores on the unwind edges entering a slot's escaped region (the
-/// same bound, over the edges that lead to cleanup code) a slot may need
-/// before it stays in memory, whatever the function's budget. A local
-/// that the cleanup code drops through a call escapes there only: with
-/// `n` calls that may unwind while it is live, promoting it stores every
-/// field on `n` edges, in code that runs when a panic unwinds, and keeps
-/// the fields alive up to each of those calls. carnet's perf bench had
-/// 111 000 stores in its cleanup code, a fifth of it: with this limit
-/// its `__text` is 5.2% smaller for as many instructions retired, and
-/// syn's with `panic=unwind` 5.7% smaller for 0.6% more. Below the limit
-/// are the `String`s and `Vec`s that nine or ten calls may unwind past
-/// (three fields, 27 to 30 stores): promoted, their drop on the normal
-/// path folds, and with a limit of 24 carnet's code is 2.8% larger than
-/// with 32. Nothing changes without `panic=unwind`.
+/// Per-slot cap on unwind-edge store-backs; slots exceeding this stay in memory to avoid cleanup bloat.
 const MAX_PAD_STORE_BACKS: usize = 32;
 
-/// Field stores on the edges into escaped regions a function has before
-/// the edges that store the same share them (see [`insert_store_backs`]).
-/// Many slots that are each below the limits above add up.
+/// Threshold of escape-edge store-backs before sharing identical store-backs across edges.
 const MAX_PRIVATE_STORE_BACKS: usize = 32;
 
-/// Profitability caps for promoting a slot across `nocapture` call sync sites.
-///
-/// A `readonly` sync only needs pre-call stores (0 reloads), whereas a writing
-/// (`!readonly`) sync needs both pre-call stores and post-call reloads of every
-/// field (`2 * fields.len()` ops per call) and extends live ranges across calls.
-/// Slots that exceed these limits fall back to ordinary escaped-region handling.
+/// Profitability caps for syncing a promoted slot across `nocapture` calls (`readonly` stores only; RW stores + reloads).
 const MAX_RO_SYNC_FIELDS: usize = 4;
 const MAX_RO_SYNC_OPS: usize = 16;
 const MAX_RW_SYNC_FIELDS: usize = 2;
@@ -145,14 +92,9 @@ struct SlotUses {
     volatile_v128_load: bool,
     /// Saw a volatile access other than a `v128` load, or an out-of-bounds access.
     other_bad: bool,
-    /// Blocks where the address escapes. Everything reachable from them
-    /// (the "escaped region") keeps using memory; the rest is promoted and
-    /// the values are stored back on edges entering the escaped region.
+    /// Blocks reachable from escapes keep memory semantics; store-backs run on entry edges.
     escapes: SmallVec<[Block; 2]>,
-    /// Calls that may touch the slot but do not keep its address
-    /// (`nocapture`): the fields are stored before the call and, unless
-    /// `readonly`, read back after it, instead of keeping the whole reachable
-    /// region in memory.
+    /// `nocapture` calls synchronized by pre-call stores and (unless `readonly`) post-call reloads.
     syncs: Vec<SyncUse>,
     accesses: SmallVec<[Access; 4]>,
     memops: Vec<(Inst, Block)>,
@@ -484,9 +426,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
         }
     }
     if has_wide_memop {
-        // Only keep `128 < len <= 256` memops when at least one side touches a
-        // `v256_slots` member (and constant byte for `Set`). Everything else
-        // escapes as before so non-AVX functions never gain `V256` ops.
+        // Only keep `(128, 256]`-byte memops when touching `v256_slots` (const byte for `Set`).
         let derived_v256 = |a: &Analysis, v: Value| -> bool {
             a.derived_of::<RESOLVED>(f, v)
                 .is_some_and(|(s, _)| !a.slots[s.index()].bad && a.v256_slots.contains(s.index()))
@@ -502,10 +442,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
                 let Some((_, k)) = iconst_of(f, len) else { continue };
                 let len_u64 = k as u64;
                 if len_u64 <= MAX_MEMOP_EXPAND {
-                    // A large (> 64 B) scalar-only slot with > 8 distinct fields
-                    // copied to/from external memory inside a loop would expand
-                    // vector memcpy into scalar loads/stores and turn all fields
-                    // into loop-carried GPR phis that spill heavily.
+                    // Keep large (>64B, >8 fields) scalar-only external copies in loops whole to avoid GPR spills.
                     if len_u64 > 64
                         && matches!(kind, MemOpKind::Copy | MemOpKind::Move)
                         && !a.v256_slots.contains(si)
@@ -565,10 +502,7 @@ fn analyze_inner<const RESOLVED: bool>(f: &Function, rpo: &[Block], mut derived:
     a
 }
 
-/// The loads a copy of `len` bytes between the two promotable slots at
-/// `sides` expands into (see [`expand_memops`]): cut at every field
-/// boundary either slot has inside the copy, each piece moved in 8-, 4-,
-/// 2- and 1-byte chunks. `None` when a side is not a promotable slot.
+/// Piece count of a slot-to-slot copy cut along both slots' field boundaries (`None` if either isn't promotable).
 fn wide_copy_pieces(a: &Analysis, sides: [Option<(StackSlot, i64)>; 2], len: u64) -> Option<usize> {
     let len = i64::try_from(len).ok()?;
     let mut cuts: Vec<i64> = vec![0, len];
@@ -677,10 +611,7 @@ fn demote_syncs_to_escapes(su: &mut SlotUses) {
     }
 }
 
-/// Demotes `nocapture` syncs that cannot be profitable regardless of later
-/// access splitting (e.g. `sret`/out-param slots with no direct caller stores
-/// or slots exceeding the static sync-count caps), so `restrict` can take its
-/// entry-escape fast path and skip unnecessary analysis work.
+/// Demotes statically unprofitable `nocapture` syncs (e.g. `sret` or over cap) before `restrict`.
 fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
     for si in 0..an.slots.len() {
         let (bad, has_escapes, sync_len, rw_syncs, has_accesses, has_memops) = {
@@ -726,11 +657,7 @@ fn prefilter_hopeless_syncs(f: &Function, an: &mut Analysis) {
                 continue;
             }
         }
-        // Demote before `expand_memops` whenever the slot already exceeds the
-        // sync field cap (via direct accesses or a bulk MemOp wider than
-        // `max_fields` max-width chunks). Otherwise `expand_memops` would
-        // scalarize large struct copies (e.g. 160B points across `nocapture`
-        // calls) that `filter_unprofitable_syncs` immediately demotes later.
+        // Demote slots already over the sync field cap before `expand_memops` avoids scalarizing bulk MemOps.
         let max_chunk: u64 = if an.v256_slots.contains(si) {
             32
         } else if !f.ptr_32 && rw_syncs == 0 {
@@ -809,10 +736,7 @@ fn filter_unprofitable_syncs(
             demoted.push(si);
             continue;
         }
-        // Fast path avoiding LoopInfo construction when weights are trivial:
-        // - all accesses and syncs in a single block (weights cancel out),
-        // - all syncs in `entry` (weight 1) and `static_ops < map.len()`,
-        // - all accesses in `entry` (weight 1) and `static_ops >= map.len()`.
+        // Skip `LoopInfo` when all accesses/syncs are in one block or entry-weight bounds decide immediately.
         let first_blk = sync_plan[0].block;
         let same_block = sync_plan.iter().all(|s| s.block == first_blk)
             && map.iter().all(|&(idx, _, _)| su.accesses[idx].block == first_blk);
@@ -940,9 +864,7 @@ fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     if f.slots.is_empty() {
         return false;
     }
-    // Store-back edges must not turn a shared landingpad's unwind
-    // predecessors into ordinary jumps: a later pad split would lose
-    // their exception pointer. Capture it on private pads first.
+    // Capture landingpad exception on private pads before store-back edges split them.
     let split = forge_ir::unwind::needs_unwind_split(f) && forge_ir::unwind::split_unwind_edges(f);
     if split {
         crate::util::pipe_fast_mark_cfg_dirty();
@@ -966,9 +888,7 @@ fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
     let entry = rpo.first().copied().unwrap_or(Block::INVALID);
     let mut kept_derived = DERIVED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut an = analyze(f, rpo, kept_derived, cx);
-    // Local slots seen only through ordinary loads, stores and fixed-size
-    // byte copies need at most the alignment of the widest native load.
-    // Keep the declared alignment wherever the address itself is observable.
+    // Non-escaping slots only need alignment up to the widest native load.
     let mut relaxed = false;
     for (slot, uses) in f.slots.iter_mut().zip(&an.slots) {
         let max_align = match uses.accesses.iter().map(|x| x.ty.bytes()).max() {
@@ -1051,14 +971,8 @@ fn sroa_inner(f: &mut Function, cx: Option<&PassCtx>) -> bool {
 
 // ------------------------------------------------------------ memop expansion
 
-/// Expands small constant-length memory operations touching promotable slots
-/// into loads and stores.
-///
-/// On wasm32 (32-bit addresses) `memory.copy` and `memory.fill` are one
-/// instruction each, where the expansion is a load and a store per word: a
-/// copy longer than [`WASM_MEMOP_INLINE`] bytes is expanded only for a slot
-/// whose fields are read or written one by one, which promotion then turns
-/// into values. A slot only ever copied in and out keeps its bulk copies.
+/// Expands small constant-length memops touching promotable slots into loads/stores.
+/// On wasm32, copies longer than [`WASM_MEMOP_INLINE`] expand only for slots with direct field accesses.
 fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
     let mut todo = BitSet::new(f.insts.len());
     for su in &an.slots {
@@ -1088,14 +1002,8 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
     if todo.is_empty() {
         return false;
     }
-    // Track promotable slots that cannot safely use V128 chunking:
-    // - slots in a slot-to-slot MemOp chain reaching a scalar access or
-    //   misaligned MemOp offset (so chained MemOps never produce conflicting
-    //   16-byte vs narrower cuts on a shared slot);
-    // - slots touched by a dynamic `memset` (which cannot use V128 constants)
-    //   or a non-readonly `nocapture` sync (avoiding wide-reload STLF stalls);
-    // - slots copied from an escaped slot with narrow (< 8B) stores (<= 64B),
-    //   preserving narrow cuts and avoiding STLF stalls.
+    // Exclude slots from V128 chunking when chained to scalar/misaligned accesses,
+    // touched by dynamic memset or RW `nocapture` syncs, or copied from narrow-written escaped slots (<=64B).
     let mut v128_blocked = BitSet::new(f.slots.len());
     if !f.ptr_32 {
         let mut s2s_edges: Vec<(usize, usize)> = Vec::new();
@@ -1196,11 +1104,7 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
                     let mut allow_v128 = !f.ptr_32 && len >= min_v128 && (kind != MemOpKind::Set || set_const.is_some());
                     let mut add_cuts = |v: Value| {
                         if let Some((s, o)) = an.derived(f, v) {
-                            // A slot that stays in memory here (not
-                            // promotable, or this copy is in its escaped
-                            // region) has no fields to cut along: the copy
-                            // of a buffer filled byte by byte would move
-                            // as that many byte loads.
+                            // Non-promotable or escaped slots have no field cuts to follow.
                             let su = &an.slots[s.index()];
                             if su.bad || !su.memops.iter().any(|&(m, _)| m == i) {
                                 return;
@@ -1252,14 +1156,7 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
                     add_cuts(dst);
                     if kind != MemOpKind::Set {
                         add_cuts(src);
-                        // If `src` is an escaped stack slot written with only a
-                        // few narrow (< 8 byte) store fields inside the copied
-                        // range (e.g. a struct's `bool`/`u8` tag next to
-                        // uninitialized padding written on a fast path before a
-                        // merge and copy, as opposed to a byte-array buffer),
-                        // align the copy cuts to those stores so we neither
-                        // trigger a store-to-load forwarding stall (narrow store
-                        // followed by 8-byte load) nor block dead-padding DCE.
+                        // Align cuts to sparse narrow (<8B) stores in an escaped source slot to avoid STLF stalls and keep padding dead.
                         if len <= 64
                             && let Some((s, o)) = an.derived(f, src)
                             && (an.slots[s.index()].bad || !an.slots[s.index()].memops.iter().any(|&(m, _)| m == i))
@@ -1294,12 +1191,7 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
                                     (!dsu.bad && dsu.memops.iter().any(|&(m, _)| m == i)).then_some((dsu, doff))
                                 });
                                 for (lo, hi) in narrow {
-                                    // Never cut inside or partially across an
-                                    // existing access on `dst` (e.g. an `i32`
-                                    // load at `+1..+5` or an `i64` load at
-                                    // `+0..+8` of a packed `Option<[u8; 4]>`):
-                                    // cutting across it forces SROA to reassemble
-                                    // the scalar with shifts/ORs.
+                                    // Never cut across an existing wider access on `dst` (avoids shift/OR reassembly).
                                     let splits_dst = dst_slot.is_some_and(|(dsu, doff)| {
                                         dsu.accesses.iter().any(|acc| {
                                             let dlo = acc.off.wrapping_sub(doff);
@@ -1324,10 +1216,7 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
                     let mut chunks: Vec<(i64, Type)> = Vec::new();
                     for w in cuts.windows(2) {
                         let (mut p, end) = (w[0], w[1]);
-                        // A vector moves as one value: the slot then has a
-                        // single vector field, where narrower stores followed
-                        // by a vector load would keep it in memory (and defeat
-                        // store-to-load forwarding).
+                        // Move vector fields as whole vector chunks so the slot stays promotable.
                         if let Some(&(_, vty)) = vecs.iter().find(|&&(off, ty)| off == p && end - p == i64::from(ty.bytes())) {
                             chunks.push((p, vty));
                             continue;
@@ -1350,10 +1239,7 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
                         }
                     }
                     let fl = MemFlags::trusted();
-                    // A chunk starts at a cut, which follows a field
-                    // boundary, and an operand's base is any pointer: it is
-                    // `aligned` only where the base is a stack slot access
-                    // that leaves the sum a multiple of the chunk's width.
+                    // Claim `ALIGNED` only when the base is a stack slot whose offset + cut aligns to chunk width.
                     let aligned = |der: Option<(StackSlot, i64)>, off: i64, ty: Type| {
                         der.is_some_and(|(s, o)| {
                             f.slots[s.index()].align >= ty.bytes()
@@ -1443,25 +1329,9 @@ fn expand_memops(f: &mut Function, an: &Analysis, x86_64: bool) -> bool {
     changed
 }
 
-/// Coalesces contiguous copies of a whole `vt` vector (`V256`: 4x 64-bit,
-/// 2x 128-bit, or 8x 32-bit load/store pairs; `V512`: the same chunks, twice
-/// as many, or 2x 256-bit) where at least one side touches a stack slot range
-/// that already has a `vt` access in this function.
-///
-/// Helpers without `#[target_feature(enable = "avx")]` (such as
-/// `__m256i::as_i8x32`, `ptr::write_unaligned::<__m256d>`, or generic SIMD
-/// wrappers) must lower 32-byte copies as scalar chunks when compiled on their
-/// own. Once inlined into an AVX/AVX2/FMA caller, those scalar copies create
-/// mixed `V256` + scalar accesses on the intermediate `sret`/`byref` slots and
-/// block SROA. Re-widening them here only when a `V256` access already exists
-/// in the function preserves soundness for non-AVX functions and lets SROA
-/// promote every intermediate `__m256*` slot into SSA `ymm` registers.
-///
-/// `V512` is the same story one size up: `_mm512_loadu_si512` is
-/// `ptr::read_unaligned::<__m512i>`, which, compiled without AVX512F, copies
-/// its 64 bytes as 8x `i64`. A `V512` access exists only in a function that
-/// may use `zmm` registers (an AVX512F body, or the `__m512` ABI of one), so
-/// the rewrite never brings 512-bit operations into any other function.
+/// Coalesces contiguous scalar/sub-vector copies of a whole `vt` (`V128`/`V256`/`V512`)
+/// touching a slot range that already has a `vt` access in this function (so non-AVX/AVX512
+/// functions never gain wider vector ops).
 fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
     debug_assert!(matches!(vt, Type::V128 | Type::V256 | Type::V512));
     // The vector's width in bytes, and the mask of all its bytes.
@@ -1554,12 +1424,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             .find(|&&(vs, voff)| vs == s && off >= voff && off + stride <= voff + w)
             .map(|&(_, voff)| voff)
     };
-    // For `V128`, only widen a copy touching a promotable stack slot if every
-    // existing access overlapping `[off, off + 16)` on that slot stays
-    // promotable as a `V128` field (whole 16-byte access or aligned 4/8-byte
-    // lane). Otherwise (e.g. byte-filled `[u8; 16]`), keeping two `i64` copies
-    // lets SROA promote the slot as two `i64` fields instead of leaving it on
-    // the stack.
+    // For `V128`, widen only if every overlapping access on the slot remains `V128`-promotable (whole or 4/8B lane).
     let v128_slot_promotable = |base: AddrBase, off: i64| -> bool {
         if vt != Type::V128 {
             return true;
@@ -1614,9 +1479,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
 
     const MAX_WINDOW: usize = 64;
     let entry = f.entry_block().unwrap_or(Block::INVALID);
-    // Track whether a non-escaping stack slot is written only in `entry`
-    // (immutable everywhere else in `f`), for O(1) freshness checks on
-    // CSE-deduplicated / hoisted copies from a loop-invariant vector slot.
+    // Track non-escaping slots written only in `entry` for O(1) freshness checks on hoisted loads.
     let slot_only_written_in_entry = |s: StackSlot| -> bool {
         let su = &an.slots[s.index()];
         !su.bad
@@ -1625,13 +1488,8 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             && su.accesses.iter().all(|a| !a.store || a.block == entry)
     };
     let mut load_pos_of: Vec<(Block, usize)> = vec![(Block::INVALID, 0); f.insts.len()];
-    // For each narrow load (`4`/`8`/`16` bytes), if its address lies inside a
-    // live non-volatile `store.v256` / `load.v256` at the load's position in
-    // its block, record `(v256_value, byte_offset_within_v256)`. Because the
-    // `V256` value dominates the load which dominates any store consuming the
-    // loaded value, lanes split across different slots holding the same `V256`
-    // (e.g. after CSE/slotfwd in `blake3::avx2::hash8`) still coalesce directly
-    // into `store.v256 v256_value, dst`.
+    // Record `(v256_value, byte_off)` for narrow loads inside a live non-volatile `v256` access
+    // so lanes split across different slots holding the same `V256` still coalesce to `store.v256`.
     let mut load_v256_origin: Vec<Option<(Value, i64)>> = vec![None; f.insts.len()];
     let mut live_v256: SmallVec<[(AddrBase, i64, Value); 16]> = SmallVec::new();
     for &b in &f.layout {
@@ -1730,10 +1588,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 continue;
             }
             let (src_base, src_off) = norm_addr(f, la, lo);
-            // Allow source loads either earlier in `b`, from a non-escaping
-            // slot written only in `entry` (immutable everywhere else, and not
-            // overwritten after `li`'s live index in `entry`), or from any
-            // dominating `readonly` load (e.g. `&self.v1` in `memchr`).
+            // Allow source loads from earlier in `b`, entry-only immutable slots, or dominating `readonly` loads.
             let same_block = lb == b && lp < pos;
             let entry_immutable = lb != b
                 && matches!(src_base, AddrBase::Slot(s) if slot_only_written_in_entry(s))
@@ -1784,10 +1639,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
                 continue;
             }
             let c0 = &chunks[ci];
-            // Direct `V256` provenance path: if contiguous chunks covering all
-            // 32 bytes of `dst` all come from matching byte offsets of the same
-            // SSA `V256` value (even across different source slots), emit a
-            // single `store.v256 v_val, dst` directly.
+            // Direct `V256` provenance: all 32 bytes come from matching offsets of one SSA `V256`.
             if let Some((v_val, lane_off0)) = c0.v256_origin
                 && let Some(min_dst) = Some(c0.dst_off.wrapping_sub(lane_off0)).filter(|d| d.checked_add(w).is_some())
                 && v128_slot_promotable(c0.dst_base, min_dst)
@@ -2024,10 +1876,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
             if !safe {
                 continue;
             }
-            // 2. Verify nothing between `min_load` and `store_last` writes to
-            // `src` (or synchronizes with another thread when `src` is not a
-            // private stack slot) so loading `src` at `store_last` reads the
-            // exact same bytes.
+            // 2. Ensure nothing between `min_load` and `store_last` writes `src` (or synchronizes if non-private).
             if any_same_block_load {
                 let src_private = matches!(c0.src_base, AddrBase::Slot(s) if an.slots[s.index()].private());
                 let src_entry_const = matches!(c0.src_base, AddrBase::Slot(s) if b != entry && slot_only_written_in_entry(s));
@@ -2135,11 +1984,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         changed = true;
     }
 
-    // Also coalesce constant initializations of the whole vector (4x i64 or
-    // 8x i32 constant stores for 32 bytes, e.g. from `_mm256_setr_epi8` /
-    // constant shuffle masks; twice that for 64 bytes, e.g. `_mm512_set_epi64`)
-    // into a `vt`-accessed stack slot so SROA promotes the constant to an SSA
-    // vector and LICM can hoist it out of loops.
+    // Coalesce whole-vector constant stores into `vt`-accessed slots so SROA promotes them to SSA.
     struct ConstStore {
         pos: usize,
         ty: Type,
@@ -2381,15 +2226,8 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
         changed = true;
     }
 
-    // A whole vector written in parts: one store of the parts joined. SROA
-    // promotes a slot only where every access is the whole vector.
-    // - `V512` in 16- or 32-byte vector parts (`_mm512_castsi128_si512`
-    //   stores its `__m128i` and three zero quarters): `vconcat`s. (SROA
-    //   promotes the 16-byte halves of a `V256` itself.)
-    // - Every lane the same 4- or 8-byte scalar (`u64x4::splat(x)` built
-    //   as `[x; 4]` in memory): a `splat`. Left as it was, the vector load
-    //   waits for the scalar stores to reach the cache: a store-forwarding
-    //   stall at each use.
+    // Coalesce a whole vector written in parts: `V512` sub-vectors via `vconcat`,
+    // or identical scalar stores covering every lane via `splat`.
     {
         struct Part {
             pos: usize,
@@ -2607,11 +2445,7 @@ fn coalesce_wide_copies(f: &mut Function, an: &Analysis, vt: Type) -> bool {
     changed
 }
 
-/// Splits wide constant stores (such as `store.v128 0` or `store.i64 0`
-/// initializing a local array like `[0u16; 8]`) along the narrower field
-/// boundaries of a private, non-escaped stack slot so `partition` promotes each
-/// element to an independent SSA variable without shift/mask merging or
-/// exceeding the 8-byte overlap limit.
+/// Splits wide constant stores on private slots along narrower field boundaries for clean promotion.
 fn split_wide_const_stores(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
     let const_bits_of = |f: &Function, v: Value, ty: Type| -> Option<u128> {
         let v = f.resolve(v);
@@ -2728,10 +2562,7 @@ fn narrower_cuts(su: &SlotUses, a: &Access, oftener: impl Fn(Inst) -> bool) -> O
 /// A copy's pieces: (offset relative to the copy, type).
 type Pieces = SmallVec<[(i64, Type); 8]>;
 
-/// The pieces a copy is split into at `cuts`: naturally aligned integer
-/// chunks. Bytes no narrower access covers (padding) are pieces of their
-/// own: joined to a field, they would make it wider, merged into with a
-/// mask at each of its stores.
+/// Naturally-aligned pieces between `cuts` (uncovered padding bytes stay separate).
 fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
     cuts.sort_unstable();
     cuts.dedup();
@@ -2747,25 +2578,10 @@ fn copy_pieces(mut cuts: SmallVec<[i64; 8]>) -> Pieces {
     pieces
 }
 
-/// A wide integer copy between a slot and other memory, either way
-/// (`t = load.i64 p; store t, ss+8` or `t = load.i64 ss+8; store t, p`, `t`
-/// used by nothing else), where other accesses read or write narrower parts
-/// of the range: `let mut l = *local_vars;` and `*local_vars = l;` move
-/// `miniz_oxide`'s `LocalVars { bit_buf: u64, num_bits: u32, dist: u32,
-/// counter: u32, num_extra: u8 }` a word at a time, which would make
-/// `num_bits` and `dist` one 64-bit field reached with shifts and masks on
-/// every access in the decoding loop. The copy is split at the narrower
-/// accesses' edges instead (as [`expand_memops`] splits a `memcpy`): the
-/// same bytes move, loaded where the load was and stored where the store
-/// was, and each field keeps its own width.
-///
-/// That pays where a narrower access runs in a loop the copy is not in
-/// (the fields of the decoding loop, copied in before it and out after).
-/// A copy run as often as the fields stays whole; a slot-to-slot copy
-/// outside loops is split only when neither side has memops, escaped
-/// regions, or overlapping loop-interior accesses at least as wide as the
-/// copy (leaving `ppv_lite86`'s word-wide copies from `rand_chacha`'s
-/// 32-word state to [`expand_memops`]).
+/// Splits a single-use wide integer copy (`load` + `store`) along narrower overlapping
+/// field boundaries when a narrower access is hotter (in a deeper loop) or backed by `f32`
+/// (avoiding packed shift/mask fields or int/FP bitcasts). Straight-line same-depth integer
+/// copies stay whole.
 fn f32_half_types(su: &SlotUses, a: &Access) -> Option<[Type; 2]> {
     if a.ty != Type::I64 {
         return None;
@@ -2893,11 +2709,7 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
             pieces[1].1 = t1;
         }
         let (InstData::Load { addr: la, offset: lo, .. }, InstData::Store { addr: sa, offset: so, .. }) = (*f.inst(l), *f.inst(st)) else { continue };
-        // Between two slots, keep the copy whole when either side has memops
-        // (`expand_memops` cuts a `memcpy` by its wide copies), aliases the
-        // same slot, or cannot be promoted cleanly. Otherwise (e.g. a copy
-        // through a temporary slot at loop exit), splitting avoids forcing the
-        // loop-hot slot into a wider packed integer PHI.
+        // Keep slot-to-slot copies whole if either side has memops, aliases, or escapes.
         if pieces.len() <= 1 {
             continue;
         }
@@ -2950,9 +2762,7 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
     for (l, st, pieces) in todo {
         let InstData::Load { flags: lf, addr: la, offset: lo, .. } = *f.inst(l) else { unreachable!() };
         let InstData::Store { flags: sf, addr: sa, offset: so, .. } = *f.inst(st) else { unreachable!() };
-        // Each piece sits at a multiple of its width from the start of the
-        // wider access: an aligned access stays aligned, while `ALIGN16` only
-        // survives shifts that are multiples of 16 bytes.
+        // Preserve `ALIGNED` on pieces; clear `ALIGN16` unless offset is 16-byte aligned.
         let (lf, sf) = (lf.without(MemFlags::BOOL), sf.without(MemFlags::BOOL));
         let mut loads = Vec::with_capacity(pieces.len());
         let mut stores = Vec::with_capacity(pieces.len());
@@ -2981,11 +2791,8 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
     true
 }
 
-/// An enum's views can contain 64-bit accesses at offsets 0, 4, 8, ... .
-/// Their overlap connects the entire record, exceeding the integer field
-/// limit. Split only accesses crossing an eight-byte boundary into words;
-/// aligned accesses keep their original width. Restrict
-/// this to local slots: no wider stores are introduced on escape edges.
+/// Splits unaligned `i64` accesses crossing an 8-byte boundary on non-escaping slots into `i32`s
+/// so overlapping enum views break into promotable <=8-byte fields.
 fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]) -> bool {
     let mut todo = BitSet::new(f.insts.len());
     for (si, su) in an.slots.iter().enumerate() {
@@ -3000,11 +2807,7 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
         for &(ai, _, _) in &map {
             promoted[ai] = true;
         }
-        // Only split unaligned `i64` accesses inside an unpromoted overlap
-        // group when every other access in that group stays within a single
-        // 8-byte chunk — otherwise splitting cannot break the group into
-        // promotable <=8-byte fields (e.g., an `i128` or `v128` still spans
-        // across the boundary).
+        // Split unaligned `i64`s only if all other accesses in the overlap group stay within 8-byte chunks.
         let accs = &su.accesses;
         let mut idx: Vec<usize> = (0..accs.len()).collect();
         idx.sort_by_key(|&i| (accs[i].off, accs[i].ty.bytes()));
@@ -3077,11 +2880,7 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
     true
 }
 
-/// An `i128` access to 16 bytes that other accesses read or write one
-/// 8-byte half at a time (a pair of words built or taken apart through
-/// memory) becomes two `i64` accesses, so that the halves are two fields.
-/// Every target moves an `i128` as two words: the split costs nothing where
-/// the slot stays in memory.
+/// Splits `i128` accesses overlapped by 8-byte accesses into two `i64` accesses.
 fn split_i128_halves(f: &mut Function, an: &Analysis) -> bool {
     let mut todo = BitSet::new(f.insts.len());
     for su in &an.slots {
@@ -3261,50 +3060,29 @@ struct Scratch {
 }
 
 thread_local! {
-    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+    static SCRATCH: crate::util::ScratchPool<Scratch> = crate::util::ScratchPool::default();
     static DERIVED_SCRATCH: std::cell::RefCell<Vec<(StackSlot, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The thread's [`Scratch`], given back when dropped (unless a buffer grew
-/// so large that keeping it would hold too much memory).
-struct Kept(Scratch);
-
-impl Kept {
-    fn take() -> Kept {
-        Kept(SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default())
-    }
-}
-
-impl Drop for Kept {
-    fn drop(&mut self) {
+fn take_sroa_scratch() -> crate::util::ScratchGuard<Scratch> {
+    crate::util::ScratchPool::take(&SCRATCH, |s| {
         const MAX: usize = 1 << 16;
-        fn trim<T>(v: &mut Vec<T>) {
-            if v.capacity() > MAX {
-                // Drop oversized scratch buffer instead of retaining its capacity in TLS.
-                #[allow(clippy::new_instead_of_clear)]
-                {
-                    *v = Vec::new();
-                }
-            } else {
-                v.clear();
-            }
-        }
-        let mut s = std::mem::take(&mut self.0);
-        trim(&mut s.acc_of);
-        trim(&mut s.live);
-        trim(&mut s.defb);
-        trim(&mut s.placed);
-        trim(&mut s.df);
-        trim(&mut s.phis);
-        trim(&mut s.out);
-        trim(&mut s.def_blocks);
-        trim(&mut s.ue_blocks);
-        trim(&mut s.def_stamp);
-        trim(&mut s.use_stamp);
-        trim(&mut s.log);
-        trim(&mut s.work);
-        let _ = SCRATCH.try_with(|c| *c.borrow_mut() = s);
-    }
+        use crate::util::trim_vec as trim;
+        trim(&mut s.acc_of, MAX);
+        trim(&mut s.live, MAX);
+        trim(&mut s.defb, MAX);
+        trim(&mut s.placed, MAX);
+        trim(&mut s.df, MAX);
+        trim(&mut s.phis, MAX);
+        trim(&mut s.out, MAX);
+        trim(&mut s.def_blocks, MAX);
+        trim(&mut s.ue_blocks, MAX);
+        trim(&mut s.def_stamp, MAX);
+        trim(&mut s.use_stamp, MAX);
+        trim(&mut s.log, MAX);
+        trim(&mut s.work, MAX);
+        true
+    })
 }
 
 /// `v` cleared and filled with `n` copies of `x`.
@@ -3405,28 +3183,19 @@ fn push_sync_loads(
 }
 
 fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[Option<BitSet>]) -> bool {
-    let mut kept = Kept::take();
-    let Scratch { acc_of, live, defb, placed, df, phis, out, def_blocks, ue_blocks, def_stamp, use_stamp, log, work } = &mut kept.0;
+    let mut kept = take_sroa_scratch();
+    let Scratch { acc_of, live, defb, placed, df, phis, out, def_blocks, ue_blocks, def_stamp, use_stamp, log, work } = &mut *kept;
     let mut var_ty: Vec<Type> = Vec::new();
     let acc_of = reset(acc_of, f.insts.len(), u32::MAX);
     let mut accs: Vec<AccInfo> = Vec::new();
-    // Per var: the bits some store writes. The others are uninitialized
-    // wherever they are read (padding copied along with a value), so a
-    // store covering all the written bits defines the whole field: it
-    // does not merge with (and keep alive) the previous contents.
+    // Per var: bits ever written (a store covering all written bits kills prior contents).
     let mut written: Vec<u128> = Vec::new();
     // Slots promoted only outside their escaped region: (slot, first var, fields).
     let mut partial: Vec<(StackSlot, u32, Vec<Field>)> = Vec::new();
     // Calls that touch a promoted slot without keeping its address.
     let mut sync_sites: Vec<SyncSite> = Vec::new();
     let mut synced_slots = BitSet::new(an.slots.len());
-    // Every edge into a slot's escaped region stores every field back, and
-    // keeps the fields alive up to it. Slots that the cleanup code of a
-    // function with thousands of unwinding calls drops have thousands of
-    // such edges each (`proc_macro::quote::quote` with unwinding: 32 per
-    // instruction, 6 MB of code and 50 s in the register allocator; the
-    // parsers of `syn` reach 6): past a budget for the function, the slots
-    // with many store-backs stay in memory.
+    // Demote slots with excessive escape-edge store-backs once the function budget is exceeded.
     let mut store_backs: Vec<usize> = vec![0; an.slots.len()];
     // Those on unwind edges (see `MAX_PAD_STORE_BACKS`).
     let mut pad_backs: Vec<usize> = vec![0; an.slots.len()];
@@ -3649,12 +3418,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
     let nvars = var_ty.len();
     let nb = f.blocks.len();
 
-    // Per-var def blocks and upward-exposed use blocks.
-    // Within each slot, `su.accesses`, `su.lifetimes`, and `su.syncs` are
-    // merged in exact `(rpo_block, inst)` order, and distinct slots map to
-    // disjoint variable indices `v`, so iterating `acc_list` visits every
-    // variable's events in exact RPO + block order without scanning
-    // non-access instructions across the function.
+    // Per-var def/use blocks: `acc_list` is already merged in `(rpo_block, inst)` order per slot.
     let def_blocks = reset(def_blocks, nvars, SmallVec::new());
     let ue_blocks = reset(ue_blocks, nvars, SmallVec::new());
     let def_stamp = reset(def_stamp, nvars, u32::MAX);
@@ -4242,10 +4006,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         }
     }
     insert_store_backs(f, shareable);
-    // The store-backs run on every edge into a region (and sync stores/loads
-    // run around `nocapture` calls), where a scoped slot need not be live (on
-    // a path that ended it, or that never started it): those slots are made
-    // unscoped.
+    // Unscope slots that run store-backs or `nocapture` syncs where lifetime may not be active.
     if !partial.is_empty() || !synced_slots.is_empty() {
         crate::util::drop_lifetimes_where(f, |s| {
             synced_slots.contains(s.index()) || partial.iter().any(|p| p.0 == s)
@@ -4305,13 +4066,7 @@ fn store_back_block(f: &mut Function, dest: Block, fields: &[FieldBack]) -> Bloc
     sb
 }
 
-/// The store-backs on the edges into one escaped region. The landing pads
-/// of the calls a local is live across all lead to the one cleanup that
-/// drops it, and a field that no call in between changed has the same value
-/// on each of those edges: what they agree on is stored once, in a block
-/// they share, and only the rest on the edges themselves (again one block
-/// for the edges that store the same). A value that reaches every edge
-/// into a block dominates it.
+/// Emits store-backs on edges into one escaped region, factoring common stores into shared blocks.
 fn insert_store_backs(f: &mut Function, mut todo: Vec<StoreBack>) {
     if todo.iter().map(|x| x.fields.len()).sum::<usize>() <= MAX_PRIVATE_STORE_BACKS {
         for x in todo {
@@ -4453,236 +4208,163 @@ fn insert_bits(f: &mut Function, out: &mut Vec<Inst>, old: Value, val: Value, sh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{body, check_buf_kernel, interp_check, parse, run_passes_fn, text};
     use forge_interp::{Val, run_outcome};
+
+    fn count_insts(f: &Function, pred: impl Fn(&InstData) -> bool) -> usize {
+        f.layout_insts().filter(|&(_, i)| pred(f.inst(i))).count()
+    }
+
+    fn count_mem(f: &Function) -> usize {
+        count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. }))
+    }
+
+    fn has_memop(f: &Function) -> bool {
+        count_insts(f, |d| matches!(d, InstData::MemOp { .. })) > 0
+    }
+
+    fn scalarize_opt(src: &str, name: &str, must_change: bool) -> (Module, Module, FuncId) {
+        let before = parse(src);
+        let mut after = before.clone();
+        let id = before.decls.func_by_name(name).unwrap();
+        let ch = sroa(after.bodies[id.index()].as_mut().unwrap());
+        if must_change {
+            assert!(ch, "expected sroa change in @{name}");
+        }
+        verify::verify_module(&after).unwrap();
+        (before, after, id)
+    }
+
+    fn scalarize(src: &str) -> (Module, Module, FuncId) {
+        scalarize_opt(src, "f", true)
+    }
+
+    fn run_sroa_with_attrs(src: &str, name: &str, level: crate::OptLevel) -> (Module, Module, FuncId) {
+        let before = parse(src);
+        let mut after = before.clone();
+        let decls = after.decls.clone();
+        let table = crate::fnattr::solve_module(&after.bodies, &decls).unwrap();
+        let cx = PassCtx {
+            decls: &decls,
+            level,
+            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+        };
+        let id = after.decls.func_by_name(name).unwrap();
+        let f = after.bodies[id.index()].as_mut().unwrap();
+        run(f, &cx);
+        verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("verify failed: {e}\n{f}"));
+        if let Some((blk, i, v)) = crate::util::find_aliased_operand(f) {
+            panic!("aliased operand {v} in {i} ({blk})\n{f}");
+        }
+        (before, after, id)
+    }
+
+    fn same_outcome(before: &Module, after: &Module, id: FuncId) {
+        for (a, b) in [(0, 1), (-1, 3), (0x0123_4567_89ab_cdef, -0x5555_5555_5555_5555), (i64::MIN, 0x10001)] {
+            let args = [Val::i64(a), Val::i64(b)];
+            assert_eq!(run_outcome(before, id, &args, 10_000).result, run_outcome(after, id, &args, 10_000).result);
+        }
+    }
+
+    fn copy_i64s(src: &str, dst: &str, pfx: &str, n: usize, flags: &str, interleaved: bool) -> String {
+        let mut s = String::new();
+        let off = |p: &str, k: usize| if k == 0 { p.to_string() } else { format!("{p}+{}", k * 8) };
+        if interleaved {
+            for k in 0..n {
+                s += &format!("  {pfx}{k} = load.i64 {flags} {}\n  store {flags} {pfx}{k}, {}\n", off(src, k), off(dst, k));
+            }
+        } else {
+            for k in 0..n {
+                s += &format!("  {pfx}{k} = load.i64 {flags} {}\n", off(src, k));
+            }
+            for k in 0..n {
+                s += &format!("  store {flags} {pfx}{k}, {}\n", off(dst, k));
+            }
+        }
+        s
+    }
 
     #[test]
     fn param_budget_keeps_slots_in_memory_near_u16_max() {
         assert!(fits_param_budget(0, 0, 4));
-        assert!(fits_param_budget(u16::MAX as usize - 3, 0, 4)); // 65_536
-        assert!(!fits_param_budget(u16::MAX as usize - 2, 0, 4)); // 65_537
+        assert!(fits_param_budget(u16::MAX as usize - 3, 0, 4));
+        assert!(!fits_param_budget(u16::MAX as usize - 2, 0, 4));
         assert!(fits_param_budget(u16::MAX as usize, 0, 1));
         assert!(!fits_param_budget(u16::MAX as usize + 1, 0, 1));
         assert!(!fits_param_budget(10, u16::MAX as usize - 9, 1));
         assert!(!fits_param_budget(usize::MAX, 1, 1));
     }
 
-    fn scalarize(src: &str) -> (Module, Module, FuncId) {
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        assert!(sroa(after.bodies[id.index()].as_mut().unwrap()));
-        forge_ir::verify::verify_module(&after).unwrap();
-        (before, after, id)
-    }
-
-    /// A 64-byte slot accessed only as whole `v512` values becomes an SSA
-    /// `v512` (a block parameter where two stores meet); one also read in
-    /// 16-byte parts keeps that group in memory.
     #[test]
-    fn promotes_whole_v512_slots_only() {
-        let (before, after, id) = scalarize(r#"
-func @f(v512, v512, i8) -> v512, v128 export {
-  ss0 = slot 64 align 64
-  ss1 = slot 64 align 64
-block0(a: v512, b: v512, which: i8):
-  q = stack_addr ss0
-  store a, q
-  brif which, block1, block2
-block1:
-  store b, q
-  jump block2
-block2:
-  r = load.v512 q
-  s = stack_addr ss1
-  store r, s
-  part = load.v128 s+16
-  t = load.v512 s
-  return t, part
-}
-"#);
+    fn promotes_whole_v512_and_disjoint_tag_and_splits_overlaps() {
+        // Whole v512 slot promotes; mixed v512+v128 stays in memory.
+        let (before, after, id) = scalarize(
+            "func @f(v512, v512, i8) -> v512, v128 export {\n  ss0 = slot 64 align 64\n  ss1 = slot 64 align 64\nblock0(a: v512, b: v512, which: i8):\n  q = stack_addr ss0\n  store a, q\n  brif which, block1, block2\nblock1:\n  store b, q\n  jump block2\nblock2:\n  r = load.v512 q\n  s = stack_addr ss1\n  store r, s\n  part = load.v128 s+16\n  t = load.v512 s\n  return t, part\n}",
+        );
         let f = after.body(id).unwrap();
-        let on_slots: Vec<(Type, i32)> = f
-            .layout_insts()
-            .filter_map(|(_, i)| match *f.inst(i) {
-                InstData::Load { ty, offset, .. } => Some((ty, offset)),
-                InstData::Store { value, offset, .. } => Some((f.value_type(value), offset)),
-                _ => None,
-            })
-            .collect();
-        // ss0 is gone; ss1, also read as a `v128`, stays in memory.
+        let on_slots: Vec<(Type, i32)> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+            InstData::Load { ty, offset, .. } => Some((ty, offset)),
+            InstData::Store { value, offset, .. } => Some((f.value_type(value), offset)),
+            _ => None,
+        }).collect();
         assert_eq!(on_slots, [(Type::V512, 0), (Type::V128, 16), (Type::V512, 0)], "{f}");
         assert_eq!(f.block_params(f.layout[2]).iter().filter(|&&v| f.value_type(v) == Type::V512).count(), 1, "{f}");
         let a = Val::v512([0x0123_4567_89ab_cdef_0011_2233_4455_6677, 1, 2, 3]);
         let b = Val::v512([4, 5, 0xfeed_face_cafe_f00d_dead_beef_0bad_f00d, 7]);
-        for which in [0i8, 1] {
-            let args = [a, b, Val::i8(which)];
-            assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
-        }
-    }
+        interp_check(&before, &after, "f", &[vec![a, b, Val::i8(0)], vec![a, b, Val::i8(1)]]);
 
-    #[test]
-    fn promotes_disjoint_tag_around_overlapping_payload() {
-        let (before, after, id) = scalarize(r#"
-func @f(i128, i64, i8) -> i64, i8 export {
-  ss0 = slot 24 align 16
-block0(payload: i128, part: i64, which: i8):
-  p = stack_addr ss0
-  store payload, p
-  store part, p+4
-  store which, p+16
-  brif which, block1, block2
-block1:
-  tag = iconst.i8 37
-  store tag, p+16
-  jump block2
-block2:
-  word = load.i64 p+8
-  result = load.i8 p+16
-  return word, result
-}
-"#);
+        // Disjoint tag promotes around overlapping i128/i64 payload.
+        let (before, after, id) = scalarize(
+            "func @f(i128, i64, i8) -> i64, i8 export {\n  ss0 = slot 24 align 16\nblock0(payload: i128, part: i64, which: i8):\n  p = stack_addr ss0\n  store payload, p\n  store part, p+4\n  store which, p+16\n  brif which, block1, block2\nblock1:\n  tag = iconst.i8 37\n  store tag, p+16\n  jump block2\nblock2:\n  word = load.i64 p+8\n  result = load.i8 p+16\n  return word, result\n}",
+        );
         let f = after.body(id).unwrap();
         assert_eq!(f.block_params(f.layout[2]).len(), 1);
-        let memory: Vec<_> = f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
+        let mem_offs: Vec<_> = f.layout_insts().filter_map(|(_, i)| match f.inst(i) {
             InstData::Store { offset, .. } | InstData::Load { offset, .. } => Some(*offset),
             _ => None,
         }).collect();
-        assert_eq!(memory, [0, 4, 8]);
-        for which in [0, 1, -1] {
-            let args = [Val::i128(-123456789012345678901), Val::i64(0x123456789abcdef0), Val::i8(which)];
-            assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+        assert_eq!(mem_offs, [0, 4, 8]);
+        let cases: Vec<_> = [0, 1, -1].into_iter().map(|w| vec![Val::i128(-123456789012345678901), Val::i64(0x123456789abcdef0), Val::i8(w)]).collect();
+        interp_check(&before, &after, "f", &cases);
+
+        // Equal-width overlapping const store and mixed-type unaligned i64 split cleanly.
+        for (src, args) in [
+            (
+                "func @f(i32, i32) -> i64 export {\n  ss0 = slot 16 align 8\nblock0(a: i32, b: i32):\n  p = stack_addr ss0\n  z = iconst.i64 0\n  store notrap stack a, p\n  store notrap stack z, p+4\n  store notrap stack b, p+12\n  r = load.i64 notrap stack p+8\n  return r\n}",
+                vec![Val::i32(0x1111_2222), Val::i32(0x3333_4444)],
+            ),
+            (
+                "func @f(i16, i64) -> i64, i32 export {\n  ss0 = slot 16 align 8\nblock0(tag: i16, payload: i64):\n  p = stack_addr ss0\n  z = iconst.i64 0\n  store notrap stack z, p\n  store notrap stack tag, p\n  store notrap stack payload, p+4\n  lo = load.i64 notrap stack p\n  hi = load.i32 notrap stack p+8\n  return lo, hi\n}",
+                vec![Val::i16(0x1234), Val::i64(0x1122_3344_5566_7788)],
+            ),
+        ] {
+            let (before, after, id) = scalarize(src);
+            assert_eq!(count_mem(after.body(id).unwrap()), 0, "{}", after.body(id).unwrap());
+            interp_check(&before, &after, "f", &[args]);
         }
-    }
 
-    #[test]
-    fn splits_equal_width_overlapping_const_stores_and_mixed_type_unaligned_i64() {
-        // 1. Equal-width overlapping const store (`store.i64 0 @ +4` overlapping `load.i64 @ +8`)
-        //    splits at the interior cut so the whole slot promotes.
-        let const_src = r#"
-func @f(i32, i32) -> i64 export {
-  ss0 = slot 16 align 8
-block0(a: i32, b: i32):
-  p = stack_addr ss0
-  z = iconst.i64 0
-  store notrap stack a, p
-  store notrap stack z, p+4
-  store notrap stack b, p+12
-  r = load.i64 notrap stack p+8
-  return r
-}
-"#;
-        let (before, after, id) = scalarize(const_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        let args = [Val::i32(0x1111_2222), Val::i32(0x3333_4444)];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
-
-        // 2. Unaligned `i64` store (`+4`) alongside an `i16` store (`+0`) and `i64` load (`+0`)
-        //    splits into two `i32`s despite the `i16` access in the same slot.
-        let overlap_src = r#"
-func @f(i16, i64) -> i64, i32 export {
-  ss0 = slot 16 align 8
-block0(tag: i16, payload: i64):
-  p = stack_addr ss0
-  z = iconst.i64 0
-  store notrap stack z, p
-  store notrap stack tag, p
-  store notrap stack payload, p+4
-  lo = load.i64 notrap stack p
-  hi = load.i32 notrap stack p+8
-  return lo, hi
-}
-"#;
-        let (before, after, id) = scalarize(overlap_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        let args = [Val::i16(0x1234), Val::i64(0x1122_3344_5566_7788)];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
-    }
-
-    #[test]
-    fn spill_at_escape_fits_the_field_and_the_slot() {
-        let (before, after, id) = scalarize(r#"
-func @observe(i64) -> i32, i16 local {
-block0(p: i64):
-  low = load.i32 p
-  high = load.i16 p+4
-  return low, high
-}
-func @f(i32, i16, i8) -> i32, i16 export {
-  ss0 = slot 6 align 2
-block0(x: i32, y: i16, z: i8):
-  p = stack_addr ss0
-  store x, p
-  store y, p+3
-  store z, p+5
-  jump block1
-block1:
-  a, b = call @observe(p)
-  return a, b
-}
-"#);
+        // Spill at escape fits field and slot (no out-of-bounds store-back).
+        let (before, after, id) = scalarize(
+            "func @observe(i64) -> i32, i16 local {\nblock0(p: i64):\n  low = load.i32 p\n  high = load.i16 p+4\n  return low, high\n}\nfunc @f(i32, i16, i8) -> i32, i16 export {\n  ss0 = slot 6 align 2\nblock0(x: i32, y: i16, z: i8):\n  p = stack_addr ss0\n  store x, p\n  store y, p+3\n  store z, p+5\n  jump block1\nblock1:\n  a, b = call @observe(p)\n  return a, b\n}",
+        );
         let f = after.body(id).unwrap();
         let widths: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
             InstData::Store { value, .. } => Some(f.value_type(value).bytes()),
             _ => None,
         }).collect();
         assert_eq!(widths, [4, 2, 1]);
-        let args = [Val::i32(0x12345678), Val::i16(0x4321), Val::i8(-13)];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+        interp_check(&before, &after, "f", &[vec![Val::i32(0x12345678), Val::i16(0x4321), Val::i8(-13)]]);
     }
 
-    /// `n` calls that may unwind into one cleanup that drops three locals
-    /// of three words; `grow` stores a word of the first again before each.
     fn cleanup_heavy(n: usize, grow: bool) -> String {
         let mut src = String::from(
-            r#"
-decl @__forge_test_throw(i64) import
-func @drop(i64) -> i64 local noinline {
-block0(p: i64):
-  a = load.i64 p
-  b = load.i64 p+8
-  c = load.i64 p+16
-  d = isub a, b
-  e = imul d, c
-  return e
-}
-func @g(i64) local noinline {
-block0(c: i64):
-  brif c, block1, block2
-block1:
-  call @__forge_test_throw(c)
-  trap 1
-block2:
-  return
-}
-func @f(i64, i64, i64) -> i64 export {
-  ss0 = slot 24 align 8
-  ss1 = slot 24 align 8
-  ss2 = slot 24 align 8
-block0(x: i64, y: i64, at: i64):
-  p = stack_addr ss0
-  q = stack_addr ss1
-  u = stack_addr ss2
-  store x, p
-  store y, p+8
-  store x, p+16
-  store y, q
-  store x, q+8
-  store y, q+16
-  store x, u
-  store x, u+8
-  store y, u+16
-  jump block1
-"#,
+            "decl @__forge_test_throw(i64) import\nfunc @drop(i64) -> i64 local noinline {\nblock0(p: i64):\n  a = load.i64 p\n  b = load.i64 p+8\n  c = load.i64 p+16\n  d = isub a, b\n  e = imul d, c\n  return e\n}\nfunc @g(i64) local noinline {\nblock0(c: i64):\n  brif c, block1, block2\nblock1:\n  call @__forge_test_throw(c)\n  trap 1\nblock2:\n  return\n}\nfunc @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 24 align 8\n  ss1 = slot 24 align 8\n  ss2 = slot 24 align 8\nblock0(x: i64, y: i64, at: i64):\n  p = stack_addr ss0\n  q = stack_addr ss1\n  u = stack_addr ss2\n  store x, p\n  store y, p+8\n  store x, p+16\n  store y, q\n  store x, q+8\n  store y, q+16\n  store x, u\n  store x, u+8\n  store y, u+16\n  jump block1\n",
         );
         for k in 1..=n {
             let write = if grow { format!("  h{k} = iadd x, k{k}\n  store h{k}, p+16\n") } else { String::new() };
             src += &format!(
                 "block{k}:\n  k{k} = iconst.i64 {k}\n{write}  c{k} = icmp eq at, k{k}\n  w{k} = uext.i64 c{k}\n  call @g(w{k})\n  invoke block{}, catch block{}\n",
-                k + 1,
-                100 + k
+                k + 1, 100 + k
             );
         }
         src += &format!("block{}:\n  r = load.i64 p+16\n  s = load.i64 q+8\n  t = iadd r, s\n  v = load.i64 u+16\n  z = iadd t, v\n  return z\n", n + 1);
@@ -4693,38 +4375,22 @@ block0(x: i64, y: i64, at: i64):
     }
 
     #[test]
-    fn store_backs_that_agree_are_shared_by_the_edges_of_a_cleanup() {
-        for (n, grow, stores) in [
-            // Under the limit every edge has its own.
-            (3, false, 27),
-            // Three slots of three fields, once.
-            (4, false, 9),
-            // The field that changes between the calls stays on its edge.
-            (4, true, 8 + 4),
-        ] {
+    fn store_back_sharing_and_distinct_edge_isolation() {
+        for (n, grow, stores) in [(3, false, 27), (4, false, 9), (4, true, 12)] {
             let (before, after, id) = scalarize(&cleanup_heavy(n, grow));
             let f = after.body(id).unwrap();
-            let count = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-            assert_eq!(count, stores, "{n} {grow}\n{f}");
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), stores, "{n} {grow}\n{f}");
             for at in 0..=n as i64 + 1 {
                 let args = [Val::i64(11), Val::i64(5), Val::i64(at)];
-                let (a, b) = (run_outcome(&before, id, &args, 1000), run_outcome(&after, id, &args, 1000));
-                assert_eq!(a.result.unwrap(), b.result.unwrap(), "{n} {grow} {at}\n{f}");
+                assert_eq!(run_outcome(&before, id, &args, 1000).result.unwrap(), run_outcome(&after, id, &args, 1000).result.unwrap());
             }
         }
-    }
-
-    #[test]
-    fn store_backs_are_not_shared_with_an_edge_that_stores_something_else() {
-        // The first call unwinds before the locals are written, and its
-        // pad fills them with something else.
+        // Edge that stores different values before locals are written is not shared.
         let mut fill = String::new();
         for k in 0..3 {
             fill += &format!("  f{k} = stack_addr ss{k}\n  store ex, f{k}\n  store ex, f{k}+8\n  store ex, f{k}+16\n");
         }
-        let first = format!(
-            "  k = iconst.i64 99\n  c = icmp eq at, k\n  w = uext.i64 c\n  call @g(w)\n  invoke block50, catch block51\nblock51: cold\n  ex = landingpad\n{fill}  jump block99(ex)\nblock50:\n"
-        );
+        let first = format!("  k = iconst.i64 99\n  c = icmp eq at, k\n  w = uext.i64 c\n  call @g(w)\n  invoke block50, catch block51\nblock51: cold\n  ex = landingpad\n{fill}  jump block99(ex)\nblock50:\n");
         let early = cleanup_heavy(3, false)
             .replace("at: i64):\n", &format!("at: i64):\n{first}"))
             .replace("call @drop(p)", "call @drop(p9)")
@@ -4733,831 +4399,226 @@ block0(x: i64, y: i64, at: i64):
             .replace("block99(e: i64): cold\n", "block99(e: i64): cold\n  p9 = stack_addr ss0\n  q9 = stack_addr ss1\n  u9 = stack_addr ss2\n");
         let (before, after, id) = scalarize(&early);
         let f = after.body(id).unwrap();
-        let count = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
-        assert_eq!(count, 9 + 9, "{f}");
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 18, "{f}");
         for at in [0, 1, 3, 4, 99] {
             let args = [Val::i64(11), Val::i64(5), Val::i64(at)];
-            let (a, b) = (run_outcome(&before, id, &args, 1000), run_outcome(&after, id, &args, 1000));
-            assert_eq!(a.result.unwrap(), b.result.unwrap(), "{at}\n{f}");
+            assert_eq!(run_outcome(&before, id, &args, 1000).result.unwrap(), run_outcome(&after, id, &args, 1000).result.unwrap());
         }
     }
 
     #[test]
-    fn expanded_memop_chunks_claim_alignment_only_where_it_holds() {
-        // ss0 holds one byte at +1, so the 16-byte copy out of it is cut
-        // there: its chunks start at +1, +2, +10 and +14 of an 8-aligned
-        // slot. The copy from a plain pointer has no alignment at all.
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f(i64, i64) export {
-  ss0 = slot 16 align 8
-  ss1 = slot 16 align 8
-block0(v0: i64, v1: i64):
-  p = stack_addr ss0
-  b = iconst.i8 7
-  store b, p+1
-  q = stack_addr ss1
-  n = iconst.i64 16
-  memcpy q, p, n
-  memcpy q, v1, n
-  return
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
+    fn expanded_memop_and_v256_chunks_claim_alignment_only_where_valid() {
+        let mut m = parse("func @f(i64, i64) export {\n  ss0 = slot 16 align 8\n  ss1 = slot 16 align 8\nblock0(v0: i64, v1: i64):\n  p = stack_addr ss0\n  b = iconst.i8 7\n  store b, p+1\n  q = stack_addr ss1\n  n = iconst.i64 16\n  memcpy q, p, n\n  memcpy q, v1, n\n  return\n}");
+        let f = m.bodies[0].as_mut().unwrap();
+        let rpo = crate::util::analyses_rpo(f).rpo().to_vec();
         let an = analyze(f, &rpo, Vec::new(), None);
         assert!(expand_memops(f, &an, false));
         let mut seen = Vec::new();
         for (_, i) in f.layout_insts() {
-            let (ty, flags, offset) = match *f.inst(i) {
+            let (ty, flags, off) = match *f.inst(i) {
                 InstData::Load { ty, flags, offset, .. } => (ty, flags, offset),
                 InstData::Store { flags, offset, value, .. } => (f.value_type(value), flags, offset),
                 _ => continue,
             };
-            let aligned = flags.contains(MemFlags::ALIGNED);
-            assert!(!aligned || i64::from(offset) % i64::from(ty.bytes()) == 0, "{ty} at {offset} claims aligned:\n{f}");
-            seen.push((ty, aligned, offset));
+            let al = flags.contains(MemFlags::ALIGNED);
+            assert!(!al || i64::from(off) % i64::from(ty.bytes()) == 0, "{ty}@{off}\n{f}");
+            seen.push((ty, al, off));
         }
-        // The word at the start of the 8-aligned slot stays aligned...
-        assert!(seen.contains(&(Type::I64, true, 0)), "{seen:?}\n{f}");
-        // ... the chunks cut at +1 do not, and neither does the load of `v1`.
-        assert!(seen.contains(&(Type::I64, false, 2)), "{seen:?}\n{f}");
-        assert!(seen.contains(&(Type::I32, false, 10)), "{seen:?}\n{f}");
-        assert!(seen.contains(&(Type::I64, false, 0)), "{seen:?}\n{f}");
-    }
+        for want in [(Type::I64, true, 0), (Type::I64, false, 2), (Type::I32, false, 10), (Type::I64, false, 0)] {
+            assert!(seen.contains(&want), "missing {want:?} in {seen:?}");
+        }
 
-    #[test]
-    fn expanded_v256_chunks_claim_alignment_only_where_it_holds() {
-        // ss0 is accessed as two `v256`, so the 64-byte operations on it move
-        // as `v256` chunks. A chunk is `aligned` only on a 32-aligned slot at
-        // a multiple of 32: not on the 8-aligned ss1, not at +16 of the
-        // 32-aligned ss2, and not through the plain pointer `p`.
-        let mut module = forge_ir::parse::parse_module(r#"
-func @f(v256, i64) export {
-  ss0 = slot 64 align 32
-  ss1 = slot 64 align 8
-  ss2 = slot 96 align 32
-block0(a: v256, p: i64):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  p2 = stack_addr ss2
-  n = iconst.i64 64
-  z = iconst.i8 0
-  x = load.v256 notrap readonly p0
-  y = load.v256 notrap readonly p0+32
-  memset p0, z, n
-  memcpy p1, p0, n
-  memcpy p0, p, n
-  k = iconst.i64 16
-  q = iadd p2, k
-  memcpy q, p0, n
-  return
-}
-"#).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
-        let rpo: Vec<Block> = crate::util::analyses_rpo(f).rpo().to_vec();
+        // V256 chunk alignment: only 32-aligned ss0 at multiples of 32 is aligned.
+        let mut m = parse("func @f(v256, i64) export {\n  ss0 = slot 64 align 32\n  ss1 = slot 64 align 8\n  ss2 = slot 96 align 32\nblock0(a: v256, p: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  p2 = stack_addr ss2\n  n = iconst.i64 64\n  z = iconst.i8 0\n  x = load.v256 notrap readonly p0\n  y = load.v256 notrap readonly p0+32\n  memset p0, z, n\n  memcpy p1, p0, n\n  memcpy p0, p, n\n  k = iconst.i64 16\n  q = iadd p2, k\n  memcpy q, p0, n\n  return\n}");
+        let f = m.bodies[0].as_mut().unwrap();
+        let rpo = crate::util::analyses_rpo(f).rpo().to_vec();
         let an = analyze(f, &rpo, Vec::new(), None);
         assert!(expand_memops(f, &an, false));
-        let mut p0 = None;
-        let mut aligned_chunks = 0;
-        let mut chunks = 0;
+        let (mut p0, mut aligned_chunks, mut chunks) = (None, 0, 0);
         for (_, i) in f.layout_insts() {
-            let (ty, flags, addr, offset) = match *f.inst(i) {
-                InstData::Load { ty, flags, addr, offset } => (ty, flags, addr, offset),
-                InstData::Store { flags, value, addr, offset } => (f.value_type(value), flags, addr, offset),
+            let (ty, flags, addr) = match *f.inst(i) {
+                InstData::Load { ty, flags, addr, .. } => (ty, flags, addr),
+                InstData::Store { flags, value, addr, .. } => (f.value_type(value), flags, addr),
                 _ => continue,
             };
-            // The two loads the function starts with give ss0's address.
             if flags.contains(MemFlags::READONLY) {
                 p0 = Some(addr);
                 continue;
             }
-            assert_eq!(ty, Type::V256, "{f}");
-            assert!(flags.contains(MemFlags::NOTRAP), "{f}");
+            assert_eq!(ty, Type::V256);
+            assert!(flags.contains(MemFlags::NOTRAP));
             let on_ss0 = Some(addr) == p0;
-            assert_eq!(flags.contains(MemFlags::ALIGNED), on_ss0, "v256 at {addr}+{offset}:\n{f}");
+            assert_eq!(flags.contains(MemFlags::ALIGNED), on_ss0);
             chunks += 1;
             aligned_chunks += usize::from(on_ss0);
         }
-        // Two stores for the memset, two loads and two stores per copy; the
-        // memset, the loads of two copies and the stores of one are on ss0.
-        assert_eq!((chunks, aligned_chunks), (14, 8), "{f}");
+        assert_eq!((chunks, aligned_chunks), (14, 8));
     }
 
     #[test]
-    fn removes_unreachable_predecessor_with_slots() {
-        let mut module = forge_ir::parse::parse_module(
-            r#"
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(v0: i64):
-  v1 = stack_addr ss0
-  store v0, v1
-  jump block2
-block1:
-  jump block2
-block2:
-  v2 = load.i64 v1
-  return v2
-}
-"#,
-        ).unwrap();
-        let f = module.bodies[0].as_mut().unwrap();
+    fn unreachable_predecessor_and_loop_overwrite_lifetime_phis() {
+        let mut m = parse("func @f(i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  store v0, v1\n  jump block2\nblock1:\n  jump block2\nblock2:\n  v2 = load.i64 v1\n  return v2\n}");
+        let f = m.bodies[0].as_mut().unwrap();
         let dead = f.layout[1];
-        assert!(sroa(f));
-        assert!(!f.layout.contains(&dead));
-        forge_ir::verify::verify_function(f, Some(&module.decls)).unwrap();
+        assert!(sroa(f) && !f.layout.contains(&dead));
+        verify::verify_function(f, Some(&m.decls)).unwrap();
         assert!(!sroa(f));
-    }
 
-    #[test]
-    fn loop_piecewise_full_overwrite_and_lifetime_start_drop_spurious_phis() {
-        // 1. All 8 bytes of an i64 slot written inside the loop before the load
-        //    (no lifetime marker): must not create a loop-carried PHI.
-        let full_src = r#"
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(n: i64):
-  z = iconst.i64 0
-  jump block1(n, z)
-block1(i: i64, acc: i64):
-  p = stack_addr ss0
-  b0 = trunc.i8 i
-  c1 = iconst.i8 1
-  b1 = iadd b0, c1
-  store notrap stack b0, p
-  store notrap stack b1, p+1
-  store notrap stack b0, p+2
-  store notrap stack b1, p+3
-  store notrap stack b0, p+4
-  store notrap stack b1, p+5
-  store notrap stack b0, p+6
-  store notrap stack b1, p+7
-  w = load.i64 notrap stack p
-  acc2 = iadd acc, w
-  one = iconst.i64 1
-  i2 = isub i, one
-  zero = iconst.i64 0
-  more = icmp ne i2, zero
-  brif more, block1(i2, acc2), block2(acc2)
-block2(res: i64):
-  return res
-}
-"#;
-        let (before, after, id) = scalarize(full_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(f.blocks[f.layout[1].index()].params.len(), 2, "no spurious loop PHI:\n{f}");
-        assert_eq!(run_outcome(&before, id, &[Val::i64(4)], 500), run_outcome(&after, id, &[Val::i64(4)], 500));
-
-        // 2. Partial overwrite inside the loop WITH `lifetime.start` also drops the PHI.
-        let life_src = r#"
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(n: i64):
-  z = iconst.i64 0
-  jump block1(n, z)
-block1(i: i64, acc: i64):
-  lifetime_start ss0
-  p = stack_addr ss0
-  lo = trunc.i32 i
-  store notrap stack lo, p
-  w = load.i64 notrap stack p
-  lo2 = trunc.i32 w
-  w64 = uext.i64 lo2
-  acc2 = iadd acc, w64
-  one = iconst.i64 1
-  i2 = isub i, one
-  zero = iconst.i64 0
-  more = icmp ne i2, zero
-  brif more, block1(i2, acc2), block2(acc2)
-block2(res: i64):
-  return res
-}
-"#;
-        let (before, after, id) = scalarize(life_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(f.blocks[f.layout[1].index()].params.len(), 2, "lifetime.start should kill loop PHI:\n{f}");
-        assert_eq!(run_outcome(&before, id, &[Val::i64(4)], 500), run_outcome(&after, id, &[Val::i64(4)], 500));
-
-        // 3. Negative: partial overwrite in loop WITHOUT lifetime marker must preserve prior high bytes.
-        let partial_src = r#"
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(n: i64):
-  p0 = stack_addr ss0
-  init = iconst.i64 0x1122334400000000
-  store notrap stack init, p0
-  z = iconst.i64 0
-  jump block1(n, z)
-block1(i: i64, acc: i64):
-  p = stack_addr ss0
-  lo = trunc.i32 i
-  store notrap stack lo, p
-  w = load.i64 notrap stack p
-  acc2 = iadd acc, w
-  one = iconst.i64 1
-  i2 = isub i, one
-  zero = iconst.i64 0
-  more = icmp ne i2, zero
-  brif more, block1(i2, acc2), block2(acc2)
-block2(res: i64):
-  return res
-}
-"#;
-        let (before, after, id) = scalarize(partial_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(f.blocks[f.layout[1].index()].params.len(), 3, "partial overwrite must keep loop PHI:\n{f}");
-        assert_eq!(run_outcome(&before, id, &[Val::i64(4)], 500), run_outcome(&after, id, &[Val::i64(4)], 500));
-    }
-
-    #[test]
-    fn promotes_v256_sret_byref_chain_with_scalar_copies_in_loop() {
-        // Models a hot loop with 4 chained inlined `_mm256_*` calls where
-        // intermediate 32-byte sret/byref slots receive 4x i64 copies (both
-        // interleaved and batched, plus a multi-use CSE'd copy across a pure
-        // backend intrinsic call), a 2x v128 half-store initialization, and a
-        // 4x i64 constant shuffle-mask initialization.
-        let src = r#"
-func @touch_mem(v256) -> v256 local noinline {
-block0(x: v256):
-  return x
-}
-func @f(v256, v128, i64) -> v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-  ss2 = slot 32 align 32
-  ss3 = slot 32 align 32
-  ss4 = slot 32 align 32
-  ss5 = slot 32 align 32
-  ss6 = slot 32 align 32
-block0(init: v256, half: v128, n: i64):
-  p0 = stack_addr ss0
-  store notrap init, p0
-  p1 = stack_addr ss1
-  store notrap half, p1
-  store notrap half, p1+16
-  z = iconst.i64 0
-  jump block1(z)
-block1(i: i64):
-  cond = icmp ult i, n
-  brif cond, block2, block3
-block2:
-  ; Multi-use 4x i64 loads from loop-invariant ss1 (written via 2x v128 in entry)
-  k0 = load.i64 notrap aligned p1
-  k1 = load.i64 notrap aligned p1+8
-  k2 = load.i64 notrap aligned p1+16
-  k3 = load.i64 notrap aligned p1+24
-  p2 = stack_addr ss2
-  store notrap aligned k0, p2
-  store notrap aligned k1, p2+8
-  store notrap aligned k2, p2+16
-  store notrap aligned k3, p2+24
-  ; Step 1: load acc from ss0, load key from ss2, add, store to ss3
-  acc0 = load.v256 notrap p0
-  key0 = load.v256 notrap p2
-  s1 = viadd.i32x8 acc0, key0
-  p3 = stack_addr ss3
-  store notrap s1, p3
-  ; Step 2: interleaved 4x i64 copy ss3 -> ss4 (like `__m256i::as_i8x32`)
-  p4 = stack_addr ss4
-  a0 = load.i64 notrap aligned p3
-  store notrap aligned a0, p4
-  a1 = load.i64 notrap aligned p3+8
-  store notrap aligned a1, p4+8
-  a2 = load.i64 notrap aligned p3+16
-  store notrap aligned a2, p4+16
-  a3 = load.i64 notrap aligned p3+24
-  store notrap aligned a3, p4+24
-  v4 = load.v256 notrap p4
-  ; Step 3: 4x i64 constant store into ss5 (like `_mm256_setr_epi8` mask)
-  p5 = stack_addr ss5
-  c0 = iconst.i64 0x0102030405060708
-  c1 = iconst.i64 0x090a0b0c0d0e0f10
-  store notrap c0, p5
-  store notrap c1, p5+8
-  store notrap c0, p5+16
-  store notrap c1, p5+24
-  mask = load.v256 notrap p5
-  s2_raw = vbxor.i64x4 v4, mask
-  s2 = call @touch_mem(s2_raw)
-  ; Step 4: reuse k0..k3 into ss6 across the intervening call, then update ss0
-  p6 = stack_addr ss6
-  store notrap aligned k0, p6
-  store notrap aligned k1, p6+8
-  store notrap aligned k2, p6+16
-  store notrap aligned k3, p6+24
-  key1 = load.v256 notrap p6
-  s3 = viadd.i32x8 s2, key1
-  store notrap s3, p0
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni)
-block3:
-  out = load.v256 notrap p0
-  return out
-}
-"#;
-        let (before, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        let mem_ops = f
-            .layout_insts()
-            .filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }))
-            .count();
-        assert_eq!(mem_ops, 0, "all intermediate V256 sret/byref stack slots must be promoted:\n{f}");
-        let init = Val::v256(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00, 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
-        let half = Val::new(Type::V128, 0x0101_0202_0303_0404_0505_0606_0707_0808);
-        for n in [0i64, 1, 4] {
-            let args = [init, half, Val::i64(n)];
-            let a = run_outcome(&before, id, &args, 10_000);
-            let b = run_outcome(&after, id, &args, 10_000);
-            assert_eq!(a.result.unwrap(), b.result.unwrap(), "n={n}\n{f}");
+        // 1. Full 8-byte overwrite in loop -> 2 params; 2. lifetime_start + partial -> 2 params; 3. partial without lifetime -> 3 params.
+        let mut full_stores = String::from("  b0 = trunc.i8 i\n  c1 = iconst.i8 1\n  b1 = iadd b0, c1\n");
+        for off in 0..8 {
+            full_stores += &format!("  store notrap stack b{}, p+{off}\n", off % 2);
+        }
+        for (pre, body_ir, use_w, expect_params) in [
+            ("", full_stores.as_str(), "  acc2 = iadd acc, w", 2usize),
+            ("", "  lifetime_start ss0\n  lo = trunc.i32 i\n  store notrap stack lo, p", "  lo2 = trunc.i32 w\n  w64 = uext.i64 lo2\n  acc2 = iadd acc, w64", 2),
+            ("  p0 = stack_addr ss0\n  init = iconst.i64 0x1122334400000000\n  store notrap stack init, p0\n", "  lo = trunc.i32 i\n  store notrap stack lo, p", "  acc2 = iadd acc, w", 3),
+        ] {
+            let src = format!(
+                "func @f(i64) -> i64 export {{\n  ss0 = slot 8 align 8\nblock0(n: i64):\n{pre}  z = iconst.i64 0\n  jump block1(n, z)\nblock1(i: i64, acc: i64):\n  p = stack_addr ss0\n{body_ir}\n  w = load.i64 notrap stack p\n{use_w}\n  one = iconst.i64 1\n  i2 = isub i, one\n  zero = iconst.i64 0\n  more = icmp ne i2, zero\n  brif more, block1(i2, acc2), block2(acc2)\nblock2(res: i64):\n  return res\n}}"
+            );
+            let (before, after, id) = scalarize(&src);
+            let f = after.body(id).unwrap();
+            assert_eq!(f.blocks[f.layout[1].index()].params.len(), expect_params, "{f}");
+            interp_check(&before, &after, "f", &[vec![Val::i64(4)]]);
         }
     }
 
     #[test]
-    fn non_avx_function_never_gains_v256_from_scalar_32_byte_copies() {
-        let src = r#"
-func @f(i64, i64) export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-block0(src: i64, dst: i64):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  a0 = load.i64 notrap src
-  a1 = load.i64 notrap src+8
-  a2 = load.i64 notrap src+16
-  a3 = load.i64 notrap src+24
-  store notrap a0, p0
-  store notrap a1, p0+8
-  store notrap a2, p0+16
-  store notrap a3, p0+24
-  b0 = load.i64 notrap p0
-  store notrap b0, p1
-  b1 = load.i64 notrap p0+8
-  store notrap b1, p1+8
-  b2 = load.i64 notrap p0+16
-  store notrap b2, p1+16
-  b3 = load.i64 notrap p0+24
-  store notrap b3, p1+24
-  c0 = load.i64 notrap p1
-  c1 = load.i64 notrap p1+8
-  c2 = load.i64 notrap p1+16
-  c3 = load.i64 notrap p1+24
-  store notrap c0, dst
-  store notrap c1, dst+8
-  store notrap c2, dst+16
-  store notrap c3, dst+24
-  return
-}
-"#;
-        let (_, after, id) = scalarize(src);
+    fn v256_sret_chain_and_non_avx_guard() {
+        let c1 = copy_i64s("p1", "p2", "k", 4, "notrap aligned", false);
+        let c2 = copy_i64s("p3", "p4", "a", 4, "notrap aligned", true);
+        let src = format!(
+            "func @touch_mem(v256) -> v256 local noinline {{\nblock0(x: v256):\n  return x\n}}\nfunc @f(v256, v128, i64) -> v256 export {{\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\n  ss2 = slot 32 align 32\n  ss3 = slot 32 align 32\n  ss4 = slot 32 align 32\n  ss5 = slot 32 align 32\n  ss6 = slot 32 align 32\nblock0(init: v256, half: v128, n: i64):\n  p0 = stack_addr ss0\n  store notrap init, p0\n  p1 = stack_addr ss1\n  store notrap half, p1\n  store notrap half, p1+16\n  z = iconst.i64 0\n  jump block1(z)\nblock1(i: i64):\n  cond = icmp ult i, n\n  brif cond, block2, block3\nblock2:\n  p2 = stack_addr ss2\n{c1}  acc0 = load.v256 notrap p0\n  key0 = load.v256 notrap p2\n  s1 = viadd.i32x8 acc0, key0\n  p3 = stack_addr ss3\n  store notrap s1, p3\n  p4 = stack_addr ss4\n{c2}  v4 = load.v256 notrap p4\n  p5 = stack_addr ss5\n  c0 = iconst.i64 0x0102030405060708\n  c1 = iconst.i64 0x090a0b0c0d0e0f10\n  store notrap c0, p5\n  store notrap c1, p5+8\n  store notrap c0, p5+16\n  store notrap c1, p5+24\n  mask = load.v256 notrap p5\n  s2_raw = vbxor.i64x4 v4, mask\n  s2 = call @touch_mem(s2_raw)\n  p6 = stack_addr ss6\n  store notrap aligned k0, p6\n  store notrap aligned k1, p6+8\n  store notrap aligned k2, p6+16\n  store notrap aligned k3, p6+24\n  key1 = load.v256 notrap p6\n  s3 = viadd.i32x8 s2, key1\n  store notrap s3, p0\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni)\nblock3:\n  out = load.v256 notrap p0\n  return out\n}}"
+        );
+        let (before, after, id) = scalarize(&src);
+        assert_eq!(count_mem(after.body(id).unwrap()), 0, "{}", after.body(id).unwrap());
+        let init = Val::v256(0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00, 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        let half = Val::new(Type::V128, 0x0101_0202_0303_0404_0505_0606_0707_0808);
+        interp_check(&before, &after, "f", &[vec![init, half, Val::i64(0)], vec![init, half, Val::i64(1)], vec![init, half, Val::i64(4)]]);
+
+        // Non-AVX function must never gain V256 ops from scalar 32B copies.
+        let non_avx = format!(
+            "func @f(i64, i64) export {{\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\nblock0(src: i64, dst: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n{}{}{}  return\n}}",
+            copy_i64s("src", "p0", "a", 4, "notrap", false),
+            copy_i64s("p0", "p1", "b", 4, "notrap", true),
+            copy_i64s("p1", "dst", "c", 4, "notrap", false),
+        );
+        let (_, after, id) = scalarize(&non_avx);
         let f = after.body(id).unwrap();
         let has_v256 = f.values.iter().any(|v| v.ty == Type::V256)
             || f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::VConcat { .. } | InstData::VHalf { .. }));
-        assert!(!has_v256, "non-AVX function must never gain V256 instructions:\n{f}");
+        assert!(!has_v256, "{f}");
     }
 
     #[test]
-    fn v256_interleaved_overlapping_copy_preserves_semantics() {
-        // Interleaved copy where dst overlaps src (+8 bytes on the same slot)
-        // produces a repeating 8-byte pattern; coalescing it into a single
-        // load.v256 + store.v256 would be unsound.
-        let src = r#"
-func @f(v256) -> v256 export {
-  ss0 = slot 40 align 32
-block0(v: v256):
-  p = stack_addr ss0
-  store notrap v, p
-  a0 = load.i64 notrap p
-  store notrap a0, p+8
-  a1 = load.i64 notrap p+8
-  store notrap a1, p+16
-  a2 = load.i64 notrap p+16
-  store notrap a2, p+24
-  a3 = load.i64 notrap p+24
-  store notrap a3, p+32
-  out = load.v256 notrap p+8
-  return out
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
-        forge_ir::verify::verify_module(&after).unwrap();
+    fn v256_coalesce_soundness_overlap_entry_shrink_sync_and_ptr32() {
         let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
-        let a = run_outcome(&before, id, &[v], 1000);
-        let b = run_outcome(&after, id, &[v], 1000);
-        assert_eq!(a.result.unwrap(), b.result.unwrap());
-    }
+        // 1. Overlapping interleaved copy on same slot (+8).
+        let (before, after, id) = scalarize_opt(
+            "func @f(v256) -> v256 export {\n  ss0 = slot 40 align 32\nblock0(v: v256):\n  p = stack_addr ss0\n  store notrap v, p\n  a0 = load.i64 notrap p\n  store notrap a0, p+8\n  a1 = load.i64 notrap p+8\n  store notrap a1, p+16\n  a2 = load.i64 notrap p+16\n  store notrap a2, p+24\n  a3 = load.i64 notrap p+24\n  store notrap a3, p+32\n  out = load.v256 notrap p+8\n  return out\n}",
+            "f", false,
+        );
+        assert_eq!(run_outcome(&before, id, &[v], 1000).result.unwrap(), run_outcome(&after, id, &[v], 1000).result.unwrap());
 
-    #[test]
-    fn v256_coalesce_after_entry_shrink_respects_intervening_store() {
-        // Rewriting a 32-byte copy in `entry` shrinks `entry`; subsequent blocks
-        // must resolve each entry load's live position so intervening stores
-        // after that load are not missed.
-        let src = r#"
-func @f(v256, i64) -> v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-  ss2 = slot 32 align 32
-  ss3 = slot 32 align 32
-block0(v: v256, x: i64):
-  pa = stack_addr ss0
-  pb = stack_addr ss1
-  pc = stack_addr ss2
-  pd = stack_addr ss3
-  store notrap v, pa
-  store notrap v, pc
-  a0 = load.i64 notrap pa
-  a1 = load.i64 notrap pa+8
-  a2 = load.i64 notrap pa+16
-  a3 = load.i64 notrap pa+24
-  store notrap a0, pb
-  store notrap a1, pb+8
-  store notrap a2, pb+16
-  store notrap a3, pb+24
-  k0 = load.i64 notrap pc
-  store notrap x, pc
-  k1 = load.i64 notrap pc+8
-  k2 = load.i64 notrap pc+16
-  k3 = load.i64 notrap pc+24
-  z0 = iconst.i64 0
-  z1 = iconst.i64 1
-  z2 = iconst.i64 2
-  z3 = iconst.i64 3
-  jump block1
-block1:
-  store notrap k0, pd
-  store notrap k1, pd+8
-  store notrap k2, pd+16
-  store notrap k3, pd+24
-  r = load.v256 notrap pd
-  rb = load.v256 notrap pb
-  o = vbxor.i64x4 r, rb
-  return o
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
-        forge_ir::verify::verify_module(&after).unwrap();
-        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
-        let a = run_outcome(&before, id, &[v, Val::i64(0x7777_7777_7777_7777)], 1000);
-        let b = run_outcome(&after, id, &[v, Val::i64(0x7777_7777_7777_7777)], 1000);
-        assert_eq!(a.result.unwrap(), b.result.unwrap());
-    }
+        // 2 & 3. Entry shrink with intervening store (must respect store) and without (must not panic).
+        let ab = copy_i64s("pa", "pb", "a", 4, "notrap", false);
+        for (mid, xval) in [
+            ("  k0 = load.i64 notrap pc\n  store notrap x, pc\n  k1 = load.i64 notrap pc+8\n  k2 = load.i64 notrap pc+16\n  k3 = load.i64 notrap pc+24\n  z0 = iconst.i64 0\n  z1 = iconst.i64 1\n  z2 = iconst.i64 2\n  z3 = iconst.i64 3\n", 0x7777_7777_7777_7777i64),
+            ("  k0 = load.i64 notrap pc\n  k1 = load.i64 notrap pc+8\n  k2 = load.i64 notrap pc+16\n  k3 = load.i64 notrap pc+24\n", 5i64),
+        ] {
+            let src = format!(
+                "func @f(v256, i64) -> v256 export {{\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\n  ss2 = slot 32 align 32\n  ss3 = slot 32 align 32\nblock0(v: v256, x: i64):\n  pa = stack_addr ss0\n  pb = stack_addr ss1\n  pc = stack_addr ss2\n  pd = stack_addr ss3\n  store notrap v, pa\n  store notrap v, pc\n{ab}{mid}  jump block1\nblock1:\n  store notrap k0, pd\n  store notrap k1, pd+8\n  store notrap k2, pd+16\n  store notrap k3, pd+24\n  r = load.v256 notrap pd\n  rb = load.v256 notrap pb\n  o = vbxor.i64x4 r, rb\n  return o\n}}"
+            );
+            let (before, after, id) = scalarize_opt(&src, "f", false);
+            assert_eq!(run_outcome(&before, id, &[v, Val::i64(xval)], 1000).result.unwrap(), run_outcome(&after, id, &[v, Val::i64(xval)], 1000).result.unwrap());
+        }
 
-    #[test]
-    fn wide_copy_coalesce_does_not_sink_loads_across_sync_barrier() {
+        // 4. Must not sink source loads across an acquire barrier.
         for flag in ["notrap", "notrap readonly"] {
             let src = format!(
-                r#"
-func @f(i64, i64) -> v256, i32 export {{
-  ss0 = slot 32 align 32
-block0(src: i64, lock: i64):
-  w0 = load.i64 {flag} src
-  w1 = load.i64 {flag} src+8
-  w2 = load.i64 {flag} src+16
-  w3 = load.i64 {flag} src+24
-  tok = atomic_load.i32 acquire lock
-  p = stack_addr ss0
-  store notrap stack w0, p
-  store notrap stack w1, p+8
-  store notrap stack w2, p+16
-  store notrap stack w3, p+24
-  v = load.v256 notrap stack p
-  return v, tok
-}}
-"#
+                "func @f(i64, i64) -> v256, i32 export {{\n  ss0 = slot 32 align 32\nblock0(src: i64, lock: i64):\n  w0 = load.i64 {flag} src\n  w1 = load.i64 {flag} src+8\n  w2 = load.i64 {flag} src+16\n  w3 = load.i64 {flag} src+24\n  tok = atomic_load.i32 acquire lock\n  p = stack_addr ss0\n  store notrap stack w0, p\n  store notrap stack w1, p+8\n  store notrap stack w2, p+16\n  store notrap stack w3, p+24\n  v = load.v256 notrap stack p\n  return v, tok\n}}"
             );
-            let mut m = forge_ir::parse::parse_module(&src).unwrap();
-            forge_ir::verify::verify_module(&m).unwrap();
-            let id = m.decls.func_by_name("f").unwrap();
-            assert!(!sroa(m.bodies[id.index()].as_mut().unwrap()), "must not coalesce across sync barrier ({flag})");
-            forge_ir::verify::verify_module(&m).unwrap();
-            let f = m.body(id).unwrap();
+            let mut m = parse(&src);
+            assert!(!sroa(m.bodies[0].as_mut().unwrap()), "sync barrier ({flag})");
+            verify::verify_module(&m).unwrap();
+            let f = body(&m, "f");
             let src_val = f.blocks[f.layout[0].index()].params[0];
             let insts = f.block_insts(f.layout[0]);
-            let acq_pos = insts
-                .iter()
-                .position(|&i| matches!(*f.inst(i), InstData::AtomicLoad { .. }))
-                .expect("acquire load kept");
-            assert!(
-                !insts[acq_pos + 1..].iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if f.resolve(addr) == src_val)),
-                "source load sunk past acquire barrier ({flag}):\n{f}"
-            );
+            let acq = insts.iter().position(|&i| matches!(*f.inst(i), InstData::AtomicLoad { .. })).unwrap();
+            assert!(!insts[acq + 1..].iter().any(|&i| matches!(*f.inst(i), InstData::Load { addr, .. } if f.resolve(addr) == src_val)));
         }
+
+        // 5. Ptr32 wrapping overwrite aliases `p`; must not coalesce.
+        let mut m = parse("ptr32\nfunc @f(i32) -> v256 export {\n  ss0 = slot 32 align 32\nblock0(p: i32):\n  w0 = load.i64 notrap p\n  w1 = load.i64 notrap p+8\n  w2 = load.i64 notrap p+16\n  w3 = load.i64 notrap p+24\n  c_neg8 = iconst.i32 0xfffffff8\n  c_8 = iconst.i32 8\n  q = iadd p, c_neg8\n  r = iadd q, c_8\n  poison = iconst.i64 0xdeadbeefcafebabe\n  store notrap poison, r\n  dst = stack_addr ss0\n  store notrap stack w0, dst\n  store notrap stack w1, dst+8\n  store notrap stack w2, dst+16\n  store notrap stack w3, dst+24\n  v = load.v256 notrap stack dst\n  return v\n}");
+        assert!(!sroa(m.bodies[0].as_mut().unwrap()));
+        verify::verify_module(&m).unwrap();
     }
 
     #[test]
-    fn v256_coalesce_after_entry_shrink_does_not_panic() {
-        // When `entry` shrinks after an earlier coalesced copy and entry loads
-        // sit right before the terminator, checking immutability must not index
-        // past the end of `entry`.
-        let src = r#"
-func @f(v256, i64) -> v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-  ss2 = slot 32 align 32
-  ss3 = slot 32 align 32
-block0(v: v256, x: i64):
-  pa = stack_addr ss0
-  pb = stack_addr ss1
-  pc = stack_addr ss2
-  pd = stack_addr ss3
-  store notrap v, pa
-  store notrap v, pc
-  a0 = load.i64 notrap pa
-  a1 = load.i64 notrap pa+8
-  a2 = load.i64 notrap pa+16
-  a3 = load.i64 notrap pa+24
-  store notrap a0, pb
-  store notrap a1, pb+8
-  store notrap a2, pb+16
-  store notrap a3, pb+24
-  k0 = load.i64 notrap pc
-  k1 = load.i64 notrap pc+8
-  k2 = load.i64 notrap pc+16
-  k3 = load.i64 notrap pc+24
-  jump block1
-block1:
-  store notrap k0, pd
-  store notrap k1, pd+8
-  store notrap k2, pd+16
-  store notrap k3, pd+24
-  r = load.v256 notrap pd
-  rb = load.v256 notrap pb
-  o = vbxor.i64x4 r, rb
-  return o
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
+    fn expands_256b_v256_state_and_split_v256_provenance() {
+        let mut st = String::new();
+        let mut ld = String::new();
+        for k in 0..8 {
+            let off = k * 32;
+            st += &format!("  store notrap {}, p0+{off}\n", if k % 2 == 0 { "a" } else { "b" });
+            ld += &format!("  v{k} = load.v256 notrap p1+{off}\n");
+        }
+        let src = format!(
+            "func @chacha_state_avx2(v256, v256) -> v256 export {{\n  ss0 = slot 256 align 32\n  ss1 = slot 256 align 32\nblock0(a: v256, b: v256):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  c256 = iconst.i64 256\n  z = iconst.i8 0\n  memset p0, z, c256\n{st}  memcpy p1, p0, c256\n{ld}  s0 = viadd.i32x8 v0, v1\n  s1 = viadd.i32x8 v2, v3\n  s2 = viadd.i32x8 v4, v5\n  s3 = viadd.i32x8 v6, v7\n  t0 = vbxor.i64x4 s0, s1\n  t1 = vbxor.i64x4 s2, s3\n  r = viadd.i32x8 t0, t1\n  return r\n}}\nfunc @non_avx_256_copy(i64) -> i64 export {{\n  ss0 = slot 256 align 8\n  ss1 = slot 256 align 8\nblock0(x: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  c256 = iconst.i64 256\n  store notrap x, p0\n  memcpy p1, p0, c256\n  r = load.i64 notrap p1\n  return r\n}}"
+        );
+        let before = parse(&src);
         let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
-        forge_ir::verify::verify_module(&after).unwrap();
-        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
-        let a = run_outcome(&before, id, &[v, Val::i64(5)], 1000);
-        let b = run_outcome(&after, id, &[v, Val::i64(5)], 1000);
-        assert_eq!(a.result.unwrap(), b.result.unwrap());
-    }
-
-    #[test]
-    fn expands_and_promotes_256_byte_v256_state_copy() {
-        // ChaCha20 4-way AVX2 pattern: 256-byte (`8 x v256`) state copied
-        // between stack slots via `memcpy(..., 256)`. Must expand into `v256`
-        // ops and promote completely to SSA `v256` with 0 `MemOp`s and 0 stack
-        // loads/stores. A non-AVX 256-byte copy must never gain V256.
-        let src = r#"
-func @chacha_state_avx2(v256, v256) -> v256 export {
-  ss0 = slot 256 align 32
-  ss1 = slot 256 align 32
-block0(a: v256, b: v256):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  c256 = iconst.i64 256
-  z = iconst.i8 0
-  memset p0, z, c256
-  store notrap a, p0
-  store notrap b, p0+32
-  store notrap a, p0+64
-  store notrap b, p0+96
-  store notrap a, p0+128
-  store notrap b, p0+160
-  store notrap a, p0+192
-  store notrap b, p0+224
-  memcpy p1, p0, c256
-  v0 = load.v256 notrap p1
-  v1 = load.v256 notrap p1+32
-  v2 = load.v256 notrap p1+64
-  v3 = load.v256 notrap p1+96
-  v4 = load.v256 notrap p1+128
-  v5 = load.v256 notrap p1+160
-  v6 = load.v256 notrap p1+192
-  v7 = load.v256 notrap p1+224
-  s0 = viadd.i32x8 v0, v1
-  s1 = viadd.i32x8 v2, v3
-  s2 = viadd.i32x8 v4, v5
-  s3 = viadd.i32x8 v6, v7
-  t0 = vbxor.i64x4 s0, s1
-  t1 = vbxor.i64x4 s2, s3
-  r = viadd.i32x8 t0, t1
-  return r
-}
-func @non_avx_256_copy(i64) -> i64 export {
-  ss0 = slot 256 align 8
-  ss1 = slot 256 align 8
-block0(x: i64):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  c256 = iconst.i64 256
-  store notrap x, p0
-  memcpy p1, p0, c256
-  r = load.i64 notrap p1
-  return r
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-
         let avx_id = before.decls.func_by_name("chacha_state_avx2").unwrap();
         let plain_id = before.decls.func_by_name("non_avx_256_copy").unwrap();
         assert!(sroa(after.bodies[avx_id.index()].as_mut().unwrap()));
         let _ = sroa(after.bodies[plain_id.index()].as_mut().unwrap());
-        forge_ir::verify::verify_module(&after).unwrap();
-
-        let f_avx = after.bodies[avx_id.index()].as_ref().unwrap();
-        let memops = f_avx
-            .layout_insts()
-            .filter(|&(_, i)| matches!(f_avx.inst(i), InstData::MemOp { .. }))
-            .count();
-        let loads_stores = f_avx
-            .layout_insts()
-            .filter(|&(_, i)| matches!(f_avx.inst(i), InstData::Load { .. } | InstData::Store { .. }))
-            .count();
-        assert_eq!(memops, 0, "chacha_state_avx2 must expand 256-byte MemOps:\n{f_avx}");
-        assert_eq!(loads_stores, 0, "chacha_state_avx2 must promote all 8 V256 fields to SSA:\n{f_avx}");
-
-        let f_plain = after.bodies[plain_id.index()].as_ref().unwrap();
-        let plain_memops = f_plain
-            .layout_insts()
-            .filter(|&(_, i)| matches!(f_plain.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. }))
-            .count();
-        // One word and 31 never written: 32 pieces, but a copy outside a
-        // loop stays whole (`MAX_WIDE_COPY_PIECES`).
-        assert_eq!(plain_memops, 1, "non-AVX 256-byte copy outside a loop must stay whole:\n{f_plain}");
-        let plain_has_v256 = f_plain.values.iter().any(|v| v.ty == Type::V256)
-            || f_plain.layout_insts().any(|(_, i)| matches!(f_plain.inst(i), InstData::Load { ty: Type::V256, .. } | InstData::VConcat { .. }));
-        assert!(!plain_has_v256, "non-AVX function must never gain V256 ops:\n{f_plain}");
-
+        verify::verify_module(&after).unwrap();
+        let f_avx = after.body(avx_id).unwrap();
+        assert!(!has_memop(f_avx) && count_mem(f_avx) == 0, "{f_avx}");
+        let f_plain = after.body(plain_id).unwrap();
+        assert_eq!(count_insts(f_plain, |d| matches!(d, InstData::MemOp { kind: MemOpKind::Copy, .. })), 1);
+        assert!(!f_plain.values.iter().any(|v| v.ty == Type::V256));
         let va = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
         let vb = Val::v256(0x0a0b_0c0d_0e0f_1011_1213_1415_1617_1819, 0x2a2b_2c2d_2e2f_3031_3233_3435_3637_3839);
-        assert_eq!(
-            run_outcome(&before, avx_id, &[va, vb], 10_000).result.unwrap(),
-            run_outcome(&after, avx_id, &[va, vb], 10_000).result.unwrap(),
+        interp_check(&before, &after, "chacha_state_avx2", &[vec![va, vb]]);
+        interp_check(&before, &after, "non_avx_256_copy", &[vec![Val::i64(0x1234_5678_9abc_def0)]]);
+
+        // Split V256 across two slots holding the same V256 coalesces cleanly.
+        let (before, after, id) = scalarize_opt(
+            "func @hash8_split(v256) -> v256 export {\n  ss0 = slot 32 align 32\n  ss1 = slot 192 align 32\nblock0(v: v256):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  store notrap v, p0\n  w1 = load.i64 notrap p0+8\n  w2 = load.i64 notrap p0+16\n  w3 = load.i64 notrap p0+24\n  store notrap v, p1+128\n  w0 = load.i64 notrap p1+128\n  store notrap w0, p0\n  store notrap w1, p0+8\n  store notrap w2, p0+16\n  store notrap w3, p0+24\n  r = load.v256 notrap p0\n  s = load.v256 notrap p1+128\n  out = vbxor.i64x4 r, s\n  return out\n}",
+            "hash8_split", true,
         );
-        assert_eq!(
-            run_outcome(&before, plain_id, &[Val::i64(0x1234_5678_9abc_def0)], 10_000).result.unwrap(),
-            run_outcome(&after, plain_id, &[Val::i64(0x1234_5678_9abc_def0)], 10_000).result.unwrap(),
+        assert_eq!(count_mem(after.body(id).unwrap()), 0);
+        interp_check(&before, &after, "hash8_split", &[vec![va]]);
+
+        // Intervening partial store invalidates V256 provenance.
+        let (before, after, id) = scalarize_opt(
+            "func @partial_overwrite(v256, i64) -> v256 export {\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\n  ss2 = slot 32 align 32\nblock0(v: v256, x: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  p2 = stack_addr ss2\n  store notrap v, p0\n  store notrap v, p1\n  w0 = load.i64 notrap p1\n  store notrap x, p0+8\n  w1 = load.i64 notrap p0+8\n  w2 = load.i64 notrap p0+16\n  w3 = load.i64 notrap p0+24\n  store notrap w0, p2\n  store notrap w1, p2+8\n  store notrap w2, p2+16\n  store notrap w3, p2+24\n  r = load.v256 notrap p2\n  return r\n}",
+            "partial_overwrite", false,
         );
-    }
-
-    #[test]
-    fn coalesces_v256_split_across_two_slots_holding_same_v256() {
-        // Exact `blake3::avx2::hash8` pattern: `v` is stored to temp slot `ss0`
-        // and state slot `ss1+128`; CSE/slotfwd reads lane 0 from `ss1+128` and
-        // lanes 1..3 from `ss0`, then writes all 4 lanes back to `ss0` before
-        // `load.v256 ss0`. Must coalesce directly to `store.v256 v, ss0` and
-        // promote away all `load.i64`/`store.i64` so `load.v256` forwards to `v`.
-        let src = r#"
-func @hash8_split(v256) -> v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 192 align 32
-block0(v: v256):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  store notrap v, p0
-  w1 = load.i64 notrap p0+8
-  w2 = load.i64 notrap p0+16
-  w3 = load.i64 notrap p0+24
-  store notrap v, p1+128
-  w0 = load.i64 notrap p1+128
-  store notrap w0, p0
-  store notrap w1, p0+8
-  store notrap w2, p0+16
-  store notrap w3, p0+24
-  r = load.v256 notrap p0
-  s = load.v256 notrap p1+128
-  out = vbxor.i64x4 r, s
-  return out
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("hash8_split").unwrap();
-        assert!(sroa(after.bodies[id.index()].as_mut().unwrap()));
-        forge_ir::verify::verify_module(&after).unwrap();
-
-        let f = after.bodies[id.index()].as_ref().unwrap();
-        let mem_ops = f
-            .layout_insts()
-            .filter(|&(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }))
-            .count();
-        assert_eq!(mem_ops, 0, "all split load.i64/store.i64 and v256 slot traffic must promote:\n{f}");
-        let v = Val::v256(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 0x1111_2222_3333_4444_5555_6666_7777_8888);
-        assert_eq!(
-            run_outcome(&before, id, &[v], 1000).result.unwrap(),
-            run_outcome(&after, id, &[v], 1000).result.unwrap(),
-        );
-    }
-
-    #[test]
-    fn v256_origin_invalidated_by_intervening_partial_store() {
-        // An intervening `store.i64` overwriting `ss0+8` between `store.v256 v, ss0`
-        // and `load.i64 ss0+8` must invalidate `ss0`'s `v256` provenance so
-        // `coalesce_wide_copies` never drops the partial overwrite.
-        let src = r#"
-func @partial_overwrite(v256, i64) -> v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-  ss2 = slot 32 align 32
-block0(v: v256, x: i64):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  p2 = stack_addr ss2
-  store notrap v, p0
-  store notrap v, p1
-  w0 = load.i64 notrap p1
-  store notrap x, p0+8
-  w1 = load.i64 notrap p0+8
-  w2 = load.i64 notrap p0+16
-  w3 = load.i64 notrap p0+24
-  store notrap w0, p2
-  store notrap w1, p2+8
-  store notrap w2, p2+16
-  store notrap w3, p2+24
-  r = load.v256 notrap p2
-  return r
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("partial_overwrite").unwrap();
-        let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
-        forge_ir::verify::verify_module(&after).unwrap();
-
-        let v = Val::v256(0x0102_0304_0506_0708_1112_1314_1516_1718, 0x2122_2324_2526_2728_3132_3334_3536_3738);
         let x = Val::i64(0xdead_beef_cafe_babe_u64 as i64);
-        let expected = run_outcome(&before, id, &[v, x], 1000).result.unwrap();
-        let actual = run_outcome(&after, id, &[v, x], 1000).result.unwrap();
-        assert_eq!(expected, actual, "intervening partial store must not be overwritten by stale v256 origin");
-        assert_ne!(actual, vec![v], "result must reflect x at lane 1, not original v");
-    }
-
-    /// `f(a, b)`: fields of `widths` bytes (`i64`/`i32`) of `ss0` set from
-    /// `a`, the whole slot copied (`op` of `len` bytes) to `ss1` (twice, in
-    /// a loop, with `in_loop`), then folded in order with `b`.
-    #[test]
-    fn wide_copy_coalesce_respects_ptr32_wrapping_overwrite() {
-        let src = r#"
-ptr32
-func @f(i32) -> v256 export {
-  ss0 = slot 32 align 32
-block0(p: i32):
-  w0 = load.i64 notrap p
-  w1 = load.i64 notrap p+8
-  w2 = load.i64 notrap p+16
-  w3 = load.i64 notrap p+24
-  c_neg8 = iconst.i32 0xfffffff8
-  c_8 = iconst.i32 8
-  q = iadd p, c_neg8
-  r = iadd q, c_8
-  poison = iconst.i64 0xdeadbeefcafebabe
-  store notrap poison, r
-  dst = stack_addr ss0
-  store notrap stack w0, dst
-  store notrap stack w1, dst+8
-  store notrap stack w2, dst+16
-  store notrap stack w3, dst+24
-  v = load.v256 notrap stack dst
-  return v
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        assert!(!sroa(m.bodies[id.index()].as_mut().unwrap()), "wrapped ptr32 store aliases p; must not coalesce");
-        forge_ir::verify::verify_module(&m).unwrap();
+        let actual = run_outcome(&after, id, &[va, x], 1000).result.unwrap();
+        assert_eq!(run_outcome(&before, id, &[va, x], 1000).result.unwrap(), actual);
+        assert_ne!(actual, vec![va]);
     }
 
     fn wide_copy(widths: &[u32], op: &str, len: u32, in_loop: bool) -> String {
         let size: u32 = widths.iter().sum();
-        let mut s = format!(
-            "func @f(i64, i64) -> i64 export {{\n  ss0 = slot {size} align 8\n  ss1 = slot {size} align 8\nblock0(a: i64, b: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  s = iconst.i64 0\n"
-        );
+        let mut s = format!("func @f(i64, i64) -> i64 export {{\n  ss0 = slot {size} align 8\n  ss1 = slot {size} align 8\nblock0(a: i64, b: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  s = iconst.i64 0\n");
         let mut off = 0;
         for (i, &w) in widths.iter().enumerate() {
-            let t = if w == 8 { "i64" } else { "i32" };
             s += &format!("  c{i} = iconst.i64 {}\n  x{i} = bxor a, c{i}\n", 0x9e37_79b9u64 * (i as u64 + 1));
             if w == 8 {
                 s += &format!("  store x{i}, p0+{off}\n");
             } else {
-                s += &format!("  t{i} = trunc.{t} x{i}\n  store t{i}, p0+{off}\n");
+                s += &format!("  t{i} = trunc.i32 x{i}\n  store t{i}, p0+{off}\n");
             }
             off += w;
         }
         s += &format!("  n = iconst.i64 {len}\n");
         if in_loop {
-            s += &format!(
-                "  jump block1(s)\nblock1(k: i64):\n  {op} p1, p0, n\n  one = iconst.i64 1\n  k1 = iadd k, one\n  two = iconst.i64 2\n  more = icmp ult k1, two\n  brif more, block1(k1), block2\nblock2:\n"
-            );
+            s += &format!("  jump block1(s)\nblock1(k: i64):\n  {op} p1, p0, n\n  one = iconst.i64 1\n  k1 = iadd k, one\n  two = iconst.i64 2\n  more = icmp ult k1, two\n  brif more, block1(k1), block2\nblock2:\n");
         } else {
             s += &format!("  {op} p1, p0, n\n");
         }
@@ -5566,12 +4627,7 @@ block0(p: i32):
         for (i, &w) in widths.iter().enumerate() {
             let t = if w == 8 { "i64" } else { "i32" };
             s += &format!("  y{i} = load.{t} p1+{off}\n");
-            let y = if w == 8 {
-                format!("y{i}")
-            } else {
-                s += &format!("  z{i} = uext.i64 y{i}\n");
-                format!("z{i}")
-            };
+            let y = if w == 8 { format!("y{i}") } else { s += &format!("  z{i} = uext.i64 y{i}\n"); format!("z{i}") };
             s += &format!("  m{i} = imul {acc}, b\n  r{i} = iadd m{i}, {y}\n");
             acc = format!("r{i}");
             off += w;
@@ -5579,1754 +4635,480 @@ block0(p: i32):
         s + &format!("  return {acc}\n}}\n")
     }
 
-    fn has_memop(f: &Function) -> bool {
-        f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { .. }))
-    }
-
-    fn same_outcome(before: &Module, after: &Module, id: FuncId) {
-        for (a, b) in [(0, 1), (-1, 3), (0x0123_4567_89ab_cdef, -0x5555_5555_5555_5555), (i64::MIN, 0x10001)] {
-            let args = [Val::i64(a), Val::i64(b)];
-            assert_eq!(run_outcome(before, id, &args, 10_000).result, run_outcome(after, id, &args, 10_000).result);
-        }
-    }
-
     #[test]
-    fn promotes_word_state_copied_whole_between_slots() {
-        // 32 words (256 bytes), 25 words (200 bytes), and 30 words with a
-        // pair of halves (32 pieces), copied in a loop: one load and one
-        // store per field.
-        let mut halves = vec![8; 30];
-        halves.extend([4, 4]);
-        for widths in [vec![8; 32], vec![8; 25], halves] {
-            for op in ["memcpy", "memmove"] {
+    fn wide_slot_copies_promote_in_loop_within_piece_budget_only() {
+        let mut h30 = vec![8; 30];
+        h30.extend([4, 4]);
+        let mut h31 = vec![8; 31];
+        h31.extend([4, 4]);
+        for (widths, in_loop, expect_promote) in [
+            (vec![8; 32], true, true),
+            (vec![8; 25], true, true),
+            (h30.clone(), true, true),
+            (h31, true, false),
+            (vec![4; 64], true, false),
+            (vec![8; 32], false, false),
+            (vec![8; 25], false, false),
+            (h30, false, false),
+        ] {
+            for op in if expect_promote || !in_loop { &["memcpy", "memmove"][..] } else { &["memcpy"][..] } {
                 let len = widths.iter().sum();
-                let src = wide_copy(&widths, op, len, true);
-                let (before, after, id) = scalarize(&src);
+                let (before, after, id) = scalarize_opt(&wide_copy(&widths, op, len, in_loop), "f", expect_promote);
                 let f = after.body(id).unwrap();
-                assert!(!has_memop(f), "{op} of {len} bytes kept:\n{f}");
-                assert!(
-                    !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. })),
-                    "slots kept in memory:\n{f}"
-                );
+                assert_eq!(has_memop(f), !expect_promote, "{op} len={len} loop={in_loop}:\n{f}");
+                if expect_promote {
+                    assert_eq!(count_mem(f), 0, "{f}");
+                }
                 same_outcome(&before, &after, id);
             }
         }
-    }
-
-    #[test]
-    fn keeps_wide_copies_of_many_small_fields() {
-        // 33 pieces (31 words and two halves), 64 halves: a buffer of small
-        // fields stays one copy.
-        let mut halves = vec![8; 31];
-        halves.extend([4, 4]);
-        for widths in [halves, vec![4; 64]] {
-            let len = widths.iter().sum();
-            let src = wide_copy(&widths, "memcpy", len, true);
-            let before = forge_ir::parse::parse_module(&src).unwrap();
-            let mut after = before.clone();
-            let id = before.decls.func_by_name("f").unwrap();
-            sroa(after.bodies[id.index()].as_mut().unwrap());
-            forge_ir::verify::verify_module(&after).unwrap();
-            let f = after.body(id).unwrap();
-            assert!(has_memop(f), "copy of {len} bytes expanded:\n{f}");
-            same_outcome(&before, &after, id);
-        }
-    }
-
-    fn count_insts(f: &Function, pred: impl Fn(&InstData) -> bool) -> usize {
-        f.layout_insts().filter(|&(_, i)| pred(f.inst(i))).count()
     }
 
     fn splat_src(ret: &str, slot: u32, lanes: &[(&str, u32)], tail: &str) -> String {
         let mut body = String::new();
         for (value, off) in lanes {
-            body.push_str(&format!("  store notrap aligned {value}, p+{off}\n"));
+            body += &format!("  store notrap aligned {value}, p+{off}\n");
         }
-        format!(
-            "func @f(i64, i64) -> {ret} export {{\n  ss0 = slot {slot} align {slot}\nblock0(a: i64, b: i64):\n  m = ineg.i64 a\n  p = stack_addr ss0\n{body}{tail}}}\n"
-        )
+        format!("func @f(i64, i64) -> {ret} export {{\n  ss0 = slot {slot} align {slot}\nblock0(a: i64, b: i64):\n  m = ineg.i64 a\n  p = stack_addr ss0\n{body}{tail}}}\n")
     }
 
-    /// One 8-byte value stored in every lane of a slot read back whole
-    /// (`u64x4::splat(x)` built as `[x; 4]`): a `splat`, and the slot goes.
     #[test]
-    fn equal_lane_stores_of_a_vector_slot_become_a_splat() {
+    fn vector_splat_concat_and_interleaved_coalescing() {
+        // Equal i64 lanes -> splat.i64x4 / i64x8.
         for (ret, bytes, shape) in [("v256", 32u32, VecShape::I64x4), ("v512", 64, VecShape::I64x8)] {
             let lanes: Vec<_> = (0..bytes / 8).map(|k| ("m", 8 * k)).collect();
-            let load = format!("  v = load.{ret} notrap p\n  return v\n");
-            let (before, after, id) = scalarize(&splat_src(ret, bytes, &lanes, &load));
+            let (before, after, id) = scalarize(&splat_src(ret, bytes, &lanes, &format!("  v = load.{ret} notrap p\n  return v\n")));
             let f = after.body(id).unwrap();
-            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1, "{f}");
-            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0, "{f}");
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1);
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0);
             same_outcome(&before, &after, id);
         }
-    }
-
-    /// 4-byte lanes, and floats: the lane shape follows the stored type.
-    #[test]
-    fn equal_float_and_word_lane_stores_become_a_splat_of_their_shape() {
-        let src = r#"
-func @f(f32, i32) -> v256, v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-block0(x: f32, y: i32):
-  p = stack_addr ss0
-  q = stack_addr ss1
-  store notrap x, p
-  store notrap y, q
-  store notrap x, p+4
-  store notrap y, q+4
-  store notrap x, p+8
-  store notrap y, q+8
-  store notrap x, p+12
-  store notrap y, q+12
-  store notrap x, p+16
-  store notrap y, q+16
-  store notrap x, p+20
-  store notrap y, q+20
-  store notrap x, p+24
-  store notrap y, q+24
-  store notrap x, p+28
-  store notrap y, q+28
-  v = load.v256 notrap p
-  w = load.v256 notrap q
-  return v, w
-}
-"#;
-        let (before, after, id) = scalarize(src);
+        // Equal f32 / i32 lanes -> F32x8 / I32x8 splat.
+        let mut stores = String::new();
+        for k in 0..8 {
+            stores += &format!("  store notrap x, p+{}\n  store notrap y, q+{}\n", k * 4, k * 4);
+        }
+        let (before, after, id) = scalarize(&format!(
+            "func @f(f32, i32) -> v256, v256 export {{\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\nblock0(x: f32, y: i32):\n  p = stack_addr ss0\n  q = stack_addr ss1\n{stores}  v = load.v256 notrap p\n  w = load.v256 notrap q\n  return v, w\n}}"
+        ));
         let f = after.body(id).unwrap();
         for shape in [VecShape::F32x8, VecShape::I32x8] {
-            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1, "{shape:?}:\n{f}");
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1);
         }
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        for args in [[Val::f32(-1.5), Val::i32(7)], [Val::f32(f32::NAN), Val::i32(-1)]] {
-            assert_eq!(run_outcome(&before, id, &args, 1000).result, run_outcome(&after, id, &args, 1000).result);
-        }
-    }
+        assert_eq!(count_mem(f), 0);
+        interp_check(&before, &after, "f", &[vec![Val::f32(-1.5), Val::i32(7)], vec![Val::f32(f32::NAN), Val::i32(-1)]]);
 
-    /// No `splat` where the lanes differ, where something in between reads
-    /// the range half-written or calls out, or where a lane is written
-    /// again before the vector is read (that store stays after the splat).
-    #[test]
-    fn splat_needs_one_value_in_every_lane_and_nothing_in_between() {
+        // Splat guards: differing lane, intervening read, overwrite after splat, intervening call.
         let load = "  v = load.v256 notrap p\n  return v\n";
         let quad = |l: [&'static str; 4]| [(l[0], 0), (l[1], 8), (l[2], 16), (l[3], 24)];
-        let cases = [
+        for (src, splats) in [
             (splat_src("v256", 32, &quad(["m", "m", "b", "m"]), load), 0),
-            (
-                splat_src("v256", 32, &quad(["m", "m", "m", "m"])[..2], "  h = load.i64 notrap p+8\n  store notrap aligned h, p+16\n  store notrap aligned m, p+24\n  v = load.v256 notrap p\n  return v\n"),
-                0,
-            ),
+            (splat_src("v256", 32, &quad(["m", "m", "m", "m"])[..2], "  h = load.i64 notrap p+8\n  store notrap aligned h, p+16\n  store notrap aligned m, p+24\n  v = load.v256 notrap p\n  return v\n"), 0),
             (splat_src("v256", 32, &quad(["m", "m", "m", "m"]), "  store notrap aligned b, p+8\n  v = load.v256 notrap p\n  return v\n"), 1),
-        ];
-        for (src, splats) in cases {
-            let before = forge_ir::parse::parse_module(&src).unwrap();
-            forge_ir::verify::verify_module(&before).unwrap();
-            let mut after = before.clone();
-            let id = before.decls.func_by_name("f").unwrap();
-            let _ = sroa(after.bodies[id.index()].as_mut().unwrap());
-            forge_ir::verify::verify_module(&after).unwrap();
-            let f = after.body(id).unwrap();
-            assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { .. })), splats, "{f}");
+        ] {
+            let (before, after, id) = scalarize_opt(&src, "f", false);
+            assert_eq!(count_insts(after.body(id).unwrap(), |d| matches!(d, InstData::Splat { .. })), splats);
             same_outcome(&before, &after, id);
         }
-        let call = r#"
-decl @g(i64) import
-func @f(i64, i64) -> v256 export {
-  ss0 = slot 32 align 32
-block0(a: i64, b: i64):
-  p = stack_addr ss0
-  store notrap aligned a, p
-  store notrap aligned a, p+8
-  call @g(b)
-  store notrap aligned a, p+16
-  store notrap aligned a, p+24
-  v = load.v256 notrap p
-  return v
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(call).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        let _ = sroa(m.bodies[id.index()].as_mut().unwrap());
-        let f = m.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { .. })), 0, "{f}");
-    }
-
-    /// `_mm512_castsi128_si512` stores its `__m128i` and zero quarters: one
-    /// `v512` store of the parts joined, and the slot goes.
-    #[test]
-    fn coalesces_interleaved_wide_copies_and_const_stores_across_disjoint_stores() {
-        // Interleaved copies into two disjoint v256 slots coalesce across rounds.
-        let src = r#"
-func @f(i64, i64) -> v256, v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-block0(p: i64, q: i64):
-  d0 = stack_addr ss0
-  d1 = stack_addr ss1
-  a0 = load.i64 notrap p
-  store notrap stack a0, d0
-  b0 = load.i64 notrap q
-  store notrap stack b0, d1
-  a1 = load.i64 notrap p+8
-  store notrap stack a1, d0+8
-  b1 = load.i64 notrap q+8
-  store notrap stack b1, d1+8
-  a2 = load.i64 notrap p+16
-  store notrap stack a2, d0+16
-  b2 = load.i64 notrap q+16
-  store notrap stack b2, d1+16
-  a3 = load.i64 notrap p+24
-  store notrap stack a3, d0+24
-  b3 = load.i64 notrap q+24
-  store notrap stack b3, d1+24
-  v0 = load.v256 notrap stack d0
-  v1 = load.v256 notrap stack d1
-  return v0, v1
-}
-"#;
-        let (_, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V256, .. })), 2, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 0, "{f}");
-
-        // Interleaved constant stores into two disjoint v256 slots also coalesce.
-        let csrc = r#"
-func @f() -> v256, v256 export {
-  ss0 = slot 32 align 32
-  ss1 = slot 32 align 32
-block0:
-  d0 = stack_addr ss0
-  d1 = stack_addr ss1
-  k0 = iconst.i64 1
-  k1 = iconst.i64 2
-  store notrap stack k0, d0
-  store notrap stack k1, d1
-  store notrap stack k0, d0+8
-  store notrap stack k1, d1+8
-  store notrap stack k0, d0+16
-  store notrap stack k1, d1+16
-  store notrap stack k0, d0+24
-  store notrap stack k1, d1+24
-  v0 = load.v256 notrap stack d0
-  v1 = load.v256 notrap stack d1
-  return v0, v1
-}
-"#;
-        let (cbefore, cafter, cid) = scalarize(csrc);
-        let cf = cafter.body(cid).unwrap();
-        assert_eq!(count_insts(cf, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{cf}");
-        assert_eq!(run_outcome(&cbefore, cid, &[], 100), run_outcome(&cafter, cid, &[], 100));
-    }
-
-    #[test]
-    fn v512_written_in_vector_parts_is_one_store_of_their_concatenation() {
-        let src = r#"
-func @f(i64, i64) -> v512 export {
-  ss0 = slot 64 align 64
-block0(a: i64, b: i64):
-  x = splat.i64x2 a
-  y = splat.i64x4 b
-  z = vconst 0x0, 0x0
-  p = stack_addr ss0
-  store notrap x, p
-  store notrap z, p+16
-  store notrap y, p+32
-  v = load.v512 notrap p
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::VConcat { .. })), 2, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        same_outcome(&before, &after, id);
-    }
-
-    /// A 64-byte copy in 8-byte words between slots of a function with a
-    /// `v512` access (`ptr::read_unaligned::<__m512i>` compiled without
-    /// AVX512F) is one `v512` copy, and both slots are promoted.
-    #[test]
-    fn v512_copied_in_words_between_slots_is_promoted() {
-        let mut src = String::from("func @f(i64, i64) -> v512 export {\n  ss0 = slot 64 align 64\n  ss1 = slot 64 align 64\nblock0(a: i64, b: i64):\n  x = splat.i64x8 a\n  y = insertlane.i64x8 x, b, 5\n  p = stack_addr ss0\n  q = stack_addr ss1\n  store notrap y, p\n");
-        for k in 0..8 {
-            src.push_str(&format!("  w{k} = load.i64 notrap p+{}\n  store notrap w{k}, q+{}\n", 8 * k, 8 * k));
-        }
-        src.push_str("  v = load.v512 notrap q\n  return v\n}\n");
-        let (before, after, id) = scalarize(&src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0, "{f}");
-        same_outcome(&before, &after, id);
-    }
-
-    #[test]
-    fn splits_slot_to_slot_wide_exit_copy_for_loop_fields() {
-        // A loop updates 4 `i32` fields of `ss0`, then copies `ss0` to a
-        // temporary `ss1` in two `i64` words at loop exit before returning the
-        // fields. Splitting the slot-to-slot exit copy lets SROA promote `ss0`
-        // as four `i32` loop-carried params instead of packed `i64` params.
-        let src = r#"
-func @f(i32, i32, i32) -> i32 export {
-  ss0 = slot 16 align 4
-  ss1 = slot 16 align 4
-block0(a: i32, b: i32, n: i32):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  store notrap a, p0
-  store notrap b, p0+4
-  store notrap a, p0+8
-  store notrap b, p0+12
-  zero = iconst.i32 0
-  jump block1(zero)
-block1(i: i32):
-  go = icmp ult i, n
-  brif go, block2, block3
-block2:
-  x0 = load.i32 notrap p0
-  x1 = load.i32 notrap p0+4
-  x2 = load.i32 notrap p0+8
-  x3 = load.i32 notrap p0+12
-  y0 = iadd x0, x1
-  y1 = bxor x1, x2
-  y2 = iadd x2, x3
-  y3 = bxor x3, y0
-  store notrap y0, p0
-  store notrap y1, p0+4
-  store notrap y2, p0+8
-  store notrap y3, p0+12
-  one = iconst.i32 1
-  i2 = iadd i, one
-  jump block1(i2)
-block3:
-  w0 = load.i64 notrap p0
-  store notrap w0, p1
-  w1 = load.i64 notrap p0+8
-  store notrap w1, p1+8
-  r0 = load.i32 notrap p1
-  r1 = load.i32 notrap p1+4
-  r2 = load.i32 notrap p1+8
-  r3 = load.i32 notrap p1+12
-  s0 = iadd r0, r1
-  s1 = iadd r2, r3
-  r = iadd s0, s1
-  return r
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        sroa(after.bodies[id.index()].as_mut().unwrap());
-        forge_ir::verify::verify_module(&after).unwrap();
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        let hdr = f.layout[1];
-        assert!(
-            f.block_params(hdr).iter().all(|&v| f.value_type(v) == Type::I32),
-            "expected all i32 loop-carried params, no packed i64:\n{f}"
+        let (_, after, id) = scalarize_opt(
+            "decl @g(i64) import\nfunc @f(i64, i64) -> v256 export {\n  ss0 = slot 32 align 32\nblock0(a: i64, b: i64):\n  p = stack_addr ss0\n  store notrap aligned a, p\n  store notrap aligned a, p+8\n  call @g(b)\n  store notrap aligned a, p+16\n  store notrap aligned a, p+24\n  v = load.v256 notrap p\n  return v\n}",
+            "f", false,
         );
-        for (a, b, n) in [(1, 2, 0), (1, 2, 1), (0x1234_5678, 0x9abc_def0u32 as i32, 6)] {
-            let args = [
-                forge_interp::Val::new(Type::I32, (a as u32) as u128),
-                forge_interp::Val::new(Type::I32, (b as u32) as u128),
-                forge_interp::Val::new(Type::I32, n as u128),
-            ];
-            forge_interp::check_refines(
-                &forge_interp::run_outcome(&before, id, &args, 50_000),
-                &forge_interp::run_outcome(&after, id, &args, 50_000),
-            )
-            .unwrap();
+        assert_eq!(count_insts(after.body(id).unwrap(), |d| matches!(d, InstData::Splat { .. })), 0);
+
+        // Interleaved wide copies and constant stores into two disjoint v256 slots.
+        let (mut icopy, mut iconst) = (String::new(), String::new());
+        for k in 0..4 {
+            let o = k * 8;
+            icopy += &format!("  a{k} = load.i64 notrap p+{o}\n  store notrap stack a{k}, d0+{o}\n  b{k} = load.i64 notrap q+{o}\n  store notrap stack b{k}, d1+{o}\n");
+            iconst += &format!("  store notrap stack k0, d0+{o}\n  store notrap stack k1, d1+{o}\n");
         }
+        let (_, after, id) = scalarize(&format!(
+            "func @f(i64, i64) -> v256, v256 export {{\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\nblock0(p: i64, q: i64):\n  d0 = stack_addr ss0\n  d1 = stack_addr ss1\n{icopy}  v0 = load.v256 notrap stack d0\n  v1 = load.v256 notrap stack d1\n  return v0, v1\n}}"
+        ));
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V256, .. })), 2);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 0);
+
+        let (cb, ca, cid) = scalarize(&format!(
+            "func @f() -> v256, v256 export {{\n  ss0 = slot 32 align 32\n  ss1 = slot 32 align 32\nblock0:\n  d0 = stack_addr ss0\n  d1 = stack_addr ss1\n  k0 = iconst.i64 1\n  k1 = iconst.i64 2\n{iconst}  v0 = load.v256 notrap stack d0\n  v1 = load.v256 notrap stack d1\n  return v0, v1\n}}"
+        ));
+        assert_eq!(count_mem(ca.body(cid).unwrap()), 0);
+        interp_check(&cb, &ca, "f", &[vec![]]);
+
+        // V512 written in vector parts (vconcat) and copied in 8x i64 words.
+        let (before, after, id) = scalarize(
+            "func @f(i64, i64) -> v512 export {\n  ss0 = slot 64 align 64\nblock0(a: i64, b: i64):\n  x = splat.i64x2 a\n  y = splat.i64x4 b\n  z = vconst 0x0, 0x0\n  p = stack_addr ss0\n  store notrap x, p\n  store notrap z, p+16\n  store notrap y, p+32\n  v = load.v512 notrap p\n  return v\n}",
+        );
+        assert_eq!(count_insts(after.body(id).unwrap(), |d| matches!(d, InstData::VConcat { .. })), 2);
+        assert_eq!(count_mem(after.body(id).unwrap()), 0);
+        same_outcome(&before, &after, id);
+
+        let w8 = copy_i64s("p", "q", "w", 8, "notrap", true);
+        let (before, after, id) = scalarize(&format!(
+            "func @f(i64, i64) -> v512 export {{\n  ss0 = slot 64 align 64\n  ss1 = slot 64 align 64\nblock0(a: i64, b: i64):\n  x = splat.i64x8 a\n  y = insertlane.i64x8 x, b, 5\n  p = stack_addr ss0\n  q = stack_addr ss1\n  store notrap y, p\n{w8}  v = load.v512 notrap q\n  return v\n}}"
+        ));
+        assert_eq!(count_insts(after.body(id).unwrap(), |d| matches!(d, InstData::Load { .. } | InstData::Store { .. } | InstData::StackAddr { .. })), 0);
+        same_outcome(&before, &after, id);
     }
 
     #[test]
-    fn keeps_straight_line_wide_copies_whole() {
-        // The same states moved once, outside a loop (a large value going
-        // from one temporary to the next): one copy, not 32 registers.
-        let mut halves = vec![8; 30];
-        halves.extend([4, 4]);
-        for widths in [vec![8; 32], vec![8; 25], halves] {
-            for op in ["memcpy", "memmove"] {
-                let len = widths.iter().sum();
-                let src = wide_copy(&widths, op, len, false);
-                let before = forge_ir::parse::parse_module(&src).unwrap();
-                let mut after = before.clone();
-                let id = before.decls.func_by_name("f").unwrap();
-                sroa(after.bodies[id.index()].as_mut().unwrap());
-                forge_ir::verify::verify_module(&after).unwrap();
-                let f = after.body(id).unwrap();
-                assert!(has_memop(f), "{op} of {len} bytes expanded:\n{f}");
-                same_outcome(&before, &after, id);
+    fn splits_wide_copies_for_loop_fields_f32_and_align16() {
+        // 1. Slot-to-slot wide exit copy splits to keep 4 i32 loop-carried params.
+        let (before, after, id) = scalarize_opt(
+            "func @f(i32, i32, i32) -> i32 export {\n  ss0 = slot 16 align 4\n  ss1 = slot 16 align 4\nblock0(a: i32, b: i32, n: i32):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  store notrap a, p0\n  store notrap b, p0+4\n  store notrap a, p0+8\n  store notrap b, p0+12\n  zero = iconst.i32 0\n  jump block1(zero)\nblock1(i: i32):\n  go = icmp ult i, n\n  brif go, block2, block3\nblock2:\n  x0 = load.i32 notrap p0\n  x1 = load.i32 notrap p0+4\n  x2 = load.i32 notrap p0+8\n  x3 = load.i32 notrap p0+12\n  y0 = iadd x0, x1\n  y1 = bxor x1, x2\n  y2 = iadd x2, x3\n  y3 = bxor x3, y0\n  store notrap y0, p0\n  store notrap y1, p0+4\n  store notrap y2, p0+8\n  store notrap y3, p0+12\n  one = iconst.i32 1\n  i2 = iadd i, one\n  jump block1(i2)\nblock3:\n  w0 = load.i64 notrap p0\n  store notrap w0, p1\n  w1 = load.i64 notrap p0+8\n  store notrap w1, p1+8\n  r0 = load.i32 notrap p1\n  r1 = load.i32 notrap p1+4\n  r2 = load.i32 notrap p1+8\n  r3 = load.i32 notrap p1+12\n  s0 = iadd r0, r1\n  s1 = iadd r2, r3\n  r = iadd s0, s1\n  return r\n}",
+            "f", false,
+        );
+        let f = after.body(id).unwrap();
+        assert_eq!(count_mem(f), 0);
+        assert!(f.block_params(f.layout[1]).iter().all(|&v| f.value_type(v) == Type::I32), "{f}");
+        interp_check(&before, &after, "f", &[
+            vec![Val::i32(1), Val::i32(2), Val::i32(0)],
+            vec![Val::i32(1), Val::i32(2), Val::i32(1)],
+            vec![Val::i32(0x1234_5678), Val::i32(0x9abc_def0u32 as i32), Val::i32(6)],
+        ]);
+
+        // 2. f32-backed i64 copy splits outside loops; plain i32 pair stays one i64 store.
+        let (before, after, id) = scalarize(
+            "data @out local data align 4 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"\nfunc @f(f32, f32) export {\n  ss0 = slot 8 align 4\nblock0(x: f32, y: f32):\n  p = stack_addr ss0\n  store notrap stack x, p\n  store notrap stack y, p+4\n  w = load.i64 notrap stack p\n  out = symbol_addr @out\n  store notrap w, out\n  return\n}",
+        );
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::F32)), 2);
+        interp_check(&before, &after, "f", &[vec![Val::f32(-0.0), Val::f32(f32::from_bits(0x7fc0_1234))]]);
+
+        let (_, after_i, id_i) = scalarize(
+            "func @f(i64, i32, i32) export {\n  ss0 = slot 8 align 4\nblock0(out: i64, x: i32, y: i32):\n  p = stack_addr ss0\n  store notrap stack x, p\n  store notrap stack y, p+4\n  w = load.i64 notrap stack p\n  store notrap w, out\n  return\n}",
+        );
+        let fi = after_i.body(id_i).unwrap();
+        assert_eq!(count_insts(fi, |d| matches!(d, InstData::Store { value, .. } if fi.value_type(*value) == Type::I64)), 1);
+
+        // 3. f32-backed i64 copy into volatile v128 slot in loop.
+        let (before, after, id) = scalarize(
+            "func @f(f32, f32, f32, i32) -> f32 export {\n  ss0 = slot 16 align 4\n  ss1 = slot 16 align 16\nblock0(x: f32, y: f32, z: f32, n: i32):\n  zero = fconst.f32 0x0\n  i0 = iconst.i32 0\n  jump block1(i0, zero)\nblock1(i: i32, acc: f32):\n  cond = icmp slt i, n\n  brif cond, block2, block3\nblock2:\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  one = fconst.f32 0x3f800000\n  store notrap stack x, p0\n  store notrap stack y, p0+4\n  store notrap stack z, p0+8\n  store notrap stack one, p0+12\n  w0 = load.i64 notrap stack p0\n  store notrap stack w0, p1\n  w1 = load.i64 notrap stack p0+8\n  store notrap stack w1, p1+8\n  v = load.v128 volatile p1\n  lane = extractlane.f32x4 v, 0\n  acc2 = fadd acc, lane\n  k1 = iconst.i32 1\n  i2 = iadd i, k1\n  jump block1(i2, acc2)\nblock3:\n  return acc\n}",
+        );
+        let f = after.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::F32)), 4);
+        interp_check(&before, &after, "f", &[vec![Val::f32(1.5), Val::f32(2.5), Val::f32(3.5), Val::i32(4)]]);
+
+        // 4. Splitting clears align16 on non-16B-aligned piece (+4) and keeps it at +0.
+        let mut m = parse("func @copy_f32_pair(i64, i64) export {\n  ss0 = slot 16 align 16\nblock0(src: i64, dst: i64):\n  sp = stack_addr ss0\n  w = load.i64 notrap aligned align16 src\n  store notrap aligned align16 w, sp\n  a = load.f32 notrap aligned align16 sp\n  b = load.f32 notrap aligned sp+4\n  s = fadd a, b\n  store notrap aligned align16 s, sp\n  w2 = load.i64 notrap aligned align16 sp\n  store notrap aligned align16 w2, dst\n  return\n}");
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(run(m.bodies[0].as_mut().unwrap(), &cx));
+        verify::verify_module(&m).unwrap();
+        let f = m.bodies[0].as_ref().unwrap();
+        let (mut l0, mut l4, mut s0, mut s4) = (false, false, false, false);
+        for (_, i) in f.layout_insts() {
+            match *f.inst(i) {
+                InstData::Load { ty: Type::F32, flags, offset: 0, .. } => { assert!(flags.contains(MemFlags::ALIGN16)); l0 = true; }
+                InstData::Load { ty: Type::F32, flags, offset: 4, .. } => { assert!(!flags.contains(MemFlags::ALIGN16)); l4 = true; }
+                InstData::Store { flags, value, offset: 0, .. } if f.value_type(value) == Type::F32 => { assert!(flags.contains(MemFlags::ALIGN16)); s0 = true; }
+                InstData::Store { flags, value, offset: 4, .. } if f.value_type(value) == Type::F32 => { assert!(!flags.contains(MemFlags::ALIGN16)); s4 = true; }
+                _ => {}
             }
         }
+        assert!(l0 && l4 && s0 && s4);
     }
 
-    /// Expanding a copy from an escaped stack slot written with a narrow field
-    /// right before the copy aligns the copy cuts to the narrow store so we do
-    /// not emit an overlapping 8-byte load (STLF stall) and CSE/DCE can forward
-    /// the field and drop trailing padding.
     #[test]
-    fn splits_f32_backed_i64_copies_outside_loops() {
-        // `[f32; 2]` copied via a single-use `i64` load/store to `sret` outside any loop
-        // splits into two `f32` stores with zero `bitcast`/`bor`.
-        let src = r#"
-data @out local data align 4 = "\00\00\00\00\00\00\00\00"
-func @f(f32, f32) export {
-  ss0 = slot 8 align 4
-block0(x: f32, y: f32):
-  p = stack_addr ss0
-  store notrap stack x, p
-  store notrap stack y, p+4
-  w = load.i64 notrap stack p
-  out = symbol_addr @out
-  store notrap w, out
-  return
-}
-"#;
-        let (before, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0, "{f}");
-        assert_eq!(
-            count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::F32)),
-            2,
-            "{f}"
+    fn escaped_slot_copy_cuts_and_large_external_loop_copy() {
+        // 1. Same-block narrow store aligns cuts -> CSE forwards & drops loads.
+        let (before, after) = run_passes_fn(
+            "decl @escape(i64) import\nfunc @f(i64, i64, i8, i8) -> i64 export {\n  ss0 = slot 32 align 8\n  ss1 = slot 32 align 8\nblock0(a: i64, b: i64, flag: i8, slow: i8):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  one = iconst.i64 1\n  store notrap aligned one, p0\n  store notrap aligned a, p0+8\n  store notrap aligned b, p0+16\n  store notrap aligned flag, p0+24\n  n32 = iconst.i64 32\n  memcpy p1, p0, n32\n  brif slow, block1, block2\nblock1:\n  call @escape(p0)\n  jump block2\nblock2:\n  x = load.i64 notrap aligned p1+8\n  y = load.i8 notrap aligned p1+24\n  y64 = uext.i64 y\n  r = iadd x, y64\n  return r\n}",
+            "f", &["sroa", "cse", "dce"], crate::OptLevel::O3,
         );
-        let args = [Val::f32(-0.0), Val::f32(f32::from_bits(0x7fc0_1234))];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+        let ir = text(&after, "f");
+        assert!(!ir.contains("load.i64") && !ir.contains("load.i8"), "{ir}");
+        interp_check(&before, &after, "f", &[
+            vec![Val::u64(10), Val::u64(20), Val::i8(0), Val::i8(0)],
+            vec![Val::u64(100), Val::u64(200), Val::i8(1), Val::i8(0)],
+        ]);
 
-        // Negative: plain `[i32; 2]` copy outside any loop stays a single `i64` store.
-        let int_src = r#"
-func @f(i64, i32, i32) export {
-  ss0 = slot 8 align 4
-block0(out: i64, x: i32, y: i32):
-  p = stack_addr ss0
-  store notrap stack x, p
-  store notrap stack y, p+4
-  w = load.i64 notrap stack p
-  store notrap w, out
-  return
-}
-"#;
-        let (_, after_int, id_int) = scalarize(int_src);
-        let fi = after_int.body(id_int).unwrap();
-        assert_eq!(
-            count_insts(fi, |d| matches!(d, InstData::Store { value, .. } if fi.value_type(*value) == Type::I64)),
-            1,
-            "plain i32 pair outside loops should stay one i64 store:\n{fi}"
+        // 2. Predecessor narrow store aligns cuts -> load.i8 at +24.
+        let (before, after) = run_passes_fn(
+            "decl @fill_slow(i64) import\nfunc @f(i64, i64, i8, i8) -> i64 export {\n  ss0 = slot 32 align 8\n  ss1 = slot 32 align 8\nblock0(a: i64, b: i64, flag: i8, slow: i8):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  brif slow, block2, block1\nblock1:\n  one = iconst.i64 1\n  store notrap aligned one, p0\n  store notrap aligned a, p0+8\n  store notrap aligned b, p0+16\n  store notrap aligned flag, p0+24\n  jump block3\nblock2:\n  call @fill_slow(p0)\n  jump block3\nblock3:\n  n32 = iconst.i64 32\n  memcpy p1, p0, n32\n  x = load.i64 notrap aligned p1+8\n  y = load.i8 notrap aligned p1+24\n  y64 = uext.i64 y\n  r = iadd x, y64\n  return r\n}",
+            "f", &["sroa", "dce"], crate::OptLevel::O3,
         );
-    }
+        let ir = text(&after, "f");
+        assert!(ir.contains("load.i8 notrap aligned") && !ir.contains("load.i64 notrap aligned v0+24"), "{ir}");
+        interp_check(&before, &after, "f", &[
+            vec![Val::u64(10), Val::u64(20), Val::i8(0), Val::i8(0)],
+            vec![Val::u64(100), Val::u64(200), Val::i8(1), Val::i8(0)],
+        ]);
 
-    #[test]
-    fn copy_from_escaped_slot_with_narrow_store_aligns_cuts() {
-        use forge_interp::{check_refines, run_outcome};
-        let src = r#"
-decl @escape(i64) import
-func @f(i64, i64, i8, i8) -> i64 export {
-  ss0 = slot 32 align 8
-  ss1 = slot 32 align 8
-block0(a: i64, b: i64, flag: i8, slow: i8):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  one = iconst.i64 1
-  store notrap aligned one, p0
-  store notrap aligned a, p0+8
-  store notrap aligned b, p0+16
-  store notrap aligned flag, p0+24
-  n32 = iconst.i64 32
-  memcpy p1, p0, n32
-  brif slow, block1, block2
-block1:
-  call @escape(p0)
-  jump block2
-block2:
-  x = load.i64 notrap aligned p1+8
-  y = load.i8 notrap aligned p1+24
-  y64 = uext.i64 y
-  r = iadd x, y64
-  return r
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(&["sroa", "cse", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&after).unwrap();
-        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
-        assert!(!ir.contains("load.i64") && !ir.contains("load.i8"), "expected CSE forwarding & dead padding DCE:\n{ir}");
-        for (a, b, flag) in [(10u64, 20u64, 0u8), (100, 200, 1)] {
-            let args = [Val::u64(a), Val::u64(b), Val::i8(flag as i8), Val::i8(0)];
-            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
+        // 3. Do not split across wider dst scalar load.
+        let (before, after) = run_passes_fn(
+            "decl @escape(i64) import\nfunc @f(i32, i8, i8) -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\nblock0(lo: i32, hi: i8, slow: i8):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  brif slow, block1, block2\nblock1:\n  call @escape(p0)\n  jump block3\nblock2:\n  store notrap aligned lo, p0\n  store notrap aligned hi, p0+4\n  jump block3\nblock3:\n  n8 = iconst.i64 8\n  memcpy p1, p0, n8\n  v = load.i64 notrap aligned p1\n  return v\n}",
+            "f", &["sroa", "dce"], crate::OptLevel::O3,
+        );
+        let ir = text(&after, "f");
+        assert!(ir.contains("load.i64 notrap aligned") && !ir.contains("ishl"), "{ir}");
+        interp_check(&before, &after, "f", &[
+            vec![Val::i32(0x1234_5678), Val::i8(0x9au8 as i8), Val::i8(0)],
+            vec![Val::i32(0), Val::i8(1), Val::i8(0)],
+        ]);
+
+        // 4. Large (>64B, >8 fields) scalar slot copied to external ptr in loop keeps memcpy.
+        let mut init = String::new();
+        for k in 0..10 {
+            init += &format!("  store notrap c{}, p+{}\n", k % 2, k * 8);
         }
-    }
-
-    /// Even when the narrow store to an escaped stack slot happens in a
-    /// predecessor block (e.g. a fast path before merging with a slow-path
-    /// call), expanding the copy in the merge block still aligns its cut to
-    /// the narrow store so we emit `load.i8` instead of an STLF-stalling
-    /// overlapping `load.i64`.
-    #[test]
-    fn copy_from_escaped_slot_with_predecessor_narrow_store_aligns_cuts() {
-        use forge_interp::{check_refines, run_outcome};
-        let src = r#"
-decl @fill_slow(i64) import
-func @f(i64, i64, i8, i8) -> i64 export {
-  ss0 = slot 32 align 8
-  ss1 = slot 32 align 8
-block0(a: i64, b: i64, flag: i8, slow: i8):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  brif slow, block2, block1
-block1:
-  one = iconst.i64 1
-  store notrap aligned one, p0
-  store notrap aligned a, p0+8
-  store notrap aligned b, p0+16
-  store notrap aligned flag, p0+24
-  jump block3
-block2:
-  call @fill_slow(p0)
-  jump block3
-block3:
-  n32 = iconst.i64 32
-  memcpy p1, p0, n32
-  x = load.i64 notrap aligned p1+8
-  y = load.i8 notrap aligned p1+24
-  y64 = uext.i64 y
-  r = iadd x, y64
-  return r
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&after).unwrap();
-        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
-        assert!(ir.contains("load.i8 notrap aligned") && !ir.contains("load.i64 notrap aligned v0+24"), "expected 1-byte load at +24, not 8-byte STLF load:\n{ir}");
-        for (a, b, flag) in [(10u64, 20u64, 0u8), (100, 200, 1)] {
-            let args = [Val::u64(a), Val::u64(b), Val::i8(flag as i8), Val::i8(0)];
-            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
-        }
-    }
-
-    /// Do not align copy cuts to a narrow store in an escaped source slot when
-    /// `dst` reads the enclosing range as a wider scalar (e.g. a packed
-    /// `Option<[u8; 4]>` read as `i64`), which would force SROA to reassemble
-    /// the wider scalar via shifts and ORs.
-    #[test]
-    fn copy_from_escaped_slot_does_not_split_wider_dst_access() {
-        use forge_interp::{check_refines, run_outcome};
-        let src = r#"
-decl @escape(i64) import
-func @f(i32, i8, i8) -> i64 export {
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-block0(lo: i32, hi: i8, slow: i8):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  brif slow, block1, block2
-block1:
-  call @escape(p0)
-  jump block3
-block2:
-  store notrap aligned lo, p0
-  store notrap aligned hi, p0+4
-  jump block3
-block3:
-  n8 = iconst.i64 8
-  memcpy p1, p0, n8
-  v = load.i64 notrap aligned p1
-  return v
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&after).unwrap();
-        let ir = forge_ir::print::function_to_string(after.body(id).unwrap(), Some(&after.decls));
-        assert!(ir.contains("load.i64 notrap aligned") && !ir.contains("ishl"), "expected single i64 copy without shift/OR reassembly:\n{ir}");
-        for (lo, hi) in [(0x1234_5678u32, 0x9au8), (0, 1)] {
-            let args = [Val::i32(lo as i32), Val::i8(hi as i8), Val::i8(0)];
-            check_refines(&run_outcome(&before, id, &args, 100), &run_outcome(&after, id, &args, 100)).unwrap();
-        }
+        let (_, after) = run_passes_fn(
+            &format!(
+                "func @f(i64, i64) -> i64 export {{\n  ss0 = slot 80 align 8\nblock0(dst: i64, n: i64):\n  p = stack_addr ss0\n  c0 = iconst.i64 0\n  c1 = iconst.i64 1\n  c80 = iconst.i64 80\n{init}  jump block1(c0)\nblock1(i: i64):\n  go = icmp ult i, n\n  brif go, block2, block3\nblock2:\n  memcpy dst, p, c80\n  a = load.i64 notrap p\n  b = load.i64 notrap p+8\n  store notrap b, p\n  store notrap a, p+8\n  i2 = iadd i, c1\n  jump block1(i2)\nblock3:\n  r = load.i64 notrap p\n  return r\n}}"
+            ),
+            "f", &["sroa", "dce"], crate::OptLevel::O3,
+        );
+        let f = body(&after, "f");
+        assert!(has_memop(f) && f.block_params(f.layout[1]).len() <= 2, "{f}");
     }
 
     #[test]
-    fn keeps_large_scalar_loop_copy_to_external_memory_in_slot() {
-        // An 80-byte (10 x i64) scalar slot copied to an external pointer inside
-        // a loop should keep its `memcpy` rather than expanding into 10 scalar
-        // loads/stores and 10 loop-carried block parameters.
-        let src = r#"
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 80 align 8
-block0(dst: i64, n: i64):
-  p = stack_addr ss0
-  c0 = iconst.i64 0
-  c1 = iconst.i64 1
-  c80 = iconst.i64 80
-  store notrap c0, p
-  store notrap c1, p+8
-  store notrap c0, p+16
-  store notrap c1, p+24
-  store notrap c0, p+32
-  store notrap c1, p+40
-  store notrap c0, p+48
-  store notrap c1, p+56
-  store notrap c0, p+64
-  store notrap c1, p+72
-  jump block1(c0)
-block1(i: i64):
-  go = icmp ult i, n
-  brif go, block2, block3
-block2:
-  memcpy dst, p, c80
-  a = load.i64 notrap p
-  b = load.i64 notrap p+8
-  store notrap b, p
-  store notrap a, p+8
-  i2 = iadd i, c1
-  jump block1(i2)
-block3:
-  r = load.i64 notrap p
-  return r
-}
-"#;
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(&["sroa", "dce"], after.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&after).unwrap();
-        let f = after.body(id).unwrap();
-        assert!(has_memop(f), "expected 80-byte external loop memcpy to remain unexpanded:\n{f}");
-        assert!(f.block_params(f.layout[1]).len() <= 2, "expected loop header not to gain 10 scalar params:\n{f}");
-    }
-
-    #[test]
-    fn expands_const_memset_on_v512_slot() {
+    fn expands_v512_const_dynamic_multi_and_escaped_memset() {
+        let x = Val::v512([
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            0xdead_beef_cafe_f00d_0bad_f00d_feed_face, 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
+        ]);
         for byte in [0u8, 0x5a, 0xff] {
             let src = format!(
-                r#"
-func @f(v512, i8) -> v512 export {{
-  ss0 = slot 64 align 64
-block0(x: v512, cond: i8):
-  p = stack_addr ss0
-  n = iconst.i64 64
-  b = iconst.i8 {byte}
-  memset p, b, n
-  brif cond, block1, block2
-block1:
-  store notrap x, p
-  jump block2
-block2:
-  r = load.v512 notrap p
-  return r
-}}
-"#
+                "func @f(v512, i8) -> v512 export {{\n  ss0 = slot 64 align 64\nblock0(x: v512, cond: i8):\n  p = stack_addr ss0\n  n = iconst.i64 64\n  b = iconst.i8 {byte}\n  memset p, b, n\n  brif cond, block1, block2\nblock1:\n  store notrap x, p\n  jump block2\nblock2:\n  r = load.v512 notrap p\n  return r\n}}"
             );
             let (before, after, id) = scalarize(&src);
             let f = after.body(id).unwrap();
-            assert!(!has_memop(f), "expected v512 memset to be expanded:\n{f}");
-            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-            let x = Val::v512([
-                0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
-                0x1111_2222_3333_4444_5555_6666_7777_8888,
-                0xdead_beef_cafe_f00d_0bad_f00d_feed_face,
-                0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
-            ]);
-            let expected_fill = {
-                let q = u128::from_le_bytes([byte; 16]);
-                Val::v512([q, q, q, q])
-            };
+            assert!(!has_memop(f) && count_mem(f) == 0);
+            let q = u128::from_le_bytes([byte; 16]);
             for cond in [0i8, 1] {
                 let args = [x, Val::i8(cond)];
-                let b_out = run_outcome(&before, id, &args, 100);
                 let a_out = run_outcome(&after, id, &args, 100);
-                assert_eq!(b_out, a_out);
-                let want = if cond == 0 { expected_fill } else { x };
-                assert_eq!(a_out.result, Ok(vec![want]));
+                assert_eq!(run_outcome(&before, id, &args, 100), a_out);
+                assert_eq!(a_out.result, Ok(vec![if cond == 0 { Val::v512([q, q, q, q]) } else { x }]));
             }
         }
-    }
-
-    #[test]
-    fn expands_dynamic_memset_on_v512_slot() {
-        let src = r#"
-func @f(i8) -> v512 export {
-  ss0 = slot 64 align 64
-block0(b: i8):
-  p = stack_addr ss0
-  n = iconst.i64 64
-  memset p, b, n
-  r = load.v512 notrap p
-  return r
-}
-"#;
-        let (before, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        assert!(!has_memop(f), "expected dynamic memset on v512 slot to be expanded:\n{f}");
+        // Dynamic memset on v512 slot.
+        let (before, after, id) = scalarize("func @f(i8) -> v512 export {\n  ss0 = slot 64 align 64\nblock0(b: i8):\n  p = stack_addr ss0\n  n = iconst.i64 64\n  memset p, b, n\n  r = load.v512 notrap p\n  return r\n}");
+        assert!(!has_memop(after.body(id).unwrap()));
         for byte in [0u8, 0x42, 0xff] {
-            let args = [Val::i8(byte as i8)];
-            let b_out = run_outcome(&before, id, &args, 100);
-            let a_out = run_outcome(&after, id, &args, 100);
-            assert_eq!(b_out, a_out);
+            let a_out = run_outcome(&after, id, &[Val::i8(byte as i8)], 100);
+            assert_eq!(run_outcome(&before, id, &[Val::i8(byte as i8)], 100), a_out);
             let q = u128::from_le_bytes([byte; 16]);
             assert_eq!(a_out.result, Ok(vec![Val::v512([q, q, q, q])]));
         }
-    }
-
-    #[test]
-    fn expands_multi_v512_const_memset_and_preserves_alignment() {
-        let src = r#"
-func @f(i64) -> v512, v512 export {
-  ss0 = slot 128 align 64
-  ss1 = slot 128 align 16
-block0(flag: i64):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  n = iconst.i64 128
-  b = iconst.i8 42
-  memset p0, b, n
-  memset p1, b, n
-  a0 = load.v512 notrap p0
-  a1 = load.v512 notrap p0+64
-  b0 = load.v512 notrap p1
-  b1 = load.v512 notrap p1+64
-  c = icmp eq flag, flag
-  brif c, block1, block2
-block1:
-  return a0, b1
-block2:
-  return a1, b0
-}
-"#;
-        let (before, after, id) = scalarize(src);
+        // Multi-v512 (128B) const memset.
+        let (before, after, id) = scalarize("func @f(i64) -> v512, v512 export {\n  ss0 = slot 128 align 64\n  ss1 = slot 128 align 16\nblock0(flag: i64):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  n = iconst.i64 128\n  b = iconst.i8 42\n  memset p0, b, n\n  memset p1, b, n\n  a0 = load.v512 notrap p0\n  a1 = load.v512 notrap p0+64\n  b0 = load.v512 notrap p1\n  b1 = load.v512 notrap p1+64\n  c = icmp eq flag, flag\n  brif c, block1, block2\nblock1:\n  return a0, b1\nblock2:\n  return a1, b0\n}");
+        assert!(!has_memop(after.body(id).unwrap()) && count_mem(after.body(id).unwrap()) == 0);
+        interp_check(&before, &after, "f", &[vec![Val::i64(1)]]);
+        // Escaped v512 slots keep ALIGNED only on 64-byte aligned slot.
+        let (before, after, id) = scalarize("decl @sink(i64) import\nfunc @f(i8) -> v512 export {\n  ss0 = slot 64 align 64\n  ss1 = slot 64 align 16\nblock0(cond: i8):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  n = iconst.i64 64\n  b = iconst.i8 171\n  memset p0, b, n\n  memset p1, b, n\n  v0 = load.v512 notrap p0\n  v1 = load.v512 notrap p1\n  brif cond, block1, block2\nblock1:\n  call @sink(p0)\n  call @sink(p1)\n  return v0\nblock2:\n  return v1\n}");
         let f = after.body(id).unwrap();
-        assert!(!has_memop(f), "expected 128-byte v512 memsets to be expanded:\n{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        let args = [Val::i64(1)];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
-    }
-
-    #[test]
-    fn expands_const_memset_on_escaped_v512_slot_with_alignment_flags() {
-        let src = r#"
-decl @sink(i64) import
-func @f(i8) -> v512 export {
-  ss0 = slot 64 align 64
-  ss1 = slot 64 align 16
-block0(cond: i8):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  n = iconst.i64 64
-  b = iconst.i8 171
-  memset p0, b, n
-  memset p1, b, n
-  v0 = load.v512 notrap p0
-  v1 = load.v512 notrap p1
-  brif cond, block1, block2
-block1:
-  call @sink(p0)
-  call @sink(p1)
-  return v0
-block2:
-  return v1
-}
-"#;
-        let (before, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        assert!(!has_memop(f), "expected v512 memsets before escape to be expanded:\n{f}");
-        let mut saw_ss0 = false;
-        let mut saw_ss1 = false;
+        assert!(!has_memop(f));
+        let (mut saw0, mut saw1) = (false, false);
         for (_, i) in f.layout_insts() {
-            if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
+            if let InstData::Store { flags, value, addr, offset: 0 } = *f.inst(i)
                 && f.value_type(value) == Type::V512
-                && offset == 0
                 && let Some(&InstData::StackAddr { slot, offset: 0 }) = f.value_inst_data(f.resolve(addr))
             {
-                if slot.index() == 0 {
-                    assert!(flags.contains(MemFlags::ALIGNED), "expected aligned v512 store to 64-byte aligned slot:\n{f}");
-                    saw_ss0 = true;
-                } else if slot.index() == 1 {
-                    assert!(!flags.contains(MemFlags::ALIGNED), "expected unaligned v512 store to 16-byte aligned slot:\n{f}");
-                    saw_ss1 = true;
-                }
+                if slot.index() == 0 { assert!(flags.contains(MemFlags::ALIGNED)); saw0 = true; }
+                else if slot.index() == 1 { assert!(!flags.contains(MemFlags::ALIGNED)); saw1 = true; }
             }
         }
-        assert!(saw_ss0 && saw_ss1, "expected v512 store-backs to both escaped slots:\n{f}");
-        let args = [Val::i8(0)];
-        let b_out = run_outcome(&before, id, &args, 100);
-        let a_out = run_outcome(&after, id, &args, 100);
-        assert_eq!(b_out, a_out);
+        assert!(saw0 && saw1);
+        let a_out = run_outcome(&after, id, &[Val::i8(0)], 100);
+        assert_eq!(run_outcome(&before, id, &[Val::i8(0)], 100), a_out);
         let q = u128::from_le_bytes([171u8; 16]);
         assert_eq!(a_out.result, Ok(vec![Val::v512([q, q, q, q])]));
     }
 
     #[test]
-    fn coalesces_v128_copies_splats_and_keeps_byte_slots_promoted() {
-        // 1. `[f32; 4]` copied via two `i64` chunks into a `v128`-read slot
-        //    coalesces to `v128` and promotes directly to `insertlane.f32x4`.
-        let cast_src = r#"
-func @f(f32, f32, f32, f32) -> v128 export {
-  ss0 = slot 16 align 4
-  ss1 = slot 16 align 1
-block0(a: f32, b: f32, c: f32, d: f32):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  store notrap stack a, p0
-  store notrap stack b, p0+4
-  store notrap stack c, p0+8
-  store notrap stack d, p0+12
-  w0 = load.i64 notrap p0
-  store notrap stack w0, p1
-  w1 = load.i64 notrap p0+8
-  store notrap stack w1, p1+8
-  v = load.v128 notrap stack p1
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(cast_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0, "{f}");
-        assert!(count_insts(f, |d| matches!(d, InstData::InsertLane { shape: VecShape::F32x4, .. })) >= 1, "{f}");
-        let args = [Val::f32(1.25), Val::f32(-0.0), Val::f32(f32::INFINITY), Val::f32(f32::from_bits(0x7fc0_00ab))];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+    fn coalesces_v128_copies_splats_narrow_luts_and_guards() {
+        // 1. [f32; 4] via 2x i64 -> insertlane.f32x4; 2. uniform [x; 4] -> splat.f32x4.
+        let (b1, a1, id1) = scalarize("func @f(f32, f32, f32, f32) -> v128 export {\n  ss0 = slot 16 align 4\n  ss1 = slot 16 align 1\nblock0(a: f32, b: f32, c: f32, d: f32):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  store notrap stack a, p0\n  store notrap stack b, p0+4\n  store notrap stack c, p0+8\n  store notrap stack d, p0+12\n  w0 = load.i64 notrap p0\n  store notrap stack w0, p1\n  w1 = load.i64 notrap p0+8\n  store notrap stack w1, p1+8\n  v = load.v128 notrap stack p1\n  return v\n}");
+        let f1 = a1.body(id1).unwrap();
+        assert_eq!(count_mem(f1), 0);
+        assert_eq!(count_insts(f1, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0);
+        assert!(count_insts(f1, |d| matches!(d, InstData::InsertLane { shape: VecShape::F32x4, .. })) >= 1);
+        interp_check(&b1, &a1, "f", &[vec![Val::f32(1.25), Val::f32(-0.0), Val::f32(f32::INFINITY), Val::f32(f32::from_bits(0x7fc0_00ab))]]);
 
-        // 2. Uniform `[x; 4]` copied via two `i64` chunks joins into one `splat.f32x4`.
-        let splat_src = r#"
-func @f(f32) -> v128 export {
-  ss0 = slot 16 align 4
-  ss1 = slot 16 align 1
-block0(x: f32):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  store notrap stack x, p0
-  store notrap stack x, p0+4
-  store notrap stack x, p0+8
-  store notrap stack x, p0+12
-  w0 = load.i64 notrap p0
-  store notrap stack w0, p1
-  w1 = load.i64 notrap p0+8
-  store notrap stack w1, p1+8
-  v = load.v128 notrap stack p1
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(splat_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::F32x4, .. })), 1, "{f}");
-        let args = [Val::f32(-3.5)];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
+        let (b2, a2, id2) = scalarize("func @f(f32) -> v128 export {\n  ss0 = slot 16 align 4\n  ss1 = slot 16 align 1\nblock0(x: f32):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  store notrap stack x, p0\n  store notrap stack x, p0+4\n  store notrap stack x, p0+8\n  store notrap stack x, p0+12\n  w0 = load.i64 notrap p0\n  store notrap stack w0, p1\n  w1 = load.i64 notrap p0+8\n  store notrap stack w1, p1+8\n  v = load.v128 notrap stack p1\n  return v\n}");
+        assert_eq!(count_mem(a2.body(id2).unwrap()), 0);
+        assert_eq!(count_insts(a2.body(id2).unwrap(), |d| matches!(d, InstData::Splat { shape: VecShape::F32x4, .. })), 1);
+        interp_check(&b2, &a2, "f", &[vec![Val::f32(-3.5)]]);
 
-        // 3. Negative (promotability guard): a byte-filled `[u8; 16]` slot copied via
-        //    two `i64` chunks into a `v128` slot must stay promoted (not widened onto
-        //    `ss0`, where `i8` lanes would block `V128` promotion).
-        let byte_src = r#"
-func @f(i8, i8) -> v128 export {
-  ss0 = slot 16 align 1
-  ss1 = slot 16 align 1
-block0(a: i8, b: i8):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  store notrap stack a, p0
-  store notrap stack b, p0+1
-  store notrap stack a, p0+2
-  store notrap stack b, p0+3
-  store notrap stack a, p0+4
-  store notrap stack b, p0+5
-  store notrap stack a, p0+6
-  store notrap stack b, p0+7
-  store notrap stack a, p0+8
-  store notrap stack b, p0+9
-  store notrap stack a, p0+10
-  store notrap stack b, p0+11
-  store notrap stack a, p0+12
-  store notrap stack b, p0+13
-  store notrap stack a, p0+14
-  store notrap stack b, p0+15
-  w0 = load.i64 notrap p0
-  store notrap stack w0, p1
-  w1 = load.i64 notrap p0+8
-  store notrap stack w1, p1+8
-  v = load.v128 notrap stack p1
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(byte_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(
-            count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })),
-            0,
-            "byte-filled slot must remain promoted:\n{f}"
-        );
-        let args = [Val::i8(0x12), Val::i8(0x34)];
-        assert_eq!(run_outcome(&before, id, &args, 100), run_outcome(&after, id, &args, 100));
-
-        // 4. Negative (non-SIMD soundness): without an existing `v128` access,
-        //    no `v128` instructions are introduced.
-        let scalar_src = r#"
-func @f(f32) -> f32 export {
-  ss0 = slot 16 align 4
-  ss1 = slot 16 align 4
-block0(x: f32):
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  store notrap stack x, p0
-  store notrap stack x, p0+4
-  store notrap stack x, p0+8
-  store notrap stack x, p0+12
-  w0 = load.i64 notrap p0
-  store notrap stack w0, p1
-  w1 = load.i64 notrap p0+8
-  store notrap stack w1, p1+8
-  r = load.f32 notrap stack p1+12
-  return r
-}
-"#;
-        let (before, after, id) = scalarize(scalar_src);
-        let f = after.body(id).unwrap();
-        assert!(!f.values.iter().any(|v| v.ty == Type::V128), "unexpected v128 in scalar function:\n{f}");
-        assert_eq!(run_outcome(&before, id, &[Val::f32(2.5)], 100), run_outcome(&after, id, &[Val::f32(2.5)], 100));
-    }
-
-    #[test]
-    fn coalesces_narrow_i8_and_i16_v128_constants_and_splats() {
-        // 1. 16x `store.i8` constant LUT into a v128-read slot becomes one `vconst`.
-        let lut_src = r#"
-func @f() -> v128 export {
-  ss0 = slot 16 align 16
-block0:
-  p = stack_addr ss0
-  c0 = iconst.i8 0
-  c1 = iconst.i8 1
-  c2 = iconst.i8 2
-  c3 = iconst.i8 3
-  c4 = iconst.i8 4
-  c5 = iconst.i8 5
-  c6 = iconst.i8 6
-  c7 = iconst.i8 7
-  c8 = iconst.i8 8
-  c9 = iconst.i8 9
-  c10 = iconst.i8 10
-  c11 = iconst.i8 11
-  c12 = iconst.i8 12
-  c13 = iconst.i8 13
-  c14 = iconst.i8 14
-  c15 = iconst.i8 15
-  store notrap stack c0, p
-  store notrap stack c1, p+1
-  store notrap stack c2, p+2
-  store notrap stack c3, p+3
-  store notrap stack c4, p+4
-  store notrap stack c5, p+5
-  store notrap stack c6, p+6
-  store notrap stack c7, p+7
-  store notrap stack c8, p+8
-  store notrap stack c9, p+9
-  store notrap stack c10, p+10
-  store notrap stack c11, p+11
-  store notrap stack c12, p+12
-  store notrap stack c13, p+13
-  store notrap stack c14, p+14
-  store notrap stack c15, p+15
-  v = load.v128 notrap stack p
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(lut_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Vconst { .. })), 1, "{f}");
-        assert_eq!(run_outcome(&before, id, &[], 100), run_outcome(&after, id, &[], 100));
-
-        // 2. 8x `store.i16` uniform dynamic value becomes one `splat.i16x8`.
-        let splat16_src = r#"
-func @f(i16) -> v128 export {
-  ss0 = slot 16 align 16
-block0(x: i16):
-  p = stack_addr ss0
-  store notrap stack x, p
-  store notrap stack x, p+2
-  store notrap stack x, p+4
-  store notrap stack x, p+6
-  store notrap stack x, p+8
-  store notrap stack x, p+10
-  store notrap stack x, p+12
-  store notrap stack x, p+14
-  v = load.v128 notrap stack p
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(splat16_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::I16x8, .. })), 1, "{f}");
-        assert_eq!(run_outcome(&before, id, &[Val::i16(255)], 100), run_outcome(&after, id, &[Val::i16(255)], 100));
-
-        // 3. 16x `store.i8` uniform dynamic value becomes one `splat.i8x16`.
-        let splat8_src = r#"
-func @f(i8) -> v128 export {
-  ss0 = slot 16 align 16
-block0(x: i8):
-  p = stack_addr ss0
-  store notrap stack x, p
-  store notrap stack x, p+1
-  store notrap stack x, p+2
-  store notrap stack x, p+3
-  store notrap stack x, p+4
-  store notrap stack x, p+5
-  store notrap stack x, p+6
-  store notrap stack x, p+7
-  store notrap stack x, p+8
-  store notrap stack x, p+9
-  store notrap stack x, p+10
-  store notrap stack x, p+11
-  store notrap stack x, p+12
-  store notrap stack x, p+13
-  store notrap stack x, p+14
-  store notrap stack x, p+15
-  v = load.v128 notrap stack p
-  return v
-}
-"#;
-        let (before, after, id) = scalarize(splat8_src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. } | InstData::Store { .. })), 0, "{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Splat { shape: VecShape::I8x16, .. })), 1, "{f}");
-        assert_eq!(run_outcome(&before, id, &[Val::i8(0x5a)], 100), run_outcome(&after, id, &[Val::i8(0x5a)], 100));
-    }
-
-    fn run_sroa_with_attrs(src: &str) -> (Module, Module, FuncId) {
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        let mut after = before.clone();
-        let decls = after.decls.clone();
-        let table = crate::fnattr::solve_module(&after.bodies, &decls).unwrap();
-        let cx = PassCtx {
-            decls: &decls,
-            level: crate::OptLevel::O2,
-            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
-        };
-        let id = after.decls.func_by_name("f").unwrap();
-        let f = after.bodies[id.index()].as_mut().unwrap();
-        run(f, &cx);
-        verify::verify_function(f, Some(&decls)).unwrap_or_else(|e| panic!("verify failed: {e}\n{f}"));
-        if let Some((blk, i, v)) = crate::util::find_aliased_operand(f) {
-            panic!("aliased operand {v} in {i} ({blk})\n{f}");
+        // 3. Byte-filled [u8; 16] copied via 2x i64 stays promoted; 4. scalar-only gains no v128.
+        let mut b_stores = String::new();
+        for k in 0..16 {
+            b_stores += &format!("  store notrap stack {}, p0+{k}\n", if k % 2 == 0 { "a" } else { "b" });
         }
-        (before, after, id)
+        let (b3, a3, id3) = scalarize(&format!(
+            "func @f(i8, i8) -> v128 export {{\n  ss0 = slot 16 align 1\n  ss1 = slot 16 align 1\nblock0(a: i8, b: i8):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n{b_stores}  w0 = load.i64 notrap p0\n  store notrap stack w0, p1\n  w1 = load.i64 notrap p0+8\n  store notrap stack w1, p1+8\n  v = load.v128 notrap stack p1\n  return v\n}}"
+        ));
+        assert_eq!(count_mem(a3.body(id3).unwrap()), 0);
+        interp_check(&b3, &a3, "f", &[vec![Val::i8(0x12), Val::i8(0x34)]]);
+
+        let (b4, a4, id4) = scalarize("func @f(f32) -> f32 export {\n  ss0 = slot 16 align 4\n  ss1 = slot 16 align 4\nblock0(x: f32):\n  p0 = stack_addr ss0\n  p1 = stack_addr ss1\n  store notrap stack x, p0\n  store notrap stack x, p0+4\n  store notrap stack x, p0+8\n  store notrap stack x, p0+12\n  w0 = load.i64 notrap p0\n  store notrap stack w0, p1\n  w1 = load.i64 notrap p0+8\n  store notrap stack w1, p1+8\n  r = load.f32 notrap stack p1+12\n  return r\n}");
+        assert!(!a4.body(id4).unwrap().values.iter().any(|v| v.ty == Type::V128));
+        interp_check(&b4, &a4, "f", &[vec![Val::f32(2.5)]]);
+
+        // 5. 16x const i8 -> vconst; 6. 8x i16 -> splat.i16x8; 7. 16x i8 -> splat.i8x16.
+        let mut lut = String::new();
+        for k in 0..16 { lut += &format!("  c{k} = iconst.i8 {k}\n  store notrap stack c{k}, p+{k}\n"); }
+        let (bl, al, idl) = scalarize(&format!("func @f() -> v128 export {{\n  ss0 = slot 16 align 16\nblock0:\n  p = stack_addr ss0\n{lut}  v = load.v128 notrap stack p\n  return v\n}}"));
+        assert_eq!(count_mem(al.body(idl).unwrap()), 0);
+        assert_eq!(count_insts(al.body(idl).unwrap(), |d| matches!(d, InstData::Vconst { .. })), 1);
+        interp_check(&bl, &al, "f", &[vec![]]);
+
+        for (ty, step, shape, arg) in [("i16", 2, VecShape::I16x8, Val::i16(255)), ("i8", 1, VecShape::I8x16, Val::i8(0x5a))] {
+            let mut st = String::new();
+            for k in 0..(16 / step) { st += &format!("  store notrap stack x, p+{}\n", k * step); }
+            let (bs, as_, ids) = scalarize(&format!("func @f({ty}) -> v128 export {{\n  ss0 = slot 16 align 16\nblock0(x: {ty}):\n  p = stack_addr ss0\n{st}  v = load.v128 notrap stack p\n  return v\n}}"));
+            assert_eq!(count_mem(as_.body(ids).unwrap()), 0);
+            assert_eq!(count_insts(as_.body(ids).unwrap(), |d| matches!(d, InstData::Splat { shape: s, .. } if *s == shape)), 1);
+            interp_check(&bs, &as_, "f", &[vec![arg]]);
+        }
     }
 
     #[test]
-    fn nocapture_sync_cap_skips_unprofitable_writing_loops_and_sret() {
-        // 1. Multi-field [u64; 4] writing nocapture call in a loop where the
-        // caller only reads 1 field per iteration must NOT promote across the
-        // call (emitting 4 stores + 4 loads per iteration vs 1 load).
-        let risk_u64x4_read1 = r#"
-func @mut_helper(i64, i64) local noinline {
-block0(p: i64, i: i64):
-  v0 = load.i64 notrap p
-  n0 = iadd v0, i
-  store notrap n0, p
-  v1 = load.i64 notrap p+8
-  n1 = iadd v1, n0
-  store notrap n1, p+8
-  store notrap i, p+16
-  store notrap n1, p+24
-  return
-}
-func @f(i64) -> i64 export {
-  ss0 = slot 32 align 8
-block0(n: i64):
-  p = stack_addr ss0
-  c1 = iconst.i64 1
-  c2 = iconst.i64 2
-  c3 = iconst.i64 3
-  c4 = iconst.i64 4
-  store notrap c1, p
-  store notrap c2, p+8
-  store notrap c3, p+16
-  store notrap c4, p+24
-  z = iconst.i64 0
-  jump block1(z, z)
-block1(i: i64, acc: i64):
-  c = icmp ult i, n
-  brif c, block2, block3
-block2:
-  call @mut_helper(p, i)
-  x = load.i64 notrap p
-  nacc = iadd acc, x
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni, nacc)
-block3:
-  return acc
-}
-"#;
-        let (before, after, id) = run_sroa_with_attrs(risk_u64x4_read1);
-        assert_eq!(run_outcome(&before, id, &[Val::i64(6)], 10_000), run_outcome(&after, id, &[Val::i64(6)], 10_000));
-        let f = after.body(id).unwrap();
-        let loop_body = f.layout.iter().copied().find(|&b| {
-            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { .. }))
-        }).unwrap();
-        let loop_stores = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Store { .. })).count();
-        let loop_loads = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. })).count();
-        assert_eq!(loop_stores, 0, "multi-field writing sync in loop must not emit sync stores:\n{f}");
-        assert_eq!(loop_loads, 1, "multi-field writing sync in loop must keep single load:\n{f}");
-
-        // 2. Write-only out-param (sret-style: 0 direct caller stores, 3 fields)
-        // must NOT emit pre-call stores or force reloads of unused fields.
-        let sret_like = r#"
-func @fill3(i64, i64) local noinline {
-block0(p: i64, x: i64):
-  one = iconst.i64 1
-  two = iconst.i64 2
-  y = iadd x, one
-  z = iadd x, two
-  store notrap x, p
-  store notrap y, p+8
-  store notrap z, p+16
-  return
-}
-func @f(i64) -> i64 export {
-  ss0 = slot 24 align 8
-block0(x: i64):
-  p = stack_addr ss0
-  call @fill3(p, x)
-  a = load.i64 notrap p
-  b = load.i64 notrap p+8
-  r = iadd a, b
-  return r
-}
-"#;
-        let (before, after, id) = run_sroa_with_attrs(sret_like);
-        assert_eq!(run_outcome(&before, id, &[Val::i64(10)], 10_000), run_outcome(&after, id, &[Val::i64(10)], 10_000));
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 0, "sret-like slot must not gain sync stores:\n{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 2, "sret-like slot must not reload unread field:\n{f}");
-
-        // 3. Single-field writing nocapture call in a loop with zero direct
-        // loop accesses must stay in memory instead of adding 2*N sync ops.
-        let loop_only_call = r#"
-func @touch(i64) local noinline {
-block0(p: i64):
-  v = load.i64 notrap p
-  one = iconst.i64 1
-  n = iadd v, one
-  store notrap n, p
-  return
-}
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(n: i64):
-  p = stack_addr ss0
-  z = iconst.i64 0
-  store notrap z, p
-  jump block1(z)
-block1(i: i64):
-  c = icmp ult i, n
-  brif c, block2, block3
-block2:
-  call @touch(p)
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni)
-block3:
-  r = load.i64 notrap p
-  return r
-}
-"#;
-        let (before, after, id) = run_sroa_with_attrs(loop_only_call);
-        assert_eq!(run_outcome(&before, id, &[Val::i64(5)], 10_000), run_outcome(&after, id, &[Val::i64(5)], 10_000));
-        let f = after.body(id).unwrap();
-        let loop_body = f.layout.iter().copied().find(|&b| {
-            f.block_insts(b).iter().any(|&i| matches!(*f.inst(i), InstData::Call { .. }))
-        }).unwrap();
-        let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
-        assert_eq!(loop_mem, 0, "zero-access loop must not gain per-iter sync ops:\n{f}");
-    }
-
-    #[test]
-    fn nocapture_readonly_sync_promoted_and_skips_clean_stores() {
-        // 1. Profitable readonly nocapture call in a loop ([u64; 2]): promoted
-        // with pre-call stores and zero post-call reloads.
-        let ro_loop = r#"
-func @ro_peek(i64) -> i64 local noinline {
-block0(p: i64):
-  a = load.i64 notrap p
-  b = load.i64 notrap p+8
-  r = bxor a, b
-  return r
-}
-func @f(i64) -> i64 export {
-  ss0 = slot 16 align 8
-block0(n: i64):
-  p = stack_addr ss0
-  c1 = iconst.i64 1
-  c2 = iconst.i64 2
-  store notrap c1, p
-  store notrap c2, p+8
-  z = iconst.i64 0
-  jump block1(z, z)
-block1(i: i64, acc: i64):
-  c = icmp ult i, n
-  brif c, block2, block3
-block2:
-  a = load.i64 notrap p
-  na = iadd a, i
-  store notrap na, p
-  b = load.i64 notrap p+8
-  nb = iadd b, na
-  store notrap nb, p+8
-  s = call @ro_peek(p)
-  a2 = load.i64 notrap p
-  b2 = load.i64 notrap p+8
-  t = bxor a2, b2
-  nacc1 = iadd acc, s
-  nacc = iadd nacc1, t
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni, nacc)
-block3:
-  return acc
-}
-"#;
-        let (before, after, id) = run_sroa_with_attrs(ro_loop);
-        assert_eq!(run_outcome(&before, id, &[Val::i64(8)], 10_000), run_outcome(&after, id, &[Val::i64(8)], 10_000));
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 0, "readonly nocapture loop must eliminate all loads:\n{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 2, "readonly nocapture loop needs only the 2 pre-call stores:\n{f}");
-
-        // 2. Two consecutive readonly nocapture calls in the same block with
-        // no intervening writes emit only one store per field (clean-field skip).
-        let dedup_ro = r#"
-func @ro_peek(i64) -> i64 local noinline {
-block0(p: i64):
-  v = load.i64 notrap p
-  return v
-}
-func @f(i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(x: i64):
-  p = stack_addr ss0
-  store notrap x, p
-  a = call @ro_peek(p)
-  b = call @ro_peek(p)
-  c = load.i64 notrap p
-  d = load.i64 notrap p
-  t1 = iadd a, b
-  t2 = iadd c, d
-  r = iadd t1, t2
-  return r
-}
-"#;
-        let (before, after, id) = run_sroa_with_attrs(dedup_ro);
-        assert_eq!(run_outcome(&before, id, &[Val::i64(7)], 10_000), run_outcome(&after, id, &[Val::i64(7)], 10_000));
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 0, "readonly calls must not reload:\n{f}");
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 1, "second same-block readonly call must skip redundant store:\n{f}");
-
-        // 3. Hot loop before a multi-field writing nocapture call at exit falls
-        // back to escaped-region handling so the loop itself is still promoted.
-        let loop_then_exit_rw = r#"
-func @consume4(i64) -> i64 local noinline {
-block0(p: i64):
-  a = load.i64 notrap p
-  b = load.i64 notrap p+8
-  c = load.i64 notrap p+16
-  d = load.i64 notrap p+24
-  z = iconst.i64 0
-  store notrap z, p
-  s1 = iadd a, b
-  s2 = iadd c, d
-  r = iadd s1, s2
-  return r
-}
-func @f(i64) -> i64 export {
-  ss0 = slot 32 align 8
-block0(n: i64):
-  p = stack_addr ss0
-  z = iconst.i64 0
-  store notrap z, p
-  store notrap z, p+8
-  store notrap z, p+16
-  store notrap z, p+24
-  jump block1(z)
-block1(i: i64):
-  c = icmp ult i, n
-  brif c, block2, block3
-block2:
-  v0 = load.i64 notrap p
-  nv0 = iadd v0, i
-  store notrap nv0, p
-  v1 = load.i64 notrap p+8
-  nv1 = iadd v1, nv0
-  store notrap nv1, p+8
-  v2 = load.i64 notrap p+16
-  nv2 = bxor v2, nv1
-  store notrap nv2, p+16
-  v3 = load.i64 notrap p+24
-  nv3 = iadd v3, nv2
-  store notrap nv3, p+24
-  one = iconst.i64 1
-  ni = iadd i, one
-  jump block1(ni)
-block3:
-  r = call @consume4(p)
-  return r
-}
-"#;
-        let (before, after, id) = run_sroa_with_attrs(loop_then_exit_rw);
-        assert_eq!(run_outcome(&before, id, &[Val::i64(6)], 10_000), run_outcome(&after, id, &[Val::i64(6)], 10_000));
-        let f = after.body(id).unwrap();
-        let loop_body = Block::new(2);
-        let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
-        assert_eq!(loop_mem, 0, "demoted sync at exit must still promote the preceding hot loop:\n{f}");
-    }
-
-    #[test]
-    fn splits_f32_backed_i64_copy_into_volatile_v128_slot_in_loop() {
-        let src = r#"
-func @f(f32, f32, f32, i32) -> f32 export {
-  ss0 = slot 16 align 4
-  ss1 = slot 16 align 16
-block0(x: f32, y: f32, z: f32, n: i32):
-  zero = fconst.f32 0x0
-  i0 = iconst.i32 0
-  jump block1(i0, zero)
-block1(i: i32, acc: f32):
-  cond = icmp slt i, n
-  brif cond, block2, block3
-block2:
-  p0 = stack_addr ss0
-  p1 = stack_addr ss1
-  one = fconst.f32 0x3f800000
-  store notrap stack x, p0
-  store notrap stack y, p0+4
-  store notrap stack z, p0+8
-  store notrap stack one, p0+12
-  w0 = load.i64 notrap stack p0
-  store notrap stack w0, p1
-  w1 = load.i64 notrap stack p0+8
-  store notrap stack w1, p1+8
-  v = load.v128 volatile p1
-  lane = extractlane.f32x4 v, 0
-  acc2 = fadd acc, lane
-  k1 = iconst.i32 1
-  i2 = iadd i, k1
-  jump block1(i2, acc2)
-block3:
-  return acc
-}
-"#;
-        let (before, after, id) = scalarize(src);
-        let f = after.body(id).unwrap();
-        assert_eq!(count_insts(f, |d| matches!(d, InstData::Unary { op: UnaryOp::Bitcast, .. })), 0, "{f}");
-        assert_eq!(
-            count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::F32)),
-            4,
-            "{f}"
+    fn nocapture_sync_caps_readonly_dedup_and_pre_expansion_demotion() {
+        // 1. Multi-field writing sync in loop reading 1 field -> skip sync promotion.
+        let (b, a, id) = run_sroa_with_attrs(
+            "func @mut_helper(i64, i64) local noinline {\nblock0(p: i64, i: i64):\n  v0 = load.i64 notrap p\n  n0 = iadd v0, i\n  store notrap n0, p\n  v1 = load.i64 notrap p+8\n  n1 = iadd v1, n0\n  store notrap n1, p+8\n  store notrap i, p+16\n  store notrap n1, p+24\n  return\n}\nfunc @f(i64) -> i64 export {\n  ss0 = slot 32 align 8\nblock0(n: i64):\n  p = stack_addr ss0\n  c1 = iconst.i64 1\n  c2 = iconst.i64 2\n  c3 = iconst.i64 3\n  c4 = iconst.i64 4\n  store notrap c1, p\n  store notrap c2, p+8\n  store notrap c3, p+16\n  store notrap c4, p+24\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  call @mut_helper(p, i)\n  x = load.i64 notrap p\n  nacc = iadd acc, x\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni, nacc)\nblock3:\n  return acc\n}",
+            "f",
+            crate::OptLevel::O2,
         );
-        let args = [Val::f32(1.5), Val::f32(2.5), Val::f32(3.5), Val::i32(4)];
-        assert_eq!(run_outcome(&before, id, &args, 500), run_outcome(&after, id, &args, 500));
+        interp_check(&b, &a, "f", &[vec![Val::i64(6)]]);
+        let f = a.body(id).unwrap();
+        let lb = f.layout.iter().copied().find(|&blk| f.block_insts(blk).iter().any(|&i| matches!(*f.inst(i), InstData::Call { .. }))).unwrap();
+        assert_eq!(f.block_insts(lb).iter().filter(|&&i| matches!(*f.inst(i), InstData::Store { .. })).count(), 0);
+        assert_eq!(f.block_insts(lb).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. })).count(), 1);
+
+        // 2. Write-only sret-like out-param -> 0 stores, 2 loads.
+        let (b, a, id) = run_sroa_with_attrs(
+            "func @fill3(i64, i64) local noinline {\nblock0(p: i64, x: i64):\n  one = iconst.i64 1\n  two = iconst.i64 2\n  y = iadd x, one\n  z = iadd x, two\n  store notrap x, p\n  store notrap y, p+8\n  store notrap z, p+16\n  return\n}\nfunc @f(i64) -> i64 export {\n  ss0 = slot 24 align 8\nblock0(x: i64):\n  p = stack_addr ss0\n  call @fill3(p, x)\n  a = load.i64 notrap p\n  b = load.i64 notrap p+8\n  r = iadd a, b\n  return r\n}",
+            "f",
+            crate::OptLevel::O2,
+        );
+        interp_check(&b, &a, "f", &[vec![Val::i64(10)]]);
+        let f = a.body(id).unwrap();
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { .. })), 0);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { .. })), 2);
+
+        // 3. Single-field writing call in loop with 0 direct loop accesses stays in memory.
+        let (b, a, id) = run_sroa_with_attrs(
+            "func @touch(i64) local noinline {\nblock0(p: i64):\n  v = load.i64 notrap p\n  one = iconst.i64 1\n  n = iadd v, one\n  store notrap n, p\n  return\n}\nfunc @f(i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(n: i64):\n  p = stack_addr ss0\n  z = iconst.i64 0\n  store notrap z, p\n  jump block1(z)\nblock1(i: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  call @touch(p)\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni)\nblock3:\n  r = load.i64 notrap p\n  return r\n}",
+            "f",
+            crate::OptLevel::O2,
+        );
+        interp_check(&b, &a, "f", &[vec![Val::i64(5)]]);
+        let f = a.body(id).unwrap();
+        let lb = f.layout.iter().copied().find(|&blk| f.block_insts(blk).iter().any(|&i| matches!(*f.inst(i), InstData::Call { .. }))).unwrap();
+        assert_eq!(f.block_insts(lb).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count(), 0);
+
+        // 4. Readonly nocapture loop promotes (0 loads, 2 stores); 5. consecutive readonly calls skip redundant store (0 loads, 1 store).
+        let (b, a, id) = run_sroa_with_attrs(
+            "func @ro_peek(i64) -> i64 local noinline {\nblock0(p: i64):\n  a = load.i64 notrap p\n  b = load.i64 notrap p+8\n  r = bxor a, b\n  return r\n}\nfunc @f(i64) -> i64 export {\n  ss0 = slot 16 align 8\nblock0(n: i64):\n  p = stack_addr ss0\n  c1 = iconst.i64 1\n  c2 = iconst.i64 2\n  store notrap c1, p\n  store notrap c2, p+8\n  z = iconst.i64 0\n  jump block1(z, z)\nblock1(i: i64, acc: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  a = load.i64 notrap p\n  na = iadd a, i\n  store notrap na, p\n  b = load.i64 notrap p+8\n  nb = iadd b, na\n  store notrap nb, p+8\n  s = call @ro_peek(p)\n  a2 = load.i64 notrap p\n  b2 = load.i64 notrap p+8\n  t = bxor a2, b2\n  nacc1 = iadd acc, s\n  nacc = iadd nacc1, t\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni, nacc)\nblock3:\n  return acc\n}",
+            "f",
+            crate::OptLevel::O2,
+        );
+        interp_check(&b, &a, "f", &[vec![Val::i64(8)]]);
+        let f = a.body(id).unwrap();
+        assert_eq!((count_insts(f, |d| matches!(d, InstData::Load { .. })), count_insts(f, |d| matches!(d, InstData::Store { .. }))), (0, 2));
+
+        let (b, a, id) = run_sroa_with_attrs(
+            "func @ro_peek(i64) -> i64 local noinline {\nblock0(p: i64):\n  v = load.i64 notrap p\n  return v\n}\nfunc @f(i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(x: i64):\n  p = stack_addr ss0\n  store notrap x, p\n  a = call @ro_peek(p)\n  b = call @ro_peek(p)\n  c = load.i64 notrap p\n  d = load.i64 notrap p\n  t1 = iadd a, b\n  t2 = iadd c, d\n  r = iadd t1, t2\n  return r\n}",
+            "f",
+            crate::OptLevel::O2,
+        );
+        interp_check(&b, &a, "f", &[vec![Val::i64(7)]]);
+        let f = a.body(id).unwrap();
+        assert_eq!((count_insts(f, |d| matches!(d, InstData::Load { .. })), count_insts(f, |d| matches!(d, InstData::Store { .. }))), (0, 1));
+
+        // 6. Hot loop before exit RW nocapture call still promotes the loop.
+        let (b, a, id) = run_sroa_with_attrs(
+            "func @consume4(i64) -> i64 local noinline {\nblock0(p: i64):\n  a = load.i64 notrap p\n  b = load.i64 notrap p+8\n  c = load.i64 notrap p+16\n  d = load.i64 notrap p+24\n  z = iconst.i64 0\n  store notrap z, p\n  s1 = iadd a, b\n  s2 = iadd c, d\n  r = iadd s1, s2\n  return r\n}\nfunc @f(i64) -> i64 export {\n  ss0 = slot 32 align 8\nblock0(n: i64):\n  p = stack_addr ss0\n  z = iconst.i64 0\n  store notrap z, p\n  store notrap z, p+8\n  store notrap z, p+16\n  store notrap z, p+24\n  jump block1(z)\nblock1(i: i64):\n  c = icmp ult i, n\n  brif c, block2, block3\nblock2:\n  v0 = load.i64 notrap p\n  nv0 = iadd v0, i\n  store notrap nv0, p\n  v1 = load.i64 notrap p+8\n  nv1 = iadd v1, nv0\n  store notrap nv1, p+8\n  v2 = load.i64 notrap p+16\n  nv2 = bxor v2, nv1\n  store notrap nv2, p+16\n  v3 = load.i64 notrap p+24\n  nv3 = iadd v3, nv2\n  store notrap nv3, p+24\n  one = iconst.i64 1\n  ni = iadd i, one\n  jump block1(ni)\nblock3:\n  r = call @consume4(p)\n  return r\n}",
+            "f",
+            crate::OptLevel::O2,
+        );
+        interp_check(&b, &a, "f", &[vec![Val::i64(6)]]);
+        let f = a.body(id).unwrap();
+        assert_eq!(f.block_insts(Block::new(2)).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count(), 0);
+
+        // 7. Large 160B RW nocapture slot demotes before memop expansion.
+        let (_, a, id) = run_sroa_with_attrs(
+            "func @mut_point(i64) export {\nblock0(p: i64):\n  v = load.i64 notrap p\n  one = iconst.i64 1\n  v1 = iadd v, one\n  store notrap v1, p\n  return\n}\nfunc @caller(i64, i64) export {\n  ss0 = slot 160 align 8\nblock0(src: i64, dst: i64):\n  p = stack_addr ss0\n  n = iconst.i64 160\n  memcpy p, src, n\n  call @mut_point(p)\n  memcpy dst, p, n\n  return\n}",
+            "caller",
+            crate::OptLevel::O3,
+        );
+        let f = a.body(id).unwrap();
+        assert!(count_insts(f, |d| matches!(d, InstData::MemOp { kind: MemOpKind::Copy, .. })) >= 1);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::I64, .. })), 0);
     }
 
     #[test]
-    fn sroa_uses_v128_chunks_for_112_byte_slot_with_scalar_tag_and_skips_ptr32() {
-        let src = r#"
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 112 align 8
-block0(dst: i64, src: i64):
-  p = stack_addr ss0
-  n = iconst.i64 112
-  memcpy p, src, n
-  tag = load.i64 notrap p
-  brif tag, block1, block2
-block1:
-  memcpy dst, p, n
-  return tag
-block2:
-  z = iconst.i64 0
-  return z
-}
-"#;
-        let (before, after, id) = scalarize(src);
+    fn v128_chunking_for_112b_slot_ptr32_and_target_thresholds() {
+        let (before, after, id) = scalarize(
+            "func @f(i64, i64) -> i64 export {\n  ss0 = slot 112 align 8\nblock0(dst: i64, src: i64):\n  p = stack_addr ss0\n  n = iconst.i64 112\n  memcpy p, src, n\n  tag = load.i64 notrap p\n  brif tag, block1, block2\nblock1:\n  memcpy dst, p, n\n  return tag\nblock2:\n  z = iconst.i64 0\n  return z\n}",
+        );
         let f = after.body(id).unwrap();
-        assert!(!has_memop(f), "expected 112-byte slot copies to expand:\n{f}");
-        let v128_loads = count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V128, .. }));
-        let v128_stores = count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::V128));
-        assert_eq!(v128_loads, 6, "expected 6 v128 loads for 104-byte payload:\n{f}");
-        assert_eq!(v128_stores, 6, "expected 6 v128 stores for 104-byte payload:\n{f}");
-        let mut vm_b = forge_interp::Interpreter::new(&before);
-        let mut vm_a = forge_interp::Interpreter::new(&after);
-        let src_b = vm_b.mem.malloc(112).unwrap();
-        let dst_b = vm_b.mem.malloc(112).unwrap();
-        let src_a = vm_a.mem.malloc(112).unwrap();
-        let dst_a = vm_a.mem.malloc(112).unwrap();
+        assert!(!has_memop(f));
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V128, .. })), 6);
+        assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::V128)), 6);
         let payload: Vec<u8> = (1u8..=112).collect();
-        vm_b.mem.slice_mut(src_b, 112).unwrap().copy_from_slice(&payload);
-        vm_a.mem.slice_mut(src_a, 112).unwrap().copy_from_slice(&payload);
-        let rb = vm_b.call("f", &[Val::ptr(dst_b), Val::ptr(src_b)]).unwrap();
-        let ra = vm_a.call("f", &[Val::ptr(dst_a), Val::ptr(src_a)]).unwrap();
-        assert_eq!(rb, ra);
-        assert_eq!(vm_a.mem.slice(dst_a, 112).unwrap(), payload.as_slice());
+        let zero = [0u8; 112];
+        check_buf_kernel(&before, &after, "f", &[zero.as_slice(), payload.as_slice()], |p| vec![Val::ptr(p[0]), Val::ptr(p[1])]);
 
-        // On ptr_32 (wasm32 without baseline SIMD), SROA must not emit v128 chunks.
-        let p32_src = r#"
-func @poll_copy32(i32, i32) -> i64 export {
-  ss0 = slot 112 align 8
-block0(dst: i32, src: i32):
-  p = stack_addr ss0
-  n = iconst.i32 112
-  memcpy p, src, n
-  tag = load.i64 notrap p
-  memcpy dst, p, n
-  return tag
-}
-"#;
-        let mut m32 = forge_ir::parse::parse_module(p32_src).unwrap();
-        m32.decls.ptr_32 = true;
-        m32.bodies[0].as_mut().unwrap().ptr_32 = true;
+        // ptr32 skips v128 chunks.
+        let mut m32 = parse("ptr32\nfunc @poll_copy32(i32, i32) -> i64 export {\n  ss0 = slot 112 align 8\nblock0(dst: i32, src: i32):\n  p = stack_addr ss0\n  n = iconst.i32 112\n  memcpy p, src, n\n  tag = load.i64 notrap p\n  memcpy dst, p, n\n  return tag\n}");
         sroa(m32.bodies[0].as_mut().unwrap());
-        forge_ir::verify::verify_module(&m32).unwrap();
-        let f32 = m32.bodies[0].as_ref().unwrap();
-        assert_eq!(count_insts(f32, |d| matches!(d, InstData::Load { ty: Type::V128, .. })), 0, "{f32}");
-    }
+        verify::verify_module(&m32).unwrap();
+        assert_eq!(count_insts(m32.bodies[0].as_ref().unwrap(), |d| matches!(d, InstData::Load { ty: Type::V128, .. })), 0);
 
-    #[test]
-    fn sroa_v128_chunk_threshold_is_16_on_x86_64_and_32_elsewhere() {
-        let run_swap = |len: u64, x86_64: bool| -> Module {
-            let src = format!(
-                r#"
-func @swap(i64, i64) export {{
-  ss0 = slot {len} align 8
-block0(a: i64, b: i64):
-  p = stack_addr ss0
-  n = iconst.i64 {len}
-  memcpy p, a, n
-  memcpy a, b, n
-  memcpy b, p, n
-  return
-}}
-"#
-            );
-            let before = forge_ir::parse::parse_module(&src).unwrap();
-            forge_ir::verify::verify_module(&before).unwrap();
+        // Threshold: 16B on x86-64, 32B elsewhere.
+        let check_swap = |len: u64, x86_64: bool, want_v128: usize, want_i64: usize| {
+            let src = format!("func @swap(i64, i64) export {{\n  ss0 = slot {len} align 8\nblock0(a: i64, b: i64):\n  p = stack_addr ss0\n  n = iconst.i64 {len}\n  memcpy p, a, n\n  memcpy a, b, n\n  memcpy b, p, n\n  return\n}}");
+            let before = parse(&src);
             let mut after = before.clone();
             after.decls.x86_64 = x86_64;
             let cx = PassCtx { decls: &after.decls, level: crate::OptLevel::O3, attrs: None };
             assert!(run(after.bodies[0].as_mut().unwrap(), &cx));
-            forge_ir::verify::verify_module(&after).unwrap();
-            {
-                let mut vm_b = forge_interp::Interpreter::new(&before);
-                let mut vm_a = forge_interp::Interpreter::new(&after);
-                let ab = vm_b.mem.malloc(len).unwrap();
-                let bb = vm_b.mem.malloc(len).unwrap();
-                let aa = vm_a.mem.malloc(len).unwrap();
-                let ba = vm_a.mem.malloc(len).unwrap();
-                let init_a: Vec<u8> = (1u8..=(len as u8)).collect();
-                let init_b: Vec<u8> = (101u8..=(100 + len as u8)).collect();
-                vm_b.mem.slice_mut(ab, len).unwrap().copy_from_slice(&init_a);
-                vm_b.mem.slice_mut(bb, len).unwrap().copy_from_slice(&init_b);
-                vm_a.mem.slice_mut(aa, len).unwrap().copy_from_slice(&init_a);
-                vm_a.mem.slice_mut(ba, len).unwrap().copy_from_slice(&init_b);
-                vm_b.call("swap", &[Val::ptr(ab), Val::ptr(bb)]).unwrap();
-                vm_a.call("swap", &[Val::ptr(aa), Val::ptr(ba)]).unwrap();
-                assert_eq!(vm_a.mem.slice(aa, len).unwrap(), vm_b.mem.slice(ab, len).unwrap());
-                assert_eq!(vm_a.mem.slice(ba, len).unwrap(), vm_b.mem.slice(bb, len).unwrap());
+            verify::verify_module(&after).unwrap();
+            let ia: Vec<u8> = (1u8..=(len as u8)).collect();
+            let ib: Vec<u8> = (101u8..=(100 + len as u8)).collect();
+            check_buf_kernel(&before, &after, "swap", &[ia.as_slice(), ib.as_slice()], |p| vec![Val::ptr(p[0]), Val::ptr(p[1])]);
+            let f = after.bodies[0].as_ref().unwrap();
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::V128, .. })), want_v128, "x86={x86_64} {len}B");
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::V128)), want_v128);
+            assert_eq!(count_insts(f, |d| matches!(d, InstData::Load { ty: Type::I64, .. })), want_i64);
+            if want_v128 == 0 {
+                assert_eq!(count_insts(f, |d| matches!(d, InstData::Store { value, .. } if f.value_type(*value) == Type::I64)), want_i64);
             }
-            after
         };
-
-        for (len, x86_v128, x86_i64, other_i64) in [(16, 1, 0, 2), (24, 1, 1, 3)] {
-            let mx = run_swap(len, true);
-            let fx = mx.bodies[0].as_ref().unwrap();
-            assert_eq!(
-                count_insts(fx, |d| matches!(d, InstData::Load { ty: Type::V128, .. })),
-                x86_v128,
-                "x86-64 {len}B swap should use v128 chunks:\n{fx}"
-            );
-            assert_eq!(
-                count_insts(fx, |d| matches!(d, InstData::Store { value, .. } if fx.value_type(*value) == Type::V128)),
-                x86_v128,
-                "x86-64 {len}B swap should store v128 chunks:\n{fx}"
-            );
-            assert_eq!(
-                count_insts(fx, |d| matches!(d, InstData::Load { ty: Type::I64, .. })),
-                x86_i64,
-                "x86-64 {len}B swap tail i64 count:\n{fx}"
-            );
-
-            let ma = run_swap(len, false);
-            let fa = ma.bodies[0].as_ref().unwrap();
-            assert_eq!(
-                count_insts(fa, |d| matches!(d, InstData::Load { ty: Type::V128, .. })),
-                0,
-                "non-x86-64 {len}B swap must stay scalar (threshold >= 32):\n{fa}"
-            );
-            assert_eq!(
-                count_insts(fa, |d| matches!(d, InstData::Store { value, .. } if fa.value_type(*value) == Type::V128)),
-                0,
-                "non-x86-64 {len}B swap must not store v128:\n{fa}"
-            );
-            assert_eq!(
-                count_insts(fa, |d| matches!(d, InstData::Load { ty: Type::I64, .. })),
-                other_i64,
-                "non-x86-64 {len}B swap should use scalar i64 loads:\n{fa}"
-            );
-            assert_eq!(
-                count_insts(fa, |d| matches!(d, InstData::Store { value, .. } if fa.value_type(*value) == Type::I64)),
-                other_i64,
-                "non-x86-64 {len}B swap should use scalar i64 stores:\n{fa}"
-            );
-        }
-
-        // Copies >= 32B still use v128 chunks on non-x86-64 targets.
-        let m32 = run_swap(32, false);
-        let f32 = m32.bodies[0].as_ref().unwrap();
-        assert_eq!(
-            count_insts(f32, |d| matches!(d, InstData::Load { ty: Type::V128, .. })),
-            2,
-            "non-x86-64 32B swap should still use v128 chunks:\n{f32}"
-        );
-        assert_eq!(
-            count_insts(f32, |d| matches!(d, InstData::Store { value, .. } if f32.value_type(*value) == Type::V128)),
-            2,
-            "non-x86-64 32B swap should still store v128 chunks:\n{f32}"
-        );
+        check_swap(16, true, 1, 0);
+        check_swap(24, true, 1, 1);
+        check_swap(16, false, 0, 2);
+        check_swap(24, false, 0, 3);
+        check_swap(32, false, 2, 0);
     }
 
     #[test]
-    fn large_rw_nocapture_slot_demotes_before_memop_expansion() {
-        let src = r#"
-func @mut_point(i64) export {
-block0(p: i64):
-  v = load.i64 notrap p
-  one = iconst.i64 1
-  v1 = iadd v, one
-  store notrap v1, p
-  return
-}
-
-func @caller(i64, i64) export {
-  ss0 = slot 160 align 8
-block0(src: i64, dst: i64):
-  p = stack_addr ss0
-  n = iconst.i64 160
-  memcpy p, src, n
-  call @mut_point(p)
-  memcpy dst, p, n
-  return
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let decls = m.decls.clone();
-        let table = crate::fnattr::solve_module(&m.bodies, &decls).unwrap();
-        let cx = PassCtx {
-            decls: &decls,
-            level: crate::OptLevel::O3,
-            attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }),
+    fn pipeline_reruns_sroa_when_last_escape_is_folded_or_removed_by_dse() {
+        let pipeline = |src: &str, list: &[&str], runs: &[Vec<Val>]| {
+            let (before, after) = run_passes_fn(src, "f", list, crate::OptLevel::O3);
+            interp_check(&before, &after, "f", runs);
+            text(&after, "f")
         };
-        let caller_id = m.decls.func_by_name("caller").unwrap();
-        let f = m.bodies[caller_id.index()].as_mut().unwrap();
-        let _ = run(f, &cx);
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.body(caller_id).unwrap();
-        // A 160B slot exceeds MAX_RW_SYNC_FIELDS (2) and must demote before
-        // `expand_memops` so its post-call bulk memcpy stays a MemOp instead
-        // of being scalarized into 20 i64 loads and stores.
-        let memops = count_insts(f, |d| matches!(d, InstData::MemOp { kind: MemOpKind::Copy, .. }));
-        let scalar_loads = count_insts(f, |d| matches!(d, InstData::Load { ty: Type::I64, .. }));
-        assert!(memops >= 1, "expected post-call 160B memcpy to stay MemOp:\n{f}");
-        assert_eq!(scalar_loads, 0, "large RW synced slot must not be scalarized:\n{f}");
-    }
-
-    #[test]
-    fn split_wide_copies_clears_align16_on_non_16b_piece() {
-        let src = r#"func @copy_f32_pair(i64, i64) export {
-  ss0 = slot 16 align 16
-block0(src: i64, dst: i64):
-  sp = stack_addr ss0
-  w = load.i64 notrap aligned align16 src
-  store notrap aligned align16 w, sp
-  a = load.f32 notrap aligned align16 sp
-  b = load.f32 notrap aligned sp+4
-  s = fadd a, b
-  store notrap aligned align16 s, sp
-  w2 = load.i64 notrap aligned align16 sp
-  store notrap aligned align16 w2, dst
-  return
-}
-"#;
-        let mut m = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&m).unwrap();
-        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(run(m.bodies[0].as_mut().unwrap(), &cx));
-        forge_ir::verify::verify_module(&m).unwrap();
-        let f = m.bodies[0].as_ref().unwrap();
-        let mut saw_load0 = false;
-        let mut saw_load4 = false;
-        let mut saw_store0 = false;
-        let mut saw_store4 = false;
-        for (_, i) in f.layout_insts() {
-            match *f.inst(i) {
-                InstData::Load { ty: Type::F32, flags, offset: 0, .. } => {
-                    assert!(flags.contains(MemFlags::ALIGN16), "load at +0 should keep align16:\n{f}");
-                    saw_load0 = true;
-                }
-                InstData::Load { ty: Type::F32, flags, offset: 4, .. } => {
-                    assert!(!flags.contains(MemFlags::ALIGN16), "load at +4 must clear align16:\n{f}");
-                    saw_load4 = true;
-                }
-                InstData::Store { flags, value, offset: 0, .. } if f.value_type(value) == Type::F32 => {
-                    assert!(flags.contains(MemFlags::ALIGN16), "store at +0 should keep align16:\n{f}");
-                    saw_store0 = true;
-                }
-                InstData::Store { flags, value, offset: 4, .. } if f.value_type(value) == Type::F32 => {
-                    assert!(!flags.contains(MemFlags::ALIGN16), "store at +4 must clear align16:\n{f}");
-                    saw_store4 = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(
-            saw_load0 && saw_load4 && saw_store0 && saw_store4,
-            "expected split f32 loads and stores at +0 and +4:\n{f}"
-        );
-    }
-
-    /// Runs the passes as one O3 pipeline, with the steps it has no use for
-    /// skipped, checks the result on `runs` and returns its text.
-    fn pipeline_o3(src: &str, list: &[&str], runs: &[&[Val]]) -> String {
-        let before = forge_ir::parse::parse_module(src).unwrap();
-        forge_ir::verify::verify_module(&before).unwrap();
-        let mut after = before.clone();
-        let id = before.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &before.decls, level: crate::OptLevel::O3, attrs: None };
-        crate::run_passes(list, after.bodies[id.index()].as_mut().unwrap(), &cx);
-        forge_ir::verify::verify_module(&after).unwrap();
-        for args in runs {
-            assert_eq!(run_outcome(&before, id, args, 1000), run_outcome(&after, id, args, 1000));
-        }
-        after.bodies[id.index()].as_ref().unwrap().to_string()
-    }
-
-    /// The loop of an inlined `str::split(',')`: the iterator (cursor, end,
-    /// count, done flag, needle and its length) is a slot, and the `memcmp`
-    /// of the needle gets its address. The length is the constant the entry
-    /// stored, so `instcombine` folds the `memcmp` after the last `sroa`
-    /// before the loop transforms: the address no longer escapes, and the
-    /// `sroa` after them promotes the slot although no loop transform
-    /// changed anything.
-    #[test]
-    fn runs_again_when_the_last_escape_of_a_slot_is_folded() {
-        let src = r#"
-data @text local rodata align 1 = "ab,c,,def,"
-decl @memcmp(i64, i64, i64) -> i32 import
-func @f(i64, i8) -> i64 export {
-  ss0 = slot 48 align 8
-block0(v0: i64, v1: i8):
-  v2 = stack_addr ss0
-  v3 = symbol_addr @text
-  store v3, v2
-  v4 = iadd v3, v0
-  store v4, v2+8
-  v5 = iconst.i64 0
-  store v5, v2+16
-  v6 = iconst.i8 0
-  store v6, v2+24
-  store v1, v2+32
-  v7 = iconst.i64 1
-  store v7, v2+40
-  jump block1
-block1:
-  v10 = load.i8 v2+24
-  brif v10, block5, block2
-block2:
-  v11 = load.i64 v2
-  v12 = load.i64 v2+8
-  v13 = icmp eq v11, v12
-  brif v13, block3, block4
-block3:
-  v14 = iconst.i8 1
-  store v14, v2+24
-  jump block1
-block4:
-  v15 = iconst.i64 1
-  v16 = iadd v11, v15
-  store v16, v2
-  v17 = iconst.i64 32
-  v18 = iadd v2, v17
-  v19 = load.i64 v2+40
-  v20 = call @memcmp(v18, v11, v19)
-  brif v20, block1, block6
-block6:
-  v21 = load.i64 v2+16
-  v22 = iadd v21, v15
-  store v22, v2+16
-  jump block1
-block5:
-  v23 = load.i64 v2+16
-  return v23
-}
-"#;
         let comma = Val::i8(b',' as i8);
-        let t = pipeline_o3(src, crate::pipeline_late(crate::OptLevel::O3), &[&[Val::i64(10), comma], &[Val::i64(0), comma]]);
-        assert!(!t.contains("call"), "{t}");
-        assert!(!t.contains("stack_addr"), "{t}");
-    }
+        let t = pipeline(
+            "data @text local rodata align 1 = \"ab,c,,def,\"\ndecl @memcmp(i64, i64, i64) -> i32 import\nfunc @f(i64, i8) -> i64 export {\n  ss0 = slot 48 align 8\nblock0(v0: i64, v1: i8):\n  v2 = stack_addr ss0\n  v3 = symbol_addr @text\n  store v3, v2\n  v4 = iadd v3, v0\n  store v4, v2+8\n  v5 = iconst.i64 0\n  store v5, v2+16\n  v6 = iconst.i8 0\n  store v6, v2+24\n  store v1, v2+32\n  v7 = iconst.i64 1\n  store v7, v2+40\n  jump block1\nblock1:\n  v10 = load.i8 v2+24\n  brif v10, block5, block2\nblock2:\n  v11 = load.i64 v2\n  v12 = load.i64 v2+8\n  v13 = icmp eq v11, v12\n  brif v13, block3, block4\nblock3:\n  v14 = iconst.i8 1\n  store v14, v2+24\n  jump block1\nblock4:\n  v15 = iconst.i64 1\n  v16 = iadd v11, v15\n  store v16, v2\n  v17 = iconst.i64 32\n  v18 = iadd v2, v17\n  v19 = load.i64 v2+40\n  v20 = call @memcmp(v18, v11, v19)\n  brif v20, block1, block6\nblock6:\n  v21 = load.i64 v2+16\n  v22 = iadd v21, v15\n  store v22, v2+16\n  jump block1\nblock5:\n  v23 = load.i64 v2+16\n  return v23\n}",
+            crate::pipeline_late(crate::OptLevel::O3),
+            &[vec![Val::i64(10), comma], vec![Val::i64(0), comma]],
+        );
+        assert!(!t.contains("call") && !t.contains("stack_addr"), "{t}");
 
-    /// The address of the slot is stored, and the store is dead: `dse`
-    /// removes the only escape, a pass that otherwise gives `sroa` nothing
-    /// to do. The `instcombine` after that `sroa` sees the constants it put
-    /// in registers.
-    #[test]
-    fn runs_again_when_dse_removes_the_last_escape_of_a_slot() {
-        let src = r#"
-data @last local data align 8 = "\00\00\00\00\00\00\00\00"
-func @f(i64) -> i64 export {
-  ss0 = slot 24 align 8
-block0(v0: i64):
-  v1 = stack_addr ss0
-  v2 = symbol_addr @last
-  store v1, v2
-  store v0, v2
-  store v0, v1
-  v3 = iconst.i64 0
-  store v3, v1+8
-  v4 = iconst.i64 2
-  store v4, v1+16
-  jump block1
-block1:
-  v5 = load.i64 v1
-  v6 = iconst.i64 1
-  v7 = icmp ule v5, v6
-  brif v7, block3, block2
-block2:
-  v8 = load.i64 v1+8
-  v9 = iadd v8, v6
-  store v9, v1+8
-  v10 = load.i64 v1+16
-  v11 = udiv v5, v10
-  store v11, v1
-  jump block1
-block3:
-  v12 = load.i64 v1+8
-  return v12
-}
-"#;
-        let t = pipeline_o3(src, &["sroa", "dse", "runroll", "sroa", "instcombine"], &[&[Val::i64(1000)], &[Val::i64(1)]]);
-        assert!(!t.contains("stack_addr"), "{t}");
-        assert!(!t.contains("udiv"), "{t}");
+        let t = pipeline(
+            "data @last local data align 8 = \"\\00\\00\\00\\00\\00\\00\\00\\00\"\nfunc @f(i64) -> i64 export {\n  ss0 = slot 24 align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  v2 = symbol_addr @last\n  store v1, v2\n  store v0, v2\n  store v0, v1\n  v3 = iconst.i64 0\n  store v3, v1+8\n  v4 = iconst.i64 2\n  store v4, v1+16\n  jump block1\nblock1:\n  v5 = load.i64 v1\n  v6 = iconst.i64 1\n  v7 = icmp ule v5, v6\n  brif v7, block3, block2\nblock2:\n  v8 = load.i64 v1+8\n  v9 = iadd v8, v6\n  store v9, v1+8\n  v10 = load.i64 v1+16\n  v11 = udiv v5, v10\n  store v11, v1\n  jump block1\nblock3:\n  v12 = load.i64 v1+8\n  return v12\n}",
+            &["sroa", "dse", "runroll", "sroa", "instcombine"],
+            &[vec![Val::i64(1000)], vec![Val::i64(1)]],
+        );
+        assert!(!t.contains("stack_addr") && !t.contains("udiv"), "{t}");
     }
 }

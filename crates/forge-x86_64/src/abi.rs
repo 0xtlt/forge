@@ -4,33 +4,6 @@
 //! integer register or stack slot.
 //! rustc passes 1-, 2-, 4- and 8-byte C aggregates as integers, and larger
 //! or odd-sized aggregates and C i128 arguments by reference.
-//!
-//! System V (Linux, macOS, BSDs):
-//!
-//! * Integer/pointer arguments in rdi, rsi, rdx, rcx, r8, r9; floats and
-//!   vectors in xmm0-xmm7 (`ymm` for a `v256`, `zmm` for a `v512`); the
-//!   rest on the stack in 8-byte slots (16-byte aligned 16-byte slots for
-//!   `i128` and `v128`, 32 and 64 bytes aligned to their size for `v256`
-//!   and `v512`). An anonymous variadic `v512` is an ABI error.
-//!
-//! Win64 passes every vector by reference, returns one in `xmm0` (`ymm0`,
-//! `zmm0`), and keeps only the low 128 bits of `xmm6`-`xmm15` across calls.
-//! * `ArgPurpose::StructReturn` is an ordinary first integer argument; the
-//!   callee also returns the pointer in rax.
-//! * `i128` takes two consecutive GPRs when two are left, otherwise a
-//!   16-byte stack slot (the remaining GPR stays available).
-//! * C-variadic calls pass arguments like fixed ones; `al` holds the number
-//!   of vector registers used. A call may stop short of the parameters its
-//!   signature lists after `...`: those take no register or stack slot.
-//! * A C-variadic definition that reads its arguments spills the argument
-//!   registers its named parameters leave free to a register save area,
-//!   and `variadic_start` is the address of its initial `va_list`
-//!   (`lower_params`). On Win64 it is the address of the first anonymous
-//!   argument, in the home slots.
-//! * Returns: integers in rax, rdx, rcx (the order LLVM uses), then r8, r9
-//!   (Forge-internal only); floats/vectors in xmm0-xmm3.
-//! * Narrow (< 32-bit) integer arguments and returns with `ArgExt` are
-//!   extended to 32 bits by the producer (what clang and LLVM do).
 
 use forge_codegen::{CodegenError, PReg};
 use forge_ir::{Signature, Type};

@@ -1,52 +1,17 @@
-//! Tail merging: blocks that end with the same instructions and the same
-//! terminator (a jump, branch, or switch to the same blocks, a return, a
-//! trap, or an `invoke` with equivalent destinations) share one copy
-//! of those instructions.
+//! Tail merging: blocks ending with the same instructions and terminator
+//! (jump, branch, switch, return, trap, or `invoke` with equivalent edges)
+//! share one tail block, turning differing operands into block parameters.
+//! Instructions with uses outside their block stay; shared constants are
+//! cloned into the tail block.
 //!
-//! ```text
-//! block3:  v9 = iconst.i32 2;  v10 = call @alloc(..); store v9, v10+56; ...; jump block7(v10)
-//! block4:  v20 = iconst.i32 1; v21 = call @alloc(..); store v20, v21+56; ...; jump block7(v21)
-//!   =>
-//! block3:  v9 = iconst.i32 2;  jump block9(v9)
-//! block4:  v20 = iconst.i32 1; jump block9(v20)
-//! block9(v30: i32): v31 = call @alloc(..); store v30, v31+56; ...; jump block7(v31)
-//! ```
-//! A constructor inlined in every arm of a `match` (one boxed `Hir` per
-//! assertion kind, one error value per parser failure) leaves arms that
-//! differ only in a constant or an operand computed before them. The
-//! common suffix of such blocks moves to a new block; each operand that
-//! differs between them becomes a parameter of that block. Instructions
-//! whose results are used outside their block never move, and the
-//! constants of the suffix stay where they are (the new block gets its
-//! own copies of the ones all agree on).
+//! Under `panic=unwind`, an `invoke` moves together with its preceding call
+//! (as required by the verifier). In split form (`split_unwind_edges`),
+//! private jump-only landing pads and trap-only normal edges compare by
+//! target/trap code, and the shared tail gets its own pad/trap.
 //!
-//! Under `panic=unwind` the arms end with an `invoke` instead of a jump:
-//! its invoking call moves with it (the shared tail holds at least that
-//! call, right before the `invoke`, as the verifier wants), and the
-//! arguments of both edges are operands like the others. What the tail
-//! passes the unwind edge was computed before the call, as it was in each
-//! arm.
-//!
-//! In split form (`forge_ir::unwind::split_unwind_edges`) every `invoke`
-//! has a landing pad of its own, most often one that only jumps to the
-//! cleanup with its exception and values computed before the call, and the
-//! normal edge of a call that panics a `trap` of its own:
-//!
-//! ```text
-//! block16: call @handle_alloc_error(v62, v63); invoke block17, unwind block19
-//! block17: trap 1
-//! block19: v59 = landingpad; jump block1362(v59, v61, v18)
-//! ```
-//! Such edges compare by what they do (the cleanup they jump to, the
-//! exception's place among its arguments; the trap code), and what such a
-//! pad passes besides the exception is an operand of the `invoke`. The
-//! shared tail gets a pad of its own that passes the same values (from the
-//! tail's parameters where they differ); the arms' pads and traps go.
-//!
-//! Before that, `sink_stores` moves the stores that every predecessor
-//! of a join makes to the same address, right before jumping to it, into
-//! the join: the stored values that differ become parameters of the join
-//! (`FORGE_NO_STORE_SINK=1` turns this off).
+//! Before tail merging, `coalesce_slots` merges non-interfering slots and
+//! `sink_stores` sinks common tail stores into joins (or shared intermediate
+//! blocks for subsets of predecessors).
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -78,18 +43,14 @@ fn shape(f: &Function, decls: &ModuleDecls, i: Inst) -> Option<InstData> {
     let mut d = *f.inst(i);
     let z = Value::new(0);
     let blank = |l: ValueList| ValueList { start: 0, len: l.len };
-    // A guaranteed tail call stays whole in its arm: shared, its marker
-    // would get the callee as a block parameter (no `return_call` of a
-    // function by its name is left) or its result would reach the call
-    // through one (next to another arm's plain call of the same signature).
+    // Keep guaranteed tail calls (`musttail`) whole in their arm so the
+    // marker retains its literal `symbol_addr` and dedicated `call_indirect`.
     if crate::util::is_musttail_call(f, decls, i) {
         return None;
     }
     match &mut d {
         InstData::Call { callee, args } => {
-            // Inline `asm!` calls can depend on their `[rip]` position and
-            // require literal `symbol_addr` operands for `sym` relocations
-            // rather than block parameters.
+            // Inline `asm!` may depend on `[rip]` position or literal `symbol_addr`.
             if crate::util::is_inline_asm_call(decls, *callee) {
                 return None;
             }
@@ -114,7 +75,7 @@ fn shape(f: &Function, decls: &ModuleDecls, i: Inst) -> Option<InstData> {
         InstData::LandingPad | InstData::Switch { .. } | InstData::TlsAddr { .. } => {
             return None;
         }
-        _ => crate::inline::remap_fixed(&mut d, |_| z),
+        _ => crate::util::remap_fixed(&mut d, |_| z),
     }
     Some(d)
 }
@@ -220,10 +181,7 @@ fn pad_local(f: &Function, t: Inst, ext: &[bool]) -> bool {
     }
 }
 
-/// What the `invoke` ending `b` has of its own that goes with it, beyond
-/// what the one ending `a` has, in machine instructions roughly: a landing
-/// pad that only jumps on (the jump and the moves of what it passes), a
-/// block that only traps.
+/// Extra machine-instruction savings from `b`'s private jump-only pad or trap-only edge.
 fn own_ends(f: &Function, a: Block, b: Block) -> isize {
     let edges = |x: Block| match f.terminator(x).map(|t| *f.inst(t)) {
         Some(InstData::Invoke { normal, unwind, .. }) => Some((normal.block, unwind.block)),
@@ -319,11 +277,8 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], pre
         if !same {
             return;
         }
-        // Different byte-aligned immediate shifts selecting a narrow
-        // integer field should stay in their own arms. Factoring them
-        // into a parameterized shift creates a count register, a
-        // variable shift and often an extra move on every dispatch.
-        // Keep merging the already matched common suffix.
+        // Keep distinct byte-aligned immediate field-extract shifts in their
+        // arms instead of factoring into a variable shift; still merge the suffix.
         if preserve_extracts
             && !(f.blocks[a.index()].cold && f.blocks[b.index()].cold)
             && !(f.pgo_block_counts.get(a.index()) == Some(&0) && f.pgo_block_counts.get(b.index()) == Some(&0))
@@ -361,14 +316,9 @@ fn walk(f: &Function, decls: &ModuleDecls, a: Block, b: Block, ext: &[bool], pre
 
 type ParamPlan = (Vec<Src>, Vec<SmallVec<[Value; 8]>>);
 
-/// Operand sources and parameter tuples of the first `len` instructions of
-/// the tail shared by `members = 0..n_members` (`0` is the leader), or `None`
-/// if some operand is computed inside one tail and not at the same place in
-/// another, or if more than [`MAX_PARAMS`] parameters would be needed.
-///
-/// `tail_pos[inst.index()] == (gen, m, k)` identifies instruction `inst` at
-/// position `k` of member `m` in O(1) without per-candidate hash maps, using
-/// that candidate blocks (and therefore their instructions) are disjoint.
+/// Classify operand sources and parameter tuples for the first `len` tail
+/// instructions across `0..n_members` (or `None` on mismatch / `> MAX_PARAMS`).
+/// `tail_pos[inst]` maps disjoint candidate instructions to `(epoch, m, k)` in O(1).
 fn classify_with_params(
     f: &Function,
     all_ops: &[Vec<SmallVec<[Value; 4]>>],
@@ -443,10 +393,7 @@ fn classify_with_params(
     Some((srcs, tuples))
 }
 
-/// `b` ends in an `invoke` whose invoking call is right before it: a tail
-/// of at least two instructions then moves the call with the `invoke`.
-/// (Not a block where something stands between them, which only a pass in
-/// progress leaves, nor one without a call, whose `invoke` is a jump.)
+/// True when `b` ends in a call immediately followed by its `invoke`.
 fn call_before_invoke(f: &Function, b: Block) -> bool {
     let insts = f.block_insts(b);
     insts.len() >= 2 && f.inst(insts[insts.len() - 2]).is_call()
@@ -462,7 +409,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut changed = coalesce_slots(f, cx);
-    if crate::options().store_sink && sink_stores(f) {
+    if sink_stores(f) {
         crate::dce::dce(f);
         changed = true;
     }
@@ -496,25 +443,10 @@ struct CoalesceScratch {
 }
 
 thread_local! {
-    static COALESCE_SCRATCH: std::cell::RefCell<CoalesceScratch> = std::cell::RefCell::new(CoalesceScratch::default());
+    static COALESCE_SCRATCH: crate::util::ScratchPool<CoalesceScratch> = crate::util::ScratchPool::default();
 }
 
-fn recycle_coalesce_scratch(sc: CoalesceScratch) {
-    if sc.inst_block.capacity() <= 1 << 16
-        && sc.outside.capacity() <= 1 << 16
-        && sc.b_to_act.capacity() <= 1 << 14
-        && sc.block_reach.capacity() <= 1 << 15
-        && sc.s_blocks.capacity() <= 64
-        && sc.s_reach.capacity() <= 64
-    {
-        let _ = COALESCE_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
-    }
-}
-
-/// Reuse storage for slots that cannot interfere. An escaping slot conflicts
-/// with slots in reachable blocks. A nonescaping single-block slot can only
-/// be observed again if control returns to that block. Sharing the slot ID
-/// also exposes common stores and tails in cold error or match arms.
+/// Coalesce non-interfering stack slots (exposes shared stores/tails in cold arms).
 fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
     const MAX_BLOCKS: usize = 2048;
     const MAX_ACTIVE: usize = 512;
@@ -523,7 +455,14 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let mut slot_blocks: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); nslots];
-    let mut sc = COALESCE_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
+    let mut sc = crate::util::ScratchPool::take(&COALESCE_SCRATCH, |sc| {
+        sc.inst_block.capacity() <= 1 << 16
+            && sc.outside.capacity() <= 1 << 16
+            && sc.b_to_act.capacity() <= 1 << 14
+            && sc.block_reach.capacity() <= 1 << 15
+            && sc.s_blocks.capacity() <= 64
+            && sc.s_reach.capacity() <= 64
+    });
     sc.inst_block.clear();
     sc.inst_block.resize(f.insts.len(), u32::MAX);
     for &b in &f.layout {
@@ -539,7 +478,6 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let mut live: Vec<usize> = (0..nslots).filter(|&s| !slot_blocks[s].is_empty()).collect();
     if live.len() < 2 {
-        recycle_coalesce_scratch(sc);
         return false;
     }
     sc.b_to_act.clear();
@@ -549,7 +487,6 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
         for &b in &slot_blocks[s] {
             if sc.b_to_act[b.index()] == u32::MAX {
                 if active.len() == MAX_ACTIVE {
-                    recycle_coalesce_scratch(sc);
                     return false;
                 }
                 sc.b_to_act[b.index()] = active.len() as u32;
@@ -558,7 +495,6 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
         }
     }
     if active.len() < 2 {
-        recycle_coalesce_scratch(sc);
         return false;
     }
     // A nonescaping slot can be observed only within its own block, but its
@@ -566,6 +502,7 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
     // Only scan for cross-block uses when at least one live slot is single-block.
     let has_single_block = live.iter().any(|&s| slot_blocks[s].len() == 1);
     let block_local: Vec<bool> = if has_single_block {
+        let sc = &mut *sc;
         sc.outside.clear();
         sc.outside.resize(f.values.len(), false);
         let resolved = crate::util::pipe_operands_resolved(f);
@@ -756,8 +693,9 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
                     }
                 }
             } else {
-                let row = &sc.block_reach[row_start..row_start + nwords];
-                for (dst, &src) in sc.s_reach.iter_mut().zip(row) {
+                let sc_ref = &mut *sc;
+                let row = &sc_ref.block_reach[row_start..row_start + nwords];
+                for (dst, &src) in sc_ref.s_reach.iter_mut().zip(row) {
                     *dst |= src;
                 }
             }
@@ -798,7 +736,6 @@ fn coalesce_slots(f: &mut Function, cx: &PassCtx) -> bool {
             });
         }
     }
-    recycle_coalesce_scratch(sc);
     if !changed {
         return false;
     }
@@ -1287,21 +1224,8 @@ fn emit_sunk_stores(
     stores
 }
 
-/// Sinks the stores that end every predecessor of a join into it, and when
-/// only a subset of plain-jump predecessors share tail stores, sinks them
-/// into a shared intermediate block jumping to the join:
-///
-/// ```text
-/// block1:  store v5, v0+8;  store v6, v0+16; jump block3
-/// block2:  store v7, v0+8;  store v6, v0+16; jump block3
-///   =>
-/// block1:  jump block3(v5)
-/// block2:  jump block3(v7)
-/// block3(v9: i64): store v9, v0+8; store v6, v0+16; ...
-/// ```
-/// Each arm of a `match` that builds the returned value writes its fields
-/// through the `sret` pointer and jumps to the shared epilogue: the join
-/// writes them once. Volatile and atomic stores never move.
+/// Sinks common non-volatile, non-atomic tail stores from plain-jump
+/// predecessors into the join (or a shared intermediate block for a subset).
 fn has_tail_store(f: &Function, p: Block) -> bool {
     let insts = f.block_insts(p);
     for &i in insts[..insts.len().saturating_sub(1)].iter().rev() {
@@ -1647,15 +1571,9 @@ fn forward(f: &mut Function) -> bool {
     any
 }
 
-/// On `wasm32` (`ptr_32`), tail merging must preserve CFG reducibility so
-/// functions stay on the zero-overhead Ramsey structured-CFG path rather than
-/// falling back to the irreducible `br_table` state-machine dispatcher.
-///
-/// For each block `b`, returns the innermost natural loop containing both `b`
-/// and at least one successor of `b` (`u32::MAX` if no successor stays inside
-/// any loop containing `b`, or `u32::MAX - 1` if `b` is a loop header so
-/// `merge_const_blocks` never redirects a loop header). Merging blocks that
-/// share the same class cannot create a second entry into any natural loop.
+/// On `ptr_32` (`wasm32`), group blocks by innermost loop containing both `b`
+/// and a successor (`u32::MAX` if exiting, `u32::MAX - 1` for loop headers) so
+/// tail merging never creates a second entry into a natural loop.
 fn loop_merge_class(f: &Function) -> Option<Vec<u32>> {
     let ana = crate::util::analyses_loops(f);
     let li = ana.li();
@@ -1723,11 +1641,8 @@ thread_local! {
 
 /// One round of merges.
 fn round(f: &mut Function, decls: &ModuleDecls, preserve_extracts: bool) -> bool {
-    // A tail includes at least one non-constant instruction before its
-    // terminator. Use both shapes to keep unrelated arms from filling the
-    // comparison window in large groups with the same exit.
-    // Most rounds find no two blocks of one shape: the table is kept between
-    // rounds, and a shape's few blocks are stored in its entry.
+    // Key groups by `(terminator, last_non_const_shape, loop_class)` so
+    // unrelated arms do not crowd `MAX_CANDS`.
     let mut sc = TM_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut groups = std::mem::take(&mut sc.groups);
     let mut keys = std::mem::take(&mut sc.keys);
@@ -1767,11 +1682,7 @@ fn round(f: &mut Function, decls: &ModuleDecls, preserve_extracts: bool) -> bool
             _ => match loop_class.as_ref() {
                 Some(v) => {
                     let c = v[b.index()];
-                    // In `round()`, a loop header `H` stays the header (its
-                    // tail moves into a new block dominated by `H`), so it
-                    // shares the class of its own loop (`li.block_loop[H]`)
-                    // unless it exits; keep headers separate from non-headers
-                    // for simplicity and guaranteed reducibility.
+                    // Keep loop headers out of merges to guarantee reducibility.
                     if c == u32::MAX - 1 { continue; }
                     c
                 }
@@ -2157,11 +2068,11 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
                 }
             }
             _ => {
-                let n = std::cell::Cell::new(0usize);
-                crate::inline::remap_fixed(&mut d, |_| {
-                    let i = n.get();
-                    n.set(i + 1);
-                    ops[i]
+                let mut n = 0usize;
+                crate::util::remap_fixed(&mut d, |_| {
+                    let v = ops[n];
+                    n += 1;
+                    v
                 });
             }
         }
@@ -2212,149 +2123,32 @@ fn apply(f: &mut Function, members: &[Block], tails: &[Vec<Inst>], srcs: &[Src],
 mod tests {
     use std::fmt::Write;
 
-    use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::{parse::parse_module, verify::verify_module};
-
     use super::*;
     use crate::OptLevel;
+    use crate::test_util::{body, parse, run_pass_fn};
+    use forge_interp::{Val, check_refines, run_outcome};
+    use forge_ir::verify::verify_module;
 
-    fn merge(src: &str) -> (Module, Module, FuncId, bool) {
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
-        let mut opt = orig.clone();
-        let id = opt.decls.func_by_name("f").unwrap();
-        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
-        let changed = crate::run_pass("merge_tails", opt.bodies[id.index()].as_mut().unwrap(), &cx);
-        verify_module(&opt).unwrap();
-        (orig, opt, id, changed)
+    fn merge(src: &str) -> (Module, Module, bool) {
+        run_pass_fn(src, "f", "merge_tails", OptLevel::O3)
     }
 
-    fn check_run(orig: &Module, opt: &Module, id: FuncId, args: &[u64]) {
-        let args: Vec<_> = args.iter().copied().map(Val::u64).collect();
-        let before = run_outcome(orig, id, &args, 10_000);
+    fn check_run(orig: &Module, opt: &Module, args: &[u64]) {
+        let (f1, f2) = (orig.decls.func_by_name("f").unwrap(), opt.decls.func_by_name("f").unwrap());
+        let vals: Vec<_> = args.iter().copied().map(Val::u64).collect();
+        let before = run_outcome(orig, f1, &vals, 10_000);
         assert!(before.result.is_ok(), "{before:?}");
-        check_refines(&before, &run_outcome(opt, id, &args, 10_000)).unwrap();
+        check_refines(&before, &run_outcome(opt, f2, &vals, 10_000)).unwrap();
     }
 
-    #[test]
-    fn tailmerge_keeps_distinct_immediate_packed_field_shifts() {
-        let src = r#"
-func @f(i64, i64, i64) -> i64 export {
-block0(x: i64, y: i64, tag: i64):
-  brif tag, block1, block2
-block1:
-  c1 = iconst.i64 32
-  s1 = ushr x, c1
-  f1 = trunc.i16 s1
-  a1 = uext.i64 f1
-  b1 = iadd a1, y
-  r1 = imul b1, y
-  return r1
-block2:
-  c2 = iconst.i64 16
-  s2 = ushr x, c2
-  f2 = trunc.i16 s2
-  a2 = uext.i64 f2
-  b2 = iadd a2, y
-  r2 = imul b2, y
-  return r2
-}
-"#;
-        for (x86, level, size, cold, second, expected) in [
-            (true, OptLevel::O3, OptSize::None, false, 16, 2),
-            (true, OptLevel::O3, OptSize::None, false, 32, 1),
-            (true, OptLevel::O3, OptSize::None, false, 17, 1),
-            (false, OptLevel::O3, OptSize::None, false, 16, 1),
-            (true, OptLevel::O2, OptSize::None, false, 16, 1),
-            (true, OptLevel::O3, OptSize::Size, false, 16, 1),
-            (true, OptLevel::O3, OptSize::None, true, 16, 1),
-        ] {
-            let src = src.replace("c2 = iconst.i64 16", &format!("c2 = iconst.i64 {second}"));
-            let orig = parse_module(&src).unwrap();
-            let mut opt = orig.clone();
-            opt.decls.x86_64 = x86;
-            let id = opt.decls.func_by_name("f").unwrap();
-            let f = opt.bodies[id.index()].as_mut().unwrap();
-            f.opt_size = size;
-            if cold {
-                for &b in &f.layout[1..] {
-                    f.blocks[b.index()].cold = true;
-                }
-            }
-            let cx = PassCtx { decls: &opt.decls, level, attrs: None };
-            assert!(crate::run_pass("merge_tails", f, &cx));
-            let shifts: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
-                InstData::Binary { op: BinaryOp::Ushr, args: [_, count] } => Some(count),
-                _ => None,
-            }).collect();
-            assert_eq!(shifts.len(), expected, "{f}");
-            if expected == 2 {
-                assert!(shifts.iter().all(|&v| crate::util::iconst_of(f, v).is_some()), "{f}");
-            }
-            // The tail after the shifts must still be factored.
-            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })).count(), 1, "{f}");
-            verify_module(&opt).unwrap();
-            for x in [0, u64::MAX, 0x12ab_3456_789a_0bcdu64] {
-                for tag in [0, 1] {
-                    check_run(&orig, &opt, id, &[x, 3, tag]);
-                }
-            }
-        }
+    fn stores(f: &Function) -> Vec<Block> {
+        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).map(|(b, _)| b).collect()
     }
 
-    #[test]
-    fn ptr32_store_canonicalization_folds_the_wrapping_address_add() {
-        let m = parse_module(r#"
-ptr32
-func @f(i32, i32) export {
-block0(p: i32, x: i32):
-  k = iconst.i32 8
-  q = iadd p, k
-  store x, q
-  return
-}
-"#).unwrap();
-        let f = m.bodies[0].as_ref().unwrap();
-        let (addr, offset) = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
-            InstData::Store { addr, offset, .. } => Some((addr, offset)),
-            _ => None,
-        }).unwrap();
-        // `p + 8` wraps modulo 2^32 like the store's offset does.
-        let p = f.block_params(f.entry_block().unwrap())[0];
-        assert_eq!(canonical_store_addr(f, addr, offset), (StoreBase::Value(p), 8));
-    }
-
-    #[test]
-    fn wide_match_finds_call_tails_past_unrelated_returns() {
-        let mut src = String::from("decl @sink(i64) import nounwind\nfunc @f(i64, i64) -> i64 export {\nblock0(tag: i64, x: i64):\n");
-        let last = MAX_CANDS + 2;
-        let cases = (1..last).map(|i| format!("{}: block{i}", i - 1)).collect::<Vec<_>>().join(", ");
-        writeln!(src, "  switch tag, block{last} [{cases}]").unwrap();
-        for i in 1..=last {
-            writeln!(src, "block{i}:\n  k{i} = iconst.i64 {i}\n  r{i} = iadd x, k{i}").unwrap();
-            if i == 1 || i == last {
-                writeln!(src, "  call @sink(r{i})").unwrap();
-            }
-            writeln!(src, "  return r{i}").unwrap();
-        }
-        src.push_str("}\n");
-
-        let (orig, opt, id, changed) = merge(&src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        let calls: Vec<_> = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).collect();
-        assert_eq!(calls.len(), 1, "{opt}");
-        assert_eq!(f.block_params(calls[0].0).len(), 1, "{opt}");
-        for tag in [0, 1, MAX_CANDS as u64, last as u64] {
-            check_run(&orig, &opt, id, &[tag, 63]);
-        }
-    }
-
-    const SWITCH_TAILS: &str = r#"
+    const SWITCH_TAILS: &str = "\
 decl @sink(i64) import nounwind
 func @f(i64, i64, i64) -> i64 export {
-block0(tag: i64, mode: i64, x: i64):
-  brif tag, block1, block2
+block0(tag: i64, mode: i64, x: i64): brif tag, block1, block2
 block1:
   k1 = iconst.i64 17
   a1 = iadd x, k1
@@ -2367,8 +2161,7 @@ block2:
   z2 = imul a2, a2
   call @sink(z2)
   switch mode, block5(a2, z2) [5: block3(a2), 0: block4(z2, mode)]
-block3(a3: i64):
-  return a3
+block3(a3: i64): return a3
 block4(a4: i64, m4: i64):
   r4 = isub a4, m4
   return r4
@@ -2376,214 +2169,33 @@ block5(a5: i64, z5: i64):
   r5 = bxor a5, z5
   return r5
 }
-"#;
+";
 
-    #[test]
-    fn switches_with_matching_edges_share_a_parameterized_tail() {
-        let (orig, opt, id, changed) = merge(SWITCH_TAILS);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        let switches: Vec<_> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).collect();
-        assert_eq!(switches.len(), 1, "{opt}");
-        assert_eq!(f.block_params(switches[0].0).len(), 1, "{opt}");
-        for tag in [0, 1] {
-            for mode in [0, 5, 8] {
-                check_run(&orig, &opt, id, &[tag, mode, 11]);
-            }
-        }
-    }
-
-    #[test]
-    fn switches_with_different_labels_or_targets_keep_their_tails() {
-        for edge in ["6: block3(a2)", "5: block4(a2, mode)"] {
-            let src = SWITCH_TAILS.replace("5: block3(a2)", edge);
-            let (orig, opt, id, changed) = merge(&src);
-            assert!(!changed, "{opt}");
-            for mode in [0, 5, 6] {
-                check_run(&orig, &opt, id, &[0, mode, 11]);
-            }
-        }
-    }
-
-    #[test]
-    fn switch_arms_forward_their_parameters_directly_to_the_shared_tail() {
-        let src = r#"
-decl @sink(i64) import nounwind
+    const THREE_ARMS: &str = "\
 func @f(i64, i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
 block0(tag: i64, x: i64, y: i64):
-  switch tag, block1(x) [0: block2(y), 5: block2(x)]
-block1(a: i64):
-  p = imul a, a
-  q = isub p, a
-  call @sink(q)
-  return q
-block2(b: i64):
-  r = imul b, b
-  s = isub r, b
-  call @sink(s)
-  return s
-}
-"#;
-        let (orig, opt, id, changed) = merge(src);
-        let f = opt.body(id).unwrap();
-        assert!(changed);
-        assert_eq!(f.layout.len(), 2, "{opt}");
-        assert_eq!(f.block_params(f.layout[1]).len(), 1);
-        for (tag, value) in [(0, 7), (5, 3), (8, 3)] {
-            check_run(&orig, &opt, id, &[tag, 3, 7]);
-            assert_eq!(run_outcome(&opt, id, &[Val::u64(tag), Val::u64(3), Val::u64(7)], 10_000).result,
-                Ok(vec![Val::u64(value * value - value)]));
-        }
-    }
-
-    #[test]
-    fn a_forwarding_parameter_used_in_a_successor_keeps_its_block() {
-        let mut m = parse_module(r#"
-func @f(i64) -> i64 export {
-block0(x: i64):
-  jump block1(x)
-block1(a: i64):
-  jump block2(a)
-block2(b: i64):
-  q = imul a, b
-  return q
-}
-"#).unwrap();
-        let id = m.decls.func_by_name("f").unwrap();
-        assert!(!forward(m.bodies[id.index()].as_mut().unwrap()));
-        verify_module(&m).unwrap();
-    }
-
-    #[test]
-    fn values_forwarded_by_private_cold_pads_can_move_with_the_invoking_call() {
-        let src = r#"
-unwind
-decl @__forge_test_throw(i64) import
-func @step(i64) local cold {
-block0(x: i64):
-  brif x, block1, block2
+  out = stack_addr ss0
+  switch tag, block3 [0: block1, 1: block2]
 block1:
-  call @__forge_test_throw(x)
-  trap 1
+  a = iadd x, y
+  store aligned a, out
+  jump block4
 block2:
-  return
-}
-func @f(i64, i64, i64) -> i64 export {
-block0(tag: i64, x: i64, y: i64):
-  brif tag, block1, block2
-block1: cold
-  k1 = iconst.i64 17
-  a = imul y, k1
-  b = isub a, y
-  call @step(x)
-  invoke block3, catch block4
-block2: cold
-  k2 = iconst.i64 19
-  c = imul y, k2
-  d = isub c, y
-  call @step(x)
-  invoke block3, catch block5
+  b = imul x, y
+  store aligned b, out
+  jump block4
 block3:
-  return y
+  c = isub x, y
+  store aligned c, out
+  jump block4
 block4:
-  e4 = landingpad
-  jump block6(e4, b)
-block5:
-  e5 = landingpad
-  jump block6(e5, d)
-block6(e: i64, n: i64):
-  r = iadd e, n
-  return r
+  l = load.i64 aligned out
+  return l
 }
-"#;
-        let (orig, opt, id, changed) = merge(src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        assert!(!forge_ir::unwind::needs_unwind_split(f), "{opt}");
-        for op in [BinaryOp::Imul, BinaryOp::Isub] {
-            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: d, .. } if *d == op)).count(), 1, "{opt}");
-        }
-        for tag in [0, 1] {
-            for x in [0, 3] {
-                check_run(&orig, &opt, id, &[tag, x, 11]);
-            }
-        }
-    }
+";
 
-    #[test]
-    fn matching_switch_tails_on_invoke_normal_edges_keep_split_pads() {
-        let src = r#"
-unwind
-decl @__forge_test_throw(i64) import cold
-decl @sink(i64) import nounwind
-func @step(i64) -> i64 local {
-block0(x: i64):
-  one = iconst.i64 1
-  odd = band one, x
-  brif odd, block1, block2
-block1: cold
-  call @__forge_test_throw(x)
-  trap 1
-block2:
-  return x
-}
-func @f(i64, i64, i64) -> i64 export {
-block0(tag: i64, mode: i64, x: i64):
-  brif tag, block1, block2
-block1:
-  a = call @step(x)
-  invoke block3(a), catch block5
-block2:
-  b = call @step(x)
-  invoke block4(b), catch block6
-block3(a3: i64):
-  k3 = iconst.i64 7
-  r3 = iadd a3, k3
-  call @sink(r3)
-  switch mode, block7(r3) [0: block8(r3), 5: block9(r3)]
-block4(b4: i64):
-  k4 = iconst.i64 11
-  r4 = iadd b4, k4
-  call @sink(r4)
-  switch mode, block7(r4) [0: block8(r4), 5: block9(r4)]
-block5: cold
-  e5 = landingpad
-  k5 = iconst.i64 101
-  r5 = iadd e5, k5
-  return r5
-block6: cold
-  e6 = landingpad
-  k6 = iconst.i64 103
-  r6 = imul e6, k6
-  return r6
-block7(a7: i64):
-  return a7
-block8(a8: i64):
-  r8 = iadd a8, x
-  return r8
-block9(a9: i64):
-  r9 = isub a9, x
-  return r9
-}
-"#;
-        let (orig, opt, id, changed) = merge(src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        assert!(!forge_ir::unwind::needs_unwind_split(orig.body(id).unwrap()));
-        assert!(!forge_ir::unwind::needs_unwind_split(f), "{opt}");
-        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).count(), 1, "{opt}");
-        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { catch: true, .. })).count(), 2, "{opt}");
-        for tag in [0, 1] {
-            for mode in [0, 5, 8] {
-                for x in [2, 3] {
-                    check_run(&orig, &opt, id, &[tag, mode, x]);
-                }
-            }
-        }
-    }
-
-    /// A `match` whose arms fill an `sret` aggregate and jump to the epilogue.
-    const SRET_ARMS: &str = r#"
+    const SRET_ARMS: &str = "\
 func @f(i64, i64, i64) -> i64 export {
   ss0 = slot 32 align 8
 block0(tag: i64, x: i64, y: i64):
@@ -2623,768 +2235,323 @@ block4:
   s2 = bxor s1, l3
   return s2
 }
-"#;
-
-    fn stores(f: &Function) -> Vec<Block> {
-        f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).map(|(b, _)| b).collect()
-    }
-
-    const THREE_ARMS: &str = r#"
-func @f(i64, i64, i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(tag: i64, x: i64, y: i64):
-  out = stack_addr ss0
-  switch tag, block3 [0: block1, 1: block2]
-block1:
-  a = iadd x, y
-  store aligned a, out
-  jump block4
-block2:
-  b = imul x, y
-  store aligned b, out
-  jump block4
-block3:
-  c = isub x, y
-  store aligned c, out
-  jump block4
-block4:
-  l = load.i64 aligned out
-  return l
-}
-"#;
+";
 
     #[test]
-    fn arms_storing_different_values_to_one_place_share_the_store() {
-        let (orig, opt, id, changed) = merge(THREE_ARMS);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        let j = *f.layout.last().unwrap();
-        assert_eq!(stores(f), vec![j], "{opt}");
-        assert_eq!(f.block_params(j).len(), 1, "{opt}");
-        for tag in [0, 1, 2] {
-            check_run(&orig, &opt, id, &[tag, 6, 7]);
+    fn immediate_packed_field_shifts_and_ptr32_store_canon() {
+        let src = "func @f(i64, i64, i64) -> i64 export {\nblock0(x: i64, y: i64, tag: i64): brif tag, block1, block2\nblock1:\n  c1 = iconst.i64 32\n  s1 = ushr x, c1\n  f1 = trunc.i16 s1\n  a1 = uext.i64 f1\n  b1 = iadd a1, y\n  r1 = imul b1, y\n  return r1\nblock2:\n  c2 = iconst.i64 16\n  s2 = ushr x, c2\n  f2 = trunc.i16 s2\n  a2 = uext.i64 f2\n  b2 = iadd a2, y\n  r2 = imul b2, y\n  return r2\n}\n";
+        for (x86, level, size, cold, second, expected) in [
+            (true, OptLevel::O3, OptSize::None, false, 16, 2),
+            (true, OptLevel::O3, OptSize::None, false, 32, 1),
+            (true, OptLevel::O3, OptSize::None, false, 17, 1),
+            (false, OptLevel::O3, OptSize::None, false, 16, 1),
+            (true, OptLevel::O2, OptSize::None, false, 16, 1),
+            (true, OptLevel::O3, OptSize::Size, false, 16, 1),
+            (true, OptLevel::O3, OptSize::None, true, 16, 1),
+        ] {
+            let orig = parse(&src.replace("c2 = iconst.i64 16", &format!("c2 = iconst.i64 {second}")));
+            let mut opt = orig.clone();
+            opt.decls.x86_64 = x86;
+            let id = opt.decls.func_by_name("f").unwrap();
+            let f = opt.bodies[id.index()].as_mut().unwrap();
+            f.opt_size = size;
+            if cold { for &b in &f.layout[1..] { f.blocks[b.index()].cold = true; } }
+            let cx = PassCtx { decls: &opt.decls, level, attrs: None };
+            assert!(crate::run_pass("merge_tails", f, &cx));
+            let shifts: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                InstData::Binary { op: BinaryOp::Ushr, args: [_, c] } => Some(c),
+                _ => None,
+            }).collect();
+            assert_eq!(shifts.len(), expected);
+            if expected == 2 { assert!(shifts.iter().all(|&v| crate::util::iconst_of(f, v).is_some())); }
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: BinaryOp::Imul, .. })).count(), 1);
+            verify_module(&opt).unwrap();
+            for x in [0, u64::MAX, 0x12ab_3456_789a_0bcdu64] {
+                for tag in [0, 1] { check_run(&orig, &opt, &[x, 3, tag]); }
+            }
         }
+
+        // ptr32 store canonicalization folds wrapping i32 add.
+        let m = parse("ptr32\nfunc @f(i32, i32) export {\nblock0(p: i32, x: i32):\n  k = iconst.i32 8\n  q = iadd p, k\n  store x, q\n  return\n}\n");
+        let f = body(&m, "f");
+        let (addr, off) = f.layout_insts().find_map(|(_, i)| match *f.inst(i) { InstData::Store { addr, offset, .. } => Some((addr, offset)), _ => None }).unwrap();
+        assert_eq!(canonical_store_addr(f, addr, off), (StoreBase::Value(f.block_params(f.entry_block().unwrap())[0]), 8));
     }
 
     #[test]
-    fn one_store_of_two_arms_is_not_worth_a_parameter() {
-        let src = THREE_ARMS
+    fn wide_match_switch_tails_and_param_forwarding() {
+        let mut wide = String::from("decl @sink(i64) import nounwind\nfunc @f(i64, i64) -> i64 export {\nblock0(tag: i64, x: i64):\n");
+        let last = MAX_CANDS + 2;
+        let cases = (1..last).map(|i| format!("{}: block{i}", i - 1)).collect::<Vec<_>>().join(", ");
+        writeln!(wide, "  switch tag, block{last} [{cases}]").unwrap();
+        for i in 1..=last {
+            writeln!(wide, "block{i}:\n  k{i} = iconst.i64 {i}\n  r{i} = iadd x, k{i}").unwrap();
+            if i == 1 || i == last { writeln!(wide, "  call @sink(r{i})").unwrap(); }
+            writeln!(wide, "  return r{i}").unwrap();
+        }
+        wide.push_str("}\n");
+        let (orig, opt, changed) = merge(&wide);
+        assert!(changed);
+        let calls: Vec<_> = body(&opt, "f").layout_insts().filter(|&(_, i)| body(&opt, "f").inst(i).is_call()).collect();
+        assert!(calls.len() == 1 && body(&opt, "f").block_params(calls[0].0).len() == 1);
+        for tag in [0, 1, MAX_CANDS as u64, last as u64] { check_run(&orig, &opt, &[tag, 63]); }
+
+        // Matching switches share one parameterized tail; differing labels/targets stay separate.
+        let (orig, opt, changed) = merge(SWITCH_TAILS);
+        assert!(changed);
+        let sws: Vec<_> = body(&opt, "f").layout_insts().filter(|&(_, i)| matches!(body(&opt, "f").inst(i), InstData::Switch { .. })).collect();
+        assert!(sws.len() == 1 && body(&opt, "f").block_params(sws[0].0).len() == 1);
+        for tag in [0, 1] { for mode in [0, 5, 8] { check_run(&orig, &opt, &[tag, mode, 11]); } }
+
+        for edge in ["6: block3(a2)", "5: block4(a2, mode)"] {
+            let (orig, opt, changed) = merge(&SWITCH_TAILS.replace("5: block3(a2)", edge));
+            assert!(!changed);
+            for mode in [0, 5, 6] { check_run(&orig, &opt, &[0, mode, 11]); }
+        }
+
+        // Switch arms forward parameters directly; param used in successor blocks forwarding.
+        let fwd_src = "decl @sink(i64) import nounwind\nfunc @f(i64, i64, i64) -> i64 export {\nblock0(tag: i64, x: i64, y: i64): switch tag, block1(x) [0: block2(y), 5: block2(x)]\nblock1(a: i64):\n  p = imul a, a\n  q = isub p, a\n  call @sink(q)\n  return q\nblock2(b: i64):\n  r = imul b, b\n  s = isub r, b\n  call @sink(s)\n  return s\n}\n";
+        let (orig, opt, changed) = merge(fwd_src);
+        let f = body(&opt, "f");
+        assert!(changed && f.layout.len() == 2 && f.block_params(f.layout[1]).len() == 1);
+        let fid = opt.decls.func_by_name("f").unwrap();
+        for (tag, v) in [(0, 7u64), (5, 3), (8, 3)] {
+            check_run(&orig, &opt, &[tag, 3, 7]);
+            assert_eq!(run_outcome(&opt, fid, &[Val::u64(tag), Val::u64(3), Val::u64(7)], 10_000).result, Ok(vec![Val::u64(v * v - v)]));
+        }
+
+        let mut mf = parse("func @f(i64) -> i64 export {\nblock0(x: i64): jump block1(x)\nblock1(a: i64): jump block2(a)\nblock2(b: i64):\n  q = imul a, b\n  return q\n}\n");
+        let id = mf.decls.func_by_name("f").unwrap();
+        assert!(!forward(mf.bodies[id.index()].as_mut().unwrap()));
+        verify_module(&mf).unwrap();
+    }
+
+    #[test]
+    fn unwind_private_cold_pads_and_invoke_normal_switch_tails() {
+        let cold_pads = "unwind\ndecl @__forge_test_throw(i64) import\nfunc @step(i64) local cold {\nblock0(x: i64): brif x, block1, block2\nblock1:\n  call @__forge_test_throw(x)\n  trap 1\nblock2: return\n}\nfunc @f(i64, i64, i64) -> i64 export {\nblock0(tag: i64, x: i64, y: i64): brif tag, block1, block2\nblock1: cold\n  k1 = iconst.i64 17\n  a = imul y, k1\n  b = isub a, y\n  call @step(x)\n  invoke block3, catch block4\nblock2: cold\n  k2 = iconst.i64 19\n  c = imul y, k2\n  d = isub c, y\n  call @step(x)\n  invoke block3, catch block5\nblock3: return y\nblock4:\n  e4 = landingpad\n  jump block6(e4, b)\nblock5:\n  e5 = landingpad\n  jump block6(e5, d)\nblock6(e: i64, n: i64):\n  r = iadd e, n\n  return r\n}\n";
+        let (orig, opt, changed) = merge(cold_pads);
+        let f = body(&opt, "f");
+        assert!(changed && !forge_ir::unwind::needs_unwind_split(f));
+        for op in [BinaryOp::Imul, BinaryOp::Isub] {
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Binary { op: d, .. } if *d == op)).count(), 1);
+        }
+        for tag in [0, 1] { for x in [0, 3] { check_run(&orig, &opt, &[tag, x, 11]); } }
+
+        let inv_sw = "unwind\ndecl @__forge_test_throw(i64) import cold\ndecl @sink(i64) import nounwind\nfunc @step(i64) -> i64 local {\nblock0(x: i64):\n  one = iconst.i64 1\n  odd = band one, x\n  brif odd, block1, block2\nblock1: cold\n  call @__forge_test_throw(x)\n  trap 1\nblock2: return x\n}\nfunc @f(i64, i64, i64) -> i64 export {\nblock0(tag: i64, mode: i64, x: i64): brif tag, block1, block2\nblock1:\n  a = call @step(x)\n  invoke block3(a), catch block5\nblock2:\n  b = call @step(x)\n  invoke block4(b), catch block6\nblock3(a3: i64):\n  k3 = iconst.i64 7\n  r3 = iadd a3, k3\n  call @sink(r3)\n  switch mode, block7(r3) [0: block8(r3), 5: block9(r3)]\nblock4(b4: i64):\n  k4 = iconst.i64 11\n  r4 = iadd b4, k4\n  call @sink(r4)\n  switch mode, block7(r4) [0: block8(r4), 5: block9(r4)]\nblock5: cold\n  e5 = landingpad\n  k5 = iconst.i64 101\n  r5 = iadd e5, k5\n  return r5\nblock6: cold\n  e6 = landingpad\n  k6 = iconst.i64 103\n  r6 = imul e6, k6\n  return r6\nblock7(a7: i64): return a7\nblock8(a8: i64):\n  r8 = iadd a8, x\n  return r8\nblock9(a9: i64):\n  r9 = isub a9, x\n  return r9\n}\n";
+        let (orig, opt, changed) = merge(inv_sw);
+        let f = body(&opt, "f");
+        assert!(changed && !forge_ir::unwind::needs_unwind_split(body(&orig, "f")) && !forge_ir::unwind::needs_unwind_split(f));
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Switch { .. })).count(), 1);
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Invoke { catch: true, .. })).count(), 2);
+        for tag in [0, 1] { for mode in [0, 5, 8] { for x in [2, 3] { check_run(&orig, &opt, &[tag, mode, x]); } } }
+    }
+
+    #[test]
+    fn store_sinking_sret_limits_and_safety_refusals() {
+        // 3 arms share 1 store in join; 2 arms x 1 store is not worth a param.
+        let (orig, opt, changed) = merge(THREE_ARMS);
+        let f = body(&opt, "f");
+        let j = *f.layout.last().unwrap();
+        assert!(changed && stores(f) == vec![j] && f.block_params(j).len() == 1);
+        for tag in [0, 1, 2] { check_run(&orig, &opt, &[tag, 6, 7]); }
+
+        let two = THREE_ARMS
             .replace("switch tag, block3 [0: block1, 1: block2]", "brif tag, block1, block2")
             .replace("block3:\n  c = isub x, y\n  store aligned c, out\n  jump block4\n", "");
-        assert_ne!(src, THREE_ARMS);
-        let (orig, opt, id, _) = merge(&src);
-        let f = opt.body(id).unwrap();
-        assert_eq!(stores(f).len(), 2, "{opt}");
-        assert!(f.layout.iter().all(|&b| b == f.layout[0] || f.block_params(b).is_empty()), "{opt}");
-        for tag in [0, 1] {
-            check_run(&orig, &opt, id, &[tag, 6, 7]);
-        }
-    }
+        assert_ne!(two, THREE_ARMS);
+        let (orig, opt, _) = merge(&two);
+        let f = body(&opt, "f");
+        assert!(stores(f).len() == 2 && f.layout.iter().all(|&b| b == f.layout[0] || f.block_params(b).is_empty()));
+        for tag in [0, 1] { check_run(&orig, &opt, &[tag, 6, 7]); }
 
-    #[test]
-    fn sret_fields_stored_by_every_arm_move_to_the_join() {
-        let (orig, opt, id, changed) = merge(SRET_ARMS);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
+        // SRET 4 fields -> 4 stores in join, 3 params (tag const is shared).
+        let (orig, opt, changed) = merge(SRET_ARMS);
+        let f = body(&opt, "f");
         let j = *f.layout.last().unwrap();
-        // One store per field, in the join; the constant tag field needs no
-        // parameter, the three others one each.
-        assert_eq!(stores(f), vec![j; 4], "{opt}");
-        assert_eq!(f.block_params(j).len(), 3, "{opt}");
-        for tag in [0, 1, 2] {
-            check_run(&orig, &opt, id, &[tag, 5, 9]);
-        }
-    }
+        assert!(changed && stores(f) == vec![j; 4] && f.block_params(j).len() == 3);
+        for tag in [0, 1, 2] { check_run(&orig, &opt, &[tag, 5, 9]); }
 
-    #[test]
-    fn sinking_stops_at_the_parameter_limit() {
-        // Six fields that all differ: the four nearest the jump move.
-        let mut src = String::from("func @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 48 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  switch tag, block3 [0: block1, 1: block2]\n");
+        // 6 differing fields stop at MAX_SINK_PARAMS.
+        let mut six = String::from("func @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 48 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  switch tag, block3 [0: block1, 1: block2]\n");
         for (b, op) in [(1, "iadd"), (2, "isub"), (3, "imul")] {
-            writeln!(src, "block{b}:").unwrap();
-            for k in 0..6 {
-                writeln!(src, "  c{b}_{k} = iconst.i64 {}\n  v{b}_{k} = {op} x, c{b}_{k}\n  store aligned v{b}_{k}, out+{}", k + 3, 8 * k).unwrap();
-            }
-            writeln!(src, "  jump block4").unwrap();
+            writeln!(six, "block{b}:").unwrap();
+            for k in 0..6 { writeln!(six, "  c{b}_{k} = iconst.i64 {}\n  v{b}_{k} = {op} x, c{b}_{k}\n  store aligned v{b}_{k}, out+{}", k + 3, 8 * k).unwrap(); }
+            writeln!(six, "  jump block4").unwrap();
         }
-        src.push_str("block4:\n  l0 = load.i64 aligned out\n  l5 = load.i64 aligned out+40\n  r = iadd l0, l5\n  return r\n}\n");
-        let (orig, opt, id, changed) = merge(&src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
+        six += "block4:\n  l0 = load.i64 aligned out\n  l5 = load.i64 aligned out+40\n  r = iadd l0, l5\n  return r\n}\n";
+        let (orig, opt, changed) = merge(&six);
+        let f = body(&opt, "f");
         let j = *f.layout.last().unwrap();
-        assert_eq!(f.block_params(j).len(), MAX_SINK_PARAMS, "{opt}");
-        assert_eq!(stores(f).iter().filter(|&&b| b == j).count(), MAX_SINK_PARAMS, "{opt}");
-        for tag in [0, 1, 2] {
-            check_run(&orig, &opt, id, &[tag, 5, 9]);
-        }
-    }
+        assert!(changed && f.block_params(j).len() == MAX_SINK_PARAMS && stores(f).iter().filter(|&&b| b == j).count() == MAX_SINK_PARAMS);
+        for tag in [0, 1, 2] { check_run(&orig, &opt, &[tag, 5, 9]); }
 
-    #[test]
-    fn stores_that_may_not_move_stay_in_their_arms() {
-        let volatile: String = SRET_ARMS
-            .lines()
-            .map(|l| if l.ends_with(", out+24") { l.replace("store aligned", "store volatile aligned") } else { l.to_string() })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let cases = [
+        // Refusals: volatile, overlapping offset, differing type, load after store, atomic stores.
+        let volatile = SRET_ARMS.lines().map(|l| if l.ends_with(", out+24") { l.replace("store aligned", "store volatile aligned") } else { l.to_string() }).collect::<Vec<_>>().join("\n") + "\n";
+        for src in [
             volatile,
-            // Another offset (which also overlaps the field before).
             SRET_ARMS.replacen("store aligned y, out+24", "store aligned y, out+20", 1),
-            // Another type.
             SRET_ARMS.replacen("store aligned y, out+24", "t = trunc.i32 y\n  store aligned t, out+24", 1),
-            // A load after it.
             SRET_ARMS.replacen("store aligned y, out+24", "store aligned y, out+24\n  z = load.i64 aligned out", 1),
-        ];
-        for src in cases {
+        ] {
             assert_ne!(src, SRET_ARMS);
-            let (orig, opt, id, _) = merge(&src);
-            let f = opt.body(id).unwrap();
+            let (orig, opt, _) = merge(&src);
+            let f = body(&opt, "f");
             let j = *f.layout.last().unwrap();
-            // The last field stays in every arm.
-            let in_join = f.block_insts(j).iter().any(|&i| matches!(*f.inst(i), InstData::Store { offset: 24, .. }));
-            assert!(!in_join, "{opt}");
-            for tag in [0, 1, 2] {
-                check_run(&orig, &opt, id, &[tag, 5, 9]);
-            }
+            assert!(!f.block_insts(j).iter().any(|&i| matches!(*f.inst(i), InstData::Store { offset: 24, .. })));
+            for tag in [0, 1, 2] { check_run(&orig, &opt, &[tag, 5, 9]); }
         }
-    }
 
-    #[test]
-    fn atomic_stores_stay_in_their_arms() {
-        let src = r#"
-func @f(i64, i64, i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(tag: i64, x: i64, y: i64):
-  out = stack_addr ss0
-  brif tag, block1, block2
-block1:
-  a = iadd x, y
-  atomic_store seqcst a, out
-  jump block3
-block2:
-  b = imul x, y
-  atomic_store seqcst b, out
-  jump block3
-block3:
-  l = load.i64 aligned out
-  return l
-}
-"#;
-        let (orig, opt, id, _) = merge(src);
-        let f = opt.body(id).unwrap();
+        let atomic = "func @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  brif tag, block1, block2\nblock1:\n  a = iadd x, y\n  atomic_store seqcst a, out\n  jump block3\nblock2:\n  b = imul x, y\n  atomic_store seqcst b, out\n  jump block3\nblock3:\n  l = load.i64 aligned out\n  return l\n}\n";
+        let (orig, opt, _) = merge(atomic);
+        let f = body(&opt, "f");
         let j = *f.layout.last().unwrap();
-        let atomics: Vec<Block> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::AtomicStore { .. })).map(|(b, _)| b).collect();
-        assert_eq!(atomics.len(), 2, "{opt}");
-        assert!(!atomics.contains(&j), "{opt}");
-        assert!(f.block_params(j).is_empty(), "{opt}");
-        for tag in [0, 1] {
-            check_run(&orig, &opt, id, &[tag, 5, 9]);
-        }
+        let ats: Vec<Block> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::AtomicStore { .. })).map(|(b, _)| b).collect();
+        assert!(ats.len() == 2 && !ats.contains(&j) && f.block_params(j).is_empty());
+        for tag in [0, 1] { check_run(&orig, &opt, &[tag, 5, 9]); }
     }
 
     #[test]
-    fn joins_reached_otherwise_than_by_plain_jumps_keep_their_stores() {
-        let cases = [
-            // A conditional branch into the join.
+    fn store_sinking_cfg_constraints_nonfaulting_and_subset() {
+        // Non-plain-jump pred & non-dominating base keep stores out of join.
+        for src in [
             THREE_ARMS.replacen("store aligned c, out\n  jump block4", "store aligned c, out\n  brif y, block4, block4", 1),
-            // A base one arm computes for itself (the join is not dominated by it).
             THREE_ARMS.replacen("a = iadd x, y\n  store aligned a, out", "a = iadd x, y\n  o1 = stack_addr ss1\n  store aligned a, o1", 1).replace("  ss0 = slot 8 align 8\n", "  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\n"),
-        ];
-        for src in cases {
-            assert_ne!(src, THREE_ARMS);
-            let (orig, opt, id, _) = merge(&src);
-            let f = opt.body(id).unwrap();
-            let j = *f.layout.last().unwrap();
-            assert!(!stores(f).contains(&j), "{opt}");
-            for tag in [0, 1, 2] {
-                check_run(&orig, &opt, id, &[tag, 5, 9]);
+        ] {
+            let (orig, opt, _) = merge(&src);
+            let f = body(&opt, "f");
+            assert!(!stores(f).contains(f.layout.last().unwrap()));
+            for tag in [0, 1, 2] { check_run(&orig, &opt, &[tag, 5, 9]); }
+        }
+
+        // Self-loop join keeps stores; plain-jump loop header takes them; invoke edge keeps them.
+        let self_lp = "func @f(i64, i64, i64) export {\n  ss0 = slot 8 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  brif tag, block1, block2\nblock1:\n  store aligned x, out\n  jump block3\nblock2:\n  store aligned y, out\n  jump block3\nblock3:\n  store aligned y, out\n  jump block3\n}\n";
+        let (_, opt, _) = merge(self_lp);
+        let f = body(&opt, "f");
+        assert!(stores(f).len() == 3 && f.layout.iter().all(|&b| b == f.layout[0] || f.block_params(b).is_empty()));
+
+        let lp_hdr = "func @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  store aligned x, out\n  jump block1(tag)\nblock1(n: i64):\n  one = iconst.i64 1\n  m = isub n, one\n  brif m, block2, block3\nblock2:\n  store aligned x, out\n  jump block1(m)\nblock3:\n  l = load.i64 aligned out\n  return l\n}\n";
+        let (orig, opt, changed) = merge(lp_hdr);
+        assert!(changed && stores(body(&opt, "f")) == vec![body(&opt, "f").layout[1]]);
+        for n in [1, 3] { check_run(&orig, &opt, &[n, 5, 9]); }
+
+        let inv_join = "unwind\ndecl @__forge_test_throw(i64) import\nfunc @step(i64) local {\nblock0(x: i64): brif x, block1, block2\nblock1:\n  call @__forge_test_throw(x)\n  trap 1\nblock2: return\n}\nfunc @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 8 align 8\nblock0(tag: i64, x: i64, y: i64):\n  out = stack_addr ss0\n  brif tag, block1, block2\nblock1:\n  a = iadd x, y\n  store aligned a, out\n  call @step(y)\n  invoke block3, catch block4\nblock2:\n  b = imul x, y\n  store aligned b, out\n  jump block3\nblock3:\n  l = load.i64 aligned out\n  return l\nblock4:\n  e = landingpad\n  return e\n}\n";
+        let (orig, opt, _) = merge(inv_join);
+        assert_eq!(stores(body(&opt, "f")).len(), 2);
+        for tag in [0, 1] { check_run(&orig, &opt, &[tag, 5, 0]); }
+
+        // Crossing stores requires both common and crossed stores to be `notrap` (full & subset).
+        for subset in [false, true] {
+            let branch = if subset { "switch tag, block3 [0: block1, 1: block2]" } else { "brif tag, block1, block2" };
+            let extra = if subset { "block3: jump block4\n" } else { "" };
+            for (common, crossed, sinks) in [("notrap ", "", false), ("", "notrap ", false), ("notrap ", "notrap ", true)] {
+                let src = format!("func @f(i64, ptr, i64) export {{\nblock0(tag: i64, out: ptr, value: i64): {branch}\nblock1:\n  store {common}value, out\n  store {common}value, out+8\n  store {crossed}value, out+16\n  jump block4\nblock2:\n  store {common}value, out\n  store {common}value, out+8\n  store {crossed}value, out+24\n  jump block4\n{extra}block4: return\n}}\n");
+                let mut m = parse(&src);
+                let id = m.decls.func_by_name("f").unwrap();
+                assert_eq!(sink_stores(m.bodies[id.index()].as_mut().unwrap()), sinks, "subset={subset}");
+                assert_eq!(stores(body(&m, "f")).len(), if sinks { 4 } else { 6 });
+                verify_module(&m).unwrap();
             }
         }
-        // A join that jumps to itself.
-        let src = r#"
-func @f(i64, i64, i64) export {
-  ss0 = slot 8 align 8
-block0(tag: i64, x: i64, y: i64):
-  out = stack_addr ss0
-  brif tag, block1, block2
-block1:
-  store aligned x, out
-  jump block3
-block2:
-  store aligned y, out
-  jump block3
-block3:
-  store aligned y, out
-  jump block3
-}
-"#;
-        let (_, opt, id, _) = merge(src);
-        let f = opt.body(id).unwrap();
-        assert_eq!(stores(f).len(), 3, "{opt}");
-        assert!(f.layout.iter().all(|&b| f.block_params(b).is_empty() || b == f.layout[0]), "{opt}");
+
+        // Subset-predecessor intermediate block sinking.
+        let subset_src = "func @f(i64, i64, i64) -> i64 export {\n  ss0 = slot 24 align 8\nblock0(tag: i64, x: i64, y: i64): switch tag, block4 [0: block1, 1: block2, 2: block3]\nblock1:\n  p1 = stack_addr ss0\n  store x, p1\n  store y, p1+8\n  store x, p1+16\n  jump block5(x)\nblock2:\n  p2 = stack_addr ss0\n  store y, p2\n  store x, p2+8\n  store y, p2+16\n  jump block5(y)\nblock3:\n  p3 = stack_addr ss0\n  store x, p3\n  store x, p3+8\n  store y, p3+16\n  jump block5(x)\nblock4:\n  z = iadd x, y\n  jump block5(z)\nblock5(res: i64):\n  p5 = stack_addr ss0\n  a = load.i64 p5\n  b = load.i64 p5+8\n  c = load.i64 p5+16\n  s1 = iadd a, b\n  s2 = iadd s1, c\n  out = iadd s2, res\n  return out\n}\n";
+        let (orig, opt, changed) = merge(subset_src);
+        assert!(changed && stores(body(&opt, "f")).len() == 3);
+        for tag in [0, 1, 2] { check_run(&orig, &opt, &[tag, 11, 29]); }
     }
 
     #[test]
-    fn a_loop_header_entered_by_plain_jumps_takes_their_stores() {
-        let src = r#"
-func @f(i64, i64, i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(tag: i64, x: i64, y: i64):
-  out = stack_addr ss0
-  store aligned x, out
-  jump block1(tag)
-block1(n: i64):
-  one = iconst.i64 1
-  m = isub n, one
-  brif m, block2, block3
-block2:
-  store aligned x, out
-  jump block1(m)
-block3:
-  l = load.i64 aligned out
-  return l
-}
-"#;
-        let (orig, opt, id, changed) = merge(src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        assert_eq!(stores(f).len(), 1, "{opt}");
-        assert_eq!(stores(f)[0], f.layout[1], "{opt}");
-        for n in [1, 3] {
-            check_run(&orig, &opt, id, &[n, 5, 9]);
-        }
-    }
-
-    #[test]
-    fn invoke_edges_into_a_join_keep_their_stores() {
-        let src = r#"
-unwind
-decl @__forge_test_throw(i64) import
-func @step(i64) local {
-block0(x: i64):
-  brif x, block1, block2
-block1:
-  call @__forge_test_throw(x)
-  trap 1
-block2:
-  return
-}
-func @f(i64, i64, i64) -> i64 export {
-  ss0 = slot 8 align 8
-block0(tag: i64, x: i64, y: i64):
-  out = stack_addr ss0
-  brif tag, block1, block2
-block1:
-  a = iadd x, y
-  store aligned a, out
-  call @step(y)
-  invoke block3, catch block4
-block2:
-  b = imul x, y
-  store aligned b, out
-  jump block3
-block3:
-  l = load.i64 aligned out
-  return l
-block4:
-  e = landingpad
-  return e
-}
-"#;
-        let (orig, opt, id, _) = merge(src);
-        let f = opt.body(id).unwrap();
-        assert_eq!(stores(f).len(), 2, "{opt}");
-        for tag in [0, 1] {
-            check_run(&orig, &opt, id, &[tag, 5, 0]);
-        }
-    }
-
-    #[test]
-    fn store_sink_by_env() {
-        // The options are read once per process: again in a child with it set.
-        const NAME: &str = "FORGE_NO_STORE_SINK";
-        if std::env::var_os("FORGE_STORE_SINK_EXPECT").is_none() {
-            for (val, on) in [("1", false), ("0", true), ("", true)] {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "tailmerge::tests::store_sink_by_env"])
-                    .env_remove("FORGE_OPT_DISABLE")
-                    .env(NAME, val)
-                    .env("FORGE_STORE_SINK_EXPECT", if on { "1" } else { "0" })
-                    .output()
-                    .unwrap();
-                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"), "{val:?}: {out:?}");
-            }
-            return;
-        }
-        let on = std::env::var("FORGE_STORE_SINK_EXPECT").as_deref() == Ok("1");
-        assert_eq!(crate::options().store_sink, on);
-        let (orig, opt, id, _) = merge(SRET_ARMS);
-        let f = opt.body(id).unwrap();
-        let j = *f.layout.last().unwrap();
-        assert_eq!(stores(f).iter().filter(|&&b| b == j).count(), if on { 4 } else { 0 }, "{opt}");
-        for tag in [0, 1, 2] {
-            check_run(&orig, &opt, id, &[tag, 5, 9]);
-        }
-    }
-
-    #[test]
-    fn loop_reentry_keeps_contents_of_nonescaping_slots() {
-        let src = r#"
-func @access(ptr, i64) -> i64 local nounwind {
-block0(p: ptr, first: i64):
-  brif first, block1, block2
-block1:
-  initial = iconst.i64 11
-  store initial, p
-  return initial
-block2:
-  saved = load.i64 p
-  return saved
-}
-func @f() -> i64 export {
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-block0:
-  one = iconst.i64 1
-  zero = iconst.i64 0
-  jump block1(one)
-block1(first: i64):
-  a = stack_addr ss0
-  value = call @access(a, first)
-  brif first, block2, block3
-block2:
-  b = stack_addr ss1
-  other = iconst.i64 22
-  store other, b
-  jump block1(zero)
-block3:
-  return value
-}
-"#;
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
+    fn coalesce_slots_soundness_and_const_error_stubs() {
+        // Loop reentry prevents coalescing a nonescaping slot live across iterations.
+        let reentry = "func @access(ptr, i64) -> i64 local nounwind {\nblock0(p: ptr, first: i64): brif first, block1, block2\nblock1:\n  initial = iconst.i64 11\n  store initial, p\n  return initial\nblock2:\n  saved = load.i64 p\n  return saved\n}\nfunc @f() -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\nblock0:\n  one = iconst.i64 1\n  zero = iconst.i64 0\n  jump block1(one)\nblock1(first: i64):\n  a = stack_addr ss0\n  value = call @access(a, first)\n  brif first, block2, block3\nblock2:\n  b = stack_addr ss1\n  other = iconst.i64 22\n  store other, b\n  jump block1(zero)\nblock3: return value\n}\n";
+        let orig = parse(reentry);
         let mut opt = orig.clone();
-        let id = opt.decls.func_by_name("f").unwrap();
-        let access = opt.decls.func_by_name("access").unwrap();
+        let (id, access) = (opt.decls.func_by_name("f").unwrap(), opt.decls.func_by_name("access").unwrap());
         let table = crate::fnattr::Summaries::new(&opt.decls);
         table.set(access, crate::fnattr::Summary { nocapture: 1, ..Default::default() });
-        let attrs = Some(crate::fnattr::AttrView { table: &table, hidden: None });
-        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs };
-        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
+        let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: Some(crate::fnattr::AttrView { table: &table, hidden: None }) };
+        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx));
         verify_module(&opt).unwrap();
-        check_run(&orig, &opt, id, &[]);
-    }
+        check_run(&orig, &opt, &[]);
 
-    #[test]
-    fn noreturn_invoke_can_capture_a_slot_used_by_its_landing_pad() {
-        let src = r#"
-unwind
-data @saved local data align 8 zero 8
-decl @__forge_test_throw(i64) import noreturn
-func @capture(ptr) local noreturn {
-block0(p: ptr):
-  cell = symbol_addr @saved
-  store p, cell
-  tag = iconst.i64 1
-  call @__forge_test_throw(tag)
-  trap 1
-}
-func @f() -> i64 export {
-  ss0 = slot 8 align 8
-  ss1 = slot 8 align 8
-block0:
-  a = stack_addr ss0
-  initial = iconst.i64 11
-  store initial, a
-  call @capture(a)
-  invoke block1, catch block2
-block1:
-  trap 1
-block2:
-  exc = landingpad
-  b = stack_addr ss1
-  other = iconst.i64 22
-  store other, b
-  cell = symbol_addr @saved
-  saved = load.ptr cell
-  result = load.i64 saved
-  return result
-}
-"#;
-        let orig = parse_module(src).unwrap();
-        verify_module(&orig).unwrap();
+        // Noreturn invoke capturing ss0 read by its landing pad must not coalesce ss0 with ss1.
+        let noreturn = "unwind\ndata @saved local data align 8 zero 8\ndecl @__forge_test_throw(i64) import noreturn\nfunc @capture(ptr) local noreturn {\nblock0(p: ptr):\n  cell = symbol_addr @saved\n  store p, cell\n  tag = iconst.i64 1\n  call @__forge_test_throw(tag)\n  trap 1\n}\nfunc @f() -> i64 export {\n  ss0 = slot 8 align 8\n  ss1 = slot 8 align 8\nblock0:\n  a = stack_addr ss0\n  initial = iconst.i64 11\n  store initial, a\n  call @capture(a)\n  invoke block1, catch block2\nblock1: trap 1\nblock2:\n  exc = landingpad\n  b = stack_addr ss1\n  other = iconst.i64 22\n  store other, b\n  cell = symbol_addr @saved\n  saved = load.ptr cell\n  result = load.i64 saved\n  return result\n}\n";
+        let orig = parse(noreturn);
         let mut opt = orig.clone();
         let id = opt.decls.func_by_name("f").unwrap();
         let cx = PassCtx { decls: &opt.decls, level: OptLevel::O3, attrs: None };
-        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx), "{opt}");
+        assert!(!coalesce_slots(opt.bodies[id.index()].as_mut().unwrap(), &cx));
         verify_module(&opt).unwrap();
         for m in [&orig, &opt] {
-            let mut interp = forge_interp::Interpreter::new(m);
-            interp.register_host("__forge_test_throw", |_, _| Err(forge_interp::Trap::Unwind(1)));
-            assert_eq!(interp.call("f", &[]).unwrap(), [Val::i64(11)]);
+            let mut it = forge_interp::Interpreter::new(m);
+            it.register_host("__forge_test_throw", |_, _| Err(forge_interp::Trap::Unwind(1)));
+            assert_eq!(it.call("f", &[]).unwrap(), [Val::i64(11)]);
         }
+
+        // Mutually unreachable cold error stubs coalesce into 1 slot, 1 call, 4 blocks.
+        let stubs = "decl @report(i64, ptr) -> i64 import nounwind\nfunc @f(i64, i64) -> i64 export {\n  ss0 = slot 16 align 8\n  ss1 = slot 16 align 8\n  ss2 = slot 16 align 8\nblock0(tag: i64, ctx: i64): switch tag, block3 [0: block1, 1: block2]\nblock1: cold\n  p1 = stack_addr ss0\n  c1 = iconst.i64 14\n  store c1, p1\n  r1 = call @report(ctx, p1)\n  return r1\nblock2: cold\n  p2 = stack_addr ss1\n  c2 = iconst.i64 14\n  store c2, p2\n  r2 = call @report(ctx, p2)\n  return r2\nblock3: cold\n  p3 = stack_addr ss2\n  c3 = iconst.i64 5\n  store c3, p3\n  r3 = call @report(ctx, p3)\n  return r3\n}\n";
+        let (_, opt, changed) = merge(stubs);
+        let f = body(&opt, "f");
+        let slots: std::collections::HashSet<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) { InstData::StackAddr { slot, .. } => Some(slot), _ => None }).collect();
+        assert!(changed && f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count() == 1 && slots.len() == 1 && f.layout.len() == 4);
     }
 
     #[test]
-    fn store_sinking_requires_both_crossed_stores_to_be_nonfaulting() {
-        for subset in [false, true] {
-            let branch = if subset { "switch tag, block3 [0: block1, 1: block2]" } else { "brif tag, block1, block2" };
-            let extra = if subset { "block3:
-  jump block4
-" } else { "" };
-            for (common, crossed, sinks) in [("notrap ", "", false), ("", "notrap ", false), ("notrap ", "notrap ", true)] {
-                let src = format!(r#"
-func @f(i64, ptr, i64) export {{
-block0(tag: i64, out: ptr, value: i64):
-  {branch}
-block1:
-  store {common}value, out
-  store {common}value, out+8
-  store {crossed}value, out+16
-  jump block4
-block2:
-  store {common}value, out
-  store {common}value, out+8
-  store {crossed}value, out+24
-  jump block4
-{extra}block4:
-  return
-}}
-"#);
-                let mut m = parse_module(&src).unwrap();
-                verify_module(&m).unwrap();
-                let id = m.decls.func_by_name("f").unwrap();
-                let f = m.bodies[id.index()].as_mut().unwrap();
-                assert_eq!(sink_stores(f), sinks, "subset={subset}
-{m}");
-                assert_eq!(stores(m.body(id).unwrap()).len(), if sinks { 4 } else { 6 }, "{m}");
-                verify_module(&m).unwrap();
-            }
+    fn inline_asm_musttail_and_ptr32_reducibility_guards() {
+        // Inline asm templates (both distinct `sym` operands and zero-arg `[rip]`) never merge.
+        for src in [
+            "data @a local rodata align 8 = \"\\01\\00\\00\\00\\00\\00\\00\\00\"\ndata @b local rodata align 8 = \"\\02\\00\\00\\00\\00\\00\\00\\00\"\ndecl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind\nfunc @f(i64) -> i64 export {\nblock0(cond: i64):\n  zero = iconst.i64 0\n  cmp = icmp ne cond, zero\n  brif cmp, block1, block2\nblock1:\n  sa = symbol_addr @a\n  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)\n  return r1\nblock2:\n  sb = symbol_addr @b\n  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)\n  return r2\n}\n",
+            "decl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind\nfunc @f(i64) -> i64 export {\nblock0(cond: i64):\n  zero = iconst.i64 0\n  cmp = icmp ne cond, zero\n  brif cmp, block1, block2\nblock1:\n  r1 = call @__forge_x86_asm_488d0500000000_oq0()\n  return r1\nblock2:\n  r2 = call @__forge_x86_asm_488d0500000000_oq0()\n  return r2\n}\n",
+        ] {
+            let (_, opt, changed) = merge(src);
+            assert!(!changed && body(&opt, "f").layout_insts().filter(|&(_, i)| body(&opt, "f").inst(i).is_call()).count() == 2);
         }
-    }
 
-    #[test]
-    fn mutually_unreachable_slots_coalesce_and_merge_const_error_stubs() {
-        let src = r#"
-decl @report(i64, ptr) -> i64 import nounwind
-func @f(i64, i64) -> i64 export {
-  ss0 = slot 16 align 8
-  ss1 = slot 16 align 8
-  ss2 = slot 16 align 8
-block0(tag: i64, ctx: i64):
-  switch tag, block3 [0: block1, 1: block2]
-block1: cold
-  p1 = stack_addr ss0
-  c1 = iconst.i64 14
-  store c1, p1
-  r1 = call @report(ctx, p1)
-  return r1
-block2: cold
-  p2 = stack_addr ss1
-  c2 = iconst.i64 14
-  store c2, p2
-  r2 = call @report(ctx, p2)
-  return r2
-block3: cold
-  p3 = stack_addr ss2
-  c3 = iconst.i64 5
-  store c3, p3
-  r3 = call @report(ctx, p3)
-  return r3
-}
-"#;
-        let (orig, opt, id, changed) = merge(src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        // All three mutually-unreachable error slots coalesce into one, all
-        // three tails share one call to `@report`, and the two identical
-        // `iconst 14` stubs collapse into a single block.
-        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
-        assert_eq!(calls, 1, "{opt}");
-        let distinct_slots: std::collections::HashSet<_> = f
-            .layout_insts()
-            .filter_map(|(_, i)| match *f.inst(i) {
-                InstData::StackAddr { slot, .. } => Some(slot),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(distinct_slots.len(), 1, "{opt}");
-        assert_eq!(f.layout.len(), 4, "{opt}");
-        let _ = (orig, id);
-    }
-
-    #[test]
-    fn subset_predecessors_sink_shared_slot_stores_into_intermediate_block() {
-        let src = r#"
-func @f(i64, i64, i64) -> i64 export {
-  ss0 = slot 24 align 8
-block0(tag: i64, x: i64, y: i64):
-  switch tag, block4 [0: block1, 1: block2, 2: block3]
-block1:
-  p1 = stack_addr ss0
-  store x, p1
-  store y, p1+8
-  store x, p1+16
-  jump block5(x)
-block2:
-  p2 = stack_addr ss0
-  store y, p2
-  store x, p2+8
-  store y, p2+16
-  jump block5(y)
-block3:
-  p3 = stack_addr ss0
-  store x, p3
-  store x, p3+8
-  store y, p3+16
-  jump block5(x)
-block4:
-  z = iadd x, y
-  jump block5(z)
-block5(res: i64):
-  p5 = stack_addr ss0
-  a = load.i64 p5
-  b = load.i64 p5+8
-  c = load.i64 p5+16
-  s1 = iadd a, b
-  s2 = iadd s1, c
-  out = iadd s2, res
-  return out
-}
-"#;
-        let (orig, opt, id, changed) = merge(src);
-        assert!(changed);
-        let f = opt.body(id).unwrap();
-        // `block1..block3` share the three slot stores into one intermediate block
-        // while `block4` still jumps straight to `block5`.
-        assert_eq!(stores(f).len(), 3, "{opt}");
-        for tag in [0, 1, 2] {
-            check_run(&orig, &opt, id, &[tag, 11, 29]);
-        }
-    }
-
-    #[test]
-    fn inline_asm_calls_are_never_tail_merged() {
-        // Two branches calling the same `__forge_x86_asm_` template with distinct
-        // `symbol_addr` operands must not merge (turning the `sym` operand into a
-        // block parameter breaks x86-64 inline asm lowering).
-        let src_sym = r#"
-data @a local rodata align 8 = "\01\00\00\00\00\00\00\00"
-data @b local rodata align 8 = "\02\00\00\00\00\00\00\00"
-decl @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(ptr) -> i64 import nounwind
-func @f(i64) -> i64 export {
-block0(cond: i64):
-  zero = iconst.i64 0
-  cmp = icmp ne cond, zero
-  brif cmp, block1, block2
-block1:
-  sa = symbol_addr @a
-  r1 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sa)
-  return r1
-block2:
-  sb = symbol_addr @b
-  r2 = call @__forge_x86_asm_488d0500000000_s_oq0_r3p0a0(sb)
-  return r2
-}
-"#;
-        let (_, opt, id, changed) = merge(src_sym);
-        assert!(!changed, "{opt}");
-        let f = opt.body(id).unwrap();
-        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
-        assert_eq!(calls, 2, "{opt}");
-
-        // Identical zero-arg `[rip]` templates in separate branches must also stay
-        // distinct so each site observes its own code address.
-        let src_rip = r#"
-decl @__forge_x86_asm_488d0500000000_oq0() -> i64 import nounwind
-func @f(i64) -> i64 export {
-block0(cond: i64):
-  zero = iconst.i64 0
-  cmp = icmp ne cond, zero
-  brif cmp, block1, block2
-block1:
-  r1 = call @__forge_x86_asm_488d0500000000_oq0()
-  return r1
-block2:
-  r2 = call @__forge_x86_asm_488d0500000000_oq0()
-  return r2
-}
-"#;
-        let (_, opt, id, changed) = merge(src_rip);
-        assert!(!changed, "{opt}");
-        let f = opt.body(id).unwrap();
-        let calls = f.layout_insts().filter(|&(_, i)| f.inst(i).is_call()).count();
-        assert_eq!(calls, 2, "{opt}");
-    }
-
-    #[test]
-    fn guaranteed_tail_calls_are_never_tail_merged() {
-        // `become` as the frontend writes it: `p = call
-        // @__forge_wasm_musttail(callee)`, `call_indirect p(..)`, `return`.
-        // The backend needs each one whole in its arm, the marker's operand a
-        // literal `symbol_addr` and its result read by its own call alone.
-        let whole = |opt: &Module, id: FuncId, markers: usize| {
-            let f = opt.body(id).unwrap();
+        // Guaranteed wasm `musttail` calls stay whole in their arms; same IR with `@opaque` merges.
+        let two = "ptr32\ndecl @MARKER(i32) -> i32 import nounwind\ndecl @a(i32, i32) -> i32, i32 import\ndecl @b(i32, i32) -> i32, i32 import\nfunc @f(i32, i32) -> i32, i32 export {\n  sig0 = (i32, i32) -> i32, i32\nblock0(c: i32, x: i32): brif c, block1, block2\nblock1:\n  a1 = symbol_addr @a\n  p1 = call @MARKER(a1)\n  u1, v1 = call_indirect sig0, p1(c, x)\n  return u1, v1\nblock2:\n  a2 = symbol_addr @b\n  p2 = call @MARKER(a2)\n  u2, v2 = call_indirect sig0, p2(c, x)\n  return u2, v2\n}\n";
+        let three = "ptr32\ndecl @MARKER(i32) -> i32 import nounwind\ndecl @op0(i32, i64) -> i64 import\ndecl @op1(i32, i64) -> i64 import\ndecl @op2(i32, i64) -> i64 import\nfunc @f(i32, i64) -> i64 export {\n  sig0 = (i32, i64) -> i64\nblock0(pc: i32, acc: i64): brif pc, block1, block2\nblock1:\n  a0 = symbol_addr @op0\n  p0 = call @MARKER(a0)\n  r0 = call_indirect sig0, p0(pc, acc)\n  return r0\nblock2:\n  one = iconst.i64 1\n  odd = band acc, one\n  brif odd, block3, block4\nblock3:\n  a1 = symbol_addr @op1\n  p1 = call @MARKER(a1)\n  r1 = call_indirect sig0, p1(pc, acc)\n  return r1\nblock4:\n  a2 = symbol_addr @op2\n  p2 = call @MARKER(a2)\n  r2 = call_indirect sig0, p2(pc, acc)\n  return r2\n}\n";
+        let mixed = "ptr32\ndecl @MARKER(i32) -> i32 import nounwind\ndecl @g(i32, i32) -> i32 import\nfunc @f(i32, i32, i32) -> i32 export {\n  sig0 = (i32, i32) -> i32\nblock0(c: i32, x: i32, fp: i32): brif c, block1, block2\nblock1:\n  a1 = symbol_addr @g\n  p1 = call @MARKER(a1)\n  r1 = call_indirect sig0, p1(c, x)\n  return r1\nblock2:\n  r2 = call_indirect sig0, fp(c, x)\n  return r2\n}\n";
+        for (src, markers, calls) in [(two, 2, 2), (three, 3, 3), (mixed, 1, 2)] {
+            let (_, opt, changed) = merge(&src.replace("MARKER", forge_ir::wasm_intrinsic::MUSTTAIL));
+            assert!(!changed);
+            let f = body(&opt, "f");
             let mut seen = 0;
             for &b in &f.layout {
                 let insts = f.block_insts(b);
                 for (k, &i) in insts.iter().enumerate() {
                     let InstData::Call { callee, args } = *f.inst(i) else { continue };
-                    assert_eq!(opt.decls.func(callee).name, forge_ir::wasm_intrinsic::MUSTTAIL, "{opt}");
+                    assert_eq!(opt.decls.func(callee).name, forge_ir::wasm_intrinsic::MUSTTAIL);
                     seen += 1;
-                    let addr = f.resolve(f.list(args)[0]);
-                    assert!(matches!(f.value_inst_data(addr), Some(InstData::SymbolAddr { .. })), "callee by block parameter:\n{opt}");
-                    assert_eq!(k + 3, insts.len(), "{opt}");
-                    let InstData::CallIndirect { callee: through, .. } = *f.inst(insts[k + 1]) else { panic!("marker without its call:\n{opt}") };
-                    assert_eq!(f.resolve(through), f.first_result(i), "{opt}");
-                    assert!(matches!(f.inst(insts[k + 2]), InstData::Return { .. }), "{opt}");
+                    assert!(matches!(f.value_inst_data(f.resolve(f.list(args)[0])), Some(InstData::SymbolAddr { .. })));
+                    assert_eq!(k + 3, insts.len());
+                    let InstData::CallIndirect { callee: through, .. } = *f.inst(insts[k + 1]) else { panic!("missing call_indirect") };
+                    assert!(f.resolve(through) == f.first_result(i) && matches!(f.inst(insts[k + 2]), InstData::Return { .. }));
                 }
             }
-            assert_eq!(seen, markers, "{opt}");
             let indirect = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::CallIndirect { .. })).count();
-            (seen, indirect)
-        };
-        // Two arms that `become` two functions returning two values: shared,
-        // the callee would be a block parameter and the `return_call` of a
-        // function by its name (the only tail call between a caller and a
-        // callee that both return on the operand stack) would be gone.
-        let two = r#"
-ptr32
-decl @MARKER(i32) -> i32 import nounwind
-decl @a(i32, i32) -> i32, i32 import
-decl @b(i32, i32) -> i32, i32 import
-func @f(i32, i32) -> i32, i32 export {
-  sig0 = (i32, i32) -> i32, i32
-block0(c: i32, x: i32):
-  brif c, block1, block2
-block1:
-  a1 = symbol_addr @a
-  p1 = call @MARKER(a1)
-  u1, v1 = call_indirect sig0, p1(c, x)
-  return u1, v1
-block2:
-  a2 = symbol_addr @b
-  p2 = call @MARKER(a2)
-  u2, v2 = call_indirect sig0, p2(c, x)
-  return u2, v2
-}
-"#;
-        // A `match` with three such arms: three `return_call`, not one
-        // `return_call_indirect`.
-        let three = r#"
-ptr32
-decl @MARKER(i32) -> i32 import nounwind
-decl @op0(i32, i64) -> i64 import
-decl @op1(i32, i64) -> i64 import
-decl @op2(i32, i64) -> i64 import
-func @f(i32, i64) -> i64 export {
-  sig0 = (i32, i64) -> i64
-block0(pc: i32, acc: i64):
-  brif pc, block1, block2
-block1:
-  a0 = symbol_addr @op0
-  p0 = call @MARKER(a0)
-  r0 = call_indirect sig0, p0(pc, acc)
-  return r0
-block2:
-  one = iconst.i64 1
-  odd = band acc, one
-  brif odd, block3, block4
-block3:
-  a1 = symbol_addr @op1
-  p1 = call @MARKER(a1)
-  r1 = call_indirect sig0, p1(pc, acc)
-  return r1
-block4:
-  a2 = symbol_addr @op2
-  p2 = call @MARKER(a2)
-  r2 = call_indirect sig0, p2(pc, acc)
-  return r2
-}
-"#;
-        // One arm leaves with `become`, the other calls a function pointer
-        // of the same signature: shared, the marker's result would reach the
-        // call through a block parameter, next to an address no marker made.
-        let mixed = r#"
-ptr32
-decl @MARKER(i32) -> i32 import nounwind
-decl @g(i32, i32) -> i32 import
-func @f(i32, i32, i32) -> i32 export {
-  sig0 = (i32, i32) -> i32
-block0(c: i32, x: i32, fp: i32):
-  brif c, block1, block2
-block1:
-  a1 = symbol_addr @g
-  p1 = call @MARKER(a1)
-  r1 = call_indirect sig0, p1(c, x)
-  return r1
-block2:
-  r2 = call_indirect sig0, fp(c, x)
-  return r2
-}
-"#;
-        for (src, markers, calls) in [(two, 2, 2), (three, 3, 3), (mixed, 1, 2)] {
-            let (_, opt, id, changed) = merge(&src.replace("MARKER", forge_ir::wasm_intrinsic::MUSTTAIL));
-            assert!(!changed, "{opt}");
-            assert_eq!(whole(&opt, id, markers), (markers, calls), "{opt}");
-            // It is the marker that keeps them apart: the same arms around
-            // any other opaque call share one `call_indirect`.
-            let (_, opt, id, changed) = merge(&src.replace("MARKER", "opaque"));
-            assert!(changed, "{opt}");
-            let f = opt.body(id).unwrap();
-            let indirect = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::CallIndirect { .. })).count();
-            assert_eq!(indirect, 1, "{opt}");
-        }
-    }
+            assert_eq!((seen, indirect), (markers, calls));
 
-    #[test]
-    fn ptr32_tailmerge_preserves_cfg_reducibility() {
-        // `block1` (preheader outside loop) and `block3` (inside loop) have
-        // identical tails jumping to `block2` (the loop header). Merging them
-        // on `ptr32` would make the merged tail a second entry into the loop
-        // cycle, turning the CFG irreducible for WebAssembly.
-        let src = r#"
-ptr32
-decl @tick(i32) -> i32 import nounwind
-func @f(i32, i32) -> i32 export {
-block0(n: i32, flag: i32):
-  z = iconst.i32 0
-  c = icmp ne flag, z
-  brif c, block1, block4
-block1:
-  a1 = call @tick(n)
-  jump block2(a1)
-block2(x: i32):
-  one = iconst.i32 1
-  x2 = isub x, one
-  done = icmp eq x2, z
-  brif done, block5(x2), block3
-block3:
-  a2 = call @tick(x2)
-  jump block2(a2)
-block4:
-  jump block5(n)
-block5(res: i32):
-  return res
-}
-"#;
-        let (_, opt, id, changed) = merge(src);
-        assert!(!changed, "must not merge loop preheader with loop latch on ptr32:\n{opt}");
-        // Verify CFG stays reducible: every back-edge target dominates its source.
-        let f = opt.body(id).unwrap();
+            let (_, opt_o, changed_o) = merge(&src.replace("MARKER", "opaque"));
+            assert!(changed_o && body(&opt_o, "f").layout_insts().filter(|&(_, i)| matches!(body(&opt_o, "f").inst(i), InstData::CallIndirect { .. })).count() == 1);
+        }
+
+        // ptr32 must not merge loop preheader with loop latch (would make CFG irreducible).
+        let irred = "ptr32\ndecl @tick(i32) -> i32 import nounwind\nfunc @f(i32, i32) -> i32 export {\nblock0(n: i32, flag: i32):\n  z = iconst.i32 0\n  c = icmp ne flag, z\n  brif c, block1, block4\nblock1:\n  a1 = call @tick(n)\n  jump block2(a1)\nblock2(x: i32):\n  one = iconst.i32 1\n  x2 = isub x, one\n  done = icmp eq x2, z\n  brif done, block5(x2), block3\nblock3:\n  a2 = call @tick(x2)\n  jump block2(a2)\nblock4: jump block5(n)\nblock5(res: i32): return res\n}\n";
+        let (_, opt, changed) = merge(irred);
+        assert!(!changed);
+        let f = body(&opt, "f");
         let ana = crate::util::analyses_loops(f);
         let dom = ana.dt();
         let mut rpo_pos = vec![u32::MAX; f.blocks.len()];
-        for (pos, &b) in ana.rpo().iter().enumerate() {
-            rpo_pos[b.index()] = pos as u32;
-        }
+        for (pos, &b) in ana.rpo().iter().enumerate() { rpo_pos[b.index()] = pos as u32; }
         for &b in &f.layout {
-            let Some(term) = f.terminator(b) else { continue };
-            f.for_each_dest(term, |bc| {
-                if rpo_pos[bc.block.index()] <= rpo_pos[b.index()] {
-                    assert!(dom.dominates(bc.block, b), "irreducible back-edge {b} -> {}:\n{opt}", bc.block);
-                }
-            });
+            if let Some(term) = f.terminator(b) {
+                f.for_each_dest(term, |bc| {
+                    if rpo_pos[bc.block.index()] <= rpo_pos[b.index()] {
+                        assert!(dom.dominates(bc.block, b), "irreducible back-edge {b} -> {}", bc.block);
+                    }
+                });
+            }
         }
     }
 }

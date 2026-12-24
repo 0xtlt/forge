@@ -3,33 +3,6 @@
 //! code runs in which funclet, and the states of the handler's tables.
 //! This follows LLVM (`WinEHPrepare.cpp`: `colorEHFunclets`,
 //! `cloneCommonBlocks`, `calculateCXXStateNumbers`).
-//!
-//! * A *pad* is the destination of an unwind edge. A `catch` pad is a try
-//!   block with a catch funclet: `catch (rust_panic&)` and `catch (...)`
-//!   when its `landingpad` is used (`catch_unwind`), `catch (...)` alone
-//!   otherwise (a terminate pad). Any other pad is a cleanup.
-//! * *Colors*: code reached from the entry without unwind edges runs in the
-//!   parent. Code reached from a catch pad runs in its catch funclet, up to
-//!   the code it continues in (a catchret): of the funclet its try is in,
-//!   or of one that encloses that one. Code reached from cleanup
-//!   pads runs in cleanup funclets. An exception that escapes a cleanup
-//!   funclet terminates the process (as with MSVC and LLVM, there are no EH
-//!   pads in cleanup funclets): the `invoke`s in cleanup code become plain
-//!   calls and the pads only they reach get no state. That is only right
-//!   for cleanups and terminate pads: a catch handler in cleanup code that
-//!   takes the exception or can continue is refused. A cleanup ends by
-//!   resuming (`call _Unwind_Resume`): to the caller, or to the pad that
-//!   resume is invoked to. Cleanup code that reaches code of the parent or
-//!   of a catch funclet (tail merging leaves one panic for the normal code
-//!   and a cleanup that fail alike) runs a copy of it, unless that code can
-//!   return, which a cleanup cannot. [`split_colors`] clones code that runs
-//!   in several funclets.
-//! * *States* ([`analyze`]): each cleanup pad and each try block gets
-//!   states numbered as LLVM numbers them, so `UnwindMap`, `TryBlockMap`
-//!   and the state of every call follow.
-//! * *Outlining* ([`outline()`]): the parent, each catch funclet and the
-//!   cleanup code become functions of their own, which share the parent's
-//!   frame; see the [`outline`](mod@outline) module.
 
 use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::{Block, BlockCall, Function, Inst, InstData, ModuleDecls, Value};

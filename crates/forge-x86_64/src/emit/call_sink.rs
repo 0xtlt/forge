@@ -24,12 +24,6 @@
 use super::{LowerCtx, MInst, NONE};
 use crate::inst::Cc;
 
-/// `FORGE_NO_CALL_SINKING=1`: blocks stay in place.
-pub(super) fn enabled() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("FORGE_NO_CALL_SINKING").is_none())
-}
-
 /// Reorders `lc.emit_seq` (blocks `forward` skips keep no place in the
 /// emitted code and go last). `X`, `C` and `J`, emitted one after the
 /// other, are hot main blocks of one loop; `X` ends in `je C` / `jne J`

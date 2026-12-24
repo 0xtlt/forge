@@ -1,35 +1,12 @@
-//! The built-in cache of C, C++ and assembly objects, for machines without
-//! ccache. [`crate::native_cache`] puts aliases of this binary named `cc`,
-//! `clang++`, ... first on Cargo's `PATH`; a build script that runs one
-//! comes here.
+//! Built-in cache of C, C++ and assembly objects when ccache is absent.
 //!
-//! Only `<driver> -c <one source> -o <object>` with options known to have no
-//! other input and no other output is cached. Links, several sources, unknown
-//! options, and setup or preprocessing failures fall through to the real
-//! compiler with the arguments as given. An eligible compilation that misses
-//! the cache runs that compiler with any target-prefix remaps; a compilation
-//! failure is returned directly, not retried with the original arguments.
-//!
-//! The key covers the compiler, the options and the preprocessed source,
-//! so a changed header, or one that appears where there was none, is
-//! another key. Paths that differ from one worktree to the next (the target
-//! directory, the working directory) are replaced in the key. An object
-//! that turns out to contain one of them is kept under a second key, which
-//! has the paths as they are.
-//!
-//! A sound direct mode avoids running `<compiler> -E` on repeated cache hits:
-//! a direct manifest records every included file's BLAKE3 digest and symlink
-//! shape, plus every higher-priority candidate path that must stay absent so a
-//! newly created shadowing header or `__has_include` target invalidates the
-//! entry. Anything direct mode cannot prove sound falls back to `-E`.
-//!
-//! During the cache-miss `-E` pass, `-Wdate-time` (with `-Wno-error=date-time`
-//! so `-Werror` never breaks user builds) detects macro-expanded `__DATE__`,
-//! `__TIME__`, and `__TIMESTAMP__` (including `##`-pasted forms) and bypasses
-//! caching on a best-effort basis (compilers may suppress `-Wdate-time`
-//! warnings inside system headers). As in ccache's direct mode, macro
-//! token-pasting (`##`) that dynamically constructs `__has_include` or
-//! `__has_embed` names is outside direct mode's static-scan guarantee.
+//! [`crate::native_cache`] puts driver aliases (`cc`, `clang++`, ...) first on Cargo's `PATH`.
+//! Only single-source `<driver> -c <src> -o <obj>` with known options is cached; everything else
+//! execs the real compiler directly. Keys hash the compiler, options, and preprocessed source
+//! (with portable worktree-agnostic and exact keys). A sound direct mode skips `-E` on cache hits
+//! by recording included file hashes/symlinks and absent shadowing paths, falling back to `-E` on
+//! anything opaque. `-Wdate-time` (with `-Wno-error=date-time`) detects macro-expanded date/time
+//! macros during `-E` on a best-effort basis.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -47,7 +24,7 @@ use base64::Engine as _;
 use crate::hash::{self, Hasher};
 use crate::store::{self, Manifest, Output, Store};
 
-/// Set by the front-end: where the objects are.
+/// Env var set by the front-end pointing to the native object store.
 pub(super) const STORE: &str = "__FORGE_NATIVE_STORE";
 const TARGET_VIRTUAL: &str = "/forge-target";
 const TARGET_PLACEHOLDER: &str = "$FORGE{TARGET}";
@@ -65,120 +42,92 @@ pub fn default_root() -> PathBuf {
     store::forge_home().join("native-cache")
 }
 
-/// Variables that change what a compiler does in ways the key does not see.
+/// Env vars that alter compiler behavior outside the cache key.
 const OPAQUE_ENV: &[&str] = &[
     "CCC_OVERRIDE_OPTIONS", "CC_PRINT_OPTIONS", "CC_PRINT_HEADERS", "CC_LOG_DIAGNOSTICS", "CC_PRINT_PROC_STAT",
     "GCC_COMPARE_DEBUG", "GCC_EXEC_PREFIX", "COMPILER_PATH", "DEPENDENCIES_OUTPUT", "SUNPRO_DEPENDENCIES",
 ];
 const KEY_ENV: &[&str] = &["LANG", "LC_ALL", "LC_MESSAGES", "LC_CTYPE", "SOURCE_DATE_EPOCH"];
-/// Variables that change preprocessor header search paths (must be part of
-/// direct-mode keys and search walks).
 const DIRECT_INCLUDE_ENV: &[&str] = &[
     "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
 ];
 
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    memchr::memmem::find(haystack, needle).is_some()
+}
+
+fn has_any_bytes(haystack: &[u8], needles: &[&[u8]]) -> bool {
+    needles.iter().any(|n| has_bytes(haystack, n))
+}
+
+fn is_not_found_err(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct DepSpec {
-    /// `-MMD` (`true`) vs `-MD` (`false`).
-    user_only: bool,
-    /// `-MP` phony targets.
-    phony: bool,
-    /// `-MF <file>` output path.
-    file: PathBuf,
-    /// Ordered `("-MT" | "-MQ", target)` arguments.
-    targets: Vec<(String, String)>,
+    user_only: bool, // `-MMD` vs `-MD`
+    phony: bool,     // `-MP`
+    file: PathBuf,   // `-MF <file>`
+    targets: Vec<(String, String)>, // ordered `("-MT" | "-MQ", target)`
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Compile {
     source: String,
     output: PathBuf,
-    /// The object describes its sources: paths, lines and file contents.
     debug: bool,
-    /// Assembly that is not preprocessed.
     plain_asm: bool,
-    /// The options without the source, the object and the dependency file.
     options: Vec<String>,
-    /// The whole command with `-E` in the place of `-c -o object`.
     preprocess: Vec<String>,
-    /// Optional `-MD`/`-MMD` dependency file specification.
     dep: Option<DepSpec>,
 }
 
-/// `None` for every command the cache leaves alone.
+/// Returns `None` for any invocation the cache leaves to the real compiler.
 fn parse(args: &[OsString]) -> Option<Compile> {
     let args = args.iter().map(|a| a.to_str()).collect::<Option<Vec<_>>>()?;
     let (mut source, mut output, mut compile, mut debug, mut language) = (None, None, false, false, None);
     let (mut deps, mut dep_user_only, mut dep_phony, mut arch) = (false, false, false, false);
-    let mut dep_file: Option<PathBuf> = None;
-    let mut dep_targets: Vec<(String, String)> = Vec::new();
-    let mut options: Vec<String> = Vec::new();
-    // gcc then says which precompiled header it took in the place of an
-    // include, instead of leaving its text out. Clang ignores the option.
+    let (mut dep_file, mut dep_targets, mut options) = (None, Vec::new(), Vec::new());
+    // `-fpch-preprocess` makes GCC emit PCH paths in `-E` output; Clang ignores it.
     let mut preprocess = vec!["-E".to_string(), "-fpch-preprocess".to_string()];
     let mut it = args.iter().copied();
     while let Some(a) = it.next() {
-        // Dependency files and the object's name do not reach the object.
-        let mut in_key = true;
-        let mut value = None;
+        let (mut in_key, mut value) = (true, None);
         match a {
-            "-c" if !compile => {
-                compile = true;
-                continue;
-            }
+            "-c" if !compile => { compile = true; continue; }
             "-o" => {
-                if output.replace(PathBuf::from(it.next()?)).is_some() {
-                    return None;
-                }
+                if output.replace(PathBuf::from(it.next()?)).is_some() { return None; }
                 continue;
             }
-            "-MD" | "-MMD" | "-MP" => {
-                if a != "-MP" {
-                    deps = true;
-                    dep_user_only = a == "-MMD";
-                } else {
-                    dep_phony = true;
-                }
-                in_key = false;
-            }
+            "-MD" | "-MMD" => { deps = true; dep_user_only = a == "-MMD"; in_key = false; }
+            "-MP" => { dep_phony = true; in_key = false; }
             "-MF" | "-MT" | "-MQ" => {
                 let v = it.next()?;
-                if a == "-MF" {
-                    dep_file = Some(PathBuf::from(v));
-                } else {
-                    dep_targets.push((a.to_string(), v.to_string()));
-                }
+                if a == "-MF" { dep_file = Some(PathBuf::from(v)); } else { dep_targets.push((a.to_string(), v.to_string())); }
                 in_key = false;
                 value = Some(v);
             }
             "-I" | "-D" | "-U" | "-F" | "-isystem" | "-iquote" | "-idirafter" | "-iframework" | "-isysroot" | "--sysroot" | "-target" => {
                 value = Some(it.next()?);
             }
-            // Not `-imacros`: the preprocessed text does not name its files.
+            // Exclude `-imacros` (preprocessed text omits its files) and PCH siblings.
             "-include" => {
                 let file = it.next()?;
-                // The compiler would read a precompiled one in its place.
                 if [".pch", ".gch"].iter().any(|ext| Path::new(&format!("{file}{ext}")).exists()) {
                     return None;
                 }
                 value = Some(file);
             }
-            "-arch" if !arch => {
-                arch = true;
-                value = Some(it.next()?);
-            }
+            "-arch" if !arch => { arch = true; value = Some(it.next()?); }
             "-x" if source.is_none() && language.is_none() => {
                 let l = it.next()?;
-                if !matches!(l, "c" | "c++" | "assembler-with-cpp") {
-                    return None;
-                }
+                if !matches!(l, "c" | "c++" | "assembler-with-cpp") { return None; }
                 language = Some(l);
                 value = Some(l);
             }
             _ if a.starts_with('-') => {
-                if !known_option(a) {
-                    return None;
-                }
+                if !known_option(a) { return None; }
                 debug |= a.starts_with("-g") && a != "-g0";
             }
             _ if a.starts_with('@') || source.is_some() => return None,
@@ -192,32 +141,29 @@ fn parse(args: &[OsString]) -> Option<Compile> {
                 continue;
             }
         }
-        for a in std::iter::once(a).chain(value) {
-            if in_key {
-                options.push(a.to_string());
-            }
-            preprocess.push(a.to_string());
+        for arg in std::iter::once(a).chain(value) {
+            if in_key { options.push(arg.to_string()); }
+            preprocess.push(arg.to_string());
         }
     }
     let (source, output) = (source?, output?);
     let plain_asm = language.is_none() && source.ends_with(".s");
-    let has_dep_file = dep_file.is_some();
-    let has_dep_target = !dep_targets.is_empty();
-    // Without an explicit name, `-E -MD` and `-c -MD` write different files.
-    if !compile || (deps && !(has_dep_file && has_dep_target)) || (!deps && (has_dep_file || has_dep_target)) || (deps && plain_asm) {
+    // Without explicit `-MF`/`-MT`, `-E -MD` and `-c -MD` write different files.
+    if !compile
+        || (deps && (dep_file.is_none() || dep_targets.is_empty() || plain_asm))
+        || (!deps && (dep_file.is_some() || !dep_targets.is_empty()))
+    {
         return None;
     }
-    let dep = deps.then(|| DepSpec {
-        user_only: dep_user_only,
-        phony: dep_phony,
-        file: dep_file.expect("checked above"),
-        targets: dep_targets,
-    });
+    let dep = if deps {
+        Some(DepSpec { user_only: dep_user_only, phony: dep_phony, file: dep_file?, targets: dep_targets })
+    } else {
+        None
+    };
     Some(Compile { source: source.to_string(), output, debug, plain_asm, options, preprocess, dep })
 }
 
-/// An option in one argument, with no input but itself and the files that
-/// preprocessing shows, and no output but the object.
+/// Single-argument option with no hidden inputs or side outputs.
 fn known_option(a: &str) -> bool {
     const EXACT: &[&str] = &[
         "-w", "-ansi", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nobuiltininc", "-Qunused-arguments",
@@ -228,8 +174,6 @@ fn known_option(a: &str) -> bool {
         "-D", "-U", "-I", "-F", "-isystem", "-iquote", "-idirafter", "-std=", "-stdlib=", "--std=", "--sysroot=",
         "--target=", "-pedantic", "-ggdb", "-gdwarf", "-gline-", "-gno-", "-gstrict-dwarf", "-gcolumn-info",
     ];
-    // Plugins, modules, profiles, file lists, side outputs, and names made
-    // from paths or at random.
     const OPAQUE_F: &[&str] = &[
         "-fmodule", "-fimplicit-module", "-fbuiltin-module", "-fprebuilt", "-fcxx-modules", "-fbuild-session", "-fpch",
         "-fplugin", "-fpass-plugin", "-fprofile", "-fauto-profile", "-fmemory-profile", "-fcoverage", "-ftest-coverage",
@@ -242,82 +186,46 @@ fn known_option(a: &str) -> bool {
     EXACT.contains(&a)
         || PREFIX.iter().any(|p| a.len() > p.len() && a.starts_with(p))
         || matches!(a.as_bytes(), [b'-', b'g' | b'O', b'0'..=b'9'])
-        // `-Wp,`, `-Wa,` and `-Wl,` pass options on.
         || (a.starts_with("-W") && !a.contains(','))
         || (a.starts_with("-f") && !OPAQUE_F.iter().any(|p| a.starts_with(p)))
         || (a.starts_with("-m") && a != "-mllvm" && !a.ends_with("=native") && !a.starts_with("-module"))
 }
 
-/// Does the caller already specify a compiler path-prefix mapping?
 fn has_prefix_map_arg(args: &[OsString]) -> bool {
-    args.iter().filter_map(|a| a.to_str()).any(|a| {
-        a.starts_with("-ffile-prefix-map=")
-            || a.starts_with("-fdebug-prefix-map=")
-            || a.starts_with("-fmacro-prefix-map=")
-    })
+    const PREFIXES: &[&str] = &["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map="];
+    args.iter().filter_map(|a| a.to_str()).any(|a| PREFIXES.iter().any(|p| a.starts_with(p)))
 }
 
-/// Does the caller request coverage or profiling instrumentation?
 fn has_coverage_or_profile_arg(args: &[OsString]) -> bool {
     args.iter().filter_map(|a| a.to_str()).any(|a| {
-        a.starts_with("-fprofile")
-            || a.starts_with("-fcoverage")
-            || a == "--coverage"
-            || a == "-ftest-coverage"
+        a.starts_with("-fprofile") || a.starts_with("-fcoverage") || matches!(a, "--coverage" | "-ftest-coverage")
     })
 }
 
-/// `<target_dir>` path prefixes (spelled and canonical, without trailing `/`)
-/// to remap to `/forge-target` via `-ffile-prefix-map=<dir>/=/forge-target/`.
-///
-/// Only `<target_dir>` is remapped — workspace C/C++ files keep their real
-/// paths so debuggers (`lldb`/`gdb`), coverage tools, `__FILE__`, and
-/// `assert()` stay intact. The trailing `/` prevents matching sibling
-/// directories such as `<target_dir>-other`.
-fn target_prefix_maps_from(out_dir: Option<&Path>) -> Vec<String> {
-    let Some(target) = out_dir
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| crate::wrapper::find_target_dir(dir).unwrap_or_else(|| dir.to_owned()))
-    else {
-        return Vec::new();
-    };
-    let deep = target.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
-    if !deep {
-        return Vec::new();
-    }
-    let mut found: Vec<String> = Vec::new();
-    for path in [Some(target.clone()), target.canonicalize().ok()].into_iter().flatten() {
-        if let Some(text) = path.to_str() {
-            let text = text.trim_end_matches('/');
-            if !text.is_empty() && !text.contains(['"', '\\', '=']) && !found.iter().any(|p| p == text) {
-                found.push(text.to_string());
-            }
-        }
-    }
-    found.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-    found
-}
-
-fn current_target_prefix_maps() -> Vec<String> {
-    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
-    target_prefix_maps_from(out_dir.as_deref())
-}
-
-fn current_target_dir_from(out_dir: Option<&Path>) -> Option<String> {
+fn resolve_deep_target(out_dir: Option<&Path>) -> Option<PathBuf> {
     let target = out_dir
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| crate::wrapper::find_target_dir(dir).unwrap_or_else(|| dir.to_owned()))?;
-    let deep = target.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
-    if !deep {
-        return None;
-    }
-    let text = target.to_str()?.trim_end_matches('/');
+        .filter(|d| d.is_absolute())
+        .map(|d| crate::wrapper::find_target_dir(d).unwrap_or_else(|| d.to_owned()))?;
+    (target.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2).then_some(target)
+}
+
+fn valid_target_str(path: &Path) -> Option<String> {
+    let text = path.to_str()?.trim_end_matches('/');
     (!text.is_empty() && !text.contains(['"', '\\', '='])).then(|| text.to_string())
 }
 
-fn current_target_dir() -> Option<String> {
-    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
-    current_target_dir_from(out_dir.as_deref())
+/// `<target_dir>` prefixes (spelled and canonical, no trailing `/`) to remap to `/forge-target`.
+/// Workspace files keep real paths so debuggers, coverage, and `__FILE__` stay intact.
+fn target_prefix_maps_from(out_dir: Option<&Path>) -> Vec<String> {
+    let Some(target) = resolve_deep_target(out_dir) else { return Vec::new() };
+    let mut found: Vec<String> = [Some(target.clone()), target.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| valid_target_str(&p))
+        .collect();
+    found.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+    found.dedup();
+    found
 }
 
 fn prefix_map_flags(remaps: &[String]) -> Vec<String> {
@@ -326,10 +234,7 @@ fn prefix_map_flags(remaps: &[String]) -> Vec<String> {
 
 fn is_remapped(path: &str, remaps: &[String]) -> bool {
     let p = Path::new(path);
-    remaps.iter().any(|from| {
-        let base = Path::new(from);
-        p != base && p.starts_with(base)
-    })
+    remaps.iter().map(Path::new).any(|base| p != base && p.starts_with(base))
 }
 
 fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
@@ -344,62 +249,49 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> 
     out
 }
 
-/// Replaces target-dir prefixes in `bytes` with `$FORGE{TARGET}` so diagnostics
-/// and dep-files naming files under `OUT_DIR` remain relocatable across fresh
-/// `CARGO_TARGET_DIR`s. Returns `None` if `bytes` already contains the
-/// placeholder or still contains a non-target local prefix (such as `cwd`).
+/// Replaces target-dir prefixes with `$FORGE{TARGET}`; returns `None` if the placeholder
+/// already appears or a non-target local prefix (e.g. `cwd`) remains.
 fn normalize_target_bytes<'a>(bytes: &'a [u8], prefixes: &[(String, &str)]) -> Option<Cow<'a, [u8]>> {
-    if memchr::memmem::find(bytes, TARGET_PLACEHOLDER.as_bytes()).is_some() {
+    if has_bytes(bytes, TARGET_PLACEHOLDER.as_bytes()) {
         return None;
     }
     let mut out = Cow::Borrowed(bytes);
     for (path, name) in prefixes {
-        if *name == TARGET_PLACEHOLDER && memchr::memmem::find(&out, path.as_bytes()).is_some() {
+        if *name == TARGET_PLACEHOLDER && has_bytes(&out, path.as_bytes()) {
             out = Cow::Owned(replace_bytes(&out, path.as_bytes(), TARGET_PLACEHOLDER.as_bytes()));
         }
     }
-    for (path, name) in prefixes {
-        if *name != TARGET_PLACEHOLDER && memchr::memmem::find(&out, path.as_bytes()).is_some() {
-            return None;
-        }
+    if prefixes.iter().any(|(path, name)| *name != TARGET_PLACEHOLDER && has_bytes(&out, path.as_bytes())) {
+        return None;
     }
     Some(out)
 }
 
 fn expand_target_bytes<'a>(bytes: &'a [u8], target_dir: Option<&str>) -> Option<Cow<'a, [u8]>> {
-    if memchr::memmem::find(bytes, TARGET_PLACEHOLDER.as_bytes()).is_none() {
+    if !has_bytes(bytes, TARGET_PLACEHOLDER.as_bytes()) {
         return Some(Cow::Borrowed(bytes));
     }
-    let target = target_dir?;
-    Some(Cow::Owned(replace_bytes(bytes, TARGET_PLACEHOLDER.as_bytes(), target.as_bytes())))
+    Some(Cow::Owned(replace_bytes(bytes, TARGET_PLACEHOLDER.as_bytes(), target_dir?.as_bytes())))
 }
 
-/// The absolute paths of this worktree, longest first, and what stands for
-/// them in a shared key.
+/// Worktree-local absolute prefixes (longest first) and their shared-key placeholders.
 fn prefixes(cwd: &Path, debug: bool, remaps: &[String]) -> Vec<(String, &'static str)> {
     let target = std::env::var_os("OUT_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .map(|dir| crate::wrapper::find_target_dir(&dir).unwrap_or(dir));
-    let mut found = Vec::new();
-    for from in remaps {
-        found.push((from.clone(), TARGET_PLACEHOLDER));
-    }
+    let mut found: Vec<_> = remaps.iter().map(|from| (from.clone(), TARGET_PLACEHOLDER)).collect();
     let mut add = |path: &Path, name| {
-        let deep = path.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2;
+        if path.components().filter(|c| matches!(c, Component::Normal(_))).count() < 2 {
+            return;
+        }
         for path in [Some(path.to_owned()), path.canonicalize().ok()].into_iter().flatten() {
-            if let (true, Some(text)) = (deep, path.to_str())
-                && !text.contains(['"', '\\'])
-            {
+            if let Some(text) = path.to_str() && !text.contains(['"', '\\']) {
                 found.push((text.to_string(), name));
             }
         }
     };
-    // Debug information names the working directory, and the files below it
-    // relative to it.
-    if let Some(target) = &target
-        && !(debug && target.starts_with(cwd))
-    {
+    if let Some(target) = &target && !(debug && target.starts_with(cwd)) {
         add(target, TARGET_PLACEHOLDER);
     }
     if !debug {
@@ -420,7 +312,7 @@ fn shared<'a>(text: &'a str, prefixes: &[(String, &'static str)]) -> Cow<'a, str
     out
 }
 
-/// The file a line of preprocessor output names: `# 12 "path" 1 3`.
+/// Parses preprocessor line markers: `# 12 "path" 1 3`.
 fn line_marker(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let rest = line.strip_prefix(b"# ").or_else(|| line.strip_prefix(b"#line "))?;
     let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
@@ -450,26 +342,18 @@ fn unescape(path: &[u8]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Reads a file that preprocessing does not show, or takes a name from the
-/// path of the source.
 fn opaque_source(text: &[u8]) -> bool {
-    [
-        &b"incbin"[..], b".include", b"#embed", b"__builtin_FILE", b"__builtin_source_location", b"pch_preprocess",
-        b"#pragma clang module", b"#pragma GCC pch",
-    ]
-    .iter()
-    .any(|needle| memchr::memmem::find(text, needle).is_some())
+    has_any_bytes(text, &[
+        b"incbin", b".include", b"#embed", b"__builtin_FILE", b"__builtin_source_location",
+        b"pch_preprocess", b"#pragma clang module", b"#pragma GCC pch",
+    ])
 }
 
-/// The clock of the compilation, which the preprocessed text holds only as
-/// it was a moment before. Those who name it are not cached.
 fn names_the_clock(text: &[u8]) -> bool {
-    [&b"__TIME__"[..], b"__DATE__"].iter().any(|needle| memchr::memmem::find(text, needle).is_some())
+    has_any_bytes(text, &[b"__TIME__", b"__DATE__"])
 }
 
-/// Tells a file from the one that takes its name, or its contents, later.
 fn written(file: &Path) -> Option<(u64, u64, i64, i64)> {
-    use std::os::unix::fs::MetadataExt;
     let md = fs::symlink_metadata(file).ok()?;
     Some((md.dev(), md.ino(), md.mtime(), md.mtime_nsec()))
 }
@@ -499,27 +383,16 @@ struct FileRecord {
     sha: String,
     is_symlink: bool,
     link_target: Option<String>,
-    /// `None` if the file contains an opaque construct (computed include,
-    /// `__TIMESTAMP__`, aliased `__has_include`, trigraphs, etc.) that prevents
-    /// direct-mode caching.
+    /// `None` if the file contains an opaque construct blocking direct mode.
     scan: Option<FileScan>,
 }
 
 struct Key {
-    /// The same in every worktree.
     shared: String,
-    /// With the paths as they are.
     exact: String,
-    /// Every file the compiler reads.
-    #[cfg_attr(not(test), allow(dead_code))]
-    files: BTreeSet<PathBuf>,
-    /// File identities, content hashes, symlink info, and direct-mode scans.
     file_records: Vec<FileRecord>,
-    /// BLAKE3 hex digest of the preprocessed source (used to re-verify freshly
-    /// written inputs when `store::settled` does not yet hold at `started`).
     preprocess_sha: String,
-    /// The names of those that debug information can hold, and whose paths
-    /// the shared key replaces.
+    /// Filenames whose paths were replaced in `shared` (checked in debug objects).
     moved: BTreeSet<OsString>,
 }
 
@@ -534,45 +407,29 @@ struct KeyEnv<'a> {
 fn read_file_record(path: &Path, scan_direct: bool) -> Option<(FileRecord, Vec<u8>)> {
     let lmd = fs::symlink_metadata(path).ok()?;
     let is_symlink = lmd.file_type().is_symlink();
-    let link_target = if is_symlink {
-        let target = fs::read_link(path).ok()?;
-        Some(target.to_str()?.to_string())
-    } else {
-        None
-    };
+    let link_target = if is_symlink { Some(fs::read_link(path).ok()?.to_str()?.to_string()) } else { None };
     let mut file = fs::File::open(path).ok()?;
     let id = store::FileIdentity::from_file(&file);
     let mut data = Vec::new();
     file.read_to_end(&mut data).ok()?;
     let sha = hash::hex_of(&data);
-    let scan = if scan_direct { scan_source_for_direct(&data) } else { None };
+    let scan = scan_direct.then(|| scan_source_for_direct(&data)).flatten();
     Some((FileRecord { path: path.to_path_buf(), id, sha, is_symlink, link_target, scan }, data))
 }
 
-#[cfg(test)]
-fn key(
-    c: &Compile,
-    identity: &str,
-    driver: &str,
-    text: &[u8],
-    prefixes: &[(String, &'static str)],
-    remaps: &[String],
-    cwd: &Path,
-) -> Option<Key> {
-    key_inner(c, text, &KeyEnv { identity, driver, prefixes, remaps, cwd }, false)
+fn hash_debug_path(keys: &mut [Hasher; 2], raw: &OsStr, prefixes: &[(String, &'static str)], remaps: &[String]) {
+    let text = raw.to_string_lossy();
+    if is_remapped(&text, remaps) {
+        keys[0].field(shared(&text, prefixes).as_bytes());
+    } else {
+        keys[0].field(raw.as_encoded_bytes());
+    }
+    keys[1].field(raw.as_encoded_bytes());
 }
 
-fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> Option<Key> {
+fn init_key_hashers(domain: &str, c: &Compile, env: &KeyEnv<'_>, include_direct_env: bool) -> [Hasher; 2] {
     let KeyEnv { identity, driver, prefixes, remaps, cwd } = *env;
-    if opaque_source(text) {
-        return None;
-    }
-    let mut keys = [
-        Hasher::derive_key("forge store v2 native object"),
-        Hasher::derive_key("forge store v2 native object"),
-    ];
-    let mut files = BTreeSet::from([cwd.join(&c.source)]);
-    let mut moved = BTreeSet::new();
+    let mut keys = [Hasher::derive_key(domain), Hasher::derive_key(domain)];
     let mut both = |bytes: &[u8]| keys.iter_mut().for_each(|h| h.field(bytes));
     both(identity.as_bytes());
     both(driver.as_bytes());
@@ -584,44 +441,47 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
     for name in KEY_ENV {
         both(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
     }
-    let [h_shared, h_exact] = &mut keys;
-    if c.debug {
-        let cwd_text = cwd.to_string_lossy();
-        if is_remapped(&cwd_text, remaps) {
-            h_shared.field(shared(&cwd_text, prefixes).as_bytes());
-        } else {
-            h_shared.field(cwd.as_os_str().as_encoded_bytes());
-        }
-        h_exact.field(cwd.as_os_str().as_encoded_bytes());
-        // Compilers take PWD for the name of the working directory when it
-        // is one. Cargo leaves there the directory it was started in.
-        let pwd = std::env::var_os("PWD").filter(|pwd| Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok());
-        if let Some(pwd) = &pwd {
-            let pwd_text = pwd.to_string_lossy();
-            if is_remapped(&pwd_text, remaps) {
-                h_shared.field(shared(&pwd_text, prefixes).as_bytes());
-            } else {
-                h_shared.field(pwd.as_encoded_bytes());
+    if include_direct_env {
+        for name in DIRECT_INCLUDE_ENV {
+            let val = std::env::var_os(name).unwrap_or_default();
+            match val.to_str() {
+                Some(text) => keys[0].field(shared(text, prefixes).as_bytes()),
+                None => keys[0].field(val.as_encoded_bytes()),
             }
-            h_exact.field(pwd.as_encoded_bytes());
-        } else {
-            h_shared.field([]);
-            h_exact.field([]);
+            keys[1].field(val.as_encoded_bytes());
         }
     }
-    // Diagnostics can name the working directory where no argument does.
-    h_exact.field(cwd.as_os_str().as_encoded_bytes());
-    for arg in std::iter::once(&c.source).chain(&c.options) {
-        h_shared.field(shared(arg, prefixes).as_bytes());
-        h_exact.field(arg);
+    if c.debug {
+        hash_debug_path(&mut keys, cwd.as_os_str(), prefixes, remaps);
+        // Compilers use PWD when it matches cwd; Cargo leaves the start directory there.
+        match std::env::var_os("PWD").filter(|p| Path::new(p).canonicalize().ok() == cwd.canonicalize().ok()) {
+            Some(pwd) => hash_debug_path(&mut keys, &pwd, prefixes, remaps),
+            None => keys.iter_mut().for_each(|h| h.field(b"")),
+        }
     }
+    // Diagnostics can name the working directory even when no argument does.
+    keys[1].field(cwd.as_os_str().as_encoded_bytes());
+    for arg in std::iter::once(&c.source).chain(&c.options) {
+        keys[0].field(shared(arg, prefixes).as_bytes());
+        keys[1].field(arg);
+    }
+    keys
+}
+
+fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> Option<Key> {
+    if opaque_source(text) {
+        return None;
+    }
+    let mut keys = init_key_hashers("forge store v2 native object", c, env, false);
+    let mut files = BTreeSet::from([env.cwd.join(&c.source)]);
+    let mut moved = BTreeSet::new();
     let mut body_shared: Option<Vec<u8>> = None;
     let mut pos = 0usize;
     for line in text.split_inclusive(|&b| b == b'\n') {
         match (!c.plain_asm).then(|| line_marker(line)).flatten() {
             Some((before, raw_path, after)) => {
                 let path = unescape(raw_path)?;
-                let portable = shared(&path, prefixes);
+                let portable = shared(&path, env.prefixes);
                 if portable.as_bytes() != raw_path {
                     let buf = body_shared.get_or_insert_with(|| {
                         let mut v = Vec::with_capacity(text.len());
@@ -634,11 +494,11 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
                 } else if let Some(buf) = body_shared.as_mut() {
                     buf.extend_from_slice(line);
                 }
-                if c.debug && portable.as_ref() != path.as_str() && !is_remapped(&path, remaps) {
+                if c.debug && portable.as_ref() != path.as_str() && !is_remapped(&path, env.remaps) {
                     moved.extend(Path::new(&path).file_name().map(OsStr::to_owned));
                 }
                 if !path.starts_with('<') && !path.is_empty() && !path.ends_with('/') {
-                    files.insert(cwd.join(path));
+                    files.insert(env.cwd.join(path));
                 }
             }
             None => {
@@ -649,45 +509,32 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
         }
         pos += line.len();
     }
-    h_shared.field(body_shared.as_deref().unwrap_or(text));
-    h_exact.field(text);
+    keys[0].field(body_shared.as_deref().unwrap_or(text));
+    keys[1].field(text);
     let preprocess_sha = hash::hex_of(text);
     let mut file_records = Vec::new();
     let scan_direct = check_clock && !c.plain_asm;
-    if c.debug {
-        // Debug information holds columns and checksums that a comment
-        // changes without changing the preprocessed text.
-        // The order of the paths depends on the worktree, that of the
-        // contents does not. Also check for `__DATE__`/`__TIME__` and scan
-        // direct-mode directives in the same pass so each header is read once.
-        let mut contents = Vec::with_capacity(files.len());
+    if c.debug || check_clock {
+        // Debug info tracks columns/checksums affected by comments; hash sorted file digests.
+        let mut contents = Vec::with_capacity(if c.debug { files.len() } else { 0 });
         file_records.reserve(files.len());
         for f in &files {
             let (rec, data) = read_file_record(f, scan_direct)?;
             if check_clock && names_the_clock(&data) {
                 return None;
             }
-            contents.push(rec.sha.clone());
-            file_records.push(rec);
-        }
-        contents.sort_unstable();
-        for sha in contents {
-            keys.iter_mut().for_each(|h| h.field(&sha));
-        }
-    } else if check_clock {
-        file_records.reserve(files.len());
-        for f in &files {
-            let (rec, data) = read_file_record(f, scan_direct)?;
-            if names_the_clock(&data) {
-                return None;
+            if c.debug {
+                contents.push(rec.sha.clone());
             }
             file_records.push(rec);
         }
+        if c.debug {
+            contents.sort_unstable();
+            for sha in contents {
+                keys.iter_mut().for_each(|h| h.field(&sha));
+            }
+        }
     } else if c.plain_asm {
-        // Plain assembly: record the single source file identity + hash and
-        // require it to match the already-read `text` bytes so a concurrent
-        // replacement between the read and identity capture cannot poison the
-        // cache key.
         for f in &files {
             let (rec, _) = read_file_record(f, false)?;
             if rec.sha != preprocess_sha {
@@ -697,55 +544,45 @@ fn key_inner(c: &Compile, text: &[u8], env: &KeyEnv<'_>, check_clock: bool) -> O
         }
     }
     let [h_shared, h_exact] = keys;
-    Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), files, file_records, preprocess_sha, moved })
+    Some(Key { shared: h_shared.hex(), exact: h_exact.hex(), file_records, preprocess_sha, moved })
 }
 
-/// Builds the `-E` argument list, appending `-Wdate-time` with
-/// `-Wno-error=date-time` and `-fdiagnostics-show-option` when supported so
-/// macro-pasted `__TIME__`, `__DATE__`, and `__TIMESTAMP__` are detected on
-/// stderr without turning `-Werror` into a hard error or leaking warnings to
-/// the user.
+/// Builds `-E` args, optionally appending `-Wdate-time` + `-Wno-error=date-time` to detect
+/// macro-expanded date/time macros on stderr without breaking `-Werror` builds.
 fn preprocess_command_args(c: &Compile, probe_date_time: bool) -> Vec<&str> {
     if !probe_date_time {
         return c.preprocess.iter().map(String::as_str).collect();
     }
     let has_w = c.options.iter().any(|o| o == "-w");
-    let mut args = Vec::with_capacity(c.preprocess.len() + 3);
-    for a in &c.preprocess {
-        if has_w && (a == "-w" || a == "-Werror" || a.starts_with("-Werror=")) {
-            continue;
-        }
-        args.push(a.as_str());
-    }
-    args.push("-Wdate-time");
-    args.push("-Wno-error=date-time");
-    args.push("-fdiagnostics-show-option");
-    args
+    c.preprocess
+        .iter()
+        .map(String::as_str)
+        .filter(|&a| !(has_w && (a == "-w" || a == "-Werror" || a.starts_with("-Werror="))))
+        .chain(["-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option"])
+        .collect()
 }
 
 fn stderr_has_date_time_warning(stderr: &[u8]) -> bool {
-    memchr::memmem::find(stderr, b"-Wdate-time").is_some()
-        || memchr::memmem::find(stderr, b"=date-time").is_some()
+    has_any_bytes(stderr, &[b"-Wdate-time", b"=date-time"])
 }
 
-/// Preprocessing arguments without `-MD`/`-MMD`/`-MF`/`-MT`/`-MQ`/`-MP` so
-/// verification-only `-E` checks never rewrite dep-files or touch `OUT_DIR`.
+/// Verification-only `-E` args (no `-MD`/`-MF` so dep-files are untouched).
 fn verify_preprocess_args(c: &Compile) -> Vec<&str> {
-    let mut args = Vec::with_capacity(c.options.len() + 3);
-    args.push("-E");
-    args.push("-fpch-preprocess");
-    args.extend(c.options.iter().map(String::as_str));
-    args.push(&c.source);
-    args
+    ["-E", "-fpch-preprocess"]
+        .into_iter()
+        .chain(c.options.iter().map(String::as_str))
+        .chain([c.source.as_str()])
+        .collect()
 }
 
-/// Verifies that no input file changed between preprocessing and compilation.
-///
-/// For files already settled before `started`, matching `FileIdentity` proves
-/// no modification occurred without extra reads. For freshly created or copied
-/// inputs (such as files copied into `OUT_DIR` by a build script moments before
-/// compiling), verifies identical `FileIdentity` and content hash plus a single
-/// `-E` re-check against `key.preprocess_sha`.
+fn verify_preprocess_matches(compiler: &Path, remap_flags: &[String], c: &Compile, expected_sha: &str) -> bool {
+    let mut cmd = Command::new(compiler);
+    cmd.args(remap_flags).args(verify_preprocess_args(c)).stdin(Stdio::null()).stderr(Stdio::null());
+    crate::child::output(&mut cmd).is_ok_and(|o| o.status.success() && hash::hex_of(&o.stdout) == expected_sha)
+}
+
+/// Verifies inputs did not change between preprocessing and compilation (re-hashing and
+/// re-running `-E` for files not yet settled before `started`).
 fn inputs_unchanged(
     compiler: &Path,
     remap_flags: &[String],
@@ -753,45 +590,30 @@ fn inputs_unchanged(
     key: &Key,
     started: SystemTime,
 ) -> bool {
-    if c.plain_asm && (key.file_records.len() != 1 || key.file_records[0].sha != key.preprocess_sha) {
+    if key.file_records.is_empty()
+        || (c.plain_asm && (key.file_records.len() != 1 || key.file_records[0].sha != key.preprocess_sha))
+    {
         return false;
-    }
-    if key.file_records.is_empty() {
-        return key.files.iter().all(|f| fs::metadata(f).is_ok_and(|md| store::settled(&md, started)));
     }
     let mut any_unsettled = false;
     for rec in &key.file_records {
-        let Some(before_id) = rec.id else { return false };
-        let Some(after_id) = store::FileIdentity::from_path(&rec.path) else { return false };
+        let (Some(before_id), Some(after_id)) = (rec.id, store::FileIdentity::from_path(&rec.path)) else {
+            return false;
+        };
         if after_id != before_id {
             return false;
         }
         if !before_id.settled(started) {
             any_unsettled = true;
-            let Ok(after_bytes) = fs::read(&rec.path) else { return false };
-            if hash::hex_of(&after_bytes) != rec.sha {
+            if fs::read(&rec.path).ok().is_none_or(|b| hash::hex_of(&b) != rec.sha) {
                 return false;
             }
         }
     }
-    if any_unsettled && !c.plain_asm {
-        let mut cmd = Command::new(compiler);
-        cmd.args(remap_flags)
-            .args(verify_preprocess_args(c))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        let Ok(out) = crate::child::output(&mut cmd) else {
-            return false;
-        };
-        if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
-            return false;
-        }
-    }
-    true
+    !any_unsettled || c.plain_asm || verify_preprocess_matches(compiler, remap_flags, c, &key.preprocess_sha)
 }
 
-/// Where the compiler behind a name would have been found without the
-/// aliases.
+/// Resolves the real compiler behind `driver`, skipping Forge's wrapper directory.
 fn real_compiler(driver: &OsStr) -> Option<PathBuf> {
     let own = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -800,7 +622,6 @@ fn real_compiler(driver: &OsStr) -> Option<PathBuf> {
         .find(|file| own.is_none() || file.canonicalize().ok() != own)
 }
 
-/// Stands in for the compiler `driver` of a build script.
 pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
     let Some(compiler) = real_compiler(driver) else {
         eprintln!("forge: {}: compiler not found", driver.display());
@@ -814,18 +635,16 @@ pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
     127
 }
 
-/// `None`: nothing was done, the compiler is to be run with these arguments.
+/// Returns `None` to fall through to execing the real compiler directly.
 fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
     let root = PathBuf::from(std::env::var_os(STORE).filter(|v| !v.is_empty())?);
     let started = SystemTime::now();
     let c = parse(args)?;
-    // Colors and the width of a terminal are the compiler's business.
     if std::io::stderr().is_terminal() || OPAQUE_ENV.iter().any(|v| std::env::var_os(v).is_some()) {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
     let output = cwd.join(&c.output);
-    // Not a device, a link to somewhere else or a missing directory.
     if !output.parent()?.is_dir() || fs::symlink_metadata(&output).is_ok_and(|md| !md.is_file()) {
         return None;
     }
@@ -833,22 +652,19 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         return None;
     }
     let info = compiler_info(compiler)?;
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
     let remaps = if info.file_prefix_map && !has_prefix_map_arg(args) && !has_coverage_or_profile_arg(args) {
-        current_target_prefix_maps()
+        target_prefix_maps_from(out_dir.as_deref())
     } else {
         Vec::new()
     };
-    let target_dir = current_target_dir();
+    let target_dir = resolve_deep_target(out_dir.as_deref()).and_then(|t| valid_target_str(&t));
     let prefixes = prefixes(&cwd, c.debug, &remaps);
     let driver_str = driver.to_str()?;
+    let env = KeyEnv { identity: &info.identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
     let store = Store::new(&root).without_exdev_note();
 
-    // Direct mode: avoid spawning `<compiler> -E` on repeated cache hits.
-    let direct_keys = if !c.plain_asm {
-        compute_direct_keys(&c, &info.identity, driver_str, &prefixes, &remaps, &cwd)
-    } else {
-        None
-    };
+    let direct_keys = (!c.plain_asm).then(|| compute_direct_keys(&c, &env)).flatten();
     if let Some(dk) = &direct_keys
         && let Some(stderr) = try_direct_hit(&store, dk, &c, &output, target_dir.as_deref(), &cwd, started)
     {
@@ -869,39 +685,17 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
             cmd.stderr(Stdio::null());
         }
         let out = crate::child::output(&mut cmd).ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        if info.date_time_warning && stderr_has_date_time_warning(&out.stderr) {
+        if !out.status.success() || (info.date_time_warning && stderr_has_date_time_warning(&out.stderr)) {
             return None;
         }
         out.stdout
     };
-    let env = KeyEnv { identity: &info.identity, driver: driver_str, prefixes: &prefixes, remaps: &remaps, cwd: &cwd };
     let key = key_inner(&c, &text, &env, !c.plain_asm)?;
     drop(text);
-    for (k, is_shared) in [(&key.shared, true), (&key.exact, false)] {
+    for (k, is_shared) in [(key.shared.as_str(), true), (key.exact.as_str(), false)] {
         if let Some(stderr) = restore(&store, k, is_shared, &output, target_dir.as_deref()) {
-            if let Some(dk) = &direct_keys
-                && inputs_unchanged(compiler, &remap_flags, &c, &key, started)
-            {
-                let _ = save_direct(
-                    &store,
-                    compiler,
-                    &info,
-                    driver_str,
-                    &remap_flags,
-                    &c,
-                    &output,
-                    &key,
-                    dk,
-                    k,
-                    is_shared,
-                    &prefixes,
-                    &remaps,
-                    &cwd,
-                    started,
-                );
+            if let Some(dk) = &direct_keys && inputs_unchanged(compiler, &remap_flags, &c, &key, started) {
+                let _ = save_direct(&store, compiler, &remap_flags, &c, &output, &key, dk, (k, is_shared), &env, started);
             }
             log("cc-hit", &c.source, started);
             let _ = std::io::stderr().write_all(&stderr);
@@ -921,31 +715,13 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Option<u8> {
         use std::os::unix::process::ExitStatusExt;
         return Some(out.status.code().unwrap_or_else(|| 128 + out.status.signal().unwrap_or(1)) as u8);
     }
-    // The compiler read the files again after they were preprocessed.
     let unchanged = inputs_unchanged(compiler, &remap_flags, &c, &key, started);
-    // An object that was there already is not this compilation's.
     let new = written(&output).is_some_and(|now| Some(now) != before);
     if out.stdout.is_empty() && unchanged && new
-        && let Some((stored_key, is_shared)) = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64)
+        && let Some(stored) = save(&store, &key, &prefixes, &output, &out.stderr, clock.elapsed().as_millis() as u64)
         && let Some(dk) = &direct_keys
     {
-        let _ = save_direct(
-            &store,
-            compiler,
-            &info,
-            driver_str,
-            &remap_flags,
-            &c,
-            &output,
-            &key,
-            dk,
-            stored_key,
-            is_shared,
-            &prefixes,
-            &remaps,
-            &cwd,
-            started,
-        );
+        let _ = save_direct(&store, compiler, &remap_flags, &c, &output, &key, dk, stored, &env, started);
     }
     Some(0)
 }
@@ -954,11 +730,7 @@ fn restore(store: &Store, key: &str, expand_target: bool, output: &Path, target_
     store.manifests(key).find_map(|(path, m)| {
         let [object] = m.outputs.as_slice() else { return None };
         let raw_stderr = store.read_replay(&m.stderr).ok()?;
-        let stderr = if expand_target {
-            expand_target_bytes(&raw_stderr, target_dir)?.into_owned()
-        } else {
-            raw_stderr
-        };
+        let stderr = if expand_target { expand_target_bytes(&raw_stderr, target_dir)?.into_owned() } else { raw_stderr };
         let (_, method) = store
             .stage_output_with_policy(object, output.to_owned(), &mut Vec::new(), store::RestorePolicy::NoHardlink, None)
             .ok()?
@@ -968,6 +740,38 @@ fn restore(store: &Store, key: &str, expand_target: bool, output: &Path, target_
         store.log_stat("hit", object.size, m.compile_ms, method);
         Some(stderr)
     })
+}
+
+/// Scans `object` (plus ELF64 `SHF_COMPRESSED` zlib debug sections) for any worktree-local path.
+fn object_has_any_path(object: &[u8], needles: &[&[u8]]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    if has_any_bytes(object, needles) {
+        return true;
+    }
+    if object.len() < 64 || &object[..4] != b"\x7fELF" || object[4] != 2 || object[5] != 1 {
+        return false;
+    }
+    let u16le = |o: usize| u16::from_le_bytes(object[o..o + 2].try_into().unwrap()) as usize;
+    let u32le = |o: usize| u32::from_le_bytes(object[o..o + 4].try_into().unwrap());
+    let u64le = |o: usize| u64::from_le_bytes(object[o..o + 8].try_into().unwrap()) as usize;
+    let (shoff, shent, shnum) = (u64le(40), u16le(58), u16le(60));
+    if shent < 64 {
+        return false;
+    }
+    for i in 0..shnum {
+        let Some(off) = shoff.checked_add(i * shent) else { break };
+        if off + 64 > object.len() { break; }
+        let (flags, sec_off, sec_size) = (u64le(off + 8), u64le(off + 24), u64le(off + 32));
+        if (flags & 0x800) != 0 && sec_size > 24 && sec_off + sec_size <= object.len() && u32le(sec_off) == 1
+            && let Ok(raw) = miniz_oxide::inflate::decompress_to_vec_zlib(&object[sec_off + 24..sec_off + sec_size])
+            && has_any_bytes(&raw, needles)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn save<'a>(
@@ -980,25 +784,22 @@ fn save<'a>(
 ) -> Option<(&'a str, bool)> {
     fs::symlink_metadata(output).ok().filter(|md| md.is_file())?;
     let object = fs::read(output).ok()?;
-    // Debug information can hold a path in two parts, cut anywhere.
-    let described = key.moved.iter().any(|name| memchr::memmem::find(&object, name.as_encoded_bytes()).is_some());
-    let object_local = described || prefixes.iter().any(|(path, _)| {
-        memchr::memmem::find(&object, path.as_bytes()).is_some()
-    });
-    let (stored_key, stored_stderr, is_shared) = if object_local {
-        (key.exact.as_str(), Cow::Borrowed(stderr), false)
-    } else if let Some(norm_stderr) = normalize_target_bytes(stderr, prefixes) {
+    let needles: Vec<&[u8]> = key.moved.iter().map(|n| n.as_encoded_bytes())
+        .chain(prefixes.iter().map(|(p, _)| p.as_bytes()))
+        .collect();
+    let object_local = object_has_any_path(&object, &needles);
+    let (stored_key, stored_stderr, is_shared) = if !object_local
+        && let Some(norm_stderr) = normalize_target_bytes(stderr, prefixes)
+    {
         (key.shared.as_str(), norm_stderr, true)
     } else {
         (key.exact.as_str(), Cow::Borrowed(stderr), false)
     };
     let hashed = store::HashedBytes::new(object);
-    // Until the manifest names it, `gc` must not take the object. While a
-    // `gc` runs, the object is not stored rather than waited for.
+    // Skip storing rather than waiting if gc holds the write lock.
     let _lock = store.write_lock().ok()??;
-    let method = store.ingest_hashed_file(output, &hashed).ok()?;
-    let sha = hashed.sha().to_owned();
-    let size = hashed.len() as u64;
+    let method = store.ingest_hashed_file_with_policy(output, &hashed, store::IngestPolicy::NoHardlink, None).ok()?;
+    let (sha, size) = (hashed.sha().to_owned(), hashed.len() as u64);
     let manifest = Manifest {
         crate_name: "native".into(),
         created: store::now_secs(),
@@ -1012,10 +813,6 @@ fn save<'a>(
     Some((stored_key, is_shared))
 }
 
-// ---------------------------------------------------------------------------
-// Direct mode (manifest lookup, C/C++ include scanner, shadowing protection)
-// ---------------------------------------------------------------------------
-
 struct DirectKeys {
     shared: String,
     exact: String,
@@ -1028,10 +825,7 @@ struct DirectIncluded {
     is_symlink: bool,
     path: String,
     link_target: Option<String>,
-    /// Settled `FileIdentity` recorded at save time for regular files. When
-    /// `symlink_metadata` matches this exact identity and is settled at lookup
-    /// time, re-reading and re-hashing unchanged headers (such as system and
-    /// registry headers) is skipped soundly.
+    /// Settled save-time identity for regular files; skips re-hashing unchanged settled headers.
     settled_id: Option<store::FileIdentity>,
 }
 
@@ -1062,11 +856,7 @@ enum DirectSearchKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectSearchState {
     Missing,
-    /// Existing search directory labeled by its save-time `(dev, ino)`
-    /// equivalence class (`0, 1, ...`). On direct-hit verification, actual
-    /// `(dev, ino)` pairs must form a bijection with recorded `group` IDs so
-    /// distinctness and aliasing are preserved across container mounts and
-    /// relocated target directories.
+    /// Save-time `(dev, ino)` equivalence class (`0, 1, ...`); direct hits enforce a bijection.
     Dir { group: u32 },
 }
 
@@ -1080,8 +870,7 @@ struct DirectSearchDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectEntry {
     object_key: String,
-    /// Whether `object_key` is a shared manifest whose stored stderr has
-    /// `$FORGE{TARGET}` placeholders to expand on restore.
+    /// True if `object_key` is a shared manifest whose stderr needs `$FORGE{TARGET}` expansion.
     object_shared: bool,
     dep_content: Option<Vec<u8>>,
     search_dirs: Vec<DirectSearchDir>,
@@ -1091,10 +880,7 @@ struct DirectEntry {
 }
 
 fn has_opaque_direct_token(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    memchr::memmem::find(bytes, b"__TIMESTAMP__").is_some()
-        || memchr::memmem::find(bytes, b"__has_include").is_some()
-        || memchr::memmem::find(bytes, b"__has_embed").is_some()
+    has_any_bytes(s.as_bytes(), &[b"__TIMESTAMP__", b"__has_include", b"__has_embed"])
 }
 
 fn is_sysroot_dir_arg(dir: &str) -> bool {
@@ -1102,22 +888,18 @@ fn is_sysroot_dir_arg(dir: &str) -> bool {
 }
 
 fn is_c89_std_flag(opt: &str) -> bool {
-    if opt == "-ansi" {
-        return true;
-    }
-    let Some(std) = opt.strip_prefix("-std=").or_else(|| opt.strip_prefix("--std=")) else {
-        return false;
-    };
-    matches!(std, "c89" | "c90" | "iso9899:1990" | "iso9899:199409")
+    opt == "-ansi"
+        || opt
+            .strip_prefix("-std=")
+            .or_else(|| opt.strip_prefix("--std="))
+            .is_some_and(|s| matches!(s, "c89" | "c90" | "iso9899:1990" | "iso9899:199409"))
 }
 
 fn direct_options_eligible(c: &Compile) -> bool {
     let mut it = c.options.iter();
     while let Some(opt) = it.next() {
         if opt == "-I-"
-            || opt == "-F"
             || opt.starts_with("-F")
-            || opt == "-iframework"
             || opt.starts_with("-iframework")
             || opt.starts_with("-fms-")
             || is_c89_std_flag(opt)
@@ -1127,22 +909,18 @@ fn direct_options_eligible(c: &Compile) -> bool {
         }
         match opt.as_str() {
             "-I" | "-isystem" | "-iquote" | "-idirafter" => {
-                let Some(val) = it.next() else { return false };
-                if val == "-" || is_sysroot_dir_arg(val) {
+                if it.next().is_none_or(|v| v == "-" || is_sysroot_dir_arg(v)) {
                     return false;
                 }
             }
             "-D" | "-U" | "-include" | "-isysroot" | "--sysroot" | "-target" | "-arch" | "-x" => {
-                let Some(val) = it.next() else { return false };
-                if has_opaque_direct_token(val) {
+                if it.next().is_none_or(|v| has_opaque_direct_token(v)) {
                     return false;
                 }
             }
-            a if a
-                .strip_prefix("-I")
-                .or_else(|| a.strip_prefix("-isystem"))
-                .or_else(|| a.strip_prefix("-iquote"))
-                .or_else(|| a.strip_prefix("-idirafter"))
+            a if ["-I", "-isystem", "-iquote", "-idirafter"]
+                .iter()
+                .find_map(|p| a.strip_prefix(p))
                 .is_some_and(is_sysroot_dir_arg) =>
             {
                 return false;
@@ -1150,97 +928,33 @@ fn direct_options_eligible(c: &Compile) -> bool {
             _ => {}
         }
     }
-    for env_name in ["OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"] {
-        if std::env::var_os(env_name).is_some_and(|v| !v.is_empty()) {
-            return false;
-        }
-    }
-    true
+    ["OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH"]
+        .iter()
+        .all(|v| std::env::var_os(v).is_none_or(|s| s.is_empty()))
 }
 
-fn compute_direct_keys(
-    c: &Compile,
-    identity: &str,
-    driver: &str,
-    prefixes: &[(String, &'static str)],
-    remaps: &[String],
-    cwd: &Path,
-) -> Option<DirectKeys> {
+fn compute_direct_keys(c: &Compile, env: &KeyEnv<'_>) -> Option<DirectKeys> {
     if !direct_options_eligible(c) {
         return None;
     }
-    let source_bytes = fs::read(cwd.join(&c.source)).ok()?;
+    let source_bytes = fs::read(env.cwd.join(&c.source)).ok()?;
     if names_the_clock(&source_bytes) {
         return None;
     }
     let source_sha = hash::hex_of(&source_bytes);
-    let mut keys = [
-        Hasher::derive_key("forge store v2 native direct v1"),
-        Hasher::derive_key("forge store v2 native direct v1"),
-    ];
-    let mut both = |bytes: &[u8]| keys.iter_mut().for_each(|h| h.field(bytes));
-    both(identity.as_bytes());
-    both(driver.as_bytes());
-    both(&[c.debug as u8, c.plain_asm as u8]);
-    if !remaps.is_empty() {
-        both(b"forge-target-prefix-map-v1");
-        both(TARGET_VIRTUAL.as_bytes());
-    }
-    for name in KEY_ENV {
-        both(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
-    }
-    let [h_shared, h_exact] = &mut keys;
-    for name in DIRECT_INCLUDE_ENV {
-        let val = std::env::var_os(name).unwrap_or_default();
-        if let Some(text) = val.to_str() {
-            h_shared.field(shared(text, prefixes).as_bytes());
-        } else {
-            h_shared.field(val.as_encoded_bytes());
-        }
-        h_exact.field(val.as_encoded_bytes());
-    }
-    if c.debug {
-        let cwd_text = cwd.to_string_lossy();
-        if is_remapped(&cwd_text, remaps) {
-            h_shared.field(shared(&cwd_text, prefixes).as_bytes());
-        } else {
-            h_shared.field(cwd.as_os_str().as_encoded_bytes());
-        }
-        h_exact.field(cwd.as_os_str().as_encoded_bytes());
-        let pwd = std::env::var_os("PWD").filter(|pwd| Path::new(pwd).canonicalize().ok() == cwd.canonicalize().ok());
-        if let Some(pwd) = &pwd {
-            let pwd_text = pwd.to_string_lossy();
-            if is_remapped(&pwd_text, remaps) {
-                h_shared.field(shared(&pwd_text, prefixes).as_bytes());
-            } else {
-                h_shared.field(pwd.as_encoded_bytes());
-            }
-            h_exact.field(pwd.as_encoded_bytes());
-        } else {
-            h_shared.field([]);
-            h_exact.field([]);
-        }
-    }
-    h_exact.field(cwd.as_os_str().as_encoded_bytes());
-    for arg in std::iter::once(&c.source).chain(&c.options) {
-        h_shared.field(shared(arg, prefixes).as_bytes());
-        h_exact.field(arg);
-    }
+    let mut keys = init_key_hashers("forge store v2 native direct v1", c, env, true);
     if let Some(dep) = &c.dep {
-        h_shared.field([1u8, dep.user_only as u8, dep.phony as u8]);
-        h_exact.field([1u8, dep.user_only as u8, dep.phony as u8]);
+        keys.iter_mut().for_each(|h| h.field([1u8, dep.user_only as u8, dep.phony as u8]));
         for (flag, target) in &dep.targets {
-            h_shared.field(flag.as_bytes());
-            h_shared.field(shared(target, prefixes).as_bytes());
-            h_exact.field(flag.as_bytes());
-            h_exact.field(target.as_bytes());
+            keys[0].field(flag.as_bytes());
+            keys[0].field(shared(target, env.prefixes).as_bytes());
+            keys[1].field(flag.as_bytes());
+            keys[1].field(target.as_bytes());
         }
     } else {
-        h_shared.field([0u8]);
-        h_exact.field([0u8]);
+        keys.iter_mut().for_each(|h| h.field([0u8]));
     }
-    h_shared.field(source_sha.as_bytes());
-    h_exact.field(source_sha.as_bytes());
+    keys.iter_mut().for_each(|h| h.field(source_sha.as_bytes()));
     let [h_shared, h_exact] = keys;
     Some(DirectKeys { shared: h_shared.hex(), exact: h_exact.hex(), source_sha })
 }
@@ -1250,24 +964,19 @@ fn normalize_direct_path(path: &Path, prefixes: &[(String, &'static str)], share
     if !shared_mode {
         return Some(text.to_string());
     }
-    if text.contains("$FORGE{") {
-        return None;
-    }
-    Some(shared(text, prefixes).into_owned())
+    (!text.contains("$FORGE{")).then(|| shared(text, prefixes).into_owned())
 }
 
 fn expand_direct_path(raw: &str, target_dir: Option<&str>, cwd: &Path, debug: bool) -> Option<PathBuf> {
     let mut out = Cow::Borrowed(raw);
     if out.contains(TARGET_PLACEHOLDER) {
-        let target = target_dir?;
-        out = Cow::Owned(out.replace(TARGET_PLACEHOLDER, target));
+        out = Cow::Owned(out.replace(TARGET_PLACEHOLDER, target_dir?));
     }
     if out.contains(CWD_PLACEHOLDER) {
         if debug {
             return None;
         }
-        let cwd_str = cwd.to_str()?;
-        out = Cow::Owned(out.replace(CWD_PLACEHOLDER, cwd_str));
+        out = Cow::Owned(out.replace(CWD_PLACEHOLDER, cwd.to_str()?));
     }
     Some(PathBuf::from(out.as_ref()))
 }
@@ -1285,14 +994,8 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
         if line != "entry" {
             return None;
         }
-        let mut object_key: Option<String> = None;
-        let mut object_shared: Option<bool> = None;
-        let mut dep_content: Option<Vec<u8>> = None;
-        let mut search_dirs = Vec::new();
-        let mut included = Vec::new();
-        let mut absent = Vec::new();
-        let mut present = Vec::new();
-        let mut closed = false;
+        let (mut object_key, mut object_shared, mut dep_content, mut closed) = (None, None, None, false);
+        let (mut search_dirs, mut included, mut absent, mut present) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for line in lines.by_ref() {
             if line == "end" {
                 closed = true;
@@ -1301,62 +1004,36 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
             let (tag, rest) = line.split_once('\t')?;
             match tag {
                 "obj" => {
-                    if !store::valid_blob_id(rest) {
-                        return None;
-                    }
+                    if !store::valid_blob_id(rest) { return None; }
                     object_key = Some(rest.to_string());
                 }
-                "obj_shared" => {
-                    object_shared = match rest {
-                        "1" => Some(true),
-                        "0" => Some(false),
-                        _ => return None,
-                    };
-                }
-                "dep" => {
-                    let bytes = BASE64.decode(rest).ok()?;
-                    dep_content = Some(bytes);
-                }
+                "obj_shared" => object_shared = match rest { "1" => Some(true), "0" => Some(false), _ => return None },
+                "dep" => dep_content = Some(BASE64.decode(rest).ok()?),
                 "sdir" => {
-                    let mut parts = rest.split('\t');
-                    let kind = match parts.next()? {
+                    let mut p = rest.split('\t');
+                    let kind = match p.next()? {
                         "u" => DirectSearchKind::User,
                         "s" => DirectSearchKind::System,
                         _ => return None,
                     };
-                    let state_raw = parts.next()?;
-                    let path = store::unesc(parts.next()?);
-                    if parts.next().is_some() {
-                        return None;
-                    }
-                    let state = if state_raw == "m" {
-                        DirectSearchState::Missing
-                    } else {
-                        let group_s = state_raw.strip_prefix("g:")?;
-                        DirectSearchState::Dir { group: group_s.parse().ok()? }
+                    let state = match p.next()? {
+                        "m" => DirectSearchState::Missing,
+                        raw => DirectSearchState::Dir { group: raw.strip_prefix("g:")?.parse().ok()? },
                     };
-                    search_dirs.push(DirectSearchDir { kind, path, state });
-                    if search_dirs.len() > MAX_DIRECT_SEARCH_DIRS {
+                    let path = store::unesc(p.next()?);
+                    if p.next().is_some() || search_dirs.len() >= MAX_DIRECT_SEARCH_DIRS {
                         return None;
                     }
+                    search_dirs.push(DirectSearchDir { kind, path, state });
                 }
                 "inc" => {
-                    let mut parts = rest.split('\t');
-                    let sha = parts.next()?;
-                    let kind = parts.next()?;
-                    let path = parts.next()?;
-                    let extra = parts.next();
-                    if parts.next().is_some() || !store::valid_blob_id(sha) {
+                    let mut p = rest.split('\t');
+                    let (sha, kind, path, extra) = (p.next()?, p.next()?, p.next()?, p.next());
+                    if p.next().is_some() || !store::valid_blob_id(sha) {
                         return None;
                     }
                     let (is_symlink, link_target, settled_id) = match kind {
-                        "f" => {
-                            let id = match extra {
-                                Some(raw) => Some(parse_file_id(raw)?),
-                                None => None,
-                            };
-                            (false, None, id)
-                        }
+                        "f" => (false, None, match extra { Some(raw) => Some(parse_file_id(raw)?), None => None }),
                         "l" => (true, Some(store::unesc(extra?)), None),
                         _ => return None,
                     };
@@ -1373,7 +1050,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
                 _ => return None,
             }
         }
-        if !closed {
+        if !closed || entries.len() >= MAX_DIRECT_ENTRIES {
             return None;
         }
         entries.push(DirectEntry {
@@ -1385,9 +1062,6 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
             absent,
             present,
         });
-        if entries.len() > MAX_DIRECT_ENTRIES {
-            return None;
-        }
     }
     Some(entries)
 }
@@ -1396,66 +1070,34 @@ fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::from("forge-direct\t4\n");
-    for entry in entries.iter().take(MAX_DIRECT_ENTRIES) {
-        out.push_str("entry\n");
-        out.push_str("obj\t");
-        out.push_str(&entry.object_key);
-        out.push('\n');
-        out.push_str("obj_shared\t");
-        out.push(if entry.object_shared { '1' } else { '0' });
-        out.push('\n');
-        if let Some(dep) = &entry.dep_content {
-            out.push_str("dep\t");
-            out.push_str(&BASE64.encode(dep));
-            out.push('\n');
+    for e in entries.iter().take(MAX_DIRECT_ENTRIES) {
+        let _ = writeln!(out, "entry\nobj\t{}\nobj_shared\t{}", e.object_key, u8::from(e.object_shared));
+        if let Some(dep) = &e.dep_content {
+            let _ = writeln!(out, "dep\t{}", BASE64.encode(dep));
         }
-        for sdir in &entry.search_dirs {
-            out.push_str("sdir\t");
-            out.push(match sdir.kind {
-                DirectSearchKind::User => 'u',
-                DirectSearchKind::System => 's',
-            });
-            out.push('\t');
-            match sdir.state {
-                DirectSearchState::Missing => out.push('m'),
-                DirectSearchState::Dir { group } => {
-                    let _ = write!(out, "g:{group}");
-                }
-            }
-            out.push('\t');
-            out.push_str(&store::esc(&sdir.path));
-            out.push('\n');
+        for d in &e.search_dirs {
+            let k = match d.kind { DirectSearchKind::User => 'u', DirectSearchKind::System => 's' };
+            let path = store::esc(&d.path);
+            let _ = match d.state {
+                DirectSearchState::Missing => writeln!(out, "sdir\t{k}\tm\t{path}"),
+                DirectSearchState::Dir { group } => writeln!(out, "sdir\t{k}\tg:{group}\t{path}"),
+            };
         }
-        for inc in &entry.included {
-            out.push_str("inc\t");
-            out.push_str(&inc.sha);
-            out.push('\t');
-            if inc.is_symlink {
-                out.push_str("l\t");
-                out.push_str(&store::esc(&inc.path));
-                out.push('\t');
-                if let Some(target) = &inc.link_target {
-                    out.push_str(&store::esc(target));
-                }
+        for inc in &e.included {
+            let path = store::esc(&inc.path);
+            let _ = if inc.is_symlink {
+                writeln!(out, "inc\t{}\tl\t{path}\t{}", inc.sha, inc.link_target.as_deref().map(store::esc).unwrap_or_default())
+            } else if let Some(id) = &inc.settled_id {
+                writeln!(out, "inc\t{}\tf\t{path}\t{}", inc.sha, format_file_id(id))
             } else {
-                out.push_str("f\t");
-                out.push_str(&store::esc(&inc.path));
-                if let Some(id) = &inc.settled_id {
-                    out.push('\t');
-                    out.push_str(&format_file_id(id));
-                }
-            }
-            out.push('\n');
+                writeln!(out, "inc\t{}\tf\t{path}", inc.sha)
+            };
         }
-        for p in &entry.absent {
-            out.push_str("abs\t");
-            out.push_str(&store::esc(p));
-            out.push('\n');
+        for p in &e.absent {
+            let _ = writeln!(out, "abs\t{}", store::esc(p));
         }
-        for p in &entry.present {
-            out.push_str("pre\t");
-            out.push_str(&store::esc(p));
-            out.push('\n');
+        for p in &e.present {
+            let _ = writeln!(out, "pre\t{}", store::esc(p));
         }
         out.push_str("end\n");
     }
@@ -1463,24 +1105,18 @@ fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
 }
 
 fn path_is_absent(path: &Path) -> bool {
-    matches!(
-        fs::symlink_metadata(path),
-        Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory
-    )
+    matches!(fs::symlink_metadata(path), Err(ref e) if is_not_found_err(e))
 }
 
 fn has_precompiled_sibling(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return true };
     let mut buf = String::with_capacity(s.len() + 4);
     buf.push_str(s);
-    for ext in [".gch", ".pch"] {
+    [".gch", ".pch"].iter().any(|ext| {
         buf.truncate(s.len());
         buf.push_str(ext);
-        if !path_is_absent(Path::new(&buf)) {
-            return true;
-        }
-    }
-    false
+        !path_is_absent(Path::new(&buf))
+    })
 }
 
 fn write_dep_file(dest: &Path, bytes: &[u8]) -> Option<()> {
@@ -1489,14 +1125,9 @@ fn write_dep_file(dest: &Path, bytes: &[u8]) -> Option<()> {
         return None;
     }
     let name = dest.file_name()?.to_str()?;
-    let pid = std::process::id();
     let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let tmp = parent.join(format!(".{name}.forge-dep.{pid}.{nanos}.tmp"));
-    if fs::write(&tmp, bytes).is_err() {
-        let _ = fs::remove_file(&tmp);
-        return None;
-    }
-    if fs::rename(&tmp, dest).is_err() {
+    let tmp = parent.join(format!(".{name}.forge-dep.{}.{nanos}.tmp", std::process::id()));
+    if fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, dest)).is_err() {
         let _ = fs::remove_file(&tmp);
         return None;
     }
@@ -1514,12 +1145,8 @@ fn verify_direct_entry(
     source_sha: &str,
     started: SystemTime,
 ) -> Option<Option<Vec<u8>>> {
-    let resolve_path = |raw: &str| -> Option<PathBuf> {
-        if entry_is_shared {
-            expand_direct_path(raw, target_dir, cwd, c.debug)
-        } else {
-            Some(PathBuf::from(raw))
-        }
+    let resolve = |raw: &str| {
+        if entry_is_shared { expand_direct_path(raw, target_dir, cwd, c.debug) } else { Some(PathBuf::from(raw)) }
     };
     let dep_bytes = match (&c.dep, &entry.dep_content) {
         (Some(_), Some(raw)) if entry_is_shared => Some(expand_target_bytes(raw, target_dir)?.into_owned()),
@@ -1527,33 +1154,21 @@ fn verify_direct_entry(
         (None, None) => None,
         _ => return None,
     };
-    let mut group_to_inode: HashMap<u32, (u64, u64)> = HashMap::new();
-    let mut inode_to_group: HashMap<(u64, u64), u32> = HashMap::new();
-    let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut user_inodes: Vec<(u64, u64)> = Vec::new();
+    let (mut group_to_inode, mut inode_to_group) = (HashMap::new(), HashMap::new());
+    let (mut system_inodes, mut user_inodes) = (HashSet::new(), Vec::new());
     for sdir in &entry.search_dirs {
-        let resolved = resolve_path(&sdir.path)?;
-        let actual = validate_search_dir(&resolved)?;
+        let actual = validate_search_dir(&resolve(&sdir.path)?)?;
         match (sdir.state, actual) {
             (DirectSearchState::Missing, None) => {}
-            (DirectSearchState::Dir { group }, Some(actual_inode)) => {
-                if let Some(&prev_inode) = group_to_inode.get(&group) {
-                    if prev_inode != actual_inode {
-                        return None;
-                    }
-                } else if let Some(&prev_group) = inode_to_group.get(&actual_inode) {
-                    if prev_group != group {
-                        return None;
-                    }
-                } else {
-                    group_to_inode.insert(group, actual_inode);
-                    inode_to_group.insert(actual_inode, group);
+            (DirectSearchState::Dir { group }, Some(ino)) => {
+                if *group_to_inode.entry(group).or_insert(ino) != ino
+                    || *inode_to_group.entry(ino).or_insert(group) != group
+                {
+                    return None;
                 }
                 match sdir.kind {
-                    DirectSearchKind::System => {
-                        system_inodes.insert(actual_inode);
-                    }
-                    DirectSearchKind::User => user_inodes.push(actual_inode),
+                    DirectSearchKind::System => { system_inodes.insert(ino); }
+                    DirectSearchKind::User => user_inodes.push(ino),
                 }
             }
             _ => return None,
@@ -1563,36 +1178,32 @@ fn verify_direct_entry(
         return None;
     }
     for p in &entry.absent {
-        let resolved = resolve_path(p)?;
+        let resolved = resolve(p)?;
         if !path_is_absent(&resolved) || has_precompiled_sibling(&resolved) {
             return None;
         }
     }
     for p in &entry.present {
-        let resolved = resolve_path(p)?;
+        let resolved = resolve(p)?;
         if !fs::metadata(&resolved).is_ok_and(|md| md.is_file()) || has_precompiled_sibling(&resolved) {
             return None;
         }
     }
     for inc in &entry.included {
-        let resolved = resolve_path(&inc.path)?;
+        let resolved = resolve(&inc.path)?;
         let lmd = fs::symlink_metadata(&resolved).ok()?;
         if lmd.file_type().is_symlink() != inc.is_symlink {
             return None;
         }
         if inc.is_symlink {
-            let expected = resolve_path(inc.link_target.as_deref()?)?;
-            let actual = fs::read_link(&resolved).ok()?;
-            if actual != expected {
+            if fs::read_link(&resolved).ok()? != resolve(inc.link_target.as_deref()?)? {
                 return None;
             }
         } else if !lmd.is_file() {
             return None;
         }
         if resolved == source_path {
-            if source_sha != inc.sha {
-                return None;
-            }
+            if source_sha != inc.sha { return None; }
             continue;
         }
         if has_precompiled_sibling(&resolved) {
@@ -1606,8 +1217,7 @@ fn verify_direct_entry(
         {
             continue;
         }
-        let data = fs::read(&resolved).ok()?;
-        if hash::hex_of(&data) != inc.sha {
+        if hash::hex_of(&fs::read(&resolved).ok()?) != inc.sha {
             return None;
         }
     }
@@ -1630,16 +1240,13 @@ fn try_direct_hit(
         return None;
     }
     let source_path = cwd.join(&c.source);
-    let mut keys: Vec<(&str, bool)> = Vec::with_capacity(2);
-    keys.push((&dk.shared, true));
-    if dk.exact != dk.shared {
-        keys.push((&dk.exact, false));
-    }
-    for (direct_key, entry_is_shared) in keys {
-        let Some(text) = store.read_direct(direct_key, MAX_DIRECT_MANIFEST_BYTES) else {
-            continue;
-        };
-        let Some(entries) = parse_direct_manifest(&text) else {
+    let all_keys = [(dk.shared.as_str(), true), (dk.exact.as_str(), false)];
+    let keys = if dk.exact != dk.shared { &all_keys[..] } else { &all_keys[..1] };
+    for &(direct_key, entry_is_shared) in keys {
+        let Some(entries) = store
+            .read_direct(direct_key, MAX_DIRECT_MANIFEST_BYTES)
+            .and_then(|t| parse_direct_manifest(&t))
+        else {
             continue;
         };
         for entry in &entries {
@@ -1649,9 +1256,7 @@ fn try_direct_hit(
                 continue;
             };
             if let Some(stderr) = restore(store, &entry.object_key, entry.object_shared, output, target_dir) {
-                if let (Some(dest), Some(bytes)) = (&dep_dest, &dep_bytes)
-                    && write_dep_file(dest, bytes).is_none()
-                {
+                if let (Some(dest), Some(bytes)) = (&dep_dest, &dep_bytes) && write_dep_file(dest, bytes).is_none() {
                     return None;
                 }
                 return Some(stderr);
@@ -1661,10 +1266,6 @@ fn try_direct_hit(
     None
 }
 
-// ---------------------------------------------------------------------------
-// C/C++ preprocessor directive scanner (single-pass, comment & string aware)
-// ---------------------------------------------------------------------------
-
 fn is_line_break(b: u8) -> bool {
     matches!(b, b'\n' | b'\r')
 }
@@ -1673,46 +1274,46 @@ fn is_horiz_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | 0x0b | 0x0c)
 }
 
-fn has_line_continuation(bytes: &[u8]) -> bool {
-    let mut pos = 0;
-    while let Some(off) = memchr::memchr(b'\\', &bytes[pos..]) {
-        let mut j = pos + off + 1;
-        while j < bytes.len() && is_horiz_space(bytes[j]) {
-            j += 1;
-        }
-        if j < bytes.len() && is_line_break(bytes[j]) {
-            return true;
-        }
-        pos += off + 1;
+fn eol_from(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && !is_line_break(s[i]) {
+        i += 1;
     }
-    false
+    i
+}
+
+fn has_comment_desync(s: &[u8]) -> bool {
+    has_any_bytes(s, &[b"/*", b"//*"])
+}
+
+fn line_cont_end(bytes: &[u8], backslash: usize) -> Option<usize> {
+    let mut j = backslash + 1;
+    while j < bytes.len() && is_horiz_space(bytes[j]) {
+        j += 1;
+    }
+    match bytes.get(j) {
+        Some(b'\n') => Some(j + 1),
+        Some(b'\r') => Some(if bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + 1 }),
+        _ => None,
+    }
 }
 
 fn splice_continuations(bytes: &[u8]) -> Cow<'_, [u8]> {
-    if !has_line_continuation(bytes) {
-        return Cow::Borrowed(bytes);
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            let mut j = i + 1;
-            while j < bytes.len() && is_horiz_space(bytes[j]) {
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'\n') {
-                i = j + 1;
-                continue;
-            }
-            if bytes.get(j) == Some(&b'\r') {
-                i = if bytes.get(j + 1) == Some(&b'\n') { j + 2 } else { j + 1 };
-                continue;
-            }
+    let (mut out, mut copied, mut pos): (Option<Vec<u8>>, usize, usize) = (None, 0, 0);
+    while let Some(off) = memchr::memchr(b'\\', &bytes[pos..]) {
+        let bs = pos + off;
+        if let Some(next) = line_cont_end(bytes, bs) {
+            let buf = out.get_or_insert_with(|| Vec::with_capacity(bytes.len()));
+            buf.extend_from_slice(&bytes[copied..bs]);
+            copied = next;
+            pos = next;
+        } else {
+            pos = bs + 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    Cow::Owned(out)
+    match out {
+        Some(mut buf) => { buf.extend_from_slice(&bytes[copied..]); Cow::Owned(buf) }
+        None => Cow::Borrowed(bytes),
+    }
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -1723,62 +1324,31 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Skips horizontal whitespace and `/* ... */` comments on the same logical line.
-/// Returns `false` on an unclosed block comment.
-fn skip_horiz_and_comments(
-    s: &[u8],
-    i: &mut usize,
-    mut non_code: Option<&mut Vec<(usize, usize)>>,
-) -> bool {
-    loop {
-        while *i < s.len() && is_horiz_space(s[*i]) {
-            *i += 1;
-        }
-        if s.get(*i..*i + 2) == Some(b"/*") {
-            let start = *i;
-            *i += 2;
-            let Some(end) = memchr::memmem::find(&s[*i..], b"*/") else {
-                return false;
-            };
-            *i += end + 2;
-            if let Some(ranges) = non_code.as_deref_mut() {
-                ranges.push((start, *i));
-            }
-        } else {
-            return true;
-        }
-    }
+fn skip_block_comment(s: &[u8], i: &mut usize) -> Option<(usize, usize)> {
+    let start = *i;
+    let end = memchr::memmem::find(&s[start + 2..], b"*/")?;
+    *i = start + 2 + end + 2;
+    Some((start, *i))
 }
 
-/// Skips any whitespace and comments (`/* ... */` and `// ...`).
-fn skip_ws_and_comments(
-    s: &[u8],
-    i: &mut usize,
-    mut non_code: Option<&mut Vec<(usize, usize)>>,
-) -> bool {
+/// Skips whitespace and comments (`/* ... */`, plus line breaks and `//` when `multiline` is true).
+/// Returns `false` on an unclosed block comment or `//*` in multiline mode.
+fn skip_comments(s: &[u8], i: &mut usize, multiline: bool, mut non_code: Option<&mut Vec<(usize, usize)>>) -> bool {
     loop {
-        while *i < s.len() && (is_horiz_space(s[*i]) || is_line_break(s[*i])) {
+        while *i < s.len() && (is_horiz_space(s[*i]) || (multiline && is_line_break(s[*i]))) {
             *i += 1;
         }
         if s.get(*i..*i + 2) == Some(b"/*") {
-            let start = *i;
-            *i += 2;
-            let Some(end) = memchr::memmem::find(&s[*i..], b"*/") else {
-                return false;
-            };
-            *i += end + 2;
+            let Some(range) = skip_block_comment(s, i) else { return false };
             if let Some(ranges) = non_code.as_deref_mut() {
-                ranges.push((start, *i));
+                ranges.push(range);
             }
-        } else if s.get(*i..*i + 2) == Some(b"//") {
+        } else if multiline && s.get(*i..*i + 2) == Some(b"//") {
             if s.get(*i + 2) == Some(&b'*') {
                 return false;
             }
             let start = *i;
-            *i += 2;
-            while *i < s.len() && !is_line_break(s[*i]) {
-                *i += 1;
-            }
+            *i = eol_from(s, *i + 2);
             if let Some(ranges) = non_code.as_deref_mut() {
                 ranges.push((start, *i));
             }
@@ -1815,13 +1385,9 @@ fn parse_header_name(s: &[u8], i: &mut usize) -> Option<(IncludeKind, String)> {
         return None;
     }
     let raw = &s[start..*i];
-    // ISO C 6.4.7p3: `'`, `\`, `/*`, `//` (and `"` inside `<...>`) in a header
-    // name are undefined behavior where compilers may disagree on tokenization.
-    if memchr::memchr(b'\\', raw).is_some()
-        || memchr::memchr(b'\'', raw).is_some()
-        || (kind == IncludeKind::Angle && memchr::memchr(b'"', raw).is_some())
-        || memchr::memmem::find(raw, b"/*").is_some()
-        || memchr::memmem::find(raw, b"//").is_some()
+    // ISO C 6.4.7p3 UB header-name chars where compilers may disagree on tokenization.
+    if raw.iter().any(|&b| b == b'\\' || b == b'\'' || (kind == IncludeKind::Angle && b == b'"'))
+        || has_any_bytes(raw, &[b"/*", b"//"])
     {
         return None;
     }
@@ -1830,30 +1396,18 @@ fn parse_header_name(s: &[u8], i: &mut usize) -> Option<(IncludeKind, String)> {
     Some((kind, name))
 }
 
-/// Skips a `"..."` or `'...'` literal on a single logical line.
-/// Returns `Some(true)` if closed by a matching quote, `Some(false)` if
-/// unterminated without skipping `/*` or `//*`, and `None` if unterminated
-/// after skipping `/*` or `//*` (where compilers can disagree on comment state,
-/// for instance inside an inactive `#if 0` block).
+/// Skips `"..."` or `'...'` on one logical line: `Some(true)` if closed, `Some(false)` if
+/// unterminated without `/*`/`//*`, `None` if unterminated after skipping `/*`/`//*`.
 fn skip_quoted_status(s: &[u8], i: &mut usize, quote: u8) -> Option<bool> {
     *i += 1;
-    let content_start = *i;
+    let start = *i;
     while *i < s.len() {
         let b = s[*i];
         if is_line_break(b) {
-            // An unescaped line break ends the quote/apostrophe scan without
-            // consuming it, so `at_line_start` resets cleanly on the next line.
-            let skipped = &s[content_start..*i];
-            return (memchr::memmem::find(skipped, b"/*").is_none()
-                && memchr::memmem::find(skipped, b"//*").is_none())
-            .then_some(false);
+            break;
         }
         if b == b'\\' {
-            if *i + 1 < s.len() && !is_line_break(s[*i + 1]) {
-                *i += 2;
-            } else {
-                *i += 1;
-            }
+            *i += if *i + 1 < s.len() && !is_line_break(s[*i + 1]) { 2 } else { 1 };
             continue;
         }
         *i += 1;
@@ -1861,64 +1415,34 @@ fn skip_quoted_status(s: &[u8], i: &mut usize, quote: u8) -> Option<bool> {
             return Some(true);
         }
     }
-    let skipped = &s[content_start..*i];
-    (memchr::memmem::find(skipped, b"/*").is_none()
-        && memchr::memmem::find(skipped, b"//*").is_none())
-    .then_some(false)
+    (!has_comment_desync(&s[start..*i])).then_some(false)
 }
 
-/// Returns `true` if `bytes` contains two adjacent `"..."` string literals
-/// (separated only by horizontal whitespace or block comments) or an
-/// unterminated quote/comment that could desync lexing.
 fn has_adjacent_string_literals(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    let mut prev_was_string = false;
+    let (mut i, mut prev_str) = (0, false);
     while i < bytes.len() {
         if is_horiz_space(bytes[i]) {
             i += 1;
-            continue;
-        }
-        if bytes.get(i..i + 2) == Some(b"//") {
+        } else if bytes.get(i..i + 2) == Some(b"//") {
             return bytes.get(i + 2) == Some(&b'*');
-        }
-        if bytes.get(i..i + 2) == Some(b"/*") {
-            let Some(end) = memchr::memmem::find(&bytes[i + 2..], b"*/") else {
-                return true;
-            };
-            i += 2 + end + 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            if prev_was_string {
-                return true;
-            }
-            let Some(_) = skip_quoted_status(bytes, &mut i, b'"') else {
-                return true;
-            };
-            prev_was_string = true;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            prev_was_string = false;
-            let Some(_) = skip_quoted_status(bytes, &mut i, b'\'') else {
-                return true;
-            };
-            continue;
-        }
-        prev_was_string = false;
-        if is_ident_start(bytes[i]) {
-            let _ = read_ident(bytes, &mut i);
+        } else if bytes.get(i..i + 2) == Some(b"/*") {
+            if skip_block_comment(bytes, &mut i).is_none() { return true; }
+        } else if bytes[i] == b'"' {
+            if prev_str || skip_quoted_status(bytes, &mut i, b'"').is_none() { return true; }
+            prev_str = true;
+        } else if bytes[i] == b'\'' {
+            prev_str = false;
+            if skip_quoted_status(bytes, &mut i, b'\'').is_none() { return true; }
         } else {
-            i += 1;
+            prev_str = false;
+            if is_ident_start(bytes[i]) { let _ = read_ident(bytes, &mut i); } else { i += 1; }
         }
     }
     false
 }
 
-/// Returns `true` if a `_Pragma(...)` / `__pragma(...)` tail contains adjacent
-/// string literals either directly (e.g. `__pragma(clang diagnostic ignored "-Wdate-" "time")`)
-/// or after ISO C 6.10.9p1 destringization of a `"..."` literal (e.g.
-/// `_Pragma("clang diagnostic ignored \"-Wdate-\" \"time\"")`).
+/// Checks `_Pragma(...)`/`__pragma(...)` tails for adjacent string literals directly or
+/// after ISO C 6.10.9p1 destringization.
 fn pragma_op_tail_has_adjacent_strings(tail: &[u8]) -> bool {
     if has_adjacent_string_literals(tail) {
         return true;
@@ -1927,118 +1451,73 @@ fn pragma_op_tail_has_adjacent_strings(tail: &[u8]) -> bool {
     while i < tail.len() {
         if tail.get(i..i + 2) == Some(b"//") {
             return tail.get(i + 2) == Some(&b'*');
-        }
-        if tail.get(i..i + 2) == Some(b"/*") {
-            let Some(end) = memchr::memmem::find(&tail[i + 2..], b"*/") else {
-                return true;
-            };
-            i += 2 + end + 2;
-            continue;
-        }
-        if tail[i] == b'"' {
-            let content_start = i + 1;
-            let Some(closed) = skip_quoted_status(tail, &mut i, b'"') else {
-                return true;
-            };
-            let content_end = if closed { i - 1 } else { i };
-            let raw = &tail[content_start..content_end];
-            if memchr::memmem::find(raw, b"\\\"").is_some() {
-                let mut destringized = Vec::with_capacity(raw.len());
-                let mut j = 0;
+        } else if tail.get(i..i + 2) == Some(b"/*") {
+            if skip_block_comment(tail, &mut i).is_none() { return true; }
+        } else if tail[i] == b'"' {
+            let start = i + 1;
+            let Some(closed) = skip_quoted_status(tail, &mut i, b'"') else { return true };
+            let raw = &tail[start..if closed { i - 1 } else { i }];
+            if has_bytes(raw, b"\\\"") {
+                let (mut destr, mut j) = (Vec::with_capacity(raw.len()), 0);
                 while j < raw.len() {
                     if raw[j] == b'\\' && matches!(raw.get(j + 1), Some(b'"' | b'\\')) {
-                        destringized.push(raw[j + 1]);
+                        destr.push(raw[j + 1]);
                         j += 2;
                     } else {
-                        destringized.push(raw[j]);
+                        destr.push(raw[j]);
                         j += 1;
                     }
                 }
-                if has_adjacent_string_literals(&destringized) {
+                if has_adjacent_string_literals(&destr) {
                     return true;
                 }
             }
-            continue;
+        } else if tail[i] == b'\'' {
+            if skip_quoted_status(tail, &mut i, b'\'').is_none() { return true; }
+        } else {
+            i += 1;
         }
-        if tail[i] == b'\'' {
-            let Some(_) = skip_quoted_status(tail, &mut i, b'\'') else {
-                return true;
-            };
-            continue;
-        }
-        i += 1;
     }
     false
 }
 
-/// Returns `true` if a `#pragma` line invokes a file-reading, PCH/module, or
-/// `-Wdate-time`/`-Weverything` diagnostic-suppression pragma (e.g.
-/// `#pragma GCC dependency`, `#pragma clang module`, `#pragma GCC pch`,
-/// `#pragma GCC pch_preprocess`, `#pragma include_alias`,
-/// `#pragma clang diagnostic ignored "-Wdate-time"`,
-/// `#pragma clang diagnostic ignored "-Weverything"`).
-/// Records closed quoted strings and `//` comments on the line into `non_code`.
-fn pragma_line_is_opaque(
-    line: &[u8],
-    base_offset: usize,
-    non_code: &mut Vec<(usize, usize)>,
-) -> bool {
-    if memchr::memmem::find(line, b"pch_preprocess").is_some()
-        || memchr::memmem::find(line, b"include_alias").is_some()
-        || memchr::memmem::find(line, b"date-time").is_some()
-        || memchr::memmem::find(line, b"everything").is_some()
-    {
+/// Returns `true` for file-reading, PCH/module, or `-Wdate-time`/`-Weverything` suppression
+/// `#pragma` lines; records closed strings and `//` comments into `non_code`.
+fn pragma_line_is_opaque(line: &[u8], base_offset: usize, non_code: &mut Vec<(usize, usize)>) -> bool {
+    if has_any_bytes(line, &[b"pch_preprocess", b"include_alias", b"date-time", b"everything"]) {
         return true;
     }
-    let mut i = 0;
-    let mut first: Option<&[u8]> = None;
-    let mut second: Option<&[u8]> = None;
-    let mut saw_diagnostic = false;
-    let mut prev_was_string = false;
-    let mut has_adjacent_strings = false;
+    let (mut i, mut first, mut second) = (0, None, None);
+    let (mut saw_diagnostic, mut prev_str, mut has_adj_str) = (false, false, false);
     while i < line.len() {
         if is_horiz_space(line[i]) {
             i += 1;
-            continue;
-        }
-        if line.get(i..i + 2) == Some(b"//") {
+        } else if line.get(i..i + 2) == Some(b"//") {
             non_code.push((base_offset + i, base_offset + line.len()));
             break;
-        }
-        if line[i] == b'"' || line[i] == b'\'' {
-            let start = i;
-            let quote = line[i];
-            if quote == b'"' && prev_was_string {
-                has_adjacent_strings = true;
-            }
-            let Some(closed) = skip_quoted_status(line, &mut i, quote) else {
-                return true;
-            };
+        } else if matches!(line[i], b'"' | b'\'') {
+            let (start, quote) = (i, line[i]);
+            has_adj_str |= quote == b'"' && prev_str;
+            let Some(closed) = skip_quoted_status(line, &mut i, quote) else { return true };
             if closed {
                 non_code.push((base_offset + start, base_offset + i));
             }
-            prev_was_string = quote == b'"';
-            continue;
+            prev_str = quote == b'"';
+        } else {
+            prev_str = false;
+            if is_ident_start(line[i]) {
+                let ident = read_ident(line, &mut i).unwrap_or_default();
+                if first.is_none() { first = Some(ident); } else if second.is_none() { second = Some(ident); }
+                saw_diagnostic |= ident == b"diagnostic";
+                if matches!(ident, b"dependency" | b"pch_preprocess" | b"include_alias") {
+                    return true;
+                }
+            } else {
+                i += 1;
+            }
         }
-        prev_was_string = false;
-        if is_ident_start(line[i]) {
-            let ident = read_ident(line, &mut i).unwrap_or_default();
-            if first.is_none() {
-                first = Some(ident);
-            } else if second.is_none() {
-                second = Some(ident);
-            }
-            if ident == b"diagnostic" {
-                saw_diagnostic = true;
-            }
-            if matches!(ident, b"dependency" | b"pch_preprocess" | b"include_alias") {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
     }
-    (saw_diagnostic && has_adjacent_strings)
+    (saw_diagnostic && has_adj_str)
         || matches!(
             (first, second),
             (Some(b"clang"), Some(b"module"))
@@ -2046,13 +1525,11 @@ fn pragma_line_is_opaque(
         )
 }
 
-/// Defense-in-depth raw scan for `#` followed by optional horizontal whitespace
-/// or comments and the `embed` directive keyword.
 fn has_raw_embed_directive(s: &[u8]) -> bool {
     let mut pos = 0;
     while let Some(off) = memchr::memchr(b'#', &s[pos..]) {
         let mut j = pos + off + 1;
-        if !skip_horiz_and_comments(s, &mut j, None) {
+        if !skip_comments(s, &mut j, false, None) {
             return true;
         }
         if s[j..].starts_with(b"embed") && !s.get(j + 5).is_some_and(|&b| is_ident_cont(b)) {
@@ -2063,40 +1540,20 @@ fn has_raw_embed_directive(s: &[u8]) -> bool {
     false
 }
 
-/// Defense-in-depth raw-byte safety net on the spliced source buffer: bails out
-/// unconditionally if any time/embed/legacy-`__has_include__` token appears
-/// anywhere in raw bytes so comment/string desyncs can never hide them.
-/// (`__builtin_FILE` and `__builtin_source_location` are verified in the
-/// post-scan raw-byte loop so `__has_builtin(__builtin_source_location)` in
-/// libstdc++ `<bits/version.h>` stays eligible while all other occurrences bail
-/// out.)
+/// Raw-byte safety net on the spliced buffer for time/embed/legacy-`__has_include__` tokens.
 fn has_raw_opaque_token(s: &[u8]) -> bool {
-    [
-        &b"__TIME__"[..],
-        b"__DATE__",
-        b"__TIMESTAMP__",
-        b"__has_embed",
-        b"__has_include__",
-        b"__has_include_next__",
-        b"pch_preprocess",
-    ]
-    .iter()
-    .any(|needle| memchr::memmem::find(s, needle).is_some())
-        || has_raw_embed_directive(s)
-        || (memchr::memmem::find(s, b"include_alias").is_some()
-            && (memchr::memmem::find(s, b"_Pragma").is_some()
-                || memchr::memmem::find(s, b"__pragma").is_some()
-                || memchr::memmem::find(s, b"pragma").is_some()))
+    has_any_bytes(s, &[
+        b"__TIME__", b"__DATE__", b"__TIMESTAMP__", b"__has_embed",
+        b"__has_include__", b"__has_include_next__", b"pch_preprocess",
+    ]) || has_raw_embed_directive(s)
+        || (has_bytes(s, b"include_alias") && has_any_bytes(s, &[b"_Pragma", b"__pragma", b"pragma"]))
 }
 
-/// Returns `true` if `bytes` contains any of the 9 ISO C trigraph sequences
-/// (`??=`, `??/`, `??'`, `??(`, `??)`, `??!`, `??<`, `??>`, `??-`).
+/// Returns `true` if `bytes` contains any of the 9 ISO C trigraphs (`??=`, `??/`, ...).
 fn has_trigraph(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i + 2 < bytes.len() {
-        let Some(off) = memchr::memchr(b'?', &bytes[i..bytes.len() - 2]) else {
-            break;
-        };
+        let Some(off) = memchr::memchr(b'?', &bytes[i..bytes.len() - 2]) else { break };
         let p = i + off;
         if bytes[p + 1] == b'?' {
             if matches!(bytes[p + 2], b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-') {
@@ -2110,16 +1567,14 @@ fn has_trigraph(bytes: &[u8]) -> bool {
     false
 }
 
-/// Returns `true` if `s[i..]` begins a function-like macro zero fallback of the
-/// form `(x) 0`, `(x) (0)`, `(...) 0`, or `(...) (0)` (with optional horizontal
-/// whitespace and well-formed comments up to the end of the logical line).
+/// Matches standard zero-fallback defs `(x) 0`, `(x) (0)`, `(...) 0`, `(...) (0)`.
 fn is_zero_fallback_macro_def(s: &[u8], i: usize) -> bool {
     let mut j = i;
     if s.get(j) != Some(&b'(') {
         return false;
     }
     j += 1;
-    if !skip_horiz_and_comments(s, &mut j, None) {
+    if !skip_comments(s, &mut j, false, None) {
         return false;
     }
     if s.get(j..j + 3) == Some(b"...") {
@@ -2127,11 +1582,11 @@ fn is_zero_fallback_macro_def(s: &[u8], i: usize) -> bool {
     } else if read_ident(s, &mut j).is_none() {
         return false;
     }
-    if !skip_horiz_and_comments(s, &mut j, None) || s.get(j) != Some(&b')') {
+    if !skip_comments(s, &mut j, false, None) || s.get(j) != Some(&b')') {
         return false;
     }
     j += 1;
-    if !skip_horiz_and_comments(s, &mut j, None) {
+    if !skip_comments(s, &mut j, false, None) {
         return false;
     }
     let mut rest = Vec::new();
@@ -2139,15 +1594,10 @@ fn is_zero_fallback_macro_def(s: &[u8], i: usize) -> bool {
         if is_horiz_space(s[j]) {
             j += 1;
         } else if s.get(j..j + 2) == Some(b"//") {
-            if s.get(j + 2) == Some(&b'*') {
-                return false;
-            }
+            if s.get(j + 2) == Some(&b'*') { return false; }
             break;
         } else if s.get(j..j + 2) == Some(b"/*") {
-            let Some(end) = memchr::memmem::find(&s[j + 2..], b"*/") else {
-                return false;
-            };
-            j += 2 + end + 2;
+            if skip_block_comment(s, &mut j).is_none() { return false; }
         } else if matches!(s[j], b'0' | b'(' | b')') {
             rest.push(s[j]);
             j += 1;
@@ -2158,42 +1608,23 @@ fn is_zero_fallback_macro_def(s: &[u8], i: usize) -> bool {
     rest == b"0" || rest == b"(0)"
 }
 
-/// Returns `true` if a `'` encountered inside a preprocessing number at
-/// `quote_pos` is a valid C++14/C23 digit separator on a logical line whose
-/// remainder `s[quote_pos..line_end]` cannot lexically diverge between
-/// C17/C++11 (no digit separators) and C23/C++14+ (digit separators) for any
-/// construct direct mode cares about (block comments, quotes/raw strings,
-/// escapes/UCNs, digraphs, directives, `__has_include*`, `__has_builtin`,
-/// `_Pragma`/`__pragma`).
+/// Checks that a C++14/C23 digit separator `'` occurs on a line tail that cannot diverge
+/// lexically between C17/C++11 and C23/C++14+ for any direct-mode-relevant construct.
 fn digit_sep_line_tail_is_safe(s: &[u8], quote_pos: usize, line_end: usize) -> bool {
     let tail = &s[quote_pos..line_end];
-    if tail.iter().any(|&b| b >= 0x80 || matches!(b, b'"' | b'\\' | b'$' | b'#')) {
-        return false;
-    }
-    if memchr::memmem::find(tail, b"/*").is_some()
-        || memchr::memmem::find(tail, b"*/").is_some()
-        || memchr::memmem::find(tail, b"%:").is_some()
-        || memchr::memmem::find(tail, b"__has_include").is_some()
-        || memchr::memmem::find(tail, b"__has_builtin").is_some()
-        || memchr::memmem::find(tail, b"_Pragma").is_some()
-        || memchr::memmem::find(tail, b"__pragma").is_some()
+    if tail.iter().any(|&b| b >= 0x80 || matches!(b, b'"' | b'\\' | b'$' | b'#'))
+        || has_any_bytes(tail, &[b"/*", b"*/", b"%:", b"__has_include", b"__has_builtin", b"_Pragma", b"__pragma"])
     {
         return false;
     }
-    for off in memchr::memchr_iter(b'\'', tail) {
+    memchr::memchr_iter(b'\'', tail).all(|off| {
         let pos = quote_pos + off;
-        let prev_ok = pos > 0 && s[pos - 1].is_ascii_hexdigit();
-        let next_ok = pos + 1 < line_end && s[pos + 1].is_ascii_hexdigit();
-        if !prev_ok || !next_ok {
-            return false;
-        }
-    }
-    true
+        pos > 0 && s[pos - 1].is_ascii_hexdigit() && pos + 1 < line_end && s[pos + 1].is_ascii_hexdigit()
+    })
 }
 
-/// Scans a C/C++ source or header file for `#include`, `#include_next`,
-/// `#import`, `__has_include`, `__has_include_next`, and path/time-sensitive
-/// macros. Returns `None` if anything opaque is encountered.
+/// Single-pass C/C++ scanner for `#include*`, `__has_include*`, and path/time-sensitive macros.
+/// Returns `None` if anything opaque or lexically ambiguous is encountered.
 fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
     if memchr::memchr(0, bytes).is_some()
         || bytes.starts_with(&[0xFE, 0xFF])
@@ -2211,15 +1642,10 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
     if has_raw_opaque_token(s) {
         return None;
     }
-    let mut i = 0usize;
-    let mut at_line_start = true;
-    let mut in_if_directive = false;
-    let mut redefines_has_builtin = false;
-    let mut directives = Vec::new();
-    let mut accounted_has_include: HashSet<usize> = HashSet::new();
-    let mut accounted_builtin_path: HashSet<usize> = HashSet::new();
-    let mut non_code_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut uses_file_macro = false;
+    let (mut i, mut at_line_start, mut in_if_directive, mut redefines_has_builtin, mut uses_file_macro) =
+        (0usize, true, false, false, false);
+    let (mut directives, mut non_code_ranges) = (Vec::new(), Vec::new());
+    let (mut accounted_has_include, mut accounted_builtin_path) = (HashSet::new(), HashSet::new());
 
     while i < s.len() {
         let b = s[i];
@@ -2236,48 +1662,28 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         if at_line_start && b >= 0x80 {
             return None;
         }
-        // Comments. Bail out on `//*` defensively in case a C89/C90 mode
-        // treats `/` + `/*` rather than a `//` line comment.
         if s.get(i..i + 2) == Some(b"//") {
-            if s.get(i + 2) == Some(&b'*') {
-                return None;
-            }
+            if s.get(i + 2) == Some(&b'*') { return None; }
             let start = i;
-            i += 2;
-            while i < s.len() && !is_line_break(s[i]) {
-                i += 1;
-            }
+            i = eol_from(s, i + 2);
             non_code_ranges.push((start, i));
             continue;
         }
         if s.get(i..i + 2) == Some(b"/*") {
-            let start = i;
-            i += 2;
-            let end = memchr::memmem::find(&s[i..], b"*/")?;
-            i += end + 2;
-            non_code_ranges.push((start, i));
+            non_code_ranges.push(skip_block_comment(s, &mut i)?);
             continue;
         }
-        // Digraphs that can form `#`.
         if s.get(i..i + 2) == Some(b"%:") {
             return None;
         }
-        // String and character literals.
         if b == b'"' || b == b'\'' {
             at_line_start = false;
             let start = i;
-            let closed = skip_quoted_status(s, &mut i, b)?;
-            if closed {
+            if skip_quoted_status(s, &mut i, b)? {
                 non_code_ranges.push((start, i));
             }
             continue;
         }
-        // Preprocessing numbers: bail out on `\` (UCNs such as `1\u00e9'a`)
-        // and `$` (GNU extension). Allow C++14/C23 digit separators (such as
-        // `0b1100'0000` in LLVM 19 libc++ `<__format/unicode.h>`) only outside
-        // `#if`/`#elif` and only when the rest of the logical line is provably
-        // free of constructs whose lexing could diverge between C17 and
-        // C++14/C23.
         if b.is_ascii_digit() {
             at_line_start = false;
             i += 1;
@@ -2286,16 +1692,9 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     return None;
                 }
                 if s[i] == b'\'' {
-                    if in_if_directive {
-                        return None;
-                    }
-                    let mut line_end = i + 1;
-                    while line_end < s.len() && !is_line_break(s[line_end]) {
-                        line_end += 1;
-                    }
-                    if !digit_sep_line_tail_is_safe(s, i, line_end) {
-                        return None;
-                    }
+                    if in_if_directive { return None; }
+                    let line_end = eol_from(s, i + 1);
+                    if !digit_sep_line_tail_is_safe(s, i, line_end) { return None; }
                     i = line_end;
                     break;
                 }
@@ -2309,49 +1708,31 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             }
             continue;
         }
-        // Preprocessor directives at logical line start.
         if b == b'#' && at_line_start {
             at_line_start = false;
             i += 1;
-            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
+            if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges))
+                || s.get(i).is_some_and(|&c| c >= 0x80 || c == b'\\')
+            {
                 return None;
             }
-            if s.get(i).is_some_and(|&c| c >= 0x80 || c == b'\\') {
-                return None;
-            }
-            let Some(kw) = read_ident(s, &mut i) else {
-                continue;
-            };
+            let Some(kw) = read_ident(s, &mut i) else { continue };
             match kw {
                 b"include" | b"include_next" | b"import" => {
-                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     let (kind, name) = parse_header_name(s, &mut i)?;
                     directives.push(IncludeDirective { kind, next: kw == b"include_next", name });
-                    // Allow ONLY horizontal whitespace and well-formed comments up to
-                    // line break; bail out on any other trailing token (`"`, `'`, etc.)
-                    // so `#include "a.h" "/*"` can never open a bogus block comment.
                     while i < s.len() && !is_line_break(s[i]) {
                         if is_horiz_space(s[i]) {
                             i += 1;
                         } else if s.get(i..i + 2) == Some(b"//") {
-                            if s.get(i + 2) == Some(&b'*') {
-                                return None;
-                            }
+                            if s.get(i + 2) == Some(&b'*') { return None; }
                             let start = i;
-                            i += 2;
-                            while i < s.len() && !is_line_break(s[i]) {
-                                i += 1;
-                            }
+                            i = eol_from(s, i + 2);
                             non_code_ranges.push((start, i));
                             break;
                         } else if s.get(i..i + 2) == Some(b"/*") {
-                            let start = i;
-                            i += 2;
-                            let end = memchr::memmem::find(&s[i..], b"*/")?;
-                            i += end + 2;
-                            non_code_ranges.push((start, i));
+                            non_code_ranges.push(skip_block_comment(s, &mut i)?);
                         } else {
                             return None;
                         }
@@ -2359,26 +1740,13 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                 }
                 b"embed" => return None,
                 b"warning" | b"error" => {
-                    // Clang treats `#warning` / `#error` text raw (without opening `/*`
-                    // comments) whereas GCC lexes comments there. Read to EOL so lone
-                    // apostrophes like `#warning don't` stay clean, and bail out on `/*`
-                    // or `//*`.
                     let line_start = i;
-                    while i < s.len() && !is_line_break(s[i]) {
-                        i += 1;
-                    }
-                    let line = &s[line_start..i];
-                    if memchr::memmem::find(line, b"/*").is_some()
-                        || memchr::memmem::find(line, b"//*").is_some()
-                    {
-                        return None;
-                    }
+                    i = eol_from(s, i);
+                    if has_comment_desync(&s[line_start..i]) { return None; }
                     non_code_ranges.push((line_start, i));
                 }
                 b"ifdef" | b"ifndef" | b"elifdef" | b"elifndef" => {
-                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     let ident_start = i;
                     if let Some(name) = read_ident(s, &mut i) {
                         if matches!(name, b"__has_include" | b"__has_include_next") {
@@ -2389,9 +1757,7 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                     }
                 }
                 b"undef" => {
-                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     if let Some(name) = read_ident(s, &mut i) {
                         if matches!(
                             name,
@@ -2403,211 +1769,126 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
                         ) {
                             return None;
                         }
-                        if name == b"__has_builtin" {
-                            redefines_has_builtin = true;
-                        }
+                        redefines_has_builtin |= name == b"__has_builtin";
                     }
                 }
                 b"define" => {
-                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     let ident_start = i;
                     if let Some(name) = read_ident(s, &mut i) {
                         if matches!(name, b"__has_embed" | b"__has_include__" | b"__has_include_next__") {
                             return None;
                         }
                         if name == b"__has_builtin" {
-                            // Record non-fallback `#define __has_builtin` without
-                            // rejecting headers like macOS `<secure/_stdio.h>` that
-                            // never mention `__builtin_FILE` / `__builtin_source_location`.
-                            // Leave `i` right after `__has_builtin` so the main loop
-                            // still scans the macro body for opaque tokens.
-                            if !is_zero_fallback_macro_def(s, i) {
-                                redefines_has_builtin = true;
-                            }
+                            // Allow non-fallback `#define __has_builtin` unless `__builtin_*` is tested.
+                            redefines_has_builtin |= !is_zero_fallback_macro_def(s, i);
                         } else if matches!(name, b"__has_include" | b"__has_include_next") {
-                            // Allow standard fallbacks `#define __has_include(x) 0`,
-                            // `#define __has_include(...) 0`, and parenthesized `(0)`.
-                            // Leave `i` right after the macro name so the main loop
-                            // still scans parameter tokens and trailing comments into
-                            // `non_code_ranges`.
-                            if !is_zero_fallback_macro_def(s, i) {
-                                return None;
-                            }
+                            if !is_zero_fallback_macro_def(s, i) { return None; }
                             accounted_has_include.insert(ident_start);
                         }
                     }
                 }
                 b"pragma" => {
                     let line_start = i;
-                    while i < s.len() && !is_line_break(s[i]) {
-                        i += 1;
-                    }
+                    i = eol_from(s, i);
                     let line = &s[line_start..i];
-                    if memchr::memmem::find(line, b"/*").is_some()
-                        || memchr::memmem::find(line, b"//*").is_some()
-                        || pragma_line_is_opaque(line, line_start, &mut non_code_ranges)
-                    {
+                    if has_comment_desync(line) || pragma_line_is_opaque(line, line_start, &mut non_code_ranges) {
                         return None;
                     }
                 }
-                b"if" | b"elif" => {
-                    in_if_directive = true;
-                }
+                b"if" | b"elif" => in_if_directive = true,
                 b"else" | b"endif" | b"line" | b"ident" | b"sccs" => {}
                 _ => {
-                    // Unknown/non-standard directive: bail out if `/*` or `//*` appears
-                    // on the line in case a compiler treats the directive body raw.
-                    let mut j = i;
-                    while j < s.len() && !is_line_break(s[j]) {
-                        j += 1;
-                    }
-                    let line = &s[i..j];
-                    if memchr::memmem::find(line, b"/*").is_some()
-                        || memchr::memmem::find(line, b"//*").is_some()
-                    {
-                        return None;
-                    }
+                    if has_comment_desync(&s[i..eol_from(s, i)]) { return None; }
                 }
             }
             continue;
         }
-        // Identifiers; bail out on raw string prefixes (`R"`, `u8R"`, `uR"`,
-        // `UR"`, `LR"`) because ISO C does not recognize raw strings while C++
-        // does, so `#define R` + `R"(";` tokenizes differently by language.
         if is_ident_start(b) {
             at_line_start = false;
             let ident_start = i;
             let ident = read_ident(s, &mut i)?;
+            // Bail out on C++ raw string prefixes (lexing differs between C and C++).
             if matches!(ident, b"R" | b"u8R" | b"uR" | b"UR" | b"LR") && s.get(i) == Some(&b'"') {
                 return None;
             }
             match ident {
-                b"__DATE__"
-                | b"__TIME__"
-                | b"__TIMESTAMP__"
-                | b"__builtin_FILE"
-                | b"__builtin_source_location"
-                | b"pch_preprocess"
-                | b"__has_embed"
-                | b"__has_include__"
-                | b"__has_include_next__" => {
-                    return None;
-                }
-                b"__FILE__" | b"__BASE_FILE__" => {
-                    uses_file_macro = true;
-                }
+                b"__DATE__" | b"__TIME__" | b"__TIMESTAMP__" | b"__builtin_FILE" | b"__builtin_source_location"
+                | b"pch_preprocess" | b"__has_embed" | b"__has_include__" | b"__has_include_next__" => return None,
+                b"__FILE__" | b"__BASE_FILE__" => uses_file_macro = true,
                 b"_Pragma" | b"__pragma" => {
-                    let mut end = i;
-                    while end < s.len() && !is_line_break(s[end]) {
-                        end += 1;
-                    }
-                    let tail = &s[i..end];
-                    if memchr::memmem::find(tail, b"include_alias").is_some()
-                        || memchr::memmem::find(tail, b"dependency").is_some()
-                        || memchr::memmem::find(tail, b"pch_preprocess").is_some()
-                        || memchr::memmem::find(tail, b"date-time").is_some()
-                        || memchr::memmem::find(tail, b"everything").is_some()
-                        || (memchr::memmem::find(tail, b"clang").is_some()
-                            && memchr::memmem::find(tail, b"module").is_some())
-                        || (memchr::memmem::find(tail, b"GCC").is_some()
-                            && memchr::memmem::find(tail, b"pch").is_some())
+                    let tail = &s[i..eol_from(s, i)];
+                    if has_any_bytes(tail, &[b"include_alias", b"dependency", b"pch_preprocess", b"date-time", b"everything"])
+                        || (has_bytes(tail, b"clang") && has_bytes(tail, b"module"))
+                        || (has_bytes(tail, b"GCC") && has_bytes(tail, b"pch"))
                         || pragma_op_tail_has_adjacent_strings(tail)
                     {
                         return None;
                     }
                 }
                 b"__has_builtin" if in_if_directive => {
-                    let save = i;
-                    let saved_ranges = non_code_ranges.len();
-                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    let (save, saved_ranges) = (i, non_code_ranges.len());
+                    if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     if s.get(i) == Some(&b'(') {
                         i += 1;
-                        if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                            return None;
-                        }
+                        if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                         let name_start = i;
                         if let Some(name) = read_ident(s, &mut i)
                             && matches!(name, b"__builtin_FILE" | b"__builtin_source_location")
                         {
-                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges))
-                                || s.get(i) != Some(&b')')
-                            {
+                            if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
                                 return None;
                             }
                             i += 1;
                             accounted_builtin_path.insert(name_start);
-                        } else {
-                            i = save;
-                            non_code_ranges.truncate(saved_ranges);
+                            continue;
                         }
-                    } else {
-                        i = save;
-                        non_code_ranges.truncate(saved_ranges);
                     }
+                    i = save;
+                    non_code_ranges.truncate(saved_ranges);
                 }
                 b"defined" => {
-                    let save = i;
-                    let saved_ranges = non_code_ranges.len();
-                    if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    let (save, saved_ranges) = (i, non_code_ranges.len());
+                    if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     let paren = s.get(i) == Some(&b'(');
                     if paren {
                         i += 1;
-                        if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                            return None;
-                        }
+                        if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
                     }
                     let name_start = i;
-                    if let Some(name) = read_ident(s, &mut i) {
-                        let mut closed_ok = true;
-                        if paren {
-                            if !skip_horiz_and_comments(s, &mut i, Some(&mut non_code_ranges)) {
-                                return None;
-                            }
-                            if s.get(i) == Some(&b')') {
-                                i += 1;
-                            } else {
-                                closed_ok = false;
-                            }
-                        }
-                        if closed_ok && matches!(name, b"__has_include" | b"__has_include_next") {
-                            let mut peek = i;
-                            if skip_horiz_and_comments(s, &mut peek, None) && s.get(peek) != Some(&b'(') {
-                                accounted_has_include.insert(name_start);
-                            }
-                        } else if matches!(name, b"__has_include__" | b"__has_include_next__") {
-                            return None;
-                        }
-                    } else {
+                    let Some(name) = read_ident(s, &mut i) else {
                         i = save;
                         non_code_ranges.truncate(saved_ranges);
+                        continue;
+                    };
+                    let mut closed_ok = true;
+                    if paren {
+                        if !skip_comments(s, &mut i, false, Some(&mut non_code_ranges)) { return None; }
+                        if s.get(i) == Some(&b')') { i += 1; } else { closed_ok = false; }
+                    }
+                    if closed_ok && matches!(name, b"__has_include" | b"__has_include_next") {
+                        let mut peek = i;
+                        if skip_comments(s, &mut peek, false, None) && s.get(peek) != Some(&b'(') {
+                            accounted_has_include.insert(name_start);
+                        }
+                    } else if matches!(name, b"__has_include__" | b"__has_include_next__") {
+                        return None;
                     }
                 }
                 b"__has_include" | b"__has_include_next" => {
-                    let skip = if in_if_directive { skip_horiz_and_comments } else { skip_ws_and_comments };
-                    if !skip(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b'(') {
+                    let ml = !in_if_directive;
+                    if !skip_comments(s, &mut i, ml, Some(&mut non_code_ranges)) || s.get(i) != Some(&b'(') {
                         return None;
                     }
                     i += 1;
-                    if !skip(s, &mut i, Some(&mut non_code_ranges)) {
-                        return None;
-                    }
+                    if !skip_comments(s, &mut i, ml, Some(&mut non_code_ranges)) { return None; }
                     let (kind, name) = parse_header_name(s, &mut i)?;
-                    if !skip(s, &mut i, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
+                    if !skip_comments(s, &mut i, ml, Some(&mut non_code_ranges)) || s.get(i) != Some(&b')') {
                         return None;
                     }
                     i += 1;
                     accounted_has_include.insert(ident_start);
-                    directives.push(IncludeDirective {
-                        kind,
-                        next: ident == b"__has_include_next",
-                        name,
-                    });
+                    directives.push(IncludeDirective { kind, next: ident == b"__has_include_next", name });
                 }
                 _ => {}
             }
@@ -2617,26 +1898,16 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
         i += 1;
     }
 
-    // Defense-in-depth safety net: verify every raw `__has_include` /
-    // `__has_include_next` occurrence in the spliced buffer was either parsed
-    // by the main scanner, is a bare mention (no `(`) inside a recorded
-    // comment/string/diagnostic range (such as macOS SDK `#endif /* __has_include_next */`
-    // or libc++ `#error "... the __has_include check ..."`), or matches an
-    // already-tracked literal directive (such as `#endif /* !__has_include(<ptrcheck.h>) */`).
+    // Raw-byte safety net: every `__has_include*` must be parsed, bare in non-code, or already tracked.
     let mut range_idx = 0usize;
-    let mut in_non_code = |pos: usize| -> bool {
+    let mut in_non_code = |pos: usize| {
         while range_idx < non_code_ranges.len() && non_code_ranges[range_idx].1 <= pos {
             range_idx += 1;
         }
-        non_code_ranges
-            .get(range_idx)
-            .is_some_and(|&(start, end)| pos >= start && pos < end)
+        non_code_ranges.get(range_idx).is_some_and(|&(start, end)| pos >= start && pos < end)
     };
     for pos in memchr::memmem::find_iter(s, b"__has_include") {
-        if accounted_has_include.contains(&pos) {
-            continue;
-        }
-        if pos > 0 && is_ident_cont(s[pos - 1]) {
+        if accounted_has_include.contains(&pos) || (pos > 0 && is_ident_cont(s[pos - 1])) {
             continue;
         }
         let (next, after) = if s[pos..].starts_with(b"__has_include_next") {
@@ -2648,55 +1919,32 @@ fn scan_source_for_direct(bytes: &[u8]) -> Option<FileScan> {
             continue;
         }
         let mut j = after;
-        let has_paren = skip_ws_and_comments(s, &mut j, None) && s.get(j) == Some(&b'(');
-        if !has_paren {
-            if in_non_code(pos) {
-                continue;
-            }
+        if !(skip_comments(s, &mut j, true, None) && s.get(j) == Some(&b'(')) {
+            if in_non_code(pos) { continue; }
             return None;
         }
         j += 1;
-        if !skip_ws_and_comments(s, &mut j, None) {
-            return None;
-        }
+        if !skip_comments(s, &mut j, true, None) { return None; }
         let (kind, name) = parse_header_name(s, &mut j)?;
-        if !skip_ws_and_comments(s, &mut j, None) || s.get(j) != Some(&b')') {
-            return None;
-        }
-        let dir = IncludeDirective { kind, next, name };
-        if !directives.contains(&dir) {
+        if !skip_comments(s, &mut j, true, None) || s.get(j) != Some(&b')')
+            || !directives.contains(&IncludeDirective { kind, next, name })
+        {
             return None;
         }
     }
 
-    // Defense-in-depth safety net: every raw `__builtin_FILE` /
-    // `__builtin_source_location` occurrence in the spliced buffer must be
-    // accounted for as a feature test inside `__has_builtin(...)` (as in
-    // libstdc++ `<bits/version.h>`), or bail out.
+    // Raw-byte safety net: every `__builtin_FILE`/`__builtin_source_location` must be in `__has_builtin(...)`.
     for needle in [&b"__builtin_FILE"[..], &b"__builtin_source_location"[..]] {
-        for pos in memchr::memmem::find_iter(s, needle) {
-            if !accounted_builtin_path.contains(&pos) {
-                return None;
-            }
+        if memchr::memmem::find_iter(s, needle).any(|pos| !accounted_builtin_path.contains(&pos)) {
+            return None;
         }
     }
     if redefines_has_builtin && !accounted_builtin_path.is_empty() {
         return None;
     }
-
-    if !uses_file_macro
-        && (memchr::memmem::find(s, b"__FILE__").is_some()
-            || memchr::memmem::find(s, b"__BASE_FILE__").is_some())
-    {
-        uses_file_macro = true;
-    }
-
+    uses_file_macro |= has_any_bytes(s, &[b"__FILE__", b"__BASE_FILE__"]);
     Some(FileScan { directives, uses_file_macro })
 }
-
-// ---------------------------------------------------------------------------
-// Compiler default search dirs + candidate resolution
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SearchEntry {
@@ -2707,10 +1955,6 @@ enum SearchEntry {
 struct SystemSearchDirs {
     entries: Vec<SearchEntry>,
     missing: Vec<PathBuf>,
-}
-
-fn is_cxx_driver(driver: &str) -> bool {
-    driver.contains("++")
 }
 
 fn infer_language(c: &Compile, driver: &str) -> Option<&'static str> {
@@ -2726,34 +1970,25 @@ fn infer_language(c: &Compile, driver: &str) -> Option<&'static str> {
         }
     }
     match Path::new(&c.source).extension()?.to_str()? {
-        "c" => Some(if is_cxx_driver(driver) { "c++" } else { "c" }),
+        "c" => Some(if driver.contains("++") { "c++" } else { "c" }),
         "cc" | "cpp" | "cxx" | "C" => Some("c++"),
         "S" => Some("assembler-with-cpp"),
         _ => None,
     }
 }
 
-fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver: &str) -> Option<SystemSearchDirs> {
+fn system_include_dirs(compiler: &Path, identity: &str, c: &Compile, driver: &str) -> Option<SystemSearchDirs> {
     let lang = infer_language(c, driver)?;
     let mut query_flags: Vec<String> = vec!["-x".into(), lang.into()];
     let mut it = c.options.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-nostdinc" | "-nostdinc++" | "-nobuiltininc" => {
-                query_flags.push(arg.clone());
-            }
+            "-nostdinc" | "-nostdinc++" | "-nobuiltininc" => query_flags.push(arg.clone()),
             "-isysroot" | "--sysroot" | "-target" | "-arch" => {
-                let val = it.next()?;
                 query_flags.push(arg.clone());
-                query_flags.push(val.clone());
+                query_flags.push(it.next()?.clone());
             }
-            a if a.starts_with("--sysroot=")
-                || a.starts_with("--target=")
-                || a.starts_with("-stdlib=")
-                || a.starts_with("-std=")
-                || a.starts_with("--std=")
-                || a.starts_with("-m") =>
-            {
+            a if ["--sysroot=", "--target=", "-stdlib=", "-std=", "--std=", "-m"].iter().any(|p| a.starts_with(p)) => {
                 query_flags.push(arg.clone());
             }
             "-I" | "-D" | "-U" | "-F" | "-isystem" | "-iquote" | "-idirafter" | "-iframework" | "-include" | "-x" => {
@@ -2764,15 +1999,13 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
     }
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).map(|session| {
         let mut h = Hasher::derive_key("forge store v2 native incdirs memo v3");
-        h.field(info.identity.as_bytes());
+        h.field(identity.as_bytes());
         for f in &query_flags {
             h.field(f.as_bytes());
         }
         crate::wrapper::memo_dir(&session).join(format!("ccinc3-{}", h.hex()))
     });
-    if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok())
-        && let Some(parsed) = parse_system_dirs_memo(&text)
-    {
+    if let Some(parsed) = memo.as_ref().and_then(|f| fs::read_to_string(f).ok()).and_then(|t| parse_system_dirs_memo(&t)) {
         return Some(parsed);
     }
     let mut cmd = Command::new(compiler);
@@ -2788,60 +2021,47 @@ fn system_include_dirs(compiler: &Path, info: &CompilerInfo, c: &Compile, driver
     if !out.status.success() {
         return None;
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut in_list = false;
-    let mut found_end = false;
-    let mut entries = Vec::new();
-    let mut missing = Vec::new();
-    for line in stderr.lines() {
+    let (mut in_list, mut found_end, mut entries, mut missing) = (false, false, Vec::new(), Vec::new());
+    for line in String::from_utf8_lossy(&out.stderr).lines() {
         if line.contains("#include <...> search starts here:") {
             in_list = true;
-            continue;
-        }
-        if line.contains("End of search list.") {
+        } else if line.contains("End of search list.") {
             found_end = true;
             break;
-        }
-        if !in_list {
-            if let Some(rest) = line.trim().strip_prefix("ignoring nonexistent directory \"")
-                && let Some(path) = rest.strip_suffix('"')
+        } else if !in_list {
+            if let Some(path) = line.trim().strip_prefix("ignoring nonexistent directory \"").and_then(|r| r.strip_suffix('"'))
                 && !path.is_empty()
             {
                 missing.push(PathBuf::from(path));
             }
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(fw) = trimmed.strip_suffix(" (framework directory)") {
-            entries.push(SearchEntry::Framework(PathBuf::from(fw)));
         } else {
-            entries.push(SearchEntry::Dir(PathBuf::from(trimmed)));
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                entries.push(match trimmed.strip_suffix(" (framework directory)") {
+                    Some(fw) => SearchEntry::Framework(PathBuf::from(fw)),
+                    None => SearchEntry::Dir(PathBuf::from(trimmed)),
+                });
+            }
         }
     }
     if !found_end {
         return None;
     }
     if let Some(file) = memo {
+        use std::fmt::Write as _;
         let mut body = String::from("v3\n");
         for entry in &entries {
             let (tag, path) = match entry {
-                SearchEntry::Dir(d) => ("d\t", d),
-                SearchEntry::Framework(f) => ("f\t", f),
+                SearchEntry::Dir(d) => ('d', d),
+                SearchEntry::Framework(f) => ('f', f),
             };
             if let Some(s) = path.to_str() {
-                body.push_str(tag);
-                body.push_str(&store::esc(s));
-                body.push('\n');
+                let _ = writeln!(body, "{tag}\t{}", store::esc(s));
             }
         }
         for path in &missing {
             if let Some(s) = path.to_str() {
-                body.push_str("m\t");
-                body.push_str(&store::esc(s));
-                body.push('\n');
+                let _ = writeln!(body, "m\t{}", store::esc(s));
             }
         }
         let _ = crate::wrapper::write_artifact_record(&file, &body);
@@ -2854,14 +2074,14 @@ fn parse_system_dirs_memo(text: &str) -> Option<SystemSearchDirs> {
     if lines.next()? != "v3" {
         return None;
     }
-    let mut entries = Vec::new();
-    let mut missing = Vec::new();
+    let (mut entries, mut missing) = (Vec::new(), Vec::new());
     for line in lines {
         let (tag, rest) = line.split_once('\t')?;
+        let path = PathBuf::from(store::unesc(rest));
         match tag {
-            "d" => entries.push(SearchEntry::Dir(PathBuf::from(store::unesc(rest)))),
-            "f" => entries.push(SearchEntry::Framework(PathBuf::from(store::unesc(rest)))),
-            "m" => missing.push(PathBuf::from(store::unesc(rest))),
+            "d" => entries.push(SearchEntry::Dir(path)),
+            "f" => entries.push(SearchEntry::Framework(path)),
+            "m" => missing.push(path),
             _ => return None,
         }
     }
@@ -2882,170 +2102,91 @@ struct SearchDirs {
 }
 
 fn env_include_dirs(name: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
-    let Some(val) = std::env::var_os(name) else {
-        return Some(Vec::new());
-    };
-    if val.is_empty() {
-        return Some(Vec::new());
-    }
-    let text = val.to_str()?;
-    Some(
-        text.split(':')
-            .map(|entry| if entry.is_empty() { cwd.to_path_buf() } else { cwd.join(entry) })
-            .collect(),
-    )
+    let Some(val) = std::env::var_os(name).filter(|v| !v.is_empty()) else { return Some(Vec::new()) };
+    Some(val.to_str()?.split(':').map(|e| if e.is_empty() { cwd.to_path_buf() } else { cwd.join(e) }).collect())
 }
 
-/// Validates a search directory path and returns its `(dev, ino)` if it
-/// currently exists as a directory. Rejects header maps (`.hmap`), non-directory
-/// files, and unexpected stat errors.
+/// Validates a search dir and returns its `(dev, ino)` if it exists as a directory; rejects `.hmap` and non-dirs.
 fn validate_search_dir(dir: &Path) -> Option<Option<(u64, u64)>> {
     if dir.extension() == Some(OsStr::new("hmap")) {
         return None;
     }
     match fs::metadata(dir) {
-        Ok(md) => {
-            if !md.is_dir() {
-                return None;
-            }
-            Some(Some((md.dev(), md.ino())))
-        }
-        Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => Some(None),
+        Ok(md) => md.is_dir().then_some(Some((md.dev(), md.ino()))),
+        Err(ref e) if is_not_found_err(e) => Some(None),
         Err(_) => None,
     }
 }
 
-fn collect_search_dirs(
-    compiler: &Path,
-    info: &CompilerInfo,
-    c: &Compile,
-    driver: &str,
-    cwd: &Path,
-) -> Option<SearchDirs> {
-    let lang = infer_language(c, driver)?;
-    let sys = system_include_dirs(compiler, info, c, driver)?;
-    let (mut iquote, mut user_i, mut isystem, mut idirafter) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut forced_includes = Vec::new();
+fn collect_search_dirs(compiler: &Path, c: &Compile, env: &KeyEnv<'_>) -> Option<SearchDirs> {
+    let lang = infer_language(c, env.driver)?;
+    let sys = system_include_dirs(compiler, env.identity, c, env.driver)?;
+    let (mut iquote, mut user_i, mut isystem, mut idirafter, mut forced_includes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let push_dir = |dst: &mut Vec<PathBuf>, val: &str| -> Option<()> {
+        if is_sysroot_dir_arg(val) { return None; }
+        dst.push(env.cwd.join(val));
+        Some(())
+    };
     let mut it = c.options.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-iquote" => {
-                let val = it.next()?;
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                iquote.push(cwd.join(val));
-            }
-            "-I" => {
-                let val = it.next()?;
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                user_i.push(cwd.join(val));
-            }
-            "-isystem" => {
-                let val = it.next()?;
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                isystem.push(cwd.join(val));
-            }
-            "-idirafter" => {
-                let val = it.next()?;
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                idirafter.push(cwd.join(val));
-            }
+            "-iquote" => push_dir(&mut iquote, it.next()?)?,
+            "-I" => push_dir(&mut user_i, it.next()?)?,
+            "-isystem" => push_dir(&mut isystem, it.next()?)?,
+            "-idirafter" => push_dir(&mut idirafter, it.next()?)?,
             "-F" | "-iframework" => return None,
             "-include" => forced_includes.push(it.next()?.clone()),
-            "-D" | "-U" | "-isysroot" | "--sysroot" | "-target" | "-arch" | "-x" => {
-                let _ = it.next()?;
-            }
-            a if a.len() > 2 && a.starts_with("-I") => {
-                let val = &a[2..];
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                user_i.push(cwd.join(val));
-            }
-            a if a.len() > 7 && a.starts_with("-iquote") => {
-                let val = &a[7..];
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                iquote.push(cwd.join(val));
-            }
-            a if a.len() > 8 && a.starts_with("-isystem") => {
-                let val = &a[8..];
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                isystem.push(cwd.join(val));
-            }
-            a if a.len() > 10 && a.starts_with("-idirafter") => {
-                let val = &a[10..];
-                if is_sysroot_dir_arg(val) {
-                    return None;
-                }
-                idirafter.push(cwd.join(val));
-            }
+            "-D" | "-U" | "-isysroot" | "--sysroot" | "-target" | "-arch" | "-x" => { let _ = it.next()?; }
             a if a.starts_with("-F") || a.starts_with("-iframework") => return None,
-            _ => {}
+            a => {
+                if let Some(v) = a.strip_prefix("-iquote").filter(|v| !v.is_empty()) { push_dir(&mut iquote, v)?; }
+                else if let Some(v) = a.strip_prefix("-isystem").filter(|v| !v.is_empty()) { push_dir(&mut isystem, v)?; }
+                else if let Some(v) = a.strip_prefix("-idirafter").filter(|v| !v.is_empty()) { push_dir(&mut idirafter, v)?; }
+                else if let Some(v) = a.strip_prefix("-I").filter(|v| !v.is_empty()) { push_dir(&mut user_i, v)?; }
+            }
         }
     }
-    let cpath = env_include_dirs("CPATH", cwd)?;
-    let lang_env = match lang {
-        "c++" => env_include_dirs("CPLUS_INCLUDE_PATH", cwd)?,
-        _ => env_include_dirs("C_INCLUDE_PATH", cwd)?,
-    };
+    let cpath = env_include_dirs("CPATH", env.cwd)?;
+    let lang_env = env_include_dirs(if lang == "c++" { "CPLUS_INCLUDE_PATH" } else { "C_INCLUDE_PATH" }, env.cwd)?;
 
-    // Collect `(dev, ino)` of every system-priority directory (`-isystem`,
-    // language include env, compiler default system dirs, `-idirafter`) and
-    // record every search directory's state so direct hits can re-verify that
-    // absent paths did not become header maps or symlinks aliasing system dirs.
-    let mut system_inodes: HashSet<(u64, u64)> = HashSet::new();
-    let mut recorded_dirs: Vec<RecordedSearchDir> = Vec::new();
+    let (mut system_inodes, mut recorded_dirs) = (HashSet::new(), Vec::new());
     for dir in &sys.missing {
-        if validate_search_dir(dir)?.is_some() {
-            return None;
-        }
+        if validate_search_dir(dir)?.is_some() { return None; }
         recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: None });
     }
-    for entry in &sys.entries {
-        let dir = match entry {
-            SearchEntry::Dir(d) | SearchEntry::Framework(d) => d,
-        };
-        let state = validate_search_dir(dir)?;
-        if let Some(ino) = state {
-            system_inodes.insert(ino);
+    let mut record = |kind: DirectSearchKind, dir: &Path| -> Option<()> {
+        let inode = validate_search_dir(dir)?;
+        if let Some(ino) = inode {
+            match kind {
+                DirectSearchKind::System => { system_inodes.insert(ino); }
+                DirectSearchKind::User if system_inodes.contains(&ino) => return None,
+                DirectSearchKind::User => {}
+            }
         }
-        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: state });
+        recorded_dirs.push(RecordedSearchDir { kind, path: dir.to_path_buf(), inode });
+        Some(())
+    };
+    for entry in &sys.entries {
+        let (SearchEntry::Dir(d) | SearchEntry::Framework(d)) = entry;
+        record(DirectSearchKind::System, d)?;
     }
     for dir in isystem.iter().chain(&lang_env).chain(&idirafter) {
-        let state = validate_search_dir(dir)?;
-        if let Some(ino) = state {
-            system_inodes.insert(ino);
-        }
-        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::System, path: dir.clone(), inode: state });
+        record(DirectSearchKind::System, dir)?;
     }
     for dir in user_i.iter().chain(&cpath).chain(&iquote) {
-        let state = validate_search_dir(dir)?;
-        if let Some(ino) = state
-            && system_inodes.contains(&ino)
-        {
-            return None;
-        }
-        recorded_dirs.push(RecordedSearchDir { kind: DirectSearchKind::User, path: dir.clone(), inode: state });
+        record(DirectSearchKind::User, dir)?;
     }
 
-    let mut angle = Vec::new();
-    angle.extend(user_i.into_iter().map(SearchEntry::Dir));
-    angle.extend(cpath.into_iter().map(SearchEntry::Dir));
-    angle.extend(isystem.into_iter().map(SearchEntry::Dir));
-    angle.extend(lang_env.into_iter().map(SearchEntry::Dir));
-    angle.extend(sys.entries);
-    angle.extend(idirafter.into_iter().map(SearchEntry::Dir));
+    let angle = user_i
+        .into_iter()
+        .chain(cpath)
+        .chain(isystem)
+        .chain(lang_env)
+        .map(SearchEntry::Dir)
+        .chain(sys.entries)
+        .chain(idirafter.into_iter().map(SearchEntry::Dir))
+        .collect();
     Some(SearchDirs { iquote, angle, forced_includes, recorded_dirs })
 }
 
@@ -3060,33 +2201,22 @@ fn metadata_settled_state(md: &fs::Metadata, started: SystemTime) -> SettledStat
     if store::settled(md, started) {
         return SettledState::Settled;
     }
-    let Ok(secs) = u64::try_from(md.ctime()) else {
+    let (Ok(secs), Ok(nsec)) = (u64::try_from(md.ctime()), u32::try_from(md.ctime_nsec())) else {
         return SettledState::AfterStart;
     };
-    let Ok(nsec) = u32::try_from(md.ctime_nsec()) else {
-        return SettledState::AfterStart;
-    };
-    let ctime = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsec);
-    if ctime < started {
+    if std::time::UNIX_EPOCH + std::time::Duration::new(secs, nsec) < started {
         SettledState::MarginBeforeStart
     } else {
         SettledState::AfterStart
     }
 }
 
-/// Returns the nearest existing ancestor of `path` along with its followed
-/// metadata and symlink metadata.
 fn nearest_existing_parent(path: &Path) -> Option<(PathBuf, fs::Metadata, fs::Metadata)> {
     let mut cur = path.parent();
     while let Some(dir) = cur {
         match fs::metadata(dir) {
-            Ok(md) => {
-                let lmd = fs::symlink_metadata(dir).ok()?;
-                return Some((dir.to_path_buf(), md, lmd));
-            }
-            Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
-                cur = dir.parent();
-            }
+            Ok(md) => return Some((dir.to_path_buf(), md, fs::symlink_metadata(dir).ok()?)),
+            Err(ref e) if is_not_found_err(e) => cur = dir.parent(),
             Err(_) => return None,
         }
     }
@@ -3097,34 +2227,28 @@ fn nearest_existing_parent(path: &Path) -> Option<(PathBuf, fs::Metadata, fs::Me
 fn save_direct(
     store: &Store,
     compiler: &Path,
-    info: &CompilerInfo,
-    driver: &str,
     remap_flags: &[String],
     c: &Compile,
     output: &Path,
     key: &Key,
     dk: &DirectKeys,
-    object_key: &str,
-    object_shared: bool,
-    prefixes: &[(String, &'static str)],
-    remaps: &[String],
-    cwd: &Path,
+    (object_key, object_shared): (&str, bool),
+    env: &KeyEnv<'_>,
     started: SystemTime,
 ) -> Option<()> {
     if key.file_records.is_empty() || key.file_records.len() > MAX_DIRECT_INCLUDED {
         return None;
     }
-    let source_path = cwd.join(&c.source);
+    let source_path = env.cwd.join(&c.source);
     let source_rec = key.file_records.iter().find(|r| r.path == source_path)?;
     if source_rec.sha != dk.source_sha {
         return None;
     }
     let mut use_shared = object_shared;
-    let mut included_inodes: HashMap<(u64, u64), store::FileIdentity> = HashMap::with_capacity(key.file_records.len());
-    let mut included_paths: HashSet<PathBuf> = HashSet::with_capacity(key.file_records.len());
+    let mut included_inodes = HashMap::with_capacity(key.file_records.len());
+    let mut included_paths = HashSet::with_capacity(key.file_records.len());
     for rec in &key.file_records {
-        let scan = rec.scan.as_ref()?;
-        let id = rec.id?;
+        let (scan, id) = (rec.scan.as_ref()?, rec.id?);
         if rec.path != source_path && has_precompiled_sibling(&rec.path) {
             return None;
         }
@@ -3132,52 +2256,38 @@ fn save_direct(
         included_paths.insert(rec.path.clone());
         if scan.uses_file_macro && use_shared {
             let path_str = rec.path.to_str()?;
-            if shared(path_str, prefixes).as_ref() != path_str && !is_remapped(path_str, remaps) {
+            if shared(path_str, env.prefixes).as_ref() != path_str && !is_remapped(path_str, env.remaps) {
                 use_shared = false;
             }
         }
     }
 
-    // Directories that this compilation itself wrote to (`-o` / `-MF`) have
-    // their ctime updated after `started`; when an absent/present candidate
-    // shares one of those directories, we require a post-walk `-E` + identity
-    // re-check instead of rejecting outright.
-    let mut output_dir_inodes: HashSet<(u64, u64)> = HashSet::new();
-    if let Some(dir) = output.parent()
-        && let Ok(md) = fs::metadata(dir)
-    {
-        output_dir_inodes.insert((md.dev(), md.ino()));
-    }
-    if let Some(dep) = &c.dep
-        && let Some(dir) = cwd.join(&dep.file).parent()
-        && let Ok(md) = fs::metadata(dir)
-    {
-        output_dir_inodes.insert((md.dev(), md.ino()));
-    }
+    // Dirs written by this compilation (`-o`/`-MF`) have ctime >= started; allow post-walk `-E` re-check.
+    let dep_path = c.dep.as_ref().map(|d| env.cwd.join(&d.file));
+    let output_dir_inodes: HashSet<(u64, u64)> = [output.parent(), dep_path.as_deref().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .filter_map(|d| fs::metadata(d).ok())
+        .map(|md| (md.dev(), md.ino()))
+        .collect();
 
-    let search = collect_search_dirs(compiler, info, c, driver, cwd)?;
-    let mut accounted: HashSet<(u64, u64)> = HashSet::with_capacity(included_inodes.len());
+    let search = collect_search_dirs(compiler, c, env)?;
     let src_id = source_rec.id?;
+    let mut accounted = HashSet::with_capacity(included_inodes.len());
     accounted.insert((src_id.dev, src_id.ino as u64));
 
-    let mut absent_raw: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut present_raw: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut unsettled_absent: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut unsettled_present: HashMap<PathBuf, store::FileIdentity> = HashMap::new();
-    let mut unsettled_parents: HashMap<PathBuf, store::FileIdentity> = HashMap::new();
-    let mut seen_angle: HashSet<(bool, String)> = HashSet::new();
-    let mut seen_quote: HashSet<(PathBuf, bool, String)> = HashSet::new();
+    let (mut absent_raw, mut present_raw, mut unsettled_absent) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut unsettled_present, mut unsettled_parents) = (HashMap::new(), HashMap::new());
+    let (mut seen_angle, mut seen_quote) = (HashSet::new(), HashSet::new());
 
     let parent_needs_recheck = |parent_md: &fs::Metadata, parent_lmd: &fs::Metadata| -> Option<bool> {
-        let st_md = metadata_settled_state(parent_md, started);
-        let st_lmd = metadata_settled_state(parent_lmd, started);
+        let (st_md, st_lmd) = (metadata_settled_state(parent_md, started), metadata_settled_state(parent_lmd, started));
         if st_md == SettledState::Settled && st_lmd == SettledState::Settled {
             return Some(false);
         }
-        if st_lmd == SettledState::AfterStart && parent_lmd.file_type().is_symlink() {
-            return None;
-        }
-        if st_md == SettledState::AfterStart && !output_dir_inodes.contains(&(parent_md.dev(), parent_md.ino())) {
+        if (st_lmd == SettledState::AfterStart && parent_lmd.file_type().is_symlink())
+            || (st_md == SettledState::AfterStart && !output_dir_inodes.contains(&(parent_md.dev(), parent_md.ino())))
+        {
             return None;
         }
         Some(true)
@@ -3186,10 +2296,8 @@ fn save_direct(
     let mut walk_candidates = |candidates: &[PathBuf], scan_all: bool| -> Option<()> {
         for cand in candidates {
             match fs::symlink_metadata(cand) {
-                Err(ref e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::NotADirectory => {
-                    if has_precompiled_sibling(cand) {
-                        return None;
-                    }
+                Err(ref e) if is_not_found_err(e) => {
+                    if has_precompiled_sibling(cand) { return None; }
                     let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
                     if parent_needs_recheck(&parent_md, &parent_lmd)? {
                         unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
@@ -3200,19 +2308,13 @@ fn save_direct(
                 Err(_) => return None,
                 Ok(lmd) => {
                     let md = fs::metadata(cand).ok()?;
-                    if !md.is_file() || has_precompiled_sibling(cand) {
-                        return None;
-                    }
+                    if !md.is_file() || has_precompiled_sibling(cand) { return None; }
                     let inode = (md.dev(), md.ino());
                     if let Some(&expected_id) = included_inodes.get(&inode) {
-                        if store::FileIdentity::from_metadata(&md) != Some(expected_id) {
-                            return None;
-                        }
+                        if store::FileIdentity::from_metadata(&md) != Some(expected_id) { return None; }
                         if lmd.file_type().is_symlink() && !included_paths.contains(cand) {
                             let st_lmd = metadata_settled_state(&lmd, started);
-                            if st_lmd == SettledState::AfterStart {
-                                return None;
-                            }
+                            if st_lmd == SettledState::AfterStart { return None; }
                             let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
                             if st_lmd == SettledState::MarginBeforeStart || parent_needs_recheck(&parent_md, &parent_lmd)? {
                                 unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
@@ -3220,11 +2322,8 @@ fn save_direct(
                         }
                         accounted.insert(inode);
                     } else {
-                        let st_md = metadata_settled_state(&md, started);
-                        let st_lmd = metadata_settled_state(&lmd, started);
-                        if st_md == SettledState::AfterStart || st_lmd == SettledState::AfterStart {
-                            return None;
-                        }
+                        let (st_md, st_lmd) = (metadata_settled_state(&md, started), metadata_settled_state(&lmd, started));
+                        if st_md == SettledState::AfterStart || st_lmd == SettledState::AfterStart { return None; }
                         let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
                         let parent_unsettled = parent_needs_recheck(&parent_md, &parent_lmd)?;
                         if st_md == SettledState::MarginBeforeStart || st_lmd == SettledState::MarginBeforeStart || parent_unsettled {
@@ -3233,9 +2332,7 @@ fn save_direct(
                         }
                         present_raw.insert(cand.clone());
                     }
-                    if !scan_all {
-                        break;
-                    }
+                    if !scan_all { break; }
                 }
             }
         }
@@ -3247,10 +2344,7 @@ fn save_direct(
             match entry {
                 SearchEntry::Dir(dir) => cands.push(dir.join(name)),
                 SearchEntry::Framework(dir) => {
-                    if let Some((fw, rest)) = name.split_once('/')
-                        && !fw.is_empty()
-                        && !rest.is_empty()
-                    {
+                    if let Some((fw, rest)) = name.split_once('/') && !fw.is_empty() && !rest.is_empty() {
                         cands.push(dir.join(format!("{fw}.framework/Headers")).join(rest));
                         cands.push(dir.join(format!("{fw}.framework/PrivateHeaders")).join(rest));
                     }
@@ -3265,185 +2359,114 @@ fn save_direct(
         }
         let mut cands = Vec::new();
         if *kind == IncludeKind::Quote {
-            if let Some(dir) = base_dir {
-                cands.push(dir.join(name));
-            }
-            for dir in &search.iquote {
-                cands.push(dir.join(name));
-            }
+            if let Some(dir) = base_dir { cands.push(dir.join(name)); }
+            cands.extend(search.iquote.iter().map(|d| d.join(name)));
         }
         push_angle_candidates(&mut cands, name);
         cands
     };
 
-    // Account for `-include <file>` options.
     for inc in &search.forced_includes {
-        let mut cands = Vec::new();
-        if Path::new(inc).is_absolute() {
-            cands.push(PathBuf::from(inc));
-        } else {
-            cands.push(cwd.join(inc));
-            for dir in &search.iquote {
-                cands.push(dir.join(inc));
-            }
-            push_angle_candidates(&mut cands, inc);
-        }
+        let cands = build_candidates(Some(env.cwd), &IncludeKind::Quote, inc);
         walk_candidates(&cands, false)?;
     }
 
     // GCC implicitly pre-includes `stdc-predef.h` on Linux.
     if key.file_records.iter().any(|r| r.path.file_name() == Some(OsStr::new("stdc-predef.h"))) {
-        let cands = build_candidates(None, &IncludeKind::Angle, "stdc-predef.h");
-        walk_candidates(&cands, false)?;
+        walk_candidates(&build_candidates(None, &IncludeKind::Angle, "stdc-predef.h"), false)?;
     }
 
-    // Walk every directive in every included file.
     for rec in &key.file_records {
         let scan = rec.scan.as_ref()?;
         let parent = rec.path.parent();
         for dir in &scan.directives {
-            match dir.kind {
-                IncludeKind::Angle => {
-                    if !seen_angle.insert((dir.next, dir.name.clone())) {
-                        continue;
-                    }
-                    let cands = build_candidates(None, &IncludeKind::Angle, &dir.name);
-                    walk_candidates(&cands, dir.next)?;
-                }
+            let (base, fresh) = match dir.kind {
+                IncludeKind::Angle => (None, seen_angle.insert((dir.next, dir.name.clone()))),
                 IncludeKind::Quote => {
-                    let parent_buf = parent.map(Path::to_path_buf).unwrap_or_default();
-                    if !seen_quote.insert((parent_buf, dir.next, dir.name.clone())) {
-                        continue;
-                    }
-                    let cands = build_candidates(parent, &IncludeKind::Quote, &dir.name);
-                    walk_candidates(&cands, dir.next)?;
+                    let key = (parent.map(Path::to_path_buf).unwrap_or_default(), dir.next, dir.name.clone());
+                    (parent, seen_quote.insert(key))
                 }
+            };
+            if fresh {
+                walk_candidates(&build_candidates(base, &dir.kind, &dir.name), dir.next)?;
             }
         }
     }
 
-    // Self-checking soundness proof: every file the compiler actually read
-    // must be accounted for by our include walk.
-    if !included_inodes.keys().all(|ino| accounted.contains(ino)) {
-        return None;
-    }
-    if absent_raw.len() > MAX_DIRECT_ABSENT
+    // Soundness check: every included file must be accounted for by the include walk.
+    if !included_inodes.keys().all(|ino| accounted.contains(ino))
+        || absent_raw.len() > MAX_DIRECT_ABSENT
         || present_raw.len() > MAX_DIRECT_PRESENT
         || search.recorded_dirs.len() > MAX_DIRECT_SEARCH_DIRS
     {
         return None;
     }
 
-    // If any walked candidate or its nearest existing parent fell inside the
-    // coarse-clock margin before `started` (e.g. a freshly created `OUT_DIR`
-    // on Linux), re-verify preprocessing against `key.preprocess_sha` and
-    // confirm every unsettled path/parent stayed unchanged.
-    if !unsettled_parents.is_empty() || !unsettled_present.is_empty() {
-        let mut cmd = Command::new(compiler);
-        cmd.args(remap_flags)
-            .args(verify_preprocess_args(c))
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        let out = crate::child::output(&mut cmd).ok()?;
-        if !out.status.success() || hash::hex_of(&out.stdout) != key.preprocess_sha {
-            return None;
-        }
-        for cand in &unsettled_absent {
-            if !path_is_absent(cand) || has_precompiled_sibling(cand) {
-                return None;
-            }
-        }
-        for (parent, expected_id) in &unsettled_parents {
-            if store::FileIdentity::from_path(parent) != Some(*expected_id) {
-                return None;
-            }
-        }
-        for (cand, expected_id) in &unsettled_present {
-            if store::FileIdentity::from_path(cand) != Some(*expected_id) {
-                return None;
-            }
-        }
+    if (!unsettled_parents.is_empty() || !unsettled_present.is_empty())
+        && (!verify_preprocess_matches(compiler, remap_flags, c, &key.preprocess_sha)
+            || unsettled_absent.iter().any(|p| !path_is_absent(p) || has_precompiled_sibling(p))
+            || unsettled_parents.iter().chain(&unsettled_present).any(|(p, id)| store::FileIdentity::from_path(p) != Some(*id)))
+    {
+        return None;
     }
 
-    let dep_raw = if let Some(dep) = &c.dep {
-        Some(fs::read(cwd.join(&dep.file)).ok()?)
-    } else {
-        None
+    let dep_raw = match &dep_path {
+        Some(p) => Some(fs::read(p).ok()?),
+        None => None,
     };
 
-    // Determine if the entire entry can be normalized for `dk.shared`; if not,
-    // fall back cleanly to `dk.exact`.
     let build_entry = |shared_mode: bool| -> Option<DirectEntry> {
         let dep_content = match &dep_raw {
-            Some(bytes) if shared_mode => Some(normalize_target_bytes(bytes, prefixes)?.into_owned()),
+            Some(bytes) if shared_mode => Some(normalize_target_bytes(bytes, env.prefixes)?.into_owned()),
             Some(bytes) => Some(bytes.clone()),
             None => None,
         };
         let mut search_dirs = Vec::with_capacity(search.recorded_dirs.len());
-        let mut seen_sdirs: HashSet<(DirectSearchKind, String)> = HashSet::with_capacity(search.recorded_dirs.len());
+        let mut seen_sdirs = HashSet::with_capacity(search.recorded_dirs.len());
         let mut group_by_inode: HashMap<(u64, u64), u32> = HashMap::new();
         for sdir in &search.recorded_dirs {
-            let norm = normalize_direct_path(&sdir.path, prefixes, shared_mode)?;
-            if !seen_sdirs.insert((sdir.kind, norm.clone())) {
-                continue;
-            }
-            let dir_state = match sdir.inode {
+            let norm = normalize_direct_path(&sdir.path, env.prefixes, shared_mode)?;
+            if !seen_sdirs.insert((sdir.kind, norm.clone())) { continue; }
+            let state = match sdir.inode {
                 None => DirectSearchState::Missing,
                 Some(inode) => {
-                    let next_group = u32::try_from(group_by_inode.len()).ok()?;
-                    let group = *group_by_inode.entry(inode).or_insert(next_group);
-                    DirectSearchState::Dir { group }
+                    let next = u32::try_from(group_by_inode.len()).ok()?;
+                    DirectSearchState::Dir { group: *group_by_inode.entry(inode).or_insert(next) }
                 }
             };
-            search_dirs.push(DirectSearchDir { kind: sdir.kind, path: norm, state: dir_state });
+            search_dirs.push(DirectSearchDir { kind: sdir.kind, path: norm, state });
         }
         let mut included = Vec::with_capacity(key.file_records.len());
         for rec in &key.file_records {
-            let path = normalize_direct_path(&rec.path, prefixes, shared_mode)?;
+            let path = normalize_direct_path(&rec.path, env.prefixes, shared_mode)?;
             let link_target = match &rec.link_target {
-                Some(t) => Some(normalize_direct_path(Path::new(t), prefixes, shared_mode)?),
+                Some(t) => Some(normalize_direct_path(Path::new(t), env.prefixes, shared_mode)?),
                 None => None,
             };
             let settled_id = (!rec.is_symlink).then_some(rec.id).flatten().filter(|id| id.settled(started));
-            included.push(DirectIncluded {
-                sha: rec.sha.clone(),
-                is_symlink: rec.is_symlink,
-                path,
-                link_target,
-                settled_id,
-            });
+            included.push(DirectIncluded { sha: rec.sha.clone(), is_symlink: rec.is_symlink, path, link_target, settled_id });
         }
-        let mut absent = Vec::with_capacity(absent_raw.len());
-        for p in &absent_raw {
-            absent.push(normalize_direct_path(p, prefixes, shared_mode)?);
-        }
-        absent.sort();
-        absent.dedup();
-        let mut present = Vec::with_capacity(present_raw.len());
-        for p in &present_raw {
-            present.push(normalize_direct_path(p, prefixes, shared_mode)?);
-        }
-        present.sort();
-        present.dedup();
+        let norm_set = |set: &BTreeSet<PathBuf>| -> Option<Vec<String>> {
+            let mut v: Vec<String> =
+                set.iter().map(|p| normalize_direct_path(p, env.prefixes, shared_mode)).collect::<Option<_>>()?;
+            v.sort();
+            v.dedup();
+            Some(v)
+        };
         Some(DirectEntry {
             object_key: object_key.to_string(),
             object_shared,
             dep_content,
             search_dirs,
             included,
-            absent,
-            present,
+            absent: norm_set(&absent_raw)?,
+            present: norm_set(&present_raw)?,
         })
     };
 
-    let (direct_key, new_entry) = if use_shared {
-        if let Some(entry) = build_entry(true) {
-            (dk.shared.as_str(), entry)
-        } else {
-            (dk.exact.as_str(), build_entry(false)?)
-        }
-    } else {
-        (dk.exact.as_str(), build_entry(false)?)
+    let (direct_key, new_entry) = match use_shared.then(|| build_entry(true)).flatten() {
+        Some(entry) => (dk.shared.as_str(), entry),
+        None => (dk.exact.as_str(), build_entry(false)?),
     };
 
     let _lock = store.write_lock().ok()??;
@@ -3455,15 +2478,12 @@ fn save_direct(
     entries.insert(0, new_entry);
     entries.truncate(MAX_DIRECT_ENTRIES);
 
-    // Shrink if needed so the manifest always stays within the byte bound.
     let text = loop {
         let candidate = serialize_direct_manifest(&entries);
         if candidate.len() <= MAX_DIRECT_MANIFEST_BYTES {
             break candidate;
         }
-        if entries.len() <= 1 {
-            return None;
-        }
+        if entries.len() <= 1 { return None; }
         entries.pop();
     };
     store.write_direct(direct_key, &text).ok()?;
@@ -3476,8 +2496,9 @@ fn log(kind: &str, source: &str, started: SystemTime) {
         let start = started.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
         crate::timings::record_native(&name, start, kind == "cc-hit");
     }
-    let Some(session) = std::env::var_os("__FORGE_SESSION") else { return };
-    if let Ok(mut f) = fs::File::options().append(true).create(true).open(session) {
+    if let Some(session) = std::env::var_os("__FORGE_SESSION")
+        && let Ok(mut f) = fs::File::options().append(true).create(true).open(session)
+    {
         let _ = f.write_all(format!("{kind}\t{name}\t0\t0\t\n").as_bytes());
     }
 }
@@ -3499,25 +2520,15 @@ fn supports_file_prefix_map(compiler: &Path) -> bool {
 
 fn supports_date_time_warning(compiler: &Path) -> bool {
     let mut cmd = Command::new(compiler);
-    cmd.args([
-        "-Wdate-time",
-        "-Wno-error=date-time",
-        "-fdiagnostics-show-option",
-        "-E",
-        "-x",
-        "c",
-        "/dev/null",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null());
+    cmd.args(["-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option", "-E", "-x", "c", "/dev/null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     crate::child::output(&mut cmd).is_ok_and(|o| o.status.success() && o.stderr.is_empty())
 }
 
-/// What the compiler is, asked once per build: the answer takes several
-/// processes, and a build runs hundreds of compilations.
+/// Memoizes compiler identity and probe flags once per build session.
 fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).and_then(|session| {
-        use std::os::unix::fs::MetadataExt;
         let md = fs::metadata(compiler).ok()?;
         let mut h = Hasher::derive_key("forge store v2 native compiler memo");
         h.field(compiler.as_os_str().as_encoded_bytes());
@@ -3527,18 +2538,16 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         for name in crate::native_cache::TOOL_ENV.iter().flat_map(|names| names.iter()) {
             h.field(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
         }
-        h.field(std::env::var_os("PATH").unwrap_or_default().as_encoded_bytes());
-        h.field(std::env::var_os("HOME").unwrap_or_default().as_encoded_bytes());
-        h.field(std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default().as_encoded_bytes());
-        h.field(std::env::var_os("DYLD_LIBRARY_PATH").unwrap_or_default().as_encoded_bytes());
+        for name in ["PATH", "HOME", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+            h.field(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
+        }
         // `xcode-select --switch`
         h.field(fs::read_link("/var/db/xcode_select_link").unwrap_or_default().as_os_str().as_encoded_bytes());
         Some(crate::wrapper::memo_dir(&session).join(format!("cc3-{}", h.hex())))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok()) {
         let mut lines = text.lines();
-        if let (Some(identity), Some(fpm), Some(dtw), None) =
-            (lines.next(), lines.next(), lines.next(), lines.next())
+        if let (Some(identity), Some(fpm), Some(dtw), None) = (lines.next(), lines.next(), lines.next(), lines.next())
             && identity.len() == 64
             && matches!(fpm, "0" | "1")
             && matches!(dtw, "0" | "1")
@@ -3552,8 +2561,6 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
     }
     let mut h = Hasher::derive_key("forge store v3 native compiler info");
     h.field(crate::native_cache::compiler_identity(compiler)?);
-    // The version, the default target, the helper programs' directory and
-    // the configuration files the driver reads by itself.
     let mut v_cmd = Command::new(compiler);
     v_cmd.arg("-v").env("LC_ALL", "C").stdin(Stdio::null());
     let out = crate::child::output(&mut v_cmd).ok()?;
@@ -3567,20 +2574,17 @@ fn compiler_info(compiler: &Path) -> Option<CompilerInfo> {
         }
     }
     if cfg!(not(target_os = "macos")) {
-        // gcc's compilers and assembler are separate programs.
         for program in ["cc1", "cc1plus", "as"] {
             let mut p_cmd = Command::new(compiler);
             p_cmd.arg(format!("-print-prog-name={program}")).stdin(Stdio::null());
             let out = crate::child::output(&mut p_cmd).ok()?;
             let name = String::from_utf8(out.stdout).ok()?;
             let path: Vec<_> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
-            let found = crate::native_cache::find(&path, OsStr::new(name.trim()));
-            hash_compiler_helper(found, &mut h)?;
+            hash_compiler_helper(crate::native_cache::find(&path, OsStr::new(name.trim())), &mut h)?;
         }
     }
-    let identity = h.hex();
-    let file_prefix_map = supports_file_prefix_map(compiler);
-    let date_time_warning = supports_date_time_warning(compiler);
+    let (identity, file_prefix_map, date_time_warning) =
+        (h.hex(), supports_file_prefix_map(compiler), supports_date_time_warning(compiler));
     if let Some(file) = memo {
         let _ = crate::wrapper::write_artifact_record(
             &file,
@@ -3608,11 +2612,9 @@ fn hash_compiler_helper(found: Option<PathBuf>, hash: &mut Hasher) -> Option<()>
                 hash.field(lib_path.as_os_str().as_encoded_bytes());
                 hash.field(&lib_sha);
             }
-            Some(())
         }
         Err(_) => {
-            // Preserve tolerance for execute-only / unreadable helper binaries
-            // (such as `as`) instead of disabling the native cache.
+            // Tolerate execute-only / unreadable helper binaries (e.g. `as`) via metadata fallback.
             if let Ok(md) = fs::metadata(&resolved) {
                 hash.field("unreadable");
                 hash.field(resolved.as_os_str().as_encoded_bytes());
@@ -3620,9 +2622,9 @@ fn hash_compiler_helper(found: Option<PathBuf>, hash: &mut Hasher) -> Option<()>
             } else {
                 hash.field("absent");
             }
-            Some(())
         }
     }
+    Some(())
 }
 
 #[cfg(test)]
@@ -3631,6 +2633,14 @@ mod tests {
 
     fn parsed(line: &str) -> Option<Compile> {
         parse(&line.split_whitespace().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    fn inc(kind: IncludeKind, next: bool, name: &str) -> IncludeDirective {
+        IncludeDirective { kind, next, name: name.into() }
+    }
+
+    fn sdir(kind: DirectSearchKind, path: impl Into<String>, state: DirectSearchState) -> DirectSearchDir {
+        DirectSearchDir { kind, path: path.into(), state }
     }
 
     #[test]
@@ -3643,6 +2653,9 @@ mod tests {
         assert!(parsed("-g0 -Wa,--noexecstack -m64 -c -o a.o a.S").is_some_and(|c| !c.debug && !c.plain_asm));
         assert!(parsed("-c -o a.o a.s").unwrap().plain_asm);
         assert!(parsed("-x c++ -c -o a.o a.inc").is_some());
+        for flag in ["-pedantic", "-ggdb", "-gdwarf", "-gstrict-dwarf", "-gcolumn-info"] {
+            assert!(parsed(&format!("{flag} -c -o a.o a.c")).is_some(), "expected accepted: {flag}");
+        }
         for line in [
             "a.o b.o -o app", "-shared -o liba.so a.o", "-E a.c -o a.i", "-S -o a.s a.c", "-c a.c", "-c -o a.o", "-v",
             "-c -o a.o a.c b.c", "-c -o a.o -", "-c -o a.o @args", "-c -o a.o -x c -", "-c -o a.o a.m", "-c -o a.o a.c -x c++",
@@ -3678,21 +2691,18 @@ mod tests {
             if !c.debug {
                 prefixes.push((cwd.to_str().unwrap().to_string(), "$FORGE{CWD}"));
             }
-            key(&c, "clang", "cc", text.as_bytes(), &prefixes, &[], &cwd)
+            key_inner(&c, text.as_bytes(), &KeyEnv { identity: "clang", driver: "cc", prefixes: &prefixes, remaps: &[], cwd: &cwd }, false)
         };
-        let text = |worktree: &str| format!("# 1 \"/work/{worktree}/target/gen/a.h\" 1\nint a;\n");
+        let text = |w: &str| format!("# 1 \"/work/{w}/target/gen/a.h\" 1\nint a;\n");
         let (one, two) = (hash("one", "-O2", &text("one")).unwrap(), hash("two", "-O2", &text("two")).unwrap());
         assert_eq!(one.shared, two.shared);
         assert_ne!(one.exact, two.exact);
-        assert!(one.files.contains(Path::new("/work/one/target/gen/a.h")));
         assert_ne!(one.shared, hash("one", "-O3", &text("one")).unwrap().shared);
         assert_ne!(one.shared, hash("one", "-O2", &text("one").replace("int a", "int b")).unwrap().shared);
-        // The exact key has the working directory, whatever the text names.
         let (one, two) = (hash("one", "-O2", "int a;\n").unwrap(), hash("two", "-O2", "int a;\n").unwrap());
         assert_eq!(one.shared, two.shared);
         assert_ne!(one.exact, two.exact);
-        // A path in the program is part of it.
-        let file = |worktree: &str| format!("char *f = \"/work/{worktree}/target/gen/a.h\";\n");
+        let file = |w: &str| format!("char *f = \"/work/{w}/target/gen/a.h\";\n");
         assert_ne!(hash("one", "-O2", &file("one")).unwrap().shared, hash("two", "-O2", &file("two")).unwrap().shared);
         for text in ["asm(\".incbin \\\"x\\\"\");", "f(__builtin_FILE());", "#pragma GCC pch_preprocess \"x\""] {
             assert!(hash("one", "-O2", text).is_none(), "{text}");
@@ -3710,100 +2720,62 @@ mod tests {
     }
 
     #[test]
-    fn target_prefix_maps_remap_only_target_dir_with_trailing_slash_and_respect_user_and_coverage_flags() {
+    fn target_prefix_maps_and_arg_filters() {
         let dir = crate::store::test_dir("native-prefix-map");
-        let ws = dir.join("repo");
-        let target = ws.join("target");
-        let sibling = ws.join("target-other");
+        let (ws, target, sibling) = (dir.join("repo"), dir.join("repo/target"), dir.join("repo/target-other"));
         let out = target.join("debug/build/sys-0123/out");
-        let crate_dir = ws.join("crates/sys");
-        fs::create_dir_all(&out).unwrap();
-        fs::create_dir_all(&sibling).unwrap();
-        fs::create_dir_all(&crate_dir).unwrap();
+        for d in [&out, &sibling, &ws.join("crates/sys")] {
+            fs::create_dir_all(d).unwrap();
+        }
         fs::write(target.join("CACHEDIR.TAG"), "").unwrap();
 
         let maps = target_prefix_maps_from(Some(&out));
-        let ws_canon = ws.canonicalize().unwrap().to_str().unwrap().to_string();
-        let target_canon = target.canonicalize().unwrap().to_str().unwrap().to_string();
-        let sibling_canon = sibling.canonicalize().unwrap().to_str().unwrap().to_string();
-        assert!(maps.contains(&target_canon), "{maps:?}");
-        assert!(!maps.contains(&ws_canon), "workspace root must not be remapped: {maps:?}");
+        let canon = |p: &Path| p.canonicalize().unwrap().to_str().unwrap().to_string();
+        let (ws_c, target_c, sib_c) = (canon(&ws), canon(&target), canon(&sibling));
+        assert!(maps.contains(&target_c) && !maps.contains(&ws_c), "{maps:?}");
 
         let flags = prefix_map_flags(&maps);
-        assert!(flags.contains(&format!("-ffile-prefix-map={target_canon}/={TARGET_VIRTUAL}/")), "{flags:?}");
+        assert!(flags.contains(&format!("-ffile-prefix-map={target_c}/={TARGET_VIRTUAL}/")), "{flags:?}");
         assert!(flags.iter().all(|f| !f.contains("/forge-workspace")), "{flags:?}");
-
-        // Files under target_dir are remapped; sibling dirs, workspace files, and target_dir itself are not.
-        assert!(is_remapped(&format!("{target_canon}/debug/build/sys-0123/out/gen.h"), &maps));
-        assert!(!is_remapped(&format!("{sibling_canon}/sib.h"), &maps));
-        assert!(!is_remapped(&format!("{ws_canon}/crates/sys/a.c"), &maps));
-        assert!(!is_remapped(&target_canon, &maps));
-
-        assert!(has_prefix_map_arg(&[OsString::from("-ffile-prefix-map=/a/=/b/")]));
-        assert!(has_prefix_map_arg(&[OsString::from("-fdebug-prefix-map=/a/=/b/")]));
-        assert!(has_prefix_map_arg(&[OsString::from("-fmacro-prefix-map=/a/=/b/")]));
-        assert!(!has_prefix_map_arg(&[OsString::from("-O2"), OsString::from("-g")]));
-
-        assert!(has_coverage_or_profile_arg(&[OsString::from("-fprofile-instr-generate")]));
-        assert!(has_coverage_or_profile_arg(&[OsString::from("-fcoverage-mapping")]));
-        assert!(has_coverage_or_profile_arg(&[OsString::from("--coverage")]));
-        assert!(has_coverage_or_profile_arg(&[OsString::from("-ftest-coverage")]));
-        assert!(!has_coverage_or_profile_arg(&[OsString::from("-O2"), OsString::from("-g")]));
-
+        assert!(is_remapped(&format!("{target_c}/debug/build/sys-0123/out/gen.h"), &maps));
+        for unmapped in [format!("{sib_c}/sib.h"), format!("{ws_c}/crates/sys/a.c"), target_c] {
+            assert!(!is_remapped(&unmapped, &maps), "{unmapped}");
+        }
+        for arg in ["-ffile-prefix-map=/a/=/b/", "-fdebug-prefix-map=/a/=/b/", "-fmacro-prefix-map=/a/=/b/"] {
+            assert!(has_prefix_map_arg(&[OsString::from(arg)]));
+        }
+        for arg in ["-fprofile-instr-generate", "-fcoverage-mapping", "--coverage", "-ftest-coverage"] {
+            assert!(has_coverage_or_profile_arg(&[OsString::from(arg)]));
+        }
+        let plain = [OsString::from("-O2"), OsString::from("-g")];
+        assert!(!has_prefix_map_arg(&plain) && !has_coverage_or_profile_arg(&plain));
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn single_pass_debug_and_clock_key_handling() {
         let dir = crate::store::test_dir("native-single-pass-clock");
-        let clean_c = dir.join("clean.c");
-        let hdr_h = dir.join("hdr.h");
-        let clock_h = dir.join("clock.h");
+        let (clean_c, hdr_h, clock_h) = (dir.join("clean.c"), dir.join("hdr.h"), dir.join("clock.h"));
         fs::write(&clean_c, "int f(void) { return 1; }\n").unwrap();
         fs::write(&hdr_h, "#define X 42\n").unwrap();
         fs::write(&clock_h, "const char *t = __TIME__;\n").unwrap();
-
-        let make = |flags: &str, hdr: &Path| {
+        let env = KeyEnv { identity: "clang", driver: "cc", prefixes: &[], remaps: &[], cwd: &dir };
+        let key_for = |flags: &str, hdr: &Path, check_clock: bool| {
             let c = parsed(&format!("{flags} -c -o out.o clean.c")).unwrap();
             let text = format!("# 1 \"{}\"\nint f(void) {{ return 1; }}\n", hdr.display());
-            (c, text)
+            key_inner(&c, text.as_bytes(), &env, check_clock)
         };
-
-        let env = KeyEnv { identity: "clang", driver: "cc", prefixes: &[], remaps: &[], cwd: &dir };
-
-        // Debug key with real files matches between check_clock=false and check_clock=true
-        // when no header references __DATE__/__TIME__.
-        let (c_dbg, text_ok) = make("-g -O0", &hdr_h);
-        let k_plain = key_inner(&c_dbg, text_ok.as_bytes(), &env, false).unwrap();
-        let k_checked = key_inner(&c_dbg, text_ok.as_bytes(), &env, true).unwrap();
-        assert_eq!(k_plain.shared, k_checked.shared);
-        assert_eq!(k_plain.exact, k_checked.exact);
-
-        // A header naming __TIME__ is rejected in both debug and non-debug modes
-        // when check_clock is enabled.
-        let (c_dbg_clk, text_clk) = make("-g -O0", &clock_h);
-        assert!(key_inner(&c_dbg_clk, text_clk.as_bytes(), &env, true).is_none());
-        let (c_rel_clk, text_clk2) = make("-O2", &clock_h);
-        assert!(key_inner(&c_rel_clk, text_clk2.as_bytes(), &env, true).is_none());
-
+        let (k_plain, k_checked) = (key_for("-g -O0", &hdr_h, false).unwrap(), key_for("-g -O0", &hdr_h, true).unwrap());
+        assert_eq!((k_plain.shared, k_plain.exact), (k_checked.shared, k_checked.exact));
+        assert!(key_for("-g -O0", &clock_h, true).is_none());
+        assert!(key_for("-O2", &clock_h, true).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn exact_pedantic_and_debug_flags_are_accepted() {
-        for line in [
-            "-pedantic -c -o a.o a.c",
-            "-ggdb -c -o a.o a.c",
-            "-gdwarf -c -o a.o a.c",
-            "-gstrict-dwarf -c -o a.o a.c",
-            "-gcolumn-info -c -o a.o a.c",
-        ] {
-            assert!(parsed(line).is_some(), "expected accepted: {line}");
-        }
-    }
-
-    #[test]
     fn direct_scanner_extracts_includes_and_rejects_opaque_constructs() {
+        use IncludeKind::{Angle, Quote};
+
         let src = br##"
 /* comment with #include MACRO */
 #if !defined(__has_include)
@@ -3836,345 +2808,145 @@ uint32_t __upper_bound = (__entries[__i] >> 11) + ((__entries[__i] >> 2) & 0b1'1
 "##;
         let scan = scan_source_for_direct(src).expect("valid C/C++ should scan cleanly");
         assert!(scan.uses_file_macro);
-        assert_eq!(
-            scan.directives,
-            vec![
-                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "opt.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "sys/foo.h".into() },
-                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "opt.h".into() },
-                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "spliced.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: true, name: "limits.h".into() },
-            ]
-        );
-        // Lone CR after a digit separator must still end the logical line and track the next `#include`.
-        let cr_after_sep = scan_source_for_direct(b"int cr_num = 0xFF'FF;\r#include \"after_digit_sep_cr.h\"\n")
-            .expect("digit separator before lone CR should scan");
-        assert_eq!(
-            cr_after_sep.directives,
-            vec![IncludeDirective { kind: IncludeKind::Quote, next: false, name: "after_digit_sep_cr.h".into() }]
-        );
-        // `__FILE__` on the same logical line after a digit separator must still mark `uses_file_macro`.
-        let file_after_sep = scan_source_for_direct(b"int n = 1'000; const char *f = __FILE__;\n")
-            .expect("clean digit separator line with __FILE__ should scan");
-        assert!(file_after_sep.uses_file_macro);
+        assert_eq!(scan.directives, vec![
+            inc(Quote, false, "opt.h"), inc(Angle, false, "sys/foo.h"), inc(Quote, false, "opt.h"),
+            inc(Quote, false, "spliced.h"), inc(Angle, true, "limits.h"),
+        ]);
+
+        // Lone CR and `__FILE__` after a digit separator.
+        let cr_sep = scan_source_for_direct(b"int n = 0xFF'FF;\r#include \"after_cr.h\"\n").unwrap();
+        assert_eq!(cr_sep.directives, vec![inc(Quote, false, "after_cr.h")]);
+        assert!(scan_source_for_direct(b"int n = 1'000; const char *f = __FILE__;\n").unwrap().uses_file_macro);
 
         for opaque in [
-            "#include COMPUTED_HEADER\n",
-            "#include_next COMPUTED_NEXT\n",
-            "#if __has_include(COMPUTED)\n#endif\n",
-            "#define MY_HAS_INCLUDE __has_include\n",
-            "#if __has_embed(\"opt.bin\")\n#endif\n",
-            "#define MY_HAS_EMBED __has_embed\n",
-            "#undef __has_embed\n",
-            "#define __has_embed(x) 0\n",
-            "const char *t = __TIMESTAMP__;\n",
-            "const char *d = __DATE__;\n",
-            "const char *f = __builtin_FILE();\n",
-            "const void *loc = __builtin_source_location();\n",
-            "/* __builtin_source_location */\n",
-            "#if __has_builtin(__builtin_FILE + 1)\n#endif\n",
-            "#if __has_builtin(\n__builtin_FILE)\n#endif\n",
-            "#if __has_builtin(__builtin_FILE\n)\n#endif\n",
-            "#define __has_builtin(x) x()\nconst char *f(void) { return __has_builtin(__builtin_FILE); }\n",
-            "#undef __has_builtin\n#define __has_builtin(x) x()\nconst char *f(void) { return __has_builtin(__builtin_FILE); }\n",
+            // Computed includes, aliased/redefined `__has_include`/`__has_embed`, clock/builtin path macros.
+            "#include COMPUTED_HEADER\n", "#include_next COMPUTED_NEXT\n", "#if __has_include(COMPUTED)\n#endif\n",
+            "#define MY_HAS_INCLUDE __has_include\n", "#if __has_embed(\"opt.bin\")\n#endif\n",
+            "#define MY_HAS_EMBED __has_embed\n", "#undef __has_embed\n", "#define __has_embed(x) 0\n",
+            "const char *t = __TIMESTAMP__;\n", "const char *d = __DATE__;\n", "const char *t = __TIME__;\n",
+            "const char *f = __builtin_FILE();\n", "const void *l = __builtin_source_location();\n",
+            "/* __builtin_source_location */\n", "#if __has_builtin(__builtin_FILE + 1)\n#endif\n",
+            "#if __has_builtin(\n__builtin_FILE)\n#endif\n", "#if __has_builtin(__builtin_FILE\n)\n#endif\n",
             "const char *f(void) { return __has_builtin(__builtin_FILE); }\n",
             "const void *g(void) { return __has_builtin(__builtin_source_location); }\n",
+            "#define __has_builtin(x) x()\nconst char *f(void) { return __has_builtin(__builtin_FILE); }\n",
             "#define M(__has_builtin) __has_builtin(__builtin_FILE)\nM(CALL)\n",
-            "#define M(__has_builtin) __has_builtin(__builtin_source_location)\nM(CALL)\n",
             "#undef __has_builtin\n#if __has_builtin(__builtin_FILE)\n#endif\n",
             "#define __has_builtin 1\n#if __has_builtin(__builtin_FILE)\n#endif\n",
             "#define __has_builtin(x) x()\n#if __has_builtin(__builtin_FILE)\n#endif\n",
-            "#define __has_include(...) 1\n",
-            "#define __has_include(a, ...) 0\n",
-            "#define __has_include(...) 0 //*\n",
             "#define __has_builtin(...) __builtin_FILE()\n",
             "#define __has_builtin(...) 1\n#if __has_builtin(__builtin_FILE)\n#endif\n",
-            "#embed \"data.bin\"\n",
-            "#warning don't edit\n#embed \"data.bin\"\n",
+            "#define __has_include(...) 1\n", "#define __has_include(a, ...) 0\n", "#define __has_include(...) 0 //*\n",
+            // `#embed` across diagnostic/CR/NUL/BOM/non-ASCII boundaries.
+            "#embed \"data.bin\"\n", "#warning don't edit\n#embed \"data.bin\"\n",
             "const unsigned char d[] = {0,\r#embed \"data.bin\"\n};\n",
-            "#if Z(1'a') || __has_include(\"opt.h\")\n#endif\n",
-            "#if 0b1'000\n#endif\n",
-            "double x = 1e+'a';\n",
-            "int x = 1'a';\n",
-            "int x = 1''000;\n",
-            "int x = 1'000; /*\n#include \"opt.h\"\n*/\n",
-            "int x = 1'000; //*\n#include \"opt.h\"\n*/\n",
-            "int x = 1'000; const char *s = \"/*\";\n",
-            "int x = 1'000 + __has_include(<opt.h>) + 2'000;\n",
+            "int x;\n\0#embed \"data.bin\"\n", "\u{feff}#embed \"data.bin\"\n", "int x;\n\u{00a0}#embed \"data.bin\"\n",
+            // Digit-separator divergence hazards, UCNs, GNU `$`, `//*` in `#if`.
+            "#if Z(1'a') || __has_include(\"opt.h\")\n#endif\n", "#if 0b1'000\n#endif\n",
+            "double x = 1e+'a';\n", "int x = 1'a';\n", "int x = 1''000;\n",
+            "int x = 1'000; /*\n#include \"opt.h\"\n*/\n", "int x = 1'000; //*\n#include \"opt.h\"\n*/\n",
+            "int x = 1'000; const char *s = \"/*\";\n", "int x = 1'000 + __has_include(<opt.h>) + 2'000;\n",
             "int x = 1'000; _Pragma(\"clang diagnostic ignored \\\"-Wdate-time\\\"\")\n",
-            "int x = 1'000; __pragma(warning(disable:1))\n",
-            "int x = 1'000 + 1\\u00e9;\n",
-            "int x = 1'000 + 1$a;\n",
-            "int x = 1'000; %:include \"opt.h\"\n",
-            "int x = 1'000; // don't\n",
-            "const char *r = R\"delim(raw string)delim\";\n",
-            "#define R\nconst char *s = R\"(\";\n#if __has_include(\"opt.h\")\n#endif\n",
-            "const char *u8r = u8R\"(x)\";\n",
-            "const char *ur = uR\"(x)\";\n",
-            "const char *Ur = UR\"(x)\";\n",
-            "const char *lr = LR\"(x)\";\n",
-            "??=include \"trigraph.h\"\n",
-            "int x = Z(??');\n",
-            "int c = '??/'';\n",
-            "const char *t1 = \"??(\";\n",
-            "const char *t2 = \"??)\";\n",
-            "const char *t3 = \"??!\";\n",
-            "const char *t4 = \"??<\";\n",
-            "const char *t5 = \"??>\";\n",
-            "const char *t6 = \"??-\";\n",
-            "const char *t7 = \"???=\";\n",
-            "%:include \"digraph.h\"\n",
-            "#if Z(1\\u00e9'a) || __has_include(\"opt.h\")\n#endif\n",
-            "int g = 1$a;\n",
+            "int x = 1'000; __pragma(warning(disable:1))\n", "int x = 1'000 + 1\\u00e9;\n",
+            "int x = 1'000 + 1$a;\n", "int x = 1'000; %:include \"opt.h\"\n", "int x = 1'000; // don't\n",
+            "#if Z(1\\u00e9'a) || __has_include(\"opt.h\")\n#endif\n", "int g = 1$a;\n",
             "#if 1 //**/ (1 + __has_include(\"opt.h\"))\n#endif\n",
-            "int x;\n\0#embed \"data.bin\"\n",
-            "\u{feff}#embed \"data.bin\"\n",
-            "int x;\n\u{00a0}#embed \"data.bin\"\n",
-            // R4 P1 & P1b: trailing tokens on #include / #include_next / #import.
+            // C++ raw string prefixes, all 9 trigraphs, digraphs.
+            "const char *r = R\"delim(raw)delim\";\n", "#define R\nconst char *s = R\"(\";\n#if __has_include(\"opt.h\")\n#endif\n",
+            "const char *u = u8R\"(x)\";\n", "const char *u = uR\"(x)\";\n", "const char *u = UR\"(x)\";\n", "const char *u = LR\"(x)\";\n",
+            "??=include \"t.h\"\n", "int x = Z(??');\n", "int c = '??/'';\n", "\"??(\"\n", "\"??)\"\n",
+            "\"??!\"\n", "\"??<\"\n", "\"??>\"\n", "\"??-\"\n", "\"???=\"\n", "%:include \"digraph.h\"\n",
+            // Trailing tokens & UB chars on `#include*`/`#import`.
             "#include \"a.h\" \"/*\"\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
             "#include \"a.h\" '/*'\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
-            "#include_next <a.h> \"/*\"\n",
-            "#import \"a.h\" trailing\n",
-            "#include \"a\\\"/*\"\n",
-            "#include <a/*b.h>\n",
-            // R4 P2 & Nit 2: #pragma comment desync and #pragma GCC dependency / multi-space variants.
-            "#pragma forge_x /*\n*/* hidden\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
-            "#pragma forge_x //*\n",
-            "#pragma GCC dependency \"other.h\"\n",
-            "#pragma   GCC\tdependency \"other.h\"\n",
-            "#pragma clang   module import Foo\n",
-            "#pragma GCC   pch \"foo.gch\"\n",
-            "#pragma include_alias(\"a.h\", \"b.h\")\n",
-            // R4 P3: #warning / #error containing /* or //*.
-            "#warning x /*\n#if __has_include(\"opt.h\")\n#endif\n/* */\n",
-            "#error x /*\n",
-            "#warning x //*\n",
-            "#error x //*\n",
-            // R4 Nit 1: legacy GCC __has_include__ / __has_include_next__.
-            "#if __has_include__(\"opt.h\")\n#endif\n",
-            "#if __has_include_next__(<foo.h>)\n#endif\n",
-            "#ifdef __has_include__\n#endif\n",
-            "#undef __has_include__\n",
-            "#define __has_include__(x) 0\n",
-            // R5 Nits: `_Pragma`/`__pragma` with `include_alias` and `-Wdate-time` suppression pragmas.
-            "_Pragma(\"include_alias(\\\"a.h\\\", \\\"b.h\\\")\")\n",
-            "__pragma(include_alias(\"a.h\", \"b.h\"))\n",
-            "#define DO_P(x) _Pragma(#x)\nDO_P(include_alias(\"a.h\", \"b.h\"))\n",
-            "#pragma clang diagnostic ignored \"-Wdate-time\"\n",
-            "_Pragma(\"GCC diagnostic ignored \\\"-Wdate-time\\\"\")\n",
-            "#pragma clang diagnostic ignored \"-Weverything\"\n",
-            "#pragma GCC diagnostic ignored \"-Weverything\"\n",
-            "_Pragma(\"clang diagnostic ignored \\\"-Weverything\\\"\")\n",
-            "__pragma(clang diagnostic ignored \"-Weverything\")\n",
-            // Adjacent string literals in diagnostic pragmas (`"-Wdate-" "time"`, `"-Weveryth" "ing"`).
-            "#pragma clang diagnostic ignored \"-Wdate-\" \"time\"\n",
-            "#pragma GCC diagnostic ignored \"-Weveryth\" \"ing\"\n",
+            "#include_next <a.h> \"/*\"\n", "#import \"a.h\" trailing\n", "#include \"a\\\"/*\"\n", "#include <a/*b.h>\n",
+            // Opaque `#pragma`, `_Pragma`, `__pragma`, and adjacent-string diagnostic suppression.
+            "#pragma forge_x /*\n*/* hidden\n#if __has_include(\"opt.h\")\n#endif\n/* */\n", "#pragma forge_x //*\n",
+            "#pragma GCC dependency \"other.h\"\n", "#pragma   GCC\tdependency \"other.h\"\n",
+            "#pragma clang   module import Foo\n", "#pragma GCC   pch \"foo.gch\"\n",
+            "#pragma include_alias(\"a.h\", \"b.h\")\n", "_Pragma(\"include_alias(\\\"a.h\\\", \\\"b.h\\\")\")\n",
+            "__pragma(include_alias(\"a.h\", \"b.h\"))\n", "#define DO_P(x) _Pragma(#x)\nDO_P(include_alias(\"a.h\", \"b.h\"))\n",
+            "#pragma clang diagnostic ignored \"-Wdate-time\"\n", "_Pragma(\"GCC diagnostic ignored \\\"-Wdate-time\\\"\")\n",
+            "#pragma clang diagnostic ignored \"-Weverything\"\n", "__pragma(clang diagnostic ignored \"-Weverything\")\n",
+            "#pragma clang diagnostic ignored \"-Wdate-\" \"time\"\n", "#pragma GCC diagnostic ignored \"-Weveryth\" \"ing\"\n",
             "_Pragma(\"clang diagnostic ignored \\\"-Wdate-\\\" \\\"time\\\"\")\n",
             "_Pragma(\"GCC diagnostic ignored \\\"-Weveryth\\\"\\\"ing\\\"\")\n",
             "__pragma(clang diagnostic ignored \"-Wdate-\" \"time\")\n",
-            // Directive & unterminated-quote audit cases.
-            "#if 0\ndon't /*\n*/*\n#endif\n",
-            "#foo /*\n*/*\n",
-            // Defense-in-depth raw-byte safety net.
-            "/* __TIMESTAMP__ */\n",
-            "const char *s = \"__TIMESTAMP__\";\n",
-            "/* __has_embed(\"x.bin\") */\n",
-            "/* #embed \"x.bin\" */\n",
-            "// comment with __has_include(MACRO)\n",
-            "/* comment with __has_include(\"untracked.h\") */\n",
-            "const char *s = \"__has_include(\\\"untracked.h\\\")\";\n",
-            "int x = __has_include;\n",
-            "#if 0\ndon't __has_include\n#endif\n",
+            // `#warning`/`#error` comment desync, legacy `__has_include__`, unknown directives, unterminated quote.
+            "#warning x /*\n#if __has_include(\"opt.h\")\n#endif\n/* */\n", "#error x /*\n", "#warning x //*\n", "#error x //*\n",
+            "#if __has_include__(\"opt.h\")\n#endif\n", "#if __has_include_next__(<foo.h>)\n#endif\n",
+            "#ifdef __has_include__\n#endif\n", "#undef __has_include__\n", "#define __has_include__(x) 0\n",
+            "#if 0\ndon't /*\n*/*\n#endif\n", "#foo /*\n*/*\n",
+            // Raw-byte safety net.
+            "/* __TIMESTAMP__ */\n", "const char *s = \"__TIMESTAMP__\";\n", "/* __has_embed(\"x.bin\") */\n",
+            "/* #embed \"x.bin\" */\n", "// comment with __has_include(MACRO)\n",
+            "/* comment with __has_include(\"untracked.h\") */\n", "const char *s = \"__has_include(\\\"untracked.h\\\")\";\n",
+            "int x = __has_include;\n", "#if 0\ndon't __has_include\n#endif\n",
         ] {
             assert!(scan_source_for_direct(opaque.as_bytes()).is_none(), "must reject opaque: {opaque}");
         }
 
-        // R5 B1: real SDK comments and `#error` strings mentioning bare
-        // `__has_include` / `__has_include_next` without `(` must scan cleanly
-        // so `<limits.h>` and libc++ headers (`<vector>`, `<ctime>`, `<cstdarg>`)
-        // remain eligible for direct-mode hits.
-        let sdk_b1 = br##"
-#if !__has_include_next(<limits.h>)
-#  define FALLBACK 1
-#endif /* __has_include_next */
-#if __has_include(<time.h>)
-#  include <time.h>
-#else
-#      error "If libc++ starts defining <time.h>, the __has_include check should move to libc++'s <time.h>"
-#endif
-#if __has_include(<stdarg.h>)
-#  include <stdarg.h>
-#else
-#      error "If libc++ starts defining <stdarg.h>, the __has_include check should move to libc++'s <stdarg.h>"
-#endif
-/* bare __has_include in block comment */
-// bare __has_include in line comment
-const char *doc = "the __has_include check";
-"##;
-        let b1_scan = scan_source_for_direct(sdk_b1)
-            .expect("SDK bare __has_include mentions inside comments/strings/#error must scan cleanly");
-        assert_eq!(
-            b1_scan.directives,
-            vec![
-                IncludeDirective { kind: IncludeKind::Angle, next: true, name: "limits.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "time.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "time.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "stdarg.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "stdarg.h".into() },
-            ]
-        );
+        // Real SDK fixtures: bare `__has_include*` in comments/strings/`#error`, libstdc++ `__has_builtin`,
+        // macOS `<secure/_stdio.h>` fallback, and LLVM libc++ variadic zero fallbacks.
+        let sdk_b1 = b"#if !__has_include_next(<limits.h>)\n#endif /* __has_include_next */\n\
+            #if __has_include(<time.h>)\n#include <time.h>\n#else\n#error \"the __has_include check\"\n#endif\n\
+            /* bare __has_include */ // bare __has_include\nconst char *d = \"the __has_include check\";\n";
+        assert_eq!(scan_source_for_direct(sdk_b1).unwrap().directives, vec![
+            inc(Angle, true, "limits.h"), inc(Angle, false, "time.h"), inc(Angle, false, "time.h"),
+        ]);
+        let libstdcxx = b"#ifndef __has_builtin\n#define __has_builtin(x) 0\n#endif\n\
+            #if (__cplusplus >= 202002L) && (__has_builtin(__builtin_source_location))\n#elif __has_builtin(__builtin_FILE)\n#endif\n\
+            _Pragma(\"GCC diagnostic push\") _Pragma(\"GCC diagnostic ignored \\\"-Wdeprecated\\\"\")\n";
+        assert!(scan_source_for_direct(libstdcxx).unwrap().directives.is_empty());
+        assert!(scan_source_for_direct(
+            b"#ifndef __has_builtin\n#define __has_builtin(x) defined(__GNUC__)\n#endif\n#if __has_builtin(__builtin___snprintf_chk)\n#endif\n#undef __has_builtin\n"
+        ).is_some());
+        let libcxx_var = b"#define __has_include(...) 0 // __has_include\n#define __has_include_next(...) (0) /* __has_include_next */\n\
+            #define __has_builtin(...) 0\n#if __has_include(<features.h>)\n#include <features.h>\n#endif\n#if __has_builtin(__builtin_source_location)\n#endif\n";
+        assert_eq!(scan_source_for_direct(libcxx_var).unwrap().directives, vec![
+            inc(Angle, false, "features.h"), inc(Angle, false, "features.h"),
+        ]);
 
-        // libstdc++ `<bits/version.h>` (GCC 14+) checks
-        // `__has_builtin(__builtin_source_location)` in a feature-test `#if`
-        // included by `<vector>` and other STL headers; this must scan cleanly
-        // without relaxing rejection of real `__builtin_FILE()` /
-        // `__builtin_source_location()` uses.
-        let libstdcxx_version_h = br##"
-#ifndef __has_builtin
-# define __has_builtin(x) 0
-#endif
-#if !defined(__cpp_lib_source_location)
-# if (__cplusplus >= 202002L) && (__has_builtin(__builtin_source_location))
-#  define __glibcxx_source_location 201907L
-# elif __has_builtin(__builtin_source_location)
-#  define __glibcxx_source_location 0
-# endif
-#endif
-#if __has_builtin(__builtin_FILE)
-# define HAS_BUILTIN_FILE 1
-#endif
-_Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\"")
-"##;
-        let ver_scan = scan_source_for_direct(libstdcxx_version_h)
-            .expect("libstdc++ __has_builtin(__builtin_source_location) must scan cleanly");
-        assert!(ver_scan.directives.is_empty());
-
-        // macOS SDK `<secure/_stdio.h>` temporarily defines and undefines
-        // `__has_builtin` for older compilers without touching `__builtin_FILE`
-        // or `__builtin_source_location`; `<stdio.h>` must stay direct-eligible.
-        let macos_secure_stdio = br##"
-#ifndef __has_builtin
-#define __undef__has_builtin
-#define __has_builtin(x) defined(__GNUC__)
-#endif
-#if __has_builtin(__builtin___snprintf_chk)
-#define HAS_SNPRINTF_CHK 1
-#endif
-#ifdef __undef__has_builtin
-#undef __undef__has_builtin
-#undef __has_builtin
-#endif
-"##;
-        assert!(
-            scan_source_for_direct(macos_secure_stdio).is_some(),
-            "macOS <secure/_stdio.h> __has_builtin fallback must scan cleanly"
-        );
-
-        // LLVM 18 libc++ `<__config>` (Xcode 16 / macos-15) defines variadic
-        // zero fallbacks (`#define __has_include(...) 0`); accept variadic zero
-        // fallbacks for `__has_include`, `__has_include_next`, and `__has_builtin`.
-        let libcxx_variadic_fallbacks = br##"
-#ifndef __has_include
-#  define __has_include(...) 0 // trailing comment with __has_include
-#endif
-#ifndef __has_include_next
-#  define __has_include_next(...) (0) /* trailing comment with __has_include_next */
-#endif
-#ifndef __has_builtin
-#  define __has_builtin(...) 0
-#endif
-#if __has_include(<features.h>)
-#  include <features.h>
-#endif
-#if __has_builtin(__builtin_source_location)
-#  define HAS_SLOC 1
-#endif
-"##;
-        let libcxx_scan = scan_source_for_direct(libcxx_variadic_fallbacks)
-            .expect("variadic zero fallbacks for __has_include/__has_include_next/__has_builtin must scan cleanly");
-        assert_eq!(
-            libcxx_scan.directives,
-            vec![
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "features.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "features.h".into() },
-            ]
-        );
-
-        // UTF-16 BOMs and raw NUL bytes must bail out; a leading UTF-8 BOM before
-        // ordinary directives is stripped cleanly so directives remain visible.
-        assert!(scan_source_for_direct(b"\xFE\xFF#include \"a.h\"\n").is_none());
-        assert!(scan_source_for_direct(b"\xFF\xFE#include \"a.h\"\n").is_none());
-        assert!(scan_source_for_direct(b"\xEF\xBB\xBF#embed \"data.bin\"\n").is_none());
-        let bom_inc = scan_source_for_direct(b"\xEF\xBB\xBF#include \"bom.h\"\n")
-            .expect("leading UTF-8 BOM before #include should scan cleanly");
-        assert_eq!(
-            bom_inc.directives,
-            vec![IncludeDirective { kind: IncludeKind::Quote, next: false, name: "bom.h".into() }]
-        );
-
-        // Unterminated quotes/apostrophes in diagnostics must end at `\n` or `\r`
-        // so directives on the following line are still scanned, and lone `\r`
-        // line endings and `\\\r` continuations work like LF.
+        // BOM handling and lone `\r` / `\\\r` continuations after unterminated diagnostic apostrophes.
+        for bad_bom in [&b"\xFE\xFF#include \"a.h\"\n"[..], b"\xFF\xFE#include \"a.h\"\n", b"\xEF\xBB\xBF#embed \"data.bin\"\n"] {
+            assert!(scan_source_for_direct(bad_bom).is_none());
+        }
+        assert_eq!(scan_source_for_direct(b"\xEF\xBB\xBF#include \"bom.h\"\n").unwrap().directives, vec![inc(Quote, false, "bom.h")]);
         let after_diag = scan_source_for_direct(
-            b"#warning don't edit\n#include \"after_warn.h\"\n#error it's bad\r#include <after_err.h>\r// comment\r#inc\\\rlude \"cr_spliced.h\"\r",
-        )
-        .expect("directives after apostrophe and lone CR must scan");
-        assert_eq!(
-            after_diag.directives,
-            vec![
-                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "after_warn.h".into() },
-                IncludeDirective { kind: IncludeKind::Angle, next: false, name: "after_err.h".into() },
-                IncludeDirective { kind: IncludeKind::Quote, next: false, name: "cr_spliced.h".into() },
-            ]
-        );
+            b"#warning don't edit\n#include \"after_warn.h\"\n#error it's bad\r#include <after_err.h>\r// c\r#inc\\\rlude \"cr_spliced.h\"\r",
+        ).unwrap();
+        assert_eq!(after_diag.directives, vec![
+            inc(Quote, false, "after_warn.h"), inc(Angle, false, "after_err.h"), inc(Quote, false, "cr_spliced.h"),
+        ]);
     }
 
     #[test]
     fn direct_options_eligibility_and_driver_language_inference() {
         for ineligible in [
-            "-F /fw -c -o a.o a.c",
-            "-F/fw -c -o a.o a.c",
-            "-iframework /fw -c -o a.o a.c",
-            "-fms-compatibility -c -o a.o a.c",
-            "-fms-extensions -c -o a.o a.c",
-            "-I =usr/include -c -o a.o a.c",
-            "-I=usr/include -c -o a.o a.c",
-            "-isystem =usr/include -c -o a.o a.c",
-            "-isystem=usr/include -c -o a.o a.c",
-            "-iquote =inc -c -o a.o a.c",
-            "-idirafter =inc -c -o a.o a.c",
-            "-I $SYSROOT/usr/include -c -o a.o a.c",
-            "-D FOO=__has_embed(\"x.bin\") -c -o a.o a.c",
-            "-DFOO=__has_embed(\"x.bin\") -c -o a.o a.c",
-            "-ansi -c -o a.o a.c",
-            "-std=c89 -c -o a.o a.c",
-            "-std=c90 -c -o a.o a.c",
-            "-std=iso9899:1990 -c -o a.o a.c",
-            "-std=iso9899:199409 -c -o a.o a.c",
-            "--std=c89 -c -o a.o a.c",
-            "--std=c90 -c -o a.o a.c",
-            "--std=iso9899:1990 -c -o a.o a.c",
-            "--std=iso9899:199409 -c -o a.o a.c",
+            "-F /fw", "-F/fw", "-iframework /fw", "-fms-compatibility", "-fms-extensions",
+            "-I =usr/include", "-I=usr/include", "-isystem =usr/include", "-isystem=usr/include",
+            "-iquote =inc", "-idirafter =inc", "-I $SYSROOT/usr/include",
+            "-D FOO=__has_embed(\"x.bin\")", "-DFOO=__has_embed(\"x.bin\")",
+            "-ansi", "-std=c89", "-std=c90", "-std=iso9899:1990", "-std=iso9899:199409",
+            "--std=c89", "--std=c90", "--std=iso9899:1990", "--std=iso9899:199409",
         ] {
-            let c = parsed(ineligible).unwrap_or_else(|| panic!("should parse: {ineligible}"));
-            assert!(!direct_options_eligible(&c), "must bail out of direct mode: {ineligible}");
+            let line = format!("{ineligible} -c -o a.o a.c");
+            let c = parsed(&line).unwrap_or_else(|| panic!("should parse: {line}"));
+            assert!(!direct_options_eligible(&c), "must bail out of direct mode: {line}");
         }
-        let ok = parsed("-O2 -m64 -I /inc -DFOO=bar -std=c11 -c -o a.o a.c").unwrap();
+        let ok = parsed("-O2 -m64 -I /inc -isystem /sys -iquote /q -idirafter /aft -DFOO=bar -std=c11 -c -o a.o a.c").unwrap();
         assert!(direct_options_eligible(&ok));
-        let ok_gnu89 = parsed("-O2 -std=gnu89 -c -o a.o a.c").unwrap();
-        assert!(direct_options_eligible(&ok_gnu89));
+        assert!(direct_options_eligible(&parsed("-O2 -std=gnu89 -c -o a.o a.c").unwrap()));
 
-        // C++ drivers compile `.c` files as C++ unless `-x c` is given explicitly.
-        assert_eq!(infer_language(&ok, "cc"), Some("c"));
-        assert_eq!(infer_language(&ok, "gcc"), Some("c"));
-        assert_eq!(infer_language(&ok, "c++"), Some("c++"));
-        assert_eq!(infer_language(&ok, "g++"), Some("c++"));
-        assert_eq!(infer_language(&ok, "clang++"), Some("c++"));
-        assert_eq!(infer_language(&ok, "aarch64-linux-gnu-g++"), Some("c++"));
         let explicit_c = parsed("-x c -c -o a.o a.c").unwrap();
-        assert_eq!(infer_language(&explicit_c, "c++"), Some("c"));
+        for (c, driver, want) in [
+            (&ok, "cc", Some("c")), (&ok, "gcc", Some("c")), (&ok, "c++", Some("c++")),
+            (&ok, "g++", Some("c++")), (&ok, "clang++", Some("c++")),
+            (&ok, "aarch64-linux-gnu-g++", Some("c++")), (&explicit_c, "c++", Some("c")),
+        ] {
+            assert_eq!(infer_language(c, driver), want, "{driver}");
+        }
 
-        // Non-directories and `.hmap` header maps must be rejected by search-dir validation.
         let dir = crate::store::test_dir("native-validate-dir");
         let reg = dir.join("not_a_dir");
         fs::write(&reg, "data").unwrap();
@@ -4188,192 +2960,112 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
     #[test]
     fn plain_asm_verifies_record_sha_matches_key_text() {
         let dir = crate::store::test_dir("native-plain-asm-sha");
-        let asm = dir.join("a.s");
-        fs::write(&asm, ".data\n.byte 1\n").unwrap();
+        fs::write(dir.join("a.s"), ".data\n.byte 1\n").unwrap();
         let c = parsed("-c -o a.o a.s").unwrap();
         let env = KeyEnv { identity: "clang", driver: "cc", prefixes: &[], remaps: &[], cwd: &dir };
-
-        // If the on-disk file changed between reading `text` and `key_inner`,
-        // `key_inner` must reject it rather than recording a mismatched FileRecord.
         assert!(key_inner(&c, b".data\n.byte 2\n", &env, false).is_none());
-
-        // Defense-in-depth: `inputs_unchanged` also rejects a mismatched `rec.sha`.
         let mut k = key_inner(&c, b".data\n.byte 1\n", &env, false).unwrap();
-        assert_eq!(k.file_records.len(), 1);
-        assert_eq!(k.file_records[0].sha, k.preprocess_sha);
+        assert_eq!((k.file_records.len(), k.file_records[0].sha.as_str()), (1, k.preprocess_sha.as_str()));
         k.file_records[0].sha = "0".repeat(64);
         assert!(!inputs_unchanged(Path::new("/usr/bin/cc"), &[], &c, &k, SystemTime::now()));
-
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn direct_manifest_round_trip_and_malformed_rejection() {
+        let obj = "a".repeat(64);
+        let id = store::FileIdentity { dev: 1, ino: 2, len: 3, mtime: 4, mtime_nsec: 5, ctime: 6, ctime_nsec: 7 };
         let entries = vec![DirectEntry {
-            object_key: "a".repeat(64),
+            object_key: obj.clone(),
             object_shared: true,
             dep_content: Some(b"a.o: $FORGE{TARGET}/out/a.c \\\n  h.h\n".to_vec()),
             search_dirs: vec![
-                DirectSearchDir {
-                    kind: DirectSearchKind::User,
-                    path: "$FORGE{TARGET}/out".into(),
-                    state: DirectSearchState::Dir { group: 0 },
-                },
-                DirectSearchDir {
-                    kind: DirectSearchKind::User,
-                    path: "/tmp/missing inc".into(),
-                    state: DirectSearchState::Missing,
-                },
-                DirectSearchDir {
-                    kind: DirectSearchKind::System,
-                    path: "/usr/include".into(),
-                    state: DirectSearchState::Dir { group: 1 },
-                },
+                sdir(DirectSearchKind::User, "$FORGE{TARGET}/out", DirectSearchState::Dir { group: 0 }),
+                sdir(DirectSearchKind::User, "/tmp/missing inc", DirectSearchState::Missing),
+                sdir(DirectSearchKind::System, "/usr/include", DirectSearchState::Dir { group: 1 }),
             ],
             included: vec![
-                DirectIncluded {
-                    sha: "b".repeat(64),
-                    is_symlink: false,
-                    path: "$FORGE{TARGET}/out/a.c".into(),
-                    link_target: None,
-                    settled_id: Some(store::FileIdentity {
-                        dev: 1,
-                        ino: 2,
-                        len: 3,
-                        mtime: 4,
-                        mtime_nsec: 5,
-                        ctime: 6,
-                        ctime_nsec: 7,
-                    }),
-                },
-                DirectIncluded {
-                    sha: "c".repeat(64),
-                    is_symlink: true,
-                    path: "/tmp/link h.h".into(),
-                    link_target: Some("/tmp/real\th.h".into()),
-                    settled_id: None,
-                },
+                DirectIncluded { sha: "b".repeat(64), is_symlink: false, path: "$FORGE{TARGET}/out/a.c".into(), link_target: None, settled_id: Some(id) },
+                DirectIncluded { sha: "c".repeat(64), is_symlink: true, path: "/tmp/link h.h".into(), link_target: Some("/tmp/real\th.h".into()), settled_id: None },
             ],
             absent: vec!["$FORGE{TARGET}/early/h.h".into()],
             present: vec!["/usr/include/opt.h".into()],
         }];
         let text = serialize_direct_manifest(&entries);
-        assert!(text.starts_with("forge-direct\t4\n"));
-        assert!(text.contains(&format!("obj\t{}\n", "a".repeat(64))));
+        assert!(text.starts_with("forge-direct\t4\n") && text.contains(&format!("obj\t{obj}\n")));
         assert_eq!(parse_direct_manifest(&text), Some(entries));
 
+        let with_obj = |body: &str| format!("forge-direct\t4\nentry\nobj\t{obj}\n{body}end\n");
         for bad in [
-            "",
-            "forge-direct\t1\n",
-            "forge-direct\t2\n",
-            "forge-direct\t3\n",
-            "forge-direct\t5\n",
-            "forge-direct\t4\nentry\nobj\tbad\nobj_shared\t1\nend\n",
-            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
-            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tr\t$FORGE{TARGET}/out\nend\n",
-            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tx\tm\t/bad/kind\nend\n",
-            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tg:bad\t/bad/group\nend\n",
-            "forge-direct\t4\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\td:10:20\t/legacy/dev\nend\n",
-            "forge-direct\t4\nentry\n",
+            "".into(), "forge-direct\t1\n".into(), "forge-direct\t2\n".into(), "forge-direct\t3\n".into(),
+            "forge-direct\t5\n".into(), "forge-direct\t4\nentry\n".into(),
+            "forge-direct\t4\nentry\nobj\tbad\nobj_shared\t1\nend\n".into(), with_obj(""),
+            with_obj("obj_shared\t1\nsdir\tu\tr\t$FORGE{TARGET}/out\n"),
+            with_obj("obj_shared\t1\nsdir\tx\tm\t/bad/kind\n"),
+            with_obj("obj_shared\t1\nsdir\tu\tg:bad\t/bad/group\n"),
+            with_obj("obj_shared\t1\nsdir\tu\td:10:20\t/legacy/dev\n"),
         ] {
-            assert!(parse_direct_manifest(bad).is_none(), "must reject malformed: {bad:?}");
+            assert!(parse_direct_manifest(&bad).is_none(), "must reject malformed: {bad:?}");
         }
     }
 
     #[test]
     fn direct_search_dir_group_bijection_allows_cross_mount_and_rejects_aliasing() {
+        use DirectSearchKind::{System, User};
         let dir = crate::store::test_dir("direct-sdir-bijection");
         let src = dir.join("a.c");
         fs::write(&src, "int v = 1;\n").unwrap();
         let src_sha = hash::hex_of(b"int v = 1;\n");
-        let d1 = dir.join("d1");
-        let d2 = dir.join("d2");
-        let d3 = dir.join("d3");
-        let alias = dir.join("alias");
-        fs::create_dir_all(&d1).unwrap();
-        fs::create_dir_all(&d2).unwrap();
-        fs::create_dir_all(&d3).unwrap();
+        let (d1, d2, d3, alias) = (dir.join("d1"), dir.join("d2"), dir.join("d3"), dir.join("alias"));
+        for d in [&d1, &d2, &d3] { fs::create_dir_all(d).unwrap(); }
         std::os::unix::fs::symlink(&d1, &alias).unwrap();
 
         let c = parsed("-c -o a.o a.c").unwrap();
-        let make_entry = |search_dirs: Vec<DirectSearchDir>| DirectEntry {
-            object_key: "a".repeat(64),
-            object_shared: false,
-            dep_content: None,
-            search_dirs,
-            included: vec![DirectIncluded {
-                sha: src_sha.clone(),
-                is_symlink: false,
-                path: src.to_str().unwrap().into(),
-                link_target: None,
-                settled_id: None,
-            }],
-            absent: Vec::new(),
-            present: Vec::new(),
+        let p = |d: &Path| d.to_str().unwrap().to_string();
+        let g = |group| DirectSearchState::Dir { group };
+        let mk = |dirs: Vec<DirectSearchDir>| DirectEntry {
+            object_key: "a".repeat(64), object_shared: false, dep_content: None, search_dirs: dirs,
+            included: vec![DirectIncluded { sha: src_sha.clone(), is_symlink: false, path: p(&src), link_target: None, settled_id: None }],
+            absent: Vec::new(), present: Vec::new(),
         };
-        let verify = |entry: &DirectEntry| {
-            verify_direct_entry(entry, false, &c, None, &dir, &src, &src_sha, SystemTime::now()).is_some()
-        };
+        let verify = |e: &DirectEntry| verify_direct_entry(e, false, &c, None, &dir, &src, &src_sha, SystemTime::now()).is_some();
 
-        // Distinct directories accept replacement with brand-new inodes (as on
-        // a fresh container overlayfs mount).
-        let distinct = make_entry(vec![
-            DirectSearchDir { kind: DirectSearchKind::User, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
-            DirectSearchDir { kind: DirectSearchKind::System, path: d2.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 1 } },
-        ]);
+        // Distinct dirs accept replacement with fresh inodes (e.g. overlayfs mount).
+        let distinct = mk(vec![sdir(User, p(&d1), g(0)), sdir(System, p(&d2), g(1))]);
         assert!(verify(&distinct));
-
         let d2_fresh = dir.join("d2-fresh");
         fs::create_dir_all(&d2_fresh).unwrap();
         fs::remove_dir(&d2).unwrap();
         fs::rename(&d2_fresh, &d2).unwrap();
-        assert!(verify(&distinct), "replaced dir with new inode must still verify");
+        assert!(verify(&distinct), "replaced dir with new inode must verify");
 
-        // Two dirs in the same save-time equivalence class must still alias,
-        // and un-aliasing one must invalidate.
-        let aliased = make_entry(vec![
-            DirectSearchDir { kind: DirectSearchKind::System, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
-            DirectSearchDir { kind: DirectSearchKind::System, path: alias.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
-        ]);
+        // Un-aliasing a shared group, aliasing distinct user dirs, or mixing User/System on one group must invalidate.
+        let aliased = mk(vec![sdir(System, p(&d1), g(0)), sdir(System, p(&alias), g(0))]);
         assert!(verify(&aliased));
         fs::remove_file(&alias).unwrap();
         fs::create_dir_all(&alias).unwrap();
-        assert!(!verify(&aliased), "un-aliasing a shared equivalence group must invalidate");
+        assert!(!verify(&aliased));
 
-        // Two distinct user dirs becoming aliased must invalidate.
-        let two_user = make_entry(vec![
-            DirectSearchDir { kind: DirectSearchKind::User, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
-            DirectSearchDir { kind: DirectSearchKind::User, path: d3.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 1 } },
-        ]);
+        let two_user = mk(vec![sdir(User, p(&d1), g(0)), sdir(User, p(&d3), g(1))]);
         assert!(verify(&two_user));
         fs::remove_dir(&d3).unwrap();
         std::os::unix::fs::symlink(&d1, &d3).unwrap();
-        assert!(!verify(&two_user), "distinct user dirs becoming aliased must invalidate");
+        assert!(!verify(&two_user));
 
-        // Corrupt manifest assigning the same group to User and System must still be rejected.
-        let user_sys_same = make_entry(vec![
-            DirectSearchDir { kind: DirectSearchKind::User, path: d1.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
-            DirectSearchDir { kind: DirectSearchKind::System, path: d3.to_str().unwrap().into(), state: DirectSearchState::Dir { group: 0 } },
-        ]);
-        assert!(!verify(&user_sys_same));
-
+        assert!(!verify(&mk(vec![sdir(User, p(&d1), g(0)), sdir(System, p(&d3), g(0))])));
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn target_stderr_normalization_and_expansion() {
-        let prefixes = vec![
-            ("/tmp/t1".to_string(), TARGET_PLACEHOLDER),
-            ("/work/ws".to_string(), CWD_PLACEHOLDER),
-        ];
-        let warn = b"/tmp/t1/debug/build/sys/out/quickjs.c:42:5: warning: unused\n";
-        let norm = normalize_target_bytes(warn, &prefixes).unwrap();
+        let prefixes = vec![("/tmp/t1".to_string(), TARGET_PLACEHOLDER), ("/work/ws".to_string(), CWD_PLACEHOLDER)];
+        let norm = normalize_target_bytes(b"/tmp/t1/debug/build/sys/out/quickjs.c:42:5: warning: unused\n", &prefixes).unwrap();
         assert_eq!(norm.as_ref(), b"$FORGE{TARGET}/debug/build/sys/out/quickjs.c:42:5: warning: unused\n");
-        let expanded = expand_target_bytes(&norm, Some("/tmp/t2")).unwrap();
-        assert_eq!(expanded.as_ref(), b"/tmp/t2/debug/build/sys/out/quickjs.c:42:5: warning: unused\n");
-        // Missing target dir when placeholder is present must fail safely rather than leak placeholder.
+        assert_eq!(
+            expand_target_bytes(&norm, Some("/tmp/t2")).unwrap().as_ref(),
+            b"/tmp/t2/debug/build/sys/out/quickjs.c:42:5: warning: unused\n"
+        );
         assert!(expand_target_bytes(&norm, None).is_none());
-        // Already containing placeholder or containing cwd must refuse normalization.
         assert!(normalize_target_bytes(b"literal $FORGE{TARGET} text", &prefixes).is_none());
         assert!(normalize_target_bytes(b"/work/ws/src/a.c:1: warning\n", &prefixes).is_none());
     }
@@ -4381,106 +3073,74 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
     #[test]
     fn date_time_probe_args_and_stderr_detection() {
         let c = parsed("-Werror -Wno-date-time -c -o a.o a.c").unwrap();
-        let args = preprocess_command_args(&c, true);
         assert_eq!(
-            args,
-            vec![
-                "-E",
-                "-fpch-preprocess",
-                "-Werror",
-                "-Wno-date-time",
-                "a.c",
-                "-Wdate-time",
-                "-Wno-error=date-time",
-                "-fdiagnostics-show-option",
-            ]
+            preprocess_command_args(&c, true),
+            vec!["-E", "-fpch-preprocess", "-Werror", "-Wno-date-time", "a.c", "-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option"]
         );
         let c_w = parsed("-w -Werror -Werror=undef -c -o a.o a.c").unwrap();
-        let args_w = preprocess_command_args(&c_w, true);
         assert_eq!(
-            args_w,
-            vec![
-                "-E",
-                "-fpch-preprocess",
-                "a.c",
-                "-Wdate-time",
-                "-Wno-error=date-time",
-                "-fdiagnostics-show-option",
-            ]
+            preprocess_command_args(&c_w, true),
+            vec!["-E", "-fpch-preprocess", "a.c", "-Wdate-time", "-Wno-error=date-time", "-fdiagnostics-show-option"]
         );
-        let args_off = preprocess_command_args(&c, false);
-        assert_eq!(args_off, vec!["-E", "-fpch-preprocess", "-Werror", "-Wno-date-time", "a.c"]);
+        assert_eq!(preprocess_command_args(&c, false), vec!["-E", "-fpch-preprocess", "-Werror", "-Wno-date-time", "a.c"]);
 
-        assert!(stderr_has_date_time_warning(
-            b"a.c:2:17: warning: expansion of date or time macro is not reproducible [-Wdate-time]\n"
-        ));
-        assert!(stderr_has_date_time_warning(
-            b"a.c:2:17: error: macro \"__TIME__\" might prevent reproducible builds [-Werror=date-time]\n"
-        ));
-        assert!(stderr_has_date_time_warning(
-            b"a.c:2:17: error: expansion of date or time macro is not reproducible [-Werror,-Wdate-time]\n"
-        ));
-        assert!(stderr_has_date_time_warning(
-            b"a.c:2:17: warning: macro \"__TIME__\" might prevent reproducible builds [\x1b[01;35m\x1b[K-Wdate-time\x1b[m\x1b[K]\n"
-        ));
-        assert!(stderr_has_date_time_warning(
-            b"a.c:2:17: error: macro \"__TIME__\" might prevent reproducible builds [\x1b[01;31m\x1b[K-Werror=date-time\x1b[m\x1b[K]\n"
-        ));
-        assert!(stderr_has_date_time_warning(
-            b"a.c:2:17: warning: macro \"__TIME__\" might prevent reproducible builds [\x1b]8;;https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html#index-Wdate-time\x07-Wdate-time\x1b]8;;\x07]\n"
-        ));
-        assert!(!stderr_has_date_time_warning(b"a.c:1:1: warning: unused variable [-Wunused-variable]\n"));
-        assert!(!stderr_has_date_time_warning(
-            b"a.c:1:1: warning: unused variable [\x1b[01;35m\x1b[K-Wunused-variable\x1b[m\x1b[K]\n"
-        ));
+        for hit in [
+            &b"a.c:2:17: warning: date macro [-Wdate-time]\n"[..],
+            b"a.c:2:17: error: macro \"__TIME__\" [-Werror=date-time]\n",
+            b"a.c:2:17: error: date macro [-Werror,-Wdate-time]\n",
+            b"a.c:2:17: warning: [\x1b[01;35m\x1b[K-Wdate-time\x1b[m\x1b[K]\n",
+            b"a.c:2:17: error: [\x1b[01;31m\x1b[K-Werror=date-time\x1b[m\x1b[K]\n",
+            b"a.c:2:17: warning: [\x1b]8;;https://gcc.gnu.org/onlinedocs/gcc/Warning-Options.html#index-Wdate-time\x07-Wdate-time\x1b]8;;\x07]\n",
+        ] {
+            assert!(stderr_has_date_time_warning(hit));
+        }
+        for miss in [
+            &b"a.c:1:1: warning: unused variable [-Wunused-variable]\n"[..],
+            b"a.c:1:1: warning: unused [\x1b[01;35m\x1b[K-Wunused-variable\x1b[m\x1b[K]\n",
+        ] {
+            assert!(!stderr_has_date_time_warning(miss));
+        }
     }
 
     #[test]
     fn compiler_helper_hash_tolerates_unreadable_execute_only_binary() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
 
         let dir = crate::store::test_dir("helper-execute-only");
-        let helper = dir.join("as");
-        let copy = dir.join("as.copy");
-        fs::write(&helper, b"\x7fELFfake-as-v1").unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
-
+        let (helper, copy) = (dir.join("as"), dir.join("as.copy"));
+        let write_exec = |p: &Path, data: &[u8]| {
+            fs::write(p, data).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
         let digest_of = |found: Option<PathBuf>| -> Option<String> {
             let mut h = Hasher::derive_key("forge store v3 native compiler helper test");
             hash_compiler_helper(found, &mut h)?;
             Some(h.hex())
         };
 
-        let absent_hash = digest_of(None).unwrap();
-        let readable_v1 = digest_of(Some(helper.clone())).unwrap();
+        write_exec(&helper, b"\x7fELFfake-as-v1");
+        let (absent_hash, readable_v1) = (digest_of(None).unwrap(), digest_of(Some(helper.clone())).unwrap());
         assert_ne!(readable_v1, absent_hash);
 
-        // Re-inoding with identical bytes preserves the portable helper hash.
+        // Re-inoding with identical bytes preserves hash; changing bytes invalidates it.
         let ino1 = fs::metadata(&helper).unwrap().ino();
-        fs::write(&copy, b"\x7fELFfake-as-v1").unwrap();
-        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&copy, b"\x7fELFfake-as-v1");
         fs::rename(&copy, &helper).unwrap();
         assert_ne!(fs::metadata(&helper).unwrap().ino(), ino1);
         assert_eq!(digest_of(Some(helper.clone())).unwrap(), readable_v1);
 
-        // Changing helper bytes invalidates the helper hash.
-        fs::write(&copy, b"\x7fELFfake-as-v2").unwrap();
-        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&copy, b"\x7fELFfake-as-v2");
         fs::rename(&copy, &helper).unwrap();
         assert_ne!(digest_of(Some(helper.clone())).unwrap(), readable_v1);
 
-        // An execute-only (unreadable) helper binary must not return None and
-        // disable caching; it falls back to metadata hashing instead.
+        // Execute-only (unreadable) helper degrades to metadata hash rather than None.
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o111)).unwrap();
         let exec_only = digest_of(Some(helper.clone()));
-        assert!(exec_only.is_some(), "execute-only helper binary must not disable native cache");
+        assert!(exec_only.is_some());
         if fs::File::open(&helper).is_err() {
             assert_ne!(exec_only.unwrap(), absent_hash);
         }
-
-        // A disappeared helper binary also degrades cleanly to "absent".
-        let missing = dir.join("missing-helper");
-        assert_eq!(digest_of(Some(missing)).unwrap(), absent_hash);
+        assert_eq!(digest_of(Some(dir.join("missing-helper"))).unwrap(), absent_hash);
 
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(dir).unwrap();

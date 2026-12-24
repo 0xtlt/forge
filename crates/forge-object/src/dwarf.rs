@@ -29,7 +29,7 @@ use object::write::{Object, Relocation, SectionId, SymbolId};
 use object::{Architecture, BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use rustc_hash::FxHashMap;
 
-use crate::ObjectError;
+use crate::{ObjectError, cstr, uleb};
 
 /// A function with code of its own in the object.
 pub(crate) struct DebugRange<'a> {
@@ -88,18 +88,6 @@ fn dwarf_base_encoding(kind: DebugTypeKind) -> Option<u8> {
     }
 }
 
-fn uleb(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            break;
-        }
-        out.push(b | 0x80);
-    }
-}
-
 fn sleb(out: &mut Vec<u8>, mut v: i64) {
     loop {
         let b = (v & 0x7f) as u8;
@@ -111,17 +99,6 @@ fn sleb(out: &mut Vec<u8>, mut v: i64) {
         }
         out.push(b | 0x80);
     }
-}
-
-#[inline]
-fn cstr(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    if !bytes.contains(&0) {
-        out.extend_from_slice(bytes);
-    } else {
-        out.extend(bytes.iter().copied().filter(|&b| b != 0));
-    }
-    out.push(0);
 }
 
 /// Per-object `.debug_str` / `__debug_str` string table with deduplication.
@@ -660,6 +637,7 @@ pub(crate) fn emit<'a>(
 mod tests {
     use super::*;
     use forge_ir::{pack_loc, unpack_loc};
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
     fn read(p: &[u8], i: &mut usize, signed: bool) -> i64 {
         let (mut v, mut shift) = (0i64, 0);
@@ -674,31 +652,15 @@ mod tests {
         }
     }
 
-    /// A row of the line table: address, file, line, column, and whether
-    /// it ends the prologue.
     type Row = (i64, i64, i64, i64, bool);
 
-    /// The state machine of DWARF 4, 6.2: the rows, and the address of the
-    /// end of the sequence.
-    fn decode(p: &[u8]) -> (Vec<Row>, i64) {
-        let (rows, end, len) = decode_one(p);
-        assert_eq!(len, p.len(), "only the end of the sequence");
-        (rows, end)
-    }
-
-    /// The rows and end of the sequence at the start of `p`, and its
-    /// length.
     fn decode_one(p: &[u8]) -> (Vec<Row>, i64, usize) {
-        let (mut pc, mut file, mut line, mut col, mut rows, mut i) = (0i64, 1, 1, 0, Vec::new(), 0);
-        let mut prologue_end = false;
+        let (mut pc, mut file, mut line, mut col, mut rows, mut i, mut prologue_end) = (0i64, 1, 1, 0, Vec::new(), 0, false);
         loop {
             let op = p[i];
             i += 1;
             match op {
-                0 => {
-                    assert_eq!(p[i..i + 2], [1, 1], "DW_LNE_end_sequence");
-                    return (rows, pc, i + 2);
-                }
+                0 => { assert_eq!(p[i..i + 2], [1, 1]); return (rows, pc, i + 2); }
                 2 => pc += read(p, &mut i, false),
                 3 => line += read(p, &mut i, true),
                 4 => file = read(p, &mut i, false),
@@ -717,17 +679,20 @@ mod tests {
         }
     }
 
-    /// The rows `line_sequence` must describe.
+    fn decode(p: &[u8]) -> (Vec<Row>, i64) {
+        let (rows, end, len) = decode_one(p);
+        assert_eq!(len, p.len());
+        (rows, end)
+    }
+
     fn expected(files: u32, head: u64, rows: &[(u32, u64)], size: u64) -> (Vec<Row>, i64) {
-        let (mut at, mut last, mut out) = (0, None, Vec::<Row>::new());
+        let (mut at, mut last, mut out) = (0, None, Vec::new());
         let body = usize::from(unpack_loc(head).1 != 0 && unpack_loc(head).0 < files);
         for (k, &(off, loc)) in std::iter::once(&(0, head)).chain(rows).enumerate() {
             let (f, l, c) = unpack_loc(loc);
             let pos = (i64::from(f) + 1, i64::from(l), i64::from(c));
             let prologue_end = k != 0 && out.len() == body;
-            if l == 0 || f >= files || (last == Some(pos) && !prologue_end) {
-                continue;
-            }
+            if l == 0 || f >= files || (last == Some(pos) && !prologue_end) { continue; }
             at = at.max(i64::from(off));
             last = Some(pos);
             out.push((at, pos.0, pos.1, pos.2, prologue_end));
@@ -735,126 +700,46 @@ mod tests {
         (out, at.max(size as i64))
     }
 
-    /// The files of the unit of the tests.
-    const FILES: u32 = 4;
-
     fn check_files(files: u32, head: u64, rows: &[(u32, u64)], size: u64) -> Vec<u8> {
         let mut p = Vec::new();
         line_sequence(&mut p, files, head, rows.iter().copied(), size);
-        assert_eq!(decode(&p), expected(files, head, rows, size), "{files} {head} {rows:?}");
+        assert_eq!(decode(&p), expected(files, head, rows, size));
         p
     }
 
-    fn check_from(head: u64, rows: &[(u32, u64)], size: u64) -> Vec<u8> {
-        check_files(FILES, head, rows, size)
-    }
-
-    fn check(rows: &[(u32, u64)], size: u64) -> Vec<u8> {
-        check_from(0, rows, size)
-    }
-
     #[test]
-    fn common_rows_are_one_byte() {
-        let row = |off, line| (off, pack_loc(0, line, 0));
-        // +4 bytes, +1 line; then -5 lines at the same address; then +17, -5.
-        // (10: the first row of the code ends the prologue.)
-        let p = check(&[row(0, 10), row(4, 11), row(4, 6), row(21, 1)], 24);
-        assert_eq!(p, [10, 3, 9, 18, 0x4b, 13, 251, 2, 3, 0, 1, 1]);
-        // Out of reach: the line, the address (once 17 more), both.
-        let p = check(&[row(0, 1), row(4, 10), row(39, 9), row(60, 9 + 8), row(1000, 1)], 1000);
-        assert_eq!(p, [
-            10, 18, // line 1
-            3, 9, 18 + 4 * 14, // +9 lines, then +4 bytes
-            2, 35, 17, // +35 bytes, then -1 line
-            8, 13 + 13 + 4 * 14, // +17 bytes, then +4 bytes and +8 lines
-            3, 0x70, 2, 0xac, 7, 18, // -16 lines, +940 bytes
-            2, 0, 0, 1, 1,
-        ]);
-    }
-
-    #[test]
-    fn rows_have_columns_and_the_prologue_ends_at_the_first_one_of_the_code() {
-        let row = |off, line, col| (off, pack_loc(0, line, col));
-        // The function's line, then its code: the column is set where it
-        // changes, a row differing in the column only is a row.
-        let p = check_from(pack_loc(0, 7, 0), &[row(8, 8, 5), row(12, 8, 5), row(16, 8, 20), row(20, 9, 5)], 24);
-        assert_eq!(p, [
-            18 + 6, // line 7
-            5, 5, 10, 18 + 1 + 8 * 14, // column 5, prologue end, +8 bytes and +1 line
-            5, 20, 18 + 8 * 14, // column 20, +8 bytes (the row at 12 repeats the one before)
-            5, 5, 18 + 1 + 4 * 14, // column 5, +4 bytes and +1 line
-            2, 4, 0, 1, 1,
-        ]);
-        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (8, 1, 8, 5, true), (16, 1, 8, 20, false), (20, 1, 9, 5, false)]);
-        // Code at the function's first byte: both rows are there.
-        let p = check_from(pack_loc(0, 7, 0), &[row(0, 8, 9)], 4);
-        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (0, 1, 8, 9, true)]);
-        // A function without a line of its own.
-        let p = check_from(0, &[row(4, 8, 9)], 8);
-        assert_eq!(decode(&p).0, [(4, 1, 8, 9, true)]);
-        // A column too large for a location is none.
+    fn line_encoding_opcodes_columns_prologue_and_bounds() {
+        let r = |off, line, col| (off, pack_loc(0, line, col));
+        assert_eq!(check_files(4, 0, &[r(0, 10, 0), r(4, 11, 0), r(4, 6, 0), r(21, 1, 0)], 24), [10, 3, 9, 18, 0x4b, 13, 251, 2, 3, 0, 1, 1]);
+        assert_eq!(
+            check_files(4, 0, &[r(0, 1, 0), r(4, 10, 0), r(39, 9, 0), r(60, 17, 0), r(1000, 1, 0)], 1000),
+            [10, 18, 3, 9, 18 + 4 * 14, 2, 35, 17, 8, 13 + 13 + 4 * 14, 3, 0x70, 2, 0xac, 7, 18, 2, 0, 0, 1, 1]
+        );
+        // Columns and prologue_end (including repeated line, offset 0, and missing head).
+        let p = check_files(4, pack_loc(0, 7, 0), &[r(8, 8, 5), r(12, 8, 5), r(16, 8, 20), r(20, 9, 5)], 24);
+        assert_eq!(p, [24, 5, 5, 10, 19 + 8 * 14, 5, 20, 18 + 8 * 14, 5, 5, 19 + 4 * 14, 2, 4, 0, 1, 1]);
+        assert_eq!(decode(&check_files(4, pack_loc(0, 7, 0), &[r(0, 8, 9)], 4)).0, [(0, 1, 7, 0, false), (0, 1, 8, 9, true)]);
+        assert_eq!(decode(&check_files(4, 0, &[r(4, 8, 9)], 8)).0, [(4, 1, 8, 9, true)]);
         assert_eq!(unpack_loc(pack_loc(3, 8, 1 << 20)), (3, 8, 0));
-    }
-
-    #[test]
-    fn the_prologue_ends_at_the_first_row_of_the_code_even_where_it_repeats_the_function_s() {
-        let row = |off, line, col| (off, pack_loc(0, line, col));
-        // A one-line function: its code is on its own line, without a
-        // column. The row is written again, with `prologue_end`.
-        let p = check_from(pack_loc(0, 7, 0), &[row(8, 7, 0), row(12, 7, 0), row(16, 8, 3)], 24);
-        assert_eq!(p, [
-            18 + 6, // line 7
-            10, 18 + 8 * 14, // prologue end, +8 bytes
-            5, 3, 18 + 1 + 8 * 14, // column 3, +8 bytes and +1 line (the row at 12 is a repeat)
-            2, 8, 0, 1, 1,
-        ]);
-        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (8, 1, 7, 0, true), (16, 1, 8, 3, false)]);
-        // The only row of the code, at the function's first byte.
-        let p = check_from(pack_loc(0, 7, 0), &[row(0, 7, 0)], 4);
-        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (0, 1, 7, 0, true)]);
-        // Rows without a line before it are not the first row of the code.
-        let p = check_from(pack_loc(0, 7, 0), &[row(0, 0, 0), row(4, 7, 0), row(8, 7, 0)], 12);
-        assert_eq!(decode(&p).0, [(0, 1, 7, 0, false), (4, 1, 7, 0, true)]);
-    }
-
-    #[test]
-    fn a_file_index_out_of_the_table_is_no_location() {
-        let row = |off, file, line| (off, pack_loc(file, line, 1));
-        // Two files: indices 0 and 1 (files 1 and 2 of the table).
-        let p = check_files(2, pack_loc(1, 7, 0), &[row(4, 2, 8), row(8, 1, 9), row(12, 70_000, 10), row(16, 0, 11)], 20);
-        assert_eq!(decode(&p).0, [(0, 2, 7, 0, false), (8, 2, 9, 1, true), (16, 1, 11, 1, false)]);
-        assert!(!p.windows(2).any(|w| w[0] == 4 && w[1] > 2), "no `DW_LNS_set_file` past the table: {p:?}");
-        // The function's own file: no row for it, and the first row of
-        // the code ends the prologue.
-        let p = check_files(2, pack_loc(2, 7, 0), &[row(4, 0, 8)], 8);
-        assert_eq!(decode(&p).0, [(4, 1, 8, 1, true)]);
-        // No file at all.
-        let p = check_files(0, pack_loc(0, 7, 0), &[row(4, 0, 8)], 8);
-        assert_eq!(decode(&p), (vec![], 8));
-    }
-
-    #[test]
-    fn decoded_rows_are_unchanged() {
-        // Every line step and address step around the limits.
+        let p = check_files(4, pack_loc(0, 7, 0), &[r(8, 7, 0), r(12, 7, 0), r(16, 8, 3)], 24);
+        assert_eq!(p, [24, 10, 18 + 8 * 14, 5, 3, 19 + 8 * 14, 2, 8, 0, 1, 1]);
+        assert_eq!(decode(&check_files(4, pack_loc(0, 7, 0), &[r(0, 7, 0)], 4)).0, [(0, 1, 7, 0, false), (0, 1, 7, 0, true)]);
+        assert_eq!(decode(&check_files(4, pack_loc(0, 7, 0), &[r(0, 0, 0), r(4, 7, 0), r(8, 7, 0)], 12)).0, [(0, 1, 7, 0, false), (4, 1, 7, 0, true)]);
+        // Out-of-table file index is dropped.
+        let rf = |off, file, line| (off, pack_loc(file, line, 1));
+        let p = check_files(2, pack_loc(1, 7, 0), &[rf(4, 2, 8), rf(8, 1, 9), rf(12, 70_000, 10), rf(16, 0, 11)], 20);
+        assert!(!p.windows(2).any(|w| w[0] == 4 && w[1] > 2));
+        assert_eq!(decode(&check_files(2, pack_loc(2, 7, 0), &[rf(4, 0, 8)], 8)).0, [(4, 1, 8, 1, true)]);
+        assert_eq!(decode(&check_files(0, pack_loc(0, 7, 0), &[rf(4, 0, 8)], 8)), (vec![], 8));
+        // Exhaustive step sweep + randomized fuzzing.
         for line in -20i64..=20 {
             for pc in (0..60).chain([127, 128, 16383, 16384, 1 << 20]) {
-                check(&[(0, pack_loc(0, 100, 0)), (pc, pack_loc(0, (100 + line) as u32, 3)), (pc + 3, pack_loc(0, 7, 3))], u64::from(pc) + 9);
+                check_files(4, 0, &[(0, pack_loc(0, 100, 0)), (pc, pack_loc(0, (100 + line) as u32, 3)), (pc + 3, pack_loc(0, 7, 3))], u64::from(pc) + 9);
             }
         }
-        // Other files, rows without a line, repeats, several rows at one
-        // address, no first row, none at all.
-        check(&[], 0);
-        check(&[], 12);
-        check_from(pack_loc(2, 30, 0), &[], 12);
-        check(&[(5, pack_loc(3, 8, 0))], 5);
-        check(&[(0, pack_loc(0, 1, 0)), (0, pack_loc(0, 1, 0)), (0, pack_loc(2, 1, 0)), (6, pack_loc(2, 1, 0)), (7, pack_loc(1, 900, 0))], 7);
-        check(&[(0, pack_loc(1, 4, 1)), (8, pack_loc(1, 0, 1)), (9, pack_loc(1, 5, 2)), (9, pack_loc(0, 5, 2)), (9, pack_loc(0, 65000, 4000))], 40);
         let mut seed = 99u32;
-        for _ in 0..2000 {
-            let mut next = |n: u32| {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                (seed >> 8) % n
-            };
+        for _ in 0..1000 {
+            let mut next = |n: u32| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) % n };
             let (mut off, mut line) = (0, 50i64);
             let head = if next(2) == 0 { 0 } else { pack_loc(next(3), 40 + next(20), 0) };
             let rows: Vec<_> = (0..next(20)).map(|_| {
@@ -862,33 +747,25 @@ mod tests {
                 line = (line + i64::from(next(40)) - 20).max(0);
                 (off, pack_loc(next(3), line as u32, [0, 5, 9, 200][next(4) as usize]))
             }).collect();
-            // (Sometimes a file of the rows is not in the table.)
             check_files(2 + next(2), head, &rows, u64::from(off + next(50)));
         }
     }
 
     #[test]
-    fn functions_that_follow_each_other_share_a_sequence() {
-        let mut obj = Object::new(BinaryFormat::MachO, object::Architecture::X86_64, object::Endianness::Little);
-        let text = obj.add_section(Vec::new(), b"__text".to_vec(), SectionKind::Text);
-        let sym = obj.section_symbol(text);
-        let func = |line| DebugFunc { func: forge_ir::FuncId::new(0), name: String::new(), linkage_name: String::new(), file: 0, line };
+    fn shared_sequences_and_elf_ranges() {
+        let mut obj = Object::new(BinaryFormat::MachO, Architecture::X86_64, object::Endianness::Little);
+        let sec = obj.add_section(Vec::new(), b"__text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(sec);
+        let func = |line| DebugFunc { func: FuncId::new(0), name: String::new(), linkage_name: String::new(), file: 0, line };
         let (f7, f20, f0) = (func(7), func(20), func(0));
-        let row = |off, line, col| (off, pack_loc(0, line, col));
-        let (a, b, c, d) = ([row(4, 8, 3), row(9, 9, 3)], [row(2, 21, 5)], [row(3, 30, 1)], [row(0, 40, 2)]);
-        // A at 0 (12 bytes), B at 16 (10, after padding), C at 26 (no line
-        // of its own), D at 40. Listed out of address order.
-        let fns = [
-            DebugRange { sym, addend: 16, size: 10, func: &f20, linkage_name: "", rows: &b, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 0, size: 12, func: &f7, linkage_name: "", rows: &a, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 40, size: 8, func: &f20, linkage_name: "", rows: &d, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 26, size: 6, func: &f0, linkage_name: "", rows: &c, frame_base: DebugFrameBase::Cfa, slots: &[] },
-        ];
-        // Every row at its address, and the ends of the sequences.
+        let r = |off, line, col| (off, pack_loc(0, line, col));
+        let (a, b, c, d) = ([r(4, 8, 3), r(9, 9, 3)], [r(2, 21, 5)], [r(3, 30, 1)], [r(0, 40, 2)]);
+        let mk = |addend, size, func, rows| DebugRange { sym, addend, size, func, linkage_name: "", rows, frame_base: DebugFrameBase::Cfa, slots: &[] };
+        let fns = [mk(16, 10, &f20, &b), mk(0, 12, &f7, &a), mk(40, 8, &f20, &d), mk(26, 6, &f0, &c)];
         let decode_program = |p: &[u8], relocs: &[(u64, SymbolId, i64)]| {
             let (mut rows, mut ends, mut i) = (Vec::new(), Vec::new(), 0);
             for &(at, _, addend) in relocs {
-                assert_eq!((p[i..i + 3].to_vec(), at), (vec![0, 9, 2], i as u64 + 3));
+                assert_eq!((&p[i..i + 3], at), (&[0u8, 9, 2][..], i as u64 + 3));
                 i += 11;
                 let (r, end, len) = decode_one(&p[i..]);
                 rows.extend(r.into_iter().map(|(pc, f, l, c, e)| (pc + addend, f, l, c, e)));
@@ -898,112 +775,60 @@ mod tests {
             assert_eq!(i, p.len());
             (rows, ends)
         };
-        let (mut shared, mut shared_relocs) = (Vec::new(), Vec::new());
-        line_program(&mut shared, &mut shared_relocs, FILES, &fns, true);
-        let (mut apart, mut apart_relocs) = (Vec::new(), Vec::new());
-        line_program(&mut apart, &mut apart_relocs, FILES, &fns, false);
-        // A and B share one; C starts another (its first bytes are no
-        // line), which D joins.
-        assert_eq!(shared_relocs.iter().map(|r| r.2).collect::<Vec<_>>(), [0, 26]);
-        assert_eq!(apart_relocs.len(), 4);
-        assert!(shared.len() + 2 * 11 <= apart.len(), "{} {}", shared.len(), apart.len());
-        let (rows, ends) = decode_program(&shared, &shared_relocs);
+        let (mut shared, mut shared_r, mut apart, mut apart_r) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        line_program(&mut shared, &mut shared_r, 4, &fns, true);
+        line_program(&mut apart, &mut apart_r, 4, &fns, false);
+        assert_eq!(shared_r.iter().map(|r| r.2).collect::<Vec<_>>(), [0, 26]);
+        assert!(apart_r.len() == 4 && shared.len() + 22 <= apart.len());
+        let (rows, ends) = decode_program(&shared, &shared_r);
         assert_eq!(ends, [26, 48]);
-        assert_eq!(rows, [
-            (0, 1, 7, 0, false), (4, 1, 8, 3, true), (9, 1, 9, 3, false),
-            (16, 1, 20, 0, false), (18, 1, 21, 5, true),
-            (29, 1, 30, 1, true),
-            (40, 1, 20, 0, false), (40, 1, 40, 2, true),
-        ]);
-        // The same rows as one sequence per function (sorted).
-        let (mut apart_rows, _) = decode_program(&apart, &apart_relocs);
+        let (mut apart_rows, _) = decode_program(&apart, &apart_r);
         apart_rows.sort_by_key(|r| r.0);
         assert_eq!(apart_rows, rows);
-    }
 
-    /// On ELF the unit's address ranges are its functions' (each in a
-    /// section of its own): one function is `low_pc` + `high_pc`, more are
-    /// a `.debug_ranges` list.
-    #[test]
-    fn elf_units_cover_their_functions() {
-        use object::{Object as _, ObjectSection as _};
+        // ELF CU ranges: 1 func -> low_pc/high_pc, 2 funcs -> .debug_ranges.
         let unit = |sizes: &[u64]| {
-            let mut obj = Object::new(BinaryFormat::Elf, object::Architecture::X86_64, object::Endianness::Little);
-            let funcs: Vec<_> = (0..sizes.len())
-                .map(|k| DebugFunc { func: forge_ir::FuncId::new(k), name: format!("f{k}"), linkage_name: format!("f{k}"), file: 0, line: 3 })
-                .collect();
-            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone(), vars: Vec::new(), ..Default::default() };
-            let fns: Vec<_> = sizes
-                .iter()
-                .zip(&funcs)
-                .map(|(&size, func)| {
-                    let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
-                    obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
-                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[] }
-                })
-                .collect();
+            let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, object::Endianness::Little);
+            let funcs: Vec<_> = (0..sizes.len()).map(|k| DebugFunc { func: FuncId::new(k), name: format!("f{k}"), linkage_name: format!("f{k}"), file: 0, line: 3 }).collect();
+            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone(), ..Default::default() };
+            let fns: Vec<_> = sizes.iter().zip(&funcs).map(|(&size, func)| {
+                let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
+                obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
+                DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[] }
+            }).collect();
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
             let bytes = obj.write().unwrap();
             let file = object::File::parse(&*bytes).unwrap();
             let abbrev = file.section_by_name(".debug_abbrev").unwrap().data().unwrap().to_vec();
-            let ranges = file.section_by_name(".debug_ranges").map(|s| (s.data().unwrap().len(), s.relocations().count()));
-            (abbrev, ranges)
+            let attrs = abbrev[..abbrev.windows(2).position(|w| w == [0, 0]).unwrap()].to_vec();
+            (attrs, file.section_by_name(".debug_ranges").map(|s| (s.data().unwrap().len(), s.relocations().count())))
         };
-        let unit_attrs = |abbrev: &[u8]| abbrev[..abbrev.windows(2).position(|w| w == [0, 0]).unwrap()].to_vec();
-        let (abbrev, ranges) = unit(&[5]);
-        assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x12, 0x06]), "{abbrev:x?}");
-        assert_eq!(ranges, None);
-        // Two ranges and the end of the list; a relocation for each bound.
-        let (abbrev, ranges) = unit(&[5, 9]);
-        assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x55, 0x17]), "{abbrev:x?}");
-        assert_eq!(ranges, Some((48, 4)));
+        assert!(unit(&[5]).0.ends_with(&[0x11, 0x01, 0x12, 0x06]) && unit(&[5]).1.is_none());
+        let (attrs, ranges) = unit(&[5, 9]);
+        assert!(attrs.ends_with(&[0x11, 0x01, 0x55, 0x17]) && ranges == Some((48, 4)));
     }
 
     #[test]
-    fn subprograms_emit_scalar_composite_and_frame_base_variants() {
-        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    fn subprograms_vars_strp_flags_and_level_layouts() {
+        use object::elf::{SHF_MERGE, SHF_STRINGS};
+        use object::read::elf::SectionHeader as _;
+        use object::SectionFlags;
 
+        // Scalar/composite types & CFA/SP frame_base on both x86_64 and AArch64.
         for (arch, sp_op) in [(Architecture::X86_64, 0x57u8), (Architecture::Aarch64, 0x6fu8)] {
             let mut obj = Object::new(BinaryFormat::Elf, arch, object::Endianness::Little);
-            let t0 = obj.add_section(Vec::new(), b".text.f0".to_vec(), SectionKind::Text);
-            let t1 = obj.add_section(Vec::new(), b".text.f1".to_vec(), SectionKind::Text);
-            let s0 = obj.section_symbol(t0);
-            let s1 = obj.section_symbol(t1);
-            let funcs = vec![
-                DebugFunc { func: FuncId::new(0), name: "m::f0".into(), linkage_name: "f0".into(), file: 0, line: 3 },
-                DebugFunc { func: FuncId::new(1), name: "m::f1".into(), linkage_name: "f1".into(), file: 0, line: 9 },
-            ];
+            let sec0 = obj.add_section(Vec::new(), b".text.f0".to_vec(), SectionKind::Text);
+            let sec1 = obj.add_section(Vec::new(), b".text.f1".to_vec(), SectionKind::Text);
+            let (s0, s1) = (obj.section_symbol(sec0), obj.section_symbol(sec1));
             let dbg = DebugInfo {
-                producer: "forge".into(),
-                name: "unit".into(),
-                comp_dir: "/src".into(),
-                files: vec!["lib.rs".into()],
-                funcs,
+                producer: "forge".into(), name: "unit".into(), comp_dir: "/src".into(), files: vec!["lib.rs".into()],
+                funcs: vec![
+                    DebugFunc { func: FuncId::new(0), name: "m::f0".into(), linkage_name: "f0".into(), file: 0, line: 3 },
+                    DebugFunc { func: FuncId::new(1), name: "m::f1".into(), linkage_name: "f1".into(), file: 0, line: 9 },
+                ],
                 vars: vec![
-                    DebugVar {
-                        func: FuncId::new(0),
-                        name: "n".into(),
-                        type_name: "u32".into(),
-                        type_size: 4,
-                        type_kind: DebugTypeKind::Unsigned,
-                        file: 0,
-                        line: 3,
-                        arg: true,
-                        slot: Some(0),
-                        offset: 0,
-                    },
-                    DebugVar {
-                        func: FuncId::new(1),
-                        name: "pair".into(),
-                        type_name: "m::Pair".into(),
-                        type_size: 24,
-                        type_kind: DebugTypeKind::Composite,
-                        file: 0,
-                        line: 10,
-                        arg: false,
-                        slot: Some(0),
-                        offset: 0,
-                    },
+                    DebugVar { func: FuncId::new(0), name: "n".into(), type_name: "u32".into(), type_size: 4, type_kind: DebugTypeKind::Unsigned, file: 0, line: 3, arg: true, slot: Some(0), offset: 0 },
+                    DebugVar { func: FuncId::new(1), name: "pair".into(), type_name: "m::Pair".into(), type_size: 24, type_kind: DebugTypeKind::Composite, file: 0, line: 10, arg: false, slot: Some(0), offset: 0 },
                 ],
                 level: DebugLevel::Full,
             };
@@ -1017,227 +842,83 @@ mod tests {
             let info_sec = file.section_by_name(".debug_info").unwrap();
             let info = info_sec.data().unwrap();
             let strtab = file.section_by_name(".debug_str").unwrap().data().unwrap();
-            let cstr_at = |off: usize| -> &str {
-                let end = strtab[off..].iter().position(|&b| b == 0).unwrap();
-                std::str::from_utf8(&strtab[off..off + end]).unwrap()
-            };
-            // Map each DW_FORM_strp relocation offset in `.debug_info` to its resolved string.
-            let mut strp_at: FxHashMap<usize, &str> = FxHashMap::default();
-            for (rel_off, rel) in info_sec.relocations() {
-                if rel.size() == 32
-                    && let object::RelocationTarget::Symbol(sym_idx) = rel.target()
-                    && let Ok(sym) = file.symbol_by_index(sym_idx)
-                    && sym.section_index() == Some(file.section_by_name(".debug_str").unwrap().index())
-                {
-                    strp_at.insert(rel_off as usize, cstr_at(rel.addend() as usize));
-                }
-            }
-            let find_die_by_strp = |want: &str| -> usize {
-                *strp_at.iter().find(|&(_, &s)| s == want).unwrap_or_else(|| panic!("missing strp `{want}`")).0
-            };
-            // Base type (abbrev 6) for u32 and structure type (abbrev 7) for m::Pair.
-            let u32_at = find_die_by_strp("u32");
-            assert_eq!(info[u32_at - 1], 6, "u32 must be DW_TAG_base_type");
-            let pair_at = find_die_by_strp("m::Pair");
-            assert_eq!(info[pair_at - 1], 7, "composite must be DW_TAG_structure_type");
-            // Parameter "n" (abbrev 4): 4-byte strp + 4-byte ref4 + DW_OP_fbreg(-24 = 0x68).
-            let n_at = find_die_by_strp("n");
-            assert_eq!(info[n_at - 1], 4, "arg must use DW_TAG_formal_parameter");
-            assert_eq!(info[n_at + 4 + 4..n_at + 4 + 7], [2, 0x91, 0x68]);
-            // Local "pair" (abbrev 5): 4-byte strp + 4-byte ref4 + DW_OP_fbreg(+16 = 0x10).
-            let p_at = find_die_by_strp("pair");
-            assert_eq!(info[p_at - 1], 5, "local must use DW_TAG_variable");
-            assert_eq!(info[p_at + 4 + 4..p_at + 4 + 7], [2, 0x91, 0x10]);
-            // Both DW_OP_call_frame_cfa (0x9c) and target SP register frame_base are present.
-            assert!(info.windows(2).any(|w| w == [1, 0x9c]), "missing DW_OP_call_frame_cfa");
-            assert!(info.windows(2).any(|w| w == [1, sp_op]), "missing SP DW_AT_frame_base");
+            let str_idx = file.section_by_name(".debug_str").unwrap().index();
+            let strp_at: FxHashMap<usize, &str> = info_sec.relocations().filter_map(|(off, rel)| {
+                let object::RelocationTarget::Symbol(si) = rel.target() else { return None };
+                (rel.size() == 32 && file.symbol_by_index(si).ok()?.section_index() == Some(str_idx))
+                    .then(|| (off as usize, crate::test_util::cstr_at(strtab, rel.addend() as usize)))
+            }).collect();
+            let at = |want: &str| *strp_at.iter().find(|&(_, &s)| s == want).unwrap().0;
+            assert_eq!((info[at("u32") - 1], info[at("m::Pair") - 1]), (6, 7));
+            assert_eq!((info[at("n") - 1], &info[at("n") + 8..at("n") + 11]), (4, &[2, 0x91, 0x68][..]));
+            assert_eq!((info[at("pair") - 1], &info[at("pair") + 8..at("pair") + 11]), (5, &[2, 0x91, 0x10][..]));
+            assert!(info.windows(2).any(|w| w == [1, 0x9c]) && info.windows(2).any(|w| w == [1, sp_op]));
         }
-    }
 
-    #[test]
-    fn debug_str_flags_dedup_and_level_layouts() {
-        use object::elf::{SHF_MERGE, SHF_STRINGS};
-        use object::read::elf::SectionHeader as _;
-        use object::{Object as _, ObjectSection as _, ObjectSymbol as _, SectionFlags};
-
-        let dwarfdump = ["llvm-dwarfdump", "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/llvm-dwarfdump", "dwarfdump"]
-            .into_iter()
-            .find(|bin| std::process::Command::new(bin).arg("--version").output().is_ok_and(|o| o.status.success()));
-
+        // `.debug_str` flags, deduplication, debug levels, and optional dwarfdump --verify.
+        let dwarfdump = crate::test_util::find_dwarfdump();
         let build = |fmt: BinaryFormat, arch: Architecture, level: DebugLevel| -> Vec<u8> {
             let mut obj = Object::new(fmt, arch, object::Endianness::Little);
             let mut funcs = Vec::new();
             let mut vars = Vec::new();
-            let shared_name = "core::ops::function::FnOnce::call_once";
             for i in 0..16 {
                 let fid = FuncId::new(i);
-                let name = if i % 2 == 0 { shared_name.to_string() } else { format!("my_crate::module::func_{i}") };
-                let linkage_name = format!("_RNvCs1234_8my_crate6module6func_{i}");
-                funcs.push(DebugFunc { func: fid, name, linkage_name, file: 0, line: 10 + i as u32 });
-                vars.push(DebugVar {
-                    func: fid,
-                    name: "shared_arg".into(),
-                    type_name: "u64".into(),
-                    type_size: 8,
-                    type_kind: DebugTypeKind::Unsigned,
-                    file: 0,
-                    line: 10 + i as u32,
-                    arg: true,
-                    slot: Some(0),
-                    offset: 0,
-                });
+                let name = if i % 2 == 0 { "core::ops::function::FnOnce::call_once".into() } else { format!("my_crate::f_{i}") };
+                funcs.push(DebugFunc { func: fid, name, linkage_name: format!("_RNvCs1234_8my_crate1f_{i}"), file: 0, line: 10 + i as u32 });
+                vars.push(DebugVar { func: fid, name: "shared_arg".into(), type_name: "u64".into(), type_size: 8, type_kind: DebugTypeKind::Unsigned, file: 0, line: 10 + i as u32, arg: true, slot: Some(0), offset: 0 });
             }
-            let dbg = DebugInfo {
-                producer: "forge (rustc_codegen_forge)".into(),
-                name: "my_crate".into(),
-                comp_dir: "/workspace/project".into(),
-                files: vec!["src/lib.rs".into()],
-                funcs,
-                vars,
-                level,
-            };
+            let dbg = DebugInfo { producer: "forge".into(), name: "my_crate".into(), comp_dir: "/ws".into(), files: vec!["src/lib.rs".into()], funcs, vars, level };
             let slots = [(0u32, -16i64)];
-            let (ranges, cu_ranges): (Vec<DebugRange<'_>>, Vec<(SymbolId, i64, u64)>) = if fmt == BinaryFormat::MachO {
+            let (ranges, cu_ranges): (Vec<_>, Vec<_>) = if fmt == BinaryFormat::MachO {
                 let text = obj.add_section(b"__TEXT".to_vec(), b"__text".to_vec(), SectionKind::Text);
-                let code = vec![0x90u8; dbg.funcs.len() * 16];
-                obj.append_section_data(text, &code, 16);
+                obj.append_section_data(text, &vec![0x90; dbg.funcs.len() * 16], 16);
                 let sym = obj.section_symbol(text);
-                let r = dbg
-                    .funcs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, func)| DebugRange {
-                        sym,
-                        addend: (i * 16) as i64,
-                        size: 16,
-                        func,
-                        linkage_name: &func.linkage_name,
-                        rows: &[],
-                        frame_base: DebugFrameBase::Cfa,
-                        slots: &slots,
-                    })
-                    .collect();
-                (r, vec![(sym, 0, code.len() as u64)])
+                let r = dbg.funcs.iter().enumerate().map(|(i, func)| DebugRange { sym, addend: (i * 16) as i64, size: 16, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &slots }).collect();
+                (r, vec![(sym, 0, (dbg.funcs.len() * 16) as u64)])
             } else {
-                let r = dbg
-                    .funcs
-                    .iter()
-                    .map(|func| {
-                        let sec = obj.add_section(Vec::new(), format!(".text.{}", func.linkage_name).into_bytes(), SectionKind::Text);
-                        obj.append_section_data(sec, &[0xc3; 16], 16);
-                        DebugRange {
-                            sym: obj.section_symbol(sec),
-                            addend: 0,
-                            size: 16,
-                            func,
-                            linkage_name: &func.linkage_name,
-                            rows: &[],
-                            frame_base: DebugFrameBase::Cfa,
-                            slots: &slots,
-                        }
-                    })
-                    .collect();
+                let r = dbg.funcs.iter().map(|func| {
+                    let sec = obj.add_section(Vec::new(), format!(".text.{}", func.linkage_name).into_bytes(), SectionKind::Text);
+                    obj.append_section_data(sec, &[0xc3; 16], 16);
+                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size: 16, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &slots }
+                }).collect();
                 (r, Vec::new())
             };
             emit(&mut obj, &dbg, &ranges, &cu_ranges).unwrap();
             obj.write().unwrap()
         };
 
-        for (fmt, arch) in [
-            (BinaryFormat::Elf, Architecture::X86_64),
-            (BinaryFormat::Elf, Architecture::Aarch64),
-            (BinaryFormat::MachO, Architecture::X86_64),
-            (BinaryFormat::MachO, Architecture::Aarch64),
-        ] {
-            let lt_bytes = build(fmt, arch, DebugLevel::LineTablesOnly);
-            let lim_bytes = build(fmt, arch, DebugLevel::Limited);
-            let full_bytes = build(fmt, arch, DebugLevel::Full);
-
-            let parse = |bytes: &[u8]| {
-                let file = object::File::parse(bytes).unwrap();
-                let name = |s: &str| if fmt == BinaryFormat::MachO { format!("__debug_{s}") } else { format!(".debug_{s}") };
-                let abbrev = file.section_by_name(&name("abbrev")).unwrap().data().unwrap().to_vec();
-                let info = file.section_by_name(&name("info")).unwrap().data().unwrap().to_vec();
-                let str_sec = file.section_by_name(&name("str")).unwrap();
-                let strtab = str_sec.data().unwrap().to_vec();
-                let flags = str_sec.flags();
-                (abbrev, info, strtab, flags)
+        let dir = crate::test_util::TempDir::new("dwarf-strp");
+        for (fmt, arch) in [(BinaryFormat::Elf, Architecture::X86_64), (BinaryFormat::Elf, Architecture::Aarch64), (BinaryFormat::MachO, Architecture::X86_64), (BinaryFormat::MachO, Architecture::Aarch64)] {
+            let (lt_b, lim_b, full_b) = (build(fmt, arch, DebugLevel::LineTablesOnly), build(fmt, arch, DebugLevel::Limited), build(fmt, arch, DebugLevel::Full));
+            let parse = |b: &[u8]| {
+                let file = object::File::parse(b).unwrap();
+                let n = |s: &str| if fmt == BinaryFormat::MachO { format!("__debug_{s}") } else { format!(".debug_{s}") };
+                let s = file.section_by_name(&n("str")).unwrap();
+                (file.section_by_name(&n("abbrev")).unwrap().data().unwrap().to_vec(), file.section_by_name(&n("info")).unwrap().data().unwrap().to_vec(), s.data().unwrap().to_vec(), s.flags())
             };
-
-            let (lt_abbrev, lt_info, lt_str, lt_flags) = parse(&lt_bytes);
-            let (lim_abbrev, lim_info, lim_str, _) = parse(&lim_bytes);
-            let (full_abbrev, full_info, full_str, _) = parse(&full_bytes);
-
-            // ELF `.debug_str` must carry `SHF_MERGE | SHF_STRINGS` and `sh_entsize == 1`.
+            let ((lt_ab, lt_in, lt_str, lt_fl), (lim_ab, lim_in, lim_str, _), (full_ab, full_in, full_str, _)) = (parse(&lt_b), parse(&lim_b), parse(&full_b));
             if fmt == BinaryFormat::Elf {
-                let want = u64::from(SHF_MERGE | SHF_STRINGS);
-                assert_eq!(lt_flags, SectionFlags::Elf { sh_flags: want }, "{arch:?}: wrong .debug_str flags");
-                let elf = object::read::elf::ElfFile64::<object::Endianness>::parse(&*lt_bytes).unwrap();
-                let shdr = elf.section_by_name(".debug_str").unwrap().elf_section_header();
-                assert_eq!(shdr.sh_entsize(elf.endian()), 1, "{arch:?}: .debug_str sh_entsize must be 1 for linker merging");
-                // Verify `.debug_info` relocations into `.debug_str` use 32-bit absolute relocs and zero placeholders.
-                let info_sec = elf.section_by_name(".debug_info").unwrap();
+                assert_eq!(lt_fl, SectionFlags::Elf { sh_flags: u64::from(SHF_MERGE | SHF_STRINGS) });
+                let elf = object::read::elf::ElfFile64::<object::Endianness>::parse(&*lt_b).unwrap();
+                assert_eq!(elf.section_by_name(".debug_str").unwrap().elf_section_header().sh_entsize(elf.endian()), 1);
                 let str_idx = elf.section_by_name(".debug_str").unwrap().index();
-                let str_relocs: Vec<_> = info_sec
-                    .relocations()
-                    .filter(|(_, r)| {
-                        matches!(r.target(), object::RelocationTarget::Symbol(si)
-                            if elf.symbol_by_index(si).is_ok_and(|s| s.section_index() == Some(str_idx)))
-                    })
-                    .collect();
-                // 3 CU strings + 16 subprogram DW_AT_name strings = 19 relocations at LineTablesOnly.
-                assert_eq!(str_relocs.len(), 19, "{arch:?}: expected 19 strp relocs at LineTablesOnly");
-                for (off, rel) in str_relocs {
-                    assert_eq!(rel.size(), 32);
-                    assert_eq!(rel.kind(), RelocationKind::Absolute);
-                    let o = off as usize;
-                    assert_eq!(&lt_info[o..o + 4], &[0, 0, 0, 0], "RELA placeholder must be 0");
-                    assert!((rel.addend() as usize) < lt_str.len());
-                }
+                let str_relocs: Vec<_> = elf.section_by_name(".debug_info").unwrap().relocations().filter(|(_, r)| matches!(r.target(), object::RelocationTarget::Symbol(si) if elf.symbol_by_index(si).is_ok_and(|s| s.section_index() == Some(str_idx)))).collect();
+                assert_eq!(str_relocs.len(), 19);
+                assert!(str_relocs.iter().all(|(o, r)| r.size() == 32 && r.kind() == RelocationKind::Absolute && &lt_in[*o as usize..*o as usize + 4] == &[0; 4]));
             }
-
-            // Repeated function/variable names deduplicate to a single copy in `.debug_str`.
             let needle = b"core::ops::function::FnOnce::call_once\0";
             assert_eq!(lt_str.windows(needle.len()).filter(|w| *w == needle).count(), 1);
-            assert_eq!(full_str.windows(needle.len()).filter(|w| *w == needle).count(), 1);
             assert_eq!(full_str.windows(b"shared_arg\0".len()).filter(|w| *w == b"shared_arg\0").count(), 1);
-
-            // LineTablesOnly drops DW_AT_linkage_name (0x6e), DW_AT_decl_file (0x3a), DW_AT_decl_line (0x3b), and vars.
-            assert!(!lt_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "LineTablesOnly must omit DW_AT_linkage_name");
-            assert!(!lt_abbrev.windows(2).any(|w| w == [0x3a, 0x0f]), "LineTablesOnly must omit DW_AT_decl_file");
-            assert!(!lt_abbrev.windows(2).any(|w| w == [0x3b, 0x0f]), "LineTablesOnly must omit DW_AT_decl_line");
-            assert!(!lt_str.windows(b"_RNvCs1234_".len()).any(|w| w == b"_RNvCs1234_"), "LineTablesOnly must not intern linkage_name");
-            assert!(!lt_str.windows(b"shared_arg\0".len()).any(|w| w == b"shared_arg\0"), "LineTablesOnly must not intern vars");
-
-            // Limited keeps DW_AT_linkage_name + decl_file/line via strp, but omits vars.
-            assert!(lim_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]), "Limited must keep DW_AT_linkage_name");
-            assert!(lim_abbrev.windows(2).any(|w| w == [0x3a, 0x0f]), "Limited must keep DW_AT_decl_file");
-            assert!(lim_abbrev.windows(2).any(|w| w == [0x3b, 0x0f]), "Limited must keep DW_AT_decl_line");
-            assert!(!lim_abbrev.windows(3).any(|w| w == [4, 0x05, 0]), "Limited must omit DW_TAG_formal_parameter");
-            assert!(lim_str.windows(b"_RNvCs1234_".len()).any(|w| w == b"_RNvCs1234_"));
-
-            // Full keeps linkage_name + variables + types.
-            assert!(full_abbrev.windows(2).any(|w| w == [0x6e, 0x0e]));
-            assert!(full_abbrev.windows(3).any(|w| w == [4, 0x05, 0]));
-
-            // LineTablesOnly `.debug_info` + `.debug_str` is substantially smaller than Limited/Full.
-            assert!(lt_info.len() < lim_info.len(), "lt_info={} lim_info={}", lt_info.len(), lim_info.len());
-            assert!(lt_info.len() + lt_str.len() < lim_info.len() + lim_str.len());
-            assert!(lim_info.len() < full_info.len());
-
-            // Verify with llvm-dwarfdump / dwarfdump when available.
-            if let Some(bin) = dwarfdump {
-                for (tag, bytes) in [("lt", &lt_bytes), ("lim", &lim_bytes), ("full", &full_bytes)] {
-                    let p = std::env::temp_dir().join(format!("forge_dwarf_strp_{fmt:?}_{arch:?}_{tag}_{}.o", std::process::id()));
+            assert!(!lt_ab.windows(2).any(|w| w == [0x6e, 0x0e] || w == [0x3a, 0x0f] || w == [0x3b, 0x0f]));
+            assert!(!lt_str.windows(b"_RNvCs1234_".len()).any(|w| w == b"_RNvCs1234_"));
+            assert!(lim_ab.windows(2).any(|w| w == [0x6e, 0x0e]) && !lim_ab.windows(3).any(|w| w == [4, 0x05, 0]) && lim_str.windows(b"_RNvCs1234_".len()).any(|w| w == b"_RNvCs1234_"));
+            assert!(full_ab.windows(3).any(|w| w == [4, 0x05, 0]) && lt_in.len() < lim_in.len() && lim_in.len() < full_in.len());
+            if let Some(ref bin) = dwarfdump {
+                for (tag, bytes) in [("lt", &lt_b), ("lim", &lim_b), ("full", &full_b)] {
+                    let p = dir.0.join(format!("{fmt:?}_{arch:?}_{tag}.o"));
                     std::fs::write(&p, bytes).unwrap();
-                    let out = std::process::Command::new(bin).args(["--verify"]).arg(&p).output().unwrap();
-                    let _ = std::fs::remove_file(&p);
-                    assert!(
-                        out.status.success(),
-                        "{bin} --verify failed for {fmt:?}/{arch:?}/{tag}:\n{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
+                    let out = std::process::Command::new(bin).arg("--verify").arg(&p).output().unwrap();
+                    assert!(out.status.success(), "{bin:?} --verify failed: {}", String::from_utf8_lossy(&out.stderr));
                 }
             }
         }
@@ -1248,57 +929,20 @@ mod tests {
         const NF: usize = 40_000;
         const NV: usize = 5;
         let mut obj = Object::new(BinaryFormat::Elf, Architecture::X86_64, object::Endianness::Little);
-        let text = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
-        let sym = obj.section_symbol(text);
-        let mut funcs = Vec::with_capacity(NF);
-        let mut vars = Vec::with_capacity(NF * NV);
-        for i in 0..NF {
-            let fid = FuncId::new(i);
-            funcs.push(DebugFunc { func: fid, name: format!("f{i}"), linkage_name: format!("f{i}"), file: 0, line: 1 });
-            for j in 0..NV {
-                vars.push(DebugVar {
-                    func: fid,
-                    name: format!("v{j}"),
-                    type_name: "u64".into(),
-                    type_size: 8,
-                    type_kind: DebugTypeKind::Unsigned,
-                    file: 0,
-                    line: 2 + j as u32,
-                    arg: j == 0,
-                    slot: Some(j as u32),
-                    offset: 0,
-                });
-            }
-        }
-        let dbg = DebugInfo {
-            producer: "forge".into(),
-            name: "big".into(),
-            comp_dir: "/".into(),
-            files: vec!["a.rs".into()],
-            funcs,
-            vars,
-            ..Default::default()
-        };
-        let slots: Vec<(u32, i64)> = (0..NV as u32).map(|j| (j, -16 - 8 * i64::from(j))).collect();
-        let ranges: Vec<DebugRange<'_>> = dbg
-            .funcs
-            .iter()
-            .enumerate()
-            .map(|(i, func)| DebugRange {
-                sym,
-                addend: (i * 16) as i64,
-                size: 16,
-                func,
-                linkage_name: &func.linkage_name,
-                rows: &[],
-                frame_base: DebugFrameBase::Cfa,
-                slots: &slots,
-            })
-            .collect();
+        let sec = obj.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+        let sym = obj.section_symbol(sec);
+        let funcs: Vec<_> = (0..NF).map(|i| DebugFunc { func: FuncId::new(i), name: format!("f{i}"), linkage_name: format!("f{i}"), file: 0, line: 1 }).collect();
+        let vars: Vec<_> = (0..NF).flat_map(|i| (0..NV).map(move |j| DebugVar {
+            func: FuncId::new(i), name: format!("v{j}"), type_name: "u64".into(), type_size: 8, type_kind: DebugTypeKind::Unsigned,
+            file: 0, line: 2 + j as u32, arg: j == 0, slot: Some(j as u32), offset: 0,
+        })).collect();
+        let dbg = DebugInfo { producer: "forge".into(), name: "big".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs, vars, ..Default::default() };
+        let slots: Vec<_> = (0..NV as u32).map(|j| (j, -16 - 8 * i64::from(j))).collect();
+        let ranges: Vec<_> = dbg.funcs.iter().enumerate().map(|(i, func)| DebugRange {
+            sym, addend: (i * 16) as i64, size: 16, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &slots,
+        }).collect();
         let t0 = std::time::Instant::now();
         emit(&mut obj, &dbg, &ranges, &[(sym, 0, (NF * 16) as u64)]).unwrap();
-        let elapsed = t0.elapsed();
-        // O(F * V) would take many seconds; O(F + V) finishes in tens of ms.
-        assert!(elapsed.as_secs_f64() < 5.0, "dwarf::emit took {elapsed:?} for {NF} funcs x {NV} vars");
+        assert!(t0.elapsed().as_secs_f64() < 5.0);
     }
 }

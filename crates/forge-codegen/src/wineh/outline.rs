@@ -1,28 +1,4 @@
 //! Funclets as functions of their own ([`outline()`]).
-//!
-//! The parent function, each catch funclet and the cleanup code become
-//! separate functions, which the backend compiles one by one and lays out
-//! as one function with several `.pdata` ranges. No register survives a
-//! funclet entry, so:
-//!
-//! * the funclets share the parent's frame: every stack slot of a funclet
-//!   function is the parent's slot of the same number, addressed from the
-//!   establisher frame the CRT passes;
-//! * a value that one function defines and another uses goes through a
-//!   stack slot (volatile accesses: the function that stores never reads
-//!   it). So do the block arguments a catch funclet passes to the code it
-//!   continues in, and the values it returns;
-//! * a catch funclet returns to a *landing* block of the function its try
-//!   block is in, which the call's `invoke` unwinds to: the CRT resumes
-//!   there in the frame of that call, with the callee-saved registers and
-//!   the stack as after the call, as a landing pad is entered. When the
-//!   handler continues in several places, a selector slot says where;
-//! * a call that unwinds to a cleanup keeps an `invoke` to a pad of its
-//!   own (`landingpad; trap`), which the backend does not reach: it marks
-//!   the call's state, and keeps the call from being moved or tail-called;
-//! * the cleanup function takes a selector, the cleanup pad to run. A
-//!   resume ends it (the CRT continues with the next state); the
-//!   exception pointer of a cleanup pad, which only resumes use, is gone.
 
 use super::*;
 use forge_ir::{MemFlags, Signature, StackSlot, SwitchData, TrapCode, Type, ValueDef};

@@ -1,29 +1,13 @@
 //! Return small `sret` results in registers on `wasm32` (multi-value).
 //!
-//! rustc returns anything larger than a scalar pair (`Option<(usize,
-//! usize)>`, `Result<(u32, u32), E>`, ...) through a hidden `sret` pointer
-//! to a slot of the caller. On `wasm32` that slot lives on the shadow
-//! stack: every caller pays a `$sp` prologue and epilogue for it, the
-//! callee stores the fields and the caller loads them back.
-//!
-//! A local function the module does not take the address of has all its
-//! calls here, so its convention is free. When its `sret` pointer is only
-//! the address of stores and loads at constant offsets (overlapping
-//! accesses grouped into at most [`MAX_FIELDS`] scalar fields,
-//! [`MAX_BYTES`] in all), it is rewritten to return those fields as multiple results:
-//!
-//! * the callee writes and reads a private slot instead of the `sret`
-//!   memory and returns the fields' contents at each `return` (SROA then
-//!   turns the slot into SSA values);
-//! * each call stores the results where the `sret` pointer pointed: a
-//!   stack slot of the caller (which SROA then removes with its frame) or
-//!   the caller's own `sret` pointer, passed through.
-//!
-//! Bytes of the result a path of the callee leaves unwritten (the payload
-//! of the other variant) are not part of the value Rust returns there:
-//! storing whatever the private slot held is as good as keeping them.
-//! `forge-wasm` returns several results on the operand stack for local
-//! functions (`abi::multivalue_returns`).
+//! For non-address-taken local functions whose `sret` pointer is only accessed
+//! at constant offsets (grouped into at most [`MAX_FIELDS`] scalar fields
+//! covering [`MAX_BYTES`]), the callee is rewritten to write a private stack
+//! slot and return the fields directly (`forge-wasm` returns them on the
+//! operand stack via `abi::multivalue_returns`). Each call stores the returned
+//! fields back to the original destination; subsequent SROA eliminates both
+//! slots. Unwritten variant bytes are undef in Rust, so returning whatever the
+//! private slot holds there is sound.
 use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -57,16 +41,11 @@ type Access = (u32, Type, MemFlags, bool, Inst);
 /// Overlapping accesses: first byte, end, the accesses.
 type Group = (u32, u32, SmallVec<[Access; 4]>);
 
-/// The fields the `sret` parameter `p` of `f` is accessed as, if every use
-/// of it is the address of a plain load or store at a constant offset, and
-/// every load reads only bytes a store wrote before it.
-///
-/// Accesses that overlap form one field (the variants of an enum: an `i8`
-/// tag and an `i32` at offset 0, an `i64` and an `f64` payload): of their
-/// type when they all agree, else an integer as wide as the bytes they
-/// cover (1, 2, 4 or 8 of them; any other width is rejected rather than
-/// rounded up), which SROA reads and writes with bitcasts, shifts and
-/// masks.
+/// Plans scalar fields for `sret` param `p` when every use is a constant-offset
+/// non-volatile load/store and every load is dominated by stores covering its
+/// bytes. Overlapping accesses merge into one field of their common type or the
+/// exact integer width covering their byte span (1, 2, 4, or 8 bytes; never
+/// rounded up across holes).
 fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
     let mut accesses: SmallVec<[Access; 16]> = SmallVec::new();
     let mut dom: Option<(DomTree, Vec<(Block, u32)>)> = None;
@@ -129,10 +108,8 @@ fn plan_callee(f: &Function, p: Value) -> Result<Plan, &'static str> {
         let ty = if uniform && acc.iter().all(|a| a.1 == first) {
             first
         } else {
-            // Exactly the bytes the group covers: rounding up to a power
-            // of two would have every call store bytes no path of the
-            // callee writes (an interior hole), clobbering what the
-            // caller keeps there (`ArgPurpose::StructReturn`).
+            // Must match exact byte span: rounding up would store unwritten
+            // interior hole bytes into the caller's `sret` memory.
             let size = end - start;
             if !size.is_power_of_two() {
                 return Err("overlapping fields of no integer width");
@@ -223,10 +200,8 @@ fn is_stack_addr(f: &Function, ptr: Value) -> Option<(StackSlot, i32)> {
     }
 }
 
-/// By slot of `f`: whether it is only ever the address of plain loads and
-/// stores at constant offsets, or the destination of calls of promoted
-/// callees, so that SROA can take it apart once those calls return their
-/// fields.
+/// Per-slot predicate: only accessed via non-volatile loads/stores or as a
+/// promoted call destination (so SROA can eliminate the slot afterwards).
 fn scalarizable_slots(f: &Function, plans: &[Option<Plan>]) -> Vec<bool> {
     let mut ok = vec![true; f.slots.len()];
     let mut slot_of: rustc_hash::FxHashMap<Value, StackSlot> = rustc_hash::FxHashMap::default();
@@ -258,17 +233,9 @@ fn scalarizable_slots(f: &Function, plans: &[Option<Plan>]) -> Vec<bool> {
     ok
 }
 
-/// Rewrites the functions of `m` whose `sret` result fits in registers.
-/// Returns the functions changed (callees and their callers), for the
-/// caller to clean up.
+/// Promotes qualifying `sret` functions to multi-value returns; returns touched `FuncId`s.
 pub fn run(m: &mut Module) -> Vec<FuncId> {
-    run_with(m, std::env::var("FORGE_SRET_RULE").is_ok_and(|r| r == "all"))
-}
-
-/// [`run`]; `strict`: promote only callees all of whose calls gain (see
-/// the profit test below), else those most of whose calls do.
-fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
-    if !m.decls.ptr_32 || std::env::var_os("FORGE_NO_SRET_PROMOTE").is_some() {
+    if !m.decls.ptr_32 {
         return Vec::new();
     }
     let nf = m.decls.funcs.len();
@@ -300,16 +267,9 @@ fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
         if passed {
             continue;
         }
-        match plan_callee(f, p) {
-            Ok(plan) => {
-                plans[i] = Some(plan);
-                any = true;
-            }
-            Err(why) => {
-                if std::env::var_os("FORGE_PRINT_SRET").is_some() {
-                    eprintln!("sret_promote: keeps {} ({why})", f.name);
-                }
-            }
+        if let Ok(plan) = plan_callee(f, p) {
+            plans[i] = Some(plan);
+            any = true;
         }
     }
     if !any {
@@ -339,9 +299,6 @@ fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
                             || !dest_ok(f, args[0], extent)
                             || args[1..].iter().any(|&v| f.resolve(v) == f.resolve(args[0]));
                         if bad {
-                            if std::env::var_os("FORGE_PRINT_SRET").is_some() {
-                                eprintln!("sret_promote: keeps {} (a call in {})", m.decls.funcs[callee.index()].name, f.name);
-                            }
                             plans[callee.index()] = None;
                         }
                     }
@@ -351,13 +308,8 @@ fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
         }
     }
     // Profit: a call whose destination slot SROA removes afterwards loses
-    // its stores and loads (and the slot); any other call only moves the
-    // callee's stores to the caller, behind the results (a `local.set` and
-    // `local.get` more per field on wasm32). Keep the callees most of whose
-    // calls gain (`FORGE_SRET_RULE=all`: all of them), until no slot
-    // changes its verdict. On the Shopify Function benchmark, "most" makes
-    // every profile 0.3-0.7 KB smaller; "all" only 0-0.5 KB, but never
-    // costs fuel or gzip bytes.
+    // its stores and loads (and the slot); keep callees where at least half
+    // of calls gain, until no slot changes its verdict.
     loop {
         let mut good = vec![0u32; nf];
         let mut bad = vec![0u32; nf];
@@ -378,11 +330,8 @@ fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
         }
         let mut changed = false;
         for i in 0..nf {
-            let keep = good[i] > 0 && if strict { bad[i] == 0 } else { bad[i] <= good[i] };
+            let keep = good[i] > 0 && bad[i] <= good[i];
             if plans[i].is_some() && !keep {
-                if std::env::var_os("FORGE_PRINT_SRET").is_some() {
-                    eprintln!("sret_promote: keeps {} ({} calls gain, {} do not)", m.decls.funcs[i].name, good[i], bad[i]);
-                }
                 plans[i] = None;
                 changed = true;
             }
@@ -391,14 +340,10 @@ fn run_with(m: &mut Module, strict: bool) -> Vec<FuncId> {
             break;
         }
     }
-    let print = std::env::var_os("FORGE_PRINT_SRET").is_some();
     let mut touched = vec![false; nf];
     for (i, plan) in plans.iter().enumerate() {
         let Some(plan) = plan else { continue };
         let f = m.bodies[i].as_mut().unwrap();
-        if print {
-            eprintln!("sret_promote: {} -> {:?}", f.name, plan.fields.iter().map(|x| (x.off, x.ty)).collect::<Vec<_>>());
-        }
         rewrite_callee(f, plan);
         m.decls.funcs[i].sig = f.sig.clone();
         touched[i] = true;
@@ -544,12 +489,10 @@ fn rewrite_calls(f: &mut Function, plans: &[Option<Plan>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{body, opt, parse, text};
     use forge_interp::{Val, check_refines, run_outcome};
-    use forge_ir::parse::parse_module;
-    use forge_ir::print::function_to_string;
-    use forge_ir::verify::verify_module;
 
-    /// `Result<(u32, u32), u8>`: tag at 0, error byte at 1, the pair at 4/8.
+    /// `Result<(u32, u32), u8>`: tag at 0, error byte at 1, pair at 4/8.
     const PARSE: &str = r#"
 ptr32
 func @parse(i32 sret, i32) local noinline {
@@ -595,219 +538,85 @@ block2:
 }
 "#;
 
-    fn parse(src: &str) -> Module {
-        let m = parse_module(src).unwrap_or_else(|e| panic!("parse: {e}\n{src}"));
-        verify_module(&m).unwrap_or_else(|e| panic!("input does not verify: {e}"));
-        m
+    fn check_main(orig: &Module, after: &Module, inputs: &[i32]) {
+        let f1 = orig.decls.func_by_name("main").unwrap();
+        let f2 = after.decls.func_by_name("main").unwrap();
+        for &x in inputs {
+            let a = run_outcome(orig, f1, &[Val::i32(x)], 100_000);
+            // Non-vacuity check: original must not trap as UB.
+            assert!(a.result.is_ok(), "main({x}) traps before promotion: {:?}", a.result);
+            let b = run_outcome(after, f2, &[Val::i32(x)], 100_000);
+            check_refines(&a, &b).unwrap_or_else(|e| panic!("main({x}): {e}\n{after}"));
+        }
     }
 
-    fn text(m: &Module, name: &str) -> String {
-        function_to_string(m.body(m.decls.func_by_name(name).unwrap()).unwrap(), Some(&m.decls))
-    }
-
-    /// Promotes, cleans up like the pipeline does, and checks `main`
-    /// against the original on `inputs`.
     fn promote(src: &str, inputs: &[i32]) -> (Module, Vec<FuncId>) {
-        promote_with(src, inputs, true)
-    }
-
-    fn promote_with(src: &str, inputs: &[i32], strict: bool) -> (Module, Vec<FuncId>) {
         let orig = parse(src);
         let mut m = orig.clone();
-        let touched = run_with(&mut m, strict);
+        let touched = run(&mut m);
         for &id in &touched {
             let f = m.bodies[id.index()].as_mut().unwrap();
             crate::run_passes(crate::SRET_CLEANUP, f, &crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None });
         }
-        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
-        let id = orig.decls.func_by_name("main").unwrap();
-        for &x in inputs {
-            let a = run_outcome(&orig, id, &[Val::i32(x)], 100_000);
-            let b = run_outcome(&m, id, &[Val::i32(x)], 100_000);
-            check_refines(&a, &b).unwrap_or_else(|e| panic!("main({x}): {e}\n{m}"));
-        }
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
+        check_main(&orig, &m, inputs);
         (m, touched)
     }
 
     #[test]
     fn overlapping_fields_are_not_widened_over_a_hole() {
-        // An `i16` at 0 and at 1 cover three bytes, an `i32` follows at 4:
-        // an `i32` field at 0 would have every call store byte 3, an
-        // interior hole no path of the callee writes.
         let plan = |b: u32| {
             let src = format!(
                 "ptr32\nfunc @f(i32 sret, i32) local noinline {{\nblock0(v0: i32, v1: i32):\n  v2 = trunc.i16 v1\n  store notrap v1, v0+4\n  brif v1, block1, block2\nblock1:\n  store notrap v2, v0\n  return\nblock2:\n  store notrap v2, v0+{b}\n  return\n}}\n"
             );
             let m = parse(&src);
-            let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+            let f = body(&m, "f");
             plan_callee(f, f.block_params(f.entry_block().unwrap())[0]).map(|p| p.fields.iter().map(|x| (x.off, x.ty)).collect::<Vec<_>>())
         };
         assert!(plan(1).is_err());
-        // Two bytes apart they do not overlap: two `i16` fields.
         assert_eq!(plan(2).unwrap(), vec![(0, Type::I16), (2, Type::I16), (4, Type::I32)]);
     }
 
     #[test]
-    fn result_pair_is_returned_in_registers() {
-        let (m, touched) = promote(&format!("{PARSE}{MAIN}"), &[0, 3, 9, 10, 11, 1000]);
+    fn result_pair_and_whole_pipeline_promote() {
+        let src = format!("{PARSE}{MAIN}");
+        let (m, touched) = promote(&src, &[0, 3, 9, 10, 11, 1000]);
         assert_eq!(touched.len(), 2);
         let callee = text(&m, "parse");
         assert!(callee.starts_with("func @parse(i32) -> i8 zext, i8 zext, i32, i32"), "{callee}");
-        // The private slot became SSA values: no memory left in either.
         assert!(!callee.contains("slot") && !callee.contains("store") && !callee.contains("load"), "{callee}");
         let caller = text(&m, "main");
         assert!(caller.contains("call @parse(v0)"), "{caller}");
         assert!(!caller.contains("slot") && !caller.contains("store") && !caller.contains("load"), "{caller}");
-        let decl = &m.decls.funcs[m.decls.func_by_name("parse").unwrap().index()];
-        assert_eq!(decl.sig, m.body(m.decls.func_by_name("parse").unwrap()).unwrap().sig);
-    }
+        let pid = m.decls.func_by_name("parse").unwrap();
+        assert_eq!(m.decls.funcs[pid.index()].sig, m.body(pid).unwrap().sig);
 
-    #[test]
-    fn ptr32_sret_comparison_is_not_vacuous() {
-        // `main` passes its 32-bit stack address as the callee's `i32 sret`
-        // parameter. Before promotion it must run to completion: if the
-        // original trapped as UB, `check_refines` would accept any optimized
-        // outcome and the comparison in `promote` would prove nothing.
-        let orig = parse(&format!("{PARSE}{MAIN}"));
-        let id = orig.decls.func_by_name("main").unwrap();
-        for x in [0, 3, 9, 10, 11, 1000] {
-            let o = run_outcome(&orig, id, &[Val::i32(x)], 100_000);
-            assert!(o.result.is_ok(), "main({x}) traps before promotion: {:?}", o.result);
-        }
-        promote(&format!("{PARSE}{MAIN}"), &[0, 3, 9, 10, 11, 1000]);
+        let orig = parse(&src);
+        let piped = opt(&src, crate::OptLevel::O2);
+        check_main(&orig, &piped, &[0, 5, 9, 10, 12, 4000]);
+        assert!(text(&piped, "parse").starts_with("func @parse(i32) -> i8 zext, i8 zext, i32, i32"));
+        let main_ir = text(&piped, "main");
+        assert!(!main_ir.contains("slot") && !main_ir.contains("load"), "{main_ir}");
     }
 
     #[test]
     fn pass_through_sret_is_stored_through() {
         let src = format!(
-            "{PARSE}{}",
-            r#"
-func @wrap(i32 sret, i32) export {
-block0(v0: i32, v1: i32):
-  v2 = iconst.i32 1
-  v3 = iadd v1, v2
-  call @parse(v0, v3)
-  return
-}
-func @main(i32) -> i32 export {
-  ss0 = slot 12 align 4
-  ss1 = slot 12 align 4
-block0(v0: i32):
-  v1 = stack_addr ss0
-  call @wrap(v1, v0)
-  v2 = load.i8 notrap stack v1
-  v10 = stack_addr ss1
-  call @parse(v10, v0)
-  v11 = load.i32 notrap stack v10+4
-  brif v2, block1, block2
-block1:
-  v3 = load.i8 notrap stack v1+1
-  v4 = uext.i32 v3
-  v12 = iadd v4, v11
-  return v12
-block2:
-  v5 = load.i32 notrap stack v1+4
-  v6 = load.i32 notrap stack v1+8
-  v7 = iadd v5, v6
-  return v7
-}
-"#
+            "{PARSE}\
+             func @wrap(i32 sret, i32) export {{\nblock0(v0: i32, v1: i32):\n  v2 = iconst.i32 1\n  v3 = iadd v1, v2\n  call @parse(v0, v3)\n  return\n}}\n\
+             func @main(i32) -> i32 export {{\n  ss0 = slot 12 align 4\n  ss1 = slot 12 align 4\n\
+             block0(v0: i32):\n  v1 = stack_addr ss0\n  call @wrap(v1, v0)\n  v2 = load.i8 notrap stack v1\n\
+               v10 = stack_addr ss1\n  call @parse(v10, v0)\n  v11 = load.i32 notrap stack v10+4\n  brif v2, block1, block2\n\
+             block1:\n  v3 = load.i8 notrap stack v1+1\n  v4 = uext.i32 v3\n  v12 = iadd v4, v11\n  return v12\n\
+             block2:\n  v5 = load.i32 notrap stack v1+4\n  v6 = load.i32 notrap stack v1+8\n  v7 = iadd v5, v6\n  return v7\n}}\n"
         );
-        // One call gains (`main`'s ss1), one passes `wrap`'s sret through:
-        // only the majority rule promotes.
-        let (_, touched) = promote(&src, &[0, 9, 10]);
-        assert!(touched.is_empty());
-        let (m, _) = promote_with(&src, &[0, 8, 9, 10, 77], false);
+        let (m, _) = promote(&src, &[0, 8, 9, 10, 77]);
         let wrap = text(&m, "wrap");
-        assert!(wrap.contains("call @parse(v"), "{wrap}");
-        assert!(wrap.contains("store"), "{wrap}");
-        // `wrap` is exported: it keeps its sret.
-        assert!(wrap.starts_with("func @wrap(i32 sret, i32)"), "{wrap}");
-    }
-
-    #[test]
-    fn callees_whose_calls_keep_their_slots_are_kept() {
-        // The destination slot is also handed to another function: the
-        // stores would only move to `main`.
-        let src = format!(
-            "{PARSE}{}",
-            r#"
-decl @look(i32) import
-func @main(i32) -> i32 export {
-  ss0 = slot 12 align 4
-block0(v0: i32):
-  v1 = stack_addr ss0
-  call @parse(v1, v0)
-  call @look(v1)
-  v2 = load.i32 notrap stack v1+4
-  return v2
-}
-"#
-        );
-        let mut m = parse(&src);
-        assert!(run(&mut m).is_empty());
-    }
-
-    #[test]
-    fn address_taken_or_escaping_callees_are_kept() {
-        // The address of `parse` is taken.
-        let taken = format!(
-            "{PARSE}{}",
-            r#"
-func @main(i32) -> i32 export {
-  ss0 = slot 12 align 4
-block0(v0: i32):
-  v1 = stack_addr ss0
-  call @parse(v1, v0)
-  v2 = symbol_addr @parse
-  v3 = load.i32 notrap stack v1+4
-  v4 = iadd v3, v2
-  return v4
-}
-"#
-        );
-        let (_, touched) = promote(&taken, &[11]);
-        assert!(touched.is_empty());
-        // The sret pointer escapes into a call.
-        let escapes = r#"
-ptr32
-decl @sink(i32) import
-func @put(i32 sret, i32) local noinline {
-block0(v0: i32, v1: i32):
-  store notrap aligned v1, v0
-  call @sink(v0)
-  return
-}
-func @main(i32) -> i32 export {
-  ss0 = slot 4 align 4
-block0(v0: i32):
-  v1 = stack_addr ss0
-  call @put(v1, v0)
-  v2 = load.i32 notrap stack v1
-  return v2
-}
-"#;
-        let mut m = parse(escapes);
-        assert!(run(&mut m).is_empty());
-        // The destination is not a stack slot of the caller.
-        let heap = format!(
-            "{PARSE}{}",
-            r#"
-func @main(i32) -> i32 export {
-block0(v0: i32):
-  call @parse(v0, v0)
-  return v0
-}
-"#
-        );
-        let mut m = parse(&heap);
-        assert!(run(&mut m).is_empty());
+        assert!(wrap.starts_with("func @wrap(i32 sret, i32)") && wrap.contains("call @parse(v") && wrap.contains("store"), "{wrap}");
     }
 
     #[test]
     fn variants_share_a_field() {
-        // `Result<f64, (u8, u8)>`-like: tag and error bytes overlap an
-        // `i32` written on the other path; `i64` and `f64` share offset 8.
         let src = r#"
 ptr32
 func @pick(i32 sret, i32) local noinline {
@@ -855,120 +664,39 @@ block2:
 "#;
         let (m, touched) = promote(src, &[0, 7, 99, 100, 255, 256, 70000]);
         assert_eq!(touched.len(), 2);
-        let callee = text(&m, "pick");
-        assert!(callee.starts_with("func @pick(i32) -> i32, i64"), "{callee}");
-        let caller = text(&m, "main");
-        assert!(!caller.contains("slot"), "{caller}");
+        assert!(text(&m, "pick").starts_with("func @pick(i32) -> i32, i64"));
+        assert!(!text(&m, "main").contains("slot"));
     }
 
     #[test]
-    fn overlapping_or_large_fields_are_kept() {
-        // Overlaps wider than 8 bytes are no integer field.
-        let overlap = r#"
-ptr32
-func @put(i32 sret, i64) local noinline {
-block0(v0: i32, v1: i64):
-  store notrap aligned v1, v0
-  store notrap v1, v0+4
-  return
-}
-func @main(i32) -> i32 export {
-  ss0 = slot 12 align 8
-block0(v0: i32):
-  v1 = stack_addr ss0
-  v3 = uext.i64 v0
-  call @put(v1, v3)
-  v2 = load.i32 notrap stack v1
-  return v2
-}
-"#;
-        let mut m = parse(overlap);
-        assert!(run(&mut m).is_empty());
-        let big = r#"
-ptr32
-func @put(i32 sret, i64) local noinline {
-block0(v0: i32, v1: i64):
-  store notrap aligned v1, v0
-  store notrap aligned v1, v0+8
-  store notrap aligned v1, v0+16
-  return
-}
-func @main(i32) -> i32 export {
-  ss0 = slot 24 align 8
-block0(v0: i32):
-  v1 = stack_addr ss0
-  v2 = uext.i64 v0
-  call @put(v1, v2)
-  v3 = load.i32 notrap stack v1
-  return v3
-}
-"#;
-        let mut m = parse(big);
-        assert!(run(&mut m).is_empty());
-    }
+    fn rejected_cases_and_store_before_load() {
+        let slot_escapes = format!("{PARSE}decl @look(i32) import\nfunc @main(i32) -> i32 export {{\n  ss0 = slot 12 align 4\nblock0(v0: i32):\n  v1 = stack_addr ss0\n  call @parse(v1, v0)\n  call @look(v1)\n  v2 = load.i32 notrap stack v1+4\n  return v2\n}}\n");
+        let addr_taken = format!("{PARSE}func @main(i32) -> i32 export {{\n  ss0 = slot 12 align 4\nblock0(v0: i32):\n  v1 = stack_addr ss0\n  call @parse(v1, v0)\n  v2 = symbol_addr @parse\n  v3 = load.i32 notrap stack v1+4\n  v4 = iadd v3, v2\n  return v4\n}}\n");
+        let heap_dest = format!("{PARSE}func @main(i32) -> i32 export {{\nblock0(v0: i32):\n  call @parse(v0, v0)\n  return v0\n}}\n");
+        let sret_escapes = "ptr32\ndecl @sink(i32) import\nfunc @put(i32 sret, i32) local noinline {\nblock0(v0: i32, v1: i32):\n  store notrap aligned v1, v0\n  call @sink(v0)\n  return\n}\nfunc @main(i32) -> i32 export {\n  ss0 = slot 4 align 4\nblock0(v0: i32):\n  v1 = stack_addr ss0\n  call @put(v1, v0)\n  v2 = load.i32 notrap stack v1\n  return v2\n}\n";
+        let wide_overlap = "ptr32\nfunc @put(i32 sret, i64) local noinline {\nblock0(v0: i32, v1: i64):\n  store notrap aligned v1, v0\n  store notrap v1, v0+4\n  return\n}\nfunc @main(i32) -> i32 export {\n  ss0 = slot 12 align 8\nblock0(v0: i32):\n  v1 = stack_addr ss0\n  v3 = uext.i64 v0\n  call @put(v1, v3)\n  v2 = load.i32 notrap stack v1\n  return v2\n}\n";
+        let too_large = "ptr32\nfunc @put(i32 sret, i64) local noinline {\nblock0(v0: i32, v1: i64):\n  store notrap aligned v1, v0\n  store notrap aligned v1, v0+8\n  store notrap aligned v1, v0+16\n  return\n}\nfunc @main(i32) -> i32 export {\n  ss0 = slot 24 align 8\nblock0(v0: i32):\n  v1 = stack_addr ss0\n  v2 = uext.i64 v0\n  call @put(v1, v2)\n  v3 = load.i32 notrap stack v1\n  return v3\n}\n";
+        let ptr64 = "func @put(i64 sret, i32) local noinline {\nblock0(v0: i64, v1: i32):\n  store notrap aligned v1, v0\n  return\n}\nfunc @main(i32) -> i32 export {\n  ss0 = slot 4 align 4\nblock0(v0: i32):\n  v1 = stack_addr ss0\n  call @put(v1, v0)\n  v2 = load.i32 notrap stack v1\n  return v2\n}\n";
+        let read_first = "ptr32\nfunc @rw(i32 sret, i32) local noinline {\nblock0(v0: i32, v1: i32):\n  v2 = load.i32 notrap v0\n  v3 = iadd v2, v1\n  store notrap v3, v0\n  return\n}\nfunc @main(i32) -> i32 export {\n  ss0 = slot 4 align 4\nblock0(v0: i32):\n  p = stack_addr ss0\n  init = iconst.i32 100\n  store notrap init, p\n  call @rw(p, v0)\n  r = load.i32 notrap stack p\n  return r\n}\n";
 
-    #[test]
-    fn only_on_wasm32() {
-        let src = format!("{PARSE}{MAIN}").replacen("ptr32\n", "", 1).replace("i32 sret", "i64 sret");
-        // A 64-bit module keeps its convention (the IR is otherwise the same).
-        if let Ok(mut m) = parse_module(&src) {
-            assert!(run(&mut m).is_empty());
+        for (label, src) in [
+            ("caller slot escapes", slot_escapes.as_str()),
+            ("address taken", addr_taken.as_str()),
+            ("non-stack destination", heap_dest.as_str()),
+            ("sret escapes in callee", sret_escapes),
+            ("overlap > 8 bytes", wide_overlap),
+            ("exceeds MAX_BYTES", too_large),
+            ("non-wasm32 ptr64", ptr64),
+            ("load before store", read_first),
+        ] {
+            let mut m = parse(src);
+            assert!(run(&mut m).is_empty(), "{label} must not promote");
         }
-    }
 
-    #[test]
-    fn loads_of_unwritten_sret_bytes_keep_the_callee() {
-        // The callee reads the caller's bytes before writing them: the private
-        // slot starts empty, so promotion would change the loaded value.
-        let read_first = r#"
-ptr32
-func @read_then_write(i32 sret, i32) local noinline {
-block0(v0: i32, v1: i32):
-  v2 = load.i32 notrap v0
-  v3 = iadd v2, v1
-  store notrap v3, v0
-  return
-}
-func @main(i32) -> i32 export {
-  ss0 = slot 4 align 4
-block0(v0: i32):
-  p = stack_addr ss0
-  init = iconst.i32 100
-  store notrap init, p
-  call @read_then_write(p, v0)
-  r = load.i32 notrap stack p
-  return r
-}
-"#;
-        let mut m = parse(read_first);
-        assert!(run(&mut m).is_empty());
-        // Writing the field first is the same access set in another order: the
-        // load then reads only bytes the store wrote.
-        let write_first = read_first.replace(
-            "  v2 = load.i32 notrap v0\n  v3 = iadd v2, v1\n  store notrap v3, v0\n",
-            "  store notrap v1, v0\n  v2 = load.i32 notrap v0\n  v3 = iadd v2, v1\n  store notrap v3, v0\n",
-        );
+        // Same accesses with a dominating store before the load promote cleanly.
+        let write_first = read_first.replace("  v2 = load.i32 notrap v0\n", "  store notrap v1, v0\n  v2 = load.i32 notrap v0\n");
         let mut m = parse(&write_first);
-        let touched = run(&mut m);
-        assert!(!touched.is_empty(), "a field written before it is read still promotes");
-    }
-
-    #[test]
-    fn whole_pipeline_promotes_and_matches() {
-        let src = format!("{PARSE}{MAIN}");
-        let orig = parse(&src);
-        let mut m = orig.clone();
-        crate::optimize_module(&mut m, crate::OptLevel::O2);
-        verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{m}"));
-        let id = orig.decls.func_by_name("main").unwrap();
-        for x in [0, 5, 9, 10, 12, 4000] {
-            let a = run_outcome(&orig, id, &[Val::i32(x)], 100_000);
-            let b = run_outcome(&m, id, &[Val::i32(x)], 100_000);
-            check_refines(&a, &b).unwrap_or_else(|e| panic!("main({x}): {e}\n{m}"));
-        }
-        let t = text(&m, "parse");
-        assert!(t.starts_with("func @parse(i32) -> i8 zext, i8 zext, i32, i32"), "{t}");
-        let t = text(&m, "main");
-        assert!(!t.contains("slot") && !t.contains("load"), "{t}");
+        assert!(!run(&mut m).is_empty(), "field written before load should promote");
+        forge_ir::verify::verify_module(&m).unwrap();
     }
 }

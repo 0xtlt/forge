@@ -1,69 +1,30 @@
 //! Switch lowering: value tables for arms that only produce constants,
 //! register bitmaps for membership tests, jump tables, compare trees.
 
+use forge_codegen::switch::{
+    Pow2Sel, SwitchRange, SwitchTest, SwitchTreeHost, TreeNode, bitmap_mask, build_tree_nodes, can_use_bitmap, pow2_switch,
+};
+
 use super::*;
 
-/// Consecutive case values with the same destination.
-#[derive(Clone, Copy)]
-struct SwitchRange {
-    lo: u64,
-    hi: u64,
-    dest: BlockCall,
-}
-
-#[derive(Clone, Copy)]
-enum SwitchTest {
-    Below(u64),
-    BelowEq(u64),
-    InRange(u64, u64),
-}
-
-#[derive(Clone, Copy)]
-enum TreeNode {
-    Cond { id: u32, test: SwitchTest, taken: u32, not_taken: u32 },
-    Pivot { id: u32, pivot: u64, eq: u32, lt: u32, gt: u32 },
-    JumpTable { id: u32, min: u64, span: u64, start: u32, len: u32, guard_miss: Option<u32> },
-}
-
-/// Minimum number of ranges for splitting a dense jump-table cluster out of
-/// a sparse compare tree (below 8, a 2-3 level compare tree avoids an indirect
-/// branch and jump table overhead).
 const MIN_CLUSTER_RANGES: usize = 8;
 
-/// Finds the largest contiguous dense jump-table cluster `ranges[a..b]`
-/// (`b - a >= MIN_CLUSTER_RANGES`, `span < 3 * n`, `span < 1 << 16`).
-fn find_dense_cluster(ranges: &[SwitchRange]) -> Option<(usize, usize)> {
-    let m = ranges.len();
-    if !(MIN_CLUSTER_RANGES..=512).contains(&m) {
-        return None;
+impl SwitchTreeHost for Lower<'_> {
+    fn new_mblock_id(&mut self) -> u32 {
+        Lower::new_mblock_id(self)
     }
-    let mut pref = SmallVec::<[u128; 64]>::with_capacity(m + 1);
-    pref.push(0);
-    for r in ranges {
-        let len = u128::from(r.hi - r.lo) + 1;
-        pref.push(pref.last().unwrap() + len);
+    fn edge_target(&mut self, bc: BlockCall) -> u32 {
+        Lower::edge_target(self, bc)
     }
-    let mut best: Option<(usize, usize)> = None;
-    let mut best_len = MIN_CLUSTER_RANGES - 1;
-    for i in 0..m {
-        if m - i <= best_len {
-            break;
-        }
-        let lo = ranges[i].lo;
-        for j in (i + best_len + 1..=m).rev() {
-            let span = ranges[j - 1].hi - lo;
-            if span >= (1 << 16) {
-                continue;
-            }
-            let n = pref[j] - pref[i];
-            if u128::from(span) < 3 * n {
-                best = Some((i, j));
-                best_len = j - i;
-                break;
-            }
-        }
+    fn edge_target_ex(&mut self, bc: BlockCall, force: bool) -> u32 {
+        Lower::edge_target_ex(self, bc, force)
     }
-    best
+    fn dup_args(&mut self, bc: BlockCall) {
+        Lower::dup_args(self, bc)
+    }
+    fn jt_targets_mut(&mut self) -> &mut Vec<u32> {
+        &mut self.c.jt_targets
+    }
 }
 
 /// The switch in `inst` only selects arguments of `join` (results of the
@@ -400,19 +361,7 @@ impl Lower<'_> {
             None => self.switch_selector(arg),
         };
         let span = ranges.last().unwrap().hi - first.lo;
-        let second = ranges.iter().position(|r| !self.same_switch_edge(r.dest, first.dest));
-        let full = span.checked_add(1) == Some(n);
-        if n >= 3
-            && ranges.len() > 1
-            && span < 64
-            && second.is_none_or(|j| {
-                ranges.len() > 2
-                    && (full || exhaustive)
-                    && ranges[j + 1..]
-                        .iter()
-                        .all(|r| self.same_switch_edge(r.dest, first.dest) || self.same_switch_edge(r.dest, ranges[j].dest))
-            })
-        {
+        if let Some(second) = can_use_bitmap(&ranges, n, exhaustive, |a, b| self.same_switch_edge(a, b)) {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
         } else if (ranges.len() >= 4 && span < 3 * n && span < 1 << 16)
             || (self.ty(arg) == Type::I8 && self.f.opt_size == OptSize::None && first.lo == 0 && span == 255 && n >= 24)
@@ -435,41 +384,14 @@ impl Lower<'_> {
     /// over 18 variants), on its trailing zeros. Only when the exponents
     /// are dense enough for a table. Counts the new use of `n`.
     fn pow2_switch(&mut self, arg: Value, data: &SwitchData) -> Option<Pow2Sel> {
-        if pow2_switch_off() {
-            return None;
-        }
-        let ty = self.ty(arg);
-        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
-            return None;
-        }
-        let mut keys: SmallVec<[u64; 16]> = SmallVec::new();
-        for &(key, _) in data.cases.iter() {
-            if key > ty.mask() {
-                continue;
-            }
-            if !key.is_power_of_two() {
-                return None;
-            }
-            keys.push(u64::from(key.trailing_zeros()));
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        if keys.len() < 3 || keys[keys.len() - 1] - keys[0] >= 3 * keys.len() as u64 {
-            return None;
-        }
         let f = self.f;
-        if let Some(d) = f.value_inst(f.resolve(arg))
-            && self.c.inst_block[d.index()] == self.cur_block
-            && !self.c.fused[d.index()]
-            && let InstData::Binary { op: BinaryOp::Ishl, args: [one, n] } = *f.inst(d)
-            && self.iconst(one) == Some(1)
-            && matches!(self.ty(n), Type::I8 | Type::I16 | Type::I32 | Type::I64)
-        {
-            let n = f.resolve(n);
-            self.c.uses[n.index()] += 1;
-            return Some(Pow2Sel::Count(n));
-        }
-        (keys.len() >= pow2_ctz_min()).then_some(Pow2Sel::Ctz)
+        let c = &mut *self.c;
+        pow2_switch(f, self.cur_block, &c.inst_block, &c.fused, &mut c.uses, arg, &data.cases, |v| {
+            match f.value_inst_data(f.resolve(v)) {
+                Some(&InstData::Iconst { ty, imm }) => Some(imm as u64 & ty.mask()),
+                _ => None,
+            }
+        })
     }
 
     /// The exponent of `arg` when it has a single bit set, as a 32-bit
@@ -536,14 +458,10 @@ impl Lower<'_> {
     fn switch_bitmap(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], second: Option<usize>, default: BlockCall, exhaustive: bool) {
         let lo = ranges[0].lo;
         let hi = ranges.last().unwrap().hi;
-        let mut mask = 0u64;
-        for (i, r) in ranges.iter().enumerate() {
-            if self.same_switch_edge(r.dest, ranges[0].dest) {
-                mask |= (u64::MAX >> (63 - (r.hi - r.lo))) << (r.lo - lo);
-            }
-            if i != 0 && Some(i) != second {
-                self.discard_switch_edge(r.dest);
-            }
+        let mut discarded = SmallVec::<[BlockCall; 16]>::new();
+        let mask = bitmap_mask(ranges, second, |a, b| self.same_switch_edge(a, b), |d| discarded.push(d));
+        for d in discarded {
+            self.discard_switch_edge(d);
         }
         // An unshifted bitmap needs no subtraction. Its clear bits below
         // `lo` lead where the misses do: to the second arm only when no
@@ -629,11 +547,7 @@ impl Lower<'_> {
     /// `ranges`; the first test goes into the current (main) block, the others
     /// into auxiliary blocks.
     fn switch_tree(&mut self, sel: Reg, sz: Sz, ranges: &[SwitchRange], default: BlockCall) {
-        let mut nodes = Vec::new();
-        // With more than one leaf chain, several blocks fall back to default.
-        let force = ranges.len() > 3;
-        let mut ndef = 0;
-        self.tree_nodes(ranges, default, force, Some(0), None, NONE, &mut nodes, &mut ndef);
+        let (nodes, ndef) = build_tree_nodes(self, ranges, default, MIN_CLUSTER_RANGES);
         if ndef == 0 {
             self.discard_switch_edge(default);
         }
@@ -696,135 +610,4 @@ impl Lower<'_> {
         self.cmp_imm(reg, val, sz);
         cc
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn tree_nodes(
-        &mut self,
-        ranges: &[SwitchRange],
-        default: BlockCall,
-        force: bool,
-        lower_bound: Option<u64>,
-        upper_bound: Option<u64>,
-        id: u32,
-        nodes: &mut Vec<TreeNode>,
-        ndef: &mut u32,
-    ) {
-        if ranges.len() <= 3 {
-            let mut cur_id = id;
-            let mut lb = lower_bound;
-            for (k, &r) in ranges.iter().enumerate() {
-                let t = self.edge_target(r.dest);
-                let next = if k + 1 == ranges.len() {
-                    if *ndef > 0 {
-                        self.dup_args(default);
-                    }
-                    *ndef += 1;
-                    self.edge_target_ex(default, force)
-                } else {
-                    self.new_mblock_id()
-                };
-                let test = if lb == Some(r.lo) && r.lo < r.hi {
-                    lb = r.hi.checked_add(1);
-                    SwitchTest::BelowEq(r.hi)
-                } else {
-                    lb = if lb == Some(r.lo) && r.lo == r.hi { r.hi.checked_add(1) } else { None };
-                    SwitchTest::InRange(r.lo, r.hi)
-                };
-                nodes.push(TreeNode::Cond { id: cur_id, test, taken: t, not_taken: next });
-                cur_id = next;
-            }
-            return;
-        }
-        if let Some((a, b)) = find_dense_cluster(ranges) {
-            if a == 0 && b == ranges.len() {
-                let hi = ranges[b - 1].hi;
-                let n: u128 = ranges.iter().map(|r| u128::from(r.hi - r.lo) + 1).sum();
-                let mut min = ranges[0].lo;
-                // A few leading holes cost less than subtracting `min` (and
-                // drop the bounds check completely when `sel <= hi` is already proven).
-                if lower_bound == Some(0) && min <= 3 && hi < (1 << 16) && u128::from(hi) < 3 * n {
-                    min = 0;
-                }
-                let span = hi - min;
-                let holes = u128::from(span) + 1 != n;
-                let in_bounds = lower_bound.is_some_and(|lb| lb >= min) && upper_bound.is_some_and(|ub| ub <= hi);
-                let guard_miss = if !in_bounds {
-                    if *ndef > 0 {
-                        self.dup_args(default);
-                    }
-                    *ndef += 1;
-                    Some(self.edge_target_ex(default, force))
-                } else {
-                    None
-                };
-                let miss = if holes {
-                    if *ndef > 0 {
-                        self.dup_args(default);
-                    }
-                    *ndef += 1;
-                    self.edge_target_ex(default, force)
-                } else {
-                    NONE
-                };
-                let start = self.c.jt_targets.len();
-                self.c.jt_targets.resize(start + span as usize + 1, miss);
-                for r in ranges {
-                    let dest = self.edge_target(r.dest);
-                    self.c.jt_targets[start + (r.lo - min) as usize..=start + (r.hi - min) as usize].fill(dest);
-                }
-                nodes.push(TreeNode::JumpTable { id, min, span, start: start as u32, len: span as u32 + 1, guard_miss });
-                return;
-            }
-            let left = self.new_mblock_id();
-            let right = self.new_mblock_id();
-            if a == 0 {
-                let hi = ranges[b - 1].hi;
-                nodes.push(TreeNode::Cond { id, test: SwitchTest::BelowEq(hi), taken: left, not_taken: right });
-                self.tree_nodes(&ranges[..b], default, force, lower_bound, Some(hi), left, nodes, ndef);
-                self.tree_nodes(&ranges[b..], default, force, hi.checked_add(1), upper_bound, right, nodes, ndef);
-            } else {
-                let lo = ranges[a].lo;
-                nodes.push(TreeNode::Cond { id, test: SwitchTest::Below(lo), taken: left, not_taken: right });
-                self.tree_nodes(&ranges[..a], default, force, lower_bound, lo.checked_sub(1), left, nodes, ndef);
-                self.tree_nodes(&ranges[a..], default, force, Some(lo), upper_bound, right, nodes, ndef);
-            }
-            return;
-        }
-        let mid = ranges.len() / 2;
-        let left = self.new_mblock_id();
-        let right = self.new_mblock_id();
-        let pivot = ranges[mid];
-        if pivot.lo == pivot.hi {
-            let eq = self.edge_target(pivot.dest);
-            nodes.push(TreeNode::Pivot { id, pivot: pivot.lo, eq, lt: left, gt: right });
-            self.tree_nodes(&ranges[..mid], default, force, lower_bound, pivot.lo.checked_sub(1), left, nodes, ndef);
-            self.tree_nodes(&ranges[mid + 1..], default, force, pivot.hi.checked_add(1), upper_bound, right, nodes, ndef);
-        } else {
-            nodes.push(TreeNode::Cond { id, test: SwitchTest::Below(pivot.lo), taken: left, not_taken: right });
-            self.tree_nodes(&ranges[..mid], default, force, lower_bound, pivot.lo.checked_sub(1), left, nodes, ndef);
-            self.tree_nodes(&ranges[mid..], default, force, Some(pivot.lo), upper_bound, right, nodes, ndef);
-        }
-    }
-}
-
-/// How a switch on powers of two finds the exponent of its selector.
-#[derive(Copy, Clone)]
-enum Pow2Sel {
-    /// The selector is `1 << n`: `n` modulo the width.
-    Count(Value),
-    /// Its trailing zeros, when it has a single bit set.
-    Ctz,
-}
-
-/// Keys a switch on powers of two needs to go on trailing zeros
-/// (`FORGE_POW2_CTZ_MIN`, default 6).
-fn pow2_ctz_min() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
-}
-
-/// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
-fn pow2_switch_off() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("FORGE_NO_POW2_SWITCH").is_some())
 }

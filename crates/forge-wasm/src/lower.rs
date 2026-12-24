@@ -5373,18 +5373,9 @@ impl<'a> LowerCx<'a> {
         .then(|| args[0])
     }
 
-    /// Lowers the unwind edges of a function that has some: checks their
-    /// form, marks the invoking calls and decides what each landing pad
-    /// receives ([`PadClass`]).
-    ///
-    /// A pad is told by the uses of its `landingpad` result, followed
-    /// through the block parameters that carry it, and not by the `catch`
-    /// flag of its `invoke`: the inliner sets that flag on the cleanups of
-    /// a body it inlines under a catching call. A value that reaches
-    /// `_Unwind_Resume` is thrown again, and so may one that reaches the
-    /// `__forge_wasm_catch` pseudo-op, so an `exnref` local follows it
-    /// from parameter to parameter; any other use reads the address of the
-    /// exception.
+    /// Lowers unwind edges: validates form, marks invoking calls, and classifies
+    /// each landing pad ([`PadClass`]) from the transitive uses of its `landingpad`
+    /// result across block-param edges.
     fn plan_unwind(&mut self) -> Result<(), CodegenError> {
         let f = self.func;
         let invalid = |what: String| CodegenError::Invalid(format!("{}: {what}", f.name));
@@ -5570,25 +5561,8 @@ impl<'a> LowerCx<'a> {
         }
     }
 
-    /// Emits the invoking call of `b` and the entry of its landing pad
-    /// `pad`, in the shape LLVM gives them:
-    ///
-    /// ```text
-    /// block                         ;; left when the call returns
-    ///   block (result exnref)       ;; or i32, or nothing
-    ///     try_table (catch_all_ref 0)
-    ///       <the invoking call>
-    ///       br 2
-    ///     end
-    ///     unreachable
-    ///   end
-    ///   local.set $exception
-    ///   <restore __stack_pointer>
-    ///   ;; the caller emits the pad here, then the `end`
-    /// ```
-    ///
-    /// Only the invoking call runs inside the `try_table`: no other call of
-    /// the block unwinds to this pad.
+    /// Emits `block; block (result exnref|i32)?; try_table; <call>; br 2; end; unreachable; end; local.set; <restore sp>`
+    /// so only the invoking call runs inside the `try_table`.
     fn emit_invoking_call(&mut self, b: Block, pad: Block) -> Result<(), CodegenError> {
         let f = self.func;
         let insts = f.block_insts(b);
@@ -5648,23 +5622,8 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
-    /// Sets `dst` to the address of the `_Unwind_Exception` the `exnref`
-    /// local `exn` holds: thrown again inside a `try_table` that catches it
-    /// right back with its value. An exception of another tag (the
-    /// embedder's) has no address to give the pad: nothing catches it here
-    /// and it goes on, as it passes LLVM's `catch` of the tag, to the pad
-    /// of the invoking call this is emitted for (a `__forge_wasm_catch`
-    /// that unwinds to the cleanup around it) or out of the function.
-    ///
-    /// ```text
-    /// block (result i32)
-    ///   try_table (catch $__cpp_exception 0)
-    ///     local.get $exn  throw_ref
-    ///   end
-    ///   unreachable
-    /// end
-    /// local.set $dst
-    /// ```
+    /// Extracts the `_Unwind_Exception` address from `exn` by rethrowing inside
+    /// `try_table (catch $__cpp_exception 0)`; foreign tags pass through.
     fn emit_exception_address(&mut self, exn: u32, dst: u32) {
         self.emit_typed_block(ValType::I32);
         self.emit_try_table(&[(catch::CATCH, 0)]);
@@ -5726,19 +5685,9 @@ impl<'a> LowerCx<'a> {
         }
     }
 
-    /// How a call of `sig` (of the function `direct`, when one is named)
-    /// can replace this function's frame, or why it cannot:
-    /// `return_call` hands the callee's results to the caller's caller, so
-    /// both must return the same way.
-    ///
-    /// | caller | callee | |
-    /// |---|---|---|
-    /// | result | result, same types | `return_call` |
-    /// | sret | sret, same types | the caller's sret pointer, `return_call` |
-    /// | operand stack | operand stack, same types | `return_call` |
-    /// | sret | operand stack | the callee's sret thunk, by its table slot |
-    /// | operand stack | sret | not a tail call |
-    /// | any | C-variadic | not a tail call (the arguments are in the frame) |
+    /// Checks ABI compatibility for a tail call (`return_call` / `return_call_indirect`):
+    /// caller and callee must share return convention (or caller sret -> callee sret thunk),
+    /// with neither C-variadic.
     fn tail_target(&self, sig: &Signature, direct: Option<forge_ir::FuncId>, callee: Option<Value>) -> Result<TailTarget, String> {
         if sig.variadic_from.is_some() || self.wasm_sig.variadic_from.is_some() {
             return Err("a C-variadic function keeps its arguments in the frame of its caller".into());
@@ -5775,27 +5724,9 @@ impl<'a> LowerCx<'a> {
         }
     }
 
-    /// Finds the calls that leave the function as `return_call` /
-    /// `return_call_indirect`: a call immediately followed by the `return`
-    /// of exactly its results ([`LowerCx::returns_results_of`]) whose
-    /// callee returns the way this function does
-    /// ([`LowerCx::tail_target`]).
-    ///
-    /// * Guaranteed: an indirect call of the result of a
-    ///   `__forge_wasm_musttail` marker (Rust's `become`). It is taken
-    ///   whatever the frame, which the `return_call` frees first, and
-    ///   whatever the module's features (the frontend only emits the marker
-    ///   where `tail-call` is enabled). A marker whose call is not one is an
-    ///   error: the stack would grow where the program was told it does not.
-    /// * Opportunistic: any other call in tail position, with `tail-call`
-    ///   enabled, kept only by a function without a frame
-    ///   ([`LowerCx::drop_unguaranteed_tail_calls`]): nothing of the caller
-    ///   is then left for the callee to point into, and `__stack_pointer` is
-    ///   what it was at entry. Never an import by its WebAssembly name or a
-    ///   `__forge_*` pseudo-op.
-    ///
-    /// A block that ends in an `invoke` is never one (its call is not
-    /// followed by a `return`), so no `return_call` is inside what catches.
+    /// Marks guaranteed (`__forge_wasm_musttail`, freeing any frame first) and
+    /// opportunistic (`tail-call` feature, frameless functions only) tail calls
+    /// immediately followed by returning their exact results.
     fn plan_tail_calls(&mut self) -> Result<(), CodegenError> {
         let f = self.func;
         let opportunistic = self.decls.wasm_features.contains(WasmFeatures::TAIL_CALL);
@@ -6001,16 +5932,10 @@ impl<'a> LowerCx<'a> {
                 }
             }
             UnaryOp::Ineg => match ty {
-                Type::I8 | Type::I16 | Type::I32 => {
-                    self.emit_i32_const(0);
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
+                    if ty == Type::I64 { self.emit_i64_const(0); } else { self.emit_i32_const(0); }
                     self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_SUB);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_i64_const(0);
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_SUB);
+                    self.emit_op(if ty == Type::I64 { op::I64_SUB } else { op::I32_SUB });
                     self.emit_local_set(dst.lo);
                 }
                 Type::I128 => {
@@ -6019,7 +5944,6 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_get(src.lo);
                     self.emit_op(op::I64_SUB);
                     self.emit_local_set(dst.lo);
-
                     self.emit_i64_const(0);
                     self.emit_local_get(src.hi);
                     self.emit_op(op::I64_SUB);
@@ -6033,128 +5957,77 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Invalid(format!("ineg on {ty}"))),
             },
             UnaryOp::Bnot => match ty {
-                Type::I8 | Type::I16 | Type::I32 => {
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
                     self.emit_local_get(src.lo);
-                    self.emit_i32_const(-1);
-                    self.emit_op(op::I32_XOR);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_i64_const(-1);
-                    self.emit_op(op::I64_XOR);
+                    if ty == Type::I64 { self.emit_i64_const(-1); } else { self.emit_i32_const(-1); }
+                    self.emit_op(if ty == Type::I64 { op::I64_XOR } else { op::I32_XOR });
                     self.emit_local_set(dst.lo);
                 }
                 Type::I128 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_i64_const(-1);
-                    self.emit_op(op::I64_XOR);
-                    self.emit_local_set(dst.lo);
-                    self.emit_local_get(src.hi);
-                    self.emit_i64_const(-1);
-                    self.emit_op(op::I64_XOR);
-                    self.emit_local_set(dst.hi);
+                    for (s, d) in [(src.lo, dst.lo), (src.hi, dst.hi)] {
+                        self.emit_local_get(s);
+                        self.emit_i64_const(-1);
+                        self.emit_op(op::I64_XOR);
+                        self.emit_local_set(d);
+                    }
                 }
                 _ => return Err(CodegenError::Invalid(format!("bnot on {ty}"))),
             },
-            UnaryOp::Clz => match ty {
-                Type::I8 => {
-                    self.push_zext_i32(arg);
-                    self.emit_op(op::I32_CLZ);
-                    self.emit_i32_const(24);
-                    self.emit_op(op::I32_SUB);
-                    self.emit_local_set(dst.lo);
+            UnaryOp::Clz | UnaryOp::Ctz => {
+                let is_clz = uop == UnaryOp::Clz;
+                match ty {
+                    Type::I8 | Type::I16 => {
+                        self.push_zext_i32(arg);
+                        if is_clz {
+                            self.emit_op(op::I32_CLZ);
+                            self.emit_i32_const(32 - ty.bits() as i32);
+                            self.emit_op(op::I32_SUB);
+                        } else {
+                            self.emit_i32_const(1 << ty.bits());
+                            self.emit_op(op::I32_OR);
+                            self.emit_op(op::I32_CTZ);
+                        }
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::I32 | Type::I64 => {
+                        self.emit_local_get(src.lo);
+                        self.emit_op(match (ty, is_clz) {
+                            (Type::I32, true) => op::I32_CLZ,
+                            (Type::I32, false) => op::I32_CTZ,
+                            (_, true) => op::I64_CLZ,
+                            (_, false) => op::I64_CTZ,
+                        });
+                        self.emit_local_set(dst.lo);
+                    }
+                    Type::I128 => {
+                        // Clz: hi == 0 ? 64 + clz(lo) : clz(hi); Ctz: lo == 0 ? 64 + ctz(hi) : ctz(lo)
+                        let (secondary, primary, opc) =
+                            if is_clz { (src.lo, src.hi, op::I64_CLZ) } else { (src.hi, src.lo, op::I64_CTZ) };
+                        self.emit_local_get(secondary);
+                        self.emit_op(opc);
+                        self.emit_i64_const(64);
+                        self.emit_op(op::I64_ADD);
+                        self.emit_local_get(primary);
+                        self.emit_op(opc);
+                        self.emit_local_get(primary);
+                        self.emit_op(op::I64_EQZ);
+                        self.emit_op(op::SELECT);
+                        self.emit_local_set(dst.lo);
+                        self.emit_i64_const(0);
+                        self.emit_local_set(dst.hi);
+                    }
+                    _ => return Err(CodegenError::Invalid(format!("{uop:?} on {ty}"))),
                 }
-                Type::I16 => {
-                    self.push_zext_i32(arg);
-                    self.emit_op(op::I32_CLZ);
-                    self.emit_i32_const(16);
-                    self.emit_op(op::I32_SUB);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I32 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_CLZ);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_CLZ);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I128 => {
-                    // hi == 0 ? 64 + clz(lo) : clz(hi)
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_CLZ);
-                    self.emit_i64_const(64);
-                    self.emit_op(op::I64_ADD);
-                    self.emit_local_get(src.hi);
-                    self.emit_op(op::I64_CLZ);
-                    self.emit_local_get(src.hi);
-                    self.emit_op(op::I64_EQZ);
-                    self.emit_op(op::SELECT);
-                    self.emit_local_set(dst.lo);
-                    self.emit_i64_const(0);
-                    self.emit_local_set(dst.hi);
-                }
-                _ => return Err(CodegenError::Invalid(format!("clz on {ty}"))),
-            },
-            UnaryOp::Ctz => match ty {
-                Type::I8 => {
-                    self.push_zext_i32(arg);
-                    self.emit_i32_const(0x100);
-                    self.emit_op(op::I32_OR);
-                    self.emit_op(op::I32_CTZ);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I16 => {
-                    self.push_zext_i32(arg);
-                    self.emit_i32_const(0x10000);
-                    self.emit_op(op::I32_OR);
-                    self.emit_op(op::I32_CTZ);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I32 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_CTZ);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_CTZ);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I128 => {
-                    // lo == 0 ? 64 + ctz(hi) : ctz(lo)
-                    self.emit_local_get(src.hi);
-                    self.emit_op(op::I64_CTZ);
-                    self.emit_i64_const(64);
-                    self.emit_op(op::I64_ADD);
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_CTZ);
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_EQZ);
-                    self.emit_op(op::SELECT);
-                    self.emit_local_set(dst.lo);
-                    self.emit_i64_const(0);
-                    self.emit_local_set(dst.hi);
-                }
-                _ => return Err(CodegenError::Invalid(format!("ctz on {ty}"))),
-            },
+            }
             UnaryOp::Popcnt => match ty {
                 Type::I8 | Type::I16 => {
                     self.push_zext_i32(arg);
                     self.emit_op(op::I32_POPCNT);
                     self.emit_local_set(dst.lo);
                 }
-                Type::I32 => {
+                Type::I32 | Type::I64 => {
                     self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_POPCNT);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_POPCNT);
+                    self.emit_op(if ty == Type::I64 { op::I64_POPCNT } else { op::I32_POPCNT });
                     self.emit_local_set(dst.lo);
                 }
                 Type::I128 => {
@@ -6186,12 +6059,8 @@ impl<'a> LowerCx<'a> {
                     self.emit_op(op::I32_OR);
                     self.emit_local_set(dst.lo);
                 }
-                Type::I32 => {
-                    self.emit_bswap32_local(src.lo, dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_bswap64_local(src.lo, dst.lo);
-                }
+                Type::I32 => self.emit_bswap32_local(src.lo, dst.lo),
+                Type::I64 => self.emit_bswap64_local(src.lo, dst.lo),
                 Type::I128 => {
                     let t = self.scratch_i64(0);
                     self.emit_bswap64_local(src.hi, t);
@@ -6202,28 +6071,16 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Invalid(format!("bswap on {ty}"))),
             },
             UnaryOp::Bitrev => match ty {
-                Type::I8 => {
+                Type::I8 | Type::I16 => {
                     let t = self.scratch_i32(0);
                     self.emit_bitrev32_local(src.lo, t);
                     self.emit_local_get(t);
-                    self.emit_i32_const(24);
+                    self.emit_i32_const(32 - ty.bits() as i32);
                     self.emit_op(op::I32_SHR_U);
                     self.emit_local_set(dst.lo);
                 }
-                Type::I16 => {
-                    let t = self.scratch_i32(0);
-                    self.emit_bitrev32_local(src.lo, t);
-                    self.emit_local_get(t);
-                    self.emit_i32_const(16);
-                    self.emit_op(op::I32_SHR_U);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I32 => {
-                    self.emit_bitrev32_local(src.lo, dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_bitrev64_local(src.lo, dst.lo);
-                }
+                Type::I32 => self.emit_bitrev32_local(src.lo, dst.lo),
+                Type::I64 => self.emit_bitrev64_local(src.lo, dst.lo),
                 Type::I128 => {
                     let t = self.scratch_i64(0);
                     self.emit_bitrev64_local(src.hi, t);
@@ -6238,22 +6095,19 @@ impl<'a> LowerCx<'a> {
                     self.push_sext_i32_once(arg);
                     self.emit_local_set(dst.lo);
                 }
-                (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
+                (Type::I8 | Type::I16 | Type::I32, Type::I64 | Type::I128) => {
                     if !self.push_ext_load(arg, true, true) {
                         self.push_sext_i32(arg);
                         self.emit_op(op::I64_EXTEND_I32_S);
                     }
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I8 | Type::I16 | Type::I32, Type::I128) => {
-                    if !self.push_ext_load(arg, true, true) {
-                        self.push_sext_i32(arg);
-                        self.emit_op(op::I64_EXTEND_I32_S);
+                    if ty == Type::I128 {
+                        self.emit_local_tee(dst.lo);
+                        self.emit_i64_const(63);
+                        self.emit_op(op::I64_SHR_S);
+                        self.emit_local_set(dst.hi);
+                    } else {
+                        self.emit_local_set(dst.lo);
                     }
-                    self.emit_local_tee(dst.lo);
-                    self.emit_i64_const(63);
-                    self.emit_op(op::I64_SHR_S);
-                    self.emit_local_set(dst.hi);
                 }
                 (Type::I64, Type::I128) => {
                     self.emit_local_get(src.lo);
@@ -6265,45 +6119,37 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Invalid(format!("sext {src_ty} -> {ty}"))),
             },
             UnaryOp::Uext => match (src_ty, ty) {
-                (Type::I8, Type::I16 | Type::I32) => {
+                (Type::I8, Type::I16 | Type::I32) | (Type::I16, Type::I32) => {
                     self.push_zext_i32(arg);
                     self.emit_local_set(dst.lo);
                 }
-                (Type::I16, Type::I32) => {
-                    self.push_zext_i32(arg);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I8 | Type::I16 | Type::I32, Type::I64) => {
+                (Type::I8 | Type::I16 | Type::I32, Type::I64 | Type::I128) => {
                     // `uext_i64(trunc_i32(x >>_u k))` with `32 <= (k & 63) < 64`
-                    // already has zero upper 32 bits: skip both `i32.wrap_i64`
-                    // and `i64.extend_i32_u`.
-                    let folded_hi_shift = if src_ty == Type::I32
-                        && let Some(wide) = self.pending_trunc64(arg)
-                        && self.val_ty(wide) == Type::I64
-                        && let Some(&InstData::Binary { op: BinaryOp::Ushr, args: [_, sh] }) =
-                            self.func.value_inst_data(self.func.resolve(wide))
-                        && self.func.iconst_value(self.func.resolve(sh)).is_some_and(|c| (c as u64 & 63) >= 32)
-                    {
-                        self.local_src[src.lo as usize] = LocalSrc::Local;
-                        self.emit_local_get(self.slot(wide).lo);
-                        true
-                    } else {
-                        false
-                    };
+                    // already has zero upper 32 bits: skip wrap + extend.
+                    let folded_hi_shift = ty == Type::I64
+                        && src_ty == Type::I32
+                        && self.pending_trunc64(arg).is_some_and(|wide| {
+                            if self.val_ty(wide) == Type::I64
+                                && let Some(&InstData::Binary { op: BinaryOp::Ushr, args: [_, sh] }) =
+                                    self.func.value_inst_data(self.func.resolve(wide))
+                                && self.func.iconst_value(self.func.resolve(sh)).is_some_and(|c| (c as u64 & 63) >= 32)
+                            {
+                                self.local_src[src.lo as usize] = LocalSrc::Local;
+                                self.emit_local_get(self.slot(wide).lo);
+                                true
+                            } else {
+                                false
+                            }
+                        });
                     if !folded_hi_shift && !self.push_ext_load(arg, false, true) {
                         self.push_zext_i32(arg);
                         self.emit_op(op::I64_EXTEND_I32_U);
                     }
                     self.emit_local_set(dst.lo);
-                }
-                (Type::I8 | Type::I16 | Type::I32, Type::I128) => {
-                    if !self.push_ext_load(arg, false, true) {
-                        self.push_zext_i32(arg);
-                        self.emit_op(op::I64_EXTEND_I32_U);
+                    if ty == Type::I128 {
+                        self.emit_i64_const(0);
+                        self.emit_local_set(dst.hi);
                     }
-                    self.emit_local_set(dst.lo);
-                    self.emit_i64_const(0);
-                    self.emit_local_set(dst.hi);
                 }
                 (Type::I64, Type::I128) => {
                     self.emit_local_get(src.lo);
@@ -6314,7 +6160,7 @@ impl<'a> LowerCx<'a> {
                 _ => return Err(CodegenError::Invalid(format!("uext {src_ty} -> {ty}"))),
             },
             UnaryOp::Trunc => match (src_ty, ty) {
-                (Type::I128, Type::I64) => {
+                (Type::I128, Type::I64) | (Type::I32 | Type::I16, Type::I16 | Type::I8) => {
                     self.emit_local_get(src.lo);
                     self.emit_local_set(dst.lo);
                 }
@@ -6323,217 +6169,145 @@ impl<'a> LowerCx<'a> {
                     self.emit_op(op::I32_WRAP_I64);
                     self.emit_local_set(dst.lo);
                 }
-                (Type::I32 | Type::I16, Type::I16 | Type::I8) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_local_set(dst.lo);
-                }
                 _ => return Err(CodegenError::Invalid(format!("trunc {src_ty} -> {ty}"))),
             },
             UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::Sqrt | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => {
                 self.emit_local_get(src.lo);
-                let opc = match (ty, uop) {
-                    (Type::F32, UnaryOp::Fneg) => op::F32_NEG,
-                    (Type::F32, UnaryOp::Fabs) => op::F32_ABS,
-                    (Type::F32, UnaryOp::Sqrt) => op::F32_SQRT,
-                    (Type::F32, UnaryOp::Floor) => op::F32_FLOOR,
-                    (Type::F32, UnaryOp::Ceil) => op::F32_CEIL,
-                    (Type::F32, UnaryOp::FTrunc) => op::F32_TRUNC,
-                    (Type::F32, UnaryOp::Nearest) => op::F32_NEAREST,
-                    (Type::F64, UnaryOp::Fneg) => op::F64_NEG,
-                    (Type::F64, UnaryOp::Fabs) => op::F64_ABS,
-                    (Type::F64, UnaryOp::Sqrt) => op::F64_SQRT,
-                    (Type::F64, UnaryOp::Floor) => op::F64_FLOOR,
-                    (Type::F64, UnaryOp::Ceil) => op::F64_CEIL,
-                    (Type::F64, UnaryOp::FTrunc) => op::F64_TRUNC,
-                    (Type::F64, UnaryOp::Nearest) => op::F64_NEAREST,
+                let base = match ty {
+                    Type::F32 => op::F32_ABS,
+                    Type::F64 => op::F64_ABS,
                     _ => return Err(CodegenError::Unsupported(format!("{uop:?} on {ty}"))),
                 };
-                self.emit_op(opc);
+                let off = match uop {
+                    UnaryOp::Fabs => 0,
+                    UnaryOp::Fneg => 1,
+                    UnaryOp::Ceil => 2,
+                    UnaryOp::Floor => 3,
+                    UnaryOp::FTrunc => 4,
+                    UnaryOp::Nearest => 5,
+                    UnaryOp::Sqrt => 6,
+                    _ => unreachable!(),
+                };
+                self.emit_op(base + off);
                 self.emit_local_set(dst.lo);
             }
             UnaryOp::Round => match ty {
                 // trunc(x + copysign(0.5.next_down(), x)): branchless IEEE-exact round-ties-away.
-                Type::F32 => {
+                Type::F32 | Type::F64 => {
                     self.emit_local_get(src.lo);
-                    self.emit_f32_const(0x3EFF_FFFF); // 0.5_f32.next_down()
+                    if ty == Type::F32 { self.emit_f32_const(0x3EFF_FFFF); } else { self.emit_f64_const(0x3FDF_FFFF_FFFF_FFFF); }
                     self.emit_local_get(src.lo);
-                    self.emit_op(op::F32_COPYSIGN);
-                    self.emit_op(op::F32_ADD);
-                    self.emit_op(op::F32_TRUNC);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::F64 => {
-                    self.emit_local_get(src.lo);
-                    self.emit_f64_const(0x3FDF_FFFF_FFFF_FFFF); // 0.5_f64.next_down()
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::F64_COPYSIGN);
-                    self.emit_op(op::F64_ADD);
-                    self.emit_op(op::F64_TRUNC);
+                    let (cs, add, tr) = if ty == Type::F32 {
+                        (op::F32_COPYSIGN, op::F32_ADD, op::F32_TRUNC)
+                    } else {
+                        (op::F64_COPYSIGN, op::F64_ADD, op::F64_TRUNC)
+                    };
+                    self.emit_op(cs);
+                    self.emit_op(add);
+                    self.emit_op(tr);
                     self.emit_local_set(dst.lo);
                 }
                 _ => return Err(CodegenError::Unsupported(format!("round on {ty}"))),
             },
-            UnaryOp::SToF => match (src_ty, ty) {
-                (Type::I8 | Type::I16 | Type::I32, Type::F32) => {
-                    self.push_sext_i32_once(arg);
-                    self.emit_op(op::F32_CONVERT_I32_S);
-                    self.emit_local_set(dst.lo);
+            UnaryOp::SToF | UnaryOp::UToF => {
+                let signed = uop == UnaryOp::SToF;
+                match (src_ty, ty) {
+                    (Type::I8 | Type::I16 | Type::I32, Type::F32 | Type::F64) => {
+                        if signed { self.push_sext_i32_once(arg); } else { self.push_zext_i32(arg); }
+                        self.emit_op(match (ty, signed) {
+                            (Type::F32, true) => op::F32_CONVERT_I32_S,
+                            (Type::F32, false) => op::F32_CONVERT_I32_U,
+                            (_, true) => op::F64_CONVERT_I32_S,
+                            (_, false) => op::F64_CONVERT_I32_U,
+                        });
+                        self.emit_local_set(dst.lo);
+                    }
+                    (Type::I64, Type::F32 | Type::F64) => {
+                        self.emit_local_get(src.lo);
+                        self.emit_op(match (ty, signed) {
+                            (Type::F32, true) => op::F32_CONVERT_I64_S,
+                            (Type::F32, false) => op::F32_CONVERT_I64_U,
+                            (_, true) => op::F64_CONVERT_I64_S,
+                            (_, false) => op::F64_CONVERT_I64_U,
+                        });
+                        self.emit_local_set(dst.lo);
+                    }
+                    (Type::I128, Type::F32 | Type::F64) => {
+                        let lc = match (ty, signed) {
+                            (Type::F32, true) => LibCall::FloatTiSf,
+                            (Type::F32, false) => LibCall::FloatUnTiSf,
+                            (_, true) => LibCall::FloatTiDf,
+                            (_, false) => LibCall::FloatUnTiDf,
+                        };
+                        self.emit_libcall(lc, &[arg], res)?;
+                    }
+                    _ => return Err(CodegenError::Unsupported(format!("{uop:?} {src_ty} -> {ty}"))),
                 }
-                (Type::I8 | Type::I16 | Type::I32, Type::F64) => {
-                    self.push_sext_i32_once(arg);
-                    self.emit_op(op::F64_CONVERT_I32_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I64, Type::F32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::F32_CONVERT_I64_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I64, Type::F64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::F64_CONVERT_I64_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I128, Type::F32) => self.emit_libcall(LibCall::FloatTiSf, &[arg], res)?,
-                (Type::I128, Type::F64) => self.emit_libcall(LibCall::FloatTiDf, &[arg], res)?,
-                _ => return Err(CodegenError::Unsupported(format!("stof {src_ty} -> {ty}"))),
-            },
-            UnaryOp::UToF => match (src_ty, ty) {
-                (Type::I8 | Type::I16 | Type::I32, Type::F32) => {
-                    self.push_zext_i32(arg);
-                    self.emit_op(op::F32_CONVERT_I32_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I8 | Type::I16 | Type::I32, Type::F64) => {
-                    self.push_zext_i32(arg);
-                    self.emit_op(op::F64_CONVERT_I32_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I64, Type::F32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::F32_CONVERT_I64_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I64, Type::F64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::F64_CONVERT_I64_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I128, Type::F32) => self.emit_libcall(LibCall::FloatUnTiSf, &[arg], res)?,
-                (Type::I128, Type::F64) => self.emit_libcall(LibCall::FloatUnTiDf, &[arg], res)?,
-                _ => return Err(CodegenError::Unsupported(format!("utof {src_ty} -> {ty}"))),
-            },
-            UnaryOp::FToSSat => match (src_ty, ty) {
-                (Type::F32, Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I32_TRUNC_SAT_F32_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F64, Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I32_TRUNC_SAT_F64_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32, Type::I64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I64_TRUNC_SAT_F32_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F64, Type::I64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I64_TRUNC_SAT_F64_S);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32 | Type::F64, Type::I8 | Type::I16) => {
-                    let t = self.scratch_i32(0);
-                    let (lo_bound, hi_bound) = if ty == Type::I8 { (-128, 127) } else { (-32768, 32767) };
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(if src_ty == Type::F32 { op::FC_I32_TRUNC_SAT_F32_S } else { op::FC_I32_TRUNC_SAT_F64_S });
-                    self.emit_local_tee(t);
-                    self.emit_i32_const(lo_bound);
-                    self.emit_local_get(t);
-                    self.emit_i32_const(lo_bound);
-                    self.emit_op(op::I32_GE_S);
-                    self.emit_op(op::SELECT);
-                    self.emit_local_tee(t);
-                    self.emit_i32_const(hi_bound);
-                    self.emit_local_get(t);
-                    self.emit_i32_const(hi_bound);
-                    self.emit_op(op::I32_LE_S);
-                    self.emit_op(op::SELECT);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32, Type::I128) => self.emit_libcall(LibCall::FixSfTi, &[arg], res)?,
-                (Type::F64, Type::I128) => self.emit_libcall(LibCall::FixDfTi, &[arg], res)?,
-                _ => return Err(CodegenError::Unsupported(format!("ftos_sat {src_ty} -> {ty}"))),
-            },
-            UnaryOp::FToUSat => match (src_ty, ty) {
-                (Type::F32, Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I32_TRUNC_SAT_F32_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F64, Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I32_TRUNC_SAT_F64_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32, Type::I64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I64_TRUNC_SAT_F32_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F64, Type::I64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(op::FC_I64_TRUNC_SAT_F64_U);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32 | Type::F64, Type::I8 | Type::I16) => {
-                    let t = self.scratch_i32(0);
-                    let hi_bound = if ty == Type::I8 { 255 } else { 65535 };
-                    self.emit_local_get(src.lo);
-                    self.emit_fc(if src_ty == Type::F32 { op::FC_I32_TRUNC_SAT_F32_U } else { op::FC_I32_TRUNC_SAT_F64_U });
-                    self.emit_local_tee(t);
-                    self.emit_i32_const(hi_bound);
-                    self.emit_local_get(t);
-                    self.emit_i32_const(hi_bound);
-                    self.emit_op(op::I32_LE_U);
-                    self.emit_op(op::SELECT);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32, Type::I128) => self.emit_libcall(LibCall::FixUnsSfTi, &[arg], res)?,
-                (Type::F64, Type::I128) => self.emit_libcall(LibCall::FixUnsDfTi, &[arg], res)?,
-                _ => return Err(CodegenError::Unsupported(format!("ftou_sat {src_ty} -> {ty}"))),
-            },
-            UnaryOp::FPromote => {
-                self.emit_local_get(src.lo);
-                self.emit_op(op::F64_PROMOTE_F32);
-                self.emit_local_set(dst.lo);
             }
-            UnaryOp::FDemote => {
+            UnaryOp::FToSSat | UnaryOp::FToUSat => {
+                let signed = uop == UnaryOp::FToSSat;
+                match (src_ty, ty) {
+                    (Type::F32 | Type::F64, Type::I32 | Type::I64) => {
+                        self.emit_local_get(src.lo);
+                        let sub = u32::from(ty == Type::I64) * 4 + u32::from(src_ty == Type::F64) * 2 + u32::from(!signed);
+                        self.emit_fc(sub);
+                        self.emit_local_set(dst.lo);
+                    }
+                    (Type::F32 | Type::F64, Type::I8 | Type::I16) => {
+                        let t = self.scratch_i32(0);
+                        self.emit_local_get(src.lo);
+                        self.emit_fc(u32::from(src_ty == Type::F64) * 2 + u32::from(!signed));
+                        if signed {
+                            let (lo, hi) = if ty == Type::I8 { (-128, 127) } else { (-32768, 32767) };
+                            self.emit_local_tee(t);
+                            self.emit_i32_const(lo);
+                            self.emit_local_get(t);
+                            self.emit_i32_const(lo);
+                            self.emit_op(op::I32_GE_S);
+                            self.emit_op(op::SELECT);
+                            self.emit_local_tee(t);
+                            self.emit_i32_const(hi);
+                            self.emit_local_get(t);
+                            self.emit_i32_const(hi);
+                            self.emit_op(op::I32_LE_S);
+                            self.emit_op(op::SELECT);
+                        } else {
+                            let hi = if ty == Type::I8 { 255 } else { 65535 };
+                            self.emit_local_tee(t);
+                            self.emit_i32_const(hi);
+                            self.emit_local_get(t);
+                            self.emit_i32_const(hi);
+                            self.emit_op(op::I32_LE_U);
+                            self.emit_op(op::SELECT);
+                        }
+                        self.emit_local_set(dst.lo);
+                    }
+                    (Type::F32 | Type::F64, Type::I128) => {
+                        let lc = match (src_ty, signed) {
+                            (Type::F32, true) => LibCall::FixSfTi,
+                            (Type::F32, false) => LibCall::FixUnsSfTi,
+                            (_, true) => LibCall::FixDfTi,
+                            (_, false) => LibCall::FixUnsDfTi,
+                        };
+                        self.emit_libcall(lc, &[arg], res)?;
+                    }
+                    _ => return Err(CodegenError::Unsupported(format!("{uop:?} {src_ty} -> {ty}"))),
+                }
+            }
+            UnaryOp::FPromote | UnaryOp::FDemote => {
                 self.emit_local_get(src.lo);
-                self.emit_op(op::F32_DEMOTE_F64);
+                self.emit_op(if uop == UnaryOp::FPromote { op::F64_PROMOTE_F32 } else { op::F32_DEMOTE_F64 });
                 self.emit_local_set(dst.lo);
             }
             UnaryOp::Bitcast => match (src_ty, ty) {
-                (Type::I32, Type::F32) => {
+                (Type::I32, Type::F32) | (Type::F32, Type::I32) | (Type::I64, Type::F64) | (Type::F64, Type::I64) => {
                     self.emit_local_get(src.lo);
-                    self.emit_op(op::F32_REINTERPRET_I32);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F32, Type::I32) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I32_REINTERPRET_F32);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::I64, Type::F64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::F64_REINTERPRET_I64);
-                    self.emit_local_set(dst.lo);
-                }
-                (Type::F64, Type::I64) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_op(op::I64_REINTERPRET_F64);
+                    self.emit_op(match (src_ty, ty) {
+                        (Type::I32, Type::F32) => op::F32_REINTERPRET_I32,
+                        (Type::F32, Type::I32) => op::I32_REINTERPRET_F32,
+                        (Type::I64, Type::F64) => op::F64_REINTERPRET_I64,
+                        _ => op::I64_REINTERPRET_F64,
+                    });
                     self.emit_local_set(dst.lo);
                 }
                 (Type::I128, Type::V128) => {
@@ -6545,14 +6319,12 @@ impl<'a> LowerCx<'a> {
                     self.emit_local_set(dst.lo);
                 }
                 (Type::V128, Type::I128) => {
-                    self.emit_local_get(src.lo);
-                    self.emit_fd(op::FD_I64X2_EXTRACT_LANE);
-                    self.code.push(0);
-                    self.emit_local_set(dst.lo);
-                    self.emit_local_get(src.lo);
-                    self.emit_fd(op::FD_I64X2_EXTRACT_LANE);
-                    self.code.push(1);
-                    self.emit_local_set(dst.hi);
+                    for (lane, d) in [(0u8, dst.lo), (1, dst.hi)] {
+                        self.emit_local_get(src.lo);
+                        self.emit_fd(op::FD_I64X2_EXTRACT_LANE);
+                        self.code.push(lane);
+                        self.emit_local_set(d);
+                    }
                 }
                 (a, b) if a == b => {
                     self.emit_local_get(src.lo);
@@ -6569,29 +6341,24 @@ impl<'a> LowerCx<'a> {
     }
 
     fn emit_bswap32_local(&mut self, src: u32, dst: u32) {
-        // ((x & 0xff) << 24) | ((x & 0xff00) << 8) | ((x >>u 8) & 0xff00) | (x >>u 24)
         let x = self.scratch_i32(1);
         self.emit_local_get(src);
         self.emit_local_set(x);
-
         self.emit_local_get(x);
         self.emit_i32_const(24);
         self.emit_op(op::I32_SHL);
-
         self.emit_local_get(x);
         self.emit_i32_const(0xFF00);
         self.emit_op(op::I32_AND);
         self.emit_i32_const(8);
         self.emit_op(op::I32_SHL);
         self.emit_op(op::I32_OR);
-
         self.emit_local_get(x);
         self.emit_i32_const(8);
         self.emit_op(op::I32_SHR_U);
         self.emit_i32_const(0xFF00);
         self.emit_op(op::I32_AND);
         self.emit_op(op::I32_OR);
-
         self.emit_local_get(x);
         self.emit_i32_const(24);
         self.emit_op(op::I32_SHR_U);
@@ -6599,55 +6366,52 @@ impl<'a> LowerCx<'a> {
         self.emit_local_set(dst);
     }
 
-    fn emit_bswap64_local(&mut self, src: u32, dst: u32) {
+    fn emit_permute64_local(&mut self, src: u32, dst: u32, steps: &[(u64, i64)]) {
         let x = self.scratch_i64(1);
         self.emit_local_get(src);
         self.emit_local_set(x);
-        // Step 1: swap adjacent bytes: ((x & 0x00ff...) << 8) | ((x >> 8) & 0x00ff...)
-        let swap = |cx: &mut Self, mask: i64, shift: i64| {
-            cx.emit_local_get(x);
-            cx.emit_i64_const(mask);
-            cx.emit_op(op::I64_AND);
-            cx.emit_i64_const(shift);
-            cx.emit_op(op::I64_SHL);
-            cx.emit_local_get(x);
-            cx.emit_i64_const(shift);
-            cx.emit_op(op::I64_SHR_U);
-            cx.emit_i64_const(mask);
-            cx.emit_op(op::I64_AND);
-            cx.emit_op(op::I64_OR);
-            cx.emit_local_set(x);
-        };
-        swap(self, 0x00FF_00FF_00FF_00FFu64 as i64, 8);
-        swap(self, 0x0000_FFFF_0000_FFFFu64 as i64, 16);
+        for &(mask, shift) in steps {
+            self.emit_local_get(x);
+            self.emit_i64_const(mask as i64);
+            self.emit_op(op::I64_AND);
+            self.emit_i64_const(shift);
+            self.emit_op(op::I64_SHL);
+            self.emit_local_get(x);
+            self.emit_i64_const(shift);
+            self.emit_op(op::I64_SHR_U);
+            self.emit_i64_const(mask as i64);
+            self.emit_op(op::I64_AND);
+            self.emit_op(op::I64_OR);
+            self.emit_local_set(x);
+        }
         self.emit_local_get(x);
         self.emit_i64_const(32);
         self.emit_op(op::I64_ROTR);
         self.emit_local_set(dst);
     }
 
+    fn emit_bswap64_local(&mut self, src: u32, dst: u32) {
+        self.emit_permute64_local(src, dst, &[(0x00FF_00FF_00FF_00FF, 8), (0x0000_FFFF_0000_FFFF, 16)]);
+    }
+
     fn emit_bitrev32_local(&mut self, src: u32, dst: u32) {
         let x = self.scratch_i32(1);
         self.emit_local_get(src);
         self.emit_local_set(x);
-        let step = |cx: &mut Self, mask: i32, shift: i32| {
-            cx.emit_local_get(x);
-            cx.emit_i32_const(mask);
-            cx.emit_op(op::I32_AND);
-            cx.emit_i32_const(shift);
-            cx.emit_op(op::I32_SHL);
-            cx.emit_local_get(x);
-            cx.emit_i32_const(shift);
-            cx.emit_op(op::I32_SHR_U);
-            cx.emit_i32_const(mask);
-            cx.emit_op(op::I32_AND);
-            cx.emit_op(op::I32_OR);
-            cx.emit_local_set(x);
-        };
-        step(self, 0x5555_5555u32 as i32, 1);
-        step(self, 0x3333_3333u32 as i32, 2);
-        step(self, 0x0F0F_0F0Fu32 as i32, 4);
-        step(self, 0x00FF_00FFu32 as i32, 8);
+        for (mask, shift) in [(0x5555_5555u32, 1), (0x3333_3333, 2), (0x0F0F_0F0F, 4), (0x00FF_00FF, 8)] {
+            self.emit_local_get(x);
+            self.emit_i32_const(mask as i32);
+            self.emit_op(op::I32_AND);
+            self.emit_i32_const(shift);
+            self.emit_op(op::I32_SHL);
+            self.emit_local_get(x);
+            self.emit_i32_const(shift);
+            self.emit_op(op::I32_SHR_U);
+            self.emit_i32_const(mask as i32);
+            self.emit_op(op::I32_AND);
+            self.emit_op(op::I32_OR);
+            self.emit_local_set(x);
+        }
         self.emit_local_get(x);
         self.emit_i32_const(16);
         self.emit_op(op::I32_ROTR);
@@ -6655,32 +6419,17 @@ impl<'a> LowerCx<'a> {
     }
 
     fn emit_bitrev64_local(&mut self, src: u32, dst: u32) {
-        let x = self.scratch_i64(1);
-        self.emit_local_get(src);
-        self.emit_local_set(x);
-        let step = |cx: &mut Self, mask: i64, shift: i64| {
-            cx.emit_local_get(x);
-            cx.emit_i64_const(mask);
-            cx.emit_op(op::I64_AND);
-            cx.emit_i64_const(shift);
-            cx.emit_op(op::I64_SHL);
-            cx.emit_local_get(x);
-            cx.emit_i64_const(shift);
-            cx.emit_op(op::I64_SHR_U);
-            cx.emit_i64_const(mask);
-            cx.emit_op(op::I64_AND);
-            cx.emit_op(op::I64_OR);
-            cx.emit_local_set(x);
-        };
-        step(self, 0x5555_5555_5555_5555u64 as i64, 1);
-        step(self, 0x3333_3333_3333_3333u64 as i64, 2);
-        step(self, 0x0F0F_0F0F_0F0F_0F0Fu64 as i64, 4);
-        step(self, 0x00FF_00FF_00FF_00FFu64 as i64, 8);
-        step(self, 0x0000_FFFF_0000_FFFFu64 as i64, 16);
-        self.emit_local_get(x);
-        self.emit_i64_const(32);
-        self.emit_op(op::I64_ROTR);
-        self.emit_local_set(dst);
+        self.emit_permute64_local(
+            src,
+            dst,
+            &[
+                (0x5555_5555_5555_5555, 1),
+                (0x3333_3333_3333_3333, 2),
+                (0x0F0F_0F0F_0F0F_0F0F, 4),
+                (0x00FF_00FF_00FF_00FF, 8),
+                (0x0000_FFFF_0000_FFFF, 16),
+            ],
+        );
     }
 
     /// Leftmost non-deferred local read when pushing `v` (following single-use
@@ -6793,127 +6542,64 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(opc);
                 self.emit_local_set(dst.lo);
             }
-            BinaryOp::Sdiv | BinaryOp::Srem => match ty {
-                Type::I8 | Type::I16 | Type::I32 => {
-                    self.push_sext_i32(a);
-                    self.push_sext_i32(b);
-                    self.emit_op(if bop == BinaryOp::Sdiv { op::I32_DIV_S } else { op::I32_REM_S });
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(if bop == BinaryOp::Sdiv { op::I64_DIV_S } else { op::I64_REM_S });
+            BinaryOp::Sdiv | BinaryOp::Srem | BinaryOp::Udiv | BinaryOp::Urem => match ty {
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
+                    if ty == Type::I64 {
+                        self.emit_local_get(sa.lo);
+                        self.emit_local_get(sb.lo);
+                    } else if matches!(bop, BinaryOp::Sdiv | BinaryOp::Srem) {
+                        self.push_sext_i32(a);
+                        self.push_sext_i32(b);
+                    } else {
+                        self.push_zext_i32(a);
+                        self.push_zext_i32(b);
+                    }
+                    let base = if ty == Type::I64 { op::I64_DIV_S } else { op::I32_DIV_S };
+                    let off = match bop {
+                        BinaryOp::Sdiv => 0,
+                        BinaryOp::Udiv => 1,
+                        BinaryOp::Srem => 2,
+                        _ => 3,
+                    };
+                    self.emit_op(base + off);
                     self.emit_local_set(dst.lo);
                 }
                 _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
             },
-            BinaryOp::Udiv | BinaryOp::Urem => match ty {
-                Type::I8 | Type::I16 | Type::I32 => {
-                    self.push_zext_i32(a);
-                    self.push_zext_i32(b);
-                    self.emit_op(if bop == BinaryOp::Udiv { op::I32_DIV_U } else { op::I32_REM_U });
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(sa.lo);
+            BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr => match ty {
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
+                    match (ty, bop) {
+                        (Type::I8 | Type::I16, BinaryOp::Ushr) => self.push_zext_i32(a),
+                        (Type::I8 | Type::I16, BinaryOp::Sshr) => self.push_sext_i32(a),
+                        _ => self.emit_local_get(sa.lo),
+                    }
                     self.emit_local_get(sb.lo);
-                    self.emit_op(if bop == BinaryOp::Udiv { op::I64_DIV_U } else { op::I64_REM_U });
+                    if matches!(ty, Type::I8 | Type::I16) && !self.below(b, ty.bits()) {
+                        self.emit_i32_const((ty.bits() - 1) as i32);
+                        self.emit_op(op::I32_AND);
+                    }
+                    let base = if ty == Type::I64 { op::I64_SHL } else { op::I32_SHL };
+                    let off = match bop {
+                        BinaryOp::Ishl => 0,
+                        BinaryOp::Sshr => 1,
+                        _ => 2,
+                    };
+                    self.emit_op(base + off);
                     self.emit_local_set(dst.lo);
                 }
                 _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
-            },
-            BinaryOp::Ishl => match ty {
-                Type::I8 | Type::I16 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    if !self.below(b, ty.bits()) {
-                        self.emit_i32_const((ty.bits() - 1) as i32);
-                        self.emit_op(op::I32_AND);
-                    }
-                    self.emit_op(op::I32_SHL);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I32 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(op::I32_SHL);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(op::I64_SHL);
-                    self.emit_local_set(dst.lo);
-                }
-                _ => return Err(CodegenError::Invalid(format!("ishl on {ty}"))),
-            },
-            BinaryOp::Ushr => match ty {
-                Type::I8 | Type::I16 => {
-                    self.push_zext_i32(a);
-                    self.emit_local_get(sb.lo);
-                    if !self.below(b, ty.bits()) {
-                        self.emit_i32_const((ty.bits() - 1) as i32);
-                        self.emit_op(op::I32_AND);
-                    }
-                    self.emit_op(op::I32_SHR_U);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I32 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(op::I32_SHR_U);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(op::I64_SHR_U);
-                    self.emit_local_set(dst.lo);
-                }
-                _ => return Err(CodegenError::Invalid(format!("ushr on {ty}"))),
-            },
-            BinaryOp::Sshr => match ty {
-                Type::I8 | Type::I16 => {
-                    self.push_sext_i32(a);
-                    self.emit_local_get(sb.lo);
-                    if !self.below(b, ty.bits()) {
-                        self.emit_i32_const((ty.bits() - 1) as i32);
-                        self.emit_op(op::I32_AND);
-                    }
-                    self.emit_op(op::I32_SHR_S);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I32 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(op::I32_SHR_S);
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(op::I64_SHR_S);
-                    self.emit_local_set(dst.lo);
-                }
-                _ => return Err(CodegenError::Invalid(format!("sshr on {ty}"))),
             },
             BinaryOp::Rotl | BinaryOp::Rotr => match ty {
                 Type::I8 | Type::I16 => {
                     let bits = ty.bits() as i32;
-                    let x = self.scratch_i32(0);
-                    let s = self.scratch_i32(1);
+                    let (x, s) = (self.scratch_i32(0), self.scratch_i32(1));
                     self.push_zext_i32(a);
                     self.emit_local_set(x);
                     self.emit_local_get(sb.lo);
                     self.emit_i32_const(bits - 1);
                     self.emit_op(op::I32_AND);
                     self.emit_local_set(s);
-                    let (op1, op2) = if bop == BinaryOp::Rotl {
-                        (op::I32_SHL, op::I32_SHR_U)
-                    } else {
-                        (op::I32_SHR_U, op::I32_SHL)
-                    };
+                    let (op1, op2) = if bop == BinaryOp::Rotl { (op::I32_SHL, op::I32_SHR_U) } else { (op::I32_SHR_U, op::I32_SHL) };
                     self.emit_local_get(x);
                     self.emit_local_get(s);
                     self.emit_op(op1);
@@ -6925,19 +6611,13 @@ impl<'a> LowerCx<'a> {
                     self.emit_op(op::I32_AND);
                     self.emit_op(op2);
                     self.emit_op(op::I32_OR);
-                    // When s == 0, op2 shifts by 0 so (x | x) == x.
                     self.emit_local_set(dst.lo);
                 }
-                Type::I32 => {
+                Type::I32 | Type::I64 => {
                     self.emit_local_get(sa.lo);
                     self.emit_local_get(sb.lo);
-                    self.emit_op(if bop == BinaryOp::Rotl { op::I32_ROTL } else { op::I32_ROTR });
-                    self.emit_local_set(dst.lo);
-                }
-                Type::I64 => {
-                    self.emit_local_get(sa.lo);
-                    self.emit_local_get(sb.lo);
-                    self.emit_op(if bop == BinaryOp::Rotl { op::I64_ROTL } else { op::I64_ROTR });
+                    let base = if ty == Type::I64 { op::I64_ROTL } else { op::I32_ROTL };
+                    self.emit_op(base + u8::from(bop == BinaryOp::Rotr));
                     self.emit_local_set(dst.lo);
                 }
                 _ => return Err(CodegenError::Invalid(format!("{bop:?} on {ty}"))),
@@ -7584,38 +7264,27 @@ impl<'a> LowerCx<'a> {
         let dovf = self.slot(ovf_res);
 
         match (oop, ty) {
-            (OverflowOp::Uadd, Type::I8 | Type::I16) => {
-                let mask = ty.mask() as i32;
+            (OverflowOp::Uadd | OverflowOp::Umul, Type::I8 | Type::I16) => {
                 self.push_zext_i32(a);
                 self.push_zext_i32(b);
-                self.emit_op(op::I32_ADD);
+                self.emit_op(if oop == OverflowOp::Uadd { op::I32_ADD } else { op::I32_MUL });
                 self.emit_local_tee(dv.lo);
-                self.emit_i32_const(mask);
+                self.emit_i32_const(ty.mask() as i32);
                 self.emit_op(op::I32_GT_U);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Uadd, Type::I32) => {
+            (OverflowOp::Uadd, Type::I32 | Type::I64) => {
+                let (add, lt) = if ty == Type::I64 { (op::I64_ADD, op::I64_LT_U) } else { (op::I32_ADD, op::I32_LT_U) };
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_ADD);
+                self.emit_op(add);
                 self.emit_local_tee(dv.lo);
                 self.emit_local_get(sa.lo);
-                self.emit_op(op::I32_LT_U);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Uadd, Type::I64) => {
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_ADD);
-                self.emit_local_tee(dv.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_op(op::I64_LT_U);
+                self.emit_op(lt);
                 self.emit_local_set(dovf.lo);
             }
             (OverflowOp::Uadd, Type::I128) => {
-                let c0 = self.scratch_i64(0);
-                let t = self.scratch_i64(1);
-                // r_lo = a.lo + b.lo; c0 = (r_lo <u a.lo)
+                let (c0, t) = (self.scratch_i64(0), self.scratch_i64(1));
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 self.emit_op(op::I64_ADD);
@@ -7624,14 +7293,12 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::I64_LT_U);
                 self.emit_op(op::I64_EXTEND_I32_U);
                 self.emit_local_set(c0);
-                // t = a.hi + b.hi; c1 = (t <u a.hi)
                 self.emit_local_get(sa.hi);
                 self.emit_local_get(sb.hi);
                 self.emit_op(op::I64_ADD);
                 self.emit_local_tee(t);
                 self.emit_local_get(sa.hi);
                 self.emit_op(op::I64_LT_U);
-                // r_hi = t + c0; c2 = (r_hi <u t)
                 self.emit_local_get(t);
                 self.emit_local_get(c0);
                 self.emit_op(op::I64_ADD);
@@ -7642,8 +7309,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_set(dovf.lo);
             }
             (OverflowOp::Usub, Type::I8 | Type::I16) => {
-                let ax = self.scratch_i32(0);
-                let bx = self.scratch_i32(1);
+                let (ax, bx) = (self.scratch_i32(0), self.scratch_i32(1));
                 self.push_zext_i32(a);
                 self.emit_local_set(ax);
                 self.push_zext_i32(b);
@@ -7657,24 +7323,15 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::I32_LT_U);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Usub, Type::I32) => {
+            (OverflowOp::Usub, Type::I32 | Type::I64) => {
+                let (sub, lt) = if ty == Type::I64 { (op::I64_SUB, op::I64_LT_U) } else { (op::I32_SUB, op::I32_LT_U) };
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_SUB);
+                self.emit_op(sub);
                 self.emit_local_set(dv.lo);
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_LT_U);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Usub, Type::I64) => {
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_SUB);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_LT_U);
+                self.emit_op(lt);
                 self.emit_local_set(dovf.lo);
             }
             (OverflowOp::Usub, Type::I128) => {
@@ -7694,7 +7351,6 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::I64_EXTEND_I32_U);
                 self.emit_op(op::I64_SUB);
                 self.emit_local_set(dv.hi);
-                // ovf = (a.hi <u b.hi) | ((a.hi == b.hi) & b0)
                 self.emit_local_get(sa.hi);
                 self.emit_local_get(sb.hi);
                 self.emit_op(op::I64_LT_U);
@@ -7706,232 +7362,123 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::I32_OR);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Sadd, Type::I8 | Type::I16) => {
-                let sum = self.scratch_i32(0);
+            (OverflowOp::Sadd | OverflowOp::Ssub | OverflowOp::Smul, Type::I8 | Type::I16) => {
+                let tmp = self.scratch_i32(0);
                 self.push_sext_i32(a);
                 self.push_sext_i32(b);
-                self.emit_op(op::I32_ADD);
-                self.emit_local_tee(sum);
+                self.emit_op(match oop {
+                    OverflowOp::Sadd => op::I32_ADD,
+                    OverflowOp::Ssub => op::I32_SUB,
+                    _ => op::I32_MUL,
+                });
+                self.emit_local_tee(tmp);
                 self.emit_local_set(dv.lo);
-                self.emit_local_get(sum);
+                self.emit_local_get(tmp);
                 self.emit_op(if ty == Type::I8 { op::I32_EXTEND8_S } else { op::I32_EXTEND16_S });
-                self.emit_local_get(sum);
+                self.emit_local_get(tmp);
                 self.emit_op(op::I32_NE);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Sadd, Type::I32) => {
-                // r = a + b; ovf = ((r ^ a) & (r ^ b)) <s 0
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_ADD);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(dv.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_op(op::I32_XOR);
-                self.emit_local_get(dv.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_XOR);
-                self.emit_op(op::I32_AND);
-                self.emit_i32_const(0);
-                self.emit_op(op::I32_LT_S);
+            (OverflowOp::Sadd | OverflowOp::Ssub, Type::I32 | Type::I64 | Type::I128) => {
+                let is_add = oop == OverflowOp::Sadd;
+                let (lh_a, lh_b, lh_r, wide) = if ty == Type::I128 {
+                    self.emit_binary_i128(if is_add { BinaryOp::Iadd } else { BinaryOp::Isub }, a, b, val_res)?;
+                    (sa.hi, sb.hi, dv.hi, true)
+                } else {
+                    self.emit_local_get(sa.lo);
+                    self.emit_local_get(sb.lo);
+                    self.emit_op(match (ty, is_add) {
+                        (Type::I64, true) => op::I64_ADD,
+                        (Type::I64, false) => op::I64_SUB,
+                        (_, true) => op::I32_ADD,
+                        (_, false) => op::I32_SUB,
+                    });
+                    self.emit_local_set(dv.lo);
+                    (sa.lo, sb.lo, dv.lo, ty == Type::I64)
+                };
+                // Sadd: ((r ^ a) & (r ^ b)) <s 0; Ssub: ((a ^ b) & (a ^ r)) <s 0.
+                let (xor, and, lt) = if wide { (op::I64_XOR, op::I64_AND, op::I64_LT_S) } else { (op::I32_XOR, op::I32_AND, op::I32_LT_S) };
+                let (x1, y1, x2, y2) = if is_add { (lh_r, lh_a, lh_r, lh_b) } else { (lh_a, lh_b, lh_a, lh_r) };
+                self.emit_local_get(x1);
+                self.emit_local_get(y1);
+                self.emit_op(xor);
+                self.emit_local_get(x2);
+                self.emit_local_get(y2);
+                self.emit_op(xor);
+                self.emit_op(and);
+                if wide { self.emit_i64_const(0); } else { self.emit_i32_const(0); }
+                self.emit_op(lt);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Sadd, Type::I64) => {
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_ADD);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(dv.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_op(op::I64_XOR);
-                self.emit_local_get(dv.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_XOR);
-                self.emit_op(op::I64_AND);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_LT_S);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Sadd, Type::I128) => {
-                self.emit_binary_i128(BinaryOp::Iadd, a, b, val_res)?;
-                self.emit_local_get(dv.hi);
-                self.emit_local_get(sa.hi);
-                self.emit_op(op::I64_XOR);
-                self.emit_local_get(dv.hi);
-                self.emit_local_get(sb.hi);
-                self.emit_op(op::I64_XOR);
-                self.emit_op(op::I64_AND);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_LT_S);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Ssub, Type::I8 | Type::I16) => {
-                let diff = self.scratch_i32(0);
-                self.push_sext_i32(a);
-                self.push_sext_i32(b);
-                self.emit_op(op::I32_SUB);
-                self.emit_local_tee(diff);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(diff);
-                self.emit_op(if ty == Type::I8 { op::I32_EXTEND8_S } else { op::I32_EXTEND16_S });
-                self.emit_local_get(diff);
-                self.emit_op(op::I32_NE);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Ssub, Type::I32) => {
-                // r = a - b; ovf = ((a ^ b) & (a ^ r)) <s 0
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_SUB);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I32_XOR);
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(dv.lo);
-                self.emit_op(op::I32_XOR);
-                self.emit_op(op::I32_AND);
-                self.emit_i32_const(0);
-                self.emit_op(op::I32_LT_S);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Ssub, Type::I64) => {
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_SUB);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_XOR);
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(dv.lo);
-                self.emit_op(op::I64_XOR);
-                self.emit_op(op::I64_AND);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_LT_S);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Ssub, Type::I128) => {
-                self.emit_binary_i128(BinaryOp::Isub, a, b, val_res)?;
-                self.emit_local_get(sa.hi);
-                self.emit_local_get(sb.hi);
-                self.emit_op(op::I64_XOR);
-                self.emit_local_get(sa.hi);
-                self.emit_local_get(dv.hi);
-                self.emit_op(op::I64_XOR);
-                self.emit_op(op::I64_AND);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_LT_S);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Umul, Type::I8 | Type::I16) => {
-                let mask = ty.mask() as i32;
-                self.push_zext_i32(a);
-                self.push_zext_i32(b);
-                self.emit_op(op::I32_MUL);
-                self.emit_local_tee(dv.lo);
-                self.emit_i32_const(mask);
-                self.emit_op(op::I32_GT_U);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Umul, Type::I32) => {
+            (OverflowOp::Umul | OverflowOp::Smul, Type::I32) => {
+                let signed = oop == OverflowOp::Smul;
+                let ext = if signed { op::I64_EXTEND_I32_S } else { op::I64_EXTEND_I32_U };
                 let prod = self.scratch_i64(0);
                 self.emit_local_get(sa.lo);
-                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_op(ext);
                 self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_EXTEND_I32_U);
+                self.emit_op(ext);
                 self.emit_op(op::I64_MUL);
                 self.emit_local_tee(prod);
                 self.emit_op(op::I32_WRAP_I64);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(prod);
-                self.emit_i64_const(32);
-                self.emit_op(op::I64_SHR_U);
-                self.emit_i64_const(0);
+                if signed {
+                    self.emit_local_tee(dv.lo);
+                    self.emit_op(op::I64_EXTEND_I32_S);
+                    self.emit_local_get(prod);
+                } else {
+                    self.emit_local_set(dv.lo);
+                    self.emit_local_get(prod);
+                    self.emit_i64_const(32);
+                    self.emit_op(op::I64_SHR_U);
+                    self.emit_i64_const(0);
+                }
                 self.emit_op(op::I64_NE);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Umul, Type::I64) => {
+            (OverflowOp::Umul | OverflowOp::Smul, Type::I64) => {
+                let signed = oop == OverflowOp::Smul;
                 let hi = self.scratch_i64(6);
-                self.emit_mulhi64(sa.lo, sb.lo, hi, false);
+                self.emit_mulhi64(sa.lo, sb.lo, hi, signed);
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 self.emit_op(op::I64_MUL);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(hi);
-                self.emit_i64_const(0);
+                if signed {
+                    self.emit_local_tee(dv.lo);
+                    self.emit_i64_const(63);
+                    self.emit_op(op::I64_SHR_S);
+                    self.emit_local_get(hi);
+                } else {
+                    self.emit_local_set(dv.lo);
+                    self.emit_local_get(hi);
+                    self.emit_i64_const(0);
+                }
                 self.emit_op(op::I64_NE);
                 self.emit_local_set(dovf.lo);
             }
-            (OverflowOp::Umul, Type::I128) => {
-                let hi_lo = self.alloc_local(ValType::I64);
-                let hi_hi = self.alloc_local(ValType::I64);
-                self.emit_mulhi128(sa, sb, LocalSlot { lo: hi_lo, hi: hi_hi }, false);
+            (OverflowOp::Umul | OverflowOp::Smul, Type::I128) => {
+                let signed = oop == OverflowOp::Smul;
+                let (hi_lo, hi_hi) = (self.alloc_local(ValType::I64), self.alloc_local(ValType::I64));
+                self.emit_mulhi128(sa, sb, LocalSlot { lo: hi_lo, hi: hi_hi }, signed);
                 self.emit_binary_i128(BinaryOp::Imul, a, b, val_res)?;
-                self.emit_local_get(hi_lo);
-                self.emit_local_get(hi_hi);
-                self.emit_op(op::I64_OR);
-                self.emit_i64_const(0);
-                self.emit_op(op::I64_NE);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Smul, Type::I8 | Type::I16) => {
-                let prod = self.scratch_i32(0);
-                self.push_sext_i32(a);
-                self.push_sext_i32(b);
-                self.emit_op(op::I32_MUL);
-                self.emit_local_tee(prod);
-                self.emit_local_set(dv.lo);
-                self.emit_local_get(prod);
-                self.emit_op(if ty == Type::I8 { op::I32_EXTEND8_S } else { op::I32_EXTEND16_S });
-                self.emit_local_get(prod);
-                self.emit_op(op::I32_NE);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Smul, Type::I32) => {
-                let prod = self.scratch_i64(0);
-                self.emit_local_get(sa.lo);
-                self.emit_op(op::I64_EXTEND_I32_S);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_EXTEND_I32_S);
-                self.emit_op(op::I64_MUL);
-                self.emit_local_tee(prod);
-                self.emit_op(op::I32_WRAP_I64);
-                self.emit_local_tee(dv.lo);
-                self.emit_op(op::I64_EXTEND_I32_S);
-                self.emit_local_get(prod);
-                self.emit_op(op::I64_NE);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Smul, Type::I64) => {
-                let hi = self.scratch_i64(6);
-                self.emit_mulhi64(sa.lo, sb.lo, hi, true);
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(op::I64_MUL);
-                self.emit_local_tee(dv.lo);
-                self.emit_i64_const(63);
-                self.emit_op(op::I64_SHR_S);
-                self.emit_local_get(hi);
-                self.emit_op(op::I64_NE);
-                self.emit_local_set(dovf.lo);
-            }
-            (OverflowOp::Smul, Type::I128) => {
-                let hi_lo = self.alloc_local(ValType::I64);
-                let hi_hi = self.alloc_local(ValType::I64);
-                let sign = self.scratch_i64(0);
-                self.emit_mulhi128(sa, sb, LocalSlot { lo: hi_lo, hi: hi_hi }, true);
-                self.emit_binary_i128(BinaryOp::Imul, a, b, val_res)?;
-                self.emit_local_get(dv.hi);
-                self.emit_i64_const(63);
-                self.emit_op(op::I64_SHR_S);
-                self.emit_local_tee(sign);
-                self.emit_local_get(hi_lo);
-                self.emit_op(op::I64_NE);
-                self.emit_local_get(sign);
-                self.emit_local_get(hi_hi);
-                self.emit_op(op::I64_NE);
-                self.emit_op(op::I32_OR);
+                if signed {
+                    let sign = self.scratch_i64(0);
+                    self.emit_local_get(dv.hi);
+                    self.emit_i64_const(63);
+                    self.emit_op(op::I64_SHR_S);
+                    self.emit_local_tee(sign);
+                    self.emit_local_get(hi_lo);
+                    self.emit_op(op::I64_NE);
+                    self.emit_local_get(sign);
+                    self.emit_local_get(hi_hi);
+                    self.emit_op(op::I64_NE);
+                    self.emit_op(op::I32_OR);
+                } else {
+                    self.emit_local_get(hi_lo);
+                    self.emit_local_get(hi_hi);
+                    self.emit_op(op::I64_OR);
+                    self.emit_i64_const(0);
+                    self.emit_op(op::I64_NE);
+                }
                 self.emit_local_set(dovf.lo);
             }
             _ => return Err(CodegenError::Invalid(format!("overflow {oop:?} on {ty}"))),
@@ -7985,6 +7532,11 @@ impl<'a> LowerCx<'a> {
             && self.leftmost_local(a, 0) != Some(self.last_set.1)
             && self.is_pure_nonload_val(a, 0)
             && self.is_pure_nonload_val(b, 0);
+        let icmp_off = |cc: IntCC| match cc {
+            IntCC::Eq => 0u8, IntCC::Ne => 1, IntCC::Slt => 2, IntCC::Ult => 3,
+            IntCC::Sgt => 4, IntCC::Ugt => 5, IntCC::Sle => 6, IntCC::Ule => 7,
+            IntCC::Sge => 8, IntCC::Uge => 9,
+        };
         match ty {
             Type::I8 | Type::I16 | Type::I32 => {
                 let swap = can_swap && (ty == Type::I32 || (!cc.is_signed() && self.is_zero_extended(b)));
@@ -7996,39 +7548,15 @@ impl<'a> LowerCx<'a> {
                     self.push_zext_i32(a);
                     self.push_zext_i32(b);
                 }
-                let opc = match cc {
-                    IntCC::Eq => op::I32_EQ,
-                    IntCC::Ne => op::I32_NE,
-                    IntCC::Slt => op::I32_LT_S,
-                    IntCC::Sle => op::I32_LE_S,
-                    IntCC::Sgt => op::I32_GT_S,
-                    IntCC::Sge => op::I32_GE_S,
-                    IntCC::Ult => op::I32_LT_U,
-                    IntCC::Ule => op::I32_LE_U,
-                    IntCC::Ugt => op::I32_GT_U,
-                    IntCC::Uge => op::I32_GE_U,
-                };
                 self.brif_cmps.push(self.code.len() as u32);
-                self.emit_op(opc);
+                self.emit_op(op::I32_EQ + icmp_off(cc));
             }
             Type::I64 => {
                 let (sa, sb, cc) = if can_swap { (sb, sa, flip_cc(cc)) } else { (sa, sb, cc) };
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
-                let opc = match cc {
-                    IntCC::Eq => op::I64_EQ,
-                    IntCC::Ne => op::I64_NE,
-                    IntCC::Slt => op::I64_LT_S,
-                    IntCC::Sle => op::I64_LE_S,
-                    IntCC::Sgt => op::I64_GT_S,
-                    IntCC::Sge => op::I64_GE_S,
-                    IntCC::Ult => op::I64_LT_U,
-                    IntCC::Ule => op::I64_LE_U,
-                    IntCC::Ugt => op::I64_GT_U,
-                    IntCC::Uge => op::I64_GE_U,
-                };
                 self.brif_cmps.push(self.code.len() as u32);
-                self.emit_op(opc);
+                self.emit_op(op::I64_EQ + icmp_off(cc));
             }
             Type::I128 => match cc {
                 IntCC::Eq => {
@@ -8087,46 +7615,27 @@ impl<'a> LowerCx<'a> {
         let sa = self.slot(a);
         let sb = self.slot(b);
         let dst = self.slot(res);
+        let base = if ty == Type::F32 { op::F32_EQ } else { op::F64_EQ };
         match cc {
-            FloatCC::Ord => {
-                let eq = if ty == Type::F32 { op::F32_EQ } else { op::F64_EQ };
+            FloatCC::Ord | FloatCC::Uno => {
+                let (cmp, comb) = if cc == FloatCC::Ord { (base, op::I32_AND) } else { (base + 1, op::I32_OR) };
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sa.lo);
-                self.emit_op(eq);
+                self.emit_op(cmp);
                 self.emit_local_get(sb.lo);
                 self.emit_local_get(sb.lo);
-                self.emit_op(eq);
-                self.emit_op(op::I32_AND);
-            }
-            FloatCC::Uno => {
-                let ne = if ty == Type::F32 { op::F32_NE } else { op::F64_NE };
-                self.emit_local_get(sa.lo);
-                self.emit_local_get(sa.lo);
-                self.emit_op(ne);
-                self.emit_local_get(sb.lo);
-                self.emit_local_get(sb.lo);
-                self.emit_op(ne);
-                self.emit_op(op::I32_OR);
+                self.emit_op(cmp);
+                self.emit_op(comb);
             }
             _ => {
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
-                let opc = match (ty, cc) {
-                    (Type::F32, FloatCC::Eq) => op::F32_EQ,
-                    (Type::F32, FloatCC::Ne) => op::F32_NE,
-                    (Type::F32, FloatCC::Lt) => op::F32_LT,
-                    (Type::F32, FloatCC::Le) => op::F32_LE,
-                    (Type::F32, FloatCC::Gt) => op::F32_GT,
-                    (Type::F32, FloatCC::Ge) => op::F32_GE,
-                    (Type::F64, FloatCC::Eq) => op::F64_EQ,
-                    (Type::F64, FloatCC::Ne) => op::F64_NE,
-                    (Type::F64, FloatCC::Lt) => op::F64_LT,
-                    (Type::F64, FloatCC::Le) => op::F64_LE,
-                    (Type::F64, FloatCC::Gt) => op::F64_GT,
-                    (Type::F64, FloatCC::Ge) => op::F64_GE,
-                    _ => return Err(CodegenError::Unsupported(format!("fcmp {cc:?} on {ty}"))),
+                let off = match cc {
+                    FloatCC::Eq => 0, FloatCC::Ne => 1, FloatCC::Lt => 2,
+                    FloatCC::Gt => 3, FloatCC::Le => 4, FloatCC::Ge => 5,
+                    _ => unreachable!(),
                 };
-                self.emit_op(opc);
+                self.emit_op(base + off);
             }
         }
         self.emit_local_set(dst.lo);
@@ -8567,48 +8076,23 @@ impl<'a> LowerCx<'a> {
     }
 
     fn emit_vicmp(&mut self, cc: IntCC, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
-        let sa = self.slot(a);
-        let sb = self.slot(b);
-        let dst = self.slot(res);
+        let (sa, sb, dst) = (self.slot(a), self.slot(b), self.slot(res));
         self.emit_local_get(sa.lo);
         self.emit_local_get(sb.lo);
-        let subop: u32 = match (shape, cc) {
-            (VecShape::I8x16, IntCC::Eq) => 35,
-            (VecShape::I8x16, IntCC::Ne) => 36,
-            (VecShape::I8x16, IntCC::Slt) => 37,
-            (VecShape::I8x16, IntCC::Ult) => 38,
-            (VecShape::I8x16, IntCC::Sgt) => 39,
-            (VecShape::I8x16, IntCC::Ugt) => 40,
-            (VecShape::I8x16, IntCC::Sle) => 41,
-            (VecShape::I8x16, IntCC::Ule) => 42,
-            (VecShape::I8x16, IntCC::Sge) => 43,
-            (VecShape::I8x16, IntCC::Uge) => 44,
-            (VecShape::I16x8, IntCC::Eq) => 45,
-            (VecShape::I16x8, IntCC::Ne) => 46,
-            (VecShape::I16x8, IntCC::Slt) => 47,
-            (VecShape::I16x8, IntCC::Ult) => 48,
-            (VecShape::I16x8, IntCC::Sgt) => 49,
-            (VecShape::I16x8, IntCC::Ugt) => 50,
-            (VecShape::I16x8, IntCC::Sle) => 51,
-            (VecShape::I16x8, IntCC::Ule) => 52,
-            (VecShape::I16x8, IntCC::Sge) => 53,
-            (VecShape::I16x8, IntCC::Uge) => 54,
-            (VecShape::I32x4, IntCC::Eq) => 55,
-            (VecShape::I32x4, IntCC::Ne) => 56,
-            (VecShape::I32x4, IntCC::Slt) => 57,
-            (VecShape::I32x4, IntCC::Ult) => 58,
-            (VecShape::I32x4, IntCC::Sgt) => 59,
-            (VecShape::I32x4, IntCC::Ugt) => 60,
-            (VecShape::I32x4, IntCC::Sle) => 61,
-            (VecShape::I32x4, IntCC::Ule) => 62,
-            (VecShape::I32x4, IntCC::Sge) => 63,
-            (VecShape::I32x4, IntCC::Uge) => 64,
-            (VecShape::I64x2, IntCC::Eq) => 214,
-            (VecShape::I64x2, IntCC::Ne) => 215,
-            (VecShape::I64x2, IntCC::Slt) => 216,
-            (VecShape::I64x2, IntCC::Sgt) => 217,
-            (VecShape::I64x2, IntCC::Sle) => 218,
-            (VecShape::I64x2, IntCC::Sge) => 219,
+        let subop: u32 = match shape {
+            VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4 => {
+                let base = match shape { VecShape::I8x16 => 35, VecShape::I16x8 => 45, _ => 55 };
+                base + match cc {
+                    IntCC::Eq => 0, IntCC::Ne => 1, IntCC::Slt => 2, IntCC::Ult => 3,
+                    IntCC::Sgt => 4, IntCC::Ugt => 5, IntCC::Sle => 6, IntCC::Ule => 7,
+                    IntCC::Sge => 8, IntCC::Uge => 9,
+                }
+            }
+            VecShape::I64x2 => match cc {
+                IntCC::Eq => 214, IntCC::Ne => 215, IntCC::Slt => 216,
+                IntCC::Sgt => 217, IntCC::Sle => 218, IntCC::Sge => 219,
+                _ => return Err(CodegenError::Unsupported(format!("vicmp {cc:?} on {shape}"))),
+            },
             _ => return Err(CodegenError::Unsupported(format!("vicmp {cc:?} on {shape}"))),
         };
         self.emit_fd(subop);
@@ -8617,34 +8101,26 @@ impl<'a> LowerCx<'a> {
     }
 
     fn emit_vfcmp(&mut self, cc: FloatCC, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
-        let sa = self.slot(a);
-        let sb = self.slot(b);
-        let dst = self.slot(res);
+        let (sa, sb, dst) = (self.slot(a), self.slot(b), self.slot(res));
         self.emit_local_get(sa.lo);
         self.emit_local_get(sb.lo);
-        let subop: u32 = match (shape, cc) {
-            (VecShape::F32x4, FloatCC::Eq) => 65,
-            (VecShape::F32x4, FloatCC::Ne) => 66,
-            (VecShape::F32x4, FloatCC::Lt) => 67,
-            (VecShape::F32x4, FloatCC::Gt) => 68,
-            (VecShape::F32x4, FloatCC::Le) => 69,
-            (VecShape::F32x4, FloatCC::Ge) => 70,
-            (VecShape::F64x2, FloatCC::Eq) => 71,
-            (VecShape::F64x2, FloatCC::Ne) => 72,
-            (VecShape::F64x2, FloatCC::Lt) => 73,
-            (VecShape::F64x2, FloatCC::Gt) => 74,
-            (VecShape::F64x2, FloatCC::Le) => 75,
-            (VecShape::F64x2, FloatCC::Ge) => 76,
+        let base = match shape {
+            VecShape::F32x4 => 65u32,
+            VecShape::F64x2 => 71,
             _ => return Err(CodegenError::Unsupported(format!("vfcmp {cc:?} on {shape}"))),
         };
-        self.emit_fd(subop);
+        let off = match cc {
+            FloatCC::Eq => 0, FloatCC::Ne => 1, FloatCC::Lt => 2,
+            FloatCC::Gt => 3, FloatCC::Le => 4, FloatCC::Ge => 5,
+            _ => return Err(CodegenError::Unsupported(format!("vfcmp {cc:?} on {shape}"))),
+        };
+        self.emit_fd(base + off);
         self.emit_local_set(dst.lo);
         Ok(())
     }
 
     fn emit_vreduce(&mut self, bop: BinaryOp, shape: VecShape, arg: Value, res: Value) -> Result<(), CodegenError> {
-        let src = self.slot(arg);
-        let dst = self.slot(res);
+        let (src, dst) = (self.slot(arg), self.slot(res));
         let extract = match shape {
             VecShape::I8x16 => op::FD_I8X16_EXTRACT_LANE_U,
             VecShape::I16x8 => op::FD_I16X8_EXTRACT_LANE_U,
@@ -8652,22 +8128,7 @@ impl<'a> LowerCx<'a> {
             VecShape::I64x2 => op::FD_I64X2_EXTRACT_LANE,
             VecShape::F32x4 => op::FD_F32X4_EXTRACT_LANE,
             VecShape::F64x2 => op::FD_F64X2_EXTRACT_LANE,
-            VecShape::I8x32
-            | VecShape::I16x16
-            | VecShape::I32x8
-            | VecShape::I64x4
-            | VecShape::F32x8
-            | VecShape::F64x4
-            | VecShape::I8x64
-            | VecShape::I16x32
-            | VecShape::I32x16
-            | VecShape::I64x8
-            | VecShape::F32x16
-            | VecShape::F64x8 => {
-                return Err(CodegenError::Unsupported(
-                    "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
-                ));
-            }
+            _ => return Err(CodegenError::Unsupported("256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into())),
         };
         let lanes = shape.lanes() as u8;
         self.emit_local_get(src.lo);
