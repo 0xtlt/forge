@@ -1451,6 +1451,10 @@ impl<'a> Lower<'a> {
                 self.lower_vshift(op, shape, a, b, rd);
                 return Ok(());
             }
+            Rotl | Rotr => {
+                self.lower_vrotate(op, shape, a, b, rd);
+                return Ok(());
+            }
             Smin | Smax | Umin | Umax => {
                 // 64-bit lanes: compare + bitwise select.
                 let ra = self.reg(a);
@@ -1551,6 +1555,73 @@ impl<'a> Lower<'a> {
         };
         let sop = if op == BinaryOp::Sshr { VecOp3::Sshl } else { VecOp3::Ushl };
         self.emit(MInst::VecRRR { op: sop, size, rd, rn, rm: amt });
+    }
+
+    /// Lane-wise rotates; amounts are taken modulo the lane width.
+    fn lower_vrotate(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value, rd: Reg) {
+        let size = esize(shape);
+        let lb = shape.lane_bits();
+        let n = shape.lanes();
+        if let Some(c) = self.vconst_bits(b) {
+            self.consume(b);
+            let mask = lb as u64 - 1;
+            let lefts: SmallVec<[u64; 16]> = (0..n)
+                .map(|i| {
+                    let amt = lane_of(c, lb, i) & mask;
+                    if op == BinaryOp::Rotl { amt } else { (lb as u64 - amt) & mask }
+                })
+                .collect();
+            let rn = self.reg(a);
+            if lefts.iter().all(|&k| k == lefts[0]) {
+                let k = lefts[0] as u8;
+                if k == 0 {
+                    self.emit(MInst::VMov { rd, rn });
+                } else {
+                    let hi = self.new_vreg(RegClass::Vector);
+                    let lo = self.new_vreg(RegClass::Vector);
+                    self.emit(MInst::VecShiftImm { op: VecShiftOp::Shl, size, rd: hi, rn, amt: k });
+                    self.emit(MInst::VecShiftImm { op: VecShiftOp::Ushr, size, rd: lo, rn, amt: lb as u8 - k });
+                    self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
+                }
+                return;
+            }
+            // Per-lane constant amounts: NEON `ushl` takes signed 8-bit shifts
+            // and shifts out to 0 for `+-lb`, so `l = 0` yields `a | 0 = a`.
+            let lane_mask = u128::MAX >> (128 - lb);
+            let pack = |f: &dyn Fn(u64) -> u64| {
+                (0..n).fold(0u128, |acc, i| acc | ((f(lefts[i as usize]) as u128 & lane_mask) << (i * lb)))
+            };
+            let lm = self.vec_const_reg(pack(&|l| l));
+            let rm = self.vec_const_reg(pack(&|l| l.wrapping_sub(lb as u64)));
+            let hi = self.new_vreg(RegClass::Vector);
+            let lo = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: lm });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: rm });
+            self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
+            return;
+        }
+        let mask = self.vec_const_reg(splat_bits(lb, lb as u64 - 1));
+        let width = self.vec_const_reg(splat_bits(lb, lb as u64));
+        let rn = self.reg(a);
+        let rb = self.reg(b);
+        let amt = self.new_vreg(RegClass::Vector);
+        self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: amt, rn: rb, rm: mask });
+        let hi = self.new_vreg(RegClass::Vector);
+        let lo = self.new_vreg(RegClass::Vector);
+        if op == BinaryOp::Rotl {
+            let opp = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Sub, size, rd: opp, rn: amt, rm: width });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: opp });
+        } else {
+            let neg_amt = self.new_vreg(RegClass::Vector);
+            let opp = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRR { op: VecOp2::Neg, size, rd: neg_amt, rn: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Sub, size, rd: opp, rn: width, rm: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: neg_amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: opp });
+        }
+        self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
     }
 
     // ------------------------------------------------------- compares
