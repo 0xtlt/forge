@@ -1213,7 +1213,7 @@ pub fn resolve_args(f: &mut Function, inst: Inst) {
         | InstData::VReduce { arg, .. }
         | InstData::VBitmask { arg, .. }
         | InstData::VHalf { arg, .. } => r(arg),
-        InstData::VSelect { args } => {
+        InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
             }
@@ -1312,7 +1312,7 @@ pub fn resolve_args_bloom(f: &mut Function, inst: Inst, bloom: u64) {
         | InstData::VReduce { arg, .. }
         | InstData::VBitmask { arg, .. }
         | InstData::VHalf { arg, .. } => r(arg),
-        InstData::VSelect { args } => {
+        InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 r(a);
             }

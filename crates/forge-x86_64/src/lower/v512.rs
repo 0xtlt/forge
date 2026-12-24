@@ -66,6 +66,7 @@ impl<'a> Lower<'a> {
             | InstData::InsertLane { shape, .. }
             | InstData::VUnary { shape, .. }
             | InstData::VBinary { shape, .. }
+            | InstData::VFma { shape, .. }
             | InstData::VIcmp { shape, .. }
             | InstData::VFcmp { shape, .. }
             | InstData::VReduce { shape, .. }
@@ -134,6 +135,14 @@ impl<'a> Lower<'a> {
                 self.vunary512(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => self.lower_vbinary512(inst, op, shape, args, rd)?,
+            InstData::VFma { shape, args } => {
+                let op = match shape {
+                    VecShape::F32x16 => &evex::VFMADD231PS,
+                    VecShape::F64x8 => &evex::VFMADD231PD,
+                    _ => return unsupported(format!("vfma.{shape}")),
+                };
+                self.lower_evex_fma(inst, op, VecLen::L512, rd, args);
+            }
             InstData::VIcmp { cc, shape, args } => {
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);

@@ -7582,3 +7582,119 @@ pub unsafe fn pcmp_avx_all(a: __m128i, la: i32, b: __m128i, lb: i32, out_m: *mut
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Loops using scalar `f32::mul_add` / `f64::mul_add` lower to first-class IR
+/// `fma` and auto-vectorize to `vfma` (`vfmadd*` on x86-64 `+fma,+avx2`,
+/// NEON `fmla` on AArch64) with exact single-rounded IEEE-754 results.
+#[test]
+fn scalar_mul_add_loops_auto_vectorize_to_vfma() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("vectorize-scalar-fma");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box as bb;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn fma3_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len());
+    for i in 0..n {
+        out[i] = a[i].mul_add(b[i], c[i]);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn fma3_f64(a: &[f64], b: &[f64], c: &[f64], out: &mut [f64]) {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len());
+    for i in 0..n {
+        out[i] = a[i].mul_add(b[i], c[i]);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        y[i] = alpha.mul_add(x[i], y[i]);
+    }
+}
+
+fn main() {
+    let eps32 = f32::from_bits(0x3580_0000); // 2^-20
+    let a32 = vec![1.0f32 + eps32; 41];
+    let b32 = vec![1.0f32 - eps32; 41];
+    let c32 = vec![-1.0f32; 41];
+    let mut o32 = vec![0.0f32; 41];
+    fma3_f32(bb(&a32), bb(&b32), bb(&c32), bb(&mut o32));
+    let want32 = -f32::from_bits(0x2b80_0000); // -2^-40
+    assert!(o32.iter().all(|&v| v.to_bits() == want32.to_bits()));
+
+    let mut y32 = vec![-1.0f32; 41];
+    axpy_f32(bb(1.0f32 + eps32), bb(&b32), bb(&mut y32));
+    assert!(y32.iter().all(|&v| v.to_bits() == want32.to_bits()));
+
+    let eps64 = 2.0f64.powi(-30);
+    let a64 = vec![1.0f64 + eps64; 41];
+    let b64 = vec![1.0f64 - eps64; 41];
+    let c64 = vec![-1.0f64; 41];
+    let mut o64 = vec![0.0f64; 41];
+    fma3_f64(bb(&a64), bb(&b64), bb(&c64), bb(&mut o64));
+    let want64 = -2.0f64.powi(-60);
+    assert!(o64.iter().all(|&v| v.to_bits() == want64.to_bits()));
+    println!("ok");
+}
+"#,
+    )
+    .unwrap();
+
+    let extra: &[&str] = if cfg!(target_arch = "x86_64") { &["-Ctarget-feature=+fma,+avx2"] } else { &[] };
+
+    // 1. Check post-opt Forge IR emits `vfma` for all three kernels.
+    for (func, want) in [
+        ("fma3_f32", if cfg!(target_arch = "x86_64") { "vfma.f32x8" } else { "vfma.f32x4" }),
+        ("fma3_f64", if cfg!(target_arch = "x86_64") { "vfma.f64x4" } else { "vfma.f64x2" }),
+        ("axpy_f32", if cfg!(target_arch = "x86_64") { "vfma.f32x8" } else { "vfma.f32x4" }),
+    ] {
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", func)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "--emit=obj", "-o"])
+            .arg(dir.join(format!("{func}.o")))
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{func}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains(want), "{func}: expected `{want}` in IR:\n{ir}");
+    }
+
+    // 2. Link & run on hardware when the host supports the target features.
+    #[cfg(target_arch = "x86_64")]
+    let can_run = std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let can_run = true;
+    if can_run {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "-o"])
+            .arg(&exe)
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "run: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

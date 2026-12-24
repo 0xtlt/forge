@@ -4459,6 +4459,9 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_BITSELECT);
                 self.emit_local_set(res.lo);
             }
+            InstData::Fma { .. } | InstData::VFma { .. } => {
+                return Err(CodegenError::Unsupported("fma/vfma instructions are not supported on wasm32".into()));
+            }
             InstData::Shuffle { args, idx } => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_local_get(self.slot(args[0]).lo);

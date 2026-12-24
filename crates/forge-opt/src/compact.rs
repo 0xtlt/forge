@@ -341,7 +341,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::VReduce { arg, .. }
         | InstData::VBitmask { arg, .. }
         | InstData::VHalf { arg, .. } => *arg = mv(*arg),
-        InstData::VSelect { args } => {
+        InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);
             }

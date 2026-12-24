@@ -437,6 +437,16 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(args[1]);
                 self.vbinary(op, shape, fp_comm, rd, rn, rm)?;
             }
+            InstData::VFma { shape, args } => {
+                let kind = match shape {
+                    VecShape::F32x4 => FmaKind::Ps128,
+                    VecShape::F64x2 => FmaKind::Pd128,
+                    VecShape::F32x8 => FmaKind::Ps256,
+                    VecShape::F64x4 => FmaKind::Pd256,
+                    _ => return unsupported(format!("vfma.{shape}")),
+                };
+                self.lower_fma3(inst, FmaOp::Fmadd, kind, rd, args)?;
+            }
             InstData::VIcmp { cc, shape, args } => {
                 if shape.bits() == 256 {
                     if self.c.avx2 {

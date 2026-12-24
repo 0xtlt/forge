@@ -309,7 +309,7 @@ fn coarse_inst_hash(f: &Function, i: Inst, is_cand: &[bool]) -> u64 {
         InstData::AtomicCas { ty, order, .. } => (ty, order).hash(&mut h),
         InstData::Fence { order, singlethread } => (order, singlethread).hash(&mut h),
         InstData::Vconst { bits } => bits.hash(&mut h),
-        InstData::Splat { shape, .. } | InstData::VBitmask { shape, .. } => shape.hash(&mut h),
+        InstData::Splat { shape, .. } | InstData::VFma { shape, .. } | InstData::VBitmask { shape, .. } => shape.hash(&mut h),
         InstData::ExtractLane { shape, lane, .. } | InstData::InsertLane { shape, lane, .. } => {
             (shape, lane).hash(&mut h);
         }
@@ -331,7 +331,8 @@ fn coarse_inst_hash(f: &Function, i: Inst, is_cand: &[bool]) -> u64 {
         InstData::Return { args } => args.len.hash(&mut h),
         InstData::Trap { code } => code.hash(&mut h),
         InstData::Invoke { normal, unwind, catch } => (normal.args.len, unwind.args.len, catch).hash(&mut h),
-        InstData::Select { .. }
+        InstData::Fma { .. }
+        | InstData::Select { .. }
         | InstData::VariadicStart
         | InstData::VSelect { .. }
         | InstData::VConcat { .. }

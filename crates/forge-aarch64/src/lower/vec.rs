@@ -130,6 +130,8 @@ impl<'a> Lower<'a> {
         match *self.f.value_inst_data(self.f.resolve(v)).unwrap_or(&InstData::Trap { code: TrapCode(0) }) {
             InstData::Binary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
             | InstData::VBinary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
+            | InstData::Fma { .. }
+            | InstData::VFma { .. }
             | InstData::VReduce { op: B::Fadd | B::Fmin | B::Fmax, .. } => true,
             InstData::Unary {
                 op: U::Sqrt | U::Floor | U::Ceil | U::FTrunc | U::Nearest | U::Round | U::SToF | U::UToF | U::FPromote | U::FDemote,
@@ -260,6 +262,7 @@ impl<'a> Lower<'a> {
             InstData::InsertLane { shape, lane, args } => self.lower_insert(inst, shape, lane, args[0], args[1], res),
             InstData::VUnary { op, shape, arg } => self.lower_vunary(op, shape, arg, res)?,
             InstData::VBinary { op, shape, args } => self.lower_vbinary(inst, op, shape, args[0], args[1], res)?,
+            InstData::VFma { shape, args } => self.lower_vfma(inst, shape, args, res)?,
             InstData::VIcmp { cc, shape, args } => {
                 let rd = self.vreg(res);
                 self.vicmp_into(inst, cc, shape, args[0], args[1], rd);
@@ -274,6 +277,62 @@ impl<'a> Lower<'a> {
             InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    /// Lowers lane-wise `vfma(a, b, c) = a * b + c` to NEON `fmla`/`fmls`
+    /// (or the by-element form when `b` is a single-use lane splat), fusing
+    /// single-use `vfneg` on multiplicands into `fmls`.
+    fn lower_vfma(&mut self, inst: Inst, shape: VecShape, args: [Value; 3], res: Value) -> R<()> {
+        if !matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+            return unsupported(format!("vfma.{shape}"));
+        }
+        let (mut a, mut b, c) = (args[0], args[1], args[2]);
+        let mut neg_prod = false;
+        let strip_vfneg = |me: &mut Self, v: Value| -> Option<Value> {
+            let d = me.fusable(v, inst)?;
+            let InstData::VUnary { op: UnaryOp::Fneg, shape: s, arg } = *me.f.inst(d) else { return None };
+            if s != shape {
+                return None;
+            }
+            me.fuse(d);
+            Some(arg)
+        };
+        if let Some(inner) = strip_vfneg(self, a) {
+            a = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_vfneg(self, b) {
+            b = inner;
+            neg_prod = !neg_prod;
+        }
+        let rd = self.vreg(res);
+        if let Some(NeonLaneSplat { src, lane, defs, unread }) = self.neon_lane_splat(inst, b, shape) {
+            for d in defs {
+                self.fuse(d);
+            }
+            if let Some(v) = unread {
+                self.consume(v);
+            }
+            let rn = self.reg(a);
+            let rm = self.reg(src);
+            let acc = self.reg(c);
+            let enc = 0x4F80_1000
+                | (u32::from(neg_prod) << 14)
+                | if shape == VecShape::F64x2 {
+                    (1 << 22) | (u32::from(lane) << 11)
+                } else {
+                    (u32::from(lane & 1) << 21) | (u32::from(lane >> 1) << 11)
+                };
+            self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
+            return Ok(());
+        }
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        let acc = self.reg(c);
+        // FMLA.4S = 0x4E20_CC00, FMLA.2D = 0x4E60_CC00; bit 23 selects FMLS.
+        let enc = 0x4E20_CC00 | (u32::from(neg_prod) << 23) | (u32::from(shape == VecShape::F64x2) << 22);
+        self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
         Ok(())
     }
 

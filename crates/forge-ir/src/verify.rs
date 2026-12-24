@@ -450,6 +450,18 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
+                InstData::Fma { args } => {
+                    let (a, bt, ct) = (t(args[0]), t(args[1]), t(args[2]));
+                    if !matches!(a, Type::F32 | Type::F64) {
+                        Some(format!("fma requires f32 or f64 operands, got {a}"))
+                    } else if a != bt || a != ct {
+                        Some(format!("fma operands {a}, {bt} and {ct} differ"))
+                    } else if res(0) != a {
+                        Some("fma result type mismatch".into())
+                    } else {
+                        None
+                    }
+                }
                 InstData::Overflow { args, .. } => {
                     (t(args[0]) != t(args[1]) || !t(args[0]).is_int()).then(|| "overflow op operand types".into())
                 }
@@ -608,6 +620,16 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         check_vbinary(op, shape)
                     }
                 }
+                InstData::VFma { shape, args } => {
+                    let vty = shape.vec_type();
+                    if !shape.is_float() {
+                        Some(format!("vfma.{shape} requires a float shape"))
+                    } else if t(args[0]) != vty || t(args[1]) != vty || t(args[2]) != vty || res(0) != vty {
+                        Some(format!("vfma.{shape} operands/result must be {vty}"))
+                    } else {
+                        None
+                    }
+                }
                 InstData::VIcmp { shape, args, .. } => {
                     let vty = shape.vec_type();
                     (t(args[0]) != vty || t(args[1]) != vty || res(0) != vty || shape.is_float())
@@ -752,7 +774,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::AtomicRmw { ty, .. }
         | InstData::AtomicCas { ty, .. } => &[ty],
         InstData::Binary { args, .. } | InstData::Select { args, .. } => &[t(args[0])],
-        InstData::VSelect { args } => &[t(args[0])],
+        InstData::Fma { args } | InstData::VSelect { args } => &[t(args[0])],
         InstData::Overflow { args, .. } => &[t(args[0]), Type::I8],
         InstData::Icmp { .. } | InstData::Fcmp { .. } => &[Type::I8],
         InstData::Vconst { .. } | InstData::Shuffle { .. } => &[Type::V128],
@@ -769,6 +791,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::InsertLane { shape, .. }
         | InstData::VUnary { shape, .. }
         | InstData::VBinary { shape, .. }
+        | InstData::VFma { shape, .. }
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. } => match shape.vec_type() {
             Type::V128 => &[Type::V128],

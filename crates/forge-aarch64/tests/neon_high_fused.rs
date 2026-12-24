@@ -117,3 +117,59 @@ block0(a: v128, b: v128, c: v128, p: i64):
     assert_eq!(count(&words, |w| w & 0xffe0_fc00 == 0x4e20_cc00), 1, "{words:08x?}");
     assert_eq!(count(&words, |w| w & 0xffc0_f400 == 0x4f80_1000), 0, "{words:08x?}");
 }
+
+#[test]
+fn ir_scalar_fma_and_vfma_encodings_and_fneg_fusion() {
+    // Scalar fmadd/fmsub/fnmsub/fnmadd (mask out Rm[20:16], Ra[14:10], Rn[9:5], Rd[4:0]).
+    let scalar_mask = 0xffe0_8000;
+    for (ty, base) in [("f32", 0x1f00_0000u32), ("f64", 0x1f40_0000u32)] {
+        for (body, op_bits) in [
+            ("  r = fma a, b, c", 0u32),
+            (&format!("  na = fneg.{ty} a\n  r = fma na, b, c"), 1 << 15),
+            (&format!("  nc = fneg.{ty} c\n  r = fma a, b, nc"), (1 << 21) | (1 << 15)),
+            (&format!("  nb = fneg.{ty} b\n  nc = fneg.{ty} c\n  r = fma a, nb, nc"), 1 << 21),
+        ] {
+            let words = compile(&format!(
+                "func @f({ty}, {ty}, {ty}) -> {ty} export {{\nblock0(a: {ty}, b: {ty}, c: {ty}):\n{body}\n  return r\n}}"
+            ));
+            let want = base | op_bits;
+            assert_eq!(count(&words, |w| w & scalar_mask == want), 1, "{ty} {body}: {words:08x?}");
+        }
+    }
+
+    // Vector NEON fmla/fmls (.4s and .2d) and by-element fmla/fmls.
+    for (shape, base, width, lanes) in [("f32x4", 0x4e20_cc00u32, 32u32, 4u32), ("f64x2", 0x4e60_cc00u32, 64u32, 2u32)]
+    {
+        let words = compile(&format!(
+            "func @f(v128, v128, v128) -> v128 export {{\nblock0(a: v128, b: v128, c: v128):\n  r = vfma.{shape} a, b, c\n  return r\n}}"
+        ));
+        assert_eq!(count(&words, |w| w & 0xffe0_fc00 == base), 1, "{shape} fmla: {words:08x?}");
+
+        let words_neg = compile(&format!(
+            "func @f(v128, v128, v128) -> v128 export {{\nblock0(a: v128, b: v128, c: v128):\n  na = vfneg.{shape} a\n  r = vfma.{shape} na, b, c\n  return r\n}}"
+        ));
+        assert_eq!(count(&words_neg, |w| w & 0xffe0_fc00 == (base | (1 << 23))), 1, "{shape} fmls: {words_neg:08x?}");
+
+        for lane in 0..lanes {
+            let words_elem = compile(&format!(
+                "func @f(v128, v128, v128) -> v128 export {{\nblock0(a: v128, x: v128, acc: v128):\n  k = extractlane.{shape} x, {lane}\n  s = splat.{shape} k\n  r = vfma.{shape} a, s, acc\n  return r\n}}"
+            ));
+            let lane_bits =
+                if width == 64 { (1 << 22) | (lane << 11) } else { ((lane & 1) << 21) | ((lane >> 1) << 11) };
+            let want = 0x4f80_1000 | lane_bits;
+            assert_eq!(
+                count(&words_elem, |w| w & 0xffe0_fc00 == want),
+                1,
+                "{shape} elem lane {lane}: {words_elem:08x?}"
+            );
+        }
+
+        // `never_snan` knows `vfma` results are already quiet: `vfmin` of two
+        // `vfma` values emits a single `fminnm` with no quieting `fminnm v, v, v`.
+        let words_min = compile(&format!(
+            "func @f(v128, v128, v128) -> v128 export {{\nblock0(a: v128, b: v128, c: v128):\n  x = vfma.{shape} a, b, c\n  y = vfma.{shape} b, c, a\n  r = vfmin.{shape} x, y\n  return r\n}}"
+        ));
+        let fminnm = if width == 64 { 0x4ee0_c400 } else { 0x4ea0_c400 };
+        assert_eq!(count(&words_min, |w| w & 0xffe0_fc00 == fminnm), 1, "{shape} never_snan fminnm: {words_min:08x?}");
+    }
+}

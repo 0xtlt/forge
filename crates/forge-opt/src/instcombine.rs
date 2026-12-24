@@ -2425,6 +2425,15 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         }
         InstData::Unary { op, ty, arg } => simplify_unary(c, op, ty, arg),
         InstData::Binary { op, args } => simplify_binary(c, inst, op, args),
+        InstData::Fma { args: [a, b, z] } => {
+            if let (Some((ty, x)), Some((_, y)), Some((_, w))) = (const_of(c.f, a), const_of(c.f, b), const_of(c.f, z))
+                && let Some(r) = fold::fma(ty, x, y, w)
+                && let Some(v) = c.konst(ty, r)
+            {
+                return Act::Replace(v);
+            }
+            Act::Keep
+        }
         InstData::Overflow { op, args } => simplify_overflow(c, op, args),
         InstData::Icmp { cc, args } => simplify_icmp(c, cc, args),
         InstData::Fcmp { cc, args: [a, b] } => {
@@ -2453,6 +2462,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         | InstData::InsertLane { .. }
         | InstData::VUnary { .. }
         | InstData::VBinary { .. }
+        | InstData::VFma { .. }
         | InstData::VIcmp { .. }
         | InstData::VFcmp { .. }
         | InstData::VSelect { .. }
@@ -5776,7 +5786,7 @@ fn halves_equal(f: &Function, v: Value, depth: u32) -> bool {
         InstData::VBinary { args: [a, b], .. }
         | InstData::VIcmp { args: [a, b], .. }
         | InstData::VFcmp { args: [a, b], .. } => rec(a) && rec(b),
-        InstData::VSelect { args: [m, a, b] } => rec(m) && rec(a) && rec(b),
+        InstData::VFma { args: [m, a, b], .. } | InstData::VSelect { args: [m, a, b] } => rec(m) && rec(a) && rec(b),
         // The high half selects the same source bytes as the low half.
         InstData::Shuffle { idx, .. } => (0..8).all(|i| idx[i] == idx[i + 8]),
         _ => false,
@@ -6019,6 +6029,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
         | InstData::InsertLane { shape, .. }
         | InstData::VUnary { shape, .. }
         | InstData::VBinary { shape, .. }
+        | InstData::VFma { shape, .. }
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. }
         | InstData::VReduce { shape, .. }
@@ -6270,6 +6281,14 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 Bxor if k == all => Act::Rewrite(InstData::VUnary { op: UnaryOp::Bnot, shape, arg: a }),
                 _ => Act::Keep,
             }
+        }
+        InstData::VFma { shape, args: [a, b, z] } => {
+            if let (Some(x), Some(y), Some(w)) = (c.vc(a), c.vc(b), c.vc(z))
+                && let Some(r) = fold::vfma(shape, x, y, w)
+            {
+                return Act::Replace(c.vkonst(r));
+            }
+            Act::Keep
         }
         InstData::VIcmp { cc, shape, args: [a, b] } => {
             if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {
