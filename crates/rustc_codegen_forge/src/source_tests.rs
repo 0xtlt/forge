@@ -6487,3 +6487,127 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// All 14 SSE4.2 packed string-compare intrinsics lower directly to
+/// `__forge_x86_pcmp*` pseudo-ops (not the 16-iteration emulation loop), emit
+/// single hardware instructions (`pcmp{e,i}str{m,i}` / `vpcmp*` under AVX
+/// without `vzeroupper`), and produce exact hardware results.
+#[test]
+fn sse42_pcmpstr_intrinsics_lower_natively_and_emit_hardware_instructions() {
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("sse42-pcmpstr");
+    let lib_src = dir.join("probe_lib.rs");
+    std::fs::write(&lib_src, r#"
+use core::arch::x86_64::*;
+
+#[unsafe(no_mangle)]
+#[target_feature(enable = "sse4.2")]
+pub unsafe fn pcmp_sse42_all(a: __m128i, la: i32, b: __m128i, lb: i32, out_m: *mut __m128i) -> i32 {
+    const IMM: i32 = _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ORDERED | _SIDD_UNIT_MASK;
+    unsafe {
+        out_m.write(_mm_cmpistrm::<IMM>(a, b));
+        out_m.add(1).write(_mm_cmpestrm::<IMM>(a, la, b, lb));
+    }
+    _mm_cmpistri::<IMM>(a, b)
+        + _mm_cmpistrz::<IMM>(a, b)
+        + _mm_cmpistrc::<IMM>(a, b)
+        + _mm_cmpistrs::<IMM>(a, b)
+        + _mm_cmpistro::<IMM>(a, b)
+        + _mm_cmpistra::<IMM>(a, b)
+        + _mm_cmpestri::<IMM>(a, la, b, lb)
+        + _mm_cmpestrz::<IMM>(a, la, b, lb)
+        + _mm_cmpestrc::<IMM>(a, la, b, lb)
+        + _mm_cmpestrs::<IMM>(a, la, b, lb)
+        + _mm_cmpestro::<IMM>(a, la, b, lb)
+        + _mm_cmpestra::<IMM>(a, la, b, lb)
+}
+
+#[unsafe(no_mangle)]
+#[target_feature(enable = "sse4.2,avx")]
+pub unsafe fn pcmp_avx_all(a: __m128i, la: i32, b: __m128i, lb: i32, out_m: *mut __m128i) -> i32 {
+    const IMM: i32 = _SIDD_UBYTE_OPS | _SIDD_CMP_RANGES;
+    unsafe {
+        out_m.write(_mm_cmpistrm::<IMM>(a, b));
+        out_m.add(1).write(_mm_cmpestrm::<IMM>(a, la, b, lb));
+    }
+    _mm_cmpistri::<IMM>(a, b) + _mm_cmpestri::<IMM>(a, la, b, lb)
+}
+"#).unwrap();
+    let obj = dir.join("probe_lib.o");
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "pcmp_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=2", "--emit=obj", "-o"])
+        .arg(&obj)
+        .arg(&lib_src)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let sse_ir = ir.split("func @pcmp_sse42_all(").nth(1).unwrap().split("\n}").next().unwrap();
+    for sym in [
+        "@__forge_x86_pcmpistrm_76(",
+        "@__forge_x86_pcmpistri_76(",
+        "@__forge_x86_pcmpistrz_76(",
+        "@__forge_x86_pcmpistrc_76(",
+        "@__forge_x86_pcmpistrs_76(",
+        "@__forge_x86_pcmpistro_76(",
+        "@__forge_x86_pcmpistra_76(",
+        "@__forge_x86_pcmpestrm_76(",
+        "@__forge_x86_pcmpestri_76(",
+        "@__forge_x86_pcmpestrz_76(",
+        "@__forge_x86_pcmpestrc_76(",
+        "@__forge_x86_pcmpestrs_76(",
+        "@__forge_x86_pcmpestro_76(",
+        "@__forge_x86_pcmpestra_76(",
+    ] {
+        assert!(sse_ir.contains(sym), "missing {sym} in:\n{sse_ir}");
+    }
+    assert!(!sse_ir.contains("vbitmask") && !sse_ir.contains("extractlane"), "unexpected emulation loop:\n{sse_ir}");
+
+    if let Ok(dis) = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&obj).output()
+        && dis.status.success()
+    {
+        let text = String::from_utf8_lossy(&dis.stdout);
+        let sse_asm = text.split("<pcmp_sse42_all>:").nth(1).unwrap().split("\n\n").next().unwrap();
+        for mn in ["pcmpistrm", "pcmpestrm", "pcmpistri", "pcmpestri"] {
+            assert!(sse_asm.contains(mn), "missing {mn} in:\n{sse_asm}");
+        }
+        let avx_asm = text.split("<pcmp_avx_all>:").nth(1).unwrap().split("\n\n").next().unwrap();
+        for mn in ["vpcmpistrm", "vpcmpestrm", "vpcmpistri", "vpcmpestri"] {
+            assert!(avx_asm.contains(mn), "missing {mn} in:\n{avx_asm}");
+        }
+        assert!(!avx_asm.contains("vzeroupper"), "unexpected vzeroupper in VEX.128 pcmpstr:\n{avx_asm}");
+    }
+
+    // Also compile and run the full SDM differential suite `tests/rust/sse42_strings_x86.rs`
+    // at O0 and O2 with FORGE_NO_LLVM_FALLBACK=1.
+    let strings_src = workspace_root().join("tests/rust/sse42_strings_x86.rs");
+    for level in ["0", "2"] {
+        let exe = dir.join(if cfg!(windows) { format!("strings_O{level}.exe") } else { format!("strings_O{level}") });
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", &format!("-Copt-level={level}"), "-o"])
+            .arg(&exe)
+            .arg(&strings_src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "O{level}: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).arg("native").output().unwrap();
+        assert!(
+            run.status.success(),
+            "O{level} run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(stdout.starts_with("sse42 strings: ") && !stdout.contains("0000000000000000"), "O{level}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

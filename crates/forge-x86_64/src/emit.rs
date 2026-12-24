@@ -4727,6 +4727,10 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::VTESTPS
         | sse::VTESTPD
         | sse::PTEST
+        | sse::PCMPESTRM
+        | sse::PCMPESTRI
+        | sse::PCMPISTRM
+        | sse::PCMPISTRI
         | sse::CVTDQ2PS
         | sse::CVTTPS2DQ
         | sse::CVTPS2DQ
@@ -7537,6 +7541,16 @@ impl Emitter<'_> {
                 self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
                     me.sse(sse::SHA256RNDS2, dst, m);
                 });
+            }
+            MInst::Pcmpstr { explicit, mask, rn, rm, imm } => {
+                let op = match (explicit, mask) {
+                    (true, true) => sse::PCMPESTRM,
+                    (true, false) => sse::PCMPESTRI,
+                    (false, true) => sse::PCMPISTRM,
+                    (false, false) => sse::PCMPISTRI,
+                };
+                self.sse(op, h(rn), h(rm));
+                self.b(imm);
             }
             MInst::EvexUnMem { op, ll, rd, mem } => {
                 let m = self.amode(mem);

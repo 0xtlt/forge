@@ -1177,6 +1177,28 @@ fn cases() -> Vec<Case> {
         MInst::Crc32 { sz: Sz::Q, rd: rax, rn: rcx, rm: rax },
         "mov r11, rcx; crc32 r11, rax; mov rax, r11",
     );
+    // SSE4.2 packed string compares (`pcmp{e,i}str{m,i}`): low, high, and mixed XMM operands.
+    for (explicit, mask, mn) in [
+        (true, true, "pcmpestrm"),
+        (true, false, "pcmpestri"),
+        (false, true, "pcmpistrm"),
+        (false, false, "pcmpistri"),
+    ] {
+        for (a, b, imm) in [
+            (0u8, 1u8, 0x00u8),
+            (1, 2, 0x0c),
+            (8, 1, 0x1a),
+            (1, 9, 0x35),
+            (8, 9, 0x4f),
+            (14, 15, 0x7f),
+            (12, 12, 0xff),
+        ] {
+            t.c(
+                MInst::Pcmpstr { explicit, mask, rn: x(a), rm: x(b), imm },
+                &format!("{mn} xmm{a}, xmm{b}, {imm:#x}"),
+            );
+        }
+    }
 
     // --------------------------------------------------------- BMI1 / BMI2
     for (op, m) in [
@@ -2902,6 +2924,29 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VAlu { op: sse::SHA256MSG1, comm: false, rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256msg1 xmm8, xmm9");
     push(MInst::VAluImm { op: sse::SHA1RNDS4, rd: x(8), rn: x(8), rm: x(9), imm: 1 }, false, false, "sha1rnds4 xmm8, xmm9, 1");
     push(MInst::Sha256Rnds2 { rd: x(8), rn: x(8), rm: x(9) }, false, false, "sha256rnds2 xmm8, xmm9, xmm0");
+
+    // SSE4.2 packed string compares re-encode as VEX.128 (`L=0, W=0, vvvv=1111`) in AVX functions.
+    for (explicit, mask, mn) in [
+        (true, true, "vpcmpestrm"),
+        (true, false, "vpcmpestri"),
+        (false, true, "vpcmpistrm"),
+        (false, false, "vpcmpistri"),
+    ] {
+        for (a, b, imm) in [
+            (0u8, 1u8, 0x08u8),
+            (8, 1, 0x1a),
+            (1, 9, 0x4c),
+            (8, 9, 0x7f),
+            (14, 15, 0xff),
+        ] {
+            push(
+                MInst::Pcmpstr { explicit, mask, rn: x(a), rm: x(b), imm },
+                false,
+                false,
+                &format!("{mn} xmm{a}, xmm{b}, {imm:#x}"),
+            );
+        }
+    }
 
     check_bytes("avx-ymm-vex128", &cases);
 }
