@@ -2508,6 +2508,91 @@ fn scaled_mul_3_5_9_times_pow2_lowers_to_lea_without_imul() {
 }
 
 #[test]
+fn live_stride16_executes_lea_pair_for_plain_base_and_stack_slot() {
+    // Match the two linked address operations in the final machine code,
+    // not just the numerical result (the old shift sequence also computes
+    // that result). Decode the REX, ModRM and SIB register fields to allow
+    // register allocation to change without weakening the check.
+    fn assert_stride16(f: &CompiledFunction, opcodes: &[u8], stack_slot: bool) {
+        let doubled = f.code.windows(4).find_map(|b| {
+            let [rex, opcode, modrm, sib] = *b else { unreachable!() };
+            (rex & 0xf8 == 0x48 && opcode == 0x8d && modrm & 0xc7 == 4
+                && sib >> 6 == 0 && (sib >> 3) & 7 == sib & 7
+                && (rex >> 1) & 1 == rex & 1)
+                .then_some(((modrm >> 3) & 7) | ((rex & 4) << 1))
+        }).expect("non-destructive LEA doubling of the live index");
+        assert!(f.code.windows(4).any(|b| {
+            let [rex, opcode, modrm, sib] = *b else { unreachable!() };
+            rex & 0xf8 == 0x48 && opcodes.contains(&opcode)
+                && modrm & 7 == 4 && modrm >> 6 != 3 && sib >> 6 == 3
+                && (((sib >> 3) & 7) | ((rex & 2) << 2)) == doubled
+                && (!stack_slot || (rex & 1 == 0 && matches!(sib & 7, 4 | 5)))
+        }), "missing scale-eight consumer of doubled index: {:02x?}", f.code);
+    }
+
+    let edges = [0u64, 1, 3, 17, u64::MAX, 1 << 59, 1 << 60, 1 << 63];
+    let mut compiled = Vec::new();
+    for (op, k) in [("ishl", 4), ("imul", 16)] {
+        for reverse in [false, true] {
+            let operands = if reverse { "stride, base" } else { "base, stride" };
+            let plain = compile(&format!(
+                "func @f(i64, i64) -> i64 export {{
+block0(base: i64, idx: i64):
+  k = iconst.i64 {k}
+  stride = {op} idx, k
+  p = iadd {operands}
+  r = bxor p, idx
+  return r
+}}"
+            ));
+            assert_stride16(&plain, &[0x8d], false);
+            let mut values = Vec::new();
+            for base in edges {
+                for idx in edges {
+                    values.push((base, idx, base.wrapping_add(idx.wrapping_mul(16)) ^ idx));
+                }
+            }
+            compiled.push((plain, Run::Values(values)));
+
+            // Initialize distinct words in the stack slot so an incorrect
+            // address (including dropping either scale) is observable. The
+            // index remains live in the returned XOR, and no memory outside
+            // the initialized slot is needed for these valid indexes.
+            let mut stores = String::new();
+            for i in 0..8 {
+                writeln!(stores, "  store a, base+{}", i * 8).unwrap();
+            }
+            let slot = compile(&format!(
+                "func @f(i64, i64) -> i64 export {{
+  ss0 = slot 64 align 16
+block0(a: i64, idx: i64):
+  base = stack_addr ss0
+{stores}  m0 = iconst.i64 12345
+  m1 = iconst.i64 23456
+  m2 = iconst.i64 34567
+  m3 = iconst.i64 45678
+  store m0, base+3
+  store m1, base+19
+  store m2, base+35
+  store m3, base+51
+  k = iconst.i64 {k}
+  stride = {op} idx, k
+  p = iadd {operands}
+  v = load.i64 p+3
+  r = bxor v, idx
+  return r
+}}"
+            ));
+            assert_stride16(&slot, &[0x8b, 0x33], true);
+            compiled.push((slot, Run::Values([12345, 23456, 34567, 45678].into_iter()
+                .enumerate().map(|(idx, mark)| (u64::MAX, idx as u64, mark ^ idx as u64)).collect())));
+        }
+    }
+    let cases: Vec<_> = compiled.iter().map(|(f, run)| (f, run.clone())).collect();
+    run("stride16-plain-base-and-slot", &cases);
+}
+
+#[test]
 fn live_stride16_preserves_existing_scaled_base_in_both_orders() {
     // A deferred scale such as a*24 is represented by a*3 until its SIB
     // user supplies the final *8. The stride-16 arm must not consume that
