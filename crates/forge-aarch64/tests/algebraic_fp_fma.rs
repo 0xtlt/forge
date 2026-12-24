@@ -62,8 +62,14 @@ fn neon_fmla_and_fmls_contract_only_when_both_ops_are_algebraic() {
     );
     assert_eq!(count(&sq, |w| w & THREE_SAME_MASK == FMLA_4S), 1, "{sq:08x?}");
 
-    // Strict `vfmul` + `vfadd_fast` or `vfmul_fast` + strict `vfadd` must NOT contract into `fmla`.
-    for (mul_op, add_op) in [("vfmul", "vfadd_fast"), ("vfmul_fast", "vfadd")] {
+    // Strict `vfmul` + `vfadd_fast`/`vfsub_fast` or `vfmul_fast` + strict
+    // `vfadd`/`vfsub` must NOT contract into `fmla`/`fmls`.
+    for (mul_op, add_op, bad_enc) in [
+        ("vfmul", "vfadd_fast", FMLA_4S),
+        ("vfmul_fast", "vfadd", FMLA_4S),
+        ("vfmul", "vfsub_fast", FMLS_4S),
+        ("vfmul_fast", "vfsub", FMLS_4S),
+    ] {
         let ir = format!(
             "func @f(v128, v128, v128) -> v128 export {{\n\
              block0(acc: v128, x: v128, y: v128):\n\
@@ -72,8 +78,20 @@ fn neon_fmla_and_fmls_contract_only_when_both_ops_are_algebraic() {
                return r\n}}\n"
         );
         let words = compile(&ir);
-        assert_eq!(count(&words, |w| w & THREE_SAME_MASK == FMLA_4S), 0, "{mul_op}+{add_op}: {words:08x?}");
+        assert_eq!(count(&words, |w| w & THREE_SAME_MASK == bad_enc), 0, "{mul_op}+{add_op}: {words:08x?}");
     }
+
+    // Multi-use `vfmul_fast` must NOT contract into `fmla`.
+    let multi = compile(
+        "func @f(v128, v128, v128, v128) -> v128 export {\n\
+         block0(acc0: v128, acc1: v128, x: v128, y: v128):\n\
+           p = vfmul_fast.f32x4 x, y\n\
+           r0 = vfadd_fast.f32x4 acc0, p\n\
+           r1 = vfadd_fast.f32x4 acc1, p\n\
+           r = vfadd_fast.f32x4 r0, r1\n\
+           return r\n}\n",
+    );
+    assert_eq!(count(&multi, |w| w & THREE_SAME_MASK == FMLA_4S), 0, "multi-use vfmul_fast: {multi:08x?}");
 }
 
 #[test]

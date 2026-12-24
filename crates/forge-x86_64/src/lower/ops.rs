@@ -4313,8 +4313,8 @@ impl<'a> Lower<'a> {
                     && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
                     && d1 != d2
                     && let (
-                        InstData::VBinary { op: BinaryOp::Fadd, shape: s1, args: [x1, y1] },
-                        InstData::VBinary { op: BinaryOp::Fsub, shape: s2, args: [x2, y2] },
+                        InstData::VBinary { op: BinaryOp::Fadd | BinaryOp::FaddFast, shape: s1, args: [x1, y1] },
+                        InstData::VBinary { op: BinaryOp::Fsub | BinaryOp::FsubFast, shape: s2, args: [x2, y2] },
                     ) = (*self.f.inst(d1), *self.f.inst(d2))
                     && s1 == s2
                     && ((spec.name == "blendps_256" && s1 == VecShape::F32x8)

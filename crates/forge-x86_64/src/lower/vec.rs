@@ -320,7 +320,7 @@ impl<'a> Lower<'a> {
                 if shape.bits() == 256 {
                     // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
                     // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).
-                    if matches!(op, BinaryOp::Fadd | BinaryOp::Fsub)
+                    if matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fsub | BinaryOp::FsubFast)
                         && shape == VecShape::F64x4
                         && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
                         && d1 != d2
@@ -338,7 +338,7 @@ impl<'a> Lower<'a> {
                         let rm = self.reg(y1);
                         self.consume(x2);
                         self.consume(y2);
-                        let sop = if op == BinaryOp::Fadd { sse::HADDPD } else { sse::HSUBPD };
+                        let sop = if matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast) { sse::HADDPD } else { sse::HSUBPD };
                         self.emit(MInst::VexAlu256 { op: sop, rd, rn, rm });
                         return Ok(());
                     }
@@ -460,7 +460,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 // zip1(x, y) + zip2(x, y) = [x0 + x1, y0 + y1]: haddpd.
-                if op == BinaryOp::Fadd
+                if matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast)
                     && shape == VecShape::F64x2
                     && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
                     && d1 != d2

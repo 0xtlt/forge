@@ -20,7 +20,10 @@ fn compile_ir(ir: &str) -> CompiledFunction {
     isa.compile_function(&m.decls, f, &mut ctx).unwrap()
 }
 
-/// Disassembles `code` as x86-64 Intel syntax using `cc` + `objdump` when available.
+/// Disassembles `code` as x86-64 Intel syntax when an x86-64 assembler and
+/// disassembler are available on the host. Uses `clang --target=x86_64-unknown-linux-gnu`
+/// so arm64 hosts (macOS/Linux) assemble x86-64 bytes instead of host AArch64,
+/// and returns `None` unless the disassembler confirms x86-64 output.
 fn disasm_x86_64(tag: &str, code: &[u8]) -> Option<String> {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let s = dir.join(format!("x64-algfp-{tag}.s"));
@@ -31,25 +34,43 @@ fn disasm_x86_64(tag: &str, code: &[u8]) -> Option<String> {
         writeln!(src, "\t.byte {list}").unwrap();
     }
     std::fs::write(&s, &src).ok()?;
-    let cc_ok = Command::new("cc")
-        .args(["-c", "-x", "assembler"])
+    let mut cc_ok = Command::new("clang")
+        .args(["--target=x86_64-unknown-linux-gnu", "-c", "-x", "assembler"])
         .arg(&s)
         .arg("-o")
         .arg(&o)
         .output()
         .ok()
         .is_some_and(|out| out.status.success());
+    if !cc_ok && cfg!(target_arch = "x86_64") {
+        cc_ok = Command::new("cc")
+            .args(["-c", "-x", "assembler"])
+            .arg(&s)
+            .arg("-o")
+            .arg(&o)
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+    }
     let _ = std::fs::remove_file(&s);
     if !cc_ok {
         let _ = std::fs::remove_file(&o);
         return None;
     }
-    let od = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&o).output().ok()?;
-    let _ = std::fs::remove_file(&o);
-    if !od.status.success() {
-        return None;
+    let mut out = None;
+    for tool in ["objdump", "llvm-objdump"] {
+        if let Ok(od) = Command::new(tool).args(["-d", "-M", "intel"]).arg(&o).output()
+            && od.status.success()
+        {
+            let text = String::from_utf8_lossy(&od.stdout).to_ascii_lowercase();
+            if text.contains("x86-64") || text.contains("x86_64") {
+                out = Some(text);
+                break;
+            }
+        }
     }
-    Some(String::from_utf8_lossy(&od.stdout).to_ascii_lowercase())
+    let _ = std::fs::remove_file(&o);
+    out
 }
 
 /// Counts 3-byte VEX FMA3 instructions matching opcode `opc` (`0xB8` = vfmadd231ps/pd,
@@ -130,10 +151,13 @@ fn fma_contraction_fuses_algebraic_mul_add_sub_and_respects_gating() {
         }
     }
 
-    // Strict IEEE `vfmul` + `vfadd_fast` or `vfmul_fast` + strict `vfadd` MUST NOT contract into FMA.
-    for (tag, mul_op, add_op) in [
-        ("strict_mul", "vfmul", "vfadd_fast"),
-        ("strict_add", "vfmul_fast", "vfadd"),
+    // Strict IEEE `vfmul` + `vfadd_fast`/`vfsub_fast` or `vfmul_fast` + strict
+    // `vfadd`/`vfsub` MUST NOT contract into FMA.
+    for (tag, mul_op, add_op, add_mnem) in [
+        ("strict_mul_add", "vfmul", "vfadd_fast", "vaddps"),
+        ("strict_add", "vfmul_fast", "vfadd", "vaddps"),
+        ("strict_mul_sub", "vfmul", "vfsub_fast", "vsubps"),
+        ("strict_sub", "vfmul_fast", "vfsub", "vsubps"),
     ] {
         let ir = format!(
             "func @f(v256, v256, v256) -> v256 export target_features \"avx2,fma\" {{\n\
@@ -143,11 +167,70 @@ fn fma_contraction_fuses_algebraic_mul_add_sub_and_respects_gating() {
                return r\n}}\n"
         );
         let cf = compile_ir(&ir);
-        assert_eq!(count_vex_fma(&cf.code, 0xB8, false, true), 0, "{tag}: must not emit FMA");
-        if let Some(asm) = disasm_x86_64(tag, &cf.code) {
-            assert!(!asm.contains("vfmadd"), "{tag}: unexpected FMA:\n{asm}");
-            assert!(asm.contains("vmulps") && asm.contains("vaddps"), "{tag}:\n{asm}");
+        for opc in [0xB8u8, 0xBA, 0xBC] {
+            assert_eq!(count_vex_fma(&cf.code, opc, false, true), 0, "{tag}: must not emit FMA {opc:#x}");
         }
+        if let Some(asm) = disasm_x86_64(tag, &cf.code) {
+            assert!(!asm.contains("vfmadd") && !asm.contains("vfmsub") && !asm.contains("vfnmadd"), "{tag}: unexpected FMA:\n{asm}");
+            assert!(asm.contains("vmulps") && asm.contains(add_mnem), "{tag}:\n{asm}");
+        }
+    }
+
+    // Scalar mixed strict/fast `fadd`/`fsub` MUST NOT contract into scalar FMA3.
+    for (tag, mul_op, add_op, add_mnem) in [
+        ("scalar_strict_mul_add", "fmul", "fadd_fast", "vaddss"),
+        ("scalar_strict_add", "fmul_fast", "fadd", "vaddss"),
+        ("scalar_strict_mul_sub", "fmul", "fsub_fast", "vsubss"),
+        ("scalar_strict_sub", "fmul_fast", "fsub", "vsubss"),
+        ("scalar_both_strict_add", "fmul", "fadd", "vaddss"),
+        ("scalar_both_strict_sub", "fmul", "fsub", "vsubss"),
+    ] {
+        let ir = format!(
+            "func @f(f32, f32, f32) -> f32 export target_features \"avx2,fma\" {{\n\
+             block0(acc: f32, x: f32, y: f32):\n\
+               p = {mul_op} x, y\n\
+               r = {add_op} acc, p\n\
+               return r\n}}\n"
+        );
+        let cf = compile_ir(&ir);
+        for opc in [0xB9u8, 0xBB, 0xBD] {
+            assert_eq!(count_vex_fma(&cf.code, opc, false, false), 0, "{tag}: must not emit scalar FMA {opc:#x}");
+        }
+        if let Some(asm) = disasm_x86_64(tag, &cf.code) {
+            assert!(!asm.contains("vfmadd") && !asm.contains("vfmsub") && !asm.contains("vfnmadd"), "{tag}: unexpected FMA:\n{asm}");
+            assert!(asm.contains("vmulss") && asm.contains(add_mnem), "{tag}:\n{asm}");
+        }
+    }
+
+    // Multi-use `fmul_fast` / `vfmul_fast` MUST NOT contract (the product is shared).
+    let multi_vec_cf = compile_ir(
+        "func @f(v256, v256, v256, v256) -> v256 export target_features \"avx2,fma\" {\n\
+         block0(acc0: v256, acc1: v256, x: v256, y: v256):\n\
+           p = vfmul_fast.f32x8 x, y\n\
+           r0 = vfadd_fast.f32x8 acc0, p\n\
+           r1 = vfadd_fast.f32x8 acc1, p\n\
+           r = vfadd_fast.f32x8 r0, r1\n\
+           return r\n}\n",
+    );
+    assert_eq!(count_vex_fma(&multi_vec_cf.code, 0xB8, false, true), 0, "multi-use vfmul_fast must not contract");
+    if let Some(asm) = disasm_x86_64("multi_vec", &multi_vec_cf.code) {
+        assert!(!asm.contains("vfmadd"), "multi-use vfmul_fast contracted:\n{asm}");
+        assert!(asm.contains("vmulps"), "expected vmulps:\n{asm}");
+    }
+
+    let multi_scalar_cf = compile_ir(
+        "func @f(f32, f32, f32, f32) -> f32 export target_features \"avx2,fma\" {\n\
+         block0(acc0: f32, acc1: f32, x: f32, y: f32):\n\
+           p = fmul_fast x, y\n\
+           r0 = fadd_fast acc0, p\n\
+           r1 = fadd_fast acc1, p\n\
+           r = fadd_fast r0, r1\n\
+           return r\n}\n",
+    );
+    assert_eq!(count_vex_fma(&multi_scalar_cf.code, 0xB9, false, false), 0, "multi-use fmul_fast must not contract");
+    if let Some(asm) = disasm_x86_64("multi_scalar", &multi_scalar_cf.code) {
+        assert!(!asm.contains("vfmadd"), "multi-use fmul_fast contracted:\n{asm}");
+        assert!(asm.contains("vmulss"), "expected vmulss:\n{asm}");
     }
 
     // Without `+fma`, `vfmul_fast` + `vfadd_fast` lowers cleanly to `vmulps` + `vaddps`.
