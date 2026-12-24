@@ -7,12 +7,12 @@
 //! scalar spills below them is unlucky. Frames that are not realigned get
 //! no such padding, which would align nothing.
 //!
-//! The shape of the code is checked on every host. On x86-64 the functions
+//! The shape of the code is checked on every host. On x86-64 Unix the functions
 //! also run in this process, with no C compiler involved. That test prints
 //! `EXECUTED` once per calling convention. On a CPU without AVX2 it prints
 //! `SKIPPED` instead, and fails only if `FORGE_TEST_REQUIRE_AVX2=1` asks for it.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", unix))]
 mod common;
 
 use std::fmt::Write as _;
@@ -154,17 +154,22 @@ fn spilled_values_survive_the_call() {
 
 #[cfg(target_arch = "x86_64")]
 mod native {
+    #[cfg(unix)]
     use std::ffi::c_void;
     use std::io::Write as _;
 
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     const WORDS: usize = 32 + 4 * 24;
 
+    #[cfg(unix)]
     #[repr(C, align(64))]
     struct Buffer<const N: usize>([u64; N]);
 
     /// Overwrites the registers a System V callee may.
+    #[cfg(unix)]
     #[target_feature(enable = "avx")]
     unsafe extern "sysv64" fn clobber_sysv() {
         // SAFETY: only the registers it declares change.
