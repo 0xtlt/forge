@@ -686,10 +686,10 @@ fn two_way_switch(f: &mut Function, b: Block, t: Inst, arg: Value, table: Switch
             return false;
         }
     }
-    let Some(other) = other else {
-        f.insts[t.index()] = InstData::Jump { dest: first };
-        return true;
-    };
+    // One real destination: keep the edge to the trap. `jump_thread` needs
+    // it once the callee that builds the tag is inlined; `switch_branches`
+    // drops what is left of the test.
+    let Some(other) = other else { return false };
     let run = |keys: &mut SmallVec<[u64; 16]>| {
         keys.sort_unstable();
         keys.windows(2).all(|w| w[0] + 1 == w[1]).then(|| (keys[0], *keys.last().unwrap()))
@@ -2180,6 +2180,7 @@ fn split_packed_i64_params(f: &mut Function) -> bool {
 mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
+    use crate::OptLevel;
     use forge_ir::{parse::parse_module, verify::verify_module};
 
     #[test]
@@ -2722,6 +2723,105 @@ block9: cold
         check_upcast("block4", false, "icmp ule", 0..=255);
         // The default never runs (Rust's `unreachable`): two places left.
         check_upcast("block9", true, "icmp ule", 0..=6);
+    }
+
+    /// `opt.unwrap_unchecked()` as Rust lowers it: `None` and the default are
+    /// both `trap 1`, so `Some` is the only place left.
+    #[test]
+    fn a_switch_with_one_live_arm_keeps_its_trap_edge() {
+        let src = r#"
+unreachable_traps
+func @f(i64, i64) -> i64 export {
+block0(tag: i64, x: i64):
+  switch tag, block1 [0: block2, 1: block3]
+block1: cold
+  trap 1
+block2: cold
+  trap 1
+block3:
+  return x
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        for _ in 0..4 {
+            fold_branches_inner(f, None, true);
+        }
+        let text = forge_ir::print::function_to_string(f, None);
+        // It says that `tag` is not 0 (see the next test).
+        assert!(!matches!(f.inst(f.terminator(f.layout[0]).unwrap()), InstData::Jump { .. }), "{text}");
+        verify_module(&m).unwrap();
+        let out = run_outcome(&m, id, &[Val::i64(1), Val::i64(37)], 100);
+        check_refines(&run_outcome(&parse_module(src).unwrap(), id, &[Val::i64(1), Val::i64(37)], 100), &out).unwrap();
+    }
+
+    /// `iter.next().unwrap_unchecked()`, the continuation bytes of
+    /// `str::chars()`: once `next` is inlined, its end test leads to
+    /// `trap 1` on one side and goes away. The other test, whose `None` is a
+    /// real exit, stays.
+    #[test]
+    fn unwrap_unchecked_of_an_inlined_next_drops_the_end_test() {
+        let src = |none: &str| {
+            format!(
+                r#"
+unreachable_traps
+func @next(i64) -> i64 local {{
+block0(it: i64):
+  p = load.i64 it
+  q = nonnull.i64 p
+  end = load.i64 it+8
+  done = icmp eq q, end
+  brif done, block1, block2
+block1:
+  z = iconst.i64 0
+  return z
+block2:
+  o = iconst.i64 1
+  n = iadd q, o
+  store n, it
+  return q
+}}
+func @f(i64, i64) -> i64 export {{
+  ss0 = slot 16 align 8
+block0(p: i64, end: i64):
+  it = stack_addr ss0
+  store p, it
+  store end, it+8
+  item = call @next(it)
+  z = iconst.i64 0
+  some = icmp ne item, z
+  tag = uext.i64 some
+  switch tag, block1 [0: block2, 1: block3]
+block1: cold
+  trap 1
+block2:{none}
+block3:
+  rest = load.i64 it
+  r = imul item, rest
+  return r
+}}
+"#
+            )
+        };
+        for level in [OptLevel::O2, OptLevel::O3] {
+            for (none, kept) in [(" cold\n  trap 1", false), ("\n  return z", true)] {
+                let orig = parse_module(&src(none)).unwrap();
+                let mut m = orig.clone();
+                crate::optimize_module(&mut m, level);
+                verify_module(&m).unwrap();
+                let id = m.decls.func_by_name("f").unwrap();
+                let text = forge_ir::print::function_to_string(m.bodies[id.index()].as_ref().unwrap(), None);
+                assert!(!text.contains("call "), "{text}");
+                assert_eq!(text.contains("brif ") || text.contains("select"), kept, "{level:?} {none}\n{text}");
+                for (p, end) in [(8, 16), (8, 9), (8, 8), (1, 2)] {
+                    if p != end || kept {
+                        let args = [Val::i64(p), Val::i64(end)];
+                        check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     /// `first` is loaded again on a restart only; `block1` and `block2`
