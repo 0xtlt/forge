@@ -661,7 +661,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {
-                        matches!(op, Fadd | Fmin | Fmax)
+                        matches!(op, Fadd | FaddFast | Fmin | Fmax)
                     } else {
                         matches!(op, Iadd | Smin | Smax | Umin | Umax)
                     };
@@ -749,7 +749,7 @@ fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
 fn check_vbinary(op: BinaryOp, shape: VecShape) -> Option<String> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
-        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign | FaddFast | FsubFast | FmulFast)
     } else {
         matches!(op, Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr | Rotl | Rotr | Smin | Smax | Umin | Umax)
             || (matches!(op, Sqdmulh | Sqrdmulh) && matches!(shape, VecShape::I16x8 | VecShape::I32x4))
