@@ -198,7 +198,8 @@ pub(crate) fn retry_promoted(f: &mut Function, cx: &PassCtx, h: Block) {
     }
     let target = target_of(&trial, cx);
     let Some(mut plan) = plan(&trial, &ana.cfg, &[h], target) else { return };
-    if is_vector_tail(&trial, &ana.cfg, h, plan.iv) || !plan.params.iter().any(|k| matches!(k, ParamKind::Red { .. })) {
+    let ParamKind::Ind { step } = plan.params[plan.iv] else { return };
+    if is_vector_tail(&trial, &ana.cfg, h, plan.iv, plan.bound, step as u128) || !plan.params.iter().any(|k| matches!(k, ParamKind::Red { .. })) {
         return;
     }
     transform_plan(&mut trial, &mut plan, target);
@@ -317,11 +318,142 @@ fn quick_reduction(pk: &ParamKind) -> bool {
     }
 }
 
+// The two ordered-pair tiers are made from the same scalar loop. The new
+// profitability branch does not itself enter the scalar tail. Recognize
+// just its two pointer-walking YMM versions, not arbitrary vector paths.
+fn ordered_pair_tail_selector(
+    f: &Function,
+    cfg: &Cfg,
+    tail: (Block, usize, Value, u128),
+    selector: Block,
+    preheader: Block,
+    body: Block,
+) -> bool {
+    let (h, iv, bound, scalar_step) = tail;
+    if scalar_step != 1 || f.value_type(bound) != Type::I64
+        || crate::instcombine::umax_upto(f, bound, 0, 4) > u128::from(u64::MAX) / 8
+    {
+        return false;
+    }
+    let bound = f.resolve(bound);
+    let data = |v: Value| f.value_inst_data(f.resolve(v)).copied();
+    let term = |b: Block| f.terminator(b).map(|i| *f.inst(i));
+    let is_const = |v: Value, n: u128| iconst_of(f, f.resolve(v)).is_some_and(|(_, c)| c == n);
+    let strip_zero = |mut v: Value| {
+        v = f.resolve(v);
+        for _ in 0..3 {
+            v = match data(v) {
+                Some(InstData::Binary { op: BinaryOp::Iadd, args: [a, b] }) if is_const(a, 0) => f.resolve(b),
+                Some(InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub, args: [a, b] }) if is_const(b, 0) => f.resolve(a),
+                Some(InstData::Binary { op: BinaryOp::Imul, args: [a, b] }) if is_const(a, 1) => f.resolve(b),
+                Some(InstData::Binary { op: BinaryOp::Imul, args: [a, b] }) if is_const(b, 1) => f.resolve(a),
+                _ => break,
+            };
+        }
+        v
+    };
+    let rounded = |x: Value| {
+        let Some(InstData::Binary { op: BinaryOp::Band, args: [a, b] }) = data(strip_zero(x)) else { return false };
+        let bits = mask(Type::I64, !7u128);
+        (strip_zero(a) == bound && is_const(b, bits)) || (strip_zero(b) == bound && is_const(a, bits))
+    };
+    let Some(InstData::Brif { cond, then_dest, else_dest }) = term(selector) else { return false };
+    let Some(InstData::Icmp { cc: IntCC::Uge, args: [count, limit] }) = data(cond) else { return false };
+    if strip_zero(count) != bound || !is_const(limit, 8 * ORDERED_PAIR_MIN_GROUPS) {
+        return false;
+    }
+    let &[outer] = cfg.preds(selector) else { return false };
+    // Both versions are reached only after the nonempty-vector guard.
+    let Some(InstData::Brif { cond, then_dest: nonempty, else_dest: empty }) = term(outer) else { return false };
+    if nonempty.block != selector || empty.block != h || !f.list(empty.args).get(iv).is_some_and(|&x| is_const(x, 0)) {
+        return false;
+    }
+    if !rounded(cond) && !matches!(data(cond), Some(InstData::Icmp { cc: IntCC::Ne, args: [a, b] })
+        if rounded(a) && is_const(b, 0) || rounded(b) && is_const(a, 0))
+    {
+        return false;
+    }
+    let version = |ph: Block, packed: bool| -> Option<(Block, Value)> {
+        if cfg.preds(ph) != [selector] {
+            return None;
+        }
+        let InstData::Jump { dest: init } = term(ph)? else { return None };
+        let v = init.block;
+        if cfg.preds(v).len() != 2 || !cfg.preds(v).contains(&ph) || !cfg.preds(v).contains(&v) {
+            return None;
+        }
+        let insns = f.block_insts(v);
+        if !insns.iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. }))
+            || insns.iter().any(|&i| f.inst(i).writes_memory())
+            || insns.iter().any(|&i| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. })) != packed
+            || !packed && !insns.iter().any(|&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Fadd, .. }))
+        {
+            return None;
+        }
+        let InstData::Brif { cond, then_dest, else_dest } = term(v)? else { return None };
+        let InstData::Icmp { cc, args: [a, b] } = data(cond)? else { return None };
+        let (back, mid) = match cc {
+            IntCC::Ne if then_dest.block == v && else_dest.block != v => (then_dest, else_dest.block),
+            IntCC::Eq if else_dest.block == v && then_dest.block != v => (else_dest, then_dest.block),
+            _ => return None,
+        };
+        if cfg.preds(mid) != [v] {
+            return None;
+        }
+        let dest = match term(mid)? {
+            InstData::Jump { dest } if dest.block == h => dest,
+            InstData::Brif { cond, then_dest, else_dest } if (then_dest.block == h) != (else_dest.block == h) => {
+                let InstData::Icmp { cc, args: [a, b] } = data(cond)? else { return None };
+                if !(rounded(a) && f.resolve(b) == bound || rounded(b) && f.resolve(a) == bound) {
+                    return None;
+                }
+                match cc {
+                    IntCC::Ne if then_dest.block == h => then_dest,
+                    IntCC::Eq if else_dest.block == h => else_dest,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if !f.list(dest.args).get(iv).is_some_and(|&x| rounded(x)) {
+            return None;
+        }
+        // The pointer induction in each version advances by eight doubles
+        // and stops at the same base + rounded-index * sizeof(f64).
+        let back_args = f.list(back.args);
+        let (k, next, limit) = if let Some(k) = back_args.iter().position(|&x| f.resolve(x) == f.resolve(a)) {
+            (k, a, b)
+        } else {
+            let k = back_args.iter().position(|&x| f.resolve(x) == f.resolve(b))?;
+            (k, b, a)
+        };
+        let param = f.block_params(v).get(k).copied()?;
+        let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = data(next)? else { return None };
+        if !(f.resolve(a) == param && is_const(b, 64) || f.resolve(b) == param && is_const(a, 64)) {
+            return None;
+        }
+        let base = f.resolve(*f.list(init.args).get(k)?);
+        let InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } = data(limit)? else { return None };
+        let off = if f.resolve(a) == base { b } else if f.resolve(b) == base { a } else { return None };
+        let InstData::Binary { op: BinaryOp::Ishl, args: [index, shift] } = data(off)? else { return None };
+        if !rounded(index) || !is_const(shift, 3) {
+            return None;
+        }
+        Some((v, base))
+    };
+    let (Some((long, long_base)), Some((short, short_base))) = (version(then_dest.block, true), version(else_dest.block, false)) else {
+        return false;
+    };
+    long != short
+        && long_base == short_base
+        && (body == long && preheader == then_dest.block || body == short && preheader == else_dest.block)
+}
+
 /// `h` runs what is left of a vector loop: an entry edge comes from the block
 /// after a SIMD loop, which hands over the value its induction reached as the
 /// header's param `iv`. (The fallback of a failed overlap check is the same
 /// loop.) After a bottom-tested loop that block ends in the exit test.
-pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bool {
+pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize, bound: Value, step: u128) -> bool {
     cfg.preds(h).iter().any(|&mid| {
         let &[v] = cfg.preds(mid) else { return false };
         if v == mid || !cfg.preds(v).contains(&v) {
@@ -355,7 +487,7 @@ pub(crate) fn is_vector_tail(f: &Function, cfg: &Cfg, h: Block, iv: usize) -> bo
             let mut at = vph;
             for _ in 0..MAX_CHAIN {
                 let &[g] = cfg.preds(at) else { return false };
-                if !cfg.preds(h).contains(&g) {
+                if !cfg.preds(h).contains(&g) && !ordered_pair_tail_selector(f, cfg, (h, iv, bound, step), g, at, v) {
                     return false;
                 }
                 if f.block_insts(g).contains(&i) {
@@ -12528,6 +12660,55 @@ block3:
                     .then(|| insts.iter().filter(|&&i| matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Fadd, .. })).count())
             }).sum();
             assert_eq!(scalar_adds, 2, "runroll duplicated the at-most-seven-element scalar tail: {f}");
+
+            // Match the raw vectorizer shape too, and reject lookalikes
+            // whose scalar bound/step, selector or sibling recurrence differs.
+            let (orig, raw, changed) = vectorize_kernel_flags(variant, crate::OptLevel::O3, false, true);
+            assert!(changed);
+            let id = orig.decls.func_by_name("kernel").unwrap();
+            let before = orig.body(id).unwrap();
+            let f = raw.body(id).unwrap();
+            let entry = before.layout[0];
+            let tail = before.layout[1];
+            let bound = f.block_insts(entry).iter().find_map(|&i| {
+                matches!(*f.inst(i), InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, .. })
+                    .then(|| f.inst_results(i).next().unwrap())
+            }).unwrap();
+            let cfg = Cfg::compute(f);
+            assert!(is_vector_tail(f, &cfg, tail, 0, bound, 1));
+            assert!(!is_vector_tail(f, &cfg, tail, 0, bound, 2));
+            assert!(!is_vector_tail(f, &cfg, tail, 0, f.block_params(entry)[0], 1));
+            let (selector, selector_term, long_ph, short_dest, threshold) = f.layout.iter().find_map(|&b| {
+                let t = f.terminator(b)?;
+                let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { return None };
+                let InstData::Icmp { cc: IntCC::Uge, args: [_, limit] } = *f.value_inst_data(cond)? else { return None };
+                iconst_of(f, limit).is_some_and(|(_, n)| n == 32).then_some((b, t, then_dest, else_dest, limit))
+            }).unwrap();
+            let InstData::Jump { dest: long_body } = *f.inst(f.terminator(long_ph.block).unwrap()) else { unreachable!() };
+            let long = long_body.block;
+            let step = f.block_insts(long).iter().copied().find(|&i| matches!(*f.inst(i), InstData::Iconst { ty: Type::I64, imm: 64 })).unwrap();
+            let mut wrong_step = f.clone();
+            *wrong_step.inst_mut(step) = InstData::Iconst { ty: Type::I64, imm: 32 };
+            assert!(!is_vector_tail(&wrong_step, &Cfg::compute(&wrong_step), tail, 0, bound, 1));
+            let InstData::Brif { cond, .. } = *f.inst(f.terminator(long).unwrap()) else { unreachable!() };
+            let cmp = f.value_inst(cond).unwrap();
+            let InstData::Icmp { cc, args: [next, _] } = *f.inst(cmp) else { unreachable!() };
+            let mut wrong_limit = f.clone();
+            *wrong_limit.inst_mut(cmp) = InstData::Icmp { cc, args: [next, f.block_params(entry)[0]] };
+            assert!(!is_vector_tail(&wrong_limit, &Cfg::compute(&wrong_limit), tail, 0, bound, 1));
+            let mut wrong_threshold = f.clone();
+            *wrong_threshold.inst_mut(f.value_inst(threshold).unwrap()) = InstData::Iconst { ty: Type::I64, imm: 16 };
+            assert!(!is_vector_tail(&wrong_threshold, &Cfg::compute(&wrong_threshold), tail, 0, bound, 1));
+            let mut unrelated = f.clone();
+            let other = unrelated.append_block();
+            let ret = unrelated.make_list(&[f.block_params(entry)[2]]);
+            let ret = unrelated.make_inst(InstData::Return { args: ret }, &[]);
+            unrelated.append_inst(other, ret);
+            let InstData::Brif { cond, .. } = *f.inst(selector_term) else { unreachable!() };
+            let else_dest = unrelated.block_call(other, &[]);
+            *unrelated.inst_mut(selector_term) = InstData::Brif { cond, then_dest: long_ph, else_dest };
+            assert_eq!(cfg.preds(short_dest.block), [selector]);
+            assert!(!is_vector_tail(&unrelated, &Cfg::compute(&unrelated), tail, 0, bound, 1));
         }
     }
 

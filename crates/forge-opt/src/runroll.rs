@@ -340,7 +340,7 @@ fn find(f: &Function, done: &[Block], decls: &ModuleDecls) -> Option<Plan> {
         // Header values must not be used after the loop except through the
         // exit edge's arguments (the copies never exit).
         let _ = &dt;
-        if crate::vectorize::is_vector_tail(f, cfg, h, iv) {
+        if crate::vectorize::is_vector_tail(f, cfg, h, iv, end, step) {
             continue;
         }
         if multi_pointer_vector_loop(f, decls, h, b, f.list(dest.args)) {
@@ -404,7 +404,7 @@ fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, decls: &ModuleDec
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
-    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
+    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv, end, step) {
         return None;
     }
     if multi_pointer_vector_loop(f, decls, h, h, &args) {
