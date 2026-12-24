@@ -699,30 +699,347 @@ fn store_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, vals
     finish_dest(fx, d);
 }
 
-fn widen_shape(shape: VecShape) -> VecShape {
-    match shape {
-        VecShape::I8x16 => VecShape::I8x32,
-        VecShape::I16x8 => VecShape::I16x16,
-        VecShape::I32x4 => VecShape::I32x8,
-        VecShape::I64x2 => VecShape::I64x4,
-        VecShape::F32x4 => VecShape::F32x8,
-        VecShape::F64x2 => VecShape::F64x4,
-        s => s,
+/// Vector chunk geometry for lowering a wide (`>= 32 B`) SIMD operation:
+/// 512-bit (`zmm`), 256-bit (`ymm`), or 128-bit (`v128`) chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WideChunk {
+    shape: VecShape,
+    ty: Type,
+    bytes: u64,
+    count: u64,
+}
+
+fn wide_chunk_for(v512: bool, avx512bw: bool, v256: bool, base: VecShape, k: u64) -> WideChunk {
+    if k.is_multiple_of(4) && v512 && (base.lane_bits() >= 32 || avx512bw) {
+        let shape = base.wider().and_then(VecShape::wider).expect("128-bit shape");
+        return WideChunk { shape, ty: Type::V512, bytes: 64, count: k / 4 };
     }
+    if k.is_multiple_of(2) && v256 {
+        let shape = base.wider().expect("128-bit shape");
+        return WideChunk { shape, ty: Type::V256, bytes: 32, count: k / 2 };
+    }
+    WideChunk { shape: base, ty: Type::V128, bytes: 16, count: k }
+}
+
+fn wide_chunk(fx: &FunctionCx<'_, '_, '_>, base: VecShape, k: u64) -> WideChunk {
+    wide_chunk_for(v512_enabled(fx), has_x86_feature(fx, "avx512bw"), v256_enabled(fx), base, k)
+}
+
+fn load_wide_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, c: WideChunk) -> Vec<Value> {
+    if c.count == 1 {
+        return match c.ty {
+            Type::V512 => vec![load_v512(fx, v)],
+            Type::V256 => vec![load_v256(fx, v)],
+            _ => load_chunks(fx, v, 1),
+        };
+    }
+    let p = mem(fx, v);
+    (0..c.count).map(|h| p.offset_i64(fx, (c.bytes * h) as i64).load(fx, c.ty, MemFlags::default())).collect()
+}
+
+fn store_wide_chunks<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, c: WideChunk, vals: &[Value]) {
+    if c.count == 1 {
+        match c.ty {
+            Type::V512 => {
+                store_v512(fx, ret, vals[0]);
+                return;
+            }
+            Type::V256 => {
+                store_v256(fx, ret, vals[0]);
+                return;
+            }
+            _ => {}
+        }
+    }
+    let d = dest(fx, ret);
+    for (h, &v) in vals.iter().enumerate() {
+        d.ptr.offset_i64(fx, (c.bytes * h as u64) as i64).store(fx, v, MemFlags::default());
+    }
+    finish_dest(fx, d);
 }
 
 fn x86_fma_128(fx: &mut FunctionCx<'_, '_, '_>, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
-    let name = if shape == VecShape::F32x4 { "__forge_x86_vfmadd_ps_128" } else { "__forge_x86_vfmadd_pd_128" };
+    let name = if shape.lane_bits() == 32 { "__forge_x86_vfmadd_ps_128" } else { "__forge_x86_vfmadd_pd_128" };
     fx.lib_call(name, &[Type::V128; 3], &[Type::V128], &[a, b, c])[0]
 }
 
 fn x86_fma_256(fx: &mut FunctionCx<'_, '_, '_>, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
-    let name = if shape == VecShape::F32x4 || shape == VecShape::F32x8 {
-        "__forge_x86_vfmadd_ps_256"
-    } else {
-        "__forge_x86_vfmadd_pd_256"
-    };
+    let name = if shape.lane_bits() == 32 { "__forge_x86_vfmadd_ps_256" } else { "__forge_x86_vfmadd_pd_256" };
     fx.lib_call(name, &[Type::V256; 3], &[Type::V256], &[a, b, c])[0]
+}
+
+fn x86_fma_512(fx: &mut FunctionCx<'_, '_, '_>, shape: VecShape, a: Value, b: Value, c: Value) -> Value {
+    let name = if shape.lane_bits() == 32 { "__forge_x86_vfmaddps_512" } else { "__forge_x86_vfmaddpd_512" };
+    fx.lib_call(name, &[Type::V512; 3], &[Type::V512], &[a, b, c])[0]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReducePlan {
+    AnyAll { is_all: bool },
+    Associative { bop: BinaryOp, has_init: bool, i64_scalar_mul: bool },
+    OrderedFloat { bop: BinaryOp },
+}
+
+fn plan_wide_reduce(fx: &FunctionCx<'_, '_, '_>, n: &str, base: VecShape, signed: bool) -> Option<ReducePlan> {
+    let float = base.is_float();
+    let plan = match n {
+        "simd_reduce_any" if !float => ReducePlan::AnyAll { is_all: false },
+        "simd_reduce_all" if !float => ReducePlan::AnyAll { is_all: true },
+        "simd_reduce_and" if !float => ReducePlan::Associative { bop: BinaryOp::Band, has_init: false, i64_scalar_mul: false },
+        "simd_reduce_or" if !float => ReducePlan::Associative { bop: BinaryOp::Bor, has_init: false, i64_scalar_mul: false },
+        "simd_reduce_xor" if !float => ReducePlan::Associative { bop: BinaryOp::Bxor, has_init: false, i64_scalar_mul: false },
+        "simd_reduce_min" if !float => ReducePlan::Associative {
+            bop: if signed { BinaryOp::Smin } else { BinaryOp::Umin },
+            has_init: false,
+            i64_scalar_mul: false,
+        },
+        "simd_reduce_max" if !float => ReducePlan::Associative {
+            bop: if signed { BinaryOp::Smax } else { BinaryOp::Umax },
+            has_init: false,
+            i64_scalar_mul: false,
+        },
+        "simd_reduce_add_unordered" => ReducePlan::Associative {
+            bop: if float { BinaryOp::Fadd } else { BinaryOp::Iadd },
+            has_init: false,
+            i64_scalar_mul: false,
+        },
+        "simd_reduce_add_ordered" => {
+            if float {
+                ReducePlan::OrderedFloat { bop: BinaryOp::Fadd }
+            } else {
+                ReducePlan::Associative { bop: BinaryOp::Iadd, has_init: true, i64_scalar_mul: false }
+            }
+        }
+        "simd_reduce_mul_unordered" => {
+            if float {
+                ReducePlan::Associative { bop: BinaryOp::Fmul, has_init: false, i64_scalar_mul: false }
+            } else {
+                let i64_scalar_mul = base == VecShape::I64x2
+                    && (is_aarch64(fx) || (is_x86_64(fx) && !v256_avx2_enabled(fx) && !v512_enabled(fx)));
+                ReducePlan::Associative { bop: BinaryOp::Imul, has_init: false, i64_scalar_mul }
+            }
+        }
+        "simd_reduce_mul_ordered" => {
+            if float {
+                ReducePlan::OrderedFloat { bop: BinaryOp::Fmul }
+            } else {
+                let i64_scalar_mul = base == VecShape::I64x2
+                    && (is_aarch64(fx) || (is_x86_64(fx) && !v256_avx2_enabled(fx) && !v512_enabled(fx)));
+                ReducePlan::Associative { bop: BinaryOp::Imul, has_init: true, i64_scalar_mul }
+            }
+        }
+        _ => return None,
+    };
+    if is_wasm32(fx)
+        && let ReducePlan::Associative { bop, .. } = plan
+        && !wasm_supports_vbinary(bop, base)
+    {
+        return None;
+    }
+    Some(plan)
+}
+
+/// Folds `items` pairwise in a balanced tree so latency is O(log N) while
+/// preserving left-to-right operand order.
+fn fold_tree<T>(mut items: Vec<T>, mut combine: impl FnMut(T, T) -> T) -> T {
+    debug_assert!(!items.is_empty());
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut it = items.into_iter();
+        while let Some(a) = it.next() {
+            match it.next() {
+                Some(b) => next.push(combine(a, b)),
+                None => next.push(a),
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
+fn narrow_to_v128(fx: &mut FunctionCx<'_, '_, '_>, mut v: Value, mut shape: VecShape, bop: BinaryOp) -> (Value, VecShape) {
+    while let Some(narrow) = shape.narrower() {
+        let lo = fx.bcx.vhalf(false, v);
+        let hi = fx.bcx.vhalf(true, v);
+        v = fx.bcx.vbinary(bop, narrow, lo, hi);
+        shape = narrow;
+    }
+    (v, shape)
+}
+
+fn split_to_v128s(fx: &mut FunctionCx<'_, '_, '_>, chunks: &[Value], chunk_shape: VecShape) -> Vec<Value> {
+    let mut out = Vec::with_capacity(chunks.len() * (chunk_shape.bits() / 128) as usize);
+    for &v in chunks {
+        match chunk_shape.bits() {
+            512 => {
+                let lo256 = fx.bcx.vhalf(false, v);
+                let hi256 = fx.bcx.vhalf(true, v);
+                out.push(fx.bcx.vhalf(false, lo256));
+                out.push(fx.bcx.vhalf(true, lo256));
+                out.push(fx.bcx.vhalf(false, hi256));
+                out.push(fx.bcx.vhalf(true, hi256));
+            }
+            256 => {
+                out.push(fx.bcx.vhalf(false, v));
+                out.push(fx.bcx.vhalf(true, v));
+            }
+            _ => out.push(v),
+        }
+    }
+    out
+}
+
+/// Reduces a single 128-bit vector to one scalar lane with `bop`.
+fn reduce_v128_scalar(fx: &mut FunctionCx<'_, '_, '_>, bop: BinaryOp, shape: VecShape, v: Value) -> Value {
+    let use_vreduce = match bop {
+        BinaryOp::Iadd => true,
+        BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => !is_wasm32(fx),
+        _ => false,
+    };
+    if use_vreduce {
+        return fx.bcx.vreduce(bop, shape, v);
+    }
+    // Two-lane 64-bit integer reductions: extracting both lanes avoids SSE2
+    // scratch spills for `Imul` and preserves x86 `ptest` fusion for `Bor`.
+    if shape == VecShape::I64x2 && matches!(bop, BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor) {
+        let lo = fx.bcx.extract_lane(shape, v, 0);
+        let hi = fx.bcx.extract_lane(shape, v, 1);
+        return fx.bcx.binary(bop, lo, hi);
+    }
+    // Halving byte-rotation shuffles + `vbinary` down to lane 0 (`pshufd`/`palignr`
+    // on x86-64, `ext` on AArch64, `i8x16.shuffle` on wasm32).
+    let lane_bytes = (shape.lane_bits() / 8) as usize;
+    let mut cur = v;
+    let mut shift = 8usize;
+    while shift >= lane_bytes {
+        let idx: [u8; 16] = std::array::from_fn(|i| ((i + shift) % 16) as u8);
+        let hi = fx.bcx.shuffle(cur, cur, idx);
+        cur = fx.bcx.vbinary(bop, shape, cur, hi);
+        shift /= 2;
+    }
+    fx.bcx.extract_lane(shape, cur, 0)
+}
+
+fn bitmask_all_ones_const(shape: VecShape) -> (Type, i64) {
+    let mty = shape.bitmask_ty();
+    let lanes = shape.lanes();
+    let val = match mty {
+        Type::I32 => (u32::MAX >> (32 - lanes)) as i32 as i64,
+        _ => (u64::MAX >> (64 - lanes)) as i64,
+    };
+    (mty, val)
+}
+
+/// Tests whether any (`!is_all`) or all (`is_all`) mask lanes of `comb` are
+/// set (all lanes are `0` or `!0` per Rust's `simd_reduce_{any,all}` contract).
+fn emit_reduce_any_all(fx: &mut FunctionCx<'_, '_, '_>, is_all: bool, shape: VecShape, comb: Value) -> Value {
+    if is_aarch64(fx) {
+        let rop = if is_all { BinaryOp::Umin } else { BinaryOp::Umax };
+        let r = fx.bcx.vreduce(rop, shape, comb);
+        let z = fx.bcx.iconst(shape.lane_ty(), 0);
+        return fx.bcx.icmp(IntCC::Ne, r, z);
+    }
+    if is_wasm32(fx) {
+        let m = fx.bcx.vbitmask(shape, comb);
+        if is_all {
+            let (mty, full) = bitmask_all_ones_const(shape);
+            let all = fx.bcx.iconst(mty, full);
+            return fx.bcx.icmp(IntCC::Eq, m, all);
+        }
+        let z = fx.bcx.iconst(shape.bitmask_ty(), 0);
+        return fx.bcx.icmp(IntCC::Ne, m, z);
+    }
+    // x86-64:
+    // - `any` on v128/v256 lowers `vreduce_umax != 0` to a single `ptest`/`vptest`.
+    // - `any` on v512 uses `vbitmask != 0` (EVEX `vpmov*2m`/`vpcmp*` + `kmov`) when
+    //   native, or folds to v256 + `vptest` for byte/word without AVX512BW.
+    // - `all` uses `vbitmask == all_ones` (`vmovmskps`/`vmovmskpd`/`vpmovmskb`/`vpmov*2m`),
+    //   widening 16-bit lane masks to byte masks when `pmovmskb`/`vpmovmskb` is cheaper.
+    if !is_all {
+        if shape.bits() == 512 {
+            if shape.lane_bits() >= 32 || has_x86_feature(fx, "avx512bw") {
+                let m = fx.bcx.vbitmask(shape, comb);
+                let z = fx.bcx.iconst(shape.bitmask_ty(), 0);
+                return fx.bcx.icmp(IntCC::Ne, m, z);
+            }
+            let s256 = shape.narrower().expect("512-bit shape");
+            let lo = fx.bcx.vhalf(false, comb);
+            let hi = fx.bcx.vhalf(true, comb);
+            let c256 = fx.bcx.vbinary(BinaryOp::Bor, s256, lo, hi);
+            let r = fx.bcx.vreduce(BinaryOp::Umax, s256, c256);
+            let z = fx.bcx.iconst(s256.lane_ty(), 0);
+            return fx.bcx.icmp(IntCC::Ne, r, z);
+        }
+        let r = fx.bcx.vreduce(BinaryOp::Umax, shape, comb);
+        let z = fx.bcx.iconst(shape.lane_ty(), 0);
+        return fx.bcx.icmp(IntCC::Ne, r, z);
+    }
+    let (mask_shape, mask_val) = if shape.bits() == 512 && shape.lane_bits() < 32 && !has_x86_feature(fx, "avx512bw") {
+        let s256 = shape.narrower().expect("512-bit shape");
+        let lo = fx.bcx.vhalf(false, comb);
+        let hi = fx.bcx.vhalf(true, comb);
+        let c256 = fx.bcx.vbinary(BinaryOp::Band, s256, lo, hi);
+        (VecShape::I8x32, c256)
+    } else if shape == VecShape::I16x8 {
+        (VecShape::I8x16, comb)
+    } else if shape == VecShape::I16x16 && v256_avx2_enabled(fx) {
+        (VecShape::I8x32, comb)
+    } else {
+        (shape, comb)
+    };
+    let m = fx.bcx.vbitmask(mask_shape, mask_val);
+    let (mty, full) = bitmask_all_ones_const(mask_shape);
+    let all = fx.bcx.iconst(mty, full);
+    fx.bcx.icmp(IntCC::Eq, m, all)
+}
+
+fn emit_wide_reduce<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    plan: ReducePlan,
+    init: Option<Value>,
+    ret: CPlace<'tcx>,
+    chunk_shape: VecShape,
+    chunks: Vec<Value>,
+) {
+    let r = match plan {
+        ReducePlan::AnyAll { is_all } => {
+            let fold_op = if is_all { BinaryOp::Band } else { BinaryOp::Bor };
+            let comb = fold_tree(chunks, |a, b| fx.bcx.vbinary(fold_op, chunk_shape, a, b));
+            emit_reduce_any_all(fx, is_all, chunk_shape, comb)
+        }
+        ReducePlan::Associative { bop, has_init, i64_scalar_mul } => {
+            let mut r = if i64_scalar_mul {
+                let v128s = split_to_v128s(fx, &chunks, chunk_shape);
+                let mut lanes = Vec::with_capacity(v128s.len() * 2);
+                for v in v128s {
+                    lanes.push(fx.bcx.extract_lane(VecShape::I64x2, v, 0));
+                    lanes.push(fx.bcx.extract_lane(VecShape::I64x2, v, 1));
+                }
+                fold_tree(lanes, |a, b| fx.bcx.binary(BinaryOp::Imul, a, b))
+            } else {
+                let comb = fold_tree(chunks, |a, b| fx.bcx.vbinary(bop, chunk_shape, a, b));
+                let (v128, half) = narrow_to_v128(fx, comb, chunk_shape, bop);
+                reduce_v128_scalar(fx, bop, half, v128)
+            };
+            if has_init {
+                r = fx.bcx.binary(bop, init.expect("ordered reduction init"), r);
+            }
+            r
+        }
+        ReducePlan::OrderedFloat { bop } => {
+            let mut acc = init.expect("ordered float reduction init");
+            let half = chunk_shape.half();
+            let v128s = split_to_v128s(fx, &chunks, chunk_shape);
+            for v in v128s {
+                for lane in 0..half.lanes() {
+                    let elem = fx.bcx.extract_lane(half, v, lane as u8);
+                    acc = fx.bcx.binary(bop, acc, elem);
+                }
+            }
+            acc
+        }
+    };
+    ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
 }
 
 fn is_x86_64(fx: &FunctionCx<'_, '_, '_>) -> bool {
@@ -1271,7 +1588,11 @@ fn try_v256_vector_intrinsic<'tcx>(
     match n {
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
             let (Some(vt), Some(rt)) = (v256_ty(fx, arg_ty(fx, 0)), v256_ty(fx, ret_ty)) else { return false };
-            if rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
+            if v256_ty(fx, arg_ty(fx, 1)) != Some(vt)
+                || rt.count != vt.count
+                || rt.shape.lane_bits() != vt.shape.lane_bits()
+                || rt.shape.is_float()
+            {
                 return false;
             }
             let (x, y) = (op(fx, 0), op(fx, 1));
@@ -1303,8 +1624,9 @@ fn try_v256_vector_intrinsic<'tcx>(
             };
             store_v256(fx, ret, m);
         }
-        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_and" | "simd_or" | "simd_xor" | "simd_shl"
-        | "simd_shr" => {
+        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_fmin" | "simd_fmax"
+        | "simd_minimum_number_nsz" | "simd_maximum_number_nsz" | "simd_and" | "simd_or" | "simd_xor"
+        | "simd_shl" | "simd_shr" => {
             let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
             if v256_ty(fx, arg_ty(fx, 1)) != Some(vt) || v256_ty(fx, ret_ty) != Some(vt) {
                 return false;
@@ -1314,6 +1636,8 @@ fn try_v256_vector_intrinsic<'tcx>(
                 ("simd_sub", true) => BinaryOp::Fsub,
                 ("simd_mul", true) => BinaryOp::Fmul,
                 ("simd_div", true) => BinaryOp::Fdiv,
+                ("simd_fmin" | "simd_minimum_number_nsz", true) => BinaryOp::Fmin,
+                ("simd_fmax" | "simd_maximum_number_nsz", true) => BinaryOp::Fmax,
                 ("simd_add", false) => BinaryOp::Iadd,
                 ("simd_sub", false) => BinaryOp::Isub,
                 ("simd_mul", false) => BinaryOp::Imul,
@@ -1330,13 +1654,20 @@ fn try_v256_vector_intrinsic<'tcx>(
             let v = fx.bcx.vbinary(bop, vt.shape, a, b);
             store_v256(fx, ret, v);
         }
-        "simd_neg" | "simd_fabs" | "simd_fsqrt" => {
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_trunc" | "simd_round_ties_even" => {
             let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
+            if v256_ty(fx, ret_ty) != Some(vt) {
+                return false;
+            }
             let uop = match (n, vt.shape.is_float()) {
                 ("simd_neg", true) => UnaryOp::Fneg,
                 ("simd_neg", false) => UnaryOp::Ineg,
                 ("simd_fabs", true) => UnaryOp::Fabs,
                 ("simd_fsqrt", true) => UnaryOp::Sqrt,
+                ("simd_ceil", true) => UnaryOp::Ceil,
+                ("simd_floor", true) => UnaryOp::Floor,
+                ("simd_trunc", true) => UnaryOp::FTrunc,
+                ("simd_round_ties_even", true) => UnaryOp::Nearest,
                 _ => return false,
             };
             let x = op(fx, 0);
@@ -1507,46 +1838,18 @@ fn try_v256_vector_intrinsic<'tcx>(
             return false;
         }
         "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_any" | "simd_reduce_all"
-        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
+        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_mul_unordered"
+        | "simd_reduce_mul_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
             let Some(vt) = v256_ty(fx, arg_ty(fx, 0)) else { return false };
-            if vt.shape.is_float() {
-                return false;
-            }
-            let half = vt.shape.half();
-            let bop = match n {
-                "simd_reduce_or" => BinaryOp::Bor,
-                "simd_reduce_and" => BinaryOp::Band,
-                "simd_reduce_xor" => BinaryOp::Bxor,
-                "simd_reduce_any" => BinaryOp::Umax,
-                "simd_reduce_all" => BinaryOp::Umin,
-                "simd_reduce_add_unordered" | "simd_reduce_add_ordered" => BinaryOp::Iadd,
-                "simd_reduce_min" => if vt.signed { BinaryOp::Smin } else { BinaryOp::Umin },
-                _ => if vt.signed { BinaryOp::Smax } else { BinaryOp::Umax },
-            };
+            let Some(plan) = plan_wide_reduce(fx, n, vt.shape.half(), vt.signed) else { return false };
             let x = op(fx, 0);
+            let init = matches!(
+                plan,
+                ReducePlan::Associative { has_init: true, .. } | ReducePlan::OrderedFloat { .. }
+            )
+            .then(|| op(fx, 1).load_scalar(fx));
             let a = load_v256(fx, x);
-            let lo = fx.bcx.vhalf(false, a);
-            let hi = fx.bcx.vhalf(true, a);
-            let comb = fx.bcx.vbinary(bop, half, lo, hi);
-            let mut r = if matches!(n, "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor") {
-                let mut acc = fx.bcx.extract_lane(half, comb, 0);
-                for lane in 1..half.lanes() {
-                    let elem = fx.bcx.extract_lane(half, comb, lane as u8);
-                    acc = fx.bcx.binary(bop, acc, elem);
-                }
-                acc
-            } else {
-                fx.bcx.vreduce(bop, half, comb)
-            };
-            if n == "simd_reduce_add_ordered" {
-                let init = op(fx, 1).load_scalar(fx);
-                r = fx.bcx.binary(BinaryOp::Iadd, init, r);
-            }
-            if n == "simd_reduce_any" || n == "simd_reduce_all" {
-                let z = fx.bcx.iconst(half.lane_ty(), 0);
-                r = fx.bcx.icmp(IntCC::Ne, r, z);
-            }
-            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            emit_wide_reduce(fx, plan, init, ret, vt.shape, vec![a]);
         }
         "simd_shuffle" => {
             return try_v256_shuffle(fx, args, ret);
@@ -1758,50 +2061,18 @@ fn try_v512_vector_intrinsic<'tcx>(
             store_v512(fx, ret, v);
         }
         "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_any" | "simd_reduce_all"
-        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
+        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_mul_unordered"
+        | "simd_reduce_mul_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
             let Some(vt) = v512_ty(fx, arg_ty(fx, 0)) else { return false };
-            if vt.shape.is_float() {
-                return false;
-            }
-            let bop = match n {
-                "simd_reduce_or" => BinaryOp::Bor,
-                "simd_reduce_and" => BinaryOp::Band,
-                "simd_reduce_xor" => BinaryOp::Bxor,
-                "simd_reduce_any" => BinaryOp::Umax,
-                "simd_reduce_all" => BinaryOp::Umin,
-                "simd_reduce_add_unordered" | "simd_reduce_add_ordered" => BinaryOp::Iadd,
-                "simd_reduce_min" => if vt.signed { BinaryOp::Smin } else { BinaryOp::Umin },
-                _ => if vt.signed { BinaryOp::Smax } else { BinaryOp::Umax },
-            };
-            // The integer operations are associative and commutative: fold
-            // the halves down to 128 bits, then the lanes.
+            let Some(plan) = plan_wide_reduce(fx, n, vt.shape.half(), vt.signed) else { return false };
             let x = op(fx, 0);
+            let init = matches!(
+                plan,
+                ReducePlan::Associative { has_init: true, .. } | ReducePlan::OrderedFloat { .. }
+            )
+            .then(|| op(fx, 1).load_scalar(fx));
             let a = load_v512(fx, x);
-            let (lo, hi) = (fx.bcx.vhalf(false, a), fx.bcx.vhalf(true, a));
-            let s256 = vt.shape.narrower().expect("512-bit shape");
-            let c256 = fx.bcx.vbinary(bop, s256, lo, hi);
-            let half = vt.shape.half();
-            let (lo, hi) = (fx.bcx.vhalf(false, c256), fx.bcx.vhalf(true, c256));
-            let comb = fx.bcx.vbinary(bop, half, lo, hi);
-            let mut r = if matches!(n, "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor") {
-                let mut acc = fx.bcx.extract_lane(half, comb, 0);
-                for lane in 1..half.lanes() {
-                    let elem = fx.bcx.extract_lane(half, comb, lane as u8);
-                    acc = fx.bcx.binary(bop, acc, elem);
-                }
-                acc
-            } else {
-                fx.bcx.vreduce(bop, half, comb)
-            };
-            if n == "simd_reduce_add_ordered" {
-                let init = op(fx, 1).load_scalar(fx);
-                r = fx.bcx.binary(BinaryOp::Iadd, init, r);
-            }
-            if n == "simd_reduce_any" || n == "simd_reduce_all" {
-                let z = fx.bcx.iconst(half.lane_ty(), 0);
-                r = fx.bcx.icmp(IntCC::Ne, r, z);
-            }
-            ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+            emit_wide_reduce(fx, plan, init, ret, vt.shape, vec![a]);
         }
         "simd_shuffle" => return avx512::try_v512_shuffle(fx, args, ret),
         _ => return false,
@@ -2633,11 +2904,11 @@ fn try_avx_float_shuffle_256<'tcx>(
     false
 }
 
-/// Lane-wise operations on vectors of several 16-byte chunks: one `v128` operation
-/// per 16-byte chunk instead of scalar code per lane (a compare of 32 bytes
-/// is two `pcmpeqb`, not 32 compares and stores). Every chunk of the
-/// operands is loaded before the result is stored. Returns false (having
-/// emitted nothing) for anything else.
+/// Lane-wise and reduction operations on wide vectors (`>= 32 B`, several
+/// 16-byte chunks): processes in 512-bit (`zmm`), 256-bit (`ymm`), or 128-bit
+/// (`v128`) chunks according to target capabilities and `FORGE_NO_V*` flags.
+/// Every chunk of the operands is loaded before the result is stored. Returns
+/// false (having emitted nothing) for anything else.
 fn try_wide_vector_intrinsic<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     n: &str,
@@ -2648,12 +2919,25 @@ fn try_wide_vector_intrinsic<'tcx>(
     let arg_ty = |fx: &FunctionCx<'_, '_, 'tcx>, i: usize| fx.monomorphize(args[i].node.ty(fx.mir, fx.tcx));
     let ret_ty = ret.layout().ty;
     let op = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
+    let const_lane = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize, count: u64| -> Option<u64> {
+        let c = args[i].node.constant()?;
+        let cv = fx.monomorphize(c.const_);
+        let v = cv.try_eval_scalar_int(fx.tcx, fx.typing_env())?;
+        let idx = v.to_bits(v.size()) as u64;
+        (idx < count).then_some(idx)
+    };
     match n {
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
             let (Some((vt, k)), Some((rt, rk))) = (wide_ty(fx, arg_ty(fx, 0)), wide_ty(fx, ret_ty)) else { return false };
-            if rk != k || rt.count != vt.count || rt.shape.lane_bits() != vt.shape.lane_bits() || rt.shape.is_float() {
+            if wide_ty(fx, arg_ty(fx, 1)) != Some((vt, k))
+                || rk != k
+                || rt.count != vt.count
+                || rt.shape.lane_bits() != vt.shape.lane_bits()
+                || rt.shape.is_float()
+            {
                 return false;
             }
+            let c = wide_chunk(fx, vt.shape, k);
             if vt.shape.is_float() {
                 let cc = match n {
                     "simd_eq" => FloatCC::Eq,
@@ -2667,15 +2951,9 @@ fn try_wide_vector_intrinsic<'tcx>(
                     return false;
                 }
                 let (x, y) = (op(fx, 0), op(fx, 1));
-                if k == 2 && has_x86_feature(fx, "avx") {
-                    let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                    let m = fx.bcx.vfcmp(cc, widen_shape(vt.shape), a, b);
-                    store_v256(fx, ret, m);
-                    return true;
-                }
-                let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
-                let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vfcmp(cc, vt.shape, a[h], b[h])).collect();
-                store_chunks(fx, ret, &m);
+                let (a, b) = (load_wide_chunks(fx, x, c), load_wide_chunks(fx, y, c));
+                let m: Vec<Value> = (0..c.count as usize).map(|h| fx.bcx.vfcmp(cc, c.shape, a[h], b[h])).collect();
+                store_wide_chunks(fx, ret, c, &m);
             } else {
                 let cc = match (n, vt.signed) {
                     ("simd_eq", _) => IntCC::Eq,
@@ -2693,9 +2971,9 @@ fn try_wide_vector_intrinsic<'tcx>(
                     return false;
                 }
                 let (x, y) = (op(fx, 0), op(fx, 1));
-                let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
-                let m: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vicmp(cc, vt.shape, a[h], b[h])).collect();
-                store_chunks(fx, ret, &m);
+                let (a, b) = (load_wide_chunks(fx, x, c), load_wide_chunks(fx, y, c));
+                let m: Vec<Value> = (0..c.count as usize).map(|h| fx.bcx.vicmp(cc, c.shape, a[h], b[h])).collect();
+                store_wide_chunks(fx, ret, c, &m);
             }
         }
         "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_fmin" | "simd_fmax"
@@ -2714,6 +2992,7 @@ fn try_wide_vector_intrinsic<'tcx>(
                 ("simd_fmax" | "simd_maximum_number_nsz", true) => BinaryOp::Fmax,
                 ("simd_add", false) => BinaryOp::Iadd,
                 ("simd_sub", false) => BinaryOp::Isub,
+                ("simd_mul", false) => BinaryOp::Imul,
                 ("simd_and", false) => BinaryOp::Band,
                 ("simd_or", false) => BinaryOp::Bor,
                 ("simd_xor", false) => BinaryOp::Bxor,
@@ -2725,53 +3004,57 @@ fn try_wide_vector_intrinsic<'tcx>(
             if is_wasm32(fx) && !wasm_supports_vbinary(bop, vt.shape) {
                 return false;
             }
-            if vt.shape.is_float() && k == 2 && has_x86_feature(fx, "avx") {
-                let (x, y) = (op(fx, 0), op(fx, 1));
-                let (a, b) = (load_v256(fx, x), load_v256(fx, y));
-                let v = fx.bcx.vbinary(bop, widen_shape(vt.shape), a, b);
-                store_v256(fx, ret, v);
-                return true;
-            }
-            if matches!(n, "simd_mul" | "simd_div" | "simd_fmin" | "simd_fmax" | "simd_minimum_number_nsz" | "simd_maximum_number_nsz")
-                && !vt.shape.is_float()
-            {
-                return false;
-            }
+            let c = wide_chunk(fx, vt.shape, k);
             let (x, y) = (op(fx, 0), op(fx, 1));
-            let (a, b) = (load_chunks(fx, x, k), load_chunks(fx, y, k));
-            let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vbinary(bop, vt.shape, a[h], b[h])).collect();
-            store_chunks(fx, ret, &v);
+            let (a, b) = (load_wide_chunks(fx, x, c), load_wide_chunks(fx, y, c));
+            let v: Vec<Value> = (0..c.count as usize).map(|h| fx.bcx.vbinary(bop, c.shape, a[h], b[h])).collect();
+            store_wide_chunks(fx, ret, c, &v);
         }
         "simd_select" => {
             let (Some((mt, mk)), Some((vt, k))) = (wide_ty(fx, arg_ty(fx, 0)), wide_ty(fx, arg_ty(fx, 1))) else {
                 return false;
             };
-            if mk != k || mt.count != vt.count || mt.shape.lane_bits() != vt.shape.lane_bits() || wide_ty(fx, ret_ty) != Some((vt, k)) {
+            if mk != k
+                || mt.shape.is_float()
+                || mt.count != vt.count
+                || mt.shape.lane_bits() != vt.shape.lane_bits()
+                || wide_ty(fx, arg_ty(fx, 2)) != Some((vt, k))
+                || wide_ty(fx, ret_ty) != Some((vt, k))
+            {
                 return false;
             }
+            let c = wide_chunk(fx, vt.shape, k);
             let (m, x, y) = (op(fx, 0), op(fx, 1), op(fx, 2));
-            let (mc, a, b) = (load_chunks(fx, m, k), load_chunks(fx, x, k), load_chunks(fx, y, k));
-            let v: Vec<Value> = (0..k as usize).map(|h| fx.bcx.vselect(mc[h], a[h], b[h])).collect();
-            store_chunks(fx, ret, &v);
+            let (mc, a, b) = (load_wide_chunks(fx, m, c), load_wide_chunks(fx, x, c), load_wide_chunks(fx, y, c));
+            let v: Vec<Value> = (0..c.count as usize).map(|h| fx.bcx.vselect(mc[h], a[h], b[h])).collect();
+            store_wide_chunks(fx, ret, c, &v);
         }
-        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_trunc" | "simd_round_ties_even" => {
+        "simd_neg" | "simd_fabs" | "simd_fsqrt" | "simd_ceil" | "simd_floor" | "simd_trunc"
+        | "simd_round_ties_even" | "simd_round" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
-            if !vt.shape.is_float() || k != 2 || !v256_enabled(fx) {
+            if wide_ty(fx, ret_ty) != Some((vt, k)) {
                 return false;
             }
-            let uop = match n {
-                "simd_neg" => UnaryOp::Fneg,
-                "simd_fabs" => UnaryOp::Fabs,
-                "simd_fsqrt" => UnaryOp::Sqrt,
-                "simd_ceil" => UnaryOp::Ceil,
-                "simd_floor" => UnaryOp::Floor,
-                "simd_trunc" => UnaryOp::FTrunc,
-                _ => UnaryOp::Nearest,
+            let uop = match (n, vt.shape.is_float()) {
+                ("simd_neg", true) => UnaryOp::Fneg,
+                ("simd_neg", false) => UnaryOp::Ineg,
+                ("simd_fabs", true) => UnaryOp::Fabs,
+                ("simd_fsqrt", true) => UnaryOp::Sqrt,
+                ("simd_ceil", true) => UnaryOp::Ceil,
+                ("simd_floor", true) => UnaryOp::Floor,
+                ("simd_trunc", true) => UnaryOp::FTrunc,
+                ("simd_round_ties_even", true) => UnaryOp::Nearest,
+                ("simd_round", true) => UnaryOp::Round,
+                _ => return false,
             };
+            if is_wasm32(fx) && !wasm_supports_vunary(uop, vt.shape) {
+                return false;
+            }
+            let c = wide_chunk(fx, vt.shape, k);
             let x = op(fx, 0);
-            let a = load_v256(fx, x);
-            let v = fx.bcx.vunary(uop, widen_shape(vt.shape), a);
-            store_v256(fx, ret, v);
+            let a = load_wide_chunks(fx, x, c);
+            let v: Vec<Value> = a.into_iter().map(|v| fx.bcx.vunary(uop, c.shape, v)).collect();
+            store_wide_chunks(fx, ret, c, &v);
         }
         "simd_saturating_add" | "simd_saturating_sub" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
@@ -2783,81 +3066,103 @@ fn try_wide_vector_intrinsic<'tcx>(
         }
         "simd_fma" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
-            if !vt.shape.is_float() {
+            if !vt.shape.is_float()
+                || wide_ty(fx, arg_ty(fx, 1)) != Some((vt, k))
+                || wide_ty(fx, arg_ty(fx, 2)) != Some((vt, k))
+                || wide_ty(fx, ret_ty) != Some((vt, k))
+            {
                 return false;
             }
-            if v256_allowed() && has_x86_feature(fx, "fma") {
-                let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
-                if k == 2 {
-                    let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
-                    let v = x86_fma_256(fx, vt.shape, a, b, c);
-                    store_v256(fx, ret, v);
-                    return true;
-                }
-                if k.is_multiple_of(2) {
-                    let (px, py, pz) = (mem(fx, x), mem(fx, y), mem(fx, z));
-                    let d = dest(fx, ret);
-                    for off in (0..k as i64 * 16).step_by(32) {
-                        let a = px.offset_i64(fx, off).load(fx, Type::V256, MemFlags::default());
-                        let b = py.offset_i64(fx, off).load(fx, Type::V256, MemFlags::default());
-                        let c = pz.offset_i64(fx, off).load(fx, Type::V256, MemFlags::default());
-                        let v = x86_fma_256(fx, vt.shape, a, b, c);
-                        d.ptr.offset_i64(fx, off).store(fx, v, MemFlags::default());
-                    }
-                    finish_dest(fx, d);
-                    return true;
-                }
+            let has_fma = has_x86_feature(fx, "fma");
+            if !(v512_enabled(fx) && k.is_multiple_of(4)) && !has_fma && !is_aarch64(fx) {
                 return false;
             }
-            if !is_aarch64(fx) {
-                return false;
-            }
+            let c = if k.is_multiple_of(4) && v512_enabled(fx) {
+                wide_chunk_for(true, false, false, vt.shape, k)
+            } else if k.is_multiple_of(2) && v256_allowed() && has_fma {
+                wide_chunk_for(false, false, true, vt.shape, k)
+            } else {
+                WideChunk { shape: vt.shape, ty: Type::V128, bytes: 16, count: k }
+            };
             let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
-            let (a, b, c) = (load_chunks(fx, x, k), load_chunks(fx, y, k), load_chunks(fx, z, k));
-            let v: Vec<Value> = (0..k as usize).map(|h| fused_multiply_add(fx, vt.shape, a[h], b[h], c[h])).collect();
-            store_chunks(fx, ret, &v);
+            let (a, b, cv) = (load_wide_chunks(fx, x, c), load_wide_chunks(fx, y, c), load_wide_chunks(fx, z, c));
+            let v: Vec<Value> = (0..c.count as usize)
+                .map(|h| match c.ty {
+                    Type::V512 => x86_fma_512(fx, c.shape, a[h], b[h], cv[h]),
+                    Type::V256 => x86_fma_256(fx, c.shape, a[h], b[h], cv[h]),
+                    _ if has_fma => x86_fma_128(fx, c.shape, a[h], b[h], cv[h]),
+                    _ => fused_multiply_add(fx, c.shape, a[h], b[h], cv[h]),
+                })
+                .collect();
+            store_wide_chunks(fx, ret, c, &v);
         }
         "simd_relaxed_fma" => {
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
-            if !vt.shape.is_float() || k != 2 || !v256_allowed() {
+            if !vt.shape.is_float()
+                || wide_ty(fx, arg_ty(fx, 1)) != Some((vt, k))
+                || wide_ty(fx, arg_ty(fx, 2)) != Some((vt, k))
+                || wide_ty(fx, ret_ty) != Some((vt, k))
+            {
                 return false;
             }
-            if has_x86_feature(fx, "fma") {
-                let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
-                let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
-                let v = x86_fma_256(fx, vt.shape, a, b, c);
-                store_v256(fx, ret, v);
-                return true;
-            }
-            if has_x86_feature(fx, "avx") {
-                let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
-                let (a, b, c) = (load_v256(fx, x), load_v256(fx, y), load_v256(fx, z));
-                let ws = widen_shape(vt.shape);
-                let m = fx.bcx.vbinary(BinaryOp::Fmul, ws, a, b);
-                let v = fx.bcx.vbinary(BinaryOp::Fadd, ws, m, c);
-                store_v256(fx, ret, v);
-                return true;
-            }
-            return false;
+            let c = wide_chunk(fx, vt.shape, k);
+            let has_fma = has_x86_feature(fx, "fma");
+            let neon = is_aarch64(fx);
+            let (x, y, z) = (op(fx, 0), op(fx, 1), op(fx, 2));
+            let (a, b, cv) = (load_wide_chunks(fx, x, c), load_wide_chunks(fx, y, c), load_wide_chunks(fx, z, c));
+            let v: Vec<Value> = (0..c.count as usize)
+                .map(|h| match c.ty {
+                    Type::V512 => x86_fma_512(fx, c.shape, a[h], b[h], cv[h]),
+                    Type::V256 if has_fma => x86_fma_256(fx, c.shape, a[h], b[h], cv[h]),
+                    Type::V128 if has_fma => x86_fma_128(fx, c.shape, a[h], b[h], cv[h]),
+                    Type::V128 if neon => fused_multiply_add(fx, c.shape, a[h], b[h], cv[h]),
+                    _ => {
+                        let m = fx.bcx.vbinary(BinaryOp::Fmul, c.shape, a[h], b[h]);
+                        fx.bcx.vbinary(BinaryOp::Fadd, c.shape, m, cv[h])
+                    }
+                })
+                .collect();
+            store_wide_chunks(fx, ret, c, &v);
         }
         "simd_cast" | "simd_as" => {
+            let in_ty = arg_ty(fx, 0);
+            // Same-width wide vector casts (bit-preserving int<->int/float<->float,
+            // int->float, and saturating float->int).
+            if let (Some((vt, k)), Some((rt, rk))) = (wide_ty(fx, in_ty), wide_ty(fx, ret_ty))
+                && rk == k
+                && rt.count == vt.count
+                && rt.shape.lane_bits() == vt.shape.lane_bits()
+            {
+                let conv = match (vt.shape.is_float(), rt.shape.is_float()) {
+                    (false, false) | (true, true) => None,
+                    (false, true) => Some(if vt.signed { UnaryOp::SToF } else { UnaryOp::UToF }),
+                    (true, false) => Some(if rt.signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat }),
+                };
+                if let Some(u) = conv
+                    && is_wasm32(fx)
+                    && !wasm_supports_vunary(u, rt.shape)
+                {
+                    return false;
+                }
+                let c = wide_chunk(fx, rt.shape, k);
+                let x = op(fx, 0);
+                let a = load_wide_chunks(fx, x, c);
+                let v: Vec<Value> = match conv {
+                    Some(u) => a.into_iter().map(|v| fx.bcx.vunary(u, c.shape, v)).collect(),
+                    None => a,
+                };
+                store_wide_chunks(fx, ret, c, &v);
+                return true;
+            }
             if !v256_enabled(fx) {
                 return false;
             }
-            let in_ty = arg_ty(fx, 0);
             let (in_count, in_lane) = in_ty.simd_size_and_type(fx.tcx);
             let (out_count, out_lane) = ret_ty.simd_size_and_type(fx.tcx);
             if in_count != out_count {
                 return false;
             }
             match (in_count, in_lane.kind(), out_lane.kind()) {
-                // i32x8 -> f32x8 (`vcvtdq2ps`)
-                (8, ty::Int(ty::IntTy::I32), ty::Float(ty::FloatTy::F32)) => {
-                    let x = op(fx, 0);
-                    let a = load_v256(fx, x);
-                    let v = fx.bcx.vunary(UnaryOp::SToF, VecShape::F32x8, a);
-                    store_v256(fx, ret, v);
-                }
                 // i32x4 -> f64x4 (`vcvtdq2pd`)
                 (4, ty::Int(ty::IntTy::I32), ty::Float(ty::FloatTy::F64)) => {
                     let x = op(fx, 0);
@@ -2935,37 +3240,31 @@ fn try_wide_vector_intrinsic<'tcx>(
             let Some((rt, k)) = wide_ty(fx, ret_ty) else { return false };
             let x = op(fx, 0);
             let e = x.load_scalar(fx);
-            if k == 2 && rt.shape.is_float() && has_x86_feature(fx, "avx") {
-                let v = fx.bcx.splat(widen_shape(rt.shape), e);
-                store_v256(fx, ret, v);
-                return true;
+            if fx.bcx.ty(e) != rt.shape.lane_ty() {
+                return false;
             }
-            let v = fx.bcx.splat(rt.shape, e);
-            store_chunks(fx, ret, &vec![v; k as usize]);
+            let c = wide_chunk(fx, rt.shape, k);
+            let v = fx.bcx.splat(c.shape, e);
+            store_wide_chunks(fx, ret, c, &vec![v; c.count as usize]);
         }
         "simd_bitmask" => {
             // The chunks' masks, each above the one before.
             let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
             let BackendRepr::Scalar(s) = ret.layout().backend_repr else { return false };
             let rty = fx.scalar_ty(s);
-            if !rty.is_int() || (rty.bits() as u64) < vt.count * k {
+            if !rty.is_int() || rty == Type::I128 || u64::from(rty.bits()) < vt.count * k {
                 return false;
             }
+            let c = wide_chunk(fx, vt.shape, k);
             let x = op(fx, 0);
-            if k == 2 && matches!(vt.shape, VecShape::F32x4 | VecShape::I32x4 | VecShape::F64x2 | VecShape::I64x2) && v256_enabled(fx) {
-                let v = load_v256(fx, x);
-                let m = fx.bcx.vbitmask(widen_shape(vt.shape), v);
-                let m = fx.bcx.int_cast(m, rty, false);
-                ret.write_cvalue(fx, CValue::by_val(m, ret.layout()));
-                return true;
-            }
-            let v = load_chunks(fx, x, k);
+            let v = load_wide_chunks(fx, x, c);
+            let per = u64::from(c.shape.lanes());
             let mut acc = None;
-            for h in 0..k {
-                let m = fx.bcx.vbitmask(vt.shape, v[h as usize]);
+            for h in 0..c.count {
+                let m = fx.bcx.vbitmask(c.shape, v[h as usize]);
                 let mut m = fx.bcx.int_cast(m, rty, false);
                 if h > 0 {
-                    let sh = fx.bcx.iconst(rty, (h * vt.count) as i64);
+                    let sh = fx.bcx.iconst(rty, (h * per) as i64);
                     m = fx.bcx.ishl(m, sh);
                 }
                 acc = Some(match acc {
@@ -2974,6 +3273,57 @@ fn try_wide_vector_intrinsic<'tcx>(
                 });
             }
             ret.write_cvalue(fx, CValue::by_val(acc.unwrap(), ret.layout()));
+        }
+        "simd_extract" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(idx) = const_lane(fx, 1, vt.count * k) else { return false };
+            let c = wide_chunk(fx, vt.shape, k);
+            let per = u64::from(c.shape.lanes());
+            let (chunk_idx, lane) = (idx / per, (idx % per) as u8);
+            let x = op(fx, 0);
+            let chunk = if c.count == 1 {
+                load_wide_chunks(fx, x, c)[0]
+            } else {
+                mem(fx, x).offset_i64(fx, (chunk_idx * c.bytes) as i64).load(fx, c.ty, MemFlags::default())
+            };
+            let v = fx.bcx.extract_lane(c.shape, chunk, lane);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
+        }
+        "simd_insert" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            if wide_ty(fx, ret_ty) != Some((vt, k)) {
+                return false;
+            }
+            let c = wide_chunk(fx, vt.shape, k);
+            if c.count > 8 {
+                return false;
+            }
+            let Some(idx) = const_lane(fx, 1, vt.count * k) else { return false };
+            let (x, e) = (op(fx, 0), op(fx, 2));
+            let e = e.load_scalar(fx);
+            if fx.bcx.ty(e) != c.shape.lane_ty() {
+                return false;
+            }
+            let per = u64::from(c.shape.lanes());
+            let (chunk_idx, lane) = ((idx / per) as usize, (idx % per) as u8);
+            let mut chunks = load_wide_chunks(fx, x, c);
+            chunks[chunk_idx] = fx.bcx.insert_lane(c.shape, chunks[chunk_idx], lane, e);
+            store_wide_chunks(fx, ret, c, &chunks);
+        }
+        "simd_reduce_or" | "simd_reduce_and" | "simd_reduce_xor" | "simd_reduce_any" | "simd_reduce_all"
+        | "simd_reduce_add_unordered" | "simd_reduce_add_ordered" | "simd_reduce_mul_unordered"
+        | "simd_reduce_mul_ordered" | "simd_reduce_min" | "simd_reduce_max" => {
+            let Some((vt, k)) = wide_ty(fx, arg_ty(fx, 0)) else { return false };
+            let Some(plan) = plan_wide_reduce(fx, n, vt.shape, vt.signed) else { return false };
+            let c = wide_chunk(fx, vt.shape, k);
+            let x = op(fx, 0);
+            let init = matches!(
+                plan,
+                ReducePlan::Associative { has_init: true, .. } | ReducePlan::OrderedFloat { .. }
+            )
+            .then(|| op(fx, 1).load_scalar(fx));
+            let chunks = load_wide_chunks(fx, x, c);
+            emit_wide_reduce(fx, plan, init, ret, c.shape, chunks);
         }
         _ => return false,
     }
@@ -3107,6 +3457,8 @@ fn try_vector_intrinsic<'tcx>(
             let (a, b, c) = (load_v(fx, x, vt), load_v(fx, y, vt), load_v(fx, z, vt));
             let v = if has_x86_feature(fx, "fma") {
                 x86_fma_128(fx, vt.shape, a, b, c)
+            } else if is_aarch64(fx) {
+                fused_multiply_add(fx, vt.shape, a, b, c)
             } else {
                 let m = fx.bcx.vbinary(BinaryOp::Fmul, vt.shape, a, b);
                 fx.bcx.vbinary(BinaryOp::Fadd, vt.shape, m, c)
@@ -3342,6 +3694,13 @@ fn try_vector_intrinsic<'tcx>(
             // The high half of an 8-byte vector is a copy of the low half:
             // neutral for min/max/any/all, not for add.
             let float = vt.shape.is_float();
+            if matches!(n, "simd_reduce_any" | "simd_reduce_all") && !float {
+                let x = op(fx, 0);
+                let a = load_v(fx, x, vt);
+                let r = emit_reduce_any_all(fx, n == "simd_reduce_all", vt.shape, a);
+                ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+                return true;
+            }
             let (rop, shape) = match n {
                 "simd_reduce_add_unordered" if vt.bytes == 16 => {
                     (if float { BinaryOp::Fadd } else { BinaryOp::Iadd }, vt.shape)
@@ -3367,8 +3726,6 @@ fn try_vector_intrinsic<'tcx>(
                     },
                     vt.shape,
                 ),
-                "simd_reduce_any" if !float => (BinaryOp::Umax, vt.shape),
-                "simd_reduce_all" if !float => (BinaryOp::Umin, vt.shape),
                 _ => return false,
             };
             if is_wasm32(fx) && !wasm_supports_vreduce(rop, shape) {
@@ -3380,10 +3737,6 @@ fn try_vector_intrinsic<'tcx>(
             if n == "simd_reduce_add_ordered" {
                 let init = op(fx, 1).load_scalar(fx);
                 r = fx.bcx.binary(BinaryOp::Iadd, init, r);
-            }
-            if n == "simd_reduce_any" || n == "simd_reduce_all" {
-                let z = fx.bcx.iconst(shape.lane_ty(), 0);
-                r = fx.bcx.icmp(IntCC::Ne, r, z);
             }
             ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
         }
@@ -11660,4 +12013,218 @@ fn emit_wide_shuffle_chunks<'tcx>(
         })
         .collect();
     store_chunks(fx, ret, &v);
+}
+
+#[cfg(test)]
+mod wide_simd_tests {
+    use super::*;
+
+    #[test]
+    fn wide_chunk_selects_widest_supported_register() {
+        // 128 B (`k = 8`, e.g. `Simd<f32, 32>`, `Simd<u32, 32>`):
+        // AVX-512 -> 2 x V512, AVX2 -> 4 x V256, SSE2/AArch64/wasm32 -> 8 x V128.
+        assert_eq!(
+            wide_chunk_for(true, false, true, VecShape::F32x4, 8),
+            WideChunk { shape: VecShape::F32x16, ty: Type::V512, bytes: 64, count: 2 }
+        );
+        assert_eq!(
+            wide_chunk_for(true, false, true, VecShape::I32x4, 8),
+            WideChunk { shape: VecShape::I32x16, ty: Type::V512, bytes: 64, count: 2 }
+        );
+        assert_eq!(
+            wide_chunk_for(false, false, true, VecShape::F32x4, 8),
+            WideChunk { shape: VecShape::F32x8, ty: Type::V256, bytes: 32, count: 4 }
+        );
+        assert_eq!(
+            wide_chunk_for(false, false, false, VecShape::F32x4, 8),
+            WideChunk { shape: VecShape::F32x4, ty: Type::V128, bytes: 16, count: 8 }
+        );
+
+        // Byte/word lanes need AVX512BW for V512 chunking; otherwise V256 / V128.
+        assert_eq!(
+            wide_chunk_for(true, true, true, VecShape::I8x16, 8),
+            WideChunk { shape: VecShape::I8x64, ty: Type::V512, bytes: 64, count: 2 }
+        );
+        assert_eq!(
+            wide_chunk_for(true, false, true, VecShape::I8x16, 8),
+            WideChunk { shape: VecShape::I8x32, ty: Type::V256, bytes: 32, count: 4 }
+        );
+        assert_eq!(
+            wide_chunk_for(true, false, false, VecShape::I16x8, 4),
+            WideChunk { shape: VecShape::I16x8, ty: Type::V128, bytes: 16, count: 4 }
+        );
+
+        // 64 B (`k = 4`): AVX-512 -> 1 x V512, AVX2 -> 2 x V256, SSE2 -> 4 x V128.
+        assert_eq!(
+            wide_chunk_for(true, false, true, VecShape::F64x2, 4),
+            WideChunk { shape: VecShape::F64x8, ty: Type::V512, bytes: 64, count: 1 }
+        );
+        assert_eq!(
+            wide_chunk_for(false, false, true, VecShape::F64x2, 4),
+            WideChunk { shape: VecShape::F64x4, ty: Type::V256, bytes: 32, count: 2 }
+        );
+        assert_eq!(
+            wide_chunk_for(false, false, false, VecShape::F64x2, 4),
+            WideChunk { shape: VecShape::F64x2, ty: Type::V128, bytes: 16, count: 4 }
+        );
+
+        // Non-power-of-two multiples: `k = 3` -> 3 x V128; `k = 6` -> 3 x V256 or 6 x V128.
+        assert_eq!(
+            wide_chunk_for(true, true, true, VecShape::F32x4, 3),
+            WideChunk { shape: VecShape::F32x4, ty: Type::V128, bytes: 16, count: 3 }
+        );
+        assert_eq!(
+            wide_chunk_for(true, true, true, VecShape::F32x4, 6),
+            WideChunk { shape: VecShape::F32x8, ty: Type::V256, bytes: 32, count: 3 }
+        );
+    }
+
+    #[test]
+    fn bitmask_all_ones_matches_lane_counts() {
+        let shapes = [
+            (VecShape::I64x2, Type::I32, 0x3u64),
+            (VecShape::I32x4, Type::I32, 0xfu64),
+            (VecShape::I16x8, Type::I32, 0xffu64),
+            (VecShape::I8x16, Type::I32, 0xffffu64),
+            (VecShape::I64x4, Type::I32, 0xfu64),
+            (VecShape::I32x8, Type::I32, 0xffu64),
+            (VecShape::I16x16, Type::I32, 0xffffu64),
+            (VecShape::I8x32, Type::I32, 0xffff_ffffu64),
+            (VecShape::I64x8, Type::I32, 0xffu64),
+            (VecShape::I32x16, Type::I32, 0xffffu64),
+            (VecShape::I16x32, Type::I32, 0xffff_ffffu64),
+            (VecShape::I8x64, Type::I64, u64::MAX),
+        ];
+        for (shape, want_ty, want_bits) in shapes {
+            let (ty, imm) = bitmask_all_ones_const(shape);
+            assert_eq!(ty, want_ty, "{shape}");
+            assert_eq!((imm as u64) & ty.mask(), want_bits, "{shape}");
+            if ty == Type::I32 {
+                // Must be sign-extended `i32` so x86 `cmp r32, imm` accepts -1 for 32-lane masks.
+                assert_eq!(imm, (want_bits as u32 as i32) as i64, "{shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn fold_tree_preserves_order_for_all_lengths() {
+        for n in 1..=9usize {
+            let items: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+            let got = fold_tree(items, |mut a, b| {
+                a.extend(b);
+                a
+            });
+            let want: Vec<usize> = (0..n).collect();
+            assert_eq!(got, want, "n={n}");
+        }
+    }
+
+    #[cfg(feature = "backend")]
+    #[test]
+    fn pairwise_v128_reductions_verify_interp_and_compile_all_targets() {
+        use forge_interp::{Interpreter, Val};
+        use forge_ir::builder::{FunctionBuilder, SsaState};
+        use forge_ir::{Function, Linkage, Module, Signature};
+
+        let cases: &[(&str, BinaryOp, VecShape, bool)] = &[
+            ("band_i8", BinaryOp::Band, VecShape::I8x16, true),
+            ("bor_i16", BinaryOp::Bor, VecShape::I16x8, true),
+            ("bxor_i32", BinaryOp::Bxor, VecShape::I32x4, true),
+            ("imul_i8", BinaryOp::Imul, VecShape::I8x16, false),
+            ("imul_i16", BinaryOp::Imul, VecShape::I16x8, true),
+            ("imul_i32", BinaryOp::Imul, VecShape::I32x4, true),
+            ("smin_i32", BinaryOp::Smin, VecShape::I32x4, true),
+            ("umax_i8", BinaryOp::Umax, VecShape::I8x16, true),
+            ("fadd_f32", BinaryOp::Fadd, VecShape::F32x4, true),
+            ("fmul_f64", BinaryOp::Fmul, VecShape::F64x2, true),
+        ];
+
+        let build_mod = |wasm_only: bool| {
+            let mut m = Module::new();
+            if wasm_only {
+                m.decls.ptr_32 = true;
+                m.decls.wasm_features.insert(forge_ir::WasmFeatures::SIMD128);
+            }
+            for &(name, bop, shape, wasm_ok) in cases {
+                if wasm_only && !wasm_ok {
+                    continue;
+                }
+                let sig = Signature::new(&[Type::V128, Type::V128], &[shape.lane_ty()]);
+                let id = m.declare_func(name, sig.clone(), Linkage::Export);
+                let mut f = if wasm_only {
+                    Function::new_with_ptr(name, sig, true)
+                } else {
+                    Function::new(name.to_owned(), sig)
+                };
+                let mut ssa = SsaState::default();
+                let mut bcx = FunctionBuilder::new(&mut f, &mut ssa);
+                let entry = bcx.create_block();
+                let a = bcx.append_block_param(entry, Type::V128);
+                let b = bcx.append_block_param(entry, Type::V128);
+                bcx.switch_to_block(entry);
+                bcx.seal_block(entry);
+                let mut cur = bcx.vbinary(bop, shape, a, b);
+                let lane_bytes = (shape.lane_bits() / 8) as usize;
+                let mut shift = 8usize;
+                while shift >= lane_bytes {
+                    let idx: [u8; 16] = std::array::from_fn(|i| ((i + shift) % 16) as u8);
+                    let hi = bcx.shuffle(cur, cur, idx);
+                    cur = bcx.vbinary(bop, shape, cur, hi);
+                    shift /= 2;
+                }
+                let out = bcx.extract_lane(shape, cur, 0);
+                bcx.ret(&[out]);
+                bcx.finalize();
+                m.define_func(id, f);
+            }
+            forge_ir::verify::verify_module(&m).unwrap();
+            m
+        };
+
+        let m = build_mod(false);
+        let mut interp = Interpreter::new(&m);
+        let a_bytes: [u8; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+        let b_bytes: [u8; 16] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32];
+        let va = Val::new(Type::V128, u128::from_le_bytes(a_bytes));
+        let vb = Val::new(Type::V128, u128::from_le_bytes(b_bytes));
+
+        let want_i8_mul = a_bytes.iter().zip(&b_bytes).fold(1u8, |acc, (&x, &y)| acc.wrapping_mul(x.wrapping_mul(y)));
+        assert_eq!(interp.call("imul_i8", &[va, vb]).unwrap()[0].bits as u8, want_i8_mul);
+
+        let a_i32 = [3i32, -5, 7, -11];
+        let b_i32 = [2i32, 4, -6, 8];
+        let va32 = Val::new(Type::V128, u128::from_le_bytes(unsafe { std::mem::transmute::<[i32; 4], [u8; 16]>(a_i32) }));
+        let vb32 = Val::new(Type::V128, u128::from_le_bytes(unsafe { std::mem::transmute::<[i32; 4], [u8; 16]>(b_i32) }));
+        let want_i32_mul = a_i32.iter().zip(&b_i32).fold(1i32, |acc, (&x, &y)| acc.wrapping_mul(x.wrapping_mul(y)));
+        assert_eq!(interp.call("imul_i32", &[va32, vb32]).unwrap()[0].bits as i32, want_i32_mul);
+        let want_i32_xor = a_i32.iter().zip(&b_i32).fold(0i32, |acc, (&x, &y)| acc ^ (x ^ y));
+        assert_eq!(interp.call("bxor_i32", &[va32, vb32]).unwrap()[0].bits as i32, want_i32_xor);
+        let want_i32_smin = a_i32.iter().zip(&b_i32).map(|(&x, &y)| x.min(y)).min().unwrap();
+        assert_eq!(interp.call("smin_i32", &[va32, vb32]).unwrap()[0].bits as i32, want_i32_smin);
+
+        let a_f32 = [1.5f32, -2.25, 4.0, 0.5];
+        let b_f32 = [0.25f32, 3.0, -1.5, 2.0];
+        let vaf32 = Val::new(Type::V128, u128::from_le_bytes(unsafe { std::mem::transmute::<[f32; 4], [u8; 16]>(a_f32) }));
+        let vbf32 = Val::new(Type::V128, u128::from_le_bytes(unsafe { std::mem::transmute::<[f32; 4], [u8; 16]>(b_f32) }));
+        let want_f32_add: f32 = a_f32.iter().zip(&b_f32).map(|(&x, &y)| x + y).sum();
+        assert_eq!(f32::from_bits(interp.call("fadd_f32", &[vaf32, vbf32]).unwrap()[0].bits as u32), want_f32_add);
+
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let options = forge::CompileOptions {
+                triple: triple.to_owned(),
+                opt_level: forge::OptLevel::O2,
+                verify: true,
+                ..Default::default()
+            };
+            assert!(!forge::compile_module(m.clone(), &options).unwrap().is_empty(), "{triple}");
+        }
+        let wm = build_mod(true);
+        let wopts = forge::CompileOptions {
+            triple: "wasm32-unknown-unknown".to_owned(),
+            opt_level: forge::OptLevel::O2,
+            verify: true,
+            ..Default::default()
+        };
+        assert!(!forge::compile_module(wm, &wopts).unwrap().is_empty(), "wasm32");
+    }
 }
