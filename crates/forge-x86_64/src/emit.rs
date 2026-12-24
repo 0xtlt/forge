@@ -1964,7 +1964,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VexBlendv { .. }
         | MInst::VexMovmsk256 { .. }
         | MInst::Fma { .. }
-        | MInst::Vpdpbusd { .. }
+        | MInst::AvxVnni { .. }
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
         | MInst::VAluPool { .. }
@@ -4122,7 +4122,7 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VexBlendv { rd, .. }
         | MInst::VexMovmsk256 { rd, .. }
         | MInst::Fma { rd, .. }
-        | MInst::Vpdpbusd { rd, .. }
+        | MInst::AvxVnni { rd, .. }
         | MInst::StackAddr { rd, .. }
         | MInst::SymbolAddr { rd, got: false, .. }
         | MInst::Mov { rd, .. }
@@ -4658,7 +4658,7 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VexMaskLoad { wide: true, .. }
         | MInst::VexGatherD256 { .. }
         | MInst::VexMaskStore { wide: true, .. }
-        | MInst::Vpdpbusd { wide: true, .. }
+        | MInst::AvxVnni { wide: true, .. }
         | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
@@ -4907,7 +4907,10 @@ fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::AESENC
         | sse::AESENCLAST
         | sse::AESDEC
-        | sse::AESDECLAST => Some(V3),
+        | sse::AESDECLAST
+        | sse::GF2P8MULB
+        | sse::GF2P8AFFINEQB
+        | sse::GF2P8AFFINEINVQB => Some(V3),
 
         // Explicitly kept legacy (SHA-NI has no VEX form; implicit-xmm0 blends are not listed).
         _ => None,
@@ -7456,11 +7459,11 @@ impl Emitter<'_> {
                 let opc = if pd { 0x2F } else { 0x2E };
                 enc::vex_rm(self.code, VexMap::Of38, VexPp::P66, false, wide, opc, h(rs), h(mask), m);
             }
-            MInst::Vpdpbusd { wide, rd, acc, rn, rm } => {
+            MInst::AvxVnni { op, wide, rd, acc, rn, rm } => {
                 let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
                 let copy = if wide { Self::vmovaps256 } else { Self::movaps };
-                // Sources are not interchangeable: n's bytes are unsigned,
-                // m's are signed. An aliased output may not clobber either.
+                // `d` receives the accumulator before the instruction runs;
+                // an aliased output may not clobber either multiplicand.
                 let dst = if d != a && (d == n || d == m) {
                     self.xscratch_mask = None;
                     self.frame.xscratch
@@ -7468,7 +7471,7 @@ impl Emitter<'_> {
                     d
                 };
                 copy(self, dst, a);
-                enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, false, wide, 0x50, dst, n, m);
+                enc::vex_rr(self.code, VexMap::Of38, VexPp::P66, false, wide, op as u8, dst, n, m);
                 copy(self, d, dst);
             }
             MInst::Fma { op, kind, rd, ra, rb, rc } => {
@@ -8790,7 +8793,8 @@ pub fn encode_inst_avx(mi: &MInst, flags_live: bool, avx2: bool, ymm: bool) -> R
     encode_inst_with(mi, flags_live, crate::X86Features { avx: true, avx2, ..Default::default() }, ymm)
 }
 
-fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, ymm: bool) -> Result<Vec<u8>, CodegenError> {
+/// Like [`encode_inst`], with arbitrary target features and YMM register width.
+pub fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, ymm: bool) -> Result<Vec<u8>, CodegenError> {
     let frame = Frame {
         win64: false,
         win64_abi: false,
@@ -9139,21 +9143,24 @@ mod tests {
     }
 
     #[test]
-    fn vpdpbusd_vex_encodes_both_widths_and_preserves_aliased_sources() {
+    fn avx_vnni_vex_encodes_all_ops_both_widths_and_preserves_aliased_sources() {
         let x = |n| Reg::preg(crate::regs::xmm(n));
         let avx_vnni = crate::X86Features::from_names(["avxvnni"]);
-        for wide in [false, true] {
-            let mi = |dst| MInst::Vpdpbusd { wide, rd: x(dst), acc: x(0), rn: x(1), rm: x(2) };
-            let bytes = |dst| encode_inst_with(&mi(dst), false, avx_vnni, wide).unwrap();
-            // {vex} vpdpbusd ymm0, ymm1, ymm2 (without L when using xmm).
-            assert_eq!(bytes(0), [0xc4, 0xe2, 0x71 | (u8::from(wide) << 2), 0x50, 0xc2]);
-            for src in [1, 2] {
-                // Use scratch for the accumulator so copying it does not
-                // overwrite either input. Copy the result back afterward.
-                let code = bytes(src);
-                assert_eq!(code.len(), 14);
-                assert_eq!(&code[..4], &[0xc5, 0x78 | (u8::from(wide) << 2), 0x28, 0xf8]);
-                assert_eq!(&code[4..9], &[0xc4, 0x62, 0x71 | (u8::from(wide) << 2), 0x50, 0xfa]);
+        for op in [VnniOp::Busd, VnniOp::Busds, VnniOp::Wssd, VnniOp::Wssds] {
+            let opc = op as u8;
+            for wide in [false, true] {
+                let mi = |dst| MInst::AvxVnni { op, wide, rd: x(dst), acc: x(0), rn: x(1), rm: x(2) };
+                let bytes = |dst| encode_inst_with(&mi(dst), false, avx_vnni, wide).unwrap();
+                // {vex} vpdp* ymm0, ymm1, ymm2 (without L when using xmm).
+                assert_eq!(bytes(0), [0xc4, 0xe2, 0x71 | (u8::from(wide) << 2), opc, 0xc2]);
+                for src in [1, 2] {
+                    // Use scratch for the accumulator so copying it does not
+                    // overwrite either input. Copy the result back afterward.
+                    let code = bytes(src);
+                    assert_eq!(code.len(), 14);
+                    assert_eq!(&code[..4], &[0xc5, 0x78 | (u8::from(wide) << 2), 0x28, 0xf8]);
+                    assert_eq!(&code[4..9], &[0xc4, 0x62, 0x71 | (u8::from(wide) << 2), opc, 0xfa]);
+                }
             }
         }
     }
@@ -9164,7 +9171,15 @@ mod tests {
     #[test]
     fn all_upper_twins_encode_cleanly_across_operand_slots() {
         let s = |n: u8| Reg::preg(crate::regs::simd(n));
-        let features = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, avx512bw: true, ..Default::default() };
+        let features = crate::X86Features {
+            avx: true,
+            avx2: true,
+            gfni: true,
+            avx512f: true,
+            avx512vl: true,
+            avx512bw: true,
+            ..Default::default()
+        };
         let enc = |mi: &MInst| encode_inst_with(mi, false, features, true).unwrap();
         let ll = VecLen::L256;
 
@@ -9210,6 +9225,7 @@ mod tests {
             (sse::PUNPCKHDQ, &evex::VPUNPCKHDQ),
             (sse::PUNPCKLQDQ, &evex::VPUNPCKLQDQ),
             (sse::PUNPCKHQDQ, &evex::VPUNPCKHQDQ),
+            (sse::GF2P8MULB, &evex::VGF2P8MULB),
         ] {
             for mask in 0..8u8 {
                 let rd = if mask & 1 != 0 { 16 } else { 1 };
@@ -9224,16 +9240,22 @@ mod tests {
             }
         }
 
-        // PALIGNR -> vpalignr
-        for mask in 0..8u8 {
-            let rd = if mask & 1 != 0 { 16 } else { 1 };
-            let rn = if mask & 2 != 0 { 19 } else { 2 };
-            let rm = if mask & 4 != 0 { 28 } else { 3 };
-            let got = enc(&MInst::VexAluImm256 { op: sse::PALIGNR, rd: s(rd), rn: s(rn), rm: s(rm), imm: 8 });
-            if mask == 0 {
-                assert_eq!(got[0], 0xC4);
-            } else {
-                assert_eq!(got, evex_rr_bytes(&evex::VPALIGNR, ll, rd, rn, rm, 8), "PALIGNR mask={mask:#b}");
+        // PALIGNR -> vpalignr, GF2P8AFFINE* -> vgf2p8affine*
+        for (op, ev, imm) in [
+            (sse::PALIGNR, &evex::VPALIGNR, 8u8),
+            (sse::GF2P8AFFINEQB, &evex::VGF2P8AFFINEQB, 0x63u8),
+            (sse::GF2P8AFFINEINVQB, &evex::VGF2P8AFFINEINVQB, 0x5au8),
+        ] {
+            for mask in 0..8u8 {
+                let rd = if mask & 1 != 0 { 16 } else { 1 };
+                let rn = if mask & 2 != 0 { 19 } else { 2 };
+                let rm = if mask & 4 != 0 { 28 } else { 3 };
+                let got = enc(&MInst::VexAluImm256 { op, rd: s(rd), rn: s(rn), rm: s(rm), imm });
+                if mask == 0 {
+                    assert_eq!(got[0], 0xC4, "{}", ev.name);
+                } else {
+                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rm, imm), "{} mask={mask:#b}", ev.name);
+                }
             }
         }
 

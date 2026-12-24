@@ -218,7 +218,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 .filter(|f| {
                     matches!(
                         *f,
-                        "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
+                        "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "gfni" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
                         | "avx512vpopcntdq" | "avx512bf16"
                     )
                 })

@@ -37,6 +37,8 @@ pub enum Feature {
     Bf16,
     /// AVX512CD.
     Cd,
+    /// GFNI, with AVX512F for the EVEX form.
+    Gfni,
 }
 
 /// Register class of one operand.
@@ -238,6 +240,7 @@ impl EvexOp {
             Feature::Vpopcntdq => features.avx512vpopcntdq,
             Feature::Bf16 => features.avx512bf16,
             Feature::Cd => features.avx512cd,
+            Feature::Gfni => features.gfni,
         };
         features.avx512f && own && (matches!(ll, VecLen::L512) || features.avx512vl) && self.has_len(ll)
     }
@@ -385,7 +388,7 @@ const ANY: u8 = L128 | L256 | L512;
 /// 256 and 512 bits: the forms that move whole 128-bit lanes.
 const WIDE: u8 = L256 | L512;
 
-use Feature::{Bf16, Bw, Cd, Dq, F, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
+use Feature::{Bf16, Bw, Cd, Dq, F, Gfni, Ifma, Vbmi, Vpclmulqdq, Vpopcntdq};
 use Masking::{Merge as MK, None as M0, Zero as MZ};
 use Tuple::{EighthMem, Full, FullMem, Half, HalfMem, Mem128, QuarterMem, Scalar, Tuple2, Tuple4, Tuple8};
 use VexMap::{Of, Of3a, Of38};
@@ -753,6 +756,11 @@ evex_ops! {
 
     // ---- unaligned byte select from each quadword
     VPMULTISHIFTQB = "vpmultishiftqb", Of38, P66, W1, 0x83, RVM, Full, Vbmi, ANY, MZ, BC;
+
+    // ---- Galois Field New Instructions (GFNI)
+    VGF2P8MULB = "vgf2p8mulb", Of38, P66, W0, 0xCF, RVM, FullMem, Gfni, ANY, MZ, NB;
+    VGF2P8AFFINEQB = "vgf2p8affineqb", Of3a, P66, W1, 0xCE, RVMI, Full, Gfni, ANY, MZ, BC;
+    VGF2P8AFFINEINVQB = "vgf2p8affineinvqb", Of3a, P66, W1, 0xCF, RVMI, Full, Gfni, ANY, MZ, BC;
 }
 
 #[cfg(test)]
@@ -800,6 +808,16 @@ mod tests {
             [0x62, 0xF2, 0x75, 0x49, 0x64, 0xC2]
         );
         assert_eq!(bytes(&VPADDD, rr(L512, 16, 17, 18)), [0x62, 0xA1, 0x75, 0x40, 0xFE, 0xC2]);
+        assert_eq!(bytes(&VGF2P8MULB, rr(L512, 0, 1, 2)), [0x62, 0xF2, 0x75, 0x48, 0xCF, 0xC2]);
+        assert_eq!(bytes(&VGF2P8MULB, rr(L512, 16, 17, 18)), [0x62, 0xA2, 0x75, 0x40, 0xCF, 0xC2]);
+        assert_eq!(
+            bytes(&VGF2P8AFFINEQB, EvexArgs { imm: 0x63, ..rr(L512, 0, 1, 2) }),
+            [0x62, 0xF3, 0xF5, 0x48, 0xCE, 0xC2, 0x63]
+        );
+        assert_eq!(
+            bytes(&VGF2P8AFFINEINVQB, EvexArgs { imm: 0x63, ..rr(L512, 16, 17, 18) }),
+            [0x62, 0xA3, 0xF5, 0x40, 0xCF, 0xC2, 0x63]
+        );
     }
 
     #[test]
@@ -944,8 +962,19 @@ mod tests {
         assert!(!VPLZCNTD.enabled(VecLen::L512, &f));
         assert!(VPLZCNTD.enabled(VecLen::L512, &X86Features::from_names(["avx512cd"])));
         assert!(!VPLZCNTD.enabled(VecLen::L256, &X86Features::from_names(["avx512cd"])));
+        assert!(!VGF2P8MULB.enabled(VecLen::L512, &f));
+        assert!(!VGF2P8AFFINEQB.enabled(VecLen::L512, &f));
+        assert!(!VGF2P8AFFINEINVQB.enabled(VecLen::L512, &f));
+        let gfni_f = X86Features::from_names(["avx512f", "gfni"]);
+        let gfni_vl = X86Features::from_names(["avx512vl", "gfni"]);
+        for op in [&VGF2P8MULB, &VGF2P8AFFINEQB, &VGF2P8AFFINEINVQB] {
+            assert!(op.enabled(VecLen::L512, &gfni_f), "{}", op.name);
+            assert!(!op.enabled(VecLen::L256, &gfni_f), "{}", op.name);
+            assert!(op.enabled(VecLen::L128, &gfni_vl) && op.enabled(VecLen::L256, &gfni_vl), "{}", op.name);
+            assert!(!op.enabled(VecLen::L256, &X86Features::from_names(["gfni", "avx2"])), "{}", op.name);
+        }
         let all = X86Features::from_names([
-            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd",
+            "avx512vl", "avx512bw", "avx512dq", "avx512ifma", "vpclmulqdq", "avx512vbmi", "avx512vpopcntdq", "avx512bf16", "avx512cd", "gfni",
         ]);
         for op in ALL {
             for ll in VecLen::ALL {

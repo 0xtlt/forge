@@ -71,8 +71,10 @@ pub enum X86IntrinsicKind {
     Avx2Insert128,
     /// 256-bit AVX2 variable byte blend (`vpblendvb`): `(v256, v256, v256) -> v256`.
     Avx2Blendv256,
-    /// 128-/256-bit AVX-VNNI wrapping unsigned-byte x signed-byte dot product.
+    /// 128-/256-bit AVX-VNNI dot products (`vpdp{busd,busds,wssd,wssds}`): `(acc, a, b) -> v`.
     AvxVnni,
+    /// 128-/256-bit GFNI Galois Field ops (`vgf2p8mulb`, `vgf2p8affineqb`, `vgf2p8affineinvqb`): `(v, v) -> v`.
+    Gfni,
     /// Masked 256-bit i32 gather with signed i32 indices: `(ptr, src, indices, mask) -> v256`.
     Avx2GatherD256,
     /// 256-bit VPCLMULQDQ carry-less multiply of one qword per 128-bit lane
@@ -215,6 +217,8 @@ impl X86Req {
     pub const BF16: Self = Self(1 | 256);
     /// AVX512F and AVX512CD.
     pub const CD: Self = Self(1 | 512);
+    /// AVX512F and GFNI: the `EVEX` Galois Field instructions.
+    pub const GFNI: Self = Self(1 | 1024);
 
     /// Both sets of features.
     #[must_use]
@@ -275,6 +279,11 @@ impl X86Req {
     /// Whether this needs AVX512CD.
     pub const fn avx512cd(self) -> bool {
         self.0 & 512 != 0
+    }
+
+    /// Whether this needs GFNI.
+    pub const fn gfni(self) -> bool {
+        self.0 & 1024 != 0
     }
 }
 
@@ -507,6 +516,20 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     // AVX-VNNI (VEX only): the accumulator is the first operand.
     spec("vpdpbusd_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
     spec("vpdpbusd_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpbusds_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpbusds_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpwssd_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpwssd_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpwssds_128", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+    spec("vpdpwssds_256", X86IntrinsicKind::AvxVnni, X86ImmKind::None, true),
+
+    // GFNI 128-bit (legacy SSE or VEX.128 with `+avx`) and 256-bit (`+gfni,+avx`): (v, v) -> v.
+    spec("vgf2p8mulb_128", X86IntrinsicKind::Gfni, X86ImmKind::None, true),
+    spec("vgf2p8mulb_256", X86IntrinsicKind::Gfni, X86ImmKind::None, true),
+    spec("vgf2p8affineqb_128", X86IntrinsicKind::Gfni, X86ImmKind::U8, true),
+    spec("vgf2p8affineqb_256", X86IntrinsicKind::Gfni, X86ImmKind::U8, true),
+    spec("vgf2p8affineinvqb_128", X86IntrinsicKind::Gfni, X86ImmKind::U8, true),
+    spec("vgf2p8affineinvqb_256", X86IntrinsicKind::Gfni, X86ImmKind::U8, true),
 
     // VPCLMULQDQ 256-bit carry-less multiply (`+vpclmulqdq`): (v256, v256) -> v256.
     spec("vpclmulqdq_256", X86IntrinsicKind::Vpclmulqdq256, X86ImmKind::U8, true),
@@ -876,6 +899,11 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     // VPCLMULQDQ `EVEX.512` carry-less multiply of one qword per 128-bit lane: (v512, v512) -> v512.
     evex("vpclmulqdq_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::VPCLMULQDQ),
 
+    // GFNI `EVEX.512` Galois Field ops (`+gfni,+avx512f`): (v512, v512) -> v512.
+    evex("vgf2p8mulb_512", X86IntrinsicKind::EvexBinary, X86ImmKind::None, X86Req::GFNI),
+    evex("vgf2p8affineqb_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::GFNI),
+    evex("vgf2p8affineinvqb_512", X86IntrinsicKind::EvexBinaryImm, X86ImmKind::U8, X86Req::GFNI),
+
     // AVX-512 shifts by the count in the low quadword of an xmm: (v, v128) -> v.
     evex("vpsllw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
     evex("vpsrlw_512", X86IntrinsicKind::EvexShiftCount, X86ImmKind::None, X86Req::BW),
@@ -1207,11 +1235,15 @@ mod tests {
         assert!(lookup_x86_intrinsic("__forge_x86_vrndscaleps_512").is_none(), "`vrndscale` takes its immediate");
         assert!(X86Req::IFMA.avx512f() && X86Req::IFMA.avx512ifma() && !X86Req::IFMA.vpclmulqdq());
         assert!(X86Req::VPCLMULQDQ.avx512f() && X86Req::VPCLMULQDQ.vpclmulqdq() && !X86Req::VPCLMULQDQ.avx512vl());
+        assert!(X86Req::GFNI.avx512f() && X86Req::GFNI.gfni() && !X86Req::GFNI.avx512vl() && !X86Req::GFNI.vpclmulqdq());
         assert!(X86Req::VBMI.avx512f() && X86Req::VBMI.avx512vbmi() && !X86Req::VBMI.avx512ifma() && !X86Req::IFMA.avx512vbmi());
         for (sym, req) in [
             ("__forge_x86_vpmadd52luq_256", X86Req::IFMA.with(X86Req::VL)),
             ("__forge_x86_vpmadd52huq_512", X86Req::IFMA),
             ("__forge_x86_vpclmulqdq_512_17", X86Req::VPCLMULQDQ),
+            ("__forge_x86_vgf2p8mulb_512", X86Req::GFNI),
+            ("__forge_x86_vgf2p8affineqb_512_99", X86Req::GFNI),
+            ("__forge_x86_vgf2p8affineinvqb_512_255", X86Req::GFNI),
             ("__forge_x86_vpermvarb_512", X86Req::VBMI),
             ("__forge_x86_vpermi2b_256", X86Req::VBMI.with(X86Req::VL)),
             ("__forge_x86_vpmultishiftqb_128", X86Req::VBMI.with(X86Req::VL)),
@@ -1220,6 +1252,38 @@ mod tests {
             assert_eq!(spec.req, req, "`{sym}`");
             assert!(spec.pure, "`{sym}`");
         }
+    }
+
+    #[test]
+    fn avx_vnni_and_gfni_lookup_and_purity() {
+        for op in ["vpdpbusd", "vpdpbusds", "vpdpwssd", "vpdpwssds"] {
+            for width in ["128", "256"] {
+                let sym = format!("{X86_INTRINSIC_PREFIX}{op}_{width}");
+                let (spec, imm) = lookup_x86_intrinsic(&sym).unwrap();
+                assert_eq!((spec.kind, spec.pure, spec.req, imm), (X86IntrinsicKind::AvxVnni, true, X86Req::NONE, None));
+                assert!(lookup_x86_intrinsic(&format!("{sym}_0")).is_none(), "`{sym}` takes no immediate");
+            }
+        }
+        for width in ["128", "256"] {
+            let mul = format!("{X86_INTRINSIC_PREFIX}vgf2p8mulb_{width}");
+            let (spec, imm) = lookup_x86_intrinsic(&mul).unwrap();
+            assert_eq!((spec.kind, spec.pure, spec.req, imm), (X86IntrinsicKind::Gfni, true, X86Req::NONE, None));
+            assert!(lookup_x86_intrinsic(&format!("{mul}_0")).is_none(), "`{mul}` takes no immediate");
+
+            for op in ["vgf2p8affineqb", "vgf2p8affineinvqb"] {
+                let base = format!("{X86_INTRINSIC_PREFIX}{op}_{width}");
+                assert!(lookup_x86_intrinsic(&base).is_none(), "`{base}` requires an imm8 suffix");
+                for imm8 in [0u8, 0x63, 0xff] {
+                    let (spec, imm) = lookup_x86_intrinsic(&format!("{base}_{imm8}")).unwrap();
+                    assert_eq!((spec.kind, spec.pure, spec.req, imm), (X86IntrinsicKind::Gfni, true, X86Req::NONE, Some(imm8)));
+                }
+                assert!(lookup_x86_intrinsic(&format!("{base}_256")).is_none());
+            }
+        }
+        // 512-bit GFNI forms require EVEX + GFNI.
+        assert!(lookup_x86_intrinsic("__forge_x86_vgf2p8mulb_512_0").is_none());
+        assert!(lookup_x86_intrinsic("__forge_x86_vgf2p8affineqb_512").is_none());
+        assert!(lookup_x86_intrinsic("__forge_x86_vgf2p8affineinvqb_512_256").is_none());
     }
 
     #[test]

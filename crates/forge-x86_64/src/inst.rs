@@ -606,6 +606,10 @@ pub mod sse {
     pub const SHA256MSG1: SseOp = n(0x0F38CC);
     pub const SHA256MSG2: SseOp = n(0x0F38CD);
     pub const SHA1RNDS4: SseOp = n(0x0F3ACC);
+    /// GFNI (`+gfni`): legacy SSE has REX.W=0; VEX uses W=0 for `mulb` and W=1 for `affine*`.
+    pub const GF2P8MULB: SseOp = p(0x0F38CF);
+    pub const GF2P8AFFINEQB: SseOp = pw(0x0F3ACE);
+    pub const GF2P8AFFINEINVQB: SseOp = pw(0x0F3ACF);
 }
 
 /// Atomic read-modify-write ops implemented with a `cmpxchg` loop.
@@ -679,6 +683,20 @@ pub enum FmaKind {
     Pd128,
     Ps256,
     Pd256,
+}
+
+/// VEX-encoded AVX-VNNI dot-product opcode (`VEX.66.0F38.W0 50..53`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum VnniOp {
+    /// `vpdpbusd` (`0x50`): unsigned bytes * signed bytes -> wrapping i32.
+    Busd = 0x50,
+    /// `vpdpbusds` (`0x51`): unsigned bytes * signed bytes -> saturating i32.
+    Busds = 0x51,
+    /// `vpdpwssd` (`0x52`): signed words * signed words -> wrapping i32.
+    Wssd = 0x52,
+    /// `vpdpwssds` (`0x53`): signed words * signed words -> saturating i32.
+    Wssds = 0x53,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -881,8 +899,9 @@ pub enum MInst {
     EvexMaskStore { op: &'static EvexOp, ll: VecLen, kw: KWidth, k: Reg, rs: Reg, mem: AMode },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
-    /// VEX VPDPBUSD, whose destination is also the accumulator.
-    Vpdpbusd { wide: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// VEX AVX-VNNI dot product (`vpdp{busd,busds,wssd,wssds}`), whose
+    /// destination is also the accumulator.
+    AvxVnni { op: VnniOp, wide: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// Destructive SSE op: rd = rn op rm.
     VAlu { op: SseOp, comm: bool, rd: Reg, rn: Reg, rm: Reg },
     /// SSE op with unaligned memory operand: rd = op([mem]).
@@ -1114,7 +1133,7 @@ impl MInst {
                 v(mask, Use);
                 v(base, Use);
             }
-            MInst::Vpdpbusd { rd, acc, rn, rm, .. } => {
+            MInst::AvxVnni { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
                 v(rn, Use);
@@ -1388,7 +1407,7 @@ impl MInst {
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
-                | MInst::Vpdpbusd { .. }
+                | MInst::AvxVnni { .. }
                 | MInst::EvexTern { .. }
                 | MInst::EvexTernMem { .. }
                 | MInst::EvexK { mode: KMode::Merge, .. }
@@ -1502,7 +1521,7 @@ impl MInst {
                 | MInst::VexGatherD256 { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
-                | MInst::Vpdpbusd { .. }
+                | MInst::AvxVnni { .. }
                 | MInst::SymbolAddr { .. }
                 | MInst::TlsExec { initial: false, .. }
                 | MInst::StackAddr { .. }
