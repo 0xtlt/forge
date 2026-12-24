@@ -1596,7 +1596,7 @@ impl<'a> Lower<'a> {
             let hi = self.new_vreg(RegClass::Vector);
             let lo = self.new_vreg(RegClass::Vector);
             self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: lm });
-            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: rm });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm });
             self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
             return;
         }
