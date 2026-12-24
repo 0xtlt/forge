@@ -1550,8 +1550,9 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
 
 /// Aligns genuine non-cold loop headers after branch relaxation: tight loops
 /// (<= 32B) without calls to 32 bytes so the entire loop fits in a single
-/// fetch/op-cache window, and other loops to 16 bytes. Returns the largest
-/// alignment actually applied (0, 16, or 32) so the function alignment
+/// fetch/op-cache window, and other loops to 16 bytes. A short loop with
+/// another path jumping back into its body can use a full 64-byte line.
+/// Returns the largest alignment actually applied so the function alignment
 /// preserves those offsets at runtime. Skipped for `skip_fetch_padding`
 /// builds (size-optimized or link-isolated cold) and PGO-unexecuted
 /// functions.
@@ -1633,6 +1634,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         slack: u16,
     }
     let mut rel8s: Vec<Rel8Span> = Vec::new();
+    let mut side_entry = vec![false; merged.len()];
     for fx in &ec.fixups {
         if fx.kind != FixKind::Rel8 {
             continue;
@@ -1649,7 +1651,15 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let hi = fx.at.max(tgt);
         let c0 = merged.partition_point(|&(p, _)| p <= lo);
         let c1 = merged.partition_point(|&(p, _)| p <= hi);
+        // A later hot path rejoins inside the short loop. Its return
+        // jump does not span the header and so consumes no padding slack.
         if c0 == c1 {
+            if c0 != 0 && fx.src_block != NONE && fx.at > tgt && ec.code[fx.at as usize - 1] == 0xeb {
+                let (t, end) = merged[c0 - 1];
+                if t < tgt && tgt < end && end <= fx.at {
+                    side_entry[c0 - 1] = true;
+                }
+            }
             continue;
         }
         let orig = tgt as i64 - (fx.at as i64 + 1);
@@ -1670,7 +1680,15 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     let mut want: Vec<u32> = Vec::with_capacity(n);
     let mut phase: Vec<u32> = vec![0u32; n];
     for (i, &(t, end)) in merged.iter().enumerate() {
-        if end - t <= 32 && !calls_in(t, end) {
+        // Keep the conditional path and its alternate entry in one line.
+        // Half-width jump tables reserve at most 31 bytes per header in
+        // emit_relaxed. Keep that bound, the fallthrough cap and JCC phase.
+        if side_entry[i] && !ec.short_tables && !header_falls_in[i] && end - t <= 64 && !calls_in(t, end)
+            && let Some((js, je)) = jcc_backedges[i]
+            && je == end && (je - t) & 31 != 0 && (js - t) >> 5 == (je - t - 1) >> 5
+        {
+            want.push(64);
+        } else if end - t <= 32 && !calls_in(t, end) {
             want.push(32);
         } else {
             let mut w = 16;
@@ -1764,7 +1782,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
                 continue;
             }
             if let Some(best) = (c0..c1).filter(|&c| pads[c] > 0 && want[c] > 0).max_by_key(|&c| (pads[c], want[c])) {
-                want[best] = if want[best] == 32 { 16 } else { 0 };
+                want[best] = match want[best] { 64 => 32, 32 => 16, _ => 0 };
                 downgraded[best] = true;
                 changed = true;
             }
@@ -4531,6 +4549,10 @@ fn emit_body(
         if bare_exit && matches!(last, MInst::Ret { .. })
             && em.epilogue_at != NONE
             && em.no_fallthrough()
+            // Keep a one-byte final return after a loop. Sharing an early
+            // return turns the exit into a backward branch over the header,
+            // limiting the padding available to the loop.
+            && !(em.epilogue_len == 1 && pos + 1 == post_live.len() && !lc.skip_fetch_padding && !lc.loop_parent.is_empty())
         {
             label_off[mb.id as usize] = em.epilogue_at;
             em.bound[mb.id as usize] = em.epilogue_at;
@@ -10477,6 +10499,57 @@ mod tests {
         resolve(&mut ec).unwrap();
         assert_eq!(align, 32);
         assert_eq!(ec.label_off[0] % 32, 16, "header should pick clean 16 mod 32 parity");
+    }
+
+    #[test]
+    fn short_loop_with_a_second_return_path_respects_branch_and_table_ranges() {
+        // A conditional backedge to h and a later short jump into its body.
+        // The exit before h can constrain padding independently of either.
+        let run = |h: u32, span: u32, exit: bool, table: bool, side: bool| {
+            let mut lc = LowerCtx::default();
+            lc.loop_parent = vec![NONE];
+            lc.loop_of = vec![0];
+            let mut ec = EmitCtx {
+                short_tables: table,
+                forward: vec![0, 1, 2],
+                loop_header_of: vec![0, NONE, NONE],
+                label_falls_in: vec![false, true, false],
+                label_off: vec![h, h + 3, 10],
+                code: vec![0x90; if table { 32_737 } else { (h + span + 20) as usize }],
+                ..Default::default()
+            };
+            let mut branch = |at: u32, label, opcode, fuse_len| {
+                ec.code[at as usize - 1] = opcode;
+                ec.code[at as usize] = 0;
+                ec.fixups.push(Fixup { at, label, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len });
+            };
+            if exit {
+                branch(h + 12, 2, 0x74, 0);
+            }
+            branch(h + span - 1, 0, 0x75, 3);
+            if side {
+                branch(h + span + 19, 1, 0xeb, 0);
+            }
+            let align = align_loops(&lc, &mut ec, &mut [], 0);
+            resolve(&mut ec).unwrap();
+            if exit {
+                assert_eq!(ec.code[ec.label_off[0] as usize + 12] as i8, -115);
+            }
+            if table {
+                // A first table at 32768 can just reach code offset 0.
+                let base = ec.code.len().next_multiple_of(4);
+                assert!(i16::try_from(-(base as i32)).is_ok());
+            }
+            (align, ec.label_off[0])
+        };
+        assert_eq!(run(1, 20, false, false, true), (64, 64));
+        assert_eq!(run(1, 42, false, false, true), (64, 64));
+        assert_eq!(run(1, 20, false, false, false), (32, 32));
+        assert_eq!(run(1, 20, false, true, true), (32, 32));
+        // A -115 displacement leaves 13 bytes. Both 64 and 32 need 16.
+        assert_eq!(run(112, 20, true, false, true), (16, 112));
+        // The fused comparison would cross a 32-byte boundary at phase 0.
+        assert_eq!(run(1, 34, false, false, true), (32, 16));
     }
 
     #[test]

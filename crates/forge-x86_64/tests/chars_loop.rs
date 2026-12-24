@@ -289,6 +289,34 @@ fn decode_sum_utf8_loop_avoids_ascii_copy_and_uses_inplace_pointer_adds() {
 }
 
 #[test]
+fn count_disjunction_uses_carry_once_including_overlapping_tests() {
+    let ir = r#"
+func @count_or(i64, i64) -> i64 export {
+block0(x: i64, n: i64):
+  k = iconst.i64 12
+  p = icmp ule x, k
+  j = iconst.i64 5
+  q = icmp uge x, j
+  one = iconst.i8 1
+  any = select p, one, q
+  step = uext.i64 any
+  r = iadd n, step
+  return r
+}
+"#;
+    let cf = compile(ir);
+    let adc_zero = |w: &[u8]| w[0] & 0xfe == 0x48 && w[1] == 0x83 && w[2] & 0xf8 == 0xd0 && w[3] == 0;
+    assert!(cf.code.windows(4).any(adc_zero), "expected adc r64, 0: {:02x?}", cf.code);
+    run_u64_cases("count_or", &cf, &[(0, 7, 8), (5, 7, 8), (12, u64::MAX, 0), (13, 7, 8)]);
+
+    let gap = compile(&ir.replace("i64 5", "i64 19"));
+    run_u64_cases("count_gap", &gap, &[(12, 3, 4), (13, 3, 3), (18, 3, 3), (19, 3, 4)]);
+    // No unsigned value can stand in for a true test against a zero limit.
+    let empty = compile(&ir.replace("ule x", "ult x").replace("i64 12", "i64 0"));
+    run_u64_cases("count_empty", &empty, &[(0, 7, 7), (4, 7, 7), (5, 7, 8)]);
+}
+
+#[test]
 fn param_zext_keeps_extension_when_any_incoming_edge_is_not_zero_extended() {
     // Soundness check: `v0` is a 64-bit entry parameter whose upper 32 bits may
     // be nonzero. Branch 1 passes `trunc.i32 v0` (NOT known zero-extended) and
@@ -649,4 +677,119 @@ block6:
         let closes = |w: &[u8]| w[..2] == [0x0f, 0x2e] && w[2] >= 0xc0 && matches!(w[3], 0x73 | 0x76) && w[4] >= 0x80;
         assert!(cf.code.windows(5).any(closes), "expected a copy-free back edge: {:02x?}", cf.code);
     }
+}
+
+/// Optimized Forge IR for `s.chars().rev().fold(7, |h, c| h * 31 + c as u64)`.
+const DECODE_REV_IR: &str = r#"
+func @decode_rev(i64, i64) -> i64 export {
+  noalias_args 0
+block0(v0: i64, v1: i64):
+  v2 = nonnull.i64 v0
+  v3 = iconst.i64 7
+  v4 = iadd v1, v2
+  jump block1(v3, v4)
+block1(v5: i64, v6: i64):
+  v7 = icmp eq v2, v6
+  brif v7, block13, block2
+block2:
+  v8 = nonnull.i64 v6
+  v9 = iconst.i64 -1
+  v10 = load.i8 notrap aligned v6-1
+  v11 = iconst.i8 128
+  v12 = icmp ult v10, v11
+  brif v12, block3, block4
+block3:
+  v13 = iadd v8, v9
+  v14 = uext.i32 v10
+  jump block12(v14, v13)
+block4:
+  v15 = iadd v8, v9
+  v16 = icmp eq v2, v15
+  jump block5
+block5:
+  v17 = iconst.i64 -2
+  v18 = iadd v8, v17
+  v19 = load.i8 notrap aligned v6-2
+  v20 = iconst.i8 31
+  v21 = band v19, v20
+  v22 = uext.i32 v21
+  v23 = iconst.i8 192
+  v24 = icmp slt v19, v23
+  brif v24, block6, block11(v22, v18)
+block6:
+  v25 = icmp eq v2, v18
+  jump block7
+block7:
+  v26 = iconst.i64 -3
+  v27 = iadd v8, v26
+  v28 = load.i8 notrap aligned v6-3
+  v29 = iconst.i8 15
+  v30 = band v28, v29
+  v31 = uext.i32 v30
+  v32 = icmp sgt v23, v28
+  brif v32, block8, block10(v31, v27)
+block8:
+  v33 = icmp eq v2, v27
+  jump block9
+block9:
+  v34 = iconst.i64 -4
+  v35 = iadd v8, v34
+  v36 = load.i8 notrap aligned v6-4
+  v37 = iconst.i8 7
+  v38 = band v36, v37
+  v39 = uext.i32 v38
+  v40 = iconst.i32 6
+  v41 = ishl v39, v40
+  v42 = iconst.i8 63
+  v43 = band v28, v42
+  v44 = uext.i32 v43
+  v45 = bor v41, v44
+  jump block10(v45, v35)
+block10(v46: i32, v47: i64):
+  v48 = iconst.i32 6
+  v49 = ishl v46, v48
+  v50 = iconst.i8 63
+  v51 = band v19, v50
+  v52 = uext.i32 v51
+  v53 = bor v49, v52
+  jump block11(v53, v47)
+block11(v54: i32, v55: i64):
+  v56 = iconst.i32 6
+  v57 = ishl v54, v56
+  v58 = iconst.i8 63
+  v59 = band v10, v58
+  v60 = uext.i32 v59
+  v61 = bor v57, v60
+  jump block12(v61, v55)
+block12(v62: i32, v63: i64):
+  v64 = iconst.i64 31
+  v65 = imul v5, v64
+  v66 = uext.i64 v62
+  v67 = iadd v65, v66
+  jump block1(v67, v63)
+block13:
+  return v5
+}
+"#;
+
+/// The 2- and 3-byte paths have one instruction to sink, the step of the
+/// pointer, into an edge block with nothing else in it: it stays before the
+/// test, whose branch then goes straight to the join.
+#[test]
+fn one_pointer_step_does_not_fill_an_empty_edge_block() {
+    let cf = compile(DECODE_REV_IR);
+    for step in [-2i8, -3] {
+        let step = step as u8;
+        // `lea r64, [r64 + step]`, and no `add r64, step; jmp`.
+        let lea = |w: &[u8]| w[0] & 0xf8 == 0x48 && w[1] == 0x8d && w[2] >> 6 == 1 && w[2] & 7 != 4 && w[3] == step;
+        let add_jmp = |w: &[u8]| w[0] & 0xf8 == 0x48 && w[1] == 0x83 && w[2] & 0xf8 == 0xc0 && w[3] == step && matches!(w[4], 0xeb | 0xe9);
+        assert!(cf.code.windows(4).any(lea), "expected `lea` of {step:#x} before the test: {:02x?}", cf.code);
+        assert!(!cf.code.windows(5).any(add_jmp), "`add {step:#x}; jmp` in an edge block: {:02x?}", cf.code);
+    }
+    let samples = ["", "Sing, goddess", "\u{3bc}\u{1fc6}\u{3bd}\u{3b9}\u{3bd}", "\u{65e5}\u{672c}\u{20ac}", "\u{1f980}\u{1f525}", "a\u{e9}\u{3b1}\u{4e2d}\u{1f600}z"];
+    let cases: Vec<(&[u8], u64)> = samples
+        .iter()
+        .map(|s| (s.as_bytes(), s.chars().rev().fold(7u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64))))
+        .collect();
+    run_bytes_cases("decode_rev", &cf, &cases);
 }

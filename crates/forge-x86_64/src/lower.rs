@@ -3947,7 +3947,8 @@ fn has_live_in_flags(insts: &[MInst]) -> bool {
 /// Moving such instructions past the branch avoids executing them on the other
 /// path, shrinks their live ranges in the branching block, and lets two-address
 /// operations (like pointer increments or shifts) update operands in place once
-/// those operands are dead along the target edge.
+/// those operands are dead along the target edge. An empty block of a warm
+/// edge takes two instructions or more: one does not pay for its jump.
 fn sink_edge_insts(c: &mut LowerCtx) {
     let nb = c.mblocks.len();
     if nb < 2 || c.insts.is_empty() {
@@ -4220,6 +4221,14 @@ fn sink_edge_insts(c: &mut LowerCtx) {
             }
         }
         for t in 0..2 {
+            // An empty edge block goes away when its parameter moves do. One
+            // instruction would make it a block with a jump of its own, taken
+            // on that path, to save as little on the other one. No other sunk
+            // instruction depends on it: its inputs' only uses would be here.
+            if s_empty[t] && !s_cold[t] && let [lone] = sunk_for[t][..] {
+                removed[lone] = false;
+                sunk_for[t].clear();
+            }
             if !sunk_for[t].is_empty() {
                 prepend[s_idx[t]] = std::mem::take(&mut sunk_for[t]);
             }
