@@ -734,7 +734,6 @@ pub(crate) fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) 
 /// 64 B on AVX2, or 128 B `Simd<f32, 32>` everywhere). Matches the chunk width
 /// chosen by `simd::wide_chunk` so SROA sees uniform vector accesses on the
 /// slot instead of scalar `i64` pieces or an opaque `memcpy`.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn wide_simd_copy_chunk(
     is_wasm32: bool,

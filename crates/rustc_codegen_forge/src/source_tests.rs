@@ -6884,38 +6884,45 @@ fn main() {
         String::from_utf8(run.stdout).unwrap()
     };
 
+    struct Config<'a> {
+        tag: &'a str,
+        args: &'a [&'a str],
+        envs: &'a [(&'a str, &'a str)],
+    }
+
     let llvm = run_build("llvm", false, &["-Copt-level=2"], &[]);
-    let configs: Vec<(&str, Vec<&str>, Vec<(&str, &str)>)> = {
-        let mut v = vec![
-            ("forge-o0", vec!["-Copt-level=0"], vec![]),
-            ("forge-o2", vec!["-Copt-level=2"], vec![]),
-            ("forge-no-v256", vec!["-Copt-level=2"], vec![("FORGE_NO_V256", "1")]),
-            ("forge-no-wide", vec!["-Copt-level=2"], vec![("FORGE_NO_WIDE_SIMD", "1")]),
-        ];
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx") {
-                v.push(("forge-avx", vec!["-Copt-level=2", "-Ctarget-feature=+avx"], vec![]));
-            }
-            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-                v.push(("forge-avx2-fma", vec!["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"], vec![]));
-                v.push((
-                    "forge-avx2-no-v256",
-                    vec!["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
-                    vec![("FORGE_NO_V256", "1")],
-                ));
-                v.push((
-                    "forge-avx2-no-wide",
-                    vec!["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
-                    vec![("FORGE_NO_WIDE_SIMD", "1")],
-                ));
-            }
+    let mut configs = vec![
+        Config { tag: "forge-o0", args: &["-Copt-level=0"], envs: &[] },
+        Config { tag: "forge-o2", args: &["-Copt-level=2"], envs: &[] },
+        Config { tag: "forge-no-v256", args: &["-Copt-level=2"], envs: &[("FORGE_NO_V256", "1")] },
+        Config { tag: "forge-no-wide", args: &["-Copt-level=2"], envs: &[("FORGE_NO_WIDE_SIMD", "1")] },
+    ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx") {
+            configs.push(Config { tag: "forge-avx", args: &["-Copt-level=2", "-Ctarget-feature=+avx"], envs: &[] });
         }
-        v
-    };
-    for (tag, args, envs) in &configs {
-        let got = run_build(tag, true, args, envs);
-        assert_eq!(got, llvm, "output mismatch for {tag}");
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            configs.push(Config {
+                tag: "forge-avx2-fma",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[],
+            });
+            configs.push(Config {
+                tag: "forge-avx2-no-v256",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[("FORGE_NO_V256", "1")],
+            });
+            configs.push(Config {
+                tag: "forge-avx2-no-wide",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[("FORGE_NO_WIDE_SIMD", "1")],
+            });
+        }
+    }
+    for cfg in &configs {
+        let got = run_build(cfg.tag, true, cfg.args, cfg.envs);
+        assert_eq!(got, llvm, "output mismatch for {}", cfg.tag);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
