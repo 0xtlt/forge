@@ -12217,7 +12217,20 @@ block0(n: i64, a: i64, b: i64, which: i8):
             let f = m.body(m.decls.func_by_name("kernel").unwrap()).unwrap();
             f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. }))
         };
-        for variant in [src.clone(), src.replace("fadd s, x", "fadd x, s").replace("fadd q, sq", "fadd sq, q")] {
+        // Feed an already bottom-tested loop to the vectorizer itself: the
+        // later rotate pass cannot provide coverage of this input shape.
+        let bottom_tested = src
+            .replace(
+                "  jump block1(z, a, b)\nblock1(i: i64, s: f64, q: f64):\n  go = icmp ult i, n\n  brif go, block2, block3\nblock2:",
+                "  empty = icmp eq n, z\n  brif empty, block3(a, b), block1(z, a, b)\nblock1(i: i64, s: f64, q: f64):",
+            )
+            .replace(
+                "  jump block1(i2, s2, q2)\nblock3:\n  r = select which, s, q",
+                "  done = icmp eq n, i2\n  brif done, block3(s2, q2), block1(i2, s2, q2)\nblock3(s_exit: f64, q_exit: f64):\n  r = select which, s_exit, q_exit",
+            );
+        assert_ne!(src, bottom_tested);
+        let reversed = |s: &str| s.replace("fadd s, x", "fadd x, s").replace("fadd q, sq", "fadd sq, q");
+        for variant in [src.clone(), reversed(&src), bottom_tested.clone(), reversed(&bottom_tested)] {
             let (orig, opt, changed) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
             assert!(changed && packed(&opt), "{variant}");
             // Also run the complete x86 O3 pipeline, including late loop
@@ -12239,6 +12252,7 @@ block0(n: i64, a: i64, b: i64, which: i8):
                     for which in [0, 1] {
                         let args = [Val::i64(n), Val::i64(a as i64), Val::i64(b as i64), Val::i8(which)];
                         let before = run_outcome(&orig, drive, &args, 100_000);
+                        assert!(before.result.is_ok(), "n={n}, which={which}: {:?}", before.result);
                         check_refines(&before, &run_outcome(&opt, drive, &args, 100_000))
                             .unwrap_or_else(|e| panic!("n={n}, which={which}: {e}"));
                         check_refines(&before, &run_outcome(&full_opt, full_drive, &args, 100_000))
