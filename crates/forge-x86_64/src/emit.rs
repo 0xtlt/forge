@@ -3339,6 +3339,10 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             }
         }
     }
+    // An over-aligned slot or outgoing argument realigns rsp (never on Win64:
+    // its slots were capped to 16 bytes above, and `finish` rejects the rest).
+    let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
+    let realign = if max_align > 16 { max_align } else { 0 };
     // Items: (accesses, size, align, spill group start or slot / slot group).
     enum It {
         Spill(usize, usize),
@@ -3355,12 +3359,24 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
             c += ucount[u];
         }
         u += 1;
-        // Vector spill slots (16B, 32B or 64B) sit on 16-byte stack alignment
-        // (never >16B so Win64 frames are never realigned; spills use unaligned vmovups).
+        // Vector spill slots (16B, 32B or 64B) sit on 16-byte stack alignment,
+        // or on their own size in a frame whose rsp is aligned for something
+        // else: most would cross a 32-byte boundary, and half of those a cache
+        // line, when an odd number of 16-byte pieces comes before them. They
+        // never ask for the alignment themselves (Win64 frames are not
+        // realigned), so spills use unaligned vmovups.
         // A 64-byte slot also starts at a multiple of 64 from rsp: its
         // `EVEX` displacement then fits one byte (`disp8*64`) up to 8 KiB.
         // That is an offset, not an alignment of rsp, which stays 16 bytes.
-        let align = if lc.zmm && u - start >= 8 { 64 } else if u - start >= 2 { 16 } else { 8 };
+        let units = u - start;
+        debug_assert!(units == 1 || units == vec_units, "a spill group is one scalar or one vector");
+        let align = if lc.zmm && units >= 8 {
+            64
+        } else if units >= 2 {
+            (8 * vec_units as u32).min(realign.max(16))
+        } else {
+            8
+        };
         items.push((c, 8 * (u - start) as u32, align, It::Spill(start, u)));
     }
     // The stack-protector canary is placed above everything else (below).
@@ -3414,8 +3430,6 @@ fn layout_frame(lc: &LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, dec
         }
     }
     let canary_bytes = if canary.is_some() { 8 } else { 0 };
-    let max_align = slots.iter().map(|s| s.1.max(1)).fold(lc.outgoing_align, u32::max);
-    let realign = if max_align > 16 { max_align } else { 0 };
     // A function the frame-pointer policy lets go without its frame record
     // (a leaf by default, any function under rustc's `may-omit`) needs none
     // on ELF, where the CFI describes rsp-based frames: it pushes what it
@@ -10336,6 +10350,70 @@ mod tests {
         assert_eq!(ec.slot_off[0], ec.slot_off[1]);
         assert!(!fr.fp);
         assert_eq!(fr.locals, 72);
+    }
+
+    /// The offsets from rsp of a frame with `scalars` 8-byte spills, then two
+    /// vector spills, and a 32-byte slot aligned to `slot_align`.
+    #[test]
+    fn vector_spills_use_the_alignment_of_a_realigned_frame() {
+        use forge_codegen::Edit;
+        let layout = |env: &RegEnv, setup: &dyn Fn(&mut LowerCtx), slot_align: u32, scalars: u32| {
+            let mut lc = LowerCtx::default();
+            lc.has_calls = true;
+            lc.zmm = env.vector_units == 8;
+            lc.ymm = env.vector_units == 4;
+            setup(&mut lc);
+            let mut f = Function::new("spills", forge_ir::Signature::new(&[], &[]));
+            f.create_stack_slot(32, slot_align);
+            let mut ec = EmitCtx::default();
+            let first = scalars.next_multiple_of(2);
+            ec.ra_out.num_spill_slots = first + 2 * env.vector_units;
+            let edit = |s, class| Edit { gap: 0, from: Loc::Stack(s), to: Loc::Scratch, class };
+            ec.ra_out.edits = (0..scalars).map(|s| edit(s, RegClass::Int)).collect();
+            ec.ra_out.edits.extend((0..2).map(|v| edit(first + v * env.vector_units, RegClass::Vector)));
+            let frame = layout_frame(&lc, &mut ec, env, &f, &Default::default(), false).unwrap();
+            let at = |v: u32| frame.spill_off[(first + v * env.vector_units) as usize];
+            // The units of a vector stay together, and nothing overlaps.
+            let size = 8 * u64::from(env.vector_units);
+            let mut used: Vec<(u64, u64)> = (0..scalars).map(|s| (frame.spill_off[s as usize], 8)).collect();
+            used.extend([(at(0), size), (at(1), size), (ec.slot_off[0], 32)]);
+            used.sort_unstable();
+            assert!(used.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{used:?}");
+            assert!(used.iter().all(|&(o, n)| o + n <= frame.locals), "{used:?} in {}", frame.locals);
+            for v in 0..2 {
+                let base = first + v * env.vector_units;
+                assert!((0..env.vector_units).all(|k| frame.spill_off[(base + k) as usize] == at(v) + 8 * u64::from(k)));
+            }
+            (frame.realign, [at(0), at(1)], ec.slot_off[0], frame.locals)
+        };
+        let plain: &dyn Fn(&mut LowerCtx) = &|_| {};
+        let ymm = crate::regs::avx_reg_env();
+        for scalars in 0..=16u32 {
+            for align in [32, 64, 4096] {
+                let (realign, at, slot, _) = layout(&ymm, plain, align, scalars);
+                assert_eq!(realign, align);
+                assert_eq!(slot % u64::from(align), 0);
+                assert!(at.iter().all(|o| o % 32 == 0), "{scalars} scalars, slot align {align}: {at:?}");
+            }
+            // Overaligned outgoing arguments align rsp just the same.
+            let (realign, at, ..) = layout(&ymm, &|lc| lc.outgoing_align = 32, 16, scalars);
+            assert_eq!(realign, 32);
+            assert!(at.iter().all(|o| o % 32 == 0), "{scalars} scalars: {at:?}");
+        }
+        // Six scalars take 48 bytes: 16 more align the vectors. Without the
+        // alignment of rsp there is no padding (the 32-byte slot comes before
+        // the vectors there), Win64 included.
+        assert_eq!(layout(&ymm, plain, 32, 6).1, [64, 96]);
+        assert_eq!(layout(&ymm, plain, 16, 6).1, [80, 112]);
+        let win64 = |scalars| layout(&crate::regs::win64_avx_reg_env(), &|lc| lc.win64 = true, 32, scalars);
+        assert!((0..=16).all(|n| win64(n).0 == 0));
+        assert!((0..=16).any(|n| win64(n).1.map(|o| o % 32) == [16, 16]));
+        // A 16-byte vector needs no more than 16 bytes, and a 64-byte one
+        // keeps the offsets its displacements are encoded with.
+        let xmm = |align| layout(&reg_env(), plain, align, 5).1.map(|o| o % 16);
+        assert_eq!((xmm(16), xmm(32)), ([0, 0], [0, 0]));
+        let zmm = |align| layout(&crate::regs::avx512_reg_env(), plain, align, 5).1.map(|o| o % 64);
+        assert_eq!((zmm(16), zmm(32), zmm(64)), ([0, 0], [0, 0], [0, 0]));
     }
 
     #[test]
