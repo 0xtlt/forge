@@ -5903,7 +5903,7 @@ fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) 
     let lane_amt = k % shape.lane_bits() as u128;
     match op {
         Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
-        Ishl | Ushr | Sshr if lane_amt == 0 => Act::Replace(a),
+        Ishl | Ushr | Sshr | Rotl | Rotr if lane_amt == 0 => Act::Replace(a),
         Imul if k == 1 => Act::Replace(a),
         Imul | Band if k == 0 => Act::Replace(b),
         Band if k == all => Act::Replace(a),
@@ -6262,7 +6262,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             let lane_amt = k % shape.lane_bits() as u128;
             match op {
                 Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
-                Ishl | Ushr | Sshr if lane_amt == 0 => Act::Replace(a),
+                Ishl | Ushr | Sshr | Rotl | Rotr if lane_amt == 0 => Act::Replace(a),
                 Imul if k == 1 => Act::Replace(a),
                 Imul | Band if k == 0 => Act::Replace(b),
                 Band if k == all => Act::Replace(a),

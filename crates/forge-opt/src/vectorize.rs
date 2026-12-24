@@ -1859,7 +1859,7 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
 
 /// Whether `forge-wasm` lowers this SIMD op to SIMD128. The vectorizers
 /// emit only these on wasm32 (`ptr_32`): the backend rejects the rest
-/// (lane shifts, `i8x16` multiply, `i64x2` min/max and unsigned compares,
+/// (lane shifts and rotates, `i8x16` multiply, `i64x2` min/max and unsigned compares,
 /// `copysign`, `round`, 64-bit int/float conversions, unordered compares,
 /// and horizontal reductions other than sums). Non-SIMD-op data is `true`.
 pub fn wasm_simd_ok(d: &InstData) -> bool {

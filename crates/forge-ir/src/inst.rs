@@ -391,8 +391,9 @@ impl FloatCC {
 ///
 /// Ops allowed per shape (checked by the verifier):
 /// * `VBinary`, integer shapes: `iadd isub imul band bor bxor ishl ushr sshr
-///   smin smax umin umax`. Shift amounts are per lane, modulo the lane width.
-///   `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle` on `i8x16`.
+///   rotl rotr smin smax umin umax`. Shift and rotate amounts are per lane,
+///   modulo the lane width. `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle`
+///   on `i8x16`.
 /// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
 ///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
 /// * `VUnary`, integer shapes: `ineg bnot`, `popcnt` on `i8x16`, and `clz`
