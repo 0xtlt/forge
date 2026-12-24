@@ -322,6 +322,63 @@ fn a_second_checkout_reuses_unchanged_crates_and_never_another_s_path() {
     assert_eq!(hits, set(&[]));
 }
 
+/// The path of a checkout that rustc does not know the program holds, from a
+/// macro that asks for the current directory. What follows it in the output
+/// can make it read as the start of a longer name.
+#[test]
+#[cfg(unix)]
+fn a_program_names_its_own_checkout_whatever_follows_the_path() {
+    let sandbox = Sandbox::new("own-path");
+    let flags = if cfg!(target_env = "musl") { "-Ctarget-feature=-crt-static" } else { "" };
+    let function = "#[inline(never)] pub fn";
+    let dir = format!("{function} dir() -> &'static str {{ cwd::cwd!() }}\n");
+    let next = format!("{function} next() -> &'static str {{ \"hello\" }}\n");
+    let names = |kind: &str| {
+        let [d, n] = [("D", "cwd::cwd!()"), ("N", "\"hello\"")].map(|(name, value)| format!("pub {kind} {name}: &str = {value};\n"));
+        let read = format!("{function} dir() -> &'static str {{ D }}\n{function} next() -> &'static str {{ N }}\n");
+        [format!("{d}{n}{read}"), format!("{n}{d}{read}")]
+    };
+    let [consts, consts_reversed] = names("const");
+    let [statics, statics_reversed] = names("static");
+    let array = format!("static A: [&str; 3] = [\"abc\", cwd::cwd!(), \"hello\"];\n{function} dir() -> &'static str {{ A[1] }}\n{function} next() -> &'static str {{ A[2] }}\n");
+    let (library, program) = ("src/lib.rs", "src/own.rs");
+    let sources = [
+        ("functions", library, format!("{dir}{next}")),
+        ("functions reversed", library, format!("{next}{dir}")),
+        ("concat", library, format!("{function} dir() -> &'static str {{ concat!(cwd::cwd!(), \"hello\") }}\n{next}")),
+        ("consts", library, consts),
+        ("consts reversed", library, consts_reversed),
+        ("statics", library, statics),
+        ("statics reversed", library, statics_reversed),
+        ("array", library, array.clone()),
+        ("array of a program", program, array),
+        ("panic location", library, format!("{dir}{function} next() -> &'static str {{ std::panic::Location::caller().file() }}\n{function} get(i: usize) -> u8 {{ [1, 2][i] }}\n")),
+    ];
+    for (n, (name, module, source)) in sources.iter().enumerate() {
+        for release in [false, true] {
+            for checkout in ["one", "two"] {
+                let root = sandbox.0.join(format!("{n}-{release}")).join(checkout);
+                for (file, text) in [
+                    ("Cargo.toml", "[package]\nname = \"own\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncwd = { path = \"cwd\" }\n"),
+                    (module, source),
+                    ("src/main.rs", &format!("{}fn main() {{ println!(\"{{}} {{}}\", own::dir(), own::next()); }}\n", if *module == program { "mod own;\n" } else { "" })),
+                    ("cwd/Cargo.toml", "[package]\nname = \"cwd\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+                    ("cwd/src/lib.rs", "#[proc_macro]\npub fn cwd(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"{:?}\", std::env::current_dir().unwrap()).parse().unwrap() }\n"),
+                ] {
+                    let path = root.join(file);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, text).unwrap();
+                }
+                let args = if release { &["build", "--release"][..] } else { &["build"][..] };
+                sandbox.build(&root, args, &[("RUSTFLAGS", flags)]);
+                let printed = run(&root.join("target").join(if release { "release" } else { "debug" }).join("own"));
+                let own = plain_canonical(&root);
+                assert!(printed.starts_with(own.to_str().unwrap()), "{name}, release: {release}: {printed} in {}", own.display());
+            }
+        }
+    }
+}
+
 /// The macro, not build.rs, embeds the directory listing. Neither the
 /// transcript, OUT_DIR nor rustc's list of source files changes between builds.
 #[test]
