@@ -240,27 +240,7 @@ fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
 /// Whether `f`'s declaration enables AArch64 DotProd (directly or via an
 /// Armv8.4+ / Armv9 architecture feature).
 fn has_aarch64_dotprod(f: &Function, cx: &PassCtx) -> bool {
-    !f.ptr_32
-        && cx.decls.func_by_name(&f.name).is_some_and(|id| {
-            cx.decls.func(id).target_features().iter().any(|t| {
-                matches!(
-                    t.as_str(),
-                    "dotprod"
-                        | "v8.4a"
-                        | "v8.5a"
-                        | "v8.6a"
-                        | "v8.7a"
-                        | "v8.8a"
-                        | "v8.9a"
-                        | "v9a"
-                        | "v9.1a"
-                        | "v9.2a"
-                        | "v9.3a"
-                        | "v9.4a"
-                        | "v9.5a"
-                )
-            })
-        })
+    !f.ptr_32 && Aarch64Features::of(cx.decls, f).dotprod
 }
 
 /// Match `forge-aarch64`'s `FORGE_AARCH64_DOTPROD=0` override.

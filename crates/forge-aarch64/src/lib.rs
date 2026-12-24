@@ -35,60 +35,7 @@ use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, Targ
 use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
-/// The target features of one function, as the AArch64 backend reads them from
-/// its declaration.
-///
-/// The list on a declaration is not trusted to be closed under implication:
-/// each flag is also set by listed features that imply it in rustc/LLVM
-/// (`lse128` implies `lse`; `fhm`/`sve`/`sve2*` imply `fp16`; `v8.1a`..`v8.3a`
-/// imply `lse` and `crc`; `v8.4a`..`v9.5a` imply `lse`, `crc`, and `dotprod`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Aarch64Features {
-    /// LSE atomic instructions (Armv8.1-A).
-    pub lse: bool,
-    /// Hardware CRC32 / CRC32C instructions.
-    pub crc: bool,
-    /// Dot product instructions (`udot`/`sdot`, FEAT_DotProd).
-    pub dotprod: bool,
-    /// Half-precision floating-point data processing (FEAT_FP16).
-    pub fp16: bool,
-}
-
-impl Aarch64Features {
-    /// The features a list of Rust AArch64 target feature names enables.
-    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut f = Aarch64Features::default();
-        for name in names {
-            match name {
-                "lse" | "lse128" => f.lse = true,
-                "crc" => f.crc = true,
-                "dotprod" => f.dotprod = true,
-                "fp16" | "fhm" | "sve" => f.fp16 = true,
-                n if n.starts_with("sve2") => f.fp16 = true,
-                "v8.1a" | "v8.2a" | "v8.3a" => {
-                    f.lse = true;
-                    f.crc = true;
-                }
-                "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v8.8a" | "v8.9a" | "v9a" | "v9.1a" | "v9.2a" | "v9.3a"
-                | "v9.4a" | "v9.5a" => {
-                    f.lse = true;
-                    f.crc = true;
-                    f.dotprod = true;
-                }
-                _ => {}
-            }
-        }
-        f
-    }
-
-    /// The features `func`'s declaration enables (none if it is not declared).
-    pub fn of(decls: &ModuleDecls, func: &Function) -> Self {
-        decls
-            .func_by_name(&func.name)
-            .map(|id| Self::from_names(decls.func(id).target_features().iter().map(String::as_str)))
-            .unwrap_or_default()
-    }
-}
+pub use forge_ir::Aarch64Features;
 
 /// The AArch64 ISA.
 pub struct Aarch64Isa {

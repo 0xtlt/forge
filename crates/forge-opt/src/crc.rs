@@ -163,27 +163,7 @@ fn has_aarch64_hw_crc(decls: &ModuleDecls, idx: usize, crc_override: Option<bool
     if let Some(v) = crc_override {
         return v;
     }
-    decls.funcs[idx].target_features().iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "crc"
-                | "v8.1a"
-                | "v8.2a"
-                | "v8.3a"
-                | "v8.4a"
-                | "v8.5a"
-                | "v8.6a"
-                | "v8.7a"
-                | "v8.8a"
-                | "v8.9a"
-                | "v9a"
-                | "v9.1a"
-                | "v9.2a"
-                | "v9.3a"
-                | "v9.4a"
-                | "v9.5a"
-        )
-    })
+    Aarch64Features::of_decl(&decls.funcs[idx]).crc
 }
 
 pub fn run(m: &mut Module, level: OptLevel) {

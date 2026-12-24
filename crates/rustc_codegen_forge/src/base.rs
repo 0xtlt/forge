@@ -75,6 +75,27 @@ fn declaration_target_features(
     forge_ir::TargetFeatures::new(list)
 }
 
+/// Updates `decl`'s `target_features` and `explicit_target_features` when
+/// declaring a symbol with `linkage`. A definition always settles the symbol's
+/// features; a later import must not overwrite an existing definition's (or an
+/// explicit import's) features with unannotated session features.
+fn apply_decl_target_features(
+    decl: &mut forge_ir::FuncDecl,
+    linkage: Linkage,
+    target_features: Option<Box<forge_ir::TargetFeatures>>,
+    has_explicit_target_features: bool,
+) {
+    let has_def = decl.linkage.is_definition();
+    if linkage.is_definition()
+        || (!has_def
+            && target_features.is_some()
+            && (!decl.explicit_target_features || has_explicit_target_features))
+    {
+        decl.target_features = target_features;
+        decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
+    }
+}
+
 /// Per-CGU state: the Forge module being built plus caches.
 pub(crate) struct ModuleCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
@@ -388,10 +409,7 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(align) = attrs.alignment {
             decl.align = decl.align.max(align.bytes() as u32);
         }
-        if target_features.is_some() || linkage.is_definition() {
-            decl.target_features = target_features;
-            decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
-        }
+        apply_decl_target_features(decl, linkage, target_features, has_explicit_target_features);
         if self.unwind {
             // A diverging function may still unwind into its caller's
             // landing pads: `noreturn` (nothing of the caller runs after
@@ -415,6 +433,17 @@ impl<'tcx> ModuleCx<'tcx> {
             return id;
         }
         self.declare_instance(instance, Linkage::Import)
+    }
+
+    /// Declares a synthesized shim definition (`main`, allocator wrappers)
+    /// carrying the session codegen features so session-stamped callees can
+    /// inline into it.
+    pub(crate) fn declare_shim_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
+        let id = self.module.declare_func(name, sig, linkage);
+        let decl = &mut self.module.decls.funcs[id.index()];
+        decl.target_features = self.sess_codegen_feats.clone();
+        decl.explicit_target_features = false;
+        id
     }
 
     /// Declares an external C function by name.
@@ -3217,5 +3246,60 @@ block0(x: i32):
             assert!(m.decls.func(dep_base).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
             assert!(!m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(dep_base), arch));
         });
+    }
+
+    #[test]
+    fn definition_explicit_target_features_survive_later_unannotated_import() {
+        let session = forge_ir::TargetFeatures::new(vec![
+            "crc".into(),
+            "dotprod".into(),
+            "fp16".into(),
+            "lse".into(),
+        ]);
+        let explicit = forge_ir::TargetFeatures::new(vec![
+            "crc".into(),
+            "dotprod".into(),
+            "fp16".into(),
+            "lse".into(),
+            "sha3".into(),
+        ]);
+
+        // 1) Defined with explicit `#[target_feature(enable = "sha3")]` first,
+        //    then re-declared via unannotated `extern "C" { fn foo(); }` import.
+        let mut m = forge_ir::Module::new();
+        let id = m.declare_func("foo", Signature::new(&[], &[]), Linkage::Export);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Export, explicit.clone(), true);
+        let id2 = m.declare_func("foo", Signature::new(&[], &[]), Linkage::Import);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Import, session.clone(), false);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
+
+        // 2) Reverse order: unannotated import first, then definition with explicit features.
+        let id = m.declare_func("bar", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, session.clone(), false);
+        let id2 = m.declare_func("bar", Signature::new(&[], &[]), Linkage::Export);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Export, explicit.clone(), true);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
+
+        // 3) Unannotated import first, then baseline definition (`None`) settles features to `None`.
+        let id = m.declare_func("baz", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, session.clone(), false);
+        let id2 = m.declare_func("baz", Signature::new(&[], &[]), Linkage::Export);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Export, None, false);
+        assert!(m.decls.func(id).target_features().is_empty());
+        assert!(!m.decls.func(id).explicit_target_features);
+
+        // 4) Explicit import first, then unannotated import keeps explicit features.
+        let id = m.declare_func("ext", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, explicit, true);
+        let id2 = m.declare_func("ext", Signature::new(&[], &[]), Linkage::Import);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Import, session, false);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
     }
 }
