@@ -39,6 +39,26 @@ block0(p: ptr, seed: {ty}):
                 "{op}.{shape} emitted EVEX opcode {opc:#04x} under FORGE_NO_V512=1: {:02x?}",
                 compiled.code
             );
+            // Must lower natively with VEX vpcmpgtq (0F 38 37) + vpblendvb (0F 3A 4C),
+            // never spilling through a scratch stack frame (`sub rsp, ...`).
+            let has_vpcmpgtq = compiled
+                .code
+                .windows(4)
+                .any(|w| w[0] == 0xc4 && (w[1] & 0x1f) == 0x02 && (w[2] & 0x03) == 0x01 && w[3] == 0x37);
+            let has_vpblendvb = compiled
+                .code
+                .windows(4)
+                .any(|w| w[0] == 0xc4 && (w[1] & 0x1f) == 0x03 && (w[2] & 0x03) == 0x01 && w[3] == 0x4c);
+            assert!(
+                has_vpcmpgtq && has_vpblendvb,
+                "{op}.{shape} should lower via VEX vpcmpgtq + vpblendvb under FORGE_NO_V512=1: {:02x?}",
+                compiled.code
+            );
+            let has_sub_rsp = compiled
+                .code
+                .windows(3)
+                .any(|w| w == [0x48, 0x83, 0xec] || w == [0x48, 0x81, 0xec]);
+            assert!(!has_sub_rsp, "{op}.{shape} must not allocate a scratch stack frame under FORGE_NO_V512=1: {:02x?}", compiled.code);
         }
     }
 }

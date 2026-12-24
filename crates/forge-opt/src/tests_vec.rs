@@ -992,10 +992,26 @@ block6:
     assert!(changed_fb);
     assert!(!has_v256(&opt_fb, "kernel"), "i64 sshr must fall back to v128 on AVX2");
     assert!(has_v128(&opt_fb, "kernel"));
-    // 64-bit lane min/max is declined on x86-64 (lowered scalarized through the stack).
+    // 64-bit lane min/max lowers natively on x86-64 (vpcmpgtq + vpblendvb on AVX2,
+    // pcmpgtq + pblendvb on SSE4.2) and vectorizes to v256 on AVX2 and v128 on baseline.
     let i64_smin_src = make(" target_features \"avx2\"", "i64", 3, "c = iconst.i64 100\n  y = smin x, c", "iadd n, zero");
-    let (_, _, changed_smin) = run_loop_vec_for_target(&i64_smin_src, true, OptLevel::O3);
-    assert!(!changed_smin, "i64 smin must be declined on x86-64");
+    let (orig_smin, opt_smin, changed_smin) = run_loop_vec_for_target(&i64_smin_src, true, OptLevel::O3);
+    assert!(changed_smin, "i64 smin should vectorize on x86-64 AVX2");
+    assert!(has_v256(&opt_smin, "kernel"), "i64 smin should emit v256 on AVX2");
+    let drv_smin = orig_smin.decls.func_by_name("drive").unwrap();
+    for &n in EDGE_COUNTS {
+        let before = run_outcome(&orig_smin, drv_smin, &[Val::i64(n)], 50_000);
+        check_refines(&before, &run_outcome(&opt_smin, drv_smin, &[Val::i64(n)], 50_000)).unwrap();
+    }
+    let i64_smin_sse = make("", "i64", 3, "c = iconst.i64 100\n  y = smin x, c", "iadd n, zero");
+    let (orig_sse, opt_sse, changed_sse) = run_loop_vec_for_target(&i64_smin_sse, true, OptLevel::O3);
+    assert!(changed_sse, "i64 smin should vectorize on x86-64 baseline");
+    assert!(!has_v256(&opt_sse, "kernel") && has_v128(&opt_sse, "kernel"));
+    let drv_sse = orig_sse.decls.func_by_name("drive").unwrap();
+    for &n in EDGE_COUNTS {
+        let before = run_outcome(&orig_sse, drv_sse, &[Val::i64(n)], 50_000);
+        check_refines(&before, &run_outcome(&opt_sse, drv_sse, &[Val::i64(n)], 50_000)).unwrap();
+    }
 }
 
 #[test]
@@ -5388,7 +5404,6 @@ fn fuzz_record_loops() {
             checked: rng.chance(1, 3),
             ..Default::default()
         };
-        // It may decline: `umin` of 64-bit lanes has no x86-64 form.
         let x86_64 = rng.chance(1, 2);
         if records.vectorizes(x86_64) {
             vectorized += 1;

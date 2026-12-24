@@ -357,17 +357,19 @@ block5:
     #[test]
     fn conditional_projection_refines() {
         // Ascending and descending values cross either edge of a pair.
-        for src in [SOURCE.to_owned(), SOURCE.replace("fdiv scale, x", "fdiv x, scale")] {
-            let (original, optimized, packed) = optimize(&src, true, crate::OptLevel::O3);
-            assert!(packed);
-            let id = original.decls.func_by_name("kernel").unwrap();
-            for n in [0, 1, 2, 3, 4, 7, 16, 17] {
-                for start in [-2, -1, 0, 1, i64::MAX] {
-                    for scale in [-1., -0., 0., 1., 1.25, 3., 4., 8., f64::INFINITY, f64::NAN] {
-                        let args = [Val::i64(n), Val::i64(start), Val::f64(scale)];
-                        let before = run_outcome(&original, id, &args, 2000);
-                        assert!(before.result.is_ok());
-                        check_refines(&before, &run_outcome(&optimized, id, &args, 2000)).unwrap();
+        for arm in [true, false] {
+            for src in [SOURCE.to_owned(), SOURCE.replace("fdiv scale, x", "fdiv x, scale")] {
+                let (original, optimized, packed) = optimize(&src, arm, crate::OptLevel::O3);
+                assert!(packed, "arm={arm}");
+                let id = original.decls.func_by_name("kernel").unwrap();
+                for n in [0, 1, 2, 3, 4, 7, 16, 17] {
+                    for start in [-2, -1, 0, 1, i64::MAX] {
+                        for scale in [-1., -0., 0., 1., 1.25, 3., 4., 8., f64::INFINITY, f64::NAN] {
+                            let args = [Val::i64(n), Val::i64(start), Val::f64(scale)];
+                            let before = run_outcome(&original, id, &args, 2000);
+                            assert!(before.result.is_ok());
+                            check_refines(&before, &run_outcome(&optimized, id, &args, 2000)).unwrap();
+                        }
                     }
                 }
             }
@@ -377,22 +379,35 @@ block5:
     #[test]
     fn conditional_projection_fallbacks() {
         use crate::OptLevel::{O2, O3};
-        assert!(!optimize(SOURCE, false, O3).2);
+        assert!(optimize(SOURCE, false, O3).2);
+        assert!(!optimize(SOURCE, false, O2).2);
         assert!(!optimize(SOURCE, true, O2).2);
-        for (from, to) in [
-            ("block3, block1(next, inc)", "block3, block1(next, k)"),
-            ("store aligned", "store volatile"),
-            ("coord = ", "store scale, ptr\n  coord = "),
-            ("coord = ", "unused = load.i32 ptr\n  coord = "),
-            ("fdiv scale, x", "fmul scale, x"),
-            ("fcmp lt u, limit", "fcmp lt x, limit"),
-            ("iadd cursor, four", "iadd cursor, one"),
-            ("fcmp le zero, u", "fcmp le zero, scale"),
-            ("iadd k, one", "iadd k, four"),
-            ("icmp eq end, cursor", "icmp eq k, cursor"),
-            ("block4:", "block4: cold"),
-        ] {
-            assert!(!optimize(&SOURCE.replace(from, to), true, O3).2, "{to}");
+        // Neither x86-64 nor AArch64 (e.g. wasm32): stay scalar.
+        {
+            let mut m = parse_module(SOURCE).unwrap();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx { decls: &m.decls, level: O3, attrs: None };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.ptr_32 = true;
+            crate::run_pass("loop_vectorize", f, &cx);
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VBinary { op: Fdiv, shape: F64x2, .. })));
+        }
+        for arm in [true, false] {
+            for (from, to) in [
+                ("block3, block1(next, inc)", "block3, block1(next, k)"),
+                ("store aligned", "store volatile"),
+                ("coord = ", "store scale, ptr\n  coord = "),
+                ("coord = ", "unused = load.i32 ptr\n  coord = "),
+                ("fdiv scale, x", "fmul scale, x"),
+                ("fcmp lt u, limit", "fcmp lt x, limit"),
+                ("iadd cursor, four", "iadd cursor, one"),
+                ("fcmp le zero, u", "fcmp le zero, scale"),
+                ("iadd k, one", "iadd k, four"),
+                ("icmp eq end, cursor", "icmp eq k, cursor"),
+                ("block4:", "block4: cold"),
+            ] {
+                assert!(!optimize(&SOURCE.replace(from, to), arm, O3).2, "arm={arm} {to}");
+            }
         }
     }
 }

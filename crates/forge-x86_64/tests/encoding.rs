@@ -1139,6 +1139,22 @@ fn cases() -> Vec<Case> {
         MInst::Sha256Rnds2 { rd: x(0), rn: x(1), rm: x(2) },
         "movaps xmm15, xmm1; sha256rnds2 xmm15, xmm2, xmm0; movaps xmm0, xmm15",
     );
+    // SSE4.1 pblendvb (implicit xmm0 mask)
+    t.c(MInst::PBlendvb { rd: x(1), rn: x(1), rm: x(2) }, "pblendvb xmm1, xmm2, xmm0");
+    t.c(MInst::PBlendvb { rd: x(9), rn: x(9), rm: x(10) }, "pblendvb xmm9, xmm10, xmm0");
+    t.c(MInst::PBlendvb { rd: x(0), rn: x(0), rm: x(3) }, "pblendvb xmm0, xmm3, xmm0");
+    t.c(
+        MInst::PBlendvb { rd: x(3), rn: x(1), rm: x(2) },
+        "movaps xmm3, xmm1; pblendvb xmm3, xmm2, xmm0",
+    );
+    t.c(
+        MInst::PBlendvb { rd: x(2), rn: x(1), rm: x(2) },
+        "movaps xmm15, xmm1; pblendvb xmm15, xmm2, xmm0; movaps xmm2, xmm15",
+    );
+    t.c(
+        MInst::PBlendvb { rd: x(0), rn: x(1), rm: x(2) },
+        "movaps xmm15, xmm1; pblendvb xmm15, xmm2, xmm0; movaps xmm0, xmm15",
+    );
     // SSE4.2 CRC32C: 8/16/32/64-bit source widths, high regs, spl/bpl/sil/dil REX rule,
     // and two-address conflict fix-ups.
     t.c(MInst::Crc32 { sz: Sz::B, rd: rax, rn: rax, rm: rcx }, "crc32 eax, cl");
@@ -2160,6 +2176,8 @@ fn aesni_shani_crc32_exact_bytes_and_full_pipeline() {
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1MSG1, comm: false, rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(2)) }, false).unwrap(), [0x0f, 0x38, 0xc9, 0xca]);
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA1MSG2, comm: false, rd: Reg::preg(xmm(11)), rn: Reg::preg(xmm(11)), rm: Reg::preg(xmm(12)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xca, 0xdc]);
     assert_eq!(encode_inst(&MInst::Sha256Rnds2 { rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(9)), rm: Reg::preg(xmm(10)) }, false).unwrap(), [0x45, 0x0f, 0x38, 0xcb, 0xca]);
+    assert_eq!(encode_inst(&MInst::PBlendvb { rd: Reg::preg(xmm(1)), rn: Reg::preg(xmm(1)), rm: Reg::preg(xmm(2)) }, false).unwrap(), [0x66, 0x0f, 0x38, 0x10, 0xca]);
+    assert_eq!(encode_inst(&MInst::PBlendvb { rd: Reg::preg(xmm(9)), rn: Reg::preg(xmm(9)), rm: Reg::preg(xmm(10)) }, false).unwrap(), [0x66, 0x45, 0x0f, 0x38, 0x10, 0xca]);
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA256MSG1, comm: false, rd: Reg::preg(xmm(5)), rn: Reg::preg(xmm(5)), rm: Reg::preg(xmm(6)) }, false).unwrap(), [0x0f, 0x38, 0xcc, 0xee]);
     assert_eq!(encode_inst(&MInst::VAlu { op: sse::SHA256MSG2, comm: false, rd: Reg::preg(xmm(14)), rn: Reg::preg(xmm(14)), rm: Reg::preg(xmm(0)) }, false).unwrap(), [0x44, 0x0f, 0x38, 0xcd, 0xf0]);
     assert_eq!(encode_inst(&MInst::VAluImm { op: sse::SHA1RNDS4, rd: Reg::preg(xmm(10)), rn: Reg::preg(xmm(10)), rm: Reg::preg(xmm(11)), imm: 3 }, false).unwrap(), [0x45, 0x0f, 0x3a, 0xcc, 0xd3, 0x03]);
@@ -2812,6 +2830,7 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 7, rd: x(8), rn: x(9), amt: 4 }, true, true, "vpslldq ymm8, ymm9, 4");
     push(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 3, rd: x(1), rn: x(2), amt: 6 }, true, true, "vpsrldq ymm1, ymm2, 6");
     push(MInst::VexBlendv256 { op: sse::VPBLENDVB, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, true, true, "vpblendvb ymm8, ymm9, ymm10, ymm11");
+    push(MInst::VexBlendv { op: sse::VPBLENDVB, wide: false, rd: x(8), rn: x(9), rm: x(10), mask: x(11) }, false, false, "vpblendvb xmm8, xmm9, xmm10, xmm11");
     push(MInst::VexMovmsk256 { op: sse::PMOVMSKB, rd: r10, rn: x(8) }, true, true, "vpmovmskb r10d, ymm8");
     push(MInst::VexMovmsk256 { op: sse::MOVMSKPS, rd: rax, rn: x(1) }, false, true, "vmovmskps eax, ymm1");
     push(MInst::VexMovmsk256 { op: sse::MOVMSKPD, rd: r8, rn: x(9) }, false, true, "vmovmskpd r8d, ymm9");

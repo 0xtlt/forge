@@ -1967,6 +1967,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::Vpdpbusd { .. }
         | MInst::VAlu { .. }
         | MInst::VAluImm { .. }
+        | MInst::PBlendvb { .. }
         | MInst::VAluPool { .. }
         | MInst::VAluPoolV { .. }
         | MInst::VexAluPool256 { .. }
@@ -7536,6 +7537,12 @@ impl Emitter<'_> {
                 let (d, n, m) = (h(rd), h(rn), h(rm));
                 self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
                     me.sse(sse::SHA256RNDS2, dst, m);
+                });
+            }
+            MInst::PBlendvb { rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
+                    me.sse(sse::PBLENDVB, dst, m);
                 });
             }
             MInst::EvexUnMem { op, ll, rd, mem } => {
