@@ -270,6 +270,47 @@ enum Byte {
     Of(Value, u8),
 }
 
+thread_local! {
+    // The partial-load combine's profitability depends on the caller's
+    // reaching narrow stores, which may only be exposed by inlining.
+    // None allows the combine; Some records whether a candidate was
+    // deferred, so late instcombine does not inherit a falsely clean bit.
+    static DEFER_LOADED_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct DeferLoadedHalvesGuard(Option<bool>);
+
+impl DeferLoadedHalvesGuard {
+    pub(crate) fn enter() -> Self {
+        Self(DEFER_LOADED_HALVES.with(|state| state.replace(Some(false))))
+    }
+
+    pub(crate) fn deferred(&self) -> bool {
+        DEFER_LOADED_HALVES.with(|state| state.get() == Some(true))
+    }
+}
+
+impl Drop for DeferLoadedHalvesGuard {
+    fn drop(&mut self) {
+        DEFER_LOADED_HALVES.with(|state| {
+            let deferred = state.get() == Some(true);
+            state.set(self.0.map(|outer| outer || deferred));
+        });
+    }
+}
+
+#[inline]
+fn defer_loaded_halves() -> bool {
+    DEFER_LOADED_HALVES.with(|state| {
+        if state.get().is_some() {
+            state.set(Some(true));
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// An integer put together byte by byte is the value the bytes come from, or
 /// one load when they are adjacent in memory (both targets are
 /// little-endian), with a `bswap` when they are in the reverse order:
@@ -296,7 +337,7 @@ pub fn join_bytes(f: &mut Function) -> bool {
                 continue;
             }
             let Some((source, swapped)) = find_source(f, b, k, ty) else {
-                if loaded_halves(f, or).is_some() {
+                if loaded_halves(f, or).is_some() && !defer_loaded_halves() {
                     partial_or.push(or);
                 }
                 continue;
@@ -1117,6 +1158,102 @@ block0:
             assert!(before.result.is_ok());
             check_refines(&before, &run_outcome(&m, m.decls.func_by_name("drive").unwrap(), &[], 1000)).unwrap();
         }
+    }
+
+    #[test]
+    fn narrow_halves_store_forwarding_survives_inlining() {
+        // The callee is read-only on its own, but a widened load may not
+        // forward from a narrow store in the caller once it is inlined.
+        let template = r#"
+func @read(i64) -> i64 local inlinehint {
+block0(p: i64):
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  s = iconst.i64 16
+  h = ishl b, s
+  r = bor a, h
+  return r
+}
+func @caller(i64, i64, i16) -> i64 export {
+block0(p: i64, q: i64, x: i16):
+  STORE
+  r = call @read(p)
+  return r
+}
+func @drive() -> i64 export {
+  ss0 = slot 8 align 8
+block0:
+  p = stack_addr ss0
+  bits = iconst.i32 305419896
+  store bits, p
+  x = iconst.i16 17
+  r = call @caller(p, p, x)
+  return r
+}
+"#;
+        for (write, narrow, wide) in [
+            ("store x, q", 2, 0),
+            ("store x, p", 1, 0),
+            ("", 0, 1),
+        ] {
+            let src = template.replace("STORE", write);
+            let original = parse_module(&src).unwrap();
+            verify_module(&original).unwrap();
+            let driver = original.decls.func_by_name("drive").unwrap();
+            let before = run_outcome(&original, driver, &[], 1000);
+            assert!(before.result.is_ok());
+            for split_pipeline in [false, true] {
+                let mut m = original.clone();
+                if split_pipeline {
+                    crate::optimize_module_early(&mut m, crate::OptLevel::O3, &mut |mid| {
+                        let f = mid.body(mid.decls.func_by_name("caller").unwrap()).unwrap();
+                        let ir = forge_ir::print::function_to_string(f, None);
+                        assert!(f.pre_opt);
+                        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { .. })), "callee was not inlined: {src}\n{ir}");
+                        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })), "early body has a widened load: {src}\n{ir}");
+                    });
+                }
+                crate::optimize_module(&mut m, crate::OptLevel::O3);
+                verify_module(&m).unwrap();
+                let id = m.decls.func_by_name("caller").unwrap();
+                let f = m.body(id).unwrap();
+                let ir = forge_ir::print::function_to_string(f, None);
+                assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Call { .. })), "callee was not inlined: {src}\n{ir}");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })).count(), wide, "{src}\n{ir}");
+                assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I16, .. })).count(), narrow, "{src}\n{ir}");
+                check_refines(&before, &run_outcome(&m, m.decls.func_by_name("drive").unwrap(), &[], 1000)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_halves_read_only_leaf_is_revisited_late() {
+        let source = r#"
+func @read(i64) -> i64 export {
+block0(p: i64):
+  lo = load.i16 notrap p
+  hi = load.i16 notrap p+2
+  a = uext.i64 lo
+  b = uext.i64 hi
+  s = iconst.i64 16
+  h = ishl b, s
+  r = bor a, h
+  return r
+}
+"#;
+        let mut m = parse_module(source).unwrap();
+        verify_module(&m).unwrap();
+        crate::optimize_module_hooked(&mut m, crate::OptLevel::O3, Some(&mut |mid| {
+            let f = mid.body(mid.decls.func_by_name("read").unwrap()).unwrap();
+            assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I16, .. })).count(), 2);
+            assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })));
+        }));
+        verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("read").unwrap()).unwrap();
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I32, .. })).count(), 1);
+        assert!(!f.layout_insts().any(|(_, i)| matches!(*f.inst(i), InstData::Load { ty: Type::I16, .. })));
     }
 
     #[test]
