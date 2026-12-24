@@ -649,6 +649,37 @@ block2:
     }
 }
 
+/// ADC and SBB read the carry of `cmp x, 128`. The imm8 form `cmp x, 127`
+/// answers `x <= 127` through two flags, and its carry misses x = 127.
+#[test]
+fn a_carry_reader_keeps_the_exact_bound_in_opt_size() {
+    for (ty, compare) in [("i16", vec![0x66, 0x81]), ("i32", vec![0x81]), ("i64", vec![0x48, 0x81])] {
+        for (pred, reader) in [("ult", 0xd0u8), ("uge", 0xd8)] {
+            for policy in ["", "  opt_size s\n", "  opt_size z\n"] {
+                let ir = format!(
+                    r#"
+func @count({ty}, i64) -> i64 export {{
+{policy}block0(x: {ty}, n: i64):
+  k = iconst.{ty} 128
+  c = icmp {pred} x, k
+  one = uext.i64 c
+  r = iadd n, one
+  return r
+}}
+"#
+                );
+                let code = compile(&ir, LINUX).code;
+                let bound: &[u8] = if ty == "i16" { &[128, 0] } else { &[128, 0, 0, 0] };
+                let n = compare.len();
+                let exact = |w: &[u8]| w[..n] == compare[..] && w[n] & 0xf8 == 0xf8 && w[n + 1..] == *bound;
+                assert!(code.windows(n + 1 + bound.len()).any(exact), "{ty} {pred} {policy:?}: {code:02x?}");
+                let carry = |w: &[u8]| w[0] == 0x48 && w[1] == 0x83 && w[2] & 0xf8 == reader;
+                assert!(code.windows(3).any(carry), "{ty} {pred} {policy:?}: {code:02x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn bit_length_folds_the_truncated_count_only_on_the_nonzero_edge() {
     for (pred, fixup) in [("uge", 0), ("ult", 1)] {

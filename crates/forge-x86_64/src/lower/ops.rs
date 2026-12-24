@@ -1966,8 +1966,16 @@ impl<'a> Lower<'a> {
                             // Do not let emit_icmp fold a load by swapping the
                             // operands: ADC/SBB needs the carry from p - q,
                             // not an equivalent condition on different flags.
-                            let got = self.emit_icmp(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, None, inst);
-                            debug_assert!(got == if lt { Cc::B } else { Cc::Ae });
+                            // For the same reason, a bound of 128 keeps its
+                            // imm32: the carry of `cmp p, 127` is `p < 127`.
+                            if self.iconst(q) == Some(128) {
+                                self.consume(q);
+                                let rn = self.reg(p);
+                                self.emit(MInst::CmpImm { sz: nat_sz(self.ty(p)), rn, imm: 128 });
+                            } else {
+                                let got = self.emit_icmp(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, None, inst);
+                                debug_assert!(got == if lt { Cc::B } else { Cc::Ae });
+                            }
                             let (aop, imm) = if lt { (AluOp::Adc, 0) } else { (AluOp::Sbb, -1) };
                             self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn, imm });
                             return Ok(());
