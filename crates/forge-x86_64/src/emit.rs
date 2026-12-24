@@ -1634,7 +1634,12 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         slack: u16,
     }
     let mut rel8s: Vec<Rel8Span> = Vec::new();
-    let mut side_entry = vec![false; merged.len()];
+    #[derive(Clone, Copy, Default)]
+    struct Entries {
+        skips_padding: bool,
+        side_entry: bool,
+    }
+    let mut entries = vec![Entries::default(); merged.len()];
     for fx in &ec.fixups {
         if fx.kind != FixKind::Rel8 {
             continue;
@@ -1651,13 +1656,20 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         let hi = fx.at.max(tgt);
         let c0 = merged.partition_point(|&(p, _)| p <= lo);
         let c1 = merged.partition_point(|&(p, _)| p <= hi);
+        // Check the final code after fold_trivial_jumps. A surviving
+        // short jump immediately before the header skips all added NOPs.
+        if fx.at < tgt && c0 < c1 && merged[c0].0 == fx.at + 1 && tgt < merged[c0].1
+            && fx.at != 0 && ec.code[fx.at as usize - 1] == 0xeb
+        {
+            entries[c0].skips_padding = true;
+        }
         // A later hot path rejoins inside the short loop. Its return
         // jump does not span the header and so consumes no padding slack.
         if c0 == c1 {
             if c0 != 0 && fx.src_block != NONE && fx.at > tgt && ec.code[fx.at as usize - 1] == 0xeb {
                 let (t, end) = merged[c0 - 1];
                 if t < tgt && tgt < end && end <= fx.at {
-                    side_entry[c0 - 1] = true;
+                    entries[c0 - 1].side_entry = true;
                 }
             }
             continue;
@@ -1683,7 +1695,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         // Keep the conditional path and its alternate entry in one line.
         // Half-width jump tables reserve at most 31 bytes per header in
         // emit_relaxed. Keep that bound, the fallthrough cap and JCC phase.
-        if side_entry[i] && !ec.short_tables && !header_falls_in[i] && end - t <= 64 && !calls_in(t, end)
+        if entries[i].skips_padding && entries[i].side_entry && !ec.short_tables && !header_falls_in[i] && end - t <= 64 && !calls_in(t, end)
             && let Some((js, je)) = jcc_backedges[i]
             && je == end && (je - t) & 31 != 0 && (js - t) >> 5 == (je - t - 1) >> 5
         {
@@ -10505,7 +10517,7 @@ mod tests {
     fn short_loop_with_a_second_return_path_respects_branch_and_table_ranges() {
         // A conditional backedge to h and a later short jump into its body.
         // The exit before h can constrain padding independently of either.
-        let run = |h: u32, span: u32, exit: bool, table: bool, side: bool| {
+        let run = |h: u32, span: u32, exit: bool, table: bool, side: bool, jump_in: bool| {
             let mut lc = LowerCtx::default();
             lc.loop_parent = vec![NONE];
             lc.loop_of = vec![0];
@@ -10523,6 +10535,9 @@ mod tests {
                 ec.code[at as usize] = 0;
                 ec.fixups.push(Fixup { at, label, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len });
             };
+            if jump_in {
+                branch(h - 1, 1, 0xeb, 0);
+            }
             if exit {
                 branch(h + 12, 2, 0x74, 0);
             }
@@ -10542,14 +10557,17 @@ mod tests {
             }
             (align, ec.label_off[0])
         };
-        assert_eq!(run(1, 20, false, false, true), (64, 64));
-        assert_eq!(run(1, 42, false, false, true), (64, 64));
-        assert_eq!(run(1, 20, false, false, false), (32, 32));
-        assert_eq!(run(1, 20, false, true, true), (32, 32));
+        assert_eq!(run(2, 20, false, false, true, true), (64, 64));
+        assert_eq!(run(2, 42, false, false, true, true), (64, 64));
+        assert_eq!(run(2, 20, false, false, false, true), (32, 32));
+        // Even an outer loop must not execute extra NOPs on entry. The
+        // label metadata may predate the removal of a jump to the next block.
+        assert_eq!(run(2, 20, false, false, true, false), (32, 32));
+        assert_eq!(run(65, 20, false, true, true, true), (32, 96));
         // A -115 displacement leaves 13 bytes. Both 64 and 32 need 16.
-        assert_eq!(run(112, 20, true, false, true), (16, 112));
+        assert_eq!(run(112, 20, true, false, true, true), (16, 112));
         // The fused comparison would cross a 32-byte boundary at phase 0.
-        assert_eq!(run(1, 34, false, false, true), (32, 16));
+        assert_eq!(run(2, 34, false, false, true, true), (32, 16));
     }
 
     #[test]
