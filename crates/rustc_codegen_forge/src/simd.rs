@@ -8683,24 +8683,56 @@ fn codegen_x86_intrinsic_call<'tcx>(
         codegen_x86_madd52(fx, true, width, args, ret);
         return;
     }
-    // The AVX2 gather intrinsic takes an immediate byte scale.
-    // Keep the branch-per-lane model for every other gather form, for
-    // unsupported scales, and when native V256 emission is disabled.
-    if rest == "avx2.gather.d.d.256" && v256_avx2_enabled(fx) {
+    // AVX2 masked gathers take an immediate byte scale in {1, 2, 4, 8}.
+    // Keep the branch-per-lane model for unsupported scales, without AVX2,
+    // and for 256-bit forms when native V256 emission is disabled.
+    if let Some((base_name, is_256, dst_ty, idx_ty)) = match rest {
+        "avx2.gather.d.d" => Some(("vpgatherdd_128", false, Type::V128, Type::V128)),
+        "avx2.gather.d.d.256" => Some(("vpgatherdd_256", true, Type::V256, Type::V256)),
+        "avx2.gather.d.q" => Some(("vpgatherdq_128", false, Type::V128, Type::V128)),
+        "avx2.gather.d.q.256" => Some(("vpgatherdq_256", true, Type::V256, Type::V128)),
+        "avx2.gather.q.d" => Some(("vpgatherqd_128", false, Type::V128, Type::V128)),
+        "avx2.gather.q.d.256" => Some(("vpgatherqd_256", true, Type::V128, Type::V256)),
+        "avx2.gather.q.q" => Some(("vpgatherqq_128", false, Type::V128, Type::V128)),
+        "avx2.gather.q.q.256" => Some(("vpgatherqq_256", true, Type::V256, Type::V256)),
+        "avx2.gather.d.ps" => Some(("vgatherdps_128", false, Type::V128, Type::V128)),
+        "avx2.gather.d.ps.256" => Some(("vgatherdps_256", true, Type::V256, Type::V256)),
+        "avx2.gather.d.pd" => Some(("vgatherdpd_128", false, Type::V128, Type::V128)),
+        "avx2.gather.d.pd.256" => Some(("vgatherdpd_256", true, Type::V256, Type::V128)),
+        "avx2.gather.q.ps" => Some(("vgatherqps_128", false, Type::V128, Type::V128)),
+        "avx2.gather.q.ps.256" => Some(("vgatherqps_256", true, Type::V128, Type::V256)),
+        "avx2.gather.q.pd" => Some(("vgatherqpd_128", false, Type::V128, Type::V128)),
+        "avx2.gather.q.pd.256" => Some(("vgatherqpd_256", true, Type::V256, Type::V256)),
+        _ => None,
+    } && (if is_256 { v256_avx2_enabled(fx) } else { fn_has_avx2(fx) })
+    {
         // stdarch casts the const generic from i32 to i8 in MIR, so it
         // often arrives in an IR temporary rather than as a MIR constant.
         let scale = op(fx, 4).load_scalar(fx);
         if let Some(scale @ (1 | 2 | 4 | 8)) = const_int_operand(fx.bcx.func, scale) {
+            let load_vec = |fx: &mut FunctionCx<'_, '_, 'tcx>, v: CValue<'tcx>, ty: Type| {
+                if ty == Type::V256 {
+                    load_v256(fx, v)
+                } else if let Some(val) = v.try_scalar()
+                    && fx.bcx.ty(val) == Type::V128
+                {
+                    val
+                } else {
+                    mem(fx, v).load(fx, Type::V128, MemFlags::default())
+                }
+            };
             let base = op(fx, 1).load_scalar(fx);
             let (src, idx, mask) = (op(fx, 0), op(fx, 2), op(fx, 3));
-            let (src, idx, mask) = (load_v256(fx, src), load_v256(fx, idx), load_v256(fx, mask));
+            let src = load_vec(fx, src, dst_ty);
+            let idx = load_vec(fx, idx, idx_ty);
+            let mask = load_vec(fx, mask, dst_ty);
             let v = fx.lib_call(
-                &format!("__forge_x86_vpgatherdd_256_{}", scale.trailing_zeros()),
-                &[Type::PTR, Type::V256, Type::V256, Type::V256],
-                &[Type::V256],
+                &format!("__forge_x86_{base_name}_{}", scale.trailing_zeros()),
+                &[Type::PTR, dst_ty, idx_ty, dst_ty],
+                &[dst_ty],
                 &[base, src, idx, mask],
             )[0];
-            store_v256(fx, ret, v);
+            ret.write_cvalue(fx, CValue::by_val(v, ret.layout()));
             return;
         }
     }

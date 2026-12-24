@@ -4656,10 +4656,10 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::VexBroadcastMem { wide: true, .. }
         | MInst::VexBroadcastSym { wide: true, .. }
         | MInst::VexMaskLoad { wide: true, .. }
-        | MInst::VexGatherD256 { .. }
         | MInst::VexMaskStore { wide: true, .. }
         | MInst::Vpdpbusd { wide: true, .. }
         | MInst::Fma { kind: FmaKind::Ps256 | FmaKind::Pd256, .. } => true,
+        MInst::VexGather { op, .. } => op.vex_l(),
         // VConst256 [0; 4] emits L=0 `vxorps xmm, xmm, xmm`; non-zero emits L=1.
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
         MInst::Evex { ll, .. }
@@ -4985,9 +4985,6 @@ impl Emitter<'_> {
         if d != s {
             enc::vex_rr(self.code, VexMap::Of, VexPp::None, false, true, 0x28, d, 0, s);
         }
-    }
-    fn vex_mov256_rr(&mut self, d: u8, s: u8) {
-        enc::vex_rr(self.code, VexMap::Of, VexPp::None, false, true, 0x10, d, 0, s);
     }
     fn vmovups256_ld(&mut self, d: u8, m: Mem) -> usize {
         enc::vex_rm(self.code, VexMap::Of, VexPp::None, false, true, 0x10, d, 0, m)
@@ -7435,16 +7432,24 @@ impl Emitter<'_> {
                 let at = enc::vex_rm(self.code, map, pp, w, wide, opc, h(rd), 0, Mem::rip());
                 self.reloc(at, RelocKind::X86PcRel32, target, i64::from(offset));
             }
-            MInst::VexGatherD256 { rd, src, idx, mask, base, shift } => {
+            MInst::VexGather { op, rd, src, idx, mask, base, shift } => {
                 self.xscratch_mask = None;
-                let (dst, scratch) = (h(rd), self.frame.xscratch);
-                // The ISA requires dst, index, and mask to name distinct YMM
-                // registers. The early def reserves dst while idx is live;
-                // the emitter scratch is not allocatable.
-                debug_assert!(dst != h(src) && dst != h(mask));
-                self.vex_mov256_rr(dst, h(src));
-                self.vex_mov256_rr(scratch, h(mask));
-                enc::vpgatherdd256(self.code, dst, h(base), h(idx), scratch, shift);
+                let (dst, src, idx, mask, base, scratch) =
+                    (h(rd), h(src), h(idx), h(mask), h(base), self.frame.xscratch);
+                // The ISA raises #UD if dst, index, and mask do not name three
+                // distinct vector registers (even across xmm/ymm widths). The
+                // EarlyDef keeps dst distinct from every input while src/idx/mask
+                // are live, and xscratch is never allocatable.
+                assert!(
+                    dst != src && dst != idx && dst != mask && dst != scratch && idx != scratch,
+                    "AVX2 gather {:?}: overlapping registers dst={dst} src={src} idx={idx} mask={mask} scratch={scratch}",
+                    op
+                );
+                let (pp, copy_opc) = if op.is_fp() { (VexPp::None, 0x28) } else { (VexPp::P66, 0x6F) };
+                let wide = op.dst_is_256();
+                enc::vex_rr(self.code, VexMap::Of, pp, false, wide, copy_opc, dst, 0, src);
+                enc::vex_rr(self.code, VexMap::Of, pp, false, wide, copy_opc, scratch, 0, mask);
+                enc::vex_gather(self.code, op, dst, base, idx, scratch, shift);
             }
             MInst::VexMaskLoad { pd, wide, rd, mask, mem } => {
                 let m = self.amode(mem);

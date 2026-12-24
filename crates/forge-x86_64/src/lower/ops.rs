@@ -4581,23 +4581,28 @@ impl<'a> Lower<'a> {
                 let mem = self.amode(args[0], 0, inst);
                 self.emit(MInst::VexBroadcastMem { op, wide, rd, mem });
             }
-            K::Avx2GatherD256 => {
+            K::Avx2Gather => {
                 if !self.c.avx2 {
-                    return unsupported("VPGATHERDD requires the `avx2` target feature");
+                    return unsupported(format!("AVX2 `{}` requires the `avx2` target feature", spec.name));
                 }
-                let types = [Type::PTR, Type::V256, Type::V256, Type::V256];
+                let Some(op) = crate::encode::VexGatherOp::from_intrinsic_name(spec.name) else {
+                    return unsupported(format!("AVX2 gather intrinsic {}", spec.name));
+                };
+                let dst_ty = if op.dst_is_256() { Type::V256 } else { Type::V128 };
+                let idx_ty = if op.idx_is_256() { Type::V256 } else { Type::V128 };
+                let types = [Type::PTR, dst_ty, idx_ty, dst_ty];
                 if args.len() != 4
                     || !sig.params.iter().map(|p| p.ty).eq(types)
-                    || !sig.returns.iter().map(|p| p.ty).eq([Type::V256])
+                    || !sig.returns.iter().map(|p| p.ty).eq([dst_ty])
                 {
-                    return unsupported("AVX2 VPGATHERDD intrinsic signature");
+                    return unsupported(format!("AVX2 `{}` intrinsic signature", spec.name));
                 }
                 let rd = self.vreg(self.f.first_result(inst));
                 let base = self.reg(args[0]);
                 let src = self.reg(args[1]);
                 let idx = self.reg(args[2]);
                 let mask = self.reg(args[3]);
-                self.emit(MInst::VexGatherD256 { rd, src, idx, mask, base, shift: imm.unwrap() });
+                self.emit(MInst::VexGather { op, rd, src, idx, mask, base, shift: imm.unwrap() });
             }
             K::AvxMaskLoad => {
                 if !self.c.avx {
@@ -6484,7 +6489,13 @@ block0(x: {ty}):
                     let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
                     (vec![t, t, t], vec![t])
                 }
-                K::Avx2GatherD256 => (vec![Type::PTR, Type::V256, Type::V256, Type::V256], vec![Type::V256]),
+                K::Avx2Gather => {
+                    let op = crate::encode::VexGatherOp::from_intrinsic_name(spec.name)
+                        .unwrap_or_else(|| panic!("unexpected gather op `{}`", spec.name));
+                    let dst_ty = if op.dst_is_256() { Type::V256 } else { Type::V128 };
+                    let idx_ty = if op.idx_is_256() { Type::V256 } else { Type::V128 };
+                    (vec![Type::PTR, dst_ty, idx_ty, dst_ty], vec![dst_ty])
+                }
                 K::AvxPtest256 => (vec![Type::V256, Type::V256], vec![Type::I32]),
                 K::Avx2Binary128 => (vec![Type::V128, Type::V128], vec![Type::V128]),
                 K::Fma => {
@@ -6577,7 +6588,7 @@ block0(x: {ty}):
                     | K::Avx2Widen128To256
                     | K::Avx2Insert128
                     | K::Avx2Blendv256
-                    | K::Avx2GatherD256
+                    | K::Avx2Gather
                     | K::Avx2Binary128
             );
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
@@ -6677,7 +6688,7 @@ block0(x: {ty}):
                         | MInst::Sfence
                         | MInst::VexBroadcastMem { .. }
                         | MInst::VexMaskLoad { .. }
-                        | MInst::VexGatherD256 { .. }
+                        | MInst::VexGather { .. }
                         | MInst::VexMaskStore { .. }
                 )
             });

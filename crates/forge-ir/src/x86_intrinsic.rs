@@ -73,8 +73,9 @@ pub enum X86IntrinsicKind {
     Avx2Blendv256,
     /// 128-/256-bit AVX-VNNI wrapping unsigned-byte x signed-byte dot product.
     AvxVnni,
-    /// Masked 256-bit i32 gather with signed i32 indices: `(ptr, src, indices, mask) -> v256`.
-    Avx2GatherD256,
+    /// Masked 128- or 256-bit AVX2 gather (`vpgather{dd,dq,qd,qq}`, `vgather{dps,dpd,qps,qpd}`):
+    /// `(ptr, src, indices, mask) -> v128|v256`; immediate suffix is `log2(scale)` (`0..4`).
+    Avx2Gather,
     /// 256-bit VPCLMULQDQ carry-less multiply of one qword per 128-bit lane
     /// (`+vpclmulqdq`, which implies `+avx`): `(v256, v256) -> v256`.
     Vpclmulqdq256,
@@ -334,8 +335,23 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     // Side-effecting / fixed-ABI instructions (not pure).
     spec("cpuid", X86IntrinsicKind::RawCall, X86ImmKind::None, false),
     spec("xgetbv", X86IntrinsicKind::RawCall, X86ImmKind::None, false),
-    // Suffix is log2(scale), the VSIB scale field.
-    spec("vpgatherdd_256", X86IntrinsicKind::Avx2GatherD256, X86ImmKind::U8Below(4), false),
+    // AVX2 masked gathers: suffix is log2(scale), the VSIB scale field.
+    spec("vpgatherdd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherdd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherdq_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherdq_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqq_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vpgatherqq_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdps_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdps_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdpd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherdpd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqps_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqps_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqpd_128", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
+    spec("vgatherqpd_256", X86IntrinsicKind::Avx2Gather, X86ImmKind::U8Below(4), false),
     spec("prefetch", X86IntrinsicKind::Prefetch, X86ImmKind::None, false),
     spec("mfence", X86IntrinsicKind::Fence, X86ImmKind::None, false),
     spec("lfence", X86IntrinsicKind::Fence, X86ImmKind::None, false),

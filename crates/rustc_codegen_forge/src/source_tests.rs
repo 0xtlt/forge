@@ -2745,6 +2745,119 @@ fn x86_avx2_gather_dd_is_native_and_preserves_masked_lanes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// All 16 AVX2 gather intrinsics (128- and 256-bit integer and floating-point)
+/// lower to native `__forge_x86_v*gather*` pseudo-ops across every legal scale.
+/// With `FORGE_NO_V256=1`, the 8 256-bit forms fall back to the lane-wise loop
+/// while the 8 128-bit forms stay native.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_avx2_gather_all_forms_are_native_and_exact() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("x86-avx2-gather-all");
+    let src = workspace_root().join("tests/interop/avx2_gather_all.rs");
+    let ops_128 = [
+        "vpgatherdd_128",
+        "vpgatherdq_128",
+        "vpgatherqd_128",
+        "vpgatherqq_128",
+        "vgatherdps_128",
+        "vgatherdpd_128",
+        "vgatherqps_128",
+        "vgatherqpd_128",
+    ];
+    let ops_256 = [
+        "vpgatherdd_256",
+        "vpgatherdq_256",
+        "vpgatherqd_256",
+        "vpgatherqq_256",
+        "vgatherdps_256",
+        "vgatherdpd_256",
+        "vgatherqps_256",
+        "vgatherqpd_256",
+    ];
+    for allow_v256 in [true, false] {
+        let compile = |emit: &str, out: &Path| {
+            let output = rustc()
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .env("FORGE_NO_V256", if allow_v256 { "0" } else { "1" })
+                .args(["--edition=2024", "-Copt-level=3", "-Ccodegen-units=1"])
+                .arg(format!("--emit={emit}"))
+                .arg(&src)
+                .arg("-o")
+                .arg(out)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "allow_v256={allow_v256}, {emit}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let ir_path = dir.join(format!("gather_all_{allow_v256}.ll"));
+        compile("llvm-ir", &ir_path);
+        let ir = std::fs::read_to_string(&ir_path).unwrap();
+        for name in ops_128 {
+            for shift in 0..4 {
+                assert!(
+                    ir.contains(&format!("call @__forge_x86_{name}_{shift}(")),
+                    "allow_v256={allow_v256}: missing 128-bit native gather {name}_{shift}"
+                );
+            }
+        }
+        for name in ops_256 {
+            for shift in 0..4 {
+                assert_eq!(
+                    ir.contains(&format!("call @__forge_x86_{name}_{shift}(")),
+                    allow_v256,
+                    "allow_v256={allow_v256}: 256-bit gather {name}_{shift}"
+                );
+            }
+        }
+
+        if allow_v256
+            && let Some(objdump) = find_llvm_objdump()
+        {
+            let obj = dir.join("gather_all.o");
+            compile("obj", &obj);
+            let args: &[&str] = if objdump.file_name().is_some_and(|n| n.to_string_lossy().contains("llvm-objdump")) {
+                &["-d", "--x86-asm-syntax=intel"]
+            } else {
+                &["-d", "-M", "intel"]
+            };
+            let dis = Command::new(&objdump).args(args).arg(&obj).output().unwrap();
+            assert!(dis.status.success(), "objdump failed: {}", String::from_utf8_lossy(&dis.stderr));
+            let text = String::from_utf8_lossy(&dis.stdout).to_ascii_lowercase();
+            for mnemonic in [
+                "vpgatherdd",
+                "vpgatherdq",
+                "vpgatherqd",
+                "vpgatherqq",
+                "vgatherdps",
+                "vgatherdpd",
+                "vgatherqps",
+                "vgatherqpd",
+            ] {
+                let has_128 = text.lines().any(|l| l.contains(mnemonic) && l.contains("xmm") && !l.contains("ymm"));
+                let has_256 = text.lines().any(|l| l.contains(mnemonic) && l.contains("ymm"));
+                assert!(has_128, "disassembly missing 128-bit `{mnemonic}`");
+                assert!(has_256, "disassembly missing 256-bit `{mnemonic}`");
+            }
+        }
+
+        let exe = dir.join(format!("gather_all_{allow_v256}{}", std::env::consts::EXE_SUFFIX));
+        compile("link", &exe);
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success(), "allow_v256={allow_v256}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if stdout.trim() == "no avx2" {
+            eprintln!("skipped gather execution: CPU does not advertise AVX2");
+        } else {
+            assert_eq!(stdout.trim(), "all 16 gather forms passed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The F16C conversions (#1556) are one instruction each in a function with
 /// the feature, from `#[target_feature]` or from the target CPU: no helper
 /// call, no lane copies and no stack slot. Without the feature a cast keeps
