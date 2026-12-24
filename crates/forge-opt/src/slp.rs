@@ -294,7 +294,7 @@ fn pack_strict_dot_loop(
         InstData::Load { flags, .. } => flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE),
         InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul
             | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
-            | BinaryOp::Fadd | BinaryOp::Fmul, .. }
+            | BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmul | BinaryOp::FmulFast, .. }
         | InstData::Unary { op: UnaryOp::NonNull | UnaryOp::Bitcast | UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc, .. }
         | InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } => true,
         InstData::Fma { .. } => has_fma,
@@ -319,12 +319,18 @@ fn pack_strict_dot_loop(
             && let InstData::Fma { args: [x, y, c] } = *f.inst(add)
             && f.resolve(c) == p
         {
-            return Some((add, true, true, [load(x)?, load(y)?]));
+            return Some((add, true, None, [load(x)?, load(y)?]));
         }
         if !has_avx2 {
             return None;
         }
-        let InstData::Binary { op: BinaryOp::Fadd, args: [x, y] } = *f.inst(add) else { return None };
+        let InstData::Binary {
+            op: add_op @ (BinaryOp::Fadd | BinaryOp::FaddFast),
+            args: [x, y],
+        } = *f.inst(add)
+        else {
+            return None;
+        };
         let (mul, lhs) = if f.resolve(x) == p {
             (f.resolve(y), true)
         } else if f.resolve(y) == p {
@@ -336,16 +342,27 @@ fn pack_strict_dot_loop(
         if !body.contains(&m) {
             return None;
         }
-        let InstData::Binary { op: BinaryOp::Fmul, args } = *f.inst(m) else { return None };
-        Some((add, lhs, false, [load(args[0])?, load(args[1])?]))
+        let InstData::Binary {
+            op: mul_op @ (BinaryOp::Fmul | BinaryOp::FmulFast),
+            args,
+        } = *f.inst(m)
+        else {
+            return None;
+        };
+        Some((
+            add,
+            lhs,
+            Some((add_op, mul_op)),
+            [load(args[0])?, load(args[1])?],
+        ))
     };
     let mut groups = Vec::new();
     let mut k = 0;
     while k + 4 <= params.len() {
         let m = (|| {
             let lanes = [lane(k)?, lane(k + 1)?, lane(k + 2)?, lane(k + 3)?];
-            for (j, &(_, lhs, is_fma, loads)) in lanes.iter().enumerate() {
-                if lhs != lanes[0].1 || is_fma != lanes[0].2 { return None; }
+            for (j, &(_, lhs, ops, loads)) in lanes.iter().enumerate() {
+                if lhs != lanes[0].1 || ops != lanes[0].2 { return None; }
                 for (t, &(addr, offset, flags)) in loads.iter().enumerate() {
                     let (a, o, fl) = lanes[0].3[t];
                     let (base, start) = strict_dot_addr(f, &body, a, o)?;
@@ -389,7 +406,8 @@ fn pack_strict_dot_loop(
         }
     }
     let mut packed_loads = FxHashMap::default();
-    for (k, lhs, is_fma, loads, adds) in groups {
+    for (k, lhs, ops, loads, adds) in groups {
+        let add_op = ops.map_or(BinaryOp::Fadd, |(add, _)| add);
         // The usual four-accumulator dot ends with (p0+p1)+(p2+p3).
         // Match exclusive lane uses and retain the same parenthesization
         // at the original horizontal sum, carrying the packed accumulator
@@ -403,7 +421,7 @@ fn pack_strict_dot_loop(
             let i = outside(a)?;
             if outside(b)? != i { return None; }
             match *f.inst(i) {
-                InstData::Binary { op: BinaryOp::Fadd, args } if args.map(|v| f.resolve(v)) == [params[k + a], params[k + b]] => Some(f.first_result(i)),
+                InstData::Binary { op, args } if op == add_op && args.map(|v| f.resolve(v)) == [params[k + a], params[k + b]] => Some(f.first_result(i)),
                 _ => None,
             }
         };
@@ -415,7 +433,7 @@ fn pack_strict_dot_loop(
             if users.get(&b)?.as_slice() != [*i] { return None; }
             if !dom.dominates(exit.block, block_of[i.index()]) { return None; }
             match *f.inst(*i) {
-                InstData::Binary { op: BinaryOp::Fadd, args } if args.map(|v| f.resolve(v)) == [a, b] => Some(*i),
+                InstData::Binary { op, args } if op == add_op && args.map(|v| f.resolve(v)) == [a, b] => Some(*i),
                 _ => None,
             }
         })();
@@ -428,13 +446,32 @@ fn pack_strict_dot_loop(
             }, Type::V256))
         });
         let shape = VecShape::F64x4;
-        let sum = if is_fma {
-            push(f, InstData::VFma { shape, args: [x, y, acc] }, Type::V256)
-        } else {
-            let mul = push(f, InstData::VBinary { op: BinaryOp::Fmul, shape, args: [x, y] }, Type::V256);
+        let sum = if let Some((add_op, mul_op)) = ops {
+            let mul = push(
+                f,
+                InstData::VBinary {
+                    op: mul_op,
+                    shape,
+                    args: [x, y],
+                },
+                Type::V256,
+            );
             push(
                 f,
-                InstData::VBinary { op: BinaryOp::Fadd, shape, args: if lhs { [acc, mul] } else { [mul, acc] } },
+                InstData::VBinary {
+                    op: add_op,
+                    shape,
+                    args: if lhs { [acc, mul] } else { [mul, acc] },
+                },
+                Type::V256,
+            )
+        } else {
+            push(
+                f,
+                InstData::VFma {
+                    shape,
+                    args: [x, y, acc],
+                },
                 Type::V256,
             )
         };
@@ -480,11 +517,11 @@ fn pack_strict_dot_loop(
             let sums = [false, true].map(|hi| {
                 let (i, half) = make1(f, InstData::VHalf { hi, arg: acc }, Type::V128);
                 reduce.push(i);
-                let (i, sum) = make1(f, InstData::VReduce { op: BinaryOp::Fadd, shape: VecShape::F64x2, arg: half }, Type::F64);
+                let (i, sum) = make1(f, InstData::VReduce { op: add_op, shape: VecShape::F64x2, arg: half }, Type::F64);
                 reduce.push(i);
                 sum
             });
-            let (i, sum) = make1(f, InstData::Binary { op: BinaryOp::Fadd, args: sums }, Type::F64);
+            let (i, sum) = make1(f, InstData::Binary { op: add_op, args: sums }, Type::F64);
             reduce.push(i);
             for &i in users.get(&root).into_iter().flatten() {
                 let mut old = SmallVec::<[Value; 2]>::new();
@@ -883,8 +920,11 @@ fn fold_vbin_shuffles(f: &mut Function) {
             if !matches!(
                 op,
                 BinaryOp::Fadd
+                    | BinaryOp::FaddFast
                     | BinaryOp::Fsub
+                    | BinaryOp::FsubFast
                     | BinaryOp::Fmul
+                    | BinaryOp::FmulFast
                     | BinaryOp::Iadd
                     | BinaryOp::Isub
                     | BinaryOp::Band
@@ -2042,7 +2082,7 @@ impl<'a> Graph<'a> {
 fn vbinary_ok(op: BinaryOp, shape: VecShape, x86_64: bool) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
-        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+        matches!(op, Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv | Fmin | Fmax | Fcopysign)
     } else {
         match op {
             Imul => shape != VecShape::I64x2,
@@ -3202,7 +3242,7 @@ struct StoreSeed {
 fn is_hreduce_op(f: &Function, op: BinaryOp, ty: Type, x86_64: bool, minpos: bool) -> bool {
     let ok = match ty {
         Type::I16 => minpos && op == BinaryOp::Umin,
-        Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
+        Type::F32 | Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax),
         Type::I32 => matches!(op, BinaryOp::Iadd | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax),
         Type::I64 => {
             op == BinaryOp::Iadd
@@ -4731,7 +4771,7 @@ fn slp_loop(f: &mut Function, h: Block, b: Block, x86_64: bool, fma: bool) -> bo
         let InstData::Binary { op, args: [x, y] } = *fr.inst(i) else { continue };
         let ty = fr.value_type(x);
         let ok = match ty {
-            Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::Fmin | BinaryOp::Fmax),
+            Type::F64 => matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax),
             Type::I64 => {
                 op == BinaryOp::Iadd
                     || (!x86_64 && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax))
@@ -4974,6 +5014,58 @@ block6:
             let f = m.bodies.iter().flatten().next().unwrap();
             assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::ExtractLane { shape: VecShape::F64x4, .. })), "{f}");
         }
+
+        // Algebraic four-accumulator dot packs preserving `vfmul_fast`, `vfadd_fast`,
+        // and `vreduce_fadd_fast`, while mixed strict/fast lanes are not packed.
+        let fast_src = src
+            .replace("fmul ", "fmul_fast ")
+            .replace("fadd ", "fadd_fast ");
+        let m_fast = pack(&fast_src, true);
+        let f_fast = m_fast.bodies.iter().flatten().next().unwrap();
+        assert!(
+            f_fast.layout_insts().any(|(_, i)| matches!(
+                f_fast.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::FmulFast,
+                    shape: VecShape::F64x4,
+                    ..
+                }
+            )),
+            "{f_fast}"
+        );
+        assert!(
+            f_fast.layout_insts().any(|(_, i)| matches!(
+                f_fast.inst(i),
+                InstData::VBinary {
+                    op: BinaryOp::FaddFast,
+                    shape: VecShape::F64x4,
+                    ..
+                }
+            )),
+            "{f_fast}"
+        );
+        let fast_reduces: Vec<_> = f_fast
+            .layout_insts()
+            .filter(|&(_, i)| {
+                matches!(
+                    f_fast.inst(i),
+                    InstData::VReduce {
+                        op: BinaryOp::FaddFast,
+                        shape: VecShape::F64x2,
+                        ..
+                    }
+                )
+            })
+            .map(|(b, _)| b)
+            .collect();
+        assert_eq!(fast_reduces, [Block::new(6), Block::new(6)], "{f_fast}");
+        let mixed_src = fast_src.replacen("fadd_fast p0,", "fadd p0,", 1);
+        let mut m_mixed = parse_module(&mixed_src).unwrap();
+        let f_mixed = m_mixed.bodies.iter_mut().flatten().next().unwrap();
+        assert!(
+            !super::pack_strict_dot_loop(f_mixed, Block::new(1), Block::new(2), true, true, false),
+            "mixed strict/fast lanes must not pack:\n{f_mixed}"
+        );
     }
 
     #[test]
@@ -9342,6 +9434,22 @@ block3:
         let (_, opt_dot, changed) = run_slp(dot_fma, "x86_64");
         assert!(changed);
         assert_eq!(vfma_shapes(&opt_dot), [VecShape::F64x4], "4-way strict FMA dot should pack to vfma.f64x4");
+
+        // A separate multiply and add cannot share an explicit FMA lane.
+        let mixed = dot_fma.replace(
+            "r0 = fma a0, b0, p0",
+            "m0 = fmul_fast a0, b0\n  r0 = fadd_fast p0, m0",
+        );
+        let mut mixed = parse_module(&mixed).unwrap();
+        let f = mixed.bodies.iter_mut().flatten().next().unwrap();
+        assert!(!super::pack_strict_dot_loop(
+            f,
+            Block::new(1),
+            Block::new(2),
+            true,
+            true,
+            true
+        ));
 
         // `FORGE_NO_V256` suppresses v256 in both `pack_strict_dots` and `wide_pairs`.
         let mut dot_no_v256 = parse_module(dot_fma).unwrap();

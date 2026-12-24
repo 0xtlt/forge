@@ -131,8 +131,10 @@ fn v512_vreduce_disassembles_cleanly_without_scalar_loop_or_spills() {
         ("smax", "i64x8", "i64", "vpmaxsq"),
         ("umin", "i64x8", "i64", "vpminuq"),
         ("umax", "i64x8", "i64", "vpmaxuq"),
+        ("fadd_fast", "f32x16", "f32", "vaddps"),
         ("fmin", "f32x16", "f32", "vminps"),
         ("fmax", "f32x16", "f32", "vmaxps"),
+        ("fadd_fast", "f64x8", "f64", "vaddpd"),
         ("fmin", "f64x8", "f64", "vminpd"),
         ("fmax", "f64x8", "f64", "vmaxpd"),
     ];

@@ -1744,8 +1744,13 @@ fn unsigned_offset(f: &Function, v: Value) -> Option<(Value, u128)> {
 #[inline(always)]
 fn normalize(d: &mut InstData) -> bool {
     match d {
-        // Float operands are never swapped: NaN payload propagation depends on order.
-        InstData::Binary { op, args } if op.is_commutative() && !op.is_float() && args[0] > args[1] => {
+        // Strict float operands are never swapped: NaN payload propagation depends on order.
+        // Algebraic/fast float ops (`fadd_fast`, `fmul_fast`) allow commutation.
+        InstData::Binary { op, args }
+            if op.is_commutative()
+                && (!op.is_float() || matches!(op, BinaryOp::FaddFast | BinaryOp::FmulFast))
+                && args[0] > args[1] =>
+        {
             args.swap(0, 1);
             true
         }
@@ -1765,7 +1770,11 @@ fn normalize(d: &mut InstData) -> bool {
             args.swap(0, 1);
             true
         }
-        InstData::VBinary { op, shape, args } if op.is_commutative() && !shape.is_float() && args[0] > args[1] => {
+        InstData::VBinary { op, shape, args }
+            if op.is_commutative()
+                && (!shape.is_float() || matches!(op, BinaryOp::FaddFast | BinaryOp::FmulFast))
+                && args[0] > args[1] =>
+        {
             args.swap(0, 1);
             true
         }

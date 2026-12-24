@@ -3442,17 +3442,18 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
     }
     if op.is_float() {
         // x * 2.0 is exactly x + x, and an add has a shorter latency.
-        if op == Fmul {
+        if matches!(op, Fmul | FmulFast) {
+            let add_op = if op == FmulFast { FaddFast } else { Fadd };
             let two = match ty {
                 Type::F64 => Some(2.0f64.to_bits() as u128),
                 Type::F32 => Some(2.0f32.to_bits() as u128),
                 _ => None,
             };
             if two.is_some() && cb == two {
-                return Act::Rewrite(InstData::Binary { op: Fadd, args: [a, a] });
+                return Act::Rewrite(InstData::Binary { op: add_op, args: [a, a] });
             }
             if two.is_some() && ca == two {
-                return Act::Rewrite(InstData::Binary { op: Fadd, args: [b, b] });
+                return Act::Rewrite(InstData::Binary { op: add_op, args: [b, b] });
             }
         }
         // x / 2^k is exactly x * 2^-k when both are normal: each is the one
@@ -6208,8 +6209,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 && matches!(
                     op,
                     BinaryOp::Fadd
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fsub
+                        | BinaryOp::FsubFast
                         | BinaryOp::Fmul
+                        | BinaryOp::FmulFast
                         | BinaryOp::Iadd
                         | BinaryOp::Isub
                         | BinaryOp::Band

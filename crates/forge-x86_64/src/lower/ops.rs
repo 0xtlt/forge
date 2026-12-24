@@ -2238,12 +2238,50 @@ impl<'a> Lower<'a> {
                     self.binary_rrr(op, ty, rd, rn, rm)?;
                 }
             }
-            BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
-                let comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
-                    && (self.decls.commute_float_nans
-                        || ((self.fprop(a) | self.fprop(b)) & F_NON_NAN) != 0
-                        || self.is_known_non_nan_scalar(a)
-                        || self.is_known_non_nan_scalar(b));
+            BinaryOp::Fadd
+            | BinaryOp::FaddFast
+            | BinaryOp::Fsub
+            | BinaryOp::FsubFast
+            | BinaryOp::Fmul
+            | BinaryOp::FmulFast
+            | BinaryOp::Fdiv => {
+                // Contract algebraic `fadd_fast`/`fsub_fast` with a single-use
+                // `fmul_fast` operand into scalar FMA3 (`vfmadd`/`vfmsub`/`vfnmadd`)
+                // when `+fma` is enabled. Gated on BOTH operands being fast/algebraic.
+                if self.c.fma
+                    && matches!(ty, Type::F32 | Type::F64)
+                    && matches!(op, BinaryOp::FaddFast | BinaryOp::FsubFast)
+                {
+                    let kind = if ty == Type::F32 { FmaKind::Ss } else { FmaKind::Sd };
+                    let cands: [(Value, Value, FmaOp); 2] = if op == BinaryOp::FaddFast {
+                        [(b, a, FmaOp::Fmadd), (a, b, FmaOp::Fmadd)]
+                    } else {
+                        [(b, a, FmaOp::Fnmadd), (a, b, FmaOp::Fmsub)]
+                    };
+                    for (mul_val, other_val, fma_op) in cands {
+                        if let Some(d) = self.fusable(mul_val, inst)
+                            && let InstData::Binary { op: BinaryOp::FmulFast, args: [x, y] } = *f.inst(d)
+                        {
+                            self.fuse(d);
+                            let ra = self.reg(x);
+                            let rb = if f.resolve(x) == f.resolve(y) {
+                                self.consume(y);
+                                ra
+                            } else {
+                                self.reg(y)
+                            };
+                            let rc = self.reg(other_val);
+                            self.emit(MInst::Fma { op: fma_op, kind, rd, ra, rb, rc });
+                            return Ok(());
+                        }
+                    }
+                }
+                let comm = matches!(op, BinaryOp::FaddFast | BinaryOp::FmulFast)
+                    || (matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
+                        && (self.decls.commute_float_nans
+                            || ((self.fprop(a) | self.fprop(b)) & F_NON_NAN) != 0
+                            || self.is_known_non_nan_scalar(a)
+                            || self.is_known_non_nan_scalar(b)));
                 if ty == Type::F16 {
                     let rn = self.reg(a);
                     let rm = self.reg(b);
@@ -2251,9 +2289,9 @@ impl<'a> Lower<'a> {
                     let pb = self.promote_f16(rm);
                     let t = self.new_float();
                     let o = match op {
-                        BinaryOp::Fadd => sse::ADDSS,
-                        BinaryOp::Fsub => sse::SUBSS,
-                        BinaryOp::Fmul => sse::MULSS,
+                        BinaryOp::Fadd | BinaryOp::FaddFast => sse::ADDSS,
+                        BinaryOp::Fsub | BinaryOp::FsubFast => sse::SUBSS,
+                        BinaryOp::Fmul | BinaryOp::FmulFast => sse::MULSS,
                         _ => sse::DIVSS,
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd: t, rn: pa, rm: pb });
@@ -2261,9 +2299,9 @@ impl<'a> Lower<'a> {
                 } else {
                     let s = ty == Type::F32;
                     let o = match op {
-                        BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
-                        BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
-                        BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
+                        BinaryOp::Fadd | BinaryOp::FaddFast => if s { sse::ADDSS } else { sse::ADDSD },
+                        BinaryOp::Fsub | BinaryOp::FsubFast => if s { sse::SUBSS } else { sse::SUBSD },
+                        BinaryOp::Fmul | BinaryOp::FmulFast => if s { sse::MULSS } else { sse::MULSD },
                         _ => if s { sse::DIVSS } else { sse::DIVSD },
                     };
                     // Fold nonzero scalar `FConst` directly into a RIP-relative
@@ -2785,7 +2823,14 @@ impl<'a> Lower<'a> {
 
     /// `rd = rn op rm` on registers holding values of type `ty` (upper bits
     /// undefined).
-    pub(super) fn binary_rrr(&mut self, op: BinaryOp, ty: Type, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    pub(super) fn binary_rrr(
+        &mut self,
+        op: BinaryOp,
+        ty: Type,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    ) -> R<()> {
         let bits = ty.bits();
         let sz = op_sz(ty);
         let nsz = nat_sz(ty);
@@ -2878,16 +2923,23 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::Cmp { sz: nsz, rn, rm });
                 self.emit(MInst::Cmov { sz, cc, rd, rn, rm });
             }
-            BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv => {
-                let comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul) && self.decls.commute_float_nans;
+            BinaryOp::Fadd
+            | BinaryOp::FaddFast
+            | BinaryOp::Fsub
+            | BinaryOp::FsubFast
+            | BinaryOp::Fmul
+            | BinaryOp::FmulFast
+            | BinaryOp::Fdiv => {
+                let comm = matches!(op, BinaryOp::FaddFast | BinaryOp::FmulFast)
+                    || (matches!(op, BinaryOp::Fadd | BinaryOp::Fmul) && self.decls.commute_float_nans);
                 if ty == Type::F16 {
                     let a = self.promote_f16(rn);
                     let b = self.promote_f16(rm);
                     let t = self.new_float();
                     let o = match op {
-                        BinaryOp::Fadd => sse::ADDSS,
-                        BinaryOp::Fsub => sse::SUBSS,
-                        BinaryOp::Fmul => sse::MULSS,
+                        BinaryOp::Fadd | BinaryOp::FaddFast => sse::ADDSS,
+                        BinaryOp::Fsub | BinaryOp::FsubFast => sse::SUBSS,
+                        BinaryOp::Fmul | BinaryOp::FmulFast => sse::MULSS,
                         _ => sse::DIVSS,
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd: t, rn: a, rm: b });
@@ -2895,9 +2947,9 @@ impl<'a> Lower<'a> {
                 } else {
                     let s = ty == Type::F32;
                     let o = match op {
-                        BinaryOp::Fadd => if s { sse::ADDSS } else { sse::ADDSD },
-                        BinaryOp::Fsub => if s { sse::SUBSS } else { sse::SUBSD },
-                        BinaryOp::Fmul => if s { sse::MULSS } else { sse::MULSD },
+                        BinaryOp::Fadd | BinaryOp::FaddFast => if s { sse::ADDSS } else { sse::ADDSD },
+                        BinaryOp::Fsub | BinaryOp::FsubFast => if s { sse::SUBSS } else { sse::SUBSD },
+                        BinaryOp::Fmul | BinaryOp::FmulFast => if s { sse::MULSS } else { sse::MULSD },
                         _ => if s { sse::DIVSS } else { sse::DIVSD },
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd, rn, rm });
@@ -4423,8 +4475,8 @@ impl<'a> Lower<'a> {
                     && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
                     && d1 != d2
                     && let (
-                        InstData::VBinary { op: BinaryOp::Fadd, shape: s1, args: [x1, y1] },
-                        InstData::VBinary { op: BinaryOp::Fsub, shape: s2, args: [x2, y2] },
+                        InstData::VBinary { op: BinaryOp::Fadd | BinaryOp::FaddFast, shape: s1, args: [x1, y1] },
+                        InstData::VBinary { op: BinaryOp::Fsub | BinaryOp::FsubFast, shape: s2, args: [x2, y2] },
                     ) = (*self.f.inst(d1), *self.f.inst(d2))
                     && s1 == s2
                     && ((spec.name == "blendps_256" && s1 == VecShape::F32x8)

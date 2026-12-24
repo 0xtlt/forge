@@ -2679,3 +2679,107 @@ fn compiler_fence_roundtrips_text_wire_and_binary() {
     bad_wire[pos + 1] = 99;
     assert!(crate::sidecar::decode_wire_module(&bad_wire).is_err());
 }
+
+#[test]
+fn algebraic_fp_ops_size_parse_print_wire_and_verify() {
+    // Adding algebraic FP BinaryOp variants must preserve the 32-byte InstData budget.
+    assert!(
+        std::mem::size_of::<InstData>() <= 32,
+        "InstData grew to {} bytes",
+        std::mem::size_of::<InstData>()
+    );
+    assert_eq!(std::mem::size_of::<BinaryOp>(), 1);
+
+    // Existing wire tags 0..=30 remain unchanged; new fast FP ops are appended at 31..=33.
+    assert_eq!(BinaryOp::ALL[21], BinaryOp::Fadd);
+    assert_eq!(BinaryOp::ALL[22], BinaryOp::Fsub);
+    assert_eq!(BinaryOp::ALL[23], BinaryOp::Fmul);
+    assert_eq!(BinaryOp::ALL[30], BinaryOp::Swizzle);
+    assert_eq!(BinaryOp::ALL[31], BinaryOp::FaddFast);
+    assert_eq!(BinaryOp::ALL[32], BinaryOp::FsubFast);
+    assert_eq!(BinaryOp::ALL[33], BinaryOp::FmulFast);
+    for op in [BinaryOp::FaddFast, BinaryOp::FsubFast, BinaryOp::FmulFast] {
+        assert!(op.is_float());
+        assert!(!op.is_vector_only());
+        assert!(!op.can_trap());
+    }
+    assert!(BinaryOp::FaddFast.is_commutative());
+    assert!(BinaryOp::FmulFast.is_commutative());
+    assert!(!BinaryOp::FsubFast.is_commutative());
+
+    let src = r#"
+func @alg_scalar(f32, f32, f64, f64, f16, f16) -> f32 export {
+block0(a: f32, b: f32, c: f64, d: f64, h0: f16, h1: f16):
+  p = fmul_fast a, b
+  s = fadd_fast p, a
+  r = fsub_fast s, b
+  q = fmul_fast c, d
+  t = fadd_fast q, c
+  u = fsub_fast t, d
+  hs = fadd_fast h0, h1
+  hm = fmul_fast hs, h0
+  hd = fsub_fast hm, h1
+  return r
+}
+func @alg_vec(v128, v128, v256, v256) -> f32 export target_features "avx2" {
+block0(x: v128, y: v128, vx: v256, vy: v256):
+  p4 = vfmul_fast.f32x4 x, y
+  s4 = vfadd_fast.f32x4 p4, x
+  d4 = vfsub_fast.f32x4 s4, y
+  r4 = vreduce_fadd_fast.f32x4 d4
+  p2 = vfmul_fast.f64x2 x, y
+  s2 = vfadd_fast.f64x2 p2, x
+  r2 = vreduce_fadd_fast.f64x2 s2
+  p8 = vfmul_fast.f32x8 vx, vy
+  s8 = vfadd_fast.f32x8 p8, vx
+  d8 = vfsub_fast.f32x8 s8, vy
+  r8 = vreduce_fadd_fast.f32x8 d8
+  p4d = vfmul_fast.f64x4 vx, vy
+  s4d = vfadd_fast.f64x4 p4d, vx
+  r4d = vreduce_fadd_fast.f64x4 s4d
+  out = fadd_fast r4, r8
+  return out
+}
+"#;
+    let m = parse_module(src).unwrap();
+    verify_module(&m).unwrap();
+    let text = module_to_string(&m);
+    for needle in [
+        "fadd_fast",
+        "fsub_fast",
+        "fmul_fast",
+        "vfadd_fast.f32x4",
+        "vfsub_fast.f32x4",
+        "vfmul_fast.f32x4",
+        "vfadd_fast.f32x8",
+        "vfmul_fast.f32x8",
+        "vreduce_fadd_fast.f32x4",
+        "vreduce_fadd_fast.f64x2",
+        "vreduce_fadd_fast.f32x8",
+        "vreduce_fadd_fast.f64x4",
+    ] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    let reparsed = parse_module(&text).unwrap();
+    verify_module(&reparsed).unwrap();
+    assert_eq!(module_to_string(&reparsed), text);
+
+    let wire = crate::sidecar::encode_wire_module(&m).unwrap();
+    let decoded = crate::sidecar::decode_wire_module(&wire).unwrap();
+    verify_module(&decoded).unwrap();
+    assert_eq!(module_to_string(&decoded), text);
+
+    // Invalid types / shapes must be rejected by the verifier.
+    for bad in [
+        "func @b(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  r = fadd_fast a, b\n  return r\n}\n",
+        "func @b(i64, i64) -> i64 export {\nblock0(a: i64, b: i64):\n  r = fsub_fast a, b\n  return r\n}\n",
+        "func @b(i32, i32) -> i32 export {\nblock0(a: i32, b: i32):\n  r = fmul_fast a, b\n  return r\n}\n",
+        "func @b(v128, v128) -> v128 export {\nblock0(a: v128, b: v128):\n  r = vfadd_fast.i32x4 a, b\n  return r\n}\n",
+        "func @b(v128) -> i32 export {\nblock0(a: v128):\n  r = vreduce_fadd_fast.i32x4 a\n  return r\n}\n",
+        "func @b(v128) -> f32 export {\nblock0(a: v128):\n  r = vreduce_fsub_fast.f32x4 a\n  return r\n}\n",
+        "func @b(v128) -> f32 export {\nblock0(a: v128):\n  r = vreduce_fmul_fast.f32x4 a\n  return r\n}\n",
+    ] {
+        let bm = parse_module(bad).unwrap();
+        assert!(verify_module(&bm).is_err(), "expected verify error:\n{bad}");
+    }
+}

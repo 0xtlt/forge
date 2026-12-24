@@ -173,6 +173,17 @@ pub enum BinaryOp {
     /// Vector only (`i8x16`): table lookup with dynamic indices:
     /// `r[i] = b[i] < 16 ? a[b[i]] : 0` (NEON `tbl`, wasm `swizzle`).
     Swizzle,
+    /// Algebraic/fast float addition (Rust `fadd_algebraic` / `fadd_fast`):
+    /// permits reassociation, commutation, and contraction with `FmulFast`
+    /// into FMA.
+    FaddFast,
+    /// Algebraic/fast float subtraction (Rust `fsub_algebraic` / `fsub_fast`):
+    /// permits reassociation and contraction with `FmulFast` into FMA.
+    FsubFast,
+    /// Algebraic/fast float multiplication (Rust `fmul_algebraic` / `fmul_fast`):
+    /// permits reassociation, commutation, and contraction with
+    /// `FaddFast`/`FsubFast` into FMA.
+    FmulFast,
 }
 
 impl BinaryOp {
@@ -183,7 +194,7 @@ impl BinaryOp {
         BinaryOp::Rotl, BinaryOp::Rotr, BinaryOp::Smin, BinaryOp::Smax, BinaryOp::Umin,
         BinaryOp::Umax, BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fdiv,
         BinaryOp::Fmin, BinaryOp::Fmax, BinaryOp::Fcopysign, BinaryOp::Sqdmulh, BinaryOp::Sqrdmulh,
-        BinaryOp::Swizzle,
+        BinaryOp::Swizzle, BinaryOp::FaddFast, BinaryOp::FsubFast, BinaryOp::FmulFast,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -218,6 +229,9 @@ impl BinaryOp {
             BinaryOp::Sqdmulh => "sqdmulh",
             BinaryOp::Sqrdmulh => "sqrdmulh",
             BinaryOp::Swizzle => "swizzle",
+            BinaryOp::FaddFast => "fadd_fast",
+            BinaryOp::FsubFast => "fsub_fast",
+            BinaryOp::FmulFast => "fmul_fast",
         }
     }
     pub fn is_commutative(self) -> bool {
@@ -236,6 +250,8 @@ impl BinaryOp {
                 | BinaryOp::Umax
                 | BinaryOp::Fadd
                 | BinaryOp::Fmul
+                | BinaryOp::FaddFast
+                | BinaryOp::FmulFast
         )
     }
     pub fn is_float(self) -> bool {
@@ -248,6 +264,9 @@ impl BinaryOp {
                 | BinaryOp::Fmin
                 | BinaryOp::Fmax
                 | BinaryOp::Fcopysign
+                | BinaryOp::FaddFast
+                | BinaryOp::FsubFast
+                | BinaryOp::FmulFast
         )
     }
     /// Ops that only exist as lane-wise vector instructions (`VBinary`).
@@ -394,8 +413,9 @@ impl FloatCC {
 ///   rotl rotr smin smax umin umax`. Shift and rotate amounts are per lane,
 ///   modulo the lane width. `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle`
 ///   on `i8x16`.
-/// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
-///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
+/// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign
+///   fadd_fast fsub_fast fmul_fast` (`fmin`/`fmax` are IEEE minNum/maxNum like
+///   the scalar ops).
 /// * `VUnary`, integer shapes: `ineg bnot`, `popcnt` on `i8x16`, and `clz`
 ///   on `i8x16`/`i16x8`/`i32x4` (currently emitted by AArch64 only).
 /// * `VUnary`, float shapes: `fneg fabs sqrt floor ceil ftrunc nearest round`.
@@ -403,10 +423,9 @@ impl FloatCC {
 ///   `stof utof` (result `f32x4`/`f64x2`/`f32x8`/`f64x4`), `ftos_sat ftou_sat` (result
 ///   `i32x4`/`i64x2`/`i32x8`/`i64x4`, Rust `as` semantics: saturating, NaN -> 0).
 /// * `VReduce`: `iadd` (wrapping) `smin smax umin umax` on integer shapes;
-///   `fadd fmin fmax` on float shapes. Every reduction is a sequential left
-///   fold over the shape's lanes: `op(op(l0, l1), l2) ...`. Thus `fadd` is
-///   not reassociated, and `fmin`/`fmax` retain their operand-order NaN
-///   behavior.
+///   `fadd fadd_fast fmin fmax` on float shapes. Strict `fadd` and `fmin`/`fmax`
+///   are sequential left folds over the shape's lanes (`op(op(l0, l1), l2) ...`);
+///   `fadd_fast` permits tree / pairwise reassociation.
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VecShape {
     I8x16,

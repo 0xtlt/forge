@@ -1613,7 +1613,15 @@ impl<'a> Lower<'a> {
             f.block_insts(b).iter().any(|&i| {
                 matches!(
                     *f.inst(i),
-                    InstData::Binary { op: BinaryOp::Fmin | BinaryOp::Fmax | BinaryOp::Fadd | BinaryOp::Fmul, .. }
+                    InstData::Binary {
+                        op: BinaryOp::Fmin
+                            | BinaryOp::Fmax
+                            | BinaryOp::Fadd
+                            | BinaryOp::FaddFast
+                            | BinaryOp::Fmul
+                            | BinaryOp::FmulFast,
+                        ..
+                    }
                 )
             })
         });
@@ -1729,7 +1737,7 @@ impl<'a> Lower<'a> {
                             let not_neg_zero = pa & pb & F_NOT_NEG_ZERO;
                             non_nan | non_neg | non_pos | not_neg_zero | not_pos_zero
                         }
-                        InstData::Binary { op: BinaryOp::Fadd, args: [a, b] } => {
+                        InstData::Binary { op: BinaryOp::Fadd | BinaryOp::FaddFast, args: [a, b] } => {
                             let pa = fprop[f.resolve(a).index()];
                             let pb = fprop[f.resolve(b).index()];
                             let mut m = 0;

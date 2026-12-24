@@ -228,6 +228,7 @@ impl<'a> Lower<'a> {
                         | BinaryOp::Smax
                         | BinaryOp::Umin
                         | BinaryOp::Umax
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fmin
                         | BinaryOp::Fmax
                 ) {
@@ -906,9 +907,9 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax => Some([&evex::VPMAXSB, &evex::VPMAXSW, &evex::VPMAXSD, &evex::VPMAXSQ][s]),
             BinaryOp::Umin => Some([&evex::VPMINUB, &evex::VPMINUW, &evex::VPMINUD, &evex::VPMINUQ][s]),
             BinaryOp::Umax => Some([&evex::VPMAXUB, &evex::VPMAXUW, &evex::VPMAXUD, &evex::VPMAXUQ][s]),
-            BinaryOp::Fadd => Some(if f32s { &evex::VADDPS } else { &evex::VADDPD }),
-            BinaryOp::Fsub => Some(if f32s { &evex::VSUBPS } else { &evex::VSUBPD }),
-            BinaryOp::Fmul => Some(if f32s { &evex::VMULPS } else { &evex::VMULPD }),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some(if f32s { &evex::VADDPS } else { &evex::VADDPD }),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some(if f32s { &evex::VSUBPS } else { &evex::VSUBPD }),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some(if f32s { &evex::VMULPS } else { &evex::VMULPD }),
             BinaryOp::Fdiv => Some(if f32s { &evex::VDIVPS } else { &evex::VDIVPD }),
             _ => None,
         };
