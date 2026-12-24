@@ -12220,13 +12220,29 @@ block0(n: i64, a: i64, b: i64, which: i8):
         for variant in [src.clone(), src.replace("fadd s, x", "fadd x, s").replace("fadd q, sq", "fadd sq, q")] {
             let (orig, opt, changed) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
             assert!(changed && packed(&opt), "{variant}");
+            // Also run the complete x86 O3 pipeline, including late loop
+            // rotation and cleanup. The paired reduction must survive it.
+            let mut full_opt = orig.clone();
+            crate::optimize_module_hooked_for_target(
+                &mut full_opt,
+                crate::OptLevel::O3,
+                None,
+                "x86_64-unknown-linux-gnu",
+                crate::InlinePolicy::Default,
+            );
+            verify_module(&full_opt).unwrap();
+            assert!(packed(&full_opt), "paired reduction lost after full O3 pipeline:\n{full_opt}");
             let drive = orig.decls.func_by_name("drive").unwrap();
+            let full_drive = full_opt.decls.func_by_name("drive").unwrap();
             for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 49, 55, 63, 95, 96] {
                 for &(a, b) in &[(0u64, 0u64), (1 << 63, 1 << 63), (1 << 63, 0), (0x7ff8_0000_0000_5678, 0)] {
                     for which in [0, 1] {
                         let args = [Val::i64(n), Val::i64(a as i64), Val::i64(b as i64), Val::i8(which)];
-                        check_refines(&run_outcome(&orig, drive, &args, 100_000), &run_outcome(&opt, drive, &args, 100_000))
+                        let before = run_outcome(&orig, drive, &args, 100_000);
+                        check_refines(&before, &run_outcome(&opt, drive, &args, 100_000))
                             .unwrap_or_else(|e| panic!("n={n}, which={which}: {e}"));
+                        check_refines(&before, &run_outcome(&full_opt, full_drive, &args, 100_000))
+                            .unwrap_or_else(|e| panic!("full O3 pipeline, n={n}, which={which}: {e}"));
                     }
                 }
             }
