@@ -133,6 +133,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vpermvarb" => swapped(&VPERMB, 8),
             // `(control, data)`: the instruction takes the control in `vvvv`.
             "vpmultishiftqb" => sel(&VPMULTISHIFTQB, 8),
+            // GFNI bytewise multiplication in GF(2^8).
+            "vgf2p8mulb" => sel(&VGF2P8MULB, 8),
             _ => None,
         },
         K::EvexBinaryImm => match base {
@@ -142,6 +144,8 @@ fn select(kind: K, base: &str) -> Option<Sel> {
             "vshufpd" => sel(&VSHUFPD, 64),
             "vpalignr" => sel(&VPALIGNR, 8),
             "vpclmulqdq" => sel(&VPCLMULQDQ, 64),
+            "vgf2p8affineqb" => sel(&VGF2P8AFFINEQB, 8),
+            "vgf2p8affineinvqb" => sel(&VGF2P8AFFINEINVQB, 8),
             _ => None,
         },
         K::EvexUnary => match base {
@@ -362,6 +366,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512vpopcntdq() || f.avx512vpopcntdq)
             && (!req.avx512bf16() || f.avx512bf16)
             && (!req.avx512cd() || f.avx512cd)
+            && (!req.gfni() || f.gfni)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -858,6 +863,7 @@ mod tests {
             avx512vpopcntdq: req.avx512vpopcntdq(),
             avx512bf16: req.avx512bf16(),
             avx512cd: req.avx512cd(),
+            gfni: req.gfni(),
             ..Default::default()
         }
     }
@@ -957,6 +963,9 @@ mod tests {
             }
             if spec.req.avx512cd() {
                 missing.push(crate::X86Features { avx512cd: false, ..all });
+            }
+            if spec.req.gfni() {
+                missing.push(crate::X86Features { gfni: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);

@@ -327,6 +327,7 @@ fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'
         "sse4.2" => &["sse4.1"],
         "sse4a" => &["sse3"],
         "pclmulqdq" => &["sse2"],
+        "gfni" => &["sse2"],
         "avx" => &["sse4.2"],
         "avx2" => &["avx"],
         "avxvnni" => &["avx2"],

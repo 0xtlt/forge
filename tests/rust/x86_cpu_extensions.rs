@@ -5,13 +5,13 @@
 // prints what it detected and a digest of every result, which must be the
 // same with LLVM and with Forge.
 //
-// Forge lowers 128-/256-bit AVX-VNNI `dpbusd` natively (VEX `vpdpbusd`) and
-// emulates the remaining VNNI forms (including AVX512-VNNI). When the CPU has
-// AVX-VNNI both LLVM and Forge run `avxvnni` directly; when the CPU lacks
-// AVX-VNNI but has AVX512-VNNI and AVX512VL (e.g. AMD Zen 4), LLVM detects
-// those and runs `avx512vnni_vl`, while Forge masks AVX512-VNNI so
-// `--emulated` selects the emulated `avx512vnni_vl` path so both print one
-// digest without executing VEX `vpdpbusd`.
+// Forge lowers all four 128-/256-bit AVX-VNNI forms (`dpbusd`, `dpbusds`,
+// `dpwssd`, `dpwssds`) natively (VEX) and emulates the remaining VNNI forms
+// (including AVX512-VNNI). When the CPU has AVX-VNNI both LLVM and Forge run
+// `avxvnni` directly; when the CPU lacks AVX-VNNI but has AVX512-VNNI and
+// AVX512VL (e.g. AMD Zen 4), LLVM detects those and runs `avx512vnni_vl`,
+// while Forge masks AVX512-VNNI so `--emulated` selects the emulated
+// `avx512vnni_vl` path so both print one digest without executing VEX VNNI.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;

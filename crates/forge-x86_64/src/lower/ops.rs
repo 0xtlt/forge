@@ -3385,7 +3385,17 @@ impl<'a> Lower<'a> {
                 if !self.c.features.avxvnni {
                     return unsupported(format!("AVX-VNNI intrinsic `{}` requires the `avxvnni` target feature", spec.name));
                 }
-                let wide = spec.name.ends_with("_256");
+                let (op, wide) = match spec.name {
+                    "vpdpbusd_128" => (VnniOp::Busd, false),
+                    "vpdpbusd_256" => (VnniOp::Busd, true),
+                    "vpdpbusds_128" => (VnniOp::Busds, false),
+                    "vpdpbusds_256" => (VnniOp::Busds, true),
+                    "vpdpwssd_128" => (VnniOp::Wssd, false),
+                    "vpdpwssd_256" => (VnniOp::Wssd, true),
+                    "vpdpwssds_128" => (VnniOp::Wssds, false),
+                    "vpdpwssds_256" => (VnniOp::Wssds, true),
+                    _ => return unsupported(format!("AVX-VNNI intrinsic {}", spec.name)),
+                };
                 let ty = if wide { Type::V256 } else { Type::V128 };
                 if args.len() != 3
                     || sig.params.len() != 3
@@ -3397,7 +3407,42 @@ impl<'a> Lower<'a> {
                 }
                 let rd = self.vreg(self.f.first_result(inst));
                 let (acc, rn, rm) = (self.overwritten_reg(args[0]), self.reg(args[1]), self.reg(args[2]));
-                self.emit(MInst::Vpdpbusd { wide, rd, acc, rn, rm });
+                self.emit(MInst::AvxVnni { op, wide, rd, acc, rn, rm });
+            }
+            K::Gfni => {
+                if !self.c.features.gfni {
+                    return unsupported(format!("GFNI intrinsic `{}` requires the `gfni` target feature", spec.name));
+                }
+                let (op, wide, has_imm) = match spec.name {
+                    "vgf2p8mulb_128" => (sse::GF2P8MULB, false, false),
+                    "vgf2p8mulb_256" => (sse::GF2P8MULB, true, false),
+                    "vgf2p8affineqb_128" => (sse::GF2P8AFFINEQB, false, true),
+                    "vgf2p8affineqb_256" => (sse::GF2P8AFFINEQB, true, true),
+                    "vgf2p8affineinvqb_128" => (sse::GF2P8AFFINEINVQB, false, true),
+                    "vgf2p8affineinvqb_256" => (sse::GF2P8AFFINEINVQB, true, true),
+                    _ => return unsupported(format!("GFNI intrinsic {}", spec.name)),
+                };
+                if wide && !self.c.avx {
+                    return unsupported(format!("GFNI 256-bit intrinsic `{}` requires the `avx` target feature", spec.name));
+                }
+                let ty = if wide { Type::V256 } else { Type::V128 };
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != ty)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ty
+                {
+                    return unsupported("GFNI intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                match (wide, has_imm) {
+                    (false, false) => self.emit(MInst::VAlu { op, comm: true, rd, rn, rm }),
+                    (false, true) => self.emit(MInst::VAluImm { op, rd, rn, rm, imm: imm.unwrap() }),
+                    (true, false) => self.emit(MInst::VexAlu256 { op, rd, rn, rm }),
+                    (true, true) => self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm: imm.unwrap() }),
+                }
             }
             K::Avx2Binary256 => {
                 if !self.c.avx2 {
@@ -6683,6 +6728,10 @@ block0(x: {ty}):
                     let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
                     (vec![t, t, t], vec![t])
                 }
+                K::Gfni => {
+                    let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
+                    (vec![t, t], vec![t])
+                }
                 K::Avx2Gather => {
                     let op = crate::encode::VexGatherOp::from_intrinsic_name(spec.name)
                         .unwrap_or_else(|| panic!("unexpected gather op `{}`", spec.name));
@@ -6787,10 +6836,12 @@ block0(x: {ty}):
             );
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
             let needs_avxvnni = spec.kind == K::AvxVnni;
+            let needs_gfni = spec.kind == K::Gfni;
             let needs_f16c = matches!(spec.kind, K::F16cExtend | K::F16cTruncate);
             let needs_avx = needs_avx2
                 || needs_avxvnni
                 || needs_f16c
+                || (needs_gfni && spec.name.ends_with("_256"))
                 || matches!(
                     spec.kind,
                     K::AvxPtest256
@@ -6816,7 +6867,7 @@ block0(x: {ty}):
             let mut c = super::super::LowerCtx {
                 avx: needs_avx,
                 avx2: needs_avx2 || needs_avxvnni,
-                features: crate::X86Features { avxvnni: needs_avxvnni, ..Default::default() },
+                features: crate::X86Features { avxvnni: needs_avxvnni, gfni: needs_gfni, ..Default::default() },
                 fma: needs_fma,
                 f16c: needs_f16c,
                 vpclmulqdq: needs_vpclmulqdq,
@@ -6828,12 +6879,37 @@ block0(x: {ty}):
                 .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
 
             if needs_avxvnni {
-                assert!(c.insts.iter().any(|i| matches!(i, MInst::Vpdpbusd { wide, .. } if *wide == uses_v256)));
+                let want_op = match spec.name.rsplit_once('_').unwrap().0 {
+                    "vpdpbusd" => VnniOp::Busd,
+                    "vpdpbusds" => VnniOp::Busds,
+                    "vpdpwssd" => VnniOp::Wssd,
+                    "vpdpwssds" => VnniOp::Wssds,
+                    other => panic!("unexpected AVX-VNNI op `{other}`"),
+                };
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::AvxVnni { op, wide, .. } if *op == want_op && *wide == uses_v256)));
                 let mut avx2_only = super::super::LowerCtx { avx: true, avx2: true, ymm: uses_v256, ..Default::default() };
                 let err = Lower { f: &f, decls: &decls, c: &mut avx2_only, darwin: true, cur_block: 0, cur_pos: 0 }
                     .run()
                     .expect_err("AVX2 alone must not lower a VEX dot product");
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+            }
+
+            if needs_gfni {
+                let mut avx2_only = super::super::LowerCtx { avx: true, avx2: true, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut avx2_only, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err(&format!("`{sym}` must be rejected without gfni"));
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+                if uses_v256 {
+                    let mut gfni_no_avx = super::super::LowerCtx {
+                        features: crate::X86Features { gfni: true, ..Default::default() },
+                        ..Default::default()
+                    };
+                    let err = Lower { f: &f, decls: &decls, c: &mut gfni_no_avx, darwin: true, cur_block: 0, cur_pos: 0 }
+                        .run()
+                        .expect_err(&format!("256-bit `{sym}` must be rejected without avx"));
+                    assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+                }
             }
 
             // F16C is its own CPUID bit: no other feature provides it.

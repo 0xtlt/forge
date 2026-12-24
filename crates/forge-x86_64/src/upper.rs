@@ -84,6 +84,12 @@ fn as_evex_inner(mi: &MInst) -> Option<(MInst, bool)> {
         MInst::VexAluImm256 { op: sse::PALIGNR, rd, rn, rm, imm } => {
             (MInst::Evex { op: &evex::VPALIGNR, ll, rd, rn, rm, imm }, up(rd) || up(rn) || up(rm))
         }
+        MInst::VexAluImm256 { op: sse::GF2P8AFFINEQB, rd, rn, rm, imm } => {
+            (MInst::Evex { op: &evex::VGF2P8AFFINEQB, ll, rd, rn, rm, imm }, up(rd) || up(rn) || up(rm))
+        }
+        MInst::VexAluImm256 { op: sse::GF2P8AFFINEINVQB, rd, rn, rm, imm } => {
+            (MInst::Evex { op: &evex::VGF2P8AFFINEINVQB, ll, rd, rn, rm, imm }, up(rd) || up(rn) || up(rm))
+        }
         // Each 128-bit half of `vperm2i128` is either half of either
         // input; `vshufi64x2` takes its low half from its first input and
         // its high half from its second: pass the inputs the halves come
@@ -155,6 +161,7 @@ pub(crate) fn alu(op: SseOp) -> Option<&'static EvexOp> {
         sse::PUNPCKHDQ => &evex::VPUNPCKHDQ,
         sse::PUNPCKLQDQ => &evex::VPUNPCKLQDQ,
         sse::PUNPCKHQDQ => &evex::VPUNPCKHQDQ,
+        sse::GF2P8MULB => &evex::VGF2P8MULB,
         _ => return None,
     })
 }
@@ -198,7 +205,7 @@ mod tests {
     fn evex_twins_share_the_vex_opcode() {
         let ops = [
             sse::PADDD, sse::PADDQ, sse::PSUBD, sse::PSUBQ, sse::PMULLD, sse::PMULUDQ, sse::PMULDQ, sse::PAND, sse::PANDN,
-            sse::POR, sse::PXOR, sse::PUNPCKLDQ, sse::PUNPCKHDQ, sse::PUNPCKLQDQ, sse::PUNPCKHQDQ,
+            sse::POR, sse::PXOR, sse::PUNPCKLDQ, sse::PUNPCKHDQ, sse::PUNPCKLQDQ, sse::PUNPCKHQDQ, sse::GF2P8MULB,
         ];
         let same = |op: SseOp, e: &EvexOp| {
             let (map, pp, _, opc) = op.to_vex().unwrap();
@@ -231,13 +238,16 @@ mod tests {
             assert_eq!(e.form.reg, evex::RegSlot::Digit(ext));
             assert_eq!((rd, rm), (r(1), r(2)));
         }
-        let Some(MInst::Evex { op: e, .. }) =
-            as_evex(&MInst::VexAluImm256 { op: sse::PALIGNR, rd: r(1), rn: r(2), rm: r(3), imm: 8 })
-        else {
-            panic!("palignr has no twin")
-        };
-        same(sse::PALIGNR, e);
-        assert_eq!(e.map, VexMap::Of3a);
+        for (op, expected_w) in [(sse::PALIGNR, false), (sse::GF2P8AFFINEQB, true), (sse::GF2P8AFFINEINVQB, true)] {
+            let Some(MInst::Evex { op: e, .. }) =
+                as_evex(&MInst::VexAluImm256 { op, rd: r(1), rn: r(2), rm: r(3), imm: 8 })
+            else {
+                panic!("{op:?} has no twin")
+            };
+            same(op, e);
+            assert_eq!(e.map, VexMap::Of3a);
+            assert_eq!(e.w, expected_w, "{}", e.name);
+        }
         // No twin: a `VEX` blend has no `EVEX` form with an immediate.
         assert!(as_evex(&MInst::VexAluImm256 { op: sse::VPBLENDD, rd: r(1), rn: r(2), rm: r(3), imm: 8 }).is_none());
     }
@@ -319,11 +329,16 @@ mod tests {
     #[test]
     fn twins_need_their_features() {
         let palignr = MInst::VexAluImm256 { op: sse::PALIGNR, rd: r(1), rn: r(2), rm: r(3), imm: 8 };
+        let gf_mul = MInst::VexAlu256 { op: sse::GF2P8MULB, rd: r(1), rn: r(2), rm: r(3) };
+        let gf_aff = MInst::VexAluImm256 { op: sse::GF2P8AFFINEQB, rd: r(1), rn: r(2), rm: r(3), imm: 0x63 };
         let add = MInst::VexAlu256 { op: sse::PADDQ, rd: r(1), rn: r(2), rm: r(3) };
         let vl = X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, ..X86Features::default() };
         let bw = X86Features { avx512bw: true, ..vl };
+        let gfni_vl = X86Features { gfni: true, ..vl };
         let no_vl = X86Features { avx512vl: false, ..vl };
         assert!(takes_upper(&add, &vl) && !takes_upper(&add, &no_vl));
         assert!(!takes_upper(&palignr, &vl) && takes_upper(&palignr, &bw));
+        assert!(!takes_upper(&gf_mul, &vl) && takes_upper(&gf_mul, &gfni_vl));
+        assert!(!takes_upper(&gf_aff, &vl) && takes_upper(&gf_aff, &gfni_vl));
     }
 }
