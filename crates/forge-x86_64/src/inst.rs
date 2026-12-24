@@ -13,7 +13,7 @@
 
 use forge_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
 
-use crate::encode::{KWidth, VecLen};
+use crate::encode::{KWidth, VecLen, VexGatherOp};
 use crate::evex::EvexOp;
 use crate::regs::*;
 
@@ -811,9 +811,9 @@ pub enum MInst {
     /// 256-bit non-destructive VEX 4-operand `is4` blend (`vpblendvb`): `rd = op(rn, rm, mask)`.
     VexBlendv256 { op: SseOp, rd: Reg, rn: Reg, rm: Reg, mask: Reg },
     /// Copy src to rd (early def), copy mask to reserved vector scratch,
-    /// then gather with signed dword indices. The hardware overwrites the
-    /// destination and the mask scratch.
-    VexGatherD256 { rd: Reg, src: Reg, idx: Reg, mask: Reg, base: Reg, shift: u8 },
+    /// then gather with VSIB indexing. The hardware overwrites the
+    /// destination and clears the mask scratch.
+    VexGather { op: VexGatherOp, rd: Reg, src: Reg, idx: Reg, mask: Reg, base: Reg, shift: u8 },
     /// 256-bit VEX movemask to 32-bit GPR (`vpmovmskb`, `vmovmskps`, `vmovmskpd`).
     VexMovmsk256 { op: SseOp, rd: Reg, rn: Reg },
     /// 256-bit AVX `vptest rn, rm` followed by `setcc rd; movzx rd, dl` (modifies flags).
@@ -1107,7 +1107,7 @@ impl MInst {
                 v(rm, Use);
                 v(mask, Use)
             }
-            MInst::VexGatherD256 { rd, src, idx, mask, base, .. } => {
+            MInst::VexGather { rd, src, idx, mask, base, .. } => {
                 v(rd, EarlyDef);
                 v(src, Use);
                 v(idx, Use);
@@ -1500,7 +1500,7 @@ impl MInst {
                 | MInst::VexBroadcastMem { .. }
                 | MInst::VexBroadcastSym { .. }
                 | MInst::VexMaskLoad { .. }
-                | MInst::VexGatherD256 { .. }
+                | MInst::VexGather { .. }
                 | MInst::VexMaskStore { .. }
                 | MInst::Fma { .. }
                 | MInst::Vpdpbusd { .. }
