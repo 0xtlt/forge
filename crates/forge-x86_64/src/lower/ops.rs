@@ -1864,6 +1864,9 @@ impl<'a> Lower<'a> {
                     // A constant with other uses is materialized anyway and stays an `and` (3 bytes).
                     // n = 63 keeps its form. The shifts set CF unlike `and`, so comparisons needing CF/OF keep their own flags.
                     // Uses are counted on the constant, through its `nonnull` / `trunc` aliases.
+                    // When `x` is read again later in the block (the tag in its top bits), the shifts
+                    // (which overwrite their register) need a copy of it first: `movabs t, mask; and t, x`
+                    // is then one instruction fewer for two more bytes, and off the shift chain.
                     if op == BinaryOp::Band
                         && ty == Type::I64
                         && c > u32::MAX as u64
@@ -1872,9 +1875,14 @@ impl<'a> Lower<'a> {
                         && self.const_root(b).is_some_and(|k| self.c.non_mask_uses[k.index()] == 0 && self.c.mask_uses[k.index()] <= if self.c.opt_size { 2 } else { 1 })
                     {
                         self.consume(b);
-                        let amt = c.leading_zeros() as u8;
                         let rn = self.reg(a);
                         let t = self.new_int();
+                        if !self.c.opt_size && self.c.uses[self.f.resolve(a).index()] > 1 && self.used_later_in_block(a, inst) {
+                            self.emit(MInst::MovImm { sz: Sz::Q, rd: t, value: c });
+                            self.emit(MInst::Alu { op: AluOp::And, sz: Sz::Q, flags: false, rd, rn: t, rm: rn });
+                            return Ok(());
+                        }
+                        let amt = c.leading_zeros() as u8;
                         self.emit(MInst::ShiftImm { op: ShOp::Shl, sz: Sz::Q, rd: t, rn, amt });
                         self.emit(MInst::ShiftImm { op: ShOp::Shr, sz: Sz::Q, rd, rn: t, amt });
                         return Ok(());
@@ -6935,6 +6943,51 @@ block2:
             "folded load must not remain: {:?}",
             c.insts
         );
+    }
+
+    #[test]
+    fn finite_compare_uses_ieee_exponent_without_float_constants() {
+        let lower = |ir: &str| {
+            let module = forge_ir::parse::parse_module(ir).unwrap();
+            forge_ir::verify::verify_module(&module).unwrap();
+            let (_, f) = module.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx::default();
+            c.set_features(crate::X86Features::from_names(if ir.contains("avx2") { ["avx2"] } else { [""] }), false, false);
+            Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            c
+        };
+        for (ty, inf, limit) in [("f32", "0x7f800000", 0xff00_0000u32), ("f64", "0x7ff0000000000000", 0xffe0_0000u32)] {
+            for (cc, args) in [("lt", "abs, inf"), ("gt", "inf, abs")] {
+                for branch in [false, true] {
+                    let ret = if branch { "brif cmp, block1, block2\nblock1:\n  yes = iconst.i8 1\n  return yes\nblock2:\n  no = iconst.i8 0\n  return no" } else { "return cmp" };
+                    let src = format!(r#"func @f({ty}) -> i8 export target_features "avx2" {{
+block0(x: {ty}):
+  abs = fabs.{ty} x
+  inf = fconst.{ty} {inf}
+  cmp = fcmp {cc} {args}
+  {ret}
+}}
+"#);
+                    let lowered = lower(&src);
+                    assert!(lowered.insts.iter().any(|i| matches!(i, MInst::CmpImm { sz: Sz::L, imm, .. } if *imm == limit as i32)), "{src}: {:?}", lowered.insts);
+                    assert!(!lowered.insts.iter().any(|i| matches!(i, MInst::FCmp { .. } | MInst::FCmpMem { .. } | MInst::FConst { .. })), "{src}: {:?}", lowered.insts);
+                    if ty == "f64" { assert!(lowered.insts.iter().any(|i| matches!(i, MInst::VExtr { size: 2, lane: 1, .. })), "{src}"); }
+                    else { assert!(lowered.insts.iter().any(|i| matches!(i, MInst::XmmToGpr { sz: Sz::L, .. })), "{src}"); }
+                }
+            }
+        }
+        let src = r#"func @f(f64) -> i8 export target_features "avx2" {
+block0(x: f64):
+  abs = fabs.f64 x
+  inf = fconst.f64 0x7ff0000000000000
+  cmp = fcmp lt abs, inf
+  return cmp
+}
+"#;
+        for neg in [src.replace(" target_features \"avx2\"", ""), src.replace("fcmp lt", "fcmp le"), src.replace("0x7ff0000000000000", "0x7fefffffffffffff"), src.replace("-> i8 export", "-> i8, f64 export").replace("return cmp", "return cmp, abs"), src.replace("  abs = fabs.f64 x", "  sum = fadd x, x\n  abs = fabs.f64 sum")] {
+            let lowered = lower(&neg);
+            assert!(lowered.insts.iter().any(|i| matches!(i, MInst::FCmp { .. } | MInst::FCmpMem { .. })), "{neg}: {:?}", lowered.insts);
+        }
     }
 
     #[test]

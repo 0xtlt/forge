@@ -108,6 +108,11 @@ of going before the branch when what they write is dead on its other side;
 `FORGE_X86_EDGE_HOIST_RELOADS=0` keeps only the reloads of spilled values
 there; empty or `0` leaves the first on; see
 `crates/forge-x86_64/src/emit/edge_hoist.rs`),
+`FORGE_X86_NO_EDGE_DEDUP=1` (x86-64: when edge moves go before a branch,
+the branch's other side keeps its own moves that repeat them, instead of
+dropping those whose register or slot still holds the value when that side
+is entered from the branch only; empty or `0` leaves it on; see
+`drop_repeated_moves` in `crates/forge-x86_64/src/emit/edge_hoist.rs`),
 `FORGE_X86_NO_TAIL_MERGE=1` (x86-64: blocks that end with the same
 instructions and allocator moves before a jump to the same block, a return
 or a trap each keep their copy, instead of jumping to one; empty or `0`
@@ -730,8 +735,9 @@ Only what Cargo can judge from another directory is taken:
 * Units that do not contain the other checkout's path (`env!("OUT_DIR")` in
   a library, a CMake build directory). The others come from the store or are
   built again. Cargo's record of a build script's `OUT_DIR` is updated.
-* Not `incremental`, final binaries or documentation. rustc does not reuse
-  incremental state from another working directory.
+* Live `incremental` directories, final binaries and documentation stay in
+  the source checkout. Portable session references can seed a profile even
+  when it has no registry or git dependencies.
 
 A target directory that is not empty is left alone without `--force`, and a
 `target` that is a symbolic link always is. The command refuses to run while
@@ -1053,8 +1059,8 @@ keeps its own, and switching compiles nothing either.
 **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's
 output:
 
-* rustc (`rustc -vV` and its path), the plugin's content hash, and whether
-  this unit uses it;
+* rustc (the contents of its installation, or `rustc -vV` and its path: see
+  below), the plugin's content hash, and whether this unit uses it;
 * every argument: crate name, source path (registry crates: name and
   version), edition, crate type, `--cfg` (features), opt level, debug info,
   panic strategy, target, cargo's `-C metadata`, RUSTFLAGS;
@@ -1084,6 +1090,63 @@ output:
   looked up. These are only known after a compilation (from its dep-info),
   so each stored unit keeps the list, and a lookup re-hashes those files.
 
+**One release installed twice** (`stable` and `1.100.1`, or two machines that
+name it differently) shares units when the files are the same. What `rustc
+-vV` prints, the name and rustup's manifests do not prove it, so the
+front-end hashes the installation: `bin/rustc`, the libraries in `lib`, and
+all of `lib/rustlib/<host>` and `lib/rustlib/etc`. It does so once: a record
+in `$FORGE_HOME/cache` keeps each digest with the file's inode, size and
+times, and later builds only look at those. They are looked at again before a
+unit is stored, so an installation updated during a build stores nothing.
+The path stays in the key, and nothing is shared, when:
+
+* the installation is not a directory of rustup's `toolchains`, has a symbolic
+  link in it, or its `rustc` is a script, a proxy or a program that runs the
+  compiler of another installation;
+* its name is not spelled as on disk (`+STABLE` on macOS): rustc writes the
+  name on disk in what it links, and a search for the other would miss it;
+* the source of the standard library (`rust-src`) or of the compiler
+  (`rustc-src`, which the `rustc-dev` component installs) is there, even in
+  both: rustc writes its path in outputs;
+* one has a file for the host that the other does not, since rustc could load
+  it. `llvm-tools`, which `forge setup` installs, only counts for links: rustc
+  puts its directory first in the linker's `PATH`, and the `rust-objcopy` that
+  strips on macOS does not start without its libLLVM in Rust 1.99.1 and
+  1.100.1, so the same program is stripped with it and not without. For a
+  library, rustc runs nothing from that directory. A proc-macro is a link:
+  with `llvm-tools` on one side its key differs, and so do those of the crates
+  that use it, even if its bytes are the same;
+* the unit is for another target, clippy's, or of `-Zbuild-std`, or it is
+  compiled with `--sysroot`, a wrapper, or a loader variable that brings other
+  libraries into rustc (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, ...).
+
+An output or a message that names the installation's directory keeps its unit
+there: the manifest then holds the path, which no other installation matches.
+So do links where a search would not find it (PDBs, and debug sections
+outside macOS). On macOS that is every program, build script and proc-macro
+linked with a debug map. On Linux, links given the bundled linker have its path
+in their key.
+
+The key of a crate that uses a proc-macro holds the key and the digest of the
+proc-macro's file. In one local store, an identical installation takes the
+proc-macro itself, so what uses it follows. The remote cache has no linked
+files: each machine links the proc-macro, and what uses it is shared if the
+key and the bytes are the same. Without debug information (release builds by
+default) the bytes were, on macOS, in the tests with Rust 1.99.1, 1.100.1 and
+a nightly: Forge links such a proc-macro without debug notes. With it, they
+name the installation and never are. The first machine with a given name then
+compiles those crates again, and uploads them for the next one with that name.
+
+After a miss, a unit is also looked up under the key with the path, where
+earlier versions stored it. It keeps that key, and so do the units compiled
+against it: they are not shared with an installation of another name until they
+are compiled without it. With a remote cache that is two more requests per
+unit, until eight units in a row are not there. The count is for the whole
+build, so eight new or edited crates at its start leave the older units
+unused, in every build where that happens. The remote cache also has one
+manifest per key: two installations that share a key, but whose library names
+its installation, replace each other's (a miss, never a wrong unit).
+
 Next to each output file, the wrapper leaves an id: the hash of the unit's
 key and of the file's content. Dependents hash that id, so a key covers
 the whole dependency graph below it, object code included; that is what
@@ -1095,7 +1158,14 @@ stored.
 Not stored at all: incremental compilations that generate code (dev builds
 of workspace crates), and any output that embeds the project's target directory (a
 binary with debug info, a workspace crate including generated code). They
-are simply compiled, as with cargo. Paths inside the target directory are
+are simply compiled, as with cargo. The directory is looked for as it is
+spelled and as it resolves: on macOS, a program with debug info built through
+a linked `CARGO_TARGET_DIR` (or a linked `debug` in it) names the real one. If
+that is in the workspace, ld makes the name relative (`out-one/...`, with
+`target/debug` a link to `out-one`), and the program is stored. The key of a
+program with debug info therefore has the links its debug map goes through:
+another destination compiles it again, and the libraries are shared all the
+same. Paths inside the target directory are
 replaced by placeholders in keys, dep-info and diagnostics, and the
 `OUT_DIR` of dependencies is remapped (`--remap-path-prefix`), which is what
 lets a registry crate with a build script be shared between projects.
@@ -1296,6 +1366,96 @@ fresh directories with a warm filesystem cache. Output comparison and
 cleanup are outside the timer. A separate case restores a 257 MiB zero-filled
 file and compares digests. These cases measure reuse and restore overhead
 under controlled conditions. They do not predict savings on a given crate.
+
+On Unix a portable store put or hit records a small reference under
+`<profile>/.forge-snapshots/<key>`. It binds the lookup key and source
+revision (K2) to a digest of the session record, including the pack digest.
+Seeding checks these references against the destination store and stages
+them with the profile. It never reads a live rustc session. Warm edits stay
+local, so the snapshot may precede the source checkout's latest edits.
+
+A seeded first build tries the normal output lookup first. On a miss it
+can use a snapshot under the same complete unit key (compiler, backend,
+target, profile settings, features, flags, paths and dependencies). Forge
+checks the recorded manifest against K2, requires matching environment
+inputs and existing source files inside the workspace outside the target,
+and rechecks build script watches. Only then does it verify and extract the
+pack into this invocation's fresh private directory. Each writer runs
+rustc on its own sources and publishes its own results in the usual way.
+Eviction, corruption, an incompatible key or disabled pack caching leaves
+the compile cold. References do not pin store entries.
+
+rustc 1.99 links the restored session's files into the new one and leaves both
+in that directory; since 1.100 it removes the restored one. When rustc
+succeeds, Forge removes exactly the directory it restored before it looks for
+the new session, to store and to install. With any other number of sessions
+than one left, it takes none.
+
+Dependencies are in that key by content. An edit in the first crate of a
+chain restores that crate, and its dependents compile cold once its new
+artifact differs from the one they were stored with.
+
+`.forge-seeded` stays until a build succeeds, so a build that stops on an
+error in a crate restores the snapshot again once it is fixed. The checks
+above do not prove that rustc can use a session that was bad when it was
+stored. If rustc fails after a restore with a crash (exit code 101, the signal
+of a crash, or an internal compiler error), Forge drops what it restored for this
+checkout: the reference, or the crate's directory in `incremental` when the
+session came lazily after a hit (below). The next compile of the crate starts
+without it. A hit in between brings it back: when the sources are again what
+the store has, the hit records the reference and stages the session as any
+hit does, and the edit after it can crash once more.
+
+What it restored may resist removal (a read-only `.forge-snapshots`). A
+snapshot was extracted to a directory of that call, which is emptied, so a
+build that can go on does, and its success removes `.forge-seeded`: nothing is
+restored from the reference after that. A build that fails says that the next
+one can crash again.
+
+Such a crash is not evidence against the backend or a proc-macro, so it
+writes no LLVM-only marker. With LLVM fallback allowed, LLVM compiles the
+crate in that build, and the warning says so. The crate's next compile uses
+Forge again. If the backend was at fault it fails then, with no session to
+suspect, and the marker is written.
+
+LLVM cannot always take over within the wrapper's call. In a release build,
+Forge leaves the native code of the libraries to the link of the executable
+or `cdylib`, and LLVM cannot link those. A proc-macro or host library that
+Forge compiles has no inline fallback either. And LLVM may be the one that
+crashed: on a proc-macro with `--no-host-macros`, or on a crate with an LLVM-only
+marker. There, the wrapper runs the same rustc command once more, with the
+same backend and an empty incremental directory, and a note says so. That
+second run counts like any compile that restored nothing: its outputs and
+session are kept as usual, an error of the crate is shown, and a backend
+failure writes the marker and has the front-end run cargo again with LLVM.
+
+Both happen within one cargo run, wherever rustc crashed. Cargo starts the
+dependents of a crate on the metadata that rustc announces before it
+generates code, and a session that crashes rustc later may have given it
+other metadata than the compile that replaces it. So for the one compile
+that restored a session, the wrapper passes the announcement on when rustc has
+succeeded. A crash leaves nothing that cargo or a dependent has seen, except
+warnings, which are not repeated. The price is that the dependents of a
+restored crate wait for its code generation, in that build only.
+
+With `--llvm`, the crash fails the build. With `--no-llvm-fallback`, a
+confirmation run is still possible when the crate loads a Forge-built proc
+macro and rustc crashes before macro expansion finishes. The wrapper retries
+once with Forge and no restored session. If that succeeds, the build
+continues without marking the crate as LLVM-only. Otherwise the build fails.
+
+An unsupported construct is not a crash: it is remembered at once. Only the
+compile that restored the session is judged this way. A crash in a later one,
+on a session rustc wrote itself from the restored one, counts as the
+backend's.
+
+The store keeps the pack, and the source checkout its reference. Each new
+worktree seeded from there can meet the same bad session once. A note in the
+store would stop that, but the crash alone does not say whether the session,
+the edited source or the backend caused it, and a wrong note would take a
+good snapshot from every worktree. Only a later compile without the session
+could tell, and after a fallback that compile is a warm edit, which computes
+no store key to match the session with.
 
 On a store hit in another worktree, restore is lazy: Forge peeks `crate-dir`
 from `v2/incr/<ab>/<k1>/<k2>` (zero pack I/O), refreshes its LRU mtime, writes

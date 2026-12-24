@@ -423,7 +423,17 @@ fn plan(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan
     if chain.iter().any(|b| f.blocks[b.index()].cold) {
         return None;
     }
-    analyze(f, cfg, chain, Target { widen_loads: target.widen_loads && chain.len() == 2, ..target })
+    let mut plan = analyze(f, cfg, chain, Target { widen_loads: target.widen_loads && chain.len() == 2, ..target })?;
+    plan.turns = counted_turns(f, chain);
+    Some(plan)
+}
+
+/// How many iterations of the loop `chain` the profile counted: the runs of
+/// its latch. `None` where the count is only a guess.
+fn counted_turns(f: &Function, chain: &[Block]) -> Option<u64> {
+    let latch = chain.last()?.index();
+    let count = f.pgo_block_counts.get(latch).copied().filter(|&c| c != crate::pgo::PGO_COUNT_UNKNOWN)?;
+    (f.blocks[latch].pgo_trust != PgoTrust::Guess).then_some(count)
 }
 
 /// Whether the plan's loop is entered once, with its induction starting at
@@ -1089,6 +1099,8 @@ struct Plan {
     grouped: Option<GroupPlan>,
     /// The exit of a bottom-tested loop and its edge's arguments.
     exit: Option<BottomExit>,
+    /// How many iterations the profile counted (see [`counted_turns`]).
+    turns: Option<u64>,
     /// By header param: the sum is wider than what it adds (see [`Widen`]).
     widen: Vec<Option<Widen>>,
     /// Emit 3-step `u8 -> u64` unsigned widening sums for SSE2/AVX2 `psadbw`.
@@ -3103,6 +3115,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             narrow: None,
             grouped: None,
             exit: None,
+            turns: None,
             widen: vec![None; params_len],
             psadbw_widen: false,
             x86_64: false,
@@ -4040,6 +4053,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         narrow: None,
         grouped: None,
         exit,
+        turns: None,
         widen,
         psadbw_widen,
         x86_64,
@@ -4613,6 +4627,7 @@ fn analyze_grouped(
         narrow: None,
         grouped: Some(GroupPlan { exprs, stores: gstores }),
         exit: None,
+        turns: None,
         widen,
         psadbw_widen: false,
         x86_64: false,
@@ -7816,6 +7831,16 @@ fn vector_loop(
         for &b in gblocks[picks..].iter().chain(&[vph, vb, mid]) {
             f.blocks[b.index()].aside = true;
         }
+    }
+    // The iterations of the profile, `vw` at a time. A guess: the guard may turn
+    // some away. What a wider loop leaves to this one, the profile did not count.
+    // The two ordered-pair versions are mutually exclusive; the aggregate
+    // latch count cannot tell us which version ran, so do not duplicate it.
+    let after_wider = entered_twice && rest == h;
+    if let Some(turns) = plan.turns.filter(|_| !after_wider && matches!(tier, OrderedPairTier::Regular)) {
+        f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
+        f.pgo_block_counts[vb.index()] = turns.div_ceil(u64::from(vw));
+        f.blocks[vb.index()].pgo_trust = PgoTrust::Guess;
     }
     let pos = f.layout.iter().position(|&x| x == fallback).unwrap();
     f.layout.splice(pos..pos, gblocks.into_iter().chain([vph, vb, mid]));
@@ -12387,6 +12412,26 @@ block0(n: i64, a: i64, b: i64, which: i8):
             let (_, opt, _) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
             assert!(!packed(&opt), "{variant}");
         }
+        // One aggregate latch count cannot be copied to both exclusive
+        // vector versions. Their counts remain unknown independently.
+        let mut profiled = parse_module(&src).unwrap();
+        profiled.decls.x86_64 = true;
+        let id = profiled.decls.func_by_name("kernel").unwrap();
+        let cx = PassCtx { decls: &profiled.decls, level: crate::OptLevel::O3, attrs: None };
+        let f = profiled.bodies[id.index()].as_mut().unwrap();
+        let orig_blocks = f.blocks.len();
+        f.pgo_block_counts = vec![320; orig_blocks];
+        assert!(crate::run_pass("loop_vectorize", f, &cx));
+        let vector_bodies: Vec<_> = f.layout.iter().copied().filter(|&block| {
+            block.index() >= orig_blocks
+                && f.block_insts(block).iter().any(|&i| matches!(*f.inst(i), InstData::Load { ty: Type::V256, .. }))
+        }).collect();
+        assert_eq!(vector_bodies.len(), 2);
+        for block in vector_bodies {
+            assert_eq!(f.pgo_block_counts.get(block.index()).copied().unwrap_or(crate::pgo::PGO_COUNT_UNKNOWN),
+                crate::pgo::PGO_COUNT_UNKNOWN, "exclusive tiers must not copy the aggregate latch count");
+        }
+        verify_module(&profiled).unwrap();
         let generic = src.replace(" target_features \"avx2\"", "");
         let (_, opt, _) = vectorize_kernel_flags(&generic, crate::OptLevel::O3, false, true);
         assert!(!packed(&opt));

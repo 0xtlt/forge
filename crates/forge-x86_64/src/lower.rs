@@ -150,6 +150,10 @@ pub struct LowerCtx {
     /// Uses through a register alias (`nonnull`, `trunc`) are the constant's.
     mask_uses: Vec<u32>,
     non_mask_uses: Vec<u32>,
+    /// Per value: the block (`last_read_block`) and 1 + the position in it of
+    /// its last reader, filled for one block at a time on demand.
+    last_read: Vec<(u32, u32)>,
+    last_read_block: u32,
     /// The `iconst` each value is through value aliases (`ValueDef::Alias`)
     /// and register aliases (`nonnull`, `trunc`), or NONE: `iconst_root` of
     /// every value, found in one linear pass before lowering
@@ -793,6 +797,9 @@ impl<'a> Lower<'a> {
         c.mask_uses.resize(nv, 0);
         c.non_mask_uses.clear();
         c.non_mask_uses.resize(nv, 0);
+        c.last_read.clear();
+        c.last_read.resize(nv, (NONE, 0));
+        c.last_read_block = NONE;
         c.fprop.clear();
         c.param_zext.clear();
         c.alias.clear();
@@ -2141,6 +2148,26 @@ impl<'a> Lower<'a> {
         let v = self.f.resolve(v);
         let u = &mut self.c.uses[v.index()];
         *u = u.saturating_sub(1);
+    }
+
+    /// `v` is read again after `inst`, the instruction being lowered, in its block.
+    fn used_later_in_block(&mut self, v: Value, inst: Inst) -> bool {
+        let f = self.f;
+        let b = self.cur_block;
+        let insts = f.block_insts(Block::new(b as usize));
+        let at = self.cur_pos;
+        if insts.get(at) != Some(&inst) {
+            return false;
+        }
+        if self.c.last_read_block != b {
+            self.c.last_read_block = b;
+            for (k, &i) in insts.iter().enumerate() {
+                let last_read = &mut self.c.last_read;
+                f.for_each_arg(i, |a| last_read[f.resolve(a).index()] = (b, k as u32 + 1));
+            }
+        }
+        let (rb, k) = self.c.last_read[f.resolve(v).index()];
+        rb == b && k as usize > at + 1
     }
 
     /// If `v` is defined by an instruction that may be folded into `user`
@@ -3511,6 +3538,45 @@ impl<'a> Lower<'a> {
 
     /// `ucomis` for `a cc b`; returns the condition.
     fn emit_fcmp(&mut self, cc: FloatCC, a: Value, b: Value, user: Option<Inst>, at: Inst) -> Cc {
+        // `abs(x) < +inf` is exactly the IEEE finiteness predicate. Dropping
+        // the sign bit (by doubling modulo 2^32) and comparing against
+        // the doubled first infinite encoding rejects both infinities and
+        // every NaN payload.
+        // This avoids materializing the absolute-value mask and infinity
+        // constant. PEXTRD is available with AVX2.
+        if self.c.avx2 && let Some(u) = user {
+            let pair = match cc {
+                FloatCC::Lt => Some((a, b)),
+                FloatCC::Gt => Some((b, a)),
+                _ => None,
+            };
+            if let Some((abs, inf)) = pair
+                && let Some(d) = self.fusable(abs, u)
+                && let InstData::Unary { op: UnaryOp::Fabs, ty, arg } = *self.f.inst(d)
+                // A computed floating result can have a long dependency
+                // chain ending here; keep it in the FP domain. The integer
+                // classification pays for itself on incoming/loaded data.
+                && (matches!(self.f.value_def(self.f.resolve(arg)), ValueDef::Param(_, _))
+                    || matches!(self.f.value_inst_data(arg), Some(InstData::Load { .. })))
+                && let Some((bits, _)) = self.fconst_bits(inf)
+                && matches!((ty, bits), (Type::F32, 0x7f80_0000) | (Type::F64, 0x7ff0_0000_0000_0000))
+            {
+                self.fuse(d);
+                self.consume(inf);
+                let x = self.reg(arg);
+                let hi = self.new_int();
+                if ty == Type::F64 {
+                    self.emit(MInst::VExtr { size: 2, rd: hi, rn: x, lane: 1 });
+                } else {
+                    self.emit(MInst::XmmToGpr { sz: Sz::L, rd: hi, rn: x });
+                }
+                let signless = self.new_int();
+                self.emit(MInst::Alu { op: AluOp::Add, sz: Sz::L, flags: false, rd: signless, rn: hi, rm: hi });
+                let bound = if ty == Type::F64 { 0xffe0_0000u32 } else { 0xff00_0000u32 };
+                self.emit(MInst::CmpImm { sz: Sz::L, rn: signless, imm: bound as i32 });
+                return Cc::B;
+            }
+        }
         // `x == x` / `x != x` only test for NaN (`PF`): one `jnp`/`jp` or
         // `setnp`/`setp` instead of the two-flag `FEq`/`FNe` sequences.
         let cc = if self.f.resolve(a) == self.f.resolve(b) {

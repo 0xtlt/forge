@@ -6259,6 +6259,19 @@ fn inline_into(
     changed.then_some(orig_size)
 }
 
+/// The [`PgoTrust`] of the count that block `cb` of `callee` gets where a call
+/// that ran `site` times (an exact count) is inlined.
+fn inlined_pgo_trust(callee: &Function, cb: Block, site: u64) -> PgoTrust {
+    match (callee.pgo_block_counts.get(cb.index()), callee.pgo_entry_count) {
+        (Some(&count), Some(entry)) if entry > 0 => {
+            let exact = (u128::from(count) * u128::from(site)).is_multiple_of(u128::from(entry));
+            callee.blocks[cb.index()].pgo_trust.max(if exact { PgoTrust::Exact } else { PgoTrust::Rounded })
+        }
+        _ if cb == callee.layout[0] => PgoTrust::Exact,
+        _ => PgoTrust::Guess,
+    }
+}
+
 /// Inlines `callee` at `call` (the `pos`-th instruction of `b`). Returns the
 /// cloned blocks (in callee layout order) and the continuation block.
 pub fn inline_call(f: &mut Function, b: Block, pos: usize, call: Inst, callee: &Function) -> (SmallVec<[Block; 4]>, Block) {
@@ -6388,6 +6401,8 @@ fn inline_call_ex(
             f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
         }
         f.pgo_block_counts[cont.index()] = site_cnt;
+        let site_trust = f.blocks[b.index()].pgo_trust;
+        f.blocks[cont.index()].pgo_trust = site_trust;
         let callee_has_pgo = !callee.pgo_block_counts.is_empty()
             && callee.pgo_entry_count.is_some_and(|e| e > 0);
         let ce = callee.pgo_entry_count.unwrap_or(0);
@@ -6420,6 +6435,7 @@ fn inline_call_ex(
                 site_cnt
             };
             f.pgo_block_counts[nb.index()] = scaled;
+            f.blocks[nb.index()].pgo_trust = site_trust.max(inlined_pgo_trust(callee, cb, site_cnt));
         }
         if let Some((p, _)) = partial {
             let sb = bmap[p.slow.index()];
@@ -6445,6 +6461,7 @@ fn inline_call_ex(
                 0
             };
             f.pgo_block_counts[sb.index()] = slow_cnt;
+            f.blocks[sb.index()].pgo_trust = site_trust.max(inlined_pgo_trust(callee, p.slow, site_cnt));
         }
     }
     let centry = callee.layout[0];
