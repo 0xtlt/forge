@@ -119,6 +119,10 @@ const WIDE_UF: usize = 4;
 /// Only enter the experimental ZMM tier when at least four 32-element
 /// iterations fit. Shorter scans keep the established YMM tiers.
 const ZMM_QRED_MIN_TRIPS: u128 = 128;
+/// The ordered pair is profitable only once its seed pack and final
+/// extraction are amortized. Keep fewer than this many vector-loop groups
+/// in the independent ordered reduction tier.
+const ORDERED_PAIR_MIN_GROUPS: u128 = 4;
 /// Vector registers a loop interleaved by [`WIDE_UF`] may keep live at once:
 /// what x86-64 has without AVX-512.
 const WIDE_UF_REGS: usize = 16;
@@ -6135,7 +6139,64 @@ fn zmm_qred_ok(f: &Function, plan: &Plan) -> bool {
     })
 }
 
+fn ordered_fp_pair(f: &Function, plan: &Plan) -> Option<(usize, usize, Value, Value, bool)> {
+    if !plan.pack_ordered_pair || plan.vec_bits != 256 || plan.vf() != 4 || plan.group != 1
+        || plan.body.iter().any(|&i| f.inst(i).writes_memory()) {
+        return None;
+    }
+    let mut reds = SmallVec::<[(usize, Value, bool); 2]>::new();
+    for (k, p) in plan.params.iter().enumerate() {
+        match *p {
+            ParamKind::Ind { .. } | ParamKind::Same => {}
+            ParamKind::OrderedFpRed { op: BinaryOp::Fadd, x, upd, acc_lhs }
+                if f.value_type(upd) == Type::F64 => reds.push((k, f.resolve(x), acc_lhs)),
+            _ => return None,
+        }
+    }
+    let [(k, x, lhs), (j, y, rhs)] = *reds.as_slice() else { return None };
+    let squares = |a, b| {
+        matches!(f.value_inst_data(b), Some(&InstData::Binary { op: BinaryOp::Fmul, args: [p, q] })
+            if f.resolve(p) == a && f.resolve(q) == a)
+            && matches!(f.value_inst_data(a), Some(InstData::Load { ty: Type::F64, .. }))
+    };
+    (lhs == rhs && (squares(x, y) || squares(y, x))).then_some((k, j, x, y, lhs))
+}
+
+#[derive(Clone, Copy)]
+enum OrderedPairTier {
+    Regular,
+    Independent,
+    PackedWithFallback(Block),
+}
+
 fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: bool) {
+    if ordered_fp_pair(f, plan).is_some()
+        && (plan.uf as usize) < WIDE_UF
+        && plan.entries.len() == 1
+        && plan.inv.is_empty()
+        && plan.guards.is_empty()
+        && plan.checks.is_empty()
+        && plan.inv_checks.is_empty()
+    {
+        // Short inputs retain independent accumulators. The packed tier's
+        // guard can enter that original-width vector loop; its middle
+        // block still goes directly to the scalar tail, avoiding a
+        // second guard after every long call.
+        let (t, e) = plan.entries[0];
+        let original_entry = edge(f, t, e as usize);
+        let short = vector_loop(f, plan, plan.uf, None, None, false, OrderedPairTier::Independent);
+        let short_entry = edge(f, t, e as usize);
+        let short_term = f.terminator(short).expect("vector guard");
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(short_term) else { unreachable!() };
+        // The first guard already excludes loops shorter than one vector
+        // group. Only select the two vector tiers on its taken edge.
+        *edge_mut(f, t, e as usize) = original_entry;
+        let packed = vector_loop(f, plan, plan.uf, None, None, false, OrderedPairTier::PackedWithFallback(then_dest.block));
+        *edge_mut(f, t, e as usize) = short_entry;
+        let then_dest = f.block_call(packed, &[]);
+        *f.inst_mut(short_term) = InstData::Brif { cond, then_dest, else_dest };
+        return;
+    }
     let bounded = bounded_byte_sad(f, plan)
         .map(|accumulator| BoundedReduction { accumulator, min_trips: SAD_MIN_TRIPS, max_trips: SAD_MAX_TRIPS, ordinary: None })
         .or_else(|| allow_versioning.then(|| bounded_word_sum(f, plan)).flatten().map(|accumulator| BoundedReduction {
@@ -6148,23 +6209,23 @@ fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: boo
     let normal = if plan.uf as usize >= WIDE_UF {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
-        let tail = vector_loop(f, plan, 1, None, None, true);
-        let ymm = vector_loop(f, plan, plan.uf, Some(tail), None, zmm);
+        let tail = vector_loop(f, plan, 1, None, None, true, OrderedPairTier::Regular);
+        let ymm = vector_loop(f, plan, plan.uf, Some(tail), None, zmm, OrderedPairTier::Regular);
         if zmm {
             plan.vec_bits = 512;
-            vector_loop(f, plan, plan.uf, Some(ymm), None, false)
+            vector_loop(f, plan, plan.uf, Some(ymm), None, false, OrderedPairTier::Regular)
         } else {
             ymm
         }
     } else {
-        vector_loop(f, plan, plan.uf, None, None, false)
+        vector_loop(f, plan, plan.uf, None, None, false, OrderedPairTier::Regular)
     };
     if let Some(bounded) = bounded {
         for (bc, t, e) in entries {
             *edge_mut(f, t, e as usize) = bc;
         }
-        let tail = vector_loop(f, plan, 1, None, Some(bounded), true);
-        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedReduction { ordinary: Some(normal), ..bounded }), false);
+        let tail = vector_loop(f, plan, 1, None, Some(bounded), true, OrderedPairTier::Regular);
+        vector_loop(f, plan, WIDE_UF as u32, Some(tail), Some(BoundedReduction { ordinary: Some(normal), ..bounded }), false, OrderedPairTier::Regular);
     }
 }
 
@@ -6179,7 +6240,13 @@ fn vector_loop(
     rest: Option<Block>,
     bounded: Option<BoundedReduction>,
     entered_twice: bool,
+    tier: OrderedPairTier,
 ) -> Block {
+    let fallback = match tier {
+        OrderedPairTier::PackedWithFallback(block) => Some(block),
+        _ => None,
+    };
+    let independent_pair = matches!(tier, OrderedPairTier::Independent);
     let h = plan.h;
     let hparams: Vec<Value> = f.block_params(h).to_vec();
     let ptys: Vec<Type> = hparams.iter().map(|&p| f.value_type(p)).collect();
@@ -6190,33 +6257,16 @@ fn vector_loop(
     // Each packed add advances each source chain by exactly one element;
     // unlike a horizontal reduction, the original evaluation order and
     // operand orientation (including NaN/signed-zero behavior) stay intact.
-    let ordered_pair = (|| {
-        if !plan.pack_ordered_pair || plan.vec_bits != 256 || vf != 4 || plan.group != 1
-            || plan.body.iter().any(|&i| f.inst(i).writes_memory()) {
-            return None;
-        }
-        let mut reds = SmallVec::<[(usize, Value, bool); 2]>::new();
-        for (k, p) in plan.params.iter().enumerate() {
-            match *p {
-                ParamKind::Ind { .. } | ParamKind::Same => {}
-                ParamKind::OrderedFpRed { op: BinaryOp::Fadd, x, upd, acc_lhs }
-                    if f.value_type(upd) == Type::F64 => reds.push((k, f.resolve(x), acc_lhs)),
-                _ => return None,
-            }
-        }
-        let [(k, x, lhs), (j, y, rhs)] = *reds.as_slice() else { return None };
-        let squares = |a, b| {
-            matches!(f.value_inst_data(b), Some(&InstData::Binary { op: BinaryOp::Fmul, args: [p, q] })
-                if f.resolve(p) == a && f.resolve(q) == a)
-                && matches!(f.value_inst_data(a), Some(InstData::Load { ty: Type::F64, .. }))
-        };
-        (lhs == rhs && (squares(x, y) || squares(y, x))).then_some((k, j, x, y, lhs))
-    })();
+    let pair = ordered_fp_pair(f, plan);
+    let ordered_pair = if independent_pair { None } else { pair };
+    let short_pair = if independent_pair { pair } else { None };
     let lane_ty_of = |f: &Function, v: Value| f.value_type(v);
     // With an incoming wider tier, both its guard and its middle block
     // enter this guard and supply the current scalar induction/reduction.
     let narrow_acc = |k| bounded.is_some_and(|s| s.accumulator == k);
     let rest = rest.unwrap_or(h);
+    let has_short_tier = fallback.is_some();
+    let fallback = fallback.unwrap_or(rest);
 
     // Guard block on the entry edges. With one entry edge it uses the
     // edge's arguments directly (constant starts fold); otherwise it gets
@@ -6384,9 +6434,19 @@ fn vector_loop(
     if ordinary.is_none() {
         // A ZMM tier is only worthwhile for long scans. A failed threshold
         // takes the usual YMM tiers, with the untouched scalar start/seed.
-        let (cc, low) = if plan.vec_bits == 512 { (IntCC::Uge, ZMM_QRED_MIN_TRIPS) } else { (IntCC::Ne, 0) };
+        let (cc, count, low) = if plan.vec_bits == 512 {
+            (IntCC::Uge, kv, ZMM_QRED_MIN_TRIPS)
+        } else if ordered_pair.is_some() && has_short_tier {
+            // A short pair is latency-bound by packing the seeds and
+            // extracting the two results. Leave it to the independent tier.
+            // The threshold is a multiple of vw, so the unrounded trip
+            // count gives the same answer without a dependency on kv.
+            (IntCC::Uge, most, u128::from(vw) * ORDERED_PAIR_MIN_GROUPS)
+        } else {
+            (IntCC::Ne, kv, 0)
+        };
         let low = konst(f, gi, ivt, low);
-        guard = Some(push(f, gi, InstData::Icmp { cc, args: [kv, low] }, Type::I8));
+        guard = Some(push(f, gi, InstData::Icmp { cc, args: [count, low] }, Type::I8));
     }
     let and = |f: &mut Function, em: &mut Emitter, guard: &mut Option<Value>, ok: Value| {
         *guard = Some(match *guard {
@@ -6426,7 +6486,8 @@ fn vector_loop(
             if let Some(cond) = guard.take() {
                 let next = f.create_block();
                 let then_dest = f.block_call(next, &[]);
-                let else_dest = f.block_call(rest, &em.gparams.clone());
+                let args = if f.block_params(fallback).is_empty() { &[][..] } else { &em.gparams[..] };
+                let else_dest = f.block_call(fallback, args);
                 em.g_insts.push(f.make_inst(InstData::Brif { cond, then_dest, else_dest }, &[]));
                 f.blocks[gblocks[gblocks.len() - 1].index()].insts = std::mem::take(&mut em.g_insts);
                 gblocks.push(next);
@@ -6970,6 +7031,41 @@ fn vector_loop(
                 acc_init[k] = [z; MAX_UF];
             }
             ParamKind::OrderedFpRed { op, x, upd, acc_lhs } => {
+                if let Some((i, j, a, b, lhs)) = short_pair {
+                    if k == j {
+                        continue;
+                    }
+                    if k == i {
+                        let mut sa = vacc[i][0];
+                        let mut sb = vacc[j][0];
+                        for u in 0..uf {
+                            let va = em.vec(f, a, u);
+                            let vb = em.vec(f, b, u);
+                            for hi in [false, true] {
+                                let (va, vb, shape) = if hi {
+                                    let va = push(f, &mut em.vb_insts, InstData::VHalf { hi, arg: va }, Type::V128);
+                                    let vb = push(f, &mut em.vb_insts, InstData::VHalf { hi, arg: vb }, Type::V128);
+                                    (va, vb, VecShape::F64x2)
+                                } else {
+                                    (va, vb, VecShape::F64x4)
+                                };
+                                for lane in [0, 1] {
+                                    let a = push(f, &mut em.vb_insts, InstData::ExtractLane { shape, lane, arg: va }, Type::F64);
+                                    let b = push(f, &mut em.vb_insts, InstData::ExtractLane { shape, lane, arg: vb }, Type::F64);
+                                    let args = if lhs { [sa, a] } else { [a, sa] };
+                                    sa = push(f, &mut em.vb_insts, InstData::Binary { op: BinaryOp::Fadd, args }, Type::F64);
+                                    let args = if lhs { [sb, b] } else { [b, sb] };
+                                    sb = push(f, &mut em.vb_insts, InstData::Binary { op: BinaryOp::Fadd, args }, Type::F64);
+                                }
+                            }
+                        }
+                        vacc_next[i][0] = sa;
+                        vacc_next[j][0] = sb;
+                        acc_init[i][0] = em.gparams[i];
+                        acc_init[j][0] = em.gparams[j];
+                        continue;
+                    }
+                }
                 if let Some((i, j, a, b, lhs)) = ordered_pair {
                     if k == j {
                         continue;
@@ -7585,6 +7681,17 @@ fn vector_loop(
         }
         vs[0]
     };
+    // Extract the high lane first so the packed accumulator dies at the
+    // low-lane extraction. This lets register allocation keep the low
+    // scalar result in its source register, rather than copying it away
+    // while the high lane is still live.
+    let ordered_results = ordered_pair.map(|(i, j, ..)| {
+        let arg = vacc_next[i][0];
+        let shape = VecShape::F64x2;
+        let hi = push(f, &mut mid_insts, InstData::ExtractLane { shape, lane: 1, arg }, Type::F64);
+        let lo = push(f, &mut mid_insts, InstData::ExtractLane { shape, lane: 0, arg }, Type::F64);
+        (i, j, lo, hi)
+    });
     let mut final_args: Vec<Value> = Vec::new();
     for (k, pk) in plan.params.iter().enumerate() {
         match *pk {
@@ -7660,11 +7767,8 @@ fn vector_loop(
                 final_args.push(fin);
             }
             ParamKind::OrderedFpRed { .. } => {
-                if let Some((i, j, ..)) = ordered_pair && (k == i || k == j) {
-                    let v = push(f, &mut mid_insts,
-                        InstData::ExtractLane { shape: VecShape::F64x2, lane: u8::from(k == j), arg: vacc_next[i][0] },
-                        Type::F64);
-                    final_args.push(v);
+                if let Some((i, j, lo, hi)) = ordered_results && (k == i || k == j) {
+                    final_args.push(if k == i { lo } else { hi });
                 } else {
                     final_args.push(vacc_next[k][0]);
                 }
@@ -7694,7 +7798,8 @@ fn vector_loop(
     let then_dest = f.block_call(vph, &[]);
     let t = match guard {
         Some(cond) => {
-            let else_dest = f.block_call(rest, &em.gparams.clone());
+            let args = if f.block_params(fallback).is_empty() { &[][..] } else { &em.gparams[..] };
+            let else_dest = f.block_call(fallback, args);
             InstData::Brif { cond, then_dest, else_dest }
         }
         None => InstData::Jump { dest: then_dest },
@@ -7712,7 +7817,7 @@ fn vector_loop(
             f.blocks[b.index()].aside = true;
         }
     }
-    let pos = f.layout.iter().position(|&x| x == rest).unwrap();
+    let pos = f.layout.iter().position(|&x| x == fallback).unwrap();
     f.layout.splice(pos..pos, gblocks.into_iter().chain([vph, vb, mid]));
     g
 }
@@ -12233,6 +12338,19 @@ block0(n: i64, a: i64, b: i64, which: i8):
         for variant in [src.clone(), reversed(&src), bottom_tested.clone(), reversed(&bottom_tested)] {
             let (orig, opt, changed) = vectorize_kernel_flags(&variant, crate::OptLevel::O3, false, true);
             assert!(changed && packed(&opt), "{variant}");
+            let kernel = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(kernel.layout_insts().any(|(_, i)| matches!(*kernel.inst(i),
+                InstData::Icmp { cc: IntCC::Uge, args: [count, limit] }
+                    if iconst_of(kernel, limit).is_some_and(|(_, n)| n == 8 * ORDERED_PAIR_MIN_GROUPS)
+                        && !matches!(kernel.value_inst_data(count), Some(InstData::Binary { op: BinaryOp::Band, .. }))
+            )), "expected profitability guard on unrounded trip count:\n{kernel}");
+            assert!(kernel.layout.iter().any(|&block| {
+                let insts = kernel.block_insts(block);
+                insts.iter().any(|&i| matches!(*kernel.inst(i), InstData::Load { ty: Type::V256, .. }))
+                    && insts.iter().filter(|&&i| matches!(*kernel.inst(i), InstData::Binary { op: BinaryOp::Fadd, .. })).count() == 16
+                    && !insts.iter().any(|&i| matches!(*kernel.inst(i),
+                        InstData::VBinary { op: BinaryOp::Fadd, shape: VecShape::F64x2, .. }))
+            }), "expected a short independent scalar-accumulator YMM tier:\n{kernel}");
             // Also run the complete x86 O3 pipeline, including late loop
             // rotation and cleanup. The paired reduction must survive it.
             let mut full_opt = orig.clone();
@@ -12247,7 +12365,7 @@ block0(n: i64, a: i64, b: i64, which: i8):
             assert!(packed(&full_opt), "paired reduction lost after full O3 pipeline:\n{full_opt}");
             let drive = orig.decls.func_by_name("drive").unwrap();
             let full_drive = full_opt.decls.func_by_name("drive").unwrap();
-            for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 49, 55, 63, 95, 96] {
+            for n in [0i64, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 49, 55, 63, 64, 65, 71, 72, 95, 96] {
                 for &(a, b) in &[(0u64, 0u64), (1 << 63, 1 << 63), (1 << 63, 0), (0x7ff8_0000_0000_5678, 0)] {
                     for which in [0, 1] {
                         let args = [Val::i64(n), Val::i64(a as i64), Val::i64(b as i64), Val::i8(which)];
