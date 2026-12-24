@@ -309,7 +309,7 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VConst512 { rd, idx });
     }
 
-    fn const512(&mut self, bits: [u64; 8]) -> Reg {
+    pub(super) fn const512(&mut self, bits: [u64; 8]) -> Reg {
         let c = self.new_vec();
         self.const512_into(c, bits);
         c
@@ -341,7 +341,7 @@ impl<'a> Lower<'a> {
 
     /// The constant every lane of the `v512` `v` holds when read as
     /// `shape`, if it is a constant splat there.
-    fn const_splat512(&self, v: Value, shape: VecShape) -> Option<u64> {
+    pub(super) fn const_splat512(&self, v: Value, shape: VecShape) -> Option<u64> {
         let bits = self.const_words(v)?;
         if bits.len() != 8 {
             return None;
@@ -354,14 +354,14 @@ impl<'a> Lower<'a> {
 
     /// The high 256 bits of the `v512` in `rn`. Its low half is `rn`
     /// itself, read as a `ymm`.
-    fn hi256(&mut self, rn: Reg) -> R<Reg> {
+    pub(super) fn hi256(&mut self, rn: Reg) -> R<Reg> {
         let t = self.new_vec();
         self.evex(&evex::VEXTRACTI64X4, t, rn, rn, 1)?;
         Ok(t)
     }
 
     /// `rd = hi:lo`, two `v256` into a `v512`.
-    fn join256(&mut self, rd: Reg, lo: Reg, hi: Reg) -> R<()> {
+    pub(super) fn join256(&mut self, rd: Reg, lo: Reg, hi: Reg) -> R<()> {
         self.evex(&evex::VINSERTI64X4, rd, lo, hi, 1)
     }
 
@@ -442,6 +442,9 @@ impl<'a> Lower<'a> {
         if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
             return Ok(());
         }
+        if self.try_lower_const_rotate(inst, op, shape, args, rd)? {
+            return Ok(());
+        }
         // Bitwise select `a ^ ((a ^ b) & m)` / `(b & m) | (a & ~m)`: `vpternlogq`.
         if matches!(op, BinaryOp::Bxor | BinaryOp::Bor) && self.fuse_bitselect(inst, op, 512, args, rd) {
             return Ok(());
@@ -450,7 +453,6 @@ impl<'a> Lower<'a> {
         if op == BinaryOp::Bxor && self.fuse_xor3(inst, 512, args, rd) {
             return Ok(());
         }
-        let s = lane_index(shape);
         // (~a) & b, a & (~b): `vpandnq`.
         if op == BinaryOp::Band {
             for (k, other) in [(0, 1), (1, 0)] {
@@ -461,37 +463,269 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) && s > 0 {
+        if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr)
+            && self.try_lower_vshift_rotate_512(inst, op, shape, args, rd)?
+        {
+            return Ok(());
+        }
+        let rn = self.reg(args[0]);
+        let rm = self.reg(args[1]);
+        self.vbinary512(op, shape, rd, rn, rm)
+    }
+
+    fn vshift_const_512(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) -> R<()> {
+        if k == 0 {
+            self.emit(MInst::VMov { rd, rn });
+            return Ok(());
+        }
+        let s = lane_index(shape);
+        let add = [&evex::VPADDB, &evex::VPADDW, &evex::VPADDD, &evex::VPADDQ][s];
+        if op == BinaryOp::Ishl && k == 1 && self.has(add) {
+            return self.evex(add, rd, rn, rn, 0);
+        }
+        if shape == VecShape::I8x64 {
+            if self.has(&evex::VPSLLW_I) {
+                match op {
+                    BinaryOp::Ishl | BinaryOp::Ushr => {
+                        let (eop, lane_mask) = if op == BinaryOp::Ishl {
+                            (&evex::VPSLLW_I, (0xffu8 << k) as u64)
+                        } else {
+                            (&evex::VPSRLW_I, (0xffu8 >> k) as u64)
+                        };
+                        let t = self.new_vec();
+                        self.evex(eop, t, rn, rn, k)?;
+                        let m = self.splat_const512(VecShape::I8x64, lane_mask);
+                        return self.evex(&evex::VPANDQ, rd, t, m, 0);
+                    }
+                    BinaryOp::Sshr if k == 7 => {
+                        let z = self.const512([0; 8]);
+                        self.emit(MInst::EvexCmpVec {
+                            cmp: &evex::VPCMPB,
+                            to_vec: &evex::VPMOVM2B,
+                            rd,
+                            rn,
+                            rm: z,
+                            imm: 1,
+                        });
+                        return Ok(());
+                    }
+                    BinaryOp::Sshr => {
+                        // Exact for all i8 and k in 1..7: ((x >>_u k) ^ bias) - bias.
+                        // `(t1 & mask) ^ bias` is `vpternlogq $0x6a`.
+                        let t1 = self.new_vec();
+                        self.evex(&evex::VPSRLW_I, t1, rn, rn, k)?;
+                        let m = self.splat_const512(VecShape::I8x64, (0xffu8 >> k) as u64);
+                        let bias = self.splat_const512(VecShape::I8x64, (0x80u8 >> k) as u64);
+                        let t2 = self.new_vec();
+                        self.ternary(t2, t1, m, bias, 0x6A)?;
+                        return self.evex(&evex::VPSUBB, rd, t2, bias, 0);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            // No AVX512BW (AVX512F implies AVX2): two 256-bit constant shifts.
+            let hi = self.hi256(rn)?;
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vshift_const_256(op, VecShape::I8x32, r_lo, rn, k);
+            self.vshift_const_256(op, VecShape::I8x32, r_hi, hi, k);
+            return self.join256(rd, r_lo, r_hi);
+        }
+        let which = match op {
+            BinaryOp::Ishl => 0,
+            BinaryOp::Ushr => 1,
+            _ => 2,
+        };
+        let imm: [[&'static EvexOp; 3]; 3] = [
+            [&evex::VPSLLW_I, &evex::VPSRLW_I, &evex::VPSRAW_I],
+            [&evex::VPSLLD_I, &evex::VPSRLD_I, &evex::VPSRAD_I],
+            [&evex::VPSLLQ_I, &evex::VPSRLQ_I, &evex::VPSRAQ_I],
+        ];
+        let o = imm[s - 1][which];
+        if self.has(o) {
+            return self.evex(o, rd, rn, rn, k);
+        }
+        // `i16x32` without AVX512BW: two 256-bit AVX2 shifts.
+        let half = shape.narrower().expect("512-bit shape");
+        let hi = self.hi256(rn)?;
+        let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+        self.vshift_const_256(op, half, r_lo, rn, k);
+        self.vshift_const_256(op, half, r_hi, hi, k);
+        self.join256(rd, r_lo, r_hi)
+    }
+
+    fn vrotate_const_512(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) -> R<()> {
+        if k == 0 {
+            self.emit(MInst::VMov { rd, rn });
+            return Ok(());
+        }
+        if matches!(shape, VecShape::I32x16 | VecShape::I64x8) {
+            let eop = match (shape, op) {
+                (VecShape::I32x16, BinaryOp::Rotl) => &evex::VPROLD_I,
+                (VecShape::I32x16, BinaryOp::Rotr) => &evex::VPRORD_I,
+                (VecShape::I64x8, BinaryOp::Rotl) => &evex::VPROLQ_I,
+                _ => &evex::VPRORQ_I,
+            };
+            return self.evex(eop, rd, rn, rn, k);
+        }
+        let w = shape.lane_bits() as u8;
+        let left = if op == BinaryOp::Rotl { k } else { w - k };
+        let right = w - left;
+        if self.has(&evex::VPSLLW_I) {
+            if shape == VecShape::I16x32 {
+                if left == 8 {
+                    let bits = Self::byte_rotate_mask(2, 1);
+                    let m = self.const512([bits[0], bits[1], bits[0], bits[1], bits[0], bits[1], bits[0], bits[1]]);
+                    return self.evex(&evex::VPSHUFB, rd, rn, m, 0);
+                }
+                let (hi, lo) = (self.new_vec(), self.new_vec());
+                self.evex(&evex::VPSLLW_I, hi, rn, rn, left)?;
+                self.evex(&evex::VPSRLW_I, lo, rn, rn, right)?;
+                return self.evex(&evex::VPORQ, rd, hi, lo, 0);
+            }
+            // `i8x64`: `(mask & (rn << left)) | (~mask & (rn >>_u right))` via `vpternlogq $0xca`.
+            let (hi, lo) = (self.new_vec(), self.new_vec());
+            self.evex(&evex::VPSLLW_I, hi, rn, rn, left)?;
+            self.evex(&evex::VPSRLW_I, lo, rn, rn, right)?;
+            let mask = self.splat_const512(VecShape::I8x64, (0xffu8 << left) as u64);
+            return self.ternary(rd, mask, hi, lo, 0xCA);
+        }
+        let half = shape.narrower().expect("512-bit shape");
+        let hi = self.hi256(rn)?;
+        let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+        self.vrotate_const_256(op, half, r_lo, rn, k);
+        self.vrotate_const_256(op, half, r_hi, hi, k);
+        self.join256(rd, r_lo, r_hi)
+    }
+
+    fn vshift_uniform_512_i8(&mut self, op: BinaryOp, rd: Reg, rn: Reg, xcnt: Reg) -> R<()> {
+        const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+        let mask = self.const512([LOW_BYTES; 8]);
+        match op {
+            BinaryOp::Ishl => {
+                let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.evex(&evex::VPSLLW, lo0, rn, xcnt, 0)?;
+                self.evex(&evex::VPANDQ, lo, lo0, mask, 0)?;
+                self.evex(&evex::VPANDNQ, hi0, mask, rn, 0)?;
+                self.evex(&evex::VPSLLW, hi, hi0, xcnt, 0)?;
+                self.evex(&evex::VPORQ, rd, lo, hi, 0)
+            }
+            BinaryOp::Ushr => {
+                let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.evex(&evex::VPANDQ, lo0, rn, mask, 0)?;
+                self.evex(&evex::VPSRLW, lo, lo0, xcnt, 0)?;
+                self.evex(&evex::VPSRLW, hi0, rn, xcnt, 0)?;
+                self.evex(&evex::VPANDNQ, hi, mask, hi0, 0)?;
+                self.evex(&evex::VPORQ, rd, lo, hi, 0)
+            }
+            BinaryOp::Sshr => {
+                let (hi0, hi, lo0, lo1, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.evex(&evex::VPSRAW, hi0, rn, xcnt, 0)?;
+                self.evex(&evex::VPANDNQ, hi, mask, hi0, 0)?;
+                self.evex(&evex::VPSLLW_I, lo0, rn, rn, 8)?;
+                self.evex(&evex::VPSRAW, lo1, lo0, xcnt, 0)?;
+                self.evex(&evex::VPSRLW_I, lo, lo1, lo1, 8)?;
+                self.evex(&evex::VPORQ, rd, lo, hi, 0)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn vrotate_uniform_512_i8(&mut self, op: BinaryOp, rd: Reg, rn: Reg, xcnt: Reg) -> R<()> {
+        const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+        let mask = self.const512([LOW_BYTES; 8]);
+        let (e, e_hi, ee, o, o_lo, oo) =
+            (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        self.evex(&evex::VPANDQ, e, rn, mask, 0)?;
+        self.evex(&evex::VPSLLW_I, e_hi, e, e, 8)?;
+        self.evex(&evex::VPORQ, ee, e, e_hi, 0)?;
+        self.evex(&evex::VPANDNQ, o, mask, rn, 0)?;
+        self.evex(&evex::VPSRLW_I, o_lo, o, o, 8)?;
+        self.evex(&evex::VPORQ, oo, o, o_lo, 0)?;
+        let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        if op == BinaryOp::Rotl {
+            self.evex(&evex::VPSLLW, lo0, ee, xcnt, 0)?;
+            self.evex(&evex::VPSRLW_I, lo, lo0, lo0, 8)?;
+            self.evex(&evex::VPSLLW, hi0, oo, xcnt, 0)?;
+            self.evex(&evex::VPANDNQ, hi, mask, hi0, 0)?;
+        } else {
+            self.evex(&evex::VPSRLW, lo0, ee, xcnt, 0)?;
+            self.evex(&evex::VPANDQ, lo, lo0, mask, 0)?;
+            self.evex(&evex::VPSRLW, hi0, oo, xcnt, 0)?;
+            self.evex(&evex::VPSLLW_I, hi, hi0, hi0, 8)?;
+        }
+        self.evex(&evex::VPORQ, rd, lo, hi, 0)
+    }
+
+    fn try_lower_vshift_rotate_512(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> R<bool> {
+        let is_rot = matches!(op, BinaryOp::Rotl | BinaryOp::Rotr);
+        let s = lane_index(shape);
+        // 1. Constant splat count.
+        if let Some(k) = self.const_splat512(args[1], shape) {
+            let k = (k % u64::from(shape.lane_bits())) as u8;
+            self.consume(args[1]);
+            let rn = self.reg(args[0]);
+            if is_rot {
+                self.vrotate_const_512(op, shape, rd, rn, k)?;
+            } else {
+                self.vshift_const_512(op, shape, rd, rn, k)?;
+            }
+            return Ok(true);
+        }
+        // 2. Direct 512-bit variable rotates on i32x16 / i64x8 (1 instruction).
+        if is_rot && matches!(shape, VecShape::I32x16 | VecShape::I64x8) {
+            let eop = match (shape, op) {
+                (VecShape::I32x16, BinaryOp::Rotl) => &evex::VPROLVD,
+                (VecShape::I32x16, BinaryOp::Rotr) => &evex::VPRORVD,
+                (VecShape::I64x8, BinaryOp::Rotl) => &evex::VPROLVQ,
+                _ => &evex::VPRORVQ,
+            };
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            self.evex(eop, rd, rn, rm, 0)?;
+            return Ok(true);
+        }
+        // 3. Uniform runtime splat for i8x64, or i16x32 without AVX512BW.
+        let has_var = s > 0 && (s >= 2 || self.has(&evex::VPSLLVW));
+        let need_opp = is_rot && shape != VecShape::I8x64;
+        if !has_var
+            && let Some((xcnt, xopp)) = self.uniform_shift_xmm(args[1], shape, inst, need_opp, false)
+        {
+            let rn = self.reg(args[0]);
+            if shape == VecShape::I8x64 && self.has(&evex::VPSLLW) {
+                if is_rot {
+                    self.vrotate_uniform_512_i8(op, rd, rn, xcnt)?;
+                } else {
+                    self.vshift_uniform_512_i8(op, rd, rn, xcnt)?;
+                }
+            } else {
+                let half = shape.narrower().expect("512-bit shape");
+                let hi = self.hi256(rn)?;
+                let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+                if is_rot {
+                    self.vrotate_uniform_256(op, half, r_lo, rn, xcnt, xopp);
+                    self.vrotate_uniform_256(op, half, r_hi, hi, xcnt, xopp);
+                } else {
+                    self.vshift_uniform_256(op, half, r_lo, rn, xcnt);
+                    self.vshift_uniform_256(op, half, r_hi, hi, xcnt);
+                }
+                self.join256(rd, r_lo, r_hi)?;
+            }
+            return Ok(true);
+        }
+        // 4. Per-lane variable shifts on i16x32 (BW) / i32x16 / i64x8.
+        if !is_rot && s > 0 {
             let which = match op {
                 BinaryOp::Ishl => 0,
                 BinaryOp::Ushr => 1,
                 _ => 2,
             };
-            // By a constant: the immediate form.
-            if let Some(k) = self.const_splat512(args[1], shape) {
-                let imm: [[&'static EvexOp; 3]; 3] = [
-                    [&evex::VPSLLW_I, &evex::VPSRLW_I, &evex::VPSRAW_I],
-                    [&evex::VPSLLD_I, &evex::VPSRLD_I, &evex::VPSRAD_I],
-                    [&evex::VPSLLQ_I, &evex::VPSRLQ_I, &evex::VPSRAQ_I],
-                ];
-                let o = imm[s - 1][which];
-                if self.has(o) {
-                    self.consume(args[1]);
-                    let rn = self.reg(args[0]);
-                    let k = (k % u64::from(shape.lane_bits())) as u8;
-                    if k == 0 {
-                        self.emit(MInst::VMov { rd, rn });
-                        return Ok(());
-                    }
-                    // `x << 1` is `x + x`, which more ports execute.
-                    let add = [&evex::VPADDW, &evex::VPADDD, &evex::VPADDQ][s - 1];
-                    if which == 0 && k == 1 && self.has(add) {
-                        return self.evex(add, rd, rn, rn, 0);
-                    }
-                    return self.evex(o, rd, rn, rn, k);
-                }
-            }
-            // By a vector: the count of each lane, modulo the lane width.
             let var: [[&'static EvexOp; 3]; 3] = [
                 [&evex::VPSLLVW, &evex::VPSRLVW, &evex::VPSRAVW],
                 [&evex::VPSLLVD, &evex::VPSRLVD, &evex::VPSRAVD],
@@ -504,12 +738,26 @@ impl<'a> Lower<'a> {
                 let m = self.splat_const512(shape, u64::from(shape.lane_bits() - 1));
                 let count = self.new_vec();
                 self.evex(&evex::VPANDQ, count, rm, m, 0)?;
-                return self.evex(o, rd, rn, count, 0);
+                self.evex(o, rd, rn, count, 0)?;
+                return Ok(true);
             }
         }
-        let rn = self.reg(args[0]);
-        let rm = self.reg(args[1]);
-        self.vbinary512(op, shape, rd, rn, rm)
+        // 5. Per-lane variable rotates on i16x32 with AVX512BW.
+        if is_rot && shape == VecShape::I16x32 && self.has(&evex::VPSLLVW) {
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
+            let mconst = self.splat_const512(shape, 15);
+            let wconst = self.splat_const512(shape, 16);
+            let (amt, opp, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            self.evex(&evex::VPANDQ, amt, rm, mconst, 0)?;
+            self.evex(&evex::VPSUBW, opp, wconst, amt, 0)?;
+            let (lcnt, rcnt) = if op == BinaryOp::Rotl { (amt, opp) } else { (opp, amt) };
+            self.evex(&evex::VPSLLVW, hi, rn, lcnt, 0)?;
+            self.evex(&evex::VPSRLVW, lo, rn, rcnt, 0)?;
+            self.evex(&evex::VPORQ, rd, hi, lo, 0)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn vbinary512(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
