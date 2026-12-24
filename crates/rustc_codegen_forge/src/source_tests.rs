@@ -6675,3 +6675,682 @@ fn main() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Wide `std::simd` (>16 B, including 32 B, 64 B, and 128 B `Simd<f32, 32>` /
+/// `Simd<u32, 32>`): Mandelbrot kernel, wide integer `simd_mul`,
+/// `simd_relaxed_fma`, unary float/int ops, and all `simd_reduce_*` intrinsics
+/// match LLVM bit-for-bit across SSE2, AVX, AVX2+FMA, `FORGE_NO_V256=1`, and
+/// `FORGE_NO_WIDE_SIMD=1`.
+#[test]
+fn wide_std_simd_ops_and_reductions_match_llvm() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wide-std-simd-parity");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![feature(portable_simd, core_intrinsics)]
+#![allow(internal_features)]
+use std::hint::black_box as bb;
+use std::intrinsics::simd::{
+    simd_reduce_add_ordered, simd_reduce_add_unordered, simd_reduce_all, simd_reduce_and,
+    simd_reduce_any, simd_reduce_max, simd_reduce_min, simd_reduce_mul_ordered,
+    simd_reduce_mul_unordered, simd_reduce_or, simd_reduce_xor, simd_relaxed_fma,
+    simd_round, simd_round_ties_even,
+};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::num::{SimdFloat, SimdUint};
+use std::simd::{Mask, Select, Simd, StdFloat};
+
+#[inline(never)]
+fn mandelbrot_32(cx: Simd<f32, 32>, cy: Simd<f32, 32>, max_iter: u32) -> Simd<u32, 32> {
+    let mut zx = cx;
+    let mut zy = cy;
+    let mut counts = Simd::<u32, 32>::splat(0);
+    let four = Simd::<f32, 32>::splat(4.0);
+    let two = Simd::<f32, 32>::splat(2.0);
+    let one = Simd::<u32, 32>::splat(1);
+    for _ in 0..max_iter {
+        let x2 = zx * zx;
+        let y2 = zy * zy;
+        let inside = (x2 + y2).simd_le(four);
+        if !inside.any() {
+            break;
+        }
+        counts = inside.select(counts + one, counts);
+        let xy = zx * zy;
+        zy = xy * two + cy;
+        zx = x2 - y2 + cx;
+    }
+    counts
+}
+
+#[inline(never)]
+fn mandelbrot_32_fma(cx: Simd<f32, 32>, cy: Simd<f32, 32>, max_iter: u32) -> Simd<u32, 32> {
+    let mut zx = cx;
+    let mut zy = cy;
+    let mut counts = Simd::<u32, 32>::splat(0);
+    let four = Simd::<f32, 32>::splat(4.0);
+    let two = Simd::<f32, 32>::splat(2.0);
+    let one = Simd::<u32, 32>::splat(1);
+    for _ in 0..max_iter {
+        let x2 = zx * zx;
+        let y2 = zy * zy;
+        let inside = (x2 + y2).simd_le(four);
+        if !inside.any() {
+            break;
+        }
+        counts = inside.select(counts + one, counts);
+        let xy = zx * zy;
+        zy = xy.mul_add(two, cy);
+        zx = x2 - y2 + cx;
+    }
+    counts
+}
+
+#[inline(never)]
+fn wide_mul_i8x32(a: Simd<i8, 32>, b: Simd<i8, 32>) -> Simd<i8, 32> { a * b }
+#[inline(never)]
+fn wide_mul_u16x16(a: Simd<u16, 16>, b: Simd<u16, 16>) -> Simd<u16, 16> { a * b }
+#[inline(never)]
+fn wide_mul_i32x8(a: Simd<i32, 8>, b: Simd<i32, 8>) -> Simd<i32, 8> { a * b }
+#[inline(never)]
+fn wide_mul_i32x16(a: Simd<i32, 16>, b: Simd<i32, 16>) -> Simd<i32, 16> { a * b }
+#[inline(never)]
+fn wide_mul_u32x32(a: Simd<u32, 32>, b: Simd<u32, 32>) -> Simd<u32, 32> { a * b }
+#[inline(never)]
+fn wide_mul_i64x4(a: Simd<i64, 4>, b: Simd<i64, 4>) -> Simd<i64, 4> { a * b }
+#[inline(never)]
+fn wide_mul_u64x16(a: Simd<u64, 16>, b: Simd<u64, 16>) -> Simd<u64, 16> { a * b }
+
+#[inline(never)]
+fn wide_relaxed_fma_f32x8(a: Simd<f32, 8>, b: Simd<f32, 8>, c: Simd<f32, 8>) -> Simd<f32, 8> {
+    unsafe { simd_relaxed_fma(a, b, c) }
+}
+#[inline(never)]
+fn wide_relaxed_fma_f32x32(a: Simd<f32, 32>, b: Simd<f32, 32>, c: Simd<f32, 32>) -> Simd<f32, 32> {
+    unsafe { simd_relaxed_fma(a, b, c) }
+}
+#[inline(never)]
+fn wide_relaxed_fma_f64x8(a: Simd<f64, 8>, b: Simd<f64, 8>, c: Simd<f64, 8>) -> Simd<f64, 8> {
+    unsafe { simd_relaxed_fma(a, b, c) }
+}
+
+#[inline(never)]
+fn wide_unary_f32x32(x: Simd<f32, 32>) -> [Simd<f32, 32>; 8] {
+    [
+        -x,
+        x.abs(),
+        x.abs().sqrt(),
+        x.ceil(),
+        x.floor(),
+        x.trunc(),
+        unsafe { simd_round_ties_even(x) },
+        unsafe { simd_round(x) },
+    ]
+}
+
+#[inline(never)]
+fn wide_unary_f64x8(x: Simd<f64, 8>) -> [Simd<f64, 8>; 7] {
+    [
+        -x,
+        x.abs(),
+        x.abs().sqrt(),
+        x.ceil(),
+        x.floor(),
+        x.trunc(),
+        unsafe { simd_round_ties_even(x) },
+    ]
+}
+
+#[inline(never)]
+fn wide_neg_i32x32(x: Simd<i32, 32>) -> Simd<i32, 32> { -x }
+
+fn f32_bits_slice<const N: usize>(v: Simd<f32, N>) -> Vec<u32> {
+    v.to_array().into_iter().map(|x| if x.is_nan() { 0x7fc0_0000 } else { x.to_bits() }).collect()
+}
+
+fn f64_bits_slice<const N: usize>(v: Simd<f64, N>) -> Vec<u64> {
+    v.to_array().into_iter().map(|x| if x.is_nan() { 0x7ff8_0000_0000_0000 } else { x.to_bits() }).collect()
+}
+
+fn main() {
+    // 1. Mandelbrot 32-lane (128 B Simd<f32, 32> + Simd<u32, 32>).
+    let cx = Simd::<f32, 32>::from_array(std::array::from_fn(|i| -2.0 + (i as f32) * 0.125));
+    let cy = Simd::<f32, 32>::from_array(std::array::from_fn(|i| -1.0 + ((i % 8) as f32) * 0.25));
+    let mc = mandelbrot_32(bb(cx), bb(cy), bb(64));
+    println!("mandelbrot32={:?} sum={}", mc.to_array(), mc.reduce_sum());
+    // Exact power-of-2 inputs where fused and unfused FMA are bit-identical.
+    let cx2 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i as i32 - 16) as f32) * 0.125));
+    let cy2 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i % 4) as f32 - 1.5) * 0.25));
+    let mf = mandelbrot_32_fma(bb(cx2), bb(cy2), bb(8));
+    println!("mandelbrot32_fma={:?}", mf.to_array());
+
+    // 2. Wide integer simd_mul across 32 B, 64 B, 128 B and all widths.
+    let a8 = Simd::<i8, 32>::from_array(std::array::from_fn(|i| (i as i8).wrapping_mul(11).wrapping_sub(50)));
+    let b8 = Simd::<i8, 32>::from_array(std::array::from_fn(|i| (i as i8).wrapping_mul(7).wrapping_add(3)));
+    println!("mul_i8x32={:?}", wide_mul_i8x32(bb(a8), bb(b8)).to_array());
+
+    let a16 = Simd::<u16, 16>::from_array(std::array::from_fn(|i| (i as u16).wrapping_mul(1001).wrapping_add(7)));
+    let b16 = Simd::<u16, 16>::from_array(std::array::from_fn(|i| (i as u16).wrapping_mul(313).wrapping_add(9)));
+    println!("mul_u16x16={:?}", wide_mul_u16x16(bb(a16), bb(b16)).to_array());
+
+    let a32_8 = Simd::<i32, 8>::from_array([-7, 13, i32::MAX, i32::MIN, 0, -1, 100_000, -999_999]);
+    let b32_8 = Simd::<i32, 8>::from_array([3, -5, 2, -1, 42, -1, 50_000, 17]);
+    println!("mul_i32x8={:?}", wide_mul_i32x8(bb(a32_8), bb(b32_8)).to_array());
+
+    let a32_16 = Simd::<i32, 16>::from_array(std::array::from_fn(|i| (i as i32 - 8) * 100_003));
+    let b32_16 = Simd::<i32, 16>::from_array(std::array::from_fn(|i| (i as i32) * 7919 - 30_000));
+    println!("mul_i32x16={:?}", wide_mul_i32x16(bb(a32_16), bb(b32_16)).to_array());
+
+    let a32_32 = Simd::<u32, 32>::from_array(std::array::from_fn(|i| (i as u32).wrapping_mul(0x9e37_79b1).wrapping_add(1)));
+    let b32_32 = Simd::<u32, 32>::from_array(std::array::from_fn(|i| (i as u32).wrapping_mul(0x85eb_ca6b).wrapping_add(3)));
+    println!("mul_u32x32={:?}", wide_mul_u32x32(bb(a32_32), bb(b32_32)).to_array());
+
+    let a64_4 = Simd::<i64, 4>::from_array([i64::MAX, i64::MIN, -123_456_789_012, 0x1_0000_0003]);
+    let b64_4 = Simd::<i64, 4>::from_array([3, -1, 987_654_321, 0x2_0000_0005]);
+    println!("mul_i64x4={:?}", wide_mul_i64x4(bb(a64_4), bb(b64_4)).to_array());
+
+    let a64_16 = Simd::<u64, 16>::from_array(std::array::from_fn(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(5)));
+    let b64_16 = Simd::<u64, 16>::from_array(std::array::from_fn(|i| (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(7)));
+    println!("mul_u64x16={:?}", wide_mul_u64x16(bb(a64_16), bb(b64_16)).to_array());
+
+    // 3. Wide simd_relaxed_fma (exact inputs for bit parity + rounding check).
+    let fa8 = Simd::<f32, 8>::from_array([1.5, -2.0, 0.25, -0.0, 4.0, f32::INFINITY, f32::NAN, 8.0]);
+    let fb8 = Simd::<f32, 8>::from_array([2.0, 3.5, -4.0, 1.0, -0.5, 2.0, 1.0, 0.125]);
+    let fc8 = Simd::<f32, 8>::from_array([0.5, 1.0, 2.0, -0.0, 3.0, 1.0, 2.0, -1.0]);
+    println!("rfma_f32x8={:?}", f32_bits_slice(wide_relaxed_fma_f32x8(bb(fa8), bb(fb8), bb(fc8))));
+
+    let fa32 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i as i32 - 16) as f32) * 0.5));
+    let fb32 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| ((i % 7) as f32 - 3.0) * 0.25));
+    let fc32 = Simd::<f32, 32>::from_array(std::array::from_fn(|i| (i as f32) * 0.125 - 2.0));
+    println!("rfma_f32x32={:?}", f32_bits_slice(wide_relaxed_fma_f32x32(bb(fa32), bb(fb32), bb(fc32))));
+
+    let da8 = Simd::<f64, 8>::from_array([1.5, -2.0, 0.25, -0.0, 4.0, f64::NEG_INFINITY, f64::NAN, 16.0]);
+    let db8 = Simd::<f64, 8>::from_array([2.0, 3.5, -4.0, 1.0, -0.5, 2.0, 1.0, 0.0625]);
+    let dc8 = Simd::<f64, 8>::from_array([0.5, 1.0, 2.0, -0.0, 3.0, 1.0, 2.0, -1.0]);
+    println!("rfma_f64x8={:?}", f64_bits_slice(wide_relaxed_fma_f64x8(bb(da8), bb(db8), bb(dc8))));
+
+    // Rounding-sensitive check: each lane must equal either fused or unfused.
+    let rs_a = Simd::<f32, 32>::splat(1.0 + f32::EPSILON);
+    let rs_b = Simd::<f32, 32>::splat(1.0 - f32::EPSILON);
+    let rs_c = Simd::<f32, 32>::splat(-1.0);
+    let fused = (1.0f32 + f32::EPSILON).mul_add(1.0 - f32::EPSILON, -1.0).to_bits();
+    let unfused = ((1.0f32 + f32::EPSILON) * (1.0 - f32::EPSILON) + -1.0).to_bits();
+    for x in wide_relaxed_fma_f32x32(bb(rs_a), bb(rs_b), bb(rs_c)).to_array() {
+        let b = x.to_bits();
+        assert!(b == fused || b == unfused, "unexpected relaxed_fma bits {b:#x}");
+    }
+
+    // 4. Wide unary float & int ops (32 B, 64 B, 128 B) including edge cases.
+    let edge_f32: [f32; 32] = [
+        -0.0, 0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5,
+        3.7, -3.7, 4.2, -4.2, 9.0, 16.25, 0.0625, 100.0,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -1.0, 1.0, 1e-6, -1e-6, 8388607.5,
+        -8388607.5, 8388608.0, -8388608.0, 0.25, -0.25, 0.75, -0.75, 42.0,
+    ];
+    for (k, v) in wide_unary_f32x32(bb(Simd::from_array(edge_f32))).into_iter().enumerate() {
+        println!("unary_f32x32[{k}]={:?}", f32_bits_slice(v));
+    }
+    let edge_f64: [f64; 8] = [-0.0, 0.5, -1.5, 2.5, -3.7, f64::INFINITY, f64::NAN, 9.0];
+    for (k, v) in wide_unary_f64x8(bb(Simd::from_array(edge_f64))).into_iter().enumerate() {
+        println!("unary_f64x8[{k}]={:?}", f64_bits_slice(v));
+    }
+    println!("neg_i32x32={:?}", wide_neg_i32x32(bb(Simd::from_array(std::array::from_fn(|i| if i == 0 { i32::MIN } else { i as i32 - 16 })))).to_array());
+
+    // 5. Wide simd_reduce_* across 32 B, 64 B, 128 B (int & float + masks).
+    unsafe {
+        // any / all for masks of width 32 B, 64 B, 128 B across lane widths i8/i16/i32/i64.
+        for pos in [None, Some(0usize), Some(7), Some(15), Some(16), Some(31)] {
+            let mut arr = [false; 32];
+            if let Some(p) = pos { arr[p] = true; }
+            let m32 = Mask::<i32, 32>::from_array(arr);
+            let m8 = Mask::<i8, 32>::from_array(arr);
+            let all_true_except = Mask::<i32, 32>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            let all_true_i8_except = Mask::<i8, 32>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            let all_true_i16_except = Mask::<i16, 32>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            println!(
+                "mask32[{pos:?}]={:?}",
+                [
+                    simd_reduce_any(bb(m32.to_simd())),
+                    simd_reduce_all(bb(m32.to_simd())),
+                    simd_reduce_any(bb(m8.to_simd())),
+                    simd_reduce_all(bb(m8.to_simd())),
+                    simd_reduce_any(bb(all_true_except.to_simd())),
+                    simd_reduce_all(bb(all_true_except.to_simd())),
+                    simd_reduce_all(bb(all_true_i8_except.to_simd())),
+                    simd_reduce_all(bb(all_true_i16_except.to_simd())),
+                ]
+            );
+        }
+        for pos in [None, Some(0usize), Some(3), Some(7), Some(15)] {
+            let m64 = Mask::<i64, 16>::from_array(std::array::from_fn(|i| Some(i) == pos));
+            let m64_inv = Mask::<i64, 16>::from_array(std::array::from_fn(|i| Some(i) != pos));
+            println!(
+                "mask64[{pos:?}]={:?}",
+                [
+                    simd_reduce_any(bb(m64.to_simd())),
+                    simd_reduce_all(bb(m64.to_simd())),
+                    simd_reduce_any(bb(m64_inv.to_simd())),
+                    simd_reduce_all(bb(m64_inv.to_simd())),
+                ]
+            );
+        }
+
+        // Integer reductions (add/mul ordered+unordered, and/or/xor, min/max signed+unsigned).
+        let vi8 = bb(a8);
+        println!(
+            "red_i8x32={:?}",
+            (
+                simd_reduce_add_ordered::<_, i8>(vi8, 5),
+                simd_reduce_add_unordered::<_, i8>(vi8),
+                simd_reduce_mul_ordered::<_, i8>(vi8, 3),
+                simd_reduce_mul_unordered::<_, i8>(vi8),
+                simd_reduce_and::<_, i8>(vi8),
+                simd_reduce_or::<_, i8>(vi8),
+                simd_reduce_xor::<_, i8>(vi8),
+                simd_reduce_min::<_, i8>(vi8),
+                simd_reduce_max::<_, i8>(vi8),
+            )
+        );
+        let vu16 = bb(a16);
+        println!(
+            "red_u16x16={:?}",
+            (
+                simd_reduce_add_ordered::<_, u16>(vu16, 17),
+                simd_reduce_mul_ordered::<_, u16>(vu16, 5),
+                simd_reduce_and::<_, u16>(vu16),
+                simd_reduce_or::<_, u16>(vu16),
+                simd_reduce_xor::<_, u16>(vu16),
+                simd_reduce_min::<_, u16>(vu16),
+                simd_reduce_max::<_, u16>(vu16),
+            )
+        );
+        let vi32 = bb(a32_32.cast::<i32>());
+        let vu32 = bb(a32_32);
+        println!(
+            "red_i32x32={:?}",
+            (
+                simd_reduce_add_ordered::<_, i32>(vi32, -99),
+                simd_reduce_add_unordered::<_, i32>(vi32),
+                simd_reduce_mul_ordered::<_, i32>(vi32, 7),
+                simd_reduce_mul_unordered::<_, i32>(vi32),
+                simd_reduce_and::<_, i32>(vi32),
+                simd_reduce_or::<_, i32>(vi32),
+                simd_reduce_xor::<_, i32>(vi32),
+                simd_reduce_min::<_, i32>(vi32),
+                simd_reduce_max::<_, i32>(vi32),
+                simd_reduce_min::<_, u32>(vu32),
+                simd_reduce_max::<_, u32>(vu32),
+            )
+        );
+        let vi64 = bb(a64_16.cast::<i64>());
+        let vu64 = bb(a64_16);
+        println!(
+            "red_i64x16={:?}",
+            (
+                simd_reduce_add_ordered::<_, i64>(vi64, 12345),
+                simd_reduce_mul_ordered::<_, i64>(vi64, 9),
+                simd_reduce_mul_unordered::<_, i64>(vi64),
+                simd_reduce_and::<_, i64>(vi64),
+                simd_reduce_or::<_, i64>(vi64),
+                simd_reduce_xor::<_, i64>(vi64),
+                simd_reduce_min::<_, i64>(vi64),
+                simd_reduce_max::<_, i64>(vi64),
+                simd_reduce_min::<_, u64>(vu64),
+                simd_reduce_max::<_, u64>(vu64),
+            )
+        );
+
+        // Float reductions: strict left-to-right ordered + signed zero + NaN + unordered exact.
+        let non_assoc_f32_8 = bb(Simd::<f32, 8>::from_array([1e8, 1.0, -1e8, 1.0, 1e8, 2.0, -1e8, 3.0]));
+        let non_assoc_f32_32 = bb(Simd::<f32, 32>::from_array(std::array::from_fn(|i| match i % 4 {
+            0 => 1e8,
+            1 => (i as f32) + 1.0,
+            2 => -1e8,
+            _ => 0.5,
+        })));
+        let neg_zeros_32 = bb(Simd::<f32, 32>::splat(-0.0));
+        let mut one_pos_zero = [-0.0f32; 32];
+        one_pos_zero[19] = 0.0;
+        let one_pos_zero = bb(Simd::<f32, 32>::from_array(one_pos_zero));
+        let mul_f32_32 = bb(Simd::<f32, 32>::from_array(std::array::from_fn(|i| if i % 2 == 0 { 1.5 } else { 0.5 })));
+        let exact_f32_32 = bb(Simd::<f32, 32>::from_array(std::array::from_fn(|i| (i as f32) * 0.25)));
+        let exact_f64_16 = bb(Simd::<f64, 16>::from_array(std::array::from_fn(|i| (i as f64) * 0.125 - 0.5)));
+        let mut nan_f32_32 = [1.0f32; 32];
+        nan_f32_32[27] = f32::NAN;
+        let nan_f32_32 = bb(Simd::<f32, 32>::from_array(nan_f32_32));
+
+        println!(
+            "red_f32_ord={:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
+            simd_reduce_add_ordered::<_, f32>(non_assoc_f32_8, -0.0).to_bits(),
+            simd_reduce_add_ordered::<_, f32>(non_assoc_f32_32, -0.0).to_bits(),
+            simd_reduce_add_ordered::<_, f32>(neg_zeros_32, -0.0).to_bits(),
+            simd_reduce_add_ordered::<_, f32>(one_pos_zero, -0.0).to_bits(),
+            simd_reduce_mul_ordered::<_, f32>(mul_f32_32, 1.0).to_bits(),
+            simd_reduce_mul_ordered::<_, f32>(mul_f32_32, -2.0).to_bits(),
+        );
+        println!(
+            "red_f_unord={:#x} {:#x} {:#x} {:#x} nan={}",
+            simd_reduce_add_unordered::<_, f32>(exact_f32_32).to_bits(),
+            simd_reduce_mul_unordered::<_, f32>(mul_f32_32).to_bits(),
+            simd_reduce_add_unordered::<_, f64>(exact_f64_16).to_bits(),
+            simd_reduce_add_ordered::<_, f64>(exact_f64_16, -0.0).to_bits(),
+            simd_reduce_add_unordered::<_, f32>(nan_f32_32).is_nan()
+                && simd_reduce_mul_unordered::<_, f32>(nan_f32_32).is_nan()
+                && simd_reduce_add_ordered::<_, f32>(nan_f32_32, 0.0).is_nan()
+                && simd_reduce_mul_ordered::<_, f32>(nan_f32_32, 1.0).is_nan(),
+        );
+    }
+
+    // 6. Wide 128 B bitmask, cast, extract, insert.
+    let bm = Mask::<i32, 32>::from_array(std::array::from_fn(|i| i % 3 == 0 || i == 31));
+    let mut ins = bb(a32_32);
+    ins[19] = 0xdead_beef;
+    println!("bitmask32={:#x} extr={:#x} cast={:?}", bb(bm).to_bitmask(), bb(ins)[19], bb(a32_32).cast::<f32>()[13].to_bits());
+}
+"#).unwrap();
+
+    let run_build = |tag: &str, forge: bool, extra_args: &[&str], envs: &[(&str, &str)]| -> String {
+        let exe = dir.join(format!("probe-{tag}{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = rustc();
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .env("FORGE_NO_LLVM_FALLBACK", "1");
+        }
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.args(["--edition=2024"]).args(extra_args).arg("-o").arg(&exe).arg(&src);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{tag} compile failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{tag} run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8(run.stdout).unwrap()
+    };
+
+    struct Config<'a> {
+        tag: &'a str,
+        args: &'a [&'a str],
+        envs: &'a [(&'a str, &'a str)],
+    }
+
+    let llvm = run_build("llvm", false, &["-Copt-level=2"], &[]);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut configs = vec![
+        Config { tag: "forge-o0", args: &["-Copt-level=0"], envs: &[] },
+        Config { tag: "forge-o2", args: &["-Copt-level=2"], envs: &[] },
+        Config { tag: "forge-no-v256", args: &["-Copt-level=2"], envs: &[("FORGE_NO_V256", "1")] },
+        Config { tag: "forge-no-wide", args: &["-Copt-level=2"], envs: &[("FORGE_NO_WIDE_SIMD", "1")] },
+    ];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx") {
+            configs.push(Config { tag: "forge-avx", args: &["-Copt-level=2", "-Ctarget-feature=+avx"], envs: &[] });
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            configs.push(Config {
+                tag: "forge-avx2-fma",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[],
+            });
+            configs.push(Config {
+                tag: "forge-avx2-no-v256",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[("FORGE_NO_V256", "1")],
+            });
+            configs.push(Config {
+                tag: "forge-avx2-no-wide",
+                args: &["-Copt-level=2", "-Ctarget-feature=+avx2,+fma"],
+                envs: &[("FORGE_NO_WIDE_SIMD", "1")],
+            });
+        }
+    }
+    for cfg in &configs {
+        let got = run_build(cfg.tag, true, cfg.args, cfg.envs);
+        assert_eq!(got, llvm, "output mismatch for {}", cfg.tag);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies that wide `std::simd` kernels (including 128 B `Simd<f32, 32>` /
+/// `Simd<u32, 32>` Mandelbrot, wide integer `simd_mul`, `simd_relaxed_fma`,
+/// unary float ops, and wide reductions) emit vector IR at the target's widest
+/// chunk width (128-bit under SSE2, 256-bit under AVX2, 512-bit under AVX-512),
+/// with zero scalar SIMD emulation logs and zero libm `fmaf`/`fma` calls.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn wide_std_simd_emits_chunked_vector_ir_without_libm_or_scalar_fallbacks() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wide-std-simd-ir");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![feature(portable_simd, core_intrinsics)]
+#![allow(internal_features)]
+use std::intrinsics::simd::{
+    simd_reduce_add_ordered, simd_reduce_add_unordered, simd_reduce_all, simd_reduce_and,
+    simd_reduce_any, simd_reduce_max, simd_reduce_mul_unordered, simd_reduce_or,
+    simd_relaxed_fma, simd_round_ties_even,
+};
+use std::simd::cmp::SimdPartialOrd;
+use std::simd::num::SimdFloat;
+use std::simd::{Mask, Select, Simd, StdFloat};
+
+#[unsafe(no_mangle)]
+pub fn probe_mandelbrot_32(cx: &Simd<f32, 32>, cy: &Simd<f32, 32>, max_iter: u32, out: &mut Simd<u32, 32>) {
+    let mut zx = *cx;
+    let mut zy = *cy;
+    let mut counts = Simd::<u32, 32>::splat(0);
+    let four = Simd::<f32, 32>::splat(4.0);
+    let two = Simd::<f32, 32>::splat(2.0);
+    let one = Simd::<u32, 32>::splat(1);
+    for _ in 0..max_iter {
+        let x2 = zx * zx;
+        let y2 = zy * zy;
+        let inside = (x2 + y2).simd_le(four);
+        if !inside.any() {
+            break;
+        }
+        counts = inside.select(counts + one, counts);
+        let xy = zx * zy;
+        zy = unsafe { simd_relaxed_fma(xy, two, *cy) };
+        zx = x2 - y2 + *cx;
+    }
+    *out = counts;
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_mul_i32x16(a: &Simd<i32, 16>, b: &Simd<i32, 16>, out: &mut Simd<i32, 16>) {
+    *out = *a * *b;
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_mul_u16x64(a: &Simd<u16, 64>, b: &Simd<u16, 64>, out: &mut Simd<u16, 64>) {
+    *out = *a * *b;
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_relaxed_fma_f32x32(a: &Simd<f32, 32>, b: &Simd<f32, 32>, c: &Simd<f32, 32>, out: &mut Simd<f32, 32>) {
+    *out = unsafe { simd_relaxed_fma(*a, *b, *c) };
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_fma_f32x32(a: &Simd<f32, 32>, b: &Simd<f32, 32>, c: &Simd<f32, 32>, out: &mut Simd<f32, 32>) {
+    *out = a.mul_add(*b, *c);
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_unary_f32x32(a: &Simd<f32, 32>, out: &mut Simd<f32, 32>) {
+    let x = a.abs().sqrt().floor().ceil().trunc();
+    *out = unsafe { simd_round_ties_even(-x) };
+}
+
+#[unsafe(no_mangle)]
+pub fn probe_reduces_32(a: &Simd<f32, 32>, b: &Simd<i32, 32>, m: &Mask<i32, 32>) -> (f32, f32, i32, bool, bool) {
+    unsafe {
+        let f_unord: f32 = simd_reduce_add_unordered(*a);
+        let f_ord: f32 = simd_reduce_add_ordered(*a, -0.0);
+        let i_comb: i32 = simd_reduce_and::<_, i32>(*b)
+            ^ simd_reduce_or::<_, i32>(*b)
+            ^ simd_reduce_max::<_, i32>(*b)
+            ^ simd_reduce_mul_unordered::<_, i32>(*b);
+        let any = simd_reduce_any(m.to_simd());
+        let all = simd_reduce_all(m.to_simd());
+        (f_unord, f_ord, i_comb, any, all)
+    }
+}
+"#).unwrap();
+
+    let compile_ir = |tag: &str, features: &str, envs: &[(&str, &str)]| -> String {
+        let mut cmd = rustc();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_DUMP_IR", "1")
+            .env("FORGE_DUMP_FILTER", "probe_")
+            .env("FORGE_SIMD_LOG", "1")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "-Copt-level=3",
+                "-Cpanic=abort",
+                "--emit=obj",
+                "-o",
+            ])
+            .arg(dir.join(format!("{tag}.o")))
+            .arg(&src);
+        if !features.is_empty() {
+            cmd.arg(format!("-Ctarget-feature={features}"));
+        }
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{tag} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    fn func_ir<'a>(ir: &'a str, name: &str) -> &'a str {
+        ir.split(&format!("func @{name}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in IR:\n{ir}"))
+            .split("\n}")
+            .next()
+            .unwrap()
+    }
+
+    // 1. SSE2 baseline: 128-bit vector ops, zero emulated SIMD intrinsics except strict `simd_fma`, zero libm fmaf in relaxed FMA/Mandelbrot.
+    let sse2 = compile_ir("sse2", "", &[]);
+    for line in sse2.lines().filter(|l| l.contains("forge: emulated SIMD intrinsic")) {
+        assert!(line.contains("simd_fma("), "unexpected emulated SIMD on SSE2: {line}");
+    }
+    let m_sse2 = func_ir(&sse2, "probe_mandelbrot_32");
+    assert!(m_sse2.contains("vfmul.f32x4") && m_sse2.contains("vfcmp.f32x4"), "{m_sse2}");
+    assert!(!m_sse2.contains("@fmaf") && !m_sse2.contains("memop copy"), "{m_sse2}");
+    assert!(func_ir(&sse2, "probe_mul_i32x16").contains("vimul.i32x4"));
+    let rfma_sse2 = func_ir(&sse2, "probe_relaxed_fma_f32x32");
+    assert!(rfma_sse2.contains("vfmul.f32x4") && rfma_sse2.contains("vfadd.f32x4") && !rfma_sse2.contains("@fmaf"), "{rfma_sse2}");
+    let un_sse2 = func_ir(&sse2, "probe_unary_f32x32");
+    assert!(un_sse2.contains("vsqrt.f32x4") && un_sse2.contains("vfloor.f32x4") && un_sse2.contains("vnearest.f32x4"), "{un_sse2}");
+
+    // 2. AVX2 + FMA: 256-bit chunking for 64 B and 128 B vectors, native 256-bit FMA, zero libm fmaf.
+    let avx2 = compile_ir("avx2", "+avx2,+fma", &[]);
+    assert!(!avx2.contains("forge: emulated SIMD intrinsic"), "AVX2 had emulated SIMD:\n{avx2}");
+    let m_avx2 = func_ir(&avx2, "probe_mandelbrot_32");
+    assert!(
+        m_avx2.contains("vfmul.f32x8")
+            && m_avx2.contains("vfcmp.f32x8")
+            && m_avx2.contains("viadd.i32x8")
+            && m_avx2.contains("__forge_x86_vfmadd_ps_256"),
+        "{m_avx2}"
+    );
+    assert!(!m_avx2.contains("@fmaf") && !m_avx2.contains("memop copy"), "{m_avx2}");
+    assert!(func_ir(&avx2, "probe_mul_i32x16").contains("vimul.i32x8"));
+    let rfma_avx2 = func_ir(&avx2, "probe_relaxed_fma_f32x32");
+    assert_eq!(rfma_avx2.matches("__forge_x86_vfmadd_ps_256").count(), 4, "{rfma_avx2}");
+    assert_eq!(func_ir(&avx2, "probe_fma_f32x32").matches("__forge_x86_vfmadd_ps_256").count(), 4);
+    let un_avx2 = func_ir(&avx2, "probe_unary_f32x32");
+    assert!(un_avx2.contains("vsqrt.f32x8") && un_avx2.contains("vfloor.f32x8") && un_avx2.contains("vnearest.f32x8"), "{un_avx2}");
+
+    // 3. AVX-512 (F + BW): 512-bit chunking for 128 B vectors, including word mul with BW.
+    let avx512 = compile_ir("avx512", "+avx512f,+avx512bw", &[]);
+    assert!(!avx512.contains("forge: emulated SIMD intrinsic"), "AVX-512 had emulated SIMD:\n{avx512}");
+    let m_512 = func_ir(&avx512, "probe_mandelbrot_32");
+    assert!(
+        m_512.contains("vfmul.f32x16")
+            && m_512.contains("vfcmp.f32x16")
+            && m_512.contains("viadd.i32x16")
+            && m_512.contains("__forge_x86_vfmaddps_512"),
+        "{m_512}"
+    );
+    assert!(!m_512.contains("@fmaf") && !m_512.contains("memop copy"), "{m_512}");
+    assert!(func_ir(&avx512, "probe_mul_u16x64").contains("vimul.i16x32"));
+    assert_eq!(func_ir(&avx512, "probe_relaxed_fma_f32x32").matches("__forge_x86_vfmaddps_512").count(), 2);
+    assert_eq!(func_ir(&avx512, "probe_fma_f32x32").matches("__forge_x86_vfmaddps_512").count(), 2);
+
+    // Without AVX512BW, word ops drop cleanly to 256-bit chunks while 32-bit float stays 512-bit.
+    let avx512f_only = compile_ir("avx512f", "+avx512f,-avx512bw", &[]);
+    assert!(func_ir(&avx512f_only, "probe_mul_u16x64").contains("vimul.i16x16"));
+    assert!(func_ir(&avx512f_only, "probe_mandelbrot_32").contains("vfmul.f32x16"));
+
+    // 4. FORGE_NO_V256=1 on AVX2+FMA: no v256 ops, still vectorized with v128 FMA (no libm fmaf).
+    let no_v256 = compile_ir("no_v256", "+avx2,+fma", &[("FORGE_NO_V256", "1")]);
+    let m_no256 = func_ir(&no_v256, "probe_mandelbrot_32");
+    assert!(
+        !m_no256.contains(".v256")
+            && !m_no256.contains("f32x8")
+            && !m_no256.contains("i32x8")
+            && !m_no256.contains("_256")
+            && m_no256.contains("__forge_x86_vfmadd_ps_128")
+            && !m_no256.contains("@fmaf"),
+        "{m_no256}"
+    );
+
+    // 5. FORGE_NO_V512=1 on AVX-512: no v512 ops, cleanly falls back to v256 chunks.
+    let no_v512 = compile_ir("no_v512", "+avx512f,+avx512bw", &[("FORGE_NO_V512", "1")]);
+    let m_no512 = func_ir(&no_v512, "probe_mandelbrot_32");
+    assert!(
+        !m_no512.contains(".v512")
+            && !m_no512.contains("f32x16")
+            && !m_no512.contains("i32x16")
+            && !m_no512.contains("_512")
+            && m_no512.contains("vfmul.f32x8"),
+        "{m_no512}"
+    );
+
+    // 6. Post-opt IR on AVX2+FMA: SROA promotes every 128 B local in `probe_mandelbrot_32`
+    //    into live `v256` registers (zero surviving stack slots, zero memop copies).
+    let opt_out = rustc()
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "probe_mandelbrot_32")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "-Ctarget-feature=+avx2,+fma",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(dir.join("mandelbrot_opt.o"))
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(opt_out.status.success(), "{}", String::from_utf8_lossy(&opt_out.stderr));
+    let opt_ir = String::from_utf8(opt_out.stderr).unwrap();
+    let m_opt = func_ir(&opt_ir, "probe_mandelbrot_32");
+    assert!(
+        !m_opt.contains("slot ")
+            && !m_opt.contains("memop ")
+            && !m_opt.contains("@fmaf")
+            && m_opt.contains("vfmul.f32x8")
+            && m_opt.contains("__forge_x86_vfmadd_ps_256"),
+        "{m_opt}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

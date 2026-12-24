@@ -498,6 +498,26 @@ impl<'tcx> CPlace<'tcx> {
                                 to_ptr.store(fx, v, MemFlags::default());
                                 return;
                             }
+                            _ if let Some((chunk_ty, unit)) = simd_wide_copy_chunk(fx, from.1, dst_layout) => {
+                                let count = dst_layout.size.bytes() / unit;
+                                let mut vals: smallvec::SmallVec<[Value; 8]> =
+                                    smallvec::SmallVec::with_capacity(count as usize);
+                                for i in 0..count {
+                                    vals.push(from_ptr.offset_i64(fx, (i * unit) as i64).load(
+                                        fx,
+                                        chunk_ty,
+                                        MemFlags::default(),
+                                    ));
+                                }
+                                for (i, v) in vals.into_iter().enumerate() {
+                                    to_ptr.offset_i64(fx, (i as u64 * unit) as i64).store(
+                                        fx,
+                                        v,
+                                        MemFlags::default(),
+                                    );
+                                }
+                                return;
+                            }
                             BackendRepr::ScalarPair { b_offset, .. } => {
                                 let (a, b) = from.load_scalar_pair(fx);
                                 to_ptr.store(fx, a, MemFlags::default());
@@ -709,9 +729,67 @@ pub(crate) fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) 
     )
 }
 
+/// Chunk type and byte width for copying a wide (>16 B) SIMD vector that does
+/// not fit in a single register copy (e.g. 32 B on SSE2/AArch64/wasm32-simd128,
+/// 64 B on AVX2, or 128 B `Simd<f32, 32>` everywhere). Matches the chunk width
+/// chosen by `simd::wide_chunk` so SROA sees uniform vector accesses on the
+/// slot instead of scalar `i64` pieces or an opaque `memcpy`.
+#[inline]
+fn wide_simd_copy_chunk(
+    is_wasm32: bool,
+    module_wasm_simd: bool,
+    fn_has_simd128: bool,
+    fn_has_v256: bool,
+    fn_has_v512: bool,
+    fn_has_avx512bw: bool,
+    size_bytes: u64,
+    elem_bytes: u64,
+) -> Option<(Type, u64)> {
+    if size_bytes <= 16
+        || !size_bytes.is_multiple_of(16)
+        || allow_simd_vector_copy(is_wasm32, module_wasm_simd, fn_has_simd128, fn_has_v256, fn_has_v512, size_bytes)
+    {
+        return None;
+    }
+    let (ty, unit) = if size_bytes.is_multiple_of(64) && fn_has_v512 && (elem_bytes >= 4 || fn_has_avx512bw) {
+        (Type::V512, 64)
+    } else if size_bytes.is_multiple_of(32) && fn_has_v256 {
+        (Type::V256, 32)
+    } else if allow_simd_vector_copy(is_wasm32, module_wasm_simd, fn_has_simd128, fn_has_v256, fn_has_v512, 16) {
+        (Type::V128, 16)
+    } else {
+        return None;
+    };
+    let count = size_bytes / unit;
+    (2..=8).contains(&count).then_some((ty, unit))
+}
+
+fn simd_wide_copy_chunk<'tcx>(
+    fx: &FunctionCx<'_, '_, 'tcx>,
+    src_layout: TyAndLayout<'tcx>,
+    dst_layout: TyAndLayout<'tcx>,
+) -> Option<(Type, u64)> {
+    let elem = match (src_layout.backend_repr, dst_layout.backend_repr) {
+        (BackendRepr::SimdVector { element, .. }, _) | (_, BackendRepr::SimdVector { element, .. }) => element,
+        _ => return None,
+    };
+    let elem_bytes = elem.size(&fx.tcx.data_layout).bytes();
+    wide_simd_copy_chunk(
+        fx.tcx.sess.target.arch == Arch::Wasm32,
+        fx.mcx.module.decls.wasm_simd(),
+        fx.target_features().any(|f| f == "simd128"),
+        crate::simd::v256_enabled(fx),
+        crate::simd::v512_enabled(fx),
+        crate::simd::has_x86_feature(fx, "avx512bw"),
+        dst_layout.size.bytes(),
+        elem_bytes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::allow_simd_vector_copy;
+    use super::{allow_simd_vector_copy, wide_simd_copy_chunk};
+    use forge_ir::Type;
 
     #[test]
     fn simd_vector_copy_respects_wasm32_simd128() {
@@ -746,5 +824,45 @@ mod tests {
             assert!(!allow_simd_vector_copy(false, true, true, true, true, size));
             assert!(!allow_simd_vector_copy(true, true, true, false, false, size));
         }
+    }
+
+    #[test]
+    fn wide_simd_copy_chunk_matches_target_width() {
+        // <= 16 B and single-register widths are handled by `allow_simd_vector_copy`.
+        assert_eq!(wide_simd_copy_chunk(false, false, false, false, false, false, 16, 4), None);
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, false, false, 32, 4), None);
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, true, 64, 4), None);
+
+        // 32 B without V256 uses 2 x V128 (except wasm32 without simd128).
+        assert_eq!(wide_simd_copy_chunk(false, false, false, false, false, false, 32, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, true, false, false, false, false, 32, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, false, true, false, false, false, 32, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, false, false, false, false, false, 32, 4), None);
+
+        // 64 B without V512 uses 2 x V256 under AVX, else 4 x V128.
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, false, false, 64, 4), Some((Type::V256, 32)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, false, false, false, 64, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, true, false, false, false, false, 64, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, false, false, false, false, false, 64, 4), None);
+
+        // 128 B (`Simd<f32, 32>`, `Simd<u32, 32>`, `Simd<u8, 128>`):
+        // 2 x V512 on AVX-512 (byte/word lanes require AVX512BW), 4 x V256 on AVX2, 8 x V128 on SSE2/AArch64/wasm32-simd128.
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, true, 128, 4), Some((Type::V512, 64)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, false, 128, 4), Some((Type::V512, 64)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, true, 128, 1), Some((Type::V512, 64)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, false, 128, 1), Some((Type::V256, 32)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, false, false, 128, 4), Some((Type::V256, 32)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, false, false, false, 128, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, true, false, false, false, false, 128, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(true, false, false, false, false, false, 128, 4), None);
+
+        // 256 B fits within <= 8 chunks on V512 (4) and V256 (8), falls back to memcpy on V128 (16 > 8).
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, true, 256, 4), Some((Type::V512, 64)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, false, false, 256, 4), Some((Type::V256, 32)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, false, false, false, 256, 4), None);
+
+        // 48 B (3 x 16 B) uses 3 x V128; > 8 chunks even at 64 B (1024 B) falls back to memcpy.
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, true, 48, 4), Some((Type::V128, 16)));
+        assert_eq!(wide_simd_copy_chunk(false, false, false, true, true, true, 1024, 4), None);
     }
 }
