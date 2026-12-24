@@ -203,17 +203,17 @@ pub(crate) fn retry_promoted(f: &mut Function, cx: &PassCtx, h: Block) {
 }
 
 fn target_of(f: &Function, cx: &PassCtx) -> Target {
-    target_of_with(f, cx, no_v512())
+    target_of_with(f, cx, no_v512(), experimental_qred_zmm())
 }
 
-fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
+fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool, qred_zmm: bool) -> Target {
     let o3 = cx.level == crate::OptLevel::O3;
     let avx2 = has_avx2(f, cx);
     let x86_64 = cx.decls.x86_64 || avx2;
-    // AVX512VL implies AVX512F in this backend and enables 128/256-bit
-    // packed qword min/max. Plain AVX2 has no corresponding instructions,
-    // and FORGE_NO_V512 disables EVEX lowering altogether.
-    let qword_minmax = x86_64
+    // AVX512VL implies AVX512F in this backend and enables EVEX packed qword
+    // min/max (`vpminsq`/`vpmaxsq`/`vpminuq`/`vpmaxuq`); FORGE_NO_V512
+    // disables EVEX/ZMM lowering altogether.
+    let evex_qword_minmax = x86_64
         && !f.ptr_32
         && !disable_v512
         && cx.decls.func_by_name(&f.name).is_some_and(|id| {
@@ -223,10 +223,9 @@ fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
     Target {
         x86_64,
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
-        conditional_stores: o3 && cx.decls.aarch64 && !f.ptr_32 && !x86_64,
+        conditional_stores: o3 && !f.ptr_32 && (x86_64 || cx.decls.aarch64),
         avx2,
-        qword_minmax,
-        zmm_qword_minmax: qword_minmax && o3 && experimental_qred_zmm(),
+        zmm_qword_minmax: evex_qword_minmax && o3 && qred_zmm,
         widen_loads: (x86_64 || cx.decls.wasm_simd()) && o3,
         wide_uf: !f.ptr_32 && o3,
         quick_uf2: x86_64,
@@ -287,9 +286,7 @@ struct Target {
     x86_64: bool,
     /// Function enables AVX2 (native 256-bit `v256` integer/FP ops and per-lane variable shifts).
     avx2: bool,
-    /// The function has packed qword min/max at both 128 and 256 bits.
-    qword_minmax: bool,
-    /// Permit the opt-in ZMM tier for a narrow class of qword scans.
+    /// Permit the opt-in ZMM tier for a narrow class of qword scans (requires AVX-512VL and `!FORGE_NO_V512`).
     zmm_qword_minmax: bool,
     /// Pairs of unsigned 32-bit loads widen to 64-bit lanes (see the module docs).
     widen_loads: bool,
@@ -1626,7 +1623,7 @@ impl Analyzer<'_> {
                     return Some(Kind::Vec);
                 }
                 if !(self.target.widen_loads && op == BinaryOp::Imul && ty == Type::I64 && unsigned_dword(f, a) && unsigned_dword(f, b)) {
-                    vbinary_ok(op, shape, self.target)?;
+                    vbinary_ok(op, shape)?;
                 }
                 // On x86-64, avoid emitting slow scalarized shift loops:
                 // - constant shifts are native on i16/i32/i64 (and i8 ishl/ushr);
@@ -1746,7 +1743,7 @@ impl Analyzer<'_> {
                         return Some(Kind::Uni { stride: 0, hoist: hl && hr });
                     }
                     let shape = Self::shape(ty)?;
-                    vbinary_ok(BinaryOp::Umax, shape, self.target)?;
+                    vbinary_ok(BinaryOp::Umax, shape)?;
                     self.record_width(ty)?;
                     self.vec_operand(lhs, depth)?;
                     self.vec_operand(rhs, depth)?;
@@ -1852,7 +1849,7 @@ fn vector_intcc(f: &Function, cc: IntCC, args: [Value; 2]) -> IntCC {
     }
 }
 
-fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
+fn vbinary_ok(op: BinaryOp, shape: VecShape) -> Option<()> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
         matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
@@ -1860,10 +1857,9 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape, target: Target) -> Option<()> {
         match op {
             // No 64-bit lane multiply on NEON.
             Imul => shape != VecShape::I64x2,
-            // x86-64 lowers 64-bit lane min/max scalarized through the stack;
-            // AArch64 NEON lowers them in registers with cmgt/cmhi + bsl.
-            Smin | Smax | Umin | Umax => !(target.x86_64 && shape.lane_bits() == 64),
-            Iadd | Isub | Band | Bor | Bxor | Ishl | Ushr | Sshr => true,
+            Iadd | Isub | Band | Bor | Bxor | Smin | Smax | Umin | Umax | Ishl | Ushr | Sshr => {
+                true
+            }
             _ => false,
         }
     };
@@ -2001,7 +1997,6 @@ fn avx2_v256_ok(
     params: &[ParamKind],
     widen: &[Option<Widen>],
     max_w: u32,
-    qword_minmax: bool,
 ) -> bool {
     // Keep PackedDwords (u32 -> u64) and Masked byte-sum reductions at v128
     // (Masked assumes 16 lanes so the lane-index sum 0..15 = 120 fits in u8).
@@ -2028,9 +2023,16 @@ fn avx2_v256_ok(
                     matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fmin | BinaryOp::Fmax | BinaryOp::Fcopysign)
                 } else {
                     match op {
-                        BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => true,
+                        BinaryOp::Iadd
+                        | BinaryOp::Isub
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor
+                        | BinaryOp::Smin
+                        | BinaryOp::Smax
+                        | BinaryOp::Umin
+                        | BinaryOp::Umax => true,
                         BinaryOp::Imul => ty.bits() <= 32,
-                        BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => ty.bits() <= 32,
                         BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr => {
                             if iconst_of(f, b).is_some() {
                                 match ty {
@@ -2062,9 +2064,6 @@ fn avx2_v256_ok(
                     _ => false,
                 }
             }
-            InstData::Select { cond, args: [a, b] } if match_usub_sat(f, cond, a, b).is_some() => {
-                ty.bits() < max_w || ty.bits() <= 32
-            }
             InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Select { .. } | InstData::Load { .. } => true,
             _ => true,
         }
@@ -2076,8 +2075,12 @@ fn avx2_v256_ok(
         ParamKind::Red { op, upd, .. } => {
             let t = f.value_type(upd);
             match op {
-                BinaryOp::Iadd | BinaryOp::Isub => true,
-                BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => t.bits() <= 32 || qword_minmax,
+                BinaryOp::Iadd
+                | BinaryOp::Isub
+                | BinaryOp::Smin
+                | BinaryOp::Smax
+                | BinaryOp::Umin
+                | BinaryOp::Umax => true,
                 BinaryOp::Fmin | BinaryOp::Fmax => matches!(t, Type::F32 | Type::F64),
                 _ => false,
             }
@@ -2097,8 +2100,16 @@ fn avx2_v256_grouped_ok(exprs: &[GroupExpr], w: u32) -> bool {
                 matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fmin | BinaryOp::Fmax | BinaryOp::Fcopysign)
             } else {
                 match op {
-                    BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => true,
-                    BinaryOp::Imul | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => w <= 32,
+                    BinaryOp::Iadd
+                    | BinaryOp::Isub
+                    | BinaryOp::Band
+                    | BinaryOp::Bor
+                    | BinaryOp::Bxor
+                    | BinaryOp::Smin
+                    | BinaryOp::Smax
+                    | BinaryOp::Umin
+                    | BinaryOp::Umax => true,
+                    BinaryOp::Imul => w <= 32,
                     _ => false,
                 }
             }
@@ -2992,14 +3003,6 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             BinaryOp::Isub if x == p && y != p => y,
             _ => return None,
         };
-        // With no packed qword min/max, x86-64 lowers these lane by lane.
-        if target.x86_64
-            && !target.qword_minmax
-            && ty == Type::I64
-            && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax)
-        {
-            return None;
-        }
         // `r` feeds only its update, the update only the latch.
         let upd = a;
         if !defined_in_loop(upd) || uses.get(&p).copied().unwrap_or(0) != 1 || uses.get(&upd).copied().unwrap_or(0) != 1 {
@@ -3677,7 +3680,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     let vec_bits = if avx2
         && wide_records
         && const_t.is_none_or(|t| t >= (256 / w) as u64)
-        && avx2_v256_ok(f, &kinds, &params, &widen, w, target.qword_minmax)
+        && avx2_v256_ok(f, &kinds, &params, &widen, w)
     {
         256
     } else {
@@ -4301,7 +4304,7 @@ fn analyze_grouped(
                     GroupExpr::Load { inst0: insts[0], flags: common_flags }
                 }
                 InstData::Binary { op, .. } => {
-                    vbinary_ok(op, shape, self.an.target)?;
+                    vbinary_ok(op, shape)?;
                     let mut lhs_v = TupleVals::new();
                     let mut rhs_v = TupleVals::new();
                     for &bi in &insts {
@@ -12709,7 +12712,7 @@ block3:
     }
 
     #[test]
-    fn u64_usub_sat_declined_on_x86_64_but_vectorized_on_aarch64() {
+    fn u64_usub_sat_vectorized_on_x86_64_and_aarch64() {
         let src = r#"
 func @usub_sat_u64(ptr, ptr, ptr, i64) export {
   noalias_args 0 1 2
@@ -12741,7 +12744,27 @@ block3:
         let mut mx = parse_module(src).unwrap();
         mx.decls.x86_64 = true;
         let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
-        assert!(!run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should decline u64 saturating_sub");
+        assert!(
+            run(mx.bodies[0].as_mut().unwrap(), &cx_x),
+            "x86-64 should vectorize u64 saturating_sub"
+        );
+        verify_module(&mx).unwrap();
+        assert!(!mx.bodies[0].as_ref().unwrap().uses_v256());
+
+        let avx2_src = src.replacen("export {", "export target_features \"avx2\" {", 1);
+        let mut mv = parse_module(&avx2_src).unwrap();
+        mv.decls.x86_64 = true;
+        let cx_v = PassCtx {
+            decls: &mv.decls,
+            level: crate::OptLevel::O3,
+            attrs: None,
+        };
+        assert!(
+            run(mv.bodies[0].as_mut().unwrap(), &cx_v),
+            "x86-64 AVX2 should vectorize u64 saturating_sub"
+        );
+        verify_module(&mv).unwrap();
+        assert!(mv.bodies[0].as_ref().unwrap().uses_v256());
 
         let mut ma = parse_module(src).unwrap();
         ma.decls.x86_64 = false;
@@ -12751,13 +12774,29 @@ block3:
     }
 
     #[test]
-    fn i64_minmax_declined_on_x86_64_but_vectorized_on_aarch64() {
+    fn i64_minmax_vectorized_on_x86_64_and_aarch64() {
         for op in ["umax", "umin", "smax", "smin"] {
             let red_src = fold_kernel(Type::I64, op, 0);
-            let mut mx = parse_module(&red_src).unwrap();
-            mx.decls.x86_64 = true;
-            let cx_x = PassCtx { decls: &mx.decls, level: crate::OptLevel::O3, attrs: None };
-            assert!(!run(mx.bodies[0].as_mut().unwrap(), &cx_x), "x86-64 should decline i64 {op} reduction");
+            for (feat, want_v256) in [("", false), (" target_features \"avx2\"", true)] {
+                let src = red_src.replacen("export {", &format!("export{feat} {{"), 1);
+                let mut mx = parse_module(&src).unwrap();
+                mx.decls.x86_64 = true;
+                let cx_x = PassCtx {
+                    decls: &mx.decls,
+                    level: crate::OptLevel::O3,
+                    attrs: None,
+                };
+                assert!(
+                    run(mx.bodies[0].as_mut().unwrap(), &cx_x),
+                    "x86-64{feat} should vectorize i64 {op} reduction"
+                );
+                verify_module(&mx).unwrap();
+                assert_eq!(
+                    mx.bodies[0].as_ref().unwrap().uses_v256(),
+                    want_v256,
+                    "i64 {op} red{feat}"
+                );
+            }
 
             let mut ma = parse_module(&red_src).unwrap();
             ma.decls.x86_64 = false;
@@ -12794,10 +12833,26 @@ block3:
 }}
 "#
             );
-            let mut mxe = parse_module(&map_src).unwrap();
-            mxe.decls.x86_64 = true;
-            let cx_xe = PassCtx { decls: &mxe.decls, level: crate::OptLevel::O3, attrs: None };
-            assert!(!run(mxe.bodies[0].as_mut().unwrap(), &cx_xe), "x86-64 should decline elementwise i64 {op}");
+            for (feat, want_v256) in [("", false), (" target_features \"avx2\"", true)] {
+                let src = map_src.replacen("export {", &format!("export{feat} {{"), 1);
+                let mut mxe = parse_module(&src).unwrap();
+                mxe.decls.x86_64 = true;
+                let cx_xe = PassCtx {
+                    decls: &mxe.decls,
+                    level: crate::OptLevel::O3,
+                    attrs: None,
+                };
+                assert!(
+                    run(mxe.bodies[0].as_mut().unwrap(), &cx_xe),
+                    "x86-64{feat} should vectorize elementwise i64 {op}"
+                );
+                verify_module(&mxe).unwrap();
+                assert_eq!(
+                    mxe.bodies[0].as_ref().unwrap().uses_v256(),
+                    want_v256,
+                    "i64 {op} map{feat}"
+                );
+            }
 
             let mut mae = parse_module(&map_src).unwrap();
             mae.decls.x86_64 = false;
@@ -15351,24 +15406,37 @@ block0(aoff: i64, boff: i64, n: i64, seed: i64):
     }
 
     #[test]
-    fn x86_qword_minmax_reductions_require_vl_and_respect_no_v512() {
+    fn x86_qword_minmax_reductions_vectorize_across_tiers_and_respect_no_v512() {
         let values = fold_values(80);
         for op in ["umin", "umax", "smin", "smax"] {
             for init in [0, 25, 1 << 63, i64::MAX as u64, u64::MAX] {
                 let source = fold_kernel(Type::I64, op, init);
                 for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
-                    for features in ["avx2", "avx512f", "avx512f,avx512vl"] {
-                        let src = source.replacen("export {", &format!("export target_features \"{features}\" {{"), 1);
+                    for (features, want_shape) in [
+                        ("", VecShape::I64x2),
+                        ("avx2", VecShape::I64x4),
+                        ("avx512f", VecShape::I64x4),
+                        ("avx512f,avx512vl", VecShape::I64x4),
+                    ] {
+                        let src = if features.is_empty() {
+                            source.clone()
+                        } else {
+                            source.replacen(
+                                "export {",
+                                &format!("export target_features \"{features}\" {{"),
+                                1,
+                            )
+                        };
                         let (before, after, changed) = vectorize_kernel_flags(&src, level, false, true);
-                        assert_eq!(changed, features.contains("avx512vl"), "{op} {level:?} {features}");
-                        if !changed {
-                            continue;
-                        }
+                        assert!(changed, "{op} {level:?} {features}");
                         let k = after.decls.func_by_name("kernel").unwrap();
                         let f = after.body(k).unwrap();
-                        assert!(f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
-                            InstData::VReduce { shape: VecShape::I64x4, .. }
-                        )), "{f}");
+                        assert!(
+                            f.layout_insts().any(|(_, i)| matches!(*f.inst(i),
+                                InstData::VReduce { shape, .. } if shape == want_shape
+                            )),
+                            "{op} {level:?} {features}:\n{f}"
+                        );
                         let driver = after.decls.func_by_name("drive").unwrap();
                         for skip in [0, 1, 3] {
                             for len in FOLD_LENS {
@@ -15383,18 +15451,26 @@ block0(aoff: i64, boff: i64, n: i64, seed: i64):
                     }
                 }
             }
-            // FORGE_NO_V512 disables qword_minmax even when AVX512VL is enabled.
+            // FORGE_NO_V512 disables ZMM qword min/max even when AVX512VL is enabled,
+            // while still vectorizing cleanly to YMM (v256) via AVX2.
             let src = fold_kernel(Type::I64, op, 0).replacen("export {", "export target_features \"avx512f,avx512vl\" {", 1);
             let mut m = parse_module(&src).unwrap();
             m.decls.x86_64 = true;
             let k = m.decls.func_by_name("kernel").unwrap();
             let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
             let f = m.body(k).unwrap();
-            assert!(target_of_with(f, &cx, false).qword_minmax);
-            let disabled = target_of_with(f, &cx, true);
-            assert!(!disabled.qword_minmax && !disabled.zmm_qword_minmax);
+            assert!(target_of_with(f, &cx, false, true).zmm_qword_minmax);
+            let disabled = target_of_with(f, &cx, true, true);
+            assert!(!disabled.zmm_qword_minmax);
             let f = m.bodies[k.index()].as_mut().unwrap();
-            assert!(!vectorize_loops(f, disabled).0, "{op} must stay scalar when FORGE_NO_V512 is set");
+            assert!(
+                vectorize_loops(f, disabled).0,
+                "{op} should still vectorize with YMM when FORGE_NO_V512 is set"
+            );
+            assert!(
+                f.uses_v256() && !f.uses_v512(),
+                "{op} must use YMM without ZMM when FORGE_NO_V512 is set:\n{f}"
+            );
         }
     }
 
@@ -15416,10 +15492,9 @@ block0(aoff: i64, boff: i64, n: i64, seed: i64):
                 let driver = original.decls.func_by_name("drive").unwrap();
                 for zmm in [false, true] {
                     let mut optimized = original.clone();
-                    let mut target = Target {
+                    let target = Target {
                         x86_64: true,
                         avx2: true,
-                        qword_minmax: true,
                         zmm_qword_minmax: zmm,
                         wide_uf: true,
                         ..Target::default()
@@ -15443,15 +15518,18 @@ block0(aoff: i64, boff: i64, n: i64, seed: i64):
                         }
                     }
 
-                    // Even an experimental request never bypasses the VL
-                    // legality check that protects the narrow fallback.
-                    target.qword_minmax = false;
-                    target.zmm_qword_minmax = false;
-                    let mut no_vl = original.clone();
-                    assert!(!vectorize_loops(no_vl.bodies[0].as_mut().unwrap(), target).0);
+                    // Without ZMM enabled (e.g. plain AVX2 or FORGE_NO_V512),
+                    // vectorization stays on the YMM tier and never emits ZMM.
+                    let no_zmm_target = Target {
+                        zmm_qword_minmax: false,
+                        ..target
+                    };
+                    let mut no_zmm = original.clone();
+                    let f_no_zmm = no_zmm.bodies[0].as_mut().unwrap();
+                    assert!(vectorize_loops(f_no_zmm, no_zmm_target).0);
+                    assert!(f_no_zmm.uses_v256() && !f_no_zmm.uses_v512());
                 }
             }
         }
     }
-
 }
