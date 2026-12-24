@@ -7834,10 +7834,11 @@ fn vector_loop(
     }
     // The iterations of the profile, `vw` at a time. A guess: the guard may turn
     // some away. What a wider loop leaves to this one, the profile did not count.
-    // The two ordered-pair versions are mutually exclusive; the aggregate
-    // latch count cannot tell us which version ran, so do not duplicate it.
+    // Preserve the estimate on the packed long ordered-pair version,
+    // but leave the mutually exclusive short version uncounted. The
+    // aggregate latch count cannot tell us which version actually ran.
     let after_wider = entered_twice && rest == h;
-    if let Some(turns) = plan.turns.filter(|_| !after_wider && matches!(tier, OrderedPairTier::Regular)) {
+    if let Some(turns) = plan.turns.filter(|_| !after_wider && !matches!(tier, OrderedPairTier::Independent)) {
         f.pgo_block_counts.resize(f.blocks.len(), crate::pgo::PGO_COUNT_UNKNOWN);
         f.pgo_block_counts[vb.index()] = turns.div_ceil(u64::from(vw));
         f.blocks[vb.index()].pgo_trust = PgoTrust::Guess;
