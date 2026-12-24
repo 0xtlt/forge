@@ -64,7 +64,7 @@ use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::ty::TyCtxt;
 use crate::CrateType;
 
-use crate::backend::ir;
+use crate::backend::{ir, LTO_MODULE_PREFIX};
 
 const MAGIC: &str = "forge-lto 2";
 const MAGIC_BIN: &str = "forge-lto 3";
@@ -1072,6 +1072,33 @@ fn sidecar(rlib: &Path) -> PathBuf {
     rlib.with_extension("forge-lto")
 }
 
+// ---- the library's record of its module ----
+//
+// A library that writes a module also leaves a member in its rlib that
+// defines one symbol, `__forge_lto_module_<length>_<digest>` of the module
+// file. Nothing references the symbol, so no program links the member.
+//
+// Cargo takes a library for fresh whatever happened to the file next to its
+// rlib. The record tells a module that was lost or damaged since from one
+// that never was: an rlib without a record (compiled by LLVM, or with the
+// mode off) is a boundary on purpose. A deferred library (see below) names
+// its module in its stub's symbol instead.
+
+/// The symbol that records a module file with these contents.
+pub(crate) fn module_record(bytes: &[u8]) -> String {
+    format!("{LTO_MODULE_PREFIX}{:x}_{}", bytes.len(), &blake3::hash(bytes).to_hex()[..32])
+}
+
+/// What is wrong with the module at `path`, if it is not the one `record` names.
+fn module_damage(path: &Path, record: &str) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(bytes) if module_record(&bytes) == record => None,
+        Ok(_) => Some("is not the one its library wrote".to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("is missing".to_owned()),
+        Err(e) => Some(format!("cannot be read ({e})")),
+    }
+}
+
 /// The role of this crate's (whole-crate) module.
 pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
     let types = tcx.crate_types();
@@ -1149,6 +1176,23 @@ pub(crate) fn role(tcx: TyCtxt<'_>) -> Role {
         && !tcx.sess.opts.output_types.contains_key(&rustc_session::config::OutputType::Object)
         && drops_upstream_objects(tcx.sess);
     let sysroot_libs = tcx.sess.opts.sysroot.path().join("lib").join("rustlib");
+    let rlibs: Vec<_> = tcx.crates(()).iter()
+        .filter(|cnum| matches!(list.get(**cnum), Some(Linkage::Static)))
+        .filter_map(|&cnum| Some((cnum, tcx.used_crate_source(cnum).rlib.clone()?)))
+        .filter(|(_, rlib)| !rlib.starts_with(&sysroot_libs))
+        .collect();
+    let damaged = par_map(rlibs, |_, (cnum, rlib)| {
+        let ir = sidecar(&rlib);
+        let what = module_damage(&ir, &crate::backend::lto_module_symbol(&rlib)?)?;
+        Some((cnum, ir, what))
+    });
+    if let Some((cnum, ir, what)) = damaged.into_iter().flatten().flatten().next() {
+        tcx.dcx().fatal(format!(
+            "FORGE_LTO: the whole-program module of crate `{}` {what}: {}. Rebuild the crate (`cargo clean -p`), or build with FORGE_LTO=0",
+            tcx.crate_name(cnum),
+            ir.display(),
+        ));
+    }
     for &cnum in tcx.crates(()) {
         match list.get(cnum) {
             Some(Linkage::Static) => {}
@@ -5929,6 +5973,153 @@ fn opaque_boundary_exports_protect_statics_and_distinguish_dylib() {
     assert_eq!(combined.dylib_export_count(), Some(2));
     assert_eq!(combined.opaque_pin_count(), 2);
     assert_eq!(combined.names(), ["api_a", "api_b", "opaque_pin"]);
+}
+
+/// A library whose module is gone, cut short or changed in a target
+/// directory cargo holds fresh must fail the executable that links it, by
+/// crate and path, whatever the mode (`FORGE_LTO=1`, or `auto` as `forge`
+/// sets it): silently linking without the whole-program step is the one
+/// outcome that is wrong. What has no module on purpose still links: a
+/// library LLVM compiled, one Forge compiled with the mode off, and every
+/// library when the executable does not ask for the mode.
+#[test]
+fn a_damaged_library_module_fails_the_link_end_to_end() {
+    use std::process::Command;
+
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let lib_name = format!("librustc_codegen_forge.{ext}");
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(&lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("forge-damaged-module-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in [
+        ("fx_lib.rs", "#[inline(never)] pub fn lib_mix(a: u64) -> u64 { a.wrapping_mul(0x9e3779b97f4a7c15) ^ 17 }\n"),
+        ("llvm_lib.rs", "#[inline(never)] pub fn llvm_mix(a: u64) -> u64 { a.rotate_left(7) ^ 3 }\n"),
+        ("off_lib.rs", "#[inline(never)] pub fn off_mix(a: u64) -> u64 { a.wrapping_add(11) }\n"),
+        (
+            "fx_exe.rs",
+            "fn main() { println!(\"{}\", fx_lib::lib_mix(llvm_lib::llvm_mix(off_lib::off_mix(5)))); }\n",
+        ),
+    ] {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let clean_cmd = || {
+        let mut cmd = Command::new(&rustc);
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_none_or(|s| s.starts_with("FORGE_") || s.starts_with("__FORGE_")) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.args(["--edition=2024", "-Copt-level=2", "-Cpanic=abort", "-L"]).arg(&dir);
+        cmd
+    };
+    let library = |name: &str, forge: bool, lto: Option<&str>| {
+        let rlib = dir.join(format!("lib{name}.rlib"));
+        let mut cmd = clean_cmd();
+        cmd.args(["--crate-type=rlib", &format!("--crate-name={name}")]).arg(dir.join(format!("{name}.rs"))).arg("-o").arg(&rlib);
+        if forge {
+            cmd.arg(format!("-Zcodegen-backend={}", plugin.display()));
+        }
+        if let Some(lto) = lto {
+            cmd.env("FORGE_LTO", lto);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{name} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        rlib
+    };
+    let fx_lib = library("fx_lib", true, Some("1"));
+    library("llvm_lib", false, None);
+    library("off_lib", true, Some("0"));
+    let module = sidecar(&fx_lib);
+    assert!(module.is_file(), "fx_lib wrote no module");
+    assert!(!sidecar(&dir.join("libllvm_lib.rlib")).is_file() && !sidecar(&dir.join("liboff_lib.rlib")).is_file());
+
+    // The executable: Forge compiles it, `lto` is the mode it asks for.
+    let link = |lto: Option<&str>| {
+        let mut cmd = clean_cmd();
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("--crate-name=fx_exe")
+            .args(["--extern", &format!("fx_lib={}", fx_lib.display())])
+            .args(["--extern", &format!("llvm_lib={}", dir.join("libllvm_lib.rlib").display())])
+            .args(["--extern", &format!("off_lib={}", dir.join("liboff_lib.rlib").display())])
+            .arg(dir.join("fx_exe.rs"))
+            .arg("-o")
+            .arg(dir.join("fx_exe"))
+            .env("FORGE_TIME", "1")
+            .env_remove(forge_ir::time::LOG_ENV);
+        if let Some(lto) = lto {
+            cmd.env("FORGE_LTO", lto);
+        }
+        let _ = std::fs::remove_file(dir.join("fx_exe"));
+        let out = cmd.output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let expected = {
+        let (ok, err) = link(None);
+        assert!(ok, "the link without the mode failed:\n{err}");
+        let run = Command::new(dir.join("fx_exe")).output().unwrap();
+        assert!(run.status.success());
+        String::from_utf8_lossy(&run.stdout).into_owned()
+    };
+
+    // Intact: the module is used (two crates merge; LLVM's and the mode-off
+    // library stay boundaries, with no diagnostic of damage).
+    for mode in ["1", "auto"] {
+        let (ok, err) = link(Some(mode));
+        assert!(ok, "FORGE_LTO={mode}: the intact link failed:\n{err}");
+        assert!(err.contains("whole program of 2 crates"), "FORGE_LTO={mode}: no whole-program step:\n{err}");
+        assert!(!err.contains("whole-program module"), "FORGE_LTO={mode}: damage reported for an intact module:\n{err}");
+        let run = Command::new(dir.join("fx_exe")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "FORGE_LTO={mode}: wrong output");
+    }
+
+    let intact = std::fs::read(&module).unwrap();
+    let damages: [(&str, &str, Option<Vec<u8>>); 4] = [
+        ("missing", "is missing", None),
+        ("truncated", "is not the one its library wrote", Some(intact[..intact.len() / 2].to_vec())),
+        ("extended", "is not the one its library wrote", Some([intact.as_slice(), b"\n"].concat())),
+        ("corrupted", "is not the one its library wrote", Some({
+            let mut bytes = intact.clone();
+            let at = bytes.len() * 3 / 4;
+            bytes[at] ^= 0xff;
+            bytes
+        })),
+    ];
+    for (label, says, bytes) in damages {
+        match &bytes {
+            None => std::fs::remove_file(&module).unwrap(),
+            Some(bytes) => std::fs::write(&module, bytes).unwrap(),
+        }
+        for mode in ["1", "auto"] {
+            let (ok, err) = link(Some(mode));
+            assert!(!ok, "{label}, FORGE_LTO={mode}: linked without the module:\n{err}");
+            assert!(!dir.join("fx_exe").exists(), "{label}, FORGE_LTO={mode}: left an executable");
+            for needle in ["FORGE_LTO: the whole-program module of crate `fx_lib`", says, &module.display().to_string()] {
+                assert!(err.contains(needle), "{label}, FORGE_LTO={mode}: expected `{needle}` in:\n{err}");
+            }
+        }
+        // Not asked for: nothing to give up, so nothing to report.
+        let (ok, err) = link(None);
+        assert!(ok, "{label}: the link without the mode failed:\n{err}");
+        let run = Command::new(dir.join("fx_exe")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{label}: wrong output without the mode");
+    }
+
+    // The module back: the link is whole again.
+    std::fs::write(&module, &intact).unwrap();
+    let (ok, err) = link(Some("auto"));
+    assert!(ok && err.contains("whole program of 2 crates"), "restored module not used:\n{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Real end-to-end 3-crate partial whole-program LTO test:

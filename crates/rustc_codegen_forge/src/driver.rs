@@ -1136,6 +1136,49 @@ pub(crate) fn lto_assembly_objects(outputs: &rustc_session::config::OutputFilena
     }).collect())
 }
 
+/// The module a library of this compilation writes, and the triple of its objects.
+static MODULE: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+/// Notes the module a library writes, for [`module_record_object`]. A
+/// deferred library records it in its stub. Where the same compilation makes
+/// a `cdylib` or a `staticlib`, the member would be part of that too.
+pub(crate) fn note_module_record(tcx: TyCtxt<'_>) {
+    if let crate::lto::Role::Write(path) = lto_role(tcx)
+        && crate::lto::stub().is_none()
+        && tcx.crate_types() == [crate::CrateType::Rlib]
+    {
+        *MODULE.lock().unwrap() = Some((path.clone(), compile_options(tcx).triple));
+    }
+}
+
+/// The member of the library's rlib that records the module it wrote, when
+/// it wrote one (what is on disk now, as a dependent will read it).
+pub(crate) fn module_record_object(outputs: &rustc_session::config::OutputFilenames) -> Result<Vec<CompiledModule>, String> {
+    let Some((module, triple)) = MODULE.lock().unwrap().take() else { return Ok(Vec::new()) };
+    let bytes = match std::fs::read(&module) {
+        Ok(bytes) => bytes,
+        // (A library that wrote none, for want of a whole-crate module.)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", module.display())),
+    };
+    let symbol = crate::lto::module_record(&bytes);
+    let object = outputs.temp_path_for_cgu(OutputType::Object, "forge-lto-module");
+    let bytes = crate::backend::marker_object(&triple, &symbol).map_err(|e| format!("cannot record {}: {e}", module.display()))?;
+    std::fs::write(&object, bytes).map_err(|e| format!("cannot write {}: {e}", object.display()))?;
+    Ok(vec![CompiledModule {
+        name: "forge-lto-module".to_string(),
+        kind: ModuleKind::Regular,
+        object: Some(object),
+        global_asm_object: None,
+        dwarf_object: None,
+        bytecode: None,
+        assembly: None,
+        llvm_ir: None,
+        #[cfg(not(forge_rustc_1_100))]
+        links_from_incr_cache: Vec::new(),
+    }])
+}
+
 type DeferredDeps = (Vec<(String, PathBuf)>, crate::backend::CompileOptions);
 
 /// What [`deferred_objects`] needs, found while the `TyCtxt` is there.

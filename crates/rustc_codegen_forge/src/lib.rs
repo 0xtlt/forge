@@ -399,6 +399,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
         driver::note_deferred_deps(tcx);
+        driver::note_module_record(tcx);
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
                 // The crate's source, as rustc hashed it while reading: all
@@ -443,6 +444,10 @@ impl CodegenBackend for ForgeCodegenBackend {
         match driver::deferred_objects(outputs) {
             Ok(more) => modules.modules.extend(more),
             Err(e) => lto::missing_native_code(sess, e),
+        }
+        match driver::module_record_object(outputs) {
+            Ok(more) => modules.modules.extend(more),
+            Err(e) => sess.dcx().fatal(e),
         }
         match driver::lto_assembly_objects(outputs) {
             Ok(more) => modules.modules.extend(more),

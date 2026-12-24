@@ -570,9 +570,10 @@ pub fn compile_module_deferred_with_marker(
 
 pub const DEFERRED_SYMBOL_PREFIX: &str = "__forge_deferred_native_code_";
 
-/// Read the archive index, including when its sidecar is missing.
+/// The first symbol of the archive index of `rlib` that `pick` takes, given
+/// with and without a leading underscore.
 /// Reading individual archive ranges avoids loading object code or metadata.
-pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Option<String> {
+fn archive_symbol<T>(rlib: &std::path::Path, mut pick: impl FnMut(&str) -> Option<T>) -> Option<T> {
     use object::read::{ReadCache, archive::ArchiveFile};
     let file = ReadCache::new(std::fs::File::open(rlib).ok()?);
     let archive = ArchiveFile::parse(&file).ok()?;
@@ -580,13 +581,34 @@ pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Op
         let name = std::str::from_utf8(symbol.name()).ok()?;
         // Mach-O decorates the marker with a leading underscore. ELF and
         // AMD64 COFF record its IR spelling directly in the archive index.
-        let name = [name, name.strip_prefix('_')?].into_iter().find(|s| s.starts_with(DEFERRED_SYMBOL_PREFIX))?;
+        pick(name).or_else(|| pick(name.strip_prefix('_')?))
+    })
+}
+
+/// Read the archive index, including when its sidecar is missing.
+pub fn deferred_symbol(rlib: &std::path::Path, crate_marker: Option<&str>) -> Option<String> {
+    archive_symbol(rlib, |name| {
+        name.starts_with(DEFERRED_SYMBOL_PREFIX).then_some(())?;
         let matches_crate = crate_marker.is_none_or(|marker| {
             name == marker || name.strip_prefix(marker).and_then(|s| s.strip_prefix('_'))
                 .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         });
         matches_crate.then(|| name.to_owned())
     })
+}
+
+/// Prefix of the symbol in which an rlib records the length and the digest of
+/// its whole-program module (`.forge-lto`).
+pub const LTO_MODULE_PREFIX: &str = "__forge_lto_module_";
+
+/// The record an rlib has of its whole-program module, if it was written with one.
+pub fn lto_module_symbol(rlib: &std::path::Path) -> Option<String> {
+    archive_symbol(rlib, |name| name.starts_with(LTO_MODULE_PREFIX).then(|| name.to_owned()))
+}
+
+/// The object (to be a member of an rlib) that defines `symbol`, and nothing else.
+pub fn marker_object(triple: &str, symbol: &str) -> Result<Vec<u8>, Error> {
+    stub_object(&*lookup_isa(triple)?, symbol)
 }
 
 /// The object [`compile_module_deferred`] returns.
