@@ -160,5 +160,13 @@ fn ir_scalar_fma_and_vfma_encodings_and_fneg_fusion() {
             let want = 0x4f80_1000 | lane_bits;
             assert_eq!(count(&words_elem, |w| w & 0xffe0_fc00 == want), 1, "{shape} elem lane {lane}: {words_elem:08x?}");
         }
+
+        // `never_snan` knows `vfma` results are already quiet: `vfmin` of two
+        // `vfma` values emits a single `fminnm` with no quieting `fminnm v, v, v`.
+        let words_min = compile(&format!(
+            "func @f(v128, v128, v128) -> v128 export {{\nblock0(a: v128, b: v128, c: v128):\n  x = vfma.{shape} a, b, c\n  y = vfma.{shape} b, c, a\n  r = vfmin.{shape} x, y\n  return r\n}}"
+        ));
+        let fminnm = if width == 64 { 0x4ee0_c400 } else { 0x4ea0_c400 };
+        assert_eq!(count(&words_min, |w| w & 0xffe0_fc00 == fminnm), 1, "{shape} never_snan fminnm: {words_min:08x?}");
     }
 }

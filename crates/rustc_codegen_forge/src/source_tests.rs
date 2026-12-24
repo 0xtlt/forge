@@ -6552,11 +6552,7 @@ fn main() {
 }
 "#).unwrap();
 
-    let mut extra: Vec<&str> = Vec::new();
-    #[cfg(target_arch = "x86_64")]
-    {
-        extra.push("-Ctarget-feature=+fma,+avx2");
-    }
+    let extra: &[&str] = if cfg!(target_arch = "x86_64") { &["-Ctarget-feature=+fma,+avx2"] } else { &[] };
 
     // 1. Check post-opt Forge IR emits `vfma` for all three kernels.
     for (func, want) in [
@@ -6571,7 +6567,7 @@ fn main() {
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
             .args(["--edition=2024", "-Copt-level=3", "--emit=obj", "-o"])
             .arg(dir.join(format!("{func}.o")))
-            .args(&extra)
+            .args(extra)
             .arg(&src)
             .output()
             .unwrap();
@@ -6592,7 +6588,7 @@ fn main() {
             .arg(format!("-Zcodegen-backend={}", plugin.display()))
             .args(["--edition=2024", "-Copt-level=3", "-o"])
             .arg(&exe)
-            .args(&extra)
+            .args(extra)
             .arg(&src)
             .output()
             .unwrap();

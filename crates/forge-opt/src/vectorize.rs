@@ -270,7 +270,7 @@ fn has_fma(f: &Function, cx: &PassCtx) -> bool {
 }
 
 /// Match `rustc_codegen_forge::env_flag` for the `FORGE_NO_V256` rollback switch.
-fn no_v256() -> bool {
+pub(crate) fn no_v256() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("FORGE_NO_V256").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
@@ -3845,7 +3845,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // A manually unrolled dot product often finishes with a loop over the
     // last 0..3 elements. Constructing an AVX2 vector loop for this tail
     // cannot pay off: even the one-vector remainder never executes.
-    if avx2 && !bottom && cc == IntCC::Ult && step == 1
+    if (avx2 || vec_bits == 256) && !bottom && cc == IntCC::Ult && step == 1
         && masked_tail_max_trips(f, &entries, iv, bound).is_some_and(|t| t < u128::from(vf))
     {
         return None;

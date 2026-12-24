@@ -130,6 +130,8 @@ impl<'a> Lower<'a> {
         match *self.f.value_inst_data(self.f.resolve(v)).unwrap_or(&InstData::Trap { code: TrapCode(0) }) {
             InstData::Binary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
             | InstData::VBinary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
+            | InstData::Fma { .. }
+            | InstData::VFma { .. }
             | InstData::VReduce { op: B::Fadd | B::Fmin | B::Fmax, .. } => true,
             InstData::Unary {
                 op: U::Sqrt | U::Floor | U::Ceil | U::FTrunc | U::Nearest | U::Round | U::SToF | U::UToF | U::FPromote | U::FDemote,

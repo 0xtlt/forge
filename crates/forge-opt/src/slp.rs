@@ -53,6 +53,10 @@ const MAX_DEPTH: u32 = 32;
 const MAX_HSEEDS: usize = 128;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    run_with_v256(f, cx, !crate::vectorize::no_v256())
+}
+
+fn run_with_v256(f: &mut Function, cx: &PassCtx, v256_enabled: bool) -> bool {
     // wasm32 without `simd128`: no v128 at all.
     if f.ptr_32 && !cx.decls.wasm_simd() {
         return false;
@@ -63,8 +67,9 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut touched = SmallVec::<[Block; 4]>::new();
     let has_avx2 = avx2(cx, f);
     let has_fma = fma(cx, f);
+    let allow_v256 = v256_enabled && (has_avx2 || (cx.decls.x86_64 && has_fma));
     let reduce_at_root = cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None;
-    let mut changed = (has_avx2 || (cx.decls.x86_64 && has_fma)) && pack_strict_dots(f, reduce_at_root, has_avx2, has_fma);
+    let mut changed = allow_v256 && pack_strict_dots(f, reduce_at_root, has_avx2, has_fma);
     let packed = slp_inner(f, cx.decls.x86_64, aarch64, has_avx2, has_fma, Some(&mut touched));
     changed |= packed;
     if packed {
@@ -73,7 +78,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             changed |= hoist_invariant_vec_builds(f, &touched);
         }
     }
-    changed |= (has_avx2 || (cx.decls.x86_64 && has_fma)) && wide_pairs(f, has_avx2, has_fma);
+    changed |= allow_v256 && wide_pairs(f, has_avx2, has_fma);
     changed
 }
 
@@ -537,184 +542,182 @@ fn wide_op(op: BinaryOp) -> bool {
 /// write what the loads read, nor touch what the stores write. Pairs that
 /// save fewer than two instructions are left alone.
 fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> bool {
-    let uses = f.use_counts();
+    let mut uses = f.use_counts();
     let mut alias: Option<AliasInfo> = None;
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        let insts = f.block_insts(b).to_vec();
-        let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
-        // 16-byte stores by base and offset.
-        let mut stores: Vec<(Base, i64, usize)> = Vec::new();
-        for (k, &i) in insts.iter().enumerate() {
-            if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
-                && !flags.contains(MemFlags::VOLATILE)
-                && f.value_type(value) == Type::V128
-            {
-                let (base, off) = decompose(f, addr, i64::from(offset));
-                if base != Base::Unknown {
-                    stores.push((base, off, k));
+        // Commit one widened store pair at a time and rebuild the block view so
+        // every subsequent `clear`/`still` check observes the true post-move
+        // instruction order (preventing straddling store/load pairs from both
+        // reordering past each other).
+        'block: loop {
+            let insts = f.block_insts(b).to_vec();
+            let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
+            // 16-byte stores by base and offset.
+            let mut stores: Vec<(Base, i64, usize)> = Vec::new();
+            for (k, &i) in insts.iter().enumerate() {
+                if let InstData::Store { flags, value, addr, offset } = *f.inst(i)
+                    && !flags.contains(MemFlags::VOLATILE)
+                    && f.value_type(value) == Type::V128
+                {
+                    let (base, off) = decompose(f, addr, i64::from(offset));
+                    if base != Base::Unknown {
+                        stores.push((base, off, k));
+                    }
                 }
             }
-        }
-        if stores.len() < 2 {
-            continue;
-        }
-        // By base (in order of first store), then offset.
-        let mut group: FxHashMap<Base, usize> = FxHashMap::default();
-        for &(base, _, _) in &stores {
-            let n = group.len();
-            group.entry(base).or_insert(n);
-        }
-        stores.sort_by_key(|&(base, off, k)| (group[&base], off, k));
-        // What each pair replaces: instructions dropped, and those put
-        // before the instruction at a position.
-        let mut drop: FxHashSet<Inst> = FxHashSet::default();
-        let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
-        let mut taken = vec![false; insts.len()];
-        for w in 0..stores.len() - 1 {
-            let ((base, off, k0), (base1, off1, k1)) = (stores[w], stores[w + 1]);
-            if base != base1 || off1 != off + 16 || taken[k0] || taken[k1] {
-                continue;
+            if stores.len() < 2 {
+                break;
             }
-            let (first, last) = (k0.min(k1), k0.max(k1));
-            // Nothing between the stores touches memory, except non-volatile
-            // disjoint stores (or non-trapping disjoint loads).
-            let st_loc = Loc { base, off, size: 32 };
-            let clear = insts[first + 1..last].iter().all(|&i| match *f.inst(i) {
-                InstData::Store { flags, value, addr, offset } => {
-                    if flags.contains(MemFlags::VOLATILE) {
-                        return false;
-                    }
-                    let (b2, o2) = decompose(f, addr, i64::from(offset));
-                    let sz = u64::from(f.value_type(value).bytes());
-                    (b2 == base && (o2 + sz as i64 <= off || o2 >= off + 32))
-                        || !alias
-                            .get_or_insert_with(|| AliasInfo::compute(f))
-                            .may_alias(&Loc { base: b2, off: o2, size: sz }, &st_loc)
+            // By base (in order of first store), then offset.
+            let mut group: FxHashMap<Base, usize> = FxHashMap::default();
+            for &(base, _, _) in &stores {
+                let n = group.len();
+                group.entry(base).or_insert(n);
+            }
+            stores.sort_by_key(|&(base, off, k)| (group[&base], off, k));
+            for w in 0..stores.len() - 1 {
+                let ((base, off, k0), (base1, off1, k1)) = (stores[w], stores[w + 1]);
+                if base != base1 || off1 != off + 16 {
+                    continue;
                 }
-                InstData::Load { ty, flags, addr, offset } => {
-                    if flags.contains(MemFlags::VOLATILE) || !flags.contains(MemFlags::NOTRAP) {
-                        return false;
-                    }
-                    let (b2, o2) = decompose(f, addr, i64::from(offset));
-                    !alias
-                        .get_or_insert_with(|| AliasInfo::compute(f))
-                        .may_alias(&Loc { base: b2, off: o2, size: u64::from(ty.bytes()) }, &st_loc)
-                }
-                ref d => !d.reads_memory() && !d.writes_memory() && !d.is_sync_barrier(),
-            });
-            if !clear {
-                continue;
-            }
-            let (InstData::Store { flags: fl, value: vl, addr, offset }, InstData::Store { flags: fh, value: vh, .. }) =
-                (*f.inst(insts[k0]), *f.inst(insts[k1]))
-            else {
-                unreachable!()
-            };
-            let mut nodes: Vec<Wide> = Vec::new();
-            let in_block = |i: Inst| pos.get(&i).copied();
-            let Some(root) = pair_wide(f, &uses, &mut alias, &insts, &in_block, vl, vh, 0, has_avx2, has_fma, &mut nodes) else { continue };
-            let merged = nodes.iter().filter(|n| !matches!(n, Wide::Concat { .. })).count() + 1;
-            let joins = nodes.iter().filter(|n| matches!(n, Wide::Concat { .. })).count();
-            if merged < joins + 2 {
-                continue;
-            }
-            if nodes.iter().any(|n| match *n {
-                Wide::Load { lo, hi } | Wide::Op { lo, hi, .. } | Wide::Fma { lo, hi, .. } => {
-                    taken[pos[&lo]] || taken[pos[&hi]]
-                }
-                Wide::Concat { .. } => false,
-            }) {
-                continue;
-            }
-            // Build the 256-bit tree: loads where the earlier load was, the
-            // operations where the later of the paired ones was (next to the
-            // loads they read, which may then fold into them), and the store
-            // where the later store was.
-            let ops_at = nodes
-                .iter()
-                .filter_map(|n| match *n {
-                    Wide::Op { lo, hi, .. } | Wide::Fma { lo, hi, .. } => Some(pos[&lo].max(pos[&hi]) + 1),
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(last);
-            let mut vals: Vec<Value> = Vec::with_capacity(nodes.len());
-            let mut tail: Vec<Inst> = Vec::new();
-            for n in &nodes {
-                let v = match *n {
-                    Wide::Load { lo, hi } => {
-                        let (InstData::Load { flags: f0, addr, offset, .. }, InstData::Load { flags: f1, .. }) =
-                            (*f.inst(lo), *f.inst(hi))
-                        else {
-                            unreachable!()
-                        };
-                        let flags = f0.common(f1).widened();
-                        let (i, v) = make1(f, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256);
-                        before.entry(pos[&lo].min(pos[&hi])).or_default().push(i);
-                        for x in [lo, hi] {
-                            drop.insert(x);
-                            taken[pos[&x]] = true;
-                        }
-                        v
-                    }
-                    Wide::Op { lo, hi, args: [a0, a1] } => {
-                        let InstData::VBinary { op, shape, .. } = *f.inst(lo) else { unreachable!() };
-                        let shape = shape.wider().unwrap();
-                        let (i, v) = make1(f, InstData::VBinary { op, shape, args: [vals[a0], vals[a1]] }, Type::V256);
-                        tail.push(i);
-                        for x in [lo, hi] {
-                            drop.insert(x);
-                            taken[pos[&x]] = true;
-                        }
-                        v
-                    }
-                    Wide::Fma { lo, hi, args: [a0, a1, a2] } => {
-                        let InstData::VFma { shape, .. } = *f.inst(lo) else { unreachable!() };
-                        let shape = shape.wider().unwrap();
-                        let (i, v) =
-                            make1(f, InstData::VFma { shape, args: [vals[a0], vals[a1], vals[a2]] }, Type::V256);
-                        tail.push(i);
-                        for x in [lo, hi] {
-                            drop.insert(x);
-                            taken[pos[&x]] = true;
-                        }
-                        v
-                    }
-                    Wide::Concat { lo, hi } => {
-                        let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
-                        tail.push(i);
-                        v
-                    }
+                let (first, last) = (k0.min(k1), k0.max(k1));
+                let (
+                    InstData::Store { flags: fl, value: vl, addr, offset },
+                    InstData::Store { flags: fh, value: vh, .. },
+                ) = (*f.inst(insts[k0]), *f.inst(insts[k1]))
+                else {
+                    unreachable!()
                 };
-                vals.push(v);
+                let first_notrap = if k0 < k1 { fl.contains(MemFlags::NOTRAP) } else { fh.contains(MemFlags::NOTRAP) };
+                // Nothing between the stores touches memory, except non-volatile
+                // disjoint stores (non-trapping across bases) or non-trapping
+                // disjoint loads.
+                let st_loc = Loc { base, off, size: 32 };
+                let clear = insts[first + 1..last].iter().all(|&i| match *f.inst(i) {
+                    InstData::Store { flags, value, addr, offset } => {
+                        if flags.contains(MemFlags::VOLATILE) {
+                            return false;
+                        }
+                        let (b2, o2) = decompose(f, addr, i64::from(offset));
+                        let sz = u64::from(f.value_type(value).bytes());
+                        (b2 == base && (o2 + sz as i64 <= off || o2 >= off + 32))
+                            || (first_notrap
+                                && flags.contains(MemFlags::NOTRAP)
+                                && !alias
+                                    .get_or_insert_with(|| AliasInfo::compute(f))
+                                    .may_alias(&Loc { base: b2, off: o2, size: sz }, &st_loc))
+                    }
+                    InstData::Load { ty, flags, addr, offset } => {
+                        if flags.contains(MemFlags::VOLATILE) || !flags.contains(MemFlags::NOTRAP) {
+                            return false;
+                        }
+                        let (b2, o2) = decompose(f, addr, i64::from(offset));
+                        !alias
+                            .get_or_insert_with(|| AliasInfo::compute(f))
+                            .may_alias(&Loc { base: b2, off: o2, size: u64::from(ty.bytes()) }, &st_loc)
+                    }
+                    ref d => !d.reads_memory() && !d.writes_memory() && !d.is_sync_barrier(),
+                });
+                if !clear {
+                    continue;
+                }
+                let mut nodes: Vec<Wide> = Vec::new();
+                let in_block = |i: Inst| pos.get(&i).copied();
+                let Some(root) = pair_wide(f, &uses, &mut alias, &insts, &in_block, vl, vh, 0, has_avx2, has_fma, &mut nodes) else { continue };
+                let merged = nodes.iter().filter(|n| !matches!(n, Wide::Concat { .. })).count() + 1;
+                let joins = nodes.iter().filter(|n| matches!(n, Wide::Concat { .. })).count();
+                if merged < joins + 2 {
+                    continue;
+                }
+                // Build the 256-bit tree: loads where the earlier load was, the
+                // operations where the later of the paired ones was (next to the
+                // loads they read, which may then fold into them), and the store
+                // where the later store was.
+                let ops_at = nodes
+                    .iter()
+                    .filter_map(|n| match *n {
+                        Wide::Op { lo, hi, .. } | Wide::Fma { lo, hi, .. } => Some(pos[&lo].max(pos[&hi]) + 1),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(last);
+                let mut drop: FxHashSet<Inst> = FxHashSet::default();
+                let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
+                let mut vals: Vec<Value> = Vec::with_capacity(nodes.len());
+                let mut tail: Vec<Inst> = Vec::new();
+                for n in &nodes {
+                    let v = match *n {
+                        Wide::Load { lo, hi } => {
+                            let (InstData::Load { flags: f0, addr, offset, .. }, InstData::Load { flags: f1, .. }) =
+                                (*f.inst(lo), *f.inst(hi))
+                            else {
+                                unreachable!()
+                            };
+                            let flags = f0.common(f1).widened();
+                            let (i, v) = make1(f, InstData::Load { ty: Type::V256, flags, addr, offset }, Type::V256);
+                            before.entry(pos[&lo].min(pos[&hi])).or_default().push(i);
+                            for x in [lo, hi] {
+                                drop.insert(x);
+                            }
+                            v
+                        }
+                        Wide::Op { lo, hi, args: [a0, a1] } => {
+                            let InstData::VBinary { op, shape, .. } = *f.inst(lo) else { unreachable!() };
+                            let shape = shape.wider().unwrap();
+                            let (i, v) = make1(f, InstData::VBinary { op, shape, args: [vals[a0], vals[a1]] }, Type::V256);
+                            tail.push(i);
+                            for x in [lo, hi] {
+                                drop.insert(x);
+                            }
+                            v
+                        }
+                        Wide::Fma { lo, hi, args: [a0, a1, a2] } => {
+                            let InstData::VFma { shape, .. } = *f.inst(lo) else { unreachable!() };
+                            let shape = shape.wider().unwrap();
+                            let (i, v) =
+                                make1(f, InstData::VFma { shape, args: [vals[a0], vals[a1], vals[a2]] }, Type::V256);
+                            tail.push(i);
+                            for x in [lo, hi] {
+                                drop.insert(x);
+                            }
+                            v
+                        }
+                        Wide::Concat { lo, hi } => {
+                            let (i, v) = make1(f, InstData::VConcat { args: [lo, hi] }, Type::V256);
+                            tail.push(i);
+                            v
+                        }
+                    };
+                    vals.push(v);
+                }
+                let st = f.make_inst(
+                    InstData::Store { flags: fl.common(fh).widened(), value: vals[root], addr, offset },
+                    &[],
+                );
+                before.entry(ops_at).or_default().extend(tail);
+                before.entry(last).or_default().push(st);
+                for k in [k0, k1] {
+                    drop.insert(insts[k]);
+                }
+                let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+                for (k, &i) in insts.iter().enumerate() {
+                    if let Some(new) = before.remove(&k) {
+                        out.extend(new);
+                    }
+                    if !drop.contains(&i) {
+                        out.push(i);
+                    }
+                }
+                f.blocks[b.index()].insts = out;
+                uses = f.use_counts();
+                alias = None;
+                changed = true;
+                continue 'block;
             }
-            let st = f.make_inst(
-                InstData::Store { flags: fl.common(fh).widened(), value: vals[root], addr, offset },
-                &[],
-            );
-            before.entry(ops_at).or_default().extend(tail);
-            before.entry(last).or_default().push(st);
-            for k in [k0, k1] {
-                drop.insert(insts[k]);
-                taken[k] = true;
-            }
-            changed = true;
+            break;
         }
-        if drop.is_empty() {
-            continue;
-        }
-        let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
-        for (k, &i) in insts.iter().enumerate() {
-            if let Some(new) = before.remove(&k) {
-                out.extend(new);
-            }
-            if !drop.contains(&i) {
-                out.push(i);
-            }
-        }
-        f.blocks[b.index()].insts = out;
     }
     changed
 }
@@ -9302,5 +9305,157 @@ block3:
         let (_, opt_dot, changed) = run_slp(dot_fma, "x86_64");
         assert!(changed);
         assert_eq!(vfma_shapes(&opt_dot), [VecShape::F64x4], "4-way strict FMA dot should pack to vfma.f64x4");
+
+        // `FORGE_NO_V256` suppresses v256 in both `pack_strict_dots` and `wide_pairs`.
+        let mut dot_no_v256 = parse_module(dot_fma).unwrap();
+        dot_no_v256.decls.x86_64 = true;
+        let kid = dot_no_v256.decls.func_by_name("kern").unwrap();
+        let cx = PassCtx { decls: &dot_no_v256.decls, level: OptLevel::O3, attrs: None };
+        super::run_with_v256(dot_no_v256.bodies[kid.index()].as_mut().unwrap(), &cx, false);
+        assert!(
+            vfma_shapes(&dot_no_v256).iter().all(|s| s.bits() <= 128),
+            "no_v256 must suppress pack_strict_dots v256:\n{}",
+            dot_no_v256.body(kid).unwrap()
+        );
+
+        let mut wide_no_v256 =
+            parse_module(&make_slp_fma("f32", 8, " target_features \"avx2,fma\"", false)).unwrap();
+        wide_no_v256.decls.x86_64 = true;
+        let kid = wide_no_v256.decls.func_by_name("kern").unwrap();
+        let cx = PassCtx { decls: &wide_no_v256.decls, level: OptLevel::O3, attrs: None };
+        super::run_with_v256(wide_no_v256.bodies[kid.index()].as_mut().unwrap(), &cx, false);
+        assert_eq!(
+            vfma_shapes(&wide_no_v256),
+            [VecShape::F32x4, VecShape::F32x4],
+            "no_v256 must suppress wide_pairs v256 widening"
+        );
+    }
+
+    #[test]
+    fn wide_pairs_does_not_reorder_straddling_overlapping_store_and_load() {
+        use crate::{OptLevel, PassCtx};
+
+        // Regression test: store pair (S0 at p, S1 at p+16) straddles load pair
+        // (l1 at p-24, l2 at p-8). Individually, l1 is disjoint from [p, p+32)
+        // and S1 is disjoint from [p-24, p+8), but applying both simultaneously
+        // hoists l2 above S0 (which sunk to S1), reading stale bytes at [p, p+8).
+        let src = r#"
+func @kern(i64, i64, i64) export target_features "avx2,fma" {
+  noalias_args 0 1 2
+block0(s: i64, p_base: i64, r: i64):
+  off24 = iconst.i64 24
+  p = iadd p_base, off24
+  t0 = load.v128 notrap s
+  t1 = load.v128 notrap s+16
+  store notrap t0, p
+  l1 = load.v128 notrap p-24
+  store notrap t1, p+16
+  l2 = load.v128 notrap p-8
+  store notrap l1, r
+  store notrap l2, r+16
+  return
+}
+
+func @drive() -> i64 export {
+  ss0 = slot 32 align 16
+  ss1 = slot 64 align 16
+  ss2 = slot 32 align 16
+block0:
+  ps = stack_addr ss0
+  pp = stack_addr ss1
+  pr = stack_addr ss2
+  k1 = iconst.i64 0x1111111111111111
+  k2 = iconst.i64 0x2222222222222222
+  k3 = iconst.i64 0x3333333333333333
+  k4 = iconst.i64 0x4444444444444444
+  z0 = iconst.i64 0xaaaaaaaaaaaaaaaa
+  z1 = iconst.i64 0xbbbbbbbbbbbbbbbb
+  z2 = iconst.i64 0xcccccccccccccccc
+  z3 = iconst.i64 0xdddddddddddddddd
+  store k1, ps
+  store k2, ps+8
+  store k3, ps+16
+  store k4, ps+24
+  store z0, pp
+  store z1, pp+8
+  store z2, pp+16
+  store z3, pp+24
+  store z0, pp+32
+  store z1, pp+40
+  store z2, pp+48
+  store z3, pp+56
+  call @kern(ps, pp, pr)
+  v0 = load.i64 pr
+  v1 = load.i64 pr+8
+  v2 = load.i64 pr+16
+  v3 = load.i64 pr+24
+  x0 = bxor v0, v1
+  x1 = bxor v2, v3
+  out = bxor x0, x1
+  return out
+}
+"#;
+        let mut orig = parse_module(src).unwrap();
+        orig.decls.x86_64 = true;
+        verify_module(&orig).unwrap();
+        let did = orig.decls.func_by_name("drive").unwrap();
+        let kid = orig.decls.func_by_name("kern").unwrap();
+        let base_out = run_outcome(&orig, did, &[], 5000);
+        // Expected: pr[0..24] = z0, z1, z2 and pr[24..32] = k1 (from S0 at p = pp+24).
+        let want: u64 = 0xaaaa_aaaa_aaaa_aaaa ^ 0xbbbb_bbbb_bbbb_bbbb ^ 0xcccc_cccc_cccc_cccc ^ 0x1111_1111_1111_1111;
+        assert_eq!(base_out.result.as_ref().unwrap()[0].bits as u64, want);
+
+        // 1. Direct slp::run
+        let mut opt_slp = orig.clone();
+        let cx = PassCtx { decls: &opt_slp.decls, level: OptLevel::O2, attrs: None };
+        crate::slp::run(opt_slp.bodies[kid.index()].as_mut().unwrap(), &cx);
+        verify_module(&opt_slp).unwrap();
+        let slp_out = run_outcome(&opt_slp, did, &[], 5000);
+        assert_eq!(base_out.result, slp_out.result, "slp miscompiled straddling store/load:\n{}", opt_slp.body(kid).unwrap());
+        check_refines(&base_out, &slp_out).unwrap();
+
+        // 2. Full O2 pipeline (with x86-64 target so wide_pairs actually runs)
+        let mut opt_o2 = orig.clone();
+        crate::optimize_module_hooked_for_target(
+            &mut opt_o2,
+            OptLevel::O2,
+            None,
+            "x86_64-unknown-linux-gnu",
+            crate::InlinePolicy::Default,
+        );
+        verify_module(&opt_o2).unwrap();
+        let o2_out = run_outcome(&opt_o2, did, &[], 5000);
+        assert_eq!(base_out.result, o2_out.result, "O2 miscompiled straddling store/load");
+        check_refines(&base_out, &o2_out).unwrap();
+
+        // 3. Reverse group order (r seen before p via an earlier independent
+        // store to r+32 so t0 keeps a single use), exercising the mirror
+        // direction where (l1, l2) commits first and its widened load.v256 at
+        // l1 must then block (S0, S1) from sinking S0 past it.
+        let src_rev = src
+            .replace("ss2 = slot 32 align 16", "ss2 = slot 48 align 16")
+            .replace(
+                "  store notrap t0, p\n",
+                "  zv = vconst 0, 0\n  store notrap zv, r+32\n  store notrap t0, p\n",
+            );
+        let mut orig_rev = parse_module(&src_rev).unwrap();
+        orig_rev.decls.x86_64 = true;
+        verify_module(&orig_rev).unwrap();
+        let base_rev = run_outcome(&orig_rev, did, &[], 5000);
+        assert_eq!(base_rev.result.as_ref().unwrap()[0].bits as u64, want);
+        let mut opt_rev = orig_rev.clone();
+        let cx_rev = PassCtx { decls: &opt_rev.decls, level: OptLevel::O2, attrs: None };
+        crate::slp::run(opt_rev.bodies[kid.index()].as_mut().unwrap(), &cx_rev);
+        verify_module(&opt_rev).unwrap();
+        let rev_out = run_outcome(&opt_rev, did, &[], 5000);
+        assert_eq!(base_rev.result, rev_out.result, "slp (reverse order) miscompiled:\n{}", opt_rev.body(kid).unwrap());
+        check_refines(&base_rev, &rev_out).unwrap();
+        // Verify (l1, l2) actually widened to a single v256 load/store while (S0, S1) stayed v128.
+        let kf = opt_rev.body(kid).unwrap();
+        let v256_loads = kf
+            .layout_insts()
+            .filter(|&(_, i)| matches!(kf.inst(i), InstData::Load { ty: Type::V256, .. }))
+            .count();
+        assert_eq!(v256_loads, 1, "expected exactly (l1, l2) to widen to v256 in reverse order:\n{kf}");
     }
 }
