@@ -4282,7 +4282,7 @@ fn analyze_grouped(
                         }
                         common_flags = common_flags.common(f1);
                     }
-                    if !self.load_groups.iter().any(|lg| lg[0] == insts[0]) {
+                    if !self.load_groups.iter().any(|lg| lg == &insts) {
                         self.load_groups.push(insts.clone());
                     }
                     GroupExpr::Load { inst0: insts[0], flags: common_flags }
@@ -9070,6 +9070,105 @@ block6:
                 let after = run_outcome(&opt, driver, &args, 100_000);
                 check_refines(&before, &after).unwrap_or_else(|e| panic!("{args:?}: {e}\n{f}"));
             }
+        }
+    }
+
+    #[test]
+    fn grouped_load_after_store_sharing_first_lane_not_vectorized() {
+        let src = r#"
+data @mem local data align 16 zero 1024
+func @kernel(i64, i64, i64) local {
+block0(s: i64, out: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  go = icmp ult i, n
+  brif go, block2, block3
+block2:
+  four = iconst.i64 4
+  off = ishl i, four
+  ps = iadd s, off
+  po = iadd out, off
+  x0 = load.f64 ps
+  x1 = load.f64 ps+8
+  c1 = fconst.f64 0x3ff0000000000000
+  c2 = fconst.f64 0x4000000000000000
+  u0 = fadd x0, c1
+  u1 = fadd x1, c2
+  store u0, ps
+  store u1, ps+8
+  y1 = load.f64 ps+8
+  store x0, po
+  store y1, po+8
+  one = iconst.i64 1
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return
+}
+func @drive(i64) -> f64 export {
+block0(n: i64):
+  base = symbol_addr @mem
+  c512 = iconst.i64 512
+  out = iadd base, c512
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  lim = iconst.i64 32
+  jump block1(zero)
+block1(k: i64):
+  ok = icmp ult k, lim
+  brif ok, block2, block3
+block2:
+  three = iconst.i64 3
+  off = ishl k, three
+  p = iadd base, off
+  fk = stof.f64 k
+  store fk, p
+  kn = iadd k, one
+  jump block1(kn)
+block3:
+  call @kernel(base, out, n)
+  z = fconst.f64 0x0
+  total = ishl n, one
+  jump block4(zero, z)
+block4(j: i64, acc: f64):
+  ok2 = icmp ult j, total
+  brif ok2, block5, block6
+block5:
+  three2 = iconst.i64 3
+  off2 = ishl j, three2
+  p2 = iadd out, off2
+  v = load.f64 p2
+  acc2 = fadd acc, v
+  jn = iadd j, one
+  jump block4(jn, acc2)
+block6:
+  return acc
+}
+"#;
+        let (orig, opt, changed) = vectorize_kernel(src);
+        let f = opt.body(opt.decls.func_by_name("kernel").unwrap()).unwrap();
+        let driver = orig.decls.func_by_name("drive").unwrap();
+        for &n in &[0i64, 1, 2, 4, 8, 9] {
+            let args = [Val::i64(n)];
+            let before = run_outcome(&orig, driver, &args, 100_000);
+            assert!(before.result.is_ok(), "n={n}: {:?}", before.result);
+            let after = run_outcome(&opt, driver, &args, 100_000);
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("n={n}: {e}\n{f}"));
+        }
+        assert!(!changed, "reload of lane 1 after same-address store must not vectorize:\n{f}");
+
+        // Control: when both groups read the same pre-store loads, vectorization stays legal.
+        let legal = src.replace("  y1 = load.f64 ps+8\n  store x0, po\n  store y1, po+8", "  store x0, po\n  store x1, po+8");
+        let (orig_ok, opt_ok, changed_ok) = vectorize_kernel(&legal);
+        let f_ok = opt_ok.body(opt_ok.decls.func_by_name("kernel").unwrap()).unwrap();
+        assert!(changed_ok, "identical pre-store load group should still vectorize:\n{f_ok}");
+        let driver_ok = orig_ok.decls.func_by_name("drive").unwrap();
+        for &n in &[0i64, 1, 2, 4, 8, 9] {
+            let args = [Val::i64(n)];
+            let before = run_outcome(&orig_ok, driver_ok, &args, 100_000);
+            let after = run_outcome(&opt_ok, driver_ok, &args, 100_000);
+            check_refines(&before, &after).unwrap_or_else(|e| panic!("control n={n}: {e}\n{f_ok}"));
         }
     }
 
