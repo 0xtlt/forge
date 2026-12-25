@@ -109,6 +109,10 @@ pub const INST_REUSE_HINT: u8 = 2;
 /// operand 0 may as well take the register of operand 2 (the ISA then
 /// swaps the two inputs instead of copying).
 pub const INST_REUSE_COMMUTES: u8 = 8;
+/// Instruction flag, with [`INST_REUSE_HINT`]: the operation has a form that
+/// writes another register at the same cost (x86 `lea` for an add), so a copy
+/// elsewhere matters more.
+pub const INST_REUSE_FREE: u8 = 16;
 /// Instruction flag, on the terminator of a block whose last call may
 /// unwind: the successors after the first are entered from that call, not
 /// from the end of the block.
@@ -2322,6 +2326,30 @@ type RawEdit = (u32, u8, Loc, Loc, RegClass);
 fn range_holders(occ: &[(Range, u32)], range: Range) -> impl Iterator<Item = u32> + '_ {
     let start = occ.partition_point(|(r, _)| r.to <= range.from);
     occ[start..].iter().take_while(move |(r, _)| r.from < range.to).map(|&(_, id)| id)
+}
+
+/// For each block, the one that weighs more than all others leading to it, or
+/// `NONE`: also with only one block leading to it.
+fn heaviest_ways_in(f: &RaFunc, weight: &[u32]) -> Vec<u32> {
+    // The heaviest so far, its weight, and the most of the others.
+    let mut found = vec![(NONE, 0u32, None::<u32>); f.blocks.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for &t in &f.succs[block.succ_start as usize..(block.succ_start + block.succ_len) as usize] {
+            let (first, most, other) = &mut found[t as usize];
+            if *first == b as u32 {
+                continue;
+            }
+            if *first == NONE || weight[b] > *most {
+                if *first != NONE {
+                    *other = Some(*most);
+                }
+                (*first, *most) = (b as u32, weight[b]);
+            } else {
+                *other = (*other).max(Some(weight[b]));
+            }
+        }
+    }
+    found.into_iter().map(|(first, most, other)| if other.is_some_and(|o| o < most) { first } else { NONE }).collect()
 }
 
 /// The only other piece that holds this register across any of `ranges`,
@@ -5627,7 +5655,8 @@ impl RegAllocator {
         let mut links = std::mem::take(&mut self.copy_links);
         links.clear();
         let mut has_moves = false;
-        let mut add = |from: u32, to: u32, gap: u32, edge: bool, avoid: bool| {
+        let mut ways_in: Vec<u32> = Vec::new();
+        let mut add = |from: u32, to: u32, gap: u32, edge: bool, avoid: bool, free: bool| {
             if from == to || (from < PREG_LIMIT && to < PREG_LIMIT) {
                 return;
             }
@@ -5644,13 +5673,23 @@ impl RegAllocator {
             let b = self.inst_block[gap as usize] as usize;
             let block = &f.blocks[b];
             let mut weight = self.copy_weight[b];
-            // A remaining copy can keep an edge block and its jump alive.
+            // A remaining copy can keep an edge block and its jump alive. The
+            // heaviest of several ways into a later block falls into it: no jump.
             if edge && b != 0 && block.succ_len == 1 && block.inst_end - block.inst_start == 1
                 && f.insts[gap as usize].op_len == 0 && f.insts[gap as usize].clobber == NO_CLOBBER
             {
-                weight = weight.saturating_mul(2);
+                if ways_in.is_empty() {
+                    ways_in = heaviest_ways_in(f, &self.copy_weight);
+                }
+                let to = f.succs[block.succ_start as usize] as usize;
+                if to <= b || ways_in[to] != b as u32 {
+                    weight = weight.saturating_mul(2);
+                }
             }
             debug_assert!(weight & AVOID_LINK == 0);
+            if free {
+                weight = weight.div_ceil(2);
+            }
             if avoid {
                 weight |= AVOID_LINK;
             }
@@ -5675,7 +5714,7 @@ impl RegAllocator {
             } else {
                 endpoint(ops[1].reg, 2 * i)
             };
-            add(src, dst, i, false, false);
+            add(src, dst, i, false, false, flags & INST_REUSE_FREE != 0);
             // A non-commuting two-address operation whose result takes the
             // register of `rm` incurs an extra scratch-bounce copy.
             if flags & INST_REUSE_HINT != 0
@@ -5685,13 +5724,13 @@ impl RegAllocator {
             {
                 let rm = endpoint(o2.reg, 2 * i);
                 if rm != src {
-                    add(rm, dst, i, false, true);
+                    add(rm, dst, i, false, true, false);
                 }
             }
         }
         for &t in &self.transfers {
             if t.from != NONE {
-                add(PREG_LIMIT + t.from, PREG_LIMIT + t.to, t.gap, t.phase != 2, false);
+                add(PREG_LIMIT + t.from, PREG_LIMIT + t.to, t.gap, t.phase != 2, false, false);
             }
         }
         self.copy_links = links;
@@ -5897,7 +5936,7 @@ impl RegAllocator {
     /// any one piece would split their copies. Try moving a small connected
     /// group together, preserving its internal copies.
     fn recolor_groups(&mut self, occ: &mut Vec<Vec<(Range, u32)>>, scores: &mut CopyScores, mut built: bool) {
-        const MAX_PIECES: usize = 6;
+        const MAX_PIECES: usize = 32;
         // Occupancy-list updates shift ranges. Keep the extra search
         // bounded and leave large functions on the existing path.
         let mut swaps_left = if self.inst_block.len() <= 4096 { 96 } else { 0 };
@@ -7542,6 +7581,69 @@ mod copy_optimization_tests {
         assert_eq!(allocator.intervals.iter().map(|it| it.reg).collect::<Vec<_>>(), [1, 1, 0, 0]);
         assert_eq!(occ[0].iter().map(|&(_, id)| id).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(occ[1].iter().map(|&(_, id)| id).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    /// The state of a loop over text: a dozen pieces and more that already share
+    /// a register, and copies at both ends of the chain.
+    #[test]
+    fn long_coalesced_group_moves_together() {
+        for (pieces, moves) in [(7u32, true), (32, true), (33, false)] {
+            let mut allocator = RegAllocator::new();
+            allocator.fixed.resize_with(PREG_LIMIT as usize, Vec::new);
+            allocator.fixed_copy.resize(4 * pieces as usize, None);
+            for id in 0..pieces {
+                allocator.intervals.push(Interval {
+                    vreg: id,
+                    class: RegClass::Int,
+                    ranges: smallvec::smallvec![Range { from: 4 * id, to: 4 * id + 4 }],
+                    use_range: 0..0,
+                    reg: 0,
+                    spilled: false,
+                    lazy_until: 0,
+                    scan: 0,
+                });
+            }
+            let mut links: Vec<_> = (1..pieces).map(|id| CopyLink { from: PREG_LIMIT + id - 1, to: PREG_LIMIT + id, weight: 1 }).collect();
+            links.push(CopyLink { from: PREG_LIMIT, to: 1, weight: 1 });
+            links.push(CopyLink { from: PREG_LIMIT + pieces - 1, to: 1, weight: 1 });
+            for id in 0..pieces {
+                allocator.affinity_start.push(allocator.affinities.len() as u32);
+                for l in &links {
+                    if l.from == PREG_LIMIT + id {
+                        allocator.affinities.push((l.to, l.weight));
+                    } else if l.to == PREG_LIMIT + id {
+                        allocator.affinities.push((l.from, l.weight));
+                    }
+                }
+            }
+            allocator.affinity_start.push(allocator.affinities.len() as u32);
+            allocator.copy_links = links;
+            allocator.recolor_groups(&mut Vec::new(), &mut CopyScores::new(), false);
+            assert!(allocator.intervals.iter().all(|it| it.reg == u8::from(moves)), "{pieces} pieces");
+        }
+    }
+
+    #[test]
+    fn heaviest_way_into_a_block_is_the_only_one_so_heavy() {
+        let ways = |succs: &[&[u32]], weight: &[u32]| {
+            let mut f = RaFunc::default();
+            for s in succs {
+                let succ_start = f.succs.len() as u32;
+                f.succs.extend_from_slice(s);
+                f.blocks.push(RaBlock { succ_start, succ_len: s.len() as _, ..Default::default() });
+            }
+            heaviest_ways_in(&f, weight)
+        };
+        // 0 -> 1, 2; 1 -> 3; 2 -> 3: both orders, then as heavy, then alone.
+        let diamond: &[&[u32]] = &[&[1, 2], &[3], &[3], &[]];
+        assert_eq!(ways(diamond, &[8, 5, 3, 8]), [NONE, NONE, NONE, 1]);
+        assert_eq!(ways(diamond, &[8, 3, 5, 8]), [NONE, NONE, NONE, 2]);
+        assert_eq!(ways(diamond, &[8, 4, 4, 8]), [NONE; 4]);
+        // Two ways from one block are one.
+        assert_eq!(ways(&[&[1, 1], &[]], &[8, 8]), [NONE; 2]);
+        // The second heaviest counts whichever comes first.
+        assert_eq!(ways(&[&[3], &[3], &[3], &[]], &[2, 7, 7, 1]), [NONE; 4]);
+        assert_eq!(ways(&[&[3], &[3], &[3], &[]], &[7, 2, 6, 1]), [NONE, NONE, NONE, 0]);
     }
 
     #[test]

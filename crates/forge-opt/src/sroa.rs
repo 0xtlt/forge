@@ -2940,18 +2940,27 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
     let mut plans: Vec<Plan> = Vec::new();
     let mut uses: Option<Vec<u32>> = None;
     let mut store_of: Option<std::collections::HashMap<Value, Inst>> = None;
+    // Whether an access asked for the loops.
+    let mut loops = false;
     for (si, su) in an.slots.iter().enumerate() {
         if su.bad || regions[si].is_some() || !su.memops.is_empty() || f.slots[si].size > 128 || su.accesses.len() < 2 {
             continue;
         }
+        // Only narrower accesses cut a copy: most slots have none.
+        let narrowest = su.accesses.iter().map(|a| a.ty.bytes()).min();
+        let has_f32 = su.accesses.iter().any(|a| a.ty == Type::F32);
         for a in &su.accesses {
             if !matches!(a.ty, Type::I16 | Type::I32 | Type::I64) {
                 continue;
             }
-            let f32_halves = f32_half_types(su, a);
+            let f32_halves = if has_f32 { f32_half_types(su, a) } else { None };
             let cuts = if f32_halves.is_some() {
                 SmallVec::from_slice(&[0, 4, 8])
             } else {
+                loops = true;
+                if Some(a.ty.bytes()) <= narrowest {
+                    continue;
+                }
                 let li = ana.get_or_insert_with(|| analyses_loops(f)).li();
                 if li.loops.is_empty() {
                     continue;
@@ -3016,6 +3025,13 @@ fn split_wide_copies(f: &mut Function, an: &Analysis, regions: &[Option<BitSet>]
                 None => plans.push((pair.0, pair.1, cuts, f32_halves)),
             }
         }
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    // `has_loop_wide` below reads them, asked for by any access.
+    if loops && !ana.get_or_insert_with(|| analyses_loops(f)).li().loops.is_empty() {
+        iblock.get_or_insert_with(|| inst_blocks(f));
     }
     // Pieces per plan; a copy that stays whole is dropped.
     let mut todo: Vec<(Inst, Inst, Pieces)> = Vec::new();
@@ -7174,6 +7190,47 @@ block3:
         let loop_body = Block::new(2);
         let loop_mem = f.block_insts(loop_body).iter().filter(|&&i| matches!(*f.inst(i), InstData::Load { .. } | InstData::Store { .. })).count();
         assert_eq!(loop_mem, 0, "demoted sync at exit must still promote the preceding hot loop:\n{f}");
+    }
+
+    /// A copy of two `f32` stays whole for a loop that reads it whole, even
+    /// when no access is wide enough to be cut.
+    #[test]
+    fn splits_f32_backed_i64_copy_unless_a_loop_reads_it_whole() {
+        let src = r#"
+func @f(f32, f32, i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(x: f32, y: f32, n: i64):
+  p = stack_addr ss0
+  q = stack_addr ss1
+  store x, p
+  store y, p+4
+  w = load.i64 p
+  store w, q
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  v = load.i64 q
+  sum = iadd acc, v
+  one = iconst.i64 1
+  next = iadd i, one
+  more = icmp ult next, n
+  brif more, block1(next, sum), block2
+block2:
+  return sum
+}
+"#;
+        for (end, splits) in [("brif more, block1(next, sum), block2", false), ("jump block2", true)] {
+            let src = src.replace("brif more, block1(next, sum), block2", end);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            let ana = crate::util::analyses_rpo(f);
+            let mut an = analyze(f, ana.rpo(), Vec::new(), None);
+            let regions = restrict(f, &ana.cfg, ana.rpo()[0], &mut an, &mut None);
+            assert_eq!(split_wide_copies(f, &an, &regions), splits, "{f}");
+            forge_ir::verify::verify_module(&m).unwrap();
+        }
     }
 
     #[test]

@@ -439,20 +439,34 @@ const MAX_ARM_INSTS: usize = 8;
 /// edge leaves, and run at the same point both blocks read the same memory.
 /// A value used outside its block would keep the result of an earlier
 /// visit through the edge to `b`, and run `a` again through the one to `a`.
+#[inline]
 fn equal_arms(f: &Function, a: BlockCall, b: BlockCall) -> bool {
     if a.block == b.block {
         return same_args(f, &a, &b);
     }
-    if !a.args.is_empty()
-        || !b.args.is_empty()
-        || !f.block_params(a.block).is_empty()
-        || !f.block_params(b.block).is_empty()
-    {
+    // Every branch of the function comes here: most fail these tests.
+    if !a.args.is_empty() || !b.args.is_empty() {
         return false;
     }
-    let (ia, ib) = (f.block_insts(a.block), f.block_insts(b.block));
-    if ia.len() != ib.len() || ia.is_empty() || ia.len() > MAX_ARM_INSTS {
+    let (ba, bb) = (&f.blocks[a.block.index()], &f.blocks[b.block.index()]);
+    ba.insts.len() == bb.insts.len()
+        && ba.insts.len() <= MAX_ARM_INSTS
+        && ba.params.is_empty()
+        && bb.params.is_empty()
+        && equal_insts(f, a.block, b.block)
+}
+
+/// [`equal_arms`] for two blocks of as many instructions.
+fn equal_insts(f: &Function, a: Block, b: Block) -> bool {
+    let (ia, ib) = (f.block_insts(a), f.block_insts(b));
+    if ia.is_empty() {
         return false;
+    }
+    // Most blocks already differ in how they leave.
+    match (f.inst(ia[ia.len() - 1]), f.inst(ib[ib.len() - 1])) {
+        (InstData::Jump { dest: p }, InstData::Jump { dest: q }) if p.block == q.block => {}
+        (InstData::Return { .. }, InstData::Return { .. }) | (InstData::Trap { .. }, InstData::Trap { .. }) => {}
+        _ => return false,
     }
     // `b`'s results -> `a`'s.
     let mut map: SmallVec<[(Value, Value); 8]> = SmallVec::new();
@@ -470,8 +484,8 @@ fn equal_arms(f: &Function, a: BlockCall, b: BlockCall) -> bool {
             return match (dx, dy) {
                 (InstData::Jump { dest: p }, InstData::Jump { dest: q }) => {
                     p.block == q.block
-                        && p.block != a.block
-                        && p.block != b.block
+                        && p.block != a
+                        && p.block != b
                         && same_list(&map, f.list(p.args), f.list(q.args))
                 }
                 (InstData::Return { args: p }, InstData::Return { args: q }) => same_list(&map, f.list(p), f.list(q)),
@@ -617,39 +631,35 @@ impl Facts {
 /// dropped), otherwise to the first.
 fn merge_equal_arms(f: &mut Function, table: SwitchRef, facts: &mut Facts) -> bool {
     let sw = &f.switches[table.index()];
-    if sw.cases.len() > 256 {
+    let n = sw.cases.len();
+    if n > 256 {
         return false;
     }
     let mut reps: SmallVec<[BlockCall; 8]> = smallvec::smallvec![sw.default];
-    let mut cases = sw.cases.clone();
     // Arms sent to a representative.
     let mut moved: SmallVec<[(Block, BlockCall); 8]> = SmallVec::new();
-    for ci in 0..cases.len() {
-        let c = cases[ci].1;
+    for ci in 0..n {
+        let c = f.switches[table.index()].cases[ci].1;
         if let Some(&(_, r)) = moved.iter().find(|m| m.0 == c.block) {
-            cases[ci].1 = r;
+            f.switches[table.index()].cases[ci].1 = r;
             continue;
         }
         if reps.iter().any(|r| same_args(f, r, &c)) {
             continue;
         }
-        let k = cases.iter().filter(|x| x.1.block == c.block).count() as u32;
         if let Some(r) = reps.iter().copied().find(|r| reps.len() <= 32 && equal_arms(f, *r, c))
             && let Some(fa) = facts.get(f)
+            && let k = f.switches[table.index()].cases.iter().filter(|x| x.1.block == c.block).count() as u32
             && fa.redirect_ok(f, r.block, c.block, k)
         {
             fa.redirect(f, r.block, c.block, k);
             moved.push((c.block, r));
-            cases[ci].1 = r;
+            f.switches[table.index()].cases[ci].1 = r;
         } else {
             reps.push(c);
         }
     }
-    let changed = !moved.is_empty();
-    if changed {
-        f.switches[table.index()].cases = cases;
-    }
-    changed
+    !moved.is_empty()
 }
 
 /// A switch whose default is a point the program never reaches (Rust's
@@ -2950,6 +2960,70 @@ block5:
             for (restart, stop) in [(3, 27), (1, 9), (9, 81), (0, 5)] {
                 let args = [Val::i64(restart), Val::i64(stop)];
                 check_refines(&run_outcome(&orig, id, &args, 1000), &run_outcome(&m, id, &args, 1000)).unwrap();
+            }
+        }
+    }
+
+    /// Two arms, each the target of two cases, that compute the same and
+    /// leave in one of the ways an arm can.
+    #[test]
+    fn equal_arms_merge_however_they_leave() {
+        for (first, second, merged) in [
+            ("jump block4(a)", "jump block4(b)", true),
+            ("jump block4(a)", "jump block4(x)", false),
+            ("jump block4(a)", "jump block5(b)", false),
+            ("return a", "return b", true),
+            ("return a", "return x", false),
+            ("trap 1", "trap 1", true),
+            ("trap 1", "trap 2", false),
+            ("return a", "jump block4(b)", false),
+            ("jump block4(a)", "trap 1", false),
+            ("trap 1", "return b", false),
+        ] {
+            let orig = parse_module(&format!(
+                "func @f(i8, i64) -> i64 export {{
+block0(tag: i8, x: i64):
+  switch tag, block1 [1: block2, 2: block3, 3: block2, 4: block3]
+block1:
+  return x
+block2:
+  a = imul x, x
+  {first}
+block3:
+  b = imul x, x
+  {second}
+block4(v: i64):
+  w = bxor v, x
+  return w
+block5(u: i64):
+  return u
+}}
+"
+            ))
+            .unwrap();
+            for counts in [vec![], vec![100, 10, 40, 30, 0, 0]] {
+                let mut m = orig.clone();
+                let id = m.decls.func_by_name("f").unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                let (b2, b3) = (f.layout[2], f.layout[3]);
+                f.pgo_block_counts = vec![0; if counts.is_empty() { 0 } else { f.blocks.len() }];
+                for (&b, &c) in f.layout.iter().zip(&counts) {
+                    f.pgo_block_counts[b.index()] = c;
+                }
+                let InstData::Switch { table, .. } = *f.inst(f.terminator(f.layout[0]).unwrap()) else { unreachable!() };
+                assert_eq!(merge_equal_arms(f, table, &mut Facts::Unknown), merged, "{first} | {second}");
+                let targets: Vec<Block> = f.switches[table.index()].cases.iter().map(|c| c.1.block).collect();
+                assert_eq!(targets, if merged { [b2; 4] } else { [b2, b3, b2, b3] }, "{first} | {second}");
+                if !counts.is_empty() {
+                    let moved = (f.pgo_block_counts[b2.index()], f.pgo_block_counts[b3.index()]);
+                    assert_eq!(moved, if merged { (70, 0) } else { (40, 30) }, "{first} | {second}");
+                }
+                remove_unreachable_blocks(f);
+                verify_module(&m).unwrap();
+                for tag in 0..=5 {
+                    let args = [Val::new(Type::I8, tag), Val::i64(37)];
+                    check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+                }
             }
         }
     }
