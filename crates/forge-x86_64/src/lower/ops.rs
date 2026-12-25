@@ -1767,6 +1767,38 @@ impl<'a> Lower<'a> {
         Some(())
     }
 
+    /// Count a disjunction without materializing either comparison. For
+    /// unsigned k > 0, (v < k || p) is (p ? 0 : v) < k, even when both
+    /// tests are true. The final compare feeds ADC directly.
+    fn add_bounded_or(&mut self, inst: Inst, base: Value, ext: Inst, sel: Inst, rd: Reg) -> Option<()> {
+        let f = self.f;
+        let InstData::Select { cond, args: [one, other] } = *f.inst(sel) else { return None };
+        if self.iconst(one) != Some(1) || !matches!(f.inst(self.fusable(other, sel)?), InstData::Icmp { .. }) {
+            return None;
+        }
+        let test = self.fusable(cond, sel)?;
+        let InstData::Icmp { cc: cc @ (IntCC::Ult | IntCC::Ule), args: [v, k] } = *f.inst(test) else { return None };
+        let ty = self.ty(v);
+        let limit = self.iconst(k)?.checked_add(u64::from(cc == IntCC::Ule))?;
+        if limit == 0 || limit > ty.mask() || (ty == Type::I64 && limit as i32 as u64 != limit) {
+            return None;
+        }
+        self.fuse(ext);
+        self.fuse(sel);
+        self.fuse(test);
+        self.consume(one);
+        self.consume(k);
+        let rn = self.reg(base);
+        let input = self.reg(v);
+        let zero = self.load_const(Sz::L, 0);
+        let selected = self.new_int();
+        let cc = self.lower_cond(other, inst);
+        self.emit(MInst::Cmov { sz: op_sz(ty), cc, rd: selected, rn: zero, rm: input });
+        self.emit(MInst::CmpImm { sz: nat_sz(ty), rn: selected, imm: limit as i32 });
+        self.emit(MInst::AluImm { op: AluOp::Adc, sz: op_sz(self.ty(base)), flags: false, rd, rn, imm: 0 });
+        Some(())
+    }
+
     fn lower_binary(&mut self, inst: Inst, op: BinaryOp, a: Value, b: Value) -> R<()> {
         let f = self.f;
         let ty = self.ty(a);
@@ -1943,10 +1975,15 @@ impl<'a> Lower<'a> {
                         if let Some(du) = self.fusable(y, inst)
                             && let InstData::Unary { op: UnaryOp::Uext, arg: c, .. } = *f.inst(du)
                             && let Some(dc) = self.fusable(c, du)
-                            && let InstData::Icmp { cc, args } = *f.inst(dc)
-                            && self.ty(args[0]).bits() <= 64
                             && f.resolve(x) != f.resolve(y)
                         {
+                            if matches!(f.inst(dc), InstData::Select { .. }) && self.add_bounded_or(inst, x, du, dc, rd).is_some() {
+                                return Ok(());
+                            }
+                            let InstData::Icmp { cc, args } = *f.inst(dc) else { continue };
+                            if self.ty(args[0]).bits() > 64 {
+                                continue;
+                            }
                             let (p, q, lt) = match cc {
                                 IntCC::Ult => (args[0], args[1], true),
                                 IntCC::Ugt => (args[1], args[0], true),
@@ -1966,8 +2003,16 @@ impl<'a> Lower<'a> {
                             // Do not let emit_icmp fold a load by swapping the
                             // operands: ADC/SBB needs the carry from p - q,
                             // not an equivalent condition on different flags.
-                            let got = self.emit_icmp(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, None, inst);
-                            debug_assert!(got == if lt { Cc::B } else { Cc::Ae });
+                            // For the same reason, a bound of 128 keeps its
+                            // imm32: the carry of `cmp p, 127` is `p < 127`.
+                            if self.iconst(q) == Some(128) {
+                                self.consume(q);
+                                let rn = self.reg(p);
+                                self.emit(MInst::CmpImm { sz: nat_sz(self.ty(p)), rn, imm: 128 });
+                            } else {
+                                let got = self.emit_icmp(if lt { IntCC::Ult } else { IntCC::Uge }, p, q, None, inst);
+                                debug_assert!(got == if lt { Cc::B } else { Cc::Ae });
+                            }
                             let (aop, imm) = if lt { (AluOp::Adc, 0) } else { (AluOp::Sbb, -1) };
                             self.emit(MInst::AluImm { op: aop, sz, flags: false, rd, rn, imm });
                             return Ok(());

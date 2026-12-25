@@ -64,6 +64,7 @@ pub mod instcombine;
 pub mod late_sink;
 pub mod layout;
 mod length_thread;
+mod low_exit;
 pub mod licm;
 pub mod magic;
 mod merge_funcs;
@@ -102,6 +103,7 @@ pub mod tagsplit;
 pub mod taildup;
 pub mod tailmerge;
 pub mod tre;
+mod twin_ranges;
 pub mod thread;
 pub mod unroll;
 pub mod unswitch;
@@ -214,6 +216,8 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "loop_fill", run: loop_fill::run },
     Pass { name: "pgo_switch_peel", run: pgo::peel_hot_switches },
     Pass { name: "switch_branches", run: idiom::switch_to_branches },
+    Pass { name: "twin_ranges", run: twin_ranges::run },
+    Pass { name: "two_way_switches", run: cfg_simplify::two_way_switches },
     Pass { name: "rotate", run: rotate::run },
     Pass { name: "countdown", run: countdown::run },
     Pass { name: "promote", run: promote::run },
@@ -242,6 +246,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "late_path_tests", run: thread::late_path_tests },
     Pass { name: "flag_pairs", run: flag_pairs::run },
     Pass { name: "hot_mask_pairs", run: thread::hot_mask_pairs },
+    Pass { name: "low_exit", run: low_exit::run },
     Pass { name: "packed_flags", run: packed_flags::run },
     Pass { name: "length_thread", run: length_thread::run },
 ];
@@ -386,12 +391,13 @@ impl Requirement {
             "tagphi" => Self::SlotMerge,
             // The verifier forbids predecessors of the entry. A lone
             // block therefore has no branches or non-entry parameters.
-            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "length_thread" | "addr_sink" | "return_const_sink" =>
+            "cfg_simplify" | "tagsplit" | "jump_thread" | "eqprop" | "branch_dup" | "pgo_switch_peel" | "switch_branches" | "twin_ranges" | "two_way_switches" | "length_thread" | "addr_sink" | "return_const_sink" =>
                 Self::MultipleBlocks,
             // Distinct branch targets (hoist, sink) or a pair of non-entry
             // blocks to merge.
             "hoist" | "sink" | "merge_ends" | "merge_tails" | "tail_dup" | "bit_const_diamond" | "late_path_tests"
             | "flag_pairs" | "hot_mask_pairs" => Self::ThreeBlocks,
+            "low_exit" => Self::Loop,
             "packed_flags" => Self::MultipleBlocks,
             // coiv also simplifies block parameters on acyclic paths.
             "coiv" => Self::ParamPair,
@@ -581,6 +587,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "ifconv",
             "eqprop",
             "jump_thread",
+            // Not before threading, which needs what the edges of a switch say.
+            "two_way_switches",
             "dce",
             "cfg_simplify",
             "loop_idiom",
@@ -599,6 +607,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         ],
         OptLevel::O2 => &[
             "ro_args",
+            // Inlining and the threading after it no longer need what the edges of a switch say.
+            "two_way_switches",
             "licm",
             "coiv",
             "modiv",
@@ -658,6 +668,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "field_cursor",
             "pgo_switch_peel",
             "switch_branches",
+            "twin_ranges",
             "merge_ends",
             "merge_tails",
             "tail_dup",
@@ -668,6 +679,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
         ],
         OptLevel::O3 => &[
             "ro_args",
+            // Inlining and the threading after it no longer need what the edges of a switch say.
+            "two_way_switches",
             "licm",
             "coiv",
             "modiv",
@@ -751,6 +764,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "field_cursor",
             "pgo_switch_peel",
             "switch_branches",
+            "twin_ranges",
             "merge_ends",
             "merge_tails",
             "tail_dup",
@@ -761,6 +775,8 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "length_thread",
             "addr_sink",
             "layout",
+            // Adds blocks to the order that the layout chose.
+            "low_exit",
             // Fuse only after the original profiled CFG has chosen its
             // branch orientation. The pass removes a block but preserves
             // the existing order of all surviving blocks.
@@ -892,7 +908,7 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
                         | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes" | "fsched" | "reassoc" | "layout"
-                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
+                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "twin_ranges" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "append_copy"
                         | "field_cursor"
                 ),
@@ -900,7 +916,7 @@ pub(crate) fn options() -> &'static Options {
                     name,
                     "ro_args" | "dse" | "coiv" | "modiv" | "poly_iv" | "hoist" | "sink" | "bump" | "rotate" | "countdown"
                         | "branch_dup" | "slp" | "slp_pairs" | "carry_lanes" | "fsched" | "reassoc" | "layout"
-                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "merge_ends"
+                        | "compact" | "chain_resumes" | "pgo_switch_peel" | "switch_branches" | "twin_ranges" | "merge_ends"
                         | "merge_tails" | "slice_cmp" | "small_copy" | "append_copy"
                         | "field_cursor"
                 ),
