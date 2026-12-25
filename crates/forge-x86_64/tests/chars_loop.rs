@@ -1118,6 +1118,11 @@ fn decode_loops_start_where_their_turns_touch_the_fewest_lines() {
     assert_ne!(moved, Some(0));
 }
 
+/// GNU objdump prints the two-byte `66 90` NOP as `xchg ax,ax`.
+fn is_nop(line: &str) -> bool {
+    line.contains("nop") || (line.contains("xchg") && line.contains("ax,ax"))
+}
+
 /// The short function ends behind a jump of a listing of [`disasm`]: their
 /// first byte, the byte behind them and the bytes of padding before them.
 fn ends_behind_jumps(asm: &str) -> Vec<(usize, usize, usize)> {
@@ -1130,7 +1135,7 @@ fn ends_behind_jumps(asm: &str) -> Vec<(usize, usize, usize)> {
     let all: Vec<_> = asm.lines().filter_map(line).filter(|l| l.1 > 0).collect();
     let mut ends = Vec::new();
     for (k, jump) in all.iter().enumerate().filter(|(_, l)| l.2.starts_with("jmp") || l.2.starts_with("ret")) {
-        let Some(from) = all[k + 1..].iter().position(|l| !l.2.contains("nop")).map(|n| k + 1 + n) else { continue };
+        let Some(from) = all[k + 1..].iter().position(|l| !is_nop(&l.2)).map(|n| k + 1 + n) else { continue };
         let code = &all[from..];
         if let Some(n) = code.iter().position(|l| l.2.starts_with('j') || l.2.starts_with("ret")) && code[n].2.starts_with("ret") {
             ends.push((code[0].0, code[n].0 + code[n].1, code[0].0 - jump.0 - jump.1));
@@ -1446,7 +1451,8 @@ fn a_short_loop_behind_a_longer_path_starts_a_line() {
         // A jump comes before the loop, or before its padding.
         if let Some(asm) = disasm(&format!("lines{count}"), &cf.code) {
             let at = |l: &str| l.split_once(':').and_then(|(at, _)| usize::from_str_radix(at.trim(), 16).ok());
-            let before = asm.lines().rfind(|l| at(l).is_some_and(|at| at < header) && !l.contains("nop")).unwrap();
+            fn mnem(l: &str) -> Option<&str> { l.split_once(':').and_then(|(_, r)| r.trim_start().split_once('\t')).map(|(_, m)| m.trim()).filter(|m| !m.is_empty()) }
+            let before = asm.lines().rfind(|l| at(l).is_some_and(|at| at < header) && mnem(l).is_some_and(|m| !is_nop(m))).unwrap();
             assert!(before.contains("jmp"), "{count}: {before}\n{asm}");
         }
         let cases: Vec<(&[u8], u64)> = texts.iter().map(|s| (s.as_bytes(), hash(s, count as u64))).collect();
