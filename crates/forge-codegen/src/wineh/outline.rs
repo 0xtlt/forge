@@ -572,27 +572,28 @@ fn demote(g: &mut Function, color: &mut Vec<Option<Color>>) -> Result<(), String
     demote_uses(g, color, uses)
 }
 
-/// The values that the code reached from the shared landing `l` uses and
-/// does not define go through stack slots: the CRT enters `l` from any of
-/// the calls that unwind to it, whose registers may differ.
+/// The values live into the shared landing `l` go through stack slots: the
+/// CRT enters `l` from any of the calls that unwind to it, whose registers
+/// may differ. A value is live there when code that `l` reaches reads it
+/// before running its definition (again): in a loop, `l` can reach the
+/// definition too.
 fn demote_live_into(g: &mut Function, color: &mut Vec<Option<Color>>, l: Block) -> Result<(), String> {
-    let c = color[l.index()];
-    let mut reach = rustc_hash::FxHashSet::default();
-    let mut stack = vec![l];
-    while let Some(b) = stack.pop() {
-        if color.get(b.index()).copied().flatten() == c && reach.insert(b) {
-            stack.extend(normal_successors(g, b));
-        }
-    }
-    let def = def_blocks(g, |b| color.get(b.index()).copied().flatten().is_some());
+    let of = |b: Block| color.get(b.index()).copied().flatten();
+    // Dominance with `l` as the entry: some path from `l` to a read avoids
+    // the definition exactly when the definition does not dominate the
+    // read. The unwind edges count: later calls may unwind to pads whose
+    // code reads the value.
+    let mut from_l = vec![l];
+    from_l.extend(g.layout.iter().copied().filter(|&b| b != l && of(b) == of(l)));
+    let layout = std::mem::replace(&mut g.layout, from_l);
+    let dt = DomTree::compute(g, &Cfg::compute(g));
+    let from_l = std::mem::replace(&mut g.layout, layout);
+    let def = def_blocks(g, |b| of(b).is_some());
     let mut uses: Vec<(Block, Value)> = Vec::new();
-    for &b in &g.layout {
-        if !reach.contains(&b) {
-            continue;
-        }
+    for b in from_l.into_iter().filter(|&b| dt.is_reachable(b)) {
         for &i in g.block_insts(b) {
             g.for_each_arg(i, |v| {
-                if !def(g, v).is_some_and(|d| reach.contains(&d)) {
+                if !def(g, v).is_some_and(|d| dt.dominates(d, b)) {
                     uses.push((b, v));
                 }
             });
