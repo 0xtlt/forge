@@ -3364,9 +3364,15 @@ pub fn inline_always(m: &mut Module) -> bool {
             }
         }
     }
-    order.extend((0..nf).filter(|&i| !target[i] && m.bodies[i].is_some()));
+    // A non-target body with no reference to a target cannot inline
+    // anything or keep any target alive. Inspect it only once. Revisit
+    // the others after inlining, when their references may have changed.
+    let callers = order.len();
+    order.extend((0..nf).filter(|&i| {
+        !target[i] && m.bodies[i].as_ref().is_some_and(|f| referenced_funcs(f).any(|g| target[g.index()]))
+    }));
     let mut inlined = false;
-    for i in order {
+    for &i in &order {
         let Some(mut f) = m.bodies[i].take() else { continue };
         let bodies = &m.bodies;
         if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, None, &|g, _| {
@@ -3388,9 +3394,16 @@ pub fn inline_always(m: &mut Module) -> bool {
         m.bodies[i] = Some(f);
     }
     if inlined {
-        remove_inlined_bodies(m, &target);
+        remove_inlined_bodies(m, &target, &order[callers..]);
     }
     inlined
+}
+
+fn referenced_funcs(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
+    f.layout_insts().filter_map(move |(_, i)| match *f.inst(i) {
+        InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } => Some(g),
+        _ => None,
+    })
 }
 
 /// Removes the bodies of the `inlined` functions (the ones
@@ -3404,20 +3417,13 @@ pub fn inline_always(m: &mut Module) -> bool {
 /// body that stays (any function that is not one of them, or one of them
 /// that stays) or a data object still references it: a call that kept
 /// its callee (other target features, another signature), or its address.
-fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
+fn remove_inlined_bodies(m: &mut Module, inlined: &[bool], callers: &[usize]) {
     let nf = m.decls.funcs.len();
     let mut live = BitSet::new(nf);
     let mut work: Vec<usize> = Vec::new();
     let mut keep = |g: FuncId, work: &mut Vec<usize>| {
         if inlined[g.index()] && live.insert(g.index()) {
             work.push(g.index());
-        }
-    };
-    let references = |f: &Function, work: &mut Vec<usize>, keep: &mut dyn FnMut(FuncId, &mut Vec<usize>)| {
-        for (_, inst) in f.layout_insts() {
-            if let InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *f.inst(inst) {
-                keep(g, work);
-            }
         }
     };
     for (i, d) in m.decls.funcs.iter().enumerate() {
@@ -3435,16 +3441,16 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
             }
         }
     }
-    for (i, f) in m.bodies.iter().enumerate() {
-        if let Some(f) = f
-            && !inlined[i]
-        {
-            references(f, &mut work, &mut keep);
+    for &i in callers {
+        for g in referenced_funcs(m.bodies[i].as_ref().unwrap()) {
+            keep(g, &mut work);
         }
     }
     while let Some(i) = work.pop() {
         if let Some(f) = &m.bodies[i] {
-            references(f, &mut work, &mut keep);
+            for g in referenced_funcs(f) {
+                keep(g, &mut work);
+            }
         }
     }
     let dead: Vec<Function> = (0..m.bodies.len()).filter(|&i| inlined[i] && !live.contains(i)).filter_map(|i| m.bodies[i].take()).collect();
@@ -7596,6 +7602,40 @@ personality @pers
         for (a, b) in m.decls.funcs.iter().zip(&before.decls.funcs) {
             assert_eq!((&a.name, a.linkage, a.inline), (&b.name, b.linkage, b.inline));
         }
+    }
+
+    #[test]
+    fn always_inline_keeps_address_only_references_from_unchanged_bodies() {
+        let mut m = parse_module(r#"
+func @unused() local {
+block0:
+  return
+}
+func @address() local alwaysinline {
+block0:
+  return
+}
+func @take() -> i64 local {
+block0:
+  p = symbol_addr @address
+  return p
+}
+func @copy() local alwaysinline {
+block0:
+  return
+}
+func @caller() export {
+block0:
+  call @copy()
+  return
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        assert!(inline_always(&mut m));
+        verify_module(&m).unwrap();
+        let kept = |name| m.body(m.decls.func_by_name(name).unwrap()).is_some();
+        assert!(kept("address") && kept("take") && kept("unused"));
+        assert!(!kept("copy"));
     }
 
     /// Without a call to inline, `O0` leaves the module as it is: an
