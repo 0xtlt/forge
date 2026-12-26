@@ -779,6 +779,19 @@ fn narrow_absdiff(f: &Function, arg: Value, dst: Type) -> Option<(IntCC, Value, 
     (ea == eb).then_some((if ea == UnaryOp::Uext { IntCC::Ult } else { IntCC::Slt }, x, y))
 }
 
+/// Match the carry and the live sum of the same unsigned byte addition.
+/// Compare with the raw result: a replaced sum can alias an unrelated value.
+fn match_u8_sat_add(f: &Function, cond: Value, a: Value, b: Value) -> Option<(Value, Value)> {
+    let ValueDef::Result(i, 1) = f.value_def(cond) else { return None };
+    let InstData::Overflow { op: OverflowOp::Uadd, args: [x, y] } = *f.inst(i) else { return None };
+    if f.resolve(b) != f.first_result(i) || iconst_of(f, a) != Some((Type::I8, 255)) {
+        return None;
+    }
+    // Prefer a constant on the right so its complement is also constant.
+    let (x, y) = (f.resolve(x), f.resolve(y));
+    Some(if iconst_of(f, x).is_some() { (y, x) } else { (x, y) })
+}
+
 /// Matches unsigned saturating subtraction `lhs.saturating_sub(rhs)` in its
 /// lowered IR forms:
 /// * `(val, of) = overflow.usub lhs, rhs; select of, 0, val`
@@ -1554,6 +1567,7 @@ struct Analyzer<'a> {
     /// Maximum lane width in bits seen among vectorized values.
     max_w: Option<u32>,
     nvec: usize,
+    has_u8_sat_add: bool,
     target: Target,
     /// `i32` loads whose only in-loop uses are `uext.i64` (eligible for `PackedDwords`).
     uext_only_i32: FxHashMap<Value, ()>,
@@ -1998,14 +2012,17 @@ impl Analyzer<'_> {
                 Some(Kind::Mask(ot.bits()))
             }
             InstData::Select { cond, args: [a, b] } => {
-                if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
+                let sat_add = if self.target.aarch64 { match_u8_sat_add(f, cond, a, b) } else { None };
+                if let Some((lhs, rhs)) = sat_add.or_else(|| match_usub_sat(f, cond, a, b)) {
                     let kl = self.cls(lhs, depth + 1)?;
                     let kr = self.cls(rhs, depth + 1)?;
                     if let (Kind::Uni { stride: 0, hoist: hl }, Kind::Uni { stride: 0, hoist: hr }) = (kl, kr) {
                         return Some(Kind::Uni { stride: 0, hoist: hl && hr });
                     }
                     let shape = Self::shape(ty)?;
-                    vbinary_ok(BinaryOp::Umax, shape)?;
+                    self.has_u8_sat_add |= sat_add.is_some();
+                    let op = if sat_add.is_some() { BinaryOp::Umin } else { BinaryOp::Umax };
+                    vbinary_ok(op, shape)?;
                     self.record_width(ty)?;
                     self.vec_operand(lhs, depth)?;
                     self.vec_operand(rhs, depth)?;
@@ -3551,6 +3568,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         kinds: FxHashMap::default(),
         max_w: None,
         nvec: 0,
+        has_u8_sat_add: false,
         target,
         uext_only_i32,
         rev: Vec::new(),
@@ -4302,6 +4320,10 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
         } else {
             1
         }
+    } else if an.has_u8_sat_add && nstores == 1 && nred == 0 && n_ordered_fp_red == 0 && w == 8 {
+        // Two parts would send 16..31 byte maps entirely through the scalar
+        // tail, which no longer gets the original loop's runtime unrolling.
+        1
     } else if an.nvec <= MAX_VEC_FOR_UF2 && !many_wasm_accumulators {
         2
     } else {
@@ -4629,6 +4651,7 @@ fn analyze_grouped(
         kinds: FxHashMap::default(),
         max_w: None,
         nvec: 0,
+        has_u8_sat_add: false,
         target: Target { widen_loads: false, ..target },
         uext_only_i32: FxHashMap::default(),
         rev: Vec::new(),
@@ -6485,6 +6508,18 @@ impl Emitter<'_> {
                             }
                             _ => unreachable!("unexpected mask select"),
                         }
+                    } else if self.plan.aarch64 && let Some((x, y)) = match_u8_sat_add(f, cond, a, b) {
+                        // min(x, 255 - y) + y cannot wrap and equals min(x + y, 255).
+                        // Unlike UQADD this leaves the sticky FPSR.QC flag alone.
+                        let shape = VecShape::I8x16;
+                        let (vx, vy) = (self.vec(f, x, u), self.vec(f, y, u));
+                        let limit = if let Some((_, k)) = iconst_of(f, y) {
+                            self.vsplat_const(f, shape, 255 - k)
+                        } else {
+                            push(f, &mut self.vb_insts, InstData::VUnary { op: UnaryOp::Bnot, shape, arg: vy }, Type::V128)
+                        };
+                        let clamped = push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Umin, shape, args: [vx, limit] }, Type::V128);
+                        push(f, &mut self.vb_insts, InstData::VBinary { op: BinaryOp::Iadd, shape, args: [clamped, vy] }, Type::V128)
                     } else if let Some((lhs, rhs)) = match_usub_sat(f, cond, a, b) {
                         let shape = self.plan.shape_for(ty);
                         let vty = shape.vec_type();
@@ -13705,6 +13740,109 @@ block3:
                 assert_eq!(changed_a, ty != Type::I64, "AArch64 bool reduction expectation mismatch for {ty} {op}");
             }
         }
+    }
+
+    fn sat_add_source() -> String {
+        let data = fold_data(Type::I8, &(0..272).map(|i| (i * 73) & 255).collect::<Vec<_>>());
+        format!(r#"
+data @mem local data align 16 = "{data}"
+func @kernel(i64, i64) export {{
+block0(base: i64, n: i64):
+  end = iadd base, n
+  jump block1(base)
+block1(p: i64):
+  go = icmp ne p, end
+  brif go, block2, block3
+block2:
+  x = load.i8 notrap p
+  k = iconst.i8 13
+  sum, carry = uadd_overflow x, k
+  max = iconst.i8 255
+  r = select carry, max, sum
+  store notrap r, p
+  step = iconst.i64 1
+  next = iadd p, step
+  jump block1(next)
+block3:
+  return
+}}
+func @drive(i64, i64) export {{
+block0(skip: i64, n: i64):
+  base = symbol_addr @mem
+  p = iadd base, skip
+  call @kernel(p, n)
+  return
+}}
+"#)
+    }
+
+    #[test]
+    fn aarch64_u8_sat_add_refines() {
+        let src = sat_add_source();
+        let cases: Vec<_> = [0, 1, 7].into_iter().flat_map(|skip| {
+            [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257]
+                .into_iter().map(move |n| (vec![Val::i64(skip), Val::i64(n)], true))
+        }).collect();
+        let varying = src.replace("sum, carry = uadd_overflow x, k", "y = isub x, k\n  sum, carry = uadd_overflow x, y");
+        for input in [src.clone(), src.replace("x, k", "k, x"), src.replace("x, k", "x, x"), varying] {
+            for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
+                let (original, optimized, changed) = vectorize_kernel_flags(&input, level, true, false);
+                assert!(changed, "{level:?}: {input}");
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                // Count only the clamped add. O3 can also turn x - 13 into an add.
+                let clamped_adds = f.layout_insts().filter(|&(_, i)| {
+                    let InstData::VBinary { op: BinaryOp::Iadd, shape: VecShape::I8x16, args } = *f.inst(i) else { return false };
+                    args.iter().any(|&v| matches!(
+                        f.value_inst_data(v), Some(InstData::VBinary { op: BinaryOp::Umin, shape: VecShape::I8x16, .. })
+                    ))
+                }).count();
+                assert_eq!(clamped_adds, 1, "a single 16-byte vector should take the SIMD path at {level:?}");
+                check_kernel_refines(&original, &optimized, &cases);
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_u8_sat_add_fallbacks() {
+        let src = sat_add_source();
+        let level = crate::OptLevel::O3;
+        for x86 in [false, true] {
+            assert!(!vectorize_kernel_flags(&src, level, false, x86).2);
+        }
+        for input in [
+            src.replace("255", "254"),
+            src.replace("max, sum", "sum, max"),
+            src.replace("uadd_overflow", "sadd_overflow"),
+            src.replace("r = select carry", "other, flag = uadd_overflow x, x\n  r = select flag"),
+            src.replace("store notrap r", "extra = bxor r, carry\n  store notrap extra"),
+            src.replace("store notrap r", "extra = bxor r, sum\n  store notrap extra"),
+            src.replace(".i8", ".i16").replace("255", "65535").replace("step = iconst.i64 1", "step = iconst.i64 2"),
+        ] {
+            // At O3 the preliminary instcombine/DCE can change the body even
+            // when the vectorizer correctly declines it.
+            for opt in [crate::OptLevel::O2, level] {
+                let (_, optimized, _) = vectorize_kernel_flags(&input, opt, true, false);
+                let f = optimized.body(optimized.decls.func_by_name("kernel").unwrap()).unwrap();
+                assert!(!f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i), InstData::VBinary { op: BinaryOp::Umin, .. }
+                )), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_u8_sat_add_rejects_replaced_sum() {
+        let mut m = parse_module(&sat_add_source()).unwrap();
+        m.decls.aarch64 = true;
+        let id = m.decls.func_by_name("kernel").unwrap();
+        let f = m.bodies[id.index()].as_mut().unwrap();
+        let (sum, x) = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::Overflow { args: [x, _], .. } => Some((f.first_result(i), x)),
+            _ => None,
+        }).unwrap();
+        f.replace_uses(sum, x);
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(!run(f, &cx));
     }
 
     #[test]
