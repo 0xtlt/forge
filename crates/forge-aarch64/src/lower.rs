@@ -1541,6 +1541,22 @@ impl<'a> Lower<'a> {
             let reg = self.new_int();
             self.c.shared_consts.push(SharedConst { bits, reg });
         }
+        // Shared iconsts are not separately defined by lower_inst. Their
+        // canonical vregs must therefore name the entry definition even
+        // when a narrower alias (e.g. trunc.i32) bypasses shared_const_reg
+        // and cannot be rematerialized at its use inside a call-free loop.
+        // Include cold blocks: lower_inst omits matching constants there too.
+        for &b in &self.c.order {
+            for &inst in f.block_insts(b) {
+                let InstData::Iconst { ty: Type::I64, imm } = *f.inst(inst) else {
+                    continue;
+                };
+                if let Some(reg) = self.shared_const(imm as u64) {
+                    let v = f.first_result(inst);
+                    self.c.vreg_of[v.index()] = reg.as_vreg().unwrap().0;
+                }
+            }
+        }
     }
 
     #[inline]
