@@ -907,7 +907,7 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     let block_params: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(start_block));
     let mut params = block_params.as_slice();
 
-    let debug_pinned = if fx.debug_locals && !fx.mir.var_debug_info.is_empty() {
+    let debug_pinned = if fx.debug_locals == crate::base::DebugLocals::Pinned && !fx.mir.var_debug_info.is_empty() {
         let mut set = rustc_index::bit_set::DenseBitSet::new_empty(fx.mir.local_decls.len());
         for var in &fx.mir.var_debug_info {
             if let rustc_middle::mir::VarDebugInfoContents::Place(p) = &var.value

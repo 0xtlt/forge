@@ -486,6 +486,36 @@ fn compile_module_inner<T>(
     // PGO (cold_outline, cold_args, merge_funcs, share_dealloc_alignments,
     // pgo::instrument_module, etc.) before codegen.
     propagate_opt_size(&mut module, opts.inline_policy);
+    // The optimizer compacts stack slots in first-use order. Resolve
+    // original variable IDs before slot coloring and machine emission.
+    if let Some(debug) = module.decls.debug.as_mut()
+        && !debug.vars.is_empty()
+        && isa.triple().format != codegen::BinaryFormat::Coff
+    {
+        debug.vars.retain_mut(|var| {
+            let Some(body) = module.bodies.get(var.func.index()).and_then(Option::as_ref) else {
+                return false;
+            };
+            if body.debug_slot_map.is_empty() {
+                // A replacement body need not have the original slots.
+                return opts.opt_level == OptLevel::O0;
+            }
+            let Some(slot) = var.slot.and_then(|s| body.debug_slot_map.get(s as usize)) else {
+                return false;
+            };
+            if var.offset != 0
+                || !slot.is_valid()
+                || body
+                    .slots
+                    .get(slot.index())
+                    .is_none_or(|s| s.size != var.type_size)
+            {
+                return false;
+            }
+            var.slot = Some(slot.0);
+            true
+        });
+    }
     lap("prepare");
     let started = phase_start();
     let fast = opts.opt_level == OptLevel::O0 && opts.fast_o0 && !fast_o0_disabled();

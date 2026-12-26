@@ -965,6 +965,7 @@ fn fast_half(f: &mut Function, p: &Plan, slow: FuncId) {
     if !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. })) {
         crate::util::drop_lifetimes_where(f, |_| true);
         f.slots.clear();
+        f.debug_slot_map.fill(StackSlot::INVALID);
     }
     f.emit_order.clear();
 }

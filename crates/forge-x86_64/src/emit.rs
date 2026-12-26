@@ -147,6 +147,7 @@ pub struct EmitCtx {
     cfi_rows: Vec<(u32, CfiRow)>,
     /// (offset of a call, packed source location): line-table rows.
     lines: Vec<(u32, u64)>,
+    debug_stores: Option<Box<forge_codegen::lines::DebugStores>>,
     pub ra: RaFunc,
     pub ra_out: RaOutput,
     pub regalloc: RegAllocator,
@@ -398,6 +399,7 @@ struct Emitter<'a> {
     inst_locs: &'a [u64],
     cur_row: u64,
     lines: &'a mut Vec<(u32, u64)>,
+    debug_stores: Option<&'a mut forge_codegen::lines::DebugStores>,
     remat_def: &'a [u32],
     table_values: &'a [u64],
     short_tables: bool,
@@ -667,6 +669,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         short_loops(lc, ec, shrink.as_ref());
         join_tests(lc, ec, shrink.as_ref());
     }
+    ec.debug_stores = forge_codegen::lines::DebugStores::new(f);
     let slot_off = std::mem::take(&mut ec.slot_off);
     let mut short_br = std::mem::take(&mut ec.short_br);
     short_br.clear();
@@ -831,6 +834,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         cold: false,
         debug_frame_base,
         debug_slots,
+        debug_slot_ranges: ec.debug_stores.as_ref().map(|stores| stores.ranges()),
         jump_tables,
         constants,
     })
@@ -1425,6 +1429,9 @@ fn emit_once(
     ec.call_offs.clear();
     ec.asm_pads.clear();
     ec.lines.clear();
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.reset();
+    }
     ec.label_off.clear();
     ec.label_off.resize(total_labels, NONE);
     ec.loop_header_of.clear();
@@ -1445,6 +1452,7 @@ fn emit_once(
         inst_locs: if lc.inst_locs.len() == lc.insts.len() { &lc.inst_locs } else { &[] },
         cur_row: 0,
         lines: &mut ec.lines,
+        debug_stores: ec.debug_stores.as_deref_mut(),
         remat_def: &ec.remat_def,
         table_values: &lc.table_values,
         short_tables: ec.short_tables,
@@ -1756,6 +1764,9 @@ fn fold_trivial_jumps(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]
     for l in ec.lines.iter_mut() {
         map(&mut l.0);
     }
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.remap(map);
+    }
     for r in ec.cfi_rows.iter_mut() {
         map(&mut r.0);
     }
@@ -1913,6 +1924,9 @@ fn relax(ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32, bool)]) {
     }
     for l in ec.lines.iter_mut() {
         map(&mut l.0);
+    }
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.remap(map);
     }
     for r in ec.cfi_rows.iter_mut() {
         map(&mut r.0);
@@ -2497,6 +2511,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     }
     for l in ec.lines.iter_mut() {
         map(&mut l.0);
+    }
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.remap(map);
     }
     // A CFI row starts after the instruction before it: padding put at its
     // offset runs under it (the rules that hold at a loop's padding are
@@ -5232,6 +5249,11 @@ fn emit_body(
             // A line-table row where the source location changes.
             if dbg {
                 em.row(inst_locs[i as usize]);
+                if let Some(stores) = &mut em.debug_stores
+                    && (li != 0 || i + 1 == mb.end || lc.insts[i as usize].clobbers(em.infos).is_some())
+                {
+                    stores.stop(em.code.len() as u32);
+                }
             }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
@@ -7745,10 +7767,29 @@ impl Emitter<'_> {
                     StoreOp::V256 => self.vmovups256_st(s, m),
                     StoreOp::V512 => self.vmovdqu512_st(s, m),
                 }
+                if let Some(stores) = &mut self.debug_stores
+                    && let AMode::Slot { slot, off } = mem
+                {
+                    let bytes = match op {
+                        StoreOp::B8 => 1,
+                        StoreOp::W16 | StoreOp::F16 => 2,
+                        StoreOp::L32 | StoreOp::F32 => 4,
+                        StoreOp::Q64 | StoreOp::F64 => 8,
+                        StoreOp::V128 => 16,
+                        StoreOp::V256 => 32,
+                        StoreOp::V512 => 64,
+                    };
+                    stores.store(slot, i64::from(off), bytes, self.code.len() as u32);
+                }
             }
             MInst::StoreImm { sz, imm, mem } => {
                 let m = self.amode(mem);
                 self.store_imm(sz, m, imm);
+                if let Some(stores) = &mut self.debug_stores
+                    && let AMode::Slot { slot, off } = mem
+                {
+                    stores.store(slot, i64::from(off), sz.bytes(), self.code.len() as u32);
+                }
             }
             MInst::Setcc { cc, rd } => {
                 let d = h(rd);
@@ -9579,6 +9620,7 @@ pub fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Featur
         inst_locs: &[],
         cur_row: 0,
         lines: &mut lines,
+        debug_stores: None,
         remat_def: &[],
         table_values: &[],
         short_tables: false,

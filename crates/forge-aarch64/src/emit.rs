@@ -167,6 +167,7 @@ pub struct EmitCtx {
     call_sites: Vec<(u32, u32, bool)>,
     /// (offset of the call, packed source location): line-table rows.
     lines: Vec<(u32, u64)>,
+    debug_stores: Option<Box<forge_codegen::lines::DebugStores>>,
     /// Windows ARM64 epilogue offsets. The extent includes the final branch.
     win_epilogues: Vec<u32>,
     win_epilogue_words: usize,
@@ -291,6 +292,7 @@ struct Emitter<'a> {
     inst_locs: &'a [u64],
     cur_row: u64,
     lines: &'a mut Vec<(u32, u64)>,
+    debug_stores: Option<&'a mut forge_codegen::lines::DebugStores>,
     win_epilogues: &'a mut Vec<u32>,
     remat_def: &'a [u32],
     arg_only: &'a [bool],
@@ -584,6 +586,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.forward.extend(from..total_labels as u32);
     }
     // 0: short branches; 2: every conditional branch long.
+    ec.debug_stores = forge_codegen::lines::DebugStores::new(f);
     let mut long = 0u8;
     // A function of 32 KB to 1 MB: the bit tests (by `Emitter::at`) out
     // of their reach on an earlier try. Only they hop over a `b`; the other
@@ -605,6 +608,9 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.dead_ends.clear();
         ec.raw_branch_reg = false;
         ec.lines.clear();
+        if let Some(stores) = &mut ec.debug_stores {
+            stores.reset();
+        }
         ec.win_epilogues.clear();
         ec.win_epilogue_words = 2 + frame.pairs.len() + usize::from(frame.locals > 0 || frame.realign > 0);
         ec.label_off.clear();
@@ -627,6 +633,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             inst_locs: if lc.inst_locs.len() == lc.insts.len() { &lc.inst_locs } else { &[] },
             cur_row: 0,
             lines: &mut ec.lines,
+            debug_stores: ec.debug_stores.as_deref_mut(),
             win_epilogues: &mut ec.win_epilogues,
             remat_def: &ec.remat_def,
             arg_only: &ec.arg_only,
@@ -943,6 +950,7 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
                 cold: false,
                 debug_frame_base,
                 debug_slots,
+                debug_slot_ranges: ec.debug_stores.as_ref().map(|stores| stores.ranges()),
                 jump_tables: Vec::new(),
                 constants: Vec::new(),
             });
@@ -2029,6 +2037,9 @@ fn chain_runs(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     for l in ec.lines.iter_mut() {
         l.0 = map(l.0);
     }
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.remap(|pc| *pc = map(*pc));
+    }
     for pos in &mut ec.win_epilogues {
         *pos = map(*pos);
     }
@@ -2865,6 +2876,9 @@ fn fuse_ccmp_guards(ec: &mut EmitCtx, state: &mut Vec<u8>) -> u32 {
     // (The row of a dropped word is the row of the word after it.)
     for l in ec.lines.iter_mut() {
         l.0 = map(l.0);
+    }
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.remap(|pc| *pc = map(*pc));
     }
     for pos in &mut ec.win_epilogues {
         *pos = map(*pos);
@@ -3863,6 +3877,9 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     for l in ec.lines.iter_mut() {
         map(&mut l.0);
     }
+    if let Some(stores) = &mut ec.debug_stores {
+        stores.remap(map);
+    }
     for pos in &mut ec.win_epilogues {
         map(pos);
     }
@@ -3955,6 +3972,11 @@ fn remove_code(ec: &mut EmitCtx, merges: &[(u32, u32, u32, u32)], state: &[u8]) 
         ec.lines.retain(|l| merges.get(merges.partition_point(|m| m.1 <= l.0)).is_none_or(|m| l.0 < m.0));
         for l in ec.lines.iter_mut() {
             l.0 = shift(l.0);
+        }
+        if let Some(stores) = &mut ec.debug_stores {
+            // A deleted tail can be shared with another path. Do not
+            // claim an entry-block location in that copy.
+            stores.truncate(merges[0].0);
         }
         for pos in &mut ec.win_epilogues {
             *pos = shift(*pos);
@@ -5902,6 +5924,11 @@ fn emit_body(
             // A line-table row where the source location changes.
             if dbg {
                 em.row(inst_locs[i as usize]);
+                if let Some(stores) = &mut em.debug_stores
+                    && (mb.id != entry_id || i + 1 == mb.end || lc.insts[i as usize].is_call())
+                {
+                    stores.stop(em.code.len() as u32);
+                }
             }
             while ek < edits.len() && edits[ek].gap < i {
                 ek += 1;
@@ -8543,7 +8570,14 @@ impl Emitter<'_> {
             MInst::CCmp { sz, rn, rm, nzcv, cond } => self.put(enc_ccmp(sz, h(rn), h(rm), nzcv, cond)),
             MInst::CCmpImm { sz, rn, imm, nzcv, cond } => self.put(enc_ccmp_imm(sz, h(rn), imm, nzcv, cond)),
             MInst::Load { op, rd, mem } => self.mem(ldst_base_load(op), op.log2(), h(rd), mem)?,
-            MInst::Store { op, rt, mem } => self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?,
+            MInst::Store { op, rt, mem } => {
+                self.mem(ldst_base_store(op), op.log2(), h(rt), mem)?;
+                if let Some(stores) = &mut self.debug_stores
+                    && let AMode::Slot { slot, off } = mem
+                {
+                    stores.store(slot, off, 1 << op.log2(), self.code.len() as u32);
+                }
+            }
             MInst::LoadPair { op, rd1, rd2, mem } => {
                 self.mem_pair(PairOp::Load(op), h(rd1), h(rd2), mem)?
             }
@@ -9702,6 +9736,7 @@ mod post_alloc_tests {
             inst_locs: &lc.inst_locs,
             cur_row: 0,
             lines: &mut lines,
+            debug_stores: None,
             win_epilogues: &mut win_epilogues,
             remat_def,
             arg_only: &[],

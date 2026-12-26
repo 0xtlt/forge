@@ -9,9 +9,10 @@
 //! `DW_AT_high_pc`, and `DW_AT_name` (matching LLVM's `-gline-tables-only`
 //! compact layout). At `DebugLevel::Limited` and `DebugLevel::Full`, subprograms
 //! also include `DW_AT_linkage_name`, `DW_AT_decl_file`, and `DW_AT_decl_line`.
-//! With variable debug info (`DebugLevel::Full` at `-Copt-level=0`), subprograms
+//! With variable debug info (`DebugLevel::Full`), subprograms
 //! also emit `DW_AT_frame_base`, `DW_TAG_formal_parameter`, and `DW_TAG_variable`
 //! children with `DW_OP_fbreg` locations, plus base and structure type DIEs.
+//! Optimized slots use DWARF 4 location lists for the known PC ranges.
 //!
 //! On ELF each function is its own line-table sequence (its own section:
 //! the linker is free to move or drop it). On Mach-O, where the functions
@@ -50,6 +51,7 @@ pub(crate) struct DebugRange<'a> {
     pub frame_base: DebugFrameBase,
     /// Frame offset of each IR stack slot, sorted by slot index.
     pub slots: &'a [(u32, i64)],
+    pub slot_ranges: Option<&'a [std::ops::Range<u32>]>,
 }
 
 #[inline]
@@ -304,7 +306,7 @@ fn line_program(line: &mut Vec<u8>, relocs: &mut Vec<(u64, SymbolId, i64)>, file
 /// `DW_AT_ranges` backed by `.debug_ranges` / `__debug_ranges`.
 /// Emits DWARF debug sections into `obj` and returns the number of new local
 /// symbols created on `obj` (ELF section symbols for `.debug_abbrev`,
-/// `.debug_line`, `.debug_str`, and `.debug_ranges` when present; 0 on Mach-O
+/// `.debug_line`, `.debug_str`, `.debug_loc` and `.debug_ranges` when present; 0 on Mach-O
 /// or when `fns` is empty).
 pub(crate) fn emit<'a>(
     obj: &mut Object,
@@ -438,6 +440,14 @@ pub(crate) fn emit<'a>(
             0x0b, 0x0f, // byte_size, udata
             0, 0,
         ]);
+    }
+    if has_vars && fns.iter().any(|r| r.slot_ranges.is_some()) {
+        // Like 4 and 5, with a section offset into .debug_loc.
+        for (code, tag) in [(8, 0x05), (9, 0x34)] {
+            abbrev.extend_from_slice(&[
+                code, tag, 0, 0x03, 0x0e, 0x49, 0x13, 0x02, 0x17, 0x3a, 0x0f, 0x3b, 0x0f, 0, 0,
+            ]);
+        }
     }
     abbrev.push(0);
     obj.append_section_data(abbrev_sec, &abbrev, 1);
@@ -574,7 +584,10 @@ pub(crate) fn emit<'a>(
         }
     }
     let arch = obj.architecture();
-    let mut resolved: Vec<(&DebugVar, i64)> = Vec::new();
+    let mut locations = Vec::new();
+    let mut loc_relocs = Vec::new();
+    let mut loc_offsets = Vec::new();
+    let mut resolved = Vec::new();
     let mut expr: Vec<u8> = Vec::with_capacity(16);
     for r in fns {
         resolved.clear();
@@ -586,7 +599,16 @@ pub(crate) fn emit<'a>(
                     && let Some(base_off) = lookup_slot(r.slots, slot)
                     && let Some(total) = base_off.checked_add(v.offset)
                 {
-                    resolved.push((v, total));
+                    let range = if let Some(ranges) = r.slot_ranges {
+                        let Some(pc) = ranges.get(slot as usize) else { continue };
+                        if pc.is_empty() || u64::from(pc.end) > r.size {
+                            continue;
+                        }
+                        Some(pc)
+                    } else {
+                        None
+                    };
+                    resolved.push((v, total, range));
                 }
             }
         }
@@ -604,16 +626,37 @@ pub(crate) fn emit<'a>(
         }
         if has_children {
             info.extend_from_slice(&[1, frame_base_op(arch, r.frame_base)]);
-            for &(v, fb_off) in &resolved {
-                info.push(if v.arg { 4 } else { 5 });
+            for &(v, fb_off, range) in &resolved {
+                let code = if v.arg { 4 } else { 5 };
+                info.push(if range.is_some() { code + 4 } else { code });
                 emit_strp(&mut info, &mut strtab, &mut strp_relocs, &v.name)?;
                 let tidx = type_index[&(v.type_name.as_str(), v.type_size, v.type_kind)];
                 info.extend_from_slice(&type_at[tidx].to_le_bytes());
                 expr.clear();
                 expr.push(0x91); // DW_OP_fbreg
                 sleb(&mut expr, fb_off);
-                uleb(&mut info, expr.len() as u64);
-                info.extend_from_slice(&expr);
+                if let Some(pc) = range {
+                    let offset = u32::try_from(locations.len()).map_err(|_| ObjectError("DWARF location list overflow".into()))?;
+                    if macho {
+                        info.extend_from_slice(&offset.to_le_bytes());
+                    } else {
+                        loc_offsets.push((info.len() as u64, offset));
+                        info.extend_from_slice(&[0; 4]);
+                    }
+                    // Select the function as base, independent of the CU's
+                    // low_pc and the linker's ordering of text sections.
+                    locations.extend_from_slice(&u64::MAX.to_le_bytes());
+                    loc_relocs.push((locations.len() as u64, r.sym, r.addend));
+                    locations.extend_from_slice(&[0; 8]);
+                    locations.extend_from_slice(&u64::from(pc.start).to_le_bytes());
+                    locations.extend_from_slice(&u64::from(pc.end).to_le_bytes());
+                    locations.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+                    locations.extend_from_slice(&expr);
+                    locations.extend_from_slice(&[0; 16]);
+                } else {
+                    uleb(&mut info, expr.len() as u64);
+                    info.extend_from_slice(&expr);
+                }
                 uleb(&mut info, if (v.file as usize) < dbg.files.len() { v.file as u64 + 1 } else { 0 });
                 uleb(&mut info, v.line as u64);
             }
@@ -629,6 +672,38 @@ pub(crate) fn emit<'a>(
         obj.add_relocation(info_sec, Relocation { offset: at, symbol: sym, addend, flags: abs(64) }).map_err(err)?;
     }
     let mut created_local_syms = 0usize;
+    if !locations.is_empty() {
+        let loc_sec = section(obj, "loc");
+        obj.append_section_data(loc_sec, &locations, 1);
+        for (offset, symbol, addend) in loc_relocs {
+            obj.add_relocation(
+                loc_sec,
+                Relocation {
+                    offset,
+                    symbol,
+                    addend,
+                    flags: abs(64),
+                },
+            )
+            .map_err(err)?;
+        }
+        if !macho {
+            let symbol = obj.section_symbol(loc_sec);
+            created_local_syms += 1;
+            for (offset, addend) in loc_offsets {
+                obj.add_relocation(
+                    info_sec,
+                    Relocation {
+                        offset,
+                        symbol,
+                        addend: i64::from(addend),
+                        flags: abs(32),
+                    },
+                )
+                .map_err(err)?;
+            }
+        }
+    }
     if !macho {
         // Section offsets are relocated on ELF (the linker
         // concatenates or merges the sections); Mach-O keeps them as written.
@@ -879,10 +954,50 @@ mod tests {
         // A at 0 (12 bytes), B at 16 (10, after padding), C at 26 (no line
         // of its own), D at 40. Listed out of address order.
         let fns = [
-            DebugRange { sym, addend: 16, size: 10, func: &f20, linkage_name: "", rows: &b, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 0, size: 12, func: &f7, linkage_name: "", rows: &a, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 40, size: 8, func: &f20, linkage_name: "", rows: &d, frame_base: DebugFrameBase::Cfa, slots: &[] },
-            DebugRange { sym, addend: 26, size: 6, func: &f0, linkage_name: "", rows: &c, frame_base: DebugFrameBase::Cfa, slots: &[] },
+            DebugRange {
+                sym,
+                addend: 16,
+                size: 10,
+                func: &f20,
+                linkage_name: "",
+                rows: &b,
+                frame_base: DebugFrameBase::Cfa,
+                slots: &[],
+                slot_ranges: None,
+            },
+            DebugRange {
+                sym,
+                addend: 0,
+                size: 12,
+                func: &f7,
+                linkage_name: "",
+                rows: &a,
+                frame_base: DebugFrameBase::Cfa,
+                slots: &[],
+                slot_ranges: None,
+            },
+            DebugRange {
+                sym,
+                addend: 40,
+                size: 8,
+                func: &f20,
+                linkage_name: "",
+                rows: &d,
+                frame_base: DebugFrameBase::Cfa,
+                slots: &[],
+                slot_ranges: None,
+            },
+            DebugRange {
+                sym,
+                addend: 26,
+                size: 6,
+                func: &f0,
+                linkage_name: "",
+                rows: &c,
+                frame_base: DebugFrameBase::Cfa,
+                slots: &[],
+                slot_ranges: None,
+            },
         ];
         // Every row at its address, and the ends of the sequences.
         let decode_program = |p: &[u8], relocs: &[(u64, SymbolId, i64)]| {
@@ -939,7 +1054,7 @@ mod tests {
                 .map(|(&size, func)| {
                     let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
                     obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
-                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[] }
+                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, linkage_name: &func.linkage_name, rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[], slot_ranges: None }
                 })
                 .collect();
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
@@ -1008,8 +1123,8 @@ mod tests {
                 level: DebugLevel::Full,
             };
             let fns = [
-                DebugRange { sym: s0, addend: 0, size: 8, func: &dbg.funcs[0], linkage_name: "", rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[(0, -24)] },
-                DebugRange { sym: s1, addend: 0, size: 8, func: &dbg.funcs[1], linkage_name: "", rows: &[], frame_base: DebugFrameBase::StackPointer, slots: &[(0, 16)] },
+                DebugRange { sym: s0, addend: 0, size: 8, func: &dbg.funcs[0], linkage_name: "", rows: &[], frame_base: DebugFrameBase::Cfa, slots: &[(0, -24)], slot_ranges: None },
+                DebugRange { sym: s1, addend: 0, size: 8, func: &dbg.funcs[1], linkage_name: "", rows: &[], frame_base: DebugFrameBase::StackPointer, slots: &[(0, 16)], slot_ranges: None },
             ];
             emit(&mut obj, &dbg, &fns, &[]).unwrap();
             let bytes = obj.write().unwrap();
@@ -1115,6 +1230,7 @@ mod tests {
                         rows: &[],
                         frame_base: DebugFrameBase::Cfa,
                         slots: &slots,
+                        slot_ranges: None,
                     })
                     .collect();
                 (r, vec![(sym, 0, code.len() as u64)])
@@ -1134,6 +1250,7 @@ mod tests {
                             rows: &[],
                             frame_base: DebugFrameBase::Cfa,
                             slots: &slots,
+                            slot_ranges: None,
                         }
                     })
                     .collect();
@@ -1293,6 +1410,7 @@ mod tests {
                 rows: &[],
                 frame_base: DebugFrameBase::Cfa,
                 slots: &slots,
+                slot_ranges: None,
             })
             .collect();
         let t0 = std::time::Instant::now();

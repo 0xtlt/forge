@@ -485,6 +485,10 @@ pub struct CompiledFunction {
     /// `(slot, offset)` sorted by `slot`. Empty when the function has no debug variables.
     #[serde(default)]
     pub debug_slots: Vec<(u32, i64)>,
+    /// For optimized stack variables, the proven PC interval per slot.
+    /// Empty intervals mean unavailable. None retains unoptimized locations.
+    #[serde(default)]
+    pub debug_slot_ranges: Option<Box<[std::ops::Range<u32>]>>,
     #[serde(default)]
     pub jump_tables: Vec<JumpTable>,
     /// Read-only data the code refers to, placed by the object writer.

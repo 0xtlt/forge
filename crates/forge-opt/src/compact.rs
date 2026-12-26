@@ -323,6 +323,13 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
         };
         g.insts.push(d);
     }
+    g.debug_slot_map = std::mem::take(&mut f.debug_slot_map);
+    for slot in &mut g.debug_slot_map {
+        *slot = smap
+            .get(slot.index())
+            .copied()
+            .unwrap_or(StackSlot::INVALID);
+    }
     if sc.bmap.capacity() <= 1 << 16 && sc.vmap.capacity() <= 1 << 16 && sc.smap.capacity() <= 1 << 16 && sc.sigmap.capacity() <= 1 << 16 {
         let _ = COMPACT_SCRATCH.try_with(|s| *s.borrow_mut() = sc);
     }
@@ -544,6 +551,39 @@ block0(v0: i64):
         let ic_idx = crate::pass_index("instcombine");
         let clean_after_ic = crate::run_pass_indices_with_clean([compact_idx, ic_idx], g, &cx2, 0);
         assert_eq!(clean_after_ic & (1 << compact_idx), 0, "instcombine change must invalidate compact");
+    }
+
+    #[test]
+    fn debug_slots_follow_compaction_and_cached_bodies() {
+        let mut m = parse_module(
+            r#"
+func @vars(i32) export {
+  ss0 = slot 4 align 4
+  ss1 = slot 4 align 4
+  ss2 = slot 4 align 4
+block0(v0: i32):
+  a = stack_addr ss2
+  store v0, a
+  b = stack_addr ss0
+  store v0, b
+  return
+}
+"#,
+        )
+        .unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        f.debug_slot_map = (0..3).map(StackSlot::new).collect();
+        compact(f);
+        let expected = [StackSlot(1), StackSlot::INVALID, StackSlot(0)];
+        assert_eq!(&*f.debug_slot_map, &expected);
+        assert!(forge_ir::sidecar::encode_binary_module(&m).is_err());
+        let bytes = forge_ir::sidecar::encode_wire_module(&m).unwrap();
+        let mut decoded = forge_ir::sidecar::decode_wire_module(&bytes).unwrap();
+        let f = decoded.bodies[0].as_mut().unwrap();
+        assert_eq!(&*f.debug_slot_map, &expected);
+        f.create_stack_slot(4, 4);
+        compact(f);
+        assert_eq!(&*f.debug_slot_map, &expected);
     }
 
     #[test]

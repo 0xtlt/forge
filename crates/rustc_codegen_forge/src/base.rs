@@ -473,6 +473,13 @@ impl<'tcx> ModuleCx<'tcx> {
 
 // ============================================================ function context
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DebugLocals {
+    Off,
+    Pinned,
+    Optimized,
+}
+
 pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub mcx: &'m mut ModuleCx<'tcx>,
     pub tcx: TyCtxt<'tcx>,
@@ -503,10 +510,9 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
-    /// Named arguments and locals live in stack slots (full debug info at
-    /// `-Copt-level=0` on targets emitting variable debug info), so their
-    /// debug locations are frame offsets.
-    pub debug_locals: bool,
+    /// Collect named stack locations. Only unoptimized code forces named
+    /// values into memory. Optimized DWARF tracks existing slots.
+    pub debug_locals: DebugLocals,
     /// The x86 widen, compute and narrow chains of the body, lowered to one
     /// packed instruction each (`crate::simd::find_chains`).
     pub widening: Option<Box<crate::simd::WideningChains>>,
@@ -1050,13 +1056,34 @@ pub(crate) fn debug_loc(mcx: &mut ModuleCx<'_>, span: Span) -> Option<(u32, u32,
 }
 
 /// Stamps instructions in `[before..after)` with the packed source location
-/// of `span` (only called when `after > before`).
+/// of `source` (only called when `after > before`).
 #[inline]
-fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize, span: Span) {
-    if fx.bcx.func.locs.len() < before {
-        fx.bcx.func.locs.resize(before, 0);
+fn stamp_debug_loc(
+    fx: &mut FunctionCx<'_, '_, '_>,
+    before: usize,
+    after: usize,
+    source: SourceInfo,
+    entered: &mut FxHashSet<SourceScope>,
+) {
+    let loc = packed_debug_loc(fx, source.span);
+    fx.bcx.func.locs.resize(before, 0);
+    fx.bcx.func.locs.resize(after, loc);
+    // Only the entry of an inlined scope may borrow the caller's line.
+    let scope = &fx.mir.source_scopes[source.scope];
+    if fx.debug_locals == DebugLocals::Optimized
+        && let Some((_, call)) = scope.inlined
+        && entered.insert(source.scope)
+        && let Some(i) = fx.bcx.func.inline_entry_store(before..after)
+    {
+        let call_loc = packed_debug_loc(fx, call);
+        if call_loc != 0 {
+            fx.bcx.func.locs[i] = call_loc;
+        }
     }
-    let loc = if let Some((prev_span, prev_loc)) = fx.last_debug_span
+}
+
+fn packed_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, span: Span) -> u64 {
+    if let Some((prev_span, prev_loc)) = fx.last_debug_span
         && prev_span == span
     {
         prev_loc
@@ -1074,8 +1101,7 @@ fn stamp_debug_loc(fx: &mut FunctionCx<'_, '_, '_>, before: usize, after: usize,
         };
         fx.last_debug_span = Some((span, loc));
         loc
-    };
-    fx.bcx.func.locs.resize(after, loc);
+    }
 }
 
 /// A function's name as LLVM's CodeView has it: its scope's path, its
@@ -1142,23 +1168,89 @@ fn debug_type_kind(ty: Ty<'_>, size: u32, ptr_bytes: u32) -> forge_ir::DebugType
     }
 }
 
+/// Only describe single-assignment places. A second assignment, a mutable
+/// borrow or a partial definition could leave a stale copy in the slot.
+struct DebugDefinitions(IndexVec<Local, u8>);
+
+impl<'tcx> Visitor<'tcx> for DebugDefinitions {
+    fn visit_local(&mut self, local: Local, context: PlaceContext, location: Location) {
+        let count = &mut self.0[local];
+        match context {
+            PlaceContext::MutatingUse(MutatingUseContext::Store)
+                if location.block == START_BLOCK =>
+            {
+                *count = count.saturating_add(1);
+            }
+            PlaceContext::MutatingUse(_)
+            | PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) => *count = 2,
+            PlaceContext::NonUse(visit::NonUseContext::StorageDead)
+                if location.block == START_BLOCK =>
+            {
+                *count = 2
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Collects named arguments and locals of `fx` that live in stack slots
 /// (see [`FunctionCx::debug_locals`]).
 fn collect_debug_vars(fx: &mut FunctionCx<'_, '_, '_>, func: FuncId) -> Vec<forge_ir::DebugVar> {
-    if !fx.debug_locals || fx.local_map.is_empty() {
+    if fx.debug_locals == DebugLocals::Off
+        || fx.local_map.is_empty()
+        || fx.mir.var_debug_info.is_empty()
+    {
         return Vec::new();
     }
+    let optimized = fx.debug_locals == DebugLocals::Optimized;
+    let bindings = fx.mir.var_debug_info.iter().filter(|var| {
+        !optimized
+            || var
+                .source_info
+                .scope
+                .inlined_instance(&fx.mir.source_scopes)
+                .is_none()
+    });
+    let mut unique = FxHashMap::default();
+    let definitions = optimized.then(|| {
+        // DWARF children are flat. Even a constant or register-only binding
+        // can hide a stack variable, so count names before filtering places.
+        for var in bindings.clone() {
+            unique
+                .entry(var.name)
+                .and_modify(|one| *one = false)
+                .or_insert(true);
+        }
+        let mut defs = DebugDefinitions(IndexVec::from_elem_n(0, fx.mir.local_decls.len()));
+        for arg in fx.mir.args_iter() {
+            defs.0[arg] = 1;
+        }
+        defs.visit_body(fx.mir);
+        defs
+    });
     let ptr_bytes = fx.tcx.data_layout.pointer_size().bytes() as u32;
     let mut vars = Vec::new();
-    for var in &fx.mir.var_debug_info {
+    for var in bindings {
         let VarDebugInfoContents::Place(place) = &var.value else { continue };
         if !place.projection.is_empty() {
             continue;
         }
         let Some(ptr) = fx.local_map.get(place.local).and_then(|p| p.try_to_ptr()) else { continue };
         let PointerBase::Stack(slot) = ptr.base else { continue };
+        if let Some(defs) = &definitions
+            && (defs.0[place.local] != 1 || var.composite.is_some() || !unique[&var.name])
+        {
+            continue;
+        }
         let span = var.source_info.span;
         let layout = fx.layout_of(fx.monomorphize(fx.mir.local_decls[place.local].ty));
+        if optimized
+            && (ptr.offset != 0
+                || !matches!(layout.backend_repr, BackendRepr::Scalar(_))
+                || !layout.ty.is_freeze(fx.tcx, fx.typing_env()))
+        {
+            continue;
+        }
         let Ok(type_size) = u32::try_from(layout.size.bytes()) else { continue };
         let Some((file, line, _)) = debug_loc(fx.mcx, span) else { continue };
         let type_name = rustc_codegen_ssa::debuginfo::type_names::compute_debuginfo_type_name(fx.tcx, layout.ty, true);
@@ -1236,11 +1328,20 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let target_supports_debug_vars = matches!(
         tcx.sess.target.arch,
         rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
-    ) && (!tcx.sess.target.is_like_windows || tcx.sess.target.is_like_msvc);
-    let debug_locals = mcx.module.decls.debug.is_some()
-        && tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full
-        && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
-        && target_supports_debug_vars;
+    ) && (!tcx.sess.target.is_like_windows
+        || tcx.sess.target.is_like_msvc);
+    let debug_locals = if mcx.module.decls.debug.is_none()
+        || tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::Full
+        || !target_supports_debug_vars
+    {
+        DebugLocals::Off
+    } else if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        DebugLocals::Pinned
+    } else if tcx.sess.target.is_like_windows {
+        DebugLocals::Off
+    } else {
+        DebugLocals::Optimized
+    };
     let mut ssa = std::mem::take(&mut mcx.ssa);
     let debug_vars;
     {
@@ -1277,6 +1378,9 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     if !debug_vars.is_empty()
         && let Some(dbg) = mcx.module.decls.debug.as_mut()
     {
+        if debug_locals == DebugLocals::Optimized {
+            func.debug_slot_map = (0..func.slots.len()).map(StackSlot::new).collect();
+        }
         dbg.vars.extend(debug_vars);
     }
     if mcx.unwind {
@@ -1788,6 +1892,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     fx.widening = crate::simd::find_chains(fx);
     let reachable = traversal::mono_reachable_as_bitset(fx.mir, fx.tcx, fx.instance);
     let predecessors = fx.mir.basic_blocks.predecessors();
+    let mut entered = FxHashSet::default();
     for (bb, bb_data) in fx.mir.basic_blocks.iter_enumerated() {
         fx.assumed_condition = None;
         let block = fx.get_block(bb);
@@ -1823,14 +1928,14 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
                 codegen_stmt(fx, stmt);
                 let after = fx.bcx.func.insts.len();
                 if after > before {
-                    stamp_debug_loc(fx, before, after, stmt.source_info.span);
+                    stamp_debug_loc(fx, before, after, stmt.source_info, &mut entered);
                 }
             }
             let before = fx.bcx.func.insts.len();
             codegen_terminator(fx, bb, bb_data);
             let after = fx.bcx.func.insts.len();
             if after > before {
-                stamp_debug_loc(fx, before, after, bb_data.terminator().source_info.span);
+                stamp_debug_loc(fx, before, after, bb_data.terminator().source_info, &mut entered);
             }
         } else {
             for stmt in &bb_data.statements {
