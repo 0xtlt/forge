@@ -3,7 +3,7 @@
 //! type-checked while the backend crates are being worked on).
 
 #[cfg(feature = "backend")]
-pub(crate) use forge::{CompileOptions, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, compile_module_hooked, ir, phase_times, enable_phase_times};
+pub(crate) use forge::{CompileOptions, FramePointers, InlinePolicy, OptLevel, PgoMode, SystemAlloc, TlsModel, TlsOptions, compile_module, compile_module_deferred_with_marker, deferred_symbol, DEFERRED_SYMBOL_PREFIX, LTO_MODULE_PREFIX, lto_module_symbol, marker_object, compile_module_hooked, ir, phase_times, enable_phase_times};
 
 /// The WebAssembly 2.0 features Forge's wasm32 code needs, and which of
 /// them a build's flags leave on.
@@ -159,6 +159,12 @@ mod stub {
     pub(crate) const DEFERRED_SYMBOL_PREFIX: &str = "__forge_deferred_native_code_";
 
     pub(crate) fn deferred_symbol(_: &std::path::Path, _: Option<&str>) -> Option<String> { None }
+
+    pub(crate) const LTO_MODULE_PREFIX: &str = "__forge_lto_module_";
+
+    pub(crate) fn lto_module_symbol(_: &std::path::Path) -> Option<String> { None }
+
+    pub(crate) fn marker_object(_: &str, _: &str) -> Result<Vec<u8>, String> { Ok(Vec::new()) }
 
     pub(crate) fn compile_module_deferred_with_marker(
         _m: ir::Module,
