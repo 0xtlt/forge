@@ -696,22 +696,26 @@ fn demote_uses(g: &mut Function, color: &mut Vec<Option<Color>>, mut uses: Vec<(
         }
     }
     for (b, v) in uses {
-        // Before the first use; for a use by an invoke, before its call.
-        let insts = g.block_insts(b);
-        let uses_v = |i: Inst| {
-            let mut u = false;
-            g.for_each_arg(i, |a| u |= a == v);
-            u
-        };
-        let mut first = insts.iter().position(|&i| uses_v(i)).unwrap();
-        if let (InstData::Invoke { .. }, Some(c)) = (g.inst(insts[first]), g.invoking_call(b)) {
-            first = first.min(insts.iter().position(|&i| i == c).unwrap());
-        }
-        let ty = g.value_type(v);
-        let nv = load_slot(g, b, slot[&v], ty, Some(first));
-        let rest: Vec<Inst> = g.block_insts(b)[first + 2..].to_vec();
-        for i in rest {
-            g.map_args(i, |a| if a == v { nv } else { a });
+        // The arguments of a normal edge split above are read in the block on
+        // that edge now; `b` itself may read the value too, or not at all.
+        for b in std::iter::once(b).chain(normal_edge.get(&b).copied()) {
+            // Before the first use; for a use by an invoke, before its call.
+            let insts = g.block_insts(b);
+            let uses_v = |i: Inst| {
+                let mut u = false;
+                g.for_each_arg(i, |a| u |= a == v);
+                u
+            };
+            let Some(mut first) = insts.iter().position(|&i| uses_v(i)) else { continue };
+            if let (InstData::Invoke { .. }, Some(c)) = (g.inst(insts[first]), g.invoking_call(b)) {
+                first = first.min(insts.iter().position(|&i| i == c).unwrap());
+            }
+            let ty = g.value_type(v);
+            let nv = load_slot(g, b, slot[&v], ty, Some(first));
+            let rest: Vec<Inst> = g.block_insts(b)[first + 2..].to_vec();
+            for i in rest {
+                g.map_args(i, |a| if a == v { nv } else { a });
+            }
         }
     }
     Ok(())

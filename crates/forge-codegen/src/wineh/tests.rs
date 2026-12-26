@@ -1298,6 +1298,132 @@ block8:
     assert_eq!(runs[1], "1: side 1, drop 3, catch_fn 1 7, side 1, catch_fn 1 7 -> Ok([i64:3])");
 }
 
+/// Outlines a loop that `n = call @len(arg)` enters with `invoke
+/// block2(zero)`. Both calls under the catch continue at block6, which
+/// reaches the reads of `n` and that edge again: `n` is stored on the edge,
+/// whose argument comes from a slot too. Returns the runs for 1 and 3.
+fn an_edge_argument_beside_a_stored_result(arg: &str) -> Vec<String> {
+    let m = module(&format!(
+        "func @len(i64) -> i64 local {{
+block0(x: i64):
+  two = iconst.i64 2
+  return two
+}}
+func @f(i64) -> i64 export {{
+block0(a: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(k: i64):
+  n = call @len({arg})
+  invoke block2(zero), unwind block9
+block2(i: i64):
+  c = icmp ult i, n
+  brif c, block3, block7
+block3:
+  call @side(i)
+  invoke block4, catch block5
+block4:
+  call @side(k)
+  invoke block6, catch block8
+block5: cold
+  e1 = landingpad
+  jump block10(e1)
+block6:
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block2(i2)
+block7:
+  step = iconst.i64 1
+  k2 = iadd k, step
+  d = icmp ult k2, a
+  brif d, block1(k2), block11
+block8: cold
+  e2 = landingpad
+  jump block10(e2)
+block9: cold
+  e3 = landingpad
+  call @_Unwind_Resume(e3)
+  trap 1
+block10(e: i64): cold
+  call @catch_fn(i, e)
+  jump block6
+block11:
+  return n
+}}"
+    ));
+    let (o, runs) = outline_alike(&m, "f", &[1, 3]);
+    let f = func(&m, "f");
+    let zero = f.first_result(f.block_insts(block(f, 0))[0]);
+    let p = &o.funclets[0].func;
+    for &b in p.layout.iter().filter(|&&b| b != block(f, 0)) {
+        for &x in p.block_insts(b) {
+            p.for_each_arg(x, |v| assert!(v != zero, "{b} reads zero from a register"));
+        }
+    }
+    runs
+}
+
+const EDGE_ARGUMENT_RUNS: [&str; 2] = [
+    "1: side 0, side 0, side 1, catch_fn 1 7 -> Ok([i64:2])",
+    "3: side 0, side 0, side 1, catch_fn 1 7, side 0, side 1, catch_fn 0 7, side 1, catch_fn 1 7, \
+     side 0, side 2, side 1, catch_fn 1 7 -> Ok([i64:2])",
+];
+
+#[test]
+fn an_edge_argument_beside_a_stored_result_is_read_from_its_slot() {
+    // Only the edge reads zero in block1.
+    assert_eq!(an_edge_argument_beside_a_stored_result("k"), EDGE_ARGUMENT_RUNS);
+}
+
+#[test]
+fn an_edge_argument_the_call_reads_too_is_read_from_its_slot() {
+    // The call and the edge both read zero, in two blocks once `n` is
+    // stored.
+    assert_eq!(an_edge_argument_beside_a_stored_result("zero"), EDGE_ARGUMENT_RUNS);
+}
+
+#[test]
+fn an_edge_argument_from_the_parent_is_read_from_its_slot_in_a_handler() {
+    // No landing is shared: the handler's call returns `n`, which the
+    // handler nested in it reads, on an edge that passes the parent's `w`.
+    let m = module(
+        "func @len(i64) -> i64 local {
+block0(x: i64):
+  two = iconst.i64 2
+  return two
+}
+func @f(i64) -> i64 export {
+block0(a: i64):
+  three = iconst.i64 3
+  w = imul a, three
+  call @side(a)
+  invoke block1, catch block2
+block1:
+  return w
+block2: cold
+  e1 = landingpad
+  call @catch_fn(a, e1)
+  n = call @len(a)
+  invoke block3(w), catch block4
+block3(x: i64): cold
+  call @side(x)
+  one = iconst.i64 1
+  call @side(one)
+  invoke block1, catch block5
+block4: cold
+  e2 = landingpad
+  call @catch_fn(a, e2)
+  jump block1
+block5: cold
+  e3 = landingpad
+  call @catch_fn(n, e3)
+  jump block1
+}",
+    );
+    let (_, runs) = outline_alike(&m, "f", &[0, 1]);
+    assert_eq!(runs, ["0: side 0 -> Ok([i64:0])", "1: side 1, catch_fn 1 7, side 3, side 1, catch_fn 2 7 -> Ok([i64:3])"]);
+}
+
 #[test]
 fn a_catch_inside_a_handler_is_outlined_from_it() {
     let m = module(
