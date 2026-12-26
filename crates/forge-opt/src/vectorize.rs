@@ -1188,7 +1188,8 @@ struct Plan {
     inv: Vec<InvLoad>,
     /// Stores and the bytes of [`Plan::inv`] they must be checked against.
     inv_checks: Vec<(Inst, InvRange)>,
-    /// Target vector register width in bits: 128, 256, or the qword-scan-only 512.
+    /// Active bits per part. The 64-bit byte remainder uses the low half of
+    /// v128. Full parts use 128, 256, or the qword-scan-only 512 bits.
     vec_bits: u32,
     /// Maximum lane width in bits among vectorized values (`8`, `16`, `32`, or `64`).
     w: u32,
@@ -1479,7 +1480,7 @@ impl Plan {
         (self.vec_bits / self.w) / self.group
     }
 
-    /// Bytes per full vector (`16` for `v128`, `32` for `v256`).
+    /// Active bytes per part.
     fn vec_bytes(&self) -> u32 {
         self.vec_bits / 8
     }
@@ -6858,6 +6859,31 @@ fn zmm_qred_ok(f: &Function, plan: &Plan) -> bool {
     })
 }
 
+/// Only duplicate a direct in-place byte map with an invariant addend.
+/// Both entries to the remainder must have fewer than 16 iterations left:
+/// the main guard can fail only because there is no full vector.
+fn sat_add_byte_tail(f: &Function, p: &Plan) -> bool {
+    if !p.aarch64 || p.w != 8 || p.uf != 1 || p.group != 1 || p.vec_bits != 128
+        || p.exit.is_some() || !p.guards.is_empty() || !p.checks.is_empty() || !p.inv.is_empty()
+        || !matches!(p.params.as_slice(), [ParamKind::Ind { step: 1 }])
+    {
+        return false;
+    }
+    let iv = f.block_params(p.h)[0];
+    let mut stores = p.body.iter().filter_map(|&i| match *f.inst(i) {
+        InstData::Store { value, addr, offset, .. } => Some((value, f.resolve(addr), offset)),
+        _ => None,
+    });
+    let Some((v, addr, 0)) = stores.next() else { return false };
+    if addr != iv || stores.next().is_some() { return false; }
+    let Some(&InstData::Select { cond, args: [a, b] }) = f.value_inst_data(v) else { return false };
+    let Some((x, y)) = match_u8_sat_add(f, cond, a, b) else { return false };
+    let loaded = |v| matches!(f.value_inst_data(v),
+        Some(&InstData::Load { ty: Type::I8, addr, offset: 0, .. }) if f.resolve(addr) == iv);
+    let invariant = |v| matches!(p.kinds.get(&v), Some(Kind::Uni { stride: 0, hoist: true }));
+    (loaded(x) && invariant(y)) || (loaded(y) && invariant(x))
+}
+
 fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: bool) {
     let bounded = bounded_byte_sad(f, plan)
         .map(|accumulator| BoundedReduction { accumulator, min_trips: SAD_MIN_TRIPS, max_trips: SAD_MAX_TRIPS, ordinary: None })
@@ -6868,7 +6894,16 @@ fn transform(f: &mut Function, plan: &mut Plan, allow_versioning: bool, zmm: boo
     // Preserve the original edge arguments even when the ordinary vector
     // guard takes them directly instead of introducing block parameters.
     let entries: Vec<_> = bounded.map(|_| plan.entries.iter().map(|&(t, e)| (edge(f, t, e as usize), t, e)).collect()).unwrap_or_default();
-    let normal = if plan.uf as usize >= WIDE_UF || (plan.narrowed && plan.uf > 1 && plan.vf() * plan.uf >= 32) {
+    let normal = if allow_versioning && sat_add_byte_tail(f, plan) {
+        // Reuse the ordinary guard and exact-width load/store helpers. Both
+        // the skipped main loop and its exit pass the current pointer here.
+        // At most one iteration runs. Keep the normal latch so runroll
+        // recognizes the scalar remainder and leaves it alone.
+        plan.vec_bits = 64;
+        let tail = vector_loop(f, plan, 1, None, None, true);
+        plan.vec_bits = 128;
+        vector_loop(f, plan, 1, Some(tail), None, false)
+    } else if plan.uf as usize >= WIDE_UF || (plan.narrowed && plan.uf > 1 && plan.vf() * plan.uf >= 32) {
         // A wide iteration takes `uf` vectors: the loop after it takes one
         // at a time, so that fewer than `uf` do not run as scalars.
         let tail = vector_loop(f, plan, 1, None, None, true);
@@ -13779,12 +13814,22 @@ block0(skip: i64, n: i64):
     #[test]
     fn aarch64_u8_sat_add_refines() {
         let src = sat_add_source();
-        let cases: Vec<_> = [0, 1, 7].into_iter().flat_map(|skip| {
-            [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257]
+        let mut cases: Vec<_> = [0, 1, 7].into_iter().flat_map(|skip| {
+            [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 39, 40, 41, 63, 64, 65, 255, 256, 257]
                 .into_iter().map(move |n| (vec![Val::i64(skip), Val::i64(n)], true))
         }).collect();
+        // End exactly at the allocation boundary, including the half-vector tail.
+        for n in [7, 8, 9, 24, 25] {
+            cases.push((vec![Val::i64(272 - n), Val::i64(n)], true));
+        }
         let varying = src.replace("sum, carry = uadd_overflow x, k", "y = isub x, k\n  sum, carry = uadd_overflow x, y");
-        for input in [src.clone(), src.replace("x, k", "k, x"), src.replace("x, k", "x, x"), varying] {
+        for (input, simple) in [
+            (src.clone(), true),
+            (src.replace("x, k", "k, x"), true),
+            (src.replace("k = iconst.i8 13", "k = trunc.i8 n"), true),
+            (src.replace("x, k", "x, x"), false),
+            (varying, false),
+        ] {
             for level in [crate::OptLevel::O2, crate::OptLevel::O3] {
                 let (original, optimized, changed) = vectorize_kernel_flags(&input, level, true, false);
                 assert!(changed, "{level:?}: {input}");
@@ -13796,7 +13841,27 @@ block0(skip: i64, n: i64):
                         f.value_inst_data(v), Some(InstData::VBinary { op: BinaryOp::Umin, shape: VecShape::I8x16, .. })
                     ))
                 }).count();
-                assert_eq!(clamped_adds, 1, "a single 16-byte vector should take the SIMD path at {level:?}");
+                let tail = simple && level == crate::OptLevel::O3;
+                assert_eq!(clamped_adds, 1 + usize::from(tail));
+                let has_load = |ty| f.layout_insts().any(|(_, i)| matches!(
+                    *f.inst(i), InstData::Load { ty: t, .. } if t == ty
+                ));
+                assert!(has_load(Type::V128));
+                assert_eq!(has_load(Type::I64), tail);
+                let partial = f.layout_insts().find_map(|(block, i)| match *f.inst(i) {
+                    InstData::Store { value, .. } if f.value_type(value) == Type::I64 => Some(block),
+                    _ => None,
+                });
+                assert_eq!(partial.is_some(), tail);
+                if tail {
+                    let cfg = Cfg::compute(f);
+                    let scalar_body = f.layout_insts().find_map(|(block, i)| match *f.inst(i) {
+                        InstData::Store { value, .. } if f.value_type(value) == Type::I8 => Some(block),
+                        _ => None,
+                    }).unwrap();
+                    let &[header] = cfg.preds(scalar_body) else { panic!("expected scalar body") };
+                    assert!(is_vector_tail(f, &cfg, header, 0));
+                }
                 check_kernel_refines(&original, &optimized, &cases);
             }
         }
