@@ -1823,12 +1823,17 @@ impl<'a> Lower<'a> {
                 InstData::Binary { op: BinaryOp::Band, args } => {
                     ty == Type::I32 || (ty.bits() < 32 && (self.iconst(args[0]).is_some() || self.iconst(args[1]).is_some()))
                 }
-                // A logical shift right by a constant is `ubfx w` (`lsr w`),
-                // by a register `lsr w` for 32 bits.
+                // A logical shift right by a nonzero constant is `ubfx w`
+                // (`lsr w`); a variable narrow LSR first zero-extends its
+                // input. Both forms clear the bits above the result type.
                 InstData::Binary { op: BinaryOp::Ushr, args } => match self.iconst(args[1]) {
                     Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
-                    None => ty.bits() == 32,
+                    None => ty.bits() <= 32,
                 },
+                // The narrow variable left rotate extracts its result lane
+                // with UBFM, unlike a constant rotate or variable RORV.
+                InstData::Binary { op: BinaryOp::Rotl, args }
+                    if matches!(ty, Type::I8 | Type::I16) && self.iconst(args[1]).is_none() => true,
                 // The other 32-bit shifts and rotates are `lsl/asr/ror w`
                 // (`ubfm/sbfm/extr w`, `lslv/asrv/rorv w`), unless a
                 // constant amount is 0 modulo 32 (a plain `mov`).
@@ -1848,9 +1853,11 @@ impl<'a> Lower<'a> {
                         | BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
                     ..
                 } => ty == Type::I32,
+                // All these counts are bounded by the operand width and
+                // emitted into W for narrow integers, including zero input.
+                InstData::Unary { op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt, .. } => ty.bits() <= 32,
                 InstData::Unary {
-                    op: UnaryOp::Sext | UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Clz | UnaryOp::Ctz
-                        | UnaryOp::Popcnt | UnaryOp::Bswap | UnaryOp::Bitrev
+                    op: UnaryOp::Sext | UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap | UnaryOp::Bitrev
                         | UnaryOp::FToSSat | UnaryOp::FToUSat,
                     ..
                 } => ty == Type::I32,
@@ -2418,6 +2425,11 @@ impl<'a> Lower<'a> {
                 let from = self.ty(arg).bits();
                 if self.c.alias[v.index()] != NONE { w(arg) } else { w(arg).min(from) }
             }
+            // REV16 W swaps within each halfword. If the upper halfword
+            // was clear (e.g. a halfword load), it remains clear, and the
+            // W destination clears any bits above the low word as well.
+            InstData::Unary { op: UnaryOp::Bswap, arg, .. }
+                if b == 16 && self.known_width(arg, false, depth - 1) <= 16 => 16,
             // `Select` lowers to `csel`/`csinc` in `w` form for `<= 32` bits
             // (avoiding narrow const-pair `csinv`/`csneg` that set upper bits).
             InstData::Select { args: [a, b_arg], .. }
