@@ -438,6 +438,7 @@ mod streaming_tests {
             cold,
             debug_frame_base: DebugFrameBase::Cfa,
             debug_slots: Vec::new(),
+            debug_slot_ranges: None,
             jump_tables: Vec::new(),
             constants: Vec::new(),
         }

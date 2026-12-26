@@ -209,6 +209,10 @@ pub struct Function {
     /// function params.
     pub layout: Vec<Block>,
     pub slots: Vec<StackSlotData>,
+    /// For optimized variable locations, maps the original debug slot
+    /// numbers to the current slots. Eliminated slots become INVALID.
+    #[serde(skip)]
+    pub debug_slot_map: Box<[StackSlot]>,
     pub sigs: Vec<Signature>,
     pub switches: Vec<SwitchData>,
     /// Entry params (by index) pointing to memory that stays unchanged and
@@ -558,6 +562,22 @@ impl Function {
         }
         self.results.push(Results { first, len: result_tys.len() as u16 });
         inst
+    }
+
+    /// A stack address can fold into a store. Use the first store as the
+    /// inline call site only when another memory access on the same line
+    /// can still carry the callee's location.
+    pub fn inline_entry_store(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        let mut effects = range.filter(|&i| !self.insts[i].is_pure());
+        let first = effects.next()?;
+        let next = effects.next()?;
+        (matches!(self.insts[first], InstData::Store { .. })
+            && matches!(
+                self.insts[next],
+                InstData::Store { .. } | InstData::Load { .. }
+            )
+            && self.locs.get(first)? == self.locs.get(next)?)
+        .then_some(first)
     }
 
     /// Gives `to` the source location of `from` (debug info: nothing to do

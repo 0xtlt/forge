@@ -577,6 +577,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "gimli"
+version = "0.32.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1360,6 +1366,7 @@ dependencies = [
  "forge-interp",
  "forge-ir",
  "forge-wasm",
+ "gimli",
  "object 0.37.3",
  "rustc-hash",
  "smallvec",

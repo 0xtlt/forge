@@ -229,6 +229,15 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.stack_protector != crate::StackProtector::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support stack_protector"));
     }
+    if module
+        .defined_funcs()
+        .any(|(_, f)| !f.debug_slot_map.is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "forge-lto 3 does not support debug slot maps",
+        ));
+    }
     if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
     }
@@ -1485,7 +1494,8 @@ block0(v0: i64):
         // Legacy forge-lto 3 rejects non-None opt_size.
         assert!(encode_binary_module(&m).is_err());
 
-        // Wire byte[1] holds opt_cap (bits 0..2) | opt_size (bits 4..6); reserved bits and opt_size=3 fail decode.
+        // Wire byte[1] holds opt_cap (bits 0..2), opt_size (bits 4..6) and
+        // a slot map flag (bit 6). No map is present in this body.
         let mut bytes = Vec::new();
         crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), m.body(f_none).unwrap(), false);
         assert_eq!(bytes[1], 3);

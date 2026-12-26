@@ -3276,11 +3276,63 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+mod debuginfo;
+
+#[test]
+fn debuginfo_omits_reassigned_and_promoted_values() {
+    use object::{Object as _, ObjectSection as _};
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("debug-reassigned");
+    let src = dir.join("reassigned.rs");
+    std::fs::write(
+        &src,
+        r#"#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn probe(arg: u32) -> u32 {
+    let mut rewritten = arg;
+    std::hint::black_box(&rewritten);
+    rewritten = rewritten.wrapping_add(1);
+    std::hint::black_box(&rewritten);
+    let promoted = arg.wrapping_add(2);
+    rewritten.wrapping_add(promoted)
+}
+"#,
+    )
+    .unwrap();
+    let obj = dir.join("reassigned.o");
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--crate-type=lib",
+            "-Copt-level=2",
+            "-Cdebuginfo=2",
+            "-Csplit-debuginfo=off",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(&obj).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let strings = file.section_by_name(".debug_str").unwrap().data().unwrap();
+    for name in [b"rewritten".as_slice(), b"promoted"] {
+        assert!(!strings.split(|&b| b == 0).any(|s| s == name));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Regression test for debuginfo locals:
 /// - Functions with an uninhabited argument do not panic at `-Copt-level=0 -Cdebuginfo=2`.
 /// - Local functions keep bare DWARF names (no undocumented crate prefix), so
-///   `b small_leaf` resolves and `.debug_info` omits variable DIEs at non-full
-///   debuginfo or `-O1+`.
+///   `b small_leaf` resolves. Non-full debug levels omit variable DIEs.
 /// - `prologue_end` lands after prelude argument spills so breaking by function
 ///   name (`b small_leaf`) shows exact argument values in `lldb`.
 #[test]
@@ -3361,12 +3413,11 @@ fn main() {
         assert!(v.status.success(), "dwarfdump --verify failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
     }
 
-    // 2. Non-full debuginfo (-Cdebuginfo=1, line-tables-only) and -O2 -Cdebuginfo=2:
-    //    bare name `small_leaf` and zero variable DIEs (abbrev only has tags 1 and 2).
+    // 2. Limited and line-table modes keep the bare name and omit variable DIEs.
     for (label, flags) in [
         ("g1-o0", vec!["-Copt-level=0", "-Cdebuginfo=1"]),
         ("lt-o0", vec!["-Copt-level=0", "-Cdebuginfo=line-tables-only"]),
-        ("g2-o2", vec!["-Copt-level=2", "-Cdebuginfo=2"]),
+        ("g1-o2", vec!["-Copt-level=2", "-Cdebuginfo=1"]),
     ] {
         let obj = dir.join(format!("vars-{label}.o"));
         let mut cmd = rustc();

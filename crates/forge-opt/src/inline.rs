@@ -6614,9 +6614,7 @@ fn inline_call_ex(
             f.insts.push(d);
         }
     }
-    // Debug info: an instruction of the body keeps its source location
-    // (the line table has the callee's line; the frame is the caller's,
-    // there are no inlined-subroutine records), or has the call's.
+    // Keep the callee's locations, falling back to the call for missing rows.
     if call_loc != 0 || !callee.locs.is_empty() {
         f.locs.resize(first_clone, 0);
         f.locs.extend(
@@ -6624,6 +6622,14 @@ fn inline_call_ex(
                 .flat_map(|cb| callee.block_insts(cb))
                 .map(|&ci| callee.locs.get(ci.index()).copied().filter(|&l| l != 0).unwrap_or(call_loc)),
         );
+        let entry_end = first_clone + callee.block_insts(centry).len();
+        if call_loc != 0
+            && let Some(debug) = decls.and_then(|d| d.debug.as_ref())
+            && debug.level == DebugLevel::Full
+            && let Some(i) = f.inline_entry_store(first_clone..entry_end)
+        {
+            f.locs[i] = call_loc;
+        }
     }
     if scope && !smap.is_empty() {
         scope_inlined_slots(f, first_clone, &smap, b, &mut scoped_here);

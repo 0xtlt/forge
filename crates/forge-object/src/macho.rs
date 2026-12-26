@@ -1042,6 +1042,7 @@ fn build<'a>(
                     rows: &funcs[k].1.lines,
                     frame_base: funcs[k].1.debug_frame_base,
                     slots: &funcs[k].1.debug_slots,
+                    slot_ranges: funcs[k].1.debug_slot_ranges.as_deref(),
                 })
             })
             .collect();

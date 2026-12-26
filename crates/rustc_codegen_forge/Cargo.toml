@@ -17,6 +17,7 @@ rustc-hash.workspace = true
 object = { workspace = true, features = ["read_core", "archive"] }
 
 [dev-dependencies]
+gimli = { version = "0.32", default-features = false, features = ["read"] }
 forge-interp = { path = "../forge-interp" }
 
 [target.'cfg(not(windows))'.dependencies]

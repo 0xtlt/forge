@@ -1610,6 +1610,7 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
         Some(true) => 2,
     };
     let has_tail = !f.slots.is_empty()
+        || !f.debug_slot_map.is_empty()
         || !f.sigs.is_empty()
         || !f.switches.is_empty()
         || !f.ro_args.is_empty()
@@ -1625,7 +1626,14 @@ pub(crate) fn write_function(w: &mut Writer<'_>, f: &Function, include_header: b
     let locs_flag = if f.locs.is_empty() { 0 } else { LOCS_COLUMNS };
     w.u8(fp16 | ((f.pre_opt as u8) << 2) | ((has_tail as u8) << 3) | ((f.ptr_32 as u8) << 4) | (f.stack_protector.bits() << 5) | locs_flag);
     debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
-    w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4));
+    let has_debug_slots = !f.debug_slot_map.is_empty();
+    w.u8((f.opt_cap & 0x03) | ((f.opt_size.bits() & 0x03) << 4) | ((has_debug_slots as u8) << 6));
+    if has_debug_slots {
+        w.len(f.debug_slot_map.len());
+        for slot in &f.debug_slot_map {
+            w.varu32(slot.0);
+        }
+    }
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1803,9 +1811,21 @@ pub(crate) fn read_function(
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
     let opt_byte = r.u8()?;
-    if (opt_byte & !0x33) != 0 {
+    if (opt_byte & !0x73) != 0 {
         return Err(invalid());
     }
+    let debug_slot_map = if opt_byte & 0x40 != 0 {
+        let (n, mut slots) = r.vec(1)?;
+        if !has_tail || n == 0 {
+            return Err(invalid());
+        }
+        for _ in 0..n {
+            slots.push(StackSlot(r.varu32()?));
+        }
+        slots.into_boxed_slice()
+    } else {
+        Box::default()
+    };
     let opt_cap = opt_byte & 0x03;
     let opt_size = crate::OptSize::from_bits((opt_byte >> 4) & 0x03).ok_or_else(invalid)?;
 
@@ -1988,6 +2008,12 @@ pub(crate) fn read_function(
             (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
+    if debug_slot_map
+        .iter()
+        .any(|s| s.is_valid() && s.index() >= slots.len())
+    {
+        return Err(invalid());
+    }
     Ok((
         Function {
             name,
@@ -2002,6 +2028,7 @@ pub(crate) fn read_function(
             blocks,
             layout,
             slots,
+            debug_slot_map,
             sigs,
             switches,
             ro_args,
