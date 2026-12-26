@@ -2266,13 +2266,15 @@ impl Paths {
     }
 
     fn norm<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        replace_if_present(s, &self.target_dir, "$TARGET")
+        replace_dir(s, &self.target_dir, "$TARGET")
     }
 
     fn norm_input<'a>(&self, path: &'a str) -> Cow<'a, str> {
         if let Some((real, remapped)) = &self.build_out {
             for prefix in [real, remapped] {
-                if let Some(rest) = path.strip_prefix(prefix.as_str()) {
+                if let Some(rest) = path.strip_prefix(prefix.as_str())
+                    && (rest.is_empty() || rest.starts_with(std::path::is_separator))
+                {
                     return Cow::Owned(format!("$OUT_DIR{rest}"));
                 }
             }
@@ -2355,12 +2357,12 @@ impl Paths {
         let mut apply = |real: &str, [raw, json, slash]: [&str; 3], bounded: bool| {
             let mut replace = |spelling: &str, marker: &str| {
                 let spelling = if make_input { replace_if_present(spelling, " ", r"\ ") } else { Cow::Borrowed(spelling) };
-                let replaced = if bounded && !expand {
-                    replace_path(&result, spelling.as_ref(), marker, kind)
-                } else if expand {
+                let replaced = if expand {
                     replace_if_present(&result, marker, spelling.as_ref())
+                } else if bounded || kind != Text::Message {
+                    replace_path(&result, spelling.as_ref(), marker, kind)
                 } else {
-                    replace_if_present(&result, spelling.as_ref(), marker)
+                    replace_dir(&result, spelling.as_ref(), marker)
                 };
                 if let Cow::Owned(replaced) = replaced {
                     result = Cow::Owned(replaced);
@@ -2416,14 +2418,7 @@ impl Text {
             Text::Output => false,
             Text::Inputs => last.is_whitespace() && !before.ends_with(r"\ "),
             Text::Message => {
-                let backslashes = |s: &str| s.len() - s.trim_end_matches('\\').len();
-                // `\n`, and the end of a color (`\u001b[0m`).
-                let escape = || {
-                    let (line, color) = (before.trim_end_matches(['n', 'r', 't']), before.strip_suffix('m'));
-                    (before.len() - line.len() == 1 && backslashes(line) % 2 == 1)
-                        || color.is_some_and(|c| c.trim_end_matches(|c: char| c.is_ascii_digit() || c == ';').ends_with(r"\u001b["))
-                };
-                last.is_whitespace() || "\"'`([{<=:,;|>".contains(last) || escape()
+                last.is_whitespace() || "\"'`([{<=:,;|>".contains(last) || ends_in_escape(before)
             }
         }
     }
@@ -2444,14 +2439,48 @@ impl Text {
     }
 }
 
+/// Does `text` end in an escape of a JSON string: `\n`, or the end of a color
+/// (`\u001b[0m`)?
+fn ends_in_escape(text: &str) -> bool {
+    let backslashes = |s: &str| s.len() - s.trim_end_matches('\\').len();
+    let (line, color) = (text.trim_end_matches(['n', 'r', 't']), text.strip_suffix('m'));
+    (text.len() - line.len() == 1 && backslashes(line) % 2 == 1)
+        || color.is_some_and(|c| c.trim_end_matches(|c: char| c.is_ascii_digit() || c == ';').ends_with(r"\u001b["))
+}
+
 /// [`replace_if_present`] for whole paths: not `/a/proj` in `/a/proj-2`,
 /// `/a/proj~2` or `/b/a/proj`.
 fn replace_path<'a>(text: &'a str, from: &str, to: &str, kind: Text) -> Cow<'a, str> {
+    replace_where(text, from, to, |before, after| kind.starts_after(before) && kind.ends_before(after))
+}
+
+/// [`replace_if_present`] for a directory in text of no fixed form: a message,
+/// an argument or the value of a variable. Not where it is surely a part of
+/// another path, `/t` in `/t-2`, `/t.d` or `src/t`. Where the text does not
+/// say, it is the directory: its path must not reach another project.
+fn replace_dir<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let goes_on = |after: &str| {
+        let mut chars = after.chars();
+        chars.next().is_some_and(|c| in_name(c) || (c == '.' && chars.next().is_some_and(in_name)))
+    };
+    let continues = |before: &str| {
+        let parent = before.trim_end_matches(|c| in_name(c) || c == '.');
+        let name = &before[parent.len()..];
+        // `-L/t` is an option and its value.
+        let option = name.starts_with('-') && !parent.ends_with(std::path::is_separator);
+        !name.is_empty() && !option && !ends_in_escape(before)
+    };
+    replace_where(text, from, to, |before, after| !continues(before) && !goes_on(after))
+}
+
+/// Replaces `from` where `whole` says so of the text before and after it.
+fn replace_where<'a>(text: &'a str, from: &str, to: &str, whole: impl Fn(&str, &str) -> bool) -> Cow<'a, str> {
     let mut out = String::new();
     let mut done = 0;
     for (at, _) in text.match_indices(from) {
         let end = at + from.len();
-        if kind.starts_after(&text[..at]) && kind.ends_before(&text[end..]) {
+        if whole(&text[..at], &text[end..]) {
             out.push_str(&text[done..at]);
             out.push_str(to);
             done = end;
@@ -18647,6 +18676,51 @@ mod tests {
         assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
         assert!(matches!(p.to_template("announcement").unwrap(), Cow::Borrowed(_)));
         assert!(matches!(p.resolve_input("src/lib.rs").unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_target_directory_and_out_dir_are_replaced_only_as_whole_paths() {
+        let paths = |target: &str| Paths {
+            target_dir: target.into(),
+            out_dir: format!("{target}/debug/deps"),
+            build_out: Some((format!("{target}/debug/build/x/out"), "/forge-out-dir/x".into())),
+            workspace: None,
+            unmap_workspace: None,
+        };
+        let (here, there) = (paths("/target"), paths("/elsewhere/t"));
+        let others = "src/target/mod.rs ./target/a.rs /home/u/target/b.rs /target-2/c.rs /target.d/d.rs /targets/e.rs";
+        let rule = |target: &str| format!("{target}/debug/deps/x.d: {others} {target}/g.rs {target}/debug/build/x/out/h.rs\n\n{target}/g.rs:\n");
+        let written = rule("/target");
+        let saved = here.depinfo_paths(&written, false).unwrap();
+        assert_eq!(there.depinfo_paths(&saved, true).unwrap(), rule("/elsewhere/t"));
+
+        let message = |target: &str| {
+            format!(r#"{{"rendered":"\u001b[0m{target}/a.rs:1\n{target}/b.rs -L{target}/deps -Wl,-rpath,{target} in {target}. \"{target}\" src/target/mod.rs /target-2"}}"#)
+        };
+        let written = message("/target");
+        let saved = here.to_template(&written).unwrap();
+        assert_eq!(there.expand_template(&saved).unwrap(), message("/elsewhere/t"));
+
+        for other in others.split(' ').chain(["/target/debug/build/x/out-2/a.rs", "/forge-out-dir/x2/a.rs"]) {
+            let stored = here.norm_input(other);
+            assert!(!stored.starts_with("$OUT_DIR"), "{stored}");
+            assert_eq!(stored, other.replacen("/target/debug", "$TARGET/debug", 1));
+        }
+        assert_eq!(here.norm("-Clink-arg=-L/target/lib:/target"), "-Clink-arg=-L$TARGET/lib:$TARGET");
+        assert_eq!(here.norm("native=/target-2/lib"), "native=/target-2/lib");
+    }
+
+    #[test]
+    fn a_name_that_starts_like_the_target_directory_is_not_moved_with_spaces_in_the_paths() {
+        let paths = |target: &str| Paths { target_dir: target.into(), out_dir: format!("{target}/deps"), build_out: None, workspace: None, unmap_workspace: None };
+        let rule = |target: &str| {
+            let input = target.replace(' ', r"\ ");
+            format!("{target}/deps/x.d: {input}/a.rs {input}-2/b.rs src{input}/c.rs\n\n{input}/a.rs:\n")
+        };
+        let text = rule("/a b/t");
+        let saved = paths("/a b/t").depinfo_paths(&text, false).unwrap();
+        assert_eq!(saved, "$FORGE{OUT}/x.d: $FORGE{TARGET}/a.rs /a\\ b/t-2/b.rs src/a\\ b/t/c.rs\n\n$FORGE{TARGET}/a.rs:\n");
+        assert_eq!(paths("/a b/t").depinfo_paths(&saved, true).unwrap(), text);
     }
 
     #[test]
