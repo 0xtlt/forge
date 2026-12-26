@@ -182,18 +182,60 @@ impl<'a> Lower<'a> {
                 self.vbitmask512(shape, rd, rn)?;
             }
             InstData::VReduce { op, shape, arg } => {
-                if shape == VecShape::I64x8 && let Some((native, ll)) = self.packed_qword_minmax(op, VecShape::I64x4) {
-                    let rn = self.reg(arg);
-                    let (hi, sum) = (self.new_vec(), self.new_vec());
-                    self.evex(&evex::VEXTRACTI64X4, hi, rn, rn, 1)?;
-                    self.emit(MInst::Evex { op: native, ll, rd: sum, rn, rm: hi, imm: 0 });
-                    assert!(self.vreduce_tree(op, VecShape::I64x4, rd, sum)?);
+                let rn = self.reg(arg);
+                if shape == VecShape::I64x8
+                    && matches!(op, BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax)
+                {
+                    // Fold 8 -> 4 -> 2 -> 1 in ZMM registers using AVX512F alone
+                    // (no AVX512VL required).
+                    let evex_op = match op {
+                        BinaryOp::Smin => &evex::VPMINSQ,
+                        BinaryOp::Smax => &evex::VPMAXSQ,
+                        BinaryOp::Umin => &evex::VPMINUQ,
+                        BinaryOp::Umax => &evex::VPMAXUQ,
+                        _ => unreachable!(),
+                    };
+                    let hi4 = self.hi256(rn)?;
+                    let r4 = self.new_vec();
+                    self.evex(evex_op, r4, rn, hi4, 0)?;
+                    let hi2 = self.quarter(r4, 1)?;
+                    let r2 = self.new_vec();
+                    self.evex(evex_op, r2, r4, hi2, 0)?;
+                    let hi1 = self.new_vec();
+                    self.evex(&evex::VPSHUFD, hi1, r2, r2, 0xEE)?;
+                    let r1 = self.new_vec();
+                    self.evex(evex_op, r1, r2, hi1, 0)?;
+                    self.extract_lane(VecShape::I64x2, 0, rd, r1);
                     return Ok(());
                 }
-                // In lane order, as the 128- and 256-bit lowering does
-                // (float addition is not associative): each 128-bit
-                // quarter is extracted once, its lanes one by one.
-                let rn = self.reg(arg);
+                if matches!(
+                    op,
+                    BinaryOp::Iadd
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor
+                        | BinaryOp::Imul
+                        | BinaryOp::Smin
+                        | BinaryOp::Smax
+                        | BinaryOp::Umin
+                        | BinaryOp::Umax
+                        | BinaryOp::Fmin
+                        | BinaryOp::Fmax
+                ) {
+                    // Fold high 256-bit half onto low 256-bit half, then finish
+                    // with `vreduce_tree`. Left-biased `Fmin`/`Fmax` preserves
+                    // the leftmost NaN (quieted) when all lanes are NaN, matching
+                    // the sequential left fold bit-for-bit.
+                    let half = shape.narrower().expect("512-bit shape");
+                    let hi = self.hi256(rn)?;
+                    let combined = self.new_vec();
+                    self.vbinary256(op, half, combined, rn, hi)?;
+                    let reduced = self.vreduce_tree(op, half, rd, combined)?;
+                    debug_assert!(reduced, "256-bit tree reduction expected for {op:?} on {half}");
+                    return Ok(());
+                }
+                // In lane order for non-associative reductions (`fadd`): each
+                // 128-bit quarter is extracted once, its lanes one by one.
                 let lt = shape.lane_ty();
                 let half = shape.half();
                 let per = half.lanes() as u8;
@@ -397,7 +439,7 @@ impl<'a> Lower<'a> {
         self.evex(&evex::VSHUFI64X2, rd, t, t, 0)
     }
 
-    fn vunary512(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
+    pub(super) fn vunary512(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
         let s = lane_index(shape);
         let f32s = shape == VecShape::F32x16;
         match op {
@@ -415,6 +457,30 @@ impl<'a> Lower<'a> {
                 return self.evex(o, rd, rn, c, 0);
             }
             UnaryOp::Sqrt => return self.evex(if f32s { &evex::VSQRTPS } else { &evex::VSQRTPD }, rd, rn, rn, 0),
+            UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::FTrunc | UnaryOp::Nearest => {
+                let imm = match op {
+                    UnaryOp::Floor => 9,
+                    UnaryOp::Ceil => 10,
+                    UnaryOp::FTrunc => 11,
+                    _ => 8,
+                };
+                return self.evex(if f32s { &evex::VRNDSCALEPS } else { &evex::VRNDSCALEPD }, rd, rn, rn, imm);
+            }
+            UnaryOp::Round => {
+                // Packed round-half-away-from-zero: `delta = almost_half | (rn & sign_mask)`
+                // (`vpternlogq $0xF8`), then `vrndscale*(rn + delta, trunc)`.
+                let sign_mask = self.splat_const512(shape, 1u64 << (shape.lane_bits() - 1));
+                let almost_half = self.splat_const512(shape, if f32s { 0x3EFF_FFFF } else { 0x3FDF_FFFF_FFFF_FFFF });
+                let (delta, sum) = (self.new_vec(), self.new_vec());
+                self.ternary(delta, almost_half, rn, sign_mask, 0xF8)?;
+                let (add, rnd) = if f32s {
+                    (&evex::VADDPS, &evex::VRNDSCALEPS)
+                } else {
+                    (&evex::VADDPD, &evex::VRNDSCALEPD)
+                };
+                self.evex(add, sum, rn, delta, 0)?;
+                return self.evex(rnd, rd, sum, sum, 11);
+            }
             UnaryOp::SToF | UnaryOp::UToF => {
                 let o: &'static EvexOp = match (op, f32s) {
                     (UnaryOp::SToF, true) => &evex::VCVTDQ2PS,
@@ -426,10 +492,67 @@ impl<'a> Lower<'a> {
                     return self.evex(o, rd, rn, rn, 0);
                 }
             }
+            UnaryOp::FToSSat => {
+                let is_i32 = shape == VecShape::I32x16;
+                let cvt: &'static EvexOp = if is_i32 { &evex::VCVTTPS2DQ } else { &evex::VCVTTPD2QQ };
+                if self.has(cvt) {
+                    let raw = self.new_vec();
+                    self.evex(cvt, raw, rn, rn, 0)?;
+                    let lim_bits = if is_i32 {
+                        2147483648.0f32.to_bits() as u64
+                    } else {
+                        9223372036854775808.0f64.to_bits()
+                    };
+                    let lim = self.splat_const512(shape, lim_bits);
+                    let cmp: &'static EvexOp = if is_i32 { &evex::VCMPPS } else { &evex::VCMPPD };
+                    let to_vec = self.mask_to_vec(shape).expect("32- and 64-bit lanes convert with AVX512F");
+                    let (non_nan, pos_ovf) = (self.new_vec(), self.new_vec());
+                    self.emit(MInst::EvexCmpVec { cmp, to_vec, rd: non_nan, rn, rm: rn, imm: 7 });
+                    self.emit(MInst::EvexCmpVec { cmp, to_vec, rd: pos_ovf, rn: lim, rm: rn, imm: 2 });
+                    // `(raw & non_nan) ^ pos_ovf` = truth table `0x6A`.
+                    return self.ternary(rd, raw, non_nan, pos_ovf, 0x6A);
+                }
+            }
+            UnaryOp::FToUSat => {
+                let is_i32 = shape == VecShape::I32x16;
+                let cvt: &'static EvexOp = if is_i32 { &evex::VCVTTPS2UDQ } else { &evex::VCVTTPD2UQQ };
+                if self.has(cvt) {
+                    let zero = self.const512([0; 8]);
+                    let clamped = self.new_vec();
+                    let max_op: &'static EvexOp = if is_i32 { &evex::VMAXPS } else { &evex::VMAXPD };
+                    self.evex(max_op, clamped, rn, zero, 0)?;
+                    return self.evex(cvt, rd, clamped, clamped, 0);
+                }
+            }
+            UnaryOp::Popcnt if shape == VecShape::I8x64 && self.has(&evex::VPSHUFB) => {
+                const LUT_LO: u64 = u64::from_le_bytes([0, 1, 1, 2, 1, 2, 2, 3]);
+                const LUT_HI: u64 = u64::from_le_bytes([1, 2, 2, 3, 2, 3, 3, 4]);
+                let mask = self.splat_const512(VecShape::I8x64, 0x0f);
+                let lut = self.const512([LUT_LO, LUT_HI, LUT_LO, LUT_HI, LUT_LO, LUT_HI, LUT_LO, LUT_HI]);
+                let (lo, shr, hi, c_lo, c_hi) =
+                    (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.evex(&evex::VPANDQ, lo, rn, mask, 0)?;
+                self.evex(&evex::VPSRLW_I, shr, rn, rn, 4)?;
+                self.evex(&evex::VPANDQ, hi, shr, mask, 0)?;
+                self.evex(&evex::VPSHUFB, c_lo, lut, lo, 0)?;
+                self.evex(&evex::VPSHUFB, c_hi, lut, hi, 0)?;
+                return self.evex(&evex::VPADDB, rd, c_lo, c_hi, 0);
+            }
+            UnaryOp::Popcnt if matches!(shape, VecShape::I32x16 | VecShape::I64x8) => {
+                let o = if shape == VecShape::I32x16 { &evex::VPOPCNTD } else { &evex::VPOPCNTQ };
+                if self.has(o) {
+                    return self.evex(o, rd, rn, rn, 0);
+                }
+            }
+            UnaryOp::Clz if matches!(shape, VecShape::I32x16 | VecShape::I64x8) => {
+                let o = if shape == VecShape::I32x16 { &evex::VPLZCNTD } else { &evex::VPLZCNTQ };
+                if self.has(o) {
+                    return self.evex(o, rd, rn, rn, 0);
+                }
+            }
             _ => {}
         }
-        // Rounding, saturating conversions, and anything without its
-        // feature: the 256-bit lowering on each half.
+        // Anything without its 512-bit feature: the 256-bit lowering on each half.
         let half = shape.narrower().expect("512-bit shape");
         let hi = self.hi256(rn)?;
         let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
