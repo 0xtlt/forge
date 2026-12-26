@@ -274,9 +274,7 @@ impl<'a> Lower<'a> {
                 if op == BinaryOp::Iadd && self.try_rounded_average(inst, shape, args, rd) {
                     return Ok(());
                 }
-                if let Some((x, bits)) = self.byte_rotate(inst, op, shape, args) {
-                    let rn = self.reg(x);
-                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: shape.bits() == 256 });
+                if self.try_lower_const_rotate(inst, op, shape, args, rd)? {
                     return Ok(());
                 }
                 if self.try_fuse_disjoint_shuffles(inst, op, shape, args, rd) {
@@ -377,113 +375,10 @@ impl<'a> Lower<'a> {
                     self.lower_mul64(args, rd, false);
                     return Ok(());
                 }
-                // Shifts by a constant splat.
-                if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
-                    && let Some(k) = self.splat_const(args[1], shape)
+                if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr)
+                    && self.try_lower_vshift_rotate_128(inst, op, shape, args, rd)
                 {
-                    let k = (k % shape.lane_bits() as u64) as u8;
-                    if k == 0 {
-                        self.consume(args[1]);
-                        let rn = self.reg(args[0]);
-                        self.emit(MInst::VMov { rd, rn });
-                        return Ok(());
-                    }
-                    // `x << 1` is `x + x`, which more ports execute.
-                    if op == BinaryOp::Ishl
-                        && k == 1
-                        && let Some(add) = Self::lane_add(shape)
-                    {
-                        self.consume(args[1]);
-                        let rn = self.reg(args[0]);
-                        self.emit(MInst::VAlu { op: add, comm: true, rd, rn, rm: rn });
-                        return Ok(());
-                    }
-                    if shape == VecShape::I8x16 && matches!(op, BinaryOp::Ishl | BinaryOp::Ushr) {
-                        let rn = self.reg(args[0]);
-                        self.consume(args[1]);
-                        let (ext, lane_mask) = if op == BinaryOp::Ishl {
-                            (6, (0xffu8 << k) as u64)
-                        } else {
-                            (2, (0xffu8 >> k) as u64)
-                        };
-                        let t = self.new_vec();
-                        self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext, rd: t, rn, amt: k });
-                        let m = self.vconst(Self::lane_splat(VecShape::I8x16, lane_mask));
-                        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd, rn: t, rm: m });
-                        return Ok(());
-                    }
-                    let grp = match shape {
-                        VecShape::I16x8 => Some(sse::PSHIFTW),
-                        VecShape::I32x4 => Some(sse::PSHIFTD),
-                        VecShape::I64x2 if op != BinaryOp::Sshr => Some(sse::PSHIFTQ),
-                        _ => None,
-                    };
-                    if let Some(grp) = grp {
-                        let rn = self.reg(args[0]);
-                        self.consume(args[1]);
-                        let ext = match op {
-                            BinaryOp::Ishl => 6,
-                            BinaryOp::Ushr => 2,
-                            _ => 4,
-                        };
-                        self.emit(MInst::VShiftImm { op: grp, ext, rd, rn, amt: k });
-                        return Ok(());
-                    }
-                }
-                // AVX2 128-bit per-lane variable shifts on i32x4 / i64x2.
-                if self.c.avx2 && matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) {
-                    let var_op = match (shape, op) {
-                        (VecShape::I32x4, BinaryOp::Ishl) => Some((sse::VPSLLVD, 31u64)),
-                        (VecShape::I32x4, BinaryOp::Ushr) => Some((sse::VPSRLVD, 31u64)),
-                        (VecShape::I32x4, BinaryOp::Sshr) => Some((sse::VPSRAVD, 31u64)),
-                        (VecShape::I64x2, BinaryOp::Ishl) => Some((sse::VPSLLVQ, 63u64)),
-                        (VecShape::I64x2, BinaryOp::Ushr) => Some((sse::VPSRLVQ, 63u64)),
-                        _ => None,
-                    };
-                    if let Some((vop, mask_val)) = var_op {
-                        let rn = self.reg(args[0]);
-                        let rm = self.reg(args[1]);
-                        let mconst = self.vconst(Self::lane_splat(shape, mask_val));
-                        let masked = self.new_vec();
-                        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: masked, rn: rm, rm: mconst });
-                        self.emit(MInst::VAlu { op: vop, comm: false, rd, rn, rm: masked });
-                        return Ok(());
-                    }
-                }
-                // Uniform runtime shift count (from a splat) via psll*/psrl*/psra*.
-                if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
-                    && let Some(&InstData::Splat { shape: sp_shape, arg: cnt_val }) = f.value_inst_data(f.resolve(args[1]))
-                    && sp_shape == shape
-                {
-                    let sop = match (shape, op) {
-                        (VecShape::I16x8, BinaryOp::Ishl) => Some((sse::PSLLW, 15i32)),
-                        (VecShape::I16x8, BinaryOp::Ushr) => Some((sse::PSRLW, 15)),
-                        (VecShape::I16x8, BinaryOp::Sshr) => Some((sse::PSRAW, 15)),
-                        (VecShape::I32x4, BinaryOp::Ishl) => Some((sse::PSLLD, 31)),
-                        (VecShape::I32x4, BinaryOp::Ushr) => Some((sse::PSRLD, 31)),
-                        (VecShape::I32x4, BinaryOp::Sshr) => Some((sse::PSRAD, 31)),
-                        (VecShape::I64x2, BinaryOp::Ishl) => Some((sse::PSLLQ, 63)),
-                        (VecShape::I64x2, BinaryOp::Ushr) => Some((sse::PSRLQ, 63)),
-                        _ => None,
-                    };
-                    if let Some((sop, mask_imm)) = sop {
-                        let rn = self.reg(args[0]);
-                        let rcnt = if let Some(d) = self.fusable(args[1], inst) {
-                            self.fuse(d);
-                            self.reg(cnt_val)
-                        } else {
-                            let vcnt = self.reg(args[1]);
-                            let g = self.new_int();
-                            self.extract_lane(shape, 0, g, vcnt);
-                            g
-                        };
-                        let masked = self.new_int();
-                        self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: masked, rn: rcnt, imm: mask_imm });
-                        let xcnt = self.new_vec();
-                        self.emit(MInst::GprToXmm { sz: Sz::L, rd: xcnt, rn: masked });
-                        self.emit(MInst::VAlu { op: sop, comm: false, rd, rn, rm: xcnt });
-                        return Ok(());
-                    }
+                    return Ok(());
                 }
                 // zip1(x, y) + zip2(x, y) = [x0 + x1, y0 + y1]: haddpd.
                 if op == BinaryOp::Fadd
@@ -686,10 +581,9 @@ impl<'a> Lower<'a> {
         // agrees with the left fold. 64-bit min/max fold with `minmax64`;
         // `i64` multiplies have no lane instruction before AVX-512DQ.
         let native = match op {
-            BinaryOp::Iadd => true,
+            BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => !shape.is_float(),
+            BinaryOp::Imul => !shape.is_float() && (shape.lane_bits() < 64 || self.c.avx2),
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => !shape.is_float(),
-            BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => !shape.is_float(),
-            BinaryOp::Imul => !shape.is_float() && shape.lane_bits() <= 32,
             BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
@@ -705,6 +599,12 @@ impl<'a> Lower<'a> {
         } else {
             (shape, rn)
         };
+        if op == BinaryOp::Umin && shape == VecShape::I16x8 && self.c.avx2 {
+            let min = self.new_vec();
+            self.emit(MInst::VUn { op: sse::PHMINPOSUW, rd: min, rn: acc });
+            self.extract_lane(shape, 0, rd, min);
+            return Ok(true);
+        }
         let lane_bits = shape.lane_bits();
         let fold = |me: &mut Self, acc: Reg, other: Reg| -> R<Reg> {
             let r = me.new_vec();
@@ -1055,45 +955,996 @@ impl<'a> Lower<'a> {
         true
     }
 
-    /// A rotation of every lane by whole bytes is one `pshufb` (BLAKE3's
-    /// `rot16` and `rot8`): the shifts of `(x << k) | (x >> (bits - k))`,
-    /// also joined by `^` or `+` (their bits are apart). Fuses the shifts
-    /// and returns `x` with the shuffle control of a 128-bit lane. A
-    /// 256-bit rotation needs AVX2.
-    fn byte_rotate(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2]) -> Option<(Value, [u64; 2])> {
-        let f = self.f;
-        if !matches!(op, BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd) || (shape.bits() == 256 && !self.c.avx2) {
-            return None;
-        }
-        let (d0, d1) = (self.fusable(args[0], inst)?, self.fusable(args[1], inst)?);
-        let (InstData::VBinary { op: o0, shape: lanes, args: a0 }, InstData::VBinary { op: o1, shape: s1, args: a1 }) = (*f.inst(d0), *f.inst(d1)) else {
-            return None;
-        };
-        let (shl, shr) = match (o0, o1) {
-            (BinaryOp::Ishl, BinaryOp::Ushr) => (a0, a1),
-            (BinaryOp::Ushr, BinaryOp::Ishl) => (a1, a0),
-            _ => return None,
-        };
-        if d0 == d1 || lanes != s1 || lanes.bits() != shape.bits() || lanes.is_float() || f.resolve(shl[0]) != f.resolve(shr[0]) {
-            return None;
-        }
-        let count = |v: Value| if lanes.bits() == 256 { self.splat_const_256(v, lanes) } else { self.splat_const(v, lanes) };
-        let (left, right) = (count(shl[1])?, count(shr[1])?);
-        if left == 0 || right == 0 || left % 8 != 0 || left + right != u64::from(lanes.lane_bits()) {
-            return None;
-        }
-        self.fuse(d0);
-        self.fuse(d1);
-        self.consume(shl[1]);
-        self.consume(shr[0]);
-        self.consume(shr[1]);
-        // Byte `i` of a lane comes from byte `i - left / 8` of it.
-        let (lane, by) = ((lanes.lane_bits() / 8) as usize, (left / 8) as usize);
+    /// 16-byte `pshufb` control that rotates every `lane`-byte lane left by
+    /// `by` bytes.
+    pub(super) fn byte_rotate_mask(lane: usize, by: usize) -> [u64; 2] {
+        // Byte `i` of a lane comes from byte `i - by` of it.
         let mut m = [0u8; 16];
         for (i, b) in m.iter_mut().enumerate() {
             *b = (i - i % lane + (i % lane + lane - by) % lane) as u8;
         }
-        Some((shl[0], [u64::from_le_bytes(m[..8].try_into().unwrap()), u64::from_le_bytes(m[8..].try_into().unwrap())]))
+        [u64::from_le_bytes(m[..8].try_into().unwrap()), u64::from_le_bytes(m[8..].try_into().unwrap())]
+    }
+
+    /// Matches `(x << k) | (x >> (bits - k))` (also joined by `^` or `+`,
+    /// whose bits are disjoint) at 128, 256 or 512 bits:
+    /// * on 32- and 64-bit lanes with AVX-512F (+ AVX-512VL below 512 bits),
+    ///   one `vprold`/`vprolq` for any bit count `0 < k < bits`;
+    /// * otherwise, for whole-byte rotations (`k % 8 == 0`), one `pshufb` /
+    ///   `vpshufb` (BLAKE3's `rot16` and `rot8`).
+    pub(super) fn try_lower_const_rotate(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> R<bool> {
+        let f = self.f;
+        if !matches!(op, BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd) {
+            return Ok(false);
+        }
+        let (Some(d0), Some(d1)) = (self.fusable(args[0], inst), self.fusable(args[1], inst)) else {
+            return Ok(false);
+        };
+        let (InstData::VBinary { op: o0, shape: lanes, args: a0 }, InstData::VBinary { op: o1, shape: s1, args: a1 }) =
+            (*f.inst(d0), *f.inst(d1))
+        else {
+            return Ok(false);
+        };
+        let (shl, shr) = match (o0, o1) {
+            (BinaryOp::Ishl, BinaryOp::Ushr) => (a0, a1),
+            (BinaryOp::Ushr, BinaryOp::Ishl) => (a1, a0),
+            _ => return Ok(false),
+        };
+        if d0 == d1 || lanes != s1 || lanes.bits() != shape.bits() || lanes.is_float() || f.resolve(shl[0]) != f.resolve(shr[0]) {
+            return Ok(false);
+        }
+        let count = |v: Value| match lanes.bits() {
+            128 => self.splat_const(v, lanes),
+            256 => self.splat_const_256(v, lanes),
+            _ => self.const_splat512(v, lanes),
+        };
+        let w = u64::from(lanes.lane_bits());
+        let (Some(kl), Some(kr)) = (count(shl[1]), count(shr[1])) else {
+            return Ok(false);
+        };
+        let (left, right) = (kl % w, kr % w);
+        if left == 0 || right == 0 || left + right != w {
+            return Ok(false);
+        }
+        let fuse_pair = |me: &mut Self| {
+            me.fuse(d0);
+            me.fuse(d1);
+            me.consume(shl[1]);
+            me.consume(shr[0]);
+            me.consume(shr[1]);
+            me.reg(shl[0])
+        };
+        if matches!(lanes.lane_bits(), 32 | 64) {
+            let ll = match lanes.bits() {
+                128 => VecLen::L128,
+                256 => VecLen::L256,
+                _ => VecLen::L512,
+            };
+            let evex_op = if lanes.lane_bits() == 32 { &evex::VPROLD_I } else { &evex::VPROLQ_I };
+            if evex_op.enabled(ll, &self.c.features) && (ll == VecLen::L512 || !crate::no_v512()) {
+                let rn = fuse_pair(self);
+                self.emit(MInst::Evex { op: evex_op, ll, rd, rn, rm: rn, imm: left as u8 });
+                return Ok(true);
+            }
+        }
+        if left % 8 == 0 {
+            let bits = Self::byte_rotate_mask((lanes.lane_bits() / 8) as usize, (left / 8) as usize);
+            match lanes.bits() {
+                128 => {
+                    let rn = fuse_pair(self);
+                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: false });
+                    return Ok(true);
+                }
+                256 if self.c.avx2 => {
+                    let rn = fuse_pair(self);
+                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: true });
+                    return Ok(true);
+                }
+                512 => {
+                    let rn = fuse_pair(self);
+                    if evex::VPSHUFB.enabled(VecLen::L512, &self.c.features) {
+                        let m = self.const512([bits[0], bits[1], bits[0], bits[1], bits[0], bits[1], bits[0], bits[1]]);
+                        self.emit(MInst::Evex { op: &evex::VPSHUFB, ll: VecLen::L512, rd, rn, rm: m, imm: 0 });
+                    } else {
+                        let hi = self.hi256(rn)?;
+                        let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+                        self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd: r_lo, rn, bits, wide: true });
+                        self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd: r_hi, rn: hi, bits, wide: true });
+                        self.join256(rd, r_lo, r_hi)?;
+                    }
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lowers a runtime uniform shift/rotate count from a `Splat` (or
+    /// `vconcat` of two identical 128-bit splats) into `(xcnt, xopp)`, where
+    /// `xcnt` holds `cnt & (w - 1)` in its low 64 bits (zero above) and, when
+    /// `need_opp` is set, `xopp` holds `w - (cnt & (w - 1))` in its low 64
+    /// bits (zero above; `w` saturates x86 shifts to 0 when `cnt % w == 0`).
+    ///
+    /// With `fusable_only`, matches only a single-use `Splat` whose broadcast
+    /// can be eliminated; callers with a native per-lane variable instruction
+    /// prefer that for hoisted/shared splats to avoid lane extraction inside
+    /// loops.
+    pub(super) fn uniform_shift_xmm(
+        &mut self,
+        v: Value,
+        shape: VecShape,
+        user: Inst,
+        need_opp: bool,
+        fusable_only: bool,
+    ) -> Option<(Reg, Option<Reg>)> {
+        let rv = self.f.resolve(v);
+        let w = shape.lane_bits();
+        let mask_imm = (w - 1) as i32;
+        if let Some(&InstData::Splat { shape: sp_shape, arg: cnt_val }) = self.f.value_inst_data(rv)
+            && sp_shape == shape
+            && let Some(d) = self.fusable(v, user)
+        {
+            self.fuse(d);
+            let rcnt = self.reg(cnt_val);
+            let masked = self.new_int();
+            self.emit(MInst::AluImm { op: AluOp::And, sz: Sz::L, flags: false, rd: masked, rn: rcnt, imm: mask_imm });
+            let xcnt = self.new_vec();
+            self.emit(MInst::GprToXmm { sz: Sz::L, rd: xcnt, rn: masked });
+            let xopp = need_opp.then(|| {
+                let wreg = self.new_int();
+                self.emit(MInst::MovImm { sz: Sz::L, rd: wreg, value: u64::from(w) });
+                let opp = self.new_int();
+                self.emit(MInst::Alu { op: AluOp::Sub, sz: Sz::L, flags: false, rd: opp, rn: wreg, rm: masked });
+                let x = self.new_vec();
+                self.emit(MInst::GprToXmm { sz: Sz::L, rd: x, rn: opp });
+                x
+            });
+            return Some((xcnt, xopp));
+        }
+        if fusable_only {
+            return None;
+        }
+        let is_uniform = match *self.f.value_inst_data(rv)? {
+            InstData::Splat { shape: sp_shape, .. } => sp_shape == shape,
+            InstData::VConcat { args: [lo, hi] } if shape.bits() == 256 => {
+                self.f.resolve(lo) == self.f.resolve(hi)
+                    && matches!(
+                        self.f.value_inst_data(self.f.resolve(lo)),
+                        Some(&InstData::Splat { shape: sp_shape, .. }) if sp_shape == shape.half()
+                    )
+            }
+            _ => false,
+        };
+        if !is_uniform {
+            return None;
+        }
+        let vcnt = self.reg(v);
+        let m = self.vconst([u64::from(w - 1), 0]);
+        let xcnt = self.new_vec();
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: xcnt, rn: vcnt, rm: m });
+        let xopp = need_opp.then(|| {
+            let wv = self.vconst([u64::from(w), 0]);
+            let x = self.new_vec();
+            self.emit(MInst::VAlu { op: sse::PSUBQ, comm: false, rd: x, rn: wv, rm: xcnt });
+            x
+        });
+        Some((xcnt, xopp))
+    }
+
+    /// 128-bit constant shift (`k` already reduced mod lane width).
+    fn vshift_const_128(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) {
+        if k == 0 {
+            self.emit(MInst::VMov { rd, rn });
+            return;
+        }
+        // `x << 1` is `x + x`, which more ports execute.
+        if op == BinaryOp::Ishl
+            && k == 1
+            && let Some(add) = Self::lane_add(shape)
+        {
+            self.emit(MInst::VAlu { op: add, comm: true, rd, rn, rm: rn });
+            return;
+        }
+        if shape == VecShape::I8x16 {
+            match op {
+                BinaryOp::Ishl | BinaryOp::Ushr => {
+                    let (ext, lane_mask) = if op == BinaryOp::Ishl {
+                        (6, (0xffu8 << k) as u64)
+                    } else {
+                        (2, (0xffu8 >> k) as u64)
+                    };
+                    let t = self.new_vec();
+                    self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext, rd: t, rn, amt: k });
+                    let m = self.vconst(Self::lane_splat(VecShape::I8x16, lane_mask));
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd, rn: t, rm: m });
+                }
+                BinaryOp::Sshr if k == 7 => {
+                    let z = self.vconst([0, 0]);
+                    self.emit(MInst::VAlu { op: sse::PCMPGTB, comm: false, rd, rn: z, rm: rn });
+                }
+                BinaryOp::Sshr => {
+                    // Exact for all i8 and k in 1..7: ((x >>_u k) ^ (0x80 >> k)) - (0x80 >> k).
+                    let t1 = self.new_vec();
+                    self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: t1, rn, amt: k });
+                    let m = self.vconst(Self::lane_splat(VecShape::I8x16, (0xffu8 >> k) as u64));
+                    let t2 = self.new_vec();
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: t2, rn: t1, rm: m });
+                    let bias = self.vconst(Self::lane_splat(VecShape::I8x16, (0x80u8 >> k) as u64));
+                    let t3 = self.new_vec();
+                    self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd: t3, rn: t2, rm: bias });
+                    self.emit(MInst::VAlu { op: sse::PSUBB, comm: false, rd, rn: t3, rm: bias });
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if shape == VecShape::I64x2 && op == BinaryOp::Sshr {
+            if evex::VPSRAQ_I.enabled(VecLen::L128, &self.c.features) && !crate::no_v512() {
+                self.emit(MInst::Evex { op: &evex::VPSRAQ_I, ll: VecLen::L128, rd, rn, rm: rn, imm: k });
+            } else if k == 63 {
+                let t = self.new_vec();
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 4, rd: t, rn, amt: 31 });
+                self.emit(MInst::VUnImm { op: sse::PSHUFD, rd, rn: t, imm: 0xF5 });
+            } else {
+                // Exact for all i64 and k in 1..63: ((x >>_u k) ^ bias) - bias.
+                let t1 = self.new_vec();
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTQ, ext: 2, rd: t1, rn, amt: k });
+                let bias = self.vconst([1u64 << (63 - k); 2]);
+                let t2 = self.new_vec();
+                self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd: t2, rn: t1, rm: bias });
+                self.emit(MInst::VAlu { op: sse::PSUBQ, comm: false, rd, rn: t2, rm: bias });
+            }
+            return;
+        }
+        let grp = match shape {
+            VecShape::I16x8 => sse::PSHIFTW,
+            VecShape::I32x4 => sse::PSHIFTD,
+            VecShape::I64x2 => sse::PSHIFTQ,
+            _ => unreachable!("128-bit integer shift shape"),
+        };
+        let ext = match op {
+            BinaryOp::Ishl => 6,
+            BinaryOp::Ushr => 2,
+            _ => 4,
+        };
+        self.emit(MInst::VShiftImm { op: grp, ext, rd, rn, amt: k });
+    }
+
+    /// 128-bit constant rotate (`k` already reduced mod lane width).
+    fn vrotate_const_128(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) {
+        if k == 0 {
+            self.emit(MInst::VMov { rd, rn });
+            return;
+        }
+        if matches!(shape, VecShape::I32x4 | VecShape::I64x2) {
+            let evex_op = match (shape, op) {
+                (VecShape::I32x4, BinaryOp::Rotl) => &evex::VPROLD_I,
+                (VecShape::I32x4, BinaryOp::Rotr) => &evex::VPRORD_I,
+                (VecShape::I64x2, BinaryOp::Rotl) => &evex::VPROLQ_I,
+                _ => &evex::VPRORQ_I,
+            };
+            if evex_op.enabled(VecLen::L128, &self.c.features) && !crate::no_v512() {
+                self.emit(MInst::Evex { op: evex_op, ll: VecLen::L128, rd, rn, rm: rn, imm: k });
+                return;
+            }
+        }
+        let w = shape.lane_bits() as u8;
+        let left = if op == BinaryOp::Rotl { k } else { w - k };
+        let right = w - left;
+        if left % 8 == 0 {
+            let bits = Self::byte_rotate_mask((w / 8) as usize, (left / 8) as usize);
+            self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: false });
+            return;
+        }
+        if shape == VecShape::I8x16 {
+            let (hi0, lo0, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 6, rd: hi0, rn, amt: left });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: lo0, rn, amt: right });
+            let mask = self.vconst(Self::lane_splat(VecShape::I8x16, (0xffu8 << left) as u64));
+            self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: hi, rn: hi0, rm: mask });
+            self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: lo, rn: mask, rm: lo0 });
+            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: hi, rm: lo });
+            return;
+        }
+        let grp = match shape {
+            VecShape::I16x8 => sse::PSHIFTW,
+            VecShape::I32x4 => sse::PSHIFTD,
+            VecShape::I64x2 => sse::PSHIFTQ,
+            _ => unreachable!("128-bit integer rotate shape"),
+        };
+        let (hi, lo) = (self.new_vec(), self.new_vec());
+        self.emit(MInst::VShiftImm { op: grp, ext: 6, rd: hi, rn, amt: left });
+        self.emit(MInst::VShiftImm { op: grp, ext: 2, rd: lo, rn, amt: right });
+        self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: hi, rm: lo });
+    }
+
+    /// 128-bit uniform-count shift (`xcnt` has `cnt & (w - 1)` in low 64 bits).
+    fn vshift_uniform_128(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, xcnt: Reg) {
+        if shape == VecShape::I8x16 {
+            const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+            let mask = self.vconst([LOW_BYTES; 2]);
+            match op {
+                BinaryOp::Ishl => {
+                    let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VAlu { op: sse::PSLLW, comm: false, rd: lo0, rn, rm: xcnt });
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn: lo0, rm: mask });
+                    self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: hi0, rn: mask, rm: rn });
+                    self.emit(MInst::VAlu { op: sse::PSLLW, comm: false, rd: hi, rn: hi0, rm: xcnt });
+                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: lo, rm: hi });
+                }
+                BinaryOp::Ushr => {
+                    let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo0, rn, rm: mask });
+                    self.emit(MInst::VAlu { op: sse::PSRLW, comm: false, rd: lo, rn: lo0, rm: xcnt });
+                    self.emit(MInst::VAlu { op: sse::PSRLW, comm: false, rd: hi0, rn, rm: xcnt });
+                    self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: hi, rn: mask, rm: hi0 });
+                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: lo, rm: hi });
+                }
+                BinaryOp::Sshr => {
+                    let (hi0, hi, lo0, lo1, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VAlu { op: sse::PSRAW, comm: false, rd: hi0, rn, rm: xcnt });
+                    self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: hi, rn: mask, rm: hi0 });
+                    self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 6, rd: lo0, rn, amt: 8 });
+                    self.emit(MInst::VAlu { op: sse::PSRAW, comm: false, rd: lo1, rn: lo0, rm: xcnt });
+                    self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: lo, rn: lo1, amt: 8 });
+                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: lo, rm: hi });
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if shape == VecShape::I64x2 && op == BinaryOp::Sshr {
+            if evex::VPSRAQ.enabled(VecLen::L128, &self.c.features) && !crate::no_v512() {
+                self.emit(MInst::Evex { op: &evex::VPSRAQ, ll: VecLen::L128, rd, rn, rm: xcnt, imm: 0 });
+            } else {
+                // Exact for all i64 and k in 0..=63: ((x >>_u k) ^ (SIGN >>_u k)) - (SIGN >>_u k).
+                let sign = self.vconst([1u64 << 63; 2]);
+                let (shifted, bias, flipped) = (self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VAlu { op: sse::PSRLQ, comm: false, rd: shifted, rn, rm: xcnt });
+                self.emit(MInst::VAlu { op: sse::PSRLQ, comm: false, rd: bias, rn: sign, rm: xcnt });
+                self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd: flipped, rn: shifted, rm: bias });
+                self.emit(MInst::VAlu { op: sse::PSUBQ, comm: false, rd, rn: flipped, rm: bias });
+            }
+            return;
+        }
+        let sop = match (shape, op) {
+            (VecShape::I16x8, BinaryOp::Ishl) => sse::PSLLW,
+            (VecShape::I16x8, BinaryOp::Ushr) => sse::PSRLW,
+            (VecShape::I16x8, BinaryOp::Sshr) => sse::PSRAW,
+            (VecShape::I32x4, BinaryOp::Ishl) => sse::PSLLD,
+            (VecShape::I32x4, BinaryOp::Ushr) => sse::PSRLD,
+            (VecShape::I32x4, BinaryOp::Sshr) => sse::PSRAD,
+            (VecShape::I64x2, BinaryOp::Ishl) => sse::PSLLQ,
+            (VecShape::I64x2, BinaryOp::Ushr) => sse::PSRLQ,
+            _ => unreachable!("128-bit uniform shift shape"),
+        };
+        self.emit(MInst::VAlu { op: sop, comm: false, rd, rn, rm: xcnt });
+    }
+
+    /// 128-bit uniform-count rotate (`xcnt` = `cnt & (w - 1)`, `xopp` = `w - xcnt`).
+    fn vrotate_uniform_128(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, xcnt: Reg, xopp: Option<Reg>) {
+        if shape == VecShape::I8x16 {
+            // Duplicate each byte into a 16-bit lane `[b, b]`, shift by `xcnt` (0..=7),
+            // and extract the rotated byte. Exact for all 0..=7 including 0.
+            const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+            let mask = self.vconst([LOW_BYTES; 2]);
+            let (e, e_hi, ee, o, o_lo, oo) =
+                (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: e, rn, rm: mask });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 6, rd: e_hi, rn: e, amt: 8 });
+            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: ee, rn: e, rm: e_hi });
+            self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: o, rn: mask, rm: rn });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: o_lo, rn: o, amt: 8 });
+            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: oo, rn: o, rm: o_lo });
+            let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            if op == BinaryOp::Rotl {
+                self.emit(MInst::VAlu { op: sse::PSLLW, comm: false, rd: lo0, rn: ee, rm: xcnt });
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: lo, rn: lo0, amt: 8 });
+                self.emit(MInst::VAlu { op: sse::PSLLW, comm: false, rd: hi0, rn: oo, rm: xcnt });
+                self.emit(MInst::VAlu { op: sse::PANDN, comm: false, rd: hi, rn: mask, rm: hi0 });
+            } else {
+                self.emit(MInst::VAlu { op: sse::PSRLW, comm: false, rd: lo0, rn: ee, rm: xcnt });
+                self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn: lo0, rm: mask });
+                self.emit(MInst::VAlu { op: sse::PSRLW, comm: false, rd: hi0, rn: oo, rm: xcnt });
+                self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 6, rd: hi, rn: hi0, amt: 8 });
+            }
+            self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: lo, rm: hi });
+            return;
+        }
+        let xopp = xopp.expect("opposite shift count for 16/32/64-bit uniform rotate");
+        let (shl_op, shr_op) = match shape {
+            VecShape::I16x8 => (sse::PSLLW, sse::PSRLW),
+            VecShape::I32x4 => (sse::PSLLD, sse::PSRLD),
+            VecShape::I64x2 => (sse::PSLLQ, sse::PSRLQ),
+            _ => unreachable!("128-bit uniform rotate shape"),
+        };
+        let (lcnt, rcnt) = if op == BinaryOp::Rotl { (xcnt, xopp) } else { (xopp, xcnt) };
+        let (hi, lo) = (self.new_vec(), self.new_vec());
+        self.emit(MInst::VAlu { op: shl_op, comm: false, rd: hi, rn, rm: lcnt });
+        self.emit(MInst::VAlu { op: shr_op, comm: false, rd: lo, rn, rm: rcnt });
+        self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: hi, rm: lo });
+    }
+
+    /// Lowers 128-bit integer shifts and rotates natively whenever possible.
+    fn try_lower_vshift_rotate_128(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> bool {
+        let is_rot = matches!(op, BinaryOp::Rotl | BinaryOp::Rotr);
+        // 1. Constant splat count.
+        if let Some(k) = self.splat_const(args[1], shape) {
+            let k = (k % u64::from(shape.lane_bits())) as u8;
+            self.consume(args[1]);
+            let rn = self.reg(args[0]);
+            if is_rot {
+                self.vrotate_const_128(op, shape, rd, rn, k);
+            } else {
+                self.vshift_const_128(op, shape, rd, rn, k);
+            }
+            return true;
+        }
+        let vl_ok = !crate::no_v512();
+        // 2. AVX-512VL direct per-lane variable rotate (1 instruction; wraps mod width in hardware).
+        if is_rot && matches!(shape, VecShape::I32x4 | VecShape::I64x2) && vl_ok {
+            let evex_op = match (shape, op) {
+                (VecShape::I32x4, BinaryOp::Rotl) => &evex::VPROLVD,
+                (VecShape::I32x4, BinaryOp::Rotr) => &evex::VPRORVD,
+                (VecShape::I64x2, BinaryOp::Rotl) => &evex::VPROLVQ,
+                _ => &evex::VPRORVQ,
+            };
+            if evex_op.enabled(VecLen::L128, &self.c.features) {
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::Evex { op: evex_op, ll: VecLen::L128, rd, rn, rm, imm: 0 });
+                return true;
+            }
+        }
+        // 3. Uniform runtime splat: prefer when no native per-lane variable op exists,
+        //    or when the splat is single-use and can be fused (eliminating broadcast + mask).
+        let has_var = match shape {
+            VecShape::I32x4 | VecShape::I64x2 => self.c.avx2,
+            VecShape::I16x8 => vl_ok && evex::VPSLLVW.enabled(VecLen::L128, &self.c.features),
+            _ => false,
+        };
+        let need_opp = is_rot && shape != VecShape::I8x16;
+        if let Some((xcnt, xopp)) = self.uniform_shift_xmm(args[1], shape, inst, need_opp, has_var) {
+            let rn = self.reg(args[0]);
+            if is_rot {
+                self.vrotate_uniform_128(op, shape, rd, rn, xcnt, xopp);
+            } else {
+                self.vshift_uniform_128(op, shape, rd, rn, xcnt);
+            }
+            return true;
+        }
+        // 4. Per-lane variable shifts and rotates.
+        if !is_rot {
+            // AVX-512VL per-lane i64x2 Sshr (`vpsravq`) and i16x8 (`vpsllvw`/`vpsrlvw`/`vpsravw`).
+            if vl_ok {
+                let evex_var = match (shape, op) {
+                    (VecShape::I64x2, BinaryOp::Sshr) => Some((&evex::VPSRAVQ, 63u64)),
+                    (VecShape::I16x8, BinaryOp::Ishl) => Some((&evex::VPSLLVW, 15u64)),
+                    (VecShape::I16x8, BinaryOp::Ushr) => Some((&evex::VPSRLVW, 15u64)),
+                    (VecShape::I16x8, BinaryOp::Sshr) => Some((&evex::VPSRAVW, 15u64)),
+                    _ => None,
+                };
+                if let Some((eop, mask_val)) = evex_var
+                    && eop.enabled(VecLen::L128, &self.c.features)
+                {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let mconst = self.vconst(Self::lane_splat(shape, mask_val));
+                    let masked = self.new_vec();
+                    self.emit(MInst::Evex { op: &evex::VPANDQ, ll: VecLen::L128, rd: masked, rn: rm, rm: mconst, imm: 0 });
+                    self.emit(MInst::Evex { op: eop, ll: VecLen::L128, rd, rn, rm: masked, imm: 0 });
+                    return true;
+                }
+            }
+            if self.c.avx2 {
+                if shape == VecShape::I64x2 && op == BinaryOp::Sshr {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let mconst = self.vconst([63; 2]);
+                    let masked = self.new_vec();
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: masked, rn: rm, rm: mconst });
+                    let sign = self.vconst([1u64 << 63; 2]);
+                    let (shifted, bias, flipped) = (self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VAlu { op: sse::VPSRLVQ, comm: false, rd: shifted, rn, rm: masked });
+                    self.emit(MInst::VAlu { op: sse::VPSRLVQ, comm: false, rd: bias, rn: sign, rm: masked });
+                    self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd: flipped, rn: shifted, rm: bias });
+                    self.emit(MInst::VAlu { op: sse::PSUBQ, comm: false, rd, rn: flipped, rm: bias });
+                    return true;
+                }
+                let var_op = match (shape, op) {
+                    (VecShape::I32x4, BinaryOp::Ishl) => Some((sse::VPSLLVD, 31u64)),
+                    (VecShape::I32x4, BinaryOp::Ushr) => Some((sse::VPSRLVD, 31u64)),
+                    (VecShape::I32x4, BinaryOp::Sshr) => Some((sse::VPSRAVD, 31u64)),
+                    (VecShape::I64x2, BinaryOp::Ishl) => Some((sse::VPSLLVQ, 63u64)),
+                    (VecShape::I64x2, BinaryOp::Ushr) => Some((sse::VPSRLVQ, 63u64)),
+                    _ => None,
+                };
+                if let Some((vop, mask_val)) = var_op {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let mconst = self.vconst(Self::lane_splat(shape, mask_val));
+                    let masked = self.new_vec();
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: masked, rn: rm, rm: mconst });
+                    self.emit(MInst::VAlu { op: vop, comm: false, rd, rn, rm: masked });
+                    return true;
+                }
+            }
+        } else {
+            if vl_ok
+                && shape == VecShape::I16x8
+                && evex::VPSLLVW.enabled(VecLen::L128, &self.c.features)
+            {
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let mconst = self.vconst(Self::lane_splat(shape, 15));
+                let wconst = self.vconst(Self::lane_splat(shape, 16));
+                let (amt, opp, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::Evex { op: &evex::VPANDQ, ll: VecLen::L128, rd: amt, rn: rm, rm: mconst, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VPSUBW, ll: VecLen::L128, rd: opp, rn: wconst, rm: amt, imm: 0 });
+                let (lcnt, rcnt) = if op == BinaryOp::Rotl { (amt, opp) } else { (opp, amt) };
+                self.emit(MInst::Evex { op: &evex::VPSLLVW, ll: VecLen::L128, rd: hi, rn, rm: lcnt, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VPSRLVW, ll: VecLen::L128, rd: lo, rn, rm: rcnt, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VPORQ, ll: VecLen::L128, rd, rn: hi, rm: lo, imm: 0 });
+                return true;
+            }
+            if self.c.avx2 && matches!(shape, VecShape::I32x4 | VecShape::I64x2) {
+                let (shl_op, shr_op, sub_op, w) = if shape == VecShape::I32x4 {
+                    (sse::VPSLLVD, sse::VPSRLVD, sse::PSUBD, 32u64)
+                } else {
+                    (sse::VPSLLVQ, sse::VPSRLVQ, sse::PSUBQ, 64u64)
+                };
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let mconst = self.vconst(Self::lane_splat(shape, w - 1));
+                let wconst = self.vconst(Self::lane_splat(shape, w));
+                let (amt, opp, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: amt, rn: rm, rm: mconst });
+                self.emit(MInst::VAlu { op: sub_op, comm: false, rd: opp, rn: wconst, rm: amt });
+                let (lcnt, rcnt) = if op == BinaryOp::Rotl { (amt, opp) } else { (opp, amt) };
+                self.emit(MInst::VAlu { op: shl_op, comm: false, rd: hi, rn, rm: lcnt });
+                self.emit(MInst::VAlu { op: shr_op, comm: false, rd: lo, rn, rm: rcnt });
+                self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: hi, rm: lo });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 256-bit constant shift (`k` already reduced mod lane width).
+    pub(super) fn vshift_const_256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) {
+        if k == 0 {
+            self.emit(MInst::VMov { rd, rn });
+            return;
+        }
+        if !self.c.avx2 {
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vshift_const_128(op, shape.half(), r_lo, rn, k);
+            self.vshift_const_128(op, shape.half(), r_hi, hi, k);
+            self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+            return;
+        }
+        if op == BinaryOp::Ishl
+            && k == 1
+            && let Some(add) = Self::lane_add(shape)
+        {
+            self.emit(MInst::VexAlu256 { op: add, rd, rn, rm: rn });
+            return;
+        }
+        if shape == VecShape::I8x32 {
+            match op {
+                BinaryOp::Ishl | BinaryOp::Ushr => {
+                    let (ext, lane_mask) = if op == BinaryOp::Ishl {
+                        (6, (0xffu8 << k) as u64)
+                    } else {
+                        (2, (0xffu8 >> k) as u64)
+                    };
+                    let t = self.new_vec();
+                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext, rd: t, rn, amt: k });
+                    let m = self.vconst256(Self::lane_splat256(VecShape::I8x32, lane_mask));
+                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd, rn: t, rm: m });
+                }
+                BinaryOp::Sshr if k == 7 => {
+                    let z = self.vconst256([0; 4]);
+                    self.emit(MInst::VexAlu256 { op: sse::PCMPGTB, rd, rn: z, rm: rn });
+                }
+                BinaryOp::Sshr => {
+                    let t1 = self.new_vec();
+                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: t1, rn, amt: k });
+                    let m = self.vconst256(Self::lane_splat256(VecShape::I8x32, (0xffu8 >> k) as u64));
+                    let t2 = self.new_vec();
+                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: t2, rn: t1, rm: m });
+                    let bias = self.vconst256(Self::lane_splat256(VecShape::I8x32, (0x80u8 >> k) as u64));
+                    let t3 = self.new_vec();
+                    self.emit(MInst::VexAlu256 { op: sse::PXOR, rd: t3, rn: t2, rm: bias });
+                    self.emit(MInst::VexAlu256 { op: sse::PSUBB, rd, rn: t3, rm: bias });
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if shape == VecShape::I64x4 && op == BinaryOp::Sshr {
+            if evex::VPSRAQ_I.enabled(VecLen::L256, &self.c.features) && !crate::no_v512() {
+                self.emit(MInst::Evex { op: &evex::VPSRAQ_I, ll: VecLen::L256, rd, rn, rm: rn, imm: k });
+            } else if k == 63 {
+                let t = self.new_vec();
+                self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 4, rd: t, rn, amt: 31 });
+                self.emit(MInst::VexUnImm256 { op: sse::PSHUFD, rd, rn: t, imm: 0xF5 });
+            } else {
+                let t1 = self.new_vec();
+                self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTQ, ext: 2, rd: t1, rn, amt: k });
+                let bias = self.vconst256([1u64 << (63 - k); 4]);
+                let t2 = self.new_vec();
+                self.emit(MInst::VexAlu256 { op: sse::PXOR, rd: t2, rn: t1, rm: bias });
+                self.emit(MInst::VexAlu256 { op: sse::PSUBQ, rd, rn: t2, rm: bias });
+            }
+            return;
+        }
+        let grp = match shape {
+            VecShape::I16x16 => sse::PSHIFTW,
+            VecShape::I32x8 => sse::PSHIFTD,
+            VecShape::I64x4 => sse::PSHIFTQ,
+            _ => unreachable!("256-bit integer shift shape"),
+        };
+        let ext = match op {
+            BinaryOp::Ishl => 6,
+            BinaryOp::Ushr => 2,
+            _ => 4,
+        };
+        self.emit(MInst::VexShiftImm256 { op: grp, ext, rd, rn, amt: k });
+    }
+
+    /// 256-bit constant rotate (`k` already reduced mod lane width).
+    pub(super) fn vrotate_const_256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) {
+        if k == 0 {
+            self.emit(MInst::VMov { rd, rn });
+            return;
+        }
+        if matches!(shape, VecShape::I32x8 | VecShape::I64x4) {
+            let evex_op = match (shape, op) {
+                (VecShape::I32x8, BinaryOp::Rotl) => &evex::VPROLD_I,
+                (VecShape::I32x8, BinaryOp::Rotr) => &evex::VPRORD_I,
+                (VecShape::I64x4, BinaryOp::Rotl) => &evex::VPROLQ_I,
+                _ => &evex::VPRORQ_I,
+            };
+            if evex_op.enabled(VecLen::L256, &self.c.features) && !crate::no_v512() {
+                self.emit(MInst::Evex { op: evex_op, ll: VecLen::L256, rd, rn, rm: rn, imm: k });
+                return;
+            }
+        }
+        if !self.c.avx2 {
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vrotate_const_128(op, shape.half(), r_lo, rn, k);
+            self.vrotate_const_128(op, shape.half(), r_hi, hi, k);
+            self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+            return;
+        }
+        let w = shape.lane_bits() as u8;
+        let left = if op == BinaryOp::Rotl { k } else { w - k };
+        let right = w - left;
+        if left % 8 == 0 {
+            let bits = Self::byte_rotate_mask((w / 8) as usize, (left / 8) as usize);
+            self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: true });
+            return;
+        }
+        if shape == VecShape::I8x32 {
+            let (hi0, lo0, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 6, rd: hi0, rn, amt: left });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: lo0, rn, amt: right });
+            let mask = self.vconst256(Self::lane_splat256(VecShape::I8x32, (0xffu8 << left) as u64));
+            self.emit(MInst::VexAlu256 { op: sse::PAND, rd: hi, rn: hi0, rm: mask });
+            self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: lo, rn: mask, rm: lo0 });
+            self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: hi, rm: lo });
+            return;
+        }
+        let grp = match shape {
+            VecShape::I16x16 => sse::PSHIFTW,
+            VecShape::I32x8 => sse::PSHIFTD,
+            VecShape::I64x4 => sse::PSHIFTQ,
+            _ => unreachable!("256-bit integer rotate shape"),
+        };
+        let (hi, lo) = (self.new_vec(), self.new_vec());
+        self.emit(MInst::VexShiftImm256 { op: grp, ext: 6, rd: hi, rn, amt: left });
+        self.emit(MInst::VexShiftImm256 { op: grp, ext: 2, rd: lo, rn, amt: right });
+        self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: hi, rm: lo });
+    }
+
+    /// 256-bit uniform-count shift (`xcnt` has `cnt & (w - 1)` in low 64 bits).
+    pub(super) fn vshift_uniform_256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, xcnt: Reg) {
+        if !self.c.avx2 {
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vshift_uniform_128(op, shape.half(), r_lo, rn, xcnt);
+            self.vshift_uniform_128(op, shape.half(), r_hi, hi, xcnt);
+            self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+            return;
+        }
+        if shape == VecShape::I8x32 {
+            const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+            let mask = self.vconst256([LOW_BYTES; 4]);
+            match op {
+                BinaryOp::Ishl => {
+                    let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VexAlu256 { op: sse::PSLLW, rd: lo0, rn, rm: xcnt });
+                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: lo, rn: lo0, rm: mask });
+                    self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: hi0, rn: mask, rm: rn });
+                    self.emit(MInst::VexAlu256 { op: sse::PSLLW, rd: hi, rn: hi0, rm: xcnt });
+                    self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: lo, rm: hi });
+                }
+                BinaryOp::Ushr => {
+                    let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: lo0, rn, rm: mask });
+                    self.emit(MInst::VexAlu256 { op: sse::PSRLW, rd: lo, rn: lo0, rm: xcnt });
+                    self.emit(MInst::VexAlu256 { op: sse::PSRLW, rd: hi0, rn, rm: xcnt });
+                    self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: hi, rn: mask, rm: hi0 });
+                    self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: lo, rm: hi });
+                }
+                BinaryOp::Sshr => {
+                    let (hi0, hi, lo0, lo1, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VexAlu256 { op: sse::PSRAW, rd: hi0, rn, rm: xcnt });
+                    self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: hi, rn: mask, rm: hi0 });
+                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 6, rd: lo0, rn, amt: 8 });
+                    self.emit(MInst::VexAlu256 { op: sse::PSRAW, rd: lo1, rn: lo0, rm: xcnt });
+                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: lo, rn: lo1, amt: 8 });
+                    self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: lo, rm: hi });
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
+        if shape == VecShape::I64x4 && op == BinaryOp::Sshr {
+            if evex::VPSRAQ.enabled(VecLen::L256, &self.c.features) && !crate::no_v512() {
+                self.emit(MInst::Evex { op: &evex::VPSRAQ, ll: VecLen::L256, rd, rn, rm: xcnt, imm: 0 });
+            } else {
+                let sign = self.vconst256([1u64 << 63; 4]);
+                let (shifted, bias, flipped) = (self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VexAlu256 { op: sse::PSRLQ, rd: shifted, rn, rm: xcnt });
+                self.emit(MInst::VexAlu256 { op: sse::PSRLQ, rd: bias, rn: sign, rm: xcnt });
+                self.emit(MInst::VexAlu256 { op: sse::PXOR, rd: flipped, rn: shifted, rm: bias });
+                self.emit(MInst::VexAlu256 { op: sse::PSUBQ, rd, rn: flipped, rm: bias });
+            }
+            return;
+        }
+        let sop = match (shape, op) {
+            (VecShape::I16x16, BinaryOp::Ishl) => sse::PSLLW,
+            (VecShape::I16x16, BinaryOp::Ushr) => sse::PSRLW,
+            (VecShape::I16x16, BinaryOp::Sshr) => sse::PSRAW,
+            (VecShape::I32x8, BinaryOp::Ishl) => sse::PSLLD,
+            (VecShape::I32x8, BinaryOp::Ushr) => sse::PSRLD,
+            (VecShape::I32x8, BinaryOp::Sshr) => sse::PSRAD,
+            (VecShape::I64x4, BinaryOp::Ishl) => sse::PSLLQ,
+            (VecShape::I64x4, BinaryOp::Ushr) => sse::PSRLQ,
+            _ => unreachable!("256-bit uniform shift shape"),
+        };
+        self.emit(MInst::VexAlu256 { op: sop, rd, rn, rm: xcnt });
+    }
+
+    /// 256-bit uniform-count rotate (`xcnt` = `cnt & (w - 1)`, `xopp` = `w - xcnt`).
+    pub(super) fn vrotate_uniform_256(
+        &mut self,
+        op: BinaryOp,
+        shape: VecShape,
+        rd: Reg,
+        rn: Reg,
+        xcnt: Reg,
+        xopp: Option<Reg>,
+    ) {
+        if !self.c.avx2 {
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vrotate_uniform_128(op, shape.half(), r_lo, rn, xcnt, xopp);
+            self.vrotate_uniform_128(op, shape.half(), r_hi, hi, xcnt, xopp);
+            self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+            return;
+        }
+        if shape == VecShape::I8x32 {
+            const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+            let mask = self.vconst256([LOW_BYTES; 4]);
+            let (e, e_hi, ee, o, o_lo, oo) =
+                (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            self.emit(MInst::VexAlu256 { op: sse::PAND, rd: e, rn, rm: mask });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 6, rd: e_hi, rn: e, amt: 8 });
+            self.emit(MInst::VexAlu256 { op: sse::POR, rd: ee, rn: e, rm: e_hi });
+            self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: o, rn: mask, rm: rn });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: o_lo, rn: o, amt: 8 });
+            self.emit(MInst::VexAlu256 { op: sse::POR, rd: oo, rn: o, rm: o_lo });
+            let (lo0, lo, hi0, hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+            if op == BinaryOp::Rotl {
+                self.emit(MInst::VexAlu256 { op: sse::PSLLW, rd: lo0, rn: ee, rm: xcnt });
+                self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: lo, rn: lo0, amt: 8 });
+                self.emit(MInst::VexAlu256 { op: sse::PSLLW, rd: hi0, rn: oo, rm: xcnt });
+                self.emit(MInst::VexAlu256 { op: sse::PANDN, rd: hi, rn: mask, rm: hi0 });
+            } else {
+                self.emit(MInst::VexAlu256 { op: sse::PSRLW, rd: lo0, rn: ee, rm: xcnt });
+                self.emit(MInst::VexAlu256 { op: sse::PAND, rd: lo, rn: lo0, rm: mask });
+                self.emit(MInst::VexAlu256 { op: sse::PSRLW, rd: hi0, rn: oo, rm: xcnt });
+                self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 6, rd: hi, rn: hi0, amt: 8 });
+            }
+            self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: lo, rm: hi });
+            return;
+        }
+        let xopp = xopp.expect("opposite shift count for 16/32/64-bit uniform rotate");
+        let (shl_op, shr_op) = match shape {
+            VecShape::I16x16 => (sse::PSLLW, sse::PSRLW),
+            VecShape::I32x8 => (sse::PSLLD, sse::PSRLD),
+            VecShape::I64x4 => (sse::PSLLQ, sse::PSRLQ),
+            _ => unreachable!("256-bit uniform rotate shape"),
+        };
+        let (lcnt, rcnt) = if op == BinaryOp::Rotl { (xcnt, xopp) } else { (xopp, xcnt) };
+        let (hi, lo) = (self.new_vec(), self.new_vec());
+        self.emit(MInst::VexAlu256 { op: shl_op, rd: hi, rn, rm: lcnt });
+        self.emit(MInst::VexAlu256 { op: shr_op, rd: lo, rn, rm: rcnt });
+        self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: hi, rm: lo });
+    }
+
+    /// Lowers 256-bit integer shifts and rotates natively whenever possible.
+    fn try_lower_vshift_rotate_256(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> bool {
+        let is_rot = matches!(op, BinaryOp::Rotl | BinaryOp::Rotr);
+        // 1. Constant splat count.
+        if let Some(k) = self.splat_const_256(args[1], shape) {
+            let k = (k % u64::from(shape.lane_bits())) as u8;
+            self.consume(args[1]);
+            let rn = self.reg(args[0]);
+            if is_rot {
+                self.vrotate_const_256(op, shape, rd, rn, k);
+            } else {
+                self.vshift_const_256(op, shape, rd, rn, k);
+            }
+            return true;
+        }
+        let vl_ok = !crate::no_v512();
+        // 2. AVX-512VL direct per-lane variable rotate (1 instruction; wraps mod width in hardware).
+        if is_rot && matches!(shape, VecShape::I32x8 | VecShape::I64x4) && vl_ok {
+            let evex_op = match (shape, op) {
+                (VecShape::I32x8, BinaryOp::Rotl) => &evex::VPROLVD,
+                (VecShape::I32x8, BinaryOp::Rotr) => &evex::VPRORVD,
+                (VecShape::I64x4, BinaryOp::Rotl) => &evex::VPROLVQ,
+                _ => &evex::VPRORVQ,
+            };
+            if evex_op.enabled(VecLen::L256, &self.c.features) {
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::Evex { op: evex_op, ll: VecLen::L256, rd, rn, rm, imm: 0 });
+                return true;
+            }
+        }
+        // 3. Uniform runtime splat.
+        let has_var = match shape {
+            VecShape::I32x8 | VecShape::I64x4 => self.c.avx2,
+            VecShape::I16x16 => vl_ok && evex::VPSLLVW.enabled(VecLen::L256, &self.c.features),
+            _ => false,
+        };
+        let need_opp = is_rot && shape != VecShape::I8x32;
+        if let Some((xcnt, xopp)) = self.uniform_shift_xmm(args[1], shape, inst, need_opp, has_var) {
+            let rn = self.reg(args[0]);
+            if is_rot {
+                self.vrotate_uniform_256(op, shape, rd, rn, xcnt, xopp);
+            } else {
+                self.vshift_uniform_256(op, shape, rd, rn, xcnt);
+            }
+            return true;
+        }
+        // 4. Per-lane variable shifts and rotates.
+        if !is_rot {
+            if vl_ok {
+                let evex_var = match (shape, op) {
+                    (VecShape::I64x4, BinaryOp::Sshr) => Some((&evex::VPSRAVQ, 63u64)),
+                    (VecShape::I16x16, BinaryOp::Ishl) => Some((&evex::VPSLLVW, 15u64)),
+                    (VecShape::I16x16, BinaryOp::Ushr) => Some((&evex::VPSRLVW, 15u64)),
+                    (VecShape::I16x16, BinaryOp::Sshr) => Some((&evex::VPSRAVW, 15u64)),
+                    _ => None,
+                };
+                if let Some((eop, mask_val)) = evex_var
+                    && eop.enabled(VecLen::L256, &self.c.features)
+                {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let mconst = self.vconst256(Self::lane_splat256(shape, mask_val));
+                    let masked = self.new_vec();
+                    self.emit(MInst::Evex { op: &evex::VPANDQ, ll: VecLen::L256, rd: masked, rn: rm, rm: mconst, imm: 0 });
+                    self.emit(MInst::Evex { op: eop, ll: VecLen::L256, rd, rn, rm: masked, imm: 0 });
+                    return true;
+                }
+            }
+            if self.c.avx2 {
+                if shape == VecShape::I64x4 && op == BinaryOp::Sshr {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let mconst = self.vconst256([63; 4]);
+                    let masked = self.new_vec();
+                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: masked, rn: rm, rm: mconst });
+                    let sign = self.vconst256([1u64 << 63; 4]);
+                    let (shifted, bias, flipped) = (self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VexAlu256 { op: sse::VPSRLVQ, rd: shifted, rn, rm: masked });
+                    self.emit(MInst::VexAlu256 { op: sse::VPSRLVQ, rd: bias, rn: sign, rm: masked });
+                    self.emit(MInst::VexAlu256 { op: sse::PXOR, rd: flipped, rn: shifted, rm: bias });
+                    self.emit(MInst::VexAlu256 { op: sse::PSUBQ, rd, rn: flipped, rm: bias });
+                    return true;
+                }
+                let var_op = match (shape, op) {
+                    (VecShape::I32x8, BinaryOp::Ishl) => Some((sse::VPSLLVD, 31u64)),
+                    (VecShape::I32x8, BinaryOp::Ushr) => Some((sse::VPSRLVD, 31u64)),
+                    (VecShape::I32x8, BinaryOp::Sshr) => Some((sse::VPSRAVD, 31u64)),
+                    (VecShape::I64x4, BinaryOp::Ishl) => Some((sse::VPSLLVQ, 63u64)),
+                    (VecShape::I64x4, BinaryOp::Ushr) => Some((sse::VPSRLVQ, 63u64)),
+                    _ => None,
+                };
+                if let Some((vop, mask_val)) = var_op {
+                    let rn = self.reg(args[0]);
+                    let rm = self.reg(args[1]);
+                    let mconst = self.vconst256(Self::lane_splat256(shape, mask_val));
+                    let masked = self.new_vec();
+                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: masked, rn: rm, rm: mconst });
+                    self.emit(MInst::VexAlu256 { op: vop, rd, rn, rm: masked });
+                    return true;
+                }
+            }
+        } else {
+            if vl_ok
+                && shape == VecShape::I16x16
+                && evex::VPSLLVW.enabled(VecLen::L256, &self.c.features)
+            {
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let mconst = self.vconst256(Self::lane_splat256(shape, 15));
+                let wconst = self.vconst256(Self::lane_splat256(shape, 16));
+                let (amt, opp, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::Evex { op: &evex::VPANDQ, ll: VecLen::L256, rd: amt, rn: rm, rm: mconst, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VPSUBW, ll: VecLen::L256, rd: opp, rn: wconst, rm: amt, imm: 0 });
+                let (lcnt, rcnt) = if op == BinaryOp::Rotl { (amt, opp) } else { (opp, amt) };
+                self.emit(MInst::Evex { op: &evex::VPSLLVW, ll: VecLen::L256, rd: hi, rn, rm: lcnt, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VPSRLVW, ll: VecLen::L256, rd: lo, rn, rm: rcnt, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VPORQ, ll: VecLen::L256, rd, rn: hi, rm: lo, imm: 0 });
+                return true;
+            }
+            if self.c.avx2 && matches!(shape, VecShape::I32x8 | VecShape::I64x4) {
+                let (shl_op, shr_op, sub_op, w) = if shape == VecShape::I32x8 {
+                    (sse::VPSLLVD, sse::VPSRLVD, sse::PSUBD, 32u64)
+                } else {
+                    (sse::VPSLLVQ, sse::VPSRLVQ, sse::PSUBQ, 64u64)
+                };
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                let mconst = self.vconst256(Self::lane_splat256(shape, w - 1));
+                let wconst = self.vconst256(Self::lane_splat256(shape, w));
+                let (amt, opp, hi, lo) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::VexAlu256 { op: sse::PAND, rd: amt, rn: rm, rm: mconst });
+                self.emit(MInst::VexAlu256 { op: sub_op, rd: opp, rn: wconst, rm: amt });
+                let (lcnt, rcnt) = if op == BinaryOp::Rotl { (amt, opp) } else { (opp, amt) };
+                self.emit(MInst::VexAlu256 { op: shl_op, rd: hi, rn, rm: lcnt });
+                self.emit(MInst::VexAlu256 { op: shr_op, rd: lo, rn, rm: rcnt });
+                self.emit(MInst::VexAlu256 { op: sse::POR, rd, rn: hi, rm: lo });
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn widens_low_dwords(&self, args: [Value; 2], idx: [u8; 16]) -> bool {
@@ -2160,6 +3011,7 @@ impl<'a> Lower<'a> {
     fn lane_add(shape: VecShape) -> Option<SseOp> {
         match shape.lane_bits() {
             _ if shape.is_float() => None,
+            8 => Some(sse::PADDB),
             16 => Some(sse::PADDW),
             32 => Some(sse::PADDD),
             64 => Some(sse::PADDQ),
@@ -2818,78 +3670,11 @@ impl<'a> Lower<'a> {
                 self.lower_mul64(args, rd, true);
                 return Ok(());
             }
-            // Shifts by a constant splat -> vpsll/vpsrl/vpsra immediate.
-            if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
-                && let Some(k) = self.splat_const_256(args[1], shape)
-            {
-                let k = (k % shape.lane_bits() as u64) as u8;
-                if k == 0 {
-                    self.consume(args[1]);
-                    let rn = self.reg(args[0]);
-                    self.emit(MInst::VMov { rd, rn });
-                    return Ok(());
-                }
-                if op == BinaryOp::Ishl
-                    && k == 1
-                    && let Some(add) = Self::lane_add(shape)
-                {
-                    self.consume(args[1]);
-                    let rn = self.reg(args[0]);
-                    self.emit(MInst::VexAlu256 { op: add, rd, rn, rm: rn });
-                    return Ok(());
-                }
-                if shape == VecShape::I8x32 && matches!(op, BinaryOp::Ishl | BinaryOp::Ushr) {
-                    let rn = self.reg(args[0]);
-                    self.consume(args[1]);
-                    let (ext, lane_mask) = if op == BinaryOp::Ishl {
-                        (6, (0xffu8 << k) as u64)
-                    } else {
-                        (2, (0xffu8 >> k) as u64)
-                    };
-                    let t = self.new_vec();
-                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext, rd: t, rn, amt: k });
-                    let m = self.vconst256(Self::lane_splat256(VecShape::I8x32, lane_mask));
-                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd, rn: t, rm: m });
-                    return Ok(());
-                }
-                let grp = match shape {
-                    VecShape::I16x16 => Some(sse::PSHIFTW),
-                    VecShape::I32x8 => Some(sse::PSHIFTD),
-                    VecShape::I64x4 if op != BinaryOp::Sshr => Some(sse::PSHIFTQ),
-                    _ => None,
-                };
-                if let Some(grp) = grp {
-                    let rn = self.reg(args[0]);
-                    self.consume(args[1]);
-                    let ext = match op {
-                        BinaryOp::Ishl => 6,
-                        BinaryOp::Ushr => 2,
-                        _ => 4,
-                    };
-                    self.emit(MInst::VexShiftImm256 { op: grp, ext, rd, rn, amt: k });
-                    return Ok(());
-                }
-            }
-            // Per-lane variable shifts on i32x8 / i64x4 (wrapping count mod lane width).
-            if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) {
-                let var_op = match (shape, op) {
-                    (VecShape::I32x8, BinaryOp::Ishl) => Some((sse::VPSLLVD, 31u64)),
-                    (VecShape::I32x8, BinaryOp::Ushr) => Some((sse::VPSRLVD, 31u64)),
-                    (VecShape::I32x8, BinaryOp::Sshr) => Some((sse::VPSRAVD, 31u64)),
-                    (VecShape::I64x4, BinaryOp::Ishl) => Some((sse::VPSLLVQ, 63u64)),
-                    (VecShape::I64x4, BinaryOp::Ushr) => Some((sse::VPSRLVQ, 63u64)),
-                    _ => None,
-                };
-                if let Some((vop, mask_val)) = var_op {
-                    let rn = self.reg(args[0]);
-                    let rm = self.reg(args[1]);
-                    let mconst = self.vconst256(Self::lane_splat256(shape, mask_val));
-                    let masked = self.new_vec();
-                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: masked, rn: rm, rm: mconst });
-                    self.emit(MInst::VexAlu256 { op: vop, rd, rn, rm: masked });
-                    return Ok(());
-                }
-            }
+        }
+        if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr)
+            && self.try_lower_vshift_rotate_256(inst, op, shape, args, rd)
+        {
+            return Ok(());
         }
         if let Some(o) = self.native_vbinary256(op, shape) {
             let comm = match op {
@@ -2984,6 +3769,252 @@ impl<'a> Lower<'a> {
         true
     }
 
+    fn evex_unary(&mut self, op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg) -> bool {
+        if !op.enabled(ll, &self.c.features) || crate::no_v512() {
+            return false;
+        }
+        self.emit(MInst::Evex { op, ll, rd, rn, rm: rn, imm: 0 });
+        true
+    }
+
+    /// Packed IEEE-754 round-half-away-from-zero (`trunc(x + copysign(0.5 - 1ulp, x))`),
+    /// matching scalar `MInst::FRoundAway` bit-for-bit across all lanes.
+    fn vround_away(&mut self, shape: VecShape, rd: Reg, rn: Reg) {
+        let wide = shape.bits() == 256;
+        let f32s = shape.lane_bits() == 32;
+        let sign_bit = 1u64 << (shape.lane_bits() - 1);
+        let almost_half = if f32s { 0x3EFF_FFFFu64 } else { 0x3FDF_FFFF_FFFF_FFFFu64 };
+        let (add, round) = if f32s { (sse::ADDPS, sse::ROUNDPS) } else { (sse::ADDPD, sse::ROUNDPD) };
+        let (sign, delta, sum) = (self.new_vec(), self.new_vec(), self.new_vec());
+        if wide {
+            let sm = self.vconst256(Self::lane_splat256(shape, sign_bit));
+            let ah = self.vconst256(Self::lane_splat256(shape, almost_half));
+            self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: sign, rn, rm: sm });
+            self.emit(MInst::VexAlu256 { op: sse::ORPS, rd: delta, rn: ah, rm: sign });
+            self.emit(MInst::VexAlu256 { op: add, rd: sum, rn, rm: delta });
+            self.emit(MInst::VexUnImm256 { op: round, rd, rn: sum, imm: 11 });
+        } else {
+            let sm = self.vconst(Self::lane_splat(shape, sign_bit));
+            let ah = self.vconst(Self::lane_splat(shape, almost_half));
+            self.emit(MInst::VAlu { op: sse::ANDPS, comm: true, rd: sign, rn, rm: sm });
+            self.emit(MInst::VAlu { op: sse::ORPS, comm: true, rd: delta, rn: ah, rm: sign });
+            self.emit(MInst::VAlu { op: add, comm: true, rd: sum, rn, rm: delta });
+            self.emit(MInst::VUnImm { op: round, rd, rn: sum, imm: 11 });
+        }
+    }
+
+    /// Packed saturating float-to-integer conversion with exact Rust `as`
+    /// semantics (truncating toward zero, clamping to `[MIN, MAX]`, `NaN -> 0`).
+    fn vfto_int_sat(&mut self, signed: bool, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
+        let wide = shape.bits() == 256;
+        let ll = if wide { VecLen::L256 } else { VecLen::L128 };
+        if shape.lane_bits() == 32 {
+            if !signed && evex::VCVTTPS2UDQ.enabled(ll, &self.c.features) && !crate::no_v512() {
+                // `vmaxps(x, +0.0)` returns `+0.0` for NaNs and negatives, then
+                // `vcvttps2udq` truncates in-range values and returns `u32::MAX`
+                // on `>= 2^32` (including `+inf`).
+                let zero = if wide { self.vconst256([0; 4]) } else { self.vconst([0; 2]) };
+                let clamped = self.new_vec();
+                self.emit(MInst::Evex { op: &evex::VMAXPS, ll, rd: clamped, rn, rm: zero, imm: 0 });
+                self.emit(MInst::Evex { op: &evex::VCVTTPS2UDQ, ll, rd, rn: clamped, rm: clamped, imm: 0 });
+                return Ok(());
+            }
+            const F32_2P31: u64 = 2147483648.0f32.to_bits() as u64;
+            const F32_2P32: u64 = 4294967296.0f32.to_bits() as u64;
+            if signed {
+                // `cvttps2dq` yields `0x8000_0000` (`i32::MIN`) for NaN,
+                // `<= -2^31`, and `>= 2^31`. Masking out NaN (`& ord(x, x)`)
+                // yields 0; XORing `-1` for `x >= 2^31` flips `0x8000_0000`
+                // to `0x7fff_ffff` (`i32::MAX`).
+                let (raw, non_nan, pos_ovf, clean) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                if wide {
+                    let lim = self.vconst256(Self::lane_splat256(shape, F32_2P31));
+                    let (and_op, xor_op) = if self.c.avx2 { (sse::PAND, sse::PXOR) } else { (sse::ANDPS, sse::XORPS) };
+                    self.emit(MInst::VexUn256 { op: sse::CVTTPS2DQ, rd: raw, rn });
+                    self.emit(MInst::VexAluImm256 { op: sse::CMPPS, rd: non_nan, rn, rm: rn, imm: 7 });
+                    self.emit(MInst::VexAluImm256 { op: sse::CMPPS, rd: pos_ovf, rn: lim, rm: rn, imm: 2 });
+                    self.emit(MInst::VexAlu256 { op: and_op, rd: clean, rn: raw, rm: non_nan });
+                    self.emit(MInst::VexAlu256 { op: xor_op, rd, rn: clean, rm: pos_ovf });
+                } else {
+                    let lim = self.vconst(Self::lane_splat(shape, F32_2P31));
+                    self.emit(MInst::VUn { op: sse::CVTTPS2DQ, rd: raw, rn });
+                    self.emit(MInst::VAluImm { op: sse::CMPPS, rd: non_nan, rn, rm: rn, imm: 7 });
+                    self.emit(MInst::VAluImm { op: sse::CMPPS, rd: pos_ovf, rn: lim, rm: rn, imm: 2 });
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: clean, rn: raw, rm: non_nan });
+                    self.emit(MInst::VAlu { op: sse::PXOR, comm: true, rd, rn: clean, rm: pos_ovf });
+                }
+            } else {
+                // Clamp NaN and negatives to `+0.0` (`maxps(x, +0.0)` returns
+                // the second operand on NaN or `<= 0`). For `x0 in [2^31, 2^32)`,
+                // `x0 - 2^31` is exact (Sterbenz) and converts cleanly with
+                // `cvttps2dq`, then sets bit 31. `x0 >= 2^32` ORs in `-1` (`u32::MAX`).
+                let (x0, ovf, hi, sub_amt, adj, raw, hi_bit, with_hi) = (
+                    self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(),
+                    self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(),
+                );
+                if wide {
+                    let zero = self.vconst256([0; 4]);
+                    let lim31 = self.vconst256(Self::lane_splat256(shape, F32_2P31));
+                    let lim32 = self.vconst256(Self::lane_splat256(shape, F32_2P32));
+                    let (and_op, or_op) = if self.c.avx2 { (sse::PAND, sse::POR) } else { (sse::ANDPS, sse::ORPS) };
+                    self.emit(MInst::VexAlu256 { op: sse::MAXPS, rd: x0, rn, rm: zero });
+                    self.emit(MInst::VexAluImm256 { op: sse::CMPPS, rd: ovf, rn: lim32, rm: x0, imm: 2 });
+                    self.emit(MInst::VexAluImm256 { op: sse::CMPPS, rd: hi, rn: lim31, rm: x0, imm: 2 });
+                    self.emit(MInst::VexAlu256 { op: sse::ANDPS, rd: sub_amt, rn: hi, rm: lim31 });
+                    self.emit(MInst::VexAlu256 { op: sse::SUBPS, rd: adj, rn: x0, rm: sub_amt });
+                    self.emit(MInst::VexUn256 { op: sse::CVTTPS2DQ, rd: raw, rn: adj });
+                    if self.c.avx2 {
+                        self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 6, rd: hi_bit, rn: hi, amt: 31 });
+                    } else {
+                        let sign = self.vconst256(Self::lane_splat256(shape, 0x8000_0000));
+                        self.emit(MInst::VexAlu256 { op: and_op, rd: hi_bit, rn: hi, rm: sign });
+                    }
+                    self.emit(MInst::VexAlu256 { op: or_op, rd: with_hi, rn: raw, rm: hi_bit });
+                    self.emit(MInst::VexAlu256 { op: or_op, rd, rn: with_hi, rm: ovf });
+                } else {
+                    let zero = self.vconst([0; 2]);
+                    let lim31 = self.vconst(Self::lane_splat(shape, F32_2P31));
+                    let lim32 = self.vconst(Self::lane_splat(shape, F32_2P32));
+                    self.emit(MInst::VAlu { op: sse::MAXPS, comm: false, rd: x0, rn, rm: zero });
+                    self.emit(MInst::VAluImm { op: sse::CMPPS, rd: ovf, rn: lim32, rm: x0, imm: 2 });
+                    self.emit(MInst::VAluImm { op: sse::CMPPS, rd: hi, rn: lim31, rm: x0, imm: 2 });
+                    self.emit(MInst::VAlu { op: sse::ANDPS, comm: true, rd: sub_amt, rn: hi, rm: lim31 });
+                    self.emit(MInst::VAlu { op: sse::SUBPS, comm: false, rd: adj, rn: x0, rm: sub_amt });
+                    self.emit(MInst::VUn { op: sse::CVTTPS2DQ, rd: raw, rn: adj });
+                    self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 6, rd: hi_bit, rn: hi, amt: 31 });
+                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd: with_hi, rn: raw, rm: hi_bit });
+                    self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: with_hi, rm: ovf });
+                }
+            }
+            return Ok(());
+        }
+        // 64-bit lanes: `f64 -> i64`/`u64`.
+        let evex_cvt = if signed { &evex::VCVTTPD2QQ } else { &evex::VCVTTPD2UQQ };
+        if evex_cvt.enabled(ll, &self.c.features) && !crate::no_v512() {
+            if signed {
+                const F64_2P63: u64 = 9223372036854775808.0f64.to_bits();
+                let fshape = shape.as_float().unwrap();
+                let (raw, non_nan, pos_ovf) = (self.new_vec(), self.new_vec(), self.new_vec());
+                self.emit(MInst::Evex { op: evex_cvt, ll, rd: raw, rn, rm: rn, imm: 0 });
+                let lim = if wide { self.vconst256([F64_2P63; 4]) } else { self.vconst([F64_2P63; 2]) };
+                if wide {
+                    self.vfcmp256(FloatCC::Ord, fshape, non_nan, rn, rn);
+                    self.vfcmp256(FloatCC::Ge, fshape, pos_ovf, rn, lim);
+                } else {
+                    self.vfcmp128(FloatCC::Ord, fshape, non_nan, rn, rn);
+                    self.vfcmp128(FloatCC::Ge, fshape, pos_ovf, rn, lim);
+                }
+                // `(raw & non_nan) ^ pos_ovf` = truth table `0x6A`.
+                self.emit(MInst::EvexTern { op: &evex::VPTERNLOGQ, ll, rd, ra: raw, rb: non_nan, rc: pos_ovf, imm: 0x6A });
+            } else {
+                let zero = if wide { self.vconst256([0; 4]) } else { self.vconst([0; 2]) };
+                let clamped = self.new_vec();
+                self.emit(MInst::Evex { op: &evex::VMAXPD, ll, rd: clamped, rn, rm: zero, imm: 0 });
+                self.emit(MInst::Evex { op: evex_cvt, ll, rd, rn: clamped, rm: clamped, imm: 0 });
+            }
+            return Ok(());
+        }
+        if wide {
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vfto_int_sat(signed, shape.half(), r_lo, rn)?;
+            self.vfto_int_sat(signed, shape.half(), r_hi, hi)?;
+            self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+            return Ok(());
+        }
+        // Without AVX-512DQ+VL: convert both f64 lanes in registers (no stack spills).
+        let op = if signed { UnaryOp::FToSSat } else { UnaryOp::FToUSat };
+        let (x0, x1, r0, r1, v0) = (self.new_float(), self.new_float(), self.new_int(), self.new_int(), self.new_vec());
+        self.extract_lane(VecShape::F64x2, 0, x0, rn);
+        self.extract_lane(VecShape::F64x2, 1, x1, rn);
+        self.unary_rr(op, Type::F64, Type::I64, r0, x0)?;
+        self.unary_rr(op, Type::F64, Type::I64, r1, x1)?;
+        self.emit(MInst::GprToXmm { sz: Sz::Q, rd: v0, rn: r0 });
+        self.emit(MInst::VInsr { size: 3, rd, rn: v0, rm: r1, lane: 1 });
+        Ok(())
+    }
+
+    /// Byte-wise bit reversal via SSSE3 `pshufb` nibble lookup tables.
+    fn bitrev_bytes128(&mut self, rd: Reg, rn: Reg) {
+        const REV_HI_0: u64 = u64::from_le_bytes([0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E]);
+        const REV_HI_1: u64 = u64::from_le_bytes([0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F]);
+        const REV_LO_0: u64 = u64::from_le_bytes([0x00, 0x80, 0x40, 0xC0, 0x20, 0xA0, 0x60, 0xE0]);
+        const REV_LO_1: u64 = u64::from_le_bytes([0x10, 0x90, 0x50, 0xD0, 0x30, 0xB0, 0x70, 0xF0]);
+        let mask = self.vconst([0x0f0f_0f0f_0f0f_0f0f; 2]);
+        let lut_lo = self.vconst([REV_LO_0, REV_LO_1]);
+        let lut_hi = self.vconst([REV_HI_0, REV_HI_1]);
+        let (lo, shr, hi, r_lo, r_hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn, rm: mask });
+        self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: shr, rn, amt: 4 });
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: hi, rn: shr, rm: mask });
+        self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: r_lo, rn: lut_lo, rm: lo });
+        self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: r_hi, rn: lut_hi, rm: hi });
+        self.emit(MInst::VAlu { op: sse::POR, comm: true, rd, rn: r_lo, rm: r_hi });
+    }
+
+    /// Byte-wise leading-zero count via SSSE3/AVX2 `pshufb` nibble LUTs and `pminub`:
+    /// `hi_clz = lut_hi[x >> 4]` (`8` for 0, `0..=3` for 1..=15),
+    /// `lo_clz = lut_lo[x & 0xf]` (`4..=8`), so `min(hi_clz, lo_clz) == clz8(x)`.
+    fn clz_bytes(&mut self, rd: Reg, rn: Reg, wide: bool) {
+        const HI_0: u64 = u64::from_le_bytes([8, 3, 2, 2, 1, 1, 1, 1]);
+        const HI_1: u64 = 0;
+        const LO_0: u64 = u64::from_le_bytes([8, 7, 6, 6, 5, 5, 5, 5]);
+        const LO_1: u64 = u64::from_le_bytes([4, 4, 4, 4, 4, 4, 4, 4]);
+        let (lo, shr, hi, c_lo, c_hi) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        if wide {
+            let mask = self.vconst256([0x0f0f_0f0f_0f0f_0f0f; 4]);
+            let lut_hi = self.vconst256([HI_0, HI_1, HI_0, HI_1]);
+            let lut_lo = self.vconst256([LO_0, LO_1, LO_0, LO_1]);
+            self.emit(MInst::VexAlu256 { op: sse::PAND, rd: lo, rn, rm: mask });
+            self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTW, ext: 2, rd: shr, rn, amt: 4 });
+            self.emit(MInst::VexAlu256 { op: sse::PAND, rd: hi, rn: shr, rm: mask });
+            self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd: c_hi, rn: lut_hi, rm: hi });
+            self.emit(MInst::VexAlu256 { op: sse::PSHUFB, rd: c_lo, rn: lut_lo, rm: lo });
+            self.emit(MInst::VexAlu256 { op: sse::PMINUB, rd, rn: c_hi, rm: c_lo });
+        } else {
+            let mask = self.vconst([0x0f0f_0f0f_0f0f_0f0f; 2]);
+            let lut_hi = self.vconst([HI_0, HI_1]);
+            let lut_lo = self.vconst([LO_0, LO_1]);
+            self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn, rm: mask });
+            self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: shr, rn, amt: 4 });
+            self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: hi, rn: shr, rm: mask });
+            self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: c_hi, rn: lut_hi, rm: hi });
+            self.emit(MInst::VAlu { op: sse::PSHUFB, comm: false, rd: c_lo, rn: lut_lo, rm: lo });
+            self.emit(MInst::VAlu { op: sse::PMINUB, comm: true, rd, rn: c_hi, rm: c_lo });
+        }
+    }
+
+    /// 16-bit lane leading-zero count from byte-wise CLZ:
+    /// `clz16 = hi_c + (lo_c & (hi_c == 8))`.
+    fn clz_words128(&mut self, rd: Reg, rn: Reg) {
+        let c8 = self.new_vec();
+        self.clz_bytes(c8, rn, false);
+        let m_lo = self.vconst(Self::lane_splat(VecShape::I16x8, 0x00ff));
+        let c_eight = self.vconst(Self::lane_splat(VecShape::I16x8, 8));
+        let (hi, lo, eq, add) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        self.emit(MInst::VShiftImm { op: sse::PSHIFTW, ext: 2, rd: hi, rn: c8, amt: 8 });
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn: c8, rm: m_lo });
+        self.emit(MInst::VAlu { op: sse::PCMPEQW, comm: true, rd: eq, rn: hi, rm: c_eight });
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: add, rn: lo, rm: eq });
+        self.emit(MInst::VAlu { op: sse::PADDW, comm: true, rd, rn: hi, rm: add });
+    }
+
+    /// 32-bit lane leading-zero count from 16-bit CLZ:
+    /// `clz32 = hi_c + (lo_c & (hi_c == 16))`.
+    fn clz_dwords128(&mut self, rd: Reg, rn: Reg) {
+        let c16 = self.new_vec();
+        self.clz_words128(c16, rn);
+        let m_lo = self.vconst(Self::lane_splat(VecShape::I32x4, 0x0000_ffff));
+        let c_sixteen = self.vconst(Self::lane_splat(VecShape::I32x4, 16));
+        let (hi, lo, eq, add) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+        self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 2, rd: hi, rn: c16, amt: 16 });
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn: c16, rm: m_lo });
+        self.emit(MInst::VAlu { op: sse::PCMPEQD, comm: true, rd: eq, rn: hi, rm: c_sixteen });
+        self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: add, rn: lo, rm: eq });
+        self.emit(MInst::VAlu { op: sse::PADDD, comm: true, rd, rn: hi, rm: add });
+    }
+
     pub(super) fn vunary(&mut self, op: UnaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<()> {
         if shape.bits() == 256 {
             let f32s = shape == VecShape::F32x8;
@@ -3044,35 +4075,76 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VexUnImm256 { op: o, rd, rn, imm });
                     return Ok(());
                 }
+                UnaryOp::Round => {
+                    self.vround_away(shape, rd, rn);
+                    return Ok(());
+                }
                 UnaryOp::SToF if f32s => {
                     self.emit(MInst::VexUn256 { op: sse::CVTDQ2PS, rd, rn });
                     return Ok(());
                 }
-                UnaryOp::UToF if f32s && self.c.avx2 => {
-                    // Exact IEEE-754 u32 -> f32 with a single rounding step:
-                    // lo = u & 0xFFFF (exact in f32), hi = (u >> 16) (exact in f32),
-                    // hi * 65536.0 (exact power-of-2 scale), then one vaddps rounds lo + hi*2^16.
-                    let mask = self.vconst256(Self::lane_splat256(VecShape::I32x8, 0xffff));
-                    let scale = self.vconst256(Self::lane_splat256(VecShape::F32x8, 65536.0f32.to_bits() as u64));
-                    let (lo, hi, lo_f, hi_f, hi_s) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
-                    self.emit(MInst::VexAlu256 { op: sse::PAND, rd: lo, rn, rm: mask });
-                    self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 2, rd: hi, rn, amt: 16 });
-                    self.emit(MInst::VexUn256 { op: sse::CVTDQ2PS, rd: lo_f, rn: lo });
-                    self.emit(MInst::VexUn256 { op: sse::CVTDQ2PS, rd: hi_f, rn: hi });
-                    self.emit(MInst::VexAlu256 { op: sse::MULPS, rd: hi_s, rn: hi_f, rm: scale });
-                    self.emit(MInst::VexAlu256 { op: sse::ADDPS, rd, rn: lo_f, rm: hi_s });
+                UnaryOp::UToF if f32s => {
+                    if self.evex_unary(&evex::VCVTUDQ2PS, VecLen::L256, rd, rn) {
+                        return Ok(());
+                    }
+                    if self.c.avx2 {
+                        // Exact IEEE-754 u32 -> f32 with a single rounding step:
+                        // lo = u & 0xFFFF (exact in f32), hi = (u >> 16) (exact in f32),
+                        // hi * 65536.0 (exact power-of-2 scale), then one vaddps rounds lo + hi*2^16.
+                        let mask = self.vconst256(Self::lane_splat256(VecShape::I32x8, 0xffff));
+                        let scale = self.vconst256(Self::lane_splat256(VecShape::F32x8, 65536.0f32.to_bits() as u64));
+                        let (lo, hi, lo_f, hi_f, hi_s) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                        self.emit(MInst::VexAlu256 { op: sse::PAND, rd: lo, rn, rm: mask });
+                        self.emit(MInst::VexShiftImm256 { op: sse::PSHIFTD, ext: 2, rd: hi, rn, amt: 16 });
+                        self.emit(MInst::VexUn256 { op: sse::CVTDQ2PS, rd: lo_f, rn: lo });
+                        self.emit(MInst::VexUn256 { op: sse::CVTDQ2PS, rd: hi_f, rn: hi });
+                        self.emit(MInst::VexAlu256 { op: sse::MULPS, rd: hi_s, rn: hi_f, rm: scale });
+                        self.emit(MInst::VexAlu256 { op: sse::ADDPS, rd, rn: lo_f, rm: hi_s });
+                        return Ok(());
+                    }
+                }
+                UnaryOp::SToF | UnaryOp::UToF if shape == VecShape::F64x4 => {
+                    let o = if op == UnaryOp::SToF { &evex::VCVTQQ2PD } else { &evex::VCVTUQQ2PD };
+                    if self.evex_unary(o, VecLen::L256, rd, rn) {
+                        return Ok(());
+                    }
+                    if op == UnaryOp::UToF && self.c.avx2 {
+                        self.utof_qwords(true, rd, rn);
+                        return Ok(());
+                    }
+                }
+                UnaryOp::FToSSat | UnaryOp::FToUSat => {
+                    return self.vfto_int_sat(op == UnaryOp::FToSSat, shape, rd, rn);
+                }
+                UnaryOp::Popcnt if shape == VecShape::I8x32 && self.c.avx2 => {
+                    self.popcnt_bytes(rd, rn, true);
                     return Ok(());
                 }
-                _ => {
-                    let hi = self.new_vec();
-                    self.emit(MInst::VHalfHi { rd: hi, rn });
-                    let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
-                    self.vunary(op, shape.half(), r_lo, rn)?;
-                    self.vunary(op, shape.half(), r_hi, hi)?;
-                    self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+                UnaryOp::Popcnt if matches!(shape, VecShape::I32x8 | VecShape::I64x4) => {
+                    let o = if shape == VecShape::I32x8 { &evex::VPOPCNTD } else { &evex::VPOPCNTQ };
+                    if self.evex_unary(o, VecLen::L256, rd, rn) {
+                        return Ok(());
+                    }
+                }
+                UnaryOp::Clz if shape == VecShape::I8x32 && self.c.avx2 => {
+                    self.clz_bytes(rd, rn, true);
                     return Ok(());
                 }
+                UnaryOp::Clz if matches!(shape, VecShape::I32x8 | VecShape::I64x4) => {
+                    let o = if shape == VecShape::I32x8 { &evex::VPLZCNTD } else { &evex::VPLZCNTQ };
+                    if self.evex_unary(o, VecLen::L256, rd, rn) {
+                        return Ok(());
+                    }
+                }
+                _ => {}
             }
+            let hi = self.new_vec();
+            self.emit(MInst::VHalfHi { rd: hi, rn });
+            let (r_lo, r_hi) = (self.new_vec(), self.new_vec());
+            self.vunary(op, shape.half(), r_lo, rn)?;
+            self.vunary(op, shape.half(), r_hi, hi)?;
+            self.emit(MInst::VConcat { rd, lo: r_lo, hi: r_hi });
+            return Ok(());
         }
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x4;
@@ -3084,6 +4156,35 @@ impl<'a> Lower<'a> {
             }
             UnaryOp::Bnot => self.vnot(rd, rn),
             UnaryOp::Popcnt if shape == VecShape::I8x16 => self.popcnt_bytes(rd, rn, false),
+            UnaryOp::Popcnt
+                if matches!(shape, VecShape::I32x4 | VecShape::I64x2)
+                    && self.evex_unary(
+                        if shape == VecShape::I32x4 { &evex::VPOPCNTD } else { &evex::VPOPCNTQ },
+                        VecLen::L128,
+                        rd,
+                        rn,
+                    ) => {}
+            UnaryOp::Bitrev if shape == VecShape::I8x16 => self.bitrev_bytes128(rd, rn),
+            UnaryOp::Clz if shape == VecShape::I8x16 => self.clz_bytes(rd, rn, false),
+            UnaryOp::Clz if shape == VecShape::I16x8 => self.clz_words128(rd, rn),
+            UnaryOp::Clz if shape == VecShape::I32x4 => {
+                if !self.evex_unary(&evex::VPLZCNTD, VecLen::L128, rd, rn) {
+                    self.clz_dwords128(rd, rn);
+                }
+            }
+            UnaryOp::Clz if shape == VecShape::I64x2 && self.evex_unary(&evex::VPLZCNTQ, VecLen::L128, rd, rn) => {}
+            UnaryOp::Bswap if !shape.is_float() => {
+                if shape == VecShape::I8x16 {
+                    self.emit(MInst::VMov { rd, rn });
+                } else {
+                    let bits = match shape {
+                        VecShape::I16x8 => [0x0607_0405_0203_0001, 0x0E0F_0C0D_0A0B_0809],
+                        VecShape::I32x4 => [0x0405_0607_0001_0203, 0x0C0D_0E0F_0809_0A0B],
+                        _ => [0x0001_0203_0405_0607, 0x0809_0A0B_0C0D_0E0F],
+                    };
+                    self.emit(MInst::VAluPoolV { op: sse::PSHUFB, rd, rn, bits, wide: false });
+                }
+            }
             UnaryOp::Fneg | UnaryOp::Fabs => {
                 let sign = 1u64 << (shape.lane_bits() - 1);
                 if self.c.features.avx512f && self.c.features.avx512vl && !crate::no_v512() {
@@ -3109,26 +4210,40 @@ impl<'a> Lower<'a> {
                 };
                 self.emit(MInst::VUnImm { op: if f32s { sse::ROUNDPS } else { sse::ROUNDPD }, rd, rn, imm });
             }
+            UnaryOp::Round => self.vround_away(shape, rd, rn),
             UnaryOp::SToF if f32s => self.emit(MInst::VUn { op: sse::CVTDQ2PS, rd, rn }),
             UnaryOp::UToF if f32s => {
-                // Exact IEEE-754 u32 -> f32 with a single rounding step.
-                let mask = self.vconst(Self::lane_splat(VecShape::I32x4, 0xffff));
-                let scale = self.vconst(Self::lane_splat(VecShape::F32x4, 65536.0f32.to_bits() as u64));
-                let (lo, hi, lo_f, hi_f, hi_s) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
-                self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn, rm: mask });
-                self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 2, rd: hi, rn, amt: 16 });
-                self.emit(MInst::VUn { op: sse::CVTDQ2PS, rd: lo_f, rn: lo });
-                self.emit(MInst::VUn { op: sse::CVTDQ2PS, rd: hi_f, rn: hi });
-                self.emit(MInst::VAlu { op: sse::MULPS, comm: true, rd: hi_s, rn: hi_f, rm: scale });
-                self.emit(MInst::VAlu { op: sse::ADDPS, comm: true, rd, rn: lo_f, rm: hi_s });
+                if !self.evex_unary(&evex::VCVTUDQ2PS, VecLen::L128, rd, rn) {
+                    // Exact IEEE-754 u32 -> f32 with a single rounding step.
+                    let mask = self.vconst(Self::lane_splat(VecShape::I32x4, 0xffff));
+                    let scale = self.vconst(Self::lane_splat(VecShape::F32x4, 65536.0f32.to_bits() as u64));
+                    let (lo, hi, lo_f, hi_f, hi_s) = (self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec(), self.new_vec());
+                    self.emit(MInst::VAlu { op: sse::PAND, comm: true, rd: lo, rn, rm: mask });
+                    self.emit(MInst::VShiftImm { op: sse::PSHIFTD, ext: 2, rd: hi, rn, amt: 16 });
+                    self.emit(MInst::VUn { op: sse::CVTDQ2PS, rd: lo_f, rn: lo });
+                    self.emit(MInst::VUn { op: sse::CVTDQ2PS, rd: hi_f, rn: hi });
+                    self.emit(MInst::VAlu { op: sse::MULPS, comm: true, rd: hi_s, rn: hi_f, rm: scale });
+                    self.emit(MInst::VAlu { op: sse::ADDPS, comm: true, rd, rn: lo_f, rm: hi_s });
+                }
             }
-            UnaryOp::SToF | UnaryOp::UToF => {
-                let from = shape.as_int();
-                self.lanewise(shape, from, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, from.lane_ty(), shape.lane_ty(), r, x))?;
+            UnaryOp::UToF => {
+                if !self.evex_unary(&evex::VCVTUQQ2PD, VecLen::L128, rd, rn) {
+                    self.utof_qwords(false, rd, rn);
+                }
+            }
+            UnaryOp::SToF => {
+                if !self.evex_unary(&evex::VCVTQQ2PD, VecLen::L128, rd, rn) {
+                    // Convert both i64 lanes in GPRs/XMMs without stack spills.
+                    let (g0, g1, f0, f1) = (self.new_int(), self.new_int(), self.new_float(), self.new_float());
+                    self.extract_lane(VecShape::I64x2, 0, g0, rn);
+                    self.extract_lane(VecShape::I64x2, 1, g1, rn);
+                    self.unary_rr(op, Type::I64, Type::F64, f0, g0)?;
+                    self.unary_rr(op, Type::I64, Type::F64, f1, g1)?;
+                    self.emit(MInst::VAlu { op: sse::MOVLHPS, comm: false, rd, rn: f0, rm: f1 });
+                }
             }
             UnaryOp::FToSSat | UnaryOp::FToUSat => {
-                let from = shape.as_float().unwrap();
-                self.lanewise(shape, from, rd, rn, None, &mut |me, r, x, _| me.unary_rr(op, from.lane_ty(), shape.lane_ty(), r, x))?;
+                self.vfto_int_sat(op == UnaryOp::FToSSat, shape, rd, rn)?;
             }
             _ => {
                 let lt = shape.lane_ty();
@@ -3220,7 +4335,14 @@ impl<'a> Lower<'a> {
         }
     }
 
-    pub(super) fn vbinary256(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    pub(super) fn vbinary256(
+        &mut self,
+        op: BinaryOp,
+        shape: VecShape,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    ) -> R<()> {
         if self.qword_evex(op, shape, rd, rn, rm) {
             return Ok(());
         }
@@ -3236,6 +4358,12 @@ impl<'a> Lower<'a> {
             }
             BinaryOp::Imul if self.c.avx2 && shape == VecShape::I64x4 => {
                 self.mul_qwords(rd, rn, rm, true);
+                return Ok(());
+            }
+            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax
+                if self.c.avx2 && shape == VecShape::I64x4 =>
+            {
+                self.minmax64(op, true, rd, rn, rm);
                 return Ok(());
             }
             BinaryOp::Imul if self.c.avx2 && shape == VecShape::I8x32 => {
@@ -3299,12 +4427,6 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VexAlu256 { op: sse::ORPS, rd, rn: s1, rm: s2 });
                 return Ok(());
             }
-            BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax
-                if self.c.avx2 && shape == VecShape::I64x4 =>
-            {
-                self.minmax64(op, true, rd, rn, rm);
-                return Ok(());
-            }
             _ => {}
         }
         let (a_hi, b_hi) = (self.new_vec(), self.new_vec());
@@ -3317,7 +4439,15 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn vbinary(&mut self, op: BinaryOp, shape: VecShape, fp_comm: bool, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    fn vbinary(
+        &mut self,
+        op: BinaryOp,
+        shape: VecShape,
+        fp_comm: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    ) -> R<()> {
         if self.qword_evex(op, shape, rd, rn, rm) {
             return Ok(());
         }
@@ -3390,15 +4520,106 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Exact IEEE-754 `u64 -> f64` per lane with a single rounding step:
+    /// split each `u = hi * 2^32 + lo` into exact doubles `2^52 + lo` and
+    /// `(2^84 + hi * 2^32) - (2^84 + 2^52) = hi * 2^32 - 2^52`, then add once.
+    fn utof_qwords(&mut self, wide: bool, rd: Reg, rn: Reg) {
+        const TWO_52: u64 = 0x4330_0000_0000_0000;
+        const TWO_84: u64 = 0x4530_0000_0000_0000;
+        const TWO_84_PLUS_52: u64 = 0x4530_0000_0010_0000;
+        let (lo_f, hi, hi_f, hi_sub) = (
+            self.new_vec(),
+            self.new_vec(),
+            self.new_vec(),
+            self.new_vec(),
+        );
+        if wide {
+            let c_lo = self.vconst256([TWO_52; 4]);
+            let c_hi = self.vconst256([TWO_84; 4]);
+            let c_sub = self.vconst256([TWO_84_PLUS_52; 4]);
+            self.emit(MInst::VexAluImm256 {
+                op: sse::PBLENDW,
+                rd: lo_f,
+                rn,
+                rm: c_lo,
+                imm: 0xCC,
+            });
+            self.emit(MInst::VexShiftImm256 {
+                op: sse::PSHIFTQ,
+                ext: 2,
+                rd: hi,
+                rn,
+                amt: 32,
+            });
+            self.emit(MInst::VexAlu256 {
+                op: sse::POR,
+                rd: hi_f,
+                rn: hi,
+                rm: c_hi,
+            });
+            self.emit(MInst::VexAlu256 {
+                op: sse::SUBPD,
+                rd: hi_sub,
+                rn: hi_f,
+                rm: c_sub,
+            });
+            self.emit(MInst::VexAlu256 {
+                op: sse::ADDPD,
+                rd,
+                rn: lo_f,
+                rm: hi_sub,
+            });
+        } else {
+            let c_lo = self.vconst([TWO_52; 2]);
+            let c_hi = self.vconst([TWO_84; 2]);
+            let c_sub = self.vconst([TWO_84_PLUS_52; 2]);
+            self.emit(MInst::VAluImm {
+                op: sse::PBLENDW,
+                rd: lo_f,
+                rn,
+                rm: c_lo,
+                imm: 0xCC,
+            });
+            self.emit(MInst::VShiftImm {
+                op: sse::PSHIFTQ,
+                ext: 2,
+                rd: hi,
+                rn,
+                amt: 32,
+            });
+            self.emit(MInst::VAlu {
+                op: sse::POR,
+                comm: true,
+                rd: hi_f,
+                rn: hi,
+                rm: c_hi,
+            });
+            self.emit(MInst::VAlu {
+                op: sse::SUBPD,
+                comm: false,
+                rd: hi_sub,
+                rn: hi_f,
+                rm: c_sub,
+            });
+            self.emit(MInst::VAlu {
+                op: sse::ADDPD,
+                comm: true,
+                rd,
+                rn: lo_f,
+                rm: hi_sub,
+            });
+        }
+    }
+
     /// 64-bit lane `smin`/`smax`/`umin`/`umax` (`i64x2`, or `i64x4` with
     /// `wide`, which needs AVX2) without the lane-by-lane stack round trip.
     /// AVX-512VL has them as one `vpminsq`/`vpmaxsq`/`vpminuq`/`vpmaxuq`.
-    /// Otherwise `gt = pcmpgtq(a', b')` (SSE4.2, in the x86-64-v2 baseline)
-    /// with `a' = a ^ 2^63`, `b' = b ^ 2^63` for the unsigned ops (and the
-    /// operands themselves for the signed ones), then `max = gt ? a : b`,
-    /// `min = gt ? b : a`, selected from the unflipped operands with
-    /// `vpblendvb` (every byte of a `pcmpgtq` lane equals its sign) or, in
-    /// legacy SSE, `pand`/`pandn`/`por`.
+    /// Otherwise a `pcmpgtq` (SSE4.2, in the x86-64-v2 baseline) of
+    /// `a' = a ^ 2^63` and `b' = b ^ 2^63` for the unsigned ops (and of the
+    /// operands themselves for the signed ones), then `max = b' > a' ? b : a`,
+    /// `min = a' > b' ? b : a`, selected from the unflipped operands with
+    /// `vpblendvb` or `pblendvb` (every byte of a `pcmpgtq` lane equals its
+    /// sign).
     ///
     /// Lean Wave 31 `smax_via_sgt`, `smin_via_sgt`, `umax_via_flip`,
     /// `umin_via_flip` (all 2^64 x 2^64 inputs), and
@@ -3431,8 +4652,12 @@ impl<'a> Lower<'a> {
             (a, b) = (x, y);
         }
         let gt = self.new_vec();
-        // (picked where `gt`, picked elsewhere)
-        let (on_gt, on_le) = if matches!(op, BinaryOp::Smax | BinaryOp::Umax) { (rn, rm) } else { (rm, rn) };
+        // `rn` where the compare fails, `rm` where it holds, so a two-address
+        // `pblendvb` updates an accumulator in `rn` in place: `b > a` for max.
+        if matches!(op, BinaryOp::Smax | BinaryOp::Umax) {
+            (a, b) = (b, a);
+        }
+        let (on_gt, on_le) = (rm, rn);
         if wide {
             self.emit(MInst::VexAlu256 { op: sse::PCMPGTQ, rd: gt, rn: a, rm: b });
             self.emit(MInst::VexBlendv256 { op: sse::VPBLENDVB, rd, rn: on_le, rm: on_gt, mask: gt });
@@ -3441,7 +4666,8 @@ impl<'a> Lower<'a> {
             if self.c.avx {
                 self.emit(MInst::VexBlendv { op: sse::VPBLENDVB, wide: false, rd, rn: on_le, rm: on_gt, mask: gt });
             } else {
-                self.vselect(rd, gt, on_gt, on_le);
+                self.emit(MInst::VMov { rd: rr(xmm(0)), rn: gt });
+                self.emit(MInst::PBlendvb { rd, rn: on_le, rm: on_gt });
             }
         }
     }
@@ -3628,14 +4854,14 @@ mod tests {
         let m = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{ir}"));
         let (_, f) = m.defined_funcs().next().unwrap();
-        let wide = f.uses_v256();
+        let (wide, zmm) = f.vector_widths();
         let mut features = crate::X86Features::of(&m.decls, f);
-        if wide {
+        if wide && !features.avx {
             features.avx = true;
             features.avx2 = true;
         }
         let mut c = LowerCtx::default();
-        c.set_features(features, wide, false);
+        c.set_features(features, wide, zmm);
         Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
         (c.insts, c.mblocks)
     }
@@ -3708,7 +4934,7 @@ block2:
     }
 
     #[test]
-    fn qword_minmax_folds_plain_load_and_reduces_in_registers_only_with_vl() {
+    fn qword_minmax_folds_plain_load_and_uses_evex_only_with_vl() {
         for (ty, shape, ll) in [("v128", "i64x2", VecLen::L128), ("v256", "i64x4", VecLen::L256)] {
             for (op, evex_op) in [
                 ("smin", &evex::VPMINSQ),
@@ -3738,6 +4964,7 @@ block0(p: ptr, seed: {ty}):
                         assert_eq!(memory, usize::from(native && flag != "volatile"), "{ir}\n{insts:?}");
                         let tree = if ty == "v256" { 2 } else { 1 };
                         assert_eq!(register, if native { tree + usize::from(flag == "volatile") } else { 0 }, "{ir}\n{insts:?}");
+                        assert!(!scalarized(&insts), "{ir}\n{insts:?}");
                     }
                 }
             }
@@ -4058,10 +5285,11 @@ block0(p: ptr, seed: {ty}):
     }
 
     #[test]
-    fn avx2_full_qword_multiply_stays_packed() {
-        let v128 = lower("func @f(v128, v128) -> v128 export target_features \"avx2\" {\nblock0(a: v128, b: v128):\n  r = vimul.i64x2 a, b\n  return r\n}\n");
+    fn baseline_and_avx2_full_qword_multiply_stays_packed() {
+        let sse_v128 = f128("  r = vimul.i64x2 a, b");
+        let avx2_v128 = lower("func @f(v128, v128) -> v128 export target_features \"avx2\" {\nblock0(a: v128, b: v128):\n  r = vimul.i64x2 a, b\n  return r\n}\n");
         let v256 = f256("  r = vimul.i64x4 a, b");
-        for insts in [&v128, &v256] {
+        for insts in [&sse_v128, &avx2_v128, &v256] {
             assert_eq!((count(insts, sse::PMULUDQ), count(insts, sse::PMULLD), scalarized(insts)), (3, 0, false), "{insts:#?}");
         }
     }
@@ -4131,8 +5359,11 @@ block0(p: ptr, seed: {ty}):
                         matches!(inst, MInst::Evex { op, ll, .. } if op.name == mnemonic && *ll == len)
                     }).count();
                     assert_eq!(count, usize::from(expect), "{ir}.i64x{lanes} {features}: {insts:#?}");
-                    if expect {
-                        assert!(!scalarized(&insts), "{ir}.i64x{lanes}: {insts:#?}");
+                    if expect || ir != "vimul" {
+                        assert!(
+                            !scalarized(&insts),
+                            "{ir}.i64x{lanes} {features}: {insts:#?}"
+                        );
                     }
                 }
             }
@@ -4304,10 +5535,206 @@ block0(p: ptr, seed: {ty}):
 
     #[test]
     fn reductions_without_a_lane_operation_stay_lane_by_lane() {
-        // Float reductions that are not associative on the min/max total
-        // order keep their left-to-right order (rounding and NaNs).
+        // Float addition is not associative (rounding and NaNs): keep its
+        // left-to-right order instead of folding halves.
         let insts = reduce("fadd", "f32x4");
         assert_eq!(count(&insts, sse::ADDPS), 0, "{insts:#?}");
+        assert_eq!(count(&insts, sse::ADDSS), 3, "{insts:#?}");
+        let insts = reduce("fadd", "f64x2");
+        assert_eq!(count(&insts, sse::ADDPD), 0, "{insts:#?}");
+        assert_eq!(count(&insts, sse::ADDSD), 1, "{insts:#?}");
+    }
+
+    #[test]
+    fn qword_minmax_lowers_in_registers_without_avx512vl() {
+        for op in ["smin", "smax", "umin", "umax"] {
+            let unsigned = op.starts_with('u');
+            // Baseline SSE4.2 (`i64x2`): pcmpgtq + pblendvb (+ 2x pxor for unsigned), zero spills.
+            let sse = f128(&format!("  r = v{op}.i64x2 a, b"));
+            assert!(!scalarized(&sse), "sse {op}: {sse:#?}");
+            assert_eq!(count(&sse, sse::PCMPGTQ), 1, "sse {op}: {sse:#?}");
+            assert_eq!(
+                n(&sse, |i| matches!(i, MInst::PBlendvb { .. })),
+                1,
+                "sse {op}: {sse:#?}"
+            );
+            assert_eq!(
+                count(&sse, sse::PXOR),
+                if unsigned { 2 } else { 0 },
+                "sse {op}: {sse:#?}"
+            );
+
+            // AVX (`i64x2`): vpcmpgtq + 128-bit vpblendvb, zero spills.
+            let avx = lower(&format!(
+                "func @f(v128, v128) -> v128 export target_features \"avx\" {{\nblock0(a: v128, b: v128):\n  r = v{op}.i64x2 a, b\n  return r\n}}\n"
+            ));
+            assert!(!scalarized(&avx), "avx {op}: {avx:#?}");
+            assert_eq!(count(&avx, sse::PCMPGTQ), 1, "avx {op}: {avx:#?}");
+            assert_eq!(
+                n(&avx, |i| matches!(
+                    i,
+                    MInst::VexBlendv {
+                        op: sse::VPBLENDVB,
+                        wide: false,
+                        ..
+                    }
+                )),
+                1,
+                "avx {op}: {avx:#?}"
+            );
+            assert_eq!(
+                count(&avx, sse::PXOR),
+                if unsigned { 2 } else { 0 },
+                "avx {op}: {avx:#?}"
+            );
+
+            // AVX2 (`i64x4`): 256-bit vpcmpgtq + vpblendvb (+ 2x vpxor for unsigned), zero spills.
+            let avx2 = f256(&format!("  r = v{op}.i64x4 a, b"));
+            assert!(!scalarized(&avx2), "avx2 {op}: {avx2:#?}");
+            assert_eq!(
+                n(&avx2, |i| matches!(
+                    i,
+                    MInst::VexAlu256 {
+                        op: sse::PCMPGTQ,
+                        ..
+                    }
+                )),
+                1,
+                "avx2 {op}: {avx2:#?}"
+            );
+            assert_eq!(
+                n(&avx2, |i| matches!(
+                    i,
+                    MInst::VexBlendv256 {
+                        op: sse::VPBLENDVB,
+                        ..
+                    }
+                )),
+                1,
+                "avx2 {op}: {avx2:#?}"
+            );
+            assert_eq!(
+                n(&avx2, |i| matches!(
+                    i,
+                    MInst::VexAlu256 { op: sse::PXOR, .. }
+                )),
+                if unsigned { 2 } else { 0 },
+                "avx2 {op}: {avx2:#?}"
+            );
+
+            // Reductions fold in registers with one lane extraction and zero spills.
+            let red128 = reduce(op, "i64x2");
+            assert!(!scalarized(&red128), "red128 {op}: {red128:#?}");
+            assert_eq!(count(&red128, sse::PCMPGTQ), 1, "red128 {op}: {red128:#?}");
+            assert_eq!(
+                n(&red128, |i| matches!(i, MInst::PBlendvb { .. })),
+                1,
+                "red128 {op}: {red128:#?}"
+            );
+            assert_eq!(
+                n(&red128, |i| matches!(i, MInst::VExtr { lane: 0, .. })),
+                1,
+                "red128 {op}: {red128:#?}"
+            );
+
+            let red256 = reduce(op, "i64x4");
+            assert!(!scalarized(&red256), "red256 {op}: {red256:#?}");
+            assert_eq!(count(&red256, sse::PCMPGTQ), 2, "red256 {op}: {red256:#?}");
+            assert_eq!(
+                n(&red256, |i| matches!(
+                    i,
+                    MInst::VexBlendv {
+                        op: sse::VPBLENDVB,
+                        wide: false,
+                        ..
+                    }
+                )),
+                2,
+                "red256 {op}: {red256:#?}"
+            );
+            assert_eq!(
+                n(&red256, |i| matches!(i, MInst::VExtr { lane: 0, .. })),
+                1,
+                "red256 {op}: {red256:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn utof_f64x2_and_f64x4_lower_natively_without_spills() {
+        let insts = f128("  r = vutof.f64x2 a");
+        assert!(!scalarized(&insts), "{insts:#?}");
+        assert_eq!(
+            n(&insts, |i| matches!(
+                i,
+                MInst::VAluImm {
+                    op: sse::PBLENDW,
+                    imm: 0xCC,
+                    ..
+                }
+            )),
+            1,
+            "{insts:#?}"
+        );
+        assert_eq!(
+            n(&insts, |i| matches!(
+                i,
+                MInst::VShiftImm {
+                    op: sse::PSHIFTQ,
+                    ext: 2,
+                    amt: 32,
+                    ..
+                }
+            )),
+            1,
+            "{insts:#?}"
+        );
+        assert_eq!(count(&insts, sse::SUBPD), 1, "{insts:#?}");
+        assert_eq!(count(&insts, sse::ADDPD), 1, "{insts:#?}");
+
+        let insts = f256("  r = vutof.f64x4 a");
+        assert!(!scalarized(&insts), "{insts:#?}");
+        assert_eq!(
+            n(&insts, |i| matches!(
+                i,
+                MInst::VexAluImm256 {
+                    op: sse::PBLENDW,
+                    imm: 0xCC,
+                    ..
+                }
+            )),
+            1,
+            "{insts:#?}"
+        );
+        assert_eq!(
+            n(&insts, |i| matches!(
+                i,
+                MInst::VexShiftImm256 {
+                    op: sse::PSHIFTQ,
+                    ext: 2,
+                    amt: 32,
+                    ..
+                }
+            )),
+            1,
+            "{insts:#?}"
+        );
+        assert_eq!(
+            n(&insts, |i| matches!(
+                i,
+                MInst::VexAlu256 { op: sse::SUBPD, .. }
+            )),
+            1,
+            "{insts:#?}"
+        );
+        assert_eq!(
+            n(&insts, |i| matches!(
+                i,
+                MInst::VexAlu256 { op: sse::ADDPD, .. }
+            )),
+            1,
+            "{insts:#?}"
+        );
     }
 
     #[test]
@@ -5020,8 +6447,8 @@ block0(a: v128, p: i64):
 
         // P0 regression: V512 `vreduce_umin.i32x16` (both general and with V512 splat-1 `vband`)
         // MUST NOT enter `ptest_umin_zero` (would silently discard upper 384 bits or panic in `splat_const`).
-        // Verify all 4 128-bit quarters (`q0` + `VEXTRACTI32X4` imm=1,2,3) and all 4 distinct lane
-        // indices `{0,1,2,3}` per quarter are extracted and combined via 15 conditional moves.
+        // Follow each of the 16 input lanes through the halving folds: all of
+        // them must reach the lane that is read out.
         for (lbl, body) in [
             ("v512_general", "  x = vreduce_umin.i32x16 a"),
             ("v512_band_splat1", "  c1 = iconst.i32 1\n  ones = splat.i32x16 c1\n  m = vband.i32x16 a, ones\n  x = vreduce_umin.i32x16 m"),
@@ -5031,48 +6458,41 @@ block0(a: v128, p: i64):
             );
             let insts = lower(&src);
             assert_eq!(ptests(&insts), (0, 0, true), "{lbl}: V512 must not take V128/V256 PTEST:\n{insts:#?}");
-            let mut quarters: [Option<Reg>; 4] = [None; 4];
+            let mut lanes: Vec<(Reg, [u16; 16])> = Vec::new();
+            let mut read = None;
             for i in &insts {
-                if let MInst::Evex { op, rd, rn, imm, .. } = *i
-                    && op.name == super::evex::VEXTRACTI32X4.name
-                    && (1..=3).contains(&imm)
-                {
-                    quarters[0].get_or_insert(rn);
-                    quarters[imm as usize] = Some(rd);
-                }
-            }
-            let q_regs = [
-                quarters[0].unwrap_or_else(|| panic!("{lbl}: missing quarter 0:\n{insts:#?}")),
-                quarters[1].unwrap_or_else(|| panic!("{lbl}: missing quarter 1:\n{insts:#?}")),
-                quarters[2].unwrap_or_else(|| panic!("{lbl}: missing quarter 2:\n{insts:#?}")),
-                quarters[3].unwrap_or_else(|| panic!("{lbl}: missing quarter 3:\n{insts:#?}")),
-            ];
-            for i in 0..4 {
-                for j in (i + 1)..4 {
-                    assert_ne!(q_regs[i], q_regs[j], "{lbl}: quarters {i} and {j} must be distinct regs");
-                }
-            }
-            for (q_idx, &q_reg) in q_regs.iter().enumerate() {
-                let mut lanes_seen = [false; 4];
-                for i in &insts {
-                    match *i {
-                        MInst::XmmToGpr { rn, .. } if rn == q_reg => lanes_seen[0] = true,
-                        MInst::VExtr { rn, lane, .. } if rn == q_reg && (lane as usize) < 4 => {
-                            lanes_seen[lane as usize] = true;
-                        }
-                        _ => {}
+                let of = |r: Reg| lanes.iter().rev().find(|l| l.0 == r).map(|l| l.1);
+                let min = |a: Reg, b: Reg, n: usize| {
+                    let (a, b) = (of(a)?, of(b)?);
+                    Some(std::array::from_fn(|k| if k < n { a[k] | b[k] } else { 0 }))
+                };
+                let (rd, v) = match *i {
+                    MInst::Evex { op, rd, rn, imm: 1, .. } if op.name == evex::VEXTRACTI64X4.name => {
+                        assert!(lanes.is_empty(), "{lbl}: one 512-bit source:\n{insts:#?}");
+                        lanes.push((rn, std::array::from_fn(|k| 1 << k)));
+                        (rd, Some(std::array::from_fn(|k| if k < 8 { 1 << (k + 8) } else { 0 })))
                     }
+                    MInst::VexAlu256 { op: sse::PMINUD, rd, rn, rm } => (rd, min(rn, rm, 8)),
+                    MInst::VAlu { op: sse::PMINUD, rd, rn, rm, .. } => (rd, min(rn, rm, 4)),
+                    MInst::VHalfHi { rd, rn } => (rd, of(rn).map(|a| std::array::from_fn(|k| if k < 4 { a[k + 4] } else { 0 }))),
+                    MInst::VUnImm { op: sse::PSHUFD, rd, rn, imm } => {
+                        (rd, of(rn).map(|a| std::array::from_fn(|k| if k < 4 { a[usize::from(imm >> (2 * k) & 3)] } else { 0 })))
+                    }
+                    MInst::VExtr { size: 2, rn, lane, .. } => {
+                        read = of(rn).map(|a| a[usize::from(lane)]);
+                        continue;
+                    }
+                    MInst::XmmToGpr { rn, .. } => {
+                        read = of(rn).map(|a| a[0]);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some(v) = v {
+                    lanes.push((rd, v));
                 }
-                assert_eq!(
-                    lanes_seen, [true; 4],
-                    "{lbl}: quarter {q_idx} ({q_reg:?}) did not extract all 4 distinct lanes:\n{insts:#?}"
-                );
             }
-            assert_eq!(
-                insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(),
-                15,
-                "{lbl}: V512 i32x16 reduction must combine all 16 lanes with 15 cmovs:\n{insts:#?}"
-            );
+            assert_eq!(read, Some(u16::MAX), "{lbl}: every lane of the V512 must reach the result:\n{insts:#?}");
         }
     }
 
@@ -5144,12 +6564,12 @@ block0(a: v128, p: i64):
     fn i64_lane_minmax_is_pcmpgtq_and_a_select() {
         for op in ["smin", "smax", "umin", "umax"] {
             let unsigned = op.starts_with('u');
-            // SSE4.2: pcmpgtq + pand/pandn/por; unsigned flips both sign bits first.
+            // SSE4.2: pcmpgtq + pblendvb; unsigned flips both sign bits first.
             let insts = f128_with("", &format!("  r = v{op}.i64x2 a, b"));
             let what = format!("{op} sse: {insts:#?}");
             assert_eq!(count(&insts, sse::PCMPGTQ), 1, "{what}");
             assert_eq!(count(&insts, sse::PXOR), if unsigned { 2 } else { 0 }, "{what}");
-            assert_eq!((count(&insts, sse::PAND), count(&insts, sse::PANDN), count(&insts, sse::POR)), (1, 1, 1), "{what}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::PBlendvb { .. })), 1, "{what}");
             assert!(!scalarized(&insts), "{what}");
             assert_eq!(n(&insts, |i| matches!(i, MInst::Cmov { .. } | MInst::Cmp { .. })), 0, "{what}");
             // AVX: one vpblendvb instead of the three-op select.
@@ -5385,5 +6805,447 @@ block0(a: v128, p: i64):
         assert_eq!(n(&fused256, |i| matches!(i, MInst::VexAlu256 { op: sse::PAND, .. })), 1, "{fused256:#?}");
         assert_eq!(n(&fused256, |i| matches!(i, MInst::VexAlu256 { op: sse::PADDUSB, .. })), 0, "{fused256:#?}");
         assert_eq!(n(&fused256, |i| matches!(i, MInst::VexAlu256 { op: sse::PSHUFB, .. })), 1, "{fused256:#?}");
+    }
+
+    #[test]
+    fn v512_i8x64_and_i16x32_shifts_never_scalarize() {
+        for feat in ["avx512f", "avx512f,avx512bw"] {
+            let bw = feat.contains("avx512bw");
+            for op in ["vishl", "vushr", "vsshr"] {
+                for k in [0u8, 1, 3, 7] {
+                    let ir = format!(
+                        "func @f(v512) -> v512 export target_features \"{feat}\" {{\n\
+                         block0(a: v512):\n  k = iconst.i8 {k}\n  s = splat.i8x64 k\n  r = {op}.i8x64 a, s\n  return r\n}}\n"
+                    );
+                    let insts = lower(&ir);
+                    assert!(!scalarized(&insts), "{feat} {op}.i8x64 {k}: {insts:#?}");
+                    if bw && op == "vishl" && k == 1 {
+                        assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, .. } if op.name == "vpaddb")), 1, "{insts:#?}");
+                    } else if bw && op == "vsshr" && k == 7 {
+                        assert_eq!(n(&insts, |i| matches!(i, MInst::EvexCmpVec { .. })), 1, "{insts:#?}");
+                    } else if bw && op == "vsshr" && k > 0 {
+                        assert_eq!(n(&insts, |i| matches!(i, MInst::EvexTern { imm: 0x6A, .. })), 1, "{insts:#?}");
+                        assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, .. } if op.name == "vpsubb")), 1, "{insts:#?}");
+                    }
+                }
+                // Uniform runtime splat on i8x64 and i16x32 (including without AVX512BW).
+                for (lane, shape) in [("i8", "i8x64"), ("i16", "i16x32")] {
+                    let ir = format!(
+                        "func @f(v512, {lane}) -> v512 export target_features \"{feat}\" {{\n\
+                         block0(a: v512, s: {lane}):\n  sv = splat.{shape} s\n  r = {op}.{shape} a, sv\n  return r\n}}\n"
+                    );
+                    let insts = lower(&ir);
+                    assert!(!scalarized(&insts), "{feat} {op}.{shape} splat: {insts:#?}");
+                }
+            }
+            // Constant i16x32 without AVX512BW splits to 2x 256-bit shifts, never lanewise.
+            for op in ["vishl", "vushr", "vsshr"] {
+                let ir = format!(
+                    "func @f(v512) -> v512 export target_features \"{feat}\" {{\n\
+                     block0(a: v512):\n  k = iconst.i16 5\n  s = splat.i16x32 k\n  r = {op}.i16x32 a, s\n  return r\n}}\n"
+                );
+                let insts = lower(&ir);
+                assert!(!scalarized(&insts), "{feat} {op}.i16x32 const: {insts:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sshr_i8_and_i64_lower_natively_without_lanewise() {
+        // i8x16 (SSE2) and i8x32 (AVX2) constant Sshr.
+        for k in [0u8, 1, 3, 6, 7] {
+            let insts128 = f128(&format!("  k = iconst.i8 {k}\n  s = splat.i8x16 k\n  r = vsshr.i8x16 a, s"));
+            assert!(!scalarized(&insts128), "i8x16 sshr {k}: {insts128:#?}");
+            if k == 7 {
+                assert_eq!(count(&insts128, sse::PCMPGTB), 1, "{insts128:#?}");
+            } else if k > 0 {
+                assert_eq!(count(&insts128, sse::PSUBB), 1, "{insts128:#?}");
+            }
+            let insts256 = f256(&format!("  k = iconst.i8 {k}\n  s = splat.i8x32 k\n  r = vsshr.i8x32 a, s"));
+            assert!(!scalarized(&insts256), "i8x32 sshr {k}: {insts256:#?}");
+            if k == 7 {
+                assert_eq!(n(&insts256, |i| matches!(i, MInst::VexAlu256 { op: sse::PCMPGTB, .. })), 1, "{insts256:#?}");
+            } else if k > 0 {
+                assert_eq!(n(&insts256, |i| matches!(i, MInst::VexAlu256 { op: sse::PSUBB, .. })), 1, "{insts256:#?}");
+            }
+        }
+
+        // i64x2 and i64x4 constant Sshr under SSE2/AVX2 vs AVX-512VL.
+        for (ty, shape, ll, base_feat) in [
+            ("v128", "i64x2", VecLen::L128, ""),
+            ("v128", "i64x2", VecLen::L128, " target_features \"avx2\""),
+            ("v256", "i64x4", VecLen::L256, " target_features \"avx2\""),
+        ] {
+            for k in [0u8, 1, 32, 62, 63] {
+                let ir = format!(
+                    "func @f({ty}) -> {ty} export{base_feat} {{\n\
+                     block0(a: {ty}):\n  k = iconst.i64 {k}\n  s = splat.{shape} k\n  r = vsshr.{shape} a, s\n  return r\n}}\n"
+                );
+                let insts = lower(&ir);
+                assert!(!scalarized(&insts), "{base_feat} {shape} sshr {k}: {insts:#?}");
+                if k == 63 {
+                    assert_eq!(
+                        n(&insts, |i| matches!(i, MInst::VUnImm { op: sse::PSHUFD, imm: 0xF5, .. } | MInst::VexUnImm256 { op: sse::PSHUFD, imm: 0xF5, .. })),
+                        1,
+                        "{insts:#?}"
+                    );
+                } else if k > 0 {
+                    assert_eq!(count(&insts, sse::PSUBQ), 1, "{insts:#?}");
+                }
+            }
+            // With AVX-512VL: single EVEX `vpsraq` immediate, `vpsraq` (uniform splat), and `vpsravq` (variable).
+            let ir_const = format!(
+                "func @f({ty}) -> {ty} export target_features \"avx512f,avx512vl\" {{\n\
+                 block0(a: {ty}):\n  k = iconst.i64 13\n  s = splat.{shape} k\n  r = vsshr.{shape} a, s\n  return r\n}}\n"
+            );
+            let insts = lower(&ir_const);
+            assert!(!scalarized(&insts), "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, ll: l, imm: 13, .. } if op.name == "vpsraq" && *l == ll)), 1, "{insts:#?}");
+
+            let ir_splat = format!(
+                "func @f({ty}, i64) -> {ty} export target_features \"avx512f,avx512vl\" {{\n\
+                 block0(a: {ty}, c: i64):\n  s = splat.{shape} c\n  r = vsshr.{shape} a, s\n  return r\n}}\n"
+            );
+            let insts = lower(&ir_splat);
+            assert!(!scalarized(&insts), "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, ll: l, .. } if op.name == "vpsraq" && *l == ll)), 1, "{insts:#?}");
+
+            let ir_var = format!(
+                "func @f({ty}, {ty}) -> {ty} export target_features \"avx512f,avx512vl\" {{\n\
+                 block0(a: {ty}, b: {ty}):\n  r = vsshr.{shape} a, b\n  return r\n}}\n"
+            );
+            let insts = lower(&ir_var);
+            assert!(!scalarized(&insts), "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, ll: l, .. } if op.name == "vpsravq" && *l == ll)), 1, "{insts:#?}");
+        }
+
+        // Baseline SSE2 i64x2 uniform splat Sshr and AVX2 i64x2/i64x4 variable Sshr never scalarize.
+        let sse_splat = lower(
+            "func @f(v128, i64) -> v128 export {\nblock0(a: v128, c: i64):\n  s = splat.i64x2 c\n  r = vsshr.i64x2 a, s\n  return r\n}\n",
+        );
+        assert!(!scalarized(&sse_splat), "{sse_splat:#?}");
+        assert_eq!(count(&sse_splat, sse::PSRLQ), 2, "{sse_splat:#?}");
+        assert_eq!(count(&sse_splat, sse::PSUBQ), 1, "{sse_splat:#?}");
+
+        let avx2_var = f256("  r = vsshr.i64x4 a, b");
+        assert!(!scalarized(&avx2_var), "{avx2_var:#?}");
+        assert_eq!(n(&avx2_var, |i| matches!(i, MInst::VexAlu256 { op: sse::VPSRLVQ, .. })), 2, "{avx2_var:#?}");
+    }
+
+    #[test]
+    fn i16x16_uniform_splat_shifts_use_vpsllw_vpsrlw_vpsraw() {
+        for (op, want) in [("vishl", sse::PSLLW), ("vushr", sse::PSRLW), ("vsshr", sse::PSRAW)] {
+            // Single-use splat fuses broadcast and uses GPR mask + GprToXmm.
+            let ir_single = format!(
+                "func @f(v256, i16) -> v256 export target_features \"avx2\" {{\n\
+                 block0(a: v256, s: i16):\n  sv = splat.i16x16 s\n  r = {op}.i16x16 a, sv\n  return r\n}}\n"
+            );
+            let insts = lower(&ir_single);
+            assert!(!scalarized(&insts), "{op} single: {insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VexAlu256 { op: o, .. } if *o == want)), 1, "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::AluImm { op: AluOp::And, imm: 15, .. })), 1, "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::GprToXmm { .. })), 1, "{insts:#?}");
+
+            // Multi-use splat also stays native without scalarization.
+            let ir_shared = format!(
+                "func @f(v256, v256, i16) -> v256 export target_features \"avx2\" {{\n\
+                 block0(a: v256, b: v256, s: i16):\n  sv = splat.i16x16 s\n  x = {op}.i16x16 a, sv\n  y = {op}.i16x16 b, sv\n  r = vbxor.i16x16 x, y\n  return r\n}}\n"
+            );
+            let insts = lower(&ir_shared);
+            assert!(!scalarized(&insts), "{op} shared: {insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::VexAlu256 { op: o, .. } if *o == want)), 2, "{insts:#?}");
+        }
+    }
+
+    #[test]
+    fn vector_rotates_select_evex_vprol_vpror_and_native_fallbacks() {
+        // `(x << k) | (x >> (w - k))` for arbitrary bit counts selects VPROLD/VPROLQ under AVX-512F/VL.
+        for (ty, shape, lane, w, ll, feat, want) in [
+            ("v128", "i32x4", "i32", 32, VecLen::L128, "avx512f,avx512vl", "vprold"),
+            ("v128", "i64x2", "i64", 64, VecLen::L128, "avx512f,avx512vl", "vprolq"),
+            ("v256", "i32x8", "i32", 32, VecLen::L256, "avx512f,avx512vl", "vprold"),
+            ("v256", "i64x4", "i64", 64, VecLen::L256, "avx512f,avx512vl", "vprolq"),
+            ("v512", "i32x16", "i32", 32, VecLen::L512, "avx512f", "vprold"),
+            ("v512", "i64x8", "i64", 64, VecLen::L512, "avx512f", "vprolq"),
+        ] {
+            for join in ["vbor", "vbxor", "viadd"] {
+                let left = 13u32;
+                let right = w - left;
+                let ir = format!(
+                    "func @f({ty}) -> {ty} export target_features \"{feat}\" {{\n\
+                     block0(x: {ty}):\n  kl = iconst.{lane} {left}\n  kr = iconst.{lane} {right}\n\
+                     sl = splat.{shape} kl\n  sr = splat.{shape} kr\n  hi = vishl.{shape} x, sl\n\
+                     lo = vushr.{shape} x, sr\n  r = {join}.{shape} hi, lo\n  return r\n}}\n"
+                );
+                let insts = lower(&ir);
+                assert!(!scalarized(&insts), "{shape} {join}: {insts:#?}");
+                assert_eq!(
+                    n(&insts, |i| matches!(i, MInst::Evex { op, ll: l, imm: 13, .. } if op.name == want && *l == ll)),
+                    1,
+                    "{shape} {join}: {insts:#?}"
+                );
+            }
+        }
+
+        // Direct `vrotl`/`vrotr`: immediate & variable EVEX forms under AVX-512.
+        for (ty, shape, lane, ll, feat, l_imm, r_imm, l_var, r_var) in [
+            ("v128", "i32x4", "i32", VecLen::L128, "avx512f,avx512vl", "vprold", "vprord", "vprolvd", "vprorvd"),
+            ("v128", "i64x2", "i64", VecLen::L128, "avx512f,avx512vl", "vprolq", "vprorq", "vprolvq", "vprorvq"),
+            ("v256", "i32x8", "i32", VecLen::L256, "avx512f,avx512vl", "vprold", "vprord", "vprolvd", "vprorvd"),
+            ("v256", "i64x4", "i64", VecLen::L256, "avx512f,avx512vl", "vprolq", "vprorq", "vprolvq", "vprorvq"),
+            ("v512", "i32x16", "i32", VecLen::L512, "avx512f", "vprold", "vprord", "vprolvd", "vprorvd"),
+            ("v512", "i64x8", "i64", VecLen::L512, "avx512f", "vprolq", "vprorq", "vprolvq", "vprorvq"),
+        ] {
+            for (op, want_imm, want_var) in [("vrotl", l_imm, l_var), ("vrotr", r_imm, r_var)] {
+                let ir_c = format!(
+                    "func @f({ty}) -> {ty} export target_features \"{feat}\" {{\n\
+                     block0(x: {ty}):\n  k = iconst.{lane} 7\n  s = splat.{shape} k\n  r = {op}.{shape} x, s\n  return r\n}}\n"
+                );
+                let ic = lower(&ir_c);
+                assert!(!scalarized(&ic), "{ic:#?}");
+                assert_eq!(n(&ic, |i| matches!(i, MInst::Evex { op, ll: l, imm: 7, .. } if op.name == want_imm && *l == ll)), 1, "{ic:#?}");
+
+                let ir_v = format!(
+                    "func @f({ty}, {ty}) -> {ty} export target_features \"{feat}\" {{\n\
+                     block0(x: {ty}, c: {ty}):\n  r = {op}.{shape} x, c\n  return r\n}}\n"
+                );
+                let iv = lower(&ir_v);
+                assert!(!scalarized(&iv), "{iv:#?}");
+                assert_eq!(n(&iv, |i| matches!(i, MInst::Evex { op, ll: l, .. } if op.name == want_var && *l == ll)), 1, "{iv:#?}");
+            }
+        }
+
+        // SSE2 & AVX2 direct `vrotl`/`vrotr` (constant, uniform splat, and AVX2 variable) never scalarize.
+        for op in ["vrotl", "vrotr"] {
+            for (shape, lane, k) in [("i8x16", "i8", 3), ("i16x8", "i16", 5), ("i32x4", "i32", 7), ("i64x2", "i64", 19)] {
+                let ic = f128(&format!("  k = iconst.{lane} {k}\n  s = splat.{shape} k\n  r = {op}.{shape} a, s"));
+                assert!(!scalarized(&ic), "sse {op}.{shape} const: {ic:#?}");
+                let is = lower(&format!(
+                    "func @f(v128, {lane}) -> v128 export {{\nblock0(a: v128, c: {lane}):\n  s = splat.{shape} c\n  r = {op}.{shape} a, s\n  return r\n}}\n"
+                ));
+                assert!(!scalarized(&is), "sse {op}.{shape} splat: {is:#?}");
+            }
+            for (shape, lane, k) in [("i8x32", "i8", 3), ("i16x16", "i16", 5), ("i32x8", "i32", 7), ("i64x4", "i64", 19)] {
+                let ic = f256(&format!("  k = iconst.{lane} {k}\n  s = splat.{shape} k\n  r = {op}.{shape} a, s"));
+                assert!(!scalarized(&ic), "avx2 {op}.{shape} const: {ic:#?}");
+                let is = lower(&format!(
+                    "func @f(v256, {lane}) -> v256 export target_features \"avx2\" {{\nblock0(a: v256, c: {lane}):\n  s = splat.{shape} c\n  r = {op}.{shape} a, s\n  return r\n}}\n"
+                ));
+                assert!(!scalarized(&is), "avx2 {op}.{shape} splat: {is:#?}");
+            }
+            for shape in ["i32x8", "i64x4"] {
+                let iv = f256(&format!("  r = {op}.{shape} a, b"));
+                assert!(!scalarized(&iv), "avx2 {op}.{shape} var: {iv:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn v512_reductions_tree_reduce_without_scalar_loop() {
+        for (shape, ops) in [
+            ("i8x64", &["iadd", "smin", "smax", "umin", "umax"][..]),
+            ("i16x32", &["iadd", "smin", "smax", "umin", "umax"][..]),
+            ("i32x16", &["iadd", "smin", "smax", "umin", "umax"][..]),
+            ("i64x8", &["iadd", "smin", "smax", "umin", "umax"][..]),
+            ("f32x16", &["fmin", "fmax"][..]),
+            ("f64x8", &["fmin", "fmax"][..]),
+        ] {
+            let s = VecShape::from_name(shape).unwrap();
+            for &op in ops {
+                for feat in ["avx512f", "avx512f,avx512vl,avx512bw,avx512dq"] {
+                    let ir = format!(
+                        "func @f(v512) -> {} export target_features \"{feat}\" {{\nblock0(a: v512):\n  r = vreduce_{op}.{shape} a\n  return r\n}}\n",
+                        s.lane_ty()
+                    );
+                    let insts = lower(&ir);
+                    let what = format!("{op}.{shape} ({feat}): {insts:#?}");
+                    assert!(!scalarized(&insts), "{what}");
+                    assert_eq!(n(&insts, |i| matches!(i, MInst::Alu { .. } | MInst::Cmov { .. } | MInst::FMinMax { .. })), 0, "{what}");
+                    let extrs = n(&insts, |i| matches!(i, MInst::VExtr { .. } | MInst::XmmToGpr { .. }));
+                    assert_eq!(extrs, usize::from(!s.is_float()), "{what}");
+                    assert_eq!(
+                        n(&insts, |i| matches!(i, MInst::Evex { op, .. } if op.name == evex::VEXTRACTI64X4.name)),
+                        1,
+                        "{what}"
+                    );
+                    if shape == "i8x64" && op == "iadd" {
+                        assert_eq!(n(&insts, |i| matches!(i, MInst::VPsadbwZero { wide256: false, .. })), 1, "{what}");
+                    }
+                    if shape == "i16x32" && op == "umin" {
+                        assert_eq!(n(&insts, |i| matches!(i, MInst::VUn { op: sse::PHMINPOSUW, .. })), 1, "{what}");
+                    }
+                    if shape == "i64x8" && op != "iadd" {
+                        assert_eq!(
+                            n(&insts, |i| matches!(i, MInst::Evex { op: e, ll: VecLen::L512, .. } if matches!(e.name, "vpminsq" | "vpmaxsq" | "vpminuq" | "vpmaxuq"))),
+                            3,
+                            "{what}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Float addition stays in lane order (non-associative).
+        for shape in ["f32x16", "f64x8"] {
+            let s = VecShape::from_name(shape).unwrap();
+            let ir = format!(
+                "func @f(v512) -> {} export target_features \"avx512f\" {{\nblock0(a: v512):\n  r = vreduce_fadd.{shape} a\n  return r\n}}\n",
+                s.lane_ty()
+            );
+            let insts = lower(&ir);
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, .. } if op.name == evex::VEXTRACTI64X4.name)), 0, "{insts:#?}");
+            assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, .. } if op.name == evex::VEXTRACTI32X4.name)), 3, "{insts:#?}");
+        }
+    }
+
+    #[test]
+    fn vunary_eliminates_lanewise_spills_across_shapes_and_features() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("vftos_sat", "i32x4", "v128", ""),
+            ("vftos_sat", "i32x4", "v128", "avx2"),
+            ("vftos_sat", "i32x8", "v256", "avx"),
+            ("vftos_sat", "i32x8", "v256", "avx2"),
+            ("vftos_sat", "i32x16", "v512", "avx512f"),
+            ("vftou_sat", "i32x4", "v128", ""),
+            ("vftou_sat", "i32x4", "v128", "avx2"),
+            ("vftou_sat", "i32x4", "v128", "avx512f,avx512vl"),
+            ("vftou_sat", "i32x8", "v256", "avx"),
+            ("vftou_sat", "i32x8", "v256", "avx2"),
+            ("vftou_sat", "i32x8", "v256", "avx512f,avx512vl"),
+            ("vftou_sat", "i32x16", "v512", "avx512f"),
+            ("vftos_sat", "i64x2", "v128", ""),
+            ("vftos_sat", "i64x2", "v128", "avx512dq,avx512vl"),
+            ("vftos_sat", "i64x4", "v256", "avx2"),
+            ("vftos_sat", "i64x4", "v256", "avx512dq,avx512vl"),
+            ("vftos_sat", "i64x8", "v512", "avx512f"),
+            ("vftos_sat", "i64x8", "v512", "avx512dq"),
+            ("vftou_sat", "i64x2", "v128", ""),
+            ("vftou_sat", "i64x2", "v128", "avx512dq,avx512vl"),
+            ("vftou_sat", "i64x4", "v256", "avx2"),
+            ("vftou_sat", "i64x4", "v256", "avx512dq,avx512vl"),
+            ("vftou_sat", "i64x8", "v512", "avx512f"),
+            ("vftou_sat", "i64x8", "v512", "avx512dq"),
+            ("vstof", "f64x2", "v128", ""),
+            ("vstof", "f64x2", "v128", "avx512dq,avx512vl"),
+            ("vstof", "f64x4", "v256", "avx2"),
+            ("vstof", "f64x4", "v256", "avx512dq,avx512vl"),
+            ("vutof", "f64x2", "v128", ""),
+            ("vutof", "f64x2", "v128", "avx512dq,avx512vl"),
+            ("vutof", "f64x4", "v256", "avx2"),
+            ("vutof", "f64x4", "v256", "avx512dq,avx512vl"),
+            ("vutof", "f32x4", "v128", "avx512f,avx512vl"),
+            ("vutof", "f32x8", "v256", "avx512f,avx512vl"),
+            ("vpopcnt", "i8x16", "v128", ""),
+            ("vpopcnt", "i8x16", "v128", "avx2"),
+            ("vbitrev", "i8x16", "v128", ""),
+            ("vclz", "i8x16", "v128", ""),
+            ("vclz", "i16x8", "v128", ""),
+            ("vclz", "i32x4", "v128", ""),
+            ("vclz", "i32x4", "v128", "avx512cd,avx512vl"),
+            ("vround", "f32x4", "v128", ""),
+            ("vround", "f64x2", "v128", ""),
+            ("vround", "f32x8", "v256", "avx"),
+            ("vround", "f64x4", "v256", "avx"),
+            ("vround", "f32x16", "v512", "avx512f"),
+            ("vround", "f64x8", "v512", "avx512f"),
+            ("vfloor", "f32x16", "v512", "avx512f"),
+            ("vceil", "f64x8", "v512", "avx512f"),
+        ];
+        for &(op, shape, ty, feat) in cases {
+            let attr = if feat.is_empty() { String::new() } else { format!(" target_features \"{feat}\"") };
+            let ir = format!("func @f({ty}) -> {ty} export{attr} {{\nblock0(a: {ty}):\n  r = {op}.{shape} a\n  return r\n}}\n");
+            let insts = lower(&ir);
+            assert!(!scalarized(&insts), "{op}.{shape} ({feat}) spilled to scratch slots:\n{insts:#?}");
+        }
+
+        // Targeted checks for expected native instructions.
+        let insts = lower("func @f(v128) -> v128 export target_features \"avx512cd,avx512vl\" {\nblock0(a: v128):\n  r = vclz.i32x4 a\n  return r\n}\n");
+        assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op, ll: VecLen::L128, .. } if op.name == "vplzcntd")), 1, "{insts:#?}");
+
+        for (op, name) in [("vstof", "vcvtqq2pd"), ("vutof", "vcvtuqq2pd")] {
+            for (ty, shape, ll) in [("v128", "f64x2", VecLen::L128), ("v256", "f64x4", VecLen::L256)] {
+                let ir = format!("func @f({ty}) -> {ty} export target_features \"avx512dq,avx512vl\" {{\nblock0(a: {ty}):\n  r = {op}.{shape} a\n  return r\n}}\n");
+                let insts = lower(&ir);
+                assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op: e, ll: l, .. } if e.name == name && *l == ll)), 1, "{insts:#?}");
+            }
+        }
+        for (op, name) in [("vftos_sat", "vcvttpd2qq"), ("vftou_sat", "vcvttpd2uqq")] {
+            for (ty, shape, ll) in [("v128", "i64x2", VecLen::L128), ("v256", "i64x4", VecLen::L256), ("v512", "i64x8", VecLen::L512)] {
+                let feat = if ty == "v512" { "avx512dq" } else { "avx512dq,avx512vl" };
+                let ir = format!("func @f({ty}) -> {ty} export target_features \"{feat}\" {{\nblock0(a: {ty}):\n  r = {op}.{shape} a\n  return r\n}}\n");
+                let insts = lower(&ir);
+                assert_eq!(n(&insts, |i| matches!(i, MInst::Evex { op: e, ll: l, .. } if e.name == name && *l == ll)), 1, "{insts:#?}");
+            }
+        }
+        let insts = lower("func @f(v128) -> v128 export {\nblock0(a: v128):\n  r = vpopcnt.i8x16 a\n  return r\n}\n");
+        assert_eq!(count(&insts, sse::PSHUFB), 2, "{insts:#?}");
+        assert_eq!(count(&insts, sse::PADDB), 1, "{insts:#?}");
+
+        let insts = lower("func @f(v128) -> v128 export {\nblock0(a: v128):\n  r = vclz.i8x16 a\n  return r\n}\n");
+        assert_eq!(count(&insts, sse::PSHUFB), 2, "{insts:#?}");
+        assert_eq!(count(&insts, sse::PMINUB), 1, "{insts:#?}");
+    }
+
+    #[test]
+    fn vreduce_tree_supports_bitwise_and_mul_and_vunary_handles_wide_bitops() {
+        // Directly exercise `vreduce_tree` for Band/Bor/Bxor/Imul and `vunary`/`vunary512`
+        // for wider shapes (`Popcnt`, `Clz`, `Bswap`) so those paths remain verified and spill-free.
+        let dummy = forge_ir::parse::parse_module("func @d() export {\nblock0:\n  return\n}\n").unwrap();
+        let (_, f) = dummy.defined_funcs().next().unwrap();
+        let all = crate::X86Features::from_names([
+            "avx512f", "avx512vl", "avx512bw", "avx512dq", "avx512cd", "avx512vpopcntdq",
+        ]);
+
+        for op in [BinaryOp::Band, BinaryOp::Bor, BinaryOp::Bxor, BinaryOp::Imul] {
+            for shape in [
+                VecShape::I8x16, VecShape::I16x8, VecShape::I32x4, VecShape::I64x2,
+                VecShape::I8x32, VecShape::I16x16, VecShape::I32x8, VecShape::I64x4,
+            ] {
+                let mut c = LowerCtx::default();
+                c.set_features(all, shape.bits() == 256, false);
+                let mut l = Lower { f, decls: &dummy.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 };
+                let (rd, rn) = (l.new_int(), l.new_vec());
+                assert!(l.vreduce_tree(op, shape, rd, rn).unwrap(), "{op:?} {shape}");
+                assert!(!c.cur.is_empty() && !scalarized(&c.cur), "{op:?} {shape}: {:?}", c.cur);
+            }
+        }
+
+        for (op, shape, want_evex) in [
+            (UnaryOp::Popcnt, VecShape::I8x32, None),
+            (UnaryOp::Popcnt, VecShape::I32x4, Some("vpopcntd")),
+            (UnaryOp::Popcnt, VecShape::I64x4, Some("vpopcntq")),
+            (UnaryOp::Clz, VecShape::I8x32, None),
+            (UnaryOp::Clz, VecShape::I32x8, Some("vplzcntd")),
+            (UnaryOp::Clz, VecShape::I64x2, Some("vplzcntq")),
+            (UnaryOp::Bswap, VecShape::I16x8, None),
+            (UnaryOp::Bswap, VecShape::I32x4, None),
+            (UnaryOp::Bswap, VecShape::I64x2, None),
+        ] {
+            let mut c = LowerCtx::default();
+            c.set_features(all, shape.bits() == 256, false);
+            let mut l = Lower { f, decls: &dummy.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 };
+            let (rd, rn) = (l.new_vec(), l.new_vec());
+            l.vunary(op, shape, rd, rn).unwrap();
+            assert!(!c.cur.is_empty() && !scalarized(&c.cur), "{op:?} {shape}: {:?}", c.cur);
+            if let Some(name) = want_evex {
+                assert_eq!(n(&c.cur, |i| matches!(i, MInst::Evex { op, .. } if op.name == name)), 1, "{op:?} {shape}: {:?}", c.cur);
+            }
+        }
+
+        for (op, shape, want_evex) in [
+            (UnaryOp::Popcnt, VecShape::I8x64, "vpshufb"),
+            (UnaryOp::Popcnt, VecShape::I32x16, "vpopcntd"),
+            (UnaryOp::Popcnt, VecShape::I64x8, "vpopcntq"),
+            (UnaryOp::Clz, VecShape::I32x16, "vplzcntd"),
+            (UnaryOp::Clz, VecShape::I64x8, "vplzcntq"),
+        ] {
+            let mut c = LowerCtx::default();
+            c.set_features(all, false, true);
+            let mut l = Lower { f, decls: &dummy.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 };
+            let (rd, rn) = (l.new_vec(), l.new_vec());
+            l.vunary512(op, shape, rd, rn).unwrap();
+            assert!(!c.cur.is_empty() && !scalarized(&c.cur), "{op:?} {shape}: {:?}", c.cur);
+            assert!(c.cur.iter().any(|i| matches!(i, MInst::Evex { op, .. } if op.name == want_evex)), "{op:?} {shape}: {:?}", c.cur);
+        }
     }
 }

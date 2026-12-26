@@ -375,6 +375,7 @@ impl<'a> Lower<'a> {
             && (!req.avx512vpopcntdq() || f.avx512vpopcntdq)
             && (!req.avx512bf16() || f.avx512bf16)
             && (!req.avx512cd() || f.avx512cd)
+            && (!req.gfni() || f.gfni)
     }
 
     /// `a ^ b ^ c`: an `xor` of `bits`-bit vectors one of whose operands is
@@ -1360,6 +1361,9 @@ mod tests {
             }
             if spec.req.avx512cd() {
                 missing.push(crate::X86Features { avx512cd: false, ..all });
+            }
+            if spec.req.gfni() {
+                missing.push(crate::X86Features { gfni: false, ..all });
             }
             for feat in missing {
                 let err = lower_with(&f, &decls, feat).map(|_| ()).expect_err(&sym);

@@ -418,19 +418,19 @@ fn feature_resolution_unit_matrix() {
     assert_eq!(base_apple, Aarch64Features { lse: true, crc: true, dotprod: true, fp16: true });
 
     assert_eq!(
-        Aarch64Features::from_names(base_v80, ["v8.1a"]),
+        Aarch64Features::resolve(base_v80, ["v8.1a"]),
         Aarch64Features { lse: true, crc: true, dotprod: false, fp16: false }
     );
     assert_eq!(
-        Aarch64Features::from_names(base_v80, ["v8.4a"]),
+        Aarch64Features::resolve(base_v80, ["v8.4a"]),
         Aarch64Features { lse: true, crc: true, dotprod: true, fp16: false }
     );
     assert_eq!(
-        Aarch64Features::from_names(base_v80, ["fhm"]),
+        Aarch64Features::resolve(base_v80, ["fhm"]),
         Aarch64Features { lse: false, crc: false, dotprod: false, fp16: true }
     );
     assert_eq!(
-        Aarch64Features::from_names(base_apple, ["-lse", "-crc", "-dotprod", "-fp16"]),
+        Aarch64Features::resolve(base_apple, ["-lse", "-crc", "-dotprod", "-fp16"]),
         Aarch64Features { lse: false, crc: false, dotprod: false, fp16: false }
     );
 }

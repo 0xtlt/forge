@@ -534,7 +534,13 @@ impl<'a> FunctionBuilder<'a> {
         self.ins1(InstData::AtomicCas { ty, order, addr, expected, replacement }, ty)
     }
     pub fn fence(&mut self, order: AtomicOrdering) {
-        self.ins(InstData::Fence { order }, &[]);
+        self.ins(InstData::Fence { order, singlethread: false }, &[]);
+    }
+    /// A compiler-only scheduling barrier (`fence singlethread <order>`):
+    /// prevents compiler reordering of memory operations without emitting a
+    /// hardware fence instruction.
+    pub fn compiler_fence(&mut self, order: AtomicOrdering) {
+        self.ins(InstData::Fence { order, singlethread: true }, &[]);
     }
     /// A [`InstData::Lifetime`] marker of `slot`.
     pub fn lifetime(&mut self, kind: LifetimeKind, slot: StackSlot) {

@@ -3943,6 +3943,7 @@ fn is_pure_def(mi: &MInst) -> bool {
         | MInst::VAlu { .. }
         | MInst::VPsadbwZero { .. }
         | MInst::VAluImm { .. }
+        | MInst::PBlendvb { .. }
         | MInst::VAluPool { .. }
         | MInst::VAluPoolV { .. }
         | MInst::VexAluPool256 { .. }
@@ -6651,6 +6652,7 @@ fn resolve_jump_chains(direct: &[u32], forward: &mut [u32]) {
 fn elided_copy(mi: &MInst) -> bool {
     mi.copy_regs().is_some_and(|(d, s)| d == s)
         || matches!(mi, MInst::Cmov { rd, rn, rm, .. } | MInst::FCmov { rd, rn, rm, .. } if rd == rn && rd == rm)
+        || matches!(mi, MInst::CompilerBarrier)
 }
 
 /// Blocks consisting of a lone jump with no allocator moves are skipped;
@@ -6945,6 +6947,7 @@ fn dead_def_reg(mi: MInst) -> Option<PReg> {
         | MInst::VexAluImm256 { rd, .. }
         | MInst::VexUn256 { rd, .. }
         | MInst::VexUnImm256 { rd, .. }
+        | MInst::VUn { rd, .. }
         | MInst::Vcvtps2ph { rd, .. }
         | MInst::VexShiftImm256 { rd, .. }
         | MInst::VexBlendv256 { rd, .. }
@@ -10457,6 +10460,10 @@ pub(crate) fn vex128_kind(op: SseOp) -> Option<Vex128Kind> {
         | sse::VTESTPS
         | sse::VTESTPD
         | sse::PTEST
+        | sse::PCMPESTRM
+        | sse::PCMPESTRI
+        | sse::PCMPISTRM
+        | sse::PCMPISTRI
         | sse::CVTDQ2PS
         | sse::CVTTPS2DQ
         | sse::CVTPS2DQ
@@ -11253,6 +11260,7 @@ impl Emitter<'_> {
             enc::vex_rr(self.code, map, pp, w, false, opc, reg, vvvv, rm);
             return;
         }
+        assert!(op != sse::VCVTPH2PS, "vcvtph2ps has no legacy SSE encoding (requires AVX/F16C)");
         enc::rr(self.code, op.pfx(), false, op.opc(), reg, rm, 0);
     }
     /// Non-destructive 3-operand VEX.128 reg-reg (`op reg, vvvv, rm`).
@@ -11274,6 +11282,7 @@ impl Emitter<'_> {
             };
             return enc::vex_rm(self.code, map, pp, w, false, opc, reg, vvvv, m);
         }
+        assert!(op != sse::VCVTPH2PS, "vcvtph2ps has no legacy SSE encoding (requires AVX/F16C)");
         enc::rm(self.code, op.pfx(), false, op.opc(), reg, m, false)
     }
     /// Non-destructive 3-operand VEX.128 reg-mem (`op reg, vvvv, [m]`).
@@ -14258,7 +14267,14 @@ impl Emitter<'_> {
     }
 
     #[allow(clippy::only_used_in_recursion)]
-    fn emit_inst(&mut self, mi: &MInst, next: u32, forward: &[u32], jt: &[u32], flags_live: bool) -> R<()> {
+    fn emit_inst(
+        &mut self,
+        mi: &MInst,
+        next: u32,
+        forward: &[u32],
+        jt: &[u32],
+        flags_live: bool,
+    ) -> R<()> {
         let inst_start = self.pos();
         let compress_mask = self.compress_mask.take();
         self.num_insts += 1;
@@ -15445,6 +15461,22 @@ impl Emitter<'_> {
                     me.sse(sse::SHA256RNDS2, dst, m);
                 });
             }
+            MInst::Pcmpstr { explicit, mask, rn, rm, imm } => {
+                let op = match (explicit, mask) {
+                    (true, true) => sse::PCMPESTRM,
+                    (true, false) => sse::PCMPESTRI,
+                    (false, true) => sse::PCMPISTRM,
+                    (false, false) => sse::PCMPISTRI,
+                };
+                self.sse(op, h(rn), h(rm));
+                self.b(imm);
+            }
+            MInst::PBlendvb { rd, rn, rm } => {
+                let (d, n, m) = (h(rd), h(rn), h(rm));
+                self.two_addr_x(d, n, d == m || d == hw(xmm(0)), |me, dst| {
+                    me.sse(sse::PBLENDVB, dst, m);
+                });
+            }
             MInst::EvexUnMem { op, ll, rd, mem } => {
                 let m = self.amode(mem);
                 self.evex_mem(op, ll, h5(rd), m);
@@ -15896,6 +15928,7 @@ impl Emitter<'_> {
             // Uses 8-byte width at [rsp] to match the 8-byte return address (avoiding
             // partial STLF stalls) without relying on a red zone (safe on Linux/macOS/Windows).
             MInst::SeqCstFence => self.code.extend_from_slice(&[0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00]),
+            MInst::CompilerBarrier => {}
             MInst::Mfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
             MInst::Lfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
             MInst::Sfence => self.code.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
@@ -16948,7 +16981,8 @@ pub fn encode_inst_avx(mi: &MInst, flags_live: bool, avx2: bool, ymm: bool) -> R
     encode_inst_with(mi, flags_live, crate::X86Features { avx: true, avx2, ..Default::default() }, ymm)
 }
 
-fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, ymm: bool) -> Result<Vec<u8>, CodegenError> {
+/// Like [`encode_inst`], with arbitrary target features and YMM register width.
+pub fn encode_inst_with(mi: &MInst, flags_live: bool, features: crate::X86Features, ymm: bool) -> Result<Vec<u8>, CodegenError> {
     let frame = Frame {
         win64: false,
         win64_abi: false,
@@ -17527,7 +17561,7 @@ mod tests {
     }
 
     #[test]
-    fn vpdpbusd_vex_encodes_both_widths_and_preserves_aliased_sources() {
+    fn avx_vnni_vex_encodes_all_ops_both_widths_and_preserves_aliased_sources() {
         let x = |n| Reg::preg(crate::regs::xmm(n));
         let avx_vnni = crate::X86Features::from_names(["avx", "avxvnni"]);
         for wide in [false, true] {
@@ -17553,7 +17587,15 @@ mod tests {
     #[test]
     fn all_upper_twins_encode_cleanly_across_operand_slots() {
         let s = |n: u8| Reg::preg(crate::regs::simd(n));
-        let features = crate::X86Features { avx: true, avx2: true, avx512f: true, avx512vl: true, avx512bw: true, ..Default::default() };
+        let features = crate::X86Features {
+            avx: true,
+            avx2: true,
+            gfni: true,
+            avx512f: true,
+            avx512vl: true,
+            avx512bw: true,
+            ..Default::default()
+        };
         let enc = |mi: &MInst| encode_inst_with(mi, false, features, true).unwrap();
         let ll = VecLen::L256;
 
@@ -17599,6 +17641,7 @@ mod tests {
             (sse::PUNPCKHDQ, &evex::VPUNPCKHDQ),
             (sse::PUNPCKLQDQ, &evex::VPUNPCKLQDQ),
             (sse::PUNPCKHQDQ, &evex::VPUNPCKHQDQ),
+            (sse::GF2P8MULB, &evex::VGF2P8MULB),
         ] {
             for mask in 0..8u8 {
                 let rd = if mask & 1 != 0 { 16 } else { 1 };
@@ -17613,16 +17656,22 @@ mod tests {
             }
         }
 
-        // PALIGNR -> vpalignr
-        for mask in 0..8u8 {
-            let rd = if mask & 1 != 0 { 16 } else { 1 };
-            let rn = if mask & 2 != 0 { 19 } else { 2 };
-            let rm = if mask & 4 != 0 { 28 } else { 3 };
-            let got = enc(&MInst::VexAluImm256 { op: sse::PALIGNR, rd: s(rd), rn: s(rn), rm: s(rm), imm: 8 });
-            if mask == 0 {
-                assert_eq!(got[0], 0xC4);
-            } else {
-                assert_eq!(got, evex_rr_bytes(&evex::VPALIGNR, ll, rd, rn, rm, 8), "PALIGNR mask={mask:#b}");
+        // PALIGNR -> vpalignr, GF2P8AFFINE* -> vgf2p8affine*
+        for (op, ev, imm) in [
+            (sse::PALIGNR, &evex::VPALIGNR, 8u8),
+            (sse::GF2P8AFFINEQB, &evex::VGF2P8AFFINEQB, 0x63u8),
+            (sse::GF2P8AFFINEINVQB, &evex::VGF2P8AFFINEINVQB, 0x5au8),
+        ] {
+            for mask in 0..8u8 {
+                let rd = if mask & 1 != 0 { 16 } else { 1 };
+                let rn = if mask & 2 != 0 { 19 } else { 2 };
+                let rm = if mask & 4 != 0 { 28 } else { 3 };
+                let got = enc(&MInst::VexAluImm256 { op, rd: s(rd), rn: s(rn), rm: s(rm), imm });
+                if mask == 0 {
+                    assert_eq!(got[0], 0xC4, "{}", ev.name);
+                } else {
+                    assert_eq!(got, evex_rr_bytes(ev, ll, rd, rn, rm, imm), "{} mask={mask:#b}", ev.name);
+                }
             }
         }
 
@@ -18151,6 +18200,7 @@ mod tests {
             def(base),
             MInst::CallInd { rn: other, info: 0 },
             MInst::SeqCstFence,
+            MInst::CompilerBarrier,
             MInst::Mfence,
             MInst::Lfence,
             MInst::Sfence,

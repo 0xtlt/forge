@@ -1894,8 +1894,11 @@ fn vbinary_ok(op: BinaryOp, shape: VecShape, x86_64: bool) -> Option<()> {
     } else {
         match op {
             Imul => shape != VecShape::I64x2,
-            // x86-64 lowers 64-bit lane min/max scalarized through the stack;
-            // AArch64 NEON lowers them in registers with cmgt/cmhi + bsl.
+            // On x86-64 without AVX-512VL, 64-bit min/max lowers in registers as
+            // pcmpgtq+pblendvb (plus two sign-bias pxor for unsigned), whereas
+            // SLP packs only 2 lanes and models each op as unit cost; straight-line
+            // 2-lane clamps with unhoisted GPR->XMM splats are not reliably cheaper
+            // than scalar cmp+cmov. AArch64 NEON uses cmgt/cmhi+bsl with cheap dup.
             Smin | Smax | Umin | Umax => !(x86_64 && shape == VecShape::I64x2),
             Iadd | Isub | Band | Bor | Bxor => true,
             _ => false,
@@ -8071,9 +8074,10 @@ block3:
 
     #[test]
     fn i64_minmax_slp_declined_on_x86_64_but_vectorized_on_aarch64() {
-        // Two consecutive i64 clamps (`x.max(lo).min(hi)`): must not produce I64x2
-        // Smin/Smax on x86-64 (where 64-bit min/max lowers scalarized through the stack),
-        // while AArch64 NEON vectorizes both lanes in registers.
+        // Two consecutive i64 clamps (`x.max(lo).min(hi)`): SLP keeps 2-lane
+        // i64 min/max scalar on x86-64 because pcmpgtq+pblendvb plus unhoisted
+        // GPR->XMM splats is not priced below 2x scalar cmp+cmov in the unit-cost
+        // SLP model, while AArch64 NEON packs both lanes with cmgt+bsl.
         let src = r#"
 func @clamp_i64(ptr, ptr, i64, i64) export {
   noalias_args 0 1

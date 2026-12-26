@@ -69,6 +69,26 @@ impl<'a> Lower<'a> {
                     self.emit_access(MInst::Store { op: StoreOp::F32, rt, mem }, false);
                     return Ok(());
                 }
+                // A scalar SIMD store reads exactly the low lane's bits.
+                // Leave the existing vector-load-to-scalar-load fold alone.
+                if !flags.contains(MemFlags::VOLATILE)
+                    && let Some(d) = self.fusable(value, inst)
+                    && let InstData::ExtractLane { shape, lane: 0, arg } = *f.inst(d)
+                    && shape.bits() == 128
+                    && !self.fusable(arg, d).is_some_and(|i| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. }))
+                    && let Some(op) = match ty {
+                        Type::I16 => Some(StoreOp::F16),
+                        Type::I32 => Some(StoreOp::F32),
+                        Type::I64 => Some(StoreOp::F64),
+                        _ => None,
+                    }
+                {
+                    self.fuse(d);
+                    let rt = self.reg(arg);
+                    let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                    self.emit_access(MInst::Store { op, rt, mem }, false);
+                    return Ok(());
+                }
                 let rt = if ty.is_int() && self.iconst(value) == Some(0) {
                     self.consume(value);
                     zr()
@@ -270,11 +290,17 @@ impl<'a> Lower<'a> {
                 let rnew = self.reg(replacement);
                 self.emit(MInst::AtomicCas { size: ty.bytes().trailing_zeros() as u8, ord: ordering(order), rd, rexp, rnew, rn, lse: self.lse });
             }
-            InstData::Fence { order } => match order {
-                AtomicOrdering::Relaxed => {}
-                AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
-                _ => self.emit(MInst::Fence { ld: false }),
-            },
+            InstData::Fence { order, singlethread } => {
+                if singlethread {
+                    self.emit(MInst::CompilerBarrier);
+                } else {
+                    match order {
+                        AtomicOrdering::Relaxed => {}
+                        AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
+                        _ => self.emit(MInst::Fence { ld: false }),
+                    }
+                }
+            }
             // Used by the frame layout (stack slot coloring) only.
             InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
@@ -866,11 +892,18 @@ impl<'a> Lower<'a> {
                 let fsz = if bits == 64 { FSize::D } else { FSize::S };
                 let t1 = self.new_vreg(RegClass::Float);
                 let t2 = self.new_vreg(RegClass::Float);
-                let t3 = self.new_vreg(RegClass::Float);
                 self.emit(MInst::MovToFpu { sz: fsz, rd: t1, rn: src });
                 self.emit(MInst::VecCnt { rd: t2, rn: t1 });
-                self.emit(MInst::VecAddv { rd: t3, rn: t2 });
-                self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: t3 });
+                // A zero-extended byte has only one nonzero lane after CNT.
+                // FMOV W, S can read its count directly, without ADDV.
+                let count = if bits == 8 {
+                    t2
+                } else {
+                    let t3 = self.new_vreg(RegClass::Float);
+                    self.emit(MInst::VecAddv { rd: t3, rn: t2 });
+                    t3
+                };
+                self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: count });
             }
             UnaryOp::Bswap => {
                 let rn = self.reg(arg);
@@ -2831,6 +2864,46 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::AluRRR { op: AluOp::Sub, sz: Size::W, rd: t, rn: zr(), rm });
                     self.emit(MInst::AluRRR { op: AluOp::Rorv, sz, rd, rn, rm: t });
                 }
+            }
+            return;
+        }
+        // Repeat an 8- or 16-bit value to rotate it in a W register. BFI
+        // overwrites the next lane even if the incoming register has dirty
+        // bits above the narrow type; ORR is sufficient for a clean input.
+        if matches!(bits, 8 | 16) && matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
+            let clean = self.known_zext32(a);
+            let rn = self.reg(a);
+            let pair = self.new_int();
+            if clean {
+                self.emit(MInst::AluRRRShift { op: AluOp::Orr, sz: Size::W, rd: pair, rn, rm: rn, shift: ShiftOp::Lsl, amt: bits as u8 });
+            } else {
+                self.emit(MInst::BfmInsert { sz: Size::W, rd: pair, base: rn, src: rn, immr: (32 - bits) as u8, imms: (bits - 1) as u8 });
+            }
+            let count = self.reg_for_bits(b, u64::from(bits - 1));
+            if op == BinaryOp::Rotl {
+                // Shift in the duplicated low lane, then extract the second
+                // lane. The extracted result is already zero-extended.
+                let amt = self.new_int();
+                let mask = logical_imm(u64::from(bits - 1), 32).unwrap();
+                self.emit(MInst::AluRRImmLogic { op: AluOp::And, sz: Size::W, rd: amt, rn: count, bits: mask });
+                let shifted = self.new_int();
+                self.emit(MInst::AluRRR { op: AluOp::Lslv, sz: Size::W, rd: shifted, rn: pair, rm: amt });
+                self.emit(MInst::Bfm { signed: false, sz: Size::W, rd, rn: shifted, immr: bits as u8, imms: (2 * bits - 1) as u8 });
+            } else {
+                // Fill all of W. Every lane is identical, so the hardware
+                // count modulo 32 gives the required count modulo 8 or 16.
+                let repeated = if bits == 8 {
+                    let t = self.new_int();
+                    if clean {
+                        self.emit(MInst::AluRRRShift { op: AluOp::Orr, sz: Size::W, rd: t, rn: pair, rm: pair, shift: ShiftOp::Lsl, amt: 16 });
+                    } else {
+                        self.emit(MInst::BfmInsert { sz: Size::W, rd: t, base: pair, src: pair, immr: 16, imms: 15 });
+                    }
+                    t
+                } else {
+                    pair
+                };
+                self.emit(MInst::AluRRR { op: AluOp::Rorv, sz: Size::W, rd, rn: repeated, rm: count });
             }
             return;
         }

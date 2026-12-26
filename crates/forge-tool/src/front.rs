@@ -3647,21 +3647,23 @@ enum FrontSpan {
     ArgsAndAlias = 0,
     StoreAndToolchain = 1,
     PowerAndSession = 2,
-    ChooseBackend = 3,
-    ManifestAndProfile = 4,
-    FpInvalidate = 5,
-    ColdAndFrontend = 6,
-    SchedulerStart = 7,
-    CargoWait = 8,
-    PostCargo = 9,
+    ToolchainIdentity = 3,
+    ChooseBackend = 4,
+    ManifestAndProfile = 5,
+    FpInvalidate = 6,
+    ColdAndFrontend = 7,
+    SchedulerStart = 8,
+    CargoWait = 9,
+    PostCargo = 10,
 }
 
 impl FrontSpan {
-    const COUNT: usize = 10;
+    const COUNT: usize = 11;
     const ALL: [(FrontSpan, &'static str); Self::COUNT] = [
         (FrontSpan::ArgsAndAlias, "args_and_alias"),
         (FrontSpan::StoreAndToolchain, "store_and_toolchain"),
         (FrontSpan::PowerAndSession, "power_and_session"),
+        (FrontSpan::ToolchainIdentity, "toolchain_identity"),
         (FrontSpan::ChooseBackend, "choose_backend"),
         (FrontSpan::ManifestAndProfile, "manifest_and_profile"),
         (FrontSpan::FpInvalidate, "fp_invalidate"),
@@ -8332,9 +8334,11 @@ fn run_cargo_traced(
     cmd.env("__FORGE_RUSTC_ID", &rustc_id);
     // The same installation under another path (`stable`, `1.100.1`) shares
     // the units of the store, once its files are known to be the same.
+    trace.enter(FrontSpan::ToolchainIdentity);
     let contents = (!parsed.no_store && tc.is_direct_rustc() && tc.name().is_some())
         .then(|| crate::toolchain_id::identify(&tc.rustc, &tc.version, tc.host()))
         .flatten();
+    trace.enter(FrontSpan::PowerAndSession);
     match &contents {
         Some(record) => cmd.env("__FORGE_RUSTC_CONTENTS", record),
         None => cmd.env_remove("__FORGE_RUSTC_CONTENTS"),
@@ -15398,6 +15402,9 @@ mod tests {
         enabled.enter(FrontSpan::ArgsAndAlias);
         enabled.enter(FrontSpan::StoreAndToolchain);
         enabled.enter(FrontSpan::PowerAndSession);
+        enabled.enter(FrontSpan::ToolchainIdentity);
+        std::thread::sleep(Duration::from_millis(20));
+        enabled.enter(FrontSpan::PowerAndSession);
         enabled.enter(FrontSpan::ChooseBackend);
         enabled.enter(FrontSpan::ManifestAndProfile);
         enabled.enter(FrontSpan::FpInvalidate);
@@ -15406,12 +15413,16 @@ mod tests {
         enabled.enter(FrontSpan::CargoWait);
         enabled.enter(FrontSpan::PostCargo);
         let summary = enabled.format_summary().expect("enabled trace formats summary");
+        // The time spent on the toolchain is in its own span.
+        let identity = enabled.0.as_ref().unwrap().spans[FrontSpan::ToolchainIdentity as usize];
+        assert!(identity >= Duration::from_millis(20), "{summary}");
         enabled.disarm();
         assert!(summary.starts_with("forge: trace front (ms):\n"), "{summary}");
         for span in [
             "args_and_alias",
             "store_and_toolchain",
             "power_and_session",
+            "toolchain_identity",
             "choose_backend",
             "manifest_and_profile",
             "fp_invalidate",

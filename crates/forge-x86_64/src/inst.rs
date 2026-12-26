@@ -595,6 +595,11 @@ pub mod sse {
     pub const VTESTPD: SseOp = p(0x0F380F);
     /// SSE4.1 `ptest` (`vptest` with VEX): `ZF = (a & b) == 0`, `CF = (!a & b) == 0`.
     pub const PTEST: SseOp = p(0x0F3817);
+    /// SSE4.2 packed string compares (`pcmp{e,i}str{m,i}` / `vpcmp*` with VEX).
+    pub const PCMPESTRM: SseOp = p(0x0F3A60);
+    pub const PCMPESTRI: SseOp = p(0x0F3A61);
+    pub const PCMPISTRM: SseOp = p(0x0F3A62);
+    pub const PCMPISTRI: SseOp = p(0x0F3A63);
     pub const PXOR: SseOp = p(0x0FEF);
     pub const PAND: SseOp = p(0x0FDB);
     pub const PANDN: SseOp = p(0x0FDF);
@@ -639,6 +644,8 @@ pub mod sse {
     pub const PACKSSWB: SseOp = p(0x0F63);
     pub const PACKSSDW: SseOp = p(0x0F6B);
     pub const PACKUSWB: SseOp = p(0x0F67);
+    /// Legacy SSE4.1 variable byte blend (`66 0F 38 10 /r`, implicit `<xmm0>`).
+    pub const PBLENDVB: SseOp = p(0x0F3810);
     pub const VPBLENDVB: SseOp = p(0x0F3A4C);
     pub const PBLENDW: SseOp = p(0x0F3A0E);
     pub const VPBLENDD: SseOp = p(0x0F3A02);
@@ -1092,6 +1099,18 @@ pub enum MInst {
     /// SHA-NI `sha256rnds2 rd, rm, <xmm0>`: `rd = sha256rnds2(rn, rm, xmm0)`
     /// (`xmm0` is an implicit use).
     Sha256Rnds2 { rd: Reg, rn: Reg, rm: Reg },
+    /// SSE4.2 packed string compare (`pcmp{e,i}str{m,i}`, or `vpcmp*` under AVX).
+    /// `rn` is `ModRM.reg` (`a`, paired with `eax` when `explicit`) and `rm` is
+    /// `ModRM.rm` (`b`, paired with `edx` when `explicit`). Writes the mask to
+    /// `xmm0` (`mask`) or the index to `ecx` (`!mask`), and updates flags.
+    Pcmpstr { explicit: bool, mask: bool, rn: Reg, rm: Reg, imm: u8 },
+    /// SSE4.1 `pblendvb rd, rm, <xmm0>`: `rd = sign(xmm0) ? rm : rn`
+    /// (`xmm0` is an implicit use).
+    PBlendvb {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
     /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
     /// scalar ops; packed ops are used with 16-byte aligned memory).
     VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
@@ -1162,6 +1181,10 @@ pub enum MInst {
     AtomicRmwLoop { op: RmwOp, sz: Sz, mem: AMode, rs: Reg },
     /// Full memory barrier emitted as `lock or qword ptr [rsp], 0` (clobbers EFLAGS).
     SeqCstFence,
+    /// Zero-byte compiler scheduling barrier: emits no CPU instructions,
+    /// preserves EFLAGS, and prevents machine-level passes from reordering
+    /// memory accesses across it.
+    CompilerBarrier,
     /// Explicit hardware `mfence` instruction (`0F AE F0`).
     Mfence,
     /// Explicit hardware `lfence` instruction (`0F AE E8`).
@@ -1242,7 +1265,11 @@ impl MInst {
     /// Calls `f` for each register operand, in a fixed order, skipping
     /// physical registers the allocator does not manage. A def that wants
     /// to reuse an input's register comes first, that input second.
-    pub fn visit_operands(&mut self, infos: &[CallInfo], f: &mut impl FnMut(&mut Reg, OperandKind)) {
+    pub fn visit_operands(
+        &mut self,
+        infos: &[CallInfo],
+        f: &mut impl FnMut(&mut Reg, OperandKind),
+    ) {
         use OperandKind::*;
         let mut v = |r: &mut Reg, k: OperandKind| {
             if r.is_virtual() || is_ra_preg(r.to_preg()) {
@@ -1334,11 +1361,20 @@ impl MInst {
                 v(lo, Use);
                 v(hi, Use)
             }
-            MInst::Sha256Rnds2 { rd, rn, rm } => {
+            MInst::Sha256Rnds2 { rd, rn, rm } | MInst::PBlendvb { rd, rn, rm } => {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use);
                 v(&mut rr(xmm(0)), Use)
+            }
+            MInst::Pcmpstr { explicit, mask, rn, rm, .. } => {
+                v(rn, Use);
+                v(rm, Use);
+                if *explicit {
+                    v(&mut rr(RAX), Use);
+                    v(&mut rr(RDX), Use);
+                }
+                v(&mut rr(if *mask { xmm(0) } else { RCX }), Def)
             }
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }
@@ -1535,6 +1571,7 @@ impl MInst {
                 v(rs, Use)
             }
             MInst::SeqCstFence
+            | MInst::CompilerBarrier
             | MInst::Mfence
             | MInst::Lfence
             | MInst::Sfence
@@ -1651,6 +1688,7 @@ impl MInst {
             | MInst::Cmov { .. }
             | MInst::FCmov { .. }
             | MInst::Sha256Rnds2 { .. }
+            | MInst::PBlendvb { .. }
             | MInst::Fma { .. }
             | MInst::EvexTern { .. }
             | MInst::EvexTernMem { .. }
@@ -1750,6 +1788,7 @@ impl MInst {
                 | MInst::RepMovsb
                 | MInst::RepStosb
                 | MInst::Prefetch { .. }
+                | MInst::CompilerBarrier
                 | MInst::Setcc { .. }
                 | MInst::Cmov { .. }
                 | MInst::FCmov { .. }
@@ -1783,6 +1822,7 @@ impl MInst {
                 | MInst::VexAluImm256 { .. }
                 | MInst::VexUn256 { .. }
                 | MInst::VexUnMem256 { .. }
+                | MInst::VUn { .. }
                 | MInst::VUnMem { .. }
                 | MInst::VexUnImm256 { .. }
                 | MInst::Vcvtps2ph { .. }
@@ -1808,6 +1848,7 @@ impl MInst {
                 | MInst::Crc32 { .. }
                 | MInst::Crc32Mem { .. }
                 | MInst::Sha256Rnds2 { .. }
+                | MInst::PBlendvb { .. }
         )
     }
 }

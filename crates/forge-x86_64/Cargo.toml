@@ -12,5 +12,6 @@ smallvec.workspace = true
 rustc-hash.workspace = true
 
 [dev-dependencies]
+forge-interp = { path = "../forge-interp" }
 forge-object.workspace = true
 object = { workspace = true, features = ["read"] }

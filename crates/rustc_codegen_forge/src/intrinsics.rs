@@ -521,7 +521,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             fx.bcx.fence(atomic_order(generic_args, 0));
         }
         sym::atomic_singlethreadfence => {
-            fx.bcx.fence(AtomicOrdering::SeqCst);
+            fx.bcx.compiler_fence(atomic_order(generic_args, 0));
         }
         sym::atomic_load => {
             let elem_ty = generic_args.type_at(0);

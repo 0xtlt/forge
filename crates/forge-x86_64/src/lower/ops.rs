@@ -329,9 +329,11 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::LockCmpxchg { sz: nat_sz(ty), mem, rnew });
                 self.emit(MInst::Mov { rd, rm: rr(RAX) });
             }
-            InstData::Fence { order } => {
-                if order == AtomicOrdering::SeqCst {
+            InstData::Fence { order, singlethread } => {
+                if !singlethread && order == AtomicOrdering::SeqCst {
                     self.emit(MInst::SeqCstFence);
+                } else if singlethread || order != AtomicOrdering::Relaxed {
+                    self.emit(MInst::CompilerBarrier);
                 }
             }
             // Used by the frame layout (stack slot coloring) only.
@@ -1582,7 +1584,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::U64ToF { fsz: fs, rd: dst, rn });
                 }
                 if half {
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
+                    self.emit_f32_to_f16(rd, dst);
                 }
             }
             // Big-endian 32/64-bit load fusion (`movbe r32/r64, m32/m64`).
@@ -1737,7 +1739,7 @@ impl<'a> Lower<'a> {
                     let src = self.promote_f16(rn);
                     let t = self.new_float();
                     self.emit(MInst::VUn { op: sse::SQRTSS, rd: t, rn: src });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let o = if ty == Type::F32 { sse::SQRTSS } else { sse::SQRTSD };
                     self.emit(MInst::VUn { op: o, rd, rn });
@@ -1754,7 +1756,7 @@ impl<'a> Lower<'a> {
                     let src = self.promote_f16(rn);
                     let t = self.new_float();
                     self.emit(MInst::VUnImm { op: sse::ROUNDSS, rd: t, rn: src, imm });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let o = if ty == Type::F32 { sse::ROUNDSS } else { sse::ROUNDSD };
                     self.emit(MInst::VUnImm { op: o, rd, rn, imm });
@@ -1765,7 +1767,7 @@ impl<'a> Lower<'a> {
                     let src = self.promote_f16(rn);
                     let t = self.new_float();
                     self.emit(MInst::FRoundAway { sz: FSz::S, rd: t, rn: src });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     self.emit(MInst::FRoundAway { sz: fsz(ty), rd, rn });
                 }
@@ -1794,7 +1796,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::IntToF { isz: if fb == 32 { Sz::Q } else { Sz::L }, fsz: fs, rd: dst, rn: t });
                 }
                 if half {
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: dst });
+                    self.emit_f32_to_f16(rd, dst);
                 }
             }
             UnaryOp::FToSSat | UnaryOp::FToUSat => {
@@ -1823,7 +1825,7 @@ impl<'a> Lower<'a> {
                 }
             }
             UnaryOp::FPromote => match (aty, ty) {
-                (Type::F16, Type::F32) => self.emit(MInst::F16Cvt { kind: F16CvtKind::HToS, rd, rn }),
+                (Type::F16, Type::F32) => self.emit_f16_to_f32(rd, rn),
                 (Type::F16, Type::F64) => {
                     let s = self.promote_f16(rn);
                     self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn: s });
@@ -1831,7 +1833,7 @@ impl<'a> Lower<'a> {
                 _ => self.emit(MInst::VUn { op: sse::CVTSS2SD, rd, rn }),
             },
             UnaryOp::FDemote => match (aty, ty) {
-                (Type::F32, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn }),
+                (Type::F32, Type::F16) => self.emit_f32_to_f16(rd, rn),
                 (Type::F64, Type::F16) => self.emit(MInst::F16Cvt { kind: F16CvtKind::DToH, rd, rn }),
                 _ => self.emit(MInst::VUn { op: sse::CVTSD2SS, rd, rn }),
             },
@@ -2417,7 +2419,7 @@ impl<'a> Lower<'a> {
                         _ => sse::DIVSS,
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd: t, rn: pa, rm: pb });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let s = ty == Type::F32;
                     let o = match op {
@@ -2484,7 +2486,7 @@ impl<'a> Lower<'a> {
                         let t = self.new_float();
                         let o = if max { sse::MAXSS } else { sse::MINSS };
                         self.emit(MInst::VAlu { op: o, comm, rd: t, rn: la, rm: lb });
-                        self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                        self.emit_f32_to_f16(rd, t);
                     } else {
                         let o = match (ty == Type::F32, max) {
                             (true, false) => sse::MINSS,
@@ -3340,7 +3342,7 @@ impl<'a> Lower<'a> {
                         _ => sse::DIVSS,
                     };
                     self.emit(MInst::VAlu { op: o, comm, rd: t, rn: a, rm: b });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     let s = ty == Type::F32;
                     let o = match op {
@@ -3358,7 +3360,7 @@ impl<'a> Lower<'a> {
                     let b = self.promote_f16(rm);
                     let t = self.new_float();
                     self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, any_zero: self.decls.unordered_float_zeros, sz: FSz::S, rd: t, rn: a, rm: b });
-                    self.emit(MInst::F16Cvt { kind: F16CvtKind::SToH, rd, rn: t });
+                    self.emit_f32_to_f16(rd, t);
                 } else {
                     self.emit(MInst::FMinMax { max: op == BinaryOp::Fmax, any_zero: self.decls.unordered_float_zeros, sz: fsz(ty), rd, rn, rm });
                 }
@@ -4935,6 +4937,49 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Crc32 { sz, rd, rn, rm });
                 }
             }
+            K::Pcmpstr => {
+                let explicit = spec.name.starts_with("pcmpe");
+                let out_kind = spec.name.as_bytes()[spec.name.len() - 1];
+                let ret_ty = if out_kind == b'm' { Type::V128 } else { Type::I32 };
+                let expected_params: &[Type] = if explicit {
+                    &[Type::V128, Type::I32, Type::V128, Type::I32]
+                } else {
+                    &[Type::V128, Type::V128]
+                };
+                if args.len() != expected_params.len()
+                    || !sig.params.iter().map(|p| p.ty).eq(expected_params.iter().copied())
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ret_ty
+                {
+                    return unsupported("SSE4.2 pcmpstr intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let (rm, lengths) = if explicit {
+                    let la = self.reg(args[1]);
+                    let rm = self.reg(args[2]);
+                    let lb = self.reg(args[3]);
+                    (rm, Some((la, lb)))
+                } else {
+                    (self.reg(args[1]), None)
+                };
+                if let Some((la, lb)) = lengths {
+                    self.emit(MInst::Mov { rd: rr(RAX), rm: la });
+                    self.emit(MInst::Mov { rd: rr(RDX), rm: lb });
+                }
+                let mask = out_kind == b'm';
+                self.emit(MInst::Pcmpstr { explicit, mask, rn, rm, imm: imm.unwrap() });
+                match out_kind {
+                    b'm' => self.emit(MInst::VMov { rd, rn: rr(xmm(0)) }),
+                    b'i' => self.emit(MInst::Mov { rd, rm: rr(RCX) }),
+                    b'z' => self.emit(MInst::Setcc { cc: Cc::E, rd }),
+                    b'c' => self.emit(MInst::Setcc { cc: Cc::B, rd }),
+                    b's' => self.emit(MInst::Setcc { cc: Cc::S, rd }),
+                    b'o' => self.emit(MInst::Setcc { cc: Cc::O, rd }),
+                    b'a' => self.emit(MInst::Setcc { cc: Cc::A, rd }),
+                    _ => return unsupported(format!("SSE4.2 pcmpstr intrinsic {}", spec.name)),
+                }
+            }
             K::Fma => {
                 if !self.c.fma {
                     return unsupported("FMA3 instructions require the `fma` target feature on x86-64");
@@ -6388,6 +6433,26 @@ block1(v6: i64, v7: i64):
     }
 
     #[test]
+    fn compiler_fence_lowers_to_compiler_barrier_without_hardware_fence() {
+        for &order in forge_ir::AtomicOrdering::ALL {
+            let decls = ModuleDecls::default();
+            let mut f = Function::new("test_compiler_fence", Signature::new(&[], &[]));
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            b.compiler_fence(order);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert_eq!(c.insts.iter().filter(|&&i| i == MInst::CompilerBarrier).count(), 1, "{order:?}: {:?}", c.insts);
+            assert!(!c.insts.contains(&MInst::SeqCstFence), "{order:?}: {:?}", c.insts);
+            assert!(!c.insts.contains(&MInst::Mfence), "{order:?}: {:?}", c.insts);
+        }
+    }
+
+    #[test]
     fn sse_comparisons_keep_predicate_and_operand_order() {
         for (name, expected) in [("cmpps", sse::CMPPS), ("cmpss", sse::CMPSS),
             ("cmppd", sse::CMPPD), ("cmpsd", sse::CMPSD)] {
@@ -6665,6 +6730,64 @@ block1(v6: i64, v7: i64):
             let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
+        }
+
+        // SSE4.2 packed string compares (all 14 implicit & explicit forms).
+        for (name, explicit, mask, expected_cc) in [
+            ("pcmpistrm", false, true, None),
+            ("pcmpistri", false, false, None),
+            ("pcmpistrz", false, false, Some(Cc::E)),
+            ("pcmpistrc", false, false, Some(Cc::B)),
+            ("pcmpistrs", false, false, Some(Cc::S)),
+            ("pcmpistro", false, false, Some(Cc::O)),
+            ("pcmpistra", false, false, Some(Cc::A)),
+            ("pcmpestrm", true, true, None),
+            ("pcmpestri", true, false, None),
+            ("pcmpestrz", true, false, Some(Cc::E)),
+            ("pcmpestrc", true, false, Some(Cc::B)),
+            ("pcmpestrs", true, false, Some(Cc::S)),
+            ("pcmpestro", true, false, Some(Cc::O)),
+            ("pcmpestra", true, false, Some(Cc::A)),
+        ] {
+            let imm = 0x4cu8;
+            let params = if explicit {
+                vec![Type::V128, Type::I32, Type::V128, Type::I32]
+            } else {
+                vec![Type::V128, Type::V128]
+            };
+            let ret_ty = if mask { Type::V128 } else { Type::I32 };
+            let sig = Signature::new(&params, &[ret_ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}_{imm}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let ps: Vec<_> = params.iter().map(|&ty| b.append_block_param(entry, ty)).collect();
+            b.switch_to_block(entry);
+            let call = b.call(callee, &ps, &[ret_ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let pos = c
+                .insts
+                .iter()
+                .position(|i| matches!(i, MInst::Pcmpstr { explicit: e, mask: m, imm: k, .. } if *e == explicit && *m == mask && *k == imm))
+                .unwrap_or_else(|| panic!("{name}: missing MInst::Pcmpstr in {:?}", c.insts));
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Pcmpstr { .. })).count(), 1, "{name}");
+            let mi = c.insts[pos];
+            assert!(!mi.keeps_flags(), "{name}: pcmpstr modifies flags");
+            assert!(!mi.reads_flags(), "{name}: pcmpstr does not read flags");
+            assert!(!mi.wants_reuse(), "{name}: pcmpstr is not two-address");
+            assert!(mi.clobbers(&c.call_infos).is_none(), "{name}: uses fixed Def instead of call clobbers");
+            match expected_cc {
+                Some(cc) => assert!(matches!(c.insts[pos + 1], MInst::Setcc { cc: got, .. } if got == cc), "{name}: expected Setcc {cc:?}, got {:?}", c.insts[pos + 1]),
+                None if mask => assert!(matches!(c.insts[pos + 1], MInst::VMov { rn, .. } if rn == rr(xmm(0))), "{name}: expected VMov from xmm0"),
+                None => assert!(matches!(c.insts[pos + 1], MInst::Mov { rm, .. } if rm == rr(RCX)), "{name}: expected Mov from rcx"),
+            }
         }
     }
 
@@ -7776,6 +7899,155 @@ block0(x: {ty}):
     }
 
     #[test]
+    fn scalar_f16_conversions_use_hardware_f16c_without_gpr_clobbers() {
+        let lower_with = |ir: &str, f16c: bool, avx2_fma: bool| {
+            let module = forge_ir::parse::parse_module(ir).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            forge_ir::verify::verify_module(&module).unwrap_or_else(|e| panic!("{e}\n{ir}"));
+            let (_, f) = module.defined_funcs().next().unwrap();
+            let mut c = super::super::LowerCtx {
+                avx: f16c || avx2_fma,
+                avx2: avx2_fma,
+                fma: avx2_fma,
+                f16c,
+                ..Default::default()
+            };
+            Lower { f, decls: &module.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            (c.insts, c.call_infos)
+        };
+
+        let cases = [
+            (
+                "promote_f32",
+                "func @f(f16) -> f32 export {\nblock0(x: f16):\n  r = fpromote.f32 x\n  return r\n}",
+                1usize,
+                0usize,
+            ),
+            (
+                "promote_f64",
+                "func @f(f16) -> f64 export {\nblock0(x: f16):\n  r = fpromote.f64 x\n  return r\n}",
+                1,
+                0,
+            ),
+            (
+                "demote_f32",
+                "func @f(f32) -> f16 export {\nblock0(x: f32):\n  r = fdemote.f16 x\n  return r\n}",
+                0,
+                1,
+            ),
+            (
+                "fadd_f16",
+                "func @f(f16, f16) -> f16 export {\nblock0(a: f16, b: f16):\n  r = fadd a, b\n  return r\n}",
+                2,
+                1,
+            ),
+            (
+                "fmul_f16",
+                "func @f(f16, f16) -> f16 export {\nblock0(a: f16, b: f16):\n  r = fmul a, b\n  return r\n}",
+                2,
+                1,
+            ),
+            (
+                "sqrt_f16",
+                "func @f(f16) -> f16 export {\nblock0(x: f16):\n  r = sqrt.f16 x\n  return r\n}",
+                1,
+                1,
+            ),
+            (
+                "floor_f16",
+                "func @f(f16) -> f16 export {\nblock0(x: f16):\n  r = floor.f16 x\n  return r\n}",
+                1,
+                1,
+            ),
+            (
+                "round_f16",
+                "func @f(f16) -> f16 export {\nblock0(x: f16):\n  r = round.f16 x\n  return r\n}",
+                1,
+                1,
+            ),
+            (
+                "fmin_f16",
+                "func @f(f16, f16) -> f16 export {\nblock0(a: f16, b: f16):\n  r = fmin a, b\n  return r\n}",
+                2,
+                1,
+            ),
+            (
+                "fcmp_f16",
+                "func @f(f16, f16) -> i8 export {\nblock0(a: f16, b: f16):\n  r = fcmp lt a, b\n  return r\n}",
+                2,
+                0,
+            ),
+            (
+                "stof_f16",
+                "func @f(i32) -> f16 export {\nblock0(x: i32):\n  r = stof.f16 x\n  return r\n}",
+                0,
+                1,
+            ),
+            (
+                "ftos_sat_f16",
+                "func @f(f16) -> i32 export {\nblock0(x: f16):\n  r = ftos_sat.i32 x\n  return r\n}",
+                1,
+                0,
+            ),
+        ];
+
+        for (name, ir, want_up, want_down) in cases {
+            let (hw, hw_infos) = lower_with(ir, true, false);
+            assert_eq!(
+                hw.iter().filter(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. })).count(),
+                want_up,
+                "{name} (+f16c): expected {want_up} vcvtph2ps: {hw:?}"
+            );
+            assert_eq!(
+                hw.iter().filter(|i| matches!(i, MInst::Vcvtps2ph { wide: false, imm: 0, .. })).count(),
+                want_down,
+                "{name} (+f16c): expected {want_down} vcvtps2ph: {hw:?}"
+            );
+            assert!(
+                !hw.iter().any(|i| matches!(i, MInst::F16Cvt { .. })),
+                "{name} (+f16c): must not emit software F16Cvt: {hw:?}"
+            );
+            for mi in &hw {
+                if matches!(mi, MInst::VUn { op: sse::VCVTPH2PS, .. } | MInst::Vcvtps2ph { .. }) {
+                    assert!(mi.clobbers(&hw_infos).is_none(), "{name}: F16C inst must have no clobbers: {mi:?}");
+                    assert!(mi.keeps_flags(), "{name}: F16C inst must preserve flags: {mi:?}");
+                }
+            }
+
+            // Without f16c (both baseline and avx2+fma), keep the software F16Cvt path.
+            for avx2_fma in [false, true] {
+                let (sw, _) = lower_with(ir, false, avx2_fma);
+                assert_eq!(
+                    sw.iter().filter(|i| matches!(i, MInst::F16Cvt { kind: F16CvtKind::HToS, .. })).count(),
+                    want_up,
+                    "{name} (-f16c, avx2_fma={avx2_fma}): expected {want_up} software HToS: {sw:?}"
+                );
+                assert_eq!(
+                    sw.iter().filter(|i| matches!(i, MInst::F16Cvt { kind: F16CvtKind::SToH, .. })).count(),
+                    want_down,
+                    "{name} (-f16c, avx2_fma={avx2_fma}): expected {want_down} software SToH: {sw:?}"
+                );
+                assert!(
+                    !sw.iter().any(|i| matches!(i, MInst::VUn { op: sse::VCVTPH2PS, .. } | MInst::Vcvtps2ph { .. })),
+                    "{name} (-f16c, avx2_fma={avx2_fma}): must not emit F16C instructions: {sw:?}"
+                );
+            }
+        }
+
+        // f64 -> f16 (DToH) must stay software even with +f16c to avoid double rounding.
+        let d2h_ir = "func @f(f64) -> f16 export {\nblock0(x: f64):\n  r = fdemote.f16 x\n  return r\n}";
+        let (d2h_hw, _) = lower_with(d2h_ir, true, true);
+        assert_eq!(
+            d2h_hw.iter().filter(|i| matches!(i, MInst::F16Cvt { kind: F16CvtKind::DToH, .. })).count(),
+            1,
+            "DToH must stay software under +f16c: {d2h_hw:?}"
+        );
+        assert!(
+            !d2h_hw.iter().any(|i| matches!(i, MInst::Vcvtps2ph { .. })),
+            "DToH must not lower through vcvtps2ph: {d2h_hw:?}"
+        );
+    }
+
+    #[test]
     fn every_registered_x86_intrinsic_lowers_and_matches_purity() {
         use crate::{X86ImmKind, X86IntrinsicKind as K, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
 
@@ -7807,6 +8079,15 @@ block0(x: {ty}):
                     "crc32_64" => (vec![Type::I64, Type::I64], vec![Type::I64]),
                     other => panic!("unexpected crc32 op {other}"),
                 },
+                K::Pcmpstr => {
+                    let params = if spec.name.starts_with("pcmpe") {
+                        vec![Type::V128, Type::I32, Type::V128, Type::I32]
+                    } else {
+                        vec![Type::V128, Type::V128]
+                    };
+                    let ret = if spec.name.ends_with('m') { Type::V128 } else { Type::I32 };
+                    (params, vec![ret])
+                }
                 K::Avx2Binary256 | K::Avx2BinaryImm256 | K::Vpclmulqdq256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
                 K::Avx2ShiftCount256 | K::Avx2Insert128 => (vec![Type::V256, Type::V128], vec![Type::V256]),
                 K::Avx2ShiftImm256 | K::Avx2Unary256 | K::Avx2UnaryImm256 => (vec![Type::V256], vec![Type::V256]),
@@ -7927,10 +8208,12 @@ block0(x: {ty}):
                 || spec.kind == K::AvxVnni;
             let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
             let needs_avxvnni = spec.kind == K::AvxVnni;
+            let needs_gfni = spec.kind == K::Gfni;
             let needs_f16c = matches!(spec.kind, K::F16cExtend | K::F16cTruncate);
             let needs_avx = needs_avx2
                 || needs_avxvnni
                 || needs_f16c
+                || (needs_gfni && spec.name.ends_with("_256"))
                 || matches!(
                     spec.kind,
                     K::AvxPtest256
@@ -7982,6 +8265,24 @@ block0(x: {ty}):
                     .run()
                     .expect_err("AVX2 alone must not lower a VEX dot product");
                 assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+            }
+
+            if needs_gfni {
+                let mut avx2_only = super::super::LowerCtx { avx: true, avx2: true, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut avx2_only, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err(&format!("`{sym}` must be rejected without gfni"));
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+                if uses_v256 {
+                    let mut gfni_no_avx = super::super::LowerCtx {
+                        features: crate::X86Features { gfni: true, ..Default::default() },
+                        ..Default::default()
+                    };
+                    let err = Lower { f: &f, decls: &decls, c: &mut gfni_no_avx, darwin: true, cur_block: 0, cur_pos: 0 }
+                        .run()
+                        .expect_err(&format!("256-bit `{sym}` must be rejected without avx"));
+                    assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+                }
             }
 
             // F16C is its own CPUID bit: no other feature provides it.

@@ -17,9 +17,11 @@ struct Plan {
     stores: Vec<Inst>,
 }
 
-pub(super) fn run(f: &mut Function, cfg: &Cfg) -> bool {
+pub(super) fn run(f: &mut Function, cfg: &Cfg, x86_64: bool) -> bool {
     // Bound code growth to one versioned loop per function.
-    let Some(p) = f.layout.iter().find_map(|&h| find(f, cfg, h)) else { return false };
+    let Some(p) = f.layout.iter().find_map(|&h| find(f, cfg, h, x86_64)) else {
+        return false;
+    };
     emit(f, p);
     true
 }
@@ -38,7 +40,7 @@ fn increment(f: &Function, v: Value, base: Value) -> Option<i64> {
 // The only loop-carried values are a pointer and an enumeration index.
 // Each predicate either continues with exactly the same two increments
 // as the store, or falls through to a private, parameterless successor.
-fn find(f: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
+fn find(f: &Function, cfg: &Cfg, h: Block, x86_64: bool) -> Option<Plan> {
     let &[ptr, index] = f.block_params(h) else { return None };
     if f.value_type(ptr) != Type::I64 || f.value_type(index) != Type::I64 || f.blocks[h.index()].cold {
         return None;
@@ -66,6 +68,9 @@ fn find(f: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
     let mut chain = vec![];
     let mut math = vec![];
     let mut convert = None;
+    // On x86-64, require each guard to compare the quotient directly.
+    // Arithmetic on it can turn contiguous spans into scattered stores,
+    // making the switches between scalar and packed iterations costly.
     let mut projected = Vec::new();
     let mut varying = Vec::new();
     let stores = loop {
@@ -159,7 +164,7 @@ fn find(f: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
                             return None;
                         }
                         projected.push(v);
-                    } else if args.iter().any(|&a| projected.contains(&f.resolve(a))) {
+                    } else if !x86_64 && args.iter().any(|&a| projected.contains(&f.resolve(a))) {
                         projected.push(v);
                     }
                     varying.push(v);
@@ -357,17 +362,23 @@ block5:
     #[test]
     fn conditional_projection_refines() {
         // Ascending and descending values cross either edge of a pair.
-        for src in [SOURCE.to_owned(), SOURCE.replace("fdiv scale, x", "fdiv x, scale")] {
-            let (original, optimized, packed) = optimize(&src, true, crate::OptLevel::O3);
-            assert!(packed);
-            let id = original.decls.func_by_name("kernel").unwrap();
-            for n in [0, 1, 2, 3, 4, 7, 16, 17] {
-                for start in [-2, -1, 0, 1, i64::MAX] {
-                    for scale in [-1., -0., 0., 1., 1.25, 3., 4., 8., f64::INFINITY, f64::NAN] {
-                        let args = [Val::i64(n), Val::i64(start), Val::f64(scale)];
-                        let before = run_outcome(&original, id, &args, 2000);
-                        assert!(before.result.is_ok());
-                        check_refines(&before, &run_outcome(&optimized, id, &args, 2000)).unwrap();
+        for arm in [true, false] {
+            for src in [
+                SOURCE.to_owned(),
+                SOURCE.replace("fdiv scale, x", "fdiv x, scale"),
+            ] {
+                let (original, optimized, packed) = optimize(&src, arm, crate::OptLevel::O3);
+                assert!(packed, "arm={arm}");
+                let id = original.decls.func_by_name("kernel").unwrap();
+                for n in [0, 1, 2, 3, 4, 7, 16, 17] {
+                    for start in [-2, -1, 0, 1, i64::MAX] {
+                        for scale in [-1., -0., 0., 1., 1.25, 3., 4., 8., f64::INFINITY, f64::NAN] {
+                            let args = [Val::i64(n), Val::i64(start), Val::f64(scale)];
+                            let before = run_outcome(&original, id, &args, 2000);
+                            assert!(before.result.is_ok());
+                            check_refines(&before, &run_outcome(&optimized, id, &args, 2000))
+                                .unwrap();
+                        }
                     }
                 }
             }
@@ -375,24 +386,74 @@ block5:
     }
 
     #[test]
+    fn x86_64_conditional_stores_require_direct_quotient_comparisons() {
+        use crate::OptLevel::O3;
+
+        // Only the second guard changes. Arithmetic after both guards is still fine.
+        let derived = SOURCE.replace(
+            "ok = fcmp lt u, limit",
+            "shifted = fadd u, scale\n  ok = fcmp lt shifted, limit",
+        );
+        assert!(
+            optimize(SOURCE, false, O3).2,
+            "x86-64 should pack direct comparisons"
+        );
+        assert!(
+            !optimize(&derived, false, O3).2,
+            "x86-64 should keep the derived guard scalar"
+        );
+        assert!(
+            optimize(&derived, true, O3).2,
+            "AArch64 should still pack the derived guard"
+        );
+    }
+
+    #[test]
     fn conditional_projection_fallbacks() {
         use crate::OptLevel::{O2, O3};
-        assert!(!optimize(SOURCE, false, O3).2);
+        assert!(optimize(SOURCE, false, O3).2);
+        assert!(!optimize(SOURCE, false, O2).2);
         assert!(!optimize(SOURCE, true, O2).2);
-        for (from, to) in [
-            ("block3, block1(next, inc)", "block3, block1(next, k)"),
-            ("store aligned", "store volatile"),
-            ("coord = ", "store scale, ptr\n  coord = "),
-            ("coord = ", "unused = load.i32 ptr\n  coord = "),
-            ("fdiv scale, x", "fmul scale, x"),
-            ("fcmp lt u, limit", "fcmp lt x, limit"),
-            ("iadd cursor, four", "iadd cursor, one"),
-            ("fcmp le zero, u", "fcmp le zero, scale"),
-            ("iadd k, one", "iadd k, four"),
-            ("icmp eq end, cursor", "icmp eq k, cursor"),
-            ("block4:", "block4: cold"),
-        ] {
-            assert!(!optimize(&SOURCE.replace(from, to), true, O3).2, "{to}");
+        // Neither x86-64 nor AArch64 (e.g. wasm32): stay scalar.
+        {
+            let mut m = parse_module(SOURCE).unwrap();
+            let id = m.decls.func_by_name("kernel").unwrap();
+            let cx = PassCtx {
+                decls: &m.decls,
+                level: O3,
+                attrs: None,
+            };
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            f.ptr_32 = true;
+            crate::run_pass("loop_vectorize", f, &cx);
+            assert!(!f.layout_insts().any(|(_, i)| matches!(
+                f.inst(i),
+                InstData::VBinary {
+                    op: Fdiv,
+                    shape: F64x2,
+                    ..
+                }
+            )));
+        }
+        for arm in [true, false] {
+            for (from, to) in [
+                ("block3, block1(next, inc)", "block3, block1(next, k)"),
+                ("store aligned", "store volatile"),
+                ("coord = ", "store scale, ptr\n  coord = "),
+                ("coord = ", "unused = load.i32 ptr\n  coord = "),
+                ("fdiv scale, x", "fmul scale, x"),
+                ("fcmp lt u, limit", "fcmp lt x, limit"),
+                ("iadd cursor, four", "iadd cursor, one"),
+                ("fcmp le zero, u", "fcmp le zero, scale"),
+                ("iadd k, one", "iadd k, four"),
+                ("icmp eq end, cursor", "icmp eq k, cursor"),
+                ("block4:", "block4: cold"),
+            ] {
+                assert!(
+                    !optimize(&SOURCE.replace(from, to), arm, O3).2,
+                    "arm={arm} {to}"
+                );
+            }
         }
     }
 }

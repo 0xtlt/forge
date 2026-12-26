@@ -327,6 +327,7 @@ fn direct_implied_target_features(feature: &str, arch: Option<TargetArch>) -> &'
         "sse4.2" => &["sse4.1"],
         "sse4a" => &["sse3"],
         "pclmulqdq" => &["sse2"],
+        "gfni" => &["sse2"],
         "avx" => &["sse4.2"],
         "avx2" => &["avx"],
         "avxvnni" => &["avx2"],
@@ -462,6 +463,102 @@ impl TargetFeatures {
             }
         }
         true
+    }
+}
+
+/// AArch64 ISA extensions that affect instruction selection and late
+/// optimization passes (`lse`, `crc`, `dotprod`, `fp16`), resolved from a
+/// function's declared `target_features` including rustc/LLVM implications.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aarch64Features {
+    /// LSE atomic instructions (Armv8.1-A).
+    pub lse: bool,
+    /// Hardware CRC32 / CRC32C instructions.
+    pub crc: bool,
+    /// Dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
+    /// Half-precision floating-point data processing (FEAT_FP16).
+    pub fp16: bool,
+}
+
+impl Aarch64Features {
+    /// Baseline features for a target: Apple Silicon guarantees ARMv8.4+
+    /// (`lse`, `crc`, `dotprod`, `fp16`); Linux, Windows, and iOS/tvOS/watchOS
+    /// device targets default to the ARMv8.0 baseline (`false`).
+    #[inline]
+    pub const fn baseline(apple_silicon: bool) -> Self {
+        Self { lse: apple_silicon, crc: apple_silicon, dotprod: apple_silicon, fp16: apple_silicon }
+    }
+
+    /// The features a list of Rust AArch64 target feature names enables.
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::resolve(Self::default(), names)
+    }
+
+    /// Resolves effective features starting from `base` with `names` from a
+    /// function's `target_features` declaration.
+    ///
+    /// The list is not assumed to be closed under implication: architecture
+    /// tiers (`v8.1a`..`v9.5a`) and implying extensions (`lse128`, `fhm`,
+    /// `sve`, `sve2*`) enable the features they imply. Order-independent, as
+    /// `TargetFeatures` is a sorted set: explicit negative entries (`-lse`,
+    /// `-crc`, `-dotprod`, `-fp16`) always override `base` and positive
+    /// entries to keep codegen fail-safe.
+    pub fn resolve<'a>(base: Self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        let (mut on, mut off) = (base, Self::default());
+        for raw in names {
+            if let Some(neg) = raw.strip_prefix('-') {
+                match neg {
+                    "lse" => off.lse = true,
+                    "crc" => off.crc = true,
+                    "dotprod" => off.dotprod = true,
+                    "fp16" => off.fp16 = true,
+                    _ => {}
+                }
+                continue;
+            }
+            match raw.strip_prefix('+').unwrap_or(raw) {
+                "lse" | "lse128" => on.lse = true,
+                "crc" => on.crc = true,
+                "dotprod" => on.dotprod = true,
+                "fp16" | "fhm" | "sve" => on.fp16 = true,
+                n if n.starts_with("sve2") => on.fp16 = true,
+                // ARMv8.1-A .. ARMv8.3-A mandate FEAT_LSE and FEAT_CRC32.
+                "v8.1a" | "v8.2a" | "v8.3a" => {
+                    on.lse = true;
+                    on.crc = true;
+                }
+                // ARMv8.4-A+ and ARMv9-A+ mandate FEAT_LSE, FEAT_CRC32, and FEAT_DotProd.
+                "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v8.8a" | "v8.9a" | "v9a" | "v9.1a" | "v9.2a" | "v9.3a"
+                | "v9.4a" | "v9.5a" => {
+                    on.lse = true;
+                    on.crc = true;
+                    on.dotprod = true;
+                }
+                _ => {}
+            }
+        }
+        Self {
+            lse: on.lse && !off.lse,
+            crc: on.crc && !off.crc,
+            dotprod: on.dotprod && !off.dotprod,
+            fp16: on.fp16 && !off.fp16,
+        }
+    }
+
+    /// The features `decl`'s `target_features` enable.
+    #[inline]
+    pub fn of_decl(decl: &FuncDecl) -> Self {
+        Self::from_names(decl.target_features().iter().map(String::as_str))
+    }
+
+    /// The features `func`'s declaration enables (none if it is not declared).
+    #[inline]
+    pub fn of(decls: &ModuleDecls, func: &Function) -> Self {
+        decls
+            .func_by_name(&func.name)
+            .map(|id| Self::of_decl(decls.func(id)))
+            .unwrap_or_default()
     }
 }
 

@@ -119,6 +119,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -1915,6 +1916,129 @@ fn root_leak_needles(root: &str) -> Vec<Vec<u8>> {
     }
 }
 
+/// Does `data` name `root`, or a path below it? Not where the root is the
+/// middle of a longer name: `/work` in `src/work_list.rs`.
+///
+/// Strings of a program can follow each other with nothing between them, so
+/// that `/work` and `hello` read `/workhello`. A leak that is missed gives
+/// another checkout a program with this one's path, and one that is invented
+/// is only compiled again: where the ends of the string are not known, every
+/// occurrence is a leak.
+fn names_root(data: &[u8], root: &[u8]) -> bool {
+    let finder = memchr::memmem::Finder::new(root);
+    let mut texts = None;
+    let mut from = 0;
+    while let Some(at) = finder.find(&data[from..]) {
+        let found = from + at..from + at + root.len();
+        let inside = in_longer_name(data, &found)
+            && texts.get_or_insert_with(|| Texts::of(data)).iter().any(|t| {
+                t.string_around(data, &found).is_some_and(|s| {
+                    in_longer_name(&data[s.clone()], &(found.start - s.start..found.end - s.start))
+                })
+            });
+        if !inside {
+            return true;
+        }
+        from = found.start + 1;
+    }
+    false
+}
+
+/// Is there more of a name on both sides of `found`?
+fn in_longer_name(text: &[u8], found: &Range<usize>) -> bool {
+    let in_name = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'));
+    let after = &text[found.end..];
+    in_name(text[..found.start].last()) && (in_name(after.first()) || (after.first() == Some(&b'.') && in_name(after.get(1))))
+}
+
+/// A part of an output in which the ends of each string are known.
+enum Texts {
+    /// Strings that a NUL or the end of the part ends.
+    Nul(Range<usize>),
+    /// rustc's metadata: the length in LEB128, the string and the byte 0xC1.
+    Metadata(Range<usize>),
+}
+
+impl Texts {
+    fn of(data: &[u8]) -> Vec<Texts> {
+        use object::read::archive::ArchiveFile;
+        if data.starts_with(b"rust\0") {
+            return vec![Texts::Metadata(0..data.len())];
+        }
+        if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+            return vec![Texts::Nul(0..data.len())];
+        }
+        let mut texts = Vec::new();
+        if let Ok(archive) = ArchiveFile::parse(data) {
+            for member in archive.members().flatten() {
+                let (start, _) = member.file_range();
+                if let Ok(object) = member.data(data) {
+                    Texts::of_object(object, start as usize, &mut texts);
+                }
+            }
+        } else {
+            Texts::of_object(data, 0, &mut texts);
+        }
+        texts
+    }
+
+    /// The parts of an object that is `base` bytes into the output.
+    fn of_object(object: &[u8], base: usize, texts: &mut Vec<Texts>) {
+        use object::{Object as _, ObjectKind, ObjectSection as _, SectionKind};
+        let Ok(object) = object::File::parse(object) else { return };
+        // A linker can mark all constants of a program as strings.
+        if object.kind() != ObjectKind::Relocatable {
+            return;
+        }
+        for section in object.sections() {
+            let (Some((start, size)), Ok(name)) = (section.file_range(), section.name()) else { continue };
+            let range = base + start as usize..base + (start + size) as usize;
+            // Sections that LLVM and Forge write for one constant each.
+            let constant = [".rodata..Lanon.", ".rodata.__forge_alloc."].iter().any(|p| name.starts_with(p));
+            let strings = matches!(section.kind(), SectionKind::ReadOnlyString | SectionKind::OtherString | SectionKind::Debug | SectionKind::DebugString);
+            if name == ".rmeta" {
+                texts.push(Texts::Metadata(range));
+            } else if constant || strings {
+                texts.push(Texts::Nul(range));
+            }
+        }
+    }
+
+    /// The string that holds `found`, if it is in this part.
+    fn string_around(&self, data: &[u8], found: &Range<usize>) -> Option<Range<usize>> {
+        let (Texts::Nul(part) | Texts::Metadata(part)) = self;
+        if found.start < part.start || found.end > part.end {
+            return None;
+        }
+        let (before, after) = (&data[part.start..found.start], &data[found.end..part.end]);
+        match self {
+            Texts::Nul(_) => {
+                let start = memchr::memrchr(0, before).map_or(part.start, |at| part.start + at + 1);
+                let end = memchr::memchr(0, after).map_or(part.end, |at| found.end + at);
+                Some(start..end)
+            }
+            Texts::Metadata(_) => {
+                let end = found.end + memchr::memchr(0xc1, after)?;
+                let starts = |at: &usize| data[part.start..*at].ends_with(&leb128(end - at));
+                let first = part.start.max(found.start.saturating_sub(4096));
+                let start = if starts(&found.start) { found.start } else { (first..found.start).rev().find(starts)? };
+                std::str::from_utf8(&data[start..end]).ok()?;
+                Some(start..end)
+            }
+        }
+    }
+}
+
+fn leb128(mut n: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while n >= 0x80 {
+        bytes.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    bytes.push(n as u8);
+    bytes
+}
+
 /// The links on the way from the target directory to each of `dirs`
 /// (`target/debug`), and the directories they lead to.
 fn links_below<'p>(target_dir: &Path, dirs: impl IntoIterator<Item = &'p Path>) -> BTreeMap<&'p Path, PathBuf> {
@@ -1969,9 +2093,9 @@ struct WorkspaceLeakScanner {
 
 impl WorkspaceLeakScanner {
     fn classify(&self, data: &[u8]) -> Option<WorkspaceLeak> {
-        if self.hard.iter().any(|n| contains(data, n)) {
+        if self.hard.iter().any(|n| names_root(data, n)) {
             Some(WorkspaceLeak::Hard)
-        } else if self.checkout.iter().any(|n| contains(data, n)) {
+        } else if self.checkout.iter().any(|n| names_root(data, n)) {
             Some(WorkspaceLeak::Checkout)
         } else {
             None
@@ -2146,7 +2270,7 @@ impl Workspace {
     }
 
     fn contains_root(data: &[u8], root: &str) -> bool {
-        root_leak_needles(root).iter().any(|n| contains(data, n))
+        root_leak_needles(root).iter().any(|n| names_root(data, n))
     }
 
     /// Does this output or text still hold the path of the checkout?
@@ -2266,13 +2390,15 @@ impl Paths {
     }
 
     fn norm<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        replace_if_present(s, &self.target_dir, "$TARGET")
+        replace_dir(s, &self.target_dir, "$TARGET")
     }
 
     fn norm_input<'a>(&self, path: &'a str) -> Cow<'a, str> {
         if let Some((real, remapped)) = &self.build_out {
             for prefix in [real, remapped] {
-                if let Some(rest) = path.strip_prefix(prefix.as_str()) {
+                if let Some(rest) = path.strip_prefix(prefix.as_str())
+                    && (rest.is_empty() || rest.starts_with(std::path::is_separator))
+                {
                     return Cow::Owned(format!("$OUT_DIR{rest}"));
                 }
             }
@@ -2355,12 +2481,12 @@ impl Paths {
         let mut apply = |real: &str, [raw, json, slash]: [&str; 3], bounded: bool| {
             let mut replace = |spelling: &str, marker: &str| {
                 let spelling = if make_input { replace_if_present(spelling, " ", r"\ ") } else { Cow::Borrowed(spelling) };
-                let replaced = if bounded && !expand {
-                    replace_path(&result, spelling.as_ref(), marker, kind)
-                } else if expand {
+                let replaced = if expand {
                     replace_if_present(&result, marker, spelling.as_ref())
+                } else if bounded || kind != Text::Message {
+                    replace_path(&result, spelling.as_ref(), marker, kind)
                 } else {
-                    replace_if_present(&result, spelling.as_ref(), marker)
+                    replace_dir(&result, spelling.as_ref(), marker)
                 };
                 if let Cow::Owned(replaced) = replaced {
                     result = Cow::Owned(replaced);
@@ -2416,14 +2542,7 @@ impl Text {
             Text::Output => false,
             Text::Inputs => last.is_whitespace() && !before.ends_with(r"\ "),
             Text::Message => {
-                let backslashes = |s: &str| s.len() - s.trim_end_matches('\\').len();
-                // `\n`, and the end of a color (`\u001b[0m`).
-                let escape = || {
-                    let (line, color) = (before.trim_end_matches(['n', 'r', 't']), before.strip_suffix('m'));
-                    (before.len() - line.len() == 1 && backslashes(line) % 2 == 1)
-                        || color.is_some_and(|c| c.trim_end_matches(|c: char| c.is_ascii_digit() || c == ';').ends_with(r"\u001b["))
-                };
-                last.is_whitespace() || "\"'`([{<=:,;|>".contains(last) || escape()
+                last.is_whitespace() || "\"'`([{<=:,;|>".contains(last) || ends_in_escape(before)
             }
         }
     }
@@ -2444,14 +2563,48 @@ impl Text {
     }
 }
 
+/// Does `text` end in an escape of a JSON string: `\n`, or the end of a color
+/// (`\u001b[0m`)?
+fn ends_in_escape(text: &str) -> bool {
+    let backslashes = |s: &str| s.len() - s.trim_end_matches('\\').len();
+    let (line, color) = (text.trim_end_matches(['n', 'r', 't']), text.strip_suffix('m'));
+    (text.len() - line.len() == 1 && backslashes(line) % 2 == 1)
+        || color.is_some_and(|c| c.trim_end_matches(|c: char| c.is_ascii_digit() || c == ';').ends_with(r"\u001b["))
+}
+
 /// [`replace_if_present`] for whole paths: not `/a/proj` in `/a/proj-2`,
 /// `/a/proj~2` or `/b/a/proj`.
 fn replace_path<'a>(text: &'a str, from: &str, to: &str, kind: Text) -> Cow<'a, str> {
+    replace_where(text, from, to, |before, after| kind.starts_after(before) && kind.ends_before(after))
+}
+
+/// [`replace_if_present`] for a directory in text of no fixed form: a message,
+/// an argument or the value of a variable. Not where it is surely a part of
+/// another path, `/t` in `/t-2`, `/t.d` or `src/t`. Where the text does not
+/// say, it is the directory: its path must not reach another project.
+fn replace_dir<'a>(text: &'a str, from: &str, to: &str) -> Cow<'a, str> {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let goes_on = |after: &str| {
+        let mut chars = after.chars();
+        chars.next().is_some_and(|c| in_name(c) || (c == '.' && chars.next().is_some_and(in_name)))
+    };
+    let continues = |before: &str| {
+        let parent = before.trim_end_matches(|c| in_name(c) || c == '.');
+        let name = &before[parent.len()..];
+        // `-L/t` is an option and its value.
+        let option = name.starts_with('-') && !parent.ends_with(std::path::is_separator);
+        !name.is_empty() && !option && !ends_in_escape(before)
+    };
+    replace_where(text, from, to, |before, after| !continues(before) && !goes_on(after))
+}
+
+/// Replaces `from` where `whole` says so of the text before and after it.
+fn replace_where<'a>(text: &'a str, from: &str, to: &str, whole: impl Fn(&str, &str) -> bool) -> Cow<'a, str> {
     let mut out = String::new();
     let mut done = 0;
     for (at, _) in text.match_indices(from) {
         let end = at + from.len();
-        if kind.starts_after(&text[..at]) && kind.ends_before(&text[end..]) {
+        if whole(&text[..at], &text[end..]) {
             out.push_str(&text[done..at]);
             out.push_str(to);
             done = end;
@@ -8656,7 +8809,7 @@ struct Unit<'a> {
     /// What the plugin reports on the compile (Forge units only).
     report: Option<&'a UnitReport>,
     /// The unit can see an impure proc-macro, and is only stored when the
-    /// dylib guard proves its compile loaded no host dylib.
+    /// dylib guard proves its compile ran none.
     guarded: bool,
 }
 
@@ -8688,7 +8841,7 @@ struct UnitResult {
 }
 
 /// What the plugin reports about one rustc invocation: whether the dylib
-/// guard proved that rustc loaded no host dylib, and which modules reused
+/// guard proved that no impure proc-macro ran, and which modules reused
 /// optimized backend outputs (`unit_report.rs` in `rustc_codegen_forge`).
 ///
 /// The file does not exist when rustc starts: the plugin creates it, and
@@ -8715,7 +8868,11 @@ enum GuardVerdict {
     /// Armed by this invocation's plugin, and no dylib was queried until
     /// rustc dropped its crate store.
     Clean,
-    /// rustc looked at this dylib (a proc-macro, or any other).
+    /// rustc looked at a dylib, and expanded macros of these, all it
+    /// expanded a proc-macro of. Empty: it ran no proc-macro.
+    Expanded(Vec<String>),
+    /// rustc looked at this dylib (a proc-macro, or any other), and nothing
+    /// says whether it ran a macro.
     DylibLoaded(String),
     /// No proof either way: not armed, a wrong token, no `clean` line.
     #[default]
@@ -8773,14 +8930,18 @@ impl Drop for UnitReport {
 }
 
 /// Reads a unit report. The guard is `Clean` only for exactly `armed
-/// <token>` first, then `clean <token>` once, and no `dylib` line anywhere:
-/// a line this wrapper does not know, a second `armed` or a misplaced
-/// `clean` proves nothing.
+/// <token>` first, then `clean <token>` once, and no `dylib` line anywhere,
+/// and `Expanded` only for `armed <token>` first, a `dylib` line, no `clean`
+/// and `expanded <token>` once: a line this wrapper does not know, a second
+/// `armed` or a misplaced `clean` proves nothing.
 fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
     let mut out = ReportOutcome::default();
     let armed = format!("armed {token}");
     let clean = format!("clean {token}");
-    let (mut first, mut cleans, mut strange, mut dylib) = (true, 0, false, None);
+    let expansions = format!("expanded {token}");
+    // A short write can stop after the token or a pure path, hiding later expansions.
+    let mut strange = !text.ends_with('\n');
+    let (mut first, mut cleans, mut dylib, mut expanded) = (true, 0, None, None);
     for line in text.lines() {
         let was_first = std::mem::replace(&mut first, false);
         if let Some(path) = line.strip_prefix("dylib\t") {
@@ -8805,6 +8966,11 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
         } else if line == armed && was_first {
         } else if line == clean {
             cleans += 1;
+        } else if expanded.is_none()
+            && let Some(paths) = line.strip_prefix(&expansions)
+            && (paths.is_empty() || paths.starts_with('\t'))
+        {
+            expanded = Some(paths.split('\t').skip(1).map(str::to_owned).collect());
         } else {
             strange = true;
         }
@@ -8814,10 +8980,12 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
     if !armed_first || strange {
         out.incremental = None;
     }
-    out.guard = match dylib {
-        Some(path) => GuardVerdict::DylibLoaded(path),
-        None if armed_first && cleans == 1 && !strange => GuardVerdict::Clean,
-        None => GuardVerdict::Unproven,
+    let sound = armed_first && !strange;
+    out.guard = match (dylib, expanded) {
+        (Some(_), Some(expanded)) if sound && cleans == 0 => GuardVerdict::Expanded(expanded),
+        (Some(path), _) => GuardVerdict::DylibLoaded(path),
+        (None, _) if sound && cleans == 1 => GuardVerdict::Clean,
+        (None, _) => GuardVerdict::Unproven,
     };
     out
 }
@@ -8830,9 +8998,11 @@ pub(crate) const BACKEND_REUSE_EVENT: &str = "backend-reuse";
 /// can see an impure proc-macro: which one, how, and what the guard saw.
 pub(crate) const IMPURE_EVENT: &str = "impure";
 
-/// Why a guarded unit was not stored: rustc looked at a host dylib (a
-/// proc-macro, which may then have run), or the guard proved nothing.
-const IMPURE_MACRO_RAN: &str = "loads impure proc-macro (rustc loaded a host dylib)";
+/// Why a guarded unit was not stored: rustc expanded a macro of an impure
+/// proc-macro (or of a dylib not known to be a pure one), rustc looked at a
+/// host dylib and may have run a macro, or the guard proved nothing.
+const IMPURE_MACRO_RAN: &str = "loads impure proc-macro (rustc expanded one of its macros)";
+const IMPURE_MACRO_LOADED: &str = "loads impure proc-macro (rustc loaded a host dylib)";
 const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard proved nothing)";
 
 /// The key of a unit the dylib guard decides about: such units are only
@@ -8840,17 +9010,17 @@ const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard pr
 const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
 
 /// Can the dylib guard decide whether this unit, which can see an impure
-/// proc-macro, is stored whole? Only for the Forge plugin compiling a
-/// plain library (rustc reads `libstd`'s dylib for anything that links),
-/// not for clippy, a test harness or wasm. Otherwise the unit bypasses the
-/// store as before, and still reuses backend outputs.
+/// proc-macro, is stored whole? Only for what the Forge plugin compiles,
+/// not for clippy or wasm. Otherwise the unit bypasses the store as before,
+/// and still reuses backend outputs.
 fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
-    uses_forge
-        && !clippy
-        && !inv.is_test
-        && !inv.crate_types.is_empty()
-        && inv.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
-        && !is_wasm32(inv.effective_target())
+    uses_forge && !clippy && !is_wasm32(inv.effective_target())
+}
+
+/// The first of the `expanded` dylibs that is not known to be a pure
+/// proc-macro.
+fn impure_expansion(expanded: &[String]) -> Option<&String> {
+    expanded.iter().find(|dylib| scan_dylib_cached(Path::new(dylib)) != DylibScan::Pure)
 }
 
 impl<'a> Unit<'a> {
@@ -9638,17 +9808,23 @@ impl<'a> Unit<'a> {
         if self.guarded && why_not.is_none() {
             why_not = match &report.guard {
                 GuardVerdict::Clean => None,
-                GuardVerdict::DylibLoaded(_) => Some(IMPURE_MACRO_RAN),
+                GuardVerdict::Expanded(dylibs) => impure_expansion(dylibs).map(|_| IMPURE_MACRO_RAN),
+                GuardVerdict::DylibLoaded(_) => Some(IMPURE_MACRO_LOADED),
                 GuardVerdict::Unproven => Some(IMPURE_MACRO_UNPROVEN),
             };
         }
+        // Nothing is built on a program, so one the guard refused needs no id.
+        let skip_outputs = skip_outputs || (self.guarded && why_not.is_some() && !self.inv.can_be_extern());
         if self.ctx.explain && !warm_incr_fast && self.inv.loads_impure_macro().is_impure() {
+            let file_name = |path: &str| Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
             let outcome = match (&report.guard, self.guarded) {
                 (_, false) => "the dylib guard does not cover this unit".to_owned(),
                 (GuardVerdict::Clean, true) => "rustc loaded no host dylib".to_owned(),
-                (GuardVerdict::DylibLoaded(path), true) => {
-                    format!("rustc loaded {}", Path::new(path).file_name().map_or(Cow::Borrowed(path.as_str()), |n| n.to_string_lossy()))
-                }
+                (GuardVerdict::Expanded(dylibs), true) => match impure_expansion(dylibs) {
+                    None => "rustc expanded no impure macro".to_owned(),
+                    Some(path) => format!("rustc expanded a macro of {}", file_name(path)),
+                },
+                (GuardVerdict::DylibLoaded(path), true) => format!("rustc loaded {}", file_name(path)),
                 (GuardVerdict::Unproven, true) => "the dylib guard proved nothing".to_owned(),
             };
             let who = self.inv.impure_provenance().map_or_else(|| "an impure proc-macro".to_owned(), Provenance::describe);
@@ -11831,9 +12007,9 @@ fn run_unit(
     // A unit that can see an impure proc-macro: the macro's exposure stays
     // what it was (its outputs are marked for the units built on them), and
     // whether the unit itself is stored depends on what its compile did. The
-    // dylib guard proves when rustc loaded no host dylib, so that no macro
-    // ran; such units are stored under keys of their own. Otherwise the
-    // unit bypasses the store, and still reuses backend outputs.
+    // dylib guard proves when no impure macro ran; such units are stored
+    // under keys of their own. Otherwise the unit bypasses the store, and
+    // still reuses backend outputs.
     let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
     let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
     if exposed && !guarded {
@@ -18127,6 +18303,71 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_name_that_holds_the_workspace_is_not_a_leak() {
+        let work = Workspace { real: "/work".into(), spelled: "/work".into(), manifest_dir: "/work/crates/a".into() };
+        for other in ["src/work_list.rs", ".github/workflows/ci.yml", "x.d: src/work.rs a/work-2/b.rs"] {
+            assert_eq!(work.classify_leak(other.as_bytes()), None, "{other}");
+            assert!(!work.leaks_into(other.as_bytes()), "{other}");
+        }
+        for leak in ["/work", "/work/src/lib.rs", "-L/work/target", "in /work.", "/workhello", "src/work_list.rs /work/a", "src/work/mod.rs"] {
+            assert_eq!(work.classify_leak(leak.as_bytes()), Some(WorkspaceLeak::Checkout), "{leak}");
+            assert!(work.leaks_into(leak.as_bytes()), "{leak}");
+        }
+        let linked = Workspace { real: "/private/work".into(), spelled: "/work".into(), manifest_dir: "/work/crates/a".into() };
+        assert_eq!(linked.classify_leak(b"src/private/work_list.rs"), None);
+        assert_eq!(linked.classify_leak(b"src/private/work_list.rs /work/a"), Some(WorkspaceLeak::Checkout));
+        assert_eq!(linked.classify_leak(b"src/work_list.rs /private/work/a"), Some(WorkspaceLeak::Hard));
+    }
+
+    #[test]
+    fn a_string_of_an_object_or_of_metadata_ends_where_the_format_says() {
+        use object::{Architecture, BinaryFormat, Endianness, SectionFlags, SectionKind, elf, write};
+        let object = |name: &str, kind, flags: u32, data: &[u8]| {
+            let mut object = write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+            let id = object.add_section(Vec::new(), name.into(), kind);
+            object.section_mut(id).set_data(data, 1);
+            object.section_mut(id).flags = SectionFlags::Elf { sh_flags: flags.into() };
+            object.write().unwrap()
+        };
+        let constant = |data: &[u8]| object(".rodata..Lanon.0a.1", SectionKind::ReadOnlyData, elf::SHF_ALLOC, data);
+        let strings = |data: &[u8]| object(".rodata.str1.1", SectionKind::ReadOnlyString, elf::SHF_ALLOC | elf::SHF_MERGE | elf::SHF_STRINGS, data);
+        let merged = |data: &[u8]| object(".rodata", SectionKind::ReadOnlyData, elf::SHF_ALLOC, data);
+        let linked = |mut object: Vec<u8>| {
+            object[16..18].copy_from_slice(&elf::ET_EXEC.to_le_bytes());
+            object
+        };
+        let library = |object: Vec<u8>| {
+            let header = format!("{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", "a.o/", 0, 0, 0, 644, object.len());
+            [b"!<arch>\n", header.as_bytes(), &object].concat()
+        };
+        let metadata = |strings: &[&str]| {
+            let mut data = b"rust\0\0\0\x0a".to_vec();
+            for s in strings {
+                data.extend(leb128(s.len()));
+                data.extend(s.as_bytes());
+                data.push(0xc1);
+            }
+            data
+        };
+        let long = format!("{}/src/work_list.rs", "d".repeat(200));
+        for clean in [
+            constant(b"src/work_list.rs"), constant(b"src/work_list.rs\0"), strings(b"abc\0src/work_list.rs\0hello\0"),
+            library(strings(b"src/work_list.rs\0")), metadata(&["abc", "src/work_list.rs", "x"]), metadata(&[&long]),
+        ] {
+            assert!(!names_root(&clean, b"/work"), "{}", clean.escape_ascii());
+        }
+        for leak in [
+            constant(b"/work"), constant(b"/workhello"), strings(b"abc\0/workhello\0"), merged(b"abc/workhello\0"), library(constant(b"/workhello")), linked(strings(b"abc/workhello\0")),
+            [constant(b"src/work_list.rs"), b"abc/workhello".to_vec()].concat(),
+            // 72 and 104 are the letters `H` and `h`.
+            metadata(&[&format!("/work{}", "a".repeat(67))]), metadata(&[&format!("/work{}", "a".repeat(99))]),
+            b"\0abc/workhello\0".to_vec(),
+        ] {
+            assert!(names_root(&leak, b"/work"), "{}", leak.escape_ascii());
+        }
+    }
+
+    #[test]
     fn system_lib_dir_predicate_matches_standard_unix_dirs_only() {
         for ok in [
             "/usr/lib",
@@ -18647,6 +18888,51 @@ mod tests {
         assert!(p.to_template("already has $FORGE{OUT} in it").is_none());
         assert!(matches!(p.to_template("announcement").unwrap(), Cow::Borrowed(_)));
         assert!(matches!(p.resolve_input("src/lib.rs").unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_target_directory_and_out_dir_are_replaced_only_as_whole_paths() {
+        let paths = |target: &str| Paths {
+            target_dir: target.into(),
+            out_dir: format!("{target}/debug/deps"),
+            build_out: Some((format!("{target}/debug/build/x/out"), "/forge-out-dir/x".into())),
+            workspace: None,
+            unmap_workspace: None,
+        };
+        let (here, there) = (paths("/target"), paths("/elsewhere/t"));
+        let others = "src/target/mod.rs ./target/a.rs /home/u/target/b.rs /target-2/c.rs /target.d/d.rs /targets/e.rs";
+        let rule = |target: &str| format!("{target}/debug/deps/x.d: {others} {target}/g.rs {target}/debug/build/x/out/h.rs\n\n{target}/g.rs:\n");
+        let written = rule("/target");
+        let saved = here.depinfo_paths(&written, false).unwrap();
+        assert_eq!(there.depinfo_paths(&saved, true).unwrap(), rule("/elsewhere/t"));
+
+        let message = |target: &str| {
+            format!(r#"{{"rendered":"\u001b[0m{target}/a.rs:1\n{target}/b.rs -L{target}/deps -Wl,-rpath,{target} in {target}. \"{target}\" src/target/mod.rs /target-2"}}"#)
+        };
+        let written = message("/target");
+        let saved = here.to_template(&written).unwrap();
+        assert_eq!(there.expand_template(&saved).unwrap(), message("/elsewhere/t"));
+
+        for other in others.split(' ').chain(["/target/debug/build/x/out-2/a.rs", "/forge-out-dir/x2/a.rs"]) {
+            let stored = here.norm_input(other);
+            assert!(!stored.starts_with("$OUT_DIR"), "{stored}");
+            assert_eq!(stored, other.replacen("/target/debug", "$TARGET/debug", 1));
+        }
+        assert_eq!(here.norm("-Clink-arg=-L/target/lib:/target"), "-Clink-arg=-L$TARGET/lib:$TARGET");
+        assert_eq!(here.norm("native=/target-2/lib"), "native=/target-2/lib");
+    }
+
+    #[test]
+    fn a_name_that_starts_like_the_target_directory_is_not_moved_with_spaces_in_the_paths() {
+        let paths = |target: &str| Paths { target_dir: target.into(), out_dir: format!("{target}/deps"), build_out: None, workspace: None, unmap_workspace: None };
+        let rule = |target: &str| {
+            let input = target.replace(' ', r"\ ");
+            format!("{target}/deps/x.d: {input}/a.rs {input}-2/b.rs src{input}/c.rs\n\n{input}/a.rs:\n")
+        };
+        let text = rule("/a b/t");
+        let saved = paths("/a b/t").depinfo_paths(&text, false).unwrap();
+        assert_eq!(saved, "$FORGE{OUT}/x.d: $FORGE{TARGET}/a.rs /a\\ b/t-2/b.rs src/a\\ b/t/c.rs\n\n$FORGE{TARGET}/a.rs:\n");
+        assert_eq!(paths("/a b/t").depinfo_paths(&saved, true).unwrap(), text);
     }
 
     #[test]
@@ -21640,9 +21926,30 @@ mod tests {
         for text in [format!("armed {t}\ndylib\t/d/libm.so\nclean {t}\n"), format!("armed {t}\nclean {t}\ndylib\t/d/libm.so\n"), "dylib\t/d/libm.so\n".to_owned()] {
             assert_eq!(parse(text).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()));
         }
+        // What rustc expanded counts only as the one sound statement of this
+        // invocation next to a `dylib` line; else the dylib vetoes.
+        let dylib = "dylib\t/d/libm.so";
+        assert_eq!(parse(format!("armed {t}\n{dylib}\nexpanded {t}\n")).guard, GuardVerdict::Expanded(Vec::new()));
+        let two = parse(format!("armed {t}\n{dylib}\nexpanded {t}\t/d/liba.so\t/d/libb c.so\nreuse library local m\n"));
+        assert_eq!(two.guard, GuardVerdict::Expanded(vec!["/d/liba.so".to_owned(), "/d/libb c.so".to_owned()]));
+        assert_eq!(parse(format!("armed {t}\nexpanded {t}\nclean {t}\n")).guard, GuardVerdict::Clean);
+        for text in [
+            format!("{dylib}\nexpanded {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\t/d/liba.so"),
+            format!("armed {t}\n{dylib}\nexpanded {other}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}0\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\nexpanded {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\nclean {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\nsomething else\n"),
+        ] {
+            assert_eq!(parse(text.clone()).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()), "{text:?}");
+        }
         for text in [
             String::new(),
             format!("armed {t}\n"),
+            format!("armed {t}\nclean {t}"),
+            format!("armed {t}\nexpanded {t}\n"),
             format!("clean {t}\n"),
             format!("armed {t}\nclean {t}\nclean {t}\n"),
             format!("armed {other}\nclean {other}\n"),
@@ -21658,7 +21965,8 @@ mod tests {
 
     /// A unit that can see an impure proc-macro is stored only on a clean
     /// report from its own compile: a lost or unarmed report, another
-    /// invocation's token or any dylib query keeps it out of the store.
+    /// invocation's token, a dylib query without a word on what was expanded
+    /// or a macro of a dylib not known to be pure keeps it out of the store.
     /// Reused backend code is logged apart from store hits either way.
     #[test]
     #[cfg(unix)]
@@ -21699,9 +22007,16 @@ mod tests {
         assert_eq!(run(Some("clean TOKEN\\n")).0, IMPURE_MACRO_UNPROVEN, "an unarmed guard");
         assert_eq!(run(Some("armed 0123456789abcdef0123456789abcdef\\nclean 0123456789abcdef0123456789abcdef\\n")).0, IMPURE_MACRO_UNPROVEN);
         let (outcome, log) = run(Some("armed TOKEN\\ndylib\\t/d/libwriter_mac.so\\nreuse library local foo.abc-cgu.0\\nclean TOKEN\\n"));
-        assert_eq!(outcome, IMPURE_MACRO_RAN);
+        assert_eq!(outcome, IMPURE_MACRO_LOADED);
         assert!(log.lines().any(|l| l == format!("{BACKEND_REUSE_EVENT}\tfoo\t0\t0\tlocal foo.abc-cgu.0")), "{log}");
         assert!(!log.lines().any(|l| l.starts_with("hit\t")), "{log}");
+        let expanded = "armed TOKEN\\ndylib\\t/d/libwriter_mac.so\\nexpanded TOKEN";
+        assert_eq!(run(Some(&format!("{expanded}\\t{out}/libgone.so\\n"))).0, IMPURE_MACRO_RAN, "a dylib that cannot be read");
+        let library = Path::new(out).join("libplain.so");
+        fs::write(&library, b"\x7fELF no proc-macro").unwrap();
+        assert_eq!(run(Some(&format!("{expanded}\\t{}\\n", library.display()))).0, IMPURE_MACRO_RAN, "not a proc-macro");
+        assert_eq!(run(Some(expanded)).0, IMPURE_MACRO_LOADED);
+        assert_eq!(run(Some(&format!("{expanded}\\n"))).0, "stored");
         assert_eq!(run(Some("armed TOKEN\\nclean TOKEN\\n")).0, "stored");
     }
 
@@ -21725,11 +22040,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The guard decides for plain libraries the plugin compiles; anything
-    /// that links, clippy, test harnesses, wasm and LLVM units keep
-    /// bypassing the store.
+    /// The guard decides for libraries, programs and test harnesses the
+    /// plugin compiles; clippy, wasm and LLVM units keep bypassing the store.
     #[test]
-    fn dylib_guard_covers_plain_forge_libraries_only() {
+    fn dylib_guard_covers_what_forge_compiles() {
         fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
             let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
             let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
@@ -21740,17 +22054,12 @@ mod tests {
         let lib = parse(&["--crate-type", "lib"]);
         assert!(dylib_guard_applies(&lib, true, false));
         assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
+        for extra in [&["--crate-type", "bin"][..], &["--test"], &["--crate-type", "lib", "--crate-type", "cdylib"]] {
+            assert!(dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        }
         assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
         assert!(!dylib_guard_applies(&lib, true, true), "clippy");
-        for extra in [
-            &["--crate-type", "bin"][..],
-            &["--test"],
-            &["--crate-type", "proc-macro"],
-            &["--crate-type", "lib", "--crate-type", "cdylib"],
-            &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
-        ] {
-            assert!(!dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
-        }
+        assert!(!dylib_guard_applies(&parse(&["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]), true, false), "wasm");
     }
 
     /// `--explain-misses` names the provider of an impure macro, the

@@ -391,8 +391,9 @@ impl FloatCC {
 ///
 /// Ops allowed per shape (checked by the verifier):
 /// * `VBinary`, integer shapes: `iadd isub imul band bor bxor ishl ushr sshr
-///   smin smax umin umax`. Shift amounts are per lane, modulo the lane width.
-///   `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle` on `i8x16`.
+///   rotl rotr smin smax umin umax`. Shift and rotate amounts are per lane,
+///   modulo the lane width. `sqdmulh sqrdmulh` on `i16x8`/`i32x4`, `swizzle`
+///   on `i8x16`.
 /// * `VBinary`, float shapes: `fadd fsub fmul fdiv fmin fmax fcopysign`
 ///   (`fmin`/`fmax` are IEEE minNum/maxNum like the scalar ops).
 /// * `VUnary`, integer shapes: `ineg bnot`, `popcnt` on `i8x16`, and `clz`
@@ -878,7 +879,11 @@ pub enum InstData {
     AtomicRmw { op: AtomicRmwOp, ty: Type, order: AtomicOrdering, addr: Value, value: Value },
     /// Returns the old value (success iff old == expected).
     AtomicCas { ty: Type, order: AtomicOrdering, addr: Value, expected: Value, replacement: Value },
-    Fence { order: AtomicOrdering },
+    /// Memory ordering fence. When `singlethread` is true (Rust's
+    /// `core::sync::atomic::compiler_fence`), it prevents compiler reordering
+    /// of memory operations across this point without emitting a hardware
+    /// fence instruction.
+    Fence { order: AtomicOrdering, singlethread: bool },
 
     // ---- 128-bit vectors: every vector value is `v128`; `shape` says how
     // ---- the instruction views its lanes (see [`VecShape`]).
