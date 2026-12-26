@@ -8809,7 +8809,7 @@ struct Unit<'a> {
     /// What the plugin reports on the compile (Forge units only).
     report: Option<&'a UnitReport>,
     /// The unit can see an impure proc-macro, and is only stored when the
-    /// dylib guard proves its compile loaded no host dylib.
+    /// dylib guard proves its compile ran none.
     guarded: bool,
 }
 
@@ -8841,7 +8841,7 @@ struct UnitResult {
 }
 
 /// What the plugin reports about one rustc invocation: whether the dylib
-/// guard proved that rustc loaded no host dylib, and which modules reused
+/// guard proved that no impure proc-macro ran, and which modules reused
 /// optimized backend outputs (`unit_report.rs` in `rustc_codegen_forge`).
 ///
 /// The file does not exist when rustc starts: the plugin creates it, and
@@ -8868,7 +8868,11 @@ enum GuardVerdict {
     /// Armed by this invocation's plugin, and no dylib was queried until
     /// rustc dropped its crate store.
     Clean,
-    /// rustc looked at this dylib (a proc-macro, or any other).
+    /// rustc looked at a dylib, and expanded macros of these, all it
+    /// expanded a proc-macro of. Empty: it ran no proc-macro.
+    Expanded(Vec<String>),
+    /// rustc looked at this dylib (a proc-macro, or any other), and nothing
+    /// says whether it ran a macro.
     DylibLoaded(String),
     /// No proof either way: not armed, a wrong token, no `clean` line.
     #[default]
@@ -8926,14 +8930,18 @@ impl Drop for UnitReport {
 }
 
 /// Reads a unit report. The guard is `Clean` only for exactly `armed
-/// <token>` first, then `clean <token>` once, and no `dylib` line anywhere:
-/// a line this wrapper does not know, a second `armed` or a misplaced
-/// `clean` proves nothing.
+/// <token>` first, then `clean <token>` once, and no `dylib` line anywhere,
+/// and `Expanded` only for `armed <token>` first, a `dylib` line, no `clean`
+/// and `expanded <token>` once: a line this wrapper does not know, a second
+/// `armed` or a misplaced `clean` proves nothing.
 fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
     let mut out = ReportOutcome::default();
     let armed = format!("armed {token}");
     let clean = format!("clean {token}");
-    let (mut first, mut cleans, mut strange, mut dylib) = (true, 0, false, None);
+    let expansions = format!("expanded {token}");
+    // A short write can stop after the token or a pure path, hiding later expansions.
+    let mut strange = !text.ends_with('\n');
+    let (mut first, mut cleans, mut dylib, mut expanded) = (true, 0, None, None);
     for line in text.lines() {
         let was_first = std::mem::replace(&mut first, false);
         if let Some(path) = line.strip_prefix("dylib\t") {
@@ -8958,6 +8966,11 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
         } else if line == armed && was_first {
         } else if line == clean {
             cleans += 1;
+        } else if expanded.is_none()
+            && let Some(paths) = line.strip_prefix(&expansions)
+            && (paths.is_empty() || paths.starts_with('\t'))
+        {
+            expanded = Some(paths.split('\t').skip(1).map(str::to_owned).collect());
         } else {
             strange = true;
         }
@@ -8967,10 +8980,12 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
     if !armed_first || strange {
         out.incremental = None;
     }
-    out.guard = match dylib {
-        Some(path) => GuardVerdict::DylibLoaded(path),
-        None if armed_first && cleans == 1 && !strange => GuardVerdict::Clean,
-        None => GuardVerdict::Unproven,
+    let sound = armed_first && !strange;
+    out.guard = match (dylib, expanded) {
+        (Some(_), Some(expanded)) if sound && cleans == 0 => GuardVerdict::Expanded(expanded),
+        (Some(path), _) => GuardVerdict::DylibLoaded(path),
+        (None, _) if sound && cleans == 1 => GuardVerdict::Clean,
+        (None, _) => GuardVerdict::Unproven,
     };
     out
 }
@@ -8983,9 +8998,11 @@ pub(crate) const BACKEND_REUSE_EVENT: &str = "backend-reuse";
 /// can see an impure proc-macro: which one, how, and what the guard saw.
 pub(crate) const IMPURE_EVENT: &str = "impure";
 
-/// Why a guarded unit was not stored: rustc looked at a host dylib (a
-/// proc-macro, which may then have run), or the guard proved nothing.
-const IMPURE_MACRO_RAN: &str = "loads impure proc-macro (rustc loaded a host dylib)";
+/// Why a guarded unit was not stored: rustc expanded a macro of an impure
+/// proc-macro (or of a dylib not known to be a pure one), rustc looked at a
+/// host dylib and may have run a macro, or the guard proved nothing.
+const IMPURE_MACRO_RAN: &str = "loads impure proc-macro (rustc expanded one of its macros)";
+const IMPURE_MACRO_LOADED: &str = "loads impure proc-macro (rustc loaded a host dylib)";
 const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard proved nothing)";
 
 /// The key of a unit the dylib guard decides about: such units are only
@@ -8993,17 +9010,17 @@ const IMPURE_MACRO_UNPROVEN: &str = "loads impure proc-macro (the dylib guard pr
 const DYLIB_GUARD_KEY: &str = "forge:dylib-guard=1";
 
 /// Can the dylib guard decide whether this unit, which can see an impure
-/// proc-macro, is stored whole? Only for the Forge plugin compiling a
-/// plain library (rustc reads `libstd`'s dylib for anything that links),
-/// not for clippy, a test harness or wasm. Otherwise the unit bypasses the
-/// store as before, and still reuses backend outputs.
+/// proc-macro, is stored whole? Only for what the Forge plugin compiles,
+/// not for clippy or wasm. Otherwise the unit bypasses the store as before,
+/// and still reuses backend outputs.
 fn dylib_guard_applies(inv: &Invocation, uses_forge: bool, clippy: bool) -> bool {
-    uses_forge
-        && !clippy
-        && !inv.is_test
-        && !inv.crate_types.is_empty()
-        && inv.crate_types.iter().all(|t| matches!(*t, "lib" | "rlib"))
-        && !is_wasm32(inv.effective_target())
+    uses_forge && !clippy && !is_wasm32(inv.effective_target())
+}
+
+/// The first of the `expanded` dylibs that is not known to be a pure
+/// proc-macro.
+fn impure_expansion(expanded: &[String]) -> Option<&String> {
+    expanded.iter().find(|dylib| scan_dylib_cached(Path::new(dylib)) != DylibScan::Pure)
 }
 
 impl<'a> Unit<'a> {
@@ -9791,17 +9808,23 @@ impl<'a> Unit<'a> {
         if self.guarded && why_not.is_none() {
             why_not = match &report.guard {
                 GuardVerdict::Clean => None,
-                GuardVerdict::DylibLoaded(_) => Some(IMPURE_MACRO_RAN),
+                GuardVerdict::Expanded(dylibs) => impure_expansion(dylibs).map(|_| IMPURE_MACRO_RAN),
+                GuardVerdict::DylibLoaded(_) => Some(IMPURE_MACRO_LOADED),
                 GuardVerdict::Unproven => Some(IMPURE_MACRO_UNPROVEN),
             };
         }
+        // Nothing is built on a program, so one the guard refused needs no id.
+        let skip_outputs = skip_outputs || (self.guarded && why_not.is_some() && !self.inv.can_be_extern());
         if self.ctx.explain && !warm_incr_fast && self.inv.loads_impure_macro().is_impure() {
+            let file_name = |path: &str| Path::new(path).file_name().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
             let outcome = match (&report.guard, self.guarded) {
                 (_, false) => "the dylib guard does not cover this unit".to_owned(),
                 (GuardVerdict::Clean, true) => "rustc loaded no host dylib".to_owned(),
-                (GuardVerdict::DylibLoaded(path), true) => {
-                    format!("rustc loaded {}", Path::new(path).file_name().map_or(Cow::Borrowed(path.as_str()), |n| n.to_string_lossy()))
-                }
+                (GuardVerdict::Expanded(dylibs), true) => match impure_expansion(dylibs) {
+                    None => "rustc expanded no impure macro".to_owned(),
+                    Some(path) => format!("rustc expanded a macro of {}", file_name(path)),
+                },
+                (GuardVerdict::DylibLoaded(path), true) => format!("rustc loaded {}", file_name(path)),
                 (GuardVerdict::Unproven, true) => "the dylib guard proved nothing".to_owned(),
             };
             let who = self.inv.impure_provenance().map_or_else(|| "an impure proc-macro".to_owned(), Provenance::describe);
@@ -11984,9 +12007,9 @@ fn run_unit(
     // A unit that can see an impure proc-macro: the macro's exposure stays
     // what it was (its outputs are marked for the units built on them), and
     // whether the unit itself is stored depends on what its compile did. The
-    // dylib guard proves when rustc loaded no host dylib, so that no macro
-    // ran; such units are stored under keys of their own. Otherwise the
-    // unit bypasses the store, and still reuses backend outputs.
+    // dylib guard proves when no impure macro ran; such units are stored
+    // under keys of their own. Otherwise the unit bypasses the store, and
+    // still reuses backend outputs.
     let exposed = !warm_incr_fast && inv.loads_impure_macro().is_impure();
     let guarded = exposed && dylib_guard_applies(inv, uses_forge, clippy);
     if exposed && !guarded {
@@ -21903,9 +21926,30 @@ mod tests {
         for text in [format!("armed {t}\ndylib\t/d/libm.so\nclean {t}\n"), format!("armed {t}\nclean {t}\ndylib\t/d/libm.so\n"), "dylib\t/d/libm.so\n".to_owned()] {
             assert_eq!(parse(text).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()));
         }
+        // What rustc expanded counts only as the one sound statement of this
+        // invocation next to a `dylib` line; else the dylib vetoes.
+        let dylib = "dylib\t/d/libm.so";
+        assert_eq!(parse(format!("armed {t}\n{dylib}\nexpanded {t}\n")).guard, GuardVerdict::Expanded(Vec::new()));
+        let two = parse(format!("armed {t}\n{dylib}\nexpanded {t}\t/d/liba.so\t/d/libb c.so\nreuse library local m\n"));
+        assert_eq!(two.guard, GuardVerdict::Expanded(vec!["/d/liba.so".to_owned(), "/d/libb c.so".to_owned()]));
+        assert_eq!(parse(format!("armed {t}\nexpanded {t}\nclean {t}\n")).guard, GuardVerdict::Clean);
+        for text in [
+            format!("{dylib}\nexpanded {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\t/d/liba.so"),
+            format!("armed {t}\n{dylib}\nexpanded {other}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}0\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\nexpanded {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\nclean {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\nsomething else\n"),
+        ] {
+            assert_eq!(parse(text.clone()).guard, GuardVerdict::DylibLoaded("/d/libm.so".to_owned()), "{text:?}");
+        }
         for text in [
             String::new(),
             format!("armed {t}\n"),
+            format!("armed {t}\nclean {t}"),
+            format!("armed {t}\nexpanded {t}\n"),
             format!("clean {t}\n"),
             format!("armed {t}\nclean {t}\nclean {t}\n"),
             format!("armed {other}\nclean {other}\n"),
@@ -21921,7 +21965,8 @@ mod tests {
 
     /// A unit that can see an impure proc-macro is stored only on a clean
     /// report from its own compile: a lost or unarmed report, another
-    /// invocation's token or any dylib query keeps it out of the store.
+    /// invocation's token, a dylib query without a word on what was expanded
+    /// or a macro of a dylib not known to be pure keeps it out of the store.
     /// Reused backend code is logged apart from store hits either way.
     #[test]
     #[cfg(unix)]
@@ -21962,9 +22007,16 @@ mod tests {
         assert_eq!(run(Some("clean TOKEN\\n")).0, IMPURE_MACRO_UNPROVEN, "an unarmed guard");
         assert_eq!(run(Some("armed 0123456789abcdef0123456789abcdef\\nclean 0123456789abcdef0123456789abcdef\\n")).0, IMPURE_MACRO_UNPROVEN);
         let (outcome, log) = run(Some("armed TOKEN\\ndylib\\t/d/libwriter_mac.so\\nreuse library local foo.abc-cgu.0\\nclean TOKEN\\n"));
-        assert_eq!(outcome, IMPURE_MACRO_RAN);
+        assert_eq!(outcome, IMPURE_MACRO_LOADED);
         assert!(log.lines().any(|l| l == format!("{BACKEND_REUSE_EVENT}\tfoo\t0\t0\tlocal foo.abc-cgu.0")), "{log}");
         assert!(!log.lines().any(|l| l.starts_with("hit\t")), "{log}");
+        let expanded = "armed TOKEN\\ndylib\\t/d/libwriter_mac.so\\nexpanded TOKEN";
+        assert_eq!(run(Some(&format!("{expanded}\\t{out}/libgone.so\\n"))).0, IMPURE_MACRO_RAN, "a dylib that cannot be read");
+        let library = Path::new(out).join("libplain.so");
+        fs::write(&library, b"\x7fELF no proc-macro").unwrap();
+        assert_eq!(run(Some(&format!("{expanded}\\t{}\\n", library.display()))).0, IMPURE_MACRO_RAN, "not a proc-macro");
+        assert_eq!(run(Some(expanded)).0, IMPURE_MACRO_LOADED);
+        assert_eq!(run(Some(&format!("{expanded}\\n"))).0, "stored");
         assert_eq!(run(Some("armed TOKEN\\nclean TOKEN\\n")).0, "stored");
     }
 
@@ -21988,11 +22040,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The guard decides for plain libraries the plugin compiles; anything
-    /// that links, clippy, test harnesses, wasm and LLVM units keep
-    /// bypassing the store.
+    /// The guard decides for libraries, programs and test harnesses the
+    /// plugin compiles; clippy, wasm and LLVM units keep bypassing the store.
     #[test]
-    fn dylib_guard_covers_plain_forge_libraries_only() {
+    fn dylib_guard_covers_what_forge_compiles() {
         fn parse<'a>(extra: &[&'a str]) -> Invocation<'a> {
             let out = if cfg!(windows) { "C:/t/deps" } else { "/t/deps" };
             let mut cmd = vec!["--crate-name", "quiet", "--edition=2021", "--emit=dep-info,metadata,link", "--out-dir", out];
@@ -22003,17 +22054,12 @@ mod tests {
         let lib = parse(&["--crate-type", "lib"]);
         assert!(dylib_guard_applies(&lib, true, false));
         assert!(dylib_guard_applies(&parse(&["--crate-type", "rlib", "--target", "x86_64-unknown-linux-gnu"]), true, false));
+        for extra in [&["--crate-type", "bin"][..], &["--test"], &["--crate-type", "lib", "--crate-type", "cdylib"]] {
+            assert!(dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
+        }
         assert!(!dylib_guard_applies(&lib, false, false), "LLVM");
         assert!(!dylib_guard_applies(&lib, true, true), "clippy");
-        for extra in [
-            &["--crate-type", "bin"][..],
-            &["--test"],
-            &["--crate-type", "proc-macro"],
-            &["--crate-type", "lib", "--crate-type", "cdylib"],
-            &["--crate-type", "lib", "--target", "wasm32-unknown-unknown"],
-        ] {
-            assert!(!dylib_guard_applies(&parse(extra), true, false), "{extra:?}");
-        }
+        assert!(!dylib_guard_applies(&parse(&["--crate-type", "lib", "--target", "wasm32-unknown-unknown"]), true, false), "wasm");
     }
 
     /// `--explain-misses` names the provider of an impure macro, the
