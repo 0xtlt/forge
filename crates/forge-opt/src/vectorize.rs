@@ -392,7 +392,7 @@ pub fn loop_vectorize(f: &mut Function) -> bool {
 /// loops it vectorized has a constant trip count ([`constant_trips`]).
 fn vectorize_loops(f: &mut Function, target: Target) -> (bool, bool) {
     let mut cfg = Cfg::compute(f);
-    let mut changed = target.conditional_stores && conditional::run(f, &cfg);
+    let mut changed = target.conditional_stores && conditional::run(f, &cfg, target.x86_64);
     if changed {
         cfg = Cfg::compute(f);
     }
