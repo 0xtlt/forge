@@ -8,11 +8,12 @@
 //!    self-contained local record instead of optimizing again; when it
 //!    expands differently, or the record is damaged or gone, the crate is
 //!    compiled from scratch and the program sees the new code.
-//! 2. A crate that can see such a macro (an unused dependency on it, direct
-//!    or through a library that re-exports it) but in which rustc loads no
-//!    host dylib is stored whole (the dylib guard), and taken from the store
-//!    by the next build. Once it uses the macro, or anything of the library
-//!    that re-exports it, it is compiled again every time.
+//! 2. A crate that can see such a macro (a dependency on it, direct or
+//!    through a library that re-exports it) but expands none of them is
+//!    stored whole (the dylib guard), and taken from the store by the next
+//!    build, whether or not rustc loads the macro's dylib: libraries,
+//!    programs and test harnesses. Once it expands the macro, in whatever
+//!    way, it is compiled again every time.
 #![cfg(unix)]
 
 use std::fs;
@@ -175,6 +176,9 @@ fn unit_lines<'a>(stderr: &'a str, kind: &str, krate: &str) -> Vec<&'a str> {
     stderr.lines().filter(|l| l.starts_with(&prefix)).collect()
 }
 
+/// Why a crate that expands an impure macro is not stored.
+const EXPANDED: &str = "loads impure proc-macro (rustc expanded one of its macros)";
+
 fn reused(stderr: &str, krate: &str) -> bool {
     !unit_lines(stderr, "backend-reuse", krate).is_empty()
 }
@@ -254,7 +258,7 @@ fn impure_macro_crate_reuses_backend_code_from_a_local_record() {
 }
 
 #[test]
-fn crate_that_loads_no_dylib_is_stored_whole_under_the_guard() {
+fn crate_that_expands_no_impure_macro_is_stored_whole_under_the_guard() {
     let Some(plugin) = backend() else {
         eprintln!("skipped: FORGE_BACKEND is not set");
         return;
@@ -262,47 +266,52 @@ fn crate_that_loads_no_dylib_is_stored_whole_under_the_guard() {
     let s = Sandbox::new("guard", plugin);
 
     // `quiet` has an unused dependency on the impure macro, `quiet2` one on
-    // a library that re-exports it: rustc loads no dylib for either, and
-    // both are stored. `app` runs the macro; `wrapper_lib` loads it.
+    // a library that re-exports it: rustc loads no dylib for either.
+    // `wrapper_lib` loads it to re-export it, and `show` links `app`. None
+    // of them runs the macro, and all are stored. `app` runs it.
     let first = s.build("t1", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
+    for krate in ["quiet", "quiet2", "wrapper_lib", "show"] {
         let miss = unit_lines(&first, "miss", krate);
         assert!(miss.len() == 1 && miss[0].ends_with(" stored"), "{krate} not stored: {first}");
     }
-    for krate in ["app", "wrapper_lib"] {
-        let miss = unit_lines(&first, "miss", krate);
-        assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro (rustc loaded a host dylib)"), "{krate}: {first}");
-    }
+    let miss = unit_lines(&first, "miss", "app");
+    assert!(miss.len() == 1 && miss[0].ends_with(EXPANDED), "{first}");
     assert_eq!(s.runs(), 1);
 
-    // A new target directory: both come from the store, rustc never runs
+    // A new target directory: they come from the store, rustc never runs
     // for them. `app` still runs its macro.
     let second = s.build("t2", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
+    for krate in ["quiet", "quiet2", "wrapper_lib", "show"] {
         assert_eq!(unit_lines(&second, "hit", krate).len(), 1, "{krate} not taken from the store: {second}");
         assert!(unit_lines(&second, "miss", krate).is_empty(), "{second}");
     }
     assert!(unit_lines(&second, "hit", "app").is_empty(), "{second}");
     assert_eq!(s.runs(), 2);
 
-    // Now `quiet` uses the macro and `quiet2` a function of the library
-    // that re-exports it: rustc loads the dylib, the guard says so, and
-    // neither is stored. The backend still reuses their code next time.
+    // `app` expands to other code: what is built on it is another unit,
+    // however often its own source was seen before.
+    let changed = s.build("changed", 9, &[]);
+    assert!(unit_lines(&changed, "hit", "show").is_empty(), "{changed}");
+    assert_eq!(s.show("changed"), expected(9));
+    assert_eq!(s.runs(), 3);
+
+    // Now `quiet` uses the macro, and is not stored; the backend still
+    // reuses its code next time. `quiet2` uses a function of the library
+    // that re-exports the macro: rustc loads the dylib and expands nothing.
     fs::write(s.ws().join("quiet/src/lib.rs"), "writer_mac::emit!();\n#[inline(never)]\npub fn quiet() -> u64 {\n    VALUE + 1\n}\n").unwrap();
     fs::write(s.ws().join("quiet2/src/lib.rs"), "#[inline(never)]\npub fn quiet2() -> u64 {\n    wrapper_lib::runtime() + 2\n}\n").unwrap();
     let using = s.build("t3", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
-        let miss = unit_lines(&using, "miss", krate);
-        assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro (rustc loaded a host dylib)"), "{krate}: {using}");
-        assert!(!reused(&using, krate), "{krate}: reused the code of its old source: {using}");
-    }
-    assert_eq!(s.runs(), 4, "app and quiet both run the macro: {using}");
+    let miss = unit_lines(&using, "miss", "quiet");
+    assert!(miss.len() == 1 && miss[0].ends_with(EXPANDED), "{using}");
+    assert!(!reused(&using, "quiet"), "reused the code of its old source: {using}");
+    let miss = unit_lines(&using, "miss", "quiet2");
+    assert!(miss.len() == 1 && miss[0].ends_with(" stored"), "{using}");
+    assert_eq!(s.runs(), 5, "app and quiet both run the macro: {using}");
     let next = s.build("t4", 7, &[]);
-    for krate in ["quiet", "quiet2"] {
-        assert!(unit_lines(&next, "hit", krate).is_empty(), "{krate} taken from the store: {next}");
-        assert!(reused(&next, krate), "{krate}: no backend reuse: {next}");
-    }
-    assert_eq!(s.runs(), 6);
+    assert!(unit_lines(&next, "hit", "quiet").is_empty(), "taken from the store: {next}");
+    assert!(reused(&next, "quiet"), "no backend reuse: {next}");
+    assert_eq!(unit_lines(&next, "hit", "quiet2").len(), 1, "{next}");
+    assert_eq!(s.runs(), 7);
 
     // Back to not using it: taken from the store again (the earlier entry).
     fs::write(s.ws().join("quiet/src/lib.rs"), QUIET).unwrap();
@@ -313,4 +322,108 @@ fn crate_that_loads_no_dylib_is_stored_whole_under_the_guard() {
     let llvm = s.build("t6", 7, &["--llvm"]);
     let miss = unit_lines(&llvm, "miss", "quiet");
     assert!(miss.len() == 1 && miss[0].ends_with("loads impure proc-macro"), "{llvm}");
+}
+
+/// More macros of `writer_mac`, each counted as `emit` is.
+const MORE_MACROS: &str = r#"
+#[proc_macro]
+pub fn number(input: TokenStream) -> TokenStream {
+    emit(input);
+    "7".parse().unwrap()
+}
+#[proc_macro_derive(Count)]
+pub fn count(input: TokenStream) -> TokenStream {
+    emit(input);
+    TokenStream::new()
+}
+#[proc_macro_attribute]
+pub fn counted(_: TokenStream, item: TokenStream) -> TokenStream {
+    emit(TokenStream::new());
+    item
+}
+#[proc_macro_attribute]
+pub fn erased(_: TokenStream, item: TokenStream) -> TokenStream {
+    emit(item);
+    TokenStream::new()
+}
+"#;
+
+/// Every way to expand an impure macro keeps a unit out of the store, and a
+/// unit next to them that only expands a pure one is stored, as a library, a
+/// program and a test harness.
+#[test]
+fn only_an_expansion_of_an_impure_macro_keeps_a_unit_out_of_the_store() {
+    let Some(plugin) = backend() else {
+        eprintln!("skipped: FORGE_BACKEND is not set");
+        return;
+    };
+    let s = Sandbox::new("expansions", plugin);
+    let write = |file: &str, text: &str| {
+        let path = s.ws().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("Cargo.toml", "[workspace]\nmembers = [\"writer_mac\", \"pure_mac\", \"wrapper_lib\", \"user\"]\nresolver = \"2\"\n");
+    write("writer_mac/src/lib.rs", &format!("{WRITER_MAC}{MORE_MACROS}"));
+    write("pure_mac/Cargo.toml", &package("pure_mac", "", "[lib]\nproc-macro = true\n"));
+    let pure = r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn one(_: TokenStream) -> TokenStream {
+    "1".parse().unwrap()
+}
+#[proc_macro]
+pub fn call(input: TokenStream) -> TokenStream {
+    format!("{input}!();").parse().unwrap()
+}
+"#;
+    write("pure_mac/src/lib.rs", pure);
+    write(
+        "wrapper_lib/src/lib.rs",
+        "pub use writer_mac::*;\n#[macro_export]\nmacro_rules! wrapped {\n    () => { $crate::emit!(); };\n}\npub fn runtime() -> u64 {\n    3\n}\n",
+    );
+    write("user/Cargo.toml", &package("user", "wrapper_lib = { path = \"../wrapper_lib\" }\npure_mac = { path = \"../pure_mac\" }\n", ""));
+    write("user/src/lib.rs", "pub fn four() -> u64 {\n    wrapper_lib::runtime() + pure_mac::one!()\n}\n#[test]\nfn adds() {\n    assert_eq!(four(), 4);\n}\n");
+    write("user/src/main.rs", "fn main() {\n    println!(\"{}\", user::four());\n}\n");
+    write("user/tests/calls.rs", "#[test]\nfn calls() {\n    assert_eq!(user::four() + wrapper_lib::runtime(), 7);\n}\n");
+    let expanding = [
+        ("reexport", "wrapper_lib::emit!();"),
+        ("rules", "wrapper_lib::wrapped!();"),
+        ("derive", "#[derive(wrapper_lib::Count)]\npub struct S;"),
+        ("attribute", "#[wrapper_lib::counted]\npub fn f() {}"),
+        ("erased", "#[wrapper_lib::erased]\npub fn f() {}"),
+        ("eager", "pub const TEXT: &str = concat!(wrapper_lib::number!());"),
+        ("nested", "pure_mac::call!(wrapper_lib::emit);"),
+    ];
+    for (name, source) in expanding {
+        write(&format!("user/tests/{name}.rs"), &format!("{source}\n#[test]\nfn runs() {{}}\n"));
+    }
+    let args = ["--workspace", "--lib", "--bins", "--tests"];
+
+    // `user`: the library, the program and the test harness of each.
+    let first = s.build("t1", 7, &args);
+    for (krate, units) in [("user", 4), ("calls", 1)] {
+        let miss = unit_lines(&first, "miss", krate);
+        assert!(miss.len() == units && miss.iter().all(|l| l.ends_with(" stored")), "{krate}: {first}");
+    }
+    assert_eq!(s.runs(), expanding.len() as u64);
+    let second = s.build("t2", 7, &args);
+    for (krate, units) in [("user", 4), ("calls", 1)] {
+        assert_eq!(unit_lines(&second, "hit", krate).len(), units, "{krate}: {second}");
+    }
+    for (krate, _) in expanding {
+        for build in [&first, &second] {
+            let miss = unit_lines(build, "miss", krate);
+            assert!(miss.len() == 1 && miss[0].ends_with(EXPANDED), "{krate}: {build}");
+        }
+    }
+    assert_eq!(s.runs(), 2 * expanding.len() as u64);
+
+    // The pure macro starts to write files: what expands it is not stored.
+    write("pure_mac/src/lib.rs", &pure.replace("    \"1\"", "    let _ = std::fs::create_dir_all(std::env::temp_dir());\n    \"1\""));
+    for target in ["t3", "t4"] {
+        let impure = s.build(target, 7, &args);
+        let miss = unit_lines(&impure, "miss", "user");
+        assert_eq!(miss.iter().filter(|l| l.ends_with(EXPANDED)).count(), 2, "the library and its test harness: {impure}");
+    }
 }

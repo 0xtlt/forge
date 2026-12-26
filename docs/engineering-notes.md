@@ -1807,11 +1807,16 @@ missing; `gc`.
   proc-macro, skipping storing that single unit when untracked writes occur
   (without persisting blame onto any proc-macro dylib so parallel builds can
   never poison pure proc-macros). Verified `.impure-macro` sidecars propagate
-  transitively through re-exporting libraries so units that load an impure
-  proc-macro directly or transitively bypass shared-store reads and writes
-  while pure proc-macros (including read-only manifest readers and macros that
-  spawn read-only subprocesses, even under forwarded third-party `cargo-*`
-  plugins) and unrelated crates continue hitting the store. Note that stripped
+  transitively through re-exporting libraries so units that can see an impure
+  proc-macro directly or transitively bypass shared-store reads and writes,
+  unless the plugin reports that the crate expanded none of its macros
+  (`unit_report.rs`): loading its dylib, as rustc does for every dependency
+  whose metadata it reads, runs none. (Static constructors in the dylib run,
+  as in any library, and are not looked for.) Units compiled incrementally
+  bypass the store as before. Pure proc-macros (including read-only manifest
+  readers and macros that spawn read-only subprocesses, even under forwarded
+  third-party `cargo-*` plugins) and unrelated crates continue hitting the
+  store. Note that stripped
   Windows MSVC proc-macros that write files solely outside `target/` via
   `std::fs::write` without network or directory-mutation imports are not
   statically distinguishable from `libstd` imports.

@@ -398,6 +398,7 @@ impl CodegenBackend for ForgeCodegenBackend {
         if timings::enabled() {
             timings::backend_started(tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str());
         }
+        unit_report::expanded(tcx);
         driver::note_deferred_deps(tcx);
         if let lto::Role::Link { paths, .. } = driver::lto_role(tcx)
             && std::env::var_os("FORGE_LTO_ONLY").is_none() {
