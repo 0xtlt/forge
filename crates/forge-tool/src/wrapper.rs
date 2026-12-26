@@ -1765,6 +1765,15 @@ impl<'a> Invocation<'a> {
         self.is_link() && !self.can_be_extern() && !self.crate_name.starts_with("build_script_")
     }
 
+    /// The caller pins the host linker, SDK and system libraries that the
+    /// ordinary unit key cannot identify across machines.
+    fn s3_test_link_scope(&self) -> Option<String> {
+        if !self.is_test || !self.links_final_artifact() || self.is_target_cpu_native() {
+            return None;
+        }
+        std::env::var("FORGE_STORE_S3_TEST_LINK_SCOPE").ok().filter(|s| store::valid_blob_id(s))
+    }
+
     fn output_stem(&self) -> String {
         format!("{}{}", self.crate_name, self.extra_filename)
     }
@@ -4963,6 +4972,12 @@ fn key_with_items(
     // code, checks, tests) are shared with LLVM-only builds.
     input(&h, &|| ("backend", "backend".into(), if uses_forge { "forge" } else { "llvm" }.into()));
     h.field(if uses_forge { ctx.backend_id.as_str() } else { "llvm" });
+    if let Some(scope) = inv.s3_test_link_scope() {
+        // A remote hit populates L1, which must not outlive a change of scope.
+        input(&h, &|| named("linker and files", "test link scope"));
+        h.field("test-links-v1");
+        h.field(scope);
+    }
     if inv.is_link() && inv.has_explicit_linker() {
         // Older wrappers could inject a linker over an explicit choice.
         input(&h, &|| named("linker and files", "explicit linker"));
@@ -10336,15 +10351,20 @@ impl<'a> Unit<'a> {
 
     fn resolve_s3_client(&self) -> Option<crate::s3::S3Client> {
         if self.ctx.no_store
-            || self.inv.is_link()
             || self.inv.is_target_cpu_native()
             || crate::s3::is_offline()
             || crate::s3::is_breaker_tripped(self.ctx.session.as_deref())
         {
             return None;
         }
+        let scope = if self.inv.is_link() { Some(self.inv.s3_test_link_scope()?) } else { None };
         match crate::s3::resolve_active_config(&store::forge_home()) {
-            Ok(Some(cfg)) => Some(crate::s3::S3Client::new(cfg)),
+            Ok(Some(mut cfg)) => {
+                if let Some(scope) = scope {
+                    cfg.prefix = Some(cfg.prefixed_key(&format!("test-links-v1/{scope}")));
+                }
+                Some(crate::s3::S3Client::new(cfg))
+            }
             Ok(None) => None,
             Err(why) => {
                 self.note_s3_error(&crate::s3::S3Error::TransportOrRemote(why));
@@ -10409,7 +10429,7 @@ impl<'a> Unit<'a> {
         let mut tripped = false;
 
         for key in candidates {
-            let (remote_k2, manifest, manifest_wire_bytes) = match client.get_unit_manifest(key) {
+            let (remote_k2, mut manifest, manifest_wire_bytes) = match client.get_unit_manifest(key) {
                 Ok(Some(found)) => found,
                 Ok(None) => continue,
                 Err(e) => {
@@ -10508,6 +10528,8 @@ impl<'a> Unit<'a> {
                     return false;
                 }
             }
+            // The wire format omits L1's eviction class.
+            manifest.final_link = self.inv.links_final_artifact();
             if self.store.write_manifest(key, &remote_k2, &manifest).is_err() {
                 return false;
             }

@@ -1728,8 +1728,8 @@ pub fn trip_breaker(session: Option<&Path>, reason: &str) -> bool {
     }
 }
 
-/// Environment variables owned by the S3 remote cache (never hashed into unit
-/// cache keys and stripped from child `rustc` / `rustdoc` processes).
+/// Stripped from child `rustc` / `rustdoc` processes and excluded from the
+/// ordinary environment hash. Only test links explicitly key their scope.
 pub const S3_ENV_PREFIX: &str = "FORGE_STORE_S3_";
 
 /// Returns `true` if `name` is an S3 remote-cache configuration variable.
