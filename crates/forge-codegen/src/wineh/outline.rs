@@ -128,6 +128,19 @@ pub fn outline(f: &Function, decls: &ModuleDecls) -> Result<Option<Outlined>, St
     // Cleanup pads whose calls continue in a shared landing, by pad.
     let mut via: FxHashMap<Block, Block> = FxHashMap::default();
     let mut shared_landings = Vec::new();
+    // A forwarding catch pad painted with another pad's color uses
+    // that handler. Keep its unique unwind edge as a jump to the common
+    // landing in the invoking funclet, outside the outlined handler.
+    let mut forwarding: FxHashMap<Block, Vec<Block>> = FxHashMap::default();
+    for &b in &g.layout {
+        if let Some((_, _, pad, true)) = invoke(&g, b)
+            && let Some(Color::Catch(handler)) = color[pad.index()]
+            && handler != pad
+        {
+            forwarding.entry(handler).or_default().push(pad);
+            color[pad.index()] = color[b.index()];
+        }
+    }
     for p in catches {
         let me = Color::Catch(p.block);
         let blocks: Vec<Block> = g.layout.iter().copied().filter(|b| color.get(b.index()).copied().flatten() == Some(me)).collect();
@@ -170,7 +183,8 @@ pub fn outline(f: &Function, decls: &ModuleDecls) -> Result<Option<Outlined>, St
         let direct = color[p.invoker.index()] == Some(p.region);
         let chained: Vec<&Pad> = eh.pads.iter().filter(|c| chain_catch(&eh, c) == Some(p.block)).collect();
         let l = new_block(&mut g, &mut color, p.region);
-        if direct && chained.is_empty() {
+        let aliases = forwarding.remove(&p.block).unwrap_or_default();
+        if direct && chained.is_empty() && aliases.is_empty() {
             let lp = g.make_inst(InstData::LandingPad, &[ptr]);
             g.append_inst(l, lp);
             retarget(&mut g, p.invoker, p.block, l);
@@ -180,6 +194,12 @@ pub fn outline(f: &Function, decls: &ModuleDecls) -> Result<Option<Outlined>, St
                 let d = jump_pad(&mut g, &mut color, p.region, Some(l));
                 retarget(&mut g, p.invoker, p.block, d);
                 pad_states.push((d, p.state));
+            }
+            for pad in aliases {
+                let jump = g.terminator(pad).unwrap();
+                let dest = g.block_call(l, &[]);
+                *g.inst_mut(jump) = InstData::Jump { dest };
+                pad_states.push((pad, p.state));
             }
             for c in chained {
                 via.insert(c.block, l);
