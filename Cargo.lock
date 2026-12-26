@@ -455,6 +455,7 @@ name = "forge-x86_64"
 version = "0.2.4"
 dependencies = [
  "forge-codegen",
+ "forge-interp",
  "forge-ir",
  "forge-object",
  "object 0.37.3",

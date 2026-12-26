@@ -5303,8 +5303,6 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         | MInst::LoadTable { op: LoadOp::V256 | LoadOp::V512, .. }
         | MInst::Store { op: StoreOp::V256 | StoreOp::V512, .. }
         | MInst::VConst512 { .. }
-        | MInst::EvexTern { .. }
-        | MInst::EvexTernMem { .. }
         | MInst::VpermbZeroConst { .. }
         | MInst::EvexCmpVec { .. }
         | MInst::VConcat { .. }
@@ -5337,6 +5335,8 @@ fn inst_uses_ymm(mi: &MInst, wide: bool) -> bool {
         MInst::VConst256 { bits, .. } => bits != [0, 0, 0, 0],
         MInst::Evex { ll, .. }
         | MInst::EvexBinMem { ll, .. }
+        | MInst::EvexTern { ll, .. }
+        | MInst::EvexTernMem { ll, .. }
         | MInst::EvexToGpr { ll, .. }
         | MInst::EvexK { ll, .. }
         | MInst::EvexUnMem { ll, .. }
