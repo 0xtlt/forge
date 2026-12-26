@@ -17,9 +17,11 @@ struct Plan {
     stores: Vec<Inst>,
 }
 
-pub(super) fn run(f: &mut Function, cfg: &Cfg) -> bool {
+pub(super) fn run(f: &mut Function, cfg: &Cfg, x86_64: bool) -> bool {
     // Bound code growth to one versioned loop per function.
-    let Some(p) = f.layout.iter().find_map(|&h| find(f, cfg, h)) else { return false };
+    let Some(p) = f.layout.iter().find_map(|&h| find(f, cfg, h, x86_64)) else {
+        return false;
+    };
     emit(f, p);
     true
 }
@@ -38,7 +40,7 @@ fn increment(f: &Function, v: Value, base: Value) -> Option<i64> {
 // The only loop-carried values are a pointer and an enumeration index.
 // Each predicate either continues with exactly the same two increments
 // as the store, or falls through to a private, parameterless successor.
-fn find(f: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
+fn find(f: &Function, cfg: &Cfg, h: Block, x86_64: bool) -> Option<Plan> {
     let &[ptr, index] = f.block_params(h) else { return None };
     if f.value_type(ptr) != Type::I64 || f.value_type(index) != Type::I64 || f.blocks[h.index()].cold {
         return None;
@@ -66,6 +68,9 @@ fn find(f: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
     let mut chain = vec![];
     let mut math = vec![];
     let mut convert = None;
+    // On x86-64, require each guard to compare the quotient directly.
+    // Arithmetic on it can turn contiguous spans into scattered stores,
+    // making the switches between scalar and packed iterations costly.
     let mut projected = Vec::new();
     let mut varying = Vec::new();
     let stores = loop {
@@ -159,7 +164,7 @@ fn find(f: &Function, cfg: &Cfg, h: Block) -> Option<Plan> {
                             return None;
                         }
                         projected.push(v);
-                    } else if args.iter().any(|&a| projected.contains(&f.resolve(a))) {
+                    } else if !x86_64 && args.iter().any(|&a| projected.contains(&f.resolve(a))) {
                         projected.push(v);
                     }
                     varying.push(v);
@@ -378,6 +383,29 @@ block5:
                 }
             }
         }
+    }
+
+    #[test]
+    fn x86_64_conditional_stores_require_direct_quotient_comparisons() {
+        use crate::OptLevel::O3;
+
+        // Only the second guard changes. Arithmetic after both guards is still fine.
+        let derived = SOURCE.replace(
+            "ok = fcmp lt u, limit",
+            "shifted = fadd u, scale\n  ok = fcmp lt shifted, limit",
+        );
+        assert!(
+            optimize(SOURCE, false, O3).2,
+            "x86-64 should pack direct comparisons"
+        );
+        assert!(
+            !optimize(&derived, false, O3).2,
+            "x86-64 should keep the derived guard scalar"
+        );
+        assert!(
+            optimize(&derived, true, O3).2,
+            "AArch64 should still pack the derived guard"
+        );
     }
 
     #[test]
