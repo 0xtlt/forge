@@ -10423,6 +10423,38 @@ block0(skip: i64, n: i64):
     }
 
     #[test]
+    fn x86_fixed_folds_keep_the_latch_increment_through_instcombine() {
+        for (ty, op, n) in [(Type::I8, "iadd", 67), (Type::I32, "umax", 64)] {
+            let src = fold_kernel(ty, op, 17)
+                .replace("p: i64, n: i64):", &format!("p: i64, ignored: i64):\n  n = iconst.i64 {n}"));
+            for invert in [false, true] {
+                let src = if invert {
+                    src.replace("icmp eq n, i2", "icmp ne i2, n")
+                        .replace("brif done, block3(next), block2(i2, next)", "brif done, block2(i2, next), block3(next)")
+                } else {
+                    src.clone()
+                };
+                let original = parse_module(&src).unwrap();
+                verify_module(&original).unwrap();
+                let mut m = original.clone();
+                m.decls.x86_64 = true;
+                let id = m.decls.func_by_name("kernel").unwrap();
+                let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                crate::run_passes(&["instcombine", "dce", "loop_vectorize"], f, &cx);
+                assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VReduce { .. })), "{f}");
+                verify_module(&m).unwrap();
+                let driver = m.decls.func_by_name("drive").unwrap();
+                for skip in [0, 1, 3] {
+                    let args = [Val::i64(skip * ty.bytes() as i64), Val::i64(n)];
+                    let before = run_outcome(&original, driver, &args, 100_000);
+                    check_refines(&before, &run_outcome(&m, driver, &args, 100_000)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn o3_wide_popcount_sums_keep_independent_accumulators() {
         for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
             let src = fold_kernel(ty, "iadd", 0).replace("next = iadd acc, x", &format!("bits = popcnt.{ty} x\n  next = iadd acc, bits"));

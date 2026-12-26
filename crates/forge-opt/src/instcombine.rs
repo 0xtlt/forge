@@ -2435,7 +2435,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
             Act::Keep
         }
         InstData::Overflow { op, args } => simplify_overflow(c, op, args),
-        InstData::Icmp { cc, args } => simplify_icmp(c, cc, args),
+        InstData::Icmp { cc, args } => simplify_icmp(c, inst, cc, args),
         InstData::Fcmp { cc, args: [a, b] } => {
             if let (Some((ty, x)), Some((_, y))) = (const_of(c.f, a), const_of(c.f, b))
                 && let Some(v) = c.konst(Type::I8, fold::fcmp(cc, ty, x, y) as u128)
@@ -4784,7 +4784,7 @@ fn high_mask(k: u128, ty: Type) -> bool {
     m != 0 && low != 0 && low & low.wrapping_add(1) == 0
 }
 
-fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
+fn simplify_icmp(c: &mut Cx, inst: Inst, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let ty = c.ty(a);
     let ca = c.ic(a);
     let cb = c.ic(b);
@@ -5124,10 +5124,25 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                 }
             }
             Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
-                if let Some(k1) = c.ic(y)
-                    && let Some(kv) = c.konst(ty, k.wrapping_sub(k1))
-                {
-                    return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                // The latch needs the increment anyway. Keep its comparison
+                // on the next value so the old counter can die at the add and
+                // the vectorizer sees the same counter on the test and edge.
+                if let Some(k1) = c.ic(y) {
+                    if k1 == 1 && c.decls.x86_64 && !c.f.ptr_32 && c.f.opt_size == OptSize::None
+                        && let ValueDef::Param(h, i) = c.f.value_def(c.f.resolve(x))
+                        && h == c.cur_block
+                        && let Some(t) = c.cur_term
+                        && let InstData::Brif { cond, then_dest, else_dest } = *c.f.inst(t)
+                        && c.f.resolve(cond) == c.f.first_result(inst)
+                        && [then_dest, else_dest].iter().any(|d| {
+                            d.block == h && c.f.list(d.args).get(usize::from(i)).is_some_and(|&v| c.f.resolve(v) == a)
+                        })
+                    {
+                        return Act::Keep;
+                    }
+                    if let Some(kv) = c.konst(ty, k.wrapping_sub(k1)) {
+                        return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                    }
                 }
             }
             Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) if k == 0 => {
