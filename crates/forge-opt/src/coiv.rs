@@ -195,9 +195,16 @@ fn facts(f: &Function, a: &util::Analyses, mut b: Block, stop: Option<Block>, mu
     false
 }
 
-/// `len != 0` holds in `b`.
-fn nonzero_in(f: &Function, a: &util::Analyses, cx: &PassCtx, len: Value, b: Block) -> bool {
-    util::known_nonzero(f, cx.decls, len)
+/// `len != 0` holds in `b`. When `speculative` is true, `b` may run on paths
+/// that never reached the original remainder, so values whose nonzero proof
+/// only holds at guarded uses (such as `nonnull`) do not count.
+fn nonzero_in(f: &Function, a: &util::Analyses, cx: &PassCtx, len: Value, b: Block, speculative: bool) -> bool {
+    let by_def = if speculative {
+        util::nonzero_anywhere(f, cx.decls, len)
+    } else {
+        util::known_nonzero(f, cx.decls, len)
+    };
+    by_def
         || facts(f, a, b, None, |c, side| {
             if c == len {
                 return side;
@@ -277,7 +284,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
             ValueDef::Result(d, _) => blocks[d.index()],
             ValueDef::Alias(_) => continue,
         };
-        if len_home == Block::INVALID || a.dt().dominates(h, len_home) || !nonzero_in(f, &a, cx, len, b) {
+        if len_home == Block::INVALID || a.dt().dominates(h, len_home) || !nonzero_in(f, &a, cx, len, b, false) {
             continue;
         }
         let r = f.inst_results(i).next().unwrap();
@@ -330,7 +337,7 @@ pub fn run_urem(f: &mut Function, cx: &PassCtx) -> bool {
                 let mut new: SmallVec<[Inst; 6]> = SmallVec::new();
                 // Where `len` may be zero the loop never reaches the
                 // remainder: divide by one instead of trapping here.
-                let d = if nonzero_in(f, &a, cx, len, src) {
+                let d = if nonzero_in(f, &a, cx, len, src, true) {
                     len
                 } else {
                     let (zi, zv) = util::make_const(f, ty, 0).unwrap();
@@ -513,6 +520,81 @@ block5: cold
         let f = rr(&m);
         assert_eq!(urems(f), 1);
         assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).count(), 1);
+    }
+
+    #[test]
+    fn speculative_entry_remainder_guards_nonnull_divisor() {
+        // A hoisted `nonnull` proves `len != 0` at the guarded in-loop
+        // remainder, but the loop entry can still run with `raw == 0` when the
+        // guard skips the remainder block.
+        let src = r#"
+func @rr(i64, i64, i64) -> i64 export {
+block0(raw: i64, n: i64, i0: i64):
+  zero = iconst.i64 0
+  len = nonnull.i64 raw
+  jump block1(i0, zero)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  one = iconst.i64 1
+  next = iadd i, one
+  brif raw, block3, block5
+block3:
+  k = urem i, len
+  mul = iconst.i64 31
+  scaled = imul acc, mul
+  acc2 = iadd scaled, k
+  jump block1(next, acc2)
+block4:
+  return acc
+block5:
+  jump block1(next, acc)
+}"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let id = m.decls.func_by_name("rr").unwrap();
+        {
+            let f = m.bodies[id.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(crate::run_pass("modiv", f, &cx));
+            for name in ["dce", "cfg_simplify"] {
+                crate::run_pass(name, f, &cx);
+            }
+        }
+        forge_ir::verify::verify_module(&m).unwrap();
+        for raw in [0u64, 1, 2, 7, 16] {
+            for n in [0u64, 1, 5, 17] {
+                for i0 in [0u64, 1, 3, 9] {
+                    let args = [Val::u64(raw), Val::u64(n), Val::u64(i0)];
+                    let eval = |m: &Module| Interpreter::new(m).call("rr", &args).map_err(|e| format!("{e:?}"));
+                    assert_eq!(eval(&orig), eval(&m), "raw {raw} n {n} i0 {i0}");
+                }
+            }
+        }
+        let f = rr(&m);
+        assert_eq!(urems(f), 1);
+        assert_eq!(f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Select { .. })).count(), 2);
+
+        // Control: a `nonnull` wrapping a value nonzero anywhere (here `raw | 1`)
+        // still skips the entry guard select.
+        let always_nz = src.replace("  len = nonnull.i64 raw", "  bit = iconst.i64 1\n  nz = bor raw, bit\n  len = nonnull.i64 nz");
+        let orig_nz = forge_ir::parse::parse_module(&always_nz).unwrap();
+        let mut m_nz = orig_nz.clone();
+        let id_nz = m_nz.decls.func_by_name("rr").unwrap();
+        {
+            let f = m_nz.bodies[id_nz.index()].as_mut().unwrap();
+            let cx = PassCtx { decls: &m_nz.decls, level: crate::OptLevel::O2, attrs: None };
+            assert!(crate::run_pass("modiv", f, &cx));
+            for name in ["dce", "cfg_simplify"] {
+                crate::run_pass(name, f, &cx);
+            }
+        }
+        forge_ir::verify::verify_module(&m_nz).unwrap();
+        let f_nz = rr(&m_nz);
+        assert_eq!(urems(f_nz), 1);
+        assert_eq!(f_nz.layout_insts().filter(|&(_, i)| matches!(f_nz.inst(i), InstData::Select { .. })).count(), 1);
     }
 
     #[test]
