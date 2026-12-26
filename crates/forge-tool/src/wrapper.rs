@@ -8786,7 +8786,9 @@ fn parse_unit_report(text: &str, token: &str) -> ReportOutcome {
     let armed = format!("armed {token}");
     let clean = format!("clean {token}");
     let expansions = format!("expanded {token}");
-    let (mut first, mut cleans, mut strange, mut dylib, mut expanded) = (true, 0, false, None, None);
+    // A short write can stop after the token or a pure path, hiding later expansions.
+    let mut strange = !text.ends_with('\n');
+    let (mut first, mut cleans, mut dylib, mut expanded) = (true, 0, None, None);
     for line in text.lines() {
         let was_first = std::mem::replace(&mut first, false);
         if let Some(path) = line.strip_prefix("dylib\t") {
@@ -21670,6 +21672,8 @@ mod tests {
         assert_eq!(parse(format!("armed {t}\nexpanded {t}\nclean {t}\n")).guard, GuardVerdict::Clean);
         for text in [
             format!("{dylib}\nexpanded {t}\n"),
+            format!("armed {t}\n{dylib}\nexpanded {t}"),
+            format!("armed {t}\n{dylib}\nexpanded {t}\t/d/liba.so"),
             format!("armed {t}\n{dylib}\nexpanded {other}\n"),
             format!("armed {t}\n{dylib}\nexpanded {t}0\n"),
             format!("armed {t}\n{dylib}\nexpanded {t}\nexpanded {t}\n"),
@@ -21681,6 +21685,7 @@ mod tests {
         for text in [
             String::new(),
             format!("armed {t}\n"),
+            format!("armed {t}\nclean {t}"),
             format!("armed {t}\nexpanded {t}\n"),
             format!("clean {t}\n"),
             format!("armed {t}\nclean {t}\nclean {t}\n"),
@@ -21747,9 +21752,10 @@ mod tests {
         let library = Path::new(out).join("libplain.so");
         fs::write(&library, b"\x7fELF no proc-macro").unwrap();
         assert_eq!(run(Some(&format!("{expanded}\\t{}\\n", library.display()))).0, IMPURE_MACRO_RAN, "not a proc-macro");
+        assert_eq!(run(Some(expanded)).0, IMPURE_MACRO_LOADED);
         assert_eq!(run(Some(&format!("{expanded}\\n"))).0, "stored");
+        assert_eq!(run(Some("armed TOKEN\\nclean TOKEN\\n")).0, "stored");
     }
-
 
     /// The report file is fresh for each unit and gone once read.
     #[test]
