@@ -929,6 +929,38 @@ fn reassemble(o: &Outlined, decls: &ModuleDecls) -> Function {
     g
 }
 
+/// The values live into the block `l` of `g`, by backward dataflow over the
+/// normal and unwind edges.
+fn live_into(g: &Function, l: Block) -> Vec<Value> {
+    let mut live: FxHashMap<Block, std::collections::BTreeSet<Value>> = FxHashMap::default();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in g.layout.iter().rev() {
+            let mut now = std::collections::BTreeSet::new();
+            for s in g.successors(b) {
+                now.extend(live.get(&s).into_iter().flatten().copied());
+            }
+            for &i in g.block_insts(b).iter().rev() {
+                for v in g.inst_results(i) {
+                    now.remove(&v);
+                }
+                g.for_each_arg(i, |v| {
+                    now.insert(v);
+                });
+            }
+            for v in g.block_params(b) {
+                now.remove(v);
+            }
+            if live.get(&b) != Some(&now) {
+                live.insert(b, now);
+                changed = true;
+            }
+        }
+    }
+    live.remove(&l).unwrap().into_iter().collect()
+}
+
 /// Outlines the function `name` of `m`, checks that put back together
 /// ([`reassemble`]) it behaves as before for each argument, and returns
 /// the outlined form with the original behavior.
@@ -946,26 +978,8 @@ fn outline_alike(m: &Module, name: &str, args: &[i64]) -> (Outlined, Vec<String>
         if h.pad_states.iter().any(|p| p.0 == l) {
             continue;
         }
-        let g = &h.func;
-        let mut reach = rustc_hash::FxHashSet::default();
-        let mut stack = vec![l];
-        while let Some(b) = stack.pop() {
-            if g.layout.contains(&b) && reach.insert(b) {
-                stack.extend(normal_successors(g, b));
-            }
-        }
-        for &b in &reach {
-            for &i in g.block_insts(b) {
-                g.for_each_arg(i, |v| {
-                    let def = match g.value_def(v) {
-                        forge_ir::ValueDef::Param(d, _) => d,
-                        forge_ir::ValueDef::Result(d, _) => *g.layout.iter().find(|&&x| g.block_insts(x).contains(&d)).unwrap(),
-                        forge_ir::ValueDef::Alias(_) => unreachable!(),
-                    };
-                    assert!(reach.contains(&def), "{v} is live into the landing {l}");
-                });
-            }
-        }
+        let live = live_into(&h.func, l);
+        assert!(live.is_empty(), "{live:?} live into the landing {l}");
     }
     (o, before)
 }
@@ -1154,6 +1168,134 @@ block9: cold
     let p = &o.funclets[0].func;
     assert!(!matches!(*p.inst(p.block_insts(l)[0]), InstData::LandingPad));
     assert!(o.funclets[0].pad_states.iter().filter(|&&(d, _)| p.successors(d).as_slice() == [l]).count() >= 1);
+}
+
+/// The volatile loads of `b`: reads of slots shared between funclets.
+fn slot_reads(g: &Function, b: Block) -> usize {
+    g.block_insts(b).iter().filter(|&&i| matches!(*g.inst(i), InstData::Load { flags, .. } if flags.0 & MemFlags::VOLATILE.0 != 0)).count()
+}
+
+/// Outlines a loop with two calls under one catch handler, which continues
+/// in the loop: the first call unwinds to it, the second one to `pad`.
+/// block5 reads `i` and `v` of this iteration, then block1 defines them for
+/// the next one. Checks that block5 reads them from slots, and returns the
+/// runs for 1 and 5: the first call throws for i = 1, the second for i = 3.
+fn catch_in_a_loop(edge: &str, pad: &str) -> Vec<String> {
+    let m = module(&format!(
+        "func @f(i64) -> i64 export {{
+block0(a: i64):
+  zero = iconst.i64 0
+  jump block1(zero)
+block1(i: i64):
+  k = iconst.i64 2
+  v = isub i, k
+  call @side(i)
+  invoke block2, catch block4
+block2:
+  call @side(v)
+  invoke block3, {edge} block8
+block3:
+  jump block5
+block4: cold
+  e1 = landingpad
+  jump block6(e1)
+block5:
+  call @drop(v)
+  one = iconst.i64 1
+  n = iadd i, one
+  c = icmp ult n, a
+  brif c, block1(n), block7
+block6(e: i64): cold
+  call @catch_fn(i, e)
+  jump block5
+block7:
+  return v
+block8: cold
+  e2 = landingpad
+{pad}
+}}"
+    ));
+    let (o, runs) = outline_alike(&m, "f", &[1, 5]);
+    let f = func(&m, "f");
+    let p = &o.funclets[0].func;
+    let (i, v) = (f.block_params(block(f, 1))[0], f.first_result(f.block_insts(block(f, 1))[1]));
+    for &x in p.block_insts(block(f, 5)) {
+        p.for_each_arg(x, |a| assert!(a != i && a != v, "block5 reads {a} from a register"));
+    }
+    // i, v and the bound a.
+    assert_eq!(slot_reads(p, block(f, 5)), 3);
+    // The landing reaches this read of v only through its definition.
+    assert_eq!(slot_reads(p, block(f, 2)), 0);
+    runs
+}
+
+#[test]
+fn a_shared_landing_in_a_loop_reads_the_values_of_the_iteration_from_slots() {
+    // The second call reaches the catch through a cleanup, so the CRT
+    // enters a landing that is not the call's pad.
+    let runs = catch_in_a_loop(
+        "unwind",
+        "  call @drop(k)
+  call @_Unwind_Resume(e2)
+  invoke block9, catch block10
+block9: cold
+  trap 1
+block10: cold
+  e3 = landingpad
+  jump block6(e3)",
+    );
+    assert_eq!(
+        runs,
+        [
+            "1: side 0, side -2, drop -2 -> Ok([i64:-2])",
+            "5: side 0, side -2, drop -2, side 1, catch_fn 1 7, drop -1, side 2, side 0, drop 0, \
+             side 3, side 1, drop 2, catch_fn 3 7, drop 1, side 4, side 2, drop 2 -> Ok([i64:2])",
+        ]
+    );
+}
+
+#[test]
+fn a_shared_landing_keeps_values_that_only_a_later_catch_reads() {
+    // No normal edge leads from the landing to block8, which reads w: the
+    // handler of the call in block3 continues there.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  three = iconst.i64 3
+  w = imul a, three
+  c = icmp eq a, three
+  brif c, block8, block1
+block1:
+  call @side(a)
+  invoke block3, unwind block2
+block2: cold
+  e1 = landingpad
+  call @drop(three)
+  call @_Unwind_Resume(e1)
+  invoke block4, catch block5
+block3:
+  k = iconst.i64 2
+  b = isub k, a
+  call @side(b)
+  invoke block6, catch block7
+block4: cold
+  trap 1
+block5: cold
+  e2 = landingpad
+  call @catch_fn(a, e2)
+  jump block3
+block6:
+  return a
+block7: cold
+  e3 = landingpad
+  call @catch_fn(a, e3)
+  jump block8
+block8:
+  return w
+}",
+    );
+    let (_, runs) = outline_alike(&m, "f", &[0, 1, 3]);
+    assert_eq!(runs[1], "1: side 1, drop 3, catch_fn 1 7, side 1, catch_fn 1 7 -> Ok([i64:3])");
 }
 
 #[test]
