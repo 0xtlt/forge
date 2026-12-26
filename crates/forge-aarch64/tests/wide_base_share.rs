@@ -180,3 +180,79 @@ block5:
         }
     }
 }
+
+#[test]
+fn shared_wide_constant_trunc_alias_is_defined_inside_call_free_loop() {
+    // 0x0001_0001_0001_0001 is a single logical-immediate materialization;
+    // its low word is also nonzero and cheap. Four distinct hot blocks make
+    // the wide value eligible for sharing, while the preheader truncation
+    // is used as a stored value inside a loop that cannot rematerialize it.
+    let ir = r#"func @f(i64, i64) -> i64 export {
+block0(p: i64, n: i64):
+  b0 = iconst.i64 281479271743489
+  low = trunc.i32 b0
+  a0 = iadd n, b0
+  one = iconst.i64 1
+  jump block1(a0)
+block1(a: i64):
+  b1 = iconst.i64 281479271743489
+  a1 = iadd a, b1
+  jump block2(a1)
+block2(b: i64):
+  b2 = iconst.i64 281479271743489
+  a2 = iadd b, b2
+  jump block3(a2)
+block3(c: i64):
+  b3 = iconst.i64 281479271743489
+  a3 = iadd c, b3
+  jump block4(n, a3)
+block4(k: i64, acc: i64):
+  store low, p
+  next = isub k, one
+  brif next, block4(next, acc), block5(acc)
+block5(result: i64):
+  return result
+}
+"#;
+    let m = forge_ir::parse::parse_module(ir).unwrap();
+    forge_ir::verify::verify_module(&m).unwrap();
+    let (_, f) = m.defined_funcs().next().unwrap();
+    for triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+        let cf = forge_aarch64::isa(forge_codegen::Triple::parse(triple).unwrap())
+            .compile_function(&m.decls, f, &mut forge_codegen::CodegenContext::default())
+            .unwrap();
+        assert!(cf.relocs.is_empty());
+        let code: Vec<u32> = cf
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        // The fix must retain sharing, not merely fall back to rematerializing
+        // each wide constant. Ignore only the allocated destination register.
+        let mut wide_encoding = Vec::new();
+        forge_aarch64::encode::materialize_const(
+            0,
+            281479271743489,
+            forge_aarch64::inst::Size::X,
+            |w| wide_encoding.push(w),
+        );
+        assert_eq!(wide_encoding.len(), 1);
+        assert_eq!(
+            code.iter().filter(|&&w| w & !31 == wide_encoding[0]).count(),
+            1,
+            "{triple}: {code:08x?}"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if triple == "aarch64-apple-darwin" {
+            let jit = common::guards::Jit::new(&code);
+            for n in [1u64, 2, 7, 31] {
+                let mut buf = [0x12345678u32, 0xdeadbeef, 0x87654321];
+                let result = jit.call([buf.as_mut_ptr().wrapping_add(1) as u64, n, 0, 0]);
+                assert_eq!(result, n.wrapping_add(281479271743489u64.wrapping_mul(4)));
+                assert_eq!(buf, [0x12345678, 0x00010001, 0x87654321]);
+            }
+        }
+    }
+}
