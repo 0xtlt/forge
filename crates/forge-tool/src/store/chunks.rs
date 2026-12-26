@@ -126,6 +126,7 @@ fn project(files: &[(&str, &Path, u64)], raw: u64) -> io::Result<Option<u64>> {
     let mut encoder = zstd::bulk::Compressor::new(INCR_ZSTD_LEVEL)?;
     let mut seen = std::collections::HashSet::new();
     let mut buf = Vec::with_capacity(PROBE);
+    let mut compressed = Vec::with_capacity(zstd::zstd_safe::compress_bound(PROBE));
     let (mut read, mut encoded) = (0, 0);
     let mut rest = files;
     let mut start = 0;
@@ -162,7 +163,8 @@ fn project(files: &[(&str, &Path, u64)], raw: u64) -> io::Result<Option<u64>> {
                 break;
             }
         }
-        let len = encoder.compress(&buf)?.len();
+        compressed.clear();
+        let len = encoder.compress_to_buffer(&buf, &mut compressed)?;
         // Repeated runs of zeros cost nothing and say nothing.
         if len > PROBE / 16 && !seen.insert(blake3::hash(&buf)) {
             return Ok(None);
@@ -185,19 +187,204 @@ fn links_available(store: &Store) -> io::Result<()> {
     Ok(())
 }
 
-/// Stage each distinct block once. No object is visible before the entire
-/// session has passed leak scanning and admission.
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct PerfCounts {
+    compressors_created: usize,
+    decompressors_created: usize,
+    blocks_compressed: usize,
+    blocks_decompressed: usize,
+    publish_reused_fast: usize,
+    publish_reused_reverified: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PERF: std::cell::Cell<PerfCounts> = const {
+        std::cell::Cell::new(PerfCounts {
+            compressors_created: 0,
+            decompressors_created: 0,
+            blocks_compressed: 0,
+            blocks_decompressed: 0,
+            publish_reused_fast: 0,
+            publish_reused_reverified: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn bump_perf(f: impl FnOnce(&mut PerfCounts)) {
+    PERF.with(|cell| {
+        let mut counts = cell.get();
+        f(&mut counts);
+        cell.set(counts);
+    });
+}
+
+fn file_identity(file: &fs::File, md: &fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        FileIdentity::from_metadata(md)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        FileIdentity::from_file(file)
+    }
+}
+
+fn get_or_init_compressor<'a>(
+    slot: &'a mut Option<zstd::bulk::Compressor<'static>>,
+) -> io::Result<&'a mut zstd::bulk::Compressor<'static>> {
+    if slot.is_none() {
+        *slot = Some(zstd::bulk::Compressor::new(INCR_ZSTD_LEVEL)?);
+        #[cfg(test)]
+        bump_perf(|c| c.compressors_created += 1);
+    }
+    Ok(slot.as_mut().expect("compressor initialized"))
+}
+
+fn get_or_init_decoder(slot: &mut Option<BlockDecoder>) -> io::Result<&mut BlockDecoder> {
+    if slot.is_none() {
+        *slot = Some(BlockDecoder::new()?);
+    }
+    Ok(slot.as_mut().expect("decoder initialized"))
+}
+
+/// Reusable decompression context and scratch buffers for verifying and
+/// decoding single-frame incremental chunks without per-block allocations.
+struct BlockDecoder {
+    decoder: zstd::bulk::Decompressor<'static>,
+    encoded: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl BlockDecoder {
+    fn new() -> io::Result<Self> {
+        let mut decoder = zstd::bulk::Decompressor::new()?;
+        decoder.window_log_max(BLOCK.ilog2())?;
+        #[cfg(test)]
+        bump_perf(|c| c.decompressors_created += 1);
+        Ok(Self {
+            decoder,
+            encoded: Vec::new(),
+            raw: vec![0; BLOCK],
+        })
+    }
+
+    /// Reads and decodes a single-frame chunk from an already-opened regular
+    /// file into `self.encoded` and `self.raw`. Returns `Ok(None)` when the
+    /// file was read cleanly but its contents are invalid. Open, metadata, and
+    /// read errors (including concurrent size changes) return `Err` and never
+    /// authorize replacement.
+    fn decode_file(
+        &mut self,
+        file: &fs::File,
+        len: u64,
+        expected_raw_len: Option<usize>,
+    ) -> io::Result<Option<usize>> {
+        if !(1..=MAX_ENCODED).contains(&len) {
+            return Ok(None);
+        }
+        self.encoded.clear();
+        self.encoded.reserve(len as usize + 1);
+        file.take(len + 1).read_to_end(&mut self.encoded)?;
+        if self.encoded.len() as u64 != len {
+            return Err(io::Error::other("incremental chunk changed while reading"));
+        }
+        if zstd::zstd_safe::find_frame_compressed_size(&self.encoded).ok()
+            != Some(self.encoded.len())
+        {
+            return Ok(None);
+        }
+        match zstd::zstd_safe::get_frame_content_size(&self.encoded) {
+            Ok(Some(content_size)) => {
+                if content_size == 0
+                    || content_size > BLOCK as u64
+                    || expected_raw_len.is_some_and(|want| content_size != want as u64)
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(None),
+        }
+        #[cfg(test)]
+        bump_perf(|c| c.blocks_decompressed += 1);
+        let Ok(n) = self
+            .decoder
+            .decompress_to_buffer(&self.encoded, &mut self.raw[..BLOCK])
+        else {
+            return Ok(None);
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(n))
+    }
+
+    /// Verifies an already-opened regular file against block digest `id`.
+    /// Returns `Ok(Some((raw_len, encoded_len)))` when intact, or `Ok(None)`
+    /// when the file was read cleanly but its contents do not match `id`.
+    fn inspect_open(&mut self, file: &fs::File, len: u64, id: &str) -> io::Result<Option<(usize, u64)>> {
+        let Some(raw_len) = self.decode_file(file, len, None)? else {
+            return Ok(None);
+        };
+        if hash::hex_of(&self.raw[..raw_len]) != id {
+            return Ok(None);
+        }
+        Ok(Some((raw_len, len)))
+    }
+
+    /// Opens `path` without following links and verifies it against `id`.
+    fn inspect(&mut self, path: &Path, id: &str) -> io::Result<Option<u64>> {
+        let file = open_block(path)?;
+        let len = file.metadata()?.len();
+        Ok(self.inspect_open(&file, len, id)?.map(|(_, encoded_len)| encoded_len))
+    }
+
+    /// Reads and verifies `path` against `id`, returning the decoded bytes
+    /// (borrowed from `self.raw`) and the on-disk encoded length.
+    fn read_block(&mut self, path: &Path, id: &str) -> io::Result<(&[u8], u64)> {
+        let file = open_block(path)?;
+        let len = file.metadata()?.len();
+        let (raw_len, encoded_len) = self.inspect_open(&file, len, id)?.ok_or_else(invalid)?;
+        Ok((&self.raw[..raw_len], encoded_len))
+    }
+}
+
+struct VerifiedExisting {
+    len: u64,
+    /// Present when `FileIdentity` was already settled before verification and
+    /// unchanged after reading, allowing `publish` to skip re-reading if the
+    /// same inode identity still lives at `dest` under `incr.lock`.
+    settled_identity: Option<FileIdentity>,
+}
+
+enum StagedBlock {
+    Staged(TempFileGuard),
+    Reused(VerifiedExisting),
+}
+
+/// Stage each distinct new or damaged block once, reusing already-verified
+/// on-disk blocks without re-compressing or creating temporary files. No
+/// object is visible before the entire session has passed leak scanning and
+/// admission.
 pub(super) struct Staged {
     limit: u64,
     stream_bytes: u64,
     order: Vec<String>,
-    files: HashMap<String, TempFileGuard>,
+    blocks: HashMap<String, StagedBlock>,
     pub(super) bytes: u64,
 }
 
 pub(super) struct Encoder<'a> {
     store: &'a Store,
     buf: Vec<u8>,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    compressed: Vec<u8>,
+    decoder: Option<BlockDecoder>,
     staged: Staged,
 }
 
@@ -206,11 +393,14 @@ impl<'a> Encoder<'a> {
         Self {
             store,
             buf: Vec::with_capacity(BLOCK),
+            compressor: None,
+            compressed: Vec::new(),
+            decoder: None,
             staged: Staged {
                 limit: limit.min(MAX_COMPRESSED),
                 stream_bytes: 0,
                 order: Vec::new(),
-                files: HashMap::new(),
+                blocks: HashMap::new(),
                 bytes: 0,
             },
         }
@@ -237,24 +427,77 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
+    // Reuse an already-cached block when it is intact on disk. Comparing the
+    // decoded payload directly against `self.buf` avoids both re-compression
+    // and a second BLAKE3 pass. Any missing, corrupt, or unreadable entry
+    // returns `None` so the caller stages fresh bytes for publication, repair,
+    // or solid fallback.
+    fn try_reuse_existing(&mut self, dest: &Path) -> Option<VerifiedExisting> {
+        if self.store.check_parent(dest).is_err() {
+            return None;
+        }
+        let started = SystemTime::now();
+        let file = open_block(dest).ok()?;
+        let md = file.metadata().ok()?;
+        let len = md.len();
+        if !(1..=MAX_ENCODED).contains(&len) {
+            return None;
+        }
+        let identity = file_identity(&file, &md);
+        let decoder = get_or_init_decoder(&mut self.decoder).ok()?;
+        let raw_len = decoder
+            .decode_file(&file, len, Some(self.buf.len()))
+            .ok()??;
+        if identity.is_some() && FileIdentity::from_file(&file) != identity {
+            return None;
+        }
+        if &decoder.raw[..raw_len] != self.buf.as_slice() {
+            return None;
+        }
+        Some(VerifiedExisting {
+            len,
+            settled_identity: identity.filter(|id| id.settled(started)),
+        })
+    }
+
     fn flush_block(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
             return Ok(());
         }
         let id = hash::hex_of(&self.buf);
-        if !self.staged.files.contains_key(&id) {
-            let data = zstd::bulk::compress(&self.buf, INCR_ZSTD_LEVEL)?;
-            self.staged.bytes += data.len() as u64;
-            if self.staged.bytes > self.staged.limit || data.len() as u64 > MAX_ENCODED {
-                return Err(io::ErrorKind::FileTooLarge.into());
+        if !self.staged.blocks.contains_key(&id) {
+            let dest = path(self.store, &id);
+            if let Some(existing) = self.try_reuse_existing(&dest) {
+                self.staged.bytes += existing.len;
+                if self.staged.bytes > self.staged.limit {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                self.staged
+                    .blocks
+                    .insert(id.clone(), StagedBlock::Reused(existing));
+            } else {
+                let compressor = get_or_init_compressor(&mut self.compressor)?;
+                self.compressed.clear();
+                self.compressed
+                    .reserve(zstd::zstd_safe::compress_bound(self.buf.len()));
+                compressor.compress_to_buffer(&self.buf, &mut self.compressed)?;
+                #[cfg(test)]
+                bump_perf(|c| c.blocks_compressed += 1);
+                let len = self.compressed.len() as u64;
+                self.staged.bytes += len;
+                if self.staged.bytes > self.staged.limit || len > MAX_ENCODED {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                let tmp = self.store.tmp_path();
+                let mut file = self
+                    .store
+                    .with_store_parent(&tmp, || create_private_file(&tmp))?;
+                let guard = TempFileGuard::new(tmp);
+                file.write_all(&self.compressed)?;
+                self.staged
+                    .blocks
+                    .insert(id.clone(), StagedBlock::Staged(guard));
             }
-            let tmp = self.store.tmp_path();
-            let mut file = self
-                .store
-                .with_store_parent(&tmp, || create_private_file(&tmp))?;
-            let guard = TempFileGuard::new(tmp);
-            file.write_all(&data)?;
-            self.staged.files.insert(id.clone(), guard);
         }
         self.staged.order.push(id);
         self.buf.clear();
@@ -270,7 +513,9 @@ impl<'a> Encoder<'a> {
 impl Staged {
     /// Link complete files without replacement under shared incr.lock. A
     /// racing publisher may win. Validate its bytes before committing a
-    /// reference. Never overwrite an existing object in place. None asks for
+    /// reference. Already-verified reused blocks are confirmed under
+    /// incr.lock (skipping re-decompression when their settled identity still
+    /// matches). Never overwrite an existing object in place. None asks for
     /// a solid pack, which needs neither this link nor an unusable block.
     pub(super) fn publish(
         &self,
@@ -278,13 +523,43 @@ impl Staged {
         pack: &mut IncrementalPack,
     ) -> io::Result<Option<Vec<String>>> {
         let mut bytes = 0;
-        for (id, tmp) in &self.files {
+        let mut decoder = None;
+        // Confirm reused blocks first so a concurrent deletion or corruption
+        // fails before linking any new objects into the store.
+        for (id, block) in &self.blocks {
+            let StagedBlock::Reused(existing) = block else {
+                continue;
+            };
+            let dest = path(store, id);
+            store.check_parent(&dest)?;
+            let file = open_block(&dest)?;
+            let md = file.metadata()?;
+            let len = if existing.settled_identity.is_some()
+                && file_identity(&file, &md) == existing.settled_identity
+            {
+                #[cfg(test)]
+                bump_perf(|c| c.publish_reused_fast += 1);
+                existing.len
+            } else {
+                #[cfg(test)]
+                bump_perf(|c| c.publish_reused_reverified += 1);
+                get_or_init_decoder(&mut decoder)?
+                    .inspect_open(&file, md.len(), id)?
+                    .ok_or_else(invalid)?
+                    .1
+            };
+            bytes += len;
+        }
+        for (id, block) in &self.blocks {
+            let StagedBlock::Staged(tmp) = block else {
+                continue;
+            };
             let dest = path(store, id);
             let linked = store.with_store_parent(&dest, || fs::hard_link(&tmp.path, &dest));
             let stored = match linked {
                 Ok(()) => Ok(fs::metadata(&tmp.path)?.len()),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    match reuse_or_repair(store, &dest, id, &tmp.path) {
+                    match reuse_or_repair(store, &dest, id, &tmp.path, &mut decoder) {
                         Err(e) if !may_persist(&dest, &e) => return Err(e),
                         result => result,
                     }
@@ -305,8 +580,9 @@ impl Staged {
     }
 
     // Only when a block cannot be linked or used. The original source may
-    // have changed since leak scanning. Use the private frames, including
-    // repeated IDs, and enforce the budget again for the single solid stream.
+    // have changed since leak scanning. Use the verified frames (staged temp
+    // files or content-addressed store blocks), including repeated IDs, and
+    // enforce the budget again for the single solid stream.
     pub(super) fn solid(
         &self,
         store: &Store,
@@ -321,9 +597,20 @@ impl Staged {
         let mut encoder =
             zstd::stream::write::Encoder::new(io::BufWriter::new(file), INCR_ZSTD_LEVEL)?;
         encoder.set_pledged_src_size(Some(self.stream_bytes))?;
+        let mut decoder = BlockDecoder::new()?;
         for id in &self.order {
-            let (raw, _) = read_block(&self.files[id].path, id)?;
-            encoder.write_all(&raw)?;
+            let (raw, _) = match &self.blocks[id] {
+                StagedBlock::Staged(tmp) => {
+                    store.check_parent(&tmp.path)?;
+                    decoder.read_block(&tmp.path, id)?
+                }
+                StagedBlock::Reused(_) => {
+                    let src = path(store, id);
+                    store.check_parent(&src)?;
+                    decoder.read_block(&src, id)?
+                }
+            };
+            encoder.write_all(raw)?;
             if encoder.get_ref().get_ref().metadata()?.len() > self.limit {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
@@ -338,13 +625,6 @@ impl Staged {
     }
 }
 
-/// Keep the exact frame that was verified. Reopening its path for a repair
-/// could publish different bytes, and moving it would break solid fallback.
-struct VerifiedBlock {
-    raw: Vec<u8>,
-    encoded: Vec<u8>,
-}
-
 /// Never follows a link, whatever the platform.
 fn open_block(path: &Path) -> io::Result<fs::File> {
     #[cfg(not(unix))]
@@ -354,42 +634,27 @@ fn open_block(path: &Path) -> io::Result<fs::File> {
     open_regular(path)
 }
 
-/// None means a regular file was read successfully but its contents were
-/// invalid. An open, metadata or read error never authorizes replacement.
-fn inspect(path: &Path, id: &str) -> io::Result<Option<VerifiedBlock>> {
-    let file = open_block(path)?;
-    let len = file.metadata()?.len();
-    if !(1..=MAX_ENCODED).contains(&len) {
-        return Ok(None);
-    }
-    let mut encoded = Vec::with_capacity(len as usize + 1);
-    file.take(len + 1).read_to_end(&mut encoded)?;
-    if encoded.len() as u64 != len {
-        return Err(io::Error::other("incremental chunk changed while reading"));
-    }
-    if zstd::zstd_safe::find_frame_compressed_size(&encoded).ok() != Some(encoded.len()) {
-        return Ok(None);
-    }
-    let mut decoder = zstd::bulk::Decompressor::new()?;
-    decoder.window_log_max(BLOCK.ilog2())?;
-    let Ok(raw) = decoder.decompress(&encoded, BLOCK) else {
-        return Ok(None);
-    };
-    if raw.is_empty() || hash::hex_of(&raw) != id {
-        return Ok(None);
-    }
-    Ok(Some(VerifiedBlock { raw, encoded }))
-}
-
 /// The caller holds shared incr.lock, which excludes both collectors.
 /// Serialize only repairs and recheck after waiting for another writer.
 /// Readers may still have the damaged inode open, so replace it atomically.
-fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::Result<u64> {
-    if let Some(block) = inspect(dest, id)? {
-        return Ok(block.encoded.len() as u64);
+fn reuse_or_repair(
+    store: &Store,
+    dest: &Path,
+    id: &str,
+    staged: &Path,
+    decoder: &mut Option<BlockDecoder>,
+) -> io::Result<u64> {
+    let decoder = get_or_init_decoder(decoder)?;
+    if let Some(len) = decoder.inspect(dest, id)? {
+        return Ok(len);
     }
     store.check_parent(staged)?;
-    let replacement = inspect(staged, id)?.ok_or_else(invalid)?;
+    if decoder.inspect(staged, id)?.is_none() {
+        return Err(invalid());
+    }
+    // Keep the exact frame that was verified. Reopening its path for a repair
+    // could publish different bytes, and moving it would break solid fallback.
+    let replacement = decoder.encoded.clone();
     let lock = store.open_control_file("incr-repair.lock")?;
     let Some(_repair) = try_lock_bounded(lock, Duration::from_secs(2))? else {
         return Err(io::Error::new(
@@ -398,11 +663,11 @@ fn reuse_or_repair(store: &Store, dest: &Path, id: &str, staged: &Path) -> io::R
         ));
     };
     store.check_parent(dest)?;
-    if let Some(block) = inspect(dest, id)? {
-        return Ok(block.encoded.len() as u64);
+    if let Some(len) = decoder.inspect(dest, id)? {
+        return Ok(len);
     }
-    store.write_file(dest, &replacement.encoded)?;
-    Ok(replacement.encoded.len() as u64)
+    store.write_file(dest, &replacement)?;
+    Ok(replacement.len() as u64)
 }
 
 /// Would the next build likely meet this error on `dest` again? Then a
@@ -419,24 +684,34 @@ fn may_persist(dest: &Path, e: &io::Error) -> bool {
         || fs::symlink_metadata(dest).is_ok_and(|m| !m.is_file())
 }
 
-// A collector can unlink an object after a read-only audit lists its shard.
-// Only inventory tolerates disappearance. A live record still needs every ID.
-pub(super) fn audit_entry(entry: &fs::DirEntry, id: &str) -> io::Result<()> {
-    let checked = entry.file_type().and_then(|kind| {
-        if !kind.is_file() {
-            return Err(invalid());
+/// Reuses a single zstd decompressor across chunk inventory audits.
+#[derive(Default)]
+pub(super) struct Auditor {
+    decoder: Option<BlockDecoder>,
+}
+
+impl Auditor {
+    // A collector can unlink an object after a read-only audit lists its shard.
+    // Only inventory tolerates disappearance. A live record still needs every ID.
+    pub(super) fn audit_entry(&mut self, entry: &fs::DirEntry, id: &str) -> io::Result<()> {
+        let checked = entry.file_type().and_then(|kind| {
+            if !kind.is_file() {
+                return Err(invalid());
+            }
+            get_or_init_decoder(&mut self.decoder)?
+                .read_block(&entry.path(), id)
+                .map(|_| ())
+        });
+        match checked {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
-        read_block(&entry.path(), id).map(|_| ())
-    });
-    match checked {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
     }
 }
 
-fn read_block(path: &Path, id: &str) -> io::Result<(Vec<u8>, u64)> {
-    let block = inspect(path, id)?.ok_or_else(invalid)?;
-    Ok((block.raw, block.encoded.len() as u64))
+#[cfg(test)]
+fn audit_entry(entry: &fs::DirEntry, id: &str) -> io::Result<()> {
+    Auditor::default().audit_entry(entry, id)
 }
 
 /// Block and stream digests decide whether the content is right. A repair
@@ -447,7 +722,23 @@ struct Reader<'a> {
     ids: std::slice::Iter<'a, String>,
     seen: std::collections::HashSet<&'a str>,
     budget: u64,
-    block: io::Cursor<Vec<u8>>,
+    decoder: Option<BlockDecoder>,
+    raw_len: usize,
+    raw_pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(store: &'a Store, ids: &'a [String], budget: u64) -> Self {
+        Self {
+            store,
+            ids: ids.iter(),
+            seen: Default::default(),
+            budget,
+            decoder: None,
+            raw_len: 0,
+            raw_pos: 0,
+        }
+    }
 }
 
 impl Read for Reader<'_> {
@@ -455,21 +746,26 @@ impl Read for Reader<'_> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let n = self.block.read(buf)?;
-        if n != 0 {
-            return Ok(n);
+        if self.raw_pos == self.raw_len {
+            let Some(id) = self.ids.next() else {
+                return Ok(0);
+            };
+            let src = path(self.store, id);
+            self.store.check_parent(&src)?;
+            let decoder = get_or_init_decoder(&mut self.decoder)?;
+            let (raw, len) = decoder.read_block(&src, id)?;
+            if self.seen.insert(id) {
+                self.budget = self.budget.checked_sub(len).ok_or_else(invalid)?;
+            }
+            self.raw_len = raw.len();
+            self.raw_pos = 0;
         }
-        let Some(id) = self.ids.next() else {
-            return Ok(0);
-        };
-        let src = path(self.store, id);
-        self.store.check_parent(&src)?;
-        let (raw, len) = read_block(&src, id)?;
-        if self.seen.insert(id) {
-            self.budget = self.budget.checked_sub(len).ok_or_else(invalid)?;
-        }
-        self.block = io::Cursor::new(raw);
-        self.block.read(buf)
+        let decoder = self.decoder.as_ref().expect("decoder initialized");
+        let available = &decoder.raw[self.raw_pos..self.raw_len];
+        let n = buf.len().min(available.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.raw_pos += n;
+        Ok(n)
     }
 }
 
@@ -479,13 +775,7 @@ pub(super) fn decode(
     ids: &[String],
     sink: PackSink<'_>,
 ) -> io::Result<()> {
-    let reader = Reader {
-        store,
-        ids: ids.iter(),
-        seen: Default::default(),
-        budget: MAX_COMPRESSED,
-        block: io::Cursor::default(),
-    };
+    let reader = Reader::new(store, ids, MAX_COMPRESSED);
     extract_incremental_stream(
         reader,
         &pack.sha,

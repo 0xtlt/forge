@@ -687,3 +687,47 @@ block0(acc: i64, a: i64, b: i64, x: i64):
         }
     }
 }
+
+#[test]
+fn compiler_fence_emits_no_dmb_and_blocks_pairing() {
+    const DMB_ISH: u32 = 0xD503_3BBF;
+    const DMB_ISHLD: u32 = 0xD503_39BF;
+    const RET: u32 = 0xD65F_03C0;
+    let is_dmb = |w: u32| (w & 0xFFFF_F0FF) == 0xD503_30BF;
+
+    // Hardware fences still emit `dmb ish` / `dmb ishld`.
+    let hw_seqcst = compile("func @f() export {\nblock0:\n  fence seqcst\n  return\n}\n");
+    assert_eq!(hw_seqcst, [DMB_ISH, RET], "{hw_seqcst:08x?}");
+    let hw_acquire = compile("func @f() export {\nblock0:\n  fence acquire\n  return\n}\n");
+    assert_eq!(hw_acquire, [DMB_ISHLD, RET], "{hw_acquire:08x?}");
+
+    // Singlethread compiler fences emit zero barrier instructions for every ordering.
+    for order in ["relaxed", "acquire", "release", "acqrel", "seqcst"] {
+        let w = compile(&format!("func @f() export {{\nblock0:\n  fence singlethread {order}\n  return\n}}\n"));
+        assert_eq!(w, [RET], "fence singlethread {order}: expected bare ret, got {w:08x?}");
+        assert_eq!(count(&w, is_dmb), 0, "fence singlethread {order}: unexpected dmb: {w:08x?}");
+    }
+
+    // Adjacent stores merge into `stp` without a fence, but a compiler fence
+    // emits `MInst::CompilerBarrier` which blocks pairing and emits no `dmb`.
+    let without = compile(
+        "func @f(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  store b, p+8
+  return
+}",
+    );
+    let with_cf = compile(
+        "func @f(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  fence singlethread seqcst
+  store b, p+8
+  return
+}",
+    );
+    assert_eq!(count(&without, is_stp_int_or_fp), 1, "baseline expected stp pairing: {without:08x?}");
+    assert_eq!(count(&with_cf, is_stp_int_or_fp), 0, "compiler fence must block stp pairing: {with_cf:08x?}");
+    assert_eq!(count(&with_cf, is_dmb), 0, "compiler fence must not emit dmb: {with_cf:08x?}");
+}

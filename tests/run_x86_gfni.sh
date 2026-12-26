@@ -1,8 +1,9 @@
 #!/bin/sh
-# GFNI intrinsics against a scalar model. LLVM's build runs them when the CPU
-# has GFNI. Forge emulates them: its FORGE_NO_V512=1 build runs them on any
-# CPU (--emulated), its default build when the CPU has GFNI and AVX-512F
-# (tests/x86_host.sh).
+# GFNI intrinsics against a scalar model. Both LLVM and Forge lower 128-, 256-
+# and 512-bit GFNI natively (legacy SSE, VEX, and EVEX), so the binaries run
+# the native paths when the CPU has GFNI; Forge's FORGE_NO_V512=1 build uses
+# the exact scalar fallback for 512-bit (--emulated on GFNI CPUs without
+# AVX-512F).
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TOOLCHAIN=${FORGE_TOOLCHAIN:-$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$ROOT/rust-toolchain.toml")}

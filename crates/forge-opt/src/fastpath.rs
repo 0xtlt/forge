@@ -1063,11 +1063,11 @@ fn clear_slots(f: &mut Function) {
             InstData::StackAddr { .. } => {
                 let stand_in = match f.inst_results(i).next() {
                     Some(r) => InstData::Iconst { ty: f.value_type(r), imm: 0 },
-                    None => InstData::Fence { order: AtomicOrdering::Relaxed },
+                    None => InstData::Fence { order: AtomicOrdering::Relaxed, singlethread: false },
                 };
                 f.insts[k] = stand_in;
             }
-            InstData::Lifetime { .. } => f.insts[k] = InstData::Fence { order: AtomicOrdering::Relaxed },
+            InstData::Lifetime { .. } => f.insts[k] = InstData::Fence { order: AtomicOrdering::Relaxed, singlethread: false },
             _ => {}
         }
     }

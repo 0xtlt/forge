@@ -2757,6 +2757,48 @@ block0(p: i64, m: v256):
         assert!(caller.no_write && caller.arg_readonly(0) && caller.arg_nocapture(0), "caller: {caller:?}");
     }
 
+    #[test]
+    fn avx2_gathers_read_memory_and_are_not_pure() {
+        for (name, dst_ty, idx_ty) in [
+            ("vpgatherdd_128", "v128", "v128"),
+            ("vpgatherdd_256", "v256", "v256"),
+            ("vpgatherdq_128", "v128", "v128"),
+            ("vpgatherdq_256", "v256", "v128"),
+            ("vpgatherqd_128", "v128", "v128"),
+            ("vpgatherqd_256", "v128", "v256"),
+            ("vpgatherqq_128", "v128", "v128"),
+            ("vpgatherqq_256", "v256", "v256"),
+            ("vgatherdps_128", "v128", "v128"),
+            ("vgatherdps_256", "v256", "v256"),
+            ("vgatherdpd_128", "v128", "v128"),
+            ("vgatherdpd_256", "v256", "v128"),
+            ("vgatherqps_128", "v128", "v128"),
+            ("vgatherqps_256", "v128", "v256"),
+            ("vgatherqpd_128", "v128", "v128"),
+            ("vgatherqpd_256", "v256", "v256"),
+        ] {
+            let sym = format!("__forge_x86_{name}_2");
+            let src = format!(
+                "decl @{sym}({dst_ty}, i64, {idx_ty}, {dst_ty}) -> {dst_ty} import\n\
+                 func @caller({dst_ty}, i64, {idx_ty}, {dst_ty}) -> {dst_ty} local {{\n\
+                 block0(s: {dst_ty}, p: i64, i: {idx_ty}, m: {dst_ty}):\n\
+                   r = call @{sym}(s, p, i, m)\n\
+                   return r\n\
+                 }}\n"
+            );
+            let m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let id = m.decls.func_by_name(&sym).unwrap();
+            assert!(!crate::util::is_pure_backend_intrinsic(m.decls.func(id)), "{sym} must not be pure");
+            let table = solve_module(&m.bodies, &m.decls).unwrap();
+            let s = table.get(id).unwrap();
+            assert!(
+                s.no_write && s.arg_readonly(1) && s.arg_nocapture(1) && s.null_tested == 0,
+                "{sym} summary mismatch: {s:?}"
+            );
+        }
+    }
+
     /// The raw taint [`summarize_on_paths`] computes, to its fixed point.
     fn raw_taint(f: &Function, entry: Block, ptrs: u32) -> Vec<u32> {
         let mut taint = vec![0u32; f.values.len()];

@@ -53,7 +53,7 @@ pub(crate) fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary_cgu:
         );
         diag.emit();
     }
-    let cmain_id = mcx.module.declare_func(entry_name, cmain_sig.clone(), Linkage::Export);
+    let cmain_id = mcx.declare_shim_func(entry_name, cmain_sig.clone(), Linkage::Export);
 
     let main_instance = Instance::mono(tcx, main_def_id);
     let main_id = mcx.get_func(main_instance);
@@ -146,7 +146,7 @@ pub(crate) fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMeth
         }
     }
     // Marker symbol checked by liballoc.
-    let id = mcx.module.declare_func(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE), Signature::default(), Linkage::Export);
+    let id = mcx.declare_shim_func(&mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE), Signature::default(), Linkage::Export);
     mcx.module.decls.funcs[id.index()].nounwind = true;
     let mut func = Function::new_with_ptr(mcx.module.decls.func(id).name.clone(), Signature::default(), mcx.module.decls.ptr_32);
     let mut ssa = std::mem::take(&mut mcx.ssa);
@@ -179,12 +179,12 @@ fn create_windows_heap_wrapper(
     let get_heap = mcx.module.declare_func("GetProcessHeap", Signature::new(&[], &[p]), Linkage::Import);
     let api = mcx.module.declare_func(name, Signature::new(params, &[result]), Linkage::Import);
     let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
-    let id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let id = mcx.declare_shim_func(wrapper, sig.clone(), Linkage::Export);
     let rets: Vec<_> = sig.returns.iter().map(|v| v.ty).collect();
     // Keep GetProcessHeap and its live arguments out of the hot wrapper's
     // frame. All three exits from the wrapper can now be sibling calls.
     let init_name = format!("{wrapper}.init");
-    let init_id = mcx.module.declare_func(&init_name, sig.clone(), Linkage::Local);
+    let init_id = mcx.declare_shim_func(&init_name, sig.clone(), Linkage::Local);
     mcx.module.decls.funcs[init_id.index()].cold = true;
     mcx.module.decls.funcs[init_id.index()].inline = forge_ir::InlineHint::Never;
     let mut init_fn = Function::new_with_ptr(init_name, sig.clone(), mcx.module.decls.ptr_32);
@@ -255,7 +255,7 @@ fn create_fast_wrapper(
 ) {
     let rets: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
     let fast_params: Vec<Type> = fast_args.iter().map(|&k| sig.params[k].ty).collect();
-    let wrapper_id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let wrapper_id = mcx.declare_shim_func(wrapper, sig.clone(), Linkage::Export);
     let slow_id = mcx.module.declare_func(slow, sig.clone(), Linkage::Import);
     let fast_id = mcx.module.declare_func(fast, Signature::new(&fast_params, &rets), Linkage::Import);
     for id in [slow_id, fast_id] {
@@ -292,7 +292,7 @@ fn create_fast_wrapper(
 }
 
 fn create_wrapper_function(mcx: &mut ModuleCx<'_>, sig: Signature, wrapper: &str, callee: &str) {
-    let wrapper_id = mcx.module.declare_func(wrapper, sig.clone(), Linkage::Export);
+    let wrapper_id = mcx.declare_shim_func(wrapper, sig.clone(), Linkage::Export);
     let callee_id = mcx.module.declare_func(callee, sig.clone(), Linkage::Import);
     let rets: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
     let mut func = Function::new_with_ptr(wrapper, sig.clone(), mcx.module.decls.ptr_32);

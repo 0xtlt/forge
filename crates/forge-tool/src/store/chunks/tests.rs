@@ -849,16 +849,21 @@ fn repair_needs_verified_staged_bytes_and_leaves_valid_blocks_alone() {
     let original = fs::read(&dest).unwrap();
     let src = f.dir.join("input");
     let stage = || f.stage(&src, true);
+    // Corrupt the on-disk block before staging so the encoder stages a fresh
+    // replacement temp file, then tamper with that temp file before publish.
+    fs::write(&dest, b"broken").unwrap();
     let bad = stage();
     let StagedData::Chunked(temp) = &bad.data else {
         panic!()
     };
+    let StagedBlock::Staged(tmp) = &temp.blocks[&id] else {
+        panic!("damaged on-disk block must be staged as a temp file")
+    };
     fs::write(
-        &temp.files[&id].path,
+        &tmp.path,
         zstd::bulk::compress(b"wrong content", 1).unwrap(),
     )
     .unwrap();
-    fs::write(&dest, b"broken").unwrap();
     assert!(store.write_incremental_pack(&key, &next, bad).is_err());
     assert_eq!(fs::read(&dest).unwrap(), b"broken");
     assert!(store.read_incremental(&key, &next).is_none());
@@ -955,13 +960,7 @@ fn reads_stop_at_the_compressed_budget_whatever_the_record_says() {
     };
     // Each distinct block is charged once, at its length on disk.
     let read = |budget| {
-        let mut reader = Reader {
-            store: &f.store,
-            ids: ids.iter(),
-            seen: Default::default(),
-            budget,
-            block: io::Cursor::default(),
-        };
+        let mut reader = Reader::new(&f.store, ids, budget);
         io::copy(&mut reader, &mut io::sink())
     };
     assert!(read(pack.compressed_bytes).unwrap() > 4 * BLOCK as u64);
@@ -1139,4 +1138,316 @@ fn inventory_tolerates_a_collected_entry_but_live_records_need_every_block() {
     let audit = store.verify(true);
     assert_eq!(audit.problems.len(), 1, "{audit:?}");
     assert!(audit.problems[0].contains("missing or damaged incremental chunks"));
+}
+
+fn take_perf() -> PerfCounts {
+    PERF.with(|cell| cell.replace(PerfCounts::default()))
+}
+
+#[test]
+fn unchanged_chunks_skip_recompression_staging_and_settled_publish_redecode() {
+    let f = Fixture::new("chunk-reuse-perf");
+    let store = &f.store;
+    let src = f.dir.join("input");
+    let mut data = incompressible_bytes(6 * BLOCK, 41);
+    fs::write(&src, &data).unwrap();
+
+    // 1. Cold staging compresses all distinct blocks (framing + 6 payload blocks)
+    // using a single reused Compressor and zero Decompressors.
+    let _ = take_perf();
+    let cold = f.stage(&src, true);
+    let perf = take_perf();
+    assert_eq!(perf.compressors_created, 1);
+    assert_eq!(perf.blocks_compressed, 7);
+    assert_eq!(perf.decompressors_created, 0);
+    assert_eq!(perf.blocks_decompressed, 0);
+    let StagedData::Chunked(staged_cold) = &cold.data else {
+        panic!()
+    };
+    assert_eq!(
+        staged_cold
+            .blocks
+            .values()
+            .filter(|b| matches!(b, StagedBlock::Staged(_)))
+            .count(),
+        7
+    );
+    let k0 = format!("{:064x}", 0u8);
+    put_bytes_unit(store, &k0, &f.k2, "demo", b"compiled");
+    assert!(store.write_incremental_pack(&k0, &f.k2, cold).unwrap());
+    let perf = take_perf();
+    assert_eq!(perf.decompressors_created, 0);
+    assert_eq!(perf.blocks_decompressed, 0);
+
+    // Wait past the filesystem clock tick so stored chunks are settled.
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 2. Re-staging identical bytes must allocate zero Compressors, compress
+    // zero blocks, create zero temp files, and verify with a single Decompressor.
+    let _ = take_perf();
+    let warm = f.stage(&src, true);
+    let perf = take_perf();
+    assert_eq!(perf.compressors_created, 0);
+    assert_eq!(perf.blocks_compressed, 0);
+    assert_eq!(perf.decompressors_created, 1);
+    assert_eq!(perf.blocks_decompressed, 7);
+    assert_eq!(fs::read_dir(store.root.join("tmp")).unwrap().count(), 0);
+    let StagedData::Chunked(staged_warm) = &warm.data else {
+        panic!()
+    };
+    let all_settled = staged_warm.blocks.values().all(|b| match b {
+        StagedBlock::Reused(info) => info.settled_identity.is_some(),
+        StagedBlock::Staged(_) => false,
+    });
+    assert_eq!(
+        staged_warm
+            .blocks
+            .values()
+            .filter(|b| matches!(b, StagedBlock::Reused(_)))
+            .count(),
+        7
+    );
+    let k1 = format!("{:064x}", 1u8);
+    put_bytes_unit(store, &k1, &f.k2, "demo", b"compiled");
+    assert!(store.write_incremental_pack(&k1, &f.k2, warm).unwrap());
+    let perf = take_perf();
+    if all_settled {
+        assert_eq!(perf.decompressors_created, 0);
+        assert_eq!(perf.blocks_decompressed, 0);
+        assert_eq!(perf.publish_reused_fast, 7);
+        assert_eq!(perf.publish_reused_reverified, 0);
+    }
+
+    // 3. Editing one block only compresses and stages that single block while
+    // reusing the other 6 blocks (5 payload + framing).
+    data[0] ^= 0x55;
+    fs::write(&src, &data).unwrap();
+    let _ = take_perf();
+    let edited = f.stage(&src, true);
+    let perf = take_perf();
+    assert_eq!(perf.compressors_created, 1);
+    assert_eq!(perf.blocks_compressed, 1);
+    assert_eq!(perf.decompressors_created, 1);
+    assert_eq!(perf.blocks_decompressed, 6);
+    assert_eq!(fs::read_dir(store.root.join("tmp")).unwrap().count(), 1);
+    let StagedData::Chunked(staged_edited) = &edited.data else {
+        panic!()
+    };
+    let reused_settled = staged_edited
+        .blocks
+        .values()
+        .filter(|b| matches!(b, StagedBlock::Reused(_)))
+        .all(|b| matches!(b, StagedBlock::Reused(info) if info.settled_identity.is_some()));
+    let k2_key = format!("{:064x}", 2u8);
+    put_bytes_unit(store, &k2_key, &f.k2, "demo", b"compiled");
+    assert!(store.write_incremental_pack(&k2_key, &f.k2, edited).unwrap());
+    let perf = take_perf();
+    if reused_settled {
+        assert_eq!(perf.decompressors_created, 0);
+        assert_eq!(perf.blocks_decompressed, 0);
+        assert_eq!(perf.publish_reused_fast, 6);
+        assert_eq!(perf.publish_reused_reverified, 0);
+    }
+    assert_eq!(fs::read_dir(store.root.join("tmp")).unwrap().count(), 0);
+
+    // 4. Multi-block restore reuses a single Decompressor and recovers exact bytes.
+    let session = store.read_incremental(&k2_key, &f.k2).unwrap();
+    let _ = take_perf();
+    f.assert_restores(&session, &data);
+    let perf = take_perf();
+    assert_eq!(perf.decompressors_created, 1);
+    assert_eq!(perf.blocks_decompressed, 7);
+    assert_eq!(perf.compressors_created, 0);
+
+    data[0] ^= 0x55;
+    f.assert_restores(&store.read_incremental(&k0, &f.k2).unwrap(), &data);
+    f.assert_restores(&store.read_incremental(&k1, &f.k2).unwrap(), &data);
+    assert!(store.verify(true).problems.is_empty());
+}
+
+#[test]
+fn reused_chunks_handle_late_deletion_corruption_and_valid_replacement() {
+    let f = Fixture::new("chunk-reused-races");
+    let store = &f.store;
+    let src = f.dir.join("input");
+    let block = |seed: usize| -> Vec<u8> {
+        (0..BLOCK)
+            .map(|i| b"the quick brown fox jumps"[(i * i / 7 + i / 90 + seed) % 25])
+            .collect()
+    };
+    let mut data = [block(1), block(2), block(3), block(4)].concat();
+    let k0 = format!("{:064x}", 0u8);
+    put_bytes_unit(store, &k0, &f.k2, "demo", b"compiled");
+    let s0 = f.publish(&k0, &data, true);
+    let b2_raw = block(3);
+    let b2_id = hash::hex_of(&b2_raw);
+    let b2_path = path(store, &b2_id);
+    let b2_orig = fs::read(&b2_path).unwrap();
+
+    // 1. Concurrent deletion of a reused chunk between stage() and publish()
+    // aborts before linking any new staged chunks or writing a broken record.
+    data[0] ^= 1;
+    let b0_new_id = hash::hex_of(&data[..BLOCK]);
+    fs::write(&src, &data).unwrap();
+    let staged = f.stage(&src, true);
+    fs::remove_file(&b2_path).unwrap();
+    let k1 = format!("{:064x}", 1u8);
+    assert!(
+        store
+            .write_incremental_pack(&k1, &f.k2, staged)
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(store.read_incremental(&k1, &f.k2).is_none());
+    assert!(
+        !path(store, &b0_new_id).exists(),
+        "new block should not be linked when a reused block disappeared"
+    );
+    assert_eq!(fs::read_dir(store.root.join("tmp")).unwrap().count(), 0);
+
+    // Next build sees b2 is missing, stages it fresh, and succeeds.
+    put_bytes_unit(store, &k1, &f.k2, "demo", b"compiled");
+    assert!(
+        store
+            .write_incremental_pack(&k1, &f.k2, f.stage(&src, true))
+            .unwrap()
+    );
+    f.assert_restores(&store.read_incremental(&k1, &f.k2).unwrap(), &data);
+
+    // 2. Late in-place same-length corruption on an unsettled reused block is
+    // caught during publish (no broken record committed), then repaired next build.
+    let k2_key = format!("{:064x}", 2u8);
+    let staged_unsettled = f.stage(&src, true);
+    let same_len_garbage = vec![0xAB; b2_orig.len()];
+    fs::write(&b2_path, &same_len_garbage).unwrap();
+    assert!(
+        store
+            .write_incremental_pack(&k2_key, &f.k2, staged_unsettled)
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert!(store.read_incremental(&k2_key, &f.k2).is_none());
+    assert_eq!(fs::read(&b2_path).unwrap(), same_len_garbage);
+    put_bytes_unit(store, &k2_key, &f.k2, "demo", b"compiled");
+    assert!(
+        store
+            .write_incremental_pack(&k2_key, &f.k2, f.stage(&src, true))
+            .unwrap()
+    );
+    assert_eq!(fs::read(&b2_path).unwrap(), b2_orig);
+
+    // 3. Late in-place same-length corruption on a settled reused block is also
+    // caught because ctime/ChangeTime changes FileIdentity.
+    std::thread::sleep(Duration::from_millis(50));
+    let k3 = format!("{:064x}", 3u8);
+    let staged_settled = f.stage(&src, true);
+    let same_len_garbage2 = vec![0xCD; b2_orig.len()];
+    fs::write(&b2_path, &same_len_garbage2).unwrap();
+    assert!(
+        store
+            .write_incremental_pack(&k3, &f.k2, staged_settled)
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert!(store.read_incremental(&k3, &f.k2).is_none());
+    put_bytes_unit(store, &k3, &f.k2, "demo", b"compiled");
+    assert!(
+        store
+            .write_incremental_pack(&k3, &f.k2, f.stage(&src, true))
+            .unwrap()
+    );
+    assert_eq!(fs::read(&b2_path).unwrap(), b2_orig);
+
+    // 4. Late valid replacement with a different zstd level/length is re-verified,
+    // accepted, and its new on-disk length is recorded accurately.
+    std::thread::sleep(Duration::from_millis(50));
+    let k4 = format!("{:064x}", 4u8);
+    put_bytes_unit(store, &k4, &f.k2, "demo", b"compiled");
+    let staged_replace = f.stage(&src, true);
+    let alt_frame = zstd::bulk::compress(&b2_raw, -7).unwrap();
+    assert_ne!(alt_frame.len(), b2_orig.len());
+    store.write_file(&b2_path, &alt_frame).unwrap();
+    assert!(
+        store
+            .write_incremental_pack(&k4, &f.k2, staged_replace)
+            .unwrap()
+    );
+    let s4 = store.read_incremental(&k4, &f.k2).unwrap();
+    let IncrementalPayload::V3(pack, ids) = &s4.payload else {
+        panic!()
+    };
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    let expected_bytes: u64 = distinct
+        .into_iter()
+        .map(|id| path(store, id).metadata().unwrap().len())
+        .sum();
+    assert_eq!(pack.compressed_bytes, expected_bytes);
+    f.assert_restores(&s4, &data);
+    data[0] ^= 1;
+    f.assert_restores(&s0, &data);
+    assert!(store.verify(true).problems.is_empty());
+}
+
+#[test]
+fn reused_decoder_recovers_after_errors_and_enforces_block_limit() {
+    let f = Fixture::new("chunk-decoder-reuse");
+    let raw = incompressible_bytes(BLOCK, 55);
+    let id = hash::hex_of(&raw);
+    let good_frame = zstd::bulk::compress(&raw, INCR_ZSTD_LEVEL).unwrap();
+    let good_path = f.dir.join("good.chunk");
+    fs::write(&good_path, &good_frame).unwrap();
+
+    // Streaming frames omit frame_content_size: BlockDecoder must accept one
+    // up to BLOCK bytes and reject one exceeding BLOCK bytes even without a
+    // content-size header.
+    let stream_encode = |payload: &[u8]| {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), INCR_ZSTD_LEVEL).unwrap();
+        enc.write_all(payload).unwrap();
+        enc.finish().unwrap()
+    };
+    let stream_ok_raw = vec![0x42u8; BLOCK];
+    let stream_ok_id = hash::hex_of(&stream_ok_raw);
+    let stream_ok_frame = stream_encode(&stream_ok_raw);
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&stream_ok_frame).unwrap(),
+        None
+    );
+    let stream_ok_path = f.dir.join("stream-ok.chunk");
+    fs::write(&stream_ok_path, &stream_ok_frame).unwrap();
+
+    let stream_big_raw = vec![0x42u8; BLOCK + 1];
+    let stream_big_id = hash::hex_of(&stream_big_raw);
+    let stream_big_frame = stream_encode(&stream_big_raw);
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&stream_big_frame).unwrap(),
+        None
+    );
+    let stream_big_path = f.dir.join("stream-big.chunk");
+    fs::write(&stream_big_path, &stream_big_frame).unwrap();
+
+    let bad_path = f.dir.join("bad.chunk");
+    let mut decoder = BlockDecoder::new().unwrap();
+    assert_eq!(
+        decoder.inspect(&good_path, &id).unwrap(),
+        Some(good_frame.len() as u64)
+    );
+    for corrupt in [
+        vec![],
+        good_frame[..good_frame.len() - 1].to_vec(),
+        [good_frame.as_slice(), &zstd::bulk::compress(&[], 1).unwrap()].concat(),
+        zstd::bulk::compress(&[], 1).unwrap(),
+        zstd::bulk::compress(&vec![0u8; BLOCK + 1], 1).unwrap(),
+        zstd::bulk::compress(b"wrong content", 1).unwrap(),
+    ] {
+        fs::write(&bad_path, corrupt).unwrap();
+        assert_eq!(decoder.inspect(&bad_path, &id).unwrap(), None);
+    }
+    assert_eq!(
+        decoder.inspect(&stream_big_path, &stream_big_id).unwrap(),
+        None
+    );
+    let (decoded_stream, stream_len) = decoder.read_block(&stream_ok_path, &stream_ok_id).unwrap();
+    assert_eq!(stream_len, stream_ok_frame.len() as u64);
+    assert_eq!(decoded_stream, stream_ok_raw.as_slice());
+
+    let (decoded, len) = decoder.read_block(&good_path, &id).unwrap();
+    assert_eq!(len, good_frame.len() as u64);
+    assert_eq!(decoded, raw.as_slice());
 }

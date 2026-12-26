@@ -255,8 +255,9 @@ instruction (epilogues are not described, as with compact unwind).
 The ELF TLS sequence is the general-dynamic descriptor form (`adrp x0` /
 `ldr x1` / `add x0` / `blr x1`, then `mrs tpidr_el0`): linkers relax it to
 initial-exec or local-exec in executables, and it is what a shared library
-needs. `FORGE_AARCH64_LSE=1` selects the LSE instructions on a target
-whose baseline lacks them (`-Ctarget-feature` is not plumbed through).
+needs. Per-function and session `-Ctarget-cpu` / `-Ctarget-feature` features
+(`lse`, `crc`, `dotprod`, `fp16`) are honored on non-Apple targets;
+`FORGE_AARCH64_{LSE,CRC,DOTPROD,FP16}=0/1` overrides them.
 
 ## Unsupported / known gaps
 

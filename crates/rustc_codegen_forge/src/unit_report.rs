@@ -6,23 +6,31 @@
 //! exited and removes it. It includes:
 //!
 //! * The dylib guard. A crate that can see an impure proc-macro (one that
-//!   writes files or talks to the network) is only stored whole when rustc
-//!   loaded no host dylib at all, so that no macro can have run. Every
-//!   proc-macro rustc loads, and every dylib it as much as looks at, goes
-//!   through [`GuardedLoader::get_dylib_metadata`] before rustc opens it.
+//!   writes files or talks to the network) is only stored whole when no
+//!   such macro can have run. That is so when rustc loaded no host dylib at
+//!   all. Every proc-macro rustc loads, and every dylib it as much as looks
+//!   at, goes through [`GuardedLoader::get_dylib_metadata`] before rustc
+//!   opens it.
 //!   The guard is armed when rustc asks for the loader: the file is created
 //!   (never reused) with `armed <token>`. The first dylib query sets a flag
 //!   that nothing clears, before rustc gets the answer, and appends a
 //!   `dylib` line naming the file. Only when the loader is dropped, after
 //!   the last crate was loaded, and with no query seen, is `clean <token>`
-//!   appended. A missing line, a wrong token or any `dylib` line means the
-//!   guard proved nothing.
+//!   appended.
+//!
+//!   rustc also loads the proc-macros of every dependency whose metadata it
+//!   reads, and `libstd`'s dylib for whatever links, and runs no macro by
+//!   that. So [`expanded`] says which proc-macro dylibs the crate expanded a
+//!   macro of (`expanded <token>`, then their paths), and the wrapper stores
+//!   the crate if it knows them all to be pure. A missing line or a wrong
+//!   token means the guard proved nothing.
 //!
 //! * The identity of rustc's locked working session before finalization.
 //!
 //! * Reused backend outputs (`reuse library <store|local> <module>`), so a
 //!   build can say how many crates skipped the optimizer and the code
 //!   generator without counting them as units taken from the store.
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,7 +39,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustc_data_structures::owned_slice::OwnedSlice;
+use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_metadata::creader::{MetadataLoader, MetadataLoaderDyn};
+use rustc_middle::ty::TyCtxt;
+use rustc_span::LocalExpnId;
 use rustc_target::spec::Target;
 
 /// The report file and the token of this invocation, when the wrapper
@@ -110,6 +121,56 @@ fn finish(report: &Report) {
         return;
     }
     let _ = append(report, &format!("clean {}\n", report.token));
+}
+
+/// Names the proc-macro dylibs this crate expanded a macro of. Called when
+/// code generation starts: every macro is expanded, and no error was found.
+/// Writes nothing when that cannot be told.
+pub(crate) fn expanded(tcx: TyCtxt<'_>) {
+    if let Some(report) = report()
+        && ARMED.load(Ordering::SeqCst)
+        && let Some(dylibs) = expanded_dylibs(tcx)
+    {
+        let paths: String = dylibs.iter().flat_map(|path| ["\t", path]).collect();
+        let _ = append(report, &format!("expanded {}{paths}\n", report.token));
+    }
+}
+
+/// rustc gives every macro call of the crate an expansion id before it runs
+/// the macro, whether the call was written there or is itself the output of
+/// a macro, and keeps it when the output is thrown away. The data of the id
+/// names the macro's definition, and so its crate.
+fn expanded_dylibs(tcx: TyCtxt<'_>) -> Option<BTreeSet<String>> {
+    // With these a proc-macro has a second dylib, which is the one that runs.
+    if tcx.sess.opts.unstable_opts.dual_proc_macros {
+        return None;
+    }
+    // Ids are given out in order, from the root's 0. A new one is past them
+    // all, and too late to show anywhere: the metadata is already encoded.
+    let end = LocalExpnId::fresh_empty().as_u32();
+    let mut crates = BTreeSet::new();
+    for id in (1..end).map(LocalExpnId::from_u32) {
+        // Nobody knows what an id without data stands for.
+        if id.to_expn_id().expn_hash().is_root() {
+            return None;
+        }
+        crates.extend(id.expn_data().macro_def_id.map(|macro_| macro_.krate.as_u32()));
+    }
+    let mut dylibs = BTreeSet::new();
+    for krate in crates.into_iter().map(CrateNum::from_u32).filter(|&krate| krate != LOCAL_CRATE) {
+        // A proc-macro crate is a dylib and nothing else: what has an rlib,
+        // or only metadata, is a library with `macro_rules`.
+        let source = tcx.used_crate_source(krate);
+        match (&source.dylib, &source.rlib, &source.rmeta) {
+            (_, Some(_), _) | (None, None, Some(_)) => {}
+            (Some(dylib), None, _) => {
+                let path = dylib.to_str().filter(|path| !path.contains(['\n', '\r', '\t']))?;
+                dylibs.insert(path.to_owned());
+            }
+            (None, None, None) => return None,
+        }
+    }
+    Some(dylibs)
 }
 
 /// rustc renames this directory on success. Report its identity while rustc

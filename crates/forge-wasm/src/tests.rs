@@ -5289,6 +5289,62 @@ fn atomics_are_the_threads_instructions_with_natural_alignment() {
         assert_eq!(fence.code, [0x00, 0xFE, 0x03, 0x00, 0x0B], "fence {order}");
         assert_eq!(features_used(&fence), WasmFeatures::ATOMICS);
     }
+    // Compiler-only fences emit zero Wasm instructions and do not mark ATOMICS.
+    for order in ORDERINGS {
+        let cf = lowered_with("wasm_atomics\n", &format!("func @f() export {{\nblock0:\n  fence singlethread {order}\n  return\n}}\n")).unwrap();
+        assert_eq!(cf.code, [0x00, 0x0B], "fence singlethread {order}");
+        assert!(features_used(&cf).is_empty(), "fence singlethread {order}");
+    }
+}
+
+#[test]
+fn compiler_fence_blocks_load_deferral_without_emitting_atomic_fence() {
+    // `v` is loaded before `fence singlethread seqcst` and consumed as the RHS
+    // of `isub w, v` after `w = load.i32 q`. If `v` were deferred across the
+    // compiler fence, `load q` (`local.get 1; i32.load`) would execute before
+    // `load p` (`local.get 0; i32.load`). With `Fence` in `clobbers`, `load p`
+    // must be emitted first, and no `atomic.fence` (`0xFE 0x03 0x00`) is emitted.
+    let ir = r#"
+func @ordered_loads(i32, i32) -> i32 export {
+block0(p: i32, q: i32):
+  v = load.i32 aligned p
+  fence singlethread seqcst
+  w = load.i32 aligned q
+  r = isub w, v
+  return r
+}
+"#;
+    for hdr in ["", "wasm_atomics\n"] {
+        let cf = lowered_with(hdr, ir).unwrap();
+        assert!(!cf.code.contains(&0xFE), "unexpected atomic prefix ({hdr:?}): {:02x?}", cf.code);
+        assert!(features_used(&cf).is_empty(), "unexpected atomics feature ({hdr:?})");
+        let load_p = cf.code.windows(5).position(|w| w == [0x20, 0x00, 0x28, 0x02, 0x00])
+            .unwrap_or_else(|| panic!("missing load p: {:02x?}", cf.code));
+        let load_q = cf.code.windows(5).position(|w| w == [0x20, 0x01, 0x28, 0x02, 0x00])
+            .unwrap_or_else(|| panic!("missing load q: {:02x?}", cf.code));
+        assert!(load_p < load_q, "load before compiler fence was deferred past load after it: {:02x?}", cf.code);
+    }
+
+    // Same for a split-pair `i64` load (`plan_pairs::LoadAtUse`): its halves
+    // must not be deferred across a compiler fence.
+    let pair_ir = r#"
+func @ordered_pair(i32, i32) -> i32 export {
+block0(p: i32, q: i32):
+  x = load.i64 aligned p
+  fence singlethread seqcst
+  w = load.i32 aligned q
+  lo = trunc.i32 x
+  r = isub w, lo
+  return r
+}
+"#;
+    let cf = lowered_with("wasm_atomics\n", pair_ir).unwrap();
+    assert!(!cf.code.contains(&0xFE), "unexpected atomic prefix: {:02x?}", cf.code);
+    let load_p = cf.code.windows(5).position(|w| w == [0x20, 0x00, 0x28, 0x02, 0x00])
+        .unwrap_or_else(|| panic!("missing split load p: {:02x?}", cf.code));
+    let load_q = cf.code.windows(5).position(|w| w == [0x20, 0x01, 0x28, 0x02, 0x00])
+        .unwrap_or_else(|| panic!("missing load q: {:02x?}", cf.code));
+    assert!(load_p < load_q, "split i64 load was deferred across compiler fence: {:02x?}", cf.code);
 }
 
 #[test]

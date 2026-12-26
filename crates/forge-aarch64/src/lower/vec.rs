@@ -455,6 +455,27 @@ impl<'a> Lower<'a> {
     fn lower_insert(&mut self, inst: Inst, shape: VecShape, lane: u8, v: Value, x: Value, res: Value) {
         let rd = self.vreg(res);
         let size = esize(shape);
+        // A scalar SIMD load zeroes the remaining bits of the register.
+        // Partial vectorizer loads use exactly this zero-base insertion.
+        if lane == 0
+            && shape.bits() == 128
+            && self.vconst_bits(v) == Some(0)
+            && let Some(d) = self.fusable(x, inst)
+            && let InstData::Load { ty, addr, offset, .. } = *self.f.inst(d)
+            && ty == shape.lane_ty()
+            && let Some(op) = match ty {
+                Type::I16 => Some(LoadOp::F16),
+                Type::I32 => Some(LoadOp::F32),
+                Type::I64 => Some(LoadOp::F64),
+                _ => None,
+            }
+        {
+            self.fuse(d);
+            self.consume(v);
+            let mem = self.amode(addr, offset as i64, ty.bytes(), d);
+            self.emit(MInst::Load { op, rd, mem });
+            return;
+        }
         // The lane comes from another vector's lane of the same width.
         if let Some(d) = self.fusable(x, inst)
             && let InstData::ExtractLane { shape: s2, lane: l2, arg: w } = *self.f.inst(d)
@@ -1451,6 +1472,10 @@ impl<'a> Lower<'a> {
                 self.lower_vshift(op, shape, a, b, rd);
                 return Ok(());
             }
+            Rotl | Rotr => {
+                self.lower_vrotate(op, shape, a, b, rd);
+                return Ok(());
+            }
             Smin | Smax | Umin | Umax => {
                 // 64-bit lanes: compare + bitwise select.
                 let ra = self.reg(a);
@@ -1537,11 +1562,25 @@ impl<'a> Lower<'a> {
             self.emit(MInst::VecRRR { op: sop, size, rd, rn, rm: m });
             return;
         }
-        let mask = self.vec_const_reg(splat_bits(lb, lb as u64 - 1));
+        let modulo_mask = splat_bits(lb, lb as u64 - 1);
+        // A bitwise AND with a constant that clears every out-of-range
+        // count bit already implements the modulo reduction.
+        let bounded = match self.f.value_inst_data(self.f.resolve(b)) {
+            Some(InstData::VBinary { op: BinaryOp::Band, args, .. }) => {
+                args.iter().any(|&v| self.vconst_bits(v).is_some_and(|bits| bits & !modulo_mask == 0))
+            }
+            _ => false,
+        };
+        let mask = (!bounded).then(|| self.vec_const_reg(modulo_mask));
         let rn = self.reg(a);
         let rb = self.reg(b);
-        let t = self.new_vreg(RegClass::Vector);
-        self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: t, rn: rb, rm: mask });
+        let t = if let Some(mask) = mask {
+            let t = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: t, rn: rb, rm: mask });
+            t
+        } else {
+            rb
+        };
         let amt = if op == BinaryOp::Ishl {
             t
         } else {
@@ -1551,6 +1590,73 @@ impl<'a> Lower<'a> {
         };
         let sop = if op == BinaryOp::Sshr { VecOp3::Sshl } else { VecOp3::Ushl };
         self.emit(MInst::VecRRR { op: sop, size, rd, rn, rm: amt });
+    }
+
+    /// Lane-wise rotates; amounts are taken modulo the lane width.
+    fn lower_vrotate(&mut self, op: BinaryOp, shape: VecShape, a: Value, b: Value, rd: Reg) {
+        let size = esize(shape);
+        let lb = shape.lane_bits();
+        let n = shape.lanes();
+        if let Some(c) = self.vconst_bits(b) {
+            self.consume(b);
+            let mask = lb as u64 - 1;
+            let lefts: SmallVec<[u64; 16]> = (0..n)
+                .map(|i| {
+                    let amt = lane_of(c, lb, i) & mask;
+                    if op == BinaryOp::Rotl { amt } else { (lb as u64 - amt) & mask }
+                })
+                .collect();
+            let rn = self.reg(a);
+            if lefts.iter().all(|&k| k == lefts[0]) {
+                let k = lefts[0] as u8;
+                if k == 0 {
+                    self.emit(MInst::VMov { rd, rn });
+                } else {
+                    let hi = self.new_vreg(RegClass::Vector);
+                    let lo = self.new_vreg(RegClass::Vector);
+                    self.emit(MInst::VecShiftImm { op: VecShiftOp::Shl, size, rd: hi, rn, amt: k });
+                    self.emit(MInst::VecShiftImm { op: VecShiftOp::Ushr, size, rd: lo, rn, amt: lb as u8 - k });
+                    self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
+                }
+                return;
+            }
+            // Per-lane constant amounts: NEON `ushl` takes signed 8-bit shifts
+            // and shifts out to 0 for `+-lb`, so `l = 0` yields `a | 0 = a`.
+            let lane_mask = u128::MAX >> (128 - lb);
+            let pack = |f: &dyn Fn(u64) -> u64| {
+                (0..n).fold(0u128, |acc, i| acc | ((f(lefts[i as usize]) as u128 & lane_mask) << (i * lb)))
+            };
+            let lm = self.vec_const_reg(pack(&|l| l));
+            let rm = self.vec_const_reg(pack(&|l| l.wrapping_sub(lb as u64)));
+            let hi = self.new_vreg(RegClass::Vector);
+            let lo = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: lm });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm });
+            self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
+            return;
+        }
+        let mask = self.vec_const_reg(splat_bits(lb, lb as u64 - 1));
+        let width = self.vec_const_reg(splat_bits(lb, lb as u64));
+        let rn = self.reg(a);
+        let rb = self.reg(b);
+        let amt = self.new_vreg(RegClass::Vector);
+        self.emit(MInst::VecRRR { op: VecOp3::And, size: 0, rd: amt, rn: rb, rm: mask });
+        let hi = self.new_vreg(RegClass::Vector);
+        let lo = self.new_vreg(RegClass::Vector);
+        if op == BinaryOp::Rotl {
+            let opp = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRRR { op: VecOp3::Sub, size, rd: opp, rn: amt, rm: width });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: opp });
+        } else {
+            let neg_amt = self.new_vreg(RegClass::Vector);
+            let opp = self.new_vreg(RegClass::Vector);
+            self.emit(MInst::VecRR { op: VecOp2::Neg, size, rd: neg_amt, rn: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Sub, size, rd: opp, rn: width, rm: amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: lo, rn, rm: neg_amt });
+            self.emit(MInst::VecRRR { op: VecOp3::Ushl, size, rd: hi, rn, rm: opp });
+        }
+        self.emit(MInst::VecRRR { op: VecOp3::Orr, size: 0, rd, rn: hi, rm: lo });
     }
 
     // ------------------------------------------------------- compares

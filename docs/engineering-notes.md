@@ -1224,7 +1224,9 @@ the paths of its own checkout, so cargo notices the next edit there.
 A unit that knows where it was compiled is never given to another checkout:
 
 * an output that still holds the root's path is not stored (`FORGE_VERBOSE=1`
-  says `output embeds the workspace path`);
+  says `output embeds the workspace path`). The middle of a longer name
+  (`/work` in `src/work_list.rs`) is not the root, where the format of the
+  output says where the string ends;
 * a crate that reads `env!("CARGO_MANIFEST_DIR")` is stored for its checkout
   only, and so is one that can load a proc-macro which looks that variable
   up when it runs (it may read files of the package that rustc knows nothing
@@ -1807,11 +1809,16 @@ missing; `gc`.
   proc-macro, skipping storing that single unit when untracked writes occur
   (without persisting blame onto any proc-macro dylib so parallel builds can
   never poison pure proc-macros). Verified `.impure-macro` sidecars propagate
-  transitively through re-exporting libraries so units that load an impure
-  proc-macro directly or transitively bypass shared-store reads and writes
-  while pure proc-macros (including read-only manifest readers and macros that
-  spawn read-only subprocesses, even under forwarded third-party `cargo-*`
-  plugins) and unrelated crates continue hitting the store. Note that stripped
+  transitively through re-exporting libraries so units that can see an impure
+  proc-macro directly or transitively bypass shared-store reads and writes,
+  unless the plugin reports that the crate expanded none of its macros
+  (`unit_report.rs`): loading its dylib, as rustc does for every dependency
+  whose metadata it reads, runs none. (Static constructors in the dylib run,
+  as in any library, and are not looked for.) Units compiled incrementally
+  bypass the store as before. Pure proc-macros (including read-only manifest
+  readers and macros that spawn read-only subprocesses, even under forwarded
+  third-party `cargo-*` plugins) and unrelated crates continue hitting the
+  store. Note that stripped
   Windows MSVC proc-macros that write files solely outside `target/` via
   `std::fs::write` without network or directory-mutation imports are not
   statically distinguishable from `libstd` imports.
@@ -2772,7 +2779,8 @@ the copy of the index. The common AVX512F, VL and DQ intrinsics are lowered:
 float/integer and `f32`/`f64` conversions (`_mm512_cvtps_epi32`,
 `_mm512_cvttpd_epu32`, `_mm256_cvtpd_epi64`, `_mm512_cvt_roundepi64_ps`,
 ...) with an exact model, or each 256-bit half with the `VEX` instruction
-when it has one; every gather and scatter lane by lane, a lane the mask
+when it has one; packed `_mm{,256,512}_range_{ps,pd}` with an exact model
+of every control; every gather and scatter lane by lane, a lane the mask
 clears never touching memory (`tests/run_x86_avx512_common.sh`). The
 14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
 instruction, `FORGE_NO_V512=1` included: their results are the CPU's own

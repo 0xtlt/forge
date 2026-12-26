@@ -848,10 +848,13 @@ mod wide_vector_tests {
             features(&["sse2", "avx", "fma", "vpclmulqdq"]),
             X86Features { avx: true, fma: true, vpclmulqdq: true, ..X86Features::default() }
         );
-        // The AVX-512 names already enabled `avx` and `avx2`.
+        // GFNI is independent of AVX, AVX2, and AVX-512.
+        assert_eq!(features(&["gfni"]), X86Features { gfni: true, ..X86Features::default() });
+        assert_eq!(features(&["gfni", "avx"]), X86Features { gfni: true, avx: true, ..X86Features::default() });
+        // The AVX-512 names already enabled `avx` and `avx2`, never `vpclmulqdq` or `gfni`.
         for name in ["avx512f", "avx512bw", "avx512vl", "avx512dq"] {
             let f = features(&[name]);
-            assert!(f.avx && f.avx2 && !f.vpclmulqdq, "{name}");
+            assert!(f.avx && f.avx2 && !f.vpclmulqdq && !f.gfni, "{name}");
         }
 
         // A function reads the list of its own declaration, and one that

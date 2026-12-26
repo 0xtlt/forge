@@ -35,90 +35,7 @@ use forge_codegen::{CodegenContext, CodegenError, CompiledFunction, RegEnv, Targ
 use forge_codegen::regalloc::RaOptions;
 use forge_ir::{Function, ModuleDecls};
 
-/// Per-function AArch64 ISA feature set resolved from the target baseline,
-/// declaration `target_features`, and explicit environment overrides.
-///
-/// The list on a declaration is not assumed to be closed under implication:
-/// architecture tiers (`v8.1a`..`v9.5a`) and implying extensions (`lse128`,
-/// `fhm`, `sve`, `sve2`) enable the features they imply. Explicit negative
-/// entries (`-lse`, `-crc`, `-dotprod`, `-fp16`) always override both the
-/// target default and positive entries for fail-safe codegen.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Aarch64Features {
-    /// ARMv8.1 Large System Extensions (`ldadd*`, `cas*`, `swp*`).
-    pub lse: bool,
-    /// Hardware CRC32 instructions (`crc32*`, `crc32c*`).
-    pub crc: bool,
-    /// ARMv8.2 DotProd instructions (`udot`, `sdot`).
-    pub dotprod: bool,
-    /// ARMv8.2 half-precision floating-point (`fp16` / `FEAT_FP16`).
-    pub fp16: bool,
-}
-
-impl Aarch64Features {
-    /// Baseline features for a target: Apple Silicon guarantees ARMv8.4+
-    /// (`lse`, `crc`, `dotprod`, `fp16`); Linux, Windows, and iOS/tvOS/watchOS
-    /// device targets default to the ARMv8.0 baseline (`false`).
-    #[inline]
-    pub const fn baseline(apple_silicon: bool) -> Self {
-        Self {
-            lse: apple_silicon,
-            crc: apple_silicon,
-            dotprod: apple_silicon,
-            fp16: apple_silicon,
-        }
-    }
-
-    /// Resolves effective features starting from `base` with `names` from a
-    /// function's `target_features` declaration.
-    ///
-    /// Order-independent: `TargetFeatures` is stored as a sorted set, so
-    /// explicit negative tokens (`-lse`, `-crc`, `-dotprod`, `-fp16`) always
-    /// take precedence over `base` and positive tokens to keep codegen
-    /// fail-safe.
-    pub fn from_names<'a>(base: Self, names: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut enabled = Self::default();
-        let mut disabled = Self::default();
-        for raw in names {
-            if let Some(neg) = raw.strip_prefix('-') {
-                match neg {
-                    "lse" => disabled.lse = true,
-                    "crc" => disabled.crc = true,
-                    "dotprod" => disabled.dotprod = true,
-                    "fp16" => disabled.fp16 = true,
-                    _ => {}
-                }
-            } else {
-                let pos = raw.strip_prefix('+').unwrap_or(raw);
-                match pos {
-                    "lse" | "lse128" => enabled.lse = true,
-                    "crc" => enabled.crc = true,
-                    "dotprod" => enabled.dotprod = true,
-                    "fp16" | "fhm" | "sve" | "sve2" => enabled.fp16 = true,
-                    // ARMv8.1-A .. ARMv8.3-A mandate FEAT_LSE and FEAT_CRC32.
-                    "v8.1a" | "v8.2a" | "v8.3a" => {
-                        enabled.lse = true;
-                        enabled.crc = true;
-                    }
-                    // ARMv8.4-A+ and ARMv9-A+ mandate FEAT_LSE, FEAT_CRC32, and FEAT_DotProd.
-                    "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v8.8a" | "v8.9a" | "v9a" | "v9.1a"
-                    | "v9.2a" | "v9.3a" | "v9.4a" | "v9.5a" => {
-                        enabled.lse = true;
-                        enabled.crc = true;
-                        enabled.dotprod = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Self {
-            lse: (base.lse || enabled.lse) && !disabled.lse,
-            crc: (base.crc || enabled.crc) && !disabled.crc,
-            dotprod: (base.dotprod || enabled.dotprod) && !disabled.dotprod,
-            fp16: (base.fp16 || enabled.fp16) && !disabled.fp16,
-        }
-    }
-}
+pub use forge_ir::Aarch64Features;
 
 /// The AArch64 ISA.
 pub struct Aarch64Isa {
@@ -129,20 +46,23 @@ pub struct Aarch64Isa {
     /// (macOS, Catalyst, simulators, visionOS), excluding Armv8.0 iOS/tvOS
     /// device targets that may have 4 KiB pages.
     apple_silicon: bool,
-    /// LSE atomics (ARMv8.1): enabled by default on Apple Silicon targets;
-    /// other targets default to ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
+    /// Target baseline LSE atomics (with any `FORGE_AARCH64_LSE` override).
     lse: bool,
+    /// Explicit `FORGE_AARCH64_LSE=0/1` override (`Some(v)` overrides both
+    /// target baseline and per-function `target_features`).
     lse_override: Option<bool>,
-    /// Hardware CRC32: enabled by default on Apple Silicon targets;
-    /// other targets default to ARMv8.0. `FORGE_AARCH64_CRC=0/1` overrides.
+    /// Target baseline hardware CRC32 (with any `FORGE_AARCH64_CRC` override).
     crc: bool,
+    /// Explicit `FORGE_AARCH64_CRC=0/1` override.
     crc_override: Option<bool>,
-    /// Dot product instructions (Armv8.2 DotProd, in every Apple Silicon
-    /// core): on by default on Apple Silicon (Macs, simulators, visionOS).
-    /// `FORGE_AARCH64_DOTPROD=0/1` overrides.
+    /// Target baseline DotProd (Armv8.2 DotProd, in every Apple Silicon core;
+    /// with any `FORGE_AARCH64_DOTPROD` override).
     dotprod: bool,
+    /// Explicit `FORGE_AARCH64_DOTPROD=0/1` override.
     dotprod_override: Option<bool>,
+    /// Target baseline FP16 (with any `FORGE_AARCH64_FP16` override).
     fp16: bool,
+    /// Explicit `FORGE_AARCH64_FP16=0/1` override.
     fp16_override: Option<bool>,
     /// x18 is free for the program: Linux, but not Android (shadow call
     /// stack); Darwin and Windows reserve it.
@@ -156,38 +76,54 @@ struct Scratch {
     emit: emit::EmitCtx,
 }
 
-fn env_override(name: &str) -> Option<bool> {
-    std::env::var(name).ok().map(|v| v != "0")
-}
-
 impl Aarch64Isa {
     pub fn new(triple: Triple) -> Self {
+        let env_bool = |name: &str| std::env::var(name).ok().map(|v| v != "0");
+        Self::new_with_overrides(
+            triple,
+            env_bool("FORGE_AARCH64_LSE"),
+            env_bool("FORGE_AARCH64_CRC"),
+            env_bool("FORGE_AARCH64_DOTPROD"),
+            env_bool("FORGE_AARCH64_FP16"),
+        )
+    }
+
+    /// Creates the AArch64 ISA with explicit feature overrides (instead of
+    /// reading `FORGE_AARCH64_*` environment variables).
+    pub fn new_with_overrides(
+        triple: Triple,
+        lse_override: Option<bool>,
+        crc_override: Option<bool>,
+        dotprod_override: Option<bool>,
+        fp16_override: Option<bool>,
+    ) -> Self {
         use forge_codegen::ApplePlatform::*;
         let platform = match triple.os {
             forge_codegen::OperatingSystem::Darwin => abi::Platform::Darwin,
             forge_codegen::OperatingSystem::Windows => abi::Platform::Windows,
             _ => abi::Platform::Linux,
         };
-        let apple_silicon = matches!(triple.apple_platform, Some(MacOS | MacCatalyst | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator));
         // iOS, tvOS and watchOS device targets have an Armv8.0 baseline.
-        // Apple Silicon Macs (including simulators) and Vision Pro have ARMv8.4+.
-        let lse_override = env_override("FORGE_AARCH64_LSE");
-        let crc_override = env_override("FORGE_AARCH64_CRC");
-        let dotprod_override = env_override("FORGE_AARCH64_DOTPROD");
-        let fp16_override = env_override("FORGE_AARCH64_FP16");
+        // Apple Silicon Macs (including simulators) and Vision Pro have LSE,
+        // CRC, DotProd, and FP16.
+        let apple_silicon = matches!(triple.apple_platform, Some(MacOS | MacCatalyst | IOSSimulator | TvOSSimulator | WatchOSSimulator | VisionOS | VisionOSSimulator));
+        let lse = lse_override.unwrap_or(apple_silicon);
+        let crc = crc_override.unwrap_or(apple_silicon);
+        let dotprod = dotprod_override.unwrap_or(apple_silicon);
+        let fp16 = fp16_override.unwrap_or(apple_silicon);
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         Aarch64Isa {
             triple,
             env: regs::reg_env(x18),
             platform,
             apple_silicon,
-            lse: lse_override.unwrap_or(apple_silicon),
+            lse,
             lse_override,
-            crc: crc_override.unwrap_or(apple_silicon),
+            crc,
             crc_override,
-            dotprod: dotprod_override.unwrap_or(apple_silicon),
+            dotprod,
             dotprod_override,
-            fp16: fp16_override.unwrap_or(apple_silicon),
+            fp16,
             fp16_override,
             x18,
             ra_options: RaOptions::default(),
@@ -234,7 +170,7 @@ impl Aarch64Isa {
             .func_by_name(&func.name)
             .map(|id| decls.func(id).target_features())
             .unwrap_or(&[]);
-        let resolved = Aarch64Features::from_names(base, names.iter().map(String::as_str));
+        let resolved = Aarch64Features::resolve(base, names.iter().map(String::as_str));
         let fp16_decl = match func.aarch64_fp16 {
             Some(b) => b && !names.iter().any(|n| n == "-fp16"),
             None => resolved.fp16,
@@ -725,5 +661,316 @@ mod wide_vector_tests {
         );
         assert_eq!(w.iter().filter(|&&x| is_tbl(x)).count(), 0, "unexpected tbl for trn1_zero: {w:#x?}");
         assert_eq!(w.iter().filter(|&&x| is_trn1(x, 2)).count(), 1, "expected trn1.4s: {w:#x?}");
+    }
+}
+
+#[cfg(test)]
+mod target_feature_tests {
+    use super::*;
+
+    fn compile_words(isa: &Aarch64Isa, src: &str) -> Vec<u32> {
+        let m = forge_ir::parse::parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let code = isa.compile_function(&m.decls, f, &mut CodegenContext::default()).unwrap().code;
+        code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+    }
+
+    fn linux_isa() -> Aarch64Isa {
+        Aarch64Isa::new_with_overrides(Triple::parse("aarch64-unknown-linux-gnu").unwrap(), None, None, None, None)
+    }
+
+    fn windows_isa() -> Aarch64Isa {
+        Aarch64Isa::new_with_overrides(Triple::parse("aarch64-pc-windows-msvc").unwrap(), None, None, None, None)
+    }
+
+    fn darwin_isa() -> Aarch64Isa {
+        Aarch64Isa::new_with_overrides(Triple::parse("aarch64-apple-darwin").unwrap(), None, None, None, None)
+    }
+
+    /// 64-bit `ldaddal` (`enc_lse(Add, 3, acq_rel, ...)`).
+    fn is_ldaddal_x(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0xf8e0_0000
+    }
+
+    /// 64-bit `casal` (`enc_cas(3, acq_rel, ...)`).
+    fn is_casal_x(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0xc8e0_fc00
+    }
+
+    /// 64-bit `ldaxr` (`enc_ldxr(3, true, ...)`).
+    fn is_ldaxr_x(w: u32) -> bool {
+        w & 0xffff_fc00 == 0xc85f_fc00
+    }
+
+    /// 64-bit `stlxr` (`enc_stxr(3, true, ...)`).
+    fn is_stlxr_x(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0xc800_fc00
+    }
+
+    /// `crc32b` (`0x1ac0_4000`) or `crc32cb` (`0x1ac0_5000`).
+    fn is_crc32b(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0x1ac0_4000
+    }
+
+    fn is_crc32cb(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0x1ac0_5000
+    }
+
+    /// `udot.4s` (`0x6e80_9400`) and `sdot.4s` (`0x4e80_9400`).
+    fn is_udot(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0x6e80_9400
+    }
+
+    fn is_sdot(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0x4e80_9400
+    }
+
+    /// Native scalar `fadd h<d>, h<n>, h<m>` (`enc_fpu_rrr(Add, H, ...)`).
+    fn is_fadd_h(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0x1ee0_2800
+    }
+
+    /// Scalar `fadd s<d>, s<n>, s<m>` (`enc_fpu_rrr(Add, S, ...)`).
+    fn is_fadd_s(w: u32) -> bool {
+        w & 0xffe0_fc00 == 0x1e20_2800
+    }
+
+    fn crc_ir(poly: u32, attrs: &str) -> String {
+        use std::fmt::Write;
+        let mut s = format!(
+            "func @crc(i32, i8) -> i32 export{attrs} {{\nblock0(v0: i32, v1: i8):\n  v2 = uext.i32 v1\n  v3 = bxor v0, v2\n  v4 = iconst.i32 1\n  v5 = iconst.i32 {poly}\n"
+        );
+        let mut state = 3;
+        for i in 0..8 {
+            let shift = 6 + i * 5;
+            writeln!(s, "  v{shift} = ushr v{state}, v4").unwrap();
+            writeln!(s, "  v{} = band v{state}, v4", shift + 1).unwrap();
+            writeln!(s, "  v{} = ineg.i32 v{}", shift + 2, shift + 1).unwrap();
+            writeln!(s, "  v{} = band v5, v{}", shift + 3, shift + 2).unwrap();
+            state = shift + 4;
+            writeln!(s, "  v{state} = bxor v{shift}, v{}", shift + 3).unwrap();
+        }
+        writeln!(s, "  return v{state}\n}}").unwrap();
+        s
+    }
+
+    fn dotprod_ir(signed: bool, attrs: &str) -> String {
+        let mut body = String::new();
+        let (mut w, mut t) = (8usize, "t".to_string());
+        for l in 0..2 {
+            let shape = format!("i{}x{}", 2 * w, 128 / (2 * w));
+            let splat = |x: u64| (0..64 / (2 * w)).fold(0u64, |a, k| a | x << (k * 2 * w));
+            body += &format!("  by{l} = vconst {0:#x}, {0:#x}\n", splat(w as u64));
+            if signed {
+                body += &format!(
+                    "  up{l} = vishl.{shape} {t}, by{l}\n  even{l} = vsshr.{shape} up{l}, by{l}\n  odd{l} = vsshr.{shape} {t}, by{l}\n"
+                );
+            } else {
+                body += &format!(
+                    "  low{l} = vconst {0:#x}, {0:#x}\n  even{l} = vband.{shape} {t}, low{l}\n  odd{l} = vushr.{shape} {t}, by{l}\n",
+                    splat((1 << w) - 1)
+                );
+            }
+            body += &format!("  sum{l} = viadd.{shape} even{l}, odd{l}\n");
+            (w, t) = (2 * w, format!("sum{l}"));
+        }
+        format!(
+            "func @dot(v128, v128) -> v128 export{attrs} {{\nblock0(acc: v128, t: v128):\n{body}  r = viadd.i32x4 acc, {t}\n  return r\n}}\n"
+        )
+    }
+
+    #[test]
+    fn from_names_resolves_direct_and_implied_features() {
+        assert_eq!(Aarch64Features::from_names([]), Aarch64Features::default());
+        assert_eq!(Aarch64Features::from_names(["neon", "aes", "sha3", "bti"]), Aarch64Features::default());
+        assert_eq!(Aarch64Features::from_names(["lse"]), Aarch64Features { lse: true, ..Default::default() });
+        assert_eq!(Aarch64Features::from_names(["lse128"]), Aarch64Features { lse: true, ..Default::default() });
+        assert_eq!(Aarch64Features::from_names(["crc"]), Aarch64Features { crc: true, ..Default::default() });
+        assert_eq!(Aarch64Features::from_names(["dotprod"]), Aarch64Features { dotprod: true, ..Default::default() });
+        for f in ["fp16", "fhm", "sve", "sve2", "sve2-aes"] {
+            assert_eq!(Aarch64Features::from_names([f]), Aarch64Features { fp16: true, ..Default::default() }, "{f}");
+        }
+        for f in ["v8.1a", "v8.2a", "v8.3a"] {
+            assert_eq!(Aarch64Features::from_names([f]), Aarch64Features { lse: true, crc: true, ..Default::default() }, "{f}");
+        }
+        for f in ["v8.4a", "v8.5a", "v9a"] {
+            assert_eq!(
+                Aarch64Features::from_names([f]),
+                Aarch64Features { lse: true, crc: true, dotprod: true, fp16: false },
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_and_windows_atomics_honor_lse_feature_and_override() {
+        let rmw = |attrs: &str| {
+            format!("func @f(i64, i64) -> i64 export{attrs} {{\nblock0(p: i64, v: i64):\n  r = atomic_rmw.i64 add acqrel p, v\n  return r\n}}\n")
+        };
+        let cas = |attrs: &str| {
+            format!("func @f(i64, i64, i64) -> i64 export{attrs} {{\nblock0(p: i64, e: i64, n: i64):\n  r = atomic_cas.i64 acqrel p, e, n\n  return r\n}}\n")
+        };
+
+        for isa in [linux_isa(), windows_isa()] {
+            let w_rmw_plain = compile_words(&isa, &rmw(""));
+            assert!(w_rmw_plain.iter().any(|&w| is_ldaxr_x(w)), "expected ldaxr: {w_rmw_plain:08x?}");
+            assert!(w_rmw_plain.iter().any(|&w| is_stlxr_x(w)), "expected stlxr: {w_rmw_plain:08x?}");
+            assert!(!w_rmw_plain.iter().any(|&w| is_ldaddal_x(w)), "unexpected ldaddal: {w_rmw_plain:08x?}");
+
+            let w_cas_plain = compile_words(&isa, &cas(""));
+            assert!(w_cas_plain.iter().any(|&w| is_ldaxr_x(w)), "expected ldaxr: {w_cas_plain:08x?}");
+            assert!(w_cas_plain.iter().any(|&w| is_stlxr_x(w)), "expected stlxr: {w_cas_plain:08x?}");
+            assert!(!w_cas_plain.iter().any(|&w| is_casal_x(w)), "unexpected casal: {w_cas_plain:08x?}");
+
+            for attr in [" target_features \"lse\"", " target_features \"v8.1a\""] {
+                let w_rmw = compile_words(&isa, &rmw(attr));
+                assert!(w_rmw.iter().any(|&w| is_ldaddal_x(w)), "{attr}: expected ldaddal: {w_rmw:08x?}");
+                assert!(!w_rmw.iter().any(|&w| is_ldaxr_x(w) || is_stlxr_x(w)), "{attr}: unexpected LL/SC: {w_rmw:08x?}");
+
+                let w_cas = compile_words(&isa, &cas(attr));
+                assert!(w_cas.iter().any(|&w| is_casal_x(w)), "{attr}: expected casal: {w_cas:08x?}");
+                assert!(!w_cas.iter().any(|&w| is_ldaxr_x(w) || is_stlxr_x(w)), "{attr}: unexpected LL/SC: {w_cas:08x?}");
+            }
+        }
+
+        // FORGE_AARCH64_LSE=0 disables LSE even when the function declares `lse`.
+        let lse_off = Aarch64Isa::new_with_overrides(
+            Triple::parse("aarch64-unknown-linux-gnu").unwrap(),
+            Some(false),
+            None,
+            None,
+            None,
+        );
+        let w = compile_words(&lse_off, &rmw(" target_features \"lse\""));
+        assert!(w.iter().any(|&w| is_ldaxr_x(w)) && !w.iter().any(|&w| is_ldaddal_x(w)), "{w:08x?}");
+        let w = compile_words(&lse_off, &cas(" target_features \"lse\""));
+        assert!(w.iter().any(|&w| is_ldaxr_x(w)) && !w.iter().any(|&w| is_casal_x(w)), "{w:08x?}");
+
+        // FORGE_AARCH64_LSE=1 enables LSE even without `target_features`.
+        let lse_on = Aarch64Isa::new_with_overrides(
+            Triple::parse("aarch64-unknown-linux-gnu").unwrap(),
+            Some(true),
+            None,
+            None,
+            None,
+        );
+        let w = compile_words(&lse_on, &rmw(""));
+        assert!(w.iter().any(|&w| is_ldaddal_x(w)), "{w:08x?}");
+    }
+
+    #[test]
+    fn linux_and_windows_crc_honors_crc_feature_and_override() {
+        for isa in [linux_isa(), windows_isa()] {
+            let ieee_plain = compile_words(&isa, &crc_ir(0xedb8_8320, ""));
+            assert!(!ieee_plain.iter().any(|&w| is_crc32b(w)), "unexpected crc32b without feature: {ieee_plain:08x?}");
+            let cast_plain = compile_words(&isa, &crc_ir(0x82f6_3b78, ""));
+            assert!(!cast_plain.iter().any(|&w| is_crc32cb(w)), "unexpected crc32cb without feature: {cast_plain:08x?}");
+
+            let ieee_hw = compile_words(&isa, &crc_ir(0xedb8_8320, " target_features \"crc\""));
+            assert!(ieee_hw.iter().any(|&w| is_crc32b(w)), "expected crc32b: {ieee_hw:08x?}");
+            let cast_hw = compile_words(&isa, &crc_ir(0x82f6_3b78, " target_features \"crc\""));
+            assert!(cast_hw.iter().any(|&w| is_crc32cb(w)), "expected crc32cb: {cast_hw:08x?}");
+        }
+
+        let crc_off = Aarch64Isa::new_with_overrides(
+            Triple::parse("aarch64-unknown-linux-gnu").unwrap(),
+            None,
+            Some(false),
+            None,
+            None,
+        );
+        let w = compile_words(&crc_off, &crc_ir(0xedb8_8320, " target_features \"crc\""));
+        assert!(!w.iter().any(|&w| is_crc32b(w)), "FORGE_AARCH64_CRC=0 must suppress crc32b: {w:08x?}");
+    }
+
+    #[test]
+    fn linux_and_windows_dotprod_honors_dotprod_feature_and_override() {
+        for isa in [linux_isa(), windows_isa()] {
+            let u_plain = compile_words(&isa, &dotprod_ir(false, ""));
+            assert!(!u_plain.iter().any(|&w| is_udot(w)), "unexpected udot without feature: {u_plain:08x?}");
+            let s_plain = compile_words(&isa, &dotprod_ir(true, ""));
+            assert!(!s_plain.iter().any(|&w| is_sdot(w)), "unexpected sdot without feature: {s_plain:08x?}");
+
+            for attr in [" target_features \"dotprod\"", " target_features \"v8.4a\""] {
+                let u_hw = compile_words(&isa, &dotprod_ir(false, attr));
+                assert!(u_hw.iter().any(|&w| is_udot(w)), "{attr}: expected udot: {u_hw:08x?}");
+                let s_hw = compile_words(&isa, &dotprod_ir(true, attr));
+                assert!(s_hw.iter().any(|&w| is_sdot(w)), "{attr}: expected sdot: {s_hw:08x?}");
+            }
+        }
+
+        let dot_off = Aarch64Isa::new_with_overrides(
+            Triple::parse("aarch64-unknown-linux-gnu").unwrap(),
+            None,
+            None,
+            Some(false),
+            None,
+        );
+        let u = compile_words(&dot_off, &dotprod_ir(false, " target_features \"dotprod\""));
+        assert!(!u.iter().any(|&w| is_udot(w)), "FORGE_AARCH64_DOTPROD=0 must suppress udot: {u:08x?}");
+        let s = compile_words(&dot_off, &dotprod_ir(true, " target_features \"dotprod\""));
+        assert!(!s.iter().any(|&w| is_sdot(w)), "FORGE_AARCH64_DOTPROD=0 must suppress sdot: {s:08x?}");
+    }
+
+    #[test]
+    fn linux_and_windows_fp16_honors_target_features_aarch64_fp16_and_override() {
+        let fadd = |attrs: &str, directive: &str| {
+            format!("func @f(f16, f16) -> f16 export{attrs} {{\n{directive}block0(a: f16, b: f16):\n  r = fadd a, b\n  return r\n}}\n")
+        };
+
+        for isa in [linux_isa(), windows_isa()] {
+            // Without fp16: promotes to f32 (`fadd s`).
+            let plain = compile_words(&isa, &fadd("", ""));
+            assert!(!plain.iter().any(|&w| is_fadd_h(w)), "unexpected fadd h without fp16: {plain:08x?}");
+            assert!(plain.iter().any(|&w| is_fadd_s(w)), "expected f32 promotion: {plain:08x?}");
+
+            // With `target_features "fp16"` (no `aarch64_fp16` directive): native `fadd h0, h0, h1`.
+            let hw = compile_words(&isa, &fadd(" target_features \"fp16\"", ""));
+            assert!(hw.iter().any(|&w| is_fadd_h(w)), "expected native fadd h: {hw:08x?}");
+            assert!(!hw.iter().any(|&w| is_fadd_s(w)), "unexpected f32 promotion: {hw:08x?}");
+            assert_eq!(hw, [0x1ee1_2800, 0xd65f_03c0]);
+
+            // Explicit `aarch64_fp16 0` (e.g. `-C target-feature=-fp16`) wins over `target_features`.
+            let disabled = compile_words(&isa, &fadd(" target_features \"fp16\"", "  aarch64_fp16 0\n"));
+            assert!(!disabled.iter().any(|&w| is_fadd_h(w)), "aarch64_fp16 0 must disable native f16: {disabled:08x?}");
+            assert!(disabled.iter().any(|&w| is_fadd_s(w)), "expected f32 promotion: {disabled:08x?}");
+        }
+
+        // Apple Silicon still respects explicit `aarch64_fp16 0`.
+        let darwin_off = compile_words(&darwin_isa(), &fadd("", "  aarch64_fp16 0\n"));
+        assert!(!darwin_off.iter().any(|&w| is_fadd_h(w)), "{darwin_off:08x?}");
+        assert!(darwin_off.iter().any(|&w| is_fadd_s(w)), "{darwin_off:08x?}");
+
+        // FORGE_AARCH64_FP16=0 disables native fp16 even with `target_features "fp16"` and `aarch64_fp16 1`.
+        let fp16_off = Aarch64Isa::new_with_overrides(
+            Triple::parse("aarch64-unknown-linux-gnu").unwrap(),
+            None,
+            None,
+            None,
+            Some(false),
+        );
+        let w = compile_words(&fp16_off, &fadd(" target_features \"fp16\"", "  aarch64_fp16 1\n"));
+        assert!(!w.iter().any(|&w| is_fadd_h(w)), "FORGE_AARCH64_FP16=0 must disable native f16: {w:08x?}");
+        assert!(w.iter().any(|&w| is_fadd_s(w)), "{w:08x?}");
+    }
+
+    #[test]
+    fn cache_features_distinguishes_unset_false_and_true_overrides() {
+        let linux = || Triple::parse("aarch64-unknown-linux-gnu").unwrap();
+        let base = Aarch64Isa::new_with_overrides(linux(), None, None, None, None).cache_features();
+        for (lse, crc, dotprod, fp16) in [
+            (Some(false), None, None, None),
+            (Some(true), None, None, None),
+            (None, Some(false), None, None),
+            (None, Some(true), None, None),
+            (None, None, Some(false), None),
+            (None, None, Some(true), None),
+            (None, None, None, Some(false)),
+            (None, None, None, Some(true)),
+        ] {
+            let other = Aarch64Isa::new_with_overrides(linux(), lse, crc, dotprod, fp16).cache_features();
+            assert_ne!(base, other, "override ({lse:?}, {crc:?}, {dotprod:?}, {fp16:?}) must not collide with unset");
+        }
     }
 }

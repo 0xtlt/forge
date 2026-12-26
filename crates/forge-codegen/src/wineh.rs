@@ -77,7 +77,8 @@ pub struct Colors {
     /// Per block (by index): its colors in order; empty for a block that
     /// does not run.
     pub of: Vec<SmallVec<[Color; 1]>>,
-    /// The pads that unwinding can reach, in the order found.
+    /// The pads that own states. A forwarding pad sharing another pad's
+    /// state has that pad's catch color and no entry of its own.
     pub pads: Vec<(Block, PadKind)>,
     /// Blocks ending in an `invoke` in cleanup code that is not a resume:
     /// a plain call on MSVC.
@@ -415,6 +416,45 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
     // Function order, as LLVM numbers its funclets.
     let pos: FxHashMap<Block, usize> = f.layout.iter().enumerate().map(|(k, &b)| (b, k)).collect();
     pads.sort_by_key(|p| pos[&p.0]);
+    // Splitting unwind edges can give several calls in one funclet
+    // identical catch entries. They can share one state and handler.
+    // A color per edge would duplicate the entire nested handler tree.
+    // Wait for all colors before deciding which calls have a unique
+    // owner. Merging an outer group can make inner owners unique too.
+    loop {
+        let mut handlers = FxHashMap::default();
+        let mut aliases = FxHashMap::default();
+        pads.retain(|&(p, kind)| {
+            let invoker = catch_pad[&p].1;
+            if matches!(kind, PadKind::Catch { .. })
+                && let [owner] = of[invoker.index()].as_slice()
+                && *owner != Color::Cleanup
+                && let [lp, jump] = f.block_insts(p)
+                && matches!(f.inst(*lp), InstData::LandingPad)
+                && let InstData::Jump { dest } = *f.inst(*jump)
+                && f.list(dest.args) == [f.first_result(*lp)]
+            {
+                let handler = *handlers.entry((*owner, dest.block)).or_insert(p);
+                if handler != p {
+                    aliases.insert(Color::Catch(p), Color::Catch(handler));
+                    return false;
+                }
+            }
+            true
+        });
+        if aliases.is_empty() {
+            break;
+        }
+        for cs in &mut of {
+            for color in cs.iter_mut() {
+                if let Some(&handler) = aliases.get(color) {
+                    *color = handler;
+                }
+            }
+            cs.sort_unstable();
+            cs.dedup();
+        }
+    }
     Ok(Colors { of, pads, dropped })
 }
 
