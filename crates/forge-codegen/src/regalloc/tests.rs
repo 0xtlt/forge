@@ -2954,3 +2954,322 @@ fn cheap_remat_value_read_by_a_call_keeps_a_register_through_it() {
         }
     }
 }
+
+#[test]
+fn sink_spill_stores_preserves_edit_order_for_forward_and_backward_multi_sinks() {
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let r = |n| Loc::Reg(PReg(n));
+    let s = Loc::Stack;
+    let j: &[(Option<u8>, &[u8])] = &[N];
+    let two: &[(Option<u8>, &[u8])] = &[N, N];
+
+    // 1. Forward multi-store sink into one block with existing edits at its front.
+    let (f, allocs) = edit_func(&[(two, &[1, 2]), (two, &[3]), (j, &[3]), (j, &[])]);
+    let edits = vec![
+        mv(1, r(0), s(0)),
+        mv(1, r(1), s(2)),
+        mv(1, r(2), s(4)),
+        mv(1, r(3), s(6)),
+        mv(2, s(0), r(0)),
+        mv(2, s(2), r(1)),
+        mv(2, s(4), r(2)),
+        mv(2, s(6), r(3)),
+        mv(2, r(4), r(5)),
+    ];
+    let mut o = RaOutput { allocs, edits, num_spill_slots: 7, ..Default::default() };
+    sink_spill_stores(&f, &env(6), &mut o);
+    assert_eq!(
+        o.edits,
+        vec![
+            mv(2, r(0), s(0)),
+            mv(2, r(1), s(2)),
+            mv(2, r(2), s(4)),
+            mv(2, r(3), s(6)),
+            mv(2, s(0), r(0)),
+            mv(2, s(2), r(1)),
+            mv(2, s(4), r(2)),
+            mv(2, s(6), r(3)),
+            mv(2, r(4), r(5)),
+        ]
+    );
+
+    // 2. Multi-hop forward sink: B0 -> B1 -> {B2 (reads all), B3 (reads none)}.
+    let (f, allocs) = edit_func(&[(two, &[1]), (two, &[2, 3]), (two, &[4]), (j, &[4]), (j, &[])]);
+    let edits = vec![
+        mv(1, r(0), s(0)),
+        mv(1, r(1), s(2)),
+        mv(3, r(2), s(4)),
+        mv(3, r(3), s(6)),
+        mv(4, s(0), r(0)),
+        mv(4, s(2), r(1)),
+        mv(4, s(4), r(2)),
+        mv(4, s(6), r(3)),
+    ];
+    let mut o = RaOutput { allocs, edits, num_spill_slots: 7, ..Default::default() };
+    sink_spill_stores(&f, &env(6), &mut o);
+    assert_eq!(
+        o.edits,
+        vec![
+            mv(4, r(0), s(0)),
+            mv(4, r(1), s(2)),
+            mv(4, r(2), s(4)),
+            mv(4, r(3), s(6)),
+            mv(4, s(0), r(0)),
+            mv(4, s(2), r(1)),
+            mv(4, s(4), r(2)),
+            mv(4, s(6), r(3)),
+        ]
+    );
+
+    // 3. Backward multi-store sink (`ti < b`): B0 -> B2 -> {B1 (cold, reads), B3 (skips)}.
+    let (f, allocs) = edit_func(&[(j, &[2]), (two, &[3]), (two, &[1, 3]), (j, &[])]);
+    let edits = vec![
+        mv(1, s(0), r(0)),
+        mv(1, s(2), r(1)),
+        mv(1, s(4), r(2)),
+        mv(4, r(0), s(0)),
+        mv(4, r(1), s(2)),
+        mv(4, r(2), s(4)),
+    ];
+    let mut o = RaOutput { allocs, edits, num_spill_slots: 5, ..Default::default() };
+    sink_spill_stores_with(&f, &env(6), &[10, 1, 10, 10], false, &mut o);
+    assert_eq!(
+        o.edits,
+        vec![
+            mv(1, r(0), s(0)),
+            mv(1, r(1), s(2)),
+            mv(1, r(2), s(4)),
+            mv(1, s(0), r(0)),
+            mv(1, s(2), r(1)),
+            mv(1, s(4), r(2)),
+        ]
+    );
+
+    // 4. Two source blocks (B2 and B3) sinking backward into B1 (ti = 1 < 2 < 3)
+    // in the same pass, combining colder-boundary, forward, and backward sinks.
+    // B0 -> B2 -> B3 -> {B1 (cold), B4 (hot)}; B1 -> B4.
+    let (f, allocs) = edit_func(&[(j, &[2]), (two, &[4]), (two, &[3]), (two, &[1, 4]), (j, &[])]);
+    let edits = vec![
+        mv(1, s(0), r(0)),
+        mv(1, s(1), r(1)),
+        mv(1, s(2), r(2)),
+        mv(1, s(3), r(3)),
+        mv(4, r(0), s(0)),
+        mv(4, r(1), s(1)),
+        mv(6, r(2), s(2)),
+        mv(6, r(3), s(3)),
+    ];
+    let mut o = RaOutput { allocs, edits, num_spill_slots: 4, ..Default::default() };
+    sink_spill_stores_with(&f, &env(6), &[16, 1, 16, 16, 16], true, &mut o);
+    assert_eq!(
+        o.edits,
+        vec![
+            mv(1, r(0), s(0)),
+            mv(1, r(2), s(2)),
+            mv(1, r(3), s(3)),
+            mv(1, r(1), s(1)),
+            mv(1, s(0), r(0)),
+            mv(1, s(1), r(1)),
+            mv(1, s(2), r(2)),
+            mv(1, s(3), r(3)),
+        ]
+    );
+}
+
+#[test]
+fn sink_spill_stores_respects_size_and_round_caps_soundly() {
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let r = |n| Loc::Reg(PReg(n));
+    let s = Loc::Stack;
+    let j: &[(Option<u8>, &[u8])] = &[N];
+    let two: &[(Option<u8>, &[u8])] = &[N, N];
+
+    // 1. Exact matrix-size budget boundary: 4 blocks * ceil(129 / 64) = 12 words.
+    let (f, allocs) = edit_func(&[(two, &[1, 2]), (two, &[3]), (j, &[3]), (j, &[])]);
+    let orig = vec![mv(1, r(3), s(0)), mv(1, r(2), s(128)), mv(2, s(0), r(3))];
+    // Just over budget (12 > 11): skips without modifying edits.
+    let mut o = RaOutput { allocs: allocs.clone(), edits: orig.clone(), num_spill_slots: 129, ..Default::default() };
+    sink_spill_stores_with_limits(&f, &env(5), &[], false, SinkLimits { max_words: 11, max_rounds: 16 }, &mut o);
+    assert_eq!(o.edits, orig);
+    // Zero round cap: skips without modifying edits.
+    let mut o = RaOutput { allocs: allocs.clone(), edits: orig.clone(), num_spill_slots: 129, ..Default::default() };
+    sink_spill_stores_with_limits(&f, &env(5), &[], false, SinkLimits { max_words: 12, max_rounds: 0 }, &mut o);
+    assert_eq!(o.edits, orig);
+    // Exactly at budget (12 <= 12): sinks live s0 into B1 and drops dead s128.
+    let mut o = RaOutput { allocs, edits: orig, num_spill_slots: 129, ..Default::default() };
+    sink_spill_stores_with_limits(&f, &env(5), &[], false, SinkLimits { max_words: 12, max_rounds: 16 }, &mut o);
+    assert_eq!(o.edits, vec![mv(2, r(3), s(0)), mv(2, s(0), r(3))]);
+
+    // 2. Round cap soundness on a reverse-ordered CFG chain:
+    // B0 -> B6 -> B5 -> B4 -> B3 -> B2 -> B1 (reloads s0).
+    // Backward liveness in reverse block order needs 6 passes to settle;
+    // stopping earlier leaves `live_in[6]` under-approximated (missing s0).
+    // Bailing out must keep B0's live store to s0 intact!
+    let (f, allocs) = edit_func(&[
+        (two, &[6]),
+        (two, &[]),
+        (j, &[1]),
+        (j, &[2]),
+        (j, &[3]),
+        (j, &[4]),
+        (j, &[5]),
+    ]);
+    let orig = vec![mv(1, r(3), s(0)), mv(1, r(2), s(1)), mv(2, s(0), r(3))];
+    for max_rounds in 0..=5 {
+        let mut o = RaOutput { allocs: allocs.clone(), edits: orig.clone(), num_spill_slots: 2, ..Default::default() };
+        sink_spill_stores_with_limits(&f, &env(5), &[], false, SinkLimits { max_words: MAX_SINK_WORDS, max_rounds }, &mut o);
+        assert_eq!(o.edits, orig, "must bail out soundly at max_rounds={max_rounds}");
+    }
+    // At 6 rounds, liveness settles: live store s0 stays, dead store s1 is dropped.
+    let mut o = RaOutput { allocs, edits: orig, num_spill_slots: 2, ..Default::default() };
+    sink_spill_stores_with_limits(&f, &env(5), &[], false, SinkLimits { max_words: MAX_SINK_WORDS, max_rounds: 6 }, &mut o);
+    assert_eq!(o.edits, vec![mv(1, r(3), s(0)), mv(2, s(0), r(3))]);
+
+    // 3. Default `MAX_SINK_ROUNDS` bailout on a 20-block reverse chain (needs 19 rounds > 16).
+    let mut succs_buf: Vec<[u32; 1]> = Vec::new();
+    for b in 2..=19u32 {
+        succs_buf.push([b - 1]);
+    }
+    let mut blocks: Vec<EditTestBlock<'_>> = vec![(two, &[19]), (two, &[])];
+    for s_arr in &succs_buf {
+        blocks.push((j, s_arr));
+    }
+    let (f, allocs) = edit_func(&blocks);
+    let orig = vec![mv(1, r(3), s(0)), mv(1, r(2), s(1)), mv(2, s(0), r(3))];
+    let mut o = RaOutput { allocs, edits: orig.clone(), num_spill_slots: 2, ..Default::default() };
+    sink_spill_stores(&f, &env(5), &mut o);
+    assert_eq!(o.edits, orig, "default MAX_SINK_ROUNDS must bail out soundly without dropping live s0");
+}
+
+#[test]
+fn sink_spill_stores_many_stores_into_one_block_preserves_order() {
+    const K: u32 = 2000;
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let r0 = Loc::Reg(PReg(0));
+    let j: &[(Option<u8>, &[u8])] = &[N];
+    let two: &[(Option<u8>, &[u8])] = &[N, N];
+
+    // Forward sink of K stores into B1 (before K existing reloads).
+    let (f, allocs) = edit_func(&[(two, &[1, 2]), (two, &[3]), (j, &[3]), (j, &[])]);
+    let mut edits = Vec::with_capacity((2 * K) as usize);
+    for slot in 0..K {
+        edits.push(mv(1, r0, Loc::Stack(slot)));
+    }
+    for slot in 0..K {
+        edits.push(mv(2, Loc::Stack(slot), r0));
+    }
+    let mut o = RaOutput { allocs, edits, num_spill_slots: K, ..Default::default() };
+    sink_spill_stores_with(&f, &env(4), &[10, 1, 10, 1], false, &mut o);
+    assert_eq!(o.edits.len(), (2 * K) as usize);
+    assert!(o.edits.is_sorted_by_key(|e| e.gap));
+    for slot in 0..K {
+        assert_eq!(o.edits[slot as usize], mv(2, r0, Loc::Stack(slot)));
+        assert_eq!(o.edits[(K + slot) as usize], mv(2, Loc::Stack(slot), r0));
+    }
+
+    // Backward sink of K stores from B2 into B1 (`ti = 1 < b = 2`), before K reloads.
+    let (f, allocs) = edit_func(&[(j, &[2]), (two, &[3]), (two, &[1, 3]), (j, &[])]);
+    let mut edits = Vec::with_capacity((2 * K) as usize);
+    for slot in 0..K {
+        edits.push(mv(1, Loc::Stack(slot), r0));
+    }
+    for slot in 0..K {
+        edits.push(mv(4, r0, Loc::Stack(slot)));
+    }
+    let mut o = RaOutput { allocs, edits, num_spill_slots: K, ..Default::default() };
+    sink_spill_stores_with(&f, &env(4), &[10, 1, 10, 10], false, &mut o);
+    assert_eq!(o.edits.len(), (2 * K) as usize);
+    assert!(o.edits.is_sorted_by_key(|e| e.gap));
+    for slot in 0..K {
+        assert_eq!(o.edits[slot as usize], mv(1, r0, Loc::Stack(slot)));
+        assert_eq!(o.edits[(K + slot) as usize], mv(1, Loc::Stack(slot), r0));
+    }
+}
+
+#[test]
+fn regalloc_large_cfg_and_many_spill_slots_stress() {
+    // Part 1: Direct `sink_spill_stores_with` over default `MAX_SINK_WORDS`
+    // (4096 blocks * ceil(4160 / 64) = 266_240 > 1 << 18).
+    let nb_direct = 4096usize;
+    let nslots_direct = 4160u32;
+    assert!(nb_direct * (nslots_direct as usize).div_ceil(64) > MAX_SINK_WORDS);
+    let mut f = RaFunc::default();
+    for b in 0..nb_direct {
+        f.begin_block();
+        f.add_inst(0, 0, NO_CLOBBER);
+        if b == 0 {
+            f.add_inst(0, 0, NO_CLOBBER);
+            f.add_succ(1);
+            f.add_succ(2);
+        } else if b == 1 {
+            f.add_inst(0, 0, NO_CLOBBER);
+            f.add_succ(3);
+        } else if b + 1 < nb_direct {
+            f.add_succ(b as u32 + 1);
+        }
+    }
+    let mv = |gap, from, to| Edit { gap, from, to, class: RegClass::Int };
+    let orig = vec![
+        mv(1, Loc::Reg(PReg(3)), Loc::Stack(0)),
+        mv(1, Loc::Reg(PReg(2)), Loc::Stack(nslots_direct - 1)),
+        mv(2, Loc::Stack(0), Loc::Reg(PReg(3))),
+    ];
+    let mut o = RaOutput { edits: orig.clone(), num_spill_slots: nslots_direct, ..Default::default() };
+    sink_spill_stores_with(&f, &env(5), &[], false, &mut o);
+    assert_eq!(o.edits, orig, "over-budget matrix must skip sinking cleanly");
+
+    // Part 2: Full `RegAllocator::run` + interpreter validation on a large CFG
+    // with > 4100 live spilled values (exceeding `MAX_SINK_WORDS` during regalloc).
+    let nlive = 4160usize;
+    let nchain = 4095usize;
+    let nregs = 4usize;
+    let caller = (0..nregs as u8 - 2).fold(PRegSet::EMPTY, |s, r| s.with(PReg(r)));
+    let mut f = RaFunc::default();
+    let mut insts = Vec::new();
+    let mut vals = Vec::with_capacity(nlive);
+    for _ in 0..nlive {
+        vals.push(f.new_vreg(RegClass::Int));
+    }
+    let acc_init = f.new_vreg(RegClass::Int);
+
+    // B0: define all `nlive` values, clobber all caller-saved regs with a call
+    // (forcing >= nlive - 2 spill slots), fold them into `acc`, then jump into
+    // the long block chain B1 -> B2 -> ... -> B_nchain.
+    f.begin_block();
+    for (idx, &v) in vals.iter().enumerate() {
+        push_ti(&mut f, &mut insts, TI::Const(v, (idx as u64).wrapping_mul(0x9e37_79b9) ^ 0x5a5a), caller);
+    }
+    push_ti(&mut f, &mut insts, TI::Call, caller);
+    push_ti(&mut f, &mut insts, TI::Const(acc_init, 1), caller);
+    let mut acc = acc_init;
+    for &v in &vals {
+        let next = f.new_vreg(RegClass::Int);
+        push_ti(&mut f, &mut insts, TI::Op(next, acc, v, 0), caller);
+        acc = next;
+    }
+    push_ti(&mut f, &mut insts, TI::Jump, caller);
+    f.add_succ(1);
+
+    for b in 1..=nchain {
+        f.begin_block();
+        if b < nchain {
+            push_ti(&mut f, &mut insts, TI::Jump, caller);
+            f.add_succ(b as u32 + 1);
+        } else {
+            push_ti(&mut f, &mut insts, TI::Out(acc), caller);
+            push_ti(&mut f, &mut insts, TI::Ret, caller);
+        }
+    }
+
+    let prog = Prog { f, insts };
+    let e = env(nregs);
+    let o = alloc_checked(&prog, &e);
+    assert_eq!(o.allocs.len(), prog.f.operands.len());
+    assert!(o.edits.is_sorted_by_key(|ed| ed.gap));
+    assert!(
+        prog.f.blocks.len() * (o.num_spill_slots as usize).div_ceil(64) > MAX_SINK_WORDS,
+        "stress test should exceed MAX_SINK_WORDS: blocks={}, slots={}",
+        prog.f.blocks.len(),
+        o.num_spill_slots
+    );
+}
