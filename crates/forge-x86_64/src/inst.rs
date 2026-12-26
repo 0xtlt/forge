@@ -459,6 +459,11 @@ pub mod sse {
     pub const VTESTPD: SseOp = p(0x0F380F);
     /// SSE4.1 `ptest` (`vptest` with VEX): `ZF = (a & b) == 0`, `CF = (!a & b) == 0`.
     pub const PTEST: SseOp = p(0x0F3817);
+    /// SSE4.2 packed string compares (`pcmp{e,i}str{m,i}` / `vpcmp*` with VEX).
+    pub const PCMPESTRM: SseOp = p(0x0F3A60);
+    pub const PCMPESTRI: SseOp = p(0x0F3A61);
+    pub const PCMPISTRM: SseOp = p(0x0F3A62);
+    pub const PCMPISTRI: SseOp = p(0x0F3A63);
     pub const PXOR: SseOp = p(0x0FEF);
     pub const PAND: SseOp = p(0x0FDB);
     pub const PANDN: SseOp = p(0x0FDF);
@@ -911,6 +916,11 @@ pub enum MInst {
     /// SHA-NI `sha256rnds2 rd, rm, <xmm0>`: `rd = sha256rnds2(rn, rm, xmm0)`
     /// (`xmm0` is an implicit use).
     Sha256Rnds2 { rd: Reg, rn: Reg, rm: Reg },
+    /// SSE4.2 packed string compare (`pcmp{e,i}str{m,i}`, or `vpcmp*` under AVX).
+    /// `rn` is `ModRM.reg` (`a`, paired with `eax` when `explicit`) and `rm` is
+    /// `ModRM.rm` (`b`, paired with `edx` when `explicit`). Writes the mask to
+    /// `xmm0` (`mask`) or the index to `ecx` (`!mask`), and updates flags.
+    Pcmpstr { explicit: bool, mask: bool, rn: Reg, rm: Reg, imm: u8 },
     /// rd = op(rn, [mem]) (the memory operand need not be aligned only for
     /// scalar ops; packed ops are used with 16-byte aligned memory).
     VAluMem { op: SseOp, rd: Reg, rn: Reg, mem: AMode },
@@ -1159,6 +1169,15 @@ impl MInst {
                 v(rn, Use);
                 v(rm, Use);
                 v(&mut rr(xmm(0)), Use)
+            }
+            MInst::Pcmpstr { explicit, mask, rn, rm, .. } => {
+                v(rn, Use);
+                v(rm, Use);
+                if *explicit {
+                    v(&mut rr(RAX), Use);
+                    v(&mut rr(RDX), Use);
+                }
+                v(&mut rr(if *mask { xmm(0) } else { RCX }), Def)
             }
             MInst::AluImm { rd, rn, .. }
             | MInst::Un { rd, rn, .. }

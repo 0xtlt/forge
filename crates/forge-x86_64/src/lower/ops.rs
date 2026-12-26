@@ -4188,6 +4188,49 @@ impl<'a> Lower<'a> {
                 let rm = self.reg(args[1]);
                 self.emit(MInst::Crc32 { sz, rd, rn, rm });
             }
+            K::Pcmpstr => {
+                let explicit = spec.name.starts_with("pcmpe");
+                let out_kind = spec.name.as_bytes()[spec.name.len() - 1];
+                let ret_ty = if out_kind == b'm' { Type::V128 } else { Type::I32 };
+                let expected_params: &[Type] = if explicit {
+                    &[Type::V128, Type::I32, Type::V128, Type::I32]
+                } else {
+                    &[Type::V128, Type::V128]
+                };
+                if args.len() != expected_params.len()
+                    || !sig.params.iter().map(|p| p.ty).eq(expected_params.iter().copied())
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != ret_ty
+                {
+                    return unsupported("SSE4.2 pcmpstr intrinsic signature");
+                }
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let (rm, lengths) = if explicit {
+                    let la = self.reg(args[1]);
+                    let rm = self.reg(args[2]);
+                    let lb = self.reg(args[3]);
+                    (rm, Some((la, lb)))
+                } else {
+                    (self.reg(args[1]), None)
+                };
+                if let Some((la, lb)) = lengths {
+                    self.emit(MInst::Mov { rd: rr(RAX), rm: la });
+                    self.emit(MInst::Mov { rd: rr(RDX), rm: lb });
+                }
+                let mask = out_kind == b'm';
+                self.emit(MInst::Pcmpstr { explicit, mask, rn, rm, imm: imm.unwrap() });
+                match out_kind {
+                    b'm' => self.emit(MInst::VMov { rd, rn: rr(xmm(0)) }),
+                    b'i' => self.emit(MInst::Mov { rd, rm: rr(RCX) }),
+                    b'z' => self.emit(MInst::Setcc { cc: Cc::E, rd }),
+                    b'c' => self.emit(MInst::Setcc { cc: Cc::B, rd }),
+                    b's' => self.emit(MInst::Setcc { cc: Cc::S, rd }),
+                    b'o' => self.emit(MInst::Setcc { cc: Cc::O, rd }),
+                    b'a' => self.emit(MInst::Setcc { cc: Cc::A, rd }),
+                    _ => return unsupported(format!("SSE4.2 pcmpstr intrinsic {}", spec.name)),
+                }
+            }
             K::Fma => {
                 if !self.c.fma {
                     return unsupported("FMA3 instructions require the `fma` target feature on x86-64");
@@ -5773,6 +5816,64 @@ block1(v6: i64, v7: i64):
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
         }
+
+        // SSE4.2 packed string compares (all 14 implicit & explicit forms).
+        for (name, explicit, mask, expected_cc) in [
+            ("pcmpistrm", false, true, None),
+            ("pcmpistri", false, false, None),
+            ("pcmpistrz", false, false, Some(Cc::E)),
+            ("pcmpistrc", false, false, Some(Cc::B)),
+            ("pcmpistrs", false, false, Some(Cc::S)),
+            ("pcmpistro", false, false, Some(Cc::O)),
+            ("pcmpistra", false, false, Some(Cc::A)),
+            ("pcmpestrm", true, true, None),
+            ("pcmpestri", true, false, None),
+            ("pcmpestrz", true, false, Some(Cc::E)),
+            ("pcmpestrc", true, false, Some(Cc::B)),
+            ("pcmpestrs", true, false, Some(Cc::S)),
+            ("pcmpestro", true, false, Some(Cc::O)),
+            ("pcmpestra", true, false, Some(Cc::A)),
+        ] {
+            let imm = 0x4cu8;
+            let params = if explicit {
+                vec![Type::V128, Type::I32, Type::V128, Type::I32]
+            } else {
+                vec![Type::V128, Type::V128]
+            };
+            let ret_ty = if mask { Type::V128 } else { Type::I32 };
+            let sig = Signature::new(&params, &[ret_ty]);
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func(&format!("__forge_x86_{name}_{imm}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let ps: Vec<_> = params.iter().map(|&ty| b.append_block_param(entry, ty)).collect();
+            b.switch_to_block(entry);
+            let call = b.call(callee, &ps, &[ret_ty]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx::default();
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls, "{name} must not impose call clobbers");
+            let pos = c
+                .insts
+                .iter()
+                .position(|i| matches!(i, MInst::Pcmpstr { explicit: e, mask: m, imm: k, .. } if *e == explicit && *m == mask && *k == imm))
+                .unwrap_or_else(|| panic!("{name}: missing MInst::Pcmpstr in {:?}", c.insts));
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Pcmpstr { .. })).count(), 1, "{name}");
+            let mi = c.insts[pos];
+            assert!(!mi.keeps_flags(), "{name}: pcmpstr modifies flags");
+            assert!(!mi.reads_flags(), "{name}: pcmpstr does not read flags");
+            assert!(!mi.wants_reuse(), "{name}: pcmpstr is not two-address");
+            assert!(mi.clobbers(&c.call_infos).is_none(), "{name}: uses fixed Def instead of call clobbers");
+            match expected_cc {
+                Some(cc) => assert!(matches!(c.insts[pos + 1], MInst::Setcc { cc: got, .. } if got == cc), "{name}: expected Setcc {cc:?}, got {:?}", c.insts[pos + 1]),
+                None if mask => assert!(matches!(c.insts[pos + 1], MInst::VMov { rn, .. } if rn == rr(xmm(0))), "{name}: expected VMov from xmm0"),
+                None => assert!(matches!(c.insts[pos + 1], MInst::Mov { rm, .. } if rm == rr(RCX)), "{name}: expected Mov from rcx"),
+            }
+        }
     }
 
     #[test]
@@ -6741,6 +6842,15 @@ block0(x: {ty}):
                     "crc32_64" => (vec![Type::I64, Type::I64], vec![Type::I64]),
                     other => panic!("unexpected crc32 op {other}"),
                 },
+                K::Pcmpstr => {
+                    let params = if spec.name.starts_with("pcmpe") {
+                        vec![Type::V128, Type::I32, Type::V128, Type::I32]
+                    } else {
+                        vec![Type::V128, Type::V128]
+                    };
+                    let ret = if spec.name.ends_with('m') { Type::V128 } else { Type::I32 };
+                    (params, vec![ret])
+                }
                 K::Avx2Binary256 | K::Avx2BinaryImm256 | K::Vpclmulqdq256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
                 K::Avx2ShiftCount256 | K::Avx2Insert128 => (vec![Type::V256, Type::V128], vec![Type::V256]),
                 K::Avx2ShiftImm256 | K::Avx2Unary256 | K::Avx2UnaryImm256 => (vec![Type::V256], vec![Type::V256]),
