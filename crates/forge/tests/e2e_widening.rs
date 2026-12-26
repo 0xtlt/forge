@@ -60,6 +60,59 @@ int main(void) {
 "#, forge::OptLevel::O3);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn signed_byte_dot_product_handles_extreme_inputs_and_tails() {
+    require_cc!();
+    if !common::test_triple().starts_with("x86_64") || !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let ir = r#"
+func @byte_dot(i64, i64, i64) -> i32 export target_features "avx2" {
+block0(a: i64, b: i64, n: i64):
+  zero = iconst.i64 0
+  seed = iconst.i32 2147483647
+  empty = icmp eq n, zero
+  brif empty, block2(seed), block1(zero, seed)
+block1(i: i64, sum: i32):
+  pa = iadd a, i
+  pb = iadd b, i
+  x = load.i8 pa
+  y = load.i8 pb
+  ax = sext.i32 x
+  by = sext.i32 y
+  prod = imul ax, by
+  next = iadd sum, prod
+  one = iconst.i64 1
+  j = iadd i, one
+  more = icmp ult j, n
+  brif more, block1(j, next), block2(next)
+block2(r: i32):
+  return r
+}
+"#;
+    let opt = forge::OptLevel::O3;
+    let obj = common::compile_ir(ir, opt);
+    assert!(obj.windows(4).any(|w| w[0] == 0xc4 && w[1] & 31 == 2 && w[2] & 7 == 5 && w[3] == 0x21), "missing vpmovsxbd");
+    common::run_opt("signed_byte_dot", ir, r#"
+#include <stdint.h>
+uint32_t byte_dot(const int8_t *, const int8_t *, uint64_t);
+int main(void) {
+    int8_t x[259], y[259];
+    for (unsigned i = 0; i < 259; ++i) {
+        x[i] = (int)(i % 256) - 128;
+        y[i] = (int)((i * 73) % 256) - 128;
+    }
+    uint32_t sum = INT32_MAX;
+    for (unsigned n = 0; n <= 257; ++n) {
+        if (byte_dot(x + 1, y + 2, n) != sum) return 1;
+        if (n < 257) sum += (uint32_t)(x[n + 1] * y[n + 2]);
+    }
+    return 0;
+}
+"#, opt);
+}
+
 /// 64-bit lane multiplies of 32-bit operands, as `_mm_mul_epu32`,
 /// `_mm_mul_epi32` and their AVX2 versions reach the backend, next to the
 /// multiplies that need all 64 bits of their operands.

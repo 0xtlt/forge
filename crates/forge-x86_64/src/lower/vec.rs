@@ -2247,6 +2247,70 @@ impl<'a> Lower<'a> {
         Some(self.reg(lo))
     }
 
+    /// An arithmetic shift after a shuffle into the high byte of every
+    /// lane sign-extends the selected bytes. Both halves must widen one
+    /// contiguous prefix of the same source, in order.
+    fn signed_byte_input(&self, v: Value, user: Inst) -> Option<(SseOp, Value, [Inst; 5], [Value; 5])> {
+        let inst = self.fusable(v, user)?;
+        let InstData::VConcat { args: [lo, hi] } = *self.f.inst(inst) else { return None };
+        let half = |v, high| {
+            let shift = self.fusable(v, inst)?;
+            let InstData::VBinary { op: BinaryOp::Sshr, shape, args: [a, amount] } = *self.f.inst(shift) else {
+                return None;
+            };
+            let (op, to) = match (shape, self.splat_const(amount, shape)?) {
+                (VecShape::I16x8, 8) => (sse::PMOVSXBW, 2),
+                (VecShape::I32x4, 24) => (sse::PMOVSXBD, 4),
+                _ => return None,
+            };
+            let shuffle = self.fusable(a, shift)?;
+            let InstData::Shuffle { args: [src, zero], idx } = *self.f.inst(shuffle) else { return None };
+            if self.splat_const(zero, VecShape::I64x2) != Some(0) {
+                return None;
+            }
+            // The shift discards the low bytes of each shuffled lane.
+            let first = if high { 16 / to } else { 0 };
+            for (lane, bytes) in idx.chunks_exact(to).enumerate() {
+                if bytes[to - 1] as usize != first + lane {
+                    return None;
+                }
+            }
+            Some((op, self.f.resolve(src), shift, shuffle, zero, amount))
+        };
+        let (op, src, sl, pl, zl, al) = half(lo, false)?;
+        let (other, dup, sh, ph, zh, ah) = half(hi, true)?;
+        if op != other || src != dup || sl == sh || pl == ph {
+            return None;
+        }
+        Some((op, src, [inst, sl, sh, pl, ph], [zl, zh, al, ah, dup]))
+    }
+
+    /// Keep a signed byte product in three AVX2 instructions when
+    /// both inputs can be read directly by the widening operations.
+    fn try_signed_byte_product(&mut self, inst: Inst, args: [Value; 2], mul: SseOp, rd: Reg) -> bool {
+        let Some(a) = self.signed_byte_input(args[0], inst) else { return false };
+        let Some(b) = self.signed_byte_input(args[1], inst) else { return false };
+        let [rn, rm] = [a, b].map(|(op, src, defs, dead)| {
+            for d in defs {
+                self.fuse(d);
+            }
+            for v in dead {
+                self.consume(v);
+            }
+            let rd = self.new_vec();
+            let read_bytes = if op == sse::PMOVSXBD { 8 } else { 16 };
+            if let Some(mem) = self.pmovzx_mem_operand(src, inst, read_bytes) {
+                self.emit(MInst::VexUnMem256 { op, rd, mem });
+            } else {
+                let rn = self.reg(src);
+                self.emit(MInst::VexUn256 { op, rd, rn });
+            }
+            rd
+        });
+        self.emit(MInst::VexAlu256 { op: mul, rd, rn, rm });
+        true
+    }
+
     /// Matches `VConcat(Shuffle([src, 0], lo), Shuffle([src, 0], hi))` into one AVX2 `vpmovzx* ymm, xmm`.
     #[allow(clippy::type_complexity)]
     fn vconcat_pmovzx(&self, lo: Value, hi: Value, inst: Inst) -> Option<(SseOp, Value, Inst, Inst, Value, Value, Value)> {
@@ -3270,6 +3334,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(o) = self.native_vbinary256(op, shape) {
+            if matches!(o, sse::PMULLW | sse::PMULLD) && self.try_signed_byte_product(inst, args, o, rd) {
+                return Ok(());
+            }
             let comm = match op {
                 BinaryOp::Band
                 | BinaryOp::Bor
@@ -5420,6 +5487,78 @@ block0(a: v128):
         let insts = lower(src_vpmovzxwd);
         assert_eq!(n(&insts, |i| matches!(i, MInst::VexUn256 { op: sse::PMOVZXWD, .. })), 1, "{insts:#?}");
         assert_eq!(n(&insts, |i| matches!(i, MInst::VConcat { .. })), 0, "{insts:#?}");
+    }
+
+    #[test]
+    fn signed_byte_product_needs_contiguous_lanes_from_each_source() {
+        for (dst_bytes, shape, wide, expected) in [
+            (2, "i16x8", "i16x16", sse::PMOVSXBW),
+            (4, "i32x4", "i32x8", sse::PMOVSXBD),
+        ] {
+            let idx = |base| {
+                let mut mask = [16u8; 16];
+                for (i, dst) in mask.chunks_exact_mut(dst_bytes).enumerate() {
+                    dst[dst_bytes - 1] = (base + i) as u8;
+                }
+                mask
+            };
+            let lo = idx(0);
+            let hi = idx(16 / dst_bytes);
+            let amount = (dst_bytes - 1) * 8;
+            let ir = format!(r#"
+func @f(v128, v128) -> v256 export target_features "avx2" {{
+block0(a: v128, b: v128):
+  z = vconst 0, 0
+  l = shuffle a, z, {lo:?}
+  h = shuffle a, z, {hi:?}
+  c = iconst.i{bits} {amount}
+  k = splat.{shape} c
+  x = vsshr.{shape} l, k
+  y = vsshr.{shape} h, k
+  a2 = vconcat x, y
+  m = shuffle b, z, {lo:?}
+  n = shuffle b, z, {hi:?}
+  a3 = vsshr.{shape} m, k
+  b3 = vsshr.{shape} n, k
+  b2 = vconcat a3, b3
+  r = vimul.{wide} a2, b2
+  return r
+}}
+"#, bits = dst_bytes * 8);
+            let count = |s: &str| n(&lower(s), |i| matches!(i, MInst::VexUn256 { op, .. } if *op == expected));
+            assert_eq!(count(&ir), 2);
+            let mut swapped = hi;
+            swapped.swap(15, 15 - dst_bytes);
+            for wrong in [
+                ir.replace("h = shuffle a", "h = shuffle b"),
+                ir.replace("y = vsshr", "y = vushr"),
+                ir.replace(&format!("{hi:?}"), &format!("{swapped:?}")),
+                ir.replace("vconcat x, y", "vconcat y, x"),
+                ir.replace("a2, b2", "a2, a2"),
+                ir.replace("y = vsshr", "y = vishl"),
+                ir.replace(&format!(" {amount}\n"), " 3\n"),
+            ] {
+                assert_eq!(count(&wrong), 0, "{wrong}");
+            }
+            let load = if expected == sse::PMOVSXBD {
+                "d = load.i64 p\n  a = splat.i64x2 d"
+            } else {
+                "a = load.v128 p"
+            };
+            let mem_ir = ir
+                .replace("@f(v128, v128)", "@f(i64, v128)")
+                .replace("block0(a: v128, b: v128):", &format!("block0(p: i64, b: v128):\n  {load}"));
+            let folded = |s: &str| n(&lower(s), |i| matches!(i, MInst::VexUnMem256 { op, .. } if *op == expected));
+            assert_eq!(folded(&mem_ir), 1);
+            for unfused in [
+                mem_ir.replace(" p\n", " volatile p\n"),
+                mem_ir.replace("  r = vimul", "  store b, p\n  r = vimul"),
+                mem_ir.replace("  return r", "  store a, p\n  return r"),
+            ] {
+                assert_eq!(folded(&unfused), 0, "{unfused}");
+                assert_eq!(count(&unfused), 2, "{unfused}");
+            }
+        }
     }
 
     #[test]
