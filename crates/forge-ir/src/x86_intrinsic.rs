@@ -53,6 +53,9 @@ pub enum X86IntrinsicKind {
     Bmi,
     /// SSE4.2 CRC-32C accumulation (8/16/32/64-bit source).
     Crc32,
+    /// SSE4.2 packed string compare (`pcmp{i,e}str{m,i,z,c,s,o,a}`):
+    /// `(v128, v128) -> v128|i32` (implicit) or `(v128, i32, v128, i32) -> v128|i32` (explicit).
+    Pcmpstr,
     /// Two-operand 256-bit AVX2 integer vector op, or `vpermps`: `(v256, v256) -> v256`.
     Avx2Binary256,
     /// Two-operand 256-bit AVX2 integer vector op with an immediate byte: `(v256, v256) -> v256`.
@@ -463,6 +466,22 @@ pub const X86_INTRINSICS: &[X86IntrinsicSpec] = &[
     spec("crc32_16", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
     spec("crc32_32", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
     spec("crc32_64", X86IntrinsicKind::Crc32, X86ImmKind::None, true),
+
+    // SSE4.2 packed string compares: implicit (v128, v128) and explicit (v128, i32, v128, i32).
+    spec("pcmpistrm", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpistri", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpistrz", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpistrc", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpistrs", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpistro", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpistra", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestrm", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestri", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestrz", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestrc", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestrs", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestro", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
+    spec("pcmpestra", X86IntrinsicKind::Pcmpstr, X86ImmKind::U8, true),
 
     // AVX2 256-bit integer binary ops: (v256, v256) -> v256.
     spec("vpaddsb_256", X86IntrinsicKind::Avx2Binary256, X86ImmKind::None, true),
@@ -1163,6 +1182,23 @@ mod tests {
                 assert_eq!((spec.kind, spec.pure, imm), (X86IntrinsicKind::F16cTruncate, true, Some(round)));
             }
             for bad in [truncate.clone(), format!("{truncate}_256"), format!("{truncate}_-1")] {
+                assert!(lookup_x86_intrinsic(&bad).is_none(), "`{bad}` should be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn sse42_pcmpstr_entries_are_pure_and_take_any_u8_control() {
+        for name in [
+            "pcmpistrm", "pcmpistri", "pcmpistrz", "pcmpistrc", "pcmpistrs", "pcmpistro", "pcmpistra",
+            "pcmpestrm", "pcmpestri", "pcmpestrz", "pcmpestrc", "pcmpestrs", "pcmpestro", "pcmpestra",
+        ] {
+            let base = format!("{X86_INTRINSIC_PREFIX}{name}");
+            for imm in 0..=255u8 {
+                let (spec, got) = lookup_x86_intrinsic(&format!("{base}_{imm}")).unwrap();
+                assert_eq!((spec.kind, spec.pure, got), (X86IntrinsicKind::Pcmpstr, true, Some(imm)));
+            }
+            for bad in [base.clone(), format!("{base}_256"), format!("{base}_-1")] {
                 assert!(lookup_x86_intrinsic(&bad).is_none(), "`{bad}` should be rejected");
             }
         }

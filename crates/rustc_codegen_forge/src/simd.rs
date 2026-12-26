@@ -10620,9 +10620,23 @@ fn codegen_x86_pcmpstr<'tcx>(
     ret: CPlace<'tcx>,
     span: Span,
 ) {
-    let spec = base.strip_prefix("pcmp").unwrap_or("");
-    let explicit = spec.starts_with('e');
-    let kind = spec.chars().last().unwrap_or('i');
+    let (explicit, kind) = match base {
+        "pcmpistrm" => (false, 'm'),
+        "pcmpistri" => (false, 'i'),
+        "pcmpistriz" => (false, 'z'),
+        "pcmpistric" => (false, 'c'),
+        "pcmpistris" => (false, 's'),
+        "pcmpistrio" => (false, 'o'),
+        "pcmpistria" => (false, 'a'),
+        "pcmpestrm" => (true, 'm'),
+        "pcmpestri" => (true, 'i'),
+        "pcmpestriz" => (true, 'z'),
+        "pcmpestric" => (true, 'c'),
+        "pcmpestris" => (true, 's'),
+        "pcmpestrio" => (true, 'o'),
+        "pcmpestria" => (true, 'a'),
+        _ => fx.tcx.dcx().span_fatal(span, format!("unsupported SSE4.2 string compare `{base}`")),
+    };
     let arg = |fx: &mut FunctionCx<'_, '_, 'tcx>, i: usize| codegen_operand(fx, &args[i].node);
     let (ia, ib, iimm) = if explicit { (0, 2, 4) } else { (0, 1, 2) };
     let imm = arg(fx, iimm).load_scalar(fx);
@@ -10630,6 +10644,21 @@ fn codegen_x86_pcmpstr<'tcx>(
         fx.tcx.dcx().span_fatal(span, "SSE4.2 string compare control must be an immediate byte");
     };
     let (a, b) = (arg(fx, ia).load_scalar(fx), arg(fx, ib).load_scalar(fx));
+    if is_x86_64(fx) {
+        let ret_ty = if kind == 'm' { Type::V128 } else { Type::I32 };
+        let name = format!("__forge_x86_pcmp{}str{kind}_{imm}", if explicit { 'e' } else { 'i' });
+        let r = if explicit {
+            let la = arg(fx, 1).load_scalar(fx);
+            let lb = arg(fx, 3).load_scalar(fx);
+            let la = if fx.bcx.ty(la) == Type::I32 { la } else { fx.bcx.int_cast(la, Type::I32, true) };
+            let lb = if fx.bcx.ty(lb) == Type::I32 { lb } else { fx.bcx.int_cast(lb, Type::I32, true) };
+            fx.lib_call(&name, &[Type::V128, Type::I32, Type::V128, Type::I32], &[ret_ty], &[a, la, b, lb])[0]
+        } else {
+            fx.lib_call(&name, &[Type::V128, Type::V128], &[ret_ty], &[a, b])[0]
+        };
+        ret.write_cvalue(fx, CValue::by_val(r, ret.layout()));
+        return;
+    }
     let (words, signed, mode, polarity) = (imm & 1 != 0, imm & 2 != 0, (imm >> 2) & 3, (imm >> 4) & 3);
     let n: i64 = if words { 8 } else { 16 };
     let full: i64 = (1 << n) - 1;
