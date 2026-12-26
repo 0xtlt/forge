@@ -2,10 +2,93 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
+
+/// Checks whether `needle` appears in raw `object` bytes or inside any
+/// decompressed ELF `SHF_COMPRESSED` (zlib or zstd) section.
+fn object_contains_bytes(object: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if object.windows(needle.len()).any(|w| w == needle) {
+        return true;
+    }
+    if !object.starts_with(b"\x7fELF") || object.len() < 0x34 {
+        return false;
+    }
+    let is64 = match object[4] {
+        1 => false,
+        2 => true,
+        _ => return false,
+    };
+    if is64 && object.len() < 0x40 {
+        return false;
+    }
+    let be = match object[5] {
+        1 => false,
+        2 => true,
+        _ => return false,
+    };
+    let u16_at = |buf: &[u8], off: usize| {
+        let b: [u8; 2] = buf[off..off + 2].try_into().unwrap();
+        if be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+    };
+    let u32_at = |buf: &[u8], off: usize| {
+        let b: [u8; 4] = buf[off..off + 4].try_into().unwrap();
+        if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+    };
+    let u64_at = |buf: &[u8], off: usize| {
+        let b: [u8; 8] = buf[off..off + 8].try_into().unwrap();
+        if be { u64::from_be_bytes(b) } else { u64::from_le_bytes(b) }
+    };
+    let (shoff, shentsize, mut shnum) = if is64 {
+        (u64_at(object, 0x28) as usize, u16_at(object, 0x3a) as usize, u16_at(object, 0x3c) as usize)
+    } else {
+        (u32_at(object, 0x20) as usize, u16_at(object, 0x2e) as usize, u16_at(object, 0x30) as usize)
+    };
+    if shoff == 0 || shentsize < if is64 { 0x40 } else { 0x28 } {
+        return false;
+    }
+    if shnum == 0 {
+        let sh0 = &object[shoff..shoff + shentsize];
+        shnum = if is64 { u64_at(sh0, 0x20) as usize } else { u32_at(sh0, 0x14) as usize };
+    }
+    for i in 0..shnum {
+        let h = &object[shoff + i * shentsize..shoff + (i + 1) * shentsize];
+        let (ty, flags, off, size) = if is64 {
+            (u32_at(h, 4), u64_at(h, 8), u64_at(h, 0x18) as usize, u64_at(h, 0x20) as usize)
+        } else {
+            (u32_at(h, 4), u64::from(u32_at(h, 8)), u32_at(h, 0x10) as usize, u32_at(h, 0x14) as usize)
+        };
+        if ty == 0 || ty == 8 || (flags & 0x800) == 0 {
+            continue;
+        }
+        let sec = &object[off..off + size];
+        let (ch_type, ch_size, payload) = if is64 {
+            (u32_at(sec, 0), u64_at(sec, 8) as usize, &sec[24..])
+        } else {
+            (u32_at(sec, 0), u32_at(sec, 4) as usize, &sec[12..])
+        };
+        let decoded = match ch_type {
+            1 => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, ch_size).unwrap(),
+            2 => {
+                let mut dec = zstd::stream::read::Decoder::with_buffer(payload).unwrap();
+                let mut out = Vec::with_capacity(ch_size);
+                dec.read_to_end(&mut out).unwrap();
+                out
+            }
+            other => panic!("unexpected ELF compression type {other}"),
+        };
+        if decoded.windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+    }
+    false
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -22,14 +105,14 @@ impl Fixture {
     /// `cc` is an alias of forge, and the compiler behind it a program that
     /// notes each run and calls the system's.
     fn new(name: &str) -> Fixture {
-        Fixture::new_with_options(name, false)
+        Fixture::new_with_options(name, false, None)
     }
 
     fn new_without_prefix_map(name: &str) -> Fixture {
-        Fixture::new_with_options(name, true)
+        Fixture::new_with_options(name, true, None)
     }
 
-    fn new_with_options(name: &str, reject_prefix_map: bool) -> Fixture {
+    fn new_with_options(name: &str, reject_prefix_map: bool, extra_compile_flag: Option<&str>) -> Fixture {
         let dir = std::env::temp_dir().join(format!("forge-native-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (wrappers, tools) = (dir.join("cache/native-wrappers/x"), dir.join("tools"));
@@ -47,6 +130,18 @@ impl Fixture {
         } else {
             ""
         };
+        let extra = match extra_compile_flag {
+            Some(flag) => format!(
+                "char **call_argv = argv;\n\
+                 if (!strcmp(kind, \"compile\")) {{\n\
+                   call_argv = malloc((size_t)(argc + 2) * sizeof(char *));\n\
+                   for (int i = 0; i < argc; i++) call_argv[i] = argv[i];\n\
+                   call_argv[argc] = \"{flag}\";\n\
+                   call_argv[argc + 1] = NULL;\n\
+                 }}\n"
+            ),
+            None => "char **call_argv = argv;\n".to_string(),
+        };
         fs::write(
             &counter,
             format!(
@@ -61,15 +156,16 @@ impl Fixture {
                  FILE *a = fopen(\"{}\", \"a\");\n\
                  for (int i = 1; i < argc; i++) {{ fprintf(a, \"%s%s\", i > 1 ? \" \" : \"\", argv[i]); }}\n\
                  fprintf(a, \"\\n\"); fclose(a);\n\
+                 {extra}\
                  const char *hook = getenv(\"FORGE_TEST_AFTER_COMPILE\");\n\
                  if (hook && !strcmp(kind, \"compile\")) {{\n\
                    pid_t p = fork();\n\
-                   if (p == 0) {{ argv[0] = (char *)real; execv(argv[0], argv); _exit(127); }}\n\
+                   if (p == 0) {{ call_argv[0] = (char *)real; execv(call_argv[0], call_argv); _exit(127); }}\n\
                    int st = 0; waitpid(p, &st, 0);\n\
                    int rc = system(hook); (void)rc;\n\
                    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;\n\
                  }}\n\
-                 argv[0] = (char *)real; execv(argv[0], argv); return 127; }}\n",
+                 call_argv[0] = (char *)real; execv(call_argv[0], call_argv); return 127; }}\n",
                 dir.join("runs").display(),
                 dir.join("argvs").display(),
             ),
@@ -222,9 +318,9 @@ fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
     for worktree in ["one", "two"] {
         let needle = f.dir.join(worktree);
         let needle = needle.to_str().unwrap().as_bytes();
-        assert!(!one.windows(needle.len()).any(|w| w == needle), "target_dir leaked for {worktree}");
+        assert!(!object_contains_bytes(&one, needle), "target_dir leaked for {worktree}");
     }
-    assert!(one.windows(b"/forge-target/".len()).any(|w| w == b"/forge-target/"));
+    assert!(object_contains_bytes(&one, b"/forge-target/"));
 
     // Sibling directories such as `<target_dir>-other` must NOT be remapped.
     let out = f.out("one");
@@ -236,9 +332,9 @@ fn target_dir_debug_paths_are_remapped_and_shared_across_worktrees() {
     let sib_inc = format!("-I{}", sibling.display());
     assert!(f.cc(&["-g", &sib_inc, "-c", "sib.c", "-o", sib_obj.to_str().unwrap()], &[("OUT_DIR", &out)]).status.success());
     let sib_bytes = fs::read(&sib_obj).unwrap();
-    assert!(!sib_bytes.windows(b"/forge-target-other".len()).any(|w| w == b"/forge-target-other"));
+    assert!(!object_contains_bytes(&sib_bytes, b"/forge-target-other"));
     let sib_needle = sibling.to_str().unwrap().as_bytes();
-    assert!(sib_bytes.windows(sib_needle.len()).any(|w| w == sib_needle));
+    assert!(object_contains_bytes(&sib_bytes, sib_needle));
 }
 
 #[test]
@@ -269,10 +365,10 @@ fn an_object_with_a_path_stays_where_the_path_is_right() {
     let one_needle = one_needle.to_str().unwrap().as_bytes();
     let two_needle = f.dir.join("two");
     let two_needle = two_needle.to_str().unwrap().as_bytes();
-    assert!(one.windows(one_needle.len()).any(|w| w == one_needle));
-    assert!(two.windows(two_needle.len()).any(|w| w == two_needle));
-    assert!(!one.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
-    assert!(!two.windows(one_needle.len()).any(|w| w == one_needle));
+    assert!(object_contains_bytes(&one, one_needle));
+    assert!(object_contains_bytes(&two, two_needle));
+    assert!(!object_contains_bytes(&one, b"/forge-workspace"));
+    assert!(!object_contains_bytes(&two, one_needle));
     build("two", "-g");
     assert_eq!(f.compilations(), 2);
     build("one", "-g0");
@@ -300,12 +396,90 @@ fn compiler_without_file_prefix_map_falls_back_without_leaking_paths() {
     assert_eq!(f.compilations(), 2);
     let needle = f.dir.join("one");
     let needle = needle.to_str().unwrap().as_bytes();
-    assert!(!two.windows(needle.len()).any(|w| w == needle));
+    assert!(!object_contains_bytes(&two, needle));
     build("two", "-g");
     assert_eq!(f.compilations(), 2);
     build("one", "-g0");
     build("two", "-g0");
     assert_eq!(f.compilations(), 3);
+}
+
+#[test]
+fn compressed_elf_debug_sections_prevent_cross_worktree_path_leaks() {
+    let probe_dir = std::env::temp_dir().join(format!("forge-native-gz-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&probe_dir);
+    fs::create_dir_all(&probe_dir).unwrap();
+    let probe_c = probe_dir.join("probe.c");
+    fs::write(&probe_c, "int f(int x) { return x + 1; }\n").unwrap();
+    let supported_modes: Vec<(&str, &str)> = [("zlib", "-gz=zlib"), ("zstd", "-gz=zstd")]
+        .into_iter()
+        .filter(|(tag, flag)| {
+            let probe_o = probe_dir.join(format!("probe-{tag}.o"));
+            Command::new("/usr/bin/cc")
+                .args(["-g", flag, "-c", probe_c.to_str().unwrap(), "-o", probe_o.to_str().unwrap()])
+                .output()
+                .is_ok_and(|o| o.status.success())
+                && fs::read(&probe_o).is_ok_and(|b| b.starts_with(b"\x7fELF"))
+        })
+        .collect();
+    let _ = fs::remove_dir_all(&probe_dir);
+
+    let gen_h: String = (0..12)
+        .map(|i| format!("int fn_{i}(int x) {{ int y = x * {}; return y + {i}; }}\n", i + 2))
+        .collect();
+
+    for (tag, flag) in supported_modes {
+        // 1. Without `-ffile-prefix-map`, compressed DWARF embeds `one`'s path inside
+        //    `SHF_COMPRESSED` debug sections; forge must detect it and stay exact-keyed.
+        let f = Fixture::new_with_options(&format!("compressed-{tag}-no-remap"), true, Some(flag));
+        f.write("a.c", "#include \"gen.h\"\n");
+        let build = |worktree: &str| {
+            let out = f.out(worktree);
+            fs::write(out.join("gen.h"), &gen_h).unwrap();
+            let object = out.join("a.o");
+            let include = format!("-I{}", out.display());
+            let res = f.cc(&["-g", &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]);
+            assert!(res.status.success(), "{tag}: {}", String::from_utf8_lossy(&res.stderr));
+            fs::read(object).unwrap()
+        };
+        let one = build("one");
+        let two = build("two");
+        let one_needle = f.dir.join("one");
+        let one_needle = one_needle.to_str().unwrap().as_bytes();
+        let two_needle = f.dir.join("two");
+        let two_needle = two_needle.to_str().unwrap().as_bytes();
+        assert!(
+            !one.windows(one_needle.len()).any(|w| w == one_needle),
+            "{tag}: expected compiler to compress debug section containing path"
+        );
+        assert!(object_contains_bytes(&one, one_needle), "{tag}: expected path inside compressed DWARF");
+        assert_eq!(f.compilations(), 2, "{tag}: compressed DWARF path leak must not share across worktrees");
+        assert!(!object_contains_bytes(&two, one_needle), "{tag}: worktree one path leaked into worktree two");
+        assert!(object_contains_bytes(&two, two_needle), "{tag}: worktree two path missing from compressed DWARF");
+        build("two");
+        assert_eq!(f.compilations(), 2, "{tag}: exact-key cache hit must still work");
+
+        // 2. With `-ffile-prefix-map`, target paths are remapped to `/forge-target/`,
+        //    so compressed debug sections stay clean and share across worktrees.
+        let f_shared = Fixture::new_with_options(&format!("compressed-{tag}-remapped"), false, Some(flag));
+        f_shared.write("a.c", "#include \"gen.h\"\n");
+        let build_shared = |worktree: &str| {
+            let out = f_shared.out(worktree);
+            fs::write(out.join("gen.h"), &gen_h).unwrap();
+            let object = out.join("a.o");
+            let include = format!("-I{}", out.display());
+            let res = f_shared.cc(&["-g", &include, "-c", "a.c", "-o", object.to_str().unwrap()], &[("OUT_DIR", &out)]);
+            assert!(res.status.success(), "{tag} shared: {}", String::from_utf8_lossy(&res.stderr));
+            fs::read(object).unwrap()
+        };
+        let s1 = build_shared("one");
+        let s2 = build_shared("two");
+        assert_eq!(s1, s2, "{tag}: remapped compressed object should share across worktrees");
+        assert_eq!(f_shared.compilations(), 1, "{tag}: remapped compressed object should hit shared cache");
+        let s1_needle = f_shared.dir.join("one");
+        assert!(!object_contains_bytes(&s1, s1_needle.to_str().unwrap().as_bytes()));
+        assert!(object_contains_bytes(&s1, b"/forge-target/"));
+    }
 }
 
 #[test]
@@ -331,9 +505,9 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
     );
     assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
     let asan_bytes = fs::read(&asan_obj).unwrap();
-    assert!(asan_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in asan object");
-    assert!(!asan_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
-    assert!(!asan_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+    assert!(object_contains_bytes(&asan_bytes, needle), "expected real path in asan object");
+    assert!(!object_contains_bytes(&asan_bytes, b"/forge-target"));
+    assert!(!object_contains_bytes(&asan_bytes, b"/forge-workspace"));
 
     // Coverage compiles (`--coverage`, plus `-fprofile-instr-generate -fcoverage-mapping`
     // when supported by the system compiler): no prefix map.
@@ -354,9 +528,9 @@ fn passthrough_and_coverage_compiles_are_not_remapped() {
         let res = f.cc(&args, &[("OUT_DIR", &out), ("__FORGE_WORKSPACE_ROOT", &ws)]);
         assert!(res.status.success(), "{obj_name}: {}", String::from_utf8_lossy(&res.stderr));
         let cov_bytes = fs::read(&cov_obj).unwrap();
-        assert!(cov_bytes.windows(needle.len()).any(|w| w == needle), "expected real path in {obj_name}");
-        assert!(!cov_bytes.windows(b"/forge-target".len()).any(|w| w == b"/forge-target"));
-        assert!(!cov_bytes.windows(b"/forge-workspace".len()).any(|w| w == b"/forge-workspace"));
+        assert!(object_contains_bytes(&cov_bytes, needle), "expected real path in {obj_name}");
+        assert!(!object_contains_bytes(&cov_bytes, b"/forge-target"));
+        assert!(!object_contains_bytes(&cov_bytes, b"/forge-workspace"));
         expected_compiles += 1;
     }
 
