@@ -1224,7 +1224,9 @@ the paths of its own checkout, so cargo notices the next edit there.
 A unit that knows where it was compiled is never given to another checkout:
 
 * an output that still holds the root's path is not stored (`FORGE_VERBOSE=1`
-  says `output embeds the workspace path`);
+  says `output embeds the workspace path`). The middle of a longer name
+  (`/work` in `src/work_list.rs`) is not the root, where the format of the
+  output says where the string ends;
 * a crate that reads `env!("CARGO_MANIFEST_DIR")` is stored for its checkout
   only, and so is one that can load a proc-macro which looks that variable
   up when it runs (it may read files of the package that rustc knows nothing
