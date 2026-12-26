@@ -89,7 +89,8 @@ another path) is conditional:
 |---|---|---|
 | What `forge store path` prints (`$FORGE_HOME/store` by default) | Yes, the one that matters | Compiled units and their output blobs |
 | `$FORGE_HOME/native-cache` | Only if build scripts compile C/C++ | C/C++ and assembly objects from build scripts. Used on Unix only, when `ccache` is not on `PATH` or `FORGE_NATIVE_CACHE=1` is set; `FORGE_NATIVE_CACHE=0` and `--no-store` turn it off. It stays under `$FORGE_HOME` when `FORGE_STORE` or `[store] path` moves the store |
-| `$FORGE_HOME/cache` | No | `rustc` probe answers and compiler wrappers, keyed by the path, size, inode and timestamps of the installed tools, which a fresh runner changes |
+| `$FORGE_HOME/cache/toolchain-*` | If the runner image ships the Rust toolchain, as hosted Windows images do | A small record of the digests of the installed toolchain's files. Without it, the first build hashes the whole installation. See [Toolchain already on the runner](#toolchain-already-on-the-runner) |
+| The rest of `$FORGE_HOME/cache` | No | `rustc` probe answers and compiler wrappers, keyed by the path, size, inode and timestamps of the installed tools, which a fresh runner changes |
 | `$FORGE_HOME/index-cache` | Only for `forge outdated --offline` | crates.io index responses that `forge outdated` saves and reads. `forge audit` does not use it |
 | `$FORGE_HOME/advisory-db` | Optional, for `forge audit` | Shallow clone of the RustSec advisory database, refreshed at most hourly (`--no-fetch` stays offline) |
 | `target/` | No | The store already makes it disposable; caching it duplicates data |
@@ -154,6 +155,26 @@ does to the cache size.
 
 This writes one entry per main run. GitHub evicts the least recently used
 entries when the repository reaches its cache limit (10 GB by default).
+
+### Toolchain already on the runner
+
+Before the first build that uses the store, Forge hashes the files of the Rust
+installation, so that two installations with the same contents share their
+units. It keeps the digests in `$FORGE_HOME/cache/toolchain-*`, and later
+builds only check that the files are the same. A fresh runner has no such
+record: on hosted Windows runners, the startup step that includes the hashing
+took 25 to 39 s, and 0.04 to 0.39 s with the record of an earlier run
+([issue #1808](https://github.com/0xtlt/forge/issues/1808), nine runners each).
+
+If the runner image ships the toolchain you build with, add
+`~/.forge/cache/toolchain-*` to `path` in both the restore and the save step.
+The record can be stale without harm: Forge uses a digest only for a file that
+still has the recorded size, inode and timestamps, and hashes the others again.
+Save it from trusted runs only, like the store.
+
+It does not help when the job installs the toolchain itself, or after an update
+of the runner image: the files are new, so Forge hashes them again. `FORGE_TRACE=front` prints the time as
+`toolchain_identity`.
 
 ### Key design
 
@@ -299,6 +320,7 @@ before deciding whether to move Clippy onto `forge clippy`.
 | Jobs | `--jobs` (or `FORGE_JOBS`) set to the runner's cores | Forge shares one CPU budget across builds on the machine |
 | Store | Cache what `forge store path` prints between runs | Turns the second run into hits |
 | Native object cache | Cache `$FORGE_HOME/native-cache` only if build scripts compile C/C++ | Unix only, and unused when `ccache` is on `PATH` |
+| Toolchain record | Cache `$FORGE_HOME/cache/toolchain-*` if the runner image ships the toolchain | The first build does not hash the whole Rust installation again, which takes the longest on Windows |
 | `target/` | Do not cache it | The store already makes it disposable, and caching it duplicates data |
 | Cache save | Trusted runs on the default branch only | Manifests are unsigned; a store written by pull-request code must not be restored |
 | GC | `forge store gc --max-size` before saving; leave `[store] max_size` unset | Deterministic, and fits the cache budget; the cap applies to each store separately |
