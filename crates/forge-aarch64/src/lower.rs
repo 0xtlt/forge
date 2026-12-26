@@ -119,6 +119,9 @@ pub struct LowerCtx {
     /// Per vreg: defined by a constant rematerialized for one use (see
     /// `reuse_consts`).
     fresh_const: Vec<bool>,
+    /// Wide cheap constants materialized once in the entry block and shared
+    /// across blocks (see `plan_shared_consts`).
+    shared_consts: Vec<SharedConst>,
     /// IR block whose zero-fill sharing `zf_shared` holds (`u32::MAX`:
     /// none).
     zf_block: u32,
@@ -196,6 +199,14 @@ pub struct LowerCtx {
     dt: forge_ir::analysis::DomTree,
     li: Option<forge_ir::analysis::LoopInfo>,
     cfg_valid: bool,
+}
+
+/// A wide cheap constant shared from the entry block (see
+/// `plan_shared_consts`).
+#[derive(Clone, Copy)]
+struct SharedConst {
+    bits: u64,
+    reg: Reg,
 }
 
 struct AuxBlock {
@@ -391,6 +402,7 @@ impl<'a> Lower<'a> {
         c.inst_locs.clear();
         c.vreg_class.clear();
         c.fresh_const.clear();
+        c.shared_consts.clear();
         c.zf_block = u32::MAX;
         c.zf_shared.clear();
         c.cold_ids.clear();
@@ -584,6 +596,7 @@ impl<'a> Lower<'a> {
         }
         if !self.c.fast {
             self.plan_constant_hoisting();
+            self.plan_shared_consts();
 
             self.find_sext_loads();
 
@@ -1443,6 +1456,147 @@ impl<'a> Lower<'a> {
         self.c.li = Some(li);
     }
 
+    /// Wide single-instruction numeric constants used many times across
+    /// blocks are rematerialized at every use by `reg`, though a wide
+    /// address base is often cheaper in one long-lived register (the
+    /// allocator can still rematerialize it under pressure). Share the most
+    /// reused such constants from the entry block; leave every other cheap
+    /// constant on the existing per-use path.
+    fn plan_shared_consts(&mut self) {
+        const MIN_MATERIALIZATIONS: u32 = 4;
+        const MAX_SHARED: usize = 2;
+        struct Stat {
+            bits: u64,
+            materializations: u32,
+            first_block: u32,
+            multi_block: bool,
+        }
+        if self.f.opt_size != OptSize::None {
+            return;
+        }
+        let f = self.f;
+        let mut excluded: SmallVec<[u64; 4]> = SmallVec::new();
+        let mut stats: Vec<Stat> = Vec::new();
+        for &b in &self.c.order {
+            if f.blocks[b.index()].cold {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                let InstData::Iconst { ty: Type::I64, imm } = *f.inst(inst) else { continue };
+                let bits = imm as u64;
+                if imm <= i64::from(i32::MAX)
+                    || const_cost(bits, Size::X) != 1
+                    || self.c.hoist_to[inst.index()] != NONE
+                {
+                    if imm > i64::from(i32::MAX) && const_cost(bits, Size::X) == 1 {
+                        excluded.push(bits);
+                    }
+                    continue;
+                }
+                let r = f.first_result(inst);
+                let uses = self.c.uses[r.index()];
+                if uses == 0 || excluded.contains(&bits) {
+                    continue;
+                }
+                let bi = b.0;
+                if let Some(s) = stats.iter_mut().find(|s| s.bits == bits) {
+                    s.materializations = s.materializations.saturating_add(uses);
+                    s.multi_block |= s.first_block != bi;
+                } else {
+                    stats.push(Stat { bits, materializations: uses, first_block: bi, multi_block: false });
+                }
+            }
+        }
+        stats.retain(|s| !excluded.contains(&s.bits));
+        if stats.is_empty() {
+            return;
+        }
+        for &b in &self.c.order {
+            if f.blocks[b.index()].cold {
+                continue;
+            }
+            for &inst in f.block_insts(b) {
+                f.for_each_arg(inst, |v| {
+                    let v = f.resolve(v);
+                    if self.ty(v) != Type::I64 {
+                        return;
+                    }
+                    let Some(bits) = self.iconst(v) else { return };
+                    if let Some(s) = stats.iter_mut().find(|s| s.bits == bits) {
+                        s.multi_block |= s.first_block != b.0;
+                    }
+                });
+            }
+        }
+        let mut scored: SmallVec<[(u32, u64); 8]> = stats
+            .into_iter()
+            .filter(|s| s.multi_block && s.materializations >= MIN_MATERIALIZATIONS)
+            .map(|s| (s.materializations, s.bits))
+            .collect();
+        if scored.is_empty() {
+            return;
+        }
+        scored.sort_unstable_by(|a, b| b.cmp(a));
+        for &(_, bits) in scored.iter().take(MAX_SHARED) {
+            let reg = self.new_int();
+            self.c.shared_consts.push(SharedConst { bits, reg });
+        }
+        // Shared iconsts are not separately defined by lower_inst. Their
+        // canonical vregs must therefore name the entry definition even
+        // when a narrower alias (e.g. trunc.i32) bypasses shared_const_reg
+        // and cannot be rematerialized at its use inside a call-free loop.
+        // Include cold blocks: lower_inst omits matching constants there too.
+        for &b in &self.c.order {
+            for &inst in f.block_insts(b) {
+                let InstData::Iconst { ty: Type::I64, imm } = *f.inst(inst) else {
+                    continue;
+                };
+                if let Some(reg) = self.shared_const(imm as u64) {
+                    let v = f.first_result(inst);
+                    self.c.vreg_of[v.index()] = reg.as_vreg().unwrap().0;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn shared_const(&self, bits: u64) -> Option<Reg> {
+        self.c.shared_consts.iter().find(|s| s.bits == bits).map(|s| s.reg)
+    }
+
+    /// A shared wide base plus the encodable displacement from it to `off`.
+    /// This also covers constants folded as `base + field` by the optimizer.
+    fn shared_base_off(&self, off: i64, size: u32) -> Option<(Reg, i64)> {
+        if self.c.shared_consts.is_empty() {
+            return None;
+        }
+        let size = i64::from(size);
+        let mut best: Option<(Reg, i64)> = None;
+        for s in &self.c.shared_consts {
+            let delta = off.wrapping_sub(s.bits as i64);
+            let encodable = delta == 0
+                || (delta >= 0 && delta % size == 0 && delta / size < 4096)
+                || (-256..256).contains(&delta);
+            if encodable && best.is_none_or(|(_, d)| delta.unsigned_abs() < d.unsigned_abs()) {
+                best = Some((s.reg, delta));
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn shared_const_reg(&self, v: Value) -> Option<Reg> {
+        if self.c.shared_consts.is_empty() {
+            return None;
+        }
+        let v = self.f.resolve(v);
+        if self.ty(v) != Type::I64 {
+            return None;
+        }
+        let bits = self.iconst(v)?;
+        self.shared_const(bits)
+    }
+
     /// Is the current block outside every loop that does not contain
     /// `def_block` (see `is_cheap_const`)?
     #[inline]
@@ -1621,6 +1775,10 @@ impl<'a> Lower<'a> {
     /// `v` in a register at the current point.
     fn reg(&mut self, v: Value) -> Reg {
         let v = self.f.resolve(v);
+        if let Some(r) = self.shared_const_reg(v) {
+            self.consume(v);
+            return r;
+        }
         if self.is_cheap_const(v)
             && !self.is_hoisted(v)
             && self.f.value_inst(v).is_some_and(|d| self.remat_here(self.c.inst_block[d.index()]))
@@ -2735,6 +2893,13 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.c.cur.clear();
             self.lower_params()?;
+            if !self.c.shared_consts.is_empty() {
+                let shared = std::mem::take(&mut self.c.shared_consts);
+                for sc in &shared {
+                    self.emit(MInst::LoadConst { sz: Size::X, rd: sc.reg, value: sc.bits });
+                }
+                self.c.shared_consts = shared;
+            }
             let cur = std::mem::take(&mut self.c.cur);
             self.c.rev.extend(cur.iter().rev());
             self.c.cur = cur;
@@ -6710,6 +6875,52 @@ block2:
             .count();
         assert_eq!(pre_got, 0, "expected GOT symbol not hoisted into preheader");
         assert_eq!(body_got, 1, "expected GOT symbol kept inside loop body");
+    }
+
+    fn shared_wide_constants(ir: &str, opt_size: forge_ir::OptSize) -> Vec<u64> {
+        let mut m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        m.bodies.iter_mut().flatten().next().unwrap().opt_size = opt_size;
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut lc = LowerCtx::default();
+        Lower {
+            f,
+            decls: &m.decls,
+            c: &mut lc,
+            platform: Platform::Darwin,
+            lse: false,
+            crc: false,
+            dotprod: false,
+            fp16: false,
+            x18: false,
+            cur_block: 0,
+        }
+        .run()
+        .unwrap();
+        lc.shared_consts.iter().map(|s| s.bits).collect()
+    }
+
+    #[test]
+    fn shared_wide_constants_require_wide_multi_block_reuse() {
+        let add_blocks = |base: i64, blocks: usize| {
+            let mut ir = "func @sum(i64) -> i64 export {\nblock0(i: i64):\n  zero = iconst.i64 0\n  jump block1(zero)\n".to_string();
+            for k in 1..=blocks {
+                let next = if k == blocks { format!("  return s{k}\n") } else { format!("  jump block{}(s{k})\n", k + 1) };
+                ir.push_str(&format!(
+                    "block{k}(a{k}: i64):\n  b{k} = iconst.i64 {base}\n  s{k} = iadd a{k}, b{k}\n{next}"
+                ));
+            }
+            ir.push_str("}\n");
+            ir
+        };
+        let wide = 70373039144960;
+        assert_eq!(shared_wide_constants(&add_blocks(wide, 4), forge_ir::OptSize::None), vec![wide as u64]);
+        assert!(shared_wide_constants(&add_blocks(0x1234, 4), forge_ir::OptSize::None).is_empty());
+        assert!(shared_wide_constants(&add_blocks(-wide, 4), forge_ir::OptSize::None).is_empty());
+        assert!(shared_wide_constants(&add_blocks(wide, 2), forge_ir::OptSize::None).is_empty());
+        assert!(shared_wide_constants(&add_blocks(wide, 4), forge_ir::OptSize::Size).is_empty());
+        let cold = add_blocks(wide, 4).replace("):\n  b", "): cold\n  b");
+        assert!(shared_wide_constants(&cold, forge_ir::OptSize::None).is_empty());
     }
 }
 
