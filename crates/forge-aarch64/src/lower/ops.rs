@@ -69,6 +69,26 @@ impl<'a> Lower<'a> {
                     self.emit_access(MInst::Store { op: StoreOp::F32, rt, mem }, false);
                     return Ok(());
                 }
+                // A scalar SIMD store reads exactly the low lane's bits.
+                // Leave the existing vector-load-to-scalar-load fold alone.
+                if !flags.contains(MemFlags::VOLATILE)
+                    && let Some(d) = self.fusable(value, inst)
+                    && let InstData::ExtractLane { shape, lane: 0, arg } = *f.inst(d)
+                    && shape.bits() == 128
+                    && !self.fusable(arg, d).is_some_and(|i| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. }))
+                    && let Some(op) = match ty {
+                        Type::I16 => Some(StoreOp::F16),
+                        Type::I32 => Some(StoreOp::F32),
+                        Type::I64 => Some(StoreOp::F64),
+                        _ => None,
+                    }
+                {
+                    self.fuse(d);
+                    let rt = self.reg(arg);
+                    let mem = self.amode(addr, offset as i64, ty.bytes(), inst);
+                    self.emit_access(MInst::Store { op, rt, mem }, false);
+                    return Ok(());
+                }
                 let rt = if ty.is_int() && self.iconst(value) == Some(0) {
                     self.consume(value);
                     zr()
