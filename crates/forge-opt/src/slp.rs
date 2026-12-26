@@ -78,7 +78,7 @@ fn run_with_v256(f: &mut Function, cx: &PassCtx, v256_enabled: bool) -> bool {
             changed |= hoist_invariant_vec_builds(f, &touched);
         }
     }
-    changed |= allow_v256 && wide_pairs(f, has_avx2, has_fma);
+    changed |= allow_v256 && wide_pairs(f, has_avx2, has_fma) != 0;
     changed
 }
 
@@ -562,17 +562,16 @@ fn wide_op(op: BinaryOp) -> bool {
 /// the earlier store is written with the later one: nothing in between may
 /// write what the loads read, nor touch what the stores write. Pairs that
 /// save fewer than two instructions are left alone.
-fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> bool {
+/// Returns the number of batches committed across all blocks.
+fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> usize {
     let mut uses = f.use_counts();
     let mut alias: Option<AliasInfo> = None;
-    let mut changed = false;
+    let mut batches = 0;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
-        // Commit one widened store pair at a time and rebuild the block view so
-        // every subsequent `clear`/`still` check observes the true post-move
-        // instruction order (preventing straddling store/load pairs from both
-        // reordering past each other).
-        'block: loop {
+        // Only batch rewrites whose complete instruction ranges are disjoint.
+        // Overlapping candidates must see the updated order of loads and stores.
+        loop {
             let insts = f.block_insts(b).to_vec();
             let pos: FxHashMap<Inst, usize> = insts.iter().enumerate().map(|(k, &i)| (i, k)).collect();
             // 16-byte stores by base and offset.
@@ -598,9 +597,12 @@ fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> bool {
                 group.entry(base).or_insert(n);
             }
             stores.sort_by_key(|&(base, off, k)| (group[&base], off, k));
+            let mut occupied = vec![false; insts.len()];
+            let mut drop: FxHashSet<Inst> = FxHashSet::default();
+            let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
             for w in 0..stores.len() - 1 {
                 let ((base, off, k0), (base1, off1, k1)) = (stores[w], stores[w + 1]);
-                if base != base1 || off1 != off + 16 {
+                if base != base1 || off1 != off + 16 || occupied[k0] || occupied[k1] {
                     continue;
                 }
                 let (first, last) = (k0.min(k1), k0.max(k1));
@@ -652,6 +654,16 @@ fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> bool {
                 if merged < joins + 2 {
                     continue;
                 }
+                let start = nodes.iter().fold(first, |start, node| match *node {
+                    Wide::Load { lo, hi } | Wide::Op { lo, hi, .. } | Wide::Fma { lo, hi, .. } => {
+                        start.min(pos[&lo]).min(pos[&hi])
+                    }
+                    Wide::Concat { .. } => start,
+                });
+                if occupied[start..=last].contains(&true) {
+                    continue;
+                }
+                occupied[start..=last].fill(true);
                 // Build the 256-bit tree: loads where the earlier load was, the
                 // operations where the later of the paired ones was (next to the
                 // loads they read, which may then fold into them), and the store
@@ -664,8 +676,6 @@ fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> bool {
                     })
                     .max()
                     .unwrap_or(last);
-                let mut drop: FxHashSet<Inst> = FxHashSet::default();
-                let mut before: FxHashMap<usize, Vec<Inst>> = FxHashMap::default();
                 let mut vals: Vec<Value> = Vec::with_capacity(nodes.len());
                 let mut tail: Vec<Inst> = Vec::new();
                 for n in &nodes {
@@ -722,25 +732,26 @@ fn wide_pairs(f: &mut Function, has_avx2: bool, has_fma: bool) -> bool {
                 for k in [k0, k1] {
                     drop.insert(insts[k]);
                 }
-                let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
-                for (k, &i) in insts.iter().enumerate() {
-                    if let Some(new) = before.remove(&k) {
-                        out.extend(new);
-                    }
-                    if !drop.contains(&i) {
-                        out.push(i);
-                    }
-                }
-                f.blocks[b.index()].insts = out;
-                uses = f.use_counts();
-                alias = None;
-                changed = true;
-                continue 'block;
             }
-            break;
+            if drop.is_empty() {
+                break;
+            }
+            let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+            for (k, &i) in insts.iter().enumerate() {
+                if let Some(new) = before.remove(&k) {
+                    out.extend(new);
+                }
+                if !drop.contains(&i) {
+                    out.push(i);
+                }
+            }
+            f.blocks[b.index()].insts = out;
+            uses = f.use_counts();
+            alias = None;
+            batches += 1;
         }
     }
-    changed
+    batches
 }
 
 /// Pairs the 128-bit values `a` (low) and `b` (high) into `nodes` (children
@@ -9354,6 +9365,39 @@ block3:
             [VecShape::F32x4, VecShape::F32x4],
             "no_v256 must suppress wide_pairs v256 widening"
         );
+    }
+
+    #[test]
+    fn wide_pairs_batches_only_disjoint_instruction_ranges() {
+        // The stores never overlap. Moving the second pair's loads above the
+        // first pair's stores makes their instruction ranges intersect, so
+        // the second pair must wait for a fresh view of the block.
+        let first = "  store notrap x0, d\n  store notrap x1, d+16";
+        let loads = "  y0 = load.v128 notrap s+32\n  y1 = load.v128 notrap s+48";
+        for (middle, batches) in [(format!("{first}\n{loads}"), 1), (format!("{loads}\n{first}"), 2)] {
+            let src = format!(
+                r#"func @copy(i64, i64) export target_features "avx2" {{
+  noalias_args 0 1
+block0(s: i64, d: i64):
+  x0 = load.v128 notrap s
+  x1 = load.v128 notrap s+16
+{middle}
+  store notrap y0, d+32
+  store notrap y1, d+48
+  return
+}}
+"#
+            );
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            let f = m.bodies[0].as_mut().unwrap();
+            assert_eq!(super::wide_pairs(f, true, false), batches, "{src}");
+            let wide_stores = f.layout_insts().filter(
+                |&(_, i)| matches!(*f.inst(i), InstData::Store { value, .. } if f.value_type(value) == Type::V256),
+            );
+            assert_eq!(wide_stores.count(), 2, "{f}");
+            verify_module(&m).unwrap();
+        }
     }
 
     #[test]
