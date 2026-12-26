@@ -219,6 +219,7 @@ fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
         && cx.decls.func_by_name(&f.name).is_some_and(|id| {
             cx.decls.func(id).target_features().iter().any(|t| t == "avx512vl")
         });
+    let aarch64_dotprod = cx.decls.dot_product || (!no_aarch64_dotprod() && has_aarch64_dotprod(f, cx));
     Target {
         x86_64,
         aarch64: cx.decls.aarch64 && !f.ptr_32 && !x86_64,
@@ -232,8 +233,20 @@ fn target_of_with(f: &Function, cx: &PassCtx, disable_v512: bool) -> Target {
         stream_stores: x86_64 && o3,
         max_uf: !f.ptr_32 && !x86_64 && o3,
         psadbw_widen: x86_64,
-        dot_sad: cx.decls.aarch64 && cx.decls.dot_product && !f.ptr_32 && !x86_64 && o3,
+        dot_sad: cx.decls.aarch64 && aarch64_dotprod && !f.ptr_32 && !x86_64 && o3,
     }
+}
+
+/// Whether `f`'s declaration enables AArch64 DotProd (directly or via an
+/// Armv8.4+ / Armv9 architecture feature).
+fn has_aarch64_dotprod(f: &Function, cx: &PassCtx) -> bool {
+    !f.ptr_32 && Aarch64Features::of(cx.decls, f).dotprod
+}
+
+/// Match `forge-aarch64`'s `FORGE_AARCH64_DOTPROD=0` override.
+fn no_aarch64_dotprod() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("FORGE_AARCH64_DOTPROD").ok().as_deref() == Some("0"))
 }
 
 /// Whether `f`'s declaration enables AVX2 (directly, via `avxvnni`/`vaes`, or via any AVX-512 feature).
@@ -13841,6 +13854,24 @@ block0(n: i64, skip: i64, init: i64):
             let (_, m, changed) = vectorize_kernel_target(&src, level, aarch64, !aarch64, dot_product);
             assert!(changed || !aarch64);
             assert_eq!(has_bounded_sad(&m), want, "{level:?} aarch64={aarch64} dot_product={dot_product}: {m}");
+        }
+    }
+
+    #[test]
+    fn bounded_byte_sad_respects_per_function_aarch64_dotprod() {
+        use crate::OptLevel::{O2, O3};
+        let base = sad_fixture(BOUNDED_SAD, 128);
+        for (attrs, level, want) in [
+            ("", O3, false),
+            (" target_features \"lse,crc\"", O3, false),
+            (" target_features \"dotprod\"", O3, true),
+            (" target_features \"v8.4a\"", O3, true),
+            (" target_features \"dotprod\"", O2, false),
+        ] {
+            let src = base.replace("func @kernel(i64, i64, i64, i64) -> i64 export {", &format!("func @kernel(i64, i64, i64, i64) -> i64 export{attrs} {{"));
+            let (_, m, changed) = vectorize_kernel_target(&src, level, true, false, false);
+            assert!(changed, "{attrs} {level:?}");
+            assert_eq!(has_bounded_sad(&m), want, "{attrs} {level:?}: {m}");
         }
     }
 

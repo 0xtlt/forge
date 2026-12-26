@@ -60,19 +60,40 @@ pub(crate) fn target_features<'tcx>(
     tcx.sess.internal_target_features.iter().map(Symbol::as_str).chain(local)
 }
 
-/// IR declarations carry features beyond the baseline and the session x86
-/// features that the x86 backend needs even on unannotated functions.
+/// IR declarations carry features beyond the baseline and the session codegen
+/// features that the backend needs even on unannotated functions.
 fn declaration_target_features(
     baseline: &FxIndexSet<Symbol>,
     features: impl Iterator<Item = Symbol>,
-    session_x86: Option<&forge_ir::TargetFeatures>,
+    session_codegen: Option<&forge_ir::TargetFeatures>,
 ) -> Option<Box<forge_ir::TargetFeatures>> {
     let list = features
         .filter(|f| !baseline.contains(f))
         .map(|f| f.as_str().to_string())
-        .chain(session_x86.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
+        .chain(session_codegen.into_iter().flat_map(|tf| tf.as_slice().iter().cloned()))
         .collect();
     forge_ir::TargetFeatures::new(list)
+}
+
+/// Updates `decl`'s `target_features` and `explicit_target_features` when
+/// declaring a symbol with `linkage`. A definition always settles the symbol's
+/// features; a later import must not overwrite an existing definition's (or an
+/// explicit import's) features with unannotated session features.
+fn apply_decl_target_features(
+    decl: &mut forge_ir::FuncDecl,
+    linkage: Linkage,
+    target_features: Option<Box<forge_ir::TargetFeatures>>,
+    has_explicit_target_features: bool,
+) {
+    let has_def = decl.linkage.is_definition();
+    if linkage.is_definition()
+        || (!has_def
+            && target_features.is_some()
+            && (!decl.explicit_target_features || has_explicit_target_features))
+    {
+        decl.target_features = target_features;
+        decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
+    }
 }
 
 /// Per-CGU state: the Forge module being built plus caches.
@@ -103,9 +124,10 @@ pub(crate) struct ModuleCx<'tcx> {
     target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
     /// Cached MIR cold-return analysis for imported functions, keyed by `DefId`.
     cold_return_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
-    /// Session-wide x86 features used by instruction selection, so the backend
-    /// sees them even on functions without `#[target_feature]`.
-    sess_x86_codegen_feats: Option<Box<forge_ir::TargetFeatures>>,
+    /// Session-wide target features used by instruction selection (x86-64, and
+    /// non-Apple-Silicon AArch64 `crc`/`dotprod`/`fp16`/`lse`), so the backend
+    /// and optimizer see them even on functions without `#[target_feature]`.
+    sess_codegen_feats: Option<Box<forge_ir::TargetFeatures>>,
     /// Cached bitmask of `std_detect` x86 `Feature` discriminants kept by `codegen_cpuid`.
     pub(crate) x86_detect_kept_mask: Option<Option<u128>>,
     /// Per-CGU caches for rustc's `layout_of` and `fn_abi_of_instance` queries.
@@ -211,25 +233,33 @@ impl<'tcx> ModuleCx<'tcx> {
                 }));
             }
         }
-        let sess_x86_codegen_feats = if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
-            let mut list: Vec<String> = tcx.sess.internal_target_features
-                .iter()
-                .map(|f| f.as_str())
-                .filter(|f| {
-                    matches!(
-                        *f,
-                        "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
-                        | "avx512vpopcntdq" | "avx512bf16"
-                    )
-                })
-                .map(str::to_string)
-                .collect();
-            if crate::simd::x86_cd_cli(tcx.sess) {
-                list.push("avx512cd".to_string());
+        let sess_codegen_feats = match tcx.sess.target.arch {
+            rustc_target::spec::Arch::X86_64 => {
+                let mut list: Vec<String> = tcx.sess.internal_target_features
+                    .iter()
+                    .map(|f| f.as_str())
+                    .filter(|f| {
+                        matches!(
+                            *f,
+                            "bmi1" | "bmi2" | "lzcnt" | "popcnt" | "avx" | "avx2" | "avxvnni" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
+                            | "avx512vpopcntdq" | "avx512bf16"
+                        )
+                    })
+                    .map(str::to_string)
+                    .collect();
+                if crate::simd::x86_cd_cli(tcx.sess) {
+                    list.push("avx512cd".to_string());
+                }
+                forge_ir::TargetFeatures::new(list)
             }
-            forge_ir::TargetFeatures::new(list)
-        } else {
-            None
+            rustc_target::spec::Arch::AArch64 => {
+                let list: Vec<String> = crate::aarch64_session_codegen_features(tcx.sess)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                forge_ir::TargetFeatures::new(list)
+            }
+            _ => None,
         };
         ModuleCx {
             tcx,
@@ -255,7 +285,7 @@ impl<'tcx> ModuleCx<'tcx> {
             fp16_defs: FxHashMap::default(),
             target_feature_defs: FxHashMap::default(),
             cold_return_defs: FxHashMap::default(),
-            sess_x86_codegen_feats,
+            sess_codegen_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
@@ -327,12 +357,12 @@ impl<'tcx> ModuleCx<'tcx> {
                     declaration_target_features(
                         &tcx.sess.internal_target_features,
                         attrs.target_features.iter().map(|f| f.name),
-                        self.sess_x86_codegen_feats.as_deref(),
+                        self.sess_codegen_feats.as_deref(),
                     )
                 })
                 .clone()
         } else {
-            self.sess_x86_codegen_feats.clone()
+            self.sess_codegen_feats.clone()
         };
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
@@ -379,10 +409,7 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(align) = attrs.alignment {
             decl.align = decl.align.max(align.bytes() as u32);
         }
-        if target_features.is_some() || linkage.is_definition() {
-            decl.target_features = target_features;
-            decl.explicit_target_features = has_explicit_target_features && decl.target_features.is_some();
-        }
+        apply_decl_target_features(decl, linkage, target_features, has_explicit_target_features);
         if self.unwind {
             // A diverging function may still unwind into its caller's
             // landing pads: `noreturn` (nothing of the caller runs after
@@ -406,6 +433,17 @@ impl<'tcx> ModuleCx<'tcx> {
             return id;
         }
         self.declare_instance(instance, Linkage::Import)
+    }
+
+    /// Declares a synthesized shim definition (`main`, allocator wrappers)
+    /// carrying the session codegen features so session-stamped callees can
+    /// inline into it.
+    pub(crate) fn declare_shim_func(&mut self, name: &str, sig: Signature, linkage: Linkage) -> FuncId {
+        let id = self.module.declare_func(name, sig, linkage);
+        let decl = &mut self.module.decls.funcs[id.index()];
+        decl.target_features = self.sess_codegen_feats.clone();
+        decl.explicit_target_features = false;
+        id
     }
 
     /// Declares an external C function by name.
@@ -3174,6 +3212,94 @@ block0(x: i32):
             let local = ["bmi1", "bmi2", "lzcnt"].map(Symbol::intern);
             let result = declaration_target_features(&baseline, local.into_iter(), session.as_deref()).unwrap();
             assert_eq!(result.as_slice(), ["avx", "bmi1", "bmi2", "lzcnt", "popcnt"]);
+
+            // AArch64 session codegen features (e.g. `-C target-cpu=neoverse-n1` on Linux)
+            // propagate onto both unannotated and annotated declarations without blocking
+            // intra-crate inlining or baseline cross-crate inlining.
+            let a64_baseline = FxIndexSet::from_iter(["neon", "fp-armv8", "crc", "fp16", "lse"].map(Symbol::intern));
+            let a64_session = forge_ir::TargetFeatures::new(vec![
+                "crc".into(),
+                "dotprod".into(),
+                "fp16".into(),
+                "lse".into(),
+            ]);
+            let plain_tf = declaration_target_features(&a64_baseline, std::iter::empty(), a64_session.as_deref());
+            let lse_tf = declaration_target_features(&a64_baseline, [Symbol::intern("lse")].into_iter(), a64_session.as_deref());
+            let sha3_tf = declaration_target_features(&a64_baseline, [Symbol::intern("sha3")].into_iter(), a64_session.as_deref());
+            assert_eq!(plain_tf.as_deref().unwrap().as_slice(), ["crc", "dotprod", "fp16", "lse"]);
+            assert_eq!(lse_tf, plain_tf);
+            assert_eq!(sha3_tf.as_deref().unwrap().as_slice(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+
+            let mut m = forge_ir::Module::new();
+            let plain_a = m.declare_func("plain_a", Signature::new(&[], &[]), Linkage::Local);
+            let plain_b = m.declare_func("plain_b", Signature::new(&[], &[]), Linkage::Export);
+            let sha3_fn = m.declare_func("sha3_fn", Signature::new(&[], &[]), Linkage::Local);
+            let dep_base = m.declare_func("dep_base", Signature::new(&[], &[]), Linkage::Local);
+            m.decls.funcs[plain_a.index()].target_features = plain_tf.clone();
+            m.decls.funcs[plain_b.index()].target_features = plain_tf;
+            m.decls.funcs[sha3_fn.index()].target_features = sha3_tf;
+            m.decls.funcs[sha3_fn.index()].explicit_target_features = true;
+            let arch = Some(forge_ir::TargetArch::AArch64);
+            assert!(m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
+            assert!(m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(sha3_fn), arch));
+            assert!(!m.decls.func(sha3_fn).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
+            assert!(m.decls.func(dep_base).target_features_compatible_with_arch(m.decls.func(plain_b), arch));
+            assert!(!m.decls.func(plain_a).target_features_compatible_with_arch(m.decls.func(dep_base), arch));
         });
+    }
+
+    #[test]
+    fn definition_explicit_target_features_survive_later_unannotated_import() {
+        let session = forge_ir::TargetFeatures::new(vec![
+            "crc".into(),
+            "dotprod".into(),
+            "fp16".into(),
+            "lse".into(),
+        ]);
+        let explicit = forge_ir::TargetFeatures::new(vec![
+            "crc".into(),
+            "dotprod".into(),
+            "fp16".into(),
+            "lse".into(),
+            "sha3".into(),
+        ]);
+
+        // 1) Defined with explicit `#[target_feature(enable = "sha3")]` first,
+        //    then re-declared via unannotated `extern "C" { fn foo(); }` import.
+        let mut m = forge_ir::Module::new();
+        let id = m.declare_func("foo", Signature::new(&[], &[]), Linkage::Export);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Export, explicit.clone(), true);
+        let id2 = m.declare_func("foo", Signature::new(&[], &[]), Linkage::Import);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Import, session.clone(), false);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
+
+        // 2) Reverse order: unannotated import first, then definition with explicit features.
+        let id = m.declare_func("bar", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, session.clone(), false);
+        let id2 = m.declare_func("bar", Signature::new(&[], &[]), Linkage::Export);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Export, explicit.clone(), true);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
+
+        // 3) Unannotated import first, then baseline definition (`None`) settles features to `None`.
+        let id = m.declare_func("baz", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, session.clone(), false);
+        let id2 = m.declare_func("baz", Signature::new(&[], &[]), Linkage::Export);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Export, None, false);
+        assert!(m.decls.func(id).target_features().is_empty());
+        assert!(!m.decls.func(id).explicit_target_features);
+
+        // 4) Explicit import first, then unannotated import keeps explicit features.
+        let id = m.declare_func("ext", Signature::new(&[], &[]), Linkage::Import);
+        apply_decl_target_features(&mut m.decls.funcs[id.index()], Linkage::Import, explicit, true);
+        let id2 = m.declare_func("ext", Signature::new(&[], &[]), Linkage::Import);
+        assert_eq!(id, id2);
+        apply_decl_target_features(&mut m.decls.funcs[id2.index()], Linkage::Import, session, false);
+        assert_eq!(m.decls.func(id).target_features(), ["crc", "dotprod", "fp16", "lse", "sha3"]);
+        assert!(m.decls.func(id).explicit_target_features);
     }
 }

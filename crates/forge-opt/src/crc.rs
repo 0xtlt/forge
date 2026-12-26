@@ -153,12 +153,40 @@ fn find_matches(f: &Function) -> Vec<(Block, Inst, Value, u32)> {
 
 type CrcFuncMatches = (usize, Vec<(Block, Inst, Value, u32)>);
 
+/// Whether function `idx` on AArch64 will lower reflected byte CRC steps to
+/// hardware `crc32b`/`crc32cb` in `forge-aarch64`, so the software nibble-table
+/// rewrite must leave the IR pattern intact.
+fn has_aarch64_hw_crc(decls: &ModuleDecls, idx: usize, crc_override: Option<bool>) -> bool {
+    if !decls.aarch64 {
+        return false;
+    }
+    if let Some(v) = crc_override {
+        return v;
+    }
+    Aarch64Features::of_decl(&decls.funcs[idx]).crc
+}
+
 pub fn run(m: &mut Module, level: OptLevel) {
+    let crc_override = m
+        .decls
+        .aarch64
+        .then(|| std::env::var("FORGE_AARCH64_CRC").ok().map(|v| v != "0"))
+        .flatten();
+    run_with_override(m, level, crc_override);
+}
+
+fn run_with_override(m: &mut Module, level: OptLevel, crc_override: Option<bool>) {
+    if m.decls.aarch64 && crc_override == Some(true) {
+        return;
+    }
     let nf = m.bodies.len();
     let threads = forge_ir::threads::limit().min(nf / 64 + 1);
     let found: Vec<CrcFuncMatches> = if threads <= 1 {
         (0..nf)
             .filter_map(|idx| {
+                if has_aarch64_hw_crc(&m.decls, idx, crc_override) {
+                    return None;
+                }
                 let f = m.bodies[idx].as_ref()?;
                 let matches = find_matches(f);
                 (!matches.is_empty()).then_some((idx, matches))
@@ -169,6 +197,7 @@ pub fn run(m: &mut Module, level: OptLevel) {
         let slots: Vec<std::sync::Mutex<Vec<CrcFuncMatches>>> =
             (0..threads).map(|_| std::sync::Mutex::new(Vec::new())).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let decls = &m.decls;
         let bodies = &m.bodies;
         forge_ir::threads::run(threads, || {
             loop {
@@ -180,10 +209,14 @@ pub fn run(m: &mut Module, level: OptLevel) {
                 let end = (start + chunk).min(nf);
                 let mut hit = Vec::new();
                 for (off, body) in bodies[start..end].iter().enumerate() {
+                    let idx = start + off;
+                    if has_aarch64_hw_crc(decls, idx, crc_override) {
+                        continue;
+                    }
                     if let Some(f) = body.as_ref() {
                         let matches = find_matches(f);
                         if !matches.is_empty() {
-                            hit.push((start + off, matches));
+                            hit.push((idx, matches));
                         }
                     }
                 }
@@ -284,5 +317,62 @@ mod tests {
         forge_ir::verify::verify_module(&m).unwrap();
         assert_eq!(m.decls.datas.len(), 2, "expected one table per distinct polynomial");
         println!("===BEGIN===\n{m}\n===END===");
+    }
+
+    #[test]
+    fn skips_aarch64_functions_with_hw_crc_feature() {
+        use std::fmt::Write;
+        let crc_fn = |name: &str, attrs: &str| {
+            let mut s = format!(
+                "func @{name}(i32, i8) -> i32 export{attrs} {{\nblock0(v0: i32, v1: i8):\n  v2 = uext.i32 v1\n  v3 = bxor v0, v2\n  v4 = iconst.i32 1\n  v5 = iconst.i32 3988292384\n"
+            );
+            let mut state = 3;
+            for i in 0..8 {
+                let shift = 6 + i * 5;
+                writeln!(s, "  v{shift} = ushr v{state}, v4").unwrap();
+                writeln!(s, "  v{} = band v{state}, v4", shift + 1).unwrap();
+                writeln!(s, "  v{} = ineg.i32 v{}", shift + 2, shift + 1).unwrap();
+                writeln!(s, "  v{} = band v5, v{}", shift + 3, shift + 2).unwrap();
+                state = shift + 4;
+                writeln!(s, "  v{state} = bxor v{shift}, v{}", shift + 3).unwrap();
+            }
+            writeln!(s, "  return v{state}\n}}").unwrap();
+            s
+        };
+        let src = format!(
+            "{}\n{}\n{}",
+            crc_fn("crc_sw", ""),
+            crc_fn("crc_hw", " target_features \"crc\""),
+            crc_fn("crc_v81", " target_features \"v8.1a\""),
+        );
+        let uses_table = |m: &Module, name: &str| {
+            let id = m.decls.func_by_name(name).unwrap();
+            m.body(id)
+                .unwrap()
+                .layout_insts()
+                .any(|(_, i)| matches!(m.body(id).unwrap().inst(i), InstData::SymbolAddr { .. }))
+        };
+
+        // Default (no env override): software table for `crc_sw`, hardware pattern preserved for `crc_hw` & `crc_v81`.
+        let mut m = forge_ir::parse::parse_module(&src).unwrap();
+        m.decls.aarch64 = true;
+        run_with_override(&mut m, OptLevel::O2, None);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(uses_table(&m, "crc_sw"), "plain function should get nibble table:\n{m}");
+        assert!(!uses_table(&m, "crc_hw"), "crc function must stay intact for hardware crc32b:\n{m}");
+        assert!(!uses_table(&m, "crc_v81"), "v8.1a function must stay intact for hardware crc32b:\n{m}");
+
+        // Explicit `Some(false)` (FORGE_AARCH64_CRC=0): folds all three.
+        let mut m_off = forge_ir::parse::parse_module(&src).unwrap();
+        m_off.decls.aarch64 = true;
+        run_with_override(&mut m_off, OptLevel::O2, Some(false));
+        assert!(uses_table(&m_off, "crc_sw") && uses_table(&m_off, "crc_hw") && uses_table(&m_off, "crc_v81"));
+
+        // Explicit `Some(true)` (FORGE_AARCH64_CRC=1): skips all three.
+        let mut m_on = forge_ir::parse::parse_module(&src).unwrap();
+        m_on.decls.aarch64 = true;
+        run_with_override(&mut m_on, OptLevel::O2, Some(true));
+        assert!(!uses_table(&m_on, "crc_sw") && !uses_table(&m_on, "crc_hw") && !uses_table(&m_on, "crc_v81"));
+        assert!(m_on.decls.datas.is_empty());
     }
 }

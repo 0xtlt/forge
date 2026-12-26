@@ -465,6 +465,64 @@ impl TargetFeatures {
     }
 }
 
+/// AArch64 ISA extensions that affect instruction selection and late
+/// optimization passes (`lse`, `crc`, `dotprod`, `fp16`), resolved from a
+/// function's declared `target_features` including rustc/LLVM implications.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aarch64Features {
+    /// LSE atomic instructions (Armv8.1-A).
+    pub lse: bool,
+    /// Hardware CRC32 / CRC32C instructions.
+    pub crc: bool,
+    /// Dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
+    /// Half-precision floating-point data processing (FEAT_FP16).
+    pub fp16: bool,
+}
+
+impl Aarch64Features {
+    /// The features a list of Rust AArch64 target feature names enables.
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut f = Self::default();
+        for name in names {
+            match name {
+                "lse" | "lse128" => f.lse = true,
+                "crc" => f.crc = true,
+                "dotprod" => f.dotprod = true,
+                "fp16" | "fhm" | "sve" => f.fp16 = true,
+                n if n.starts_with("sve2") => f.fp16 = true,
+                "v8.1a" | "v8.2a" | "v8.3a" => {
+                    f.lse = true;
+                    f.crc = true;
+                }
+                "v8.4a" | "v8.5a" | "v8.6a" | "v8.7a" | "v8.8a" | "v8.9a" | "v9a" | "v9.1a" | "v9.2a" | "v9.3a"
+                | "v9.4a" | "v9.5a" => {
+                    f.lse = true;
+                    f.crc = true;
+                    f.dotprod = true;
+                }
+                _ => {}
+            }
+        }
+        f
+    }
+
+    /// The features `decl`'s `target_features` enable.
+    #[inline]
+    pub fn of_decl(decl: &FuncDecl) -> Self {
+        Self::from_names(decl.target_features().iter().map(String::as_str))
+    }
+
+    /// The features `func`'s declaration enables (none if it is not declared).
+    #[inline]
+    pub fn of(decls: &ModuleDecls, func: &Function) -> Self {
+        decls
+            .func_by_name(&func.name)
+            .map(|id| Self::of_decl(decls.func(id)))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmImport {
     pub module: String,

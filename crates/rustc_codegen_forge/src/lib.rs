@@ -1189,7 +1189,7 @@ fn host_aarch64_native_features() -> Vec<&'static str> {
         };
     }
     detect!(
-        "neon", "aes", "bti", "crc", "dit", "dpb", "dpb2", "flagm", "fp16", "jsconv", "lse", "lse2",
+        "neon", "aes", "bti", "crc", "dit", "dotprod", "dpb", "dpb2", "flagm", "fp16", "jsconv", "lse", "lse2",
         "paca", "pacg", "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs"
     );
     out
@@ -1221,20 +1221,27 @@ const AARCH64_CFG_FEATURES: [&str; 28] = [
     "lse2", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "sha2", "sha3", "ssbs", "vh",
 ];
 
+/// AArch64 features consumed by `forge-aarch64` / `forge-opt` instruction
+/// selection that are propagated session-wide on non-Apple-Silicon targets
+/// (where `Aarch64Isa` defaults to an Armv8.0 baseline).
+const AARCH64_CODEGEN_FEATURES: [&str; 4] = ["crc", "dotprod", "fp16", "lse"];
+
 /// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
-/// [`AARCH64_CFG_FEATURES`] and given as a base tier and the rest; the
-/// features each one implies come with it. Every CPU starts with `neon`
+/// [`AARCH64_CFG_FEATURES`] plus [`AARCH64_CODEGEN_FEATURES`] (notably
+/// `dotprod`, which stays out of `cfg(target_feature)` via
+/// [`aarch64_target_config_features`]) and given as a base tier and the rest;
+/// the features each one implies come with it. Every CPU starts with `neon`
 /// unless the target spec or `-Ctarget-feature` turns it off.
 fn aarch64_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
     const V8_2: &[&str] = &["crc", "dpb", "fp16", "lor", "lse", "pan", "pmuv3", "ras", "rdm", "vh"];
     const V8_3: &[&str] = &["crc", "dpb", "fp16", "jsconv", "lor", "lse", "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rdm", "vh"];
     const V8_4: &[&str] = &[
-        "crc", "dit", "dpb", "flagm", "fp16", "jsconv", "lor", "lse", "lse2", "paca", "pacg", "pan", "pmuv3", "ras",
-        "rcpc", "rcpc2", "rdm", "vh",
+        "crc", "dit", "dotprod", "dpb", "flagm", "fp16", "jsconv", "lor", "lse", "lse2", "paca", "pacg", "pan",
+        "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "vh",
     ];
     const V8_5: &[&str] = &[
-        "bti", "crc", "dit", "dpb", "dpb2", "flagm", "flagm2", "fp16", "jsconv", "lor", "lse", "lse2", "paca", "pacg",
-        "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "ssbs", "vh",
+        "bti", "crc", "dit", "dotprod", "dpb", "dpb2", "flagm", "flagm2", "fp16", "jsconv", "lor", "lse", "lse2",
+        "paca", "pacg", "pan", "pmuv3", "ras", "rcpc", "rcpc2", "rdm", "sb", "ssbs", "vh",
     ];
     match cpu {
         "apple-a7" | "apple-a8" | "apple-a9" | "cyclone" => [&["aes", "pmuv3", "sha2"], &[]],
@@ -1257,15 +1264,15 @@ fn aarch64_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
         "cortex-a34" | "cortex-a35" | "cortex-a53" | "cortex-a57" | "cortex-a72" | "cortex-a73" => {
             [&["aes", "crc", "pmuv3", "sha2"], &[]]
         }
-        "cortex-a55" | "cortex-a75" => [V8_2, &["aes", "rcpc", "sha2"]],
+        "cortex-a55" | "cortex-a75" => [V8_2, &["aes", "dotprod", "rcpc", "sha2"]],
         "cortex-a65"
         | "cortex-a76"
         | "cortex-a77"
         | "cortex-a78"
         | "cortex-x1"
         | "neoverse-e1"
-        | "neoverse-n1" => [V8_2, &["aes", "rcpc", "sha2", "ssbs"]],
-        "cortex-a78c" => [V8_2, &["aes", "flagm", "paca", "pacg", "rcpc", "sha2", "ssbs"]],
+        | "neoverse-n1" => [V8_2, &["aes", "dotprod", "rcpc", "sha2", "ssbs"]],
+        "cortex-a78c" => [V8_2, &["aes", "dotprod", "flagm", "paca", "pacg", "rcpc", "sha2", "ssbs"]],
         "cortex-a510"
         | "cortex-a520"
         | "cortex-a710"
@@ -1285,23 +1292,23 @@ fn aarch64_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
     }
 }
 
-/// Computes `TargetConfig::internal_target_features` for AArch64 from
-/// `-Ctarget-cpu`, `Target::features`, and `-Ctarget-feature` as rustc
-/// computes it for LLVM: `neon` plus the CPU's features, then each `+feature`
-/// with every feature it implies and each `-feature` with every feature that
-/// implies it, in order (target spec features first, then CLI flags). Only
-/// [`AARCH64_CFG_FEATURES`] are reported.
-fn aarch64_target_config_features(
+/// Resolves which features in `table` are enabled for AArch64 from
+/// `-Ctarget-cpu`, `Target::features`, and `-Ctarget-feature`: `neon` plus the
+/// CPU's features, then each `+feature` with every feature it implies and each
+/// `-feature` with every feature that implies it, in order (target spec
+/// features first, then CLI flags).
+fn resolve_aarch64_features<const N: usize>(
+    table: [&'static str; N],
     cpu: &str,
     target_features: &str,
     cli_features: &str,
     host_native: &[&str],
     implied: &dyn Fn(&str) -> &'static [&'static str],
-) -> Vec<&'static str> {
-    let mut on = [false; AARCH64_CFG_FEATURES.len()];
+) -> [bool; N] {
+    let mut on = [false; N];
     let mut set = |feature: &str, enable: bool| {
         let implied_by_feature = implied_closure(feature, implied);
-        for (on, cfg) in on.iter_mut().zip(AARCH64_CFG_FEATURES) {
+        for (on, cfg) in on.iter_mut().zip(table) {
             let hit = if enable {
                 implied_by_feature.contains(&cfg)
             } else {
@@ -1327,6 +1334,23 @@ fn aarch64_target_config_features(
             set(name, false);
         }
     }
+    on
+}
+
+/// Computes `TargetConfig::internal_target_features` for AArch64 from
+/// `-Ctarget-cpu`, `Target::features`, and `-Ctarget-feature` as rustc
+/// computes it for LLVM: `neon` plus the CPU's features, then each `+feature`
+/// with every feature it implies and each `-feature` with every feature that
+/// implies it, in order (target spec features first, then CLI flags). Only
+/// [`AARCH64_CFG_FEATURES`] are reported.
+fn aarch64_target_config_features(
+    cpu: &str,
+    target_features: &str,
+    cli_features: &str,
+    host_native: &[&str],
+    implied: &dyn Fn(&str) -> &'static [&'static str],
+) -> Vec<&'static str> {
+    let mut on = resolve_aarch64_features(AARCH64_CFG_FEATURES, cpu, target_features, cli_features, host_native, implied);
     // rustc checks `fp-armv8` in `internal_target_features` for ABI
     // compatibility against prebuilt `std` on hard-float AArch64 targets
     // (it is an internal ABI feature and is not printed by `--print cfg`).
@@ -1347,6 +1371,52 @@ fn aarch64_target_config_features(
     let fp_armv8_idx = AARCH64_CFG_FEATURES.iter().position(|&f| f == "fp-armv8").expect("fp-armv8 in AARCH64_CFG_FEATURES");
     on[fp_armv8_idx] = on[neon_idx] && !fp_armv8_disabled;
     AARCH64_CFG_FEATURES.into_iter().zip(on).filter_map(|(feature, on)| on.then_some(feature)).collect()
+}
+
+/// Whether `target` is guaranteed to run on Apple Silicon hardware (matching
+/// `Aarch64Isa`'s `apple_silicon` baseline: macOS, Catalyst, simulators, and
+/// visionOS, excluding Armv8.0 iOS/tvOS/watchOS device targets).
+pub(crate) fn is_apple_silicon_target(target: &rustc_target::spec::Target) -> bool {
+    use rustc_target::spec::Os;
+    target.arch == Arch::AArch64
+        && target.is_like_darwin
+        && (matches!(target.os, Os::MacOs | Os::VisionOs)
+            || target.llvm_target.ends_with("-simulator")
+            || target.llvm_target.ends_with("-sim")
+            || target.llvm_target.ends_with("-macabi"))
+}
+
+/// Resolves the subset of [`AARCH64_CODEGEN_FEATURES`] (`crc`, `dotprod`,
+/// `fp16`, `lse`) enabled for the given AArch64 CPU and target feature flags.
+fn aarch64_codegen_features(
+    cpu: &str,
+    target_features: &str,
+    cli_features: &str,
+    host_native: &[&str],
+    implied: &dyn Fn(&str) -> &'static [&'static str],
+) -> Vec<&'static str> {
+    let on = resolve_aarch64_features(AARCH64_CODEGEN_FEATURES, cpu, target_features, cli_features, host_native, implied);
+    AARCH64_CODEGEN_FEATURES.into_iter().zip(on).filter_map(|(feature, on)| on.then_some(feature)).collect()
+}
+
+/// Session-wide AArch64 codegen features (`crc`, `dotprod`, `fp16`, `lse`) to
+/// stamp onto function declarations on non-Apple-Silicon targets (Apple Silicon
+/// targets already enable all four in `Aarch64Isa`'s baseline).
+pub(crate) fn aarch64_session_codegen_features(sess: &Session) -> Vec<&'static str> {
+    if sess.target.arch != Arch::AArch64 || is_apple_silicon_target(&sess.target) {
+        return Vec::new();
+    }
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    let host_native = if cpu == "native" {
+        host_aarch64_native_features()
+    } else {
+        Vec::new()
+    };
+    let rust_features = sess.target.rust_target_features();
+    let implied = |feature: &str| {
+        rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+    };
+    aarch64_codegen_features(cpu, &sess.target.features, &sess.opts.cg.target_feature, &host_native, &implied)
 }
 
 /// The default AArch64 features of `target` before `-Ctarget-cpu` and
@@ -4272,5 +4342,58 @@ fn main() {
             ["neon", "fp-armv8", "aes", "bti", "crc", "fp16", "lse", "lse2"]
         );
         assert_eq!(aarch64_cfg("aarch64-unknown-linux-gnu", Some("native"), "", &[]), ["neon", "fp-armv8"]);
+    }
+
+    #[test]
+    fn aarch64_codegen_features_match_cpu_and_flags() {
+        use rustc_target::spec::{Target, TargetTuple};
+        let codegen = |tuple: &str, cpu: Option<&str>, cli_features: &str, host_native: &[&str]| -> Vec<&'static str> {
+            let target = Target::expect_builtin(&TargetTuple::from_tuple(tuple));
+            let rust_features = target.rust_target_features();
+            let implied = |feature: &str| {
+                rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+            };
+            let cpu = cpu.unwrap_or(target.cpu.as_ref());
+            super::aarch64_codegen_features(cpu, &target.features, cli_features, host_native, &implied)
+        };
+
+        let all = ["crc", "dotprod", "fp16", "lse"];
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("cortex-a53"), "", &[]), ["crc"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("apple-a11"), "", &[]), ["crc", "fp16", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n2"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-v1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("ampere1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "-lse,-crc,-dotprod,-fp16", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "-fp16,-dotprod", &[]), ["crc", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("neoverse-n1"), "-neon", &[]), ["crc", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+lse,+crc,+dotprod,+fp16", &[]), all);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+v8.1a", &[]), ["crc", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+v8.4a", &[]), ["crc", "dotprod", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", None, "+fhm,+lse128", &[]), ["fp16", "lse"]);
+        assert_eq!(codegen("aarch64-unknown-linux-gnu", Some("native"), "", &["lse", "crc", "dotprod", "fp16"]), all);
+        assert_eq!(
+            codegen("aarch64-unknown-linux-gnu", Some("native"), "-dotprod", &["lse", "crc", "dotprod", "fp16"]),
+            ["crc", "fp16", "lse"]
+        );
+        assert_eq!(codegen("aarch64-pc-windows-msvc", None, "", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-pc-windows-msvc", Some("neoverse-n1"), "", &[]), all);
+        assert_eq!(codegen("aarch64-apple-ios", None, "", &[]), Vec::<&str>::new());
+        assert_eq!(codegen("aarch64-apple-ios", Some("apple-a14"), "", &[]), all);
+
+        let is_apple_silicon = |tuple: &str| {
+            let target = Target::expect_builtin(&TargetTuple::from_tuple(tuple));
+            super::is_apple_silicon_target(&target)
+        };
+        assert!(is_apple_silicon("aarch64-apple-darwin"));
+        assert!(is_apple_silicon("aarch64-apple-ios-sim"));
+        assert!(is_apple_silicon("aarch64-apple-ios-macabi"));
+        assert!(is_apple_silicon("aarch64-apple-visionos"));
+        assert!(!is_apple_silicon("aarch64-apple-ios"));
+        assert!(!is_apple_silicon("aarch64-apple-tvos"));
+        assert!(!is_apple_silicon("aarch64-unknown-linux-gnu"));
+        assert!(!is_apple_silicon("aarch64-pc-windows-msvc"));
+        assert!(!is_apple_silicon("x86_64-apple-darwin"));
     }
 }
