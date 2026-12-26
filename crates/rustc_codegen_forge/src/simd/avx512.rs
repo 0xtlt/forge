@@ -1176,6 +1176,66 @@ fn fpclass_form(rest: &str) -> Option<(bool, bool)> {
     }
 }
 
+/// Packed range (`vrangep{s,d}`).
+fn is_packed_range(rest: &str) -> bool {
+    matches!(rest.rsplit_once('.'), Some(("avx512.mask.range.ps" | "avx512.mask.range.pd", "128" | "256" | "512")))
+}
+
+/// VRANGE compares numbers or magnitudes. Equal magnitudes choose the negative
+/// for min and the positive for max. A signaling NaN bypasses sign control.
+/// Models result bits in the default FP environment, not MXCSR exception flags.
+fn range_lane(fx: &mut FunctionCx<'_, '_, '_>, a: Value, b: Value, imm: i64) -> Value {
+    let ft = fx.bcx.ty(a);
+    let (it, magnitude, infinity, quiet) = if ft == Type::F32 {
+        (Type::I32, i64::from(i32::MAX), 0x7f80_0000, 1 << 22)
+    } else {
+        (Type::I64, i64::MAX, 0x7ff0_0000_0000_0000, 1 << 51)
+    };
+    let a = fx.bitcast_to(a, it);
+    let b = fx.bitcast_to(b, it);
+    let ax = fx.bcx.band_imm(a, magnitude);
+    let bx = fx.bcx.band_imm(b, magnitude);
+    let min = imm & 1 == 0;
+    let cmp = if min { IntCC::Slt } else { IntCC::Sgt };
+    let take_a = if imm & 2 == 0 {
+        let order = |fx: &mut FunctionCx<'_, '_, '_>, v| {
+            let negative = fx.bcx.icmp_imm(IntCC::Slt, v, 0);
+            let low = fx.bcx.iconst(it, magnitude);
+            let reversed = fx.bcx.bxor(v, low);
+            fx.bcx.select(negative, reversed, v)
+        };
+        let (ka, kb) = (order(fx, a), order(fx, b));
+        fx.bcx.icmp(cmp, ka, kb)
+    } else {
+        let equal = fx.bcx.icmp(IntCC::Eq, ax, bx);
+        let tie = fx.bcx.icmp(cmp, a, b);
+        let by_abs = fx.bcx.icmp(cmp, ax, bx);
+        fx.bcx.select(equal, tie, by_abs)
+    };
+    let mut r = fx.bcx.select(take_a, a, b);
+    let a_nan = fx.bcx.icmp_imm(IntCC::Ugt, ax, infinity);
+    let b_nan = fx.bcx.icmp_imm(IntCC::Ugt, bx, infinity);
+    r = fx.bcx.select(a_nan, b, r);
+    r = fx.bcx.select(b_nan, a, r);
+    if imm & 12 != 4 {
+        r = fx.bcx.band_imm(r, magnitude);
+        let sign = match imm & 12 {
+            0 => fx.bcx.band_imm(a, !magnitude),
+            8 => fx.bcx.iconst(it, 0),
+            _ => fx.bcx.iconst(it, !magnitude),
+        };
+        r = fx.bcx.bor(r, sign);
+    }
+    let bit = fx.bcx.iconst(it, quiet);
+    for (v, abs, nan) in [(b, bx, b_nan), (a, ax, a_nan)] {
+        let signaling = fx.bcx.icmp_imm(IntCC::Ult, abs, infinity + quiet);
+        let signaling = fx.bcx.band(nan, signaling);
+        let quieted = fx.bcx.bor(v, bit);
+        r = fx.bcx.select(signaling, quieted, r);
+    }
+    fx.bitcast_to(r, ft)
+}
+
 /// Scalar float comparison with AVX 5-bit predicate: `Some(is_comi)`.
 fn scalar_cmp_form(rest: &str) -> Option<bool> {
     match rest {
@@ -1251,8 +1311,8 @@ fn dbpsadbw_form(rest: &str) -> Option<u32> {
 }
 
 /// Whether `llvm.x86.<rest>` is one of the conversions, gathers, scatters,
-/// masked memory ops, fpclass, dbpsadbw, scalar compares, scalar min/max
-/// or scalar roundings of [`codegen_x86_avx512_exact`].
+/// masked memory ops, fpclass, packed ranges, dbpsadbw, scalar compares,
+/// scalar min/max or scalar roundings of [`codegen_x86_avx512_exact`].
 #[cfg(test)]
 pub(super) fn is_exact(rest: &str) -> bool {
     cvt_form(rest).is_some()
@@ -1262,6 +1322,7 @@ pub(super) fn is_exact(rest: &str) -> bool {
         || is_expand_load(rest)
         || pmov_mem_form(rest).is_some()
         || fpclass_form(rest).is_some()
+        || is_packed_range(rest)
         || scalar_cmp_form(rest).is_some()
         || scalar_cvt_f2f_form(rest).is_some()
         || scalar_cvt_int_form(rest).is_some()
@@ -1449,6 +1510,30 @@ pub(super) fn codegen_x86_avx512_exact<'tcx>(
     }
     if let Some((scalar, is_f64)) = fpclass_form(rest) {
         codegen_fpclass(fx, scalar, is_f64, args, ret);
+        return true;
+    }
+    if is_packed_range(rest) {
+        let Some(imm @ 0..=15) = const_arg(fx, args, 2) else {
+            fx.tcx.dcx().span_fatal(span, format!("`llvm.x86.{rest}`: expected a constant range control in 0..=15"));
+        };
+        if rest.ends_with(".512") && !matches!(const_arg(fx, args, 5), Some(4 | 8)) {
+            fx.tcx.dcx().span_fatal(span, format!("`llvm.x86.{rest}`: expected a constant SAE of 4 or 8"));
+        }
+        let [a, b, src, mask] = [0, 1, 3, 4].map(|i| codegen_operand(fx, &args[i].node));
+        let l = lanes(fx, a.layout().ty);
+        let (pa, pb, ps) = (mem(fx, a), mem(fx, b), mem(fx, src));
+        let k = mask.load_scalar(fx);
+        let k = ext(fx, k, Type::I64, false);
+        let mut out = Vec::new();
+        for i in 0..l.count {
+            let a = rd(fx, pa, l.ty, i);
+            let b = rd(fx, pb, l.ty, i);
+            let r = range_lane(fx, a, b, imm);
+            let s = rd(fx, ps, l.ty, i);
+            let enabled = mask_bit(fx, k, i);
+            out.push(fx.bcx.select(enabled, r, s));
+        }
+        finish(fx, ret, out);
         return true;
     }
     if let Some(is_comi) = scalar_cmp_form(rest) {
