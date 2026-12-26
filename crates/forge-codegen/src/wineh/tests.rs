@@ -1412,7 +1412,8 @@ block5(e2: i64): cold
 fn copies_of_nested_funclets_keep_their_own_values() {
     // Three nested catch_unwinds whose handler code is shared by several pads
     // at each level: copies made for one color in a round must not be shared
-    // by the copies made for another color in the same round.
+    // by the copies made for another color in the same round. Give the
+    // handlers distinct work so their entries cannot be coalesced.
     let m = module(
         "func @f(i64) -> i64 export {
 block0(a: i64):
@@ -1441,6 +1442,7 @@ block7:
   jump block2(a)
 block8: cold
   v6 = landingpad
+  call @catch_fn(a, v6)
   jump block1(v6)
 block9(v7: i64): cold
   v13 = bxor a, a
@@ -1465,6 +1467,7 @@ block15: cold
   jump block10(a)
 block16: cold
   v12 = landingpad
+  call @catch_fn(a, v12)
   jump block9(v12)
 block17(v14: i64): cold
   call @catch_fn(a, v14)
@@ -1482,11 +1485,13 @@ block21: cold
   invoke block23, catch block24
 block22: cold
   v17 = landingpad
+  call @catch_fn(a, v17)
   jump block17(v17)
 block23: cold
   jump block18(a)
 block24: cold
   v18 = landingpad
+  call @catch_fn(a, v18)
   jump block17(v18)
 }
 ",
@@ -2347,4 +2352,156 @@ block{r}: cold
     forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
     assert_eq!(f.layout.len(), before + 3 * depth + 1);
     same_behavior(&m, "f", &f, &[0, 1, 2]);
+}
+
+#[test]
+fn forwarding_catches_share_nested_handlers() {
+    // Six invokes at each level forward their exception to the same
+    // handler. Giving each its own tree needs 6 + 36 + 216 + 1296 pads.
+    let mut ir = String::from(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  one = iconst.i64 1
+  call @side(one)
+  invoke block5(a), unwind block7
+block7: cold
+  z = landingpad
+  call @drop(one)
+  call @_Unwind_Resume(z)
+  invoke block8, catch block6
+block8: cold
+  trap 1
+block6: cold
+  e = landingpad
+  call @catch_fn(a, e)
+",
+    );
+    for level in 0..4 {
+        for i in 0..6 {
+            let pad = 100 + level * 6 + i;
+            let next = pad + 100;
+            // Vary the throwing site, including the first and last pads.
+            ir += &format!(
+                "  k{pad} = iconst.i64 {i}
+  arg{pad} = bxor a, k{pad}
+  call @side(arg{pad})
+  invoke block{next}, catch block{pad}
+block{pad}: cold
+  e{pad} = landingpad
+  jump block{}(e{pad})
+block{next}:
+",
+                level + 1
+            );
+        }
+        ir += &format!(
+            "  jump block5(a)
+block{}(x{level}: i64): cold
+  call @catch_fn(a, x{level})
+",
+            level + 1
+        );
+    }
+    ir += "  jump block5(x3)\nblock5(r: i64):\n  return r\n}";
+    let m = module(&ir);
+    let mut f = func(&m, "f").clone();
+    assert!(!split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let (o, _) = outline_alike(&m, "f", &[0, 1, 2, 3, 4, 5, 99]);
+    assert_eq!(o.funclets.len(), 7); // parent, wrapper, four handlers and cleanup
+    for (owner, handler) in o.funclets[1..6].iter().enumerate() {
+        let (to, landing) = handler.returns_to.unwrap();
+        assert_eq!(to, owner);
+        if owner == 0 {
+            continue;
+        }
+        let fl = &o.funclets[owner];
+        let pads = &fl.pad_states;
+        for &(pad, _) in pads {
+            assert_eq!(fl.func.successors(pad).as_slice(), [landing]);
+        }
+        assert_eq!(pads.len(), 6);
+        assert!(pads.iter().all(|p| p.1 == pads[0].1));
+        let unique: rustc_hash::FxHashSet<_> = pads.iter().map(|p| p.0).collect();
+        assert_eq!(unique.len(), 6);
+    }
+}
+
+#[test]
+fn forwarding_catches_keep_separate_enclosing_handlers() {
+    // The high bit selects the outer catch, the low bit the throwing call.
+    // Both inner handlers continue in their own copy of block9.
+    let m = module(
+        "func @f(i64) -> i64 export {
+block0(a: i64):
+  one = iconst.i64 1
+  two = iconst.i64 2
+  hi = band a, two
+  lo = band a, one
+  brif hi, block1, block2
+block1:
+  call @side(one)
+  invoke block10(a), catch block3
+block2:
+  call @side(one)
+  invoke block10(a), catch block4
+block3: cold
+  x = landingpad
+  call @side(lo)
+  invoke block5, catch block11
+block4: cold
+  y = landingpad
+  call @side(lo)
+  invoke block6, catch block13
+block5: cold
+  call @side(one)
+  invoke block9(x), catch block12
+block6: cold
+  call @side(one)
+  invoke block9(y), catch block14
+block11: cold
+  e1 = landingpad
+  jump block8(e1)
+block12: cold
+  e2 = landingpad
+  jump block8(e2)
+block13: cold
+  e3 = landingpad
+  jump block8(e3)
+block14: cold
+  e4 = landingpad
+  jump block8(e4)
+block8(e: i64): cold
+  call @catch_fn(a, e)
+  jump block9(e)
+block9(v: i64): cold
+  result = bxor a, v
+  jump block10(result)
+block10(r: i64):
+  return r
+}",
+    );
+    let mut f = func(&m, "f").clone();
+    assert!(split_colors(&mut f, &m.decls).unwrap());
+    forge_ir::verify::verify_function(&f, Some(&m.decls)).unwrap();
+    let (o, _) = outline_alike(&m, "f", &[0, 1, 2, 3]);
+    assert_eq!(o.funclets.len(), 5);
+    let mut states = Vec::new();
+    for (owner, fl) in o.funclets.iter().enumerate().skip(1) {
+        if fl.pad_states.is_empty() {
+            continue;
+        }
+        let pads = &fl.pad_states;
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].1, pads[1].1);
+        states.push(pads[0].1);
+        let landing = fl.func.successors(pads[0].0)[0];
+        assert!(
+            o.funclets
+                .iter()
+                .any(|h| h.returns_to == Some((owner, landing)))
+        );
+    }
+    assert_eq!(states.len(), 2);
+    assert_ne!(states[0], states[1]);
 }
