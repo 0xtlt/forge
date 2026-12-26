@@ -1423,7 +1423,7 @@ fn run_object_tool(
                 cmd.arg(file);
             }
             let result = cmd.output()?;
-            if result.status.success() {
+            if result.status.success() && staged.exists() {
                 std::fs::copy(staged, output)?;
             }
             return Ok(result);
@@ -1455,8 +1455,11 @@ impl AssemblerTarget<'_> {
             .or_else(|| get(name))
     }
 
+    /// For MSVC, `cl` and `clang-cl` count as no compiler: they do not take the
+    /// options of the assembler's command, and `cl` ignores them with success.
     fn cc(self, var: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
-        self.env("CC", var)
+        let msvc = self.llvm == "x86_64-pc-windows-msvc";
+        self.env("CC", var).filter(|cc| !(msvc && is_cl_driver(cc)))
     }
 
     fn cflags_target(self, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
@@ -1547,17 +1550,36 @@ pub(crate) fn run_assembler(
     target: AssemblerTarget<'_>,
     source: &Path,
     object: &Path,
-) -> std::io::Result<std::process::Output> {
+) -> Result<std::process::Output, String> {
+    let cannot_run = |e: std::io::Error| format!("cannot run the system assembler: {e}");
     let triple = target.llvm;
+    // An object from an earlier run must not pass for this one's.
+    let _ = std::fs::remove_file(object);
     if triple == "x86_64-pc-windows-msvc"
         && target.cc(|v| std::env::var_os(v)).is_none()
-        && let Some(mut cmd) = rustc_assembler(triple, false, on_path("clang"), source)?
+        && let Some(mut cmd) = rustc_assembler(triple, false, on_path("clang"), source).map_err(cannot_run)?
     {
         let out = cmd.arg("-o").arg(object).output();
         let _ = std::fs::remove_file(source.with_extension("rs"));
-        return out;
+        return assembled(&cmd, out.map_err(cannot_run)?, object);
     }
-    run_object_tool(target.command().arg("-c"), &[source], object)
+    let mut cmd = target.command();
+    let out = run_object_tool(cmd.arg("-c"), &[source], object).map_err(cannot_run)?;
+    assembled(&cmd, out, object)
+}
+
+/// A program that does not know the options it is given can ignore them and
+/// succeed. Name it here rather than fail later on the missing object.
+fn assembled(cmd: &Command, out: std::process::Output, object: &Path) -> Result<std::process::Output, String> {
+    if out.status.success() && !object.exists() {
+        return Err(format!(
+            "the system assembler `{}` succeeded without writing {} ({cmd:?}):\n{}",
+            cmd.get_program().display(),
+            object.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(out)
 }
 
 /// rustup's MSVC toolchain needs no C compiler. Without one set or `clang` on
@@ -1629,6 +1651,38 @@ fn compiler_command(cc: &std::ffi::OsStr) -> Command {
     Command::new(cc)
 }
 
+/// Whether `cc` runs `cl` or `clang-cl` (`clang-cl-18`), behind any wrappers.
+fn is_cl_driver(cc: &std::ffi::OsStr) -> bool {
+    let Some(mut cc) = cc.to_str() else { return false };
+    loop {
+        cc = cc.trim();
+        // As in `compiler_command`, a file is one name, spaces included.
+        // Windows also finds it without its `.exe`.
+        let is_file = Path::new(cc).is_file() || Path::new(&format!("{cc}.exe")).is_file();
+        let quote = cc.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let quoted = quote.and_then(|q| cc[1..].split_once(q));
+        let (program, args) = if is_file {
+            (cc, "")
+        } else {
+            quoted.or_else(|| cc.split_once(char::is_whitespace)).unwrap_or((cc, ""))
+        };
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        if !COMPILER_WRAPPERS.contains(&name) || args.is_empty() {
+            return name == "cl" || name.strip_prefix("clang-cl").is_some_and(is_version_suffix);
+        }
+        cc = args;
+    }
+}
+
+const COMPILER_WRAPPERS: [&str; 3] = ["ccache", "sccache", "distcc"];
+
+/// Nothing, or the `-18` of `clang-18`.
+fn is_version_suffix(rest: &str) -> bool {
+    rest.is_empty()
+        || rest.strip_prefix('-').is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
 /// Whether the compiler behind any wrappers is a bare `clang` driver (such as `clang`,
 /// `/path/to/clang`, `clang-18`, or `clang++`) rather than a
 /// target-prefixed driver (`aarch64-linux-android24-clang`) or GCC.
@@ -1636,18 +1690,11 @@ fn is_clang_driver(cmd: &Command) -> bool {
     let words = std::iter::once(cmd.get_program()).chain(cmd.get_args());
     let Some(lower) = words
         .map_while(|word| Some(Path::new(word).file_stem()?.to_str()?.to_ascii_lowercase()))
-        .find(|stem| !matches!(stem.as_str(), "ccache" | "sccache" | "distcc"))
+        .find(|stem| !COMPILER_WRAPPERS.contains(&stem.as_str()))
     else {
         return false;
     };
-    let base = lower.strip_prefix("clang++").or_else(|| lower.strip_prefix("clang"));
-    match base {
-        Some("") => true,
-        Some(rest) => rest.strip_prefix('-').is_some_and(|v| {
-            !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        }),
-        None => false,
-    }
+    lower.strip_prefix("clang++").or_else(|| lower.strip_prefix("clang")).is_some_and(is_version_suffix)
 }
 
 /// Splits a `CC` or `CFLAGS` string into shell-like words.
@@ -1999,6 +2046,72 @@ fn msvc_assembly_uses_a_targeted_clang_driver() {
         assert_eq!(cmd.get_program(), program);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-target", triple]);
     }
+}
+
+#[test]
+fn msvc_assembly_ignores_cl_drivers() {
+    let msvc = AssemblerTarget { rust: "x86_64-pc-windows-msvc", llvm: "x86_64-pc-windows-msvc" };
+    let dir = std::env::temp_dir().join(format!("forge msvc cc {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| {
+        let path = dir.join(name);
+        std::fs::File::create(&path).unwrap();
+        path.into_os_string().into_string().unwrap()
+    };
+    // Paths with spaces, as Visual Studio has them.
+    let (cl, clang_cl, clang) = (file("cl.exe"), file("clang-cl.exe"), file("clang.exe"));
+
+    let ignored = [
+        "cl", "cl.exe", "CL.EXE", " cl.exe /nologo", "clang-cl", "clang-cl.exe", "clang-cl-18",
+        "sccache cl", "sccache.exe cl.exe", "ccache clang-cl", "ccache sccache cl", r"C:\tools\sccache.exe cl",
+        r"C:\VC\bin\Hostx64\x64\cl.exe", "/opt/llvm/bin/clang-cl",
+        r#""C:\Program Files\VC\bin\cl.exe" /nologo"#, r#"sccache "C:\Program Files\LLVM\bin\clang-cl.exe""#,
+    ];
+    let ignored = ignored.map(String::from).into_iter().chain([
+        cl.clone(), cl.strip_suffix(".exe").unwrap().into(), clang_cl.clone(),
+        format!("sccache {cl}"), format!("ccache \"{clang_cl}\""),
+    ]);
+    for cc in ignored {
+        for key in ["CC_x86_64-pc-windows-msvc", "CC_x86_64_pc_windows_msvc", "CC"] {
+            assert_eq!(msvc.cc(env_lookup(&[(key, &cc)])), None, "{key}={cc}");
+        }
+        // The choice is then the one made without a compiler, not another variable's.
+        assert_eq!(msvc.cc(env_lookup(&[("CC_x86_64_pc_windows_msvc", &cc), ("CC", "gcc")])), None, "{cc}");
+        // MinGW and the others keep what they are given.
+        let gnu = AssemblerTarget { rust: "x86_64-pc-windows-gnu", llvm: "x86_64-pc-windows-gnu" };
+        assert_eq!(gnu.cc(env_lookup(&[("CC", &cc)])), Some(OsString::from(&cc)));
+    }
+
+    let kept = [
+        "clang", "clang.exe", "clang-18", "custom-clang", "sccache clang", "ccache custom-clang", "clang -v cl",
+        "my-cl", "clang-cl-wrapper", "sccache", "gcc",
+    ];
+    for cc in kept.map(String::from).into_iter().chain([clang.clone(), format!("sccache \"{clang}\"")]) {
+        let kept = msvc.cc(env_lookup(&[("CC_x86_64_pc_windows_msvc", &cc)]));
+        assert_eq!(kept, Some(OsString::from(&cc)));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_assembler_that_writes_no_object_is_named() {
+    let object = std::env::temp_dir().join(format!("forge-no-object-{}.o", std::process::id()));
+    let _ = std::fs::remove_file(&object);
+    let mut cmd = Command::new("sccache");
+    cmd.args(["my-cc", "-c"]);
+    let success = || std::process::Output {
+        status: Default::default(),
+        stdout: Vec::new(),
+        stderr: b"warning: ignoring unknown option '-c'".to_vec(),
+    };
+    let error = assembled(&cmd, success(), &object).unwrap_err();
+    for part in ["`sccache` succeeded without writing", "my-cc", "ignoring unknown option", &object.display().to_string()] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    std::fs::write(&object, "").unwrap();
+    assert!(assembled(&cmd, success(), &object).is_ok());
+    std::fs::remove_file(&object).unwrap();
 }
 
 #[test]
@@ -3117,8 +3230,7 @@ fn assemble_text(
         // Both errors start like a failure of Forge's own code generation, so
         // `forge` gives the crate to LLVM, whose integrated assembler takes
         // what the system one may not (#258).
-        let out = run_assembler(target, &source, &object)
-            .map_err(|e| format!("forge failed to compile {name}: cannot run the system assembler: {e}"))?;
+        let out = run_assembler(target, &source, &object).map_err(|e| format!("forge failed to compile {name}: {e}"))?;
         if !out.status.success() {
             return Err(format!(
                 "forge failed to compile {name}: the system assembler failed on its assembly ({}):\n{}",

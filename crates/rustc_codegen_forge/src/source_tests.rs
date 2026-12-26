@@ -1159,8 +1159,18 @@ pub fn vec3_array(a: [f32; 3]) -> f32 {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Exercise the backend directly without a target libcore.
 fn darwin_global_asm(name: &str) -> Option<(PathBuf, Command)> {
+    let (dir, mut cmd) = no_core_global_asm(name, "aarch64-apple-darwin")?;
+    cmd.env("MACOSX_DEPLOYMENT_TARGET", "13.0")
+        .env_remove("CC_aarch64-apple-darwin")
+        .env_remove("CFLAGS_aarch64-apple-darwin")
+        .env("TARGET_CC", "missing-cc")
+        .env("CC", "missing-cc");
+    Some((dir, cmd))
+}
+
+/// Exercise the backend directly without a target libcore.
+fn no_core_global_asm(name: &str, target: &str) -> Option<(PathBuf, Command)> {
     let plugin = plugin()?;
     if !Command::new("clang").arg("--version").output().is_ok_and(|out| out.status.success()) {
         eprintln!("skipped: clang unavailable");
@@ -1178,14 +1188,9 @@ global_asm!("nop");
 "#).unwrap();
     let mut cmd = rustc();
     cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
-        .args(["--edition=2024", "--target=aarch64-apple-darwin", "--crate-type=lib"])
+        .args(["--edition=2024", "--crate-type=lib", "--target", target])
         .arg("--out-dir").arg(&dir)
-        .arg(&src)
-        .env("MACOSX_DEPLOYMENT_TARGET", "13.0")
-        .env_remove("CC_aarch64-apple-darwin")
-        .env_remove("CFLAGS_aarch64-apple-darwin")
-        .env("TARGET_CC", "missing-cc")
-        .env("CC", "missing-cc");
+        .arg(&src);
     Some((dir, cmd))
 }
 
@@ -1234,6 +1239,35 @@ fn darwin_wrapped_cc_assembles_and_combines_objects() {
         assert!(calls.contains("-target arm64-apple-macosx14.0.0 -nostdlib -Wl,-r,"), "{calls}");
         assert!(dir.join("lib.o").is_file());
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1809: `cl` ignores the options of a Clang command and succeeds without an object.
+#[test]
+fn msvc_global_asm_does_not_go_to_cl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some((dir, mut cmd)) = no_core_global_asm("msvc-global-asm-cl", "x86_64-pc-windows-msvc") else { return };
+    std::fs::create_dir(dir.join("My Tools")).unwrap();
+    let log = dir.join("cc.log");
+    let silent = |name: &str| {
+        let path = dir.join("My Tools").join(name);
+        std::fs::write(&path, "#!/bin/sh\necho \"$@\" >> \"$CC_LOG\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    cmd.env("FORGE_EXPERIMENTAL_WINDOWS", "1").env("CC_LOG", &log);
+    cmd.env_remove("TARGET_CC").env_remove("CC").env_remove("CC_x86_64-pc-windows-msvc");
+    let out = cmd.env("CC_x86_64_pc_windows_msvc", silent("cl.exe")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!log.exists(), "cl ran: {}", std::fs::read_to_string(&log).unwrap());
+
+    // Another program that does the same is named, in a failure `forge` can give to LLVM.
+    let out = cmd.env("CC_x86_64_pc_windows_msvc", silent("other")).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && log.exists(), "{stderr}");
+    let error = stderr.lines().find(|l| l.starts_with("error: forge failed to compile ")).unwrap_or_else(|| panic!("{stderr}"));
+    assert!(error.contains("My Tools/other` succeeded without writing"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
