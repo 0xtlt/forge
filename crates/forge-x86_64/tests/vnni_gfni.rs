@@ -92,7 +92,8 @@ fn disasm(tag: &str, code: &[u8]) -> Option<Vec<String>> {
     let mut lines = Vec::new();
     for line in text.lines() {
         let Some((addr, rest)) = line.split_once(':') else { continue };
-        if u64::from_str_radix(addr.trim(), 16).is_err() {
+        // Skip `D:\...: file format` headers: a Windows drive letter can be a hex digit.
+        if !rest.starts_with([' ', '\t']) || u64::from_str_radix(addr.trim(), 16).is_err() {
             continue;
         }
         let (_, inst) = rest.split_once('\t').unwrap_or((rest, ""));
