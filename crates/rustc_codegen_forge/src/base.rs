@@ -874,12 +874,10 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
                     .find(|&u| u <= widest && u <= rem && (unaligned_ok || (align >= u && off % u == 0)))
                     .unwrap_or(1);
                 let ty = Type::int((unit * 8) as u32).unwrap();
-                let mut flags = if align >= unit { MemFlags::ALIGNED } else { MemFlags::default() };
-                if align >= 16 && off % 16 == 0 {
-                    flags = flags.with(MemFlags::ALIGN16);
-                }
-                let v = src.offset_i64(self, off as i64).load(self, ty, flags);
-                dst.offset_i64(self, off as i64).store(self, v, flags);
+                // A packed field may be less aligned than its type. Let
+                // each offset pointer supply its own alignment flags.
+                let v = src.offset_i64(self, off as i64).load(self, ty, MemFlags::default());
+                dst.offset_i64(self, off as i64).store(self, v, MemFlags::default());
                 off += unit;
             }
             return;

@@ -120,6 +120,58 @@ pub fn eq48(a: &[u8; 48], b: &[u8; 48]) -> bool {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A packed field has less alignment than its type. On SSE2 a spurious
+/// align16 can fold a load into a faulting memory operand of paddq.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn packed_aggregate_copy_uses_the_field_alignment() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("packed-aggregate-copy");
+    let src = dir.join("packed.rs");
+    let exe = dir.join("packed");
+    std::fs::write(&src, r#"
+#[repr(C, packed)]
+pub struct Packet {
+    header: u8,
+    body: [u128; 2],
+}
+
+#[repr(align(64))]
+struct Aligned(Packet);
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn add_body(dst: &mut [u64; 4], src: &Packet) {
+    // Both arrays are 32 initialized bytes and allow every bit pattern.
+    let v: [u64; 4] = unsafe { std::mem::transmute(src.body) };
+    dst[0] = dst[0].wrapping_add(v[0]);
+    dst[1] = dst[1].wrapping_add(v[1]);
+    dst[2] = dst[2].wrapping_add(v[2]);
+    dst[3] = dst[3].wrapping_add(v[3]);
+}
+fn main() {
+    let a = Aligned(Packet { header: 7, body: [4, 6] });
+    let mut b = [0; 4];
+    add_body(&mut b, &a.0);
+    assert_eq!(b, [4, 0, 6, 0]);
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "add_body")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Ctarget-cpu=x86-64", "-Copt-level=3", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = Command::new(&exe).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{run:?}\n{ir}");
+    for line in ir.lines().filter(|l| l.contains("load.") && l.ends_with("+1")) {
+        assert!(!line.contains("aligned") && !line.contains("align16"), "{line}");
+    }
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.
