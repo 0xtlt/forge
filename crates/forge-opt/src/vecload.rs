@@ -585,6 +585,12 @@ block0:
             let end = READ.find("  return result").unwrap();
             let ir = format!("{}{}{}", &READ[..start], series, &READ[end..]);
             check(&ir, true);
+            let mut module = parse_module(&ir).unwrap();
+            let id = module.decls.func_by_name("read").unwrap();
+            let f = module.bodies[id.index()].as_mut().unwrap();
+            let cx = crate::PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+            crate::instcombine::run(f, &cx);
+            assert!(f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::Load { ty: Type::V128, .. })));
             check(&ir.replace("  x4 =", "  store x0, p+4\n  x4 ="), false);
             check(&ir.replace(&format!("x3 = load.{ty} "), &format!("x3 = load.{ty} volatile ")), false);
             check(&ir.replace(&format!("p+{}\n", 4 + step * 3), "p+3\n"), false);
