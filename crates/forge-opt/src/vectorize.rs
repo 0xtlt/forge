@@ -3914,6 +3914,9 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             target.fma && avx_float_v256_ok(f, &kinds, &params, &widen, w)
         };
     let vec_bits = if can_v256 { 256 } else { 128 };
+    if word_dot && vec_bits != 128 {
+        return None;
+    }
     let vf = vec_bits / w;
     // A manually unrolled dot product often finishes with a loop over the
     // last 0..3 elements. Constructing an AVX2 vector loop for this tail
