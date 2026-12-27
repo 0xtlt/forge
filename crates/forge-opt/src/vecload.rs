@@ -14,9 +14,9 @@
 //! costs two stores and a 16-byte reload the store buffer cannot forward
 //! (memchr's memmem prefilter does two per step).
 //!
-//! Two 64-bit or four 32-bit loads may pass through a temporary or through
-//! lane inserts. Both targets are little-endian: the lowest address supplies
-//! lane zero.
+//! Adjacent words can pass through a temporary or lane inserts. Also
+//! recognize complete vectors assembled from byte and halfword loads.
+//! Both targets are little-endian. The lowest address supplies lane zero.
 
 use forge_ir::*;
 use smallvec::SmallVec;
@@ -73,6 +73,8 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
         }
         let InstData::InsertLane { shape, .. } = *f.inst(i) else { continue };
         let count = match shape {
+            VecShape::I8x16 => 16,
+            VecShape::I16x8 => 8,
             VecShape::I32x4 | VecShape::F32x4 => 4,
             VecShape::I64x2 | VecShape::F64x2 => 2,
             _ => continue,
@@ -134,8 +136,8 @@ fn join_loaded_lanes(f: &mut Function) -> bool {
 /// A splat, or one more insert, supplies the one lane the inserts leave
 /// alone. Collect the intermediate vectors so the caller can check that
 /// their construction dies.
-fn inserted_lanes(f: &Function, mut i: Inst, shape: VecShape, count: usize) -> Option<([Value; 4], SmallVec<[Value; 3]>)> {
-    let mut lanes = [Value::INVALID; 4];
+fn inserted_lanes(f: &Function, mut i: Inst, shape: VecShape, count: usize) -> Option<([Value; 16], SmallVec<[Value; 15]>)> {
+    let mut lanes = [Value::INVALID; 16];
     let mut bases = SmallVec::new();
     for _ in 1..count {
         let InstData::InsertLane { shape: sh, lane, args: [base, value] } = *f.inst(i) else { return None };
@@ -564,6 +566,29 @@ block0:
         let before = run_outcome(&original, driver, &[], 1000);
         assert!(before.result.is_ok(), "{:?}", before.result);
         check_refines(&before, &run_outcome(&optimized, driver, &[], 1000)).unwrap();
+    }
+
+    #[test]
+    fn narrow_lane_assemblies_require_contiguous_uninterrupted_loads() {
+        for (ty, count, step) in [("i8", 16, 1), ("i16", 8, 2)] {
+            let shape = format!("{ty}x{count}");
+            let mut series = String::new();
+            for lane in 0..count {
+                series.push_str(&format!("  x{lane} = load.{ty} p+{}\n", 4 + step * lane));
+            }
+            series.push_str(&format!("  v0 = splat.{shape} x0\n"));
+            for lane in 1..count {
+                let name = if lane == count - 1 { "result".to_string() } else { format!("v{lane}") };
+                series.push_str(&format!("  {name} = insertlane.{shape} v{}, x{lane}, {lane}\n", lane - 1));
+            }
+            let start = READ.find("  a = load").unwrap();
+            let end = READ.find("  return result").unwrap();
+            let ir = format!("{}{}{}", &READ[..start], series, &READ[end..]);
+            check(&ir, true);
+            check(&ir.replace("  x4 =", "  store x0, p+4\n  x4 ="), false);
+            check(&ir.replace(&format!("x3 = load.{ty} "), &format!("x3 = load.{ty} volatile ")), false);
+            check(&ir.replace(&format!("p+{}\n", 4 + step * 3), "p+3\n"), false);
+        }
     }
 
     #[test]
