@@ -312,6 +312,34 @@ impl Function {
         Function { name: name.into(), sig, ptr_32, ..Default::default() }
     }
 
+    /// Moves the body out into tables of exactly the size it needs, and
+    /// leaves `self` empty with the room of the larger ones.
+    ///
+    /// Every body of a crate waits in memory for the others, and tables
+    /// that grew by doubling, or were sized from an estimate, hold a third
+    /// more than what is in them. Building each function in the same buffer
+    /// also saves the allocator the intermediate sizes.
+    pub fn take_exact(&mut self) -> Function {
+        let mut body = std::mem::take(self);
+        macro_rules! exact {
+            ($($table:ident)*) => {$(
+                let mut table = Vec::with_capacity(body.$table.len());
+                table.append(&mut body.$table);
+                self.$table = std::mem::replace(&mut body.$table, table);
+            )*};
+        }
+        exact!(insts results values pool blocks layout slots locs);
+        for block in &mut body.blocks {
+            // (Most blocks are short: not worth a call each.)
+            if block.insts.capacity() - block.insts.len() >= 8 {
+                block.insts.shrink_to_fit();
+            }
+        }
+        body.sigs.shrink_to_fit();
+        body.switches.shrink_to_fit();
+        body
+    }
+
     #[inline]
     pub fn ptr_ty(&self) -> Type {
         if self.ptr_32 { Type::I32 } else { Type::I64 }

@@ -2854,3 +2854,32 @@ block0(x: v128, y: v128, vx: v256, vy: v256):
         assert!(verify_module(&bm).is_err(), "expected verify error:\n{bad}");
     }
 }
+
+#[test]
+fn a_body_taken_out_of_its_scratch_tables_is_exact_and_leaves_nothing() {
+    let m = parse_module(SAMPLE).unwrap();
+    let mut scratch = Function::default();
+    for (_, f) in m.defined_funcs() {
+        // As when a function is lowered: the last one's tables, too large.
+        let room = std::mem::replace(&mut scratch, f.clone());
+        scratch.insts.reserve(room.insts.capacity() + 100);
+        scratch.locs.reserve(100);
+        scratch.slots.reserve(100);
+        for b in &mut scratch.blocks {
+            b.insts.reserve(100);
+        }
+        let built = format!("{scratch:?}");
+        let body = scratch.take_exact();
+        assert_eq!(format!("{body:?}"), built);
+        assert_eq!(body.insts.capacity(), body.insts.len());
+        assert_eq!(body.results.capacity(), body.results.len());
+        assert_eq!(body.values.capacity(), body.values.len());
+        assert_eq!(body.pool.capacity(), body.pool.len());
+        assert_eq!(body.blocks.capacity(), body.blocks.len());
+        assert_eq!((body.locs.capacity(), body.slots.capacity()), (body.locs.len(), body.slots.len()));
+        assert!(body.blocks.iter().all(|b| b.insts.capacity() - b.insts.len() < 8));
+        assert_eq!(format!("{scratch:?}"), format!("{:?}", Function::default()));
+        assert!(scratch.insts.capacity() >= 100 && scratch.locs.capacity() >= 100);
+    }
+    assert!(m.defined_funcs().count() > 0);
+}

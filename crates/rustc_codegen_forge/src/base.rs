@@ -108,6 +108,8 @@ pub(crate) struct ModuleCx<'tcx> {
     pub done: FxHashSet<TodoItem>,
     pub ssa: SsaState,
     local_scratch: LocalScratch<'tcx>,
+    /// The tables of the function being built, see [`codegen_fn`].
+    func_scratch: forge_ir::Function,
     pub dump_ir: Option<String>,
     /// Source file start in rustc's source map to file index in this CGU's line table.
     debug_files: FxHashMap<BytePos, u32>,
@@ -293,6 +295,7 @@ impl<'tcx> ModuleCx<'tcx> {
             done: FxHashSet::default(),
             ssa: SsaState::default(),
             local_scratch: LocalScratch::default(),
+            func_scratch: forge_ir::Function::default(),
             dump_ir,
             debug_files: FxHashMap::default(),
             debug_file_names: FxHashMap::default(),
@@ -1374,7 +1377,10 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
     let fn_abi = mcx.fn_abi(instance);
     let decl = mcx.module.decls.func(func_id);
 
-    let mut func = forge_ir::Function::new_with_ptr(decl.name.clone(), decl.sig.clone(), mcx.module.decls.ptr_32);
+    let mut func = std::mem::take(&mut mcx.func_scratch);
+    func.name.clone_from(&decl.name);
+    func.sig.clone_from(&decl.sig);
+    func.ptr_32 = mcx.module.decls.ptr_32;
     let blocks = mir.basic_blocks.len();
     // Account for terminators separately: calls and their arguments use
     // more instructions than the typical MIR statement. Reserving twice
@@ -1502,7 +1508,16 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         eprintln!("{}", forge_ir::print::function_to_string(&func, Some(&mcx.module.decls)));
         tcx.dcx().fatal(format!("{e}"));
     }
-    mcx.module.define_func(func_id, func);
+    if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No {
+        // Compiled as soon as its unit is lowered: it does not wait.
+        mcx.module.define_func(func_id, func);
+        return;
+    }
+    mcx.module.define_func(func_id, func.take_exact());
+    // As for the tables of MIR locals: not the room of a very large body.
+    if func.insts.capacity() <= 1 << 14 {
+        mcx.func_scratch = func;
+    }
 }
 
 /// Records what rustc guarantees about the memory behind each pointer
