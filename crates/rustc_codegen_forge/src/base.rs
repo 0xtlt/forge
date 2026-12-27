@@ -935,7 +935,13 @@ impl<'tcx> LocalInfo<'tcx> {
 impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
         let local = &mut self.locals[place.local];
-        if local.needs_address {
+        // At O0 there is no later promotion pass to undo a spill. A borrow,
+        // drop or asm output through a pointer only needs the address of
+        // the pointee, so the pointer itself can stay in SSA.
+        if local.needs_address
+            || (matches!(place.projection.first(), Some(PlaceElem::Deref))
+                && self.fx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No)
+        {
             return;
         }
         match context {
