@@ -1507,30 +1507,34 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        stats.retain(|s| !excluded.contains(&s.bits));
+        // The operand walk only establishes cross-block use. It cannot
+        // increase the materialization count computed from SSA uses.
+        stats.retain(|s| s.materializations >= MIN_MATERIALIZATIONS && !excluded.contains(&s.bits));
         if stats.is_empty() {
             return;
         }
-        for &b in &self.c.order {
-            if f.blocks[b.index()].cold {
-                continue;
-            }
-            for &inst in f.block_insts(b) {
-                f.for_each_arg(inst, |v| {
-                    let v = f.resolve(v);
-                    if self.ty(v) != Type::I64 {
-                        return;
-                    }
-                    let Some(bits) = self.iconst(v) else { return };
-                    if let Some(s) = stats.iter_mut().find(|s| s.bits == bits) {
-                        s.multi_block |= s.first_block != b.0;
-                    }
-                });
+        if stats.iter().any(|s| !s.multi_block) {
+            for &b in &self.c.order {
+                if f.blocks[b.index()].cold {
+                    continue;
+                }
+                for &inst in f.block_insts(b) {
+                    f.for_each_arg(inst, |v| {
+                        let v = f.resolve(v);
+                        if self.ty(v) != Type::I64 {
+                            return;
+                        }
+                        let Some(bits) = self.iconst(v) else { return };
+                        if let Some(s) = stats.iter_mut().find(|s| s.bits == bits) {
+                            s.multi_block |= s.first_block != b.0;
+                        }
+                    });
+                }
             }
         }
         let mut scored: SmallVec<[(u32, u64); 8]> = stats
             .into_iter()
-            .filter(|s| s.multi_block && s.materializations >= MIN_MATERIALIZATIONS)
+            .filter(|s| s.multi_block)
             .map(|s| (s.materializations, s.bits))
             .collect();
         if scored.is_empty() {
@@ -6898,6 +6902,36 @@ block2:
         .run()
         .unwrap();
         lc.shared_consts.iter().map(|s| s.bits).collect()
+    }
+
+    #[test]
+    fn shared_wide_constants_count_uses_across_blocks() {
+        // A single definition can qualify through its operands alone.
+        let ir = "func @sum(i64) -> i64 export {
+block0(x: i64):
+  base = iconst.i64 70373039144960
+  other = iconst.i64 70377334112256
+  y = iadd x, other
+  a = iadd y, base
+  b = iadd a, base
+  jump block1
+block1:
+  c = iadd b, base
+  d = iadd c, base
+  return d
+}";
+        let plan = |src: &str| shared_wide_constants(src, forge_ir::OptSize::None);
+        // A second candidate already spans blocks by definition. The
+        // operand walk is still needed to discover the first candidate.
+        let mixed = ir.replace("  return d", "  next = iconst.i64 70377334112256
+  e = iadd d, next
+  f = iadd e, next
+  g = iadd f, next
+  return g");
+        assert_eq!(plan(&mixed), vec![70377334112256, 70373039144960]);
+        assert_eq!(plan(ir), vec![70373039144960]);
+        assert!(plan(&ir.replace("iadd c, base", "iadd c, other")).is_empty());
+        assert!(plan(&ir.replace("  jump block1\nblock1:\n", "")).is_empty());
     }
 
     #[test]
