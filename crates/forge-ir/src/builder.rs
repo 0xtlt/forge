@@ -175,14 +175,41 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Declares that all predecessors of `b` are now known.
     pub fn seal_block(&mut self, b: Block) {
-        if self.ssa.block(b).sealed {
+        let block = self.ssa.block(b);
+        if block.sealed || block.incomplete.is_empty() {
+            block.sealed = true;
             return;
         }
-        let incomplete = std::mem::take(&mut self.ssa.block(b).incomplete);
-        for var in incomplete {
-            self.add_param_operands(var, b);
+        let preds = block.preds.len();
+        let mut incomplete = std::mem::take(&mut block.incomplete);
+        if incomplete.len() > 1 && preds > 1 {
+            // Alternating list_push across edges moves every growing
+            // argument list to the end of the pool for every variable.
+            // Read in the original order (reads can create more params),
+            // then append each edge's arguments together.
+            let mut values = SmallVec::<[Value; 16]>::with_capacity(incomplete.len() * preds);
+            for &var in &incomplete {
+                for i in 0..preds {
+                    let pred = self.ssa.blocks[b.index()].preds[i].0;
+                    values.push(self.read_var(var, pred));
+                }
+            }
+            for (i, &(_, edge)) in self.ssa.blocks[b.index()].preds.iter().enumerate() {
+                let mut args = *edge.args_mut(self.func);
+                for &v in values[i..].iter().step_by(preds) {
+                    self.func.list_push(&mut args, v);
+                }
+                *edge.args_mut(self.func) = args;
+            }
+        } else {
+            for &var in &incomplete {
+                self.add_param_operands(var, b);
+            }
         }
-        self.ssa.block(b).sealed = true;
+        incomplete.clear();
+        let block = self.ssa.block(b);
+        block.incomplete = incomplete;
+        block.sealed = true;
     }
 
     pub fn seal_all_blocks(&mut self) {

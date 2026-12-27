@@ -729,8 +729,8 @@ impl ModInfo {
     }
 }
 
-struct Done {
-    body: Function,
+struct Done<'a> {
+    body: &'a Function,
     cost: usize,
     /// Inlining cost of non-cold blocks only (excludes panic/cold blocks).
     hot_cost: usize,
@@ -796,16 +796,16 @@ struct Done {
 /// cycle heads and remaining SCCs, where edges can be missing. A call
 /// exposed by devirtualization may have no edge at all, so an address-taken
 /// target must also be a direct dependency of this caller.
-struct Callees<'a> {
+struct Callees<'a, 'body> {
     caller: FuncId,
     direct: &'a [FuncId],
     info: &'a ModInfo,
-    done: &'a [OnceLock<Done>],
+    done: &'a [OnceLock<Done<'body>>],
 }
 
-impl<'a> Callees<'a> {
+impl<'a, 'body> Callees<'a, 'body> {
     #[inline]
-    fn get(&self, g: FuncId) -> Option<&'a Done> {
+    fn get(&self, g: FuncId) -> Option<&'a Done<'a>> {
         if g == self.caller
             || !self.info.ordered_bodies.contains(g.index())
             || (self.info.addr_taken.contains(g.index()) && self.direct.binary_search(&g).is_err())
@@ -816,7 +816,7 @@ impl<'a> Callees<'a> {
     }
 }
 
-impl Done {
+impl Done<'_> {
     fn fits(&self, limit: usize) -> bool {
         self.cost <= limit || (self.cost <= limit.saturating_mul(4) && self.predicate_path.is_some_and(|c| c <= limit))
     }
@@ -981,7 +981,7 @@ fn body_has_feature_blocked_calls(
     body: &Function,
     fid: FuncId,
     decls: &ModuleDecls,
-    callees: &Callees<'_>,
+    callees: &Callees<'_, '_>,
 ) -> bool {
     let fid_decl = decls.func(fid);
     body.layout_insts().any(|(_, i)| {
@@ -989,8 +989,8 @@ fn body_has_feature_blocked_calls(
             && let Some(cd) = callees.get(callee)
         {
             let gd = decls.func(callee);
-            inline_body_eligible(gd, &cd.body)
-                && (!target_features_compatible(fid_decl, body, gd, &cd.body, decls)
+            inline_body_eligible(gd, cd.body)
+                && (!target_features_compatible(fid_decl, body, gd, cd.body, decls)
                     || cd.has_feature_blocked_calls)
         } else {
             false
@@ -1300,9 +1300,9 @@ fn guard_split_plan(f: &Function, cost: usize, decls: &ModuleDecls, unrolled: &[
 }
 
 /// The out-of-line call replays the guard in a new frame.
-fn replayable_cold_tail(callee: &Done) -> Option<&Partial> {
+fn replayable_cold_tail<'a>(callee: &'a Done<'_>) -> Option<&'a Partial> {
     let plan = callee.cold_tail.as_ref()?;
-    let f = &callee.body;
+    let f = callee.body;
     let (_, guard) = f.block_insts(f.entry_block()?).split_last()?;
     if f.sig.params.iter().any(|p| p.purpose != ArgPurpose::Normal)
         || !guard.iter().all(|&i| f.inst(i).is_pure() && !matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
@@ -1314,7 +1314,7 @@ fn replayable_cold_tail(callee: &Done) -> Option<&Partial> {
 
 /// Use the original function as a slow path when the fast path is already
 /// worth inlining and there is enough cold work to pay for keeping a body.
-fn shared_cold_tail_cost(callee: &Done, sites: u32) -> Option<usize> {
+fn shared_cold_tail_cost(callee: &Done<'_>, sites: u32) -> Option<usize> {
     let plan = replayable_cold_tail(callee).filter(|p| p.diverges)?;
     let copied = plan.fast_cost + 4 + callee.body.sig.params.len();
     (callee.cost >= 2 * copied
@@ -1902,8 +1902,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let early_cache = forge_ir::body_cache::FunctionCache::open(m, "early", || ("early-v2", level as u8 | info.size << 4));
     let early_hot = if level >= OptLevel::O2 { pgo_early_hot() } else { HotRound { limit: 0, depth: 0, caller_max: 0 } };
     let early_snapshot = hot_snapshot(m, early_hot.limit);
-    let inputs: Vec<Mutex<Option<Function>>> = m.bodies.iter_mut().map(|b| Mutex::new(b.take())).collect();
-    let done: Vec<OnceLock<Done>> = (0..nf).map(|_| OnceLock::new()).collect();
+    // Keep bodies in their module slots. One worker takes the exclusive
+    // borrow and publishes a shared borrow to its callers once it is done.
+    // Neither table needs space for a Function per declaration (including
+    // imports), and there is no move back before the late passes.
+    let inputs: Vec<_> = m.bodies.iter_mut().map(|b| Mutex::new(b.as_mut())).collect();
+    let done: Vec<OnceLock<Done<'_>>> = (0..nf).map(|_| OnceLock::new()).collect();
 
     let module_level = level;
     let refine_large_inlining = module_level == OptLevel::O3;
@@ -1911,28 +1915,28 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let specialize_above = if info.share_callees { SHARED_THRESHOLD } else { LARGE_CALLER_SPENT };
     let specialize_above = if info.benefit { specialize_above.min(BENEFIT_COST) } else { specialize_above };
     let process = |fid: FuncId| {
-        let mut body = inputs[fid.index()].lock().unwrap().take().unwrap();
-        let level = crate::capped(module_level, &body);
-        let func_size = crate::effective_size_level(module_level, info.size, level, &body);
+        let body = inputs[fid.index()].lock().unwrap().take().unwrap();
+        let level = crate::capped(module_level, body);
+        let func_size = crate::effective_size_level(module_level, info.size, level, body);
         let attrs = (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) });
         let cx = PassCtx { decls, level, attrs };
         let t0 = Instant::now();
         let callees = Callees { caller: fid, direct: &succ[fid.index()], info: &info, done: &done };
         let mut out = InlineOut::default();
-        let before_inline = inline_into(&mut body, decls, &callees, level, func_size, &mut out);
+        let before_inline = inline_into(body, decls, &callees, level, func_size, &mut out);
         let InlineOut { mut late, repeat_capped } = out;
         // Hot sites take what is known when this caller starts, whatever
         // the thread timing: the bodies of its dependencies, done before
         // it, and otherwise those from before the round. A body that calls
         // a function that may or may not be done by then stays out.
-        let hot_ran = !early_snapshot.is_empty() && crate::pgo::has_hot_pgo(&body) && {
+        let hot_ran = !early_snapshot.is_empty() && crate::pgo::has_hot_pgo(body) && {
             let cone = dependency_cone(fid, &succ);
             let known = |b: &Function| direct_callees(b).all(|h| h == fid || !info.ordered_bodies.contains(h.index()) || cone.contains(h.index()));
-            inline_calls_of(&mut body, fid, decls, early_hot.depth, true, false, Some(early_hot.caller_max), Some(info.pgo_hot_cutoff), &|g, _| {
+            inline_calls_of(body, fid, decls, early_hot.depth, true, false, Some(early_hot.caller_max), Some(info.pgo_hot_cutoff), &|g, _| {
                 let b = if g == fid {
                     None
                 } else if info.ordered_bodies.contains(g.index()) && cone.contains(g.index()) {
-                    done[g.index()].get().filter(|d| hot_body_ok(g, &d.body, d.cost, early_hot.limit, decls)).map(|d| &d.body)
+                    done[g.index()].get().filter(|d| hot_body_ok(g, d.body, d.cost, early_hot.limit, decls)).map(|d| d.body)
                 } else {
                     early_snapshot.get(g.index()).and_then(Option::as_ref)
                 };
@@ -1942,27 +1946,27 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let inlined = before_inline.is_some() || hot_ran;
         crate::INLINE_NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if inlined && crate::options().print_after.as_deref().is_some_and(|p| p == "inline" || p == "all") && crate::options().prints(&body.name) {
-            eprintln!("; after inline\n{}", forge_ir::print::function_to_string(&body, Some(decls)));
+            eprintln!("; after inline\n{}", forge_ir::print::function_to_string(body, Some(decls)));
         }
         // If this body still retains feature-blocked SIMD calls (e.g. a
         // featureless `#[inline(always)]` helper calling `_mm256_*`), defer
         // wide-slot (`>= 32` bytes) SROA/CSE so 32-byte `__m256*` values are
         // not prematurely split into scalar `i64` loop phis before a
         // feature-unlocking caller inlines the helper.
-        let pre_blocked = level >= OptLevel::O1 && body_has_feature_blocked_calls(&body, fid, decls, &callees);
+        let pre_blocked = level >= OptLevel::O1 && body_has_feature_blocked_calls(body, fid, decls, &callees);
         // A `pre_opt` body may have come from an O1 producer, whose early
         // pipeline does not run compact.
         let early_clean = if inlined || !body.pre_opt {
             // An indirect call may become a direct one in there (the
             // closure behind a `&mut dyn FnMut` of a callee inlined above).
             let watch = level >= OptLevel::O1 && body.layout_insts().any(|(_, i)| matches!(body.inst(i), InstData::CallIndirect { .. }));
-            let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(&body).collect() } else { SmallVec::new() };
+            let before: SmallVec<[FuncId; 8]> = if watch { direct_callees(body).collect() } else { SmallVec::new() };
             let _defer_guard = crate::util::DeferWideSlotsGuard::enter(pre_blocked);
             let cache_ref = if pre_blocked { None } else { early_cache.as_ref() };
-            let clean = run_early(&mut body, fid, &cx, func_size, cache_ref);
+            let clean = run_early(body, fid, &cx, func_size, cache_ref);
             drop(_defer_guard);
             if watch {
-                for g in direct_callees(&body) {
+                for g in direct_callees(body) {
                     if g != fid && info.addr_taken.contains(g.index()) && !before.contains(&g) && !late.contains(&g) {
                         late.push(g);
                     }
@@ -1976,11 +1980,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         };
         if decls.func(fid).linkage != Linkage::Weak {
             let t0 = crate::options().time.then(Instant::now);
-            let sum = attrs.and_then(|a| crate::fnattr::summarize(&body, fid, decls, &|g| a.get(g)));
+            let sum = attrs.and_then(|a| crate::fnattr::summarize(body, fid, decls, &|g| a.get(g)));
             if let Some(t0) = t0 {
                 crate::FNATTR_NANOS[0].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(&body, fid, decls, &|g| a.nounwind(g))) {
+            if decls.unwind && attrs.is_some_and(|a| crate::fnattr::body_nounwind(body, fid, decls, &|g| a.nounwind(g))) {
                 summaries.set_nounwind(fid);
             }
             if let Some(s) = sum {
@@ -1994,12 +1998,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let eff_sites = info.effective_sites(fid, decls.func(fid));
         let shared = info.call_sites[fid.index()] > few_sites(info.few_limit);
         let unrolled = if shared && crate::pipeline_late(level).contains(&"unroll") {
-            crate::unroll::copies_cost(&body, decls, level, &crate::unroll::limits(level), inst_cost)
+            crate::unroll::copies_cost(body, decls, level, &crate::unroll::limits(level), inst_cost)
         } else {
             SmallVec::new()
         };
-        let cost = callee_cost(&body, decls, unwind_call_cost(), &unrolled);
-        let partial = if level >= OptLevel::O2 { partial_plan(&body, cost, decls, &unrolled) } else { None };
+        let cost = callee_cost(body, decls, unwind_call_cost(), &unrolled);
+        let partial = if level >= OptLevel::O2 { partial_plan(body, cost, decls, &unrolled) } else { None };
         let mut allocs = false;
         let mut frees = false;
         let mut non_cold_calls = 0u8;
@@ -2009,10 +2013,10 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         let mut used_slots = BitSet::new(body.slots.len());
         let fid_decl = decls.func(fid);
         for &b in &body.layout {
-            let cold_b = is_cold_block(&body, b, decls);
+            let cold_b = is_cold_block(body, b, decls);
             for &i in body.block_insts(b) {
                 if !cold_b {
-                    hot_cost += inst_cost_with_decls(&body, decls, i);
+                    hot_cost += inst_cost_with_decls(body, decls, i);
                 }
                 match *body.inst(i) {
                     InstData::StackAddr { slot, .. } => {
@@ -2035,8 +2039,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                             && let Some(cd) = callees.get(callee)
                         {
                             let gd = decls.func(callee);
-                            if inline_body_eligible(gd, &cd.body)
-                                && (!target_features_compatible(fid_decl, &body, gd, &cd.body, decls)
+                            if inline_body_eligible(gd, cd.body)
+                                && (!target_features_compatible(fid_decl, body, gd, cd.body, decls)
                                     || cd.has_feature_blocked_calls)
                             {
                                 has_feature_blocked_calls = true;
@@ -2050,7 +2054,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 }
             }
         }
-        let has_loop = crate::util::may_have_loops(&body);
+        let has_loop = crate::util::may_have_loops(body);
         let slot_bytes = used_slots
             .iter()
             .fold(0u32, |acc, idx| acc.saturating_add(body.slots[idx].size));
@@ -2058,8 +2062,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && SHARED_COLD_TAIL_COST.contains(&cost)
             && !matches!(decls.func(fid).inline, InlineHint::Always | InlineHint::Never);
         let xcrate_cold = decls.whole_program && partial.is_none() && cost <= COLD_TAIL_MAX;
-        let cold_tail = if level >= OptLevel::O2 && (shared_cold || xcrate_cold) && inline_body_eligible(decls.func(fid), &body) {
-            cold_tail_plan(&body, cost, decls, &unrolled)
+        let cold_tail = if level >= OptLevel::O2 && (shared_cold || xcrate_cold) && inline_body_eligible(decls.func(fid), body) {
+            cold_tail_plan(body, cost, decls, &unrolled)
         } else {
             None
         };
@@ -2081,19 +2085,19 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && decls.func(fid).linkage != Linkage::Weak
             && !decls.func(fid).drop_glue
         {
-            guard_split_plan(&body, cost, decls, &unrolled).map(Box::new)
+            guard_split_plan(body, cost, decls, &unrolled).map(Box::new)
         } else {
             None
         };
-        let predicate_path = predicate_path_cost(&body);
+        let predicate_path = predicate_path_cost(body);
         let costly_to_duplicate = refine_large_inlining
             && decls.func(fid).inline == InlineHint::None
             && (2..=few_sites(info.few_limit)).contains(&eff_sites)
             && (O3_DUPLICATE_COST..=O3_FEW_THRESHOLD).contains(&cost)
             && predicate_path.is_none()
-            && costly_to_duplicate(&body, decls, before_inline.is_some_and(|before| before <= cost / 2));
+            && costly_to_duplicate(body, decls, before_inline.is_some_and(|before| before <= cost / 2));
         let specializes = if refine_large_inlining && (cost > specialize_above || (non_cold_calls > 0 && cost > O2_THRESHOLD)) {
-            specializes(&body)
+            specializes(body)
         } else {
             Specializes::default()
         };
@@ -2102,7 +2106,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                 let gd = decls.func(g);
                 gd.cold || gd.noreturn || callees.get(g).is_some_and(|d| d.cold_return)
             };
-            decls.func(fid).cold || returns_through_cold_with(&body, decls, &is_cold_callee)
+            decls.func(fid).cold || returns_through_cold_with(body, decls, &is_cold_callee)
         } else {
             false
         };
@@ -2111,12 +2115,12 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && if decls.ptr_32 && level >= OptLevel::O3 {
                 cold_return
             } else {
-                returns_through_cold(&body, decls)
+                returns_through_cold(body, decls)
             };
         let is_simd_leaf = fid_decl.target_features.is_some()
             && !has_loop
-            && calls_only_backend_intrinsics_or_panics(&body, decls)
-            && has_simd_or_intrinsic(&body, decls);
+            && calls_only_backend_intrinsics_or_panics(body, decls)
+            && has_simd_or_intrinsic(body, decls);
         let deferred_wide_slots = pre_blocked || has_feature_blocked_calls;
         let _ = done[fid.index()].set(Done {
             body,
@@ -2284,6 +2288,8 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         });
     }
 
+    drop(inputs);
+    drop(early_snapshot);
     if let Some(c) = early_cache { c.publish(); }
     let mut lates: Vec<(FuncId, SmallVec<[FuncId; 2]>)> = Vec::new();
     let mut early_clean: Vec<crate::PassMask> = vec![0; nf];
@@ -2293,7 +2299,6 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             if !m.decls.ptr_32 && d.cold_return {
                 m.decls.funcs[i].cold = true;
             }
-            m.bodies[i] = Some(d.body);
             early_clean[i] = d.early_clean;
             if d.deferred_wide_slots {
                 deferred_wide.insert(i);
@@ -2618,7 +2623,7 @@ const TINY_CLEANUP: &[&str] = &["cfg_simplify"];
 /// of every token type in `Lookahead1::peek`). Out of line, each one
 /// costs its call sites what its body would, plus a function, a symbol
 /// and an unwind entry.
-fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
+fn tiny_callees(m: &Module) -> Vec<Option<Box<(Function, bool)>>> {
     let nf = m.decls.funcs.len();
     // Direct call sites; `u32::MAX` for a function whose address is taken
     // (it stays, whatever happens to its calls).
@@ -2653,10 +2658,12 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             if d.cold || d.noreturn {
                 return None;
             }
+            if b.layout.len() > 4 {
+                return None;
+            }
             let inst_count = code_insts(b);
             let max_insts = if d.target_features.is_some() { 2 * FEATURE_LEAF_MAX } else { 2 * TINY_MAX };
-            // Nothing larger is ever looked at.
-            if b.layout.len() > 4 || inst_count > max_insts {
+            if inst_count > max_insts {
                 return None;
             }
             if direct_callees(b).any(|g| g.index() == i) {
@@ -2674,25 +2681,27 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
                 || (inst_count <= 2 * TINY_MAX
                     && (cost <= call + TINY_SLACK
                         || (vanishes && cost <= TINY_MAX && (cost - call) * sites[i] as usize <= cost + TINY_FUNCTION)));
-            fits.then(|| (b.clone(), feature_leaf))
+            // Most declarations have no tiny body. Keep just a pointer per
+            // declaration in the snapshot read by the late workers.
+            fits.then(|| Box::new((b.clone(), feature_leaf)))
         })
         .collect()
 }
 
 /// Inlines every call of a [`tiny_callees`] body in `f`. Returns `(changed,
 /// inlined_simd_feature_leaf)`.
-fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<(Function, bool)>]) -> (bool, bool) {
+fn inline_tiny(f: &mut Function, fid: FuncId, decls: &ModuleDecls, tiny: &[Option<Box<(Function, bool)>>]) -> (bool, bool) {
     let skip_cold = crate::pgo::has_hot_pgo(f);
     let caller_decl = decls.func(fid);
     let has_simd_leaf = direct_callees(f).any(|g| {
         g != fid
             && tiny
                 .get(g.index())
-                .and_then(|t| t.as_ref())
+                .and_then(Option::as_deref)
                 .is_some_and(|(b, is_simd)| *is_simd && target_features_compatible(caller_decl, f, decls.func(g), b, decls))
     });
     let changed = inline_calls_of(f, fid, decls, TINY_DEPTH, skip_cold, false, None, None, &|g, _| {
-        if g != fid { tiny.get(g.index()).and_then(|t| t.as_ref()).map(|(b, _)| b) } else { None }
+        if g != fid { tiny.get(g.index()).and_then(Option::as_deref).map(|(b, _)| b) } else { None }
     });
     (changed, changed && has_simd_leaf)
 }
@@ -3912,7 +3921,7 @@ struct CallerInfo {
     allocs: bool,
 }
 
-fn caller_info(f: &Function, decls: &ModuleDecls, callees: &Callees<'_>) -> CallerInfo {
+fn caller_info(f: &Function, decls: &ModuleDecls, callees: &Callees<'_, '_>) -> CallerInfo {
     let fid = callees.caller;
     let info = callees.info;
     let recursive = info.family_size[info.family[fid.index()] as usize] > 1 || direct_callees(f).any(|g| g == fid);
@@ -3935,7 +3944,7 @@ fn caller_info(f: &Function, decls: &ModuleDecls, callees: &Callees<'_>) -> Call
 /// allocates (the drop glue of what the caller built). syn's `peek` makes
 /// an `Ident` to compare and drop it: out of line, each one is a `malloc`
 /// and a `free`.
-fn ends_meet(callee: &Done, caller: &CallerInfo) -> bool {
+fn ends_meet(callee: &Done<'_>, caller: &CallerInfo) -> bool {
     callee.allocs || (callee.frees && caller.allocs)
 }
 
@@ -4054,9 +4063,9 @@ fn inline_candidate<'a>(
     callee: FuncId,
     d: &FuncDecl,
     decls: &ModuleDecls,
-    callees: &Callees<'a>,
+    callees: &Callees<'a, '_>,
     loop_depth: u32,
-) -> Option<&'a Done> {
+) -> Option<&'a Done<'a>> {
     let info = callees.info;
     let caller = callees.caller;
     let fam = info.family[callee.index()];
@@ -4064,7 +4073,7 @@ fn inline_candidate<'a>(
         return None;
     }
     let cd = callees.get(callee)?;
-    (inline_body_eligible(d, &cd.body) && target_features_compatible(caller_decl, caller_body, d, &cd.body, decls))
+    (inline_body_eligible(d, cd.body) && target_features_compatible(caller_decl, caller_body, d, cd.body, decls))
         .then_some(cd)
 }
 
@@ -4074,7 +4083,7 @@ fn should_inline(
     callee: FuncId,
     decls: &ModuleDecls,
     info: &ModInfo,
-    cd: &Done,
+    cd: &Done<'_>,
     level: OptLevel,
     caller_size: u8,
     caller_orig_size: usize,
@@ -4287,7 +4296,7 @@ fn should_inline(
     };
     if fits_direct && !pruned_only {
         let cost = if !consts.is_empty() && cd.cost > REPEAT_NOLOOP_COST {
-            cd.cost.min(pruned_cost(&cd.body, consts, decls, &cd.unrolled))
+            cd.cost.min(pruned_cost(cd.body, consts, decls, &cd.unrolled))
         } else {
             cd.cost
         };
@@ -4295,7 +4304,7 @@ fn should_inline(
     }
     // What the constant arguments leave of the body.
     if !consts.is_empty() && cd.cost <= PRUNED_MAX * threshold {
-        let pc = pruned_cost(&cd.body, consts, decls, &cd.unrolled);
+        let pc = pruned_cost(cd.body, consts, decls, &cd.unrolled);
         if pc <= threshold && (!pruned_only || pc < cd.cost) {
             return Some((pc, false));
         }
@@ -4802,7 +4811,7 @@ fn resolves_callback(f: &Function, args: &[Value], sp: &Specializes) -> bool {
 /// simplified it: the blocks that the constants leave, without the accesses
 /// to the caller's stack slots. Zero if the copy resolves calls, or scalarizes
 /// an argument passed by value.
-fn surviving_cost(f: &Function, args: &[Value], callee: &Done, consts: &[(usize, u128)], cost: usize, meets: bool, decls: &ModuleDecls) -> usize {
+fn surviving_cost(f: &Function, args: &[Value], callee: &Done<'_>, consts: &[(usize, u128)], cost: usize, meets: bool, decls: &ModuleDecls) -> usize {
     let arg = |a: Value| f.value_inst_data(f.resolve(a));
     let sp = &callee.specializes;
     if callee.body.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }))
@@ -4810,7 +4819,7 @@ fn surviving_cost(f: &Function, args: &[Value], callee: &Done, consts: &[(usize,
     {
         return 0;
     }
-    let mut left = if consts.is_empty() { cost } else { cost.min(pruned_cost(&callee.body, consts, decls, &callee.unrolled)) };
+    let mut left = if consts.is_empty() { cost } else { cost.min(pruned_cost(callee.body, consts, decls, &callee.unrolled)) };
     for (k, &a) in args.iter().enumerate() {
         left = left.saturating_sub(match arg(a) {
             Some(InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } | InstData::SymbolAddr { .. } | InstData::TlsAddr { .. }) => 4,
@@ -5057,7 +5066,7 @@ struct InlineOut {
 fn inline_into(
     f: &mut Function,
     decls: &ModuleDecls,
-    callees: &Callees<'_>,
+    callees: &Callees<'_, '_>,
     level: OptLevel,
     caller_size: u8,
     out: &mut InlineOut,
@@ -5592,7 +5601,7 @@ fn inline_into(
                             pgo_xcrate_very_hot()
                         } else if xoverride.is_none() && pgo_site == PgoSite::Hot {
                             pgo_xcrate_hot()
-                        } else if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, &dn.body, &depth, lvl_depth, &mut key_home) {
+                        } else if xoverride.is_none() && lvl_depth != 0 && loop_key_predicate(f, args, dn.body, &depth, lvl_depth, &mut key_home) {
                             O2_THRESHOLD + O2_THRESHOLD / 2
                         } else if xoverride.is_none() && level >= OptLevel::O3 && !decls.ptr_32 && !pgo_site.is_cold() {
                             if lvl_depth != 0 {
@@ -5676,7 +5685,7 @@ fn inline_into(
                                     && !dn.has_loop
                                     && dn.slot_bytes == 0
                                 {
-                                    let left = pruned_cost(&dn.body, &consts, decls, &dn.unrolled);
+                                    let left = pruned_cost(dn.body, &consts, decls, &dn.unrolled);
                                     (left <= xlimit.max(24)).then_some((left, false))
                                 } else {
                                     None
@@ -5788,7 +5797,7 @@ fn inline_into(
                     // (looked at last: it walks the body).
                     let recursive_type = || {
                         (info.family_size[fam as usize] > 1 && fam != info.family[fid.index()])
-                            || (callee != fid && direct_callees(&dn.body).any(|g| g == callee))
+                            || (callee != fid && direct_callees(dn.body).any(|g| g == callee))
                     };
                     let error = dn.error_path || errs.get(b.index()).copied().unwrap_or(false);
                     if error || d.drop_glue || recursive_type() {
@@ -5853,7 +5862,7 @@ fn inline_into(
                             || (dn.non_cold_calls >= 2 && (cost > O3_THRESHOLD || dn.slot_bytes >= 64))
                     };
                     let unlocks_features = dn.has_feature_blocked_calls
-                        && !target_features_compatible(d, &dn.body, decls.func(fid), f, decls);
+                        && !target_features_compatible(d, dn.body, decls.func(fid), f, decls);
                     if !single
                         && d.inline != InlineHint::Always
                         && !unlocks_features
@@ -5987,7 +5996,7 @@ fn inline_into(
                         }
                     }
                 }
-                if choice.is_some() && catches_in_pad(f, b, &dn.body, decls) {
+                if choice.is_some() && catches_in_pad(f, b, dn.body, decls) {
                     choice = None;
                 }
                 if let Some((cost, partial)) = choice {
@@ -6086,7 +6095,7 @@ fn inline_into(
             r.1 -= 1;
         }
         dinfo = None;
-        let body = &dn.body;
+        let body = dn.body;
         let actual_partial = plan.is_some();
         let slow = plan.map(|p| (p, callee));
         let rep_cost = if (site_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && dn.has_loop) {
@@ -7182,6 +7191,42 @@ mod tests {
         optimize_module_with_inlining(&mut m, OptLevel::O3);
         verify_module(&m).unwrap();
         println!("digest {:?}", forge_ir::body_cache::module_digest(&m, ()).unwrap());
+    }
+
+    #[test]
+    fn sparse_declarations_keep_their_body_ids_across_both_stages() {
+        let mut src = String::new();
+        for i in 0..256 {
+            writeln!(src, "decl @external{i}(i64) -> i64 import").unwrap();
+        }
+        src.push_str(
+            r#"
+func @inc(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  one = iconst.i64 1
+  y = iadd x, one
+  return y
+}
+decl @gap(i64) -> i64 import
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  y = call @inc(x)
+  z = call @gap(y)
+  return z
+}
+"#,
+        );
+        let mut m = parse_module(&src).unwrap();
+        let id = |name| m.decls.func_by_name(name).unwrap();
+        let (inc, gap, caller) = (id("inc"), id("gap"), id("caller"));
+        let tiny = tiny_callees(&m);
+        assert!(tiny[inc.index()].is_some());
+        assert!(tiny[gap.index()].is_none());
+        optimize_module_with_inlining(&mut m, OptLevel::O3);
+        verify_module(&m).unwrap();
+        assert!(m.body(inc).is_none());
+        assert!(m.body(gap).is_none());
+        assert_eq!(direct_callees(m.body(caller).unwrap()).collect::<Vec<_>>(), [gap]);
     }
 
     #[test]

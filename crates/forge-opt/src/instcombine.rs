@@ -6291,6 +6291,22 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                     _ => {}
                 }
             }
+            // Shifting all ones exposes every bit a logical lane shift can
+            // produce. Use the shift's lanes (including modulo counts), even
+            // if the bitwise mask is expressed with a different shape.
+            if op == Band
+                && let Some(mask) = cb
+                && let Some(InstData::VBinary { op: shift @ (Ushr | Ishl), shape: lanes, args: [_, amount] }) = c.def(a)
+                && let Some(counts) = c.vc(amount)
+                && let Some(possible) = fold::vbinary(shift, lanes, u128::MAX, counts)
+            {
+                if possible & !mask == 0 {
+                    return Act::Replace(a);
+                }
+                if possible & mask == 0 {
+                    return Act::Replace(c.vkonst(0));
+                }
+            }
             let Some(k) = cb.and_then(|v| fold::splat_value(shape, v)) else { return Act::Keep };
             let all = mask(shape.lane_ty(), u128::MAX);
             let lane_amt = k % shape.lane_bits() as u128;
@@ -9612,6 +9628,31 @@ block0(x: i64):
         let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
         assert_eq!(ir.matches(" = ishl ").count(), 3, "{ir}");
         assert!(!ir.contains("iconst.i64 8") && !ir.contains("iconst.i64 32"), "shift-amount use must stay unexpanded:\n{ir}");
+    }
+
+    #[test]
+    fn masks_after_logical_vector_shifts_use_the_shift_lane_width() {
+        for (shift, counts, mask, keep_mask, keep_shift) in [
+            ("vushr.i8x16", 0x0404040404040404u64, 0x0f0f0f0f0f0f0f0fu64, false, true),
+            ("vushr.i8x16", 0x0404040404040404, 0xf0f0f0f0f0f0f0f0, false, false),
+            ("vushr.i8x16", 0x0404040404040404, 0x0f0f0f0f0f0f0f07, true, true),
+            ("vsshr.i8x16", 0x0404040404040404, 0x0f0f0f0f0f0f0f0f, true, true),
+            // Counts 20 and 16 shift i16 lanes by 4 and 0 respectively.
+            ("vishl.i16x8", 0x0014001000040008, 0xfff0fffffff0ff00, false, true),
+            ("vishl.i16x8", 0x0014001000040008, 0xfff0fffefff0ff00, true, true),
+        ] {
+            let src = format!("func @f(v128) -> v128 export {{
+block0(x: v128):
+  counts = vconst {counts}, {counts}
+  mask = vconst {mask}, {mask}
+  shifted = {shift} x, counts
+  r = vband.i8x16 mask, shifted
+  return r
+}}");
+            let ir = check(&src, [0, u128::MAX, 0x80ffc349003fa171].map(|bits| [Val::new(Type::V128, bits)]));
+            assert_eq!(ir.contains("vband"), keep_mask, "{src}\n{ir}");
+            assert_eq!(ir.contains(shift), keep_shift, "{src}\n{ir}");
+        }
     }
 
     #[test]

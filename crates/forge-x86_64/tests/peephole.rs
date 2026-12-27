@@ -2792,6 +2792,31 @@ fn long_chains_of_nonnull_markers_before_a_difference_with_zero_compile() {
 }
 
 #[test]
+fn branches_on_widened_comparisons_use_the_original_flags() {
+    for (ty, cmp) in [("i64", "icmp ult"), ("f64", "fcmp lt"), ("f64", "fcmp ne")] {
+        let compile_branch = |condition: &str| {
+            let src = format!("func @f({ty}, {ty}) -> i64 export {{
+block0(x: {ty}, y: {ty}):
+  c = {cmp} x, y
+  {condition}, block1, block2
+block1:
+  a = iconst.i64 101
+  return a
+block2:
+  b = iconst.i64 202
+  return b
+}}");
+            compile(&src).code
+        };
+        let direct = compile_branch("brif c");
+        for ext in ["uext.i64", "sext.i32"] {
+            let wide = compile_branch(&format!("d = {ext} c\n  brif d"));
+            assert_eq!(wide, direct, "{cmp} {ext}");
+        }
+    }
+}
+
+#[test]
 fn pair_copy_pairs_adjacent_loads_and_stores() {
     // LLSS: two distinct `stack_addr`s name one slot; the pair copies into it.
     let slot_dst = compile(

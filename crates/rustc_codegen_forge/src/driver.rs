@@ -652,6 +652,20 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     let mut is_naked: Vec<bool> = vec![false; mono_items.len()];
     let mut fn_aliases: Vec<(forge_ir::FuncId, forge_ir::FuncId)> = Vec::new();
     let aarch64 = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
+    let opts = compile_options(tcx);
+    let links_units = !matches!(lto, crate::lto::Role::None)
+        || !matches!(tcx.sess.lto(), rustc_session::config::Lto::No);
+    // The fast AArch64 selector skips cold-call sinking. Querying the
+    // optimized MIR of each import for that hint also adds incremental
+    // dependencies. Explicit #[cold] attributes still come from rustc.
+    if aarch64 && opts.fast_o0 && !links_units
+        && matches!(opts.pgo, crate::backend::PgoMode::Off)
+        && !crate::env_flag("FORGE_NO_FAST_O0")
+        && mcx.dump_ir.is_none() && !crate::env_flag("FORGE_DUMP_MODULE")
+        && !tcx.sess.opts.output_types.contains_key(&OutputType::LlvmAssembly)
+    {
+        mcx.infer_import_cold = false;
+    }
 
     // Declare all functions of this CGU with their final linkage first so
     // calls between them are direct and local.
@@ -672,7 +686,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
             } else {
                 let linkage = linkage_for(data.linkage, data.visibility, is_compiler_builtins);
                 let id = mcx.declare_instance_with_attrs(instance, linkage, &attrs);
-                if data.linkage == RLinkage::External && !is_compiler_builtins
+                if links_units && data.linkage == RLinkage::External && !is_compiler_builtins
                     && (data.visibility == Visibility::Hidden || !matches!(lto, crate::lto::Role::None))
                     && crate_private(tcx, instance)
                 {
@@ -778,7 +792,7 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> ForgeModule {
     // for incremental builds.
     let whole_crate = tcx.sess.opts.incremental.is_none()
         && tcx.collect_and_partition_mono_items(()).codegen_units.len() == 1;
-    let mut m = ForgeModule::new(mcx.module, compile_options(tcx));
+    let mut m = ForgeModule::new(mcx.module, opts);
     m.has_global_asm = has_global_asm;
     m.asm = std::mem::take(&mut mcx.asm);
     m.asm_syms = std::mem::take(&mut mcx.asm_syms);
@@ -3575,6 +3589,10 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    // Unmerged CGUs can still have declaration-only imports. Restore the
+    // dense table expected by the cache, optimizer and object writer.
+    let m = &mut module.module;
+    m.bodies.resize_with(m.decls.funcs.len(), || None);
     let ir_file = emit_ir_text(output_filenames, &module, kind, &name)?;
     let is_dylib = matches!(module.lto, crate::lto::Role::Link { is_dylib: true, .. });
     let mut asm_objects = std::mem::take(&mut module.asm_objects);

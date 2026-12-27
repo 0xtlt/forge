@@ -1418,7 +1418,9 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         // Function declarations: moved into the result, not copied (a
         // whole program is half a million of them, most seen first here).
         let funcs = std::mem::take(&mut decls.funcs);
-        bodies.resize_with(funcs.len(), || None);
+        // A producer can leave trailing imports out of the body table.
+        // Never allocate a Function-sized slot just to discover it is empty.
+        bodies.truncate(funcs.len());
         let mut fmap = Vec::with_capacity(funcs.len());
         let mut fmap_is_identity = true;
         let mut keep = vec![false; funcs.len()];
@@ -1429,7 +1431,7 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         let mut mismatched_in: FxHashMap<FuncId, Signature> = FxHashMap::default();
         let mut superseded: FxHashMap<FuncId, Signature> = FxHashMap::default();
         for (i, d) in funcs.into_iter().enumerate() {
-            let defined = bodies[i].is_some();
+            let defined = bodies.get(i).is_some_and(Option::is_some);
             let hash = hash_name(&d.name);
             let existing = out.decls.func_names.get_with_hash(&d.name, hash, |idx| out.decls.funcs[idx].name.as_str()).map(FuncId);
             let sig_diff = existing.and_then(|e| {
@@ -1671,10 +1673,12 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
         if out.bodies.len() < out.decls.funcs.len() {
             out.bodies.resize_with(out.decls.funcs.len(), || None);
         }
-        let mut kept: Vec<(FuncId, Function)> = bodies
-            .into_iter()
+        // Remap in place, moving the bodies only once into their final
+        // slots after superseded signatures have been fixed up.
+        let mut kept: Vec<_> = bodies
+            .iter_mut()
             .enumerate()
-            .filter_map(|(i, b)| if keep[i] { b.map(|body| (fmap[i], body)) } else { None })
+            .filter_map(|(i, b)| if keep[i] { b.as_mut().map(|body| (fmap[i], body)) } else { None })
             .collect();
         let remap_debug_locs = match (&debug, out.decls.debug.as_deref_mut()) {
             (Some(d), Some(od)) => {
@@ -1739,8 +1743,11 @@ pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
                 });
             }
         }
-        for (id, body) in kept {
-            out.bodies[id.index()] = Some(body);
+        drop(kept);
+        for (i, body) in bodies.into_iter().enumerate() {
+            if keep[i] && body.is_some() {
+                out.bodies[fmap[i].index()] = body;
+            }
         }
         if let (Some(d), Some(od)) = (debug, out.decls.debug.as_deref_mut()) {
             for df in &d.funcs {

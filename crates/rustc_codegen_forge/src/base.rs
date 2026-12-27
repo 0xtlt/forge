@@ -124,6 +124,7 @@ pub(crate) struct ModuleCx<'tcx> {
     target_feature_defs: FxHashMap<rustc_hir::def_id::DefId, Option<Box<forge_ir::TargetFeatures>>>,
     /// Cached MIR cold-return analysis for imported functions, keyed by `DefId`.
     cold_return_defs: FxHashMap<rustc_hir::def_id::DefId, bool>,
+    pub infer_import_cold: bool,
     /// Session-wide target features used by instruction selection (x86-64, and
     /// non-Apple-Silicon AArch64 `crc`/`dotprod`/`fp16`/`lse`), so the backend
     /// and optimizer see them even on functions without `#[target_feature]`.
@@ -135,6 +136,8 @@ pub(crate) struct ModuleCx<'tcx> {
     fn_abis: RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
     /// Hoisted `+fp16` / `-fp16` from `-C target-feature` (AArch64 only).
     explicit_fp16: Option<bool>,
+    /// Native 16-byte chunks for small, constant-size copies at O0.
+    vector_copies: bool,
     /// `-Z stack-protector`, given to every function (the backend decides
     /// from the optimized body which ones get a canary).
     stack_protector: forge_ir::StackProtector,
@@ -261,6 +264,18 @@ impl<'tcx> ModuleCx<'tcx> {
             }
             _ => None,
         };
+        // The optimized pipeline can promote scalar pieces independently.
+        // At O0 let the native selector copy full chunks and any tail.
+        let vector_copies = tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+            && match tcx.sess.target.arch {
+                rustc_target::spec::Arch::AArch64 => {
+                    tcx.sess.internal_target_features.contains(&Symbol::intern("neon"))
+                        && !tcx.sess.target.features.contains("+strict-align")
+                        && !tcx.sess.opts.cg.target_feature.contains("+strict-align")
+                }
+                rustc_target::spec::Arch::X86_64 => tcx.sess.internal_target_features.contains(&Symbol::intern("sse2")),
+                _ => false,
+            };
         ModuleCx {
             tcx,
             unwind,
@@ -285,11 +300,13 @@ impl<'tcx> ModuleCx<'tcx> {
             fp16_defs: FxHashMap::default(),
             target_feature_defs: FxHashMap::default(),
             cold_return_defs: FxHashMap::default(),
+            infer_import_cold: true,
             sess_codegen_feats,
             x86_detect_kept_mask: None,
             layouts: RefCell::new(FxHashMap::default()),
             fn_abis: RefCell::new(FxHashMap::default()),
             explicit_fp16,
+            vector_copies,
             stack_protector,
         }
     }
@@ -348,7 +365,9 @@ impl<'tcx> ModuleCx<'tcx> {
         let fn_abi = self.fn_abi(instance);
         let sig = crate::abi::sig_from_fn_abi(tcx, fn_abi);
         let declared = self.module.decls.funcs.len();
-        let id = self.module.declare_func(name, sig, linkage);
+        // Definitions get a body slot in define_func. Imports discovered
+        // during lowering can stay declaration-only until CGU linking.
+        let id = self.module.decls.declare_func(name, sig, linkage);
         let has_explicit_target_features = !attrs.target_features.is_empty();
         let target_features = if has_explicit_target_features {
             self.target_feature_defs
@@ -390,6 +409,7 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         let mut is_cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
         if !is_cold
+            && self.infer_import_cold
             && linkage == Linkage::Import
             && let ty::InstanceKind::Item(def_id) = instance.def
         {
@@ -460,7 +480,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 p.ext = forge_ir::ArgExt::Zext;
             }
         }
-        let id = self.module.declare_func(name, sig, Linkage::Import);
+        let id = self.module.decls.declare_func(name, sig, Linkage::Import);
         // C functions do not unwind (the unwinder's own entry point aside).
         self.module.decls.funcs[id.index()].nounwind = name != "_Unwind_Resume";
         id
@@ -865,8 +885,18 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
         let stack_copy = matches!((dst.base, src.base), (crate::place::PointerBase::Stack(_), crate::place::PointerBase::Stack(_)));
         let speed = matches!(self.tcx.sess.opts.optimize, OptLevel::More | OptLevel::Aggressive);
         let widest = if self.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 && stack_copy && speed { align.clamp(4, 8) } else { 8 };
-        if size <= 64 {
+        // At O0 keep larger copies together for the selector (e.g. a
+        // pair of Q registers on AArch64). For 16 to 31 bytes give it
+        // one vector followed by an exact scalar tail. Each pointer
+        // supplies its own alignment, including for packed fields.
+        let expand_limit = if self.mcx.vector_copies { 31 } else { 64 };
+        if size <= expand_limit {
             let mut off = 0;
+            if self.mcx.vector_copies && size >= 16 {
+                let v = src.load(self, Type::V128, MemFlags::default());
+                dst.store(self, v, MemFlags::default());
+                off = 16;
+            }
             while off < size {
                 let rem = size - off;
                 let unit = [8u64, 4, 2, 1]
@@ -926,13 +956,37 @@ pub(crate) struct LocalInfo<'tcx> {
 }
 
 impl<'tcx> LocalInfo<'tcx> {
-    fn new(layout: TyAndLayout<'tcx>) -> Self {
-        let needs_address = !matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. });
+    fn new(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Self {
+        use rustc_target::spec::Arch;
+        let needs_address = match layout.backend_repr {
+            BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. } => false,
+            // At O0 whole native vectors have no later promotion pass. Keep
+            // the same carrier used by SIMD operands and direct results.
+            BackendRepr::SimdVector { element, count }
+                if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+                    && matches!(tcx.sess.target.arch, Arch::AArch64 | Arch::X86_64)
+                    && layout.ty.is_simd()
+                    && matches!(layout.size.bytes(), 8 | 16)
+                    && element.size(&tcx.data_layout).bytes() * count.as_u64() == layout.size.bytes() => false,
+            _ => true,
+        };
         Self { layout, needs_address }
     }
 }
 
 impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
+        // Aggregate construction writes individual fields, even when the MIR
+        // destination itself has no projections.
+        if matches!(rvalue, Rvalue::Aggregate(..) | Rvalue::Repeat(..))
+            && place.projection.is_empty()
+            && matches!(self.locals[place.local].layout.backend_repr, BackendRepr::SimdVector { .. })
+        {
+            self.locals[place.local].needs_address = true;
+        }
+        self.super_assign(place, rvalue, location);
+    }
+
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
         let local = &mut self.locals[place.local];
         // At O0 there is no later promotion pass to undo a spill. A borrow,
@@ -960,6 +1014,10 @@ impl<'tcx> Visitor<'tcx> for SsaAnalysis<'_, '_, '_, 'tcx> {
             _ => {}
         }
         if place.projection.is_empty() || matches!(place.projection.first(), Some(PlaceElem::Deref)) {
+            return;
+        }
+        if matches!(local.layout.backend_repr, BackendRepr::SimdVector { .. }) {
+            local.needs_address = true;
             return;
         }
         // Projections must stay within the SSA components of the local.
@@ -1306,14 +1364,20 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
 
     let mut func = forge_ir::Function::new_with_ptr(decl.name.clone(), decl.sig.clone(), mcx.module.decls.ptr_32);
     let blocks = mir.basic_blocks.len();
-    let est_stmts: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len() + 1).sum();
-    let est_insts = (est_stmts * 2).max(16);
+    // Account for terminators separately: calls and their arguments use
+    // more instructions than the typical MIR statement. Reserving twice
+    // the statement count for every array overallocates on bodies with
+    // many storage markers, and all these bodies coexist until emission.
+    let statements: usize = mir.basic_blocks.iter().map(|bb| bb.statements.len()).sum();
+    let est_insts = (statements + statements / 4 + 4 * blocks).max(12);
     func.blocks.reserve(blocks);
     func.layout.reserve(blocks);
     func.insts.reserve(est_insts);
     func.results.reserve(est_insts);
-    func.values.reserve(est_insts);
-    func.pool.reserve(est_insts);
+    // Stores and branches have no results. Only variable-length
+    // operand lists (call and edge arguments, returns) use the pool.
+    func.values.reserve((statements + 3 * blocks).max(8));
+    func.pool.reserve(statements / 2 + blocks);
     if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
         let fp16 = match mcx.explicit_fp16 {
             Some(v) => v,
@@ -1879,14 +1943,14 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     // Compute each local's layout once for both SSA analysis and the
     // prelude. Stop before querying any temporary of an uncallable body.
     let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
-    locals.push(LocalInfo::new(fx.fn_abi.ret.layout));
+    locals.push(LocalInfo::new(fx.tcx, fx.fn_abi.ret.layout));
     for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
         let layout = fx.spanned_layout_of(fx.monomorphize(decl.ty), decl.source_info.span);
         if local.index() <= fx.mir.arg_count && layout.is_uninhabited() {
             fx.bcx.trap(1);
             return;
         }
-        locals.push(LocalInfo::new(layout));
+        locals.push(LocalInfo::new(fx.tcx, layout));
     }
     let mut analysis = SsaAnalysis { fx, locals };
     analysis.visit_body(fx.mir);
@@ -1969,7 +2033,7 @@ pub(crate) fn declare_personality(fx: &mut FunctionCx<'_, '_, '_>) {
     }
     let id = match fx.tcx.lang_items().eh_personality() {
         Some(def_id) => fx.mcx.get_func(Instance::mono(fx.tcx, def_id)),
-        None => fx.mcx.module.declare_func("rust_eh_personality", Signature::default(), Linkage::Import),
+        None => fx.mcx.module.decls.declare_func("rust_eh_personality", Signature::default(), Linkage::Import),
     };
     fx.mcx.module.decls.personality = Some(id);
 }
@@ -2182,7 +2246,22 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             }
             let otherwise = fx.get_block(targets.otherwise());
             let n = targets.iter().count();
-            if n == 1 {
+            // The tag of a niche-encoded Option can be an integer
+            // extension of a comparison. Only two outcomes are reachable
+            // then, even if the MIR also has an otherwise edge.
+            // Optimized builds keep the switch for the regular CFG passes.
+            if n == 2
+                && fx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+                && is_boolean_ssa(fx.bcx.func, discr, 8)
+            {
+                let mut dest = [otherwise; 2];
+                for (value, target) in targets.iter() {
+                    if value <= 1 {
+                        dest[value as usize] = fx.get_block(target);
+                    }
+                }
+                fx.bcx.brif(discr, dest[1], &[], dest[0], &[]);
+            } else if n == 1 {
                 let (val, b) = targets.iter().next().unwrap();
                 let b = fx.get_block(b);
                 if val == 0 {
@@ -2761,7 +2840,7 @@ pub(crate) fn codegen_panic_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lang_
         returns: vec![],
         ..Default::default()
     };
-    let id = fx.mcx.module.declare_func(symbol_name, sig, Linkage::Import);
+    let id = fx.mcx.module.decls.declare_func(symbol_name, sig, Linkage::Import);
     fx.mcx.module.decls.funcs[id.index()].cold = true;
     if fx.mcx.unwind {
         let can_unwind = fx.mcx.fn_abi(instance).can_unwind;
