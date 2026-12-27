@@ -107,6 +107,7 @@ pub(crate) struct ModuleCx<'tcx> {
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
     pub ssa: SsaState,
+    local_scratch: LocalScratch<'tcx>,
     pub dump_ir: Option<String>,
     /// Source file start in rustc's source map to file index in this CGU's line table.
     debug_files: FxHashMap<BytePos, u32>,
@@ -291,6 +292,7 @@ impl<'tcx> ModuleCx<'tcx> {
             todo: Vec::new(),
             done: FxHashSet::default(),
             ssa: SsaState::default(),
+            local_scratch: LocalScratch::default(),
             dump_ir,
             debug_files: FxHashMap::default(),
             debug_file_names: FxHashMap::default(),
@@ -507,7 +509,6 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub mir: &'tcx Body<'tcx>,
     pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
     pub bcx: FunctionBuilder<'f>,
-    pub block_map: IndexVec<BasicBlock, Block>,
     pub local_map: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
     /// Emit `nonnull` markers (only when optimizing).
@@ -766,7 +767,9 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
     #[inline]
     pub fn get_block(&self, bb: BasicBlock) -> Block {
-        self.block_map[bb]
+        // The MIR blocks are the initial, densely numbered prefix of the
+        // function. Any extra continuations and landing pads follow it.
+        Block::new(bb.index())
     }
 
     /// How a field of `parent` maps onto parent's SSA components:
@@ -944,9 +947,18 @@ impl<'tcx> FunctionCx<'_, '_, 'tcx> {
 
 // ================================================================ SSA analysis
 
+/// Per-function local tables. Retain the allocations for the next body
+/// in this CGU, never the places or stack slot numbers of its predecessor.
+#[derive(Default)]
+struct LocalScratch<'tcx> {
+    info: IndexVec<Local, LocalInfo<'tcx>>,
+    places: IndexVec<Local, CPlace<'tcx>>,
+    slots: IndexVec<Local, Option<StackSlot>>,
+}
+
 struct SsaAnalysis<'a, 'm, 'f, 'tcx> {
     fx: &'a FunctionCx<'m, 'f, 'tcx>,
-    locals: IndexVec<Local, LocalInfo<'tcx>>,
+    locals: &'a mut IndexVec<Local, LocalInfo<'tcx>>,
 }
 
 #[derive(Copy, Clone)]
@@ -1411,13 +1423,19 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
         DebugLocals::Optimized
     };
     let mut ssa = std::mem::take(&mut mcx.ssa);
+    let mut locals = std::mem::take(&mut mcx.local_scratch);
+    locals.info.raw.reserve(mir.local_decls.len());
+    locals.places.raw.reserve(mir.local_decls.len());
     let debug_vars;
     {
         let mut bcx = FunctionBuilder::new(&mut func, &mut ssa);
-        let block_map: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| bcx.create_block()).collect();
+        for bb in mir.basic_blocks.indices() {
+            let block = bcx.create_block();
+            debug_assert_eq!(block.index(), bb.index());
+        }
         // MIR's start block has no predecessors. Define the ABI parameters
         // there so even a leaf function needs just one Forge block.
-        let start_block = block_map[START_BLOCK];
+        let start_block = Block::new(START_BLOCK.index());
         let mut fx = FunctionCx {
             mcx: &mut *mcx,
             tcx,
@@ -1425,8 +1443,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             mir,
             fn_abi,
             bcx,
-            block_map,
-            local_map: IndexVec::with_capacity(mir.local_decls.len()),
+            local_map: locals.places,
             caller_location: None,
             emit_nonnull: tcx.sess.opts.optimize != rustc_session::config::OptLevel::No,
             assumed_condition: None,
@@ -1434,14 +1451,24 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
             exc_var: None,
-            storage_slots: IndexVec::new(),
+            storage_slots: locals.slots,
             last_debug_span: None,
             debug_locals,
             widening: None,
         };
-        codegen_fn_body(&mut fx, start_block);
+        codegen_fn_body(&mut fx, start_block, &mut locals.info);
         debug_vars = collect_debug_vars(&mut fx, func_id);
         fx.bcx.finalize();
+        locals.places = fx.local_map;
+        locals.slots = fx.storage_slots;
+    }
+    // A very large generated body should not pin its scratch space
+    // through the rest of the compilation unit.
+    if locals.info.raw.capacity() <= 4096 {
+        locals.info.raw.clear();
+        locals.places.raw.clear();
+        locals.slots.raw.clear();
+        mcx.local_scratch = locals;
     }
     if !debug_vars.is_empty()
         && let Some(dbg) = mcx.module.decls.debug.as_mut()
@@ -1932,7 +1959,7 @@ fn condition_truth(f: &forge_ir::Function, mut value: Value, mut nonzero: bool) 
     (f.resolve(value), nonzero)
 }
 
-fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) {
+fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: &mut IndexVec<Local, LocalInfo<'tcx>>) {
     // Entry block params = function params.
     for i in 0..fx.bcx.func.sig.params.len() {
         let ty = fx.bcx.func.sig.params[i].ty;
@@ -1942,7 +1969,6 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
     fx.bcx.seal_block(start_block);
     // Compute each local's layout once for both SSA analysis and the
     // prelude. Stop before querying any temporary of an uncallable body.
-    let mut locals = IndexVec::with_capacity(fx.mir.local_decls.len());
     locals.push(LocalInfo::new(fx.tcx, fx.fn_abi.ret.layout));
     for (local, decl) in fx.mir.local_decls.iter_enumerated().skip(1) {
         let layout = fx.spanned_layout_of(fx.monomorphize(decl.ty), decl.source_info.span);
@@ -1952,9 +1978,7 @@ fn codegen_fn_body<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block) 
         }
         locals.push(LocalInfo::new(fx.tcx, layout));
     }
-    let mut analysis = SsaAnalysis { fx, locals };
-    analysis.visit_body(fx.mir);
-    let locals = analysis.locals;
+    SsaAnalysis { fx, locals }.visit_body(fx.mir);
     crate::abi::codegen_fn_prelude(fx, start_block, locals);
 
     fx.widening = crate::simd::find_chains(fx);
