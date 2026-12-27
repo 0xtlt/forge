@@ -56,7 +56,7 @@ use crate::util::*;
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let x86_64 = cx.decls.x86_64;
-    let mut changed = false;
+    let mut changed = skip_masked_steps(f);
     for (h, b) in crate::vectorize::two_block_loops(f) {
         changed |= try_memset(f, h, b, x86_64) || try_memset_countdown(f, h, b, x86_64);
     }
@@ -66,6 +66,97 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         resolve_aliases(f);
     }
     changed | copy_loops(f, cx)
+}
+
+/// In a counted loop, skip the iterations whose only effect is to
+/// increment the counter. Iterate over multiples of two directly. The
+/// work on an even index can still branch out, including on overflow.
+fn skip_masked_steps(f: &mut Function) -> bool {
+    let mut cfg = None;
+    for pos in 0..f.layout.len() {
+        let gate = f.layout[pos];
+        let Some(test) = f.terminator(gate) else { continue };
+        let InstData::Brif { cond, then_dest: skip, else_dest: take } = *f.inst(test) else { continue };
+        let Some(&InstData::Binary { op: BinaryOp::Band, args: [i, mask] }) = f.value_inst_data(cond) else { continue };
+        let (i, mask) = (f.resolve(i), f.resolve(mask));
+        let ValueDef::Param(h, slot) = f.value_def(i) else { continue };
+        let slot = slot as usize;
+        let ty = f.value_type(i);
+        if h != skip.block || !matches!(ty, Type::I32 | Type::I64) || iconst_sext(f, mask) != Some(1) {
+            continue;
+        }
+        let work = take.block;
+        let &[cmp, branch] = f.block_insts(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(branch) else { continue };
+        if else_dest.block == gate || then_dest.block != gate || f.value_inst(cond) != Some(cmp) {
+            continue;
+        }
+        let n = match *f.inst(cmp) {
+            InstData::Icmp { cc: IntCC::Ult, args: [x, n] } | InstData::Icmp { cc: IntCC::Ugt, args: [n, x] }
+                if f.resolve(x) == i => f.resolve(n),
+            _ => continue,
+        };
+        // A limit carried by the loop can change on each visit.
+        if f.block_params(h).contains(&n) || f.entry_block().is_some_and(|b| [h, gate, work].contains(&b)) {
+            continue;
+        }
+        let graph = cfg.get_or_insert_with(|| Cfg::compute(f));
+        if graph.preds(gate) != [h] || graph.preds(work) != [gate] || graph.preds(h).len() != 3 {
+            continue;
+        }
+        let Some(&pre) = graph.preds(h).iter().find(|&&b| b != gate && b != work) else { continue };
+        let Some(jump) = f.terminator(pre) else { continue };
+        let InstData::Jump { dest } = *f.inst(jump) else { continue };
+        if iconst_sext(f, f.resolve(f.list(dest.args)[slot])) != Some(0) {
+            continue;
+        }
+        let Some(last) = f.terminator(work) else { continue };
+        let back = match *f.inst(last) {
+            InstData::Jump { dest } if dest.block == h => dest,
+            InstData::Brif { then_dest, else_dest, .. } if (then_dest.block == h) != (else_dest.block == h) => {
+                if then_dest.block == h { then_dest } else { else_dest }
+            }
+            _ => continue,
+        };
+        let next = f.resolve(f.list(skip.args)[slot]);
+        if step_from(f, next, i) != Some(1) || f.resolve(f.list(back.args)[slot]) != next
+            || f.list(skip.args).iter().enumerate().any(|(s, &v)| s != slot && f.resolve(v) != f.block_params(h)[s])
+            || f.block_insts(gate).iter().any(|&a| !matches!(f.inst(a),
+                InstData::Iconst { .. } | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Band, .. } | InstData::Brif { .. }))
+        {
+            continue;
+        }
+        // The scaled index can wrap on the exit test for the maximum
+        // unsigned bound. It must not be used there or after the loop.
+        if f.layout_insts().any(|(b, inst)| b != work && b != gate && inst != cmp
+            && f.inst_args(inst).iter().any(|&v| f.resolve(v) == i)) {
+            continue;
+        }
+        // ceil(n/2) without wrapping n+1. The entry value stays zero.
+        let (ci, one) = make_const(f, ty, 1).unwrap();
+        let (sh, half) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [n, one] }, ty);
+        let (lo, bit) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [n, one] }, ty);
+        let (add, count) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [half, bit] }, ty);
+        let ins = &mut f.blocks[pre.index()].insts;
+        let at = ins.len() - 1;
+        ins.splice(at..at, [ci, sh, lo, add]);
+        let k = f.make_value(ty, ValueDef::Param(h, slot as u16));
+        f.blocks[h.index()].params[slot] = k;
+        let (scale, original) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [k, k] }, ty);
+        let (step, advance) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [k, one] }, ty);
+        f.blocks[gate.index()].insts.splice(..0, [scale, step]);
+        *f.inst_mut(cmp) = InstData::Icmp { cc: IntCC::Ult, args: [k, count] };
+        *f.inst_mut(test) = InstData::Jump { dest: take };
+        // The exit edge may share its argument list with the backedge.
+        let mut args = f.list(back.args).to_vec();
+        args[slot] = advance;
+        let edge_index = usize::from(edge(f, last, 0).block != h);
+        edge_mut(f, last, edge_index).args = f.make_list(&args);
+        f.replace_uses(i, original);
+        resolve_aliases(f);
+        return true;
+    }
+    false
 }
 
 /// Most instructions in the body of a copy loop.
@@ -948,6 +1039,50 @@ fn try_memset_countdown(f: &mut Function, h: Block, b: Block, x86_64: bool) -> b
 mod fill_tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn masked_iterations_preserve_checked_arithmetic_and_early_exits() {
+        let src = "func @sum(i64, i64) -> i64 export {
+block0(n: i64, base: i64):
+  zero = iconst.i64 0
+  jump block1(zero, base)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  one = iconst.i64 1
+  next = iadd i, one
+  bit = band i, one
+  brif bit, block1(next, acc), block3
+block3:
+  sum, carry = uadd_overflow acc, i
+  brif carry, block5, block1(next, sum)
+block4:
+  return acc
+block5:
+  return next
+}";
+        let after = fill_pass(src, true);
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        for n in (0..35).chain([u64::MAX]) {
+            for base in [0, 7, u64::MAX-5, u64::MAX] {
+                if n == u64::MAX && base < u64::MAX-5 { continue; }
+                let run = |m| Interpreter::new(m).call("sum", &[Val::u64(n), Val::u64(base)]).unwrap();
+                assert_eq!(run(&before), run(&after));
+            }
+        }
+        for bad in [
+            src.replace("zero, base", "base, base"),
+            src.replace("block2, block4", "block2, block2"),
+            src.replace("i, n", "i, acc"),
+            src.replace("return acc", "return i"),
+            src.replace("next, acc", "next, i"),
+            src.replace("block1(next, sum)", "block1(i, sum)"),
+            src.replace("bit = band", "store acc, base\n  bit = band"),
+        ] {
+            fill_pass(&bad, false);
+        }
+    }
 
     const BYTE_FILL: &str = "func @fill(ptr, i64, i64, i8) export {
 block0(base: ptr, start: i64, end: i64, byte: i8):
