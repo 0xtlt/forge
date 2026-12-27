@@ -13609,18 +13609,21 @@ block0(a0: i64, a1: i64, a2: i64, b0: i64, b1: i64, b2: i64, n: i64, k: i64):
     let m = passes_at(src, &["slice_cmp"], OptLevel::O3);
     let t = text(&m, "order");
     assert_eq!(count(&t, "call @memcmp"), 1);
-    assert_has(&t, "bswap");
+    assert_eq!(count(&t, "bswap"), 2);
+    assert_eq!(count(&t, "load.i16"), 0);
     let words = |bytes: &[u8; 24]| [0, 8, 16].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
     let base: [u8; 24] = std::array::from_fn(|i| 0x40 + i as u8);
     let mut runs = Vec::new();
-    for at in [None, Some(0), Some(2), Some(3), Some(5), Some(7), Some(8), Some(11), Some(15), Some(16), Some(20)] {
-        for delta in [1u8, 0xff] {
+    for at in (0..24).map(Some).chain([None]) {
+        for byte in [0u8, 0xff] {
             let mut other = base;
             if let Some(at) = at {
-                other[at] = other[at].wrapping_add(delta);
+                // Make all later differences point the other way.
+                other[at] = byte;
+                other[at + 1..].fill(!byte);
             }
             let [a, b] = [words(&base), words(&other)];
-            for (n, k) in [(0, 0), (1, 1), (3, 3), (4, 4), (5, 9), (7, 7), (8, 8), (9, 8), (12, 12), (15, 16), (16, 16), (17, 17), (24, 20)] {
+            for (n, k) in (0..=24).map(|n| (n, n)).chain([(1, 3), (2, 4), (5, 3), (5, 9), (9, 8), (15, 16), (24, 20)]) {
                 let mut args: Vec<Val> = a.iter().chain(&b).map(|&w| Val::u64(w)).collect();
                 args.extend([Val::u64(n), Val::u64(k)]);
                 runs.push(("order", args));
@@ -13883,8 +13886,8 @@ block3:
   trap 1
 }"#;
     let mut runs = Vec::new();
-    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe)] {
-        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe), (0x8800aa, 0x9900aa)] {
+        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (2, 2), (3, 3), (3, 8), (8, 8)] {
             runs.push(("compare", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
         }
     }
@@ -13894,6 +13897,9 @@ block3:
         let m = passes(source, &["slice_cmp"]);
         assert_eq!(text(&m, "compare").contains("icmp ult"), direct);
         check_runs(source, &m, &runs);
+        let optimized = passes_at(source, &["slice_cmp"], OptLevel::O3);
+        assert_eq!(count(&text(&optimized, "compare"), "load.i16"), if direct { 2 } else { 0 });
+        check_runs(source, &optimized, &runs);
     }
 }
 

@@ -621,26 +621,23 @@ impl SpanWalk {
         joined_dirty.clear();
         if rpo.len() > 1 {
             guard_preds.resize(f.blocks.len(), 0);
-            guard_ub.resize(f.blocks.len(), None);
-            let mut any_guard = false;
-            let branch_ub = |cc: IntCC, x: Value, y: Value, taken: bool| -> Option<(Value, u128)> {
-                if let Some((_, k)) = iconst_of(f, y) {
-                    let max = match (cc, taken) {
-                        (IntCC::Ult, true) | (IntCC::Uge, false) if k > 0 => k - 1,
-                        (IntCC::Ule, true) | (IntCC::Ugt, false) => k,
-                        _ => return None,
-                    };
-                    Some((f.resolve(x), max))
-                } else if let Some((_, k)) = iconst_of(f, x) {
-                    let max = match (cc, taken) {
-                        (IntCC::Ugt, true) | (IntCC::Ule, false) if k > 0 => k - 1,
-                        (IntCC::Uge, true) | (IntCC::Ult, false) => k,
-                        _ => return None,
-                    };
-                    Some((f.resolve(y), max))
-                } else {
-                    None
+            // At most one edge gives an unsigned upper bound. Normalize
+            // the constant to the right once, then select that edge.
+            let branch_ub = |cc: IntCC, x: Value, y: Value| {
+                if !matches!(cc, IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge) {
+                    return None;
                 }
+                let (cc, value, limit) = if let Some((_, k)) = iconst_of(f, y) {
+                    (cc, x, k)
+                } else {
+                    (cc.swap(), y, iconst_of(f, x)?.1)
+                };
+                let max = if matches!(cc, IntCC::Ult | IntCC::Uge) {
+                    limit.checked_sub(1)?
+                } else {
+                    limit
+                };
+                Some((matches!(cc, IntCC::Ult | IntCC::Ule), (f.resolve(value), max)))
             };
             for &b in rpo {
                 let Some(t) = f.terminator(b) else { continue };
@@ -655,18 +652,15 @@ impl SpanWalk {
                         inc(else_dest.block);
                         if then_dest.block != else_dest.block
                             && let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond))
+                            && let Some((taken, ub)) = branch_ub(cc, x, y)
                         {
-                            if Some(then_dest.block) != entry
-                                && let Some(ub) = branch_ub(cc, x, y, true)
-                            {
-                                guard_ub[then_dest.block.index()] = Some(ub);
-                                any_guard = true;
-                            }
-                            if Some(else_dest.block) != entry
-                                && let Some(ub) = branch_ub(cc, x, y, false)
-                            {
-                                guard_ub[else_dest.block.index()] = Some(ub);
-                                any_guard = true;
+                            let dest = if taken { then_dest.block } else { else_dest.block };
+                            if Some(dest) != entry {
+                                // Most functions have no applicable guard.
+                                if guard_ub.is_empty() {
+                                    guard_ub.resize(f.blocks.len(), None);
+                                }
+                                guard_ub[dest.index()] = Some(ub);
                             }
                         }
                     }
@@ -684,7 +678,7 @@ impl SpanWalk {
                     _ => {}
                 }
             }
-            if any_guard {
+            if !guard_ub.is_empty() {
                 for &b in rpo {
                     if guard_preds[b.index()] != 1 || Some(b) == entry {
                         guard_ub[b.index()] = None;
@@ -701,8 +695,6 @@ impl SpanWalk {
                         guard_ub[dest.block.index()] = Some(ub);
                     }
                 }
-            } else {
-                guard_ub.clear();
             }
         }
         if rpo.iter().any(|&b| Self::carries(f, entry, b)) {
@@ -6262,7 +6254,26 @@ block2:
   return z
 }
 "#;
-        assert!(!first_two_alias(guarded), "vi < 16 keeps v+32 inside [s+32, s+636), disjoint from s+640");
+        // A maximum of 15 keeps both accesses disjoint. Exercise both
+        // operand orders and either successor as the guarded one.
+        for (cmp, k, taken) in [
+            ("ult vi, k16", 16, true), ("uge vi, k16", 16, false),
+            ("ule vi, k16", 15, true), ("ugt vi, k16", 15, false),
+            ("ugt k16, vi", 16, true), ("ule k16, vi", 16, false),
+            ("uge k16, vi", 15, true), ("ult k16, vi", 15, false),
+        ] {
+            let mut src = guarded.replace("ult vi, k16", cmp).replace("iconst.i64 16", &format!("iconst.i64 {k}"));
+            if !taken {
+                src = src.replace("brif ok, block1, block2", "brif ok, block2, block1");
+            }
+            assert!(!first_two_alias(&src), "{src}");
+        }
+        for cmp in ["slt vi, k16", "ne vi, k16", "uge vi, k16", "ule vi, k16"] {
+            let src = guarded.replace("ult vi, k16", cmp);
+            assert!(first_two_alias(&src), "{src}");
+        }
+        let empty = guarded.replace("iconst.i64 16", "iconst.i64 0");
+        assert!(first_two_alias(&empty));
 
         // Negative: a second unguarded predecessor reaching block1 invalidates the guard.
         let unguarded = r#"

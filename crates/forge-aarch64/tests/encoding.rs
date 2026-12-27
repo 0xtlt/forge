@@ -1667,10 +1667,14 @@ fn constants_reuse_full_register_values() {
     let load = |d, sz, value| MInst::LoadConst { sz, rd: xr(d), value };
     let store = |t, off| MInst::Store { op: StoreOp::X64, rt: xr(t), mem: AMode::RegOff { rn: xr(1), off } };
     let ret = MInst::Ret { info: 0 };
-    check_emission(&[&[
-        load(9, Size::X, 0x12345678), store(9, 0), load(9, Size::W, 0xffff_ffff_1234_5678), store(9, 8),
-        load(0, Size::X, 0x12345678), ret,
-    ]], "mov x9, #0x5678\nmovk x9, #0x1234, lsl #16\nstr x9, [x1]\nstr x9, [x1, #8]\nmov x0, x9\nret");
+    // Reusing the constant makes the stores adjacent. Only contiguous
+    // addresses can then use one store pair, with the same source twice.
+    for (offset, stores) in [(8, "stp x9, x9, [x1]"), (16, "str x9, [x1]\nstr x9, [x1, #16]")] {
+        check_emission(&[&[
+            load(9, Size::X, 0x12345678), store(9, 0), load(9, Size::W, 0xffff_ffff_1234_5678), store(9, offset),
+            load(0, Size::X, 0x12345678), ret,
+        ]], &format!("mov x9, #0x5678\nmovk x9, #0x1234, lsl #16\n{stores}\nmov x0, x9\nret"));
+    }
     check_emission(&[&[load(0, Size::X, u64::MAX), store(0, 0), load(0, Size::W, u64::MAX), ret]],
         "mov x0, #-1\nstr x0, [x1]\nmov w0, #-1\nret");
 }

@@ -80,6 +80,8 @@ pub struct LowerCtx {
     /// and set the flags from the compare itself (see
     /// `find_flag_only_compares`); zero for every other value.
     flag_uses: Vec<u32>,
+    /// Branch-only continuations of a masked value, in reverse lowering order.
+    bit_branches: SmallVec<[(Inst, Value, u8); 4]>,
     // per inst
     fused: Vec<bool>,
     inst_block: Vec<u32>,
@@ -407,6 +409,7 @@ impl<'a> Lower<'a> {
         let check_stack_addr = !f.slots.is_empty() || f.sig.variadic_from.is_some();
         c.aux.clear();
         c.aux_insts.clear();
+        c.bit_branches.clear();
         c.cfg_valid = false;
         c.li = None;
 
@@ -635,6 +638,9 @@ impl<'a> Lower<'a> {
             self.c.zext_param.clear();
             self.c.zext64_param.clear();
             self.c.flag_uses.clear();
+            if has_brif {
+                self.plan_bit_branches();
+            }
         }
 
         // Lower blocks.
@@ -3085,12 +3091,61 @@ impl<'a> Lower<'a> {
         (self.c.call_infos.len() - 1) as u32
     }
 
+    /// At O0 an ABI boolean is often masked in the call block and
+    /// immediately tested in its continuation. The normal same-block
+    /// matcher cannot remove a definition that was already emitted.
+    /// Decide before lowering either block and keep the original input
+    /// live across the edge. A second use still needs the masked value.
+    fn plan_bit_branches(&mut self) {
+        for k in (0..self.c.order.len()).rev() {
+            let b = self.c.order[k];
+            let &[branch] = self.f.block_insts(b) else { continue };
+            let InstData::Brif { cond, .. } = *self.f.inst(branch) else { continue };
+            let cond = self.f.resolve(cond);
+            if self.c.uses[cond.index()] != 1 {
+                continue;
+            }
+            let Some(d) = self.f.value_inst(cond) else { continue };
+            let InstData::Binary { op: BinaryOp::Band, args: [x, m] } = *self.f.inst(d) else { continue };
+            let pred = Block(self.c.inst_block[d.index()]);
+            let Some(t) = self.f.terminator(pred) else { continue };
+            match *self.f.inst(t) {
+                InstData::Jump { dest } | InstData::Invoke { normal: dest, .. } if dest.block == b => {}
+                _ => continue,
+            }
+            let (x, m) = if self.iconst(m).is_some() { (x, m) } else { (m, x) };
+            let Some(mask) = self.iconst(m) else { continue };
+            if !mask.is_power_of_two() || self.ty(x).bits() > 64 || mask.trailing_zeros() >= self.ty(x).bits() {
+                continue;
+            }
+            self.fuse(d);
+            self.consume(m);
+            self.c.bit_branches.push((branch, x, mask.trailing_zeros() as u8));
+        }
+    }
+
     /// Lowers the branch condition `cond` (an integer, nonzero = true).
     fn lower_cond(&mut self, cond: Value, user: Inst) -> CondBrKind {
+        if let Some(&(branch, x, bit)) = self.c.bit_branches.last()
+            && user == branch
+        {
+            self.c.bit_branches.pop();
+            return CondBrKind::TestBit(self.reg(x), bit, true);
+        }
         if let Some(k) = self.fuse_overflow_flag(cond, user) {
             return k;
         }
-        if let Some(d) = self.fusable(cond, user) {
+        if let Some(mut d) = self.fusable(cond, user) {
+            // A widened comparison is nonzero exactly when the original
+            // comparison is true. Rust niche discriminants often go through
+            // a pointer-sized integer before the branch, especially at O0.
+            if let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+                && let Some(cmp) = self.fusable(arg, d)
+                && matches!(self.f.inst(cmp), InstData::Icmp { .. } | InstData::Fcmp { .. })
+            {
+                self.fuse(d);
+                d = cmp;
+            }
             if let Some(c) = self.boolean_compare_flags(d) {
                 self.fuse(d);
                 return CondBrKind::Cond(c);
@@ -6002,6 +6057,82 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
 #[cfg(test)]
 mod extract_tests {
     use super::*;
+
+    #[test]
+    fn fast_continuation_branches_use_the_unmasked_bit_only_for_a_single_reader() {
+        let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = forge_codegen::CodegenContext::new();
+        ctx.fast = true;
+        for (mask, inputs, ret, bit) in [
+            (1, "x, mask", "yes", Some(0)),
+            (1, "x, mask", "y", None),
+            (3, "mask, x", "yes", None),
+            (1u64 << 47, "mask, x", "yes", Some(47)),
+        ] {
+            let src = format!("func @f(i64) -> i64 export {{
+block0(x: i64):
+  mask = iconst.i64 {mask}
+  y = band {inputs}
+  jump block1
+block1:
+  brif y, block2, block3
+block2:
+  yes = iconst.i64 101
+  return {ret}
+block3:
+  no = iconst.i64 202
+  return no
+}}");
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let code = isa.compile_function(&m.decls, f, &mut ctx).unwrap().code;
+            let mut and = false;
+            let mut test = None;
+            for word in code.as_chunks::<4>().0 {
+                let op = u32::from_le_bytes(*word);
+                and |= op & 0x7f80_0000 == 0x1200_0000;
+                if op & 0x7e00_0000 == 0x3600_0000 {
+                    test = Some(((op >> 26) & 32) | ((op >> 19) & 31));
+                }
+            }
+            assert_eq!(test, bit, "{src}\n{code:02x?}");
+            assert_eq!(and, bit.is_none(), "{src}\n{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn branch_on_an_extended_comparison_skips_cset() {
+        let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
+        for (ty, cmp) in [("i64", "icmp ult"), ("f64", "fcmp lt")] {
+            for ext in ["uext.i64", "sext.i32"] {
+                let src = format!("func @f({ty}, {ty}) -> i64 export {{
+block0(x: {ty}, y: {ty}):
+  c = {cmp} x, y
+  d = {ext} c
+  brif d, block1, block2
+block1:
+  a = iconst.i64 101
+  return a
+block2:
+  b = iconst.i64 202
+  return b
+}}");
+                let m = forge_ir::parse::parse_module(&src).unwrap();
+                let (_, f) = m.defined_funcs().next().unwrap();
+                forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+                for fast in [true, false] {
+                    let mut ctx = forge_codegen::CodegenContext::new();
+                    ctx.fast = fast;
+                    let code = isa.compile_function(&m.decls, f, &mut ctx).unwrap().code;
+                    for word in code.as_chunks::<4>().0 {
+                        let op = u32::from_le_bytes(*word);
+                        assert_ne!(op & 0x7fff_0fe0, 0x1a9f_07e0, "CSET in {src}\n{code:02x?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn narrow_mask_after_a_shift_needs_only_one_instruction() {

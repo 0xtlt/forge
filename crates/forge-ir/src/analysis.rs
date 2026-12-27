@@ -40,13 +40,10 @@ impl Cfg {
         // is the fill cursor of `s` and ends up as the start of `s + 1`.
         pred_start.clear();
         pred_start.resize(n + 2, 0u32);
-        let mut recorded = BitSet::new(n);
         for &b in &f.layout {
-            // A block listed twice is recorded at its first position only:
-            // recording it again would move its range past the edges of the
-            // blocks in between, and the fill below walks `succ_range` in
-            // layout order.
-            if !recorded.insert(b.index()) {
+            // The range itself records whether we appended any edges.
+            // Repeated exit blocks do not contribute to the fill below.
+            if succ_range[b.index()].1 != 0 {
                 continue;
             }
             let start = succ_data.len();
@@ -79,8 +76,9 @@ impl Cfg {
         let mut done = 0usize;
         for &b in &f.layout {
             let (start, len) = succ_range[b.index()];
-            // A block listed twice in the layout was recorded once.
-            if (start as usize) < done {
+            // Keep each nonempty range once in layout order. A repeated
+            // exit can have a later start, so it must not advance the cursor.
+            if len == 0 || (start as usize) < done {
                 continue;
             }
             done = start as usize + len as usize;
@@ -243,22 +241,24 @@ pub fn reverse_postorder_in(f: &Function, cfg: &Cfg, mut post: Vec<Block>) -> Ve
     let Some(entry) = f.entry_block() else { return post };
     let mut visited = BitSet::new(f.blocks.len());
     post.reserve(f.layout.len());
-    // Iterative DFS: (block, next successor index)
-    let mut stack: SmallVec<[(Block, usize); 16]> = SmallVec::new();
-    stack.push((entry, 0));
+    // Keep the active cursor in registers. Pending cursors fit in a
+    // pair of u32s since Cfg already stores successor counts as u32.
+    let mut stack: SmallVec<[(Block, u32); 32]> = SmallVec::new();
+    let (mut b, mut next) = (entry, 0u32);
     visited.insert(entry.index());
-    while let Some(&mut (b, ref mut i)) = stack.last_mut() {
-        let succs = cfg.succs(b);
-        if *i < succs.len() {
-            let s = succs[*i];
-            *i += 1;
-            if visited.insert(s.index()) {
-                stack.push((s, 0));
+    'visit: loop {
+        let successors = cfg.succs(b);
+        while let Some(&child) = successors.get(next as usize) {
+            next += 1;
+            if visited.insert(child.index()) {
+                stack.push((b, next));
+                (b, next) = (child, 0);
+                continue 'visit;
             }
-        } else {
-            post.push(b);
-            stack.pop();
         }
+        post.push(b);
+        let Some(parent) = stack.pop() else { break };
+        (b, next) = parent;
     }
     post.reverse();
     post
@@ -509,7 +509,7 @@ impl LoopInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlockCall, InstData, SwitchData, ValueList};
+    use crate::{BlockCall, InstData, Signature, SwitchData, Type, ValueList};
 
     #[test]
     fn cache_compares_ordered_distinct_destinations() {
@@ -618,6 +618,62 @@ mod tests {
         assert_eq!(cfg.preds(z), &[x]);
         let dt = DomTree::compute(&f, &cfg);
         assert!(dt.dominates(a, z) && dt.dominates(x, z));
+    }
+
+    #[test]
+    fn repeated_branches_and_exits_preserve_predecessor_order() {
+        let mut f = Function::new("repeated_layout", Signature::default());
+        let a = f.append_block();
+        let b = f.append_block();
+        let c = f.append_block();
+        let exit = f.append_block();
+        for from in [a, b, c] {
+            let t = f.make_inst(InstData::Jump { dest: BlockCall { block: exit, args: ValueList::EMPTY } }, &[]);
+            f.append_inst(from, t);
+        }
+        let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(exit, ret);
+        let mut cfg = Cfg::default();
+        for order in [vec![a, exit, b, a, exit, c, b], vec![exit, c, b, c, a, exit], vec![c, b, a, exit]] {
+            f.layout = order;
+            cfg = Cfg::compute_in(&f, cfg);
+            let mut expected = Vec::new();
+            for &from in &f.layout {
+                if from != exit && !expected.contains(&from) {
+                    expected.push(from);
+                }
+            }
+            assert_eq!(cfg.preds(exit), expected);
+            assert!(cfg.succs(exit).is_empty());
+            for &from in &expected {
+                assert_eq!(cfg.succs(from), [exit]);
+                assert!(cfg.preds(from).is_empty());
+            }
+        }
+        assert!(cfg.is_current(&f));
+    }
+
+    #[test]
+    fn reverse_postorder_keeps_depth_first_order_past_inline_capacity() {
+        let mut f = Function::new("long_ladder", Signature::default());
+        let blocks: Vec<_> = (0..256).map(|_| f.append_block()).collect();
+        let iconst = f.make_inst(InstData::Iconst { ty: Type::I8, imm: 1 }, &[Type::I8]);
+        f.append_inst(blocks[0], iconst);
+        let cond = f.first_result(iconst);
+        let dest = |block| BlockCall { block, args: ValueList::EMPTY };
+        for i in 0..blocks.len() - 1 {
+            let term = f.make_inst(InstData::Brif {
+                cond,
+                then_dest: dest(blocks[i + 1]),
+                else_dest: dest(blocks[i / 2]),
+            }, &[]);
+            f.append_inst(blocks[i], term);
+        }
+        let ret = f.make_inst(InstData::Return { args: ValueList::EMPTY }, &[]);
+        f.append_inst(*blocks.last().unwrap(), ret);
+        let cfg = Cfg::compute(&f);
+        let rpo = reverse_postorder_in(&f, &cfg, vec![Block::INVALID; blocks.len() * 2]);
+        assert_eq!(rpo, blocks);
     }
 
     #[test]

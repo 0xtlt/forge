@@ -3760,7 +3760,16 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        if let Some(d) = self.fusable(cond, user) {
+        if let Some(mut d) = self.fusable(cond, user) {
+            // Extension preserves a comparison's zero test. Leave a shared
+            // result or a comparison in another block where it was defined.
+            if let InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext, arg, .. } = *self.f.inst(d)
+                && let Some(cmp) = self.fusable(arg, d)
+                && matches!(self.f.inst(cmp), InstData::Icmp { .. } | InstData::Fcmp { .. })
+            {
+                self.fuse(d);
+                d = cmp;
+            }
             match *self.f.inst(d) {
                 InstData::Icmp { cc, args } => {
                     self.fuse(d);

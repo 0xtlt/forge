@@ -165,6 +165,54 @@ fn ssa_builder_loop() {
 }
 
 #[test]
+fn sealing_many_parameters_preserves_explicit_arguments_in_linear_space() {
+    const N: usize = 64;
+    let mut f = Function::new("many_params", Signature::new(&[Type::I64], &[Type::I64]));
+    let mut ssa = SsaState::default();
+    let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+    let entry = b.create_block();
+    let other = b.create_block();
+    let join = b.create_block();
+    let x = b.append_block_param(entry, Type::I64);
+    let mut sum = b.append_block_param(join, Type::I64);
+    let vars: Vec<_> = (0..N).map(|_| b.declare_var(Type::I64)).collect();
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let zero = b.iconst(Type::I64, 0);
+    let cond = b.icmp(IntCC::Eq, x, zero);
+    for &var in &vars {
+        b.def_var(var, x);
+    }
+    b.brif(cond, join, &[zero], other, &[]);
+    b.switch_to_block(other);
+    b.seal_block(other);
+    let mut second = vec![x];
+    for (i, &var) in vars.iter().enumerate() {
+        let v = b.iconst(Type::I64, i as i64 + 1);
+        b.def_var(var, v);
+        second.push(v);
+    }
+    b.jump(join, &[x]);
+    b.switch_to_block(join);
+    for &var in &vars {
+        let v = b.use_var(var);
+        sum = b.iadd(sum, v);
+    }
+    b.ret(&[sum]);
+    b.finalize();
+    crate::verify::verify_function(&f, None).unwrap();
+    assert_eq!(f.block_params(join).len(), N + 1);
+    f.for_each_dest(f.terminator(entry).unwrap(), |edge| {
+        if edge.block == join {
+            assert_eq!(f.list(edge.args)[0], zero);
+            assert_eq!(f.list(edge.args)[1..], [x; N]);
+        }
+    });
+    f.for_each_dest(f.terminator(other).unwrap(), |edge| assert_eq!(f.list(edge.args), second));
+    assert!(f.pool.len() <= 2 * N + 5, "pool length {}", f.pool.len());
+}
+
+#[test]
 fn repeated_switch_edges_keep_their_own_ssa_arguments() {
     let mut f = Function::new("switch_args", Signature::new(&[Type::I64], &[Type::I64]));
     let mut ssa = SsaState::default();
@@ -292,6 +340,28 @@ fn numbered_ssa_names_remain_distinct_from_sparse_and_named_values() {
     let printed = m.to_string();
     assert!(printed.contains("isub v0, v1"));
     assert!(parse_module(&src.replace("v01: i64", "v1: i64")).unwrap_err().msg.contains("defined twice"));
+}
+
+#[test]
+fn merge_modules_accepts_omitted_trailing_import_slots() {
+    let mut imports = Module::new();
+    for i in 0..256 {
+        imports.decls.declare_func(&format!("callee{i}"), Signature::default(), Linkage::Import);
+    }
+    assert!(imports.bodies.is_empty());
+    let mut defs = parse_module("func @callee137() export {\nblock0:\n  return\n}\n").unwrap();
+    defs.decls.declare_func("other", Signature::default(), Linkage::Import);
+    let mut padded = vec![imports.clone(), defs.clone()];
+    for m in &mut padded {
+        m.bodies.resize_with(m.decls.funcs.len(), || None);
+    }
+    let merged = try_merge_modules(vec![imports, defs]).unwrap();
+    let expected = try_merge_modules(padded).unwrap();
+    verify_module(&merged).unwrap();
+    assert_eq!(module_to_string(&merged), module_to_string(&expected));
+    assert_eq!(merged.bodies.len(), 257);
+    assert_eq!(merged.defined_funcs().next().unwrap().0, FuncId::new(137));
+    assert_eq!(merged.defined_funcs().count(), 1);
 }
 
 #[test]

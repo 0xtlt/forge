@@ -766,7 +766,7 @@ fn make_local_place<'tcx>(
     }
     if !force_stack && !info.needs_address {
         match layout.backend_repr {
-            BackendRepr::Scalar(_) => return CPlace::new_var(fx, layout),
+            BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. } => return CPlace::new_var(fx, layout),
             BackendRepr::ScalarPair { .. } => return CPlace::new_var_pair(fx, layout),
             _ => {}
         }
