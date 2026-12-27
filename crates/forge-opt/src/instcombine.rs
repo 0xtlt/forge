@@ -4796,6 +4796,29 @@ fn simplify_icmp(c: &mut Cx, inst: Inst, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
     }
+    // A horizontal unsigned maximum is zero iff all lanes are zero.
+    // If only that fact is observable, XOR can replace the all-bits-set
+    // inequality mask. This saves the inversion after a SIMD equality.
+    if matches!(cc, IntCC::Eq | IntCC::Ne) && (ca == Some(0) || cb == Some(0)) {
+        let v = if cb == Some(0) { a } else { b };
+        if let Some(InstData::VReduce { op: BinaryOp::Umax, shape, arg }) = c.def(v)
+            && c.single_use(v)
+            && c.single_use(arg)
+            && let Some(InstData::VIcmp { cc: IntCC::Ne, shape: cmp, args: [x, y] }) = c.def(arg)
+            && cmp == shape
+            && let (Some(mask), Some(reduce)) = (c.f.value_inst(arg), c.f.value_inst(v))
+        {
+            let operand = match (is_zero_vector(c, x), is_zero_vector(c, y)) {
+                (true, _) => Some(y),
+                (_, true) => Some(x),
+                _ => None,
+            };
+            if let Some(arg) = operand {
+                return Act::RewriteOperand(reduce, InstData::VReduce { op: BinaryOp::Umax, shape, arg });
+            }
+            return Act::RewriteOperand(mask, InstData::VBinary { op: BinaryOp::Bxor, shape, args: [x, y] });
+        }
+    }
     // (x & C) == C  =>  x >= C (and != becomes <) when C is a mask of the
     // high bits: every bit of C sits above every bit outside it, so x has
     // all of the bits of C set exactly when x is at least C. NaN-boxing tag
@@ -7799,6 +7822,76 @@ block0(v: v128):
                 [Val::new(Type::V128, a), Val::new(Type::V128, b)]
             })
             .collect()
+    }
+
+    #[test]
+    fn reducing_lane_differences_for_a_zero_test_needs_no_mask() {
+        for (shape, bits) in [("i8x16", 8), ("i16x8", 16), ("i32x4", 32), ("i64x2", 64)] {
+            let mut cases = lane_pairs(bits);
+            let splat = Val::new(Type::V128, 0x55aa55aa55aa55aa55aa55aa55aa55aa);
+            cases.push([splat, splat]);
+            for bit in 0..128 {
+                cases.push([Val::new(Type::V128, 0), Val::new(Type::V128, 1 << bit)]);
+            }
+            for cmp in ["eq", "ne"] {
+                for args in ["r, z", "z, r"] {
+                    let src = format!(
+                        "func @f(v128, v128) -> i8 export {{
+block0(a: v128, b: v128):
+  m = vicmp.{shape} ne a, b
+  r = vreduce_umax.{shape} m
+  z = iconst.i{bits} 0
+  t = icmp {cmp} {args}
+  return t
+}}"
+                    );
+                    let ir = check(&src, cases.iter().copied());
+                    assert!(ir.contains("vbxor.") && !ir.contains("vicmp."), "{src}\n{ir}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_differences_against_zero_reduce_the_operand_directly() {
+        for args in ["a, z", "z, a"] {
+            let src = format!(
+                "func @f(v128) -> i8 export {{
+block0(a: v128):
+  z = vconst 0, 0
+  m = vicmp.i8x16 ne {args}
+  r = vreduce_umax.i8x16 m
+  k = iconst.i8 0
+  t = icmp eq r, k
+  return t
+}}"
+            );
+            let ir = check(&src, lane_pairs(8).into_iter().map(|[a, _]| [a]));
+            assert!(ir.contains("vreduce_umax.") && !ir.contains("vicmp.") && !ir.contains("vbxor."), "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn lane_differences_preserve_observable_mask_bits() {
+        let src = "func @f(v128, v128) -> i8 export {
+block0(a: v128, b: v128):
+  m = vicmp.i8x16 ne a, b
+  r = vreduce_umax.i8x16 m
+  z = iconst.i8 0
+  t = icmp ne r, z
+  return t
+}";
+        for other in [
+            src.replace("icmp.i8x16 ne", "icmp.i8x16 eq"),
+            src.replace("iconst.i8 0", "iconst.i8 1"),
+            src.replace("vreduce_umax", "vreduce_smax"),
+            src.replace("icmp ne r", "icmp slt r"),
+            src.replace("return t", "s = iadd r, t\n  return s"),
+            src.replace("return t", "p = vreduce_iadd.i8x16 m\n  s = iadd p, t\n  return s"),
+        ] {
+            let ir = check(&other, lane_pairs(8));
+            assert!(ir.contains("vicmp.") && !ir.contains("vbxor."), "{other}\n{ir}");
+        }
     }
 
     #[test]
