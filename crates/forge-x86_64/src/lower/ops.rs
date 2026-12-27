@@ -3036,6 +3036,36 @@ impl<'a> Lower<'a> {
                 Cc::O
             }
             OverflowOp::Umul if bits >= 32 => {
+                // For k = 1 + 2^s, x*k wraps iff x > MAX/k. The test
+                // and the low product are independent. Use an LEA and,
+                // for scales beyond eight, one shift instead of the
+                // implicit RDX:RAX multiply in the dependency chain.
+                if !self.c.opt_size && matches!(bits, 32 | 64)
+                    && let Some((x, factor, k)) = self.iconst(b).map(|k| (a, b, k))
+                        .or_else(|| self.iconst(a).map(|k| (b, a, k)))
+                    && k > 2 && (k - 1).is_power_of_two()
+                {
+                    self.consume(factor);
+                    let rn = self.reg(x);
+                    let sz = op_sz(ty);
+                    if val_used {
+                        let shift = (k - 1).trailing_zeros() as u8;
+                        let (index, shift) = if shift <= 3 {
+                            (rn, shift)
+                        } else {
+                            let index = self.new_int();
+                            // Do all scaling in the shift. The following
+                            // unscaled LEA stays a simple addition.
+                            self.emit(MInst::ShiftImm { op: ShOp::Shl, sz, rd: index, rn, amt: shift });
+                            (index, 0)
+                        };
+                        self.emit(MInst::Lea { sz, rd: vd, mem: AMode::Index { base: rn, index, shift, disp: 0 } });
+                    }
+                    let rm = self.new_int();
+                    self.emit(MInst::MovImm { sz, rd: rm, value: ty.mask() / k });
+                    self.emit(MInst::Cmp { sz, rn, rm });
+                    return Cc::A;
+                }
                 let rn = self.reg(a);
                 let rm = self.reg(b);
                 self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
@@ -6389,6 +6419,52 @@ block0(x: i64):
         let trapping = lower_ir(&ir.replace("block0(x: i64):", "block0(p: i64):\n  x = load.i64 p"));
         assert!(trapping.insts.iter().any(|i| matches!(i, MInst::CmpMemImm { sz: Sz::Q, mem: AMode::Base { disp: 0, .. }, imm: 0 })), "{:?}", trapping.insts);
         assert!(!trapping.insts.iter().any(|i| matches!(i, MInst::TestMemImm { .. } | MInst::ShiftImm { .. })), "{:?}", trapping.insts);
+    }
+
+    #[test]
+    fn checked_shift_add_compares_the_original_operand() {
+        for (ty, max) in [("i32", u32::MAX as u64), ("i64", u64::MAX)] {
+            for k in [3u64, 5, 9, 17, 33, 257] {
+                let c = lower_ir(&format!("func @f({ty}) -> {ty}, i8 export {{
+block0(x: {ty}):
+  k = iconst.{ty} {k}
+  r, o = umul_overflow x, k
+  return r, o
+}}"));
+                assert!(!c.insts.iter().any(|i| matches!(i, MInst::Mul1 { .. })), "{:?}", c.insts);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::MovImm { value, .. } if *value == max / k)), "{:?}", c.insts);
+                assert!(c.insts.iter().any(|i| matches!(i, MInst::Cmp { .. })), "{:?}", c.insts);
+            }
+        }
+    }
+
+    #[test]
+    fn checked_shift_add_accepts_a_leading_constant() {
+        for ty in ["i32", "i64"] {
+            let c = lower_ir(&format!("func @f({ty}) -> {ty}, i8 export {{
+block0(x: {ty}):
+  k = iconst.{ty} 17
+  r, o = umul_overflow k, x
+  return r, o
+}}"));
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Mul1 { .. })), "{:?}", c.insts);
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { amt: 4, .. })));
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::Cmp { .. })));
+        }
+    }
+
+    #[test]
+    fn checked_shift_add_keeps_a_compact_multiply_for_size() {
+        for size in ["s", "z"] {
+            let c = lower_ir(&format!("func @f(i64) -> i64, i8 export {{
+  opt_size {size}
+block0(x: i64):
+  k = iconst.i64 17
+  r, o = umul_overflow x, k
+  return r, o
+}}"));
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::Mul1 { .. })), "{:?}", c.insts);
+        }
     }
 
     #[test]
