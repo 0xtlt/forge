@@ -1193,8 +1193,9 @@ impl<'a> Lower<'a> {
             self.consume(a);
             let (x, y) = (self.f.resolve(args[0]), self.f.resolve(args[1]));
             for (b, i) in [(x, y), (y, x)] {
-                if b != i && let Some((_, src, _, shift, _)) = self.scaled_index(i, d) {
-                    let s = self.f.resolve(src);
+                if b != i && let Some((di, src, _, shift, single)) = self.scaled_index(i, d) {
+                    let bias = if single { self.scaled_bias(src, di, shift, disp) } else { None };
+                    let (s, disp) = bias.unwrap_or((self.f.resolve(src), disp));
                     self.c.uses[b.index()] += 1;
                     self.c.uses[s.index()] += 1;
                     return self.indexed_amode(b, s, shift, disp);
@@ -1224,6 +1225,25 @@ impl<'a> Lower<'a> {
         }
         let off = offset.checked_add(disp)?;
         Self::fits_slot_disp(off).then_some((slot.0, off))
+    }
+
+    /// Fold (index +/- k) * scale into the signed SIB displacement.
+    /// Require one use of both the addition and the scale. The resulting
+    /// address itself can still serve several loads and stores.
+    fn scaled_bias(&self, index: Value, scale: Inst, shift: u8, disp: i32) -> Option<(Value, i32)> {
+        if self.c.opt_size || self.ty(index) != Type::I64 {
+            return None;
+        }
+        let d = self.fusable(index, scale)?;
+        let InstData::Binary { op, args: [x, y] } = *self.f.inst(d) else { return None };
+        let (v, k) = match op {
+            BinaryOp::Iadd if let Some(c) = self.imm(x) => (y, i64::from(c)),
+            BinaryOp::Iadd => (x, i64::from(self.imm(y)?)),
+            BinaryOp::Isub => (x, -i64::from(self.imm(y)?)),
+            _ => return None,
+        };
+        let off = i32::try_from(i64::from(disp) + (k << shift)).ok()?;
+        Some((self.f.resolve(v), off))
     }
 
     fn indexed_amode(&mut self, base: Value, index: Value, shift: u8, disp: i32) -> AMode {
@@ -1305,6 +1325,11 @@ impl<'a> Lower<'a> {
                 if single {
                     self.fuse(di);
                     self.consume(scale);
+                    if let Some((v, off)) = self.scaled_bias(index, di, shift, disp) {
+                        self.consume(index);
+                        self.c.uses[v.index()] += 1;
+                        return Some(self.indexed_amode(base, v, shift, off));
+                    }
                 } else {
                     self.consume(scaled);
                     let s = self.f.resolve(index);
@@ -6425,6 +6450,69 @@ block0(j: i64):
   return r
 }");
         assert!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { .. })), "{:?}", c.insts);
+    }
+
+    #[test]
+    fn sib_folds_a_scaled_offset_in_full_width_arithmetic() {
+        for (expr, k, off, expected) in [
+            ("iadd i, k", -8i64, 0, -64),
+            ("iadd k, i", 8, 3, 67),
+            ("isub i, k", 8, 4, -60),
+            ("isub k, i", 8, 4, 4),
+            ("iadd i, k", 268435455, 7, i32::MAX),
+            ("iadd i, k", 268435455, 8, 8),
+            ("isub i, k", 268435456, 0, i32::MIN),
+            ("isub i, k", 268435457, 7, 7),
+            ("isub i, k", -2147483648, 4, 4),
+        ] {
+            let c = lower_ir(&format!("func @f(i64, i64) -> i64 export {{
+block0(p: i64, i: i64):
+  k = iconst.i64 {k}
+  j = {expr}
+  three = iconst.i64 3
+  s = ishl j, three
+  a = iadd p, s
+  v = load.i64 a+{off}
+  return v
+}}"));
+            assert!(c.insts.iter().any(|mi| matches!(mi,
+                MInst::Load { mem: AMode::Index { shift: 3, disp, .. }, .. } if *disp == expected
+            )), "{expr} {k} {off}: {:?}", c.insts);
+        }
+    }
+
+    #[test]
+    fn sib_shares_a_biased_address_at_two_offsets() {
+        let c = lower_ir("func @pair(i64, i64) -> i64 export {
+block0(p: i64, i: i64):
+  k = iconst.i64 8
+  j = isub i, k
+  s = imul j, k
+  a = iadd p, s
+  v = load.i64 volatile a
+  store volatile v, a+56
+  return v
+}");
+        assert!(c.insts.iter().any(|mi| matches!(mi, MInst::Load { mem: AMode::Index { shift: 3, disp: -64, .. }, .. })));
+        assert!(c.insts.iter().any(|mi| matches!(mi, MInst::Store { mem: AMode::Index { shift: 3, disp: -8, .. }, .. })));
+    }
+
+    #[test]
+    fn sib_keeps_a_bias_used_by_other_operations() {
+        let c = lower_ir("func @mixed(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, i: i64):
+  k = iconst.i64 3
+  j = iadd i, k
+  scale = iconst.i64 4
+  s = imul j, scale
+  a = iadd p, s
+  b = iadd q, s
+  v = load.i64 a
+  store v, b+4
+  return j
+}");
+        assert!(c.insts.iter().any(|mi| matches!(mi, MInst::Load { mem: AMode::Index { shift: 2, disp: 0, .. }, .. })));
+        assert!(c.insts.iter().any(|mi| matches!(mi, MInst::Store { mem: AMode::Index { shift: 2, disp: 4, .. }, .. })));
     }
 
     #[test]
