@@ -38,11 +38,12 @@ pub(crate) fn digest(path: &Path, before: Option<SystemTime>) -> Option<blake3::
     (store::FileIdentity::from_path(path)? == id).then(|| hasher.finalize())
 }
 
-fn variable(files: &[PathBuf], before: Option<SystemTime>) -> Option<String> {
+fn variable(key: &str, files: &[PathBuf], before: Option<SystemTime>) -> Option<String> {
     if files.is_empty() {
         return None;
     }
     let mut h = hash::Hasher::derive_key("forge local dep-info inputs v1");
+    h.field(key);
     for path in files {
         h.field(path.as_os_str().as_encoded_bytes());
         h.field(digest(path, before)?.as_bytes());
@@ -52,7 +53,7 @@ fn variable(files: &[PathBuf], before: Option<SystemTime>) -> Option<String> {
 
 /// Called only for editable packages. The list is a hint, never a cached
 /// answer. Overwriting a hint for another configuration can only cost a miss.
-pub(crate) fn record(dep: &Path, text: &str, started: SystemTime) -> Option<String> {
+pub(crate) fn record(dep: &Path, text: &str, started: SystemTime, script: bool) -> Option<String> {
     let dir = PathBuf::from(std::env::var_os(DIRECTORY)?);
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
     let cargo = crate::audit::cargo_home();
@@ -70,10 +71,23 @@ pub(crate) fn record(dep: &Path, text: &str, started: SystemTime) -> Option<Stri
     }
     files.push(manifest.join("Cargo.toml"));
     let key = hash::hex_of(dep.as_os_str().as_encoded_bytes());
-    let Some(name) = variable(&files, Some(started)) else {
+    let watch = watch_path(&dir, &manifest, dep);
+    if !script
+        && std::env::var_os("OUT_DIR").is_some()
+        && let Some(path) = &watch
+    {
+        let _ = save_watch(path, &manifest);
+    }
+    if script && watch.is_none() {
+        return Some(format!("{PREFIX}RECHECK"));
+    }
+    let watch = watch.filter(|_| script);
+    let Some(name) = variable(&key, &files, Some(started)) else {
         return Some(format!("{PREFIX}RECHECK"));
     };
-    let list = serde_json::to_string(&files).ok()?;
+    let Ok(list) = serde_json::to_string(&(files, watch)) else {
+        return Some(format!("{PREFIX}RECHECK"));
+    };
     if list.len() <= LIMIT as usize {
         let _ = front::write_cache_atomic(&dir.join(key), &list);
     }
@@ -81,14 +95,12 @@ pub(crate) fn record(dep: &Path, text: &str, started: SystemTime) -> Option<Stri
 }
 
 fn load(path: &Path) -> Option<String> {
-    let file = store::open_regular(path).ok()?;
-    let mut data = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
-    if data.len() > LIMIT as usize {
-        return None;
+    let (files, watch): (Vec<PathBuf>, Option<PathBuf>) =
+        serde_json::from_slice(&read_hint(path)?).ok()?;
+    if let Some(watch) = watch {
+        check_watch(&watch)?;
     }
-    let files: Vec<PathBuf> = serde_json::from_slice(&data).ok()?;
-    variable(&files, None)
+    variable(path.file_name()?.to_str()?, &files, None)
 }
 
 /// Bound the extra environment even if the workspace has accumulated a
@@ -125,4 +137,101 @@ pub(crate) fn configure(cmd: &mut Command, root: &Path) {
             cmd.env(name, "1");
         }
     });
+}
+
+/// Cargo only knows the build script's watches after running it. The next
+/// rustc invocation for the package sees OUT_DIR and the completed transcript.
+/// Associate it with the build-script compiler unit in this profile. Missing
+/// evidence withholds that unit's synthetic dependency and reruns the script.
+fn watch_path(dir: &Path, manifest: &Path, artifact: &Path) -> Option<PathBuf> {
+    let build = artifact
+        .ancestors()
+        .find(|p| p.file_name() == Some("build".as_ref()))?;
+    let mut h = hash::Hasher::derive_key("forge local build script v1");
+    h.field(manifest.as_os_str().as_encoded_bytes());
+    h.field(build.as_os_str().as_encoded_bytes());
+    Some(dir.join("scripts").join(h.hex()))
+}
+
+fn watch_digest(manifest: &Path, out: &Path) -> Option<String> {
+    let unit = out.parent()?;
+    let transcript = [unit.join("run/stdout"), unit.join("output")]
+        .into_iter()
+        .find(|p| p.is_file())?;
+    let bytes = read_hint(&transcript)?;
+    let mut h = hash::Hasher::derive_key("forge local script inputs v1");
+    h.field(&bytes);
+    let mut paths = vec![out.to_owned()];
+    let mut legacy = true;
+    for line in std::str::from_utf8(&bytes).ok()?.lines() {
+        let Some(line) = line.trim().strip_prefix("cargo:") else {
+            continue;
+        };
+        let line = line.strip_prefix(':').unwrap_or(line);
+        if let Some(path) = line.strip_prefix("rerun-if-changed=") {
+            legacy = false;
+            paths.push(manifest.join(path));
+        } else if line.starts_with("rerun-if-env-changed=") {
+            legacy = false;
+        }
+    }
+    if legacy {
+        paths.push(manifest.to_owned());
+    }
+    let mut remaining = 128u64 << 20;
+    let mut count = 0;
+    while let Some(path) = paths.pop() {
+        count += 1;
+        if count > 8192 {
+            return None;
+        }
+        h.field(path.as_os_str().as_encoded_bytes());
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.is_file() {
+            remaining = remaining.checked_sub(meta.len())?;
+            h.field(digest(&path, None)?.as_bytes());
+        } else if meta.is_dir() {
+            let start = paths.len();
+            for entry in fs::read_dir(&path).ok()? {
+                let entry = entry.ok()?;
+                if legacy
+                    && path == manifest
+                    && (entry.file_name() == "target" || entry.file_name() == ".git")
+                {
+                    continue;
+                }
+                if paths.len() >= 8192 {
+                    return None;
+                }
+                paths.push(entry.path());
+            }
+            paths[start..].sort_unstable();
+        } else {
+            return None;
+        }
+    }
+    Some(h.hex())
+}
+
+fn save_watch(file: &Path, manifest: &Path) -> Option<()> {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    let stamp = watch_digest(manifest, &out)?;
+    let text = serde_json::to_string(&(manifest, out, stamp)).ok()?;
+    front::write_cache_atomic(file, &text).ok()
+}
+
+fn read_hint(path: &Path) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    store::open_regular(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= LIMIT).then_some(data)
+}
+
+fn check_watch(file: &Path) -> Option<()> {
+    let (manifest, out, expected): (PathBuf, PathBuf, String) =
+        serde_json::from_slice(&read_hint(file)?).ok()?;
+    (watch_digest(&manifest, &out)? == expected).then_some(())
 }

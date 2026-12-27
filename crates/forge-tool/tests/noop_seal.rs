@@ -593,11 +593,18 @@ fn main() {
     assert_eq!(sb.run_bin("demo"), "alpha");
 
     // Edit file inside `rerun-if-changed=data` directory
-    fs::write(sb.proj().join("data/val.txt"), "beta").unwrap();
+    let payload = sb.proj().join("data/val.txt");
+    let stamp = fs::metadata(&payload).unwrap().modified().unwrap();
+    fs::write(&payload, "bravo").unwrap();
+    fs::File::options().write(true).open(&payload).unwrap().set_modified(stamp).unwrap();
     let after = sb.forge(&["build"], &[("FORGE_FAST_NOOP", "1"), ("FORGE_TRACE", "front")]);
     assert!(after.status.success());
     assert!(!is_noop_hit(&after), "seal MUST miss when rerun-if-changed file is edited");
-    assert_eq!(sb.run_bin("demo"), "beta");
+    assert_eq!(sb.run_bin("demo"), "bravo");
+    fs::write(&payload, "alpha").unwrap();
+    fs::File::options().write(true).open(&payload).unwrap().set_modified(stamp).unwrap();
+    assert!(sb.forge(&["build"], &[]).status.success());
+    assert_eq!(sb.run_bin("demo"), "alpha");
 }
 
 #[test]

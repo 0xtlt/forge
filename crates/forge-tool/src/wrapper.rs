@@ -10974,6 +10974,7 @@ pub fn run(args: &[String]) -> i32 {
         (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
     });
     let scope = inv.config_scope(&ctx);
+    let script = inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some());
     let started = SystemTime::now();
     let code = run_invocation(ctx, inv, compiler, rargs, expanded, is_response_file, cargo_incr_dir.as_deref(), warm_cargo_incr);
     if let Some((start, name, target, types)) = timed {
@@ -10992,7 +10993,7 @@ pub fn run(args: &[String]) -> i32 {
             const NAME: &str = "CLIPPY_DISABLE_DOCS_LINKS";
             deps.push((NAME, std::env::var(NAME).ok()));
         }
-        if let Err(e) = record_config_dependencies(&path, &deps, Some(started)) {
+        if let Err(e) = record_config_dependencies(&path, &deps, Some((started, script))) {
             eprintln!("forge: cannot record compiler configuration in {}: {e}", path.display());
             return 1;
         }
@@ -11110,7 +11111,7 @@ fn rewrite_out_dir_arg(args: &[String], rel_out_dir: &str) -> Option<Vec<String>
 /// The store's key already contains these settings; its cached dep-info
 /// need not retain the digest of the invocation that populated it, nor
 /// the id of another scope: a unit depends on one.
-fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)], started: Option<SystemTime>) -> io::Result<()> {
+fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)], started: Option<(SystemTime, bool)>) -> io::Result<()> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -11120,14 +11121,14 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)], star
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
             let name = dep.split('=').next().unwrap_or(dep);
-            if deps.iter().any(|(k, _)| *k == name) || ConfigScope::ALL.iter().any(|scope| scope.env() == name) {
+            if name.starts_with("__FORGE_INPUT_") || deps.iter().any(|(k, _)| *k == name) || ConfigScope::ALL.iter().any(|scope| scope.env() == name) {
                 continue;
             }
         }
         out.push_str(line);
         out.push('\n');
     }
-    if let Some(name) = started.and_then(|at| crate::inputs::record(path, &text, at)) {
+    if let Some(name) = started.and_then(|(at, script)| crate::inputs::record(path, &text, at, script)) {
         out.push_str(&format!("# env-dep:{name}=1\n"));
     }
     for (name, value) in deps {

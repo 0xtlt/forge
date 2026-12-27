@@ -5801,6 +5801,8 @@ fn compilation_config<'a>(
     let set = |name: &str| vars.get(name).is_some_and(|v| !v.is_empty());
     let cross = cross_moves(scope, set("__FORGE_UNWIND"), set("__FORGE_HOST_MACROS"));
     let mut h = Hasher::derive_key(context);
+    // Invalidate pre-content dep-info once, even in an existing target.
+    h.field("content dep-info v1");
     for &name in settings {
         h.field(name);
         // Where a cross build changes nothing, it has the id of a build
