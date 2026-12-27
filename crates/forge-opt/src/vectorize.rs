@@ -1169,9 +1169,9 @@ enum Widen {
     ExtendMasked { mask: Value, src: Value, signed: bool, invert: bool },
     /// Sum of an affine sequence at positions selected by byte flags.
     Masked { flags: Value, base: Value, stride: i64 },
-    /// AArch64 reduction of a widening 32x32 -> 64-bit product of two loaded
-    /// `i32` values, both zero-extended or both sign-extended (`a`/`b` are the
-    /// resolved source loads).
+    /// Two loaded factors widened to twice their lane width. AArch64
+    /// accumulates signed or unsigned i32 products in i64. On x86-64
+    /// adjacent signed i16 products share one wrapping i32 accumulator.
     Product { a: Value, b: Value, signed: bool },
     /// Square sign-extended i16 samples, then sum the nonnegative squares.
     WordSquare { src: Value },
@@ -1295,9 +1295,8 @@ fn widening_word_square(
     (ty == to && f.value_type(arg) == Type::I16).then(|| f.resolve(arg))
 }
 
-/// An AArch64 reduction `r' = r + imul(ext(a), ext(b))`, both operands the
-/// same signedness extending an `i32` load to `i64`. Returns the resolved
-/// source loaded values and whether the extensions are signed.
+/// A sum of products of two equally extended loads, widening from
+/// i16 to i32 or from i32 to i64. Returns the loads and signedness.
 fn widening_product(
     f: &Function,
     op: BinaryOp,
@@ -1306,11 +1305,13 @@ fn widening_product(
     uses: &FxHashMap<Value, u32>,
     in_loop: &FxHashMap<Inst, ()>,
 ) -> Option<(Value, Value, bool)> {
-    if op != BinaryOp::Iadd || sum != Type::I64 {
-        return None;
-    }
+    let from = match (op, sum) {
+        (BinaryOp::Iadd, Type::I32) => Type::I16,
+        (BinaryOp::Iadd, Type::I64) => Type::I32,
+        _ => return None,
+    };
     let x = f.resolve(x);
-    if f.value_type(x) != Type::I64 || uses.get(&x).copied().unwrap_or(0) != 1 {
+    if f.value_type(x) != sum || uses.get(&x).copied().unwrap_or(0) != 1 {
         return None;
     }
     let ValueDef::Result(pi, 0) = f.value_def(x) else { return None };
@@ -1321,20 +1322,20 @@ fn widening_product(
     let ext = |v: Value| -> Option<(Value, Value, bool)> {
         let v = f.resolve(v);
         let ValueDef::Result(ei, 0) = f.value_def(v) else { return None };
-        if !in_loop.contains_key(&ei) || f.value_type(v) != Type::I64 {
+        if !in_loop.contains_key(&ei) || f.value_type(v) != sum {
             return None;
         }
-        let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), ty: Type::I64, arg } = *f.inst(ei) else { return None };
+        let InstData::Unary { op: eop @ (UnaryOp::Uext | UnaryOp::Sext), ty, arg } = *f.inst(ei) else { return None };
         let src = f.resolve(arg);
-        if f.value_type(src) != Type::I32 {
+        if ty != sum || f.value_type(src) != from {
             return None;
         }
         let ValueDef::Result(li, 0) = f.value_def(src) else { return None };
         if !in_loop.contains_key(&li) {
             return None;
         }
-        let InstData::Load { ty: Type::I32, flags, .. } = *f.inst(li) else { return None };
-        if flags.contains(MemFlags::VOLATILE) {
+        let InstData::Load { ty, flags, .. } = *f.inst(li) else { return None };
+        if ty != from || flags.contains(MemFlags::VOLATILE) {
             return None;
         }
         Some((v, src, eop == UnaryOp::Sext))
@@ -3496,21 +3497,24 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     handled = true;
                 }
                 if !handled {
-                    let mut product = None;
-                    if target.aarch64
+                    let lane = match sum {
+                        Type::I64 if target.aarch64 => Some(Type::I32),
+                        Type::I32 if x86_64 && !f.ptr_32 && f.opt_size == OptSize::None => Some(Type::I16),
+                        _ => None,
+                    };
+                    if let Some(lane) = lane
                         && nstores == 0
-                        && an.max_w.is_none_or(|mw| mw == 32)
+                        && an.max_w.is_none_or(|mw| mw == lane.bits())
                         && an.no_interleaved_loads()
                         && stride2_stores.is_empty()
                         && an.rev.is_empty()
                         && let Some((a, b, signed)) = widening_product(f, op, x, sum, &uses, &an.in_loop)
-                        && an.unit_stride_load(a, Type::I32).is_some()
-                        && an.unit_stride_load(b, Type::I32).is_some()
+                        && (lane == Type::I32 || (signed && a != b
+                            && params.iter().enumerate().all(|(i, p)| i == k || matches!(p, ParamKind::Ind { .. } | ParamKind::Same))))
+                        && an.unit_stride_load(a, lane).is_some()
+                        && an.unit_stride_load(b, lane).is_some()
                     {
-                        product = Some((a, b, signed));
-                    }
-                    if let Some((a, b, signed)) = product {
-                        an.record_width(Type::I32)?;
+                        an.record_width(lane)?;
                         an.vec_operand(a, 0)?;
                         an.vec_operand(b, 0)?;
                         widen[k] = Some(Widen::Product { a, b, signed });
@@ -3612,9 +3616,8 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                 Some(Widen::Masked { .. } | Widen::ByteSad { .. }) => {
                     cur_max_w != 8 || !an.no_interleaved_loads() || !stride2_stores.is_empty()
                 }
-                Some(Widen::Product { .. } | Widen::WordSquare { .. }) => {
-                    let width = if matches!(widen[k], Some(Widen::Product { .. })) { 32 } else { 16 };
-                    cur_max_w != width || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
+                Some(Widen::Product { a, .. } | Widen::WordSquare { src: a }) => {
+                    cur_max_w != f.value_type(a).bits() || !an.no_interleaved_loads() || !stride2_stores.is_empty() || !an.rev.is_empty()
                 }
                 None => false,
             };
@@ -3634,6 +3637,7 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
     // Vector registers a widening sum needs on the way to its lanes: two
     // values, and a mask for each doubling of the lane width.
     let mut nwiden = 0;
+    let mut word_dot = false;
     for (k, pk) in params.iter().enumerate() {
         let ParamKind::Red { upd, .. } = *pk else { continue };
         let sum = f.value_type(upd);
@@ -3656,6 +3660,10 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
                     (sum.bits() / mask_w).trailing_zeros() as usize
                 };
                 nwiden = nwiden.max(2 + steps);
+            }
+            Some(Widen::Product { a, .. }) if f.value_type(a) == Type::I16 => {
+                word_dot = true;
+                nwiden = nwiden.max(2);
             }
             Some(Widen::Product { .. } | Widen::WordSquare { .. }) => nwiden = nwiden.max(4),
             Some(Widen::ByteSad { .. }) => nwiden = nwiden.max(2),
@@ -3988,7 +3996,11 @@ fn analyze(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<P
             if kinds.get(&x) == Some(&Kind::Vec)
                 && matches!(f.value_inst_data(x), Some(InstData::Binary { op: BinaryOp::FmulFast, .. })))
     };
-    let mut uf = if part_major {
+    // Each vector already covers twice as many products. Keep the
+    // scalar remainder bounded by one vector of words.
+    let mut uf = if word_dot {
+        1
+    } else if part_major {
         pm_uf as u32
     } else if wide && max_uf && n_ordered_fp_red == 0 && live(MAX_UF) <= MAX_UF_REGS && !params.iter().any(|pk| count_sum(pk) || fma_red(pk)) {
         MAX_UF as u32
@@ -5570,6 +5582,25 @@ impl Emitter<'_> {
         }
     }
 
+    /// Each pair of signed words contributes to one wrapping i32 sum.
+    /// Use ordinary shifts and products so the IR is target independent.
+    fn emit_word_dot(&mut self, f: &mut Function, a: Value, b: Value, u: u32, acc: Value) -> Value {
+        let shape = VecShape::I32x4;
+        let (a, b) = (self.vec(f, a, u), self.vec(f, b, u));
+        let k = self.vsplat_const(f, shape, 16);
+        let mut bin = |op, x, y| push(f, &mut self.vb_insts, InstData::VBinary { op, shape, args: [x, y] }, Type::V128);
+        let ax = bin(BinaryOp::Ishl, a, k);
+        let bx = bin(BinaryOp::Ishl, b, k);
+        let al = bin(BinaryOp::Sshr, ax, k);
+        let bl = bin(BinaryOp::Sshr, bx, k);
+        let ah = bin(BinaryOp::Sshr, a, k);
+        let bh = bin(BinaryOp::Sshr, b, k);
+        let lo = bin(BinaryOp::Imul, al, bl);
+        let hi = bin(BinaryOp::Imul, ah, bh);
+        let pair = bin(BinaryOp::Iadd, lo, hi);
+        bin(BinaryOp::Iadd, acc, pair)
+    }
+
     /// Emits one part of an AArch64 32x32 -> 64-bit widening product
     /// reduction, accumulating its low and high halves into `acc` with one
     /// `vimul.i64x2` + `viadd.i64x2` each (lowered to `umlal`/`smlal` and
@@ -7012,7 +7043,13 @@ fn vector_loop(
                 let vty = shape.vec_type();
                 if let Some(Widen::Product { a, b, signed }) = plan.widen[k] {
                     for u in 0..uf {
-                        vacc_next[k][u as usize] = em.emit_product_chain(f, a, b, signed, u, vacc[k][u as usize]);
+                        let acc = vacc[k][u as usize];
+                        vacc_next[k][u as usize] = if t == Type::I32 {
+                            debug_assert!(signed && shape == VecShape::I32x4);
+                            em.emit_word_dot(f, a, b, u, acc)
+                        } else {
+                            em.emit_product_chain(f, a, b, signed, u, acc)
+                        };
                     }
                     let init = em.vconst_of(f, vty, 0, 0);
                     acc_init[k] = [init; MAX_UF];
@@ -10419,6 +10456,53 @@ block0(skip: i64, n: i64):
                 check_refines(&before, &run_outcome(&optimized, driver, &args, 100_000)).unwrap_or_else(|e| panic!("{args:?}: {e}"));
                 assert_eq!(steps(&optimized, &args) < steps(&original, &args), n >= vector_trips, "{args:?}");
             }
+        }
+    }
+
+    #[test]
+    fn x86_pairwise_word_products_wrap_and_keep_the_remainder() {
+        let mut words = fold_values(192);
+        for at in [0, 96] {
+            words[at..at + 4].copy_from_slice(&[0x8000, 0x8000, 0x7fff, 0xffff]);
+        }
+        let source = fold_kernel(Type::I32, "iadd", 0x7fff_ffff)
+            .replace(&fold_data(Type::I32, &fold_values(80)), &fold_data(Type::I16, &words))
+            .replace("sh = iconst.i64 2", "sh = iconst.i64 1")
+            .replace("  x = load.i32 notrap at", r#"  a = load.i16 notrap at
+  b = load.i16 notrap at+192
+  ax = sext.i32 a
+  bx = sext.i32 b
+  x = imul ax, bx"#);
+        for avx in [false, true] {
+            let src = if avx {
+                source.replace("i32 export {", "i32 export target_features \"avx2\" {")
+            } else {
+                source.clone()
+            };
+            let (before, after, changed) = vectorize_kernel_flags(&src, crate::OptLevel::O3, false, true);
+            let f = after.body(after.decls.func_by_name("kernel").unwrap()).unwrap();
+            let want = VecShape::I32x4;
+            assert!(changed && f.layout_insts().any(|(_, i)| matches!(f.inst(i),
+                InstData::VBinary { op: BinaryOp::Ishl, shape, .. } if *shape == want)), "{f}");
+            let driver = after.decls.func_by_name("drive").unwrap();
+            for skip in [0, 1, 4] {
+                for n in FOLD_LENS {
+                    let args = [Val::i64(skip), Val::i64(n)];
+                    let scalar = run_outcome(&before, driver, &args, 100_000);
+                    check_refines(&scalar, &run_outcome(&after, driver, &args, 100_000)).unwrap();
+                }
+            }
+        }
+        for other in [
+            source.replace("sext.i32 a", "uext.i32 a"),
+            source.replace("load.i16 notrap at", "load.i16 volatile at"),
+            source.replace("a = load.i16 notrap at", "a = atomic_load.i16 relaxed at"),
+            source.replace("iadd acc, x", "isub acc, x"),
+        ] {
+            let (_, after, _) = vectorize_kernel_flags(&other, crate::OptLevel::O3, false, true);
+            let f = after.body(after.decls.func_by_name("kernel").unwrap()).unwrap();
+            assert!(!f.layout_insts().any(|(_, i)| matches!(f.inst(i),
+                InstData::VBinary { op: BinaryOp::Ishl, shape: VecShape::I32x4 | VecShape::I32x8, .. })), "{f}");
         }
     }
 

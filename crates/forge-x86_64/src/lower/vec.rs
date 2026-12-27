@@ -264,6 +264,9 @@ impl<'a> Lower<'a> {
                 if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
                     return Ok(());
                 }
+                if op == BinaryOp::Iadd && shape == VecShape::I32x4 && self.try_word_dot(inst, args, rd) {
+                    return Ok(());
+                }
                 if op == BinaryOp::Iadd && self.try_rounded_average(inst, shape, args, rd) {
                     return Ok(());
                 }
@@ -2245,6 +2248,48 @@ impl<'a> Lower<'a> {
         }
         self.fuse(d);
         Some(self.reg(lo))
+    }
+
+    /// Each dword holds two signed words. Adding the products of the
+    /// low and high words in wrapping i32 arithmetic is exactly pmaddwd,
+    /// including the pair of products of two -32768 values.
+    fn try_word_dot(&mut self, inst: Inst, args: [Value; 2], rd: Reg) -> bool {
+        let shape = VecShape::I32x4;
+        let binary = |v, user, want| {
+            let d = self.fusable(v, user)?;
+            let InstData::VBinary { op, shape: s, args } = *self.f.inst(d) else { return None };
+            (op == want && s == shape).then_some((d, args))
+        };
+        let shift = |v, user, want| {
+            let (d, [x, n]) = binary(v, user, want)?;
+            (self.splat_const_of(n, shape) == Some(16)).then_some((d, self.f.resolve(x), n))
+        };
+        let product = |v| {
+            let (p, [a, b]) = binary(v, inst, BinaryOp::Imul)?;
+            let (sa, x, na) = shift(a, p, BinaryOp::Sshr)?;
+            let (sb, y, nb) = shift(b, p, BinaryOp::Sshr)?;
+            Some(([p, sa, sb], [x, y], [na, nb]))
+        };
+        let Some(left) = product(args[0]) else { return false };
+        let Some(right) = product(args[1]) else { return false };
+        for (([p, a, b], [x, y], n), (high, [u, v], m)) in [(left, right), (right, left)] {
+            let Some((sx, rx, nx)) = shift(x, a, BinaryOp::Ishl) else { continue };
+            let Some((sy, ry, ny)) = shift(y, b, BinaryOp::Ishl) else { continue };
+            if (rx, ry) != (u, v) && (rx, ry) != (v, u) {
+                continue;
+            }
+            for d in [p, a, b, sx, sy].into_iter().chain(high) {
+                self.fuse(d);
+            }
+            for value in [u, v, nx, ny].into_iter().chain(n).chain(m) {
+                self.consume(value);
+            }
+            let rn = self.reg(rx);
+            let rm = self.reg(ry);
+            self.emit(MInst::VAlu { op: sse::PMADDWD, comm: true, rd, rn, rm });
+            return true;
+        }
+        false
     }
 
     /// An arithmetic shift after a shuffle into the high byte of every
@@ -5487,6 +5532,32 @@ block0(a: v128):
         let insts = lower(src_vpmovzxwd);
         assert_eq!(n(&insts, |i| matches!(i, MInst::VexUn256 { op: sse::PMOVZXWD, .. })), 1, "{insts:#?}");
         assert_eq!(n(&insts, |i| matches!(i, MInst::VConcat { .. })), 0, "{insts:#?}");
+    }
+
+    #[test]
+    fn pmaddwd_requires_matching_products_of_both_signed_halves() {
+        let body = r#"
+  k = vconst 0x1000000010, 0x1000000010
+  ax = vishl.i32x4 a, k
+  bx = vishl.i32x4 b, k
+  al = vsshr.i32x4 ax, k
+  bl = vsshr.i32x4 bx, k
+  ah = vsshr.i32x4 a, k
+  bh = vsshr.i32x4 b, k
+  lo = vimul.i32x4 al, bl
+  hi = vimul.i32x4 bh, ah
+  r = viadd.i32x4 hi, lo"#;
+        let count = |s: &str| n(&f128(s), |i| matches!(i, MInst::VAlu { op: sse::PMADDWD, .. }));
+        assert_eq!(count(body), 1);
+        assert_eq!(count(&body.replace("hi, lo", "lo, hi")), 1);
+        for wrong in [
+            body.replace("bh = vsshr", "bh = vushr"),
+            body.replace("ax = vishl.i32x4 a", "ax = vishl.i32x4 b"),
+            body.replace("0x1000000010", "0x100000000f"),
+            body.replace("viadd", "visub"),
+        ] {
+            assert_eq!(count(&wrong), 0);
+        }
     }
 
     #[test]
