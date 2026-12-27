@@ -56,6 +56,12 @@ fn variable(key: &str, files: &[PathBuf], before: Option<SystemTime>) -> Option<
 pub(crate) fn record(dep: &Path, text: &str, started: SystemTime, script: bool) -> Option<String> {
     let dir = PathBuf::from(std::env::var_os(DIRECTORY)?);
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+    // A build script may invoke rustc inside its own OUT_DIR. Cargo
+    // never consumes that probe's dep-info. A target-specific marker
+    // there would change the generated inputs of the parent package.
+    if std::env::var_os("OUT_DIR").is_some_and(|out| dep.starts_with(out)) {
+        return None;
+    }
     let cargo = crate::audit::cargo_home();
     if manifest.starts_with(cargo.join("registry")) || manifest.starts_with(cargo.join("git")) {
         return None;
@@ -153,11 +159,13 @@ fn watch_path(dir: &Path, manifest: &Path, artifact: &Path) -> Option<PathBuf> {
     Some(dir.join("scripts").join(h.hex()))
 }
 
-fn watch_digest(manifest: &Path, out: &Path) -> Option<String> {
+fn watch_digest(manifest: &Path, out: &Path) -> Option<(String, bool)> {
     let unit = out.parent()?;
     let transcript = [unit.join("run/stdout"), unit.join("output")]
         .into_iter()
         .find(|p| p.is_file())?;
+    let run = fs::metadata(&transcript).ok()?.modified().ok()?;
+    let mut cargo_dirty = false;
     let bytes = read_hint(&transcript)?;
     let mut h = hash::Hasher::derive_key("forge local script inputs v1");
     h.field(&bytes);
@@ -187,6 +195,11 @@ fn watch_digest(manifest: &Path, out: &Path) -> Option<String> {
         }
         h.field(path.as_os_str().as_encoded_bytes());
         let meta = fs::symlink_metadata(&path).ok()?;
+        // Cargo already reruns a script for a newer explicit watch. Only
+        // force the script compiler dirty for a change Cargo cannot see.
+        if !legacy && !path.starts_with(out) && meta.modified().ok()? > run {
+            cargo_dirty = true;
+        }
         if meta.is_file() {
             remaining = remaining.checked_sub(meta.len())?;
             h.field(digest(&path, None)?.as_bytes());
@@ -210,12 +223,12 @@ fn watch_digest(manifest: &Path, out: &Path) -> Option<String> {
             return None;
         }
     }
-    Some(h.hex())
+    Some((h.hex(), cargo_dirty))
 }
 
 fn save_watch(file: &Path, manifest: &Path) -> Option<()> {
     let out = PathBuf::from(std::env::var_os("OUT_DIR")?);
-    let stamp = watch_digest(manifest, &out)?;
+    let (stamp, _) = watch_digest(manifest, &out)?;
     let text = serde_json::to_string(&(manifest, out, stamp)).ok()?;
     front::write_cache_atomic(file, &text).ok()
 }
@@ -233,5 +246,6 @@ fn read_hint(path: &Path) -> Option<Vec<u8>> {
 fn check_watch(file: &Path) -> Option<()> {
     let (manifest, out, expected): (PathBuf, PathBuf, String) =
         serde_json::from_slice(&read_hint(file)?).ok()?;
-    (watch_digest(&manifest, &out)? == expected).then_some(())
+    let (actual, cargo_dirty) = watch_digest(&manifest, &out)?;
+    (actual == expected || cargo_dirty).then_some(())
 }

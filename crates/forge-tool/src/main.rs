@@ -41,6 +41,10 @@
 //! Each refuses an option or an argument it does not read, and `-` as the
 //! output is stdout.
 
+// ld notes that systems older than its delayed initialization keep loading
+// the frameworks at startup (`build.rs`).
+#![cfg_attr(target_os = "macos", allow(linker_messages))]
+
 mod audit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache_disk;

@@ -8574,7 +8574,7 @@ impl Drop for FreshIncrementalDir {
 /// The one session rustc finished in `fresh_tmp`. With several, nothing says
 /// which is this compile's: none is taken. [`drop_restored_session`] removes
 /// the only other one expected there.
-fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
+pub(crate) fn locate_finalized_session(fresh_tmp: &Path) -> Option<(String, String, PathBuf)> {
     let mut crate_dirs = Vec::new();
     for entry in fs::read_dir(fresh_tmp).ok()? {
         let entry = entry.ok()?;
@@ -10943,7 +10943,22 @@ pub fn run(args: &[String]) -> i32 {
     let whole_args;
     let mut cargo_incr_dir = None;
     let mut warm_cargo_incr = false;
-    let rargs = if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
+    // A cold test plan owns its first incremental session. The plan
+    // freezes it before the private directory is dropped. Each checkout
+    // gets its own writable copy on the first actual recompilation.
+    let rargs = if cfg!(unix) && inv.is_test && ctx.cold && !ctx.no_store
+        && ctx.backend.is_some() && inv.uncacheable == Some("incremental") && !is_response_file
+        && !user_asks_incremental && std::env::var_os("__FORGE_TEST_PLAN").is_some()
+        && std::env::var_os("FORGE_STORE_INCREMENTAL").is_none()
+        && !inv.loads_impure_macro().is_impure() && !inv.loads_manifest_reader()
+        && let Some(tmp) = ctx.session.as_deref()
+        && let Some((mut args, _)) = take_cargo_incremental(rargs, inv.out_dir)
+    {
+        args.push("-C".to_string());
+        args.push(format!("incremental={}", tmp.with_extension("incremental").display()));
+        whole_args = args;
+        &whole_args[..]
+    } else if ctx.cold && !ctx.no_store && inv.uncacheable == Some("incremental") && !is_response_file
         && !user_asks_incremental
         && inv.strip_cold_incremental(lib_env.as_deref())
         && !inv.loads_impure_macro().is_impure()
@@ -11687,7 +11702,8 @@ fn run_unit(
     let incr_max_size = store::resolve_incr_max_size(&store::forge_home());
     let (incr_enabled, portable) =
         resolve_incremental_warming(uses_forge, incr_max_size, |name| std::env::var_os(name));
-    let warm_workspace = if warm_cargo_incr && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
+    let planned_test = cfg!(unix) && inv.is_test && uses_forge && std::env::var_os("__FORGE_TEST_PLAN").is_some();
+    let warm_workspace = if (warm_cargo_incr || planned_test) && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
         Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     } else {
         None
@@ -11707,7 +11723,12 @@ fn run_unit(
         && !inv.deferred_library(uses_forge)
         && !inv.has_explicit_lto()
         && ctx.can_use_remap_cwd_prefix(uses_forge);
-    let cold_session = can_warm && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
+    // A compile-only test can share every dependency through the store.
+    // Save an incremental session only for the unit that can be edited in
+    // place. A later regular Cargo build still gets its usual incremental flag.
+    let warm_unit = inv.is_test || std::env::var_os("__FORGE_TEST_PLAN").is_none()
+        || std::env::var_os("FORGE_STORE_INCREMENTAL").is_some();
+    let cold_session = can_warm && warm_unit && !warm_cargo_incr && cargo_incr_dir.is_some() && workspace.is_some();
     let warm_session = can_warm && warm_workspace.is_some();
     // CodeView names each object file by its full path (`S_OBJNAME`), and
     // rustc writes it to the unit's output directory, in the target
@@ -11841,6 +11862,23 @@ fn run_unit(
             hashed_extra.push(tag);
         }
     }
+    #[cfg(unix)]
+    if planned_test && inv.uncacheable == Some("incremental")
+        && let Some(target) = target_dir.as_deref()
+        && let Some(driver) = macos_c_driver(inv)
+        && !forge::is_zig_driver(driver)
+        && !target.contains(',')
+    {
+        extra.push(format!("-Clink-arg=-Wl,-oso_prefix,{target}/"));
+    }
+    // Bound object and dep-graph churn on a debug test relink. Respect
+    // explicit Cargo profile and rustc settings.
+    if planned_test && inv.uncacheable == Some("incremental")
+        && !expanded.iter().any(|a| a.contains("codegen-units") || a.contains("codegen_units"))
+    {
+        extra.push("-Ccodegen-units=32".to_string());
+        hashed_extra.push("-Ccodegen-units=32".to_string());
+    }
     let mut unmap_workspace = None;
     if let Some((cwd_flag, uses_rel)) = cwd_remap_arg {
         if let Some(ws) = &workspace {
@@ -11890,6 +11928,15 @@ fn run_unit(
     let sdkroot = link_step(ctx, inv, expanded, &mut extra);
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
+    #[cfg(unix)]
+    if planned_test && !ctx.no_store && !clippy && !ctx.dev_dylib
+        && !is_response_file && compiler.len() == 1 && inv.input_is_relative()
+        && !inv.loads_impure_macro().is_impure() && !inv.loads_manifest_reader()
+        && let Some(session) = ctx.session.as_deref()
+    {
+        let (command, _) = command(compiler, expanded, &extra, sdkroot, bootstrap);
+        crate::noop_seal::test_plan::record_command(session, &command);
+    }
     let cache_dir = store::forge_home().join("cache");
     let mut dev_dylib_fallback: Option<crate::dev_dylib::DevDylibFallback> = None;
     if ctx.dev_dylib {

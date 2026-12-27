@@ -716,3 +716,151 @@ fn forge_rebuilds_after_rustc_info_cache_disabled_and_killed_plain_cargo() {
         "forge reused plain-cargo LLVM mylib from partial/aborted cargo build:\n{fb_after_partial_err}"
     );
 }
+
+/// Cargo and the direct compiler may both write the same test executable.
+/// The results must be interchangeable even when Cargo cannot see an edit
+/// by mtime, or when another process has modified the executable itself.
+#[test]
+fn offline_test_plan_and_plain_cargo_share_the_same_executable_safely() {
+    let Some(backend) = find_matching_backend() else { return };
+    let sb = Sandbox::new("test-plan");
+    let main = sb.binary_path("src/main.rs");
+    let base = "fn main() {}\n#[test] fn check() { assert_eq!(7, 7); }\n";
+    fs::write(&main, base).unwrap();
+    let stamp = fs::metadata(&main).unwrap().modified().unwrap();
+    let target = sb.0.canonicalize().unwrap().join("build");
+    let env = [
+        ("FORGE_TRACE", "front,noop"),
+        ("FORGE_NO_LLVM_FALLBACK", "1"),
+        ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+    ];
+    let args = ["test", "--offline", "--no-run", "--bin", "demo", "-j2"];
+    let build = || {
+        let run = sb.forge(&args, Some(&backend), &env);
+        let output = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.success(), "{output}");
+        assert!(run.stdout.is_empty(), "{}", String::from_utf8_lossy(&run.stdout));
+        output
+    };
+    assert!(sb.cargo(&["generate-lockfile", "--offline"], &env).status.success());
+    let seed = build();
+    let path = seed.lines().find(|line| line.contains("Executable unittests"))
+        .and_then(|line| line.rsplit_once(" ("))
+        .and_then(|(_, path)| path.strip_suffix(')')).unwrap_or_else(|| panic!("{seed}"));
+    let binary = sb.binary_path(path);
+    let initial = fs::read(&binary).unwrap();
+    let run = || Command::new(&binary).args(["--exact", "check"]).output().unwrap();
+    assert!(run().status.success());
+    // Classic layouts and older stable toolchains use the Cargo fallback.
+    let active = seed.contains("recorded test plan");
+    if cfg!(target_os = "macos") && binary.starts_with(target.join("debug/build")) {
+        assert!(active, "{seed}");
+    }
+    let warm = build();
+    if active {
+        assert!(warm.contains("verified test binary") && !warm.contains("cargo_wait"), "{warm}");
+
+        // Replace the file so that a hardlink cannot alter the clean copy.
+        let time = fs::metadata(&binary).unwrap().modified().unwrap();
+        let perms = fs::metadata(&binary).unwrap().permissions();
+        let mut bytes = initial.clone();
+        bytes[0] ^= 1;
+        fs::remove_file(&binary).unwrap();
+        fs::write(&binary, &bytes).unwrap();
+        fs::set_permissions(&binary, perms).unwrap();
+        fs::File::options().write(true).open(&binary).unwrap().set_modified(time).unwrap();
+        let restored = build();
+        assert!(restored.contains("restored test binary"), "{restored}");
+        assert_eq!(fs::read(&binary).unwrap(), initial);
+    }
+
+    fs::write(&main, format!("{base}\n#[allow(dead_code)]\nfn double(value: u32) -> u32 {{ value.saturating_mul(2) }}\n")).unwrap();
+    let addition = build();
+    if addition.contains("verified private test additions") {
+        assert_eq!(fs::read(&binary).unwrap(), initial);
+    }
+    let write = |text: &str| {
+        fs::write(&main, text).unwrap();
+        fs::File::options().write(true).open(&main).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(fs::metadata(&main).unwrap().modified().unwrap(), stamp);
+    };
+    write(&base.replace("7, 7", "7, 8"));
+    let changed = build();
+    if changed.contains("recompiled test leaf") {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let unchanged = build();
+        assert!(unchanged.contains("verified previous test edit"), "{unchanged}");
+    }
+    let failed = run();
+    assert_eq!(failed.status.code(), Some(101), "{changed}");
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("1 failed"));
+    write(base);
+    let reverted = build();
+    assert!(run().status.success(), "{reverted}");
+    if changed.contains("recompiled test leaf") {
+        assert_eq!(fs::read(&binary).unwrap(), initial);
+    }
+
+    fs::write(&main, format!("{base}\n#[allow(dead_code)]\nfn broken() -> bool {{ 42 }}\n")).unwrap();
+    let bad = sb.forge(&args, Some(&backend), &env);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("mismatched types"));
+    write(base);
+    let cargo = sb.cargo(&["test", "--bin", "demo", "--offline", "-j2"], &env);
+    assert!(cargo.status.success(), "{}", String::from_utf8_lossy(&cargo.stderr));
+    assert!(String::from_utf8_lossy(&cargo.stdout).contains("1 passed"));
+}
+
+/// The compiler runs beside the build script on the values of its previous
+/// run. When the script then prints others, that executable must not appear.
+#[test]
+fn offline_test_edit_is_not_published_before_its_build_script_confirms() {
+    let Some(backend) = find_matching_backend() else { return };
+    let sb = Sandbox::new("test-plan-script");
+    let main = sb.binary_path("src/main.rs");
+    let value = sb.0.canonicalize().unwrap().join("value");
+    fs::write(&value, "first").unwrap();
+    // The file is outside the package and not declared to Cargo.
+    fs::write(
+        sb.binary_path("build.rs"),
+        format!("fn main() {{ println!(\"cargo::rustc-env=VALUE={{}}\", std::fs::read_to_string({value:?}).unwrap()); }}\n"),
+    )
+    .unwrap();
+    let write = |edit: &str| {
+        let text = format!("fn main() {{}}\n#[test] fn check() {{ println!(\"<{{}} {edit}>\", env!(\"VALUE\")); }}\n");
+        fs::write(&main, text).unwrap();
+    };
+    write("one");
+    let target = sb.0.canonicalize().unwrap().join("build");
+    let env = [
+        ("FORGE_TRACE", "front,noop"),
+        ("FORGE_NO_LLVM_FALLBACK", "1"),
+        ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+    ];
+    assert!(sb.cargo(&["generate-lockfile", "--offline"], &env).status.success());
+    let build = |expected: &str| {
+        let run = sb.forge(&["test", "--offline", "--no-run", "--bin", "demo", "-j2"], Some(&backend), &env);
+        let output = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.success(), "{output}");
+        let path = output.lines().find(|line| line.contains("Executable unittests"))
+            .and_then(|line| line.rsplit_once(" ("))
+            .and_then(|(_, path)| path.strip_suffix(')')).unwrap_or_else(|| panic!("{output}"));
+        let test = Command::new(sb.binary_path(path)).args(["--nocapture", "check"]).output().unwrap();
+        let printed = String::from_utf8_lossy(&test.stdout).into_owned();
+        assert!(printed.contains(expected), "{expected}: {printed}\n{output}");
+        output
+    };
+    let active = build("<first one>").contains("recorded test plan");
+    write("two");
+    let same = build("<first two>");
+    fs::write(&value, "second").unwrap();
+    write("three");
+    let other = build("<second three>");
+    if active {
+        assert!(same.contains("recompiled test leaf"), "{same}");
+        assert!(other.contains("test build script output changed"), "{other}");
+        assert!(!other.contains("recompiled test leaf"), "{other}");
+    }
+    write("one");
+    build("<second one>");
+}

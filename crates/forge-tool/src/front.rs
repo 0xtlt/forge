@@ -4701,7 +4701,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         }
         trace = FrontTrace::from_env();
     }
-    let noop_state = if matches!(kind, Kind::Codegen | Kind::Check) { noop_state } else { None };
+    let noop_state = noop_state.filter(|s| matches!(kind, Kind::Codegen | Kind::Check) || (kind == Kind::Tests && s.inv.test_plan));
     run_cargo_traced(&parsed, kind, false, trace, noop_state).code
 }
 
@@ -8708,6 +8708,12 @@ fn run_cargo_traced(
     let inject_json = noop_state.is_some()
         && !install_bins
         && !cargo_args.iter().any(|a| a == "--message-format" || a.starts_with("--message-format="));
+    #[cfg(unix)]
+    if noop_state.as_ref().is_some_and(|s| s.inv.test_plan) && inject_json {
+        cmd.env("__FORGE_TEST_PLAN", "1");
+    } else {
+        cmd.env_remove("__FORGE_TEST_PLAN");
+    }
     if inject_json {
         let at = (parsed.subcommand_at + 1).min(cargo_args.len());
         cargo_args.insert(at, "--message-format=json-render-diagnostics".to_string());
@@ -9317,7 +9323,13 @@ fn run_cargo_traced(
             linker_env: resolved_linker.env_linker.as_deref(),
             replay_notes,
         };
-        crate::noop_seal::finalize_after_cargo(&seal_ctx);
+        #[cfg(unix)]
+        if ns.inv.test_plan {
+            crate::noop_seal::test_plan::finish(&seal_ctx, session);
+        }
+        if !ns.inv.test_plan {
+            crate::noop_seal::finalize_after_cargo(&seal_ctx);
+        }
     }
     if !parsed.no_store && compiled_anything(&log) {
         collect_after_build(&store_root);
@@ -11625,7 +11637,8 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(ConfigScope::Target, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        assert_eq!(key(&base), "ce95a3b88e4b188056a04f4bbbea7238b633b0a5c89090479434e9a0dea4dbe9");
+        // The content dep-info version also invalidates pre-upgrade targets.
+        assert_eq!(key(&base), "db76ebd993a49c552b245f68161350e9e008d916162d4afe17a6ccd375253a5c");
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),
