@@ -4033,7 +4033,7 @@ impl RegAllocator {
     /// weight, the registers of its own allocated neighbours: a block
     /// argument reaches, through a parameter not allocated yet, the
     /// registers of the arguments of the other edges.
-    fn affinity_hints(&self, vreg: u32, out: &mut SmallVec<[(u8, u64); 8]>) {
+    fn affinity_hints(&self, vreg: u32, neighbors: &[(u32, u32, u32)], out: &mut SmallVec<[(u8, u64); 8]>) {
         out.clear();
         let add = |out: &mut SmallVec<[(u8, u64); 8]>, r: u8, w: u64| {
             if let Some(e) = out.iter_mut().find(|e| e.0 == r) {
@@ -4042,7 +4042,7 @@ impl RegAllocator {
                 out.push((r, w));
             }
         };
-        for &(n, w, _) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, w, _) in neighbors.iter().take(MAX_HINT_NEIGHBORS) {
             let w = u64::from(w) * 2;
             if n & PREG_TAG != 0 {
                 // A copy from or to a fixed register (an argument, a
@@ -4080,10 +4080,10 @@ impl RegAllocator {
     /// Also says whether such an edge runs in a loop: there the cycle
     /// costs a move per turn, more than saving one more callee-saved
     /// register once.
-    fn cycle_regs(&self, vreg: u32) -> (PRegSet, bool) {
+    fn cycle_regs(&self, vreg: u32, neighbors: &[(u32, u32, u32)]) -> (PRegSet, bool) {
         let mut set = PRegSet::EMPTY;
         let mut hot = false;
-        for &(n, _, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, _, blk) in neighbors.iter().take(MAX_HINT_NEIGHBORS) {
             if n & PREG_TAG != 0 {
                 continue;
             }
@@ -4802,14 +4802,19 @@ impl RegAllocator {
             .map(|av| self.last_reg[av as usize])
             .filter(|&p| p != NO_REG)
             .map(PReg);
+        // A vreg without incident copies cannot save a move or close
+        // a move cycle. The fast allocator has no adjacency lists at all.
+        let neighbors = self.copy_adj_of(cur.vreg);
         let mut hints = SmallVec::new();
-        self.affinity_hints(cur.vreg, &mut hints);
-        for &(h, _) in &hints {
-            let h = PReg(h);
-            if reuse_avoid_reg != Some(h) && regs.contains(&h) && whole(h) {
-                self.fixed_scan = scan;
-                self.assign(id, h, env);
-                return true;
+        if !neighbors.is_empty() {
+            self.affinity_hints(cur.vreg, neighbors, &mut hints);
+            for &(h, _) in &hints {
+                let h = PReg(h);
+                if reuse_avoid_reg != Some(h) && regs.contains(&h) && whole(h) {
+                    self.fixed_scan = scan;
+                    self.assign(id, h, env);
+                    return true;
+                }
             }
         }
         if let Some(h) = self.hint_for(cur.vreg)
@@ -4824,7 +4829,11 @@ impl RegAllocator {
         // The class register saves no copy by itself (no copy joins `cur`
         // to the member that has it), and in a register that closes a
         // cycle of moves it costs one.
-        let (mut avoid, hot_cycle) = self.cycle_regs(cur.vreg);
+        let (mut avoid, hot_cycle) = if neighbors.is_empty() {
+            (PRegSet::EMPTY, false)
+        } else {
+            self.cycle_regs(cur.vreg, neighbors)
+        };
         if let Some(pr) = reuse_avoid_reg {
             avoid.insert(pr);
         }
@@ -8505,6 +8514,8 @@ mod hotness_eviction_tests {
         ra.run(&small, &env, &mut out).unwrap();
         assert!(ra.before_float_recolor.is_empty());
         assert_eq!(out.allocs.len(), small.operands.len());
+        assert!(ra.copy_adj_of(a.0).is_empty());
+        assert!(ra.copy_adj_of(p0.0).is_empty());
         assert!(ra.copy_edges.is_empty() && ra.edge_pairs.is_empty() && ra.edge_range.is_empty());
         assert_eq!(!ra.copy_insts.is_empty(), edit_stats_enabled());
 
@@ -8513,6 +8524,8 @@ mod hotness_eviction_tests {
         assert!(!ra.copy_edges.is_empty() && !ra.edge_pairs.is_empty());
         assert_eq!(ra.edge_range.len(), small.blocks.len());
         assert!(!ra.copy_insts.is_empty());
+        assert!(!ra.copy_adj_of(a.0).is_empty());
+        assert!(!ra.copy_adj_of(p0.0).is_empty());
     }
 
     #[test]
