@@ -575,6 +575,8 @@ struct ModInfo {
     /// Functions called from inside a loop (or through small forwarding
     /// wrappers called from a loop).
     loop_called: BitSet,
+    /// A fixed base cost supplied by the caller or the tuning override.
+    threshold: Option<usize>,
     /// Shared callees have the limits of [`InlinePolicy::ShareCallees`].
     share_callees: bool,
     /// Shared copies are charged against the caller's footprint budget
@@ -1496,13 +1498,16 @@ pub enum InlinePolicy {
     /// `-Copt-level=z`: as [`InlinePolicy::Size`] with
     /// [`MIN_SIZE_THRESHOLD`], and no bonus for calls in loops.
     MinSize,
+    /// Keep the O3 speed pipeline while using the O2 base cost for
+    /// inlining, including in whole programs with many shared callees.
+    SmallCallees,
 }
 
 impl InlinePolicy {
     /// 0 for speed, 1 for `Size`, 2 for `MinSize`.
     pub fn size_level(self) -> u8 {
         match self {
-            InlinePolicy::Default | InlinePolicy::ShareCallees => 0,
+            InlinePolicy::Default | InlinePolicy::ShareCallees | InlinePolicy::SmallCallees => 0,
             InlinePolicy::Size => 1,
             InlinePolicy::MinSize => 2,
         }
@@ -1835,16 +1840,32 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let summaries = crate::fnattr::Summaries::new(decls);
     let no_attrs = std::env::var_os("FORGE_NO_FNATTR").is_some();
     let print_attrs = std::env::var_os("FORGE_PRINT_FNATTR").is_some();
-    let share_callees = policy == InlinePolicy::ShareCallees
-        && level >= OptLevel::O3
-        && !decls.whole_program
-        && crate::options().inline_threshold.is_none();
-    let footprint = level >= OptLevel::O3 && crate::options().inline_footprint && crate::options().inline_threshold.is_none();
-    let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && crate::options().inline_threshold.is_none();
-    let few_gate = few_limit && crate::options().inline_threshold.is_none();
+    let threshold = crate::options().inline_threshold.or_else(|| (policy == InlinePolicy::SmallCallees && level == OptLevel::O3).then_some(O2_THRESHOLD));
+    let share_callees = policy == InlinePolicy::ShareCallees && level >= OptLevel::O3 && !decls.whole_program && threshold.is_none();
+    let footprint = level >= OptLevel::O3 && crate::options().inline_footprint && threshold.is_none();
+    let benefit = level >= OptLevel::O3 && crate::options().inline_benefit && threshold.is_none();
+    let few_gate = few_limit && threshold.is_none();
     let size = if level == OptLevel::O2 { policy.size_level() } else { 0 };
     let (pgo_hot_cutoff, pgo_very_hot_cutoff) = compute_pgo_cutoffs(m);
-    let info = ModInfo { family, family_size, entry_member, ordered_bodies, call_sites, addr_taken, rec_called, loop_called, share_callees, footprint, benefit, few_limit, few_gate, size, pgo_hot_cutoff, pgo_very_hot_cutoff };
+    let info = ModInfo {
+        threshold,
+        family,
+        family_size,
+        entry_member,
+        ordered_bodies,
+        call_sites,
+        addr_taken,
+        rec_called,
+        loop_called,
+        share_callees,
+        footprint,
+        benefit,
+        few_limit,
+        few_gate,
+        size,
+        pgo_hot_cutoff,
+        pgo_very_hot_cutoff,
+    };
 
     // Dependencies: callees in other SCCs.
     let mut deps = vec![0u32; nf];
@@ -2050,7 +2071,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             && policy == InlinePolicy::Default
             && level == OptLevel::O3
             && !decls.whole_program
-            && crate::options().inline_threshold.is_none()
+            && info.threshold.is_none()
             && info.call_sites[fid.index()] >= GUARD_SPLIT_SITES
             && has_loop
             && non_cold_calls == 0
@@ -4162,7 +4183,7 @@ fn should_inline(
         OptLevel::O3 if info.few_limit => O3_FEW_LOOP_THRESHOLD,
         OptLevel::O3 => O3_FEW_LOOP_THRESHOLD_WIDE,
     };
-    let base = crate::options().inline_threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
+    let base = info.threshold.map_or(base, |t| if level >= OptLevel::O2 { t } else { base });
     let mut threshold = base;
     let min_size = caller_size >= 2;
     if d.inline == InlineHint::Hint {
@@ -4174,9 +4195,9 @@ fn should_inline(
             } else {
                 O1_HINT_THRESHOLD
             };
-        } else if nonhot_few_caller && loop_depth == 0 && crate::options().inline_threshold.is_none() {
+        } else if nonhot_few_caller && loop_depth == 0 && info.threshold.is_none() {
             threshold = (threshold * 2).min(O3_NONHOT_HINT_CAP);
-        } else if level >= OptLevel::O3 && !single_site && loop_depth == 0 && crate::options().inline_threshold.is_none() {
+        } else if level >= OptLevel::O3 && !single_site && loop_depth == 0 && info.threshold.is_none() {
             threshold = (threshold * 2).min(O3_FEW_THRESHOLD);
         } else {
             threshold *= 2;
@@ -4189,9 +4210,7 @@ fn should_inline(
             _ => 1000,
         });
     }
-    if level == OptLevel::O3 && !wasm32 && !hot_caller && !resolved_callback
-        && crate::options().inline_threshold.is_none() && !cd.is_leaf()
-    {
+    if level == OptLevel::O3 && !wasm32 && !hot_caller && !resolved_callback && info.threshold.is_none() && !cd.is_leaf() {
         // A call outside a hot path costs little next to the loop it enters.
         // Don't copy the loop and its nested calls into several callers.
         // A constant argument can specialize the body (xxh3's default
@@ -4215,13 +4234,7 @@ fn should_inline(
     } else if d.drop_glue && !single_site {
         threshold = threshold.min(GLUE_THRESHOLD);
     }
-    if wasm32
-        && level >= OptLevel::O3
-        && !single_site
-        && !pgo_site.is_hot()
-        && !(resolved_callback && caller_size == 0)
-        && crate::options().inline_threshold.is_none()
-    {
+    if wasm32 && level >= OptLevel::O3 && !single_site && !pgo_site.is_hot() && !(resolved_callback && caller_size == 0) && info.threshold.is_none() {
         // On wasm32, direct calls have no prologue or callee-save overhead,
         // while duplicating multi-site non-leaf or outside-loop looping bodies
         // bloats module size (especially inside loops and for `#[inline]`
@@ -4238,7 +4251,7 @@ fn should_inline(
         }
     }
     threshold += 4 * nconst_args;
-    if level >= OptLevel::O2 && caller_size == 0 && crate::options().inline_threshold.is_none() {
+    if level >= OptLevel::O2 && caller_size == 0 && info.threshold.is_none() {
         let cap = pgo_hot_cap();
         match pgo_site {
             PgoSite::Hot => {
@@ -5386,7 +5399,7 @@ fn inline_into(
                     if d.inline != InlineHint::Always {
                         if single {
                             if rtier >= 3
-                                && crate::options().inline_threshold.is_none()
+                                && info.threshold.is_none()
                                 && (size >= BIG_CALLER || caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS)
                                 && let Some((cost, partial)) = choice
                             {
@@ -5433,7 +5446,7 @@ fn inline_into(
                     && !cold
                     && !pad
                     && !ponly
-                    && crate::options().inline_threshold.is_none()
+                    && info.threshold.is_none()
                     && choice.is_some_and(|(_, partial)| !partial)
                     && decls.func(callee).inline != InlineHint::Always
                 {
@@ -5703,7 +5716,7 @@ fn inline_into(
                     && !feature_leaf_site(choice)
                 {
                     let d = decls.func(callee);
-                    let base = if level >= OptLevel::O3 && crate::options().inline_threshold.is_none() && !(resolved_callback && caller_size == 0) {
+                    let base = if level >= OptLevel::O3 && info.threshold.is_none() && !(resolved_callback && caller_size == 0) {
                         if !decls.ptr_32 && !hot_fn && orig_size >= BIG_CALLER && nconst == 0
                             && !dn.is_leaf()
                         {
@@ -5825,7 +5838,7 @@ fn inline_into(
                     && !pad
                     && !ponly
                     && info.call_sites[fid.index()] <= O3_FEW_SITES
-                    && crate::options().inline_threshold.is_none()
+                    && info.threshold.is_none()
                     && choice.is_some_and(|(cost, partial)| !partial && cost > O2_THRESHOLD)
                 {
                     let d = decls.func(callee);
@@ -8894,6 +8907,22 @@ block0(x: i64, y: i64):
             assert_eq!(m.to_string(), usual.to_string());
         }
         assert!(!calls(&whole, "shared", "work"));
+    }
+
+    #[test]
+    fn keep_the_speed_pipeline_but_limit_shared_copies() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let source = shared_module();
+        let (_, usual) = optimize_early(&source);
+        let mut compact = parse_module(&source).unwrap();
+        optimize_module_staged(&mut compact, OptLevel::O3, Some(&mut |_: &Module| {}), true, InlinePolicy::SmallCallees);
+        verify_module(&compact).unwrap();
+        assert!(!calls(&usual, "shared", "work"));
+        assert!(calls(&compact, "shared", "work"));
+        assert!(!calls(&compact, "shared", "required"));
+        assert!(!calls(&compact, "shared", "once"));
     }
 
     #[test]

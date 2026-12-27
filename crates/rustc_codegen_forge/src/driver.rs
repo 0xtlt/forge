@@ -340,9 +340,9 @@ fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptS
     match policy {
         crate::backend::InlinePolicy::Size => crate::backend::ir::OptSize::Size,
         crate::backend::InlinePolicy::MinSize => crate::backend::ir::OptSize::MinSize,
-        crate::backend::InlinePolicy::Default | crate::backend::InlinePolicy::ShareCallees => {
-            crate::backend::ir::OptSize::None
-        }
+        crate::backend::InlinePolicy::Default
+        | crate::backend::InlinePolicy::ShareCallees
+        | crate::backend::InlinePolicy::SmallCallees => crate::backend::ir::OptSize::None,
     }
 }
 
@@ -892,6 +892,7 @@ fn cgu_body_cache_key(cache_id: &[u8], module: &ForgeModule, name: &str) -> Stri
         InlinePolicy::ShareCallees => 1,
         InlinePolicy::Size => 2,
         InlinePolicy::MinSize => 3,
+        InlinePolicy::SmallCallees => 4,
     };
     let fp_tag: u8 = match o.frame_pointers {
         FramePointers::Always => 0,
