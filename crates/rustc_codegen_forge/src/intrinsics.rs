@@ -723,8 +723,14 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let a = fx.bcx.load(t, MemFlags::NOTRAP, l, 0);
                 let b = fx.bcx.load(t, MemFlags::NOTRAP, r, 0);
                 fx.bcx.icmp(IntCC::Eq, a, b)
-            } else if (33..=64).contains(&size.bytes()) && fx.emit_nonnull && crate::simd::wasm_simd_enabled(fx) {
-                // Past what the optimizer expands of a `memcmp`.
+            } else if fx.emit_nonnull
+                && (25..=64).contains(&size.bytes())
+                && (size.bytes() > 32 || fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64)
+                && crate::simd::wasm_simd_enabled(fx)
+            {
+                // Above 32 bytes the optimizer leaves a memcmp call. On
+                // x86-64 two vector comparisons also replace the four
+                // scalar comparisons needed for 25 to 32 bytes.
                 let neon = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
                 vector_eq(&mut fx.bcx, neon, l, r, size.bytes())
             } else {
