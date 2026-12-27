@@ -10946,7 +10946,7 @@ pub fn run(args: &[String]) -> i32 {
     // A cold test plan owns its first incremental session. The plan
     // freezes it before the private directory is dropped. Each checkout
     // gets its own writable copy on the first actual recompilation.
-    let rargs = if cfg!(unix) && inv.is_test && ctx.cold && !ctx.no_store
+    let rargs = if cfg!(target_os = "macos") && inv.is_test && ctx.cold && !ctx.no_store
         && ctx.backend.is_some() && inv.uncacheable == Some("incremental") && !is_response_file
         && !user_asks_incremental && std::env::var_os("__FORGE_TEST_PLAN").is_some()
         && std::env::var_os("FORGE_STORE_INCREMENTAL").is_none()
@@ -11705,7 +11705,7 @@ fn run_unit(
     let incr_max_size = store::resolve_incr_max_size(&store::forge_home());
     let (incr_enabled, portable) =
         resolve_incremental_warming(uses_forge, incr_max_size, |name| std::env::var_os(name));
-    let planned_test = cfg!(unix) && inv.is_test && uses_forge && std::env::var_os("__FORGE_TEST_PLAN").is_some();
+    let planned_test = cfg!(target_os = "macos") && inv.is_test && uses_forge && std::env::var_os("__FORGE_TEST_PLAN").is_some();
     let warm_workspace = if (warm_cargo_incr || planned_test) && incr_enabled && !ctx.no_store && !clippy && workspace.is_none() {
         Workspace::of_relocatable(ctx, inv, &cwd_path, manifest_dir).filter(|ws| filter_ws(ws.clone()))
     } else {
@@ -11865,7 +11865,7 @@ fn run_unit(
             hashed_extra.push(tag);
         }
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     if planned_test && inv.uncacheable == Some("incremental")
         && let Some(target) = target_dir.as_deref()
         && let Some(driver) = macos_c_driver(inv)
@@ -11931,7 +11931,7 @@ fn run_unit(
     let sdkroot = link_step(ctx, inv, expanded, &mut extra);
     let sdkroot = sdkroot.as_deref();
     let bootstrap = uses_forge && ctx.rustc_bootstrap;
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     if planned_test && !ctx.no_store && !clippy && !ctx.dev_dylib
         && !is_response_file && compiler.len() == 1 && inv.input_is_relative()
         && !inv.loads_impure_macro().is_impure() && !inv.loads_manifest_reader()

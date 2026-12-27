@@ -3000,7 +3000,7 @@ fn try_lock_bounded_with(file: fs::File, timeout: Duration, mut sleep: impl FnMu
 
 impl StagedOutput {
     /// The private file, before its publication.
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     pub(crate) fn path(&self) -> &Path {
         &self.tmp
     }
