@@ -2,6 +2,64 @@
 
 mod common;
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn full_vector_operands_preserve_order_and_overlapping_loads() {
+    require_cc!();
+    if !common::test_triple().starts_with("x86_64") || !std::is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let ir = r#"
+func @differences(i64, i64, i64) export target_features "avx512f" {
+block0(p: i64, q: i64, dst: i64):
+  x = load.v512 p
+  y = load.v512 q
+  d = visub.i64x8 x, y
+  store d, dst
+  return
+}
+
+func @replace_right(i64, i64, i64) export target_features "avx512f" {
+block0(p: i64, q: i64, dst: i64):
+  x = load.v512 p
+  y = load.v512 q
+  store x, q
+  d = visub.i64x8 x, y
+  store d, dst
+  return
+}
+"#;
+    let driver = r#"
+#include <stdint.h>
+#include <string.h>
+void differences(const void *, const void *, void *);
+void replace_right(const void *, void *, void *);
+int main(void) {
+    uint8_t bytes[144], original[64], out[65];
+    uint64_t expected[8];
+    for (unsigned gap = 1; gap <= 65; gap += 8) {
+        uint8_t *p = bytes + 3, *q = p + gap;
+        for (unsigned i = 0; i < sizeof bytes; ++i) bytes[i] = (uint8_t)(53 * i + gap);
+        memcpy(original, p, 64);
+        for (unsigned i = 0; i < 8; ++i) {
+            uint64_t x, y;
+            memcpy(&x, p + 8*i, 8);
+            memcpy(&y, q + 8*i, 8);
+            expected[i] = x - y;
+        }
+        differences(p, q, out + 1);
+        if (memcmp(out + 1, expected, 64)) return 1;
+        replace_right(p, q, out + 1);
+        if (memcmp(q, original, 64) || memcmp(out + 1, expected, 64)) return 2;
+    }
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        common::run_opt("full_vector_operands", ir, driver, opt);
+    }
+}
+
 #[test]
 fn loads_stores_address_modes() {
     require_cc!();

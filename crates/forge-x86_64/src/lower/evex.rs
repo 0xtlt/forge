@@ -1216,6 +1216,50 @@ mod tests {
     }
 
     #[test]
+    fn full_vector_memory_operands_keep_order_and_side_effects() {
+        for (expr, flags, effect, fold) in [
+            ("viadd.i64x8 x, v", "", "", true),
+            ("vbxor.i32x16 v, x", "", "", true),
+            ("visub.i64x8 v, x", "", "", true),
+            ("vfadd.f32x16 x, v", "", "", true),
+            ("vfdiv.f64x8 x, v", "", "", false),
+            ("vfdiv.f32x16 x, v", "", "", false),
+            ("viadd.i64x8 x, v", "volatile ", "", false),
+            ("viadd.i64x8 x, v", "", "store x, p", false),
+            ("viadd.i64x8 v, v", "", "", false),
+        ] {
+            let ins = lower_foundation(&format!(r#"
+func @binary(i64, i64) -> v512 export target_features "avx512f" {{
+block0(p: i64, q: i64):
+  x = load.v512 q
+  v = load.v512 {flags}p
+  {effect}
+  y = {expr}
+  return y
+}}
+"#));
+            assert_eq!(ins.iter().any(|i| matches!(i, MInst::EvexBinMem { ll: VecLen::L512, .. })), fold, "{expr}: {ins:?}");
+        }
+    }
+
+    #[test]
+    fn full_vector_symbol_load_keeps_rip_relative_addressing() {
+        let ins = lower_foundation(r#"
+data @words local rodata align 1 = "1234567812345678123456781234567812345678123456781234567812345678"
+func @binary(i64) -> v512 export target_features "avx512f" {
+block0(q: i64):
+  x = load.v512 q
+  p = symbol_addr @words
+  v = load.v512 p
+  y = vbxor.i32x16 x, v
+  return y
+}
+"#);
+        assert!(ins.iter().any(|i| matches!(i, MInst::LoadSymbol { .. })));
+        assert!(!ins.iter().any(|i| matches!(i, MInst::EvexBinMem { .. })));
+    }
+
+    #[test]
     fn shared_low_quarters_use_the_original_vector_register() {
         let insts = lower_foundation(r#"
 func @parts(i64, i64) export target_features "avx512f" {
