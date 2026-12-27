@@ -864,3 +864,113 @@ fn offline_test_edit_is_not_published_before_its_build_script_confirms() {
     write("one");
     build("<second one>");
 }
+
+/// On macOS a debugger reads the lines of dependencies in their archives. A
+/// worktree which gets its test executable from a sibling needs them too,
+/// but an archive that is already there may be one that Cargo vouches for.
+#[test]
+#[cfg(target_os = "macos")]
+fn offline_test_in_a_new_worktree_has_the_archives_of_its_debug_map() {
+    let Some(backend) = find_matching_backend() else { return };
+    let sb = Sandbox::new("test-plan-archives");
+    let manifest = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let demo = manifest("demo") + "[dependencies]\nmylib = { path = \"mylib\" }\n[workspace]\nmembers = [\"mylib\"]\n";
+    let test = |n: u64, value: u64| {
+        format!("fn main() {{}}\n#[test] fn check() {{ assert_eq!(mylib::helper({n}), {value}); }}\n")
+    };
+    fs::create_dir_all(sb.binary_path("mylib/src")).unwrap();
+    // A first build that creates it changes the directory of the package.
+    fs::create_dir(sb.binary_path("target")).unwrap();
+    for (path, text) in [
+        ("Cargo.toml", demo),
+        ("mylib/Cargo.toml", manifest("mylib")),
+        ("mylib/src/lib.rs", "#[inline(never)]\npub fn helper(n: u64) -> u64 { n.wrapping_mul(3) }\n".into()),
+        ("src/main.rs", test(2, 6)),
+        (".gitignore", "/target\n".into()),
+    ] {
+        fs::write(sb.binary_path(path), text).unwrap();
+    }
+    assert!(sb.cargo(&["generate-lockfile", "--offline"], &[]).status.success());
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        let out = Command::new("git").args(id).args(args).current_dir(sb.binary_path("")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    git(&["worktree", "add", "-q", "--detach", "../new"]);
+    git(&["worktree", "add", "-q", "--detach", "../edited"]);
+    let env = [("FORGE_TRACE", "front,noop"), ("FORGE_NO_LLVM_FALLBACK", "1")];
+    let build = |sub: &str| {
+        let run = sb.forge_in(sub, &["test", "--offline", "--no-run", "--bin", "demo", "-j2"], Some(&backend), &env);
+        let output = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.success(), "{output}");
+        let path = output.lines().find(|line| line.contains("Executable unittests"))
+            .and_then(|line| line.rsplit_once(" ("))
+            .and_then(|(_, path)| path.strip_suffix(')')).unwrap_or_else(|| panic!("{output}"));
+        (output.clone(), sb.binary_path(sub).join(path))
+    };
+    // Every file that the debug map of `binary` names, without the toolchain's.
+    let map = |sub: &str, binary: &Path| -> Vec<PathBuf> {
+        let out = Command::new("nm").arg("-ap").arg(binary).output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let names = text.lines().filter_map(|line| line.split_once(" OSO ")).map(|(_, name)| name);
+        let names = names.map(|name| name.split('(').next().unwrap()).filter(|name| !name.contains("/rustlib/"));
+        names.map(|name| sb.binary_path(sub).join("target").join(name)).collect()
+    };
+    let (seed, binary) = build("");
+    // Classic layouts and older stable toolchains use the Cargo fallback.
+    if !binary.starts_with(sb.binary_path("target/debug/build")) {
+        return;
+    }
+    assert!(seed.contains("recorded test plan"), "{seed}");
+    let is_archive = |path: &&PathBuf| path.extension().is_some_and(|ext| ext == "rlib");
+    let original = map("", &binary);
+    let original = original.iter().find(is_archive).expect("no archive in the debug map");
+    let (first, binary) = build("../new");
+    assert!(first.contains("restored test binary"), "{first}");
+    let files = map("../new", &binary);
+    let missing: Vec<_> = files.iter().filter(|path| !path.is_file()).collect();
+    assert!(missing.is_empty(), "{missing:?}\n{first}");
+    let archive = files.iter().find(is_archive).unwrap();
+    assert_eq!(fs::read(archive).unwrap(), fs::read(original).unwrap());
+
+    // The same for an edit, whether a sibling compiled it before or not.
+    for (sub, n, how) in [
+        ("", 3, "recompiled test leaf"),
+        ("../edited", 3, "restored compiled test edit"),
+        ("../edited", 4, "recompiled test leaf"),
+    ] {
+        fs::write(sb.binary_path(sub).join("src/main.rs"), test(n, 3 * n)).unwrap();
+        let (edited, binary) = build(sub);
+        assert!(edited.contains(how), "{edited}");
+        let missing: Vec<_> = map(sub, &binary).into_iter().filter(|path| !path.is_file()).collect();
+        assert!(missing.is_empty(), "{missing:?}\n{edited}");
+        assert!(Command::new(&binary).output().unwrap().status.success());
+    }
+
+    // Neither replace an archive nor supply one that a fingerprint describes.
+    fs::remove_file(&binary).unwrap();
+    fs::write(archive, "another").unwrap();
+    assert!(build("../new").0.contains("restored test binary"));
+    assert_eq!(fs::read(archive).unwrap(), b"another");
+    fs::remove_file(&binary).unwrap();
+    fs::remove_file(archive).unwrap();
+    let fingerprint = archive.parent().unwrap().with_file_name("fingerprint");
+    fs::create_dir(&fingerprint).unwrap();
+    assert!(build("../new").0.contains("restored test binary"));
+    assert!(!archive.exists());
+    fs::remove_dir(fingerprint).unwrap();
+
+    // Cargo starts from its own fingerprints, not from the files we left.
+    fs::remove_file(&binary).unwrap();
+    assert!(build("../new").0.contains("archives of the debug map"));
+    let lib = sb.binary_path("../new/mylib/src/lib.rs");
+    fs::write(&lib, "#[inline(never)]\npub fn helper(n: u64) -> u64 { n.wrapping_mul(5) }\n").unwrap();
+    fs::write(sb.binary_path("../new/src/main.rs"), test(2, 10)).unwrap();
+    let (rebuilt, binary) = build("../new");
+    assert!(rebuilt.contains("Compiling mylib"), "{rebuilt}");
+    assert!(Command::new(&binary).output().unwrap().status.success(), "{rebuilt}");
+}

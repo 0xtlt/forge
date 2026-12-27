@@ -114,6 +114,7 @@ impl Edit {
             fs::rename(dir.path(), &published).ok()?;
             retained = Some(published);
         }
+        objects::archives(plan, target, staged.path())?;
         invalidate(target, &plan.fingerprint)?;
         staged.publish().ok()?;
         let _ = objects::retire(dest);

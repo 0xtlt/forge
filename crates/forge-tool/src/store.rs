@@ -2995,6 +2995,12 @@ fn try_lock_bounded_with(file: fs::File, timeout: Duration, mut sleep: impl FnMu
 }
 
 impl StagedOutput {
+    /// The private file, before its publication.
+    #[cfg(unix)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp
+    }
+
     #[cfg(unix)]
     pub(crate) fn method(&self) -> Method {
         self.method

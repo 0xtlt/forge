@@ -58,6 +58,58 @@ pub(super) fn restore(plan: &Plan, dest: &Path) -> Option<()> {
     .map(drop)
 }
 
+/// The archives in the debug map of a relocatable executable: paths below
+/// the target directory, each followed by a member's name in parentheses.
+fn archive_names(binary: &[u8]) -> BTreeSet<&Path> {
+    const END: &str = ".rlib";
+    memchr::memmem::find_iter(binary, ".rlib(")
+        .filter_map(|at| {
+            let path = &binary[at.saturating_sub(libc::PATH_MAX as usize)..at + END.len()];
+            let start = memchr::memrchr(0, path)? + 1;
+            Some(Path::new(OsStr::from_bytes(&path[start..])))
+        })
+        .collect()
+}
+
+/// Give a target directory that Cargo never filled the archives in the debug
+/// map of `binary`. The plan's check has just covered the originals. A unit
+/// that already has its archive, or a fingerprint, is Cargo's: leave it.
+pub(super) fn archives(plan: &Plan, target: &Path, binary: &Path) -> Option<()> {
+    if !cfg!(target_os = "macos") || target == plan.target {
+        return Some(());
+    }
+    let bytes = read_capped(binary, 64 << 20).ok()?;
+    let names = archive_names(&bytes);
+    let absent = |path: &Path| fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let mut wanted = Vec::new();
+    for entry in &plan.seal.entries {
+        let Ok(rel) = entry.path.strip_prefix(&plan.target) else { continue };
+        if !names.contains(rel) || !relative(rel) {
+            continue;
+        }
+        let to = target.join(rel);
+        if absent(&to) && absent(&to.parent()?.with_file_name("fingerprint")) {
+            wanted.push((entry, to));
+        }
+    }
+    if wanted.is_empty() {
+        return Some(());
+    }
+    let tmp = PrivateDir::new_in(target.join(&plan.binary.rel).parent()?, "archives").ok()?;
+    each(&wanted, MAX_THREADS, |(entry, to)| {
+        let staged = tmp.path().join(to.file_name()?);
+        store::clone_or_copy(&entry.path, &staged).ok()?;
+        // The same identity on both sides of the copy: these are its bytes.
+        if !verify_one(entry, SystemTime::now()) {
+            return None;
+        }
+        ensure_dir(to.parent()?)?;
+        fs::rename(staged, to).ok()
+    })?;
+    noop_trace(format!("restored {} archives of the debug map", wanted.len()));
+    Some(())
+}
+
 const MARKER: &str = ".forge-debug";
 
 /// Clean only object files left by our own previous direct links. Never

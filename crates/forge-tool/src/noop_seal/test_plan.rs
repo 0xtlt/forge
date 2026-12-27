@@ -844,6 +844,7 @@ pub(super) fn replay(inv: &EligibleInvocation) -> Option<()> {
             )
             .ok()?;
         objects::restore(&plan, &dest)?;
+        objects::archives(&plan, &target, staged.path())?;
         let (_, _, identity) = staged.publish_with_identity().ok()?;
         let _ = objects::retire(&dest);
         if let Some(id) = identity {
