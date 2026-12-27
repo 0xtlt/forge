@@ -553,6 +553,9 @@ fn publish(
     let mut inputs = Vec::new();
     let mut external = Vec::new();
     let mut buf = Vec::new();
+    // Forge and Cargo may have written these during the build.
+    let forge_home = store::forge_home();
+    let written = |path: &Path| path.starts_with(&forge_home) || path.starts_with(ctx.store_root);
     for entry in seal.entries {
         if entry.path.starts_with(&target) {
             if entry.path != dest && entry.path != fingerprint {
@@ -578,6 +581,19 @@ fn publish(
             })?;
             inputs.push(Input { path: rel.to_owned(), hash, dir: inv.cwd.join(rel).is_dir() });
         } else {
+            // Only the identity of what is outside the checkout is kept. A
+            // change since the start may have come after the compiler read
+            // the file, and would pass for what the executable contains.
+            let settled = match entry.expect {
+                EntryExpect::Absent => true,
+                EntryExpect::Present(id) | EntryExpect::PresentUplift(id) | EntryExpect::PresentDir(id) => {
+                    id.settled(ctx.run_started)
+                }
+            };
+            if !settled && !written(&entry.path) {
+                noop_trace(format!("test dependency changed during the build: {}", entry.path.display()));
+                return None;
+            }
             external.push(entry);
         }
     }
@@ -606,7 +622,8 @@ fn publish(
     let store = store::Store::new(ctx.store_root);
     store.ingest_file(dest, &binary.sha).ok()?;
     let fingerprint = fingerprint.strip_prefix(&target).ok()?.to_owned();
-    let leaf = session.and_then(|s| Leaf::capture(ctx, test, s)?.write()).unwrap_or_default();
+    let captured = session.and_then(|s| Leaf::capture(ctx, test, s)).and_then(|(leaf, movable)| Some((leaf.write()?, movable)));
+    let (leaf, movable) = captured.unwrap_or_default();
     if leaf.is_empty() {
         noop_trace("no compiler command for direct test edits");
     }
@@ -614,7 +631,7 @@ fn publish(
     store::create_private_dir_all(path.parent()?).ok()?;
     let path = front::trusted_dir(path.parent()?).ok()?.join(path.file_name()?);
     seal.seal_path = path.clone();
-    let portable = portable && !leaf.is_empty();
+    let portable = portable && movable;
     if !portable {
         noop_trace("test executable stays checkout-local");
     }
@@ -632,8 +649,20 @@ fn publish(
         objects,
     };
     write_file_atomic(&path, &plan.encode()?).ok()?;
+    forget_old_plans(path.parent()?);
     noop_trace(format!("recorded test plan for {} ({} inputs)", source.display(), plan.inputs.len()));
     Some(())
+}
+
+/// A replay refuses a plan after [`SEAL_TTL`], and what was noted beside it
+/// is only a shortcut. Remove both, each time a build adds a plan.
+fn forget_old_plans(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = |md: fs::Metadata| md.is_file() && md.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > SEAL_TTL));
+        if entry.metadata().is_ok_and(old) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn ensure_dir(dir: &Path) -> Option<()> {
@@ -670,6 +699,10 @@ fn invalidate(target: &Path, fingerprint: &Path) -> Option<()> {
 }
 
 fn lock_profile(target: &Path) -> Option<LockGuard> {
+    if fs::symlink_metadata(target).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        ensure_dir(target)?;
+        fs::write(target.join("CACHEDIR.TAG"), crate::worktree::CACHEDIR_TAG).ok()?;
+    }
     let dir = target.join("debug");
     ensure_dir(&dir)?;
     if front::trusted_dir(&dir).ok()? != dir {
@@ -770,15 +803,21 @@ fn present(plan: &Plan, dest: &Path, now: SystemTime) -> Option<bool> {
 /// Remapping debug paths cannot remove an env! reference or a path
 /// constructed by a proc macro. Keep such outputs checkout-local.
 fn relocatable(data: &[u8], cwd: &Path, target: &Path, dep: &Path) -> bool {
-    if [cwd, target].into_iter().any(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some()) {
+    if names_checkout(data, cwd, target) {
         return false;
     }
     let Ok(data) = read_capped(dep, MAX_SEAL_FILE_BYTES) else { return false };
     let Ok(text) = std::str::from_utf8(&data) else { return false };
     let (_, env) = crate::wrapper::parse_depinfo(text);
-    !env.iter().any(|(name, _)| {
-        matches!(name.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "CARGO_TARGET_DIR" | "PWD" | "OUT_DIR")
-    })
+    !env.iter().any(|(name, _)| depends_on_checkout(name))
+}
+
+fn names_checkout(data: &[u8], cwd: &Path, target: &Path) -> bool {
+    [cwd, target].into_iter().any(|root| memchr::memmem::find(data, root.as_os_str().as_bytes()).is_some())
+}
+
+fn depends_on_checkout(env: &str) -> bool {
+    matches!(env, "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "CARGO_TARGET_DIR" | "PWD" | "OUT_DIR")
 }
 
 pub(super) fn replay(inv: &EligibleInvocation) -> Option<()> {
@@ -833,16 +872,21 @@ pub(super) fn replay(inv: &EligibleInvocation) -> Option<()> {
     let present = present(&plan, &dest, now)?;
     if !present {
         let store = store::Store::new(&plan.store);
+        let stage = || {
+            let policy = store::RestorePolicy::NoHardlink;
+            store.stage_output_with_policy(&plan.binary, dest.clone(), &mut Vec::new(), policy, None).ok()
+        };
+        // A build script may print what no input shows: the branch, the name
+        // of the checkout, the time. Cargo would have run it for this target
+        // directory. Nothing is installed before it has given the values
+        // that the executable contains. Only a plan which stays in its
+        // checkout has no compiler command.
+        let staged = if plan.leaf.is_empty() {
+            stage()
+        } else {
+            Leaf::read(&plan.leaf)?.confirmed(&plan, inv, &dest, stage)
+        }?;
         invalidate(&target, &plan.fingerprint)?;
-        let staged = store
-            .stage_output_with_policy(
-                &plan.binary,
-                dest.clone(),
-                &mut Vec::new(),
-                store::RestorePolicy::NoHardlink,
-                None,
-            )
-            .ok()?;
         objects::restore(&plan, &dest)?;
         objects::archives(&plan, &target, staged.path())?;
         let (_, _, identity) = staged.publish_with_identity().ok()?;
@@ -925,6 +969,19 @@ mod tests {
             assert!(read(&root, "alias", hint).is_some());
             assert_ne!(read(&root, "alias", hint), read(&root, "dir", hint));
         }
+    }
+
+    #[test]
+    fn expired_plans_are_removed_with_their_notes() {
+        let tmp = PrivateDir::new("plans").unwrap();
+        let old = SystemTime::now() - SEAL_TTL - Duration::from_secs(60);
+        for (name, date) in [("old", old), ("old.edit", old), ("new", SystemTime::now())] {
+            let file = File::create(tmp.path().join(name)).unwrap();
+            file.set_modified(date).unwrap();
+        }
+        forget_old_plans(tmp.path());
+        let left: Vec<_> = fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["new"]);
     }
 
     #[test]

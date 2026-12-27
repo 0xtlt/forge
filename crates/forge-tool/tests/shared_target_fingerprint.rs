@@ -974,3 +974,228 @@ fn offline_test_in_a_new_worktree_has_the_archives_of_its_debug_map() {
     assert!(rebuilt.contains("Compiling mylib"), "{rebuilt}");
     assert!(Command::new(&binary).output().unwrap().status.success(), "{rebuilt}");
 }
+
+/// A repository with a worktree on another branch at the same revision, and
+/// the trace of an offline test build in one of them with what the test
+/// prints.
+#[cfg(target_os = "macos")]
+struct Siblings {
+    sb: Sandbox,
+    backend: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Siblings {
+    fn new(name: &str, script: &str) -> Option<Siblings> {
+        let backend = find_matching_backend()?;
+        let sb = Sandbox::new(name);
+        fs::write(sb.binary_path("build.rs"), script).unwrap();
+        fs::write(sb.binary_path("src/main.rs"), "fn main() {}\n#[test] fn check() { println!(\"<{}>\", env!(\"VALUE\")); }\n").unwrap();
+        fs::write(sb.binary_path(".gitignore"), "/target\n").unwrap();
+        fs::create_dir(sb.binary_path("target")).unwrap();
+        assert!(sb.cargo(&["generate-lockfile", "--offline"], &[]).status.success());
+        let siblings = Siblings { sb, backend };
+        siblings.git("", &["init", "-q", "-b", "first"]);
+        siblings.git("", &["add", "."]);
+        siblings.git("", &["commit", "-q", "-m", "one"]);
+        siblings.git("", &["worktree", "add", "-q", "-b", "second", "../new"]);
+        Some(siblings)
+    }
+
+    fn git(&self, sub: &str, args: &[&str]) {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        let out = Command::new("git").args(id).args(args).current_dir(self.sb.binary_path(sub)).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn test(&self, sub: &str) -> (String, String) {
+        let env = [("FORGE_TRACE", "front,noop"), ("FORGE_NO_LLVM_FALLBACK", "1")];
+        let run = self.sb.forge_in(sub, &["test", "--offline", "--no-run", "--bin", "demo", "-j2"], Some(&self.backend), &env);
+        let trace = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.success(), "{trace}");
+        let path = trace.lines().find(|line| line.contains("Executable unittests"))
+            .and_then(|line| line.rsplit_once(" ("))
+            .and_then(|(_, path)| path.strip_suffix(')')).unwrap_or_else(|| panic!("{trace}"));
+        let test = Command::new(self.sb.binary_path(sub).join(path)).args(["--nocapture", "check"]).output().unwrap();
+        let printed = String::from_utf8_lossy(&test.stdout).into_owned();
+        let value = printed.split_once('<').and_then(|(_, rest)| rest.split_once('>')).unwrap_or_else(|| panic!("{printed}")).0;
+        (value.to_owned(), trace)
+    }
+}
+
+/// Worktrees at one revision differ in their branch and in their directory,
+/// which a build script may put in the program.
+#[test]
+#[cfg(target_os = "macos")]
+fn offline_test_of_a_sibling_has_the_values_of_its_own_checkout() {
+    let branch = r#"fn main() {
+    let out = std::process::Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).output().unwrap();
+    println!("cargo:rustc-env=VALUE={}", String::from_utf8(out.stdout).unwrap().trim());
+}
+"#;
+    let Some(repo) = Siblings::new("test-plan-branch", branch) else { return };
+    let (value, first) = repo.test("");
+    assert_eq!(value, "first", "{first}");
+    let active = first.contains("recorded test plan");
+    let (value, trace) = repo.test("../new");
+    assert_eq!(value, "second", "{trace}");
+    if active {
+        assert!(trace.contains("test build script output changed") && !trace.contains("restored test binary"), "{trace}");
+    }
+    // Neither replaces the other's.
+    for (sub, expected) in [("", "first"), ("../new", "second"), ("", "first")] {
+        let (value, trace) = repo.test(sub);
+        assert_eq!(value, expected, "{trace}");
+    }
+    // The same for a branch that changed between an edit and its revert.
+    let main = repo.sb.binary_path("src/main.rs");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(&main, text.replace("<{}>", "<{}> edited")).unwrap();
+    assert_eq!(repo.test("").0, "first");
+    repo.git("", &["switch", "-q", "-c", "third"]);
+    fs::write(&main, &text).unwrap();
+    let (value, trace) = repo.test("");
+    assert_eq!(value, "third", "{trace}");
+
+    let directory = r#"fn main() {
+    let dir = std::env::current_dir().unwrap();
+    println!("cargo:rustc-env=VALUE={}", dir.file_name().unwrap().to_str().unwrap());
+}
+"#;
+    // The script of one checkout can also hold its path, or find it.
+    let compiled = directory.replace("std::env::current_dir().unwrap()", "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))");
+    let program = directory.replace(
+        "std::env::current_dir().unwrap()",
+        "std::env::current_exe().unwrap().ancestors().find(|dir| dir.join(\"Cargo.toml\").exists()).unwrap().to_owned()",
+    );
+    for (name, script) in [("directory", directory), ("compiled", &compiled), ("program", &program)] {
+        let repo = Siblings::new(&format!("test-plan-{name}"), script).unwrap();
+        assert_eq!(repo.test("").0, "proj");
+        let (value, trace) = repo.test("../new");
+        assert_eq!(value, "new", "{name}: {trace}");
+    }
+
+    // A script with the same answer everywhere does not prevent the reuse.
+    let revision = branch.replace("\"--abbrev-ref\", ", "");
+    let repo = Siblings::new("test-plan-revision", &revision).unwrap();
+    let (value, _) = repo.test("");
+    let (again, trace) = repo.test("../new");
+    assert_eq!(value, again);
+    if active {
+        assert!(trace.contains("restored test binary") && !trace.contains("cargo_wait"), "{trace}");
+        let tag = fs::read_to_string(repo.sb.binary_path("../new/target/CACHEDIR.TAG")).unwrap();
+        assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"), "{tag}");
+    }
+}
+
+/// `limit` is a pattern here, not a parameter: the function is correct in a
+/// crate of its own only.
+#[test]
+#[cfg(target_os = "macos")]
+fn offline_test_refuses_a_parameter_named_like_a_constant() {
+    let Some(backend) = find_matching_backend() else { return };
+    let sb = Sandbox::new("test-plan-pattern");
+    let main = sb.binary_path("src/main.rs");
+    let base = "#[allow(non_upper_case_globals)]\nconst limit: u32 = 7;\nfn main() { std::process::exit(limit as i32) }\n#[test] fn check() {}\n";
+    fs::write(&main, base).unwrap();
+    fs::create_dir(sb.binary_path("target")).unwrap();
+    assert!(sb.cargo(&["generate-lockfile", "--offline"], &[]).status.success());
+    let env = [("FORGE_TRACE", "front,noop"), ("FORGE_NO_LLVM_FALLBACK", "1")];
+    let test = |param: &str| {
+        fs::write(&main, format!("{base}\n#[allow(dead_code)]\nfn same({param}: u32) -> u32 {{ {param} }}\n")).unwrap();
+        let run = sb.forge(&["test", "--offline", "--no-run", "--bin", "demo", "-j2"], Some(&backend), &env);
+        (run.status.success(), String::from_utf8_lossy(&run.stderr).into_owned())
+    };
+    let seed = sb.forge(&["test", "--offline", "--no-run", "--bin", "demo", "-j2"], Some(&backend), &env);
+    let seed = String::from_utf8_lossy(&seed.stderr).into_owned();
+    let (done, trace) = test("value");
+    assert!(done, "{trace}");
+    if seed.contains("recorded test plan") {
+        assert!(trace.contains("verified private test additions"), "{trace}");
+    }
+    let (done, trace) = test("limit");
+    assert!(!done && trace.contains("E0005"), "{trace}");
+}
+
+/// Cargo compiled the old contents of a dependency outside the workspace,
+/// which changed before the build ended. The next build must see that.
+#[test]
+#[cfg(target_os = "macos")]
+fn offline_test_plan_refuses_a_dependency_edited_during_the_build() {
+    let Some(backend) = find_matching_backend() else { return };
+    // Forge keeps no plan for the first spelling, edited or not.
+    edit_dependency_during_the_build(&backend, "relative", |_| "../shared".into());
+    edit_dependency_during_the_build(&backend, "absolute", |shared| shared.to_str().unwrap().into());
+}
+
+#[cfg(target_os = "macos")]
+fn edit_dependency_during_the_build(backend: &Path, name: &str, spelling: impl Fn(&Path) -> String) {
+    let sb = Sandbox::new(&format!("test-plan-shared-{name}"));
+    let shared = sb.0.canonicalize().unwrap().join("shared");
+    fs::create_dir_all(shared.join("src")).unwrap();
+    fs::write(shared.join("Cargo.toml"), "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let library = shared.join("src/lib.rs");
+    let text = |value: u32| format!("#[inline(never)]\npub fn value() -> u32 {{ {value} }}\n");
+    fs::write(&library, text(111)).unwrap();
+    let manifest = fs::read_to_string(sb.binary_path("Cargo.toml")).unwrap();
+    fs::write(sb.binary_path("Cargo.toml"), format!("{manifest}\n[dependencies]\nshared = {{ path = {:?} }}\n", spelling(&shared))).unwrap();
+    fs::write(sb.binary_path("src/main.rs"), "fn main() {}\n#[test] fn check() { println!(\"<{}>\", shared::value()); }\n").unwrap();
+    fs::create_dir(sb.binary_path("target")).unwrap();
+    // The script runs while Cargo compiles the library, and the test waits
+    // for both. Once told to, it edits the library as soon as it exists.
+    let (request, edit) = (sb.0.join("request"), text(222));
+    let script = format!(
+        r#"use std::{{fs, path::Path, thread, time::Duration}};
+fn built(dir: &Path) -> bool {{
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {{
+        let name = e.file_name().into_string().unwrap();
+        name.starts_with("libshared") && name.ends_with(".rlib") || e.file_type().unwrap().is_dir() && built(&e.path())
+    }})
+}}
+fn main() {{
+    println!("cargo::rustc-env=UNUSED=1");
+    if fs::remove_file({request:?}).is_err() {{ return; }}
+    for _ in 0..1200 {{
+        if built(Path::new("target")) {{
+            thread::sleep(Duration::from_millis(300));
+            return fs::write({library:?}, {edit:?}).unwrap();
+        }}
+        thread::sleep(Duration::from_millis(25));
+    }}
+    panic!("the library was not compiled");
+}}
+"#
+    );
+    fs::write(sb.binary_path("build.rs"), script).unwrap();
+    let env = [("FORGE_TRACE", "front,noop"), ("FORGE_NO_LLVM_FALLBACK", "1")];
+    assert!(sb.cargo(&["generate-lockfile", "--offline"], &[]).status.success());
+    let test = || {
+        let run = sb.forge(&["test", "--offline", "--no-run", "--bin", "demo", "-j2"], Some(backend), &env);
+        let trace = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.success(), "{trace}");
+        let path = trace.lines().find(|line| line.contains("Executable unittests"))
+            .and_then(|line| line.rsplit_once(" ("))
+            .and_then(|(_, path)| path.strip_suffix(')')).unwrap_or_else(|| panic!("{trace}"));
+        let out = Command::new(sb.binary_path(path)).args(["--nocapture", "check"]).output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), trace)
+    };
+    // Nothing else in this project prevents a plan.
+    let (printed, trace) = test();
+    assert!(printed.contains("<111>"), "{printed}\n{trace}");
+    if name == "absolute" && trace.contains("/target/debug/build/") {
+        assert!(trace.contains("recorded test plan"), "{trace}");
+        assert!(test().1.contains("verified test binary"));
+    }
+    fs::remove_dir_all(sb.binary_path("target")).unwrap();
+    fs::create_dir(sb.binary_path("target")).unwrap();
+    fs::write(&library, text(100)).unwrap();
+    fs::write(&request, "").unwrap();
+    let (printed, trace) = test();
+    assert!(printed.contains("<100>") && !request.exists(), "{printed}\n{trace}");
+    assert_eq!(fs::read_to_string(&library).unwrap(), edit);
+    for _ in 0..2 {
+        let (printed, trace) = test();
+        assert!(printed.contains("<222>"), "{printed}\n{trace}");
+    }
+    assert!(!trace.contains("recorded test plan"), "{trace}");
+}

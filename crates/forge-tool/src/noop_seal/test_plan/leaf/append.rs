@@ -124,6 +124,7 @@ fn plain_prelude(expansion: &[u8]) -> Option<()> {
 struct Items<'a> {
     text: &'a str,
     names: Vec<&'a str>,
+    params: Vec<&'a str>,
     first_fn: usize,
 }
 
@@ -149,6 +150,7 @@ fn items(text: &str) -> Option<Items<'_>> {
     let text = text.trim();
     let mut rest = text;
     let mut names = Vec::new();
+    let mut all_params = Vec::new();
     let mut first_fn = None;
     while !rest.is_empty() {
         while let Some(lint) = rest.strip_prefix("#[allow(") {
@@ -173,6 +175,7 @@ fn items(text: &str) -> Option<Items<'_>> {
             }
             bindings.push(binding);
         }
+        all_params.extend_from_slice(&bindings);
         let (ret, next) = next.split_once('{')?;
         if !ret.trim().is_empty() && !primitive(ret.trim().strip_prefix("->")?.trim()) {
             return None;
@@ -203,7 +206,27 @@ fn items(text: &str) -> Option<Items<'_>> {
         }
         rest = next.trim_start();
     }
-    Some(Items { text, names, first_fn: first_fn? })
+    Some(Items { text, names, params: all_params, first_fn: first_fn? })
+}
+
+/// A parameter with the name of a constant or of a unit struct is a pattern
+/// that matches this value, not a new variable. Only the crate declares such
+/// a name, or imports it, so the check of the isolated items cannot tell.
+fn names_a_pattern(expansion: &[u8], param: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(expansion) else { return true };
+    text.lines().filter(|line| !line.starts_with(char::is_whitespace)).any(|line| {
+        let words = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|word| !word.is_empty());
+        let mut import = false;
+        let mut before = "";
+        for word in words {
+            import |= word == "use";
+            if word == param && (import || matches!(before, "const" | "static" | "struct")) {
+                return true;
+            }
+            before = word;
+        }
+        false
+    })
 }
 
 fn primitive(word: &str) -> bool {
@@ -258,6 +281,7 @@ impl Items<'_> {
         expansion.drain(start..=end);
         if digest(&expansion) != *expected
             || self.names.iter().any(|name| memmem::find(&expansion, name.as_bytes()).is_some())
+            || self.params.iter().any(|param| names_a_pattern(&expansion, param))
         {
             return None;
         }

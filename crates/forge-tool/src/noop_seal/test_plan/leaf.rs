@@ -30,7 +30,8 @@ impl Leaf {
 
     /// Intersect rustc's input set with the files *only* this unit reads.
     /// A shared module may also be compiled into a library or build script.
-    pub(super) fn capture(ctx: &SealContext<'_>, test: &CapturedArtifact, session: &Path) -> Option<Self> {
+    /// Also tells if a sibling checkout can run the build script of this one.
+    pub(super) fn capture(ctx: &SealContext<'_>, test: &CapturedArtifact, session: &Path) -> Option<(Self, bool)> {
         let bytes = read_capped(&session.with_extension("test"), MAX_SEAL_FILE_BYTES).ok()?;
         let command = serde_json::from_slice::<CommandLine>(&bytes).ok()?;
         if !command.0.iter().any(|a| a == "--test")
@@ -71,7 +72,7 @@ impl Leaf {
                 if art.package_id != test.package_id || build_exe.is_some() {
                     return None;
                 }
-                build_exe = Some(art.filenames.first()?.clone());
+                build_exe = Some((art.filenames.first()?.clone(), parsed.env_vars));
             }
         }
         files.retain(|file| !shared.contains(file));
@@ -79,7 +80,8 @@ impl Leaf {
             return None;
         }
         let mut script = None;
-        if let Some(exe) = build_exe {
+        let mut movable = true;
+        if let Some((exe, env)) = build_exe {
             let build = ctx.capture.build_scripts.iter().find(|script| script.package_id == test.package_id)?;
             let output = resolve_build_script_paths(&build.out_dir)?.output;
             if fs::read_dir(&build.out_dir).ok()?.next().is_some()
@@ -87,6 +89,12 @@ impl Leaf {
             {
                 return None;
             }
+            // Its executable may contain the path of this checkout, or look
+            // for its own.
+            let data = read_capped(&exe, 64 << 20).ok()?;
+            movable = !env.iter().any(|name| depends_on_checkout(name))
+                && !names_checkout(&data, root, target)
+                && memchr::memmem::find(&data, b"_NSGetExecutablePath").is_none();
             script = Some((exe, output));
         }
         let seed = session::save(session, test.executable.as_ref()?.parent()?.parent()?);
@@ -98,7 +106,7 @@ impl Leaf {
         if leaf.proof.is_none() {
             noop_trace("could not capture test expansion");
         }
-        Some(leaf)
+        Some((leaf, movable))
     }
 
     /// What the package's build script printed when Cargo last ran it.
@@ -157,6 +165,28 @@ impl Leaf {
             }
         }
         Some((args, env))
+    }
+
+    /// The result of `work`, if the build script still prints the values that
+    /// the plan's executable contains. It runs beside `work`.
+    pub(super) fn confirmed<T: Send>(
+        &self,
+        plan: &Plan,
+        inv: &EligibleInvocation,
+        dest: &Path,
+        work: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        if self.script.is_none() {
+            return work();
+        }
+        let (_, env) = self.command_for(plan, inv)?;
+        let expected = self.script_output()?;
+        let tmp = PrivateDir::new_in(dest.parent()?.parent()?, "script").ok()?;
+        std::thread::scope(|s| {
+            let script = s.spawn(|| self.check_script(&env, &expected, tmp.path()));
+            let done = work();
+            script.join().ok().flatten().and(done)
+        })
     }
 
     /// `Some(false)` when the edit leaves the plan's own executable valid.
