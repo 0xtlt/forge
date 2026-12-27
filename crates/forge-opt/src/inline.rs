@@ -4577,6 +4577,12 @@ fn should_inline(
 const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
+/// In a loop of a larger caller at O3, a callee with at most
+/// `O3_FEW_SITES` call sites is taken up to `DROPPED_RESULT_LOOP`: a search
+/// that returns its path in a `Vec`, of which the loop reads the length. Its
+/// buffers are then made and dropped by one function, once per iteration,
+/// and [`grow_on_stack`] keeps the small ones off the heap.
+const DROPPED_RESULT_LOOP: usize = 400;
 
 /// No caller grows past `MAX_CALLER_SIZE` by inlining (four times its own
 /// size, or 3 000 more, below that), except by what `#[inline(always)]`
@@ -5547,9 +5553,12 @@ fn inline_into(
     // Error blocks (see `error_blocks`); the blocks inlined there are
     // error blocks too.
     let mut errs: Vec<bool> = if caller_size == 0 && info.benefit { error_blocks(f, decls) } else { Vec::new() };
-    // Only small callers can take a first dropped-result callee. A larger
-    // caller therefore has no nested dropped-result sites to revisit either.
+    // Only small callers can take a first dropped-result callee outside a
+    // loop. A larger caller therefore has no nested dropped-result sites to
+    // revisit either, unless it met one in a loop (see `DROPPED_RESULT_LOOP`).
     let mut swept = level < OptLevel::O2 || caller_size > 0 || orig_size > DROPPED_RESULT_CALLER;
+    // Those calls: the last sweep decides about them.
+    let mut waiting: SmallVec<[Inst; 4]> = SmallVec::new();
     loop {
         let Some(b) = work.pop() else {
             if swept {
@@ -5619,7 +5628,7 @@ fn inline_into(
                             && !dn.has_loop)
                         && (dn.has_loop || dn.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &dn.specializes);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                let mut choice = if only && !waiting.contains(&i) { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
                 // Whether `choice` takes a SIMD feature leaf: judged by what
                 // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
                 let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
@@ -6182,7 +6191,14 @@ fn inline_into(
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
-                let fits = dn.allocs && if inner {
+                let looped = dn.allocs
+                    && lvl_depth > 0
+                    && level == OptLevel::O3
+                    && !decls.ptr_32
+                    && dn.cost <= DROPPED_RESULT_LOOP
+                    && info.effective_sites(callee, decls.func(callee)) <= O3_FEW_SITES;
+                let fits = looped
+                    || dn.allocs && if inner {
                     dn.cost <= DROPPED_RESULT_NESTED
                 } else {
                     orig_size <= DROPPED_RESULT_CALLER
@@ -6190,9 +6206,15 @@ fn inline_into(
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
-                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && !pgo_site.is_cold() && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if (choice.is_none() || capped || gated || looped) && choice.is_none_or(|(_, partial)| partial) && !pgo_site.is_cold() && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
+                    if !hit && looped && !only {
+                        // Its drop may still be a call.
+                        choice = None;
+                        waiting.push(i);
+                        swept = false;
+                    }
                     if hit {
                         let whole = should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
@@ -9899,6 +9921,94 @@ block0(p: i64, x: i64):
         );
         let (_, opt) = optimize_early(&src);
         assert!(!calls(&opt, "peek", "make"), "{opt}");
+    }
+
+    #[test]
+    fn a_loop_takes_a_search_whose_result_it_drops() {
+        let o = crate::options();
+        if !o.few_sites_limit || o.inline_threshold.is_some() {
+            return;
+        }
+        // `search` returns a buffer through `p`, has two call sites and a
+        // loop. `main` is larger than `DROPPED_RESULT_CALLER`: only the loop
+        // rule takes the call, once `drop`, still a call when the first
+        // sweep meets `search`, has been copied.
+        let pad = chain("g", "x", "y", 100);
+        let src = |cost: usize, sites: usize, dropped: bool, looped: bool| {
+            let work = chain("v", "k", "s", cost);
+            let drop = if dropped { "  call @drop(p)\n" } else { "  call @sink(p)\n" };
+            let back = if looped { "  brif more, block1(i1, s1), block2(s1)" } else { "  jump block2(s1)" };
+            let others: String = (1..sites)
+                .map(|k| {
+                    format!("func @keep{k}(i64, i64) -> i64 export {{\nblock0(p: i64, x: i64):\n  r = call @search(p, x)\n  return r\n}}\n")
+                })
+                .collect();
+            format!(
+                r#"decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__rust_dealloc(i64, i64, i64) import nounwind
+decl @sink(i64) import nounwind
+func @drop(i64) local {{
+block0(p: i64):
+  q = load.i64 p+8
+  n = load.i64 p
+  one = iconst.i64 1
+  brif n, block1, block2
+block1:
+  call @__rust_dealloc(q, n, one)
+  jump block2
+block2:
+  return
+}}
+func @search(i64, i64) -> i64 local {{
+block0(p: i64, x: i64):
+  size = iconst.i64 64
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  q = call @__rust_alloc(size, one)
+  jump block1(zero, x)
+block1(k: i64, s: i64):
+{work}  k1 = iadd k, one
+  more = icmp ult k1, x
+  brif more, block1(k1, v{cost}), block2
+block2:
+  store v{cost}, q
+  store size, p
+  store q, p+8
+  store k1, p+16
+  return v{cost}
+}}
+func @main(i64, i64) -> i64 export {{
+  ss0 = slot 24 align 8
+block0(x: i64, y: i64):
+{pad}  zero = iconst.i64 0
+  one = iconst.i64 1
+  p = stack_addr ss0
+  jump block1(zero, g100)
+block1(i: i64, s: i64):
+  r = call @search(p, i)
+  n = load.i64 p+16
+{drop}  s0 = iadd s, r
+  s1 = iadd s0, n
+  i1 = iadd i, one
+  more = icmp ult i1, y
+{back}
+block2(res: i64):
+  return res
+}}
+{others}"#
+            )
+        };
+        for (cost, sites, dropped, looped, inlined) in [
+            (150, 2, true, true, true),
+            (150, 4, true, true, true),
+            (150, 5, true, true, false),
+            (450, 2, true, true, false),
+            (150, 2, false, true, false),
+            (150, 2, true, false, false),
+        ] {
+            let (_, opt) = optimize_early(&src(cost, sites, dropped, looped));
+            assert_eq!(!calls(&opt, "main", "search"), inlined, "{cost} {sites} {dropped} {looped}\n{opt}");
+        }
     }
 
     #[test]

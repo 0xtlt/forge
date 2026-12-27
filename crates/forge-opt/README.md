@@ -95,6 +95,12 @@ since (passes are deterministic, so this is exact).
   local it drops, which keeps the local in memory and lets what it owns
   escape, so `heap2stack`/`heapfwd` would keep an allocation that the
   `panic=abort` build removes.
+* A result dropped at once: a callee that allocates and whose result the
+  caller frees before anything else sees it is taken whole, so that
+  `heap2stack` can remove the allocation. In a loop at O3 on 64-bit targets,
+  this holds in a caller of any size for a callee of cost at most 400 with at
+  most four call sites (a search that returns its path in a `Vec`, of which
+  the loop reads the length).
 * Rare call sites, at O3: a static estimate gives every block the share
   of its function's calls that reach it. A `switch` (a `match` on an enum,
   a `?`, an `if let`) divides evenly among its targets that are not cold,
