@@ -172,6 +172,48 @@ fn main() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn raw_eq_compares_both_ends_of_short_arrays() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("short-raw-eq");
+    let src = dir.join("eq.rs");
+    let exe = dir.join("eq");
+    std::fs::write(&src, r#"
+#[inline(never)]
+fn equal<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+    a == b
+}
+
+fn check<const N: usize>() {
+    let a = [0u8; N];
+    let mut b = a;
+    assert!(equal(&a, &b));
+    for i in 0..N {
+        b[i] = 1;
+        assert!(!equal(&a, &b));
+        b[i] = 0;
+    }
+}
+
+fn main() {
+    check::<24>();
+    check::<25>();
+    check::<31>();
+    check::<32>();
+    check::<33>();
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{run:?}");
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.
