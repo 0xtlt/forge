@@ -48,6 +48,34 @@ fn rosetta_target() -> bool {
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
 }
 
+/// A byte length just over 512 MiB looks like a single byte if the bit
+/// count is truncated to u32. Inspect the IR without allocating the arrays.
+#[test]
+fn raw_eq_keeps_the_full_length_of_large_arrays() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("large-raw-eq");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+const N: usize = (1 << 29) + 1;
+
+#[unsafe(no_mangle)]
+pub fn eq_large(a: &[u8; N], b: &[u8; N]) -> bool {
+    a == b
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "eq_large")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    assert!(ir.contains("iconst.i64 536870913") && ir.contains("call @memcmp("), "{ir}");
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.

@@ -719,7 +719,7 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             let size = fx.layout_of(generic_args.type_at(0)).size;
             let v = if size == Size::ZERO {
                 fx.bcx.iconst(Type::I8, 1)
-            } else if let Some(t) = Type::int(size.bits() as u32).filter(|t| *t != Type::I128) {
+            } else if size.bytes() <= 8 && let Some(t) = Type::int(size.bits() as u32) {
                 let a = fx.bcx.load(t, MemFlags::NOTRAP, l, 0);
                 let b = fx.bcx.load(t, MemFlags::NOTRAP, r, 0);
                 fx.bcx.icmp(IntCC::Eq, a, b)
