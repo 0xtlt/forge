@@ -519,6 +519,9 @@ fn enc_binary(op: BinaryOp) -> u8 {
         BinaryOp::Sqdmulh => 28,
         BinaryOp::Sqrdmulh => 29,
         BinaryOp::Swizzle => 30,
+        BinaryOp::FaddFast => 31,
+        BinaryOp::FsubFast => 32,
+        BinaryOp::FmulFast => 33,
     }
 }
 
@@ -1153,6 +1156,19 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             });
             w.varu32(slot.0);
         }
+        InstData::Fma { args } => {
+            w.u8(46);
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+            w.varu32(args[2].0);
+        }
+        InstData::VFma { shape, args } => {
+            w.u8(47);
+            w.u8(enc_vecshape(shape));
+            w.varu32(args[0].0);
+            w.varu32(args[1].0);
+            w.varu32(args[2].0);
+        }
     }
 }
 
@@ -1222,6 +1238,11 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
         44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
         45 => InstData::Fence { order: dec_ordering(r.u8()?)?, singlethread: true },
+        46 => InstData::Fma { args: [Value(r.varu32()?), Value(r.varu32()?), Value(r.varu32()?)] },
+        47 => InstData::VFma {
+            shape: dec_vecshape(r.u8()?)?,
+            args: [Value(r.varu32()?), Value(r.varu32()?), Value(r.varu32()?)],
+        },
         _ => return Err(invalid()),
     })
 }
@@ -1668,6 +1689,7 @@ pub(crate) fn write_function_mapped<M: IdMap>(w: &mut Writer<'_>, f: &Function, 
         Some(true) => 2,
     };
     let has_tail = !f.slots.is_empty()
+        || !f.debug_slot_map.is_empty()
         || !f.sigs.is_empty()
         || !f.switches.is_empty()
         || !f.ro_args.is_empty()
@@ -1687,12 +1709,20 @@ pub(crate) fn write_function_mapped<M: IdMap>(w: &mut Writer<'_>, f: &Function, 
     debug_assert!(f.opt_cap <= 3, "opt_cap {} exceeds 2-bit wire range", f.opt_cap);
     let has_ro_slices = !f.ro_slices.is_empty();
     let has_ro_slice_loads = !f.ro_slice_loads.is_empty();
+    let has_debug_slots = !f.debug_slot_map.is_empty();
     w.u8(
         (f.opt_cap & 0x03)
             | ((has_ro_slices as u8) << 2)
             | ((has_ro_slice_loads as u8) << 3)
-            | ((f.opt_size.bits() & 0x03) << 4),
+            | ((f.opt_size.bits() & 0x03) << 4)
+            | ((has_debug_slots as u8) << 6),
     );
+    if has_debug_slots {
+        w.len(f.debug_slot_map.len());
+        for slot in &f.debug_slot_map {
+            w.varu32(slot.0);
+        }
+    }
 
     w.len(f.insts.len());
     for inst in &f.insts {
@@ -1887,12 +1917,24 @@ pub(crate) fn read_function(
     let pre_opt = (flags & 0x04) != 0;
     let ptr_32 = (flags & 0x10) != 0;
     let opt_byte = r.u8()?;
-    if (opt_byte & !0x3F) != 0 {
+    if (opt_byte & !0x7F) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid Forge IR wire data (built by a newer forge)",
         ));
     }
+    let debug_slot_map = if opt_byte & 0x40 != 0 {
+        let (n, mut slots) = r.vec(1)?;
+        if !has_tail || n == 0 {
+            return Err(invalid());
+        }
+        for _ in 0..n {
+            slots.push(StackSlot(r.varu32()?));
+        }
+        slots.into_boxed_slice()
+    } else {
+        Box::default()
+    };
     let opt_cap = opt_byte & 0x03;
     let has_ro_slices = (opt_byte & 0x04) != 0;
     let has_ro_slice_loads = (opt_byte & 0x08) != 0;
@@ -2098,6 +2140,12 @@ pub(crate) fn read_function(
             (0, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
+    if debug_slot_map
+        .iter()
+        .any(|s| s.is_valid() && s.index() >= slots.len())
+    {
+        return Err(invalid());
+    }
     Ok((
         Function {
             name,
@@ -2112,6 +2160,7 @@ pub(crate) fn read_function(
             blocks,
             layout,
             slots,
+            debug_slot_map,
             sigs,
             switches,
             ro_args,

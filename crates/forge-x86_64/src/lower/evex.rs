@@ -474,12 +474,12 @@ impl<'a> Lower<'a> {
             (BinaryOp::Umin, false, false) => (&evex::VPMINUQ, true),
             (BinaryOp::Umax, false, true) => (&evex::VPMAXUD, true),
             (BinaryOp::Umax, false, false) => (&evex::VPMAXUQ, true),
-            (BinaryOp::Fadd, true, true) => (&evex::VADDPS, self.decls.commute_float_nans),
-            (BinaryOp::Fadd, true, false) => (&evex::VADDPD, self.decls.commute_float_nans),
-            (BinaryOp::Fsub, true, true) => (&evex::VSUBPS, false),
-            (BinaryOp::Fsub, true, false) => (&evex::VSUBPD, false),
-            (BinaryOp::Fmul, true, true) => (&evex::VMULPS, self.decls.commute_float_nans),
-            (BinaryOp::Fmul, true, false) => (&evex::VMULPD, self.decls.commute_float_nans),
+            (BinaryOp::Fadd | BinaryOp::FaddFast, true, true) => (&evex::VADDPS, self.decls.commute_float_nans),
+            (BinaryOp::Fadd | BinaryOp::FaddFast, true, false) => (&evex::VADDPD, self.decls.commute_float_nans),
+            (BinaryOp::Fsub | BinaryOp::FsubFast, true, true) => (&evex::VSUBPS, false),
+            (BinaryOp::Fsub | BinaryOp::FsubFast, true, false) => (&evex::VSUBPD, false),
+            (BinaryOp::Fmul | BinaryOp::FmulFast, true, true) => (&evex::VMULPS, self.decls.commute_float_nans),
+            (BinaryOp::Fmul | BinaryOp::FmulFast, true, false) => (&evex::VMULPD, self.decls.commute_float_nans),
             (BinaryOp::Fdiv, true, true) => (&evex::VDIVPS, false),
             (BinaryOp::Fdiv, true, false) => (&evex::VDIVPD, false),
             _ => return false,
@@ -1059,37 +1059,8 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::EvexTern { op: s.op, ll, rd, ra: idx, rb: a, rc: b, imm: 0 });
             }
             K::EvexFma => {
-                // `a * b + c` as `vfmadd231 rd, a, b` with `rd` starting as
-                // the addend `c`: an accumulator keeps its register. The
-                // emitter turns to `vfmadd213` when `rd` holds `a` or `b`.
-                // A single-use `fneg` of an input is folded into the sign
-                // of the product or the addend (`vfmsub`, `vfnmadd`,
-                // `vfnmsub`), as `_mm512_fmsub_ps` and friends are written.
-                let shape = if s.op.name.ends_with("ps") { VecShape::F32x16 } else { VecShape::F64x8 };
-                let mut neg = [false; 3];
-                let mut vals = [args[0], args[1], args[2]];
-                if ll == VecLen::L512 {
-                    for (v, n) in vals.iter_mut().zip(&mut neg) {
-                        if let Some(d) = self.fusable(*v, inst)
-                            && let InstData::VUnary { op: UnaryOp::Fneg, shape: sh, arg } = *self.f.inst(d)
-                            && sh == shape
-                        {
-                            self.fuse(d);
-                            *v = arg;
-                            *n = true;
-                        }
-                    }
-                }
-                let ps = shape == VecShape::F32x16;
-                let op = match (neg[0] != neg[1], neg[2]) {
-                    (false, false) => s.op,
-                    (false, true) => if ps { &evex::VFMSUB231PS } else { &evex::VFMSUB231PD },
-                    (true, false) => if ps { &evex::VFNMADD231PS } else { &evex::VFNMADD231PD },
-                    (true, true) => if ps { &evex::VFNMSUB231PS } else { &evex::VFNMSUB231PD },
-                };
                 let rd = self.vreg(self.f.first_result(inst));
-                let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
-                self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
+                self.lower_evex_fma(inst, s.op, ll, rd, [args[0], args[1], args[2]]);
             }
             K::EvexDot => {
                 let rd = self.vreg(self.f.first_result(inst));
@@ -1198,6 +1169,60 @@ impl<'a> Lower<'a> {
             _ => return unsupported(format!("AVX-512 intrinsic `{}`", spec.name)),
         }
         Ok(())
+    }
+
+    /// Lowers a 512-bit (or EVEX) FMA `a * b + c` as `vfmadd231{ps,pd}`,
+    /// folding single-use `vfneg` inputs into `vfmsub`/`vfnmadd`/`vfnmsub`.
+    pub(super) fn lower_evex_fma(
+        &mut self,
+        inst: Inst,
+        base_op: &'static EvexOp,
+        ll: VecLen,
+        rd: Reg,
+        args: [Value; 3],
+    ) {
+        let shape = if base_op.name.ends_with("ps") { VecShape::F32x16 } else { VecShape::F64x8 };
+        let mut neg = [false; 3];
+        let mut vals = args;
+        if ll == VecLen::L512 {
+            for (v, n) in vals.iter_mut().zip(&mut neg) {
+                if let Some(d) = self.fusable(*v, inst)
+                    && let InstData::VUnary { op: UnaryOp::Fneg, shape: sh, arg } = *self.f.inst(d)
+                    && sh == shape
+                {
+                    self.fuse(d);
+                    *v = arg;
+                    *n = true;
+                }
+            }
+        }
+        let ps = shape == VecShape::F32x16;
+        let op = match (neg[0] != neg[1], neg[2]) {
+            (false, false) => base_op,
+            (false, true) => {
+                if ps {
+                    &evex::VFMSUB231PS
+                } else {
+                    &evex::VFMSUB231PD
+                }
+            }
+            (true, false) => {
+                if ps {
+                    &evex::VFNMADD231PS
+                } else {
+                    &evex::VFNMADD231PD
+                }
+            }
+            (true, true) => {
+                if ps {
+                    &evex::VFNMSUB231PS
+                } else {
+                    &evex::VFNMSUB231PD
+                }
+            }
+        };
+        let (a, b, c) = (self.reg(vals[0]), self.reg(vals[1]), self.reg(vals[2]));
+        self.emit(MInst::EvexTern { op, ll, rd, ra: c, rb: a, rc: b, imm: 0 });
     }
 }
 
@@ -1586,6 +1611,50 @@ mod tests {
         forge_ir::verify::verify_module(&m).unwrap();
         let (_, f) = m.defined_funcs().next().unwrap();
         lower_with(f, &m.decls, features(X86Req::F)).unwrap().insts
+    }
+
+    #[test]
+    fn full_vector_memory_operands_keep_order_and_side_effects() {
+        for (expr, flags, effect, fold) in [
+            ("viadd.i64x8 x, v", "", "", true),
+            ("vbxor.i32x16 v, x", "", "", true),
+            ("visub.i64x8 v, x", "", "", true),
+            ("vfadd.f32x16 x, v", "", "", true),
+            ("vfdiv.f64x8 x, v", "", "", false),
+            ("vfdiv.f32x16 x, v", "", "", false),
+            ("viadd.i64x8 x, v", "volatile ", "", false),
+            ("viadd.i64x8 x, v", "", "store x, p", false),
+            ("viadd.i64x8 v, v", "", "", false),
+        ] {
+            let ins = lower_foundation(&format!(r#"
+func @binary(i64, i64) -> v512 export target_features "avx512f" {{
+block0(p: i64, q: i64):
+  x = load.v512 q
+  v = load.v512 {flags}p
+  {effect}
+  y = {expr}
+  return y
+}}
+"#));
+            assert_eq!(ins.iter().any(|i| matches!(i, MInst::EvexBinMem { ll: VecLen::L512, .. })), fold, "{expr}: {ins:?}");
+        }
+    }
+
+    #[test]
+    fn full_vector_symbol_load_keeps_rip_relative_addressing() {
+        let ins = lower_foundation(r#"
+data @words local rodata align 1 = "1234567812345678123456781234567812345678123456781234567812345678"
+func @binary(i64) -> v512 export target_features "avx512f" {
+block0(q: i64):
+  x = load.v512 q
+  p = symbol_addr @words
+  v = load.v512 p
+  y = vbxor.i32x16 x, v
+  return y
+}
+"#);
+        assert!(ins.iter().any(|i| matches!(i, MInst::LoadSymbol { .. })));
+        assert!(!ins.iter().any(|i| matches!(i, MInst::EvexBinMem { .. })));
     }
 
     #[test]

@@ -1968,8 +1968,11 @@ impl<'a> LowerCx<'a> {
                         | BinaryOp::Umin
                         | BinaryOp::Umax
                         | BinaryOp::Fadd
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fsub
+                        | BinaryOp::FsubFast
                         | BinaryOp::Fmul
+                        | BinaryOp::FmulFast
                         | BinaryOp::Fdiv
                         | BinaryOp::Fmin
                         | BinaryOp::Fmax
@@ -4501,6 +4504,9 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_BITSELECT);
                 self.emit_local_set(res.lo);
             }
+            InstData::Fma { .. } | InstData::VFma { .. } => {
+                return Err(CodegenError::Unsupported("fma/vfma instructions are not supported on wasm32".into()));
+            }
             InstData::Shuffle { args, idx } => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_local_get(self.slot(args[0]).lo);
@@ -6816,7 +6822,13 @@ impl<'a> LowerCx<'a> {
 
     // ------------------------------------------------------------------ binary ops
 
-    fn emit_binary(&mut self, bop: BinaryOp, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+    fn emit_binary(
+        &mut self,
+        bop: BinaryOp,
+        a: Value,
+        b: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
         let ty = self.val_ty(res);
         if ty == Type::I128 {
             return self.emit_binary_i128(bop, a, b, res);
@@ -7078,18 +7090,25 @@ impl<'a> LowerCx<'a> {
                 self.emit_op(op::SELECT);
                 self.emit_local_set(dst.lo);
             }
-            BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv | BinaryOp::Fcopysign => {
+            BinaryOp::Fadd
+            | BinaryOp::FaddFast
+            | BinaryOp::Fsub
+            | BinaryOp::FsubFast
+            | BinaryOp::Fmul
+            | BinaryOp::FmulFast
+            | BinaryOp::Fdiv
+            | BinaryOp::Fcopysign => {
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 let opc = match (ty, bop) {
-                    (Type::F32, BinaryOp::Fadd) => op::F32_ADD,
-                    (Type::F32, BinaryOp::Fsub) => op::F32_SUB,
-                    (Type::F32, BinaryOp::Fmul) => op::F32_MUL,
+                    (Type::F32, BinaryOp::Fadd | BinaryOp::FaddFast) => op::F32_ADD,
+                    (Type::F32, BinaryOp::Fsub | BinaryOp::FsubFast) => op::F32_SUB,
+                    (Type::F32, BinaryOp::Fmul | BinaryOp::FmulFast) => op::F32_MUL,
                     (Type::F32, BinaryOp::Fdiv) => op::F32_DIV,
                     (Type::F32, BinaryOp::Fcopysign) => op::F32_COPYSIGN,
-                    (Type::F64, BinaryOp::Fadd) => op::F64_ADD,
-                    (Type::F64, BinaryOp::Fsub) => op::F64_SUB,
-                    (Type::F64, BinaryOp::Fmul) => op::F64_MUL,
+                    (Type::F64, BinaryOp::Fadd | BinaryOp::FaddFast) => op::F64_ADD,
+                    (Type::F64, BinaryOp::Fsub | BinaryOp::FsubFast) => op::F64_SUB,
+                    (Type::F64, BinaryOp::Fmul | BinaryOp::FmulFast) => op::F64_MUL,
                     (Type::F64, BinaryOp::Fdiv) => op::F64_DIV,
                     (Type::F64, BinaryOp::Fcopysign) => op::F64_COPYSIGN,
                     _ => return Err(CodegenError::Unsupported(format!("{bop:?} on {ty}"))),
@@ -8582,7 +8601,14 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
-    fn emit_vbinary(&mut self, bop: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> Result<(), CodegenError> {
+    fn emit_vbinary(
+        &mut self,
+        bop: BinaryOp,
+        shape: VecShape,
+        a: Value,
+        b: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
         let sa = self.slot(a);
         let sb = self.slot(b);
         let dst = self.slot(res);
@@ -8651,13 +8677,13 @@ impl<'a> LowerCx<'a> {
             (VecShape::I64x2, BinaryOp::Iadd) => 206,
             (VecShape::I64x2, BinaryOp::Isub) => 209,
             (VecShape::I64x2, BinaryOp::Imul) => 213,
-            (VecShape::F32x4, BinaryOp::Fadd) => 228,
-            (VecShape::F32x4, BinaryOp::Fsub) => 229,
-            (VecShape::F32x4, BinaryOp::Fmul) => 230,
+            (VecShape::F32x4, BinaryOp::Fadd | BinaryOp::FaddFast) => 228,
+            (VecShape::F32x4, BinaryOp::Fsub | BinaryOp::FsubFast) => 229,
+            (VecShape::F32x4, BinaryOp::Fmul | BinaryOp::FmulFast) => 230,
             (VecShape::F32x4, BinaryOp::Fdiv) => 231,
-            (VecShape::F64x2, BinaryOp::Fadd) => 240,
-            (VecShape::F64x2, BinaryOp::Fsub) => 241,
-            (VecShape::F64x2, BinaryOp::Fmul) => 242,
+            (VecShape::F64x2, BinaryOp::Fadd | BinaryOp::FaddFast) => 240,
+            (VecShape::F64x2, BinaryOp::Fsub | BinaryOp::FsubFast) => 241,
+            (VecShape::F64x2, BinaryOp::Fmul | BinaryOp::FmulFast) => 242,
             (VecShape::F64x2, BinaryOp::Fdiv) => 243,
             _ => return Err(CodegenError::Unsupported(format!("vbinary {bop:?} on {shape}"))),
         };
@@ -8742,7 +8768,13 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
-    fn emit_vreduce(&mut self, bop: BinaryOp, shape: VecShape, arg: Value, res: Value) -> Result<(), CodegenError> {
+    fn emit_vreduce(
+        &mut self,
+        bop: BinaryOp,
+        shape: VecShape,
+        arg: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
         let src = self.slot(arg);
         let dst = self.slot(res);
         let extract = match shape {
@@ -8817,8 +8849,8 @@ impl<'a> LowerCx<'a> {
             match (shape, bop) {
                 (VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4, BinaryOp::Iadd) => self.emit_op(op::I32_ADD),
                 (VecShape::I64x2, BinaryOp::Iadd) => self.emit_op(op::I64_ADD),
-                (VecShape::F32x4, BinaryOp::Fadd) => self.emit_op(op::F32_ADD),
-                (VecShape::F64x2, BinaryOp::Fadd) => self.emit_op(op::F64_ADD),
+                (VecShape::F32x4, BinaryOp::Fadd | BinaryOp::FaddFast) => self.emit_op(op::F32_ADD),
+                (VecShape::F64x2, BinaryOp::Fadd | BinaryOp::FaddFast) => self.emit_op(op::F64_ADD),
                 _ => return Err(CodegenError::Unsupported(format!("vreduce {bop:?} on {shape}"))),
             }
         }

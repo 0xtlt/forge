@@ -66,6 +66,7 @@ impl<'a> Lower<'a> {
             | InstData::InsertLane { shape, .. }
             | InstData::VUnary { shape, .. }
             | InstData::VBinary { shape, .. }
+            | InstData::VFma { shape, .. }
             | InstData::VIcmp { shape, .. }
             | InstData::VFcmp { shape, .. }
             | InstData::VReduce { shape, .. }
@@ -137,6 +138,14 @@ impl<'a> Lower<'a> {
                 self.vunary512(op, shape, rd, rn)?;
             }
             InstData::VBinary { op, shape, args } => self.lower_vbinary512(inst, op, shape, args, rd)?,
+            InstData::VFma { shape, args } => {
+                let op = match shape {
+                    VecShape::F32x16 => &evex::VFMADD231PS,
+                    VecShape::F64x8 => &evex::VFMADD231PD,
+                    _ => return unsupported(format!("vfma.{shape}")),
+                };
+                self.lower_evex_fma(inst, op, VecLen::L512, rd, args);
+            }
             InstData::VIcmp { cc, shape, args } => {
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
@@ -222,6 +231,7 @@ impl<'a> Lower<'a> {
                         | BinaryOp::Smax
                         | BinaryOp::Umin
                         | BinaryOp::Umax
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fmin
                         | BinaryOp::Fmax
                 ) {
@@ -607,9 +617,7 @@ impl<'a> Lower<'a> {
         if self.try_fuse_evex_bcst_binary(inst, op, shape, args, rd) {
             return Ok(());
         }
-        let rn = self.reg(args[0]);
-        let rm = self.reg(args[1]);
-        self.vbinary512(op, shape, rd, rn, rm)
+        self.vbinary512(inst, op, shape, rd, args)
     }
 
     fn vshift_const_512(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, k: u8) -> R<()> {
@@ -899,7 +907,26 @@ impl<'a> Lower<'a> {
         Ok(false)
     }
 
-    fn vbinary512(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg, rm: Reg) -> R<()> {
+    /// Two independent, single-use loads leave one register free when
+    /// the second becomes a memory operand. Keep the original argument
+    /// order, including for floating-point operations with NaN inputs.
+    fn paired_load512(&mut self, [x, y]: [Value; 2], user: Inst) -> Option<AMode> {
+        let left = self.fusable(x, user)?;
+        if !matches!(self.f.inst(left), InstData::Load { ty: Type::V512, .. }) {
+            return None;
+        }
+        let d = self.fusable(y, user)?;
+        let InstData::Load { ty: Type::V512, addr, offset, .. } = *self.f.inst(d) else { return None };
+        // Preserve RIP-relative loads and independently scheduled stack reloads.
+        let base = self.f.value_inst_data(self.f.resolve(addr));
+        if matches!(base, Some(InstData::SymbolAddr { .. } | InstData::StackAddr { .. })) {
+            return None;
+        }
+        self.fuse(d);
+        Some(self.amode(addr, i64::from(offset), d))
+    }
+
+    fn vbinary512(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, rd: Reg, args: [Value; 2]) -> R<()> {
         let s = lane_index(shape);
         let f32s = shape == VecShape::F32x16;
         let native: Option<&'static EvexOp> = match op {
@@ -913,15 +940,28 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax => Some([&evex::VPMAXSB, &evex::VPMAXSW, &evex::VPMAXSD, &evex::VPMAXSQ][s]),
             BinaryOp::Umin => Some([&evex::VPMINUB, &evex::VPMINUW, &evex::VPMINUD, &evex::VPMINUQ][s]),
             BinaryOp::Umax => Some([&evex::VPMAXUB, &evex::VPMAXUW, &evex::VPMAXUD, &evex::VPMAXUQ][s]),
-            BinaryOp::Fadd => Some(if f32s { &evex::VADDPS } else { &evex::VADDPD }),
-            BinaryOp::Fsub => Some(if f32s { &evex::VSUBPS } else { &evex::VSUBPD }),
-            BinaryOp::Fmul => Some(if f32s { &evex::VMULPS } else { &evex::VMULPD }),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some(if f32s { &evex::VADDPS } else { &evex::VADDPD }),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some(if f32s { &evex::VSUBPS } else { &evex::VSUBPD }),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some(if f32s { &evex::VMULPS } else { &evex::VMULPD }),
             BinaryOp::Fdiv => Some(if f32s { &evex::VDIVPS } else { &evex::VDIVPD }),
             _ => None,
         };
         if let Some(o) = native.filter(|o| self.has(o)) {
+            // Long-latency divides benefit from scheduling the divisor
+            // load independently, especially for unaligned data.
+            if op != BinaryOp::Fdiv
+                && let Some(mem) = self.paired_load512(args, inst)
+            {
+                let rn = self.reg(args[0]);
+                self.emit(MInst::EvexBinMem { op: o, ll: VecLen::L512, rd, rn, mem });
+                return Ok(());
+            }
+            let rn = self.reg(args[0]);
+            let rm = self.reg(args[1]);
             return self.evex(o, rd, rn, rm, 0);
         }
+        let rn = self.reg(args[0]);
+        let rm = self.reg(args[1]);
         if op == BinaryOp::Imul && shape == VecShape::I64x8 {
             // No `vpmullq` (AVX512DQ): the low 64 bits of the product from
             // three 32x32 multiplies, `lo(a)*lo(b) + (hi(a)*lo(b) + lo(a)*hi(b)) << 32`.

@@ -48,6 +48,210 @@ fn rosetta_target() -> bool {
     has_std && Command::new("arch").args(["-x86_64", "/usr/bin/true"]).status().is_ok_and(|s| s.success())
 }
 
+/// A byte length just over 512 MiB looks like a single byte if the bit
+/// count is truncated to u32. Inspect the IR without allocating the arrays.
+#[test]
+fn raw_eq_keeps_the_full_length_of_large_arrays() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("large-raw-eq");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+const N: usize = (1 << 29) + 1;
+
+#[unsafe(no_mangle)]
+pub fn eq_large(a: &[u8; N], b: &[u8; N]) -> bool {
+    a == b
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "eq_large")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    assert!(ir.contains("iconst.i64 536870913") && ir.contains("call @memcmp("), "{ir}");
+}
+
+/// Exercise both target settings without requiring a wasm32 sysroot.
+#[test]
+fn wasm_raw_eq_respects_simd128() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wasm-raw-eq");
+    let src = dir.join("eq.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, lang_items, intrinsics)]
+#![allow(internal_features)]
+#![no_core]
+
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+#[lang = "copy"]
+pub trait Copy {}
+#[rustc_intrinsic]
+pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool;
+
+#[unsafe(no_mangle)]
+pub fn eq48(a: &[u8; 48], b: &[u8; 48]) -> bool {
+    unsafe { raw_eq(a, b) }
+}
+"#).unwrap();
+    for (feature, simd) in [("-simd128", false), ("+simd128", true)] {
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_DUMP_IR", "1")
+            .env("FORGE_DUMP_FILTER", "eq48")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(format!("-Ctarget-feature={feature}"))
+            .args(["--edition=2024", "--target=wasm32-unknown-unknown", "--crate-type=lib", "-O", "--emit=obj", "-o"])
+            .arg(dir.join("eq.o")).arg(&src).output().unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{feature}: {ir}");
+        assert_eq!(ir.contains("load.v128"), simd, "{feature}: {ir}");
+        assert_eq!(ir.contains("call @memcmp("), !simd, "{feature}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A packed field has less alignment than its type. On SSE2 a spurious
+/// align16 can fold a load into a faulting memory operand of paddq.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn packed_aggregate_copy_uses_the_field_alignment() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("packed-aggregate-copy");
+    let src = dir.join("packed.rs");
+    let exe = dir.join("packed");
+    std::fs::write(&src, r#"
+#[repr(C, packed)]
+pub struct Packet {
+    header: u8,
+    body: [u128; 2],
+}
+
+#[repr(align(64))]
+struct Aligned(Packet);
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn add_body(dst: &mut [u64; 4], src: &Packet) {
+    // Both arrays are 32 initialized bytes and allow every bit pattern.
+    let v: [u64; 4] = unsafe { std::mem::transmute(src.body) };
+    dst[0] = dst[0].wrapping_add(v[0]);
+    dst[1] = dst[1].wrapping_add(v[1]);
+    dst[2] = dst[2].wrapping_add(v[2]);
+    dst[3] = dst[3].wrapping_add(v[3]);
+}
+fn main() {
+    let a = Aligned(Packet { header: 7, body: [4, 6] });
+    let mut b = [0; 4];
+    add_body(&mut b, &a.0);
+    assert_eq!(b, [4, 0, 6, 0]);
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "add_body")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Ctarget-cpu=x86-64", "-Copt-level=3", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = Command::new(&exe).current_dir(&dir).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{run:?}\n{ir}");
+    for line in ir.lines().filter(|l| l.contains("load.") && l.ends_with("+1")) {
+        assert!(!line.contains("aligned") && !line.contains("align16"), "{line}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn raw_eq_compares_both_ends_of_short_arrays() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("short-raw-eq");
+    let src = dir.join("eq.rs");
+    let exe = dir.join("eq");
+    std::fs::write(&src, r#"
+#[inline(never)]
+fn equal<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+    a == b
+}
+
+fn check<const N: usize>() {
+    let a = [0u8; N];
+    let mut b = a;
+    assert!(equal(&a, &b));
+    for i in 0..N {
+        b[i] = 1;
+        assert!(!equal(&a, &b));
+        b[i] = 0;
+    }
+}
+
+fn main() {
+    check::<24>();
+    check::<25>();
+    check::<31>();
+    check::<32>();
+    check::<33>();
+}
+"#).unwrap();
+    let out = rustc().env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=3", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(&exe).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(run.status.success(), "{run:?}");
+}
+
+/// Only a borrow of the local itself should force a stack slot at O0.
+#[test]
+fn reborrowing_a_field_keeps_the_pointer_in_ssa_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("reborrow-ssa");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn borrow_field(pair: &mut (u64, u64)) -> &mut u64 {
+    &mut pair.1
+}
+
+#[unsafe(no_mangle)]
+pub fn borrow_local(x: u64) -> u64 {
+    read(&x)
+}
+
+#[inline(never)]
+fn read(x: &u64) -> u64 {
+    *x
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "borrow_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=0", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let field = ir.split("func @borrow_field(").nth(1).unwrap().split("\n}").next().unwrap();
+    let local = ir.split("func @borrow_local(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!field.contains("stack_addr"), "{field}");
+    assert!(local.contains("stack_addr"), "{local}");
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.
@@ -3276,11 +3480,63 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+mod debuginfo;
+
+#[test]
+fn debuginfo_omits_reassigned_and_promoted_values() {
+    use object::{Object as _, ObjectSection as _};
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("debug-reassigned");
+    let src = dir.join("reassigned.rs");
+    std::fs::write(
+        &src,
+        r#"#[inline(never)]
+#[unsafe(no_mangle)]
+pub fn probe(arg: u32) -> u32 {
+    let mut rewritten = arg;
+    std::hint::black_box(&rewritten);
+    rewritten = rewritten.wrapping_add(1);
+    std::hint::black_box(&rewritten);
+    let promoted = arg.wrapping_add(2);
+    rewritten.wrapping_add(promoted)
+}
+"#,
+    )
+    .unwrap();
+    let obj = dir.join("reassigned.o");
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--crate-type=lib",
+            "-Copt-level=2",
+            "-Cdebuginfo=2",
+            "-Csplit-debuginfo=off",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(&obj)
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bytes = std::fs::read(&obj).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let strings = file.section_by_name(".debug_str").unwrap().data().unwrap();
+    for name in [b"rewritten".as_slice(), b"promoted"] {
+        assert!(!strings.split(|&b| b == 0).any(|s| s == name));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Regression test for debuginfo locals:
 /// - Functions with an uninhabited argument do not panic at `-Copt-level=0 -Cdebuginfo=2`.
 /// - Local functions keep bare DWARF names (no undocumented crate prefix), so
-///   `b small_leaf` resolves and `.debug_info` omits variable DIEs at non-full
-///   debuginfo or `-O1+`.
+///   `b small_leaf` resolves. Non-full debug levels omit variable DIEs.
 /// - `prologue_end` lands after prelude argument spills so breaking by function
 ///   name (`b small_leaf`) shows exact argument values in `lldb`.
 #[test]
@@ -3361,12 +3617,11 @@ fn main() {
         assert!(v.status.success(), "dwarfdump --verify failed:\n{}\n{}", String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&v.stderr));
     }
 
-    // 2. Non-full debuginfo (-Cdebuginfo=1, line-tables-only) and -O2 -Cdebuginfo=2:
-    //    bare name `small_leaf` and zero variable DIEs (abbrev only has tags 1 and 2).
+    // 2. Limited and line-table modes keep the bare name and omit variable DIEs.
     for (label, flags) in [
         ("g1-o0", vec!["-Copt-level=0", "-Cdebuginfo=1"]),
         ("lt-o0", vec!["-Copt-level=0", "-Cdebuginfo=line-tables-only"]),
-        ("g2-o2", vec!["-Copt-level=2", "-Cdebuginfo=2"]),
+        ("g1-o2", vec!["-Copt-level=2", "-Cdebuginfo=1"]),
     ] {
         let obj = dir.join(format!("vars-{label}.o"));
         let mut cmd = rustc();
@@ -7579,6 +7834,329 @@ pub unsafe fn pcmp_avx_all(a: __m128i, la: i32, b: __m128i, lb: i32, out_m: *mut
         );
         let stdout = String::from_utf8_lossy(&run.stdout);
         assert!(stdout.starts_with("sse42 strings: ") && !stdout.contains("0000000000000000"), "O{level}: {stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Loops using scalar `f32::mul_add` / `f64::mul_add` lower to first-class IR
+/// `fma` and auto-vectorize to `vfma` (`vfmadd*` on x86-64 `+fma,+avx2`,
+/// NEON `fmla` on AArch64) with exact single-rounded IEEE-754 results.
+#[test]
+fn scalar_mul_add_loops_auto_vectorize_to_vfma() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("vectorize-scalar-fma");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+use std::hint::black_box as bb;
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn fma3_f32(a: &[f32], b: &[f32], c: &[f32], out: &mut [f32]) {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len());
+    for i in 0..n {
+        out[i] = a[i].mul_add(b[i], c[i]);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn fma3_f64(a: &[f64], b: &[f64], c: &[f64], out: &mut [f64]) {
+    let n = a.len().min(b.len()).min(c.len()).min(out.len());
+    for i in 0..n {
+        out[i] = a[i].mul_add(b[i], c[i]);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn axpy_f32(alpha: f32, x: &[f32], y: &mut [f32]) {
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        y[i] = alpha.mul_add(x[i], y[i]);
+    }
+}
+
+fn main() {
+    let eps32 = f32::from_bits(0x3580_0000); // 2^-20
+    let a32 = vec![1.0f32 + eps32; 41];
+    let b32 = vec![1.0f32 - eps32; 41];
+    let c32 = vec![-1.0f32; 41];
+    let mut o32 = vec![0.0f32; 41];
+    fma3_f32(bb(&a32), bb(&b32), bb(&c32), bb(&mut o32));
+    let want32 = -f32::from_bits(0x2b80_0000); // -2^-40
+    assert!(o32.iter().all(|&v| v.to_bits() == want32.to_bits()));
+
+    let mut y32 = vec![-1.0f32; 41];
+    axpy_f32(bb(1.0f32 + eps32), bb(&b32), bb(&mut y32));
+    assert!(y32.iter().all(|&v| v.to_bits() == want32.to_bits()));
+
+    let eps64 = 2.0f64.powi(-30);
+    let a64 = vec![1.0f64 + eps64; 41];
+    let b64 = vec![1.0f64 - eps64; 41];
+    let c64 = vec![-1.0f64; 41];
+    let mut o64 = vec![0.0f64; 41];
+    fma3_f64(bb(&a64), bb(&b64), bb(&c64), bb(&mut o64));
+    let want64 = -2.0f64.powi(-60);
+    assert!(o64.iter().all(|&v| v.to_bits() == want64.to_bits()));
+    println!("ok");
+}
+"#,
+    )
+    .unwrap();
+
+    let extra: &[&str] = if cfg!(target_arch = "x86_64") { &["-Ctarget-feature=+fma,+avx2"] } else { &[] };
+
+    // 1. Check post-opt Forge IR emits `vfma` for all three kernels.
+    for (func, want) in [
+        ("fma3_f32", if cfg!(target_arch = "x86_64") { "vfma.f32x8" } else { "vfma.f32x4" }),
+        ("fma3_f64", if cfg!(target_arch = "x86_64") { "vfma.f64x4" } else { "vfma.f64x2" }),
+        ("axpy_f32", if cfg!(target_arch = "x86_64") { "vfma.f32x8" } else { "vfma.f32x4" }),
+    ] {
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_PRINT_AFTER", "layout")
+            .env("FORGE_PRINT_FUNC", func)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "--emit=obj", "-o"])
+            .arg(dir.join(format!("{func}.o")))
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{func}: {}", String::from_utf8_lossy(&out.stderr));
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains(want), "{func}: expected `{want}` in IR:\n{ir}");
+    }
+
+    // 2. Link & run on hardware when the host supports the target features.
+    #[cfg(target_arch = "x86_64")]
+    let can_run = std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let can_run = true;
+    if can_run {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "-o"])
+            .arg(&exe)
+            .args(extra)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "link: {}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "run: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stable `f32::algebraic_add` / `f32::algebraic_mul` (and `f64`) preserve
+/// reassociation/contraction semantics through Forge IR, vectorize with 4x
+/// multi-accumulator SIMD and FMA (`vfmadd231ps`/`vfmadd231pd` on x86-64
+/// `+avx2,+fma`), while strict IEEE `+` / `*` stay ordered.
+#[test]
+fn algebraic_fp_dot_product_vectorizes_with_multi_accumulators_and_fma() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("algebraic-fp-dot");
+    let src = dir.join("probe.rs");
+    std::fs::write(
+        &src,
+        r#"
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f32_alg(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| acc.algebraic_add(x.algebraic_mul(y)))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f64_alg(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).fold(0.0f64, |acc, (&x, &y)| acc.algebraic_add(x.algebraic_mul(y)))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn sum_f32_alg(s: &[f32]) -> f32 {
+    s.iter().fold(0.0f32, |acc, &x| acc.algebraic_add(x))
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn dot_f32_strict(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).fold(0.0f32, |acc, (&x, &y)| acc + x * y)
+}
+
+fn main() {
+    let a32: Vec<f32> = (0..100).map(|i| ((i % 9) as f32) - 4.0).collect();
+    let b32: Vec<f32> = (0..100).map(|i| ((i % 7) as f32) - 3.0).collect();
+    let a64: Vec<f64> = (0..100).map(|i| ((i % 9) as f64) - 4.0).collect();
+    let b64: Vec<f64> = (0..100).map(|i| ((i % 7) as f64) - 3.0).collect();
+    for n in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 100] {
+        let expect_dot32: f32 = a32[..n].iter().zip(&b32[..n]).map(|(&x, &y)| x * y).sum();
+        let expect_dot64: f64 = a64[..n].iter().zip(&b64[..n]).map(|(&x, &y)| x * y).sum();
+        let expect_sum32: f32 = a32[..n].iter().copied().sum();
+        assert_eq!(dot_f32_alg(&a32[..n], &b32[..n]), expect_dot32, "dot_f32_alg n={n}");
+        assert_eq!(dot_f64_alg(&a64[..n], &b64[..n]), expect_dot64, "dot_f64_alg n={n}");
+        assert_eq!(sum_f32_alg(&a32[..n]), expect_sum32, "sum_f32_alg n={n}");
+        assert_eq!(dot_f32_strict(&a32[..n], &b32[..n]), expect_dot32, "dot_f32_strict n={n}");
+    }
+    println!("ok");
+}
+"#,
+    )
+    .unwrap();
+
+    let obj = dir.join("probe.o");
+    let mut cmd = rustc();
+    cmd.env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_PRINT_AFTER", "layout")
+        .env("FORGE_PRINT_FUNC", "dot_f32_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "-Copt-level=3",
+            "-Cpanic=abort",
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(&obj);
+    #[cfg(target_arch = "x86_64")]
+    cmd.arg("-Ctarget-feature=+avx2,+fma");
+    let out = cmd.arg(&src).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ir = String::from_utf8_lossy(&out.stderr);
+    let alg_ir = ir
+        .split("func @dot_f32_alg(")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let strict_ir = ir
+        .split("func @dot_f32_strict(")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(
+            alg_ir.contains("vfmul_fast.f32x8"),
+            "expected vfmul_fast.f32x8:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vfadd_fast.f32x8"),
+            "expected vfadd_fast.f32x8:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vreduce_fadd_fast.f32x8"),
+            "expected vreduce_fadd_fast.f32x8:\n{alg_ir}"
+        );
+        assert!(
+            !alg_ir.contains("extractlane"),
+            "algebraic dot must not extract lanes:\n{alg_ir}"
+        );
+        assert!(
+            strict_ir.contains("extractlane"),
+            "strict dot must stay ordered:\n{strict_ir}"
+        );
+        assert!(
+            !strict_ir.contains("vreduce_fadd_fast"),
+            "strict dot must not emit vreduce_fadd_fast:\n{strict_ir}"
+        );
+
+        if let Ok(od) = Command::new("objdump")
+            .args(["-d", "-M", "intel"])
+            .arg(&obj)
+            .output()
+            && od.status.success()
+        {
+            let asm = String::from_utf8_lossy(&od.stdout).to_ascii_lowercase();
+            let alg_asm = asm
+                .split("<dot_f32_alg>:")
+                .nth(1)
+                .or_else(|| asm.split("<_dot_f32_alg>:").nth(1))
+                .unwrap()
+                .split("\n\n")
+                .next()
+                .unwrap();
+            let fma_count = alg_asm.matches("vfmadd231ps").count();
+            assert!(
+                fma_count >= 4,
+                "expected >= 4 vfmadd231ps in dot_f32_alg:\n{alg_asm}"
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert!(
+            alg_ir.contains("vfmul_fast.f32x4"),
+            "expected vfmul_fast.f32x4:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vfadd_fast.f32x4"),
+            "expected vfadd_fast.f32x4:\n{alg_ir}"
+        );
+        assert!(
+            alg_ir.contains("vreduce_fadd_fast.f32x4"),
+            "expected vreduce_fadd_fast.f32x4:\n{alg_ir}"
+        );
+        assert!(
+            !alg_ir.contains("extractlane"),
+            "algebraic dot must not extract lanes:\n{alg_ir}"
+        );
+        assert!(
+            strict_ir.contains("extractlane"),
+            "strict dot must stay ordered:\n{strict_ir}"
+        );
+    }
+
+    // Build and run natively when the host supports the requested features.
+    let run_host = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            true
+        }
+    };
+    if run_host {
+        let exe = dir.join(if cfg!(windows) { "probe.exe" } else { "probe" });
+        let mut run_cmd = rustc();
+        run_cmd
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2024", "-Copt-level=3", "-o"])
+            .arg(&exe);
+        #[cfg(target_arch = "x86_64")]
+        run_cmd.arg("-Ctarget-feature=+avx2,+fma");
+        let build = run_cmd.arg(&src).output().unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), "ok");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

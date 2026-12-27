@@ -339,7 +339,15 @@ fn match_val_expr(
     };
     let (a, b) = (f.resolve(a), f.resolve(b));
     let op_ok = if elem_ty.is_float() {
-        matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul)
+        matches!(
+            op,
+            BinaryOp::Fadd
+                | BinaryOp::FaddFast
+                | BinaryOp::Fsub
+                | BinaryOp::FsubFast
+                | BinaryOp::Fmul
+                | BinaryOp::FmulFast
+        )
     } else {
         match op {
             BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Isub => true,

@@ -271,6 +271,9 @@ impl<'a> Lower<'a> {
                 if self.try_lower_qword_minmax(inst, op, shape, args, rd) {
                     return Ok(());
                 }
+                if op == BinaryOp::Iadd && shape == VecShape::I32x4 && self.try_word_dot(inst, args, rd) {
+                    return Ok(());
+                }
                 if op == BinaryOp::Iadd && self.try_rounded_average(inst, shape, args, rd) {
                     return Ok(());
                 }
@@ -320,6 +323,12 @@ impl<'a> Lower<'a> {
                 if op == BinaryOp::Bxor && self.fuse_xor3(inst, shape.bits(), args, rd) {
                     return Ok(());
                 }
+                // Contract algebraic `vfadd_fast`/`vfsub_fast` with a single-use
+                // `vfmul_fast` operand into 128- or 256-bit FMA3 (`vfmadd231*` /
+                // `vfmsub231*` / `vfnmadd231*`) when `+fma` is enabled.
+                if self.try_lower_vec_fma(inst, op, shape, args, rd) {
+                    return Ok(());
+                }
                 // EVEX `{1toN}` broadcast folding for single-use `Splat(Load(scalar32/64))`.
                 if self.try_fuse_evex_bcst_binary(inst, op, shape, args, rd) {
                     return Ok(());
@@ -327,7 +336,7 @@ impl<'a> Lower<'a> {
                 if shape.bits() == 256 {
                     // Fuse `vaddpd/vsubpd(unpcklpd_256(a, b), unpckhpd_256(a, b))` -> `vhaddpd/vhsubpd(a, b)`
                     // (emitted by stdarch `_mm256_hadd_pd` / `_mm256_hsub_pd`).
-                    if matches!(op, BinaryOp::Fadd | BinaryOp::Fsub)
+                    if matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast | BinaryOp::Fsub | BinaryOp::FsubFast)
                         && shape == VecShape::F64x4
                         && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
                         && d1 != d2
@@ -345,7 +354,7 @@ impl<'a> Lower<'a> {
                         let rm = self.reg(y1);
                         self.consume(x2);
                         self.consume(y2);
-                        let sop = if op == BinaryOp::Fadd { sse::HADDPD } else { sse::HSUBPD };
+                        let sop = if matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast) { sse::HADDPD } else { sse::HSUBPD };
                         self.emit(MInst::VexAlu256 { op: sop, rd, rn, rm });
                         return Ok(());
                     }
@@ -381,7 +390,7 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 // zip1(x, y) + zip2(x, y) = [x0 + x1, y0 + y1]: haddpd.
-                if op == BinaryOp::Fadd
+                if matches!(op, BinaryOp::Fadd | BinaryOp::FaddFast)
                     && shape == VecShape::F64x2
                     && let (Some(d1), Some(d2)) = (self.fusable(args[0], inst), self.fusable(args[1], inst))
                     && d1 != d2
@@ -409,10 +418,11 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::VAlu { op: o, comm: op == BinaryOp::Iadd, rd, rn, rm });
                     return Ok(());
                 }
-                let fp_comm = matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
-                    && (self.decls.commute_float_nans
-                        || self.is_known_non_nan_vec(args[0], shape)
-                        || self.is_known_non_nan_vec(args[1], shape));
+                let fp_comm = matches!(op, BinaryOp::FaddFast | BinaryOp::FmulFast)
+                    || (matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
+                        && (self.decls.commute_float_nans
+                            || self.is_known_non_nan_vec(args[0], shape)
+                            || self.is_known_non_nan_vec(args[1], shape)));
                 if let Some((o, comm)) = self.native_vbinary128(op, shape, fp_comm) {
                     if let Some(mem) = self.v128_mem_operand(args[1], inst) {
                         let rn = self.reg(args[0]);
@@ -428,6 +438,16 @@ impl<'a> Lower<'a> {
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 self.vbinary(op, shape, fp_comm, rd, rn, rm)?;
+            }
+            InstData::VFma { shape, args } => {
+                let kind = match shape {
+                    VecShape::F32x4 => FmaKind::Ps128,
+                    VecShape::F64x2 => FmaKind::Pd128,
+                    VecShape::F32x8 => FmaKind::Ps256,
+                    VecShape::F64x4 => FmaKind::Pd256,
+                    _ => return unsupported(format!("vfma.{shape}")),
+                };
+                self.lower_fma3(inst, FmaOp::Fmadd, kind, rd, args)?;
             }
             InstData::VIcmp { cc, shape, args } => {
                 if shape.bits() == 256 {
@@ -564,17 +584,93 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Contract algebraic `FaddFast`/`FsubFast` with a single-use `FmulFast`
+    /// operand into a single FMA3 instruction when `+fma` is enabled.
+    /// Contraction is gated on BOTH the multiply and the add/sub being
+    /// algebraic/fast (`FmulFast` + `FaddFast`/`FsubFast`), matching Rust's
+    /// `fadd_algebraic`/`fmul_algebraic` semantics so strict IEEE `Fmul`
+    /// rounding is never silently altered.
+    fn try_lower_vec_fma(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> bool {
+        if !self.c.fma {
+            return false;
+        }
+        let kind = match shape {
+            VecShape::F32x4 => FmaKind::Ps128,
+            VecShape::F64x2 => FmaKind::Pd128,
+            VecShape::F32x8 => FmaKind::Ps256,
+            VecShape::F64x4 => FmaKind::Pd256,
+            _ => return false,
+        };
+        // Check `args[1]` first so accumulator-first reductions
+        // `vfadd_fast(acc, vfmul_fast(x, y))` bind `rc = acc` and reuse its
+        // register for `vfmadd231*` with zero copies.
+        let cands: [(Value, Value, FmaOp); 2] = match op {
+            BinaryOp::FaddFast => [
+                (args[1], args[0], FmaOp::Fmadd),
+                (args[0], args[1], FmaOp::Fmadd),
+            ],
+            BinaryOp::FsubFast => [
+                (args[1], args[0], FmaOp::Fnmadd),
+                (args[0], args[1], FmaOp::Fmsub),
+            ],
+            _ => return false,
+        };
+        for (mul_val, other_val, fma_op) in cands {
+            let Some(d) = self.fusable(mul_val, inst) else {
+                continue;
+            };
+            let InstData::VBinary {
+                op: BinaryOp::FmulFast,
+                shape: ms,
+                args: [x, y],
+            } = *self.f.inst(d)
+            else {
+                continue;
+            };
+            if ms != shape {
+                continue;
+            }
+            self.fuse(d);
+            let ra = self.reg(x);
+            let rb = if self.f.resolve(x) == self.f.resolve(y) {
+                self.consume(y);
+                ra
+            } else {
+                self.reg(y)
+            };
+            let rc = self.reg(other_val);
+            self.emit(MInst::Fma {
+                op: fma_op,
+                kind,
+                rd,
+                ra,
+                rb,
+                rc,
+            });
+            return true;
+        }
+        false
+    }
+
     /// The reduction of a vector by an associative and commutative operation
-    /// the lanes have natively (wrapping add, integer min and max, and float
-    /// min/max), folded in halves: the high 128 bits onto the low ones, the
-    /// high qword (`pshufd`), the high dword, then shifts within the low dword,
-    /// and lane 0 read once. A byte sum ends in `psadbw`, which adds the eight
-    /// low bytes exactly: its low byte is their wrapping sum. `log2(lanes)`
-    /// vector operations instead of an extract and a scalar operation per
-    /// lane, in one dependency chain. Float min/max use the left-biased
-    /// vector op: a numeric lane always wins, and if every lane is NaN the
-    /// leftmost one (quieted) is returned, matching the ordered scalar fold.
-    /// Returns `false` (and emits nothing) for the other reductions.
+    /// the lanes have natively (wrapping add, integer min and max, algebraic
+    /// `fadd_fast`, and float min/max), folded in halves: the high 128 bits
+    /// onto the low ones, the high qword (`pshufd`), the high dword, then
+    /// shifts within the low dword, and lane 0 read once. A byte sum ends in
+    /// `psadbw`, which adds the eight low bytes exactly: its low byte is their
+    /// wrapping sum. `log2(lanes)` vector operations instead of an extract and
+    /// a scalar operation per lane, in one dependency chain. Float min/max use
+    /// the left-biased vector op: a numeric lane always wins, and if every
+    /// lane is NaN the leftmost one (quieted) is returned, matching the ordered
+    /// scalar fold. Returns `false` (and emits nothing) for the other
+    /// reductions.
     pub(super) fn vreduce_tree(&mut self, op: BinaryOp, shape: VecShape, rd: Reg, rn: Reg) -> R<bool> {
         // Lean Wave 31 `band_reduce_*`/`bor_reduce_*`/`bxor_reduce_*`/`imul_reduce_*`:
         // any grouping and order of an associative, commutative operation
@@ -584,7 +680,7 @@ impl<'a> Lower<'a> {
             BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => !shape.is_float(),
             BinaryOp::Imul => !shape.is_float() && (shape.lane_bits() < 64 || self.c.avx2),
             BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => !shape.is_float(),
-            BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
+            BinaryOp::FaddFast | BinaryOp::Fmin | BinaryOp::Fmax => shape.is_float(),
             _ => false,
         };
         if !native || !(shape.bits() == 128 || (shape.bits() == 256 && self.c.avx)) {
@@ -2020,7 +2116,12 @@ impl<'a> Lower<'a> {
         Some(self.amode(addr, i64::from(offset), d))
     }
 
-    fn native_vbinary128(&self, op: BinaryOp, shape: VecShape, fp_comm: bool) -> Option<(SseOp, bool)> {
+    fn native_vbinary128(
+        &self,
+        op: BinaryOp,
+        shape: VecShape,
+        fp_comm: bool,
+    ) -> Option<(SseOp, bool)> {
         let s = size_of(shape) as usize;
         let f32s = shape == VecShape::F32x4;
         match op {
@@ -2038,9 +2139,9 @@ impl<'a> Lower<'a> {
             BinaryOp::Smax if s < 3 => Some(([sse::PMAXSB, sse::PMAXSW, sse::PMAXSD][s], true)),
             BinaryOp::Umin if s < 3 => Some(([sse::PMINUB, sse::PMINUW, sse::PMINUD][s], true)),
             BinaryOp::Umax if s < 3 => Some(([sse::PMAXUB, sse::PMAXUW, sse::PMAXUD][s], true)),
-            BinaryOp::Fadd => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, fp_comm)),
-            BinaryOp::Fsub => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
-            BinaryOp::Fmul => Some((if f32s { sse::MULPS } else { sse::MULPD }, fp_comm)),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some((if f32s { sse::ADDPS } else { sse::ADDPD }, fp_comm)),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some((if f32s { sse::SUBPS } else { sse::SUBPD }, false)),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some((if f32s { sse::MULPS } else { sse::MULPD }, fp_comm)),
             BinaryOp::Fdiv => Some((if f32s { sse::DIVPS } else { sse::DIVPD }, false)),
             _ => None,
         }
@@ -2230,6 +2331,112 @@ impl<'a> Lower<'a> {
         }
         self.fuse(d);
         Some(self.reg(lo))
+    }
+
+    /// Each dword holds two signed words. Adding the products of the
+    /// low and high words in wrapping i32 arithmetic is exactly pmaddwd,
+    /// including the pair of products of two -32768 values.
+    fn try_word_dot(&mut self, inst: Inst, args: [Value; 2], rd: Reg) -> bool {
+        let shape = VecShape::I32x4;
+        let binary = |v, user, want| {
+            let d = self.fusable(v, user)?;
+            let InstData::VBinary { op, shape: s, args } = *self.f.inst(d) else { return None };
+            (op == want && s == shape).then_some((d, args))
+        };
+        let shift = |v, user, want| {
+            let (d, [x, n]) = binary(v, user, want)?;
+            (self.splat_const_of(n, shape) == Some(16)).then_some((d, self.f.resolve(x), n))
+        };
+        let product = |v| {
+            let (p, [a, b]) = binary(v, inst, BinaryOp::Imul)?;
+            let (sa, x, na) = shift(a, p, BinaryOp::Sshr)?;
+            let (sb, y, nb) = shift(b, p, BinaryOp::Sshr)?;
+            Some(([p, sa, sb], [x, y], [na, nb]))
+        };
+        let Some(left) = product(args[0]) else { return false };
+        let Some(right) = product(args[1]) else { return false };
+        for (([p, a, b], [x, y], n), (high, [u, v], m)) in [(left, right), (right, left)] {
+            let Some((sx, rx, nx)) = shift(x, a, BinaryOp::Ishl) else { continue };
+            let Some((sy, ry, ny)) = shift(y, b, BinaryOp::Ishl) else { continue };
+            if (rx, ry) != (u, v) && (rx, ry) != (v, u) {
+                continue;
+            }
+            for d in [p, a, b, sx, sy].into_iter().chain(high) {
+                self.fuse(d);
+            }
+            for value in [u, v, nx, ny].into_iter().chain(n).chain(m) {
+                self.consume(value);
+            }
+            let rn = self.reg(rx);
+            let rm = self.reg(ry);
+            self.emit(MInst::VAlu { op: sse::PMADDWD, comm: true, rd, rn, rm });
+            return true;
+        }
+        false
+    }
+
+    /// An arithmetic shift after a shuffle into the high byte of every
+    /// lane sign-extends the selected bytes. Both halves must widen one
+    /// contiguous prefix of the same source, in order.
+    fn signed_byte_input(&self, v: Value, user: Inst) -> Option<(SseOp, Value, [Inst; 5], [Value; 5])> {
+        let inst = self.fusable(v, user)?;
+        let InstData::VConcat { args: [lo, hi] } = *self.f.inst(inst) else { return None };
+        let half = |v, high| {
+            let shift = self.fusable(v, inst)?;
+            let InstData::VBinary { op: BinaryOp::Sshr, shape, args: [a, amount] } = *self.f.inst(shift) else {
+                return None;
+            };
+            let (op, to) = match (shape, self.splat_const(amount, shape)?) {
+                (VecShape::I16x8, 8) => (sse::PMOVSXBW, 2),
+                (VecShape::I32x4, 24) => (sse::PMOVSXBD, 4),
+                _ => return None,
+            };
+            let shuffle = self.fusable(a, shift)?;
+            let InstData::Shuffle { args: [src, zero], idx } = *self.f.inst(shuffle) else { return None };
+            if self.splat_const(zero, VecShape::I64x2) != Some(0) {
+                return None;
+            }
+            // The shift discards the low bytes of each shuffled lane.
+            let first = if high { 16 / to } else { 0 };
+            for (lane, bytes) in idx.chunks_exact(to).enumerate() {
+                if bytes[to - 1] as usize != first + lane {
+                    return None;
+                }
+            }
+            Some((op, self.f.resolve(src), shift, shuffle, zero, amount))
+        };
+        let (op, src, sl, pl, zl, al) = half(lo, false)?;
+        let (other, dup, sh, ph, zh, ah) = half(hi, true)?;
+        if op != other || src != dup || sl == sh || pl == ph {
+            return None;
+        }
+        Some((op, src, [inst, sl, sh, pl, ph], [zl, zh, al, ah, dup]))
+    }
+
+    /// Keep a signed byte product in three AVX2 instructions when
+    /// both inputs can be read directly by the widening operations.
+    fn try_signed_byte_product(&mut self, inst: Inst, args: [Value; 2], mul: SseOp, rd: Reg) -> bool {
+        let Some(a) = self.signed_byte_input(args[0], inst) else { return false };
+        let Some(b) = self.signed_byte_input(args[1], inst) else { return false };
+        let [rn, rm] = [a, b].map(|(op, src, defs, dead)| {
+            for d in defs {
+                self.fuse(d);
+            }
+            for v in dead {
+                self.consume(v);
+            }
+            let rd = self.new_vec();
+            let read_bytes = if op == sse::PMOVSXBD { 8 } else { 16 };
+            if let Some(mem) = self.pmovzx_mem_operand(src, inst, read_bytes) {
+                self.emit(MInst::VexUnMem256 { op, rd, mem });
+            } else {
+                let rn = self.reg(src);
+                self.emit(MInst::VexUn256 { op, rd, rn });
+            }
+            rd
+        });
+        self.emit(MInst::VexAlu256 { op: mul, rd, rn, rm });
+        true
     }
 
     /// Matches `VConcat(Shuffle([src, 0], lo), Shuffle([src, 0], hi))` into one AVX2 `vpmovzx* ymm, xmm`.
@@ -3616,7 +3823,14 @@ impl<'a> Lower<'a> {
         self.emit(MInst::VexAlu256 { op: or_op, rd, rn: t1, rm: t2 });
     }
 
-    fn lower_vbinary256(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, args: [Value; 2], rd: Reg) -> R<()> {
+    fn lower_vbinary256(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        args: [Value; 2],
+        rd: Reg,
+    ) -> R<()> {
         if self.try_lower_duplicated_u16_shift_256(inst, op, shape, args, rd) {
             return Ok(());
         }
@@ -3677,9 +3891,21 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(o) = self.native_vbinary256(op, shape) {
+            if matches!(o, sse::PMULLW | sse::PMULLD) && self.try_signed_byte_product(inst, args, o, rd) {
+                return Ok(());
+            }
             let comm = match op {
-                BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Iadd | BinaryOp::Imul
-                | BinaryOp::Smin | BinaryOp::Smax | BinaryOp::Umin | BinaryOp::Umax => true,
+                BinaryOp::Band
+                | BinaryOp::Bor
+                | BinaryOp::Bxor
+                | BinaryOp::Iadd
+                | BinaryOp::Imul
+                | BinaryOp::Smin
+                | BinaryOp::Smax
+                | BinaryOp::Umin
+                | BinaryOp::Umax
+                | BinaryOp::FaddFast
+                | BinaryOp::FmulFast => true,
                 BinaryOp::Fadd | BinaryOp::Fmul => {
                     self.decls.commute_float_nans
                         || self.is_known_non_nan_vec(args[0], shape)
@@ -4319,9 +4545,9 @@ impl<'a> Lower<'a> {
             BinaryOp::Band => Some(if self.c.avx2 { sse::PAND } else { sse::ANDPS }),
             BinaryOp::Bor => Some(if self.c.avx2 { sse::POR } else { sse::ORPS }),
             BinaryOp::Bxor => Some(if self.c.avx2 { sse::PXOR } else { sse::XORPS }),
-            BinaryOp::Fadd => Some(if f32s { sse::ADDPS } else { sse::ADDPD }),
-            BinaryOp::Fsub => Some(if f32s { sse::SUBPS } else { sse::SUBPD }),
-            BinaryOp::Fmul => Some(if f32s { sse::MULPS } else { sse::MULPD }),
+            BinaryOp::Fadd | BinaryOp::FaddFast => Some(if f32s { sse::ADDPS } else { sse::ADDPD }),
+            BinaryOp::Fsub | BinaryOp::FsubFast => Some(if f32s { sse::SUBPS } else { sse::SUBPD }),
+            BinaryOp::Fmul | BinaryOp::FmulFast => Some(if f32s { sse::MULPS } else { sse::MULPD }),
             BinaryOp::Fdiv => Some(if f32s { sse::DIVPS } else { sse::DIVPD }),
             BinaryOp::Iadd if self.c.avx2 => Some([sse::PADDB, sse::PADDW, sse::PADDD, sse::PADDQ][s]),
             BinaryOp::Isub if self.c.avx2 => Some([sse::PSUBB, sse::PSUBW, sse::PSUBD, sse::PSUBQ][s]),
@@ -5926,6 +6152,104 @@ block0(a: v128):
         let insts = lower(src_vpmovzxwd);
         assert_eq!(n(&insts, |i| matches!(i, MInst::VexUn256 { op: sse::PMOVZXWD, .. })), 1, "{insts:#?}");
         assert_eq!(n(&insts, |i| matches!(i, MInst::VConcat { .. })), 0, "{insts:#?}");
+    }
+
+    #[test]
+    fn pmaddwd_requires_matching_products_of_both_signed_halves() {
+        let body = r#"
+  k = vconst 0x1000000010, 0x1000000010
+  ax = vishl.i32x4 a, k
+  bx = vishl.i32x4 b, k
+  al = vsshr.i32x4 ax, k
+  bl = vsshr.i32x4 bx, k
+  ah = vsshr.i32x4 a, k
+  bh = vsshr.i32x4 b, k
+  lo = vimul.i32x4 al, bl
+  hi = vimul.i32x4 bh, ah
+  r = viadd.i32x4 hi, lo"#;
+        let count = |s: &str| n(&f128(s), |i| matches!(i, MInst::VAlu { op: sse::PMADDWD, .. }));
+        assert_eq!(count(body), 1);
+        assert_eq!(count(&body.replace("hi, lo", "lo, hi")), 1);
+        for wrong in [
+            body.replace("bh = vsshr", "bh = vushr"),
+            body.replace("ax = vishl.i32x4 a", "ax = vishl.i32x4 b"),
+            body.replace("0x1000000010", "0x100000000f"),
+            body.replace("viadd", "visub"),
+        ] {
+            assert_eq!(count(&wrong), 0);
+        }
+    }
+
+    #[test]
+    fn signed_byte_product_needs_contiguous_lanes_from_each_source() {
+        for (dst_bytes, shape, wide, expected) in [
+            (2, "i16x8", "i16x16", sse::PMOVSXBW),
+            (4, "i32x4", "i32x8", sse::PMOVSXBD),
+        ] {
+            let idx = |base| {
+                let mut mask = [16u8; 16];
+                for (i, dst) in mask.chunks_exact_mut(dst_bytes).enumerate() {
+                    dst[dst_bytes - 1] = (base + i) as u8;
+                }
+                mask
+            };
+            let lo = idx(0);
+            let hi = idx(16 / dst_bytes);
+            let amount = (dst_bytes - 1) * 8;
+            let ir = format!(r#"
+func @f(v128, v128) -> v256 export target_features "avx2" {{
+block0(a: v128, b: v128):
+  z = vconst 0, 0
+  l = shuffle a, z, {lo:?}
+  h = shuffle a, z, {hi:?}
+  c = iconst.i{bits} {amount}
+  k = splat.{shape} c
+  x = vsshr.{shape} l, k
+  y = vsshr.{shape} h, k
+  a2 = vconcat x, y
+  m = shuffle b, z, {lo:?}
+  n = shuffle b, z, {hi:?}
+  a3 = vsshr.{shape} m, k
+  b3 = vsshr.{shape} n, k
+  b2 = vconcat a3, b3
+  r = vimul.{wide} a2, b2
+  return r
+}}
+"#, bits = dst_bytes * 8);
+            let count = |s: &str| n(&lower(s), |i| matches!(i, MInst::VexUn256 { op, .. } if *op == expected));
+            assert_eq!(count(&ir), 2);
+            let mut swapped = hi;
+            swapped.swap(15, 15 - dst_bytes);
+            for wrong in [
+                ir.replace("h = shuffle a", "h = shuffle b"),
+                ir.replace("y = vsshr", "y = vushr"),
+                ir.replace(&format!("{hi:?}"), &format!("{swapped:?}")),
+                ir.replace("vconcat x, y", "vconcat y, x"),
+                ir.replace("a2, b2", "a2, a2"),
+                ir.replace("y = vsshr", "y = vishl"),
+                ir.replace(&format!(" {amount}\n"), " 3\n"),
+            ] {
+                assert_eq!(count(&wrong), 0, "{wrong}");
+            }
+            let load = if expected == sse::PMOVSXBD {
+                "d = load.i64 p\n  a = splat.i64x2 d"
+            } else {
+                "a = load.v128 p"
+            };
+            let mem_ir = ir
+                .replace("@f(v128, v128)", "@f(i64, v128)")
+                .replace("block0(a: v128, b: v128):", &format!("block0(p: i64, b: v128):\n  {load}"));
+            let folded = |s: &str| n(&lower(s), |i| matches!(i, MInst::VexUnMem256 { op, .. } if *op == expected));
+            assert_eq!(folded(&mem_ir), 1);
+            for unfused in [
+                mem_ir.replace(" p\n", " volatile p\n"),
+                mem_ir.replace("  r = vimul", "  store b, p\n  r = vimul"),
+                mem_ir.replace("  return r", "  store a, p\n  return r"),
+            ] {
+                assert_eq!(folded(&unfused), 0, "{unfused}");
+                assert_eq!(count(&unfused), 2, "{unfused}");
+            }
+        }
     }
 
     #[test]

@@ -41,9 +41,106 @@ pub fn line_row(lines: &mut Vec<(u32, u64)>, cur: &mut u64, at: u32, loc: u64) {
     }
 }
 
+/// Only claim stack locations after a full machine store in the entry
+/// block. Stop at its first call or terminator: following a value through
+/// joins, other stack adjustments or epilogues would need dataflow.
+pub struct DebugStores {
+    slots: Vec<(u32, u32)>, // byte size, PC just after the initializing store
+    end: Option<u32>,
+}
+
+impl DebugStores {
+    pub fn new(f: &forge_ir::Function) -> Option<Box<Self>> {
+        if f.debug_slot_map.is_empty() {
+            return None;
+        }
+        let slots = f.slots.iter().map(|s| (s.size, 0)).collect();
+        Some(Box::new(Self { slots, end: None }))
+    }
+
+    pub fn reset(&mut self) {
+        self.end = None;
+        for (_, start) in &mut self.slots {
+            *start = 0;
+        }
+    }
+
+    pub fn store(&mut self, slot: u32, offset: i64, bytes: u32, pc: u32) {
+        if self.end.is_none()
+            && let Some((size, start)) = self.slots.get_mut(slot as usize)
+        {
+            if offset == 0 && *size == bytes && *start == 0 {
+                *start = pc;
+            } else {
+                // Partial or repeated stores cannot prove a single location.
+                *start = u32::MAX;
+            }
+        }
+    }
+
+    pub fn stop(&mut self, pc: u32) {
+        self.end.get_or_insert(pc);
+    }
+
+    pub fn truncate(&mut self, pc: u32) {
+        if let Some(end) = &mut self.end {
+            *end = (*end).min(pc);
+        }
+    }
+
+    pub fn remap(&mut self, mut map: impl FnMut(&mut u32)) {
+        if let Some(end) = &mut self.end {
+            map(end);
+            for (_, start) in &mut self.slots {
+                if *start != 0 && *start != u32::MAX {
+                    map(start);
+                }
+            }
+        }
+    }
+
+    pub fn ranges(&self) -> Box<[std::ops::Range<u32>]> {
+        let end = self.end.unwrap_or(0);
+        self.slots
+            .iter()
+            .map(|&(_, start)| {
+                if start > 0 && start < end {
+                    start..end
+                } else {
+                    0..0
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_entry_stores_have_ranges() {
+        let mut f = forge_ir::Function::default();
+        for _ in 0..4 {
+            f.create_stack_slot(4, 4);
+        }
+        assert!(DebugStores::new(&f).is_none());
+        f.debug_slot_map = (0..4).map(forge_ir::StackSlot::new).collect();
+        let mut stores = DebugStores::new(&f).unwrap();
+        stores.store(0, 0, 4, 8);
+        stores.store(1, 0, 2, 10);
+        stores.store(2, 0, 4, 12);
+        stores.store(2, 0, 4, 16);
+        stores.stop(20);
+        stores.store(3, 0, 4, 24);
+        stores.stop(28);
+        stores.remap(|pc| *pc -= 4);
+        assert_eq!(&*stores.ranges(), &[4..16, 0..0, 0..0, 0..0]);
+        stores.truncate(4);
+        assert!(stores.ranges().iter().all(|r| r.is_empty()));
+        stores.reset();
+        assert!(stores.ranges().iter().all(|r| r.is_empty()));
+    }
 
     #[test]
     fn locations_follow_removed_instructions() {

@@ -85,7 +85,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         return false;
     }
     let x86_64 = cx.decls.x86_64;
-    let mut changed = false;
+    let mut changed = skip_masked_steps(f);
+    if x86_64 && cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None {
+        changed |= unroll_zero_scan(f);
+    }
     for (h, b) in crate::vectorize::two_block_loops(f) {
         changed |= try_memset(f, h, b, x86_64) || try_memset_countdown(f, h, b, x86_64);
     }
@@ -96,6 +99,170 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     }
     let bit = bit_loops(f);
     changed | bit | copy_loops(f, cx)
+}
+
+/// Amortize the bounds check of an early-exit byte scan. Even with eight
+/// iterations left, the first nonzero byte may be the last readable one.
+/// Keep the conditional branch after every load and leave the tail alone.
+fn unroll_zero_scan(f: &mut Function) -> bool {
+    const WIDTH: usize = 8;
+    for pos in 0..f.layout.len() {
+        let h = f.layout[pos];
+        let &[idx] = f.block_params(h) else { continue };
+        if f.value_type(idx) != Type::I64 || f.resolve(idx) != idx { continue; }
+        let &[cmp, term] = f.block_insts(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        let b = then_dest.block;
+        if b == h || b == else_dest.block || !f.block_params(b).is_empty() || f.value_inst(cond) != Some(cmp) {
+            continue;
+        }
+        let end = match *f.inst(cmp) {
+            InstData::Icmp { cc: IntCC::Ult, args: [i, n] } | InstData::Icmp { cc: IntCC::Ugt, args: [n, i] }
+                if f.resolve(i) == idx && f.resolve(n) != idx => f.resolve(n),
+            _ => continue,
+        };
+        // The step constant may have sunk from the preheader. No other
+        // instruction may be skipped on the eight-way path.
+        let body = f.block_insts(b);
+        let body = match body {
+            [first, rest @ ..] if matches!(f.inst(*first), InstData::Iconst { .. }) => rest,
+            _ => body,
+        };
+        let &[inc, addr, load, branch] = body else { continue };
+        let InstData::Brif { cond, then_dest: bad, else_dest: back } = *f.inst(branch) else { continue };
+        if back.block != h || bad.block == h || bad.block == b || !f.list(bad.args).is_empty()
+            || f.value_inst(cond) != Some(load) || !matches!(f.inst(inc), InstData::Binary { op: BinaryOp::Iadd, .. })
+            || f.value_inst(f.list(back.args)[0]) != Some(inc) || step_from(f, f.first_result(inc), idx) != Some(1) {
+            continue;
+        }
+        let InstData::Load { ty: Type::I8, flags, addr: p, offset: 0 } = *f.inst(load) else { continue };
+        if flags.contains(MemFlags::VOLATILE) || f.value_inst(p) != Some(addr) { continue; }
+        let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(addr) else { continue };
+        let base = if f.resolve(x) == idx { f.resolve(y) } else if f.resolve(y) == idx { f.resolve(x) } else { continue };
+        let local = |v| f.resolve(v) == idx || f.value_inst(v).is_some_and(|i| f.block_insts(b).contains(&i));
+        if local(base) || local(end) || f.entry_block() == Some(b) || Cfg::compute(f).preds(b) != [h]
+            || f.layout_insts().any(|(bb, i)| bb != b && bb != h && f.inst_args(i).iter().copied().any(local)) {
+            continue;
+        }
+        let guard = f.create_block();
+        let lanes: [Block; WIDTH] = std::array::from_fn(|_| f.create_block());
+        f.layout.splice(pos+1..pos+1, std::iter::once(guard).chain(lanes));
+        *edge_mut(f, term, 0) = f.block_call(guard, &[]);
+        let (ci, width) = make_const(f, Type::I64, WIDTH as u128).unwrap();
+        let (sub, left) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [end, idx] }, Type::I64);
+        let (test, enough) = make1(f, InstData::Icmp { cc: IntCC::Uge, args: [left, width] }, Type::I8);
+        let first = f.block_call(lanes[0], &[]);
+        let check = f.make_inst(InstData::Brif { cond: enough, then_dest: first, else_dest: then_dest }, &[]);
+        for i in [ci, sub, test, check] { f.append_inst(guard, i); }
+        let (add, pointer) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, idx] }, Type::I64);
+        f.append_inst(lanes[0], add);
+        for (off, &lane) in lanes.iter().enumerate() {
+            let dest = if let Some(&next) = lanes.get(off+1) {
+                f.block_call(next, &[])
+            } else {
+                let (add, advanced) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [idx, width] }, Type::I64);
+                f.append_inst(lane, add);
+                f.block_call(h, &[advanced])
+            };
+            let (read, byte) = make1(f, InstData::Load { ty: Type::I8, addr: pointer, offset: off as i32, flags }, Type::I8);
+            let stop = f.make_inst(InstData::Brif { cond: byte, then_dest: bad, else_dest: dest }, &[]);
+            f.append_inst(lane, read);
+            f.append_inst(lane, stop);
+        }
+        return true;
+    }
+    false
+}
+
+/// In a counted loop, skip the iterations whose only effect is to
+/// increment the counter. Iterate over multiples of two directly. The
+/// work on an even index can still branch out, including on overflow.
+fn skip_masked_steps(f: &mut Function) -> bool {
+    let mut cfg = None;
+    for pos in 0..f.layout.len() {
+        let gate = f.layout[pos];
+        let Some(test) = f.terminator(gate) else { continue };
+        let InstData::Brif { cond, then_dest: skip, else_dest: take } = *f.inst(test) else { continue };
+        let Some(&InstData::Binary { op: BinaryOp::Band, args: [i, mask] }) = f.value_inst_data(cond) else { continue };
+        let (i, mask) = (f.resolve(i), f.resolve(mask));
+        let ValueDef::Param(h, slot) = f.value_def(i) else { continue };
+        let slot = slot as usize;
+        let ty = f.value_type(i);
+        if h != skip.block || !matches!(ty, Type::I32 | Type::I64) || iconst_sext(f, mask) != Some(1) {
+            continue;
+        }
+        let work = take.block;
+        let &[cmp, branch] = f.block_insts(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(branch) else { continue };
+        if else_dest.block == gate || then_dest.block != gate || f.value_inst(cond) != Some(cmp) {
+            continue;
+        }
+        let n = match *f.inst(cmp) {
+            InstData::Icmp { cc: IntCC::Ult, args: [x, n] } | InstData::Icmp { cc: IntCC::Ugt, args: [n, x] }
+                if f.resolve(x) == i => f.resolve(n),
+            _ => continue,
+        };
+        // A limit carried by the loop can change on each visit.
+        if f.block_params(h).contains(&n) || f.entry_block().is_some_and(|b| [h, gate, work].contains(&b)) {
+            continue;
+        }
+        let graph = cfg.get_or_insert_with(|| Cfg::compute(f));
+        if graph.preds(gate) != [h] || graph.preds(work) != [gate] || graph.preds(h).len() != 3 {
+            continue;
+        }
+        let Some(&pre) = graph.preds(h).iter().find(|&&b| b != gate && b != work) else { continue };
+        let Some(jump) = f.terminator(pre) else { continue };
+        let InstData::Jump { dest } = *f.inst(jump) else { continue };
+        if iconst_sext(f, f.resolve(f.list(dest.args)[slot])) != Some(0) {
+            continue;
+        }
+        let Some(last) = f.terminator(work) else { continue };
+        let back = match *f.inst(last) {
+            InstData::Jump { dest } if dest.block == h => dest,
+            InstData::Brif { then_dest, else_dest, .. } if (then_dest.block == h) != (else_dest.block == h) => {
+                if then_dest.block == h { then_dest } else { else_dest }
+            }
+            _ => continue,
+        };
+        let next = f.resolve(f.list(skip.args)[slot]);
+        if step_from(f, next, i) != Some(1) || f.resolve(f.list(back.args)[slot]) != next
+            || f.list(skip.args).iter().enumerate().any(|(s, &v)| s != slot && f.resolve(v) != f.block_params(h)[s])
+            || f.block_insts(gate).iter().any(|&a| !matches!(f.inst(a),
+                InstData::Iconst { .. } | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Band, .. } | InstData::Brif { .. }))
+        {
+            continue;
+        }
+        // The scaled index can wrap on the exit test for the maximum
+        // unsigned bound. It must not be used there or after the loop.
+        if f.layout_insts().any(|(b, inst)| b != work && b != gate && inst != cmp
+            && f.inst_args(inst).iter().any(|&v| f.resolve(v) == i)) {
+            continue;
+        }
+        // ceil(n/2) without wrapping n+1. The entry value stays zero.
+        let (ci, one) = make_const(f, ty, 1).unwrap();
+        let (sh, half) = make1(f, InstData::Binary { op: BinaryOp::Ushr, args: [n, one] }, ty);
+        let (lo, bit) = make1(f, InstData::Binary { op: BinaryOp::Band, args: [n, one] }, ty);
+        let (add, count) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [half, bit] }, ty);
+        let ins = &mut f.blocks[pre.index()].insts;
+        let at = ins.len() - 1;
+        ins.splice(at..at, [ci, sh, lo, add]);
+        let k = f.make_value(ty, ValueDef::Param(h, slot as u16));
+        f.blocks[h.index()].params[slot] = k;
+        let (scale, original) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [k, k] }, ty);
+        let (step, advance) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [k, one] }, ty);
+        f.blocks[gate.index()].insts.splice(..0, [scale, step]);
+        *f.inst_mut(cmp) = InstData::Icmp { cc: IntCC::Ult, args: [k, count] };
+        *f.inst_mut(test) = InstData::Jump { dest: take };
+        // The exit edge may share its argument list with the backedge.
+        let mut args = f.list(back.args).to_vec();
+        args[slot] = advance;
+        let edge_index = usize::from(edge(f, last, 0).block != h);
+        edge_mut(f, last, edge_index).args = f.make_list(&args);
+        f.replace_uses(i, original);
+        resolve_aliases(f);
+        return true;
+    }
+    false
 }
 
 /// Most instructions in the body of a copy loop.
@@ -2002,6 +2169,106 @@ fn try_bit_loop_one(f: &mut Function) -> bool {
 mod fill_tests {
     use super::*;
     use forge_interp::{Interpreter, Val};
+
+    #[test]
+    fn masked_iterations_preserve_checked_arithmetic_and_early_exits() {
+        let src = "func @sum(i64, i64) -> i64 export {
+block0(n: i64, base: i64):
+  zero = iconst.i64 0
+  jump block1(zero, base)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  one = iconst.i64 1
+  next = iadd i, one
+  bit = band i, one
+  brif bit, block1(next, acc), block3
+block3:
+  sum, carry = uadd_overflow acc, i
+  brif carry, block5, block1(next, sum)
+block4:
+  return acc
+block5:
+  return next
+}";
+        let after = fill_pass(src, true);
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        for n in (0..35).chain([u64::MAX]) {
+            for base in [0, 7, u64::MAX-5, u64::MAX] {
+                if n == u64::MAX && base < u64::MAX-5 { continue; }
+                let run = |m| Interpreter::new(m).call("sum", &[Val::u64(n), Val::u64(base)]).unwrap();
+                assert_eq!(run(&before), run(&after));
+            }
+        }
+        for bad in [
+            src.replace("zero, base", "base, base"),
+            src.replace("block2, block4", "block2, block2"),
+            src.replace("i, n", "i, acc"),
+            src.replace("return acc", "return i"),
+            src.replace("next, acc", "next, i"),
+            src.replace("block1(next, sum)", "block1(i, sum)"),
+            src.replace("bit = band", "store acc, base\n  bit = band"),
+        ] {
+            fill_pass(&bad, false);
+        }
+    }
+
+    #[test]
+    fn bounded_scan_stops_before_the_first_inaccessible_byte() {
+        let src = "func @scan(ptr, i64, i64) -> i8 export {
+block0(base: ptr, start: i64, end: i64):
+  one = iconst.i64 1
+  jump block1(start)
+block1(i: i64):
+  more = icmp ugt end, i
+  brif more, block2, block3
+block2:
+  next = iadd one, i
+  p = iadd base, i
+  byte = load.i8 p
+  brif byte, block4, block1(next)
+block3:
+  zero = iconst.i8 0
+  return zero
+block4:
+  fail = iconst.i8 1
+  return fail
+}";
+        let after = fill_pass_target(src, true, true);
+        // Constant sinking moves the induction step into the body.
+        let sunk = src.replace("  one = iconst.i64 1\n", "")
+            .replace("block2:\n", "block2:\n  one = iconst.i64 1\n");
+        fill_pass_target(&sunk, true, true);
+        fill_pass_target(&sunk.replace("iconst.i64 1", "iconst.i64 2"), true, false);
+        fill_pass_target(&sunk.replace("load.i8 p", "load.i8 volatile p"), true, false);
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        for start in [0, 1, 5] {
+            for end in 0..35 {
+                for mismatch in 0..=end {
+                    let run = |m| {
+                        let mut vm = Interpreter::new(m);
+                        let len = (mismatch + 1).max(start + 1);
+                        let base = vm.mem.malloc(len).unwrap();
+                        let bytes = vm.mem.slice_mut(base, len).unwrap();
+                        bytes.fill(0);
+                        bytes[mismatch.max(start) as usize] = 1;
+                        vm.call("scan", &[Val::ptr(base), Val::u64(start), Val::u64(end)]).unwrap()
+                    };
+                    assert_eq!(run(&before), run(&after));
+                }
+            }
+        }
+        for bad in [
+            src.replace("load.i8 p", "load.i8 volatile p"),
+            src.replace("one, i", "one, base"),
+            src.replace("base, i", "next, i"),
+            src.replace("return fail", "return byte"),
+            src.replace("return fail", "low = trunc.i8 i\n  return low"),
+        ] {
+            fill_pass_target(&bad, true, false);
+        }
+    }
 
     const BYTE_FILL: &str = "func @fill(ptr, i64, i64, i8) export {
 block0(base: ptr, start: i64, end: i64, byte: i8):
