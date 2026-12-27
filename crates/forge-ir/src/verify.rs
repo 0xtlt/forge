@@ -139,6 +139,7 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             return Err("instruction results out of range".into());
         }
     }
+    let mut needs_cycle_check = false;
     for (k, vd) in f.values.iter().enumerate() {
         // Passes leave a dead value's position stale (a removed block
         // parameter); the defining entity must still exist.
@@ -151,6 +152,9 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
             ValueDef::Alias(t) => {
                 value(t)?;
+                // A chain that strictly decreases the value index must
+                // terminate. Check the actual edges, including dead values.
+                needs_cycle_check |= t.index() >= k;
                 // An alias renames a value: `replace_uses` (the only way a
                 // pass makes one) asserts that the two types are equal.
                 // Passes read an operand's own type without resolving it
@@ -168,25 +172,27 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             _ => {}
         }
     }
-    // Alias chains end (`Function::resolve` would loop forever on a cycle).
-    let mut state = vec![0u8; nv]; // 0 new, 1 on the current chain, 2 ends
-    for start in 0..nv {
-        let mut v = start;
-        while state[v] == 0 {
-            state[v] = 1;
-            match f.values[v].def {
-                ValueDef::Alias(t) => v = t.index(),
-                _ => break,
+    if needs_cycle_check {
+        // Alias chains end (`Function::resolve` would loop forever on a cycle).
+        let mut state = vec![0u8; nv]; // 0 new, 1 on the current chain, 2 ends
+        for start in 0..nv {
+            let mut v = start;
+            while state[v] == 0 {
+                state[v] = 1;
+                match f.values[v].def {
+                    ValueDef::Alias(t) => v = t.index(),
+                    _ => break,
+                }
             }
-        }
-        if state[v] == 1 && matches!(f.values[v].def, ValueDef::Alias(_)) {
-            return Err(format!("v{v}: alias cycle"));
-        }
-        let mut v = start;
-        while state[v] == 1 {
-            state[v] = 2;
-            if let ValueDef::Alias(t) = f.values[v].def {
-                v = t.index();
+            if state[v] == 1 && matches!(f.values[v].def, ValueDef::Alias(_)) {
+                return Err(format!("v{v}: alias cycle"));
+            }
+            let mut v = start;
+            while state[v] == 1 {
+                state[v] = 2;
+                if let ValueDef::Alias(t) = f.values[v].def {
+                    v = t.index();
+                }
             }
         }
     }
@@ -502,6 +508,18 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         None
                     }
                 }
+                InstData::Fma { args } => {
+                    let (a, bt, ct) = (t(args[0]), t(args[1]), t(args[2]));
+                    if !matches!(a, Type::F32 | Type::F64) {
+                        Some(format!("fma requires f32 or f64 operands, got {a}"))
+                    } else if a != bt || a != ct {
+                        Some(format!("fma operands {a}, {bt} and {ct} differ"))
+                    } else if res(0) != a {
+                        Some("fma result type mismatch".into())
+                    } else {
+                        None
+                    }
+                }
                 InstData::Overflow { args, .. } => {
                     (t(args[0]) != t(args[1]) || !t(args[0]).is_int()).then(|| "overflow op operand types".into())
                 }
@@ -660,6 +678,16 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                         check_vbinary(op, shape)
                     }
                 }
+                InstData::VFma { shape, args } => {
+                    let vty = shape.vec_type();
+                    if !shape.is_float() {
+                        Some(format!("vfma.{shape} requires a float shape"))
+                    } else if t(args[0]) != vty || t(args[1]) != vty || t(args[2]) != vty || res(0) != vty {
+                        Some(format!("vfma.{shape} operands/result must be {vty}"))
+                    } else {
+                        None
+                    }
+                }
                 InstData::VIcmp { shape, args, .. } => {
                     let vty = shape.vec_type();
                     (t(args[0]) != vty || t(args[1]) != vty || res(0) != vty || shape.is_float())
@@ -691,7 +719,7 @@ pub fn verify_function(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), 
                 InstData::VReduce { op, shape, arg } => {
                     use BinaryOp::*;
                     let ok = if shape.is_float() {
-                        matches!(op, Fadd | Fmin | Fmax)
+                        matches!(op, Fadd | FaddFast | Fmin | Fmax)
                     } else {
                         matches!(op, Iadd | Smin | Smax | Umin | Umax | Band | Bor | Bxor | Imul)
                     };
@@ -779,7 +807,7 @@ fn check_vunary(op: UnaryOp, shape: VecShape) -> Option<String> {
 fn check_vbinary(op: BinaryOp, shape: VecShape) -> Option<String> {
     use BinaryOp::*;
     let ok = if shape.is_float() {
-        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign)
+        matches!(op, Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign | FaddFast | FsubFast | FmulFast)
     } else {
         matches!(op, Iadd | Isub | Imul | Band | Bor | Bxor | Ishl | Ushr | Sshr | Rotl | Rotr | Smin | Smax | Umin | Umax)
             || (matches!(op, Sqdmulh | Sqrdmulh) && matches!(shape, VecShape::I16x8 | VecShape::I32x4))
@@ -804,7 +832,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::AtomicRmw { ty, .. }
         | InstData::AtomicCas { ty, .. } => &[ty],
         InstData::Binary { args, .. } | InstData::Select { args, .. } => &[t(args[0])],
-        InstData::VSelect { args } => &[t(args[0])],
+        InstData::Fma { args } | InstData::VSelect { args } => &[t(args[0])],
         InstData::Overflow { args, .. } => &[t(args[0]), Type::I8],
         InstData::Icmp { .. } | InstData::Fcmp { .. } => &[Type::I8],
         InstData::Vconst { .. } | InstData::Shuffle { .. } => &[Type::V128],
@@ -821,6 +849,7 @@ fn result_mismatch(f: &Function, inst: Inst, ptr_ty: Type) -> Option<String> {
         | InstData::InsertLane { shape, .. }
         | InstData::VUnary { shape, .. }
         | InstData::VBinary { shape, .. }
+        | InstData::VFma { shape, .. }
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. } => match shape.vec_type() {
             Type::V128 => &[Type::V128],
@@ -881,6 +910,34 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_chains_in_both_directions_must_end() {
+        let mut f = Function::default();
+        let entry = f.append_block();
+        let root = f.append_block_param(entry, Type::I32);
+        let mut last = root;
+        for _ in 0..1024 {
+            last = f.make_value(Type::I32, ValueDef::Alias(last));
+        }
+        check_indices(&f, None).unwrap();
+
+        // A forward edge can lead to the same root or close a long cycle.
+        let first = Value(1);
+        f.values[first.index()].def = ValueDef::Alias(last);
+        f.values[last.index()].def = ValueDef::Alias(root);
+        check_indices(&f, None).unwrap();
+        f.values[last.index()].def = ValueDef::Alias(Value(last.0 - 1));
+        assert!(check_indices(&f, None).unwrap_err().contains("alias cycle"));
+        f.values[first.index()].def = ValueDef::Alias(first);
+        assert!(check_indices(&f, None).unwrap_err().contains("alias cycle"));
+
+        f.values[first.index()].def = ValueDef::Alias(root);
+        f.values[first.index()].ty = Type::I64;
+        assert!(check_indices(&f, None).is_err());
+        f.values[first.index()].def = ValueDef::Alias(Value::INVALID);
+        assert!(check_indices(&f, None).is_err());
+    }
 
     #[test]
     fn block_parameters_past_the_u16_index_range_are_rejected() {

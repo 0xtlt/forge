@@ -2,6 +2,64 @@
 
 mod common;
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn full_vector_operands_preserve_order_and_overlapping_loads() {
+    require_cc!();
+    if !common::test_triple().starts_with("x86_64") || !std::is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let ir = r#"
+func @differences(i64, i64, i64) export target_features "avx512f" {
+block0(p: i64, q: i64, dst: i64):
+  x = load.v512 p
+  y = load.v512 q
+  d = visub.i64x8 x, y
+  store d, dst
+  return
+}
+
+func @replace_right(i64, i64, i64) export target_features "avx512f" {
+block0(p: i64, q: i64, dst: i64):
+  x = load.v512 p
+  y = load.v512 q
+  store x, q
+  d = visub.i64x8 x, y
+  store d, dst
+  return
+}
+"#;
+    let driver = r#"
+#include <stdint.h>
+#include <string.h>
+void differences(const void *, const void *, void *);
+void replace_right(const void *, void *, void *);
+int main(void) {
+    uint8_t bytes[144], original[64], out[65];
+    uint64_t expected[8];
+    for (unsigned gap = 1; gap <= 65; gap += 8) {
+        uint8_t *p = bytes + 3, *q = p + gap;
+        for (unsigned i = 0; i < sizeof bytes; ++i) bytes[i] = (uint8_t)(53 * i + gap);
+        memcpy(original, p, 64);
+        for (unsigned i = 0; i < 8; ++i) {
+            uint64_t x, y;
+            memcpy(&x, p + 8*i, 8);
+            memcpy(&y, q + 8*i, 8);
+            expected[i] = x - y;
+        }
+        differences(p, q, out + 1);
+        if (memcmp(out + 1, expected, 64)) return 1;
+        replace_right(p, q, out + 1);
+        if (memcmp(q, original, 64) || memcmp(out + 1, expected, 64)) return 2;
+    }
+    return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        common::run_opt("full_vector_operands", ir, driver, opt);
+    }
+}
+
 #[test]
 fn loads_stores_address_modes() {
     require_cc!();
@@ -89,6 +147,71 @@ int main(void) {
 "#;
     let out = common::run("ldst", ir, c);
     assert_eq!(out, "1\n88 7788 55667788 1122334455667788 0 3.14159 1122334455667788\n");
+}
+
+#[test]
+fn scaled_index_with_bias_preserves_wrapping_and_volatile_order() {
+    require_cc!();
+    if !common::test_triple().starts_with("x86_64") {
+        return;
+    }
+    let ir = r#"
+func @move_pair(i64, i64) -> i64 export {
+block0(p: i64, i: i64):
+  three = iconst.i64 3
+  j = iadd i, three
+  s = ishl j, three
+  a = iadd p, s
+  x = load.i64 volatile a
+  store volatile x, a+8
+  y = load.i64 volatile a+8
+  return y
+}
+func @copy_index(i64, i64, i64) -> i64 export {
+block0(p: i64, q: i64, i: i64):
+  three = iconst.i64 3
+  j = iadd i, three
+  s = ishl j, three
+  a = iadd p, s
+  b = iadd q, s
+  x = load.i64 volatile a+1
+  store volatile x, b+9
+  y = load.i64 volatile a+9
+  r = bxor j, y
+  return r
+}
+"#;
+    let c = r#"
+#include <stdint.h>
+#include <string.h>
+uint64_t move_pair(unsigned char *, uint64_t);
+uint64_t copy_index(unsigned char *, unsigned char *, uint64_t);
+int main(void) {
+    for (unsigned alias = 0; alias < 2; ++alias) {
+        for (uint64_t hi = 0; hi < 8; ++hi) {
+            for (unsigned n = 0; n < 8; ++n) {
+                unsigned char data[160], expected[160];
+                for (unsigned k = 0; k < sizeof data; ++k)
+                    data[k] = (unsigned char)(k * 17 + 3);
+                memcpy(expected, data, sizeof data);
+                unsigned base = alias ? 0 : 80;
+                uint64_t j = (hi << 61) | n;
+                memcpy(expected + base + n * 8 + 9, expected + n * 8 + 1, 8);
+                uint64_t y;
+                memcpy(&y, expected + n * 8 + 9, 8);
+                if (alias ? move_pair(data + 1, j - 3) != y
+                          : copy_index(data, data + base, j - 3) != (j ^ y))
+                    return 1;
+                if (memcmp(data, expected, sizeof data) != 0)
+                    return 2;
+            }
+        }
+    }
+    return 0;
+}
+"#;
+    common::run_opt("scaled_bias", ir, c, forge::OptLevel::O0);
+    common::run_opt("scaled_bias_opt", ir, c, forge::OptLevel::O3);
 }
 
 /// Lowerings shared by the sort kernels: `x + (a <u b)` as a carry add,

@@ -232,6 +232,15 @@ pub fn encode_binary_module(module: &Module) -> io::Result<Vec<u8>> {
     if module.defined_funcs().any(|(_, f)| f.stack_protector != crate::StackProtector::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support stack_protector"));
     }
+    if module
+        .defined_funcs()
+        .any(|(_, f)| !f.debug_slot_map.is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "forge-lto 3 does not support debug slot maps",
+        ));
+    }
     if module.defined_funcs().any(|(_, f)| f.opt_size != crate::OptSize::None) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "forge-lto 3 does not support opt_size"));
     }
@@ -1506,8 +1515,9 @@ block0(v0: i64):
         assert!(encode_binary_module(&m).is_err());
 
         // Wire byte[1] holds opt_cap (bits 0..2) | has_ro_slices (bit 2, requires has_tail)
-        // | has_ro_slice_loads (bit 3, requires has_tail) | opt_size (bits 4..6);
-        // reserved bits (0x40, 0x80), orphan has_ro_slices/has_ro_slice_loads (0x04/0x08 without tail), and opt_size=3 fail decode.
+        // | has_ro_slice_loads (bit 3, requires has_tail) | opt_size (bits 4..6)
+        // | has_debug_slots (bit 6, requires has_tail); the reserved bit (0x80), the
+        // tail flags of a body without a tail (0x04, 0x08, 0x40), and opt_size=3 fail decode.
         let mut bytes = Vec::new();
         crate::wire::write_function(&mut crate::wire::Writer::new(&mut bytes), m.body(f_none).unwrap(), false);
         assert_eq!(bytes[1], 3);
@@ -1577,10 +1587,10 @@ block0(v0: i64):
             assert_eq!(&decoded[start..], payload.as_slice());
         }
 
-        // Reserved opt_byte bits (0x40, 0x80) surface an explicit newer-forge message.
+        // The reserved opt_byte bit (0x80) surfaces an explicit newer-forge message.
         let mut bad_fn = Vec::new();
         crate::wire::write_function(&mut crate::wire::Writer::new(&mut bad_fn), m.body(fid).unwrap(), false);
-        bad_fn[1] |= 0x40;
+        bad_fn[1] |= 0x80;
         let entry = BinFuncEntry { id: fid, offset: 0, len: bad_fn.len() as u32, func_refs: Vec::new(), data_refs: Vec::new() };
         let err = decode_wire_func(&bad_fn, &entry, &m.decls, &mut WireDecodeScratch::default()).unwrap_err();
         assert!(err.to_string().contains("newer forge"), "expected newer-forge error, got: {err}");

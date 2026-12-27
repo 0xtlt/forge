@@ -1239,7 +1239,7 @@ fn is_wasm32(fx: &FunctionCx<'_, '_, '_>) -> bool {
     fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
 }
 
-fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+pub(crate) fn wasm_simd_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
     !is_wasm32(fx)
         || fx.mcx.module.decls.wasm_simd()
         || fx.target_features().any(|f| f == "simd128")

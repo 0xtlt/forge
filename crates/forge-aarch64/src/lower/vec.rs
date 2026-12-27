@@ -32,7 +32,7 @@ pub(super) fn pairwise_op(op: BinaryOp, shape: VecShape) -> Option<VecOp3> {
         BinaryOp::Umin if narrow => VecOp3::Uminp,
         BinaryOp::Smax if narrow => VecOp3::Smaxp,
         BinaryOp::Smin if narrow => VecOp3::Sminp,
-        BinaryOp::Fadd if matches!(shape, VecShape::F32x4 | VecShape::F64x2) => VecOp3::Faddp,
+        BinaryOp::Fadd | BinaryOp::FaddFast if matches!(shape, VecShape::F32x4 | VecShape::F64x2) => VecOp3::Faddp,
         _ => return None,
     })
 }
@@ -128,9 +128,17 @@ impl<'a> Lower<'a> {
         use BinaryOp as B;
         use UnaryOp as U;
         match *self.f.value_inst_data(self.f.resolve(v)).unwrap_or(&InstData::Trap { code: TrapCode(0) }) {
-            InstData::Binary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
-            | InstData::VBinary { op: B::Fadd | B::Fsub | B::Fmul | B::Fdiv | B::Fmin | B::Fmax, .. }
-            | InstData::VReduce { op: B::Fadd | B::Fmin | B::Fmax, .. } => true,
+            InstData::Binary {
+                op: B::Fadd | B::FaddFast | B::Fsub | B::FsubFast | B::Fmul | B::FmulFast | B::Fdiv | B::Fmin | B::Fmax,
+                ..
+            }
+            | InstData::VBinary {
+                op: B::Fadd | B::FaddFast | B::Fsub | B::FsubFast | B::Fmul | B::FmulFast | B::Fdiv | B::Fmin | B::Fmax,
+                ..
+            }
+            | InstData::Fma { .. }
+            | InstData::VFma { .. }
+            | InstData::VReduce { op: B::Fadd | B::FaddFast | B::Fmin | B::Fmax, .. } => true,
             InstData::Unary {
                 op: U::Sqrt | U::Floor | U::Ceil | U::FTrunc | U::Nearest | U::Round | U::SToF | U::UToF | U::FPromote | U::FDemote,
                 ..
@@ -260,6 +268,7 @@ impl<'a> Lower<'a> {
             InstData::InsertLane { shape, lane, args } => self.lower_insert(inst, shape, lane, args[0], args[1], res),
             InstData::VUnary { op, shape, arg } => self.lower_vunary(op, shape, arg, res)?,
             InstData::VBinary { op, shape, args } => self.lower_vbinary(inst, op, shape, args[0], args[1], res)?,
+            InstData::VFma { shape, args } => self.lower_vfma(inst, shape, args, res)?,
             InstData::VIcmp { cc, shape, args } => {
                 let rd = self.vreg(res);
                 self.vicmp_into(inst, cc, shape, args[0], args[1], rd);
@@ -274,6 +283,62 @@ impl<'a> Lower<'a> {
             InstData::VBitmask { shape, arg } => self.lower_vbitmask(shape, arg, res),
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    /// Lowers lane-wise `vfma(a, b, c) = a * b + c` to NEON `fmla`/`fmls`
+    /// (or the by-element form when `b` is a single-use lane splat), fusing
+    /// single-use `vfneg` on multiplicands into `fmls`.
+    fn lower_vfma(&mut self, inst: Inst, shape: VecShape, args: [Value; 3], res: Value) -> R<()> {
+        if !matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+            return unsupported(format!("vfma.{shape}"));
+        }
+        let (mut a, mut b, c) = (args[0], args[1], args[2]);
+        let mut neg_prod = false;
+        let strip_vfneg = |me: &mut Self, v: Value| -> Option<Value> {
+            let d = me.fusable(v, inst)?;
+            let InstData::VUnary { op: UnaryOp::Fneg, shape: s, arg } = *me.f.inst(d) else { return None };
+            if s != shape {
+                return None;
+            }
+            me.fuse(d);
+            Some(arg)
+        };
+        if let Some(inner) = strip_vfneg(self, a) {
+            a = inner;
+            neg_prod = !neg_prod;
+        }
+        if let Some(inner) = strip_vfneg(self, b) {
+            b = inner;
+            neg_prod = !neg_prod;
+        }
+        let rd = self.vreg(res);
+        if let Some(NeonLaneSplat { src, lane, defs, unread }) = self.neon_lane_splat(inst, b, shape) {
+            for d in defs {
+                self.fuse(d);
+            }
+            if let Some(v) = unread {
+                self.consume(v);
+            }
+            let rn = self.reg(a);
+            let rm = self.reg(src);
+            let acc = self.reg(c);
+            let enc = 0x4F80_1000
+                | (u32::from(neg_prod) << 14)
+                | if shape == VecShape::F64x2 {
+                    (1 << 22) | (u32::from(lane) << 11)
+                } else {
+                    (u32::from(lane & 1) << 21) | (u32::from(lane >> 1) << 11)
+                };
+            self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
+            return Ok(());
+        }
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        let acc = self.reg(c);
+        // FMLA.4S = 0x4E20_CC00, FMLA.2D = 0x4E60_CC00; bit 23 selects FMLS.
+        let enc = 0x4E20_CC00 | (u32::from(neg_prod) << 23) | (u32::from(shape == VecShape::F64x2) << 22);
+        self.emit(MInst::Neon { enc, rd, rn, rm: Some(rm), acc: Some(acc) });
         Ok(())
     }
 
@@ -1216,7 +1281,15 @@ impl<'a> Lower<'a> {
         true
     }
 
-    fn lower_vbinary(&mut self, inst: Inst, op: BinaryOp, shape: VecShape, a: Value, b: Value, res: Value) -> R<()> {
+    fn lower_vbinary(
+        &mut self,
+        inst: Inst,
+        op: BinaryOp,
+        shape: VecShape,
+        a: Value,
+        b: Value,
+        res: Value,
+    ) -> R<()> {
         use BinaryOp::*;
         let size = esize(shape);
         let rd = self.vreg(res);
@@ -1290,6 +1363,53 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // Algebraic FP acc +/- x * y: NEON `fmla.4s`/`fmla.2d` and `fmls.4s`/`fmls.2d`.
+        // Contraction is gated on BOTH the multiply (`FmulFast`) and add/sub
+        // (`FaddFast`/`FsubFast`) being algebraic/fast.
+        if matches!(op, FaddFast | FsubFast) && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+            let cands: &[(Value, Value)] = if op == FaddFast {
+                &[(a, b), (b, a)]
+            } else {
+                &[(a, b)]
+            };
+            for &(acc, p) in cands {
+                if let Some(d) = self.fusable(p, inst)
+                    && let InstData::VBinary {
+                        op: FmulFast,
+                        shape: ms,
+                        args: [x, y],
+                    } = *self.f.inst(d)
+                    && ms == shape
+                {
+                    self.fuse(d);
+                    let racc = self.reg(acc);
+                    let rn = self.reg(x);
+                    let rm = if self.f.resolve(x) == self.f.resolve(y) {
+                        self.consume(y);
+                        rn
+                    } else {
+                        self.reg(y)
+                    };
+                    // FMLA.4S = 0x4E20_CC00, FMLA.2D = 0x4E60_CC00,
+                    // FMLS.4S = 0x4EA0_CC00, FMLS.2D = 0x4EE0_CC00.
+                    let enc = match (op == FsubFast, shape) {
+                        (false, VecShape::F32x4) => 0x4E20_CC00,
+                        (false, VecShape::F64x2) => 0x4E60_CC00,
+                        (true, VecShape::F32x4) => 0x4EA0_CC00,
+                        (true, VecShape::F64x2) => 0x4EE0_CC00,
+                        _ => unreachable!(),
+                    };
+                    self.emit(MInst::Neon {
+                        enc,
+                        rd,
+                        rn,
+                        rm: Some(rm),
+                        acc: Some(racc),
+                    });
+                    return Ok(());
+                }
+            }
+        }
         // op(uzp1(x, y), uzp2(x, y)) = [x0 op x1, x2 op x3, .., y0 op y1, ..]:
         // one pairwise instruction (`addp`, `umaxp`, ..., `faddp`), what the
         // `vpaddq`/`vpmaxq`/`vpminq` intrinsics become (`vpmaxq_u8(v, v)`:
@@ -1337,11 +1457,11 @@ impl<'a> Lower<'a> {
         }
         // x * splat(s): FMUL by element, with no DUP. Match the exact float
         // shape, since the scalar in an integer splat lives in a GPR.
-        if op == Fmul && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
+        if matches!(op, Fmul | FmulFast) && matches!(shape, VecShape::F32x4 | VecShape::F64x2) {
             for (swapped, (x, s)) in [(a, b), (b, a)].into_iter().enumerate() {
-                // Keep operand NaN priority for strict f32 IR. The existing
-                // f64 selector accepts either orientation.
-                if shape == VecShape::F32x4 && swapped != 0 && !self.decls.commute_float_nans {
+                // Keep operand NaN priority for strict f32 IR. Algebraic `fmul_fast`
+                // and the existing f64 selector accept either orientation.
+                if op == Fmul && shape == VecShape::F32x4 && swapped != 0 && !self.decls.commute_float_nans {
                     break;
                 }
                 let Some(d) = self.fusable(s, inst) else { continue };
@@ -1450,9 +1570,9 @@ impl<'a> Lower<'a> {
             Smax if size < 3 => VecOp3::Smax,
             Umin if size < 3 => VecOp3::Umin,
             Umax if size < 3 => VecOp3::Umax,
-            Fadd => VecOp3::Fadd,
-            Fsub => VecOp3::Fsub,
-            Fmul => VecOp3::Fmul,
+            Fadd | FaddFast => VecOp3::Fadd,
+            Fsub | FsubFast => VecOp3::Fsub,
+            Fmul | FmulFast => VecOp3::Fmul,
             Fdiv => VecOp3::Fdiv,
             Fmin | Fmax => {
                 let vop = if op == Fmin { VecOp3::Fminnm } else { VecOp3::Fmaxnm };
@@ -2539,11 +2659,17 @@ impl<'a> Lower<'a> {
             (Smax, _) => to_gpr(self, VecRedOp::Smaxv),
             (Umin, _) => to_gpr(self, VecRedOp::Uminv),
             (Umax, _) => to_gpr(self, VecRedOp::Umaxv),
-            (Fadd, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 3, rd, rn }),
+            (Fadd | FaddFast, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 3, rd, rn }),
             (Fmin, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Fminnmp, size: 3, rd, rn }),
             (Fmax, VecShape::F64x2) => self.emit(MInst::VecReduce { op: VecRedOp::Fmaxnmp, size: 3, rd, rn }),
             (Fmin, VecShape::F32x4) => self.emit(MInst::VecReduce { op: VecRedOp::Fminnmv, size: 2, rd, rn }),
             (Fmax, VecShape::F32x4) => self.emit(MInst::VecReduce { op: VecRedOp::Fmaxnmv, size: 2, rd, rn }),
+            (FaddFast, VecShape::F32x4) => {
+                // Fast pairwise reduction: `(l0 + l1) + (l2 + l3)` in two `faddp`s.
+                let pair = self.new_vreg(RegClass::Vector);
+                self.emit(MInst::VecRRR { op: VecOp3::Faddp, size: 2, rd: pair, rn, rm: rn });
+                self.emit(MInst::VecReduce { op: VecRedOp::Faddp, size: 2, rd, rn: pair });
+            }
             (Fadd, VecShape::F32x4) => {
                 // Strictly in lane order: ((l0 + l1) + l2) + l3.
                 let s01 = self.new_vreg(RegClass::Float);

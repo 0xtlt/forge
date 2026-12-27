@@ -156,13 +156,13 @@ pub fn binary(op: BinaryOp, ty: Type, a: u64, b: u64) -> Option<u64> {
         Smax => sa.max(sb) as u64,
         Umin => a.min(b),
         Umax => a.max(b),
-        Fadd | Fsub | Fmul | Fdiv | Fmin | Fmax | Fcopysign => {
+        Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv | Fmin | Fmax | Fcopysign => {
             if ty == Type::F32 {
                 let (x, y) = (f32_of(a), f32_of(b));
                 let z = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     Fmin => fminnm32(x, y),
                     Fmax => fmaxnm32(x, y),
@@ -172,9 +172,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u64, b: u64) -> Option<u64> {
             } else {
                 let (x, y) = (f64_of(a), f64_of(b));
                 let z = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     Fdiv => x / y,
                     Fmin => fminnm64(x, y),
                     Fmax => fmaxnm64(x, y),

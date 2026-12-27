@@ -2880,8 +2880,17 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         }
         InstData::Unary { op, ty, arg } => simplify_unary(c, op, ty, arg),
         InstData::Binary { op, args } => simplify_binary(c, inst, op, args),
+        InstData::Fma { args: [a, b, z] } => {
+            if let (Some((ty, x)), Some((_, y)), Some((_, w))) = (const_of(c.f, a), const_of(c.f, b), const_of(c.f, z))
+                && let Some(r) = fold::fma(ty, x, y, w)
+                && let Some(v) = c.konst(ty, r)
+            {
+                return Act::Replace(v);
+            }
+            Act::Keep
+        }
         InstData::Overflow { op, args } => simplify_overflow(c, op, args),
-        InstData::Icmp { cc, args } => simplify_icmp(c, cc, args),
+        InstData::Icmp { cc, args } => simplify_icmp(c, inst, cc, args),
         InstData::Fcmp { cc, args: [a, b] } => {
             if let (Some((ty, x)), Some((_, y))) = (const_of(c.f, a), const_of(c.f, b))
                 && let Some(v) = c.konst(Type::I8, fold::fcmp(cc, ty, x, y) as u128)
@@ -2908,6 +2917,7 @@ fn simplify(c: &mut Cx, inst: Inst) -> Act {
         | InstData::InsertLane { .. }
         | InstData::VUnary { .. }
         | InstData::VBinary { .. }
+        | InstData::VFma { .. }
         | InstData::VIcmp { .. }
         | InstData::VFcmp { .. }
         | InstData::VSelect { .. }
@@ -3901,17 +3911,18 @@ fn simplify_binary(c: &mut Cx, inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) -> 
     }
     if op.is_float() {
         // x * 2.0 is exactly x + x, and an add has a shorter latency.
-        if op == Fmul {
+        if matches!(op, Fmul | FmulFast) {
+            let add_op = if op == FmulFast { FaddFast } else { Fadd };
             let two = match ty {
                 Type::F64 => Some(2.0f64.to_bits() as u128),
                 Type::F32 => Some(2.0f32.to_bits() as u128),
                 _ => None,
             };
             if two.is_some() && cb == two {
-                return Act::Rewrite(InstData::Binary { op: Fadd, args: [a, a] });
+                return Act::Rewrite(InstData::Binary { op: add_op, args: [a, a] });
             }
             if two.is_some() && ca == two {
-                return Act::Rewrite(InstData::Binary { op: Fadd, args: [b, b] });
+                return Act::Rewrite(InstData::Binary { op: add_op, args: [b, b] });
             }
         }
         // x / 2^k is exactly x * 2^-k when both are normal: each is the one
@@ -5388,7 +5399,7 @@ fn high_mask(k: u128, ty: Type) -> bool {
     m != 0 && low != 0 && low & low.wrapping_add(1) == 0
 }
 
-fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
+fn simplify_icmp(c: &mut Cx, inst: Inst, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let ty = c.ty(a);
     let ca = c.ic(a);
     let cb = c.ic(b);
@@ -6113,10 +6124,25 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
                 }
             }
             Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) => {
-                if let Some(k1) = c.ic(y)
-                    && let Some(kv) = c.konst(ty, k.wrapping_sub(k1))
-                {
-                    return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                // The latch needs the increment anyway. Keep its comparison
+                // on the next value so the old counter can die at the add and
+                // the vectorizer sees the same counter on the test and edge.
+                if let Some(k1) = c.ic(y) {
+                    if k1 == 1 && c.decls.x86_64 && !c.f.ptr_32 && c.f.opt_size == OptSize::None
+                        && let ValueDef::Param(h, i) = c.f.value_def(c.f.resolve(x))
+                        && h == c.cur_block
+                        && let Some(t) = c.cur_term
+                        && let InstData::Brif { cond, then_dest, else_dest } = *c.f.inst(t)
+                        && c.f.resolve(cond) == c.f.first_result(inst)
+                        && [then_dest, else_dest].iter().any(|d| {
+                            d.block == h && c.f.list(d.args).get(usize::from(i)).is_some_and(|&v| c.f.resolve(v) == a)
+                        })
+                    {
+                        return Act::Keep;
+                    }
+                    if let Some(kv) = c.konst(ty, k.wrapping_sub(k1)) {
+                        return Act::Rewrite(InstData::Icmp { cc, args: [x, kv] });
+                    }
                 }
             }
             Some(InstData::Binary { op: BinaryOp::Isub, args: [x, y] }) if k == 0 => {
@@ -6925,7 +6951,7 @@ fn halves_equal(f: &Function, v: Value, depth: u32) -> bool {
         InstData::VBinary { args: [a, b], .. }
         | InstData::VIcmp { args: [a, b], .. }
         | InstData::VFcmp { args: [a, b], .. } => rec(a) && rec(b),
-        InstData::VSelect { args: [m, a, b] } => rec(m) && rec(a) && rec(b),
+        InstData::VFma { args: [m, a, b], .. } | InstData::VSelect { args: [m, a, b] } => rec(m) && rec(a) && rec(b),
         // The high half selects the same source bytes as the low half.
         InstData::Shuffle { idx, .. } => (0..8).all(|i| idx[i] == idx[i + 8]),
         _ => false,
@@ -7168,6 +7194,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
         | InstData::InsertLane { shape, .. }
         | InstData::VUnary { shape, .. }
         | InstData::VBinary { shape, .. }
+        | InstData::VFma { shape, .. }
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. }
         | InstData::VReduce { shape, .. }
@@ -7346,8 +7373,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 && matches!(
                     op,
                     BinaryOp::Fadd
+                        | BinaryOp::FaddFast
                         | BinaryOp::Fsub
+                        | BinaryOp::FsubFast
                         | BinaryOp::Fmul
+                        | BinaryOp::FmulFast
                         | BinaryOp::Iadd
                         | BinaryOp::Isub
                         | BinaryOp::Band
@@ -7419,6 +7449,14 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 Bxor if k == all => Act::Rewrite(InstData::VUnary { op: UnaryOp::Bnot, shape, arg: a }),
                 _ => Act::Keep,
             }
+        }
+        InstData::VFma { shape, args: [a, b, z] } => {
+            if let (Some(x), Some(y), Some(w)) = (c.vc(a), c.vc(b), c.vc(z))
+                && let Some(r) = fold::vfma(shape, x, y, w)
+            {
+                return Act::Replace(c.vkonst(r));
+            }
+            Act::Keep
         }
         InstData::VIcmp { cc, shape, args: [a, b] } => {
             if let (Some(x), Some(y)) = (c.vc(a), c.vc(b)) {

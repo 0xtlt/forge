@@ -3781,6 +3781,10 @@ impl RegAllocator {
         self.reuse_avoid.resize(nv, NONE);
         self.copy_class.clear();
         self.copy_class.extend(0..nv as u32);
+        // Fast allocation uses the copy classes and direct hints, but
+        // never builds the weighted adjacency lists or recolors copies.
+        // Edit statistics still need the instruction numbers in either mode.
+        let track_copies = !self.fast || edit_stats_enabled();
         self.copy_insts.clear();
         self.copy_edges.clear();
         self.edge_range.clear();
@@ -3860,23 +3864,26 @@ impl RegAllocator {
                     }
                 }
                 let flags = f.insts[i as usize].flags;
-                if (flags & INST_IS_MOVE != 0 && ops.len() == 2 || flags & INST_REUSE_HINT != 0 && ops.len() >= 2)
+                if track_copies
+                    && (flags & INST_IS_MOVE != 0 && ops.len() == 2 || flags & INST_REUSE_HINT != 0 && ops.len() >= 2)
                     && ops[0].kind == OperandKind::Def
                     && ops[1].kind == OperandKind::Use
                 {
                     self.copy_insts.push(i);
                 }
-                if f.insts[i as usize].flags & INST_REUSE_HINT != 0
+                if flags & INST_REUSE_HINT != 0
                     && ops.len() >= 2
                     && ops[0].kind == OperandKind::Def
                     && ops[1].kind == OperandKind::Use
                     && let (Some(dv), Some(sv)) = (ops[0].reg.as_vreg(), ops[1].reg.as_vreg())
                 {
-                    self.copy_edges.push((dv.0, sv.0, b as u32));
+                    if !self.fast {
+                        self.copy_edges.push((dv.0, sv.0, b as u32));
+                    }
                     if self.hint_vreg[dv.index()] == NONE {
                         self.hint_vreg[dv.index()] = sv.0;
                     }
-                    if f.insts[i as usize].flags & INST_REUSE_COMMUTES == 0
+                    if flags & INST_REUSE_COMMUTES == 0
                         && let Some(o2) = ops.get(2)
                         && o2.kind == OperandKind::Use
                         && let Some(mv) = o2.reg.as_vreg()
@@ -3885,7 +3892,8 @@ impl RegAllocator {
                     {
                         self.reuse_avoid[dv.index()] = mv.0;
                     }
-                    if f.insts[i as usize].flags & INST_REUSE_COMMUTES != 0
+                    if !self.fast
+                        && flags & INST_REUSE_COMMUTES != 0
                         && let Some(o2) = ops.get(2)
                         && o2.kind == OperandKind::Use
                         && let Some(mv) = o2.reg.as_vreg()
@@ -3894,11 +3902,13 @@ impl RegAllocator {
                         self.copy_edges.push((dv.0, mv.0, b as u32));
                     }
                 }
-                if f.insts[i as usize].flags & INST_IS_MOVE != 0 && ops.len() == 2 {
+                if flags & INST_IS_MOVE != 0 && ops.len() == 2 {
                     let (d, s) = (ops[0].reg, ops[1].reg);
                     match (d.as_vreg(), s.as_vreg()) {
                         (Some(dv), Some(sv)) => {
-                            self.copy_edges.push((dv.0, sv.0, b as u32));
+                            if !self.fast {
+                                self.copy_edges.push((dv.0, sv.0, b as u32));
+                            }
                             self.union_copies(dv.0, sv.0);
                             if self.hint_vreg[dv.index()] == NONE {
                                 self.hint_vreg[dv.index()] = sv.0;
@@ -3908,7 +3918,7 @@ impl RegAllocator {
                             }
                         }
                         (Some(dv), None) => {
-                            if self.allocatable.contains(s.to_preg()) {
+                            if !self.fast && self.allocatable.contains(s.to_preg()) {
                                 self.copy_edges.push((dv.0, PREG_TAG | s.to_preg().0 as u32, b as u32));
                             }
                             if self.hint_preg[dv.index()] == NO_REG {
@@ -3916,7 +3926,7 @@ impl RegAllocator {
                             }
                         }
                         (None, Some(sv)) => {
-                            if self.allocatable.contains(d.to_preg()) {
+                            if !self.fast && self.allocatable.contains(d.to_preg()) {
                                 self.copy_edges.push((sv.0, PREG_TAG | d.to_preg().0 as u32, b as u32));
                             }
                             if self.hint_preg[sv.index()] == NO_REG {
@@ -3930,13 +3940,19 @@ impl RegAllocator {
             for &a in f.block_args(b) {
                 self.use_start[a.index() + 1] += 1;
             }
-            self.edge_range.push((self.edge_pairs.len() as u32, 0));
+            if !self.fast {
+                self.edge_range.push((self.edge_pairs.len() as u32, 0));
+            }
             if bl.arg_len > 0 {
                 let s = f.succs[bl.succ_start as usize] as usize;
-                self.edge_pairs.extend(f.block_args(b).iter().zip(f.block_params(s)).map(|(a, p)| (a.0, p.0)));
-                self.edge_range[b].1 = bl.arg_len;
+                if !self.fast {
+                    self.edge_pairs.extend(f.block_args(b).iter().zip(f.block_params(s)).map(|(a, p)| (a.0, p.0)));
+                    self.edge_range[b].1 = bl.arg_len;
+                }
                 for (&a, &p) in f.block_args(b).iter().zip(f.block_params(s)) {
-                    self.copy_edges.push((a.0, p.0, b as u32));
+                    if !self.fast {
+                        self.copy_edges.push((a.0, p.0, b as u32));
+                    }
                     self.union_copies(a.0, p.0);
                     if self.hint_vreg[p.index()] == NONE {
                         self.hint_vreg[p.index()] = a.0;
@@ -4857,7 +4873,7 @@ impl RegAllocator {
     /// weight, the registers of its own allocated neighbours: a block
     /// argument reaches, through a parameter not allocated yet, the
     /// registers of the arguments of the other edges.
-    fn affinity_hints(&self, vreg: u32, out: &mut SmallVec<[(u8, u64); 8]>) {
+    fn affinity_hints(&self, vreg: u32, neighbors: &[(u32, u32, u32)], out: &mut SmallVec<[(u8, u64); 8]>) {
         out.clear();
         let add = |out: &mut SmallVec<[(u8, u64); 8]>, r: u8, w: u64| {
             if let Some(e) = out.iter_mut().find(|e| e.0 == r) {
@@ -4866,7 +4882,7 @@ impl RegAllocator {
                 out.push((r, w));
             }
         };
-        for &(n, w, _) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, w, _) in neighbors.iter().take(MAX_HINT_NEIGHBORS) {
             let w = u64::from(w) * 2;
             if n & PREG_TAG != 0 {
                 // A copy from or to a fixed register (an argument, a
@@ -4904,10 +4920,10 @@ impl RegAllocator {
     /// Also says whether such an edge runs in a loop: there the cycle
     /// costs a move per turn, more than saving one more callee-saved
     /// register once.
-    fn cycle_regs(&self, vreg: u32) -> (PRegSet, bool) {
+    fn cycle_regs(&self, vreg: u32, neighbors: &[(u32, u32, u32)]) -> (PRegSet, bool) {
         let mut set = PRegSet::EMPTY;
         let mut hot = false;
-        for &(n, _, blk) in self.copy_adj_of(vreg).iter().take(MAX_HINT_NEIGHBORS) {
+        for &(n, _, blk) in neighbors.iter().take(MAX_HINT_NEIGHBORS) {
             if n & PREG_TAG != 0 {
                 continue;
             }
@@ -5776,14 +5792,19 @@ impl RegAllocator {
             .map(|av| self.last_reg[av as usize])
             .filter(|&p| p != NO_REG)
             .map(PReg);
+        // A vreg without incident copies cannot save a move or close
+        // a move cycle. The fast allocator has no adjacency lists at all.
+        let neighbors = self.copy_adj_of(cur.vreg);
         let mut hints = SmallVec::new();
-        self.affinity_hints(cur.vreg, &mut hints);
-        for &(h, _) in &hints {
-            let h = PReg(h);
-            if reuse_avoid_reg != Some(h) && regs.contains(&h) && whole(h) {
-                self.fixed_scan = scan;
-                self.assign(id, h, env);
-                return true;
+        if !neighbors.is_empty() {
+            self.affinity_hints(cur.vreg, neighbors, &mut hints);
+            for &(h, _) in &hints {
+                let h = PReg(h);
+                if reuse_avoid_reg != Some(h) && regs.contains(&h) && whole(h) {
+                    self.fixed_scan = scan;
+                    self.assign(id, h, env);
+                    return true;
+                }
             }
         }
         if let Some(h) = self.hint_for(cur.vreg)
@@ -5798,7 +5819,11 @@ impl RegAllocator {
         // The class register saves no copy by itself (no copy joins `cur`
         // to the member that has it), and in a register that closes a
         // cycle of moves it costs one.
-        let (mut avoid, hot_cycle) = self.cycle_regs(cur.vreg);
+        let (mut avoid, hot_cycle) = if neighbors.is_empty() {
+            (PRegSet::EMPTY, false)
+        } else {
+            self.cycle_regs(cur.vreg, neighbors)
+        };
         if let Some(pr) = reuse_avoid_reg {
             avoid.insert(pr);
         }
@@ -9479,6 +9504,18 @@ mod hotness_eviction_tests {
         ra.run(&small, &env, &mut out).unwrap();
         assert!(ra.before_float_recolor.is_empty());
         assert_eq!(out.allocs.len(), small.operands.len());
+        assert!(ra.copy_adj_of(a.0).is_empty());
+        assert!(ra.copy_adj_of(p0.0).is_empty());
+        assert!(ra.copy_edges.is_empty() && ra.edge_pairs.is_empty() && ra.edge_range.is_empty());
+        assert_eq!(!ra.copy_insts.is_empty(), edit_stats_enabled());
+
+        ra.set_fast(false);
+        ra.run(&small, &env, &mut out).unwrap();
+        assert!(!ra.copy_edges.is_empty() && !ra.edge_pairs.is_empty());
+        assert_eq!(ra.edge_range.len(), small.blocks.len());
+        assert!(!ra.copy_insts.is_empty());
+        assert!(!ra.copy_adj_of(a.0).is_empty());
+        assert!(!ra.copy_adj_of(p0.0).is_empty());
     }
 
     #[test]

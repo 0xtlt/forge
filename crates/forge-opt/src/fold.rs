@@ -157,22 +157,22 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         // default NaN with the sign clear on AArch64 and set on x86, and of
         // two different NaN operands they do not return the same one. Left
         // to run time (the sign is observable: `fcopysign`, `bitcast`).
-        if matches!(op, Fadd | Fsub | Fmul | Fdiv) {
+        if matches!(op, Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv) {
             let (nx, ny, nr) = if ty == Type::F32 {
                 let (x, y) = (f32b(a), f32b(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
             } else {
                 let (x, y) = (f64b(a), f64b(b));
                 let r = match op {
-                    Fadd => x + y,
-                    Fsub => x - y,
-                    Fmul => x * y,
+                    Fadd | FaddFast => x + y,
+                    Fsub | FsubFast => x - y,
+                    Fmul | FmulFast => x * y,
                     _ => x / y,
                 };
                 (x.is_nan(), y.is_nan(), r.is_nan())
@@ -184,9 +184,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         let r = if ty == Type::F32 {
             let (x, y) = (f32b(a), f32b(b));
             (match op {
-                Fadd => x + y,
-                Fsub => x - y,
-                Fmul => x * y,
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
                 Fdiv => x / y,
                 _ => x.copysign(y),
             })
@@ -194,9 +194,9 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         } else {
             let (x, y) = (f64b(a), f64b(b));
             (match op {
-                Fadd => x + y,
-                Fsub => x - y,
-                Fmul => x * y,
+                Fadd | FaddFast => x + y,
+                Fsub | FsubFast => x - y,
+                Fmul | FmulFast => x * y,
                 Fdiv => x / y,
                 _ => x.copysign(y),
             })
@@ -288,6 +288,23 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
         }
         _ => unreachable!(),
     })
+}
+
+/// Folds a single-rounded fused multiply-add `a * b + c` for `f32`/`f64`.
+/// Returns `None` when the result is NaN because invalid-operation NaN signs
+/// and multi-NaN payload selection are target-dependent.
+pub fn fma(ty: Type, a: u128, b: u128, c: u128) -> Option<u128> {
+    match ty {
+        Type::F32 => {
+            let r = f32b(a).mul_add(f32b(b), f32b(c));
+            (!r.is_nan()).then_some(r.to_bits() as u128)
+        }
+        Type::F64 => {
+            let r = f64b(a).mul_add(f64b(b), f64b(c));
+            (!r.is_nan()).then_some(r.to_bits() as u128)
+        }
+        _ => None,
+    }
 }
 
 /// `(value, overflowed)`.
@@ -506,6 +523,11 @@ pub fn vbinary_wide(op: BinaryOp, shape: VecShape, a: [u128; 4], b: [u128; 4]) -
         out[w] = vbinary(op, h, a[w], b[w])?;
     }
     Some(out)
+}
+
+pub fn vfma(shape: VecShape, a: u128, b: u128, c: u128) -> Option<u128> {
+    debug_assert!(shape.bits() == 128);
+    lanewise(shape, |i| fma(shape.lane_ty(), lane(shape, a, i), lane(shape, b, i), lane(shape, c, i)))
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {

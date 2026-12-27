@@ -300,7 +300,9 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
                         (c, c)
                     }
                 },
-                InstData::VSelect { args: [m, a, b] } => {
+                InstData::Fma { args: [m, a, b] }
+                | InstData::VFma { args: [m, a, b], .. }
+                | InstData::VSelect { args: [m, a, b] } => {
                     let c = konst(m) && konst(a) && konst(b);
                     (c, c)
                 }
@@ -964,6 +966,7 @@ fn makes_lane_vector(b: &Function) -> bool {
             d,
             InstData::VUnary { .. }
                 | InstData::VBinary { .. }
+                | InstData::VFma { .. }
                 | InstData::VIcmp { .. }
                 | InstData::VFcmp { .. }
                 | InstData::VSelect { .. }
@@ -3726,9 +3729,15 @@ pub fn inline_always(m: &mut Module) -> bool {
             }
         }
     }
-    order.extend((0..nf).filter(|&i| !target[i] && m.bodies[i].is_some()));
+    // A non-target body with no reference to a target cannot inline
+    // anything or keep any target alive. Inspect it only once. Revisit
+    // the others after inlining, when their references may have changed.
+    let callers = order.len();
+    order.extend((0..nf).filter(|&i| {
+        !target[i] && m.bodies[i].as_ref().is_some_and(|f| referenced_funcs(f).any(|g| target[g.index()]))
+    }));
     let mut inlined = false;
-    for i in order {
+    for &i in &order {
         let Some(mut f) = m.bodies[i].take() else { continue };
         let bodies = &m.bodies;
         if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, None, &|g, _| {
@@ -3750,9 +3759,16 @@ pub fn inline_always(m: &mut Module) -> bool {
         m.bodies[i] = Some(f);
     }
     if inlined {
-        remove_inlined_bodies(m, &target);
+        remove_inlined_bodies(m, &target, &order[callers..]);
     }
     inlined
+}
+
+fn referenced_funcs(f: &Function) -> impl Iterator<Item = FuncId> + '_ {
+    f.layout_insts().filter_map(move |(_, i)| match *f.inst(i) {
+        InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } => Some(g),
+        _ => None,
+    })
 }
 
 /// Removes the bodies of the `inlined` functions (the ones
@@ -3766,20 +3782,13 @@ pub fn inline_always(m: &mut Module) -> bool {
 /// body that stays (any function that is not one of them, or one of them
 /// that stays) or a data object still references it: a call that kept
 /// its callee (other target features, another signature), or its address.
-fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
+fn remove_inlined_bodies(m: &mut Module, inlined: &[bool], callers: &[usize]) {
     let nf = m.decls.funcs.len();
     let mut live = BitSet::new(nf);
     let mut work: Vec<usize> = Vec::new();
     let mut keep = |g: FuncId, work: &mut Vec<usize>| {
         if inlined[g.index()] && live.insert(g.index()) {
             work.push(g.index());
-        }
-    };
-    let references = |f: &Function, work: &mut Vec<usize>, keep: &mut dyn FnMut(FuncId, &mut Vec<usize>)| {
-        for (_, inst) in f.layout_insts() {
-            if let InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *f.inst(inst) {
-                keep(g, work);
-            }
         }
     };
     for (i, d) in m.decls.funcs.iter().enumerate() {
@@ -3797,16 +3806,16 @@ fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
             }
         }
     }
-    for (i, f) in m.bodies.iter().enumerate() {
-        if let Some(f) = f
-            && !inlined[i]
-        {
-            references(f, &mut work, &mut keep);
+    for &i in callers {
+        for g in referenced_funcs(m.bodies[i].as_ref().unwrap()) {
+            keep(g, &mut work);
         }
     }
     while let Some(i) = work.pop() {
         if let Some(f) = &m.bodies[i] {
-            references(f, &mut work, &mut keep);
+            for g in referenced_funcs(f) {
+                keep(g, &mut work);
+            }
         }
     }
     let dead: Vec<Function> = (0..m.bodies.len()).filter(|&i| inlined[i] && !live.contains(i)).filter_map(|i| m.bodies[i].take()).collect();
@@ -7234,9 +7243,7 @@ fn inline_call_ex(
             f.insts.push(d);
         }
     }
-    // Debug info: an instruction of the body keeps its source location
-    // (the line table has the callee's line; the frame is the caller's,
-    // there are no inlined-subroutine records), or has the call's.
+    // Keep the callee's locations, falling back to the call for missing rows.
     if call_loc != 0 || !callee.locs.is_empty() {
         f.locs.resize(first_clone, 0);
         f.locs.extend(
@@ -7244,6 +7251,14 @@ fn inline_call_ex(
                 .flat_map(|cb| callee.block_insts(cb))
                 .map(|&ci| callee.locs.get(ci.index()).copied().filter(|&l| l != 0).unwrap_or(call_loc)),
         );
+        let entry_end = first_clone + callee.block_insts(centry).len();
+        if call_loc != 0
+            && let Some(debug) = decls.and_then(|d| d.debug.as_ref())
+            && debug.level == DebugLevel::Full
+            && let Some(i) = f.inline_entry_store(first_clone..entry_end)
+        {
+            f.locs[i] = call_loc;
+        }
     }
     if scope && !smap.is_empty() {
         scope_inlined_slots(f, first_clone, &smap, b, &mut scoped_here);
@@ -7425,7 +7440,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::VReduce { arg, .. }
         | InstData::VBitmask { arg, .. }
         | InstData::VHalf { arg, .. } => *arg = mv(*arg),
-        InstData::VSelect { args } => {
+        InstData::Fma { args } | InstData::VFma { args, .. } | InstData::VSelect { args } => {
             for a in args.iter_mut() {
                 *a = mv(*a);
             }
@@ -8251,6 +8266,40 @@ personality @pers
         for (a, b) in m.decls.funcs.iter().zip(&before.decls.funcs) {
             assert_eq!((&a.name, a.linkage, a.inline), (&b.name, b.linkage, b.inline));
         }
+    }
+
+    #[test]
+    fn always_inline_keeps_address_only_references_from_unchanged_bodies() {
+        let mut m = parse_module(r#"
+func @unused() local {
+block0:
+  return
+}
+func @address() local alwaysinline {
+block0:
+  return
+}
+func @take() -> i64 local {
+block0:
+  p = symbol_addr @address
+  return p
+}
+func @copy() local alwaysinline {
+block0:
+  return
+}
+func @caller() export {
+block0:
+  call @copy()
+  return
+}
+"#).unwrap();
+        verify_module(&m).unwrap();
+        assert!(inline_always(&mut m));
+        verify_module(&m).unwrap();
+        let kept = |name| m.body(m.decls.func_by_name(name).unwrap()).is_some();
+        assert!(kept("address") && kept("take") && kept("unused"));
+        assert!(!kept("copy"));
     }
 
     /// Without a call to inline, `O0` leaves the module as it is: an

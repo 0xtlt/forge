@@ -128,7 +128,8 @@ fn find(f: &Function, cfg: &Cfg, h: Block, x86_64: bool) -> Option<Plan> {
                     return None;
                 }
                 match *f.inst(i) {
-                    InstData::Fconst { ty: Type::F64, .. } | InstData::Binary { op: Fmul | Fadd | Fsub | Fmax, .. }
+                    InstData::Fconst { ty: Type::F64, .. }
+                    | InstData::Binary { op: Fmul | FmulFast | Fadd | FaddFast | Fsub | FsubFast | Fmax, .. }
                         if f.value_type(v) == Type::F64 =>
                     {
                         math.push(i)
@@ -155,7 +156,7 @@ fn find(f: &Function, cfg: &Cfg, h: Block, x86_64: bool) -> Option<Plan> {
                     varying.push(v);
                 }
                 InstData::Fconst { ty: Type::F64, .. } => math.push(i),
-                InstData::Binary { op: op @ (Fadd | Fsub | Fmul | Fdiv), args } if f.value_type(v) == Type::F64 => {
+                InstData::Binary { op: op @ (Fadd | FaddFast | Fsub | FsubFast | Fmul | FmulFast | Fdiv), args } if f.value_type(v) == Type::F64 => {
                     if !args.iter().any(|&a| varying.contains(&f.resolve(a))) {
                         return None;
                     }
