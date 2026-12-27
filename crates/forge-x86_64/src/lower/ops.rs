@@ -3040,13 +3040,13 @@ impl<'a> Lower<'a> {
                 // and the low product are independent. Use an LEA and,
                 // for scales beyond eight, one shift instead of the
                 // implicit RDX:RAX multiply in the dependency chain.
-                if !self.c.opt_size
-                    && let Some(k) = self.iconst(b)
+                if !self.c.opt_size && matches!(bits, 32 | 64)
+                    && let Some((x, factor, k)) = self.iconst(b).map(|k| (a, b, k))
+                        .or_else(|| self.iconst(a).map(|k| (b, a, k)))
                     && k > 2 && (k - 1).is_power_of_two()
-                    && matches!(bits, 32 | 64)
                 {
-                    self.consume(b);
-                    let rn = self.reg(a);
+                    self.consume(factor);
+                    let rn = self.reg(x);
                     let sz = op_sz(ty);
                     if val_used {
                         let shift = (k - 1).trailing_zeros() as u8;
@@ -6435,6 +6435,21 @@ block0(x: {ty}):
                 assert!(c.insts.iter().any(|i| matches!(i, MInst::MovImm { value, .. } if *value == max / k)), "{:?}", c.insts);
                 assert!(c.insts.iter().any(|i| matches!(i, MInst::Cmp { .. })), "{:?}", c.insts);
             }
+        }
+    }
+
+    #[test]
+    fn checked_shift_add_accepts_a_leading_constant() {
+        for ty in ["i32", "i64"] {
+            let c = lower_ir(&format!("func @f({ty}) -> {ty}, i8 export {{
+block0(x: {ty}):
+  k = iconst.{ty} 17
+  r, o = umul_overflow k, x
+  return r, o
+}}"));
+            assert!(!c.insts.iter().any(|i| matches!(i, MInst::Mul1 { .. })), "{:?}", c.insts);
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::ShiftImm { amt: 4, .. })));
+            assert!(c.insts.iter().any(|i| matches!(i, MInst::Cmp { .. })));
         }
     }
 
