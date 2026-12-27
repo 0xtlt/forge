@@ -50,7 +50,7 @@ fn pack(from: &Path, to: &Path) -> Option<Vec<Part>> {
             blake3::hash(&bytes)
         } else {
             store::clone_or_copy(&src, &dst).ok()?;
-            inputs::digest(&dst, None)?
+            inputs::digest(&dst)?
         };
         Some((name.clone(), hash.to_hex().to_string(), *size))
     })
@@ -74,7 +74,7 @@ fn unpack(parts: &[Part], from: &Path, to: &Path) -> Option<()> {
             fs::write(dst, bytes).ok()
         } else {
             store::clone_or_copy(&src, &dst).ok()?;
-            (inputs::digest(&dst, None)?.to_hex().as_str() == hash).then_some(())
+            (inputs::digest(&dst)?.to_hex().as_str() == hash).then_some(())
         }
     })
     .map(drop)

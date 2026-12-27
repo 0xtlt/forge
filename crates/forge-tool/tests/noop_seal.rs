@@ -1857,3 +1857,223 @@ fn linux_strace_completeness_for_fast_noop_seal() {
         "strace completeness failure: ENOENT Cargo/toolchain discovery probes are NOT watched by the seal:\n{missing_absent_probes:#?}"
     );
 }
+
+/// The packages that Cargo compiled, or an empty list for a fresh build.
+fn compiled(out: &Output) -> Vec<String> {
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    let unit = |line: &&str| ["Compiling ", "Checking "].iter().any(|verb| line.trim_start().starts_with(verb));
+    err.lines().filter(unit).map(str::to_owned).collect()
+}
+
+/// The first build compiles the project and none of the next ones does.
+/// `between` runs before each of those.
+fn assert_compiles_once(sb: &Sandbox, name: &str, args: &[&str], env: &[(&str, &str)], between: impl Fn(usize)) {
+    assert!(!compiled(&sb.forge(args, env)).is_empty(), "{name}: the first build compiled nothing");
+    for round in 0..3 {
+        between(round);
+        let again = sb.forge(args, env);
+        let units = compiled(&again);
+        assert!(units.is_empty(), "{name}, round {round}: {units:?}\n{}", String::from_utf8_lossy(&again.stderr));
+    }
+}
+
+fn host_triple(rustc: &Path) -> String {
+    let out = Command::new(rustc).arg("-vV").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.lines().find_map(|line| line.strip_prefix("host: ")).unwrap().trim().to_owned()
+}
+
+/// Write the same number of bytes and restore the date.
+fn rewrite_with_old_date(path: &Path, text: &str) {
+    let md = fs::metadata(path).unwrap();
+    assert_eq!(md.len(), text.len() as u64);
+    let stamp = md.modified().unwrap();
+    fs::write(path, text).unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(stamp).unwrap();
+    assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), stamp);
+}
+
+/// `build.rs` copies `value`, a file it watches, to a file that `main` prints.
+const COPY_SCRIPT: &str = r#"fn main() {
+    println!("cargo::rerun-if-changed=value");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("gen.txt"), std::fs::read("value").unwrap()).unwrap();
+    EXTRA
+}
+"#;
+const PRINT_GENERATED: &str = r#"fn main() { println!("{}", include_str!(concat!(env!("OUT_DIR"), "/gen.txt"))); }"#;
+
+fn sandbox_with_script(name: &str, extra: &str) -> Sandbox {
+    let sb = Sandbox::new(name);
+    fs::write(sb.proj().join("value"), "one").unwrap();
+    fs::write(sb.proj().join("build.rs"), COPY_SCRIPT.replace("EXTRA", extra)).unwrap();
+    fs::write(sb.proj().join("src/main.rs"), PRINT_GENERATED).unwrap();
+    sb
+}
+
+/// Host and target code have separate directories. No native build ran in
+/// this target directory before, which could have left evidence.
+#[test]
+fn a_build_for_an_explicit_target_compiles_its_script_once() {
+    let host = host_triple(&toolchain_rustc());
+    let sb = sandbox_with_script("explicit-target", "");
+    let args = ["build", "--target", &host];
+    assert_compiles_once(&sb, "--target", &args, &[], |_| {});
+    let run = || {
+        let file = if cfg!(windows) { "demo.exe" } else { "demo" };
+        let out = Command::new(sb.proj().join("target").join(&host).join("debug").join(file)).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_eq!(run(), "one");
+    // The script still runs again for a change that its date hides.
+    rewrite_with_old_date(&sb.proj().join("value"), "two");
+    assert_compiles_once(&sb, "--target after an edit", &args, &[], |_| {});
+    assert_eq!(run(), "two");
+}
+
+/// The one `deps` directory of older versions of Cargo.
+#[test]
+fn a_classic_target_directory_compiles_a_script_once() {
+    let home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".rustup")));
+    let host = host_triple(&toolchain_rustc());
+    let Some(bin) = home.map(|home| home.join(format!("toolchains/1.99.1-{host}/bin"))).filter(|bin| bin.join("cargo").is_file()) else {
+        eprintln!("skipped: Rust 1.99.1 is not installed");
+        return;
+    };
+    let (cargo, rustc) = (bin.join("cargo"), bin.join("rustc"));
+    let env = [("FORGE_CARGO", cargo.to_str().unwrap()), ("FORGE_RUSTC", rustc.to_str().unwrap())];
+    let sb = sandbox_with_script("classic-layout", "");
+    assert_compiles_once(&sb, "1.99.1", &["build"], &env, |_| {});
+    assert!(sb.proj().join("target/debug/deps").is_dir());
+    assert_eq!(sb.run_bin("demo"), "one");
+    rewrite_with_old_date(&sb.proj().join("value"), "two");
+    assert_compiles_once(&sb, "1.99.1 after an edit", &["build"], &env, |_| {});
+    assert_eq!(sb.run_bin("demo"), "two");
+}
+
+/// Files that Forge does not read: links and very large files.
+#[test]
+fn unreadable_evidence_does_not_run_a_script_at_every_build() {
+    #[cfg(unix)]
+    {
+        let links = r#"for (to, link) in [("gen.txt", "file"), (".", "cycle"), ("missing", "broken")] {
+            let _ = std::fs::remove_file(out.join(link));
+            std::os::unix::fs::symlink(to, out.join(link)).unwrap();
+        }"#;
+        let sb = sandbox_with_script("links", links);
+        assert_compiles_once(&sb, "links in OUT_DIR", &["build"], &[], |_| {});
+        rewrite_with_old_date(&sb.proj().join("value"), "two");
+        assert_compiles_once(&sb, "links after an edit", &["build"], &[], |_| {});
+        assert_eq!(sb.run_bin("demo"), "two");
+    }
+    let sb = sandbox_with_script("large", r#"println!("cargo::rerun-if-changed=large");"#);
+    fs::File::create(sb.proj().join("large")).unwrap().set_len(129 << 20).unwrap();
+    assert_compiles_once(&sb, "a large watched file", &["build"], &[], |_| {});
+    rewrite_with_old_date(&sb.proj().join("value"), "two");
+    assert_compiles_once(&sb, "a large file after an edit", &["build"], &[], |_| {});
+    assert_eq!(sb.run_bin("demo"), "two");
+}
+
+/// Without `rerun-if-*`, Cargo looks at the package, except for the files
+/// that Git ignores.
+#[test]
+fn an_ignored_file_does_not_run_a_script_again() {
+    let sb = Sandbox::new("ignored");
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(sb.proj()).status().is_ok_and(|status| status.success());
+    if !git(&["init", "-q"]) {
+        eprintln!("skipped: no git");
+        return;
+    }
+    fs::write(sb.proj().join(".gitignore"), "/target\n/run.log\n").unwrap();
+    fs::write(sb.proj().join("run.log"), "start").unwrap();
+    fs::write(sb.proj().join("build.rs"), "fn main() { println!(\"cargo::rustc-env=VALUE=1\"); }\n").unwrap();
+    // `Cargo.lock` is new to the package after the first build.
+    assert!(sb.cargo(&["generate-lockfile"], &[]).status.success());
+    // Cargo asks Git only where the manifest is in the index.
+    assert!(git(&["add", "."]));
+    assert_compiles_once(&sb, "ignored log", &["build"], &[], |round| {
+        fs::write(sb.proj().join("run.log"), format!("round {round}")).unwrap();
+    });
+}
+
+/// More units than Forge follows, most of them from directories that are
+/// gone.
+#[test]
+fn many_recorded_units_do_not_compile_the_others_again() {
+    let sb = Sandbox::new("many-units");
+    fs::create_dir(sb.proj().join("src/bin")).unwrap();
+    for i in 0..12 {
+        fs::write(sb.proj().join(format!("src/bin/extra{i}.rs")), "fn main() {}\n").unwrap();
+    }
+    assert!(sb.forge(&["build"], &[]).status.success());
+    let root = fs::read_dir(sb.home().join("cache/inputs-v1")).unwrap().next().unwrap().unwrap().path();
+    for i in 0..3000 {
+        fs::write(root.join(format!("{i:064x}")), "[]").unwrap();
+    }
+    fs::write(sb.proj().join("src/main.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+    assert_compiles_once(&sb, "many units", &["build"], &[], |_| {});
+    assert_eq!(sb.run_bin("demo"), "v2");
+    let left = fs::read_dir(&root).unwrap().count();
+    assert!(left < 100, "{left} records of missing units");
+}
+
+/// A script can take minutes. It must not run again at each attempt to
+/// compile the crate that needs it.
+#[test]
+fn a_script_runs_once_while_its_crate_does_not_compile() {
+    let sb = sandbox_with_script("broken-crate", "");
+    let log = sb.proj().with_file_name("runs");
+    let script = fs::read_to_string(sb.proj().join("build.rs")).unwrap().replace(
+        "fn main() {",
+        &format!("fn main() {{\n    use std::io::Write;\n    std::fs::File::options().create(true).append(true).open({log:?}).unwrap().write_all(b\"x\").unwrap();"),
+    );
+    fs::write(sb.proj().join("build.rs"), script).unwrap();
+    for attempt in 0..3 {
+        fs::write(sb.proj().join("src/main.rs"), format!("fn main() {{ let _: u8 = \"{attempt}\"; }}\n")).unwrap();
+        let out = sb.forge(&["build"], &[]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("mismatched types"));
+        assert_eq!(fs::read(&log).unwrap(), b"x", "attempt {attempt}");
+    }
+    // A change that its date hides still counts.
+    rewrite_with_old_date(&sb.proj().join("value"), "two");
+    fs::write(sb.proj().join("src/main.rs"), PRINT_GENERATED).unwrap();
+    assert!(sb.forge(&["build"], &[]).status.success());
+    assert_eq!(fs::read(&log).unwrap(), b"xx");
+    assert_eq!(sb.run_bin("demo"), "two");
+}
+
+/// Two profiles run two scripts with the same watches. Each one has to see
+/// a change that the date hides, whichever runs first, and to settle.
+#[test]
+fn a_change_with_its_old_date_reaches_each_profile_once() {
+    let sb = sandbox_with_script("profiles", "");
+    let release = || {
+        let file = if cfg!(windows) { "demo.exe" } else { "demo" };
+        let out = Command::new(sb.proj().join("target/release").join(file)).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_compiles_once(&sb, "debug", &["build"], &[], |_| {});
+    assert_compiles_once(&sb, "release", &["build", "--release"], &[], |_| {});
+    assert_compiles_once(&sb, "check", &["check"], &[], |_| {});
+    for value in ["two", "six"] {
+        rewrite_with_old_date(&sb.proj().join("value"), value);
+        assert_compiles_once(&sb, "release after an edit", &["build", "--release"], &[], |_| {});
+        assert_eq!(release(), value);
+        assert_compiles_once(&sb, "debug after an edit", &["build"], &[], |_| {});
+        assert_eq!(sb.run_bin("demo"), value);
+        assert!(compiled(&sb.forge(&["build", "--release"], &[])).is_empty());
+    }
+}
+
+/// A comment in `Cargo.toml` changes no unit.
+#[test]
+fn a_comment_in_the_manifest_compiles_nothing() {
+    let sb = Sandbox::new("manifest-comment");
+    let manifest = sb.proj().join("Cargo.toml");
+    assert_compiles_once(&sb, "manifest", &["build"], &[], |round| {
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, format!("{text}# {round}\n")).unwrap();
+    });
+}

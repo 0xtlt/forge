@@ -4,56 +4,101 @@
 //! Record a synthetic environment dependency on their contents, in the same
 //! dep-info Cargo already consumes for Forge's configuration. Before the next
 //! invocation only provide that variable if the inputs still hash to its name.
-//! A missing list, an unreadable input or a different checkout is a miss.
 //! No changes to source dates, Cargo's private fingerprints or store keys.
+//!
+//! A variable that no later invocation can provide would compile its unit
+//! again each time. A unit only gets one when its record is on disk, and
+//! where Forge has no evidence, Cargo decides by date as it does alone.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{front, hash, store};
 
 const PREFIX: &str = "__FORGE_INPUT_";
 const DIRECTORY: &str = "__FORGE_LOCAL_INPUTS";
+/// The directory of the [`Run`]s, and the file that names the checkout.
+const RUNS: &str = "runs";
+const ROOT: &str = "root";
 const LIMIT: u64 = 4 << 20;
+/// One variable each, in the environment of every process of the build.
 const MAX_UNITS: usize = if cfg!(windows) { 64 } else { 512 };
+/// For one package: its profiles, targets and sets of features.
+const MAX_RUNS: usize = 16;
+const MAX_WATCHES: usize = 8192;
+const MAX_WATCHED_BYTES: u64 = 128 << 20;
 
-fn directory(root: &Path) -> PathBuf {
-    store::forge_home()
-        .join("cache")
-        .join("inputs-v1")
-        .join(hash::hex_of(root.as_os_str().as_encoded_bytes()))
+/// A compiled unit: its dep-info file, the variable it depends on, the files
+/// it read, and for a build script its package and when its compiler started.
+type Unit = (PathBuf, String, Vec<PathBuf>, Option<(String, SystemTime)>);
+
+/// What a build script had to read when Cargo last ran it: its `OUT_DIR`, the
+/// date Cargo compares the watches with, and each file with its own date.
+type Run = (PathBuf, SystemTime, Vec<(PathBuf, SystemTime, String)>);
+
+/// The date a file would get now. Linux stamps files with the time of its
+/// last tick, milliseconds ago: a file written now would seem older than the
+/// real time.
+pub(crate) fn now() -> SystemTime {
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the pointer is to a valid timespec.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut time) } == 0
+            && let (Ok(secs), Ok(nanos)) = (u64::try_from(time.tv_sec), u32::try_from(time.tv_nsec))
+        {
+            return UNIX_EPOCH + Duration::new(secs, nanos);
+        }
+    }
+    let tick = if cfg!(target_os = "macos") { Duration::ZERO } else { Duration::from_millis(20) };
+    SystemTime::now() - tick
 }
 
-pub(crate) fn digest(path: &Path, before: Option<SystemTime>) -> Option<blake3::Hash> {
+/// Was a file stamped before `at`, the date of another file or [`now`]? No
+/// margin is needed between dates of one clock, except where a filesystem
+/// only keeps whole seconds.
+fn before(stamp: SystemTime, at: SystemTime) -> bool {
+    let whole = stamp.duration_since(UNIX_EPOCH).is_ok_and(|d| d.subsec_nanos() == 0);
+    stamp + if whole { Duration::from_secs(2) } else { Duration::ZERO } < at
+}
+
+fn unchanged_since(md: &fs::Metadata, at: SystemTime) -> bool {
+    store::changed(md).is_some_and(|changed| before(changed, at))
+}
+
+fn directory(root: &Path) -> PathBuf {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    store::forge_home().join("cache").join("inputs-v1").join(name_of(&root))
+}
+
+fn name_of(path: &Path) -> String {
+    hash::hex_of(path.as_os_str().as_encoded_bytes())
+}
+
+pub(crate) fn digest(path: &Path) -> Option<blake3::Hash> {
     let file = store::open_nonblocking(path, false).ok()?;
     let id = store::FileIdentity::from_file(&file)?;
-    if before.is_some_and(|at| !id.settled(at)) {
-        return None;
-    }
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(&file).ok()?;
     (store::FileIdentity::from_path(path)? == id).then(|| hasher.finalize())
 }
 
-fn variable(key: &str, files: &[PathBuf], before: Option<SystemTime>) -> Option<String> {
-    if files.is_empty() {
-        return None;
-    }
+fn variable(dep: &Path, files: &[PathBuf]) -> Option<String> {
     let mut h = hash::Hasher::derive_key("forge local dep-info inputs v1");
-    h.field(key);
+    h.field(dep.as_os_str().as_encoded_bytes());
     for path in files {
         h.field(path.as_os_str().as_encoded_bytes());
-        h.field(digest(path, before)?.as_bytes());
+        h.field(digest(path)?.as_bytes());
     }
     Some(format!("{PREFIX}{}", h.hex()))
 }
 
-/// Called only for editable packages. The list is a hint, never a cached
-/// answer. Overwriting a hint for another configuration can only cost a miss.
-pub(crate) fn record(dep: &Path, text: &str, started: SystemTime, script: bool) -> Option<String> {
+/// The directory of records and the package, for a unit the user can edit.
+fn local(dep: &Path) -> Option<(PathBuf, PathBuf)> {
     let dir = PathBuf::from(std::env::var_os(DIRECTORY)?);
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
     // A build script may invoke rustc inside its own OUT_DIR. Cargo
@@ -63,189 +108,389 @@ pub(crate) fn record(dep: &Path, text: &str, started: SystemTime, script: bool) 
         return None;
     }
     let cargo = crate::audit::cargo_home();
-    if manifest.starts_with(cargo.join("registry")) || manifest.starts_with(cargo.join("git")) {
+    let editable = !manifest.starts_with(cargo.join("registry")) && !manifest.starts_with(cargo.join("git"));
+    editable.then_some((dir, manifest))
+}
+
+/// The variable that the unit of `dep` depends on, once its record is saved.
+pub(crate) fn record(dep: &Path, text: &str, started: SystemTime, script: bool) -> Option<String> {
+    let (dir, manifest) = local(dep)?;
+    let cwd = std::env::current_dir().ok()?;
+    let dep = cwd.join(dep);
+    let mut files: Vec<_> = crate::wrapper::parse_depinfo(text).0.iter().map(|p| cwd.join(p.as_ref())).collect();
+    // A macro may name a directory. Cargo has its date.
+    files.retain(|p| p.is_file());
+    let file = dir.join(name_of(&dep));
+    if files.is_empty() || !has_room(&dir, &file) {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
-    let mut files: Vec<_> = crate::wrapper::parse_depinfo(text)
-        .0
-        .iter()
-        .map(|p| cwd.join(p.as_ref()))
-        .collect();
-    if files.is_empty() {
-        return Some(format!("{PREFIX}RECHECK"));
-    }
-    files.push(manifest.join("Cargo.toml"));
-    let key = hash::hex_of(dep.as_os_str().as_encoded_bytes());
-    let watch = watch_path(&dir, &manifest, dep);
-    if !script
-        && std::env::var_os("OUT_DIR").is_some()
-        && let Some(path) = &watch
-    {
-        let _ = save_watch(path, &manifest);
-    }
-    if script && watch.is_none() {
-        return Some(format!("{PREFIX}RECHECK"));
-    }
-    let watch = watch.filter(|_| script);
-    let Some(name) = variable(&key, &files, Some(started)) else {
-        return Some(format!("{PREFIX}RECHECK"));
+    let name = variable(&dep, &files)?;
+    // The build script had finished before the compiler started, even if both
+    // have the same date.
+    let out = std::env::var_os("OUT_DIR").filter(|_| !script).map(PathBuf::from);
+    let known = |p: &PathBuf| {
+        out.as_ref().is_some_and(|out| p.starts_with(out)) || fs::metadata(p).is_ok_and(|md| unchanged_since(&md, started))
     };
-    let Ok(list) = serde_json::to_string(&(files, watch)) else {
+    if !files.iter().all(known) {
+        // What the compiler read is unknown. Compile the unit once more.
         return Some(format!("{PREFIX}RECHECK"));
-    };
-    if list.len() <= LIMIT as usize {
-        let _ = front::write_cache_atomic(&dir.join(key), &list);
     }
-    Some(name)
+    let unit: Unit = (dep, name, files, script.then(|| (name_of(&manifest), started)));
+    save(&file, serde_json::to_string(&unit))?;
+    Some(unit.1)
 }
 
-fn load(path: &Path) -> Option<String> {
-    let (files, watch): (Vec<PathBuf>, Option<PathBuf>) =
-        serde_json::from_slice(&read_hint(path)?).ok()?;
-    if let Some(watch) = watch {
-        check_watch(&watch)?;
-    }
-    variable(path.file_name()?.to_str()?, &files, None)
+fn save(file: &Path, text: serde_json::Result<String>) -> Option<()> {
+    let text = text.ok().filter(|text| text.len() as u64 <= LIMIT)?;
+    front::write_cache_atomic(file, &text).ok()
 }
 
-/// Bound the extra environment even if the workspace has accumulated a
-/// large number of target combinations. Omitted entries force a rebuild.
-pub(crate) fn configure(cmd: &mut Command, root: &Path) {
+fn records(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter(|e| e.file_name().to_str().is_some_and(store::valid_blob_id)).map(|e| e.path()).collect()
+}
+
+/// [`configure`] provides every variable, so the number is bounded here.
+fn has_room(dir: &Path, file: &Path) -> bool {
+    file.is_file() || records(dir).len() < MAX_UNITS
+}
+
+fn read(path: &Path) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    store::open_regular(path).ok()?.take(LIMIT + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= LIMIT).then_some(data)
+}
+
+fn read_unit(path: &Path) -> Option<Unit> {
+    serde_json::from_slice(&read(path)?).ok()
+}
+
+fn read_run(path: &Path) -> Option<Run> {
+    serde_json::from_slice(&read(path)?).ok()
+}
+
+/// `work` on every item, on a few threads. Results are in order.
+fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let run = |part: &[T]| part.iter().map(&work).collect::<Vec<_>>();
+    let mut chunks = items.chunks(items.len().div_ceil(4).max(1));
+    std::thread::scope(|s| {
+        let first = chunks.next().unwrap_or_default();
+        let helpers: Vec<_> = chunks.map(|part| s.spawn(move || run(part))).collect();
+        let mut all = run(first);
+        for helper in helpers {
+            all.extend(helper.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        all
+    })
+}
+
+/// Provide the variables whose files still have the same contents. Without a
+/// checkout, the units of this invocation are not followed.
+pub(crate) fn configure(cmd: &mut Command, root: Option<&Path>) {
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(PREFIX.as_bytes()) {
             cmd.env_remove(name);
         }
     }
-    let dir = directory(root);
-    cmd.env(DIRECTORY, &dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
+    let Some(root) = root else {
+        cmd.env_remove(DIRECTORY);
         return;
     };
-    let paths: Vec<_> = entries
-        .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(store::valid_blob_id))
-        .take(MAX_UNITS)
-        .map(|e| e.path())
-        .collect();
-    let threads = paths.len().clamp(1, 4);
-    let chunk = paths.len().div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        let mut chunks = paths.chunks(chunk);
-        let Some(first) = chunks.next() else { return };
-        let rehash = |paths: &[PathBuf]| paths.iter().filter_map(|p| load(p)).collect::<Vec<_>>();
-        let helpers: Vec<_> = chunks.map(|part| s.spawn(move || rehash(part))).collect();
-        for name in rehash(first).into_iter().chain(
-            helpers
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default()),
-        ) {
-            cmd.env(name, "1");
+    let dir = directory(root);
+    cmd.env(DIRECTORY, &dir);
+    if !dir.is_dir() {
+        forget_missing_checkouts(&dir);
+        if let Some(root) = root.canonicalize().ok().as_deref().and_then(Path::to_str) {
+            let _ = front::write_cache_atomic(&dir.join(ROOT), root);
         }
+        return;
+    }
+    for name in provided(&dir) {
+        cmd.env(name, "1");
+    }
+}
+
+fn provided(dir: &Path) -> Vec<String> {
+    let files = records(dir);
+    let full = files.len() >= MAX_UNITS;
+    let units = each(&files, |file| {
+        // Cargo removed the unit, or its target directory is gone.
+        let unit = read_unit(file).filter(|(dep, ..)| dep.is_file());
+        let current = unit.as_ref().is_some_and(|(dep, name, files, _)| variable(dep, files).as_ref() == Some(name));
+        // A unit that changed is compiled again with or without its record.
+        if unit.is_none() || full && !current {
+            let _ = fs::remove_file(file);
+        }
+        unit.filter(|_| current)
     });
+    let units: Vec<Unit> = units.into_iter().flatten().collect();
+    let scripts: BTreeSet<_> = units.iter().filter_map(|(.., script)| Some(&script.as_ref()?.0)).collect();
+    let changed = changed_runs(dir, &scripts);
+    let current = |(.., script): &Unit| {
+        script.as_ref().is_none_or(|(package, started)| {
+            // Cargo itself runs a script again after compiling it. Only a
+            // later run can be one of this script.
+            !changed.get(package).is_some_and(|runs| runs.iter().any(|&at| !before(at, *started)))
+        })
+    };
+    units.into_iter().filter(current).map(|(_, name, ..)| name).collect()
 }
 
-/// Cargo only knows the build script's watches after running it. The next
-/// rustc invocation for the package sees OUT_DIR and the completed transcript.
-/// Associate it with the build-script compiler unit in this profile. Missing
-/// evidence withholds that unit's synthetic dependency and reruns the script.
-fn watch_path(dir: &Path, manifest: &Path, artifact: &Path) -> Option<PathBuf> {
-    let build = artifact
-        .ancestors()
-        .find(|p| p.file_name() == Some("build".as_ref()))?;
-    let mut h = hash::Hasher::derive_key("forge local build script v1");
-    h.field(manifest.as_os_str().as_encoded_bytes());
-    h.field(build.as_os_str().as_encoded_bytes());
-    Some(dir.join("scripts").join(h.hex()))
-}
-
-fn watch_digest(manifest: &Path, out: &Path) -> Option<(String, bool)> {
-    let unit = out.parent()?;
-    let transcript = [unit.join("run/stdout"), unit.join("output")]
-        .into_iter()
-        .find(|p| p.is_file())?;
-    let run = fs::metadata(&transcript).ok()?.modified().ok()?;
-    let mut cargo_dirty = false;
-    let bytes = read_hint(&transcript)?;
-    let mut h = hash::Hasher::derive_key("forge local script inputs v1");
-    h.field(&bytes);
-    let mut paths = vec![out.to_owned()];
-    let mut legacy = true;
-    for line in std::str::from_utf8(&bytes).ok()?.lines() {
-        let Some(line) = line.trim().strip_prefix("cargo:") else {
-            continue;
+/// When the scripts of each package ran whose files have changed since in a
+/// way that Cargo cannot see. It compares the date of a watched file with the
+/// one of the run, and never looks at a generated file.
+fn changed_runs(dir: &Path, packages: &BTreeSet<&String>) -> BTreeMap<String, Vec<SystemTime>> {
+    let mut runs = Vec::new();
+    for &package in packages {
+        for file in records(&dir.join(RUNS).join(package)) {
+            let Some(run) = read_run(&file).filter(|(out, ..)| out.is_dir()) else {
+                let _ = fs::remove_file(file);
+                continue;
+            };
+            // Another run came later and left no evidence.
+            if transcript(&run.0).is_some_and(|(_, at)| at == run.1) {
+                runs.push((package, run));
+            }
+        }
+    }
+    // The runs of a package mostly read the same files.
+    let paths: BTreeSet<_> = runs.iter().flat_map(|(_, run)| run.2.iter().map(|(path, ..)| path)).collect();
+    let paths: Vec<_> = paths.into_iter().collect();
+    let state = |path: &&PathBuf| Some((fs::metadata(path).ok()?.modified().ok()?, digest(path)?.to_hex()));
+    let now: BTreeMap<_, _> = paths.iter().copied().zip(each(&paths, state)).collect();
+    let mut changed: BTreeMap<String, Vec<SystemTime>> = BTreeMap::new();
+    for (package, (_, at, files)) in &runs {
+        let differs = |(path, date, hash): &(PathBuf, SystemTime, String)| {
+            now[path].as_ref().is_some_and(|(new, text)| text.as_str() != hash && (new == date || new <= at))
         };
+        if files.iter().any(differs) {
+            changed.entry((*package).clone()).or_default().push(*at);
+        }
+    }
+    changed
+}
+
+/// What the script printed, in either layout of the target directory, and
+/// the date that Cargo gave this file: when the script started.
+fn transcript(out: &Path) -> Option<(PathBuf, SystemTime)> {
+    let unit = out.parent()?;
+    let path = [unit.join("run/stdout"), unit.join("output")].into_iter().find(|p| p.is_file())?;
+    let at = fs::metadata(&path).ok()?.modified().ok()?;
+    Some((path, at))
+}
+
+/// Cargo only knows a build script's watches after running it, and does not
+/// tell. The next compiler for the package, whatever it is for and whether it
+/// succeeds or not, sees OUT_DIR and the completed transcript.
+pub(crate) fn witness(dep: &Path) -> Option<()> {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    let (dir, manifest) = local(dep)?;
+    save_run(&dir, &manifest, out)
+}
+
+fn save_run(dir: &Path, manifest: &Path, out: PathBuf) -> Option<()> {
+    let (text, at) = transcript(&out)?;
+    let runs = dir.join(RUNS).join(name_of(manifest));
+    let file = runs.join(name_of(&out));
+    if read_run(&file).is_some_and(|(_, seen, _)| seen == at) {
+        return Some(());
+    }
+    let text = fs::read(text).ok()?;
+    let files = watched(manifest, &out, std::str::from_utf8(&text).ok()?, at);
+    let run: Run = (out, at, files);
+    save(&file, serde_json::to_string(&run))?;
+    let mut old = records(&runs);
+    if old.len() > MAX_RUNS {
+        old.sort_by_cached_key(|path| std::cmp::Reverse(fs::metadata(path).and_then(|md| md.modified()).ok()));
+        for path in &old[MAX_RUNS..] {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Some(())
+}
+
+/// The generated files and those the script watches, as Cargo understands
+/// its output. Each file stands on its own: what is too large, unreadable or
+/// in a directory behind a link is left out, and Cargo has its date.
+fn watched(manifest: &Path, out: &Path, text: &str, at: SystemTime) -> Vec<(PathBuf, SystemTime, String)> {
+    let mut paths = vec![out.to_owned()];
+    let mut whole_package = true;
+    for line in text.lines() {
+        let Some(line) = line.trim().strip_prefix("cargo:") else { continue };
         let line = line.strip_prefix(':').unwrap_or(line);
         if let Some(path) = line.strip_prefix("rerun-if-changed=") {
-            legacy = false;
+            whole_package = false;
             paths.push(manifest.join(path));
         } else if line.starts_with("rerun-if-env-changed=") {
-            legacy = false;
+            whole_package = false;
         }
     }
-    if legacy {
+    if whole_package {
         paths.push(manifest.to_owned());
     }
-    let mut remaining = 128u64 << 20;
-    let mut count = 0;
-    while let Some(path) = paths.pop() {
-        count += 1;
-        if count > 8192 {
-            return None;
-        }
-        h.field(path.as_os_str().as_encoded_bytes());
-        let meta = fs::symlink_metadata(&path).ok()?;
-        // Cargo already reruns a script for a newer explicit watch. Only
-        // force the script compiler dirty for a change Cargo cannot see.
-        if !legacy && !path.starts_with(out) && meta.modified().ok()? > run {
-            cargo_dirty = true;
-        }
-        if meta.is_file() {
-            remaining = remaining.checked_sub(meta.len())?;
-            h.field(digest(&path, None)?.as_bytes());
-        } else if meta.is_dir() {
-            let start = paths.len();
-            for entry in fs::read_dir(&path).ok()? {
-                let entry = entry.ok()?;
-                if legacy
-                    && path == manifest
-                    && (entry.file_name() == "target" || entry.file_name() == ".git")
-                {
-                    continue;
-                }
-                if paths.len() >= 8192 {
-                    return None;
-                }
-                paths.push(entry.path());
+    let mut remaining = MAX_WATCHED_BYTES;
+    let mut files = Vec::new();
+    for _ in 0..MAX_WATCHES {
+        let Some(path) = paths.pop() else { break };
+        let Ok(md) = fs::metadata(&path) else { continue };
+        if md.is_file() {
+            let (Ok(date), Some(left)) = (md.modified(), remaining.checked_sub(md.len())) else { continue };
+            remaining = left;
+            // Written since the script started, but with an older date: no
+            // later contents may count as what the script has read.
+            let late = !path.starts_with(out) && date <= at && !unchanged_since(&md, at);
+            let hash = if late { Some(String::new()) } else { digest(&path).map(|hash| hash.to_hex().to_string()) };
+            files.extend(hash.map(|hash| (path, date, hash)));
+        } else if md.is_dir() && !fs::symlink_metadata(&path).is_ok_and(|md| md.is_symlink()) {
+            let target = whole_package && !path.starts_with(out)
+                && (path == manifest.join(".git") || path == manifest.join("target") || path.join("CACHEDIR.TAG").exists());
+            if !target {
+                let room = MAX_WATCHES.saturating_sub(paths.len());
+                paths.extend(fs::read_dir(&path).into_iter().flatten().flatten().take(room).map(|e| e.path()));
             }
-            paths[start..].sort_unstable();
-        } else {
-            return None;
         }
     }
-    Some((h.hex(), cargo_dirty))
+    files
 }
 
-fn save_watch(file: &Path, manifest: &Path) -> Option<()> {
-    let out = PathBuf::from(std::env::var_os("OUT_DIR")?);
-    let (stamp, _) = watch_digest(manifest, &out)?;
-    let text = serde_json::to_string(&(manifest, out, stamp)).ok()?;
-    front::write_cache_atomic(file, &text).ok()
+/// Each new checkout of a workspace adds a directory of records.
+fn forget_missing_checkouts(dir: &Path) {
+    for entry in dir.parent().and_then(|all| fs::read_dir(all).ok()).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if fs::read_to_string(path.join(ROOT)).is_ok_and(|root| !Path::new(&root).exists()) {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
 }
 
-fn read_hint(path: &Path) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    store::open_regular(path)
-        .ok()?
-        .take(LIMIT + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    (data.len() as u64 <= LIMIT).then_some(data)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::private_tmp::PrivateDir;
 
-fn check_watch(file: &Path) -> Option<()> {
-    let (manifest, out, expected): (PathBuf, PathBuf, String) =
-        serde_json::from_slice(&read_hint(file)?).ok()?;
-    let (actual, cargo_dirty) = watch_digest(&manifest, &out)?;
-    (actual == expected || cargo_dirty).then_some(())
+    fn write(path: &Path, text: &str, date: SystemTime) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        fs::File::options().write(true).open(path).unwrap().set_modified(date).unwrap();
+    }
+
+    fn save_unit(dir: &Path, dep: &Path, files: &[PathBuf], script: Option<(String, SystemTime)>) -> String {
+        let name = variable(dep, files).unwrap();
+        let unit: Unit = (dep.to_owned(), name.clone(), files.to_vec(), script);
+        save(&dir.join(name_of(dep)), serde_json::to_string(&unit)).unwrap();
+        name
+    }
+
+    /// A variable that is recorded is also provided, whatever their number.
+    #[test]
+    fn a_unit_beyond_the_limit_is_left_to_cargo() {
+        let tmp = PrivateDir::new("units").unwrap();
+        let (dir, now) = (tmp.path().join("records"), SystemTime::now());
+        let dep = |i: usize| tmp.path().join(format!("{i}.d"));
+        let source = |i: usize| tmp.path().join(format!("{i}.rs"));
+        let mut names = Vec::new();
+        for i in 0..MAX_UNITS {
+            assert!(has_room(&dir, &dir.join(name_of(&dep(i)))));
+            write(&dep(i), "", now);
+            write(&source(i), "one", now);
+            names.push(save_unit(&dir, &dep(i), &[source(i)], None));
+        }
+        let another = dir.join(name_of(&dep(MAX_UNITS)));
+        assert!(!has_room(&dir, &another));
+        assert!(has_room(&dir, &dir.join(name_of(&dep(0)))));
+        let provided_now = || {
+            let mut all = provided(&dir);
+            all.sort_unstable();
+            all
+        };
+        names.sort_unstable();
+        assert_eq!(provided_now(), names);
+        // One that changed makes room, as does one that Cargo removed.
+        write(&source(0), "two", now);
+        assert_eq!(provided_now().len(), MAX_UNITS - 1);
+        assert!(has_room(&dir, &another));
+        fs::remove_file(dep(1)).unwrap();
+        assert_eq!(provided_now().len(), MAX_UNITS - 2);
+        assert_eq!(records(&dir).len(), MAX_UNITS - 2);
+        // Without need, a changed unit stays: its old contents may return.
+        write(&source(2), "two", now);
+        assert_eq!(provided_now().len(), MAX_UNITS - 3);
+        write(&source(2), "one", now);
+        assert_eq!(provided_now().len(), MAX_UNITS - 2);
+    }
+
+    /// Both layouts, a build for this machine and one for a target.
+    #[test]
+    fn only_a_change_that_cargo_cannot_see_runs_a_script_again() {
+        for (out, output) in [
+            ("target/debug/build/demo-0123/out", "target/debug/build/demo-0123/output"),
+            ("target/debug/build/demo/0123/out", "target/debug/build/demo/0123/run/stdout"),
+            ("target/x86_64-pc-windows-msvc/debug/build/demo-0123/out", "target/x86_64-pc-windows-msvc/debug/build/demo-0123/output"),
+        ] {
+            let tmp = PrivateDir::new("runs").unwrap();
+            let (dir, manifest) = (tmp.path().join("records"), tmp.path().join("package"));
+            let (out, output) = (manifest.join(out), manifest.join(output));
+            let (watched, generated) = (manifest.join("watched"), out.join("generated"));
+            let hour = |n: u64| SystemTime::now() + Duration::from_secs(3600 * n) - Duration::from_secs(36000);
+            let (compiled, ran) = (hour(5), SystemTime::now() + Duration::from_secs(60));
+            write(&watched, "one", hour(3));
+            write(&generated, "one", ran);
+            write(&output, "cargo::rerun-if-changed=watched\n", ran);
+            let dep = tmp.path().join("script.d");
+            let source = manifest.join("build.rs");
+            write(&dep, "", compiled);
+            write(&source, "", hour(2));
+            let name = save_unit(&dir, &dep, std::slice::from_ref(&source), Some((name_of(&manifest), compiled)));
+            // Without evidence, Cargo decides.
+            assert_eq!(provided(&dir), [name.as_str()]);
+            save_run(&dir, &manifest, out.clone()).unwrap();
+            let fresh = || provided(&dir) == [name.as_str()];
+            assert!(fresh());
+            write(&watched, "two", hour(3));
+            assert!(!fresh(), "the same date");
+            write(&watched, "two", hour(1));
+            assert!(!fresh(), "an older date");
+            write(&watched, "two", ran + Duration::from_secs(60));
+            assert!(fresh(), "a newer date");
+            write(&watched, "one", hour(3));
+            assert!(fresh());
+            write(&generated, "two", ran);
+            assert!(!fresh(), "a generated file");
+            write(&generated, "two", ran + Duration::from_secs(60));
+            assert!(fresh(), "a generated file with another date");
+            // The same evidence does not count for a script compiled later:
+            // Cargo runs that one in any case.
+            write(&generated, "two", ran);
+            save_unit(&dir, &dep, std::slice::from_ref(&source), Some((name_of(&manifest), ran + Duration::from_secs(1))));
+            assert!(fresh());
+            save_unit(&dir, &dep, &[source], Some((name_of(&manifest), compiled)));
+            assert!(!fresh());
+            // Nor does the evidence of an earlier run.
+            write(&output, "cargo::rerun-if-changed=watched\n", ran + Duration::from_secs(1));
+            assert!(fresh());
+            fs::remove_dir_all(&out).unwrap();
+            assert!(fresh());
+            assert!(records(&dir.join(RUNS).join(name_of(&manifest))).is_empty());
+        }
+    }
+
+    #[test]
+    fn records_of_missing_checkouts_and_old_runs_are_removed() {
+        let tmp = PrivateDir::new("forget").unwrap();
+        let all = tmp.path().join("inputs");
+        let record = |name: &str, root: &Path| write(&all.join(name).join(ROOT), root.to_str().unwrap(), SystemTime::now());
+        record("here", tmp.path());
+        record("gone", &tmp.path().join("gone"));
+        forget_missing_checkouts(&all.join("new"));
+        assert!(all.join("here").is_dir() && !all.join("gone").exists());
+
+        let manifest = tmp.path().join("package");
+        for i in 0..MAX_RUNS + 3 {
+            let out = manifest.join(format!("target/debug/build/demo-{i}/out"));
+            write(&out.join("generated"), "", SystemTime::now());
+            write(&out.with_file_name("output"), "", SystemTime::now());
+            save_run(&all, &manifest, out).unwrap();
+        }
+        assert_eq!(records(&all.join(RUNS).join(name_of(&manifest))).len(), MAX_RUNS);
+    }
 }

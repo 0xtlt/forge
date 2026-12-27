@@ -10990,7 +10990,10 @@ pub fn run(args: &[String]) -> i32 {
     });
     let scope = inv.config_scope(&ctx);
     let script = inv.is_build_script(std::env::var_os("CARGO_BIN_NAME").is_some());
-    let started = SystemTime::now();
+    if let Some(dep) = &depinfo {
+        crate::inputs::witness(dep);
+    }
+    let started = crate::inputs::now();
     let code = run_invocation(ctx, inv, compiler, rargs, expanded, is_response_file, cargo_incr_dir.as_deref(), warm_cargo_incr);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);

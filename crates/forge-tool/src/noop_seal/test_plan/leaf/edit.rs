@@ -9,7 +9,7 @@ type Record = (String, String, Blob, Vec<Blob>);
 
 fn blob(store: &store::Store, path: &Path) -> Option<Blob> {
     let name = path.file_name()?.to_str()?.to_owned();
-    let sha = inputs::digest(path, None)?.to_hex().to_string();
+    let sha = inputs::digest(path)?.to_hex().to_string();
     let size = fs::symlink_metadata(path).ok()?.len();
     store.ingest_file(path, &sha).ok()?;
     Some((name, sha, size))

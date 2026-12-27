@@ -26,7 +26,7 @@ pub(super) fn capture(dest: &Path) -> Option<Vec<(String, [u8; 32])>> {
         }
     }
     let mut objects = each(&names, MAX_THREADS, |name| {
-        Some((name.clone(), *inputs::digest(&dest.with_file_name(name), None)?.as_bytes()))
+        Some((name.clone(), *inputs::digest(&dest.with_file_name(name))?.as_bytes()))
     })?;
     objects.sort_unstable();
     Some(objects)
@@ -42,7 +42,7 @@ pub(super) fn restore(plan: &Plan, dest: &Path) -> Option<()> {
     each(&plan.objects, MAX_THREADS, |(name, hash)| {
         let from = source.with_file_name(name);
         let to = out.join(name);
-        if fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) && inputs::digest(&to, None)?.as_bytes() == hash {
+        if fs::symlink_metadata(&to).is_ok_and(|m| m.is_file()) && inputs::digest(&to)?.as_bytes() == hash {
             return Some(());
         }
         if from == to || !fs::symlink_metadata(&from).ok()?.is_file() {
@@ -50,7 +50,7 @@ pub(super) fn restore(plan: &Plan, dest: &Path) -> Option<()> {
         }
         let staged = tmp.path().join(name);
         store::clone_or_copy(&from, &staged).ok()?;
-        if inputs::digest(&staged, None)?.as_bytes() != hash {
+        if inputs::digest(&staged)?.as_bytes() != hash {
             return None;
         }
         fs::rename(staged, to).ok()

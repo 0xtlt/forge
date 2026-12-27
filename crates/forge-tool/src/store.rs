@@ -711,15 +711,19 @@ pub fn verify_on_read() -> bool {
 /// another timestamp? Linux stamps files with a clock that ticks every few
 /// milliseconds, and some filesystems only keep whole seconds.
 pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
+    changed(md).is_some_and(|changed| settled_time(changed, at))
+}
+
+/// When the file last changed, whatever its modification time says.
+pub(crate) fn changed(md: &fs::Metadata) -> Option<SystemTime> {
     #[cfg(unix)]
-    let changed = {
+    {
         use std::os::unix::fs::MetadataExt;
-        let Ok(secs) = u64::try_from(md.ctime()) else { return false };
-        UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32)
-    };
+        let secs = u64::try_from(md.ctime()).ok()?;
+        Some(UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32))
+    }
     #[cfg(not(unix))]
-    let Ok(changed) = md.modified() else { return false };
-    settled_time(changed, at)
+    md.modified().ok()
 }
 
 fn settled_time(changed: SystemTime, at: SystemTime) -> bool {

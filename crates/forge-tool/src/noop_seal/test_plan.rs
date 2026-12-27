@@ -757,7 +757,7 @@ fn present(plan: &Plan, dest: &Path, now: SystemTime) -> Option<bool> {
             return Some(true);
         }
     }
-    if inputs::digest(dest, None)?.to_hex().as_str() == plan.binary.sha {
+    if inputs::digest(dest)?.to_hex().as_str() == plan.binary.sha {
         if id == FileIdentity::from_path(dest)? {
             note_output(plan, dest, &plan.binary.sha, &id);
             return Some(true);
