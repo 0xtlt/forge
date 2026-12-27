@@ -76,6 +76,50 @@ pub fn eq_large(a: &[u8; N], b: &[u8; N]) -> bool {
     assert!(ir.contains("iconst.i64 536870913") && ir.contains("call @memcmp("), "{ir}");
 }
 
+/// Exercise both target settings without requiring a wasm32 sysroot.
+#[test]
+fn wasm_raw_eq_respects_simd128() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("wasm-raw-eq");
+    let src = dir.join("eq.rs");
+    std::fs::write(&src, r#"
+#![feature(no_core, lang_items, intrinsics)]
+#![allow(internal_features)]
+#![no_core]
+
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+#[lang = "copy"]
+pub trait Copy {}
+#[rustc_intrinsic]
+pub const unsafe fn raw_eq<T>(a: &T, b: &T) -> bool;
+
+#[unsafe(no_mangle)]
+pub fn eq48(a: &[u8; 48], b: &[u8; 48]) -> bool {
+    unsafe { raw_eq(a, b) }
+}
+"#).unwrap();
+    for (feature, simd) in [("-simd128", false), ("+simd128", true)] {
+        let out = rustc()
+            .env("FORGE_NO_LLVM_FALLBACK", "1")
+            .env("FORGE_DUMP_IR", "1")
+            .env("FORGE_DUMP_FILTER", "eq48")
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg(format!("-Ctarget-feature={feature}"))
+            .args(["--edition=2024", "--target=wasm32-unknown-unknown", "--crate-type=lib", "-O", "--emit=obj", "-o"])
+            .arg(dir.join("eq.o")).arg(&src).output().unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{feature}: {ir}");
+        assert_eq!(ir.contains("load.v128"), simd, "{feature}: {ir}");
+        assert_eq!(ir.contains("call @memcmp("), !simd, "{feature}: {ir}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.
