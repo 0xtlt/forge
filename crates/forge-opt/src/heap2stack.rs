@@ -40,7 +40,8 @@
 //!
 //! An allocation that is not freed on some path is promoted as well: the
 //! pointer does not outlive the call, so the leak is not observable.
-//! `__rust_realloc` is an unknown use: growable buffers stay on the heap.
+//! `__rust_realloc` is an unknown use: growable buffers are the matter of
+//! [`crate::growbuf`].
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -56,13 +57,13 @@ pub const MAX_ONE: u32 = 512;
 pub const MAX_TOTAL: u32 = 4096;
 
 #[derive(Default)]
-struct Users {
+pub(crate) struct Users {
     head: Vec<usize>,
     entries: Vec<(Block, Inst, usize)>,
 }
 
 impl Users {
-    fn get(&self, v: Value) -> impl Iterator<Item = (Block, Inst)> + '_ {
+    pub(crate) fn get(&self, v: Value) -> impl Iterator<Item = (Block, Inst)> + '_ {
         let mut next = self.head[v.index()];
         std::iter::from_fn(move || {
             let &(b, i, tail) = self.entries.get(next)?;
@@ -82,20 +83,20 @@ thread_local! {
     static H2S_SCRATCH: std::cell::RefCell<Heap2StackScratch> = std::cell::RefCell::new(Heap2StackScratch::default());
 }
 
-fn build_users(f: &Function, sc: &mut Heap2StackScratch) {
-    sc.users.head.clear();
-    sc.users.head.resize(f.values.len(), usize::MAX);
-    sc.users.entries.clear();
+pub(crate) fn build_users(f: &Function, users: &mut Users) {
+    users.head.clear();
+    users.head.resize(f.values.len(), usize::MAX);
+    users.entries.clear();
     let ptr_ty = f.ptr_ty();
     macro_rules! record {
         ($b:expr, $i:expr, $v:expr) => {{
             let raw = $v;
             if f.values[raw.index()].ty == ptr_ty {
                 let rv = f.resolve(raw);
-                let head = &mut sc.users.head[rv.index()];
-                if !matches!(sc.users.entries.get(*head), Some(&(ub, ui, _)) if (ub, ui) == ($b, $i)) {
-                    sc.users.entries.push(($b, $i, *head));
-                    *head = sc.users.entries.len() - 1;
+                let head = &mut users.head[rv.index()];
+                if !matches!(users.entries.get(*head), Some(&(ub, ui, _)) if (ub, ui) == ($b, $i)) {
+                    users.entries.push(($b, $i, *head));
+                    *head = users.entries.len() - 1;
                 }
             }
         }};
@@ -183,7 +184,7 @@ pub(crate) fn run_once(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         if !built {
-            build_users(f, &mut sc);
+            build_users(f, &mut sc.users);
             built = true;
             has_incoming = false;
         }
@@ -594,6 +595,6 @@ fn group_is_exclusive(f: &Function, us: &Users, set: &FxHashMap<Value, i64>, par
 }
 
 /// libc `memcmp`/`bcmp`: read their two pointers, keep neither.
-fn is_mem_compare(decls: &ModuleDecls, callee: FuncId) -> bool {
+pub(crate) fn is_mem_compare(decls: &ModuleDecls, callee: FuncId) -> bool {
     callee_is(decls, callee, "memcmp") || callee_is(decls, callee, "bcmp")
 }

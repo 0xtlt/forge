@@ -141,6 +141,31 @@ since (passes are deterministic, so this is exact).
   `symbol_addr`, data relocations) get their body removed (`bodies[id] =
   None`, declaration kept).
 
+## Small growable buffers on the stack (`growbuf.rs`)
+
+A `Vec` or a `VecDeque` made in a loop grows 4, 8, 16, 32 elements: an
+allocation and three reallocations for a few hundred bytes, once per
+iteration. At O2 and O3 (not `s`/`z`), after the last inlining, such a buffer
+gets its first 512 bytes on the stack:
+
+* The growth functions of the standard library are cold and never inlined,
+  and they take the address of the header (capacity, pointer, length). Where
+  only they and drops take it, and a loop makes the buffer (or runs the
+  function that does), their bodies are copied in a copy of the caller. The
+  copy is kept only when all the reallocations it brought were promoted.
+* `promote` follows every pointer connected to a reallocation. All of them
+  must come from the allocator, and none may be stored, returned, compared
+  with another object or given to a parameter that captures it.
+* The calls of the allocator are then replaced by a one-block allocator in
+  front of it: 512 bytes and a flag that says whether they are taken. The
+  flag is tested when the program runs, so buffers that are alive together,
+  swapped or leaked need no proof: the second one is on the heap. A buffer
+  that outgrows the room moves to the heap and frees it.
+* Limits: eight rooms per function (the budget of `heap2stack`), callers of
+  at most 2,000 instructions, no recursive function.
+
+`FORGE_PRINT_AFTER=growbuf` prints the functions it changed.
+
 ## A frame only where it is needed (`fastpath.rs`)
 
 A function that calls something somewhere saves the link register and its

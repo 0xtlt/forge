@@ -57,6 +57,7 @@ pub mod eqprop;
 pub mod fnattr;
 pub mod fold;
 mod flag_pairs;
+mod growbuf;
 mod packed_flags;
 pub mod ifconv;
 pub mod inline;
@@ -1850,6 +1851,9 @@ mod tests_vec_inv;
 
 #[cfg(test)]
 mod tests_append;
+
+#[cfg(test)]
+mod tests_growbuf;
 
 #[cfg(test)]
 mod tests_unwind;
