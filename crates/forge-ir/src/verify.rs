@@ -139,6 +139,7 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             return Err("instruction results out of range".into());
         }
     }
+    let mut needs_cycle_check = false;
     for (k, vd) in f.values.iter().enumerate() {
         // Passes leave a dead value's position stale (a removed block
         // parameter); the defining entity must still exist.
@@ -151,6 +152,9 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             }
             ValueDef::Alias(t) => {
                 value(t)?;
+                // A chain that strictly decreases the value index must
+                // terminate. Check the actual edges, including dead values.
+                needs_cycle_check |= t.index() >= k;
                 // An alias renames a value: `replace_uses` (the only way a
                 // pass makes one) asserts that the two types are equal.
                 // Passes read an operand's own type without resolving it
@@ -168,25 +172,27 @@ pub fn check_indices(f: &Function, decls: Option<&ModuleDecls>) -> Result<(), St
             _ => {}
         }
     }
-    // Alias chains end (`Function::resolve` would loop forever on a cycle).
-    let mut state = vec![0u8; nv]; // 0 new, 1 on the current chain, 2 ends
-    for start in 0..nv {
-        let mut v = start;
-        while state[v] == 0 {
-            state[v] = 1;
-            match f.values[v].def {
-                ValueDef::Alias(t) => v = t.index(),
-                _ => break,
+    if needs_cycle_check {
+        // Alias chains end (`Function::resolve` would loop forever on a cycle).
+        let mut state = vec![0u8; nv]; // 0 new, 1 on the current chain, 2 ends
+        for start in 0..nv {
+            let mut v = start;
+            while state[v] == 0 {
+                state[v] = 1;
+                match f.values[v].def {
+                    ValueDef::Alias(t) => v = t.index(),
+                    _ => break,
+                }
             }
-        }
-        if state[v] == 1 && matches!(f.values[v].def, ValueDef::Alias(_)) {
-            return Err(format!("v{v}: alias cycle"));
-        }
-        let mut v = start;
-        while state[v] == 1 {
-            state[v] = 2;
-            if let ValueDef::Alias(t) = f.values[v].def {
-                v = t.index();
+            if state[v] == 1 && matches!(f.values[v].def, ValueDef::Alias(_)) {
+                return Err(format!("v{v}: alias cycle"));
+            }
+            let mut v = start;
+            while state[v] == 1 {
+                state[v] = 2;
+                if let ValueDef::Alias(t) = f.values[v].def {
+                    v = t.index();
+                }
             }
         }
     }
@@ -852,6 +858,34 @@ fn check_call(f: &Function, sig: &Signature, args: &[Value], inst: Inst) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_chains_in_both_directions_must_end() {
+        let mut f = Function::default();
+        let entry = f.append_block();
+        let root = f.append_block_param(entry, Type::I32);
+        let mut last = root;
+        for _ in 0..1024 {
+            last = f.make_value(Type::I32, ValueDef::Alias(last));
+        }
+        check_indices(&f, None).unwrap();
+
+        // A forward edge can lead to the same root or close a long cycle.
+        let first = Value(1);
+        f.values[first.index()].def = ValueDef::Alias(last);
+        f.values[last.index()].def = ValueDef::Alias(root);
+        check_indices(&f, None).unwrap();
+        f.values[last.index()].def = ValueDef::Alias(Value(last.0 - 1));
+        assert!(check_indices(&f, None).unwrap_err().contains("alias cycle"));
+        f.values[first.index()].def = ValueDef::Alias(first);
+        assert!(check_indices(&f, None).unwrap_err().contains("alias cycle"));
+
+        f.values[first.index()].def = ValueDef::Alias(root);
+        f.values[first.index()].ty = Type::I64;
+        assert!(check_indices(&f, None).is_err());
+        f.values[first.index()].def = ValueDef::Alias(Value::INVALID);
+        assert!(check_indices(&f, None).is_err());
+    }
 
     #[test]
     fn block_parameters_past_the_u16_index_range_are_rejected() {
