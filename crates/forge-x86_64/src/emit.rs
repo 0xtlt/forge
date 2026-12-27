@@ -2235,6 +2235,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
     struct Entries {
         skips_padding: bool,
         side_entry: bool,
+        tight: bool,
     }
     let mut entries = vec![Entries::default(); merged.len()];
     for fx in &ec.fixups {
@@ -2341,6 +2342,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
         {
             want.push(64);
         } else if end - t <= 32 && !calls_in(t, end) {
+            entries[i].tight = end - t > 16;
             want.push(32);
         } else {
             let mut w = 16;
@@ -2387,6 +2389,15 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, call_sites: &mut [(u32, u32, u32
                 let target_rem = phase[i] & (w - 1);
                 (target_rem + w - rem) & (w - 1)
             };
+            // A short branch across a tight loop may have forced the
+            // 32-byte request down to 16. If the body already fits in the
+            // current window, half alignment would push its backedge out
+            // of it. Keep the function aligned and omit the padding. A
+            // branch ending exactly on the boundary remains a hazard.
+            if w == 16 && entries[i].tight && pad != 0 && merged[i].1 - merged[i].0 < 32 - (t & 31) {
+                w = 32;
+                pad = 0;
+            }
             // Match `.p2align 5, , 15` on fallthrough loop entries: emitting
             // 16..31 bytes (2-3 NOPs) on a hot fallthrough entry path (such as
             // an inner loop inside an outer loop) costs more retired NOPs than
@@ -10812,7 +10823,7 @@ mod tests {
         }
 
         // Downgrade 32B -> 16B and skip (0) when a spanning Rel8 branch lacks slack.
-        let run_case = |hdr_off: u32, span_after_hdr: u32| -> (u32, u32) {
+        let run_case = |hdr_off: u32, span_after_hdr: u32, len: u32| -> (u32, u32) {
             let mut lc = LowerCtx::default();
             let mut ec = EmitCtx::default();
             lc.loop_parent = vec![NONE];
@@ -10824,21 +10835,31 @@ mod tests {
             ec.code.resize(end_off as usize + 1, 0xcc);
             ec.code[0] = 0x74; // je rel8
             ec.code[1] = 0x00;
-            ec.code[hdr_off as usize + 8] = 0x75; // jne rel8 backedge
-            ec.code[hdr_off as usize + 9] = 0x00;
+            ec.code[(hdr_off + len - 2) as usize] = 0x75; // jne rel8 backedge
+            ec.code[(hdr_off + len - 1) as usize] = 0x00;
             ec.label_off = vec![hdr_off, end_off];
             ec.fixups.push(Fixup { at: 1, label: 1, target: NONE, jt_base: NONE, ord: NONE, src_block: NONE, kind: FixKind::Rel8, fuse_len: 0 });
-            ec.fixups.push(Fixup { at: hdr_off + 9, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
+            ec.fixups.push(Fixup { at: hdr_off + len - 1, label: 0, target: NONE, jt_base: NONE, ord: NONE, src_block: 0, kind: FixKind::Rel8, fuse_len: 0 });
             let a = align_loops(&lc, &mut ec, &mut [], 0);
             resolve(&mut ec).unwrap();
+            assert_eq!(i32::from(ec.code[1] as i8) + 2, ec.label_off[1] as i32);
+            assert_eq!(i32::from(ec.code[(ec.label_off[0] + len - 1) as usize] as i8), -(len as i32));
             (a, ec.label_off[0])
         };
         // Header at 10 (needs +22 for 32B, +6 for 16B). `orig_disp = 118` -> slack = 9:
         // 32B (+22) fails, downgrades to 16B (+6) -> succeeds, returns 16!
-        assert_eq!(run_case(10, 110), (16, 16));
+        assert_eq!(run_case(10, 110, 10), (16, 16));
         // Header at 10 (needs +22 for 32B, +6 for 16B). `orig_disp = 124` -> slack = 3:
         // both 32B and 16B fail -> skipped, returns 0!
-        assert_eq!(run_case(10, 116), (0, 10));
+        assert_eq!(run_case(10, 116, 10), (0, 10));
+
+        // The 23-byte loop fits as-is at offsets 1 and 8. At 9 the
+        // backedge would end at 32, and at 10 it would straddle it.
+        assert_eq!(run_case(33, 79, 23), (32, 33));
+        assert_eq!(run_case(33, 50, 23), (32, 64));
+        assert_eq!(run_case(40, 80, 23), (32, 40));
+        assert_eq!(run_case(41, 79, 23), (16, 48));
+        assert_eq!(run_case(42, 78, 23), (16, 48));
     }
 
     #[test]
