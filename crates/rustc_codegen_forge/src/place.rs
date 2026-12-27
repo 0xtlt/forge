@@ -719,12 +719,16 @@ fn allow_simd_vector_copy(
 }
 
 pub(crate) fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) -> bool {
+    // Looking up a function feature walks the session and local feature
+    // lists. Only the check for this copy width can affect the result.
+    let wasm = fx.tcx.sess.target.arch == Arch::Wasm32;
+    let module_simd = fx.mcx.module.decls.wasm_simd();
     allow_simd_vector_copy(
-        fx.tcx.sess.target.arch == Arch::Wasm32,
-        fx.mcx.module.decls.wasm_simd(),
-        fx.target_features().any(|f| f == "simd128"),
-        crate::simd::v256_enabled(fx),
-        crate::simd::v512_enabled(fx),
+        wasm,
+        module_simd,
+        size_bytes == 16 && wasm && !module_simd && fx.target_features().any(|f| f == "simd128"),
+        size_bytes == 32 && crate::simd::v256_enabled(fx),
+        size_bytes == 64 && crate::simd::v512_enabled(fx),
         size_bytes,
     )
 }
