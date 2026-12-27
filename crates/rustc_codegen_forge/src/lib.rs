@@ -64,6 +64,7 @@ mod constant;
 mod driver;
 mod intrinsics;
 mod lto;
+mod memory;
 mod num;
 mod place;
 mod shims;
@@ -436,6 +437,7 @@ impl CodegenBackend for ForgeCodegenBackend {
             let working = &session.session_directory;
             unit_report::incremental(working);
         }
+        memory::frontend_done();
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
