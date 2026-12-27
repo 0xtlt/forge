@@ -57,6 +57,9 @@ use crate::util::*;
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let x86_64 = cx.decls.x86_64;
     let mut changed = skip_masked_steps(f);
+    if x86_64 && cx.level == crate::OptLevel::O3 && f.opt_size == OptSize::None {
+        changed |= unroll_zero_scan(f);
+    }
     for (h, b) in crate::vectorize::two_block_loops(f) {
         changed |= try_memset(f, h, b, x86_64) || try_memset_countdown(f, h, b, x86_64);
     }
@@ -66,6 +69,72 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         resolve_aliases(f);
     }
     changed | copy_loops(f, cx)
+}
+
+/// Amortize the bounds check of an early-exit byte scan. Even with eight
+/// iterations left, the first nonzero byte may be the last readable one.
+/// Keep the conditional branch after every load and leave the tail alone.
+fn unroll_zero_scan(f: &mut Function) -> bool {
+    const WIDTH: usize = 8;
+    for pos in 0..f.layout.len() {
+        let h = f.layout[pos];
+        let &[idx] = f.block_params(h) else { continue };
+        if f.value_type(idx) != Type::I64 || f.resolve(idx) != idx { continue; }
+        let &[cmp, term] = f.block_insts(h) else { continue };
+        let InstData::Brif { cond, then_dest, else_dest } = *f.inst(term) else { continue };
+        let b = then_dest.block;
+        if b == h || b == else_dest.block || !f.block_params(b).is_empty() || f.value_inst(cond) != Some(cmp) {
+            continue;
+        }
+        let end = match *f.inst(cmp) {
+            InstData::Icmp { cc: IntCC::Ult, args: [i, n] } | InstData::Icmp { cc: IntCC::Ugt, args: [n, i] }
+                if f.resolve(i) == idx && f.resolve(n) != idx => f.resolve(n),
+            _ => continue,
+        };
+        let &[inc, addr, load, branch] = f.block_insts(b) else { continue };
+        let InstData::Brif { cond, then_dest: bad, else_dest: back } = *f.inst(branch) else { continue };
+        if back.block != h || bad.block == h || bad.block == b || !f.list(bad.args).is_empty()
+            || f.value_inst(cond) != Some(load) || !matches!(f.inst(inc), InstData::Binary { op: BinaryOp::Iadd, .. })
+            || f.value_inst(f.list(back.args)[0]) != Some(inc) || step_from(f, f.first_result(inc), idx) != Some(1) {
+            continue;
+        }
+        let InstData::Load { ty: Type::I8, flags, addr: p, offset: 0 } = *f.inst(load) else { continue };
+        if flags.contains(MemFlags::VOLATILE) || f.value_inst(p) != Some(addr) { continue; }
+        let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(addr) else { continue };
+        let base = if f.resolve(x) == idx { f.resolve(y) } else if f.resolve(y) == idx { f.resolve(x) } else { continue };
+        let local = |v| f.resolve(v) == idx || f.value_inst(v).is_some_and(|i| f.block_insts(b).contains(&i));
+        if local(base) || local(end) || f.entry_block() == Some(b) || Cfg::compute(f).preds(b) != [h]
+            || f.layout_insts().any(|(bb, i)| bb != b && bb != h && f.inst_args(i).iter().copied().any(local)) {
+            continue;
+        }
+        let guard = f.create_block();
+        let lanes: [Block; WIDTH] = std::array::from_fn(|_| f.create_block());
+        f.layout.splice(pos+1..pos+1, std::iter::once(guard).chain(lanes));
+        *edge_mut(f, term, 0) = f.block_call(guard, &[]);
+        let (ci, width) = make_const(f, Type::I64, WIDTH as u128).unwrap();
+        let (sub, left) = make1(f, InstData::Binary { op: BinaryOp::Isub, args: [end, idx] }, Type::I64);
+        let (test, enough) = make1(f, InstData::Icmp { cc: IntCC::Uge, args: [left, width] }, Type::I8);
+        let first = f.block_call(lanes[0], &[]);
+        let check = f.make_inst(InstData::Brif { cond: enough, then_dest: first, else_dest: then_dest }, &[]);
+        for i in [ci, sub, test, check] { f.append_inst(guard, i); }
+        let (add, pointer) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [base, idx] }, Type::I64);
+        f.append_inst(lanes[0], add);
+        for (off, &lane) in lanes.iter().enumerate() {
+            let dest = if let Some(&next) = lanes.get(off+1) {
+                f.block_call(next, &[])
+            } else {
+                let (add, advanced) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [idx, width] }, Type::I64);
+                f.append_inst(lane, add);
+                f.block_call(h, &[advanced])
+            };
+            let (read, byte) = make1(f, InstData::Load { ty: Type::I8, addr: pointer, offset: off as i32, flags }, Type::I8);
+            let stop = f.make_inst(InstData::Brif { cond: byte, then_dest: bad, else_dest: dest }, &[]);
+            f.append_inst(lane, read);
+            f.append_inst(lane, stop);
+        }
+        return true;
+    }
+    false
 }
 
 /// In a counted loop, skip the iterations whose only effect is to
@@ -1081,6 +1150,56 @@ block5:
             src.replace("bit = band", "store acc, base\n  bit = band"),
         ] {
             fill_pass(&bad, false);
+        }
+    }
+
+    #[test]
+    fn bounded_scan_stops_before_the_first_inaccessible_byte() {
+        let src = "func @scan(ptr, i64, i64) -> i8 export {
+block0(base: ptr, start: i64, end: i64):
+  one = iconst.i64 1
+  jump block1(start)
+block1(i: i64):
+  more = icmp ugt end, i
+  brif more, block2, block3
+block2:
+  next = iadd one, i
+  p = iadd base, i
+  byte = load.i8 p
+  brif byte, block4, block1(next)
+block3:
+  zero = iconst.i8 0
+  return zero
+block4:
+  fail = iconst.i8 1
+  return fail
+}";
+        let after = fill_pass_target(src, true, true);
+        let before = forge_ir::parse::parse_module(src).unwrap();
+        for start in [0, 1, 5] {
+            for end in 0..35 {
+                for mismatch in 0..=end {
+                    let run = |m| {
+                        let mut vm = Interpreter::new(m);
+                        let len = (mismatch + 1).max(start + 1);
+                        let base = vm.mem.malloc(len).unwrap();
+                        let bytes = vm.mem.slice_mut(base, len).unwrap();
+                        bytes.fill(0);
+                        bytes[mismatch.max(start) as usize] = 1;
+                        vm.call("scan", &[Val::ptr(base), Val::u64(start), Val::u64(end)]).unwrap()
+                    };
+                    assert_eq!(run(&before), run(&after));
+                }
+            }
+        }
+        for bad in [
+            src.replace("load.i8 p", "load.i8 volatile p"),
+            src.replace("one, i", "one, base"),
+            src.replace("base, i", "next, i"),
+            src.replace("return fail", "return byte"),
+            src.replace("return fail", "low = trunc.i8 i\n  return low"),
+        ] {
+            fill_pass_target(&bad, true, false);
         }
     }
 
