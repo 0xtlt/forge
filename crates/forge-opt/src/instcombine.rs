@@ -782,7 +782,7 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool, chain
     if has_v128_cand && crate::vecload::run(f) {
         pre_changed = true;
     }
-    if has_bytes_bor && crate::vecload::join_bytes(f) {
+    if has_bytes_bor && crate::vecload::join_bytes_with_decls(f, Some(decls)) {
         pre_changed = true;
     }
     if has_float_bitcast && narrow_float_loads(f) {

@@ -288,8 +288,15 @@ enum Byte {
 /// on Zen 4). The store may be in a caller or go through another pointer, so
 /// the function alone does not tell. Only the two halves of a 64-bit word
 /// are joined into a wider load: other bytes have to be within one of the
-/// loads they come from.
+/// loads they come from. With module declarations, a separate fallback can
+/// also prove that a narrow pair is entirely within immutable table data.
 pub fn join_bytes(f: &mut Function) -> bool {
+    join_bytes_with_decls(f, None)
+}
+
+pub(crate) fn join_bytes_with_decls(f: &mut Function, decls: Option<&ModuleDecls>) -> bool {
+    let decls = decls.filter(|d| !d.datas.is_empty());
+    let mut candidates = Vec::new();
     let mut changed = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -301,7 +308,12 @@ pub fn join_bytes(f: &mut Function) -> bool {
             if !matches!(ty, Type::I16 | Type::I32 | Type::I64) {
                 continue;
             }
-            let Some((source, swapped)) = find_source(f, b, k, ty) else { continue };
+            let Some((source, swapped)) = find_source(f, b, k, ty) else {
+                if let Some(decls) = decls && loaded_halves(f, or, decls).is_some() {
+                    candidates.push(or);
+                }
+                continue;
+            };
             let mut at = k;
             let mut v = match source {
                 Source::Value(v) => v,
@@ -327,7 +339,203 @@ pub fn join_bytes(f: &mut Function) -> bool {
     if changed {
         resolve_aliases(f);
     }
+    // Earlier byte joins may have rewritten a candidate's operands.
+    if let Some(decls) = decls && !candidates.is_empty() {
+        let pairs = candidates.into_iter().filter_map(|i| loaded_halves(f, i, decls)).collect();
+        changed |= join_loaded_halves(f, pairs);
+    }
     changed
+}
+
+/// A single-use chain joining two adjacent narrow loads. This also covers
+/// a pointer-sized result whose upper bytes are zero (e.g. two u16 fields
+/// assembled into a usize jump target).
+struct LoadedHalves {
+    loads: [Inst; 2],
+    chain: [Inst; 4],
+    addr: Value,
+    offset: i32,
+    ty: Type,
+    wide: Type,
+    flags: MemFlags,
+}
+
+fn loaded_halves(f: &Function, or: Inst, decls: &ModuleDecls) -> Option<LoadedHalves> {
+    let InstData::Binary { op: BinaryOp::Bor, args: [a, b] } = *f.inst(or) else { return None };
+    let result = f.first_result(or);
+    if f.resolve(result) != result {
+        return None;
+    }
+    let ty = f.value_type(result);
+    if !matches!(ty, Type::I16 | Type::I32 | Type::I64) {
+        return None;
+    }
+    let ext_load = |v: Value| {
+        let ext = f.value_inst(f.resolve(v))?;
+        let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.inst(ext) else { return None };
+        let ld = f.value_inst(f.resolve(arg))?;
+        let InstData::Load { ty, flags, addr, offset } = *f.inst(ld) else { return None };
+        if !matches!(ty, Type::I8 | Type::I16) || !flags.contains(MemFlags::NOTRAP) || flags.contains(MemFlags::VOLATILE) {
+            return None;
+        }
+        Some((ext, ld, ty, flags, f.resolve(addr), offset))
+    };
+    for (lo, hi) in [(a, b), (b, a)] {
+        let Some(shift) = f.value_inst(f.resolve(hi)) else { continue };
+        let InstData::Binary { op: BinaryOp::Ishl, args: [x, n] } = *f.inst(shift) else { continue };
+        let Some((le, ll, half, lf, addr, offset)) = ext_load(lo) else { continue };
+        let Some((he, hl, high_ty, hf, high_addr, high_off)) = ext_load(x) else { continue };
+        let wide = if half == Type::I8 { Type::I16 } else { Type::I32 };
+        let amount = iconst_of(f, f.resolve(n)).or_else(|| {
+            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *f.value_inst_data(f.resolve(n))? else { return None };
+            iconst_of(f, f.resolve(arg))
+        }).map(|(_, k)| k);
+        if ll == hl || half != high_ty || addr != high_addr
+            || offset.checked_add(half.bytes() as i32) != Some(high_off)
+            || amount != Some(u128::from(half.bits())) || ty.bits() < wide.bits()
+        {
+            continue;
+        }
+        if !immutable_table(f, decls, addr, offset, wide) {
+            return None;
+        }
+        return Some(LoadedHalves {
+            loads: [ll, hl],
+            chain: [le, he, shift, or],
+            addr, offset, ty, wide, flags: lf.common(hf).widened(),
+        });
+    }
+    None
+}
+
+/// Even a read-only argument may have just been partially written by a
+/// caller. Require a non-interposable immutable definition, and prove that
+/// every possible index keeps the entire access within its plain bytes.
+fn immutable_table(f: &Function, decls: &ModuleDecls, addr: Value, offset: i32, wide: Type) -> bool {
+    let data = |v| f.value_inst_data(f.resolve(v)).copied();
+    let Some(InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }) = data(addr) else { return false };
+    for (base, index) in [(x, y), (y, x)] {
+        let Some(InstData::SymbolAddr { sym: Symbol::Data(d), offset: addend }) = data(base) else { continue };
+        // A scaled table index lowers to (i & mask) << shift. Bound
+        // the unwrapped product before using it as a byte displacement.
+        let (index, scale) = match data(index) {
+            Some(InstData::Binary { op: BinaryOp::Ishl, args: [v, n] }) => {
+                let Some((_, shift)) = iconst_of(f, f.resolve(n)) else { continue };
+                if shift >= u128::from(f.value_type(index).bits()) {
+                    continue;
+                }
+                (v, 1u128 << shift)
+            }
+            _ => (index, 1),
+        };
+        let Some(InstData::Binary { op: BinaryOp::Band, args }) = data(index) else { continue };
+        let Some((_, mask)) = args.into_iter().find_map(|v| iconst_of(f, f.resolve(v))) else { continue };
+        let start = i64::from(addend) + i64::from(offset);
+        let Some(max) = mask.checked_mul(scale) else { continue };
+        if f.ptr_32 && max > u128::from(u32::MAX) {
+            continue;
+        }
+        let Some(len) = i64::try_from(max).ok().and_then(|m| m.checked_add(i64::from(wide.bytes()))) else { continue };
+        let Ok(len) = usize::try_from(len) else { continue };
+        return crate::devirt::read_plain_bytes(decls, f.ptr_32, d, start, len).is_some();
+    }
+    false
+}
+
+/// Read the packed word at the original snapshot, not at its later use.
+/// Both original loads have to be in the same block and cannot fault;
+/// there is no store, call, synchronization or volatile access between
+/// them. Every component has exactly one use, so joining can never add
+/// a load or make the source address live across a call.
+fn join_loaded_halves(f: &mut Function, pairs: Vec<LoadedHalves>) -> bool {
+    if pairs.is_empty() {
+        return false;
+    }
+    let uses = use_counts(f);
+    // A partially assembled word may become part of a wider byte join once
+    // the surrounding bounds checks or address expressions simplify. Do
+    // not replace its byte provenance with a new, intermediate narrow load.
+    let mut assembly_inputs = vec![false; f.values.len()];
+    for (_, i) in f.layout_insts() {
+        match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Bor | BinaryOp::Band | BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, args } => {
+                for v in args {
+                    assembly_inputs[f.resolve(v).index()] = true;
+                }
+            }
+            InstData::Unary { op: UnaryOp::Uext | UnaryOp::Sext | UnaryOp::Trunc | UnaryOp::Bswap, arg, .. } => {
+                assembly_inputs[f.resolve(arg).index()] = true;
+            }
+            _ => {}
+        }
+    }
+    let ni = f.insts.len();
+    let mut positions = vec![(Block::INVALID, 0); ni];
+    for &b in &f.layout {
+        for (pos, &i) in f.block_insts(b).iter().enumerate() {
+            positions[i.index()] = (b, pos);
+        }
+    }
+    let mut removed = vec![false; ni];
+    let mut plans = Vec::new();
+    for pair in pairs {
+        let [ll, hl] = pair.loads;
+        // The OR result may have any number of uses; every input and
+        // intermediate must be exclusive to this reconstruction.
+        let mut inputs = pair.loads.into_iter().chain(pair.chain[..3].iter().copied());
+        let out = f.resolve(f.first_result(pair.chain[3])).index();
+        if inputs.any(|i| removed[i.index()] || uses[f.resolve(f.first_result(i)).index()] != 1)
+            || removed[pair.chain[3].index()] || uses[out] == 0 || assembly_inputs[out]
+        {
+            continue;
+        }
+        let (b, lo) = positions[ll.index()];
+        let (b2, hi) = positions[hl.index()];
+        if b == Block::INVALID || b != b2 || lo.abs_diff(hi) > BYTES_WINDOW {
+            continue;
+        }
+        let first = lo.min(hi);
+        let last = lo.max(hi);
+        if f.block_insts(b)[first + 1..last].iter().any(|&i| {
+            let d = f.inst(i);
+            !((d.is_pure() && !matches!(d, InstData::TlsAddr { .. }))
+                || matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)))
+        }) {
+            continue;
+        }
+        for i in pair.loads.into_iter().chain(pair.chain) {
+            removed[i.index()] = true;
+        }
+        plans.push((pair, b, first));
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    let mut inserts: Vec<(Block, usize, SmallVec<[Inst; 2]>)> = Vec::new();
+    for (pair, b, first) in plans {
+        let (ld, mut value) = make1(f, InstData::Load { ty: pair.wide, flags: pair.flags, addr: pair.addr, offset: pair.offset }, pair.wide);
+        let first_load = f.block_insts(b)[first];
+        f.copy_loc(first_load, ld);
+        let mut new = smallvec::smallvec![ld];
+        if pair.ty != pair.wide {
+            let (ext, v) = make1(f, InstData::Unary { op: UnaryOp::Uext, ty: pair.ty, arg: value }, pair.ty);
+            f.copy_loc(first_load, ext);
+            new.push(ext);
+            value = v;
+        }
+        let old = pair.chain[3];
+        f.replace_uses(f.first_result(old), value);
+        inserts.push((b, first, new));
+    }
+    inserts.sort_unstable_by_key(|&(b, pos, _)| (b, std::cmp::Reverse(pos)));
+    for (b, pos, insts) in inserts {
+        f.blocks[b.index()].insts.splice(pos..pos, insts);
+    }
+    for &b in &f.layout {
+        f.blocks[b.index()].insts.retain(|i| !removed.get(i.index()).copied().unwrap_or(false));
+    }
+    resolve_aliases(f);
+    true
 }
 
 /// Where all the bytes of an integer come from.
@@ -830,6 +1038,126 @@ block3:
                 _ => None,
             }).collect();
             assert!(loads.iter().all(|&ty| ty == Type::I64), "{}", forge_ir::print::function_to_string(f, None));
+        }
+    }
+
+    const TABLE: &str = r#"
+data @tab local rodata align 4 = "abcdefghijklmnoP"
+func @read(i64) -> i64 export {
+block0(i: i64):
+  tab = symbol_addr @tab
+  mask = iconst.i64 12
+  idx = band i, mask
+  p = iadd tab, idx
+  hi = load.i16 notrap aligned p+2
+  lo = load.i16 notrap aligned p
+  a = uext.i64 lo
+  b = uext.i64 hi
+  s = iconst.i64 16
+  h = ishl b, s
+  r = bor a, h
+  return r
+}
+"#;
+
+    fn scaled_table(mask: u64, shift: u32) -> String {
+        TABLE.replace("i64 12", &format!("i64 {mask}"))
+            .replace("  p = iadd tab, idx", &format!("  n = iconst.i64 {shift}\n  off = ishl idx, n\n  p = iadd off, tab"))
+    }
+
+    #[test]
+    fn indexed_immutable_table_pairs() {
+        for (src, wide) in [
+            (TABLE.to_owned(), Type::I32),
+            (scaled_table(3, 2), Type::I32),
+            (TABLE.replace("i16", "i8").replace("p+2", "p+1").replace("i64 16", "i64 8").replace("i64 12", "i64 14"), Type::I16),
+        ] {
+            let original = parse_module(&src).unwrap();
+            verify_module(&original).unwrap();
+            let id = original.decls.func_by_name("read").unwrap();
+            for pipeline in [false, true] {
+                let mut m = original.clone();
+                if pipeline {
+                    crate::optimize_module(&mut m, crate::OptLevel::O3);
+                } else {
+                    assert!(join_bytes_with_decls(m.bodies[id.index()].as_mut().unwrap(), Some(&m.decls)));
+                }
+                verify_module(&m).unwrap();
+                let f = m.body(id).unwrap();
+                let loads: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Load { ty, .. } => Some(ty),
+                    _ => None,
+                }).collect();
+                assert_eq!(loads, [wide], "{}", forge_ir::print::function_to_string(f, None));
+                for i in (0..16).chain([u64::MAX]) {
+                    let args = [forge_interp::Val::new(Type::I64, i.into())];
+                    let before = run_outcome(&original, id, &args, 1000);
+                    assert!(before.result.is_ok());
+                    check_refines(&before, &run_outcome(&m, id, &args, 1000)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_table_calls_preserve_the_original_snapshot() {
+        let writer = r#"
+func @write(i64) local noinline {
+block0(q: i64):
+  x = iconst.i16 17
+  store x, q
+  return
+}
+"#;
+        for immutable in [false, true] {
+            for before in [false, true] {
+                let mut src = TABLE.replace("read(i64)", "read(i64, i64)").replace("i: i64):", "i: i64, q: i64):");
+                if !immutable {
+                    src = src.replace("local rodata", "local data");
+                }
+                let at = if before { "  hi =" } else { "  a =" };
+                src = src.replace(at, &format!("  call @write(q)\n{at}"));
+                src.push_str(writer);
+                let mut m = parse_module(&src).unwrap();
+                verify_module(&m).unwrap();
+                let id = m.decls.func_by_name("read").unwrap();
+                let f = m.bodies[id.index()].as_mut().unwrap();
+                // Even a later call cannot rule out an earlier caller store.
+                assert_eq!(join_bytes_with_decls(f, Some(&m.decls)), immutable);
+                let events: Vec<_> = f.layout_insts().filter_map(|(_, i)| match *f.inst(i) {
+                    InstData::Load { ty, .. } => Some(ty.bytes()),
+                    InstData::Call { .. } => Some(0),
+                    _ => None,
+                }).collect();
+                let mut expected = if immutable { vec![4] } else { vec![2, 2] };
+                expected.insert(if before { 0 } else { expected.len() }, 0);
+                assert_eq!(events, expected);
+                verify_module(&m).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_immutable_table_requires_proof() {
+        for src in [
+            TABLE.replace("ijklmnoP\"", &format!("{}\" reloc 8 @read", "\\00".repeat(8))),
+            TABLE.replace("p+2", "p+4").replace("aligned p\n", "aligned p+2\n"),
+            TABLE.replace("  return r", "  q = band r, mask\n  return q"),
+            scaled_table(4, 2),
+            scaled_table(4, 62),
+            TABLE.replace("local rodata", "export rodata"),
+            TABLE.replace("local rodata", "local data"),
+            TABLE.replace("i64 12", "i64 13"),
+            TABLE.replace("i64 12", "i64 -1"),
+            TABLE.replace("iadd tab, idx", "iadd tab, i"),
+            TABLE.replace("load.i16 notrap", "load.i16 volatile notrap"),
+            TABLE.replace("load.i16 notrap", "load.i16"),
+            TABLE.replace("  lo =", "  fence acquire\n  lo ="),
+            TABLE.replace("  return r", "  jump block1\nblock1:\n  q = iadd r, a\n  return q"),
+        ] {
+            let mut m = parse_module(&src).unwrap();
+            verify_module(&m).unwrap();
+            assert!(!join_bytes_with_decls(m.bodies.iter_mut().flatten().next().unwrap(), Some(&m.decls)), "{src}");
         }
     }
 
