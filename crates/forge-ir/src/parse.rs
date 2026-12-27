@@ -277,7 +277,9 @@ fn lex<'a>(src: &'a str, prefix: &'a str) -> Result<Lexed<'a>, ParseError> {
                     }
                     let magnitude = u128::from_str_radix(&src[hs..i], 16).map_err(|e| err(i, e.to_string()))?;
                     let limit = if neg { i128::MIN.unsigned_abs() } else { i128::MAX as u128 };
-                    if magnitude > limit {
+                    // A binary128 literal is a bit pattern with a sign bit.
+                    if magnitude > limit && (neg || !matches!(toks.last(), Some(&Tok::Ident(at, len)) if src.get(at..at + len as usize) == Some("fconst.f128")))
+                    {
                         return Err(err(i, "number too large to fit in target type".into()));
                     }
                     if neg {
@@ -1051,7 +1053,7 @@ fn parse_body(p: &mut P<'_>, decls: &ModuleDecls, decl: &FuncDecl) -> R<Function
         } else {
             first
         };
-        let inst = parse_inst(p, &mut f, &mut cx, decls, opname)?;
+        let inst = parse_inst(p, &mut f, &mut cx, decls, b, opname)?;
         if f.num_results(inst) != results.len() {
             return p.err(format!("{opname}: expected {} results, got {}", f.num_results(inst), results.len()));
         }
@@ -1115,7 +1117,7 @@ fn fix_inferred_types(f: &mut Function) {
     }
 }
 
-fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &ModuleDecls, opname: &str) -> R<Inst> {
+fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &ModuleDecls, b: Block, opname: &str) -> R<Inst> {
     let (base, suffix) = match opname.split_once('.') {
         Some((a, b)) => (a, Some(b)),
         None => (opname, None),
@@ -1296,8 +1298,14 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
         }
         "fconst" => {
             let ty = suffix_ty(p)?;
-            let bits = p.int()? as u64;
-            f.make_inst(InstData::Fconst { ty, bits }, &[ty])
+            let bits = p.int()? as u128;
+            if ty == Type::F128 && bits > u64::MAX as u128 {
+                let v = f.make_inst(InstData::Vconst { bits: [bits as u64, (bits >> 64) as u64] }, &[Type::V128]);
+                f.append_inst(b, v);
+                f.make_inst(InstData::Unary { op: UnaryOp::Bitcast, ty, arg: f.first_result(v) }, &[ty])
+            } else {
+                f.make_inst(InstData::Fconst { ty, bits: bits as u64 }, &[ty])
+            }
         }
         "icmp" => {
             let s = p.ident()?;
@@ -1635,6 +1643,21 @@ mod metadata_tests {
 
 #[cfg(test)]
 mod half_roundtrip_tests {
+    #[test]
+    fn binary128_text_and_wire() {
+        let src = "func @q() -> f128 export {\n block0:\n v0 = fconst.f128 0xffff8000000000311234567890abcdef\n return v0\n}\n";
+        let m = super::parse_module(src).unwrap();
+        crate::verify::verify_module(&m).unwrap();
+        let text = crate::print::module_to_string(&m);
+        let again = super::parse_module(&text).unwrap();
+        let wire = crate::sidecar::encode_wire_module(&again).unwrap();
+        let m = crate::sidecar::decode_wire_module(&wire).unwrap();
+        assert_eq!(text, crate::print::module_to_string(&m));
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let data = *f.inst(f.layout_insts().next().unwrap().1);
+        assert!(matches!(data, crate::InstData::Vconst { bits: [0x1234567890abcdef, 0xffff800000000031] }));
+    }
+
     #[test]
     fn half_constants_and_target_capability_roundtrip() {
         let src = "func @half() -> f16 export {\n aarch64_fp16 0\n block0:\n v0 = fconst.f16 0x3555\n return v0\n}\n";

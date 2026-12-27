@@ -355,6 +355,9 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     if !decls.ptr_32 || !func.ptr_32 {
         return Err(CodegenError::Invalid("wasm32 requires 32-bit pointers in the module and function".into()));
     }
+    if func.values.iter().any(|v| v.ty == Type::F128) || func.sig.params.iter().chain(&func.sig.returns).any(|p| p.ty == Type::F128) {
+        return Err(CodegenError::Unsupported(format!("{}: f128 on wasm32", func.name)));
+    }
     if func.uses_v256() {
         return Err(CodegenError::Unsupported(format!(
             "{}: 256-bit vectors (v256) are not supported on wasm32",
@@ -4944,7 +4947,7 @@ impl<'a> LowerCx<'a> {
             Type::I16 | Type::F16 => 1,
             Type::I32 | Type::F32 => 2,
             Type::I64 | Type::F64 | Type::I128 => 3,
-            Type::V128 => 4,
+            Type::V128 | Type::F128 => 4,
             Type::V256 => 5,
             Type::V512 => 6,
         }
@@ -5004,7 +5007,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_LOAD);
                 self.emit_memarg(align, off);
             }
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -5080,7 +5083,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_STORE);
                 self.emit_memarg(align, off);
             }
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         Ok(())
@@ -5130,7 +5133,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -5187,7 +5190,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
-            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
+            Type::F128 | Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::I128 => unreachable!(),
         }
         Ok(())

@@ -52,8 +52,19 @@ fn mulhi_u128(a: u128, b: u128) -> u128 {
 }
 
 pub fn unary(op: UnaryOp, from: Type, to: Type, x: u128) -> Option<u128> {
-    if from == Type::F16 || to == Type::F16 { return None; }
     use UnaryOp::*;
+    if from == Type::F128 || to == Type::F128 {
+        // Never reinterpret one half as an f64 or round via binary64.
+        return match op {
+            Bitcast => Some(x),
+            Fabs => Some(x & (u128::MAX >> 1)),
+            Fneg => Some(x ^ (1 << 127)),
+            _ => None,
+        };
+    }
+    if from == Type::F16 || to == Type::F16 {
+        return None;
+    }
     let w = from.bits();
     let x = if from.is_int() { mask(from, x) } else { x };
     // The NaN of an invalid operation is the target's (see `binary`).
@@ -150,6 +161,10 @@ pub fn binary(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     let w = ty.bits();
     if matches!(op, Fmin | Fmax) {
         return Some(float_minmax_bits(ty, a, b, op == Fmax));
+    }
+    if ty == Type::F128 {
+        let sign = 1 << 127;
+        return (op == Fcopysign).then_some((a & !sign) | (b & sign));
     }
     if op.is_float() {
         // A NaN an arithmetic operation makes is the target's, not the
@@ -409,6 +424,26 @@ pub(crate) fn inclusive_bounds(
 }
 
 pub fn fcmp(cc: FloatCC, ty: Type, a: u128, b: u128) -> bool {
+    if ty == Type::F128 {
+        let sign = 1 << 127;
+        let nan = |bits: u128| (bits & !sign) > (0x7fff << 112);
+        if nan(a) || nan(b) {
+            return matches!(cc, FloatCC::Ne | FloatCC::Uno);
+        }
+        // Both zeros compare equal. Reverse the order of negative encodings.
+        let key = |bits: u128| if bits & sign == 0 { bits | sign } else { (!bits) + 1 };
+        let (x, y) = (key(a), key(b));
+        return match cc {
+            FloatCC::Eq => x == y,
+            FloatCC::Ne => x != y,
+            FloatCC::Lt => x < y,
+            FloatCC::Le => x <= y,
+            FloatCC::Gt => x > y,
+            FloatCC::Ge => x >= y,
+            FloatCC::Ord => true,
+            FloatCC::Uno => false,
+        };
+    }
     // Decode binary16 numerically; its raw bits are not a binary64 value.
     let half = |v: u128| {
         let b = v as u16;
@@ -623,6 +658,24 @@ mod tests {
             assert_eq!(inclusive_bounds(ty, (Ne, 0), (Ult, umax)), Some((1, umax - 1, false)));
             assert_eq!(inclusive_bounds(ty, (Sge, 0), (Ule, umax)), None);
         }
+    }
+
+    #[test]
+    fn binary128_payloads_and_order() {
+        let ty = Type::F128;
+        let sign = 1u128 << 127;
+        let nan = (0x7fffu128 << 112) | 1;
+        let quiet = nan | (1 << 111);
+        assert_eq!(unary(UnaryOp::Fneg, ty, ty, nan), Some(sign | nan));
+        assert_eq!(binary(BinaryOp::Fadd, ty, 1, 2), None);
+        assert_eq!(binary(BinaryOp::Fmin, ty, 0, sign), Some(sign));
+        assert_eq!(binary(BinaryOp::Fmax, ty, sign, 0), Some(0));
+        assert_eq!(binary(BinaryOp::Fmax, ty, nan, sign | nan), Some(quiet));
+        assert_eq!(binary(BinaryOp::Fcopysign, ty, nan, sign), Some(sign | nan));
+        assert!(fcmp(FloatCC::Lt, ty, sign | 2, sign | 1));
+        assert!(fcmp(FloatCC::Eq, ty, 0, sign));
+        assert!(fcmp(FloatCC::Uno, ty, 0, nan));
+        assert!(!fcmp(FloatCC::Le, ty, nan, nan));
     }
 
     #[test]

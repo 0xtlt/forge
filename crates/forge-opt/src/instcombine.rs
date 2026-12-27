@@ -3013,6 +3013,7 @@ fn exact_int_bits(f: Type) -> u32 {
         Type::F16 => 11,
         Type::F32 => 24,
         Type::F64 => 53,
+        Type::F128 => 113,
         _ => 0,
     }
 }

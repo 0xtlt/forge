@@ -1584,7 +1584,8 @@ fn v256_types_shapes_and_text_wire_roundtrips() {
     assert_eq!(Type::V256.name(), "v256");
     assert_eq!(Type::from_name("v256"), Some(Type::V256));
     assert_eq!(Type::V256 as usize, 9);
-    const { assert!(Type::COUNT == 11) };
+    assert_eq!(Type::F128 as usize, 11);
+    const { assert!(Type::COUNT == 12) };
     const { assert!(std::mem::size_of::<InstData>() <= 32) };
 
     // VecShape::ALL stays 128-bit; VecShape::WIRE covers all 18 shapes.
