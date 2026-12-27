@@ -129,7 +129,11 @@ fn index(inv: &EligibleInvocation) -> Option<(PathBuf, PathBuf)> {
     for arg in &inv.raw_argv {
         h.field(arg);
     }
-    let env = std::env::vars_os().filter(|(k, v)| k != "CARGO_TARGET_DIR" && !(k == "PWD" && Path::new(v) == cwd));
+    // CoreFoundation adds the last one to a process that did not inherit it,
+    // between the search for a plan and its record.
+    let env = std::env::vars_os().filter(|(k, v)| {
+        k != "CARGO_TARGET_DIR" && !(k == "PWD" && Path::new(v) == cwd) && k != "__CF_USER_TEXT_ENCODING"
+    });
     h.field(compute_env_digest(env));
     let path = store::forge_home().join("cache").join(INDEX).join(h.hex());
     Some((path, target))

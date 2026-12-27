@@ -192,6 +192,8 @@ impl Sandbox {
     }
 
     fn clean_env(cmd: &mut Command) {
+        // macOS adds this one to a process that did not inherit it.
+        cmd.env_remove("__CF_USER_TEXT_ENCODING");
         for (name, _) in std::env::vars_os() {
             let name = name.to_string_lossy().into_owned();
             let ours = ["CARGO", "RUST", "FORGE_", "__FORGE_"].iter().any(|p| name.starts_with(p));
