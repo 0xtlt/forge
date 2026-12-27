@@ -5324,7 +5324,7 @@ type EnvDep = (String, Option<String>);
 
 /// Source files and tracked environment variables from a rustc dep-info
 /// file.
-fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<EnvDep>) {
+pub(crate) fn parse_depinfo(text: &str) -> (Vec<Cow<'_, str>>, Vec<EnvDep>) {
     let (mut files, mut env) = (Vec::new(), Vec::new());
     for line in text.lines() {
         if let Some(dep) = line.strip_prefix("# env-dep:") {
@@ -10974,6 +10974,7 @@ pub fn run(args: &[String]) -> i32 {
         (crate::timings::now_us(), inv.crate_name.to_string(), target, inv.crate_types.join(","))
     });
     let scope = inv.config_scope(&ctx);
+    let started = SystemTime::now();
     let code = run_invocation(ctx, inv, compiler, rargs, expanded, is_response_file, cargo_incr_dir.as_deref(), warm_cargo_incr);
     if let Some((start, name, target, types)) = timed {
         crate::timings::record_unit(&name, &target, &types, start);
@@ -10991,7 +10992,7 @@ pub fn run(args: &[String]) -> i32 {
             const NAME: &str = "CLIPPY_DISABLE_DOCS_LINKS";
             deps.push((NAME, std::env::var(NAME).ok()));
         }
-        if let Err(e) = record_config_dependencies(&path, &deps) {
+        if let Err(e) = record_config_dependencies(&path, &deps, Some(started)) {
             eprintln!("forge: cannot record compiler configuration in {}: {e}", path.display());
             return 1;
         }
@@ -11109,7 +11110,7 @@ fn rewrite_out_dir_arg(args: &[String], rel_out_dir: &str) -> Option<Vec<String>
 /// The store's key already contains these settings; its cached dep-info
 /// need not retain the digest of the invocation that populated it, nor
 /// the id of another scope: a unit depends on one.
-fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> io::Result<()> {
+fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)], started: Option<SystemTime>) -> io::Result<()> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -11125,6 +11126,9 @@ fn record_config_dependencies(path: &Path, deps: &[(&str, Option<String>)]) -> i
         }
         out.push_str(line);
         out.push('\n');
+    }
+    if let Some(name) = started.and_then(|at| crate::inputs::record(path, &text, at)) {
+        out.push_str(&format!("# env-dep:{name}=1\n"));
     }
     for (name, value) in deps {
         out.push_str("# env-dep:");
@@ -12506,7 +12510,7 @@ mod tests {
         let original = "unit.o: src/main.rs\nsrc/main.rs:\n# env-dep:USER_SETTING=value\n";
         fs::write(&path, original).unwrap();
         for id in [Some("first"), Some("second"), None, Some("third")] {
-            record_config_dependencies(&path, &[("__FORGE_CONFIG_ID", id.map(str::to_owned))]).unwrap();
+            record_config_dependencies(&path, &[("__FORGE_CONFIG_ID", id.map(str::to_owned))], None).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             assert!(text.starts_with(original));
             assert_eq!(text.matches("# env-dep:__FORGE_CONFIG_ID").count(), 1);
@@ -12517,7 +12521,7 @@ mod tests {
         // A unit depends on one scope: the id another compilation of the
         // same file recorded for another one goes.
         for scope in [ConfigScope::Host, ConfigScope::Check, ConfigScope::Target, ConfigScope::Check] {
-            record_config_dependencies(&path, &[(scope.env(), Some("id".into()))]).unwrap();
+            record_config_dependencies(&path, &[(scope.env(), Some("id".into()))], None).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             assert!(text.starts_with(original));
             let (_, env) = parse_depinfo(&text);

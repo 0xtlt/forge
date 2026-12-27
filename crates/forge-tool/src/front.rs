@@ -8926,6 +8926,9 @@ fn run_cargo_traced(
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
     set_config_ids(&mut cmd);
+    if !elsewhere && let Some(root) = resolve_ws_root() {
+        crate::inputs::configure(&mut cmd, &root);
+    }
     match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {

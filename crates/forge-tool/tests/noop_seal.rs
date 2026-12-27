@@ -442,6 +442,32 @@ fn source_edit_and_mtime_preserving_overwrite_invalidate_seal() {
             "seal MUST miss on mtime-preserving overwrite (ctime changed):\n{}",
             String::from_utf8_lossy(&after_mtime.stderr)
         );
+        assert_eq!(sb.run_bin("demo"), "v3");
+    }
+}
+
+/// Exercise the normal Cargo path as well as an empty local hint directory.
+/// Cargo must observe both changes even when the binary has not been removed.
+#[test]
+fn same_timestamp_include_and_revert_rebuild_without_a_seal() {
+    let sb = Sandbox::new("include-content");
+    let payload = sb.proj().join("src/payload with space");
+    fs::write(&payload, "old").unwrap();
+    fs::write(sb.proj().join("src/main.rs"),
+        r#"fn main() { println!("{}", include_str!("payload with space")); }"#).unwrap();
+    let stamp = fs::metadata(&payload).unwrap().modified().unwrap();
+    for (i, expected) in ["old", "new", "old"].iter().enumerate() {
+        if i != 0 {
+            fs::write(&payload, expected).unwrap();
+            fs::File::options().write(true).open(&payload).unwrap().set_modified(stamp).unwrap();
+            assert_eq!(fs::metadata(&payload).unwrap().modified().unwrap(), stamp);
+        }
+        if i == 2 {
+            fs::remove_dir_all(sb.home().join("cache/inputs-v1")).unwrap();
+        }
+        let out = sb.forge(&["build"], &[("FORGE_FAST_NOOP", "0")]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(sb.run_bin("demo"), *expected);
     }
 }
 

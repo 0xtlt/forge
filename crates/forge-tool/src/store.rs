@@ -647,7 +647,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
 /// the read until some writer shows up. Blocking reads are restored once
 /// the descriptor is known to be a regular file. `no_follow`: a symbolic
 /// link at the last component is refused (`O_NOFOLLOW`).
-fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
+pub(crate) fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]

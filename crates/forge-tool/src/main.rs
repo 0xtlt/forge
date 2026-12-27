@@ -60,6 +60,7 @@ mod front;
 #[cfg(test)]
 mod fuzz;
 mod hash;
+mod inputs;
 mod install;
 mod macro_scan;
 #[cfg(unix)]
