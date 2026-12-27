@@ -214,6 +214,44 @@ fn main() {
     assert!(run.status.success(), "{run:?}");
 }
 
+/// Only a borrow of the local itself should force a stack slot at O0.
+#[test]
+fn reborrowing_a_field_keeps_the_pointer_in_ssa_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("reborrow-ssa");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn borrow_field(pair: &mut (u64, u64)) -> &mut u64 {
+    &mut pair.1
+}
+
+#[unsafe(no_mangle)]
+pub fn borrow_local(x: u64) -> u64 {
+    read(&x)
+}
+
+#[inline(never)]
+fn read(x: &u64) -> u64 {
+    *x
+}
+"#).unwrap();
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "borrow_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "--crate-type=lib", "-Copt-level=0", "-Cpanic=abort", "--emit=obj", "-o"])
+        .arg(dir.join("probe.o")).arg(&src).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let field = ir.split("func @borrow_field(").nth(1).unwrap().split("\n}").next().unwrap();
+    let local = ir.split("func @borrow_local(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(!field.contains("stack_addr"), "{field}");
+    assert!(local.contains("stack_addr"), "{local}");
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.
