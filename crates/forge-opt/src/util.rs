@@ -433,6 +433,7 @@ pub fn const_data(ty: Type, bits: u128) -> Option<InstData> {
         Type::F16 => Some(InstData::Fconst { ty, bits: bits as u16 as u64 }),
         Type::F32 => Some(InstData::Fconst { ty, bits: bits as u32 as u64 }),
         Type::F64 => Some(InstData::Fconst { ty, bits: bits as u64 }),
+        Type::F128 => u64::try_from(bits).ok().map(|bits| InstData::Fconst { ty, bits }),
         Type::I128 => {
             let imm = bits as u64 as i64;
             (imm as i128 as u128 == bits).then_some(InstData::Iconst { ty, imm })

@@ -697,7 +697,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool, chain
                         bump!(b2);
                     }
                     InstData::InsertLane { shape, args: [a, b2], .. } => {
-                        if check_pre && run_vecload && matches!(shape, VecShape::I32x4 | VecShape::I64x2 | VecShape::F32x4 | VecShape::F64x2) {
+                        if check_pre
+                            && run_vecload
+                            && matches!(shape, VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4 | VecShape::I64x2 | VecShape::F32x4 | VecShape::F64x2)
+                        {
                             *has_v128_cand = true;
                         }
                         bump!(a);
@@ -3013,6 +3016,7 @@ fn exact_int_bits(f: Type) -> u32 {
         Type::F16 => 11,
         Type::F32 => 24,
         Type::F64 => 53,
+        Type::F128 => 113,
         _ => 0,
     }
 }

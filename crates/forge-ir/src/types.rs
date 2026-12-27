@@ -26,11 +26,13 @@ pub enum Type {
     /// AVX-512). Moved like `V256`; `vconcat` builds it from two `v256`
     /// halves and `vhalf` splits it back.
     V512,
+    /// IEEE 754 binary128. Native ABIs use one full SIMD register.
+    F128,
 }
 
 impl Type {
     pub const PTR: Type = Type::I64;
-    pub const COUNT: usize = Type::V512 as usize + 1;
+    pub const COUNT: usize = Type::F128 as usize + 1;
 
     #[inline]
     pub fn bits(self) -> u32 {
@@ -39,7 +41,7 @@ impl Type {
             Type::I16 | Type::F16 => 16,
             Type::I32 | Type::F32 => 32,
             Type::I64 | Type::F64 => 64,
-            Type::I128 | Type::V128 => 128,
+            Type::I128 | Type::V128 | Type::F128 => 128,
             Type::V256 => 256,
             Type::V512 => 512,
         }
@@ -63,7 +65,7 @@ impl Type {
     }
     #[inline]
     pub fn is_float(self) -> bool {
-        matches!(self, Type::F16 | Type::F32 | Type::F64)
+        matches!(self, Type::F16 | Type::F32 | Type::F64 | Type::F128)
     }
     pub fn int(bits: u32) -> Option<Type> {
         Some(match bits {
@@ -80,6 +82,7 @@ impl Type {
             16 => Type::F16,
             32 => Type::F32,
             64 => Type::F64,
+            128 => Type::F128,
             _ => return None,
         })
     }
@@ -105,7 +108,7 @@ impl Type {
             Type::F16 => Type::I16,
             Type::F32 => Type::I32,
             Type::F64 => Type::I64,
-            Type::V128 => Type::I128,
+            Type::V128 | Type::F128 => Type::I128,
             Type::V256 | Type::V512 => panic!("{self} has no matching scalar integer type"),
             Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => self,
         }
@@ -125,6 +128,7 @@ impl Type {
             Type::F16 => "f16",
             Type::F32 => "f32",
             Type::F64 => "f64",
+            Type::F128 => "f128",
             Type::V128 => "v128",
             Type::V256 => "v256",
             Type::V512 => "v512",
@@ -140,6 +144,7 @@ impl Type {
             "f16" => Type::F16,
             "f32" => Type::F32,
             "f64" => Type::F64,
+            "f128" => Type::F128,
             "v128" => Type::V128,
             "v256" => Type::V256,
             "v512" => Type::V512,
@@ -155,10 +160,11 @@ pub fn float_minmax_bits(ty: Type, a: u128, b: u128, maximum: bool) -> u128 {
         Type::F16 => (0x7c00, 0x200),
         Type::F32 => (f32::INFINITY.to_bits() as u128, 1 << 22),
         Type::F64 => (f64::INFINITY.to_bits() as u128, 1 << 51),
-        _ => unreachable!("floating-point min/max requires f16, f32 or f64"),
+        Type::F128 => (0x7fff << 112, 1 << 111),
+        _ => unreachable!("floating-point min/max requires a float"),
     };
     let sign = 1 << (ty.bits() - 1);
-    let mask = sign * 2 - 1;
+    let mask = sign | (sign - 1);
     let (a, b) = (a & mask, b & mask);
     match (a & (sign - 1) > infinity, b & (sign - 1) > infinity) {
         (true, true) => a | quiet,

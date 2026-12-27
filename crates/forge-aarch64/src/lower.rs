@@ -305,7 +305,7 @@ fn class_of(ty: Type) -> RegClass {
     match ty {
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
+        Type::F128 | Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -5980,7 +5980,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F16 => LoadOp::F16,
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
-        Type::V128 => LoadOp::Q128,
+        Type::V128 | Type::F128 => LoadOp::Q128,
         Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
@@ -5994,7 +5994,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F16 => StoreOp::F16,
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
-        Type::V128 => StoreOp::Q128,
+        Type::V128 | Type::F128 => StoreOp::Q128,
         Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }

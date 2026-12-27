@@ -285,7 +285,7 @@ impl<'a> FunctionBuilder<'a> {
                 self.func.blocks[b.index()].insts.insert(0, inst);
                 self.func.first_result(inst)
             }
-            Type::F16 | Type::F32 | Type::F64 => {
+            Type::F16 | Type::F32 | Type::F64 | Type::F128 => {
                 let inst = self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty]);
                 self.func.blocks[b.index()].insts.insert(0, inst);
                 self.func.first_result(inst)
@@ -345,6 +345,12 @@ impl<'a> FunctionBuilder<'a> {
     }
     pub fn f64const(&mut self, x: f64) -> Value {
         self.ins1(InstData::Fconst { ty: Type::F64, bits: x.to_bits() }, Type::F64)
+    }
+    /// Keep a full 128-bit constant without widening the scalar immediate
+    /// in every instruction. The bitcast needs no machine instruction.
+    pub fn f128const_bits(&mut self, bits: u128) -> Value {
+        let v = self.vconst(bits);
+        self.unary(UnaryOp::Bitcast, Type::F128, v)
     }
     pub fn fconst_bits(&mut self, ty: Type, bits: u64) -> Value {
         self.ins1(InstData::Fconst { ty, bits }, ty)

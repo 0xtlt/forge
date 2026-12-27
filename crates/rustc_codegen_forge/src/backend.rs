@@ -37,6 +37,7 @@ mod stub {
     pub(crate) enum InlinePolicy {
         Default,
         ShareCallees,
+        SmallCallees,
         Size,
         MinSize,
     }
