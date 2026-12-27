@@ -91,7 +91,14 @@ fn unroll_zero_scan(f: &mut Function) -> bool {
                 if f.resolve(i) == idx && f.resolve(n) != idx => f.resolve(n),
             _ => continue,
         };
-        let &[inc, addr, load, branch] = f.block_insts(b) else { continue };
+        // The step constant may have sunk from the preheader. No other
+        // instruction may be skipped on the eight-way path.
+        let body = f.block_insts(b);
+        let body = match body {
+            [first, rest @ ..] if matches!(f.inst(*first), InstData::Iconst { .. }) => rest,
+            _ => body,
+        };
+        let &[inc, addr, load, branch] = body else { continue };
         let InstData::Brif { cond, then_dest: bad, else_dest: back } = *f.inst(branch) else { continue };
         if back.block != h || bad.block == h || bad.block == b || !f.list(bad.args).is_empty()
             || f.value_inst(cond) != Some(load) || !matches!(f.inst(inc), InstData::Binary { op: BinaryOp::Iadd, .. })
@@ -1175,6 +1182,12 @@ block4:
   return fail
 }";
         let after = fill_pass_target(src, true, true);
+        // Constant sinking moves the induction step into the body.
+        let sunk = src.replace("  one = iconst.i64 1\n", "")
+            .replace("block2:\n", "block2:\n  one = iconst.i64 1\n");
+        fill_pass_target(&sunk, true, true);
+        fill_pass_target(&sunk.replace("iconst.i64 1", "iconst.i64 2"), true, false);
+        fill_pass_target(&sunk.replace("load.i8 p", "load.i8 volatile p"), true, false);
         let before = forge_ir::parse::parse_module(src).unwrap();
         for start in [0, 1, 5] {
             for end in 0..35 {
