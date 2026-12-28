@@ -1458,7 +1458,7 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                     *pinsts = moved;
                 } else {
                     pinsts.pop();
-                pinsts.extend(moved);
+                    pinsts.extend(moved);
                 }
                 removed.get_or_insert_with(|| BitSet::new(f.blocks.len())).insert(b.index());
                 changed = true;

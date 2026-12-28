@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use forge_interp::{Interpreter, Trap, Val, check_refines};
+use forge_ir::Type;
 use forge_ir::parse::parse_module;
 use forge_ir::print::function_to_string;
 use forge_ir::verify::{verify_function, verify_module};
@@ -192,6 +193,11 @@ fn bits(a: &[Val], k: usize) -> u64 {
     a[k].bits as u64
 }
 
+/// `v` as wide as a pointer of `m`.
+fn word(m: &Module, v: u64) -> Val {
+    Val::new(if m.decls.ptr_32 { Type::I32 } else { Type::I64 }, v.into())
+}
+
 fn take(heap: &RefCell<Heap>, a: &[Val]) -> Result<(), Trap> {
     match heap.borrow_mut().live.remove(&bits(a, 0)) {
         Some(b) if b == (bits(a, 1), bits(a, 2)) => Ok(()),
@@ -210,14 +216,14 @@ fn run(m: &Module, name: &str, args: &[Val]) -> (forge_interp::Outcome, usize) {
         it.register_host(if zeroed { "__rust_alloc_zeroed" } else { "__rust_alloc" }, move |mem, a| {
             heap.borrow_mut().calls += 1;
             if bits(a, 0) > MOST {
-                return Ok(vec![Val::u64(0)]);
+                return Ok(vec![word(m, 0)]);
             }
             let p = mem.malloc(bits(a, 0))?;
             if !zeroed {
                 mem.fill(p, 0xa5, bits(a, 0))?;
             }
             heap.borrow_mut().live.insert(p, (bits(a, 0), bits(a, 1)));
-            Ok(vec![Val::u64(p)])
+            Ok(vec![word(m, p)])
         });
     }
     let h = heap.clone();
@@ -225,7 +231,7 @@ fn run(m: &Module, name: &str, args: &[Val]) -> (forge_interp::Outcome, usize) {
         h.borrow_mut().calls += 1;
         let (old, new) = (bits(a, 1), bits(a, 3));
         if new > MOST {
-            return Ok(vec![Val::u64(0)]);
+            return Ok(vec![word(m, 0)]);
         }
         take(&h, a)?;
         let p = mem.malloc(new)?;
@@ -233,7 +239,7 @@ fn run(m: &Module, name: &str, args: &[Val]) -> (forge_interp::Outcome, usize) {
         mem.copy(p, bits(a, 0), old.min(new))?;
         mem.fill(bits(a, 0), 0xdd, old)?;
         h.borrow_mut().live.insert(p, (new, bits(a, 2)));
-        Ok(vec![Val::u64(p)])
+        Ok(vec![word(m, p)])
     });
     let h = heap.clone();
     it.register_host("__rust_dealloc", move |mem, a| {
@@ -248,7 +254,11 @@ fn run(m: &Module, name: &str, args: &[Val]) -> (forge_interp::Outcome, usize) {
 }
 
 fn parse(src: &str) -> Module {
-    let m = parse_module(&format!("{DECLS}{src}")).unwrap_or_else(|e| panic!("{e}"));
+    let text = match src.strip_prefix("ptr32\n") {
+        Some(src) => format!("ptr32\n{}{src}", DECLS.replace("i64", "i32")),
+        None => format!("{DECLS}{src}"),
+    };
+    let m = parse_module(&text).unwrap_or_else(|e| panic!("{e}"));
     verify_module(&m).unwrap_or_else(|e| panic!("{e}"));
     m
 }
@@ -278,7 +288,7 @@ fn compare(before: &Module, after: &Module, seeds: std::ops::Range<u64>, steps: 
     let (mut a, mut b) = (0, 0);
     for seed in seeds {
         for &n in steps {
-            let args = [Val::u64(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)), Val::u64(n)];
+            let args = [word(before, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)), word(before, n)];
             let (x, cx) = run(before, "run", &args);
             let (y, cy) = run(after, "run", &args);
             assert!(x.result.is_ok(), "seed {seed}, {n} steps: {:?}", x.result);
@@ -491,6 +501,29 @@ block20:
 }
 "#;
 
+/// [`TWO_BUFFERS`] or [`HEADERS`] for 32-bit pointers: elements, header
+/// fields and the state of the generator are 4 bytes instead of 8.
+fn narrow(src: &str) -> String {
+    let mut s = src.replace("i64", "i32");
+    for (wide, thin) in [
+        ("iconst.i32 8\n", "iconst.i32 4\n"),
+        ("iconst.i32 3\n", "iconst.i32 2\n"),
+        ("iconst.i32 24\n", "iconst.i32 12\n"),
+        ("iconst.i32 60\n", "iconst.i32 28\n"),
+        ("iconst.i32 61\n", "iconst.i32 29\n"),
+        ("iconst.i32 33\n", "iconst.i32 17\n"),
+        ("6364136223846793005", "1103515245"),
+        ("1442695040888963407", "12345"),
+        ("slot 24 align 8", "slot 12 align 4"),
+        ("+8", "+4"),
+        ("+16", "+8"),
+        ("  e = uext.i32 d\n  call @sink(e)\n", "  call @sink(d)\n"),
+    ] {
+        s = s.replace(wide, thin);
+    }
+    format!("ptr32\n{s}")
+}
+
 fn o3(src: &str) -> (Module, Module) {
     let before = parse(src);
     let mut after = before.clone();
@@ -512,6 +545,54 @@ fn headers_leave_the_memory_with_the_growth_functions() {
     let t = text(&after, "run");
     assert_eq!(t.matches("slot 528 align 16").count(), 2, "{t}");
     compare(&before, &after, 0..300, &[60, 500]);
+}
+
+#[test]
+fn buffers_of_32_bit_targets_have_a_room_too() {
+    let src = narrow(TWO_BUFFERS);
+    let before = parse(&src);
+    let (after, done, left) = promoted(&src);
+    assert_eq!((done, left), (2, 0));
+    let t = text(&after, "run");
+    assert_eq!(t.matches("slot 528 align 16").count(), 1, "{t}");
+    let (a, b) = compare(&before, &after, 0..200, &[9, 60, 400]);
+    assert!(b < a, "{b} calls of the allocator, {a} before");
+    let (before, after) = o3(&narrow(HEADERS));
+    let t = text(&after, "run");
+    assert!(t.contains("slot 528 align 16") && !t.contains("@grow_one") && !t.contains("@drop_vec"), "{t}");
+    let (a, b) = compare(&before, &after, 0..200, &[9, 60, 500]);
+    assert!(b * 4 < a * 3, "{b} calls of the allocator, {a} before");
+}
+
+/// wasm32: the call after the marker must be followed by the `return` of its
+/// results, which a copy of the function replaces by a jump to what follows.
+#[test]
+fn a_guaranteed_tail_call_keeps_its_function_out_of_line() {
+    let then = r#"
+decl @__forge_wasm_musttail(i64) -> i64 import nounwind
+decl @next(i64) -> i64 import
+func @grow_then(i64) -> i64 local noinline {
+  sig0 = (i64) -> i64
+block0(h: i64):
+  ok = call @grow_one(h)
+  a = symbol_addr @next
+  p = call @__forge_wasm_musttail(a)
+  r = call_indirect sig0, p(ok)
+  return r
+}
+"#;
+    let swapped = HEADERS.replace("  ok = call @grow_one(a)\n", "  ok = call @grow_then(a)\n");
+    let apart = swapped.replace("  memcpy t, a, size\n  memcpy a, b, size\n  memcpy b, t, size\n", "");
+    // Apart, the other buffer still leaves the heap.
+    for (src, rooms) in [(swapped, 0), (apart, 1)] {
+        let (_, after) = o3(&narrow(&format!("{src}{then}")));
+        let t = text(&after, "run");
+        assert!(!t.contains("@__forge_wasm_musttail") && t.contains("call @grow_then"), "{t}");
+        assert_eq!(t.matches("slot 528 align 16").count(), rooms, "{t}");
+        let t = text(&after, "grow_then");
+        let mut lines = t.lines().skip_while(|l| !l.contains("call_indirect"));
+        assert!(lines.next().is_some() && lines.next().is_some_and(|l| l.starts_with("  return ")), "{t}");
+    }
 }
 
 #[test]

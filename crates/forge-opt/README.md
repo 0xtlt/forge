@@ -158,7 +158,9 @@ gets its first 512 bytes on the stack:
   and they take the address of the header (capacity, pointer, length). Where
   only they and drops take it, and a loop makes the buffer (or runs the
   function that does), their bodies are copied in a copy of the caller. The
-  copy is kept only when all the reallocations it brought were promoted.
+  copy is kept only when all the reallocations it brought were promoted. A
+  user's `#[inline(never)]` function that grows a buffer is copied the same
+  way, but not one that holds a guaranteed tail call (`become` on wasm32).
 * `promote` follows every pointer connected to a reallocation. All of them
   must come from the allocator, and none may be stored, returned, compared
   with another object or given to a parameter that captures it.

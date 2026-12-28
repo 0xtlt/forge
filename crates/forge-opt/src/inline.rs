@@ -3085,6 +3085,9 @@ fn grow_on_stack<'a>(
         return Vec::new();
     };
     // Bodies that can be copied, and the functions each of them calls.
+    // `noinline` ones too: `RawVec::grow_one` and `VecDeque::grow` are, and
+    // nothing else tells them from a user's. Never one with a guaranteed tail
+    // call: in a copy, the rest of the caller follows it.
     let small: Vec<(FuncId, SmallVec<[FuncId; 4]>)> = m
         .bodies
         .iter()
@@ -3101,7 +3104,8 @@ fn grow_on_stack<'a>(
                 && b.sig == d.sig
                 && b.entry_block().is_some()
                 && inline_cost(b) <= GROW_MAX
-                && !crate::util::may_have_loops(b))
+                && !crate::util::may_have_loops(b)
+                && !b.layout_insts().any(|(_, i)| crate::util::is_musttail_call(b, decls, i)))
             .then_some((g, calls))
         })
         .collect();
@@ -5568,7 +5572,8 @@ fn inline_into(
             // glue), inlined after the call that produced the result was
             // looked at: one more sweep, for dropped results only.
             swept = true;
-            if !changed {
+            // (A waiting call gave up its plan for this sweep.)
+            if !changed && waiting.is_empty() {
                 break;
             }
             let mut all: Vec<Block> = Vec::new();
@@ -10009,6 +10014,70 @@ block2(res: i64):
             let (_, opt) = optimize_early(&src(cost, sites, dropped, looped));
             assert_eq!(!calls(&opt, "main", "search"), inlined, "{cost} {sites} {dropped} {looped}\n{opt}");
         }
+    }
+
+    #[test]
+    fn a_search_whose_result_a_loop_keeps_still_gives_its_fast_side() {
+        let o = crate::options();
+        if !o.few_sites_limit || o.inline_threshold.is_some() {
+            return;
+        }
+        // The loop hands the result to `sink`, so the last sweep has no drop
+        // to find. Nothing else is inlined in `main`.
+        let work = chain("v", "k", "s", 150);
+        let src = format!(
+            r#"decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @sink(i64) import nounwind
+decl @quick(i64) import nounwind
+func @search(i64, i64) -> i64 local {{
+block0(p: i64, x: i64):
+  zero = iconst.i64 0
+  brif x, block1, block4
+block1:
+  size = iconst.i64 64
+  one = iconst.i64 1
+  q = call @__rust_alloc(size, one)
+  jump block2(zero, x)
+block2(k: i64, s: i64):
+{work}  k1 = iadd k, one
+  more = icmp ult k1, x
+  brif more, block2(k1, v150), block3
+block3:
+  store v150, q
+  store size, p
+  store q, p+8
+  return v150
+block4:
+  store zero, p
+  call @quick(zero)
+  return zero
+}}
+func @main(i64, i64) -> i64 export {{
+  ss0 = slot 24 align 8
+block0(x: i64, y: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  p = stack_addr ss0
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  r = call @search(p, i)
+  call @sink(p)
+  s1 = iadd s, r
+  i1 = iadd i, one
+  more = icmp ult i1, y
+  brif more, block1(i1, s1), block2
+block2:
+  return s1
+}}
+func @keep(i64, i64) -> i64 export {{
+block0(p: i64, x: i64):
+  r = call @search(p, x)
+  return r
+}}
+"#
+        );
+        let (_, opt) = optimize_early(&src);
+        assert!(calls(&opt, "main", "search") && calls(&opt, "main", "quick"), "{opt}");
     }
 
     #[test]
