@@ -92,7 +92,10 @@ impl Fixture {
         cmd.current_dir(self.dir.join(dir)).env("CARGO_HOME", self.dir.join("cargo-home")).env("FORGE_HOME", self.dir.join("forge-home"));
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
+            // Before 1.101, `cargo test` sets `OUT_DIR` to the one of this
+            // package. Every crate of the fixture would depend on it.
             if text.starts_with("CARGO_") && text != "CARGO_HOME"
+                || text == "OUT_DIR"
                 || text.starts_with("GIT_")
                 || text.contains("RUSTFLAGS")
                 || text.contains("RUSTC")
