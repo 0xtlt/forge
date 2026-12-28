@@ -16783,6 +16783,30 @@ block3:
         let m = passes(&s, &["carry_store"]);
         assert_eq!(text(&m, "scan"), before, "{what}");
     }
+
+    // Blocks that only forward the first index: a preheader of the loop, or
+    // the two edges of one branch.
+    let enter = "  store notrap v4, v0\n  jump block1(v3)\n";
+    let hops = "block8(v20: i64, v21: i64):\n  jump block9(v21)\nblock9(v22: i64):\n  jump block1(v22)\n";
+    for (what, jump, carried) in [
+        ("the stored element", "  jump block8(v2, v3)\n", true),
+        ("another element", "  v23 = iconst.i64 1\n  jump block8(v3, v23)\n", false),
+        ("the same on both edges", "  brif v2, block8(v2, v3), block8(v2, v3)\n", true),
+        ("different on the two edges", "  v23 = iconst.i64 1\n  brif v2, block8(v2, v3), block8(v2, v23)\n", false),
+    ] {
+        let s = src.replace(enter, &format!("  store notrap v4, v0\n{jump}{hops}"));
+        assert_ne!(s, src, "{what}");
+        let before = text(&parse(&s), "scan");
+        let m = passes(&s, &["carry_store"]);
+        let t = text(&m, "scan");
+        if carried {
+            check_runs(&s, &m, &runs);
+            assert_has(&t, "jump block3(v7, v4)"); // (as the parser numbers them)
+            assert_eq!(count(&t, "load.i32"), 2, "{what}: {t}");
+        } else {
+            assert_eq!(t, before, "{what}");
+        }
+    }
 }
 
 /// `while i != n { b[i] += a[i + 1]; i += 1 }`, both indexes checked
@@ -17036,6 +17060,13 @@ fn fuzz_carry_store_and_range_version_kernels() {
             if extra { "  store notrap v12, v1+200\n" } else { "" },
             (rnd(6) as i64 - 1) * sz,
         );
+        // Half of them enter the loop through blocks that pass the start on.
+        let kernel = if seed % 2 == 0 {
+            kernel
+        } else {
+            let hops = "  jump block6(v2, v3)\nblock6(v40: i64, v41: i64):\n  jump block7(v41)\nblock7(v42: i64):\n  jump block1(v42)\nblock1(";
+            kernel.replacen("  jump block1(v3)\nblock1(", hops, 1)
+        };
         let mut main = format!(
             "func @main(i64) -> i64, {ty} export {{\n  ss0 = slot 256 align 8\n  ss1 = slot 256 align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  v2 = stack_addr ss1\n"
         );
