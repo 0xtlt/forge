@@ -26,6 +26,10 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use crate::hash::Hasher;
 use crate::store::{self, DirIdentity, FileIdentity};
 
+// Only validated on macOS so far. Elsewhere Cargo runs each time.
+#[cfg(target_os = "macos")]
+pub(crate) mod test_plan;
+
 /// Environment variable selecting direct no-op seal behavior:
 /// - unset / `0`: off (default)
 /// - `shadow`: verify seal, still run Cargo, log any false-fresh disagreement
@@ -153,6 +157,7 @@ impl ColorChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EligibleInvocation {
     pub mode: Mode,
+    pub test_plan: bool,
     pub quiet: bool,
     pub color: Option<ColorChoice>,
     pub release: bool,
@@ -171,7 +176,11 @@ pub(crate) struct EligibleInvocation {
 /// no-op seal fast path and JSON injection. Runs BEFORE alias expansion,
 /// toolchain lookup, plugin checks, or TOML parsing.
 pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Option<EligibleInvocation> {
-    let mode = Mode::from_env();
+    #[cfg(target_os = "macos")]
+    let test_plan = test_plan::eligible(args);
+    #[cfg(not(target_os = "macos"))]
+    let test_plan = false;
+    let mode = if test_plan { Mode::Enforce } else { Mode::from_env() };
     if !mode.is_active() || timings_log.is_some() {
         return None;
     }
@@ -188,7 +197,16 @@ pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Opt
         return None;
     }
 
-    let parsed = parse_raw_eligibility(args)?;
+    let parsed = if test_plan {
+        RawEligibility {
+            quiet: args.iter().any(|a| a == "-q" || a == "--quiet"),
+            color: None,
+            release: false,
+            profile_arg: None,
+        }
+    } else {
+        parse_raw_eligibility(args)?
+    };
     let cwd = std::env::current_dir().ok()?;
     let forge_exe = std::env::current_exe().ok()?;
     let forge_exe_id = FileIdentity::from_path(&forge_exe)?;
@@ -198,6 +216,7 @@ pub(crate) fn check_eligible(args: &[String], timings_log: Option<&Path>) -> Opt
 
     Some(EligibleInvocation {
         mode,
+        test_plan,
         quiet: parsed.quiet,
         color: parsed.color,
         release: parsed.release,
@@ -839,6 +858,14 @@ pub(crate) fn try_fast_path(inv: EligibleInvocation) -> FastPathProbe {
         }))
     };
 
+    #[cfg(target_os = "macos")]
+    if inv.test_plan {
+        if test_plan::replay(&inv).is_some() {
+            return FastPathProbe::HitExitZero;
+        }
+        noop_trace("no verified test plan");
+        return run_normal(inv, None, false, None);
+    }
     let seal_path = locate_seal_path(&inv);
     let Some(seal_path) = seal_path else {
         noop_trace("miss: no seal file located");
@@ -1253,6 +1280,8 @@ pub(crate) struct CapturedArtifact {
     pub manifest_path: PathBuf,
     pub target_kinds: Vec<String>,
     pub target_name: String,
+    #[cfg(target_os = "macos")]
+    pub source: PathBuf,
     pub profile_test: bool,
     pub filenames: Vec<PathBuf>,
     pub executable: Option<PathBuf>,
@@ -1364,6 +1393,8 @@ impl CargoJsonCapture {
                     manifest_path: PathBuf::from(manifest_path),
                     target_kinds,
                     target_name,
+                    #[cfg(target_os = "macos")]
+                    source: val.pointer("/target/src_path").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_default(),
                     profile_test,
                     filenames,
                     executable,
@@ -1727,7 +1758,9 @@ fn build_seal(ctx: &SealContext<'_>) -> Result<NoopSeal, String> {
         return Err(format!("primary_profile_dir missing: {}", primary_profile_dir.display()));
     }
 
-    let mut b = SealBuilder::new(ctx.run_started);
+    // A test plan validates the mutable inputs against the original start
+    // time separately. Its outputs were just written by this Cargo run.
+    let mut b = SealBuilder::new(if ctx.state.inv.test_plan { SystemTime::now() } else { ctx.run_started });
     let forge_home = store::forge_home();
     let cargo_home = crate::audit::cargo_home();
     let rustup_home = crate::front::rustup_home();
@@ -2465,7 +2498,9 @@ fn classify_package(package_id: &str, manifest_path: &Path, cargo_home: &Path) -
     if is_path_package(package_id, manifest_path, cargo_home) {
         return Ok(true);
     }
-    if !manifest_is_under_cargo_home(manifest_path, cargo_home) {
+    if !manifest_is_under_cargo_home(manifest_path, cargo_home)
+        && !["registry", "git"].iter().any(|dir| manifest_is_under_cargo_home(manifest_path, &cargo_home.join(dir)))
+    {
         return Err(format!(
             "vendored or non-CARGO_HOME external package: {package_id} ({})",
             manifest_path.display()
@@ -3225,9 +3260,17 @@ pub(crate) fn parse_cargo_dep_info(
         };
         if has_checksum_flags {
             let has_cksum = r.take_u8()?;
-            if has_cksum != 0 {
-                // Checksum-freshness mode (unstable `-Z checksum-freshness`): fail closed.
-                return None;
+            match has_cksum {
+                0 => {}
+                1 => {
+                    let _length = r.take_u64()?;
+                    let checksum = r.take_string()?;
+                    let (algo, hex) = checksum.split_once('=')?;
+                    if !matches!(algo, "blake3" | "sha256") || !store::valid_blob_id(hex) {
+                        return None;
+                    }
+                }
+                _ => return None,
             }
         }
         files.push(resolved);
@@ -3526,7 +3569,18 @@ fn walk_tree_capped(b: &mut SealBuilder, root: &Path, skip_vcs_and_target: bool,
                 // Resolve symlinks carefully: fail closed on symlink loops or broken links.
                 let p = entry.path();
                 if p.is_dir() {
-                    return None;
+                    // A legacy package walk already covers the entire tree.
+                    // An internal alias need not be traversed a second time.
+                    let real = p.canonicalize().ok()?;
+                    let below = real.strip_prefix(root).ok()?;
+                    if !skip_vcs_and_target || below.starts_with("target")
+                        || below.components().any(|c| c.as_os_str() == ".git") || *budget == 0
+                    {
+                        return None;
+                    }
+                    *budget -= 1;
+                    b.record_required_dir(&p);
+                    continue;
                 }
                 if *budget == 0 {
                     return None;
@@ -4652,6 +4706,8 @@ f = { path = "crates/f" }
             manifest_path: dir.join("Cargo.toml"),
             target_kinds: vec!["dylib".into()],
             target_name: "foo".into(),
+            #[cfg(target_os = "macos")]
+            source: dir.join("src/lib.rs"),
             profile_test: false,
             filenames: vec![uplifted_dylib.clone()],
             executable: None,
