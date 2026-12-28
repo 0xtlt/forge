@@ -252,6 +252,181 @@ fn read(x: &u64) -> u64 {
     assert!(local.contains("stack_addr"), "{local}");
 }
 
+/// A short native vector used as a whole value is one SSA component. A
+/// borrow still needs stable storage, and a constructor writes its fields.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn whole_simd_values_stay_in_ssa_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("whole-simd-ssa");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#![feature(repr_simd, core_intrinsics)]
+#![allow(internal_features)]
+#[repr(simd)]
+#[derive(Clone, Copy)]
+pub struct V([u32; 4]);
+
+#[unsafe(no_mangle)]
+pub fn vector_xor(x: V, y: V) -> V {
+    unsafe { core::intrinsics::simd::simd_xor(x, y) }
+}
+
+#[inline(never)]
+fn read(x: &V) -> V { *x }
+
+#[unsafe(no_mangle)]
+pub fn vector_borrow(x: V, y: V) -> V {
+    let tmp = unsafe { core::intrinsics::simd::simd_xor(x, y) };
+    read(&tmp)
+}
+
+fn main() {
+    let a = V([std::hint::black_box(21), 3, 5, 7]);
+    let b = V([3, 7, 1, 23]);
+    for v in [vector_xor(a, b), vector_borrow(a, b)] {
+        assert_eq!(unsafe { std::mem::transmute::<V, [u32; 4]>(v) }, [22, 4, 4, 16]);
+    }
+}
+"#).unwrap();
+    let exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env_remove("FORGE_NO_VECTOR_SIMD")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "vector_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let run = out.status.success().then(|| Command::new(&exe).output());
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = run.unwrap().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let xor = ir.split("func @vector_xor(").nth(1).unwrap().split("\n}").next().unwrap();
+    let borrowed = ir.split("func @vector_borrow(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(xor.contains("vbxor") && !xor.contains("stack_addr"), "{xor}");
+    assert!(borrowed.contains("stack_addr"), "{borrowed}");
+}
+
+/// Byte-aligned aggregates on both sides of the expansion limit. The
+/// tail must stay inside the source and destination at every alignment.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn short_unaligned_aggregate_copy_at_o0() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("aggregate-unaligned-copy");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn copy_23(dst: &mut [u8; 23], src: &[u8; 23]) {
+    *dst = *src;
+}
+
+#[unsafe(no_mangle)]
+pub fn copy_47(dst: &mut [u8; 47], src: &[u8; 47]) {
+    *dst = *src;
+}
+
+fn main() {
+    let bytes: [u8; 80] = std::array::from_fn(|i| (i * 3) as u8);
+    for a in 0..16 {
+        for b in 0..16 {
+            let mut to = [255; 80];
+            copy_23((&mut to[b..b + 23]).try_into().unwrap(), bytes[a..a + 23].try_into().unwrap());
+            assert_eq!(&to[b..b + 23], &bytes[a..a + 23]);
+            assert!(to[..b].iter().chain(&to[b + 23..]).all(|x| *x == 255));
+            to.fill(255);
+            copy_47((&mut to[b..b + 47]).try_into().unwrap(), bytes[a..a + 47].try_into().unwrap());
+            assert_eq!(&to[b..b + 47], &bytes[a..a + 47]);
+            assert!(to[..b].iter().chain(&to[b + 47..]).all(|x| *x == 255));
+        }
+    }
+}
+"#).unwrap();
+    let exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "copy_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let run = out.status.success().then(|| Command::new(&exe).output());
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = run.unwrap().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let short = ir.split("func @copy_23(").nth(1).unwrap().split("\n}").next().unwrap();
+    // Unoptimized MIR can materialize the right-hand side on the stack.
+    // Expect one vector and the exact 4 + 2 + 1 byte tail for each copy.
+    let copies = short.matches("load.v128").count();
+    assert!((1..=2).contains(&copies), "{short}");
+    for ty in ["load.i32", "load.i16", "load.i8"] {
+        assert_eq!(short.matches(ty).count(), copies, "{short}");
+    }
+    assert!(!short.contains("load.i64") && !short.contains("memcpy "), "{short}");
+    let body = ir.split("func @copy_47(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(body.contains("memcpy "), "{body}");
+    assert!(!body.contains("load.i8"), "{body}");
+}
+
+/// A null niche gives a two-valued discriminant. Two explicit switch
+/// cases on a general integer must still preserve the default path.
+#[test]
+fn boolean_discriminant_switch_only_drops_impossible_cases() {
+    let Some(plugin) = plugin() else { return };
+    let dir = scratch("boolean-discriminant");
+    let src = dir.join("probe.rs");
+    std::fs::write(&src, r#"
+#[unsafe(no_mangle)]
+pub fn test_option(x: Option<&u32>) -> u32 {
+    match x {
+        Some(p) => *p,
+        None => 42,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub fn test_integer(x: u8) -> u32 {
+    match x {
+        1 => 11,
+        0 => 10,
+        _ => 99,
+    }
+}
+
+fn main() {
+    let v = std::hint::black_box(123);
+    assert_eq!(test_option(Some(&v)), 123);
+    assert_eq!(test_option(None), 42);
+    for x in 0..=u8::MAX {
+        assert_eq!(test_integer(x), if x < 2 { 10 + u32::from(x) } else { 99 });
+    }
+}
+"#).unwrap();
+    let exe = dir.join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    let out = rustc()
+        .env("FORGE_NO_LLVM_FALLBACK", "1")
+        .env("FORGE_DUMP_IR", "1")
+        .env("FORGE_DUMP_FILTER", "test_")
+        .arg(format!("-Zcodegen-backend={}", plugin.display()))
+        .args(["--edition=2024", "-Copt-level=0", "-Cpanic=abort", "-o"])
+        .arg(&exe).arg(&src).output().unwrap();
+    let run = out.status.success().then(|| Command::new(&exe).output());
+    let _ = std::fs::remove_dir_all(&dir);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{ir}");
+    let run = run.unwrap().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let option = ir.split("func @test_option(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(option.contains("brif ") && !option.contains("switch "), "{option}");
+    let integer = ir.split("func @test_integer(").nth(1).unwrap().split("\n}").next().unwrap();
+    assert!(integer.contains("switch "), "{integer}");
+}
+
 /// A niche-producing unsafe constructor promises a nonzero result using a
 /// MIR assume; its following switch must not need another null check. The
 /// checked constructor still has a real zero case.

@@ -13626,18 +13626,21 @@ block0(a0: i64, a1: i64, a2: i64, b0: i64, b1: i64, b2: i64, n: i64, k: i64):
     let m = passes_at(src, &["slice_cmp"], OptLevel::O3);
     let t = text(&m, "order");
     assert_eq!(count(&t, "call @memcmp"), 1);
-    assert_has(&t, "bswap");
+    // Each word is swapped as it is loaded (one `movbe` where there is one).
+    assert_eq!(count(&t, "bswap"), 8);
     let words = |bytes: &[u8; 24]| [0, 8, 16].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
     let base: [u8; 24] = std::array::from_fn(|i| 0x40 + i as u8);
     let mut runs = Vec::new();
-    for at in [None, Some(0), Some(2), Some(3), Some(5), Some(7), Some(8), Some(11), Some(15), Some(16), Some(20)] {
-        for delta in [1u8, 0xff] {
+    for at in (0..24).map(Some).chain([None]) {
+        for byte in [0u8, 0xff] {
             let mut other = base;
             if let Some(at) = at {
-                other[at] = other[at].wrapping_add(delta);
+                // Make all later differences point the other way.
+                other[at] = byte;
+                other[at + 1..].fill(!byte);
             }
             let [a, b] = [words(&base), words(&other)];
-            for (n, k) in [(0, 0), (1, 1), (3, 3), (4, 4), (5, 9), (7, 7), (8, 8), (9, 8), (12, 12), (15, 16), (16, 16), (17, 17), (24, 20)] {
+            for (n, k) in (0..=24).map(|n| (n, n)).chain([(1, 3), (2, 4), (5, 3), (5, 9), (9, 8), (15, 16), (24, 20)]) {
                 let mut args: Vec<Val> = a.iter().chain(&b).map(|&w| Val::u64(w)).collect();
                 args.extend([Val::u64(n), Val::u64(k)]);
                 runs.push(("order", args));
@@ -13900,8 +13903,8 @@ block3:
   trap 1
 }"#;
     let mut runs = Vec::new();
-    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe)] {
-        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (8, 8)] {
+    for (a, b) in [(0, 255), (255, 0), (0xaa55, 0x1155), (0xcafe, 0xcafe), (0x8800aa, 0x9900aa)] {
+        for (n, k) in [(0, 0), (0, 8), (8, 0), (1, 8), (8, 2), (2, 2), (3, 3), (3, 8), (8, 8)] {
             runs.push(("compare", vec![Val::u64(a), Val::u64(b), Val::u64(n), Val::u64(k)]));
         }
     }
@@ -13911,6 +13914,10 @@ block3:
         let m = passes(source, &["slice_cmp"]);
         assert_eq!(text(&m, "compare").contains("icmp ult"), direct);
         check_runs(source, &m, &runs);
+        let optimized = passes_at(source, &["slice_cmp"], OptLevel::O3);
+        // The first bytes, and at a sign-only use those of lengths two and three.
+        assert_eq!(count(&text(&optimized, "compare"), "load.i8"), if direct { 6 } else { 2 });
+        check_runs(source, &optimized, &runs);
     }
 }
 
@@ -16777,6 +16784,30 @@ block3:
         let m = passes(&s, &["carry_store"]);
         assert_eq!(text(&m, "scan"), before, "{what}");
     }
+
+    // Blocks that only forward the first index: a preheader of the loop, or
+    // the two edges of one branch.
+    let enter = "  store notrap v4, v0\n  jump block1(v3)\n";
+    let hops = "block8(v20: i64, v21: i64):\n  jump block9(v21)\nblock9(v22: i64):\n  jump block1(v22)\n";
+    for (what, jump, carried) in [
+        ("the stored element", "  jump block8(v2, v3)\n", true),
+        ("another element", "  v23 = iconst.i64 1\n  jump block8(v3, v23)\n", false),
+        ("the same on both edges", "  brif v2, block8(v2, v3), block8(v2, v3)\n", true),
+        ("different on the two edges", "  v23 = iconst.i64 1\n  brif v2, block8(v2, v3), block8(v2, v23)\n", false),
+    ] {
+        let s = src.replace(enter, &format!("  store notrap v4, v0\n{jump}{hops}"));
+        assert_ne!(s, src, "{what}");
+        let before = text(&parse(&s), "scan");
+        let m = passes(&s, &["carry_store"]);
+        let t = text(&m, "scan");
+        if carried {
+            check_runs(&s, &m, &runs);
+            assert_has(&t, "jump block3(v7, v4)"); // (as the parser numbers them)
+            assert_eq!(count(&t, "load.i32"), 2, "{what}: {t}");
+        } else {
+            assert_eq!(t, before, "{what}");
+        }
+    }
 }
 
 /// `while i != n { b[i] += a[i + 1]; i += 1 }`, both indexes checked
@@ -17030,6 +17061,13 @@ fn fuzz_carry_store_and_range_version_kernels() {
             if extra { "  store notrap v12, v1+200\n" } else { "" },
             (rnd(6) as i64 - 1) * sz,
         );
+        // Half of them enter the loop through blocks that pass the start on.
+        let kernel = if seed % 2 == 0 {
+            kernel
+        } else {
+            let hops = "  jump block6(v2, v3)\nblock6(v40: i64, v41: i64):\n  jump block7(v41)\nblock7(v42: i64):\n  jump block1(v42)\nblock1(";
+            kernel.replacen("  jump block1(v3)\nblock1(", hops, 1)
+        };
         let mut main = format!(
             "func @main(i64) -> i64, {ty} export {{\n  ss0 = slot 256 align 8\n  ss1 = slot 256 align 8\nblock0(v0: i64):\n  v1 = stack_addr ss0\n  v2 = stack_addr ss1\n"
         );

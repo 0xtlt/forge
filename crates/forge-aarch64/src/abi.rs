@@ -69,6 +69,9 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
         forge_ir::CallConv::Win64 => return Err(CodegenError::Abi("win64cc requires an x86-64 target".into())),
         _ => {}
     }
+    if platform == Platform::Windows && (sig.params.iter().chain(&sig.returns).any(|p| p.ty == Type::F128) || extra_tys.contains(&Type::F128)) {
+        return Err(CodegenError::Abi("binary128 requires the AAPCS64 floating-point convention".into()));
+    }
     let darwin = platform == Platform::Darwin;
     // Windows: no argument of a variadic function, named or not, uses the
     // floating-point registers.
@@ -127,7 +130,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
             // One 8-byte slot per argument, and two for the 16-byte ones
             // (`i128`, `v128`): LLVM's CC_AArch64_DarwinPCS_VarArg gives
             // them CCAssignToStack<8, 16> and CCAssignToStack<16, 16>.
-            let (size, align) = if matches!(ty, Type::I128 | Type::V128) { (16, 16) } else { (8, 8) };
+            let (size, align) = if matches!(ty, Type::I128 | Type::V128 | Type::F128) { (16, 16) } else { (8, 8) };
             off = align_up(off, align);
             info.args.push(if ty == Type::I128 { ArgLoc::StackPair(off) } else { ArgLoc::Stack(off) });
             off += size;
@@ -137,7 +140,7 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
             info.args.push(ArgLoc::Reg(X8));
             continue;
         }
-        if no_fp_regs && ty == Type::V128 {
+        if no_fp_regs && matches!(ty, Type::V128 | Type::F128) {
             return Err(CodegenError::Unsupported("v128 argument of a variadic function".into()));
         }
         let fp = ty.uses_fp_regs() && !no_fp_regs;
@@ -168,8 +171,8 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
                 ngrn += 1;
             }
         } else {
-            // 16-byte vectors: 16-byte aligned slot on both ABIs.
-            let size = if darwin || ty == Type::V128 { ty.bytes() } else { 8 };
+            // Binary128 and 16-byte vectors: 16-byte aligned slot on both ABIs.
+            let size = if darwin || matches!(ty, Type::V128 | Type::F128) { ty.bytes() } else { 8 };
             off = align_up(off, size);
             info.args.push(ArgLoc::Stack(off));
             off += size;
@@ -204,6 +207,26 @@ pub fn classify(sig: &Signature, extra_tys: &[Type], platform: Platform) -> Resu
 #[cfg(test)]
 mod half_tests {
     use super::*;
+    #[test]
+    fn binary128_registers_and_overflow_area() {
+        let mut params = [Type::F128; 11];
+        params[8] = Type::F64;
+        let sig = Signature::new(&params, &[Type::F128]);
+        for platform in [Platform::Darwin, Platform::Linux] {
+            let abi = classify(&sig, &[], platform).unwrap();
+            for i in 0..8u8 {
+                assert_eq!(abi.args[i as usize], ArgLoc::Reg(v(i)));
+            }
+            assert_eq!(&abi.args[8..], &[ArgLoc::Stack(0), ArgLoc::Stack(16), ArgLoc::Stack(32)]);
+            assert_eq!(abi.rets.as_slice(), &[ArgLoc::Reg(v(0))]);
+        }
+        let mut sig = Signature::new(&[Type::F128, Type::F64, Type::F128], &[]);
+        sig.variadic_from = Some(1);
+        let abi = classify(&sig, &[], Platform::Darwin).unwrap();
+        assert_eq!(abi.args.as_slice(), &[ArgLoc::Reg(v(0)), ArgLoc::Stack(0), ArgLoc::Stack(16)]);
+        assert!(classify(&sig, &[], Platform::Windows).is_err());
+    }
+
     #[test]
     fn half_hfa_and_darwin_variadic_slots() {
         let mut sig = Signature::new(&[Type::F16; 4], &[Type::F16]);

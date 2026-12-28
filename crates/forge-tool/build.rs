@@ -1,0 +1,39 @@
+//! Every `forge` process, each compiler wrapper included, used to load and
+//! initialize the Security and CoreFoundation frameworks at startup, with
+//! some 400 initializers in the libraries behind them. Only a TLS connection
+//! calls into them. Ask dyld to initialize both on first use. An older dyld
+//! ignores the request, and an older linker keeps the ordinary behavior.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const FLAGS: [&str; 2] = ["-Wl,-delay_framework,Security", "-Wl,-delay_framework,CoreFoundation"];
+
+fn supported(dir: &Path) -> bool {
+    let source = dir.join("probe.c");
+    std::fs::write(&source, "int main(void) { return 0; }\n").is_ok()
+        && Command::new("cc")
+            .args(FLAGS)
+            .arg("-o")
+            .arg(dir.join("probe"))
+            .arg(&source)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo::rerun-if-env-changed=SDKROOT");
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let out = std::env::var_os("OUT_DIR").unwrap_or_default();
+    // A custom linker need not be the one behind `cc`.
+    let custom = std::env::var_os("RUSTC_LINKER").is_some();
+    if target == "macos" && cfg!(target_os = "macos") && !custom && supported(Path::new(&out)) {
+        for flag in FLAGS {
+            println!("cargo::rustc-link-arg-bin=forge={flag}");
+        }
+    }
+}

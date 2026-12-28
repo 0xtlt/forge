@@ -136,17 +136,32 @@ pub fn needs_unwind_split(f: &Function) -> bool {
     has_invoke_tail(f)
         || f.layout.iter().any(|&b| match f.terminator(b).map(|t| *f.inst(t)) {
             Some(InstData::Invoke { unwind, .. }) => {
-                f.invoking_call(b).is_none() || !unwind.args.is_empty() || in_edges[unwind.block.index()] != 1
+                f.invoking_call(b).is_none() || !unwind.args.is_empty() || in_edges[unwind.block.index()] != Incoming::One
             }
             _ => false,
         })
 }
 
-fn in_edges(f: &Function) -> Vec<u32> {
-    let mut n = vec![0u32; f.blocks.len()];
+/// Only single-predecessor blocks can stay as they are. Once a shared
+/// destination has been converted, reuse its entry to remember whether
+/// its new predecessors should also pass the exception pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Incoming {
+    None,
+    One,
+    Many,
+    Split,
+    SplitWithException,
+}
+
+fn in_edges(f: &Function) -> Vec<Incoming> {
+    let mut n = vec![Incoming::None; f.blocks.len()];
     for &b in &f.layout {
         if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| n[bc.block.index()] += 1);
+            f.for_each_dest(t, |bc| {
+                let state = &mut n[bc.block.index()];
+                *state = if *state == Incoming::None { Incoming::One } else { Incoming::Many };
+            });
         }
     }
     n
@@ -177,28 +192,28 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
         }
     }
     // 2. Unwind destinations.
-    let in_edges = in_edges(f);
-    // Per block: the parameter that replaced its `landingpad`.
-    let mut exc_param: Vec<Option<Value>> = vec![None; f.blocks.len()];
-    let mut converted: Vec<Block> = Vec::new();
+    let mut incoming = in_edges(f);
+    let mut has_exc_param = false;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Invoke { unwind, .. } = *f.inst(t) else { continue };
         let u = unwind.block;
-        if unwind.args.is_empty() && in_edges[u.index()] == 1 {
+        let state = &mut incoming[u.index()];
+        if unwind.args.is_empty() && *state == Incoming::One {
             continue;
         }
         changed = true;
-        if !converted.contains(&u) {
-            converted.push(u);
+        if !matches!(*state, Incoming::Split | Incoming::SplitWithException) {
+            *state = Incoming::Split;
             let lp = f.blocks[u.index()].insts.iter().copied().find(|&i| matches!(f.insts[i.index()], InstData::LandingPad));
             if let Some(lp) = lp {
                 let p = f.append_block_param(u, f.ptr_ty());
                 let r = f.first_result(lp);
                 f.replace_uses(r, p);
                 f.blocks[u.index()].insts.retain(|&i| i != lp);
-                exc_param[u.index()] = Some(p);
+                *state = Incoming::SplitWithException;
+                has_exc_param = true;
             }
         }
         let s = f.append_block();
@@ -208,28 +223,27 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
         }
         let lp = f.make_inst(InstData::LandingPad, &[f.ptr_ty()]);
         f.append_inst(s, lp);
-        let mut args: Vec<Value> = f.list(unwind.args).to_vec();
-        if exc_param[u.index()].is_some() {
-            args.push(f.first_result(lp));
+        let mut dest = unwind;
+        if *state == Incoming::SplitWithException {
+            f.list_push(&mut dest.args, f.first_result(lp));
         }
-        let dest = f.block_call(u, &args);
         let j = f.make_inst(InstData::Jump { dest }, &[]);
         f.append_inst(s, j);
         if let InstData::Invoke { unwind, .. } = f.inst_mut(t) {
             *unwind = BlockCall { block: s, args: ValueList::EMPTY };
         }
     }
-    exc_param.resize(f.blocks.len(), None);
     // Other edges into a destination that now takes the exception pointer
     // as a parameter pass a null pointer (they are not unwind edges).
-    if converted.iter().any(|u| exc_param[u.index()].is_some()) {
+    if has_exc_param {
         for bi in 0..f.layout.len() {
             let b = f.layout[bi];
             let Some(t) = f.terminator(b) else { continue };
-            let mut short: Vec<(Block, ValueList)> = Vec::new();
+            let mut short = smallvec::SmallVec::<[(BlockCall, ValueList); 2]>::new();
             f.for_each_dest(t, |bc| {
-                if exc_param[bc.block.index()].is_some() && bc.args.len() < f.block_params(bc.block).len() {
-                    short.push((bc.block, bc.args));
+                // Newly appended edge blocks have no parameters.
+                if incoming.get(bc.block.index()) == Some(&Incoming::SplitWithException) && bc.args.len() < f.block_params(bc.block).len() {
+                    short.push((*bc, bc.args));
                 }
             });
             if short.is_empty() {
@@ -241,16 +255,13 @@ pub fn split_unwind_edges(f: &mut Function) -> bool {
             let at = if f.invoking_call(b).is_some() { n - 2 } else { n - 1 };
             f.blocks[b.index()].insts.insert(at, z);
             let zv = f.first_result(z);
-            let mut new_lists: Vec<ValueList> = Vec::new();
-            for (_, old) in &short {
-                let mut a = f.list(*old).to_vec();
-                a.push(zv);
-                new_lists.push(f.make_list(&a));
+            for (_, args) in &mut short {
+                f.list_push(args, zv);
             }
             let mut k = 0;
             f.for_each_dest_mut(t, |bc| {
-                if k < short.len() && bc.block == short[k].0 && bc.args == short[k].1 {
-                    bc.args = new_lists[k];
+                if k < short.len() && *bc == short[k].0 {
+                    bc.args = short[k].1;
                     k += 1;
                 }
             });
@@ -267,6 +278,53 @@ mod tests {
     use super::*;
     use crate::builder::{FunctionBuilder, SsaState};
     use crate::{FuncId, Signature, Type};
+
+    #[test]
+    fn shared_unwind_destinations_are_split_once_and_only_pads_take_an_exception() {
+        for landingpad in [false, true] {
+            let mut f = Function::new("shared", Signature::new(&[], &[]));
+            let mut ssa = SsaState::default();
+            let mut b = FunctionBuilder::new(&mut f, &mut ssa);
+            let [first, second, normal, target] = [(); 4].map(|_| b.create_block());
+            for (block, next) in [(first, second), (second, normal)] {
+                b.switch_to_block(block);
+                let _ = b.call(FuncId(0), &[], &[]);
+                b.invoke(next, target, false);
+            }
+            b.switch_to_block(normal);
+            let c = b.iconst(Type::I8, 1);
+            b.brif(c, target, &[], target, &[]);
+            b.switch_to_block(target);
+            if landingpad {
+                b.landingpad();
+            }
+            b.trap(1);
+            b.finalize();
+
+            assert!(needs_unwind_split(&f));
+            assert!(split_unwind_edges(&mut f));
+            assert_eq!(f.blocks.len(), 6);
+            assert_eq!(f.block_params(target).len(), usize::from(landingpad));
+            for block in [first, second] {
+                let InstData::Invoke { unwind, .. } = *f.inst(f.terminator(block).unwrap()) else { panic!() };
+                assert!(unwind.args.is_empty());
+                assert_ne!(unwind.block, target);
+                let [lp, jump] = *f.block_insts(unwind.block) else { panic!() };
+                let InstData::Jump { dest } = *f.inst(jump) else { panic!() };
+                assert_eq!(dest.block, target);
+                assert_eq!(f.list(dest.args), landingpad.then(|| f.first_result(lp)).as_slice());
+            }
+            f.for_each_dest(f.terminator(normal).unwrap(), |bc| {
+                assert_eq!(bc.args.len(), usize::from(landingpad));
+                if landingpad {
+                    let arg = f.list(bc.args)[0];
+                    assert!(matches!(f.value_inst_data(arg), Some(InstData::Iconst { imm: 0, .. })));
+                }
+            });
+            assert!(!needs_unwind_split(&f));
+            assert!(!split_unwind_edges(&mut f));
+        }
+    }
 
     #[test]
     fn splitting_a_tail_visits_the_blocks_shifted_behind_it() {

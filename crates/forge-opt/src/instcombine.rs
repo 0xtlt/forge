@@ -709,7 +709,10 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool, chain
                         bump!(b2);
                     }
                     InstData::InsertLane { shape, args: [a, b2], .. } => {
-                        if check_pre && run_vecload && matches!(shape, VecShape::I32x4 | VecShape::I64x2 | VecShape::F32x4 | VecShape::F64x2) {
+                        if check_pre
+                            && run_vecload
+                            && matches!(shape, VecShape::I8x16 | VecShape::I16x8 | VecShape::I32x4 | VecShape::I64x2 | VecShape::F32x4 | VecShape::F64x2)
+                        {
                             *has_v128_cand = true;
                         }
                         bump!(a);
@@ -3482,6 +3485,7 @@ fn exact_int_bits(f: Type) -> u32 {
         Type::F16 => 11,
         Type::F32 => 24,
         Type::F64 => 53,
+        Type::F128 => 113,
         _ => 0,
     }
 }
@@ -5432,6 +5436,29 @@ fn simplify_icmp(c: &mut Cx, inst: Inst, cc: IntCC, [a, b]: [Value; 2]) -> Act {
             }
             let Some(z) = c.konst(c.ty(cond), 0) else { return Act::Keep };
             return Act::Rewrite(InstData::Icmp { cc: if ne { IntCC::Ne } else { IntCC::Eq }, args: [cond, z] });
+        }
+    }
+    // A horizontal unsigned maximum is zero iff all lanes are zero.
+    // If only that fact is observable, XOR can replace the all-bits-set
+    // inequality mask. This saves the inversion after a SIMD equality.
+    if matches!(cc, IntCC::Eq | IntCC::Ne) && (ca == Some(0) || cb == Some(0)) {
+        let v = if cb == Some(0) { a } else { b };
+        if let Some(InstData::VReduce { op: BinaryOp::Umax, shape, arg }) = c.def(v)
+            && c.single_use(v)
+            && c.single_use(arg)
+            && let Some(InstData::VIcmp { cc: IntCC::Ne, shape: cmp, args: [x, y] }) = c.def(arg)
+            && cmp == shape
+            && let (Some(mask), Some(reduce)) = (c.f.value_inst(arg), c.f.value_inst(v))
+        {
+            let operand = match (is_zero_vector(c, x), is_zero_vector(c, y)) {
+                (true, _) => Some(y),
+                (_, true) => Some(x),
+                _ => None,
+            };
+            if let Some(arg) = operand {
+                return Act::RewriteOperand(reduce, InstData::VReduce { op: BinaryOp::Umax, shape, arg });
+            }
+            return Act::RewriteOperand(mask, InstData::VBinary { op: BinaryOp::Bxor, shape, args: [x, y] });
         }
     }
     // (x & C) == C  =>  x >= C (and != becomes <) when C is a mask of the
@@ -7436,6 +7463,22 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                     _ => {}
                 }
             }
+            // Shifting all ones exposes every bit a logical lane shift can
+            // produce. Use the shift's lanes (including modulo counts), even
+            // if the bitwise mask is expressed with a different shape.
+            if op == Band
+                && let Some(mask) = cb
+                && let Some(InstData::VBinary { op: shift @ (Ushr | Ishl), shape: lanes, args: [_, amount] }) = c.def(a)
+                && let Some(counts) = c.vc(amount)
+                && let Some(possible) = fold::vbinary(shift, lanes, u128::MAX, counts)
+            {
+                if possible & !mask == 0 {
+                    return Act::Replace(a);
+                }
+                if possible & mask == 0 {
+                    return Act::Replace(c.vkonst(0));
+                }
+            }
             let Some(k) = cb.and_then(|v| fold::splat_value(shape, v)) else { return Act::Keep };
             let all = mask(shape.lane_ty(), u128::MAX);
             let lane_amt = k % shape.lane_bits() as u128;
@@ -8945,6 +8988,76 @@ block0(v: v128):
                 [Val::new(Type::V128, a), Val::new(Type::V128, b)]
             })
             .collect()
+    }
+
+    #[test]
+    fn reducing_lane_differences_for_a_zero_test_needs_no_mask() {
+        for (shape, bits) in [("i8x16", 8), ("i16x8", 16), ("i32x4", 32), ("i64x2", 64)] {
+            let mut cases = lane_pairs(bits);
+            let splat = Val::new(Type::V128, 0x55aa55aa55aa55aa55aa55aa55aa55aa);
+            cases.push([splat, splat]);
+            for bit in 0..128 {
+                cases.push([Val::new(Type::V128, 0), Val::new(Type::V128, 1 << bit)]);
+            }
+            for cmp in ["eq", "ne"] {
+                for args in ["r, z", "z, r"] {
+                    let src = format!(
+                        "func @f(v128, v128) -> i8 export {{
+block0(a: v128, b: v128):
+  m = vicmp.{shape} ne a, b
+  r = vreduce_umax.{shape} m
+  z = iconst.i{bits} 0
+  t = icmp {cmp} {args}
+  return t
+}}"
+                    );
+                    let ir = check(&src, cases.iter().copied());
+                    assert!(ir.contains("vbxor.") && !ir.contains("vicmp."), "{src}\n{ir}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lane_differences_against_zero_reduce_the_operand_directly() {
+        for args in ["a, z", "z, a"] {
+            let src = format!(
+                "func @f(v128) -> i8 export {{
+block0(a: v128):
+  z = vconst 0, 0
+  m = vicmp.i8x16 ne {args}
+  r = vreduce_umax.i8x16 m
+  k = iconst.i8 0
+  t = icmp eq r, k
+  return t
+}}"
+            );
+            let ir = check(&src, lane_pairs(8).into_iter().map(|[a, _]| [a]));
+            assert!(ir.contains("vreduce_umax.") && !ir.contains("vicmp.") && !ir.contains("vbxor."), "{src}\n{ir}");
+        }
+    }
+
+    #[test]
+    fn lane_differences_preserve_observable_mask_bits() {
+        let src = "func @f(v128, v128) -> i8 export {
+block0(a: v128, b: v128):
+  m = vicmp.i8x16 ne a, b
+  r = vreduce_umax.i8x16 m
+  z = iconst.i8 0
+  t = icmp ne r, z
+  return t
+}";
+        for other in [
+            src.replace("icmp.i8x16 ne", "icmp.i8x16 eq"),
+            src.replace("iconst.i8 0", "iconst.i8 1"),
+            src.replace("vreduce_umax", "vreduce_smax"),
+            src.replace("icmp ne r", "icmp slt r"),
+            src.replace("return t", "s = iadd r, t\n  return s"),
+            src.replace("return t", "p = vreduce_iadd.i8x16 m\n  s = iadd p, t\n  return s"),
+        ] {
+            let ir = check(&other, lane_pairs(8));
+            assert!(ir.contains("vicmp.") && !ir.contains("vbxor."), "{other}\n{ir}");
+        }
     }
 
     #[test]
@@ -10758,6 +10871,31 @@ block0(x: i64):
         let ir = forge_ir::print::function_to_string(m.body(id).unwrap(), Some(&m.decls));
         assert_eq!(ir.matches(" = ishl ").count(), 3, "{ir}");
         assert!(!ir.contains("iconst.i64 8") && !ir.contains("iconst.i64 32"), "shift-amount use must stay unexpanded:\n{ir}");
+    }
+
+    #[test]
+    fn masks_after_logical_vector_shifts_use_the_shift_lane_width() {
+        for (shift, counts, mask, keep_mask, keep_shift) in [
+            ("vushr.i8x16", 0x0404040404040404u64, 0x0f0f0f0f0f0f0f0fu64, false, true),
+            ("vushr.i8x16", 0x0404040404040404, 0xf0f0f0f0f0f0f0f0, false, false),
+            ("vushr.i8x16", 0x0404040404040404, 0x0f0f0f0f0f0f0f07, true, true),
+            ("vsshr.i8x16", 0x0404040404040404, 0x0f0f0f0f0f0f0f0f, true, true),
+            // Counts 20 and 16 shift i16 lanes by 4 and 0 respectively.
+            ("vishl.i16x8", 0x0014001000040008, 0xfff0fffffff0ff00, false, true),
+            ("vishl.i16x8", 0x0014001000040008, 0xfff0fffefff0ff00, true, true),
+        ] {
+            let src = format!("func @f(v128) -> v128 export {{
+block0(x: v128):
+  counts = vconst {counts}, {counts}
+  mask = vconst {mask}, {mask}
+  shifted = {shift} x, counts
+  r = vband.i8x16 mask, shifted
+  return r
+}}");
+            let ir = check(&src, [0, u128::MAX, 0x80ffc349003fa171].map(|bits| [Val::new(Type::V128, bits)]));
+            assert_eq!(ir.contains("vband"), keep_mask, "{src}\n{ir}");
+            assert_eq!(ir.contains(shift), keep_shift, "{src}\n{ir}");
+        }
     }
 
     #[test]

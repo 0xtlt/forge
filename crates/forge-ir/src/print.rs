@@ -477,7 +477,9 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
     match *d {
         InstData::Iconst { ty, imm } => write!(out, "iconst.{ty} {imm}"),
         InstData::Fconst { ty, bits } => {
-            if ty == Type::F16 {
+            if ty == Type::F128 {
+                write!(out, "fconst.f128 {bits:#x}")
+            } else if ty == Type::F16 {
                 write!(out, "fconst.f16 {:#x}", bits as u16)
             } else if ty == Type::F32 {
                 write!(out, "fconst.f32 {:#x} ; {}", bits as u32, f32::from_bits(bits as u32))

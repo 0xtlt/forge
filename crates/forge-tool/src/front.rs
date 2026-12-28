@@ -4701,7 +4701,7 @@ pub fn cargo_with(args: &[String], timings_log: Option<&Path>) -> i32 {
         }
         trace = FrontTrace::from_env();
     }
-    let noop_state = if matches!(kind, Kind::Codegen | Kind::Check) { noop_state } else { None };
+    let noop_state = noop_state.filter(|s| matches!(kind, Kind::Codegen | Kind::Check) || (kind == Kind::Tests && s.inv.test_plan));
     run_cargo_traced(&parsed, kind, false, trace, noop_state).code
 }
 
@@ -5801,6 +5801,8 @@ fn compilation_config<'a>(
     let set = |name: &str| vars.get(name).is_some_and(|v| !v.is_empty());
     let cross = cross_moves(scope, set("__FORGE_UNWIND"), set("__FORGE_HOST_MACROS"));
     let mut h = Hasher::derive_key(context);
+    // Invalidate pre-content dep-info once, even in an existing target.
+    h.field("content dep-info v1");
     for &name in settings {
         h.field(name);
         // Where a cross build changes nothing, it has the id of a build
@@ -8706,6 +8708,12 @@ fn run_cargo_traced(
     let inject_json = noop_state.is_some()
         && !install_bins
         && !cargo_args.iter().any(|a| a == "--message-format" || a.starts_with("--message-format="));
+    #[cfg(target_os = "macos")]
+    if noop_state.as_ref().is_some_and(|s| s.inv.test_plan) && inject_json {
+        cmd.env("__FORGE_TEST_PLAN", "1");
+    } else {
+        cmd.env_remove("__FORGE_TEST_PLAN");
+    }
     if inject_json {
         let at = (parsed.subcommand_at + 1).min(cargo_args.len());
         cargo_args.insert(at, "--message-format=json-render-diagnostics".to_string());
@@ -8926,6 +8934,8 @@ fn run_cargo_traced(
         cmd.env("FORGE_LAZY_LIBS", "0");
     }
     set_config_ids(&mut cmd);
+    let followed = if elsewhere { None } else { resolve_ws_root() };
+    crate::inputs::configure(&mut cmd, followed.as_deref());
     match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
@@ -9312,7 +9322,13 @@ fn run_cargo_traced(
             linker_env: resolved_linker.env_linker.as_deref(),
             replay_notes,
         };
-        crate::noop_seal::finalize_after_cargo(&seal_ctx);
+        #[cfg(target_os = "macos")]
+        if ns.inv.test_plan {
+            crate::noop_seal::test_plan::finish(&seal_ctx, session);
+        }
+        if !ns.inv.test_plan {
+            crate::noop_seal::finalize_after_cargo(&seal_ctx);
+        }
     }
     if !parsed.no_store && compiled_anything(&log) {
         collect_after_build(&store_root);
@@ -11620,7 +11636,8 @@ mod tests {
         let key = |pairs: &[(&str, &str)]| compilation_config(ConfigScope::Target, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
         let base = [("__FORGE_BACKEND_ID", "forge:old"), ("FORGE_LTO", "auto")];
         assert_eq!(key(&base), key(&[base[1], base[0]]));
-        assert_eq!(key(&base), "ce95a3b88e4b188056a04f4bbbea7238b633b0a5c89090479434e9a0dea4dbe9");
+        // The content dep-info version also invalidates pre-upgrade targets.
+        assert_eq!(key(&base), "db76ebd993a49c552b245f68161350e9e008d916162d4afe17a6ccd375253a5c");
         for extra in [
             ("__FORGE_BACKEND_ID", "forge:new"),
             ("__FORGE_UNWIND", "1"),

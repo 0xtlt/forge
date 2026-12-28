@@ -339,8 +339,11 @@ impl<'tcx> CPlace<'tcx> {
     }
 
     pub fn new_var(fx: &mut FunctionCx<'_, '_, 'tcx>, layout: TyAndLayout<'tcx>) -> Self {
-        let BackendRepr::Scalar(s) = layout.backend_repr else { bug(format_args!("new_var on non-scalar")) };
-        let ty = fx.scalar_ty(s);
+        let ty = match layout.backend_repr {
+            BackendRepr::Scalar(s) => fx.scalar_ty(s),
+            BackendRepr::SimdVector { .. } => crate::simd::simd_copy_type(fx.tcx, layout),
+            _ => bug(format_args!("new_var on non-scalar, non-vector layout")),
+        };
         let var = fx.bcx.declare_var(ty);
         CPlace { inner: CPlaceInner::Var(var), layout }
     }

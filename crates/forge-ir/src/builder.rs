@@ -175,14 +175,41 @@ impl<'a> FunctionBuilder<'a> {
 
     /// Declares that all predecessors of `b` are now known.
     pub fn seal_block(&mut self, b: Block) {
-        if self.ssa.block(b).sealed {
+        let block = self.ssa.block(b);
+        if block.sealed || block.incomplete.is_empty() {
+            block.sealed = true;
             return;
         }
-        let incomplete = std::mem::take(&mut self.ssa.block(b).incomplete);
-        for var in incomplete {
-            self.add_param_operands(var, b);
+        let preds = block.preds.len();
+        let mut incomplete = std::mem::take(&mut block.incomplete);
+        if incomplete.len() > 1 && preds > 1 {
+            // Alternating list_push across edges moves every growing
+            // argument list to the end of the pool for every variable.
+            // Read in the original order (reads can create more params),
+            // then append each edge's arguments together.
+            let mut values = SmallVec::<[Value; 16]>::with_capacity(incomplete.len() * preds);
+            for &var in &incomplete {
+                for i in 0..preds {
+                    let pred = self.ssa.blocks[b.index()].preds[i].0;
+                    values.push(self.read_var(var, pred));
+                }
+            }
+            for (i, &(_, edge)) in self.ssa.blocks[b.index()].preds.iter().enumerate() {
+                let mut args = *edge.args_mut(self.func);
+                for &v in values[i..].iter().step_by(preds) {
+                    self.func.list_push(&mut args, v);
+                }
+                *edge.args_mut(self.func) = args;
+            }
+        } else {
+            for &var in &incomplete {
+                self.add_param_operands(var, b);
+            }
         }
-        self.ssa.block(b).sealed = true;
+        incomplete.clear();
+        let block = self.ssa.block(b);
+        block.incomplete = incomplete;
+        block.sealed = true;
     }
 
     pub fn seal_all_blocks(&mut self) {
@@ -285,7 +312,7 @@ impl<'a> FunctionBuilder<'a> {
                 self.func.blocks[b.index()].insts.insert(0, inst);
                 self.func.first_result(inst)
             }
-            Type::F16 | Type::F32 | Type::F64 => {
+            Type::F16 | Type::F32 | Type::F64 | Type::F128 => {
                 let inst = self.func.make_inst(InstData::Fconst { ty, bits: 0 }, &[ty]);
                 self.func.blocks[b.index()].insts.insert(0, inst);
                 self.func.first_result(inst)
@@ -345,6 +372,12 @@ impl<'a> FunctionBuilder<'a> {
     }
     pub fn f64const(&mut self, x: f64) -> Value {
         self.ins1(InstData::Fconst { ty: Type::F64, bits: x.to_bits() }, Type::F64)
+    }
+    /// Keep a full 128-bit constant without widening the scalar immediate
+    /// in every instruction. The bitcast needs no machine instruction.
+    pub fn f128const_bits(&mut self, bits: u128) -> Value {
+        let v = self.vconst(bits);
+        self.unary(UnaryOp::Bitcast, Type::F128, v)
     }
     pub fn fconst_bits(&mut self, ty: Type, bits: u64) -> Value {
         self.ins1(InstData::Fconst { ty, bits }, ty)

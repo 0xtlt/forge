@@ -20,7 +20,8 @@
 //! * `FORGE_PRINT_AFTER=pass|inline|all`: print the function after the pass
 //!   (`FORGE_PRINT_FUNC=substr` limits it to matching function names).
 //! * `FORGE_OPT_TIME=1`: print per-pass timings at the end of `optimize_module`.
-//! * `FORGE_VECTORIZE=0`: keep `byte_pred`, `loop_vectorize`, `slp`, `slp_pairs` and `carry_lanes` out of the pipelines.
+//! * `FORGE_VECTORIZE=0`: keep `byte_pred`, `loop_vectorize`, `slp`, `slp_pairs`, `carry_lanes`
+//!   and `minscan` out of the pipelines.
 //! * `FORGE_NO_FNATTR=1`: no inferred function attributes ([`fnattr`]): every
 //!   call is opaque again. `FORGE_PRINT_FNATTR=1` prints the summaries.
 //! * `FORGE_NO_BOOLMASK=1`: keep every mask of a `bool` lane ([`boolmask`]).
@@ -62,6 +63,7 @@ pub mod eqprop;
 pub mod fnattr;
 pub mod fold;
 mod flag_pairs;
+mod growbuf;
 mod packed_flags;
 pub mod ifconv;
 pub mod inline;
@@ -75,6 +77,7 @@ pub mod licm;
 pub mod search_vec;
 pub mod magic;
 mod merge_funcs;
+mod minscan;
 pub mod memcpyopt;
 pub mod peel;
 pub mod polyiv;
@@ -237,6 +240,7 @@ pub const PASSES: &[Pass] = &[
     Pass { name: "promote", run: promote::run },
     Pass { name: "loop_loads", run: loop_loads::run },
     Pass { name: "carry_store", run: carry::run },
+    Pass { name: "minscan", run: minscan::run },
     Pass { name: "range_version", run: rangever::run },
     Pass { name: "poly_iv", run: polyiv::run },
     Pass { name: "hoist", run: hoist::run },
@@ -273,7 +277,7 @@ thread_local! {
 
 /// Passes that create vector instructions, or that only prepare a loop for
 /// them (skipped by the pipelines unless enabled, see [`Options::vectorize`]).
-const VECTORIZERS: &[&str] = &["byte_pred", "loop_vectorize", "slp", "slp_pairs", "carry_lanes"];
+const VECTORIZERS: &[&str] = &["byte_pred", "loop_vectorize", "slp", "slp_pairs", "carry_lanes", "minscan"];
 
 #[derive(Clone, Copy)]
 enum Requirement {
@@ -423,7 +427,7 @@ impl Requirement {
             // Loop-only passes: skipped immediately on acyclic functions.
             "deadloop" | "peel" | "late_peel" | "licm" | "loop_loads" | "range_version" | "unroll" | "runroll" | "loop_vectorize" | "loop_unswitch"
             | "hoist_guards" | "loop_idiom" | "loop_fill" | "rotate" | "incl_range" | "countdown" | "promote" | "append_copy" | "field_cursor" | "rewalk" | "guarded_args" | "modiv" | "poly_iv" | "byte_pred" | "scale_iv" => Self::Loop,
-            "carry_store" | "merge_steps" => Self::HasLoopAndStore,
+            "carry_store" | "merge_steps" | "minscan" => Self::HasLoopAndStore,
             "heap2stack" => Self::HasAllocDealloc,
             "heapfwd" => Self::HasAllocMemOp,
             "memcpyopt" | "small_copy" => Self::HasMemOp,
@@ -776,6 +780,7 @@ pub fn pipeline_late(level: OptLevel) -> &'static [&'static str] {
             "dce",
             "carry_lanes",
             "slp_pairs",
+            "minscan",
             "jump_thread",
             "branch_dup",
             "rotate",
@@ -2107,6 +2112,9 @@ mod tests_vec_inv;
 
 #[cfg(test)]
 mod tests_append;
+
+#[cfg(test)]
+mod tests_growbuf;
 
 #[cfg(test)]
 mod tests_unwind;

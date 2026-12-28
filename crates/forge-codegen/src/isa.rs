@@ -90,11 +90,14 @@ pub enum LibCall {
     SecurityCookie,
     /// `__security_check_cookie(cookie)` (Windows MSVC).
     SecurityCheckCookie,
+    /// IEEE binary128 arithmetic, comparisons and conversions.
+    Quad(crate::legalize::QuadCall),
 }
 
 impl LibCall {
     pub fn symbol_name(self) -> &'static str {
         match self {
+            LibCall::Quad(op) => op.name(),
             LibCall::Memcpy => "memcpy",
             LibCall::Memmove => "memmove",
             LibCall::Memset => "memset",

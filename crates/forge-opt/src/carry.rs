@@ -331,21 +331,22 @@ fn plan(f: &Function) -> Option<Plan> {
 /// the last store or load of it, with nothing that may write it after.
 fn first_value(f: &Function, cfg: &forge_ir::analysis::Cfg, mut b: Block, want: &Lin, ty: Type) -> Option<Value> {
     let size = u64::from(ty.bytes());
+    let mut want = want.clone();
     for up in 0..=MAX_UP {
         for &i in f.block_insts(b).iter().rev() {
             match *f.inst(i) {
                 InstData::Store { flags, value, addr, offset } => {
                     let a = addr_lin(f, addr, offset)?;
                     let vty = f.value_type(value);
-                    if a == *want && vty == ty && !flags.contains(MemFlags::VOLATILE) {
+                    if a == want && vty == ty && !flags.contains(MemFlags::VOLATILE) {
                         return Some(f.resolve(value));
                     }
-                    if !apart(&a, u64::from(vty.bytes()), want, size) {
+                    if !apart(&a, u64::from(vty.bytes()), &want, size) {
                         return None;
                     }
                 }
                 InstData::Load { ty: lty, flags, addr, offset } => {
-                    if lty == ty && !flags.contains(MemFlags::VOLATILE) && addr_lin(f, addr, offset).is_some_and(|a| a == *want) {
+                    if lty == ty && !flags.contains(MemFlags::VOLATILE) && addr_lin(f, addr, offset).is_some_and(|a| a == want) {
                         return Some(f.resolve(f.first_result(i)));
                     }
                 }
@@ -353,19 +354,23 @@ fn first_value(f: &Function, cfg: &forge_ir::analysis::Cfg, mut b: Block, want: 
                 _ => {}
             }
         }
-        // Up through a single predecessor, while the location does not
-        // depend on this block's parameters.
+        // Up through a single predecessor. There the location is a sum of
+        // what it passes for this block's parameters: a block that only
+        // forwards them (a preheader made for the loop) hides nothing.
         if up == MAX_UP {
             break;
         }
         let [p] = cfg.preds(b) else { return None };
-        if want.terms.iter().any(|t| matches!(f.value_def(t.0), ValueDef::Param(pb, _) if pb == b)) {
-            return None;
-        }
         let t = f.terminator(*p)?;
         if !matches!(f.inst(t), InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
             return None;
         }
+        let mut edges = (0..num_edges(f, t)).map(|e| edge(f, t, e)).filter(|c| c.block == b);
+        let args = f.list(edges.next()?.args);
+        if edges.any(|c| f.list(c.args) != args) {
+            return None;
+        }
+        want = substitute(f, &want, b, args)?;
         b = *p;
     }
     None
