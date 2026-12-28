@@ -33,6 +33,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::front;
 use crate::store::{self, Method};
 
+/// Cargo's mark of a target directory, which the wrapper looks for. Cargo
+/// only adds it to a directory that it creates.
+pub(crate) const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
+
 const USAGE: &str = "usage: forge worktree seed [FROM] [--force]\n\n\
     Clones the dependencies built in another checkout of this repository\n\
     (default: the main worktree) into this worktree's target directory.\n\
@@ -243,9 +247,7 @@ fn seed(from: Option<&Path>, force: bool) -> Result<String> {
                 source_target.display()
             )));
         }
-        // Cargo's mark of a target directory, which the wrapper looks for.
-        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n";
-        fs::write(staging.join("CACHEDIR.TAG"), tag)?;
+        fs::write(staging.join("CACHEDIR.TAG"), CACHEDIR_TAG)?;
         publish(&staging, &dest, force)
     })();
     if let Err(e) = result {

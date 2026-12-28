@@ -710,10 +710,19 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
         ec.slot_off = slot_off;
         let min_off = r?;
         let all_long = long != 0;
+        if !fast && (!ec.fixups.is_empty() || ec.dead_ends.len() >= 2) {
+            num_insts -= merge_jump_tails(ec, all_long);
+        } else if ec.debug_stores.is_none() && !ec.has_barrier {
+            // Tail merging normally does this after register allocation.
+            // Straight-line code and the fast path skip that pass. Pair
+            // adjacent accesses here without crossing a source location.
+            let mut state = std::mem::take(&mut ec.word_state);
+            let mut merges = std::mem::take(&mut ec.merges);
+            num_insts -= pair_adjacent_ldst(ec, &mut merges, &mut state, true) / 4;
+            ec.word_state = state;
+            ec.merges = merges;
+        }
         if !fast {
-            if !ec.fixups.is_empty() || ec.dead_ends.len() >= 2 {
-                num_insts -= merge_jump_tails(ec, all_long);
-            }
             if !lc.jt_targets.is_empty() {
                 num_insts -= fold_uniform_jump_tables(ec);
                 num_insts -= value_tables::fold(ec, !frame.needs_frame, !no_pool);
@@ -1677,7 +1686,7 @@ fn merge_jump_tails(ec: &mut EmitCtx, long: bool) -> u32 {
             removed += fuse_ccmp_guards(ec, &mut state);
         }
     }
-    removed += pair_adjacent_ldst(ec, &mut merges, &mut state);
+    removed += pair_adjacent_ldst(ec, &mut merges, &mut state, false);
     removed += fuse_pre_index(ec, &mut merges, &mut state);
     ec.word_state = state;
     ec.merges = merges;
@@ -3086,7 +3095,12 @@ fn store_may_overlap(w: u32, rn: u32, lo: u32, hi: u32) -> bool {
 /// Skips functions with `MInst::CompilerBarrier` (volatile/atomic) and
 /// respects store-to-load forwarding by not fusing loads right after an
 /// overlapping store to the same base register.
-fn pair_adjacent_ldst(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, state: &mut Vec<u8>) -> u32 {
+fn pair_adjacent_ldst(
+    ec: &mut EmitCtx,
+    merges: &mut Vec<(u32, u32, u32, u32)>,
+    state: &mut Vec<u8>,
+    preserve_lines: bool,
+) -> u32 {
     if ec.has_barrier || ec.code.len() < 8 || ec.code.len() % 4 != 0 {
         return 0;
     }
@@ -3149,6 +3163,15 @@ fn pair_adjacent_ldst(ec: &mut EmitCtx, merges: &mut Vec<(u32, u32, u32, u32)>, 
             ready = true;
             state.clear();
             state.resize(ec.code.len() / 4, 0);
+            if preserve_lines {
+                // A line row may start a pair, but its PC cannot disappear
+                // as the second word. Keep it distinct from branch targets.
+                for &(pc, _) in &ec.lines {
+                    if let Some(flags) = state.get_mut(pc as usize / 4) {
+                        *flags |= 8;
+                    }
+                }
+            }
             for f in ec.fixups.iter() {
                 if matches!(f.kind, FixKind::Gone) {
                     continue;
@@ -11838,6 +11861,36 @@ mod peephole_pairing_tests {
     }
 
     #[test]
+    fn fast_store_pairs_respect_source_locations() {
+        use forge_codegen::{CodegenContext, TargetIsa, Triple};
+        let m = forge_ir::parse::parse_module(r#"
+func @write(i64, i64, i64) export {
+block0(p: i64, a: i64, b: i64):
+  store a, p
+  store b, p+8
+  return
+}
+"#).unwrap();
+        let isa = crate::Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::new();
+        ctx.fast = true;
+        let cf = isa.compile_function(&m.decls, m.bodies[0].as_ref().unwrap(), &mut ctx).unwrap();
+        let words: Vec<_> = cf.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert!(words.contains(&enc_pair(false, false, 3, 2, 1, 2, 0, 0)), "{words:#x?}");
+
+        let stores = [0, 1].map(|i| enc_ldst_uimm(ldst_base_store(StoreOp::X64), i + 1, 0, i));
+        for (next_row, removed) in [(4, 0), (8, 4)] {
+            let mut ec = EmitCtx { lines: vec![(0, 1), (next_row, 2)], ..Default::default() };
+            for w in [stores[0], stores[1], RET] {
+                ec.code.extend_from_slice(&w.to_le_bytes());
+            }
+            let bytes = pair_adjacent_ldst(&mut ec, &mut Vec::new(), &mut Vec::new(), true);
+            assert_eq!(bytes, removed);
+            assert_eq!(ec.lines, [(0, 1), (4, 2)]);
+        }
+    }
+
+    #[test]
     fn pair_adjacent_ldst_pairs_safe_and_guards_q128_store_barrier_base_clobber_and_stlf() {
         let run = |words: &[u32], has_barrier: bool| -> Vec<u32> {
             let mut ec = EmitCtx { has_barrier, ..Default::default() };
@@ -11846,7 +11899,7 @@ mod peephole_pairing_tests {
             }
             let mut merges = Vec::new();
             let mut state = Vec::new();
-            pair_adjacent_ldst(&mut ec, &mut merges, &mut state);
+            pair_adjacent_ldst(&mut ec, &mut merges, &mut state, false);
             ec.code.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
         };
         let ldr_x = |rt: u32, rn: u32, off: u32| enc_ldst_uimm(ldst_base_load(LoadOp::X64), rt, rn, off / 8);

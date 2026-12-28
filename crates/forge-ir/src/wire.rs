@@ -427,6 +427,7 @@ fn enc_type(t: Type) -> u8 {
         Type::F16 => 8,
         Type::V256 => 9,
         Type::V512 => 10,
+        Type::F128 => 11,
     }
 }
 
@@ -444,6 +445,7 @@ fn dec_type(b: u8) -> io::Result<Type> {
         8 => Type::F16,
         9 => Type::V256,
         10 => Type::V512,
+        11 => Type::F128,
         _ => return Err(invalid()),
     })
 }

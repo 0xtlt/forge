@@ -880,6 +880,76 @@ fn compile_one(
     Ok(compiled)
 }
 
+/// Compile into final output slots in the requested order. Each worker
+/// takes exclusive access to one input and its corresponding result, so
+/// neither IR bodies nor code buffers need per-thread staging vectors.
+fn compile_scheduled<T: Send>(
+    work: Vec<(ir::FuncId, T)>,
+    sizes: &[usize],
+    threads: usize,
+    fast: bool,
+    compile: impl Fn(ir::FuncId, T, &mut codegen::CodegenContext) -> Result<CompiledFunction, CodegenError> + Sync,
+) -> Result<(Vec<(ir::FuncId, CompiledFunction)>, CompileStats), Error> {
+    use std::sync::Mutex;
+
+    debug_assert_eq!(work.len(), sizes.len());
+    let total: usize = sizes.iter().sum();
+    // With zero explicit threads the jobserver budget can grow during codegen.
+    let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
+    let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
+    let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
+    let mut funcs = Vec::with_capacity(work.len());
+    if nthreads <= 1 {
+        let mut ctx = codegen::CodegenContext::new();
+        ctx.fast = fast;
+        for (id, body) in work {
+            funcs.push((id, compile(id, body, &mut ctx)?));
+        }
+    } else {
+        // Biggest functions first for better load balance.
+        let mut order: Vec<usize> = (0..work.len()).collect();
+        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
+        funcs.extend(work.iter().map(|(id, _)| (*id, CompiledFunction::default())));
+        let jobs: Vec<_> = work.into_iter().zip(&mut funcs)
+            .map(|((_, body), slot)| Mutex::new(Some((body, slot))))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let first_error = Mutex::new(None::<(usize, CodegenError)>);
+        let worker = || {
+            let mut ctx = codegen::CodegenContext::new();
+            ctx.fast = fast;
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= order.len() {
+                    break;
+                }
+                let k = order[i];
+                let (body, slot) = jobs[k].lock().unwrap().take().unwrap();
+                match compile(slot.0, body, &mut ctx) {
+                    Ok(cf) => slot.1 = cf,
+                    Err(e) => {
+                        // Report the same error regardless of worker order.
+                        let mut first = first_error.lock().unwrap();
+                        if first.as_ref().is_none_or(|(index, _)| k < *index) {
+                            *first = Some((k, e));
+                        }
+                    }
+                }
+            }
+        };
+        if threads == 0 {
+            stats.threads_used = ir::threads::run(nthreads, worker);
+        } else {
+            ir::threads::run_exactly(nthreads, worker);
+        }
+        if let Some((_, e)) = first_error.into_inner().unwrap() {
+            return Err(e.into());
+        }
+    }
+    stats.machine_insts = funcs.iter().map(|(_, cf)| cf.num_insts as usize).sum();
+    Ok((funcs, stats))
+}
+
 /// Compiles every defined function of `module`, emitting them in `layout.order`
 /// and marking cold functions with `CompiledFunction::cold = true` when `layout`
 /// is supplied.
@@ -896,15 +966,6 @@ fn compile_functions_with_layout(
         None => module.defined_funcs().collect(),
     };
     let sizes: Vec<usize> = work.iter().map(|(_, f)| f.num_live_insts()).collect();
-    let total: usize = sizes.iter().sum();
-    // 0: what the process was given (see `ir::threads`), which can grow
-    // while the functions are compiled.
-    let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
-    // Small modules don't pay thread start-up (~20-50us per thread).
-    let nthreads = max_threads.min(work.len()).min(1 + total / 2000).max(1);
-    let mut stats = CompileStats { functions: work.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
-    let decls = &module.decls;
-    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..work.len()).map(|_| None).collect();
     let cache = if layout.is_some() {
         None
     } else {
@@ -912,54 +973,14 @@ fn compile_functions_with_layout(
             ir::body_cache::FunctionCache::open(module, "codegen", || (isa.name(), &isa.triple().text, features, fast, relocatable_jump_tables))
         })
     };
-    let compile = |k: usize, ctx: &mut codegen::CodegenContext| {
-        let (id, f) = work[k];
-        compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, f, ctx)
-    };
-    if nthreads <= 1 {
-        let mut ctx = codegen::CodegenContext::new();
-        ctx.fast = fast;
-        for (k, result) in out.iter_mut().enumerate() {
-            *result = Some(compile(k, &mut ctx));
-        }
-    } else {
-        // Biggest functions first for better load balance.
-        let mut order: Vec<usize> = (0..work.len()).collect();
-        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
-        let next = AtomicUsize::new(0);
-        let results = std::sync::Mutex::new(Vec::with_capacity(work.len()));
-        let worker = || {
-            let mut ctx = codegen::CodegenContext::new();
-            ctx.fast = fast;
-            let mut local = Vec::new();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= order.len() {
-                    break;
-                }
-                let k = order[i];
-                local.push((k, compile(k, &mut ctx)));
-            }
-            results.lock().unwrap().append(&mut local);
-        };
-        if threads == 0 {
-            stats.threads_used = ir::threads::run(nthreads, worker);
-        } else {
-            ir::threads::run_exactly(nthreads, worker);
-        }
-        for (k, r) in results.into_inner().unwrap() {
-            out[k] = Some(r);
-        }
-    }
-    let mut funcs = Vec::with_capacity(work.len());
-    for (k, r) in out.into_iter().enumerate() {
-        let mut cf = r.unwrap()?;
-        cf.cold = placed_cold(decls, layout, work[k].0);
-        stats.machine_insts += cf.num_insts as usize;
-        funcs.push((work[k].0, cf));
-    }
+    let decls = &module.decls;
+    let result = compile_scheduled(work, &sizes, threads, fast, |id, f, ctx| {
+        let mut cf = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, f, ctx)?;
+        cf.cold = placed_cold(decls, layout, id);
+        Ok(cf)
+    })?;
     if let Some(c) = cache { c.publish(); }
-    Ok((funcs, stats))
+    Ok(result)
 }
 
 /// Like [`compile_functions_with_layout`], but takes `module.bodies` up front
@@ -984,84 +1005,29 @@ fn compile_functions_with_layout_consuming(
             })
         })
     };
-    let (ids, sizes): (Vec<ir::FuncId>, Vec<usize>) = match layout {
-        Some(l) => l
-            .order
-            .iter()
-            .filter_map(|&id| module.body(id).map(|f| (id, f.num_live_insts())))
-            .unzip(),
-        None => module
-            .defined_funcs()
-            .map(|(id, f)| (id, f.num_live_insts()))
-            .unzip(),
-    };
-    let total: usize = sizes.iter().sum();
-    let max_threads = if threads == 0 { ir::threads::limit() } else { threads };
-    let nthreads = max_threads.min(ids.len()).min(1 + total / 2000).max(1);
-    let mut stats = CompileStats { functions: ids.len(), ir_insts: total, threads_used: nthreads, ..Default::default() };
-    let mut raw_bodies = std::mem::take(&mut module.bodies);
+    let mut bodies = std::mem::take(&mut module.bodies);
     let decls = &module.decls;
-    let mut out: Vec<Option<Result<CompiledFunction, CodegenError>>> = (0..ids.len()).map(|_| None).collect();
-    if nthreads <= 1 {
-        let mut ctx = codegen::CodegenContext::new();
-        ctx.fast = fast;
-        for (k, result) in out.iter_mut().enumerate() {
-            let id = ids[k];
-            let f = raw_bodies[id.index()].take().unwrap();
-            let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, &f, &mut ctx);
-            drop(f);
-            *result = Some(compiled);
+    let work: Vec<_> = match layout {
+        Some(l) => {
+            // Profile order can differ from FuncId order and contain imports.
+            let mut slots: Vec<_> = bodies.iter_mut().map(|s| s.is_some().then_some(s)).collect();
+            l.order.iter().filter_map(|&id| slots.get_mut(id.index())?.take().map(|slot| (id, slot))).collect()
         }
-        drop(raw_bodies);
-    } else {
-        // Biggest functions first for better load balance.
-        let mut order: Vec<usize> = (0..ids.len()).collect();
-        order.sort_by_key(|&k| std::cmp::Reverse(sizes[k]));
-        let slots: Vec<std::sync::Mutex<Option<Box<ir::Function>>>> = ids
-            .iter()
-            .map(|&id| std::sync::Mutex::new(raw_bodies[id.index()].take().map(Box::new)))
-            .collect();
-        drop(raw_bodies);
-        let next = AtomicUsize::new(0);
-        let results = std::sync::Mutex::new(Vec::with_capacity(ids.len()));
-        let worker = || {
-            let mut ctx = codegen::CodegenContext::new();
-            ctx.fast = fast;
-            let mut local = Vec::new();
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= order.len() {
-                    break;
-                }
-                let k = order[i];
-                let f = slots[k].lock().unwrap().take().unwrap();
-                let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, ids[k], &f, &mut ctx);
-                drop(f);
-                local.push((k, compiled));
-            }
-            results.lock().unwrap().append(&mut local);
-        };
-        if threads == 0 {
-            stats.threads_used = ir::threads::run(nthreads, worker);
-        } else {
-            ir::threads::run_exactly(nthreads, worker);
-        }
-        drop(slots);
-        for (k, r) in results.into_inner().unwrap() {
-            out[k] = Some(r);
-        }
-    }
-    let mut funcs = Vec::with_capacity(ids.len());
-    for (k, r) in out.into_iter().enumerate() {
-        let mut cf = r.unwrap()?;
-        cf.cold = placed_cold(decls, layout, ids[k]);
-        stats.machine_insts += cf.num_insts as usize;
-        funcs.push((ids[k], cf));
-    }
-    if let Some(c) = cache {
-        c.publish();
-    }
-    Ok((funcs, stats))
+        None => bodies.iter_mut().enumerate()
+            .filter_map(|(i, slot)| slot.is_some().then_some((ir::FuncId::new(i), slot)))
+            .collect(),
+    };
+    let sizes: Vec<_> = work.iter().map(|(_, slot)| slot.as_ref().unwrap().num_live_insts()).collect();
+    let result = compile_scheduled(work, &sizes, threads, fast, |id, slot, ctx| {
+        let compiled = compile_one(isa, decls, layout, cache.as_ref(), relocatable_jump_tables, id, slot.as_ref().unwrap(), ctx);
+        *slot = None;
+        let mut cf = compiled?;
+        cf.cold = placed_cold(decls, layout, id);
+        Ok(cf)
+    })?;
+    drop(bodies);
+    if let Some(c) = cache { c.publish(); }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2157,6 +2123,42 @@ block0(p: ptr):
             src.push_str(&format!("  return {acc}\n}}\n"));
         }
         ir::parse::parse_module(&src).unwrap()
+    }
+
+    #[test]
+    fn parallel_codegen_reports_the_first_error_in_output_order() {
+        for threads in [1, 2] {
+            let work = vec![(ir::FuncId::new(9), "first"), (ir::FuncId::new(3), "second")];
+            let failure = compile_scheduled(work, &[1, 4000], threads, false, |_, name, _| {
+                Err(CodegenError::Invalid(name.into()))
+            }).unwrap_err();
+            assert_eq!(failure.0, "invalid input: first");
+        }
+    }
+
+    #[test]
+    fn consuming_codegen_preserves_profile_order_around_an_import() {
+        let mut m = build_large_test_module(false);
+        let mut order: Vec<_> = m.defined_funcs().map(|(id, _)| id).collect();
+        order.reverse();
+        let imported = order[2];
+        m.bodies[imported.index()] = None;
+        m.decls.funcs[imported.index()].linkage = ir::Linkage::Import;
+        let mut is_cold = vec![false; m.decls.funcs.len()];
+        is_cold[order[4].index()] = true;
+        let profile = forge_opt::pgo::PgoLayout { order, is_cold };
+        let isa = lookup_isa("aarch64-apple-darwin").unwrap();
+        let (expected, _) = compile_functions_with_layout(&*isa, &m, 1, Some(&profile), false, false).unwrap();
+        let (actual, stats) = compile_functions_with_layout_consuming(&*isa, &mut m, 2, Some(&profile), false, false).unwrap();
+        assert!(m.bodies.is_empty());
+        assert_eq!(stats.threads_used, 2);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.len() + 1, profile.order.len());
+        for ((id, cf), (expected_id, reference)) in actual.iter().zip(&expected) {
+            assert_eq!(id, expected_id);
+            assert_eq!(cf.code, reference.code);
+            assert_eq!(cf.cold, profile.is_cold[id.index()]);
+        }
     }
 
     #[test]

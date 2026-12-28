@@ -1248,7 +1248,7 @@ fn absorb_u8_switch_default(f: &mut Function, b: Block, t: Inst, arg: Value, tab
 
 /// Is `b` a forwarding block: only `jump c(args)` with `c != b`, and its
 /// params are used nowhere else?
-fn forward_target(f: &Function, b: Block, uses: &mut Vec<u32>, has_uses: &mut bool) -> Option<BlockCall> {
+fn forward_target(f: &Function, b: Block, uses: &mut Vec<u32>, has_uses: &mut bool, local: &mut SmallVec<[u32; 8]>) -> Option<BlockCall> {
     let insts = f.block_insts(b);
     if insts.len() != 1 {
         return None;
@@ -1263,9 +1263,29 @@ fn forward_target(f: &Function, b: Block, uses: &mut Vec<u32>, has_uses: &mut bo
                 use_counts_into(f, uses);
                 *has_uses = true;
             }
-            for &p in f.block_params(b) {
-                let local = args.iter().filter(|&&a| f.resolve(a) == p).count() as u32;
-                if uses[p.index()] != local {
+            let params = f.block_params(b);
+            if params.len() <= 2 {
+                for &p in params {
+                    let n = args.iter().filter(|&&a| f.resolve(a) == p).count() as u32;
+                    if uses[p.index()] != n {
+                        return None;
+                    }
+                }
+            } else {
+                // Count one use per occurrence, including repeated arguments.
+                // Scanning a wide jump once per parameter would be quadratic.
+                local.clear();
+                local.resize(params.len(), 0);
+                for &arg in args {
+                    let v = f.resolve(arg);
+                    if let ValueDef::Param(pb, i) = f.values[v.index()].def
+                        && pb == b
+                        && params.get(i as usize) == Some(&v)
+                    {
+                        local[i as usize] += 1;
+                    }
+                }
+                if params.iter().zip(local.iter()).any(|(&p, &n)| uses[p.index()] != n) {
                     return None;
                 }
             }
@@ -1276,7 +1296,12 @@ fn forward_target(f: &Function, b: Block, uses: &mut Vec<u32>, has_uses: &mut bo
 }
 
 /// Substitutes `b`'s params by `args` in `vals`.
-fn subst_params(f: &Function, b: Block, args: &[Value], vals: &[Value], out: &mut SmallVec<[Value; 8]>) {
+fn subst_params(f: &mut Function, b: Block, incoming: ValueList, vals: ValueList, out: &mut SmallVec<[Value; 8]>) -> ValueList {
+    if vals.is_empty() {
+        return ValueList::EMPTY;
+    }
+    let args = f.list(incoming);
+    let vals = f.list(vals);
     out.clear();
     let params = f.block_params(b);
     for &v in vals {
@@ -1286,6 +1311,9 @@ fn subst_params(f: &Function, b: Block, args: &[Value], vals: &[Value], out: &mu
             _ => out.push(v),
         }
     }
+    // The incoming edge is being replaced. Reuse its list for an
+    // identity transfer without sharing the forwarder's outgoing list.
+    if out.as_slice() == args { incoming } else { f.make_list(out) }
 }
 
 #[derive(Default)]
@@ -1399,7 +1427,7 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
         return changed;
     }
     let mut buf: SmallVec<[Value; 8]> = SmallVec::new();
-    let mut args_buf: SmallVec<[Value; 8]> = SmallVec::new();
+    let mut local_uses = SmallVec::new();
     let mut has_uses = false;
 
     // 1. Thread edges through forwarding blocks and duplicate return/trap blocks.
@@ -1417,15 +1445,12 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                         if bc.block == entry || bc.block == p || hops > 8 || f.blocks[bc.block.index()].insts.len() != 1 {
                             break;
                         }
-                        let Some(fwd) = forward_target(f, bc.block, &mut sc.uses, &mut has_uses) else { break };
+                        let Some(fwd) = forward_target(f, bc.block, &mut sc.uses, &mut has_uses, &mut local_uses) else { break };
                         if fwd.block == bc.block || fwd.block == entry {
                             break;
                         }
                         hops += 1;
-                        args_buf.clear();
-                        args_buf.extend(f.list(bc.args).iter().copied());
-                        subst_params(f, bc.block, &args_buf, f.list(fwd.args), &mut buf);
-                        let l = f.make_list(&buf);
+                        let l = subst_params(f, bc.block, bc.args, fwd.args, &mut buf);
                         // The forwarded block no longer receives this edge.
                         // Its old positive count cannot be used for subsequent
                         // exit duplication, including in a later cleanup round.
@@ -1465,10 +1490,7 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                                     continue;
                                 }
                             }
-                            args_buf.clear();
-                            args_buf.extend(f.list(dest.args).iter().copied());
-                            subst_params(f, d, &args_buf, f.list(args), &mut buf);
-                            let l = f.make_list(&buf);
+                            let l = subst_params(f, d, dest.args, args, &mut buf);
                             f.insts[t.index()] = InstData::Return { args: l };
                             if p == entry || sc.npreds[p.index()] > 0 {
                                 subtract_duplicated_exit_count(f, p, d);
@@ -1511,17 +1533,20 @@ fn thread_and_merge(f: &mut Function, alias_bloom: &mut u64) -> bool {
                     break;
                 }
                 // Replace b's params by the jump args.
-                let params: SmallVec<[Value; 4]> = SmallVec::from_slice(f.block_params(b));
-                let args: SmallVec<[Value; 4]> = SmallVec::from_slice(f.list(dest.args));
-                for (&pv, &a) in params.iter().zip(&args) {
+                let params = std::mem::take(&mut f.blocks[b.index()].params);
+                for (i, &pv) in params.iter().enumerate() {
+                    let a = f.list(dest.args)[i];
                     f.replace_uses(pv, a);
                     *alias_bloom |= 1u64 << (pv.0 & 63);
                 }
-                f.blocks[b.index()].params.clear();
                 let moved = std::mem::take(&mut f.blocks[b.index()].insts);
                 let pinsts = &mut f.blocks[p.index()].insts;
-                pinsts.pop();
-                pinsts.extend(moved);
+                if pinsts.len() == 1 {
+                    *pinsts = moved;
+                } else {
+                    pinsts.pop();
+                    pinsts.extend(moved);
+                }
                 removed.get_or_insert_with(|| BitSet::new(f.blocks.len())).insert(b.index());
                 changed = true;
             }
@@ -2559,6 +2584,42 @@ mod tests {
     use forge_interp::{Val, check_refines, run_outcome};
     use crate::OptLevel;
     use forge_ir::{parse::parse_module, verify::verify_module};
+
+    #[test]
+    fn wide_forwarders_count_repeated_arguments_and_keep_external_uses() {
+        for (outgoing, last, expected) in
+            [("p, q, r, s", "z", true), ("s, p, p, q", "z", true), ("s, p, p, q", "r", false)]
+        {
+            let orig = parse_module(&format!(
+                r#"
+func @f(i64, i64, i64, i64) -> i64 export {{
+block0(a: i64, b: i64, c: i64, d: i64):
+  jump block1(a, b, c, d)
+block1(p: i64, q: i64, r: i64, s: i64):
+  jump block2({outgoing})
+block2(w: i64, x: i64, y: i64, z: i64):
+  v = iadd w, {last}
+  return v
+}}
+"#
+            ))
+            .unwrap();
+            verify_module(&orig).unwrap();
+            let (id, f) = orig.defined_funcs().next().unwrap();
+            let target = forward_target(f, f.layout[1], &mut Vec::new(), &mut false, &mut SmallVec::new());
+            assert_eq!(target.is_some(), expected);
+            let mut m = orig.clone();
+            let body = m.bodies[id.index()].as_mut().unwrap();
+            let before = body.pool.len();
+            simplify(body);
+            if outgoing.starts_with('p') {
+                assert_eq!(body.pool.len(), before);
+            }
+            verify_module(&m).unwrap();
+            let args = [11, 23, 45, 99].map(|x| Val::new(Type::I64, x));
+            check_refines(&run_outcome(&orig, id, &args, 100), &run_outcome(&m, id, &args, 100)).unwrap();
+        }
+    }
 
     #[test]
     fn div_ceil_needs_a_nonwrapping_bias_and_matching_remainder() {

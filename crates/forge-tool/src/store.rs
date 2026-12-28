@@ -647,7 +647,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<fs::File> {
 /// the read until some writer shows up. Blocking reads are restored once
 /// the descriptor is known to be a regular file. `no_follow`: a symbolic
 /// link at the last component is refused (`O_NOFOLLOW`).
-fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
+pub(crate) fn open_nonblocking(path: &Path, no_follow: bool) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(unix)]
@@ -711,15 +711,19 @@ pub fn verify_on_read() -> bool {
 /// another timestamp? Linux stamps files with a clock that ticks every few
 /// milliseconds, and some filesystems only keep whole seconds.
 pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
+    changed(md).is_some_and(|changed| settled_time(changed, at))
+}
+
+/// When the file last changed, whatever its modification time says.
+pub(crate) fn changed(md: &fs::Metadata) -> Option<SystemTime> {
     #[cfg(unix)]
-    let changed = {
+    {
         use std::os::unix::fs::MetadataExt;
-        let Ok(secs) = u64::try_from(md.ctime()) else { return false };
-        UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32)
-    };
+        let secs = u64::try_from(md.ctime()).ok()?;
+        Some(UNIX_EPOCH + Duration::new(secs, md.ctime_nsec() as u32))
+    }
     #[cfg(not(unix))]
-    let Ok(changed) = md.modified() else { return false };
-    settled_time(changed, at)
+    md.modified().ok()
 }
 
 fn settled_time(changed: SystemTime, at: SystemTime) -> bool {
@@ -2995,6 +2999,12 @@ fn try_lock_bounded_with(file: fs::File, timeout: Duration, mut sleep: impl FnMu
 }
 
 impl StagedOutput {
+    /// The private file, before its publication.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn path(&self) -> &Path {
+        &self.tmp
+    }
+
     #[cfg(unix)]
     pub(crate) fn method(&self) -> Method {
         self.method

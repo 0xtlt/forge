@@ -596,16 +596,11 @@ fn expand_eq(f: &mut Function, b: Block, call: Inst, [a, rhs, len]: [Value; 3]) 
 const SHORT_MAX: i64 = 16;
 
 /// Orders the `len` (1 to `SHORT_MAX`) byte prefixes that share their first
-/// byte without a call:
-/// - `len == 1`: returns `0` immediately (byte 0 already matched in `first`,
-///   zero extra loads).
-/// - `len ∈ {2, 3}`: loads byte `1` and byte `len - 1` and packs
-///   `(byte[1] << 8) | byte[len - 1]` into `order` (zero unaligned loads,
-///   zero `bswap`).
-/// - `len ∈ 4..=SHORT_MAX`: as in `instcombine`'s constant-length `memcmp`,
-///   each prefix is read as two big-endian words of 4 or 8 bytes, the second
-///   one ending at `len` (overlapping the first: the shared bytes are equal
-///   when it decides).
+/// byte without a call. One byte is already a tie, and the last halfword
+/// covers every byte that can differ at lengths two and three. For prefixes
+/// of at least four bytes, read a word at each end, possibly overlapping, and
+/// pack two 32-bit words or pick the first differing 64-bit word. Only the
+/// resulting pair needs byte swaps.
 ///
 /// Longer prefixes still call `memcmp`. Returns the block that joins both
 /// paths and its parameter, which stands for `memcmp`'s result (only its sign
@@ -613,9 +608,9 @@ const SHORT_MAX: i64 = 16;
 fn short_compare(f: &mut Function, entry: Block, call: Inst, [a, rhs, len]: [Value; 3]) -> (Block, Value) {
     let pty = f.ptr_ty();
     let rty = f.value_type(f.first_result(call));
-    let [slow, small, le8, le3, w8, w4, w23, order, join] = [(); 9].map(|_| f.create_block());
+    let [slow, small, le8, le3, w8, w4, w2, order, join] = [(); 9].map(|_| f.create_block());
     let at = f.layout.iter().position(|&blk| blk == entry).unwrap() + 1;
-    f.layout.splice(at..at, [small, le8, le3, w8, w4, w23, order, slow, join]);
+    f.layout.splice(at..at, [small, le8, le3, w8, w4, w2, order, slow, join]);
     let raw = f.append_block_param(join, rty);
     let iconst = |f: &mut Function, b: Block, imm: i64| emit(f, b, InstData::Iconst { ty: pty, imm }, pty);
     let above = |f: &mut Function, b: Block, imm: i64| {
@@ -636,30 +631,12 @@ fn short_compare(f: &mut Function, entry: Block, call: Inst, [a, rhs, len]: [Val
     // `1 <= len <= 3` and byte 0 already matched: `len == 1` is identically equal.
     let zero = emit(f, le3, InstData::Iconst { ty: rty, imm: 0 }, rty);
     let c = above(f, le3, 1);
-    let then_dest = f.block_call(w23, &[]);
+    let then_dest = f.block_call(w2, &[]);
     let else_dest = f.block_call(join, &[zero]);
     finish(f, le3, InstData::Brif { cond: c, then_dest, else_dest });
 
     let [x, y] = [(); 2].map(|_| f.append_block_param(order, Type::I64));
-    // `len ∈ {2, 3}`: pack `(byte[1] << 8) | byte[len - 1]` in `I32` (zero-cost
-    // `Uext` to `I64` on x86-64) and fold `-1` directly into `[base + len - 1]`.
-    {
-        let sh8 = emit(f, w23, InstData::Iconst { ty: Type::I32, imm: 8 }, Type::I32);
-        let pack = |f: &mut Function, base: Value| {
-            let b1 = emit(f, w23, InstData::Load { ty: Type::I8, addr: base, offset: 1, flags: MemFlags::default() }, Type::I8);
-            let end_addr = emit(f, w23, InstData::Binary { op: BinaryOp::Iadd, args: [base, len] }, pty);
-            let bl = emit(f, w23, InstData::Load { ty: Type::I8, addr: end_addr, offset: -1, flags: MemFlags::default() }, Type::I8);
-            let b1 = emit(f, w23, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: b1 }, Type::I32);
-            let bl = emit(f, w23, InstData::Unary { op: UnaryOp::Uext, ty: Type::I32, arg: bl }, Type::I32);
-            let hi = emit(f, w23, InstData::Binary { op: BinaryOp::Ishl, args: [b1, sh8] }, Type::I32);
-            let packed = emit(f, w23, InstData::Binary { op: BinaryOp::Bor, args: [hi, bl] }, Type::I32);
-            emit(f, w23, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg: packed }, Type::I64)
-        };
-        let [xa, xb] = [a, rhs].map(|base| pack(f, base));
-        let dest = f.block_call(order, &[xa, xb]);
-        finish(f, w23, InstData::Jump { dest });
-    }
-    for (b, size) in [(w8, 8u32), (w4, 4)] {
+    for (b, size) in [(w8, 8u32), (w4, 4), (w2, 2)] {
         let ty = Type::int(size * 8).unwrap();
         let word = |f: &mut Function, base: Value, at_end: bool| {
             let (addr, offset) = if at_end {
@@ -667,18 +644,37 @@ fn short_compare(f: &mut Function, entry: Block, call: Inst, [a, rhs, len]: [Val
             } else {
                 (base, 0)
             };
-            let l = emit(f, b, InstData::Load { ty, addr, offset, flags: MemFlags::default() }, ty);
-            emit(f, b, InstData::Unary { op: UnaryOp::Bswap, ty, arg: l }, ty)
+            emit(f, b, InstData::Load { ty, addr, offset, flags: MemFlags::default() }, ty)
         };
-        let [x0, y0, x1, y1] = [(a, false), (rhs, false), (a, true), (rhs, true)].map(|(base, end)| word(f, base, end));
-        let ne = emit(f, b, InstData::Icmp { cc: IntCC::Ne, args: [x0, y0] }, Type::I8);
-        let [mut xs, mut ys] = [[x0, x1], [y0, y1]].map(|[p, q]| emit(f, b, InstData::Select { cond: ne, args: [p, q] }, ty));
-        if size < 8 {
-            [xs, ys] = [xs, ys].map(|arg| emit(f, b, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg }, Type::I64));
+        if ty == Type::I16 {
+            let tail = [a, rhs].map(|base| {
+                let arg = word(f, base, true);
+                emit(f, b, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg }, Type::I64)
+            });
+            let dest = f.block_call(order, &tail);
+            finish(f, b, InstData::Jump { dest });
+            continue;
         }
+        let [x0, y0, x1, y1] = [(a, false), (rhs, false), (a, true), (rhs, true)].map(|(base, end)| word(f, base, end));
+        let words = [[x0, x1], [y0, y1]];
+        let [xs, ys] = if ty == Type::I64 {
+            // Equality does not depend on byte order.
+            let ne = emit(f, b, InstData::Icmp { cc: IntCC::Ne, args: [x0, y0] }, Type::I8);
+            words.map(|args| emit(f, b, InstData::Select { cond: ne, args }, ty))
+        } else {
+            // The first word takes priority after the swap. Overlap is
+            // harmless: duplicated bytes can only repeat an earlier tie.
+            let shift = iconst(f, b, 32);
+            words.map(|pair| {
+                let [lo, hi] = pair.map(|arg| emit(f, b, InstData::Unary { op: UnaryOp::Uext, ty: Type::I64, arg }, Type::I64));
+                let hi = emit(f, b, InstData::Binary { op: BinaryOp::Ishl, args: [hi, shift] }, Type::I64);
+                emit(f, b, InstData::Binary { op: BinaryOp::Bor, args: [lo, hi] }, Type::I64)
+            })
+        };
         let dest = f.block_call(order, &[xs, ys]);
         finish(f, b, InstData::Jump { dest });
     }
+    let [x, y] = [x, y].map(|arg| emit(f, order, InstData::Unary { op: UnaryOp::Bswap, ty: Type::I64, arg }, Type::I64));
     let gt = emit(f, order, InstData::Icmp { cc: IntCC::Ugt, args: [x, y] }, Type::I8);
     let lt = emit(f, order, InstData::Icmp { cc: IntCC::Ult, args: [x, y] }, Type::I8);
     let [gt, lt] = [gt, lt].map(|arg| emit(f, order, InstData::Unary { op: UnaryOp::Uext, ty: rty, arg }, rty));
@@ -974,8 +970,8 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
             .layout_insts()
             .filter(|&(_, i)| matches!(f.inst(i), InstData::Unary { op: UnaryOp::Bswap, .. }))
             .count();
-        // Each short_compare emits 8 bswaps (w8: 4x i64 + w4: 4x i32); exactly 1 loop site => 8 bswaps (vs 144 uncapped).
-        assert_eq!(bswaps, 8, "expected only the 1 loop site to expand short_compare (got {bswaps} bswaps)");
+        // Each short_compare swaps only the pair it orders; exactly 1 loop site => 2 bswaps (vs 36 uncapped).
+        assert_eq!(bswaps, 2, "expected only the 1 loop site to expand short_compare (got {bswaps} bswaps)");
     }
 
     /// `len`-byte slices in exact-size slots (any load outside `[0, len)`
@@ -1142,7 +1138,7 @@ block0(a0: i8, a1: i8, a2: i8, b0: i8, b1: i8, b2: i8, n: i64, k: i64):
         let mut m = parse(&eq_sites_module(17, true, true));
         assert!(apply_at(&mut m, crate::OptLevel::O3));
         assert_eq!(count(&m, &|d| matches!(d, InstData::Call { .. })), 18, "17 capped equality calls plus the ordering fallback");
-        assert_eq!(count(&m, &|d| matches!(d, InstData::Unary { op: UnaryOp::Bswap, .. })), 8, "the ordering site keeps its short ladder");
+        assert_eq!(count(&m, &|d| matches!(d, InstData::Unary { op: UnaryOp::Bswap, .. })), 2, "the ordering site keeps its short ladder");
         // An ordering site and an equality site in one block of a loop: both
         // expand (from the end of the block) and the result refines.
         let mut src2 = String::from("decl @memcmp(i64, i64, i64) -> i32 import nounwind\nfunc @two(i64, i64, i64, i64) -> i64 export {\n  ss0 = slot 16 align 1\n  ss1 = slot 16 align 1\nblock0(x: i64, y: i64, n: i64, k: i64):\n  a = stack_addr ss0\n  b = stack_addr ss1\n  store x, a\n  store x, a+8\n  store y, b\n  store x, b+8\n  z = iconst.i32 0\n  c0 = iconst.i64 0\n  jump block1(c0)\nblock1(it: i64):\n");

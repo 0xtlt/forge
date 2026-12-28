@@ -119,6 +119,9 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
     let mut info = AbiInfo::default();
     let (mut ni, mut nf, mut off) = (0usize, 0u8, 0u32);
     let params = &sig.params[..nparams];
+    if win64 && (params.iter().chain(&sig.returns).any(|p| p.ty == Type::F128) || extra_tys.contains(&Type::F128)) {
+        return Err(CodegenError::Abi("binary128 requires the System V floating-point convention".into()));
+    }
     let tys = params.iter().map(|p| p.ty).chain(extra_tys.iter().copied());
     // LLVM lowers Rust i128 into two consecutive Win64 argument positions,
     // including the r9/stack boundary. C's indirect i128 parameter is a
@@ -200,7 +203,7 @@ pub fn classify_prefix(sig: &Signature, nparams: usize, extra_tys: &[Type], wind
         let size = match ty {
             Type::V512 => 64,
             Type::V256 => 32,
-            Type::V128 => 16,
+            Type::F128 | Type::V128 => 16,
             _ => 8,
         };
         off = align_up(off, size);
@@ -349,6 +352,21 @@ mod tests {
         assert_eq!((wide.num_gpr, wide.stack_used), (5, 16));
         let after = abi(&[Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I128]);
         assert_eq!((after.num_gpr, after.stack_used), (6, 32));
+    }
+
+    #[test]
+    fn binary128_sysv_registers_and_overflow_area() {
+        let mut params = [Type::F128; 11];
+        params[8] = Type::F64;
+        let sig = Signature::new(&params, &[Type::F128]);
+        let abi = classify(&sig, &[], false).unwrap();
+        assert_eq!(abi.num_xmm, 8);
+        for i in 0..8u8 {
+            assert_eq!(abi.args[i as usize], ArgLoc::Reg(xmm(i)));
+        }
+        assert_eq!(&abi.args[8..], &[ArgLoc::Stack(0), ArgLoc::Stack(16), ArgLoc::Stack(32)]);
+        assert_eq!(abi.rets.as_slice(), &[ArgLoc::Reg(xmm(0))]);
+        assert!(classify(&sig, &[], true).is_err());
     }
 
     #[test]

@@ -1689,6 +1689,15 @@ about it:
   leaves Forge's threads idle). syn's 16 CGUs: 12 ms for the first four,
   then 67 ms for the others one by one, become 27 ms (min of 5); its rustc
   goes from 0.94 to 0.91 s (min of 11), same instructions, same rlib.
+* The IR of those CGUs waits for the last one while rustc still holds the
+  whole crate. In a large crate (400,000 MIR statements and terminators,
+  counted once per instance) each CGU's bodies are compressed as soon as it
+  is lowered, and unpacked when rustc has dropped its tables, whose pages
+  then go back to the system (macOS only: rustc's Linux executable does not
+  export its allocator's interface). `FORGE_NO_PACK=1` turns this off. The
+  `forge-opt` crate, 51,000 bodies and 3.6 million instructions, with
+  `FORGE_LTO=1` and 4 frontend threads on an M4 Pro: peak RSS 1,900 to
+  1,470 MiB, +1.4% instructions, same time, same files.
 * Whole program: the functions nothing references are not
   optimized before they are removed (the executable's rustc: −5.2%
   instructions on realworld, −3.7% on synbench;
