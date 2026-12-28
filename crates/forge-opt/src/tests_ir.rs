@@ -13626,8 +13626,8 @@ block0(a0: i64, a1: i64, a2: i64, b0: i64, b1: i64, b2: i64, n: i64, k: i64):
     let m = passes_at(src, &["slice_cmp"], OptLevel::O3);
     let t = text(&m, "order");
     assert_eq!(count(&t, "call @memcmp"), 1);
-    assert_eq!(count(&t, "bswap"), 2);
-    assert_eq!(count(&t, "load.i16"), 2);
+    // Each word is swapped as it is loaded (one `movbe` where there is one).
+    assert_eq!(count(&t, "bswap"), 8);
     let words = |bytes: &[u8; 24]| [0, 8, 16].map(|o| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap()));
     let base: [u8; 24] = std::array::from_fn(|i| 0x40 + i as u8);
     let mut runs = Vec::new();
@@ -13915,7 +13915,8 @@ block3:
         assert_eq!(text(&m, "compare").contains("icmp ult"), direct);
         check_runs(source, &m, &runs);
         let optimized = passes_at(source, &["slice_cmp"], OptLevel::O3);
-        assert_eq!(count(&text(&optimized, "compare"), "load.i16"), if direct { 2 } else { 0 });
+        // The first bytes, and at a sign-only use those of lengths two and three.
+        assert_eq!(count(&text(&optimized, "compare"), "load.i8"), if direct { 6 } else { 2 });
         check_runs(source, &optimized, &runs);
     }
 }
