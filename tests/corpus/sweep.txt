@@ -43,7 +43,7 @@ toml
 toml_edit
 ron
 csv
-bincode
+bincode = "2"  # 3.0.0 is a compile_error! release: 2.x is the last usable line
 postcard
 rmp-serde
 ciborium

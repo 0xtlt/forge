@@ -1,0 +1,105 @@
+name: Crate corpus
+
+# tests/corpus/run.py against what crates.io serves today: every crate of
+# tests/corpus/sweep.txt and every program of tests/corpus/cases, resolved to
+# their newest versions (--fetch), built with LLVM and with this checkout's
+# backend, outputs compared. A new release of a popular crate that Forge
+# cannot compile shows up here, not first in an issue.
+
+on:
+  schedule:
+    - cron: "0 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      entries:
+        description: Entries to run, space-separated (crate names of sweep.txt, case names); empty runs them all
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  corpus:
+    name: crate corpus (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - os: macos-15
+            target: aarch64-apple-darwin
+            plugin: librustc_codegen_forge.dylib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-corpus-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-corpus-${{ matrix.target }}-
+
+      - name: Ensure clang is available for Linux global_asm!
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version | head -n 1
+
+      - name: Build release rustc_codegen_forge
+        run: cargo build --release --locked -p rustc_codegen_forge --target-dir target-plugin
+
+      - name: Build the corpus with LLVM and with Forge
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          OUT: ${{ github.workspace }}/target-corpus
+          ENTRIES: ${{ inputs.entries }}
+        run: |
+          set -eu
+          # shellcheck disable=SC2086 # ENTRIES is a list of names
+          TOOLCHAIN="$FORGE_TOOLCHAIN" python3 tests/corpus/run.py --fetch ${ENTRIES:-}
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f target-corpus/report.md ]; then
+            {
+              echo "## ${{ matrix.target }}"
+              # Failures first: the full table follows.
+              grep -E '\| (COMPILE|MISMATCH) \|' target-corpus/report.md || true
+              echo
+              cat target-corpus/report.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-${{ matrix.target }}
+          path: |
+            target-corpus/report.md
+            target-corpus/logs/
+          if-no-files-found: ignore
+          retention-days: 14

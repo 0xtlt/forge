@@ -15,18 +15,23 @@ Two kinds of entries:
                     non-generic function, its build script and proc macros).
 
 Everything is built offline, in release mode with panic=abort, in one target
-dir per backend. Without --host-llvm the Forge build also compiles build
-scripts and proc macros with Forge (they then run inside cargo and rustc).
+dir per backend. With --fetch, each entry is first resolved against the
+registry (newest versions allowed by its requirements, a fresh Cargo.lock) and
+downloaded; both backends then build that same lockfile offline. Without
+--host-llvm the Forge build also compiles build scripts and proc macros with
+Forge (they then run inside cargo and rustc).
 
-usage: tests/corpus/run.py [--sweep] [--cases] [--host-llvm] [--keep] [-j N] [name ...]
+usage: tests/corpus/run.py [--sweep] [--cases] [--fetch] [--host-llvm] [--keep] [-j N] [name ...]
   default: cases and sweep; names select entries of either kind.
 environment: PLUGIN (Forge backend dylib), OUT (work dir, default target-corpus),
-  SWEEP (another crate list in place of sweep.txt)
+  SWEEP (another crate list in place of sweep.txt), TOOLCHAIN (rustup
+  toolchain the backend was built for, default nightly)
 
 Result per entry: ok | COMPILE (Forge cannot build it) | MISMATCH (output
-differs) | skip (LLVM cannot build it either: not in the registry cache, or a
-broken case). Exit status 1 if any entry is COMPILE or MISMATCH. The table is
-also written to $OUT/report.md, build logs to $OUT/logs/.
+differs) | skip (not fetched, or LLVM cannot build it either: not in the
+registry cache, or a broken case). Exit status 1 if any entry is COMPILE or
+MISMATCH. The table is also written to $OUT/report.md, build logs to
+$OUT/logs/.
 """
 
 import concurrent.futures
@@ -39,9 +44,11 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.join(ROOT, "tests", "corpus")
 OUT = os.environ.get("OUT", os.path.join(ROOT, "target-corpus"))
-PLUGIN = os.environ.get("PLUGIN", os.path.join(ROOT, "target-plugin", "release", "librustc_codegen_forge.dylib"))
-CARGO = [os.path.expanduser("~/.cargo/bin/cargo"), "+nightly"]
-HOST = subprocess.run([os.path.expanduser("~/.cargo/bin/rustc"), "+nightly", "-vV"], capture_output=True, text=True).stdout
+DYLIB = "librustc_codegen_forge." + ("dylib" if sys.platform == "darwin" else "so")
+PLUGIN = os.environ.get("PLUGIN", os.path.join(ROOT, "target-plugin", "release", DYLIB))
+TOOLCHAIN = "+" + os.environ.get("TOOLCHAIN", "nightly")
+CARGO = [os.path.expanduser("~/.cargo/bin/cargo"), TOOLCHAIN]
+HOST = subprocess.run([os.path.expanduser("~/.cargo/bin/rustc"), TOOLCHAIN, "-vV"], capture_output=True, text=True).stdout
 HOST = re.search(r"host: (\S+)", HOST).group(1)
 
 MANIFEST = """[package]
@@ -96,6 +103,27 @@ def build(pkg_dir, backend, host_llvm, jobs):
     return r.returncode, r.stderr
 
 
+def fetch(pkg_dir):
+    """Resolve and download the entry's dependencies: a fresh lockfile."""
+    lock = os.path.join(pkg_dir, "Cargo.lock")
+    if os.path.exists(lock):
+        os.remove(lock)
+    env = dict(os.environ)
+    env.pop("RUSTC_WRAPPER", None)
+    r = subprocess.run(CARGO + ["fetch", "-q"], cwd=pkg_dir, env=env, capture_output=True, text=True)
+    return r.returncode, r.stderr
+
+
+def locked_version(pkg_dir, name):
+    """The version of `name` in the entry's Cargo.lock, or None."""
+    try:
+        lock = open(os.path.join(pkg_dir, "Cargo.lock")).read()
+    except OSError:
+        return None
+    m = re.search(r'^name = "' + re.escape(name) + r'"\nversion = "([^"]+)"', lock, re.M)
+    return m.group(1) if m else None
+
+
 def first_error(log):
     """The first error that is not cargo's summary, on one line."""
     lines = log.splitlines()
@@ -118,30 +146,38 @@ def run_bin(path):
         return "timeout", b""
 
 
-def one(entry, host_llvm, jobs):
+def one(entry, host_llvm, jobs, online):
     kind, name, deps, src = entry
     pkg = f"corpus-{name}".replace("_", "-").lower()
     pkg_dir = os.path.join(OUT, "pkgs", name)
     os.makedirs(os.path.join(pkg_dir, "src"), exist_ok=True)
     open(os.path.join(pkg_dir, "Cargo.toml"), "w").write(MANIFEST.format(pkg=pkg, deps=deps))
     open(os.path.join(pkg_dir, "src", "main.rs"), "w").write(src)
+    if online:
+        rc, log = fetch(pkg_dir)
+        if rc != 0:
+            open(os.path.join(OUT, "logs", f"{name}.fetch.log"), "w").write(log)
+            return (kind, name, "skip", "fetch: " + first_error(log))
     res = {}
     for backend in ("llvm", "forge"):
         rc, log = build(pkg_dir, backend, host_llvm, jobs)
         open(os.path.join(OUT, "logs", f"{name}.{backend}.log"), "w").write(log)
         res[backend] = (rc, log)
+        # Cargo.lock exists from here on: --fetch wrote it, or the first build.
+        version = locked_version(pkg_dir, name) if kind == "sweep" else None
+        label = f"{name}@{version}" if version else name
         if backend == "llvm" and rc != 0:
-            return (kind, name, "skip", first_error(log))
+            return (kind, label, "skip", first_error(log))
     if res["forge"][0] != 0:
-        return (kind, name, "COMPILE", first_error(res["forge"][1]))
+        return (kind, label, "COMPILE", first_error(res["forge"][1]))
     sub = os.path.join("release") if not host_llvm else os.path.join(HOST, "release")
     a = run_bin(os.path.join(OUT, "llvm", sub, pkg))
     b = run_bin(os.path.join(OUT, "forge", sub, pkg))
     if a != b:
         open(os.path.join(OUT, "logs", f"{name}.llvm.out"), "wb").write(a[1])
         open(os.path.join(OUT, "logs", f"{name}.forge.out"), "wb").write(b[1])
-        return (kind, name, "MISMATCH", f"exit {a[0]} vs {b[0]}, stdout {len(a[1])} vs {len(b[1])} bytes (logs/{name}.*.out)")
-    return (kind, name, "ok", f"{len(a[1])} bytes of output, exit {a[0]}" if kind == "case" else "")
+        return (kind, label, "MISMATCH", f"exit {a[0]} vs {b[0]}, stdout {len(a[1])} vs {len(b[1])} bytes (logs/{name}.*.out)")
+    return (kind, label, "ok", f"{len(a[1])} bytes of output, exit {a[0]}" if kind == "case" else "")
 
 
 def main():
@@ -157,17 +193,18 @@ def main():
     todo = entries(both or "--cases" in flags, both or "--sweep" in flags, names)
     os.makedirs(os.path.join(OUT, "logs"), exist_ok=True)
     host_llvm = "--host-llvm" in flags
+    online = "--fetch" in flags
     results = []
     # Two entries at a time: cargo already builds each one's crates in parallel.
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        for r in ex.map(lambda e: one(e, host_llvm, max(2, jobs // 2)), todo):
+        for r in ex.map(lambda e: one(e, host_llvm, max(2, jobs // 2), online), todo):
             results.append(r)
-            print(f"{r[0]:5} {r[1]:24} {r[2]:8} {r[3]}", flush=True)
+            print(f"{r[0]:5} {r[1]:32} {r[2]:8} {r[3]}", flush=True)
     count = lambda s: sum(1 for r in results if r[2] == s)
     tested = len(results) - count("skip")
     summary = (
         f"{count('ok')}/{tested} ok, {count('COMPILE')} cannot compile, {count('MISMATCH')} output mismatch"
-        f" ({count('skip')} skipped: LLVM cannot build them here)"
+        f" ({count('skip')} skipped: not fetched, or LLVM cannot build them here)"
     )
     with open(os.path.join(OUT, "report.md"), "w") as f:
         f.write(f"# Forge crate corpus\n\n{summary}\n\n| kind | entry | result | detail |\n|---|---|---|---|\n")
