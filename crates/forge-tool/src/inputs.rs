@@ -31,6 +31,9 @@ const MAX_UNITS: usize = if cfg!(windows) { 64 } else { 512 };
 const MAX_RUNS: usize = 16;
 const MAX_WATCHES: usize = 8192;
 const MAX_WATCHED_BYTES: u64 = 128 << 20;
+/// Before the hash of a file that changed while its script ran. It is equal
+/// to no contents, so the script runs again.
+const LATE: &str = "late:";
 
 /// A compiled unit: its dep-info file, the variable it depends on, the files
 /// it read, and for a build script its package and when its compiler started.
@@ -292,11 +295,20 @@ fn save_run(dir: &Path, manifest: &Path, out: PathBuf) -> Option<()> {
     let (text, at) = transcript(&out)?;
     let runs = dir.join(RUNS).join(name_of(manifest));
     let file = runs.join(name_of(&out));
-    if read_run(&file).is_some_and(|(_, seen, _)| seen == at) {
+    let previous = read_run(&file);
+    if previous.as_ref().is_some_and(|(_, seen, _)| *seen == at) {
         return Some(());
     }
     let text = fs::read(text).ok()?;
-    let files = watched(manifest, &out, std::str::from_utf8(&text).ok()?, at);
+    let mut files = watched(manifest, &out, std::str::from_utf8(&text).ok()?, at);
+    // A script may change a file at each run without writing to it, as
+    // `chmod` does. What two runs in a row left there, the second one read.
+    let late: BTreeMap<_, _> = previous.iter().flat_map(|(.., files)| files).map(|(path, _, hash)| (path, hash)).collect();
+    for (path, _, hash) in &mut files {
+        if hash.starts_with(LATE) && late.get(path) == Some(&&*hash) {
+            hash.drain(..LATE.len());
+        }
+    }
     let run: Run = (out, at, files);
     save(&file, serde_json::to_string(&run))?;
     let mut old = records(&runs);
@@ -339,8 +351,8 @@ fn watched(manifest: &Path, out: &Path, text: &str, at: SystemTime) -> Vec<(Path
             // Written since the script started, but with an older date: no
             // later contents may count as what the script has read.
             let late = !path.starts_with(out) && date <= at && !unchanged_since(&md, at);
-            let hash = if late { Some(String::new()) } else { digest(&path).map(|hash| hash.to_hex().to_string()) };
-            files.extend(hash.map(|hash| (path, date, hash)));
+            let mark = if late { LATE } else { "" };
+            files.extend(digest(&path).map(|hash| (path, date, format!("{mark}{hash}"))));
         } else if md.is_dir() && !fs::symlink_metadata(&path).is_ok_and(|md| md.is_symlink()) {
             let target = whole_package && !path.starts_with(out)
                 && (path == manifest.join(".git") || path == manifest.join("target") || path.join("CACHEDIR.TAG").exists());
@@ -472,6 +484,32 @@ mod tests {
             assert!(fresh());
             assert!(records(&dir.join(RUNS).join(name_of(&manifest))).is_empty());
         }
+    }
+
+    /// The date of the file is older than each run, and its change time is not.
+    #[cfg(unix)]
+    #[test]
+    fn contents_that_two_runs_in_a_row_leave_were_read_by_the_second() {
+        let tmp = PrivateDir::new("late").unwrap();
+        let (dir, manifest) = (tmp.path().join("records"), tmp.path().join("package"));
+        let out = manifest.join("target/debug/build/demo-0123/out");
+        fs::create_dir_all(&out).unwrap();
+        let watched = manifest.join("watched");
+        let hour = |n: u64| SystemTime::now() + Duration::from_secs(3600 * n) - Duration::from_secs(36000);
+        let known_after_run = |n: u64, text: &str| {
+            write(&watched, text, hour(1));
+            write(&out.with_file_name("output"), "cargo::rerun-if-changed=watched\n", hour(n));
+            save_run(&dir, &manifest, out.clone()).unwrap();
+            let (.., files) = read_run(&dir.join(RUNS).join(name_of(&manifest)).join(name_of(&out))).unwrap();
+            let (.., hash) = files.into_iter().find(|(path, ..)| *path == watched).unwrap();
+            hash == digest(&watched).unwrap().to_hex().as_str()
+        };
+        assert!(!known_after_run(2, "one"));
+        assert!(known_after_run(3, "one"));
+        // Edited during one run, and once more during the next one.
+        assert!(!known_after_run(4, "two"));
+        assert!(!known_after_run(5, "six"));
+        assert!(known_after_run(6, "six"));
     }
 
     #[test]

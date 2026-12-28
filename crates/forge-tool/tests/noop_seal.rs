@@ -1975,6 +1975,22 @@ fn unreadable_evidence_does_not_run_a_script_at_every_build() {
     assert_eq!(sb.run_bin("demo"), "two");
 }
 
+/// `chmod` gives a file a new change time and keeps its date. The first run
+/// cannot tell this from an edit, the second one can.
+#[cfg(unix)]
+#[test]
+fn a_script_that_changes_the_mode_of_a_watched_file_settles() {
+    let chmod = r#"std::fs::set_permissions("value", std::fs::metadata("value").unwrap().permissions()).unwrap();"#;
+    let sb = sandbox_with_script("chmod", chmod);
+    for value in ["one", "two"] {
+        rewrite_with_old_date(&sb.proj().join("value"), value);
+        assert!(!compiled(&sb.forge(&["build"], &[])).is_empty());
+        assert_eq!(sb.run_bin("demo"), value);
+        assert_compiles_once(&sb, value, &["build"], &[], |_| {});
+        assert_eq!(sb.run_bin("demo"), value);
+    }
+}
+
 /// Without `rerun-if-*`, Cargo looks at the package, except for the files
 /// that Git ignores.
 #[test]
