@@ -459,7 +459,7 @@ fn plan(f: &Function, cfg: &Cfg, chain: &[Block], target: Target) -> Option<Plan
 
 /// How many iterations of the loop `chain` the profile counted: the runs of
 /// its latch. `None` where the count is only a guess.
-fn counted_turns(f: &Function, chain: &[Block]) -> Option<u64> {
+pub(crate) fn counted_turns(f: &Function, chain: &[Block]) -> Option<u64> {
     let latch = chain.last()?.index();
     let count = f.pgo_block_counts.get(latch).copied().filter(|&c| c != crate::pgo::PGO_COUNT_UNKNOWN)?;
     (f.blocks[latch].pgo_trust != PgoTrust::Guess).then_some(count)

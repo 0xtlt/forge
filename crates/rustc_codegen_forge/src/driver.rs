@@ -62,6 +62,9 @@ impl rustc_codegen_ssa::traits::ModuleBufferMethods for ForgeBuffer {
 /// A lowered CGU waiting for machine code generation.
 pub(crate) struct ForgeModule {
     module: crate::backend::ir::Module,
+    /// The bodies of `module` while they wait for the other CGUs of a large
+    /// crate (see [`crate::memory`]).
+    packed: Option<forge_ir::packed::PackedBodies>,
     opts: crate::backend::CompileOptions,
     dump_ir: bool,
     /// Functions defined here that only this crate's CGUs can reference
@@ -109,6 +112,7 @@ impl ForgeModule {
     fn new(module: crate::backend::ir::Module, opts: crate::backend::CompileOptions) -> ForgeModule {
         ForgeModule {
             module,
+            packed: None,
             opts,
             dump_ir: crate::env_flag("FORGE_DUMP_MODULE"),
             crate_private: Vec::new(),
@@ -127,6 +131,16 @@ impl ForgeModule {
             target_feature: String::new(),
             dropped_linked_symbols: Vec::new(),
         }
+    }
+}
+
+/// Puts back the bodies of the modules that were packed, in memory rustc no
+/// longer needs.
+fn unpack<'a>(modules: impl Iterator<Item = &'a mut ForgeModule>) {
+    let packed: Vec<_> = modules.filter_map(|m| Some((&mut m.module, m.packed.take()?))).collect();
+    if !packed.is_empty() {
+        crate::memory::wait_for_frontend();
+        forge_ir::packed::unpack_modules(packed);
     }
 }
 
@@ -262,7 +276,14 @@ pub(crate) fn lower_ahead(tcx: TyCtxt<'_>) {
     let mut order: Vec<_> = cgus.iter().collect();
     order.sort_by_key(|cgu| std::cmp::Reverse(cgu.size_estimate()));
     let names: Vec<Symbol> = order.iter().map(|cgu| cgu.name()).collect();
-    let lowered: Vec<(Symbol, IntoDynSyncSend<ForgeModule>)> = par_map(names, |name| (name, IntoDynSyncSend(codegen_cgu(tcx, name))));
+    let pack = crate::memory::start(cgus.iter().map(|cgu| cgu.size_estimate()).sum());
+    let lowered: Vec<(Symbol, IntoDynSyncSend<ForgeModule>)> = par_map(names, |name| {
+        let mut m = codegen_cgu(tcx, name);
+        if pack {
+            m.packed = Some(m.module.pack_bodies());
+        }
+        (name, IntoDynSyncSend(m))
+    });
     if forge_ir::time::enabled() {
         forge_ir::time::print(format_args!("lowered {} CGUs ahead in {:?}", lowered.len(), t0.elapsed()));
     }
@@ -1819,9 +1840,10 @@ fn cross_assembler(triple: &str) -> Option<(OsString, bool)> {
 fn link_cgus(
     dcx: rustc_errors::DiagCtxtHandle<'_>,
     outputs: &rustc_session::config::OutputFilenames,
-    modules: Vec<(String, ForgeModule)>,
+    mut modules: Vec<(String, ForgeModule)>,
 ) -> (String, ForgeModule) {
     let t0 = Instant::now();
+    unpack(modules.iter_mut().map(|(_, m)| m));
     let mut parts = Vec::new();
     let mut opts = None;
     let mut dump_ir = false;
@@ -3589,6 +3611,7 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    unpack(std::iter::once(&mut module));
     // Unmerged CGUs can still have declaration-only imports. Restore the
     // dense table expected by the cache, optimizer and object writer.
     let m = &mut module.module;

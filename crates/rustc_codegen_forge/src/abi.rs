@@ -903,7 +903,7 @@ pub(crate) fn sysv64_va_arg<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, list: Value
     addr
 }
 
-pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: IndexVec<Local, LocalInfo<'tcx>>) {
+pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: &IndexVec<Local, LocalInfo<'tcx>>) {
     let block_params: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(start_block));
     let mut params = block_params.as_slice();
 

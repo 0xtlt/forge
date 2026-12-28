@@ -2393,6 +2393,21 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
         crate::merge_funcs::merge_direct_duplicates_pre_late(m);
     }
+    // The bodies are final: small buffers made in a loop start on the stack
+    // where only the growth functions keep them in memory.
+    if level >= OptLevel::O2 && size == 0 {
+        let attrs = |fid: FuncId| {
+            (!no_attrs).then_some(crate::fnattr::AttrView { table: &summaries, hidden: Some((&unordered, fid)) })
+        };
+        let once = |f: usize| info.family_size[info.family[f] as usize] <= 1;
+        let grown = grow_on_stack(m, level, &once, &|f| info.loop_called.contains(f), &attrs);
+        for &fid in &grown {
+            early_clean[fid.index()] = 0;
+        }
+        if !grown.is_empty() {
+            remove_dead_functions(m);
+        }
+    }
     // The calls are final: a `bool` lane that only code of this module
     // hands over needs no mask on receipt.
     if level >= OptLevel::O1 {
@@ -3024,6 +3039,229 @@ fn inline_late_calls<'a>(m: &mut Module, lates: &[(FuncId, SmallVec<[FuncId; 2]>
             }
         });
     }
+}
+
+/// Largest function whose body [`grow_on_stack`] copies: `finish_grow` with
+/// what it inlines costs about 60, `RawVec::reserve` 30.
+const GROW_MAX: usize = 120;
+/// Largest function it copies them into, in instructions. A larger one does
+/// more per buffer than the allocator, and each attempt runs a few passes
+/// over all of it (without the limit, 5% of the compile time of this crate,
+/// nearly all of it in functions of 2,000 to 14,000 instructions).
+const GROW_CALLER: usize = 2000;
+/// What it copies into one function, at most: six growth sites.
+const GROW_TOTAL: usize = 800;
+/// Growth functions within growth functions (`VecDeque::grow`, `grow_one`,
+/// `grow_amortized`, `finish_grow`).
+const GROW_DEPTH: u8 = 4;
+/// What follows the copies: the header leaves the memory, and the result of
+/// the growth functions (a tag with a pointer or an error) is taken apart.
+const GROW_CLEANUP: &[&str] =
+    &["cfg_simplify", "sroa", "instcombine", "cse", "jump_thread", "sroa", "instcombine", "cse", "dce", "cfg_simplify"];
+
+/// Keeps the first bytes of small growable buffers on the stack (see
+/// [`crate::growbuf`]) in the functions where that needs the bodies of the
+/// growth functions: a buffer made in a loop, or by a function that is
+/// called from one, dropped by the same function, and whose header only
+/// growth functions and drops take the address of. The copies are made in a
+/// copy of the function that replaces it only when every reallocation they
+/// brought was promoted. A member of a recursive family (`once` is false)
+/// keeps its frame as it is. Returns the functions that changed.
+fn grow_on_stack<'a>(
+    m: &mut Module,
+    level: OptLevel,
+    once: &(dyn Fn(usize) -> bool + Sync),
+    loop_called: &(dyn Fn(usize) -> bool + Sync),
+    attrs: &(dyn Fn(FuncId) -> Option<crate::fnattr::AttrView<'a>> + Sync),
+) -> Vec<FuncId> {
+    use crate::growbuf::Takes;
+    use crate::heapfwd::callee_is;
+    if crate::options().disabled.iter().any(|d| d == "growbuf") {
+        return Vec::new();
+    }
+    let decls = &m.decls;
+    let named = |name: &str| (0..decls.funcs.len()).map(FuncId::new).find(|&g| callee_is(decls, g, name));
+    let (Some(realloc), Some(dealloc)) = (named("__rust_realloc"), named("__rust_dealloc")) else {
+        return Vec::new();
+    };
+    // Bodies that can be copied, and the functions each of them calls.
+    // `noinline` ones too: `RawVec::grow_one` and `VecDeque::grow` are, and
+    // nothing else tells them from a user's. Never one with a guaranteed tail
+    // call: in a copy, the rest of the caller follows it.
+    let small: Vec<(FuncId, SmallVec<[FuncId; 4]>)> = m
+        .bodies
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let (g, b) = (FuncId::new(i), b.as_ref()?);
+            let d = decls.func(g);
+            if b.layout.len() > GROW_MAX || d.linkage == Linkage::Weak || d.noreturn {
+                return None;
+            }
+            let calls: SmallVec<[FuncId; 4]> = direct_callees(b).collect();
+            (!calls.is_empty()
+                && b.sig.variadic_from.is_none()
+                && b.sig == d.sig
+                && b.entry_block().is_some()
+                && inline_cost(b) <= GROW_MAX
+                && !crate::util::may_have_loops(b)
+                && !b.layout_insts().any(|(_, i)| crate::util::is_musttail_call(b, decls, i)))
+            .then_some((g, calls))
+        })
+        .collect();
+    let mut takes: FxHashMap<FuncId, Takes> = FxHashMap::default();
+    for _ in 0..GROW_DEPTH {
+        for (g, calls) in &small {
+            if calls.iter().any(|c| *c == realloc || takes.get(c) == Some(&Takes::Grows)) {
+                takes.insert(*g, Takes::Grows);
+            }
+        }
+    }
+    if takes.is_empty() {
+        return Vec::new();
+    }
+    for (g, calls) in &small {
+        if calls.contains(&dealloc) {
+            takes.entry(*g).or_insert(Takes::Copies);
+        }
+    }
+    let wanted: Vec<bool> = m
+        .bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            b.as_ref().is_some_and(|f| {
+                once(i)
+                    && f.opt_size == OptSize::None
+                    && !f.slots.is_empty()
+                    && f.pgo_entry_count != Some(0)
+                    && f.layout_insts().count() <= GROW_CALLER
+                    && crate::capped(level, f) >= OptLevel::O2
+                    && direct_callees(f).any(|g| takes.get(&g) == Some(&Takes::Grows))
+                    && !direct_callees(f).any(|g| g.index() == i)
+            })
+        })
+        .collect();
+    // The bodies as they are now, whatever becomes of them below.
+    let bodies: FxHashMap<FuncId, Function> =
+        takes.keys().map(|&g| (g, m.bodies[g.index()].as_ref().unwrap().clone())).collect();
+    let work: Vec<(FuncId, &mut Function)> = m
+        .bodies
+        .iter_mut()
+        .enumerate()
+        .filter(|(i, _)| wanted[*i])
+        .map(|(i, b)| (FuncId::new(i), b.as_mut().unwrap()))
+        .collect();
+    let changed = Mutex::new(Vec::new());
+    let one = |(fid, f): (FuncId, &mut Function)| {
+        let cx = PassCtx { decls, level: crate::capped(level, f), attrs: attrs(fid) };
+        let site = |g: FuncId| (g != fid).then(|| takes.get(&g).copied()).flatten();
+        let ana = (!loop_called(fid.index()) && crate::util::may_have_loops(f)).then(|| crate::util::analyses_loops(f));
+        let hot = |b: Block| match &ana {
+            Some(a) => a.li().loop_depth(b) > 0,
+            None => loop_called(fid.index()),
+        };
+        let headers = crate::growbuf::header_sites(f, decls, &site, &hot);
+        drop(ana);
+        if headers.is_empty() {
+            return;
+        }
+        let body_of = |g: FuncId| (g != fid).then(|| Some((bodies.get(&g)?, takes[&g]))).flatten();
+        let all: Vec<Inst> = headers.iter().flat_map(|h| h.1.iter().copied()).collect();
+        let mut kept = false;
+        if let Some(g) = grown_copy(f, fid, &cx, &all, &body_of) {
+            *f = g;
+            kept = true;
+        } else if headers.len() > 1 {
+            // One header at a time: one of them may leave after all.
+            for (_, calls) in &headers {
+                if let Some(g) = grown_copy(f, fid, &cx, calls, &body_of) {
+                    *f = g;
+                    kept = true;
+                }
+            }
+        }
+        if kept {
+            if crate::options().print_after.as_deref().is_some_and(|p| p == "growbuf" || p == "all")
+                && crate::options().prints(&f.name)
+            {
+                eprintln!("; after growbuf\n{}", forge_ir::print::function_to_string(f, Some(decls)));
+            }
+            changed.lock().unwrap().push(fid);
+        }
+    };
+    let threads = forge_ir::threads::limit().min(work.len() / 8 + 1);
+    if threads <= 1 {
+        work.into_iter().for_each(one);
+    } else {
+        let slots: Vec<_> = work.into_iter().map(|w| Mutex::new(Some(w))).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        forge_ir::threads::run(threads, || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                one(slot.lock().unwrap().take().unwrap());
+            }
+        });
+    }
+    changed.into_inner().unwrap()
+}
+
+/// `f` with the bodies of `calls` and of the growth functions within them,
+/// if every reallocation this brings can start on the stack.
+fn grown_copy<'a>(
+    f: &Function,
+    fid: FuncId,
+    cx: &PassCtx,
+    calls: &[Inst],
+    body_of: &dyn Fn(FuncId) -> Option<(&'a Function, crate::growbuf::Takes)>,
+) -> Option<Function> {
+    let decls = cx.decls;
+    let caller = decls.func(fid);
+    let before = crate::growbuf::reallocations(f, decls).count();
+    let mut f = f.clone();
+    let mut terminate_pads = TerminatePadCache::for_function(&f, decls);
+    let mut spent = 0;
+    // Blocks to look at, and how deep they are in the copied functions.
+    let mut work: Vec<(Block, u8)> = f.layout.iter().map(|&b| (b, 0)).collect();
+    while let Some((b, depth)) = work.pop() {
+        let pick = f.block_insts(b).iter().enumerate().find_map(|(pos, &i)| {
+            let InstData::Call { callee, args } = *f.inst(i) else { return None };
+            let (body, takes) = body_of(callee)?;
+            let wanted = if depth == 0 { calls.contains(&i) } else { takes == crate::growbuf::Takes::Grows };
+            wanted.then_some((pos, i, callee, args, body))
+        });
+        let Some((pos, call, callee, args, body)) = pick else { continue };
+        spent += inline_cost(body);
+        if spent > GROW_TOTAL
+            || depth > GROW_DEPTH
+            || terminate_pads.is_committed(b)
+            || !target_features_compatible(caller, &f, decls.func(callee), body, decls)
+            || !call_matches_signature(&f, call, args, &body.sig)
+            || catches_in_pad(&f, b, body, decls)
+        {
+            return None;
+        }
+        let (blocks, cont) = inline_call_ex(&mut f, b, pos, call, body, None, Some(decls), Some(&mut terminate_pads));
+        if decls.func(callee).cold {
+            // The call no longer says it.
+            blocks.iter().for_each(|x| f.blocks[x.index()].cold = true);
+        }
+        let at = f.layout.iter().position(|&x| x == b).unwrap() + 1;
+        f.layout.splice(at..at, blocks.iter().copied().chain([cont]));
+        work.push((cont, depth));
+        work.extend(blocks.iter().map(|&nb| (nb, depth + 1)));
+    }
+    if decls.unwind {
+        forge_ir::unwind::split_unwind_edges(&mut f);
+    }
+    run_passes(GROW_CLEANUP, &mut f, cx);
+    let (promoted, left) = crate::growbuf::promote(&mut f, cx);
+    if promoted == 0 || left > before {
+        return None;
+    }
+    run_passes(GROW_CLEANUP, &mut f, cx);
+    Some(f)
 }
 
 /// With MSVC C++ EH ([`ModuleDecls::msvc_eh`]), a body that catches is not
@@ -4343,6 +4581,12 @@ fn should_inline(
 const DROPPED_RESULT_THRESHOLD: usize = 1500;
 const DROPPED_RESULT_CALLER: usize = 80;
 const DROPPED_RESULT_NESTED: usize = 400;
+/// In a loop of a larger caller at O3, a callee with at most
+/// `O3_FEW_SITES` call sites is taken up to `DROPPED_RESULT_LOOP`: a search
+/// that returns its path in a `Vec`, of which the loop reads the length. Its
+/// buffers are then made and dropped by one function, once per iteration,
+/// and [`grow_on_stack`] keeps the small ones off the heap.
+const DROPPED_RESULT_LOOP: usize = 400;
 
 /// No caller grows past `MAX_CALLER_SIZE` by inlining (four times its own
 /// size, or 3 000 more, below that), except by what `#[inline(always)]`
@@ -5313,9 +5557,12 @@ fn inline_into(
     // Error blocks (see `error_blocks`); the blocks inlined there are
     // error blocks too.
     let mut errs: Vec<bool> = if caller_size == 0 && info.benefit { error_blocks(f, decls) } else { Vec::new() };
-    // Only small callers can take a first dropped-result callee. A larger
-    // caller therefore has no nested dropped-result sites to revisit either.
+    // Only small callers can take a first dropped-result callee outside a
+    // loop. A larger caller therefore has no nested dropped-result sites to
+    // revisit either, unless it met one in a loop (see `DROPPED_RESULT_LOOP`).
     let mut swept = level < OptLevel::O2 || caller_size > 0 || orig_size > DROPPED_RESULT_CALLER;
+    // Those calls: the last sweep decides about them.
+    let mut waiting: SmallVec<[Inst; 4]> = SmallVec::new();
     loop {
         let Some(b) = work.pop() else {
             if swept {
@@ -5325,7 +5572,8 @@ fn inline_into(
             // glue), inlined after the call that produced the result was
             // looked at: one more sweep, for dropped results only.
             swept = true;
-            if !changed {
+            // (A waiting call gave up its plan for this sweep.)
+            if !changed && waiting.is_empty() {
                 break;
             }
             let mut all: Vec<Block> = Vec::new();
@@ -5385,7 +5633,7 @@ fn inline_into(
                             && !dn.has_loop)
                         && (dn.has_loop || dn.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &dn.specializes);
-                let mut choice = if only { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                let mut choice = if only && !waiting.contains(&i) { None } else { should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
                 // Whether `choice` takes a SIMD feature leaf: judged by what
                 // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
                 let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| dn.is_simd_feature_leaf_site(d, cost, partial));
@@ -5948,7 +6196,14 @@ fn inline_into(
                 }
                 let mut dropped = false;
                 let inner = nested.contains(&b);
-                let fits = dn.allocs && if inner {
+                let looped = dn.allocs
+                    && lvl_depth > 0
+                    && level == OptLevel::O3
+                    && !decls.ptr_32
+                    && dn.cost <= DROPPED_RESULT_LOOP
+                    && info.effective_sites(callee, decls.func(callee)) <= O3_FEW_SITES;
+                let fits = looped
+                    || dn.allocs && if inner {
                     dn.cost <= DROPPED_RESULT_NESTED
                 } else {
                     orig_size <= DROPPED_RESULT_CALLER
@@ -5956,9 +6211,15 @@ fn inline_into(
                 // (A call that `SHARED_THRESHOLD` or a benefit gate cut down to
                 // its fast side still takes the whole body of a result that is
                 // dropped at once.)
-                if (choice.is_none() || capped || gated) && choice.is_none_or(|(_, partial)| partial) && !pgo_site.is_cold() && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
+                if (choice.is_none() || capped || gated || looped) && choice.is_none_or(|(_, partial)| partial) && !pgo_site.is_cold() && !ponly && level >= OptLevel::O2 && caller_size == 0 && !cold && fits && f.list(args).iter().any(|&a| slot_of(f, a).is_some()) {
                     let di = dinfo.get_or_insert_with(|| drop_info(f, decls));
                     let hit = dropped_at_once(f, decls, di, b, pos, i);
+                    if !hit && looped && !only {
+                        // Its drop may still be a call.
+                        choice = None;
+                        waiting.push(i);
+                        swept = false;
+                    }
                     if hit {
                         let whole = should_inline(fid, callee, decls, info, dn, level, caller_size, orig_size, cold, lvl_depth, nconst, &consts, false, true, pgo_site, resolved_callback).filter(|&(_, partial)| !partial);
                         dropped = whole.is_some();
@@ -9665,6 +9926,158 @@ block0(p: i64, x: i64):
         );
         let (_, opt) = optimize_early(&src);
         assert!(!calls(&opt, "peek", "make"), "{opt}");
+    }
+
+    #[test]
+    fn a_loop_takes_a_search_whose_result_it_drops() {
+        let o = crate::options();
+        if !o.few_sites_limit || o.inline_threshold.is_some() {
+            return;
+        }
+        // `search` returns a buffer through `p`, has two call sites and a
+        // loop. `main` is larger than `DROPPED_RESULT_CALLER`: only the loop
+        // rule takes the call, once `drop`, still a call when the first
+        // sweep meets `search`, has been copied.
+        let pad = chain("g", "x", "y", 100);
+        let src = |cost: usize, sites: usize, dropped: bool, looped: bool| {
+            let work = chain("v", "k", "s", cost);
+            let drop = if dropped { "  call @drop(p)\n" } else { "  call @sink(p)\n" };
+            let back = if looped { "  brif more, block1(i1, s1), block2(s1)" } else { "  jump block2(s1)" };
+            let others: String = (1..sites)
+                .map(|k| {
+                    format!("func @keep{k}(i64, i64) -> i64 export {{\nblock0(p: i64, x: i64):\n  r = call @search(p, x)\n  return r\n}}\n")
+                })
+                .collect();
+            format!(
+                r#"decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @__rust_dealloc(i64, i64, i64) import nounwind
+decl @sink(i64) import nounwind
+func @drop(i64) local {{
+block0(p: i64):
+  q = load.i64 p+8
+  n = load.i64 p
+  one = iconst.i64 1
+  brif n, block1, block2
+block1:
+  call @__rust_dealloc(q, n, one)
+  jump block2
+block2:
+  return
+}}
+func @search(i64, i64) -> i64 local {{
+block0(p: i64, x: i64):
+  size = iconst.i64 64
+  one = iconst.i64 1
+  zero = iconst.i64 0
+  q = call @__rust_alloc(size, one)
+  jump block1(zero, x)
+block1(k: i64, s: i64):
+{work}  k1 = iadd k, one
+  more = icmp ult k1, x
+  brif more, block1(k1, v{cost}), block2
+block2:
+  store v{cost}, q
+  store size, p
+  store q, p+8
+  store k1, p+16
+  return v{cost}
+}}
+func @main(i64, i64) -> i64 export {{
+  ss0 = slot 24 align 8
+block0(x: i64, y: i64):
+{pad}  zero = iconst.i64 0
+  one = iconst.i64 1
+  p = stack_addr ss0
+  jump block1(zero, g100)
+block1(i: i64, s: i64):
+  r = call @search(p, i)
+  n = load.i64 p+16
+{drop}  s0 = iadd s, r
+  s1 = iadd s0, n
+  i1 = iadd i, one
+  more = icmp ult i1, y
+{back}
+block2(res: i64):
+  return res
+}}
+{others}"#
+            )
+        };
+        for (cost, sites, dropped, looped, inlined) in [
+            (150, 2, true, true, true),
+            (150, 4, true, true, true),
+            (150, 5, true, true, false),
+            (450, 2, true, true, false),
+            (150, 2, false, true, false),
+            (150, 2, true, false, false),
+        ] {
+            let (_, opt) = optimize_early(&src(cost, sites, dropped, looped));
+            assert_eq!(!calls(&opt, "main", "search"), inlined, "{cost} {sites} {dropped} {looped}\n{opt}");
+        }
+    }
+
+    #[test]
+    fn a_search_whose_result_a_loop_keeps_still_gives_its_fast_side() {
+        let o = crate::options();
+        if !o.few_sites_limit || o.inline_threshold.is_some() {
+            return;
+        }
+        // The loop hands the result to `sink`, so the last sweep has no drop
+        // to find. Nothing else is inlined in `main`.
+        let work = chain("v", "k", "s", 150);
+        let src = format!(
+            r#"decl @__rust_alloc(i64, i64) -> i64 import nounwind
+decl @sink(i64) import nounwind
+decl @quick(i64) import nounwind
+func @search(i64, i64) -> i64 local {{
+block0(p: i64, x: i64):
+  zero = iconst.i64 0
+  brif x, block1, block4
+block1:
+  size = iconst.i64 64
+  one = iconst.i64 1
+  q = call @__rust_alloc(size, one)
+  jump block2(zero, x)
+block2(k: i64, s: i64):
+{work}  k1 = iadd k, one
+  more = icmp ult k1, x
+  brif more, block2(k1, v150), block3
+block3:
+  store v150, q
+  store size, p
+  store q, p+8
+  return v150
+block4:
+  store zero, p
+  call @quick(zero)
+  return zero
+}}
+func @main(i64, i64) -> i64 export {{
+  ss0 = slot 24 align 8
+block0(x: i64, y: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  p = stack_addr ss0
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  r = call @search(p, i)
+  call @sink(p)
+  s1 = iadd s, r
+  i1 = iadd i, one
+  more = icmp ult i1, y
+  brif more, block1(i1, s1), block2
+block2:
+  return s1
+}}
+func @keep(i64, i64) -> i64 export {{
+block0(p: i64, x: i64):
+  r = call @search(p, x)
+  return r
+}}
+"#
+        );
+        let (_, opt) = optimize_early(&src);
+        assert!(calls(&opt, "main", "search") && calls(&opt, "main", "quick"), "{opt}");
     }
 
     #[test]
