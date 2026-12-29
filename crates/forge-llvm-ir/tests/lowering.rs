@@ -3924,3 +3924,15 @@ fn short_strcmp_requires_the_library_call_and_only_zero_tests() {
             Err(LowerError::Unsupported(r)) if r.kind == ReasonKind::NoBuiltins));
     }
 }
+
+#[test]
+fn empty_immediate_inline_asm_markers() {
+    let m = lower_for(
+        DARWIN,
+        "define void @f() {\n  tail call void asm sideeffect \"\", \"n\"(i32 0)\n  call void asm \"\", \"n,~{memory}\"(i64 7)\n  ret void\n}\n",
+    );
+    assert!(insts(&m).iter().any(|i| matches!(i, InstData::Fence { .. })));
+    refused(DARWIN, "define void @f(i32 %x) {\n  call void asm sideeffect \"\", \"n\"(i32 %x)\n  ret void\n}\n", ReasonKind::InlineAsm);
+    refused(DARWIN, "define void @f() {\n  call void asm sideeffect \"\", \"n\"(ptr null)\n  ret void\n}\n", ReasonKind::InlineAsm);
+    refused(DARWIN, "define void @f() {\n  call void asm sideeffect \"nop\", \"n\"(i32 0)\n  ret void\n}\n", ReasonKind::InlineAsm);
+}

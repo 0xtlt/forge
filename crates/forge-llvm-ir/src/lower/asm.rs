@@ -1,7 +1,9 @@
 //! The inline assembly Forge accepts, with the exact operands it needs.
 //!
-//! * an empty template without operands: nothing, or with a `memory` clobber
-//!   a compiler barrier, lowered to a (stronger) sequentially consistent fence;
+//! * an empty template without operands (or with immediate-only `"n"` marker
+//!   operands, such as Swift's trap-site differentiators): nothing, or with a
+//!   `memory` clobber a compiler barrier, lowered to a (stronger) sequentially
+//!   consistent fence;
 //! * an empty template with one output tied to its input (a "value
 //!   barrier"): a round trip through a volatile stack slot, which hides the
 //!   value from the optimizer;
@@ -37,13 +39,13 @@ use super::error::{LResult, ReasonKind, unsupported};
 use super::func::{Fx, LV};
 use super::target::Arch;
 use super::ty::{Sc, sc_of};
-use crate::ast::{CallArg, InlineAsm, Type};
+use crate::ast::{CallArg, Constant, InlineAsm, Operand, Type};
 
 /// What an accepted template does.
 #[derive(Debug, PartialEq, Eq)]
 enum Shape {
-    /// No operands; `barrier`: a `memory` clobber.
-    Nothing { barrier: bool },
+    /// No operands, or immediate-only `"n"` markers with an empty template; `barrier`: a `memory` clobber.
+    Nothing { barrier: bool, immediates: usize },
     /// `=r,0` or AArch64 `=w,0`: returns its argument.
     Identity { barrier: bool, simd: bool },
     /// An AArch64 rbit of this width, without side effects.
@@ -257,7 +259,10 @@ fn classify(asm: &InlineAsm<'_>) -> Option<Shape> {
         }
     }
     match operands[..] {
-        [] if is_layout_only(asm.template) => Some(Shape::Nothing { barrier }),
+        [] if is_layout_only(asm.template) => Some(Shape::Nothing { barrier, immediates: 0 }),
+        ref inputs if !inputs.is_empty() && inputs.iter().all(|c| *c == "n") && asm.template.trim().is_empty() => {
+            Some(Shape::Nothing { barrier, immediates: inputs.len() })
+        }
         [reg @ ("=r" | "=w"), "0"] if asm.template.trim().is_empty() => {
             Some(Shape::Identity { barrier, simd: reg == "=w" })
         }
@@ -314,7 +319,19 @@ pub(crate) fn lower<'a>(
         unsupported(ReasonKind::InlineAsm, format!("\"{t}\", \"{}\"", asm.constraints))
     };
     match classify(asm) {
-        Some(Shape::Nothing { barrier }) if args.is_empty() && ret_ty.is_void() => {
+        Some(Shape::Nothing { barrier, immediates })
+            if args.len() == immediates
+                && ret_ty.is_void()
+                && args.iter().all(|a| {
+                    matches!(a.ty, Type::Int(_))
+                        && matches!(
+                            a.val,
+                            Operand::Const(
+                                Constant::Int(_) | Constant::Bool(_) | Constant::ZeroInitializer | Constant::Undef | Constant::Poison
+                            )
+                        )
+                }) =>
+        {
             if barrier {
                 fx.b.fence(AtomicOrdering::SeqCst);
             }
@@ -471,7 +488,10 @@ mod tests {
     #[test]
     fn accepted_shapes() {
         let barrier = classify(&asm("", "~{memory},~{dirflag},~{fpsr},~{flags}"));
-        assert_eq!(barrier, Some(Shape::Nothing { barrier: true }));
+        assert_eq!(barrier, Some(Shape::Nothing { barrier: true, immediates: 0 }));
+        assert_eq!(classify(&asm("", "n")), Some(Shape::Nothing { barrier: false, immediates: 1 }));
+        assert_eq!(classify(&asm("", "n,~{memory}")), Some(Shape::Nothing { barrier: true, immediates: 1 }));
+        assert_eq!(classify(&asm("", "n,n")), Some(Shape::Nothing { barrier: false, immediates: 2 }));
         assert_eq!(
             classify(&asm("", "=r,0,~{dirflag},~{fpsr},~{flags}")),
             Some(Shape::Identity {
@@ -479,10 +499,10 @@ mod tests {
                 simd: false
             })
         );
-        assert_eq!(classify(&asm(".p2align 5\\0A\\09nop", "")), Some(Shape::Nothing { barrier: false }));
-        assert_eq!(classify(&asm(".p2align 4,,15", "~{cc}")), Some(Shape::Nothing { barrier: false }));
+        assert_eq!(classify(&asm(".p2align 5\\0A\\09nop", "")), Some(Shape::Nothing { barrier: false, immediates: 0 }));
+        assert_eq!(classify(&asm(".p2align 4,,15", "~{cc}")), Some(Shape::Nothing { barrier: false, immediates: 0 }));
         let marker = "mov\\09fp, fp\\09\\09// marker for objc_retainAutoreleaseReturnValue";
-        assert_eq!(classify(&asm(marker, "")), Some(Shape::Nothing { barrier: false }));
+        assert_eq!(classify(&asm(marker, "")), Some(Shape::Nothing { barrier: false, immediates: 0 }));
     }
 
     #[test]
@@ -566,6 +586,7 @@ mod tests {
     fn refused_shapes() {
         for (t, c) in [
             ("pause", "~{memory}"),
+            ("nop", "n"),
             ("", "r,~{memory}"),
             ("", "=r,r"),
             ("", "={ax},0"),
