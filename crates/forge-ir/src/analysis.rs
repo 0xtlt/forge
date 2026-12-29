@@ -277,6 +277,10 @@ pub struct DomTree {
     /// Pre/post DFS numbers on the dominator tree for O(1) `dominates`.
     pre: Vec<u32>,
     post: Vec<u32>,
+    // Reachable edges whose target is no later than their source in
+    // reverse post-order, grouped by target. Loop discovery only needs
+    // to check these edges for dominance.
+    retreating: Vec<(u32, u32)>,
 }
 
 impl DomTree {
@@ -298,7 +302,8 @@ impl DomTree {
 
     fn compute_with(f: &Function, cfg: &Cfg, known_rpo: Option<&[Block]>, old: DomTree) -> DomTree {
         let n = f.blocks.len();
-        let DomTree { mut idom, mut rpo_index, mut rpo, children: BlockLists { mut start, mut data }, mut pre, mut post } = old;
+        let DomTree { mut idom, mut rpo_index, mut rpo, children: BlockLists { mut start, mut data }, mut pre, mut post, mut retreating } = old;
+        retreating.clear();
         let rpo = match known_rpo {
             Some(known) => {
                 rpo.clear();
@@ -322,7 +327,7 @@ impl DomTree {
             start.clear();
             start.resize(n + 1, 0u32);
             data.clear();
-            return DomTree { idom, rpo_index, rpo, children: BlockLists { start, data }, pre, post };
+            return DomTree { idom, rpo_index, rpo, children: BlockLists { start, data }, pre, post, retreating };
         }
         let entry = rpo[0];
         // The fixpoint runs on RPO numbers (`doms[i]` is the RPO number of
@@ -345,32 +350,59 @@ impl DomTree {
             }
             a
         };
-        loop {
-            let mut changed = false;
-            // Whether some predecessor was not final when its successor was
-            // visited. Without one (no back edge), every block saw the final
-            // dominators of all its predecessors: one pass is the fixpoint.
-            let mut retreating = false;
-            for (i, &b) in rpo.iter().enumerate().skip(1) {
-                let mut new_idom = UNDEF;
-                for &p in cfg.preds(b) {
-                    let pn = rpo_index[p.index()];
-                    if pn == UNDEF {
-                        continue;
-                    }
-                    retreating |= pn as usize >= i;
-                    if doms[pn as usize] == UNDEF {
-                        continue;
-                    }
-                    new_idom = if new_idom != UNDEF { intersect(doms, pn, new_idom) } else { pn };
-                }
-                if new_idom != doms[i] {
-                    doms[i] = new_idom;
-                    changed = true;
+        // The first pass has the complete set of incoming edges except
+        // for retreating edges. Record those for both the fixed-point
+        // check and natural loop discovery, including edges to the entry.
+        for &p in cfg.preds(entry) {
+            let pn = rpo_index[p.index()];
+            if pn != UNDEF {
+                retreating.push((0, pn));
+            }
+        }
+        for (i, &b) in rpo.iter().enumerate().skip(1) {
+            let preds = cfg.preds(b);
+            // The sole predecessor of a reachable non-entry block is
+            // reachable, precedes it in RPO and is its final idom.
+            if let &[p] = preds {
+                doms[i] = rpo_index[p.index()];
+                continue;
+            }
+            let mut parent = UNDEF;
+            for &p in preds {
+                let pn = rpo_index[p.index()];
+                if pn < i as u32 {
+                    parent = if parent == UNDEF { pn } else { intersect(doms, parent, pn) };
+                } else if pn != UNDEF {
+                    retreating.push((i as u32, pn));
                 }
             }
-            if !changed || !retreating {
-                break;
+            doms[i] = parent;
+        }
+        // If every omitted edge leaves the candidate parent unchanged,
+        // this is already the fixed point. Otherwise propagate the new
+        // intersections using the ordinary iterative algorithm.
+        let mut changed = retreating.iter().any(|&(i, p)| {
+            let parent = doms[i as usize];
+            parent != 0 && p != i && intersect(doms, parent, p) != parent
+        });
+        while changed {
+            changed = false;
+            for (i, &b) in rpo.iter().enumerate().skip(1) {
+                let preds = cfg.preds(b);
+                if preds.len() < 2 {
+                    continue;
+                }
+                let mut parent = doms[i];
+                for &p in preds {
+                    let pn = rpo_index[p.index()];
+                    if pn != UNDEF {
+                        parent = intersect(doms, parent, pn);
+                    }
+                }
+                if parent != doms[i] {
+                    doms[i] = parent;
+                    changed = true;
+                }
             }
         }
         // A dominator precedes its children in RPO. Count both the children
@@ -406,7 +438,7 @@ impl DomTree {
         }
         start.pop();
         let children = BlockLists { start, data };
-        DomTree { idom, rpo_index, rpo, children, pre, post }
+        DomTree { idom, rpo_index, rpo, children, pre, post, retreating }
     }
 
     #[inline]
@@ -456,10 +488,16 @@ impl LoopInfo {
         let n = f.blocks.len();
         let mut loops: Vec<Loop> = Vec::new();
         let mut visited = None;
-        let mut work: Vec<Block> = Vec::new();
+        let mut work: SmallVec<[Block; 16]> = SmallVec::new();
         // Headers in RPO order -> outer loops discovered before inner ones.
-        for &h in &dt.rpo {
-            work.extend(cfg.preds(h).iter().copied().filter(|&p| dt.is_reachable(p) && dt.dominates(h, p)));
+        for edges in dt.retreating.chunk_by(|x, y| x.0 == y.0) {
+            let h = dt.rpo[edges[0].0 as usize];
+            for &(_, pn) in edges {
+                let p = dt.rpo[pn as usize];
+                if dt.dominates(h, p) {
+                    work.push(p);
+                }
+            }
             if work.is_empty() {
                 continue;
             }
@@ -712,6 +750,27 @@ mod tests {
             let rpo = reverse_postorder(&f, &cfg);
             assert_eq!(DomTree::compute_in_from_rpo(&f, &cfg, &rpo, dt.clone()), dt);
             let info = LoopInfo::compute(&f, &cfg, &dt);
+            // Check the definition directly, including irreducible cycles:
+            // a block dominates exactly those blocks that become unreachable
+            // when removing it (and blocks that were unreachable already).
+            for &cut in &blocks {
+                let mut seen = [false; 12];
+                let mut stack = vec![blocks[0]];
+                while let Some(b) = stack.pop() {
+                    if b != cut && !std::mem::replace(&mut seen[b.index()], true) {
+                        stack.extend_from_slice(cfg.succs(b));
+                    }
+                }
+                for &b in &blocks {
+                    assert_eq!(dt.dominates(cut, b), !seen[b.index()]);
+                }
+            }
+            // Scanning all incoming edges must give the same headers, in
+            // the same order, as scanning only the recorded candidates.
+            let headers = rpo.iter().copied().filter(|&b| {
+                cfg.preds(b).iter().any(|&p| dt.is_reachable(p) && dt.dominates(b, p))
+            });
+            assert!(headers.eq(info.loops.iter().map(|l| l.header)));
             for (i, l) in info.loops.iter().enumerate() {
                 let parent = info.loops.iter().enumerate()
                     .filter(|(j, outer)| *j != i && outer.blocks.contains(&l.header))
@@ -727,6 +786,25 @@ mod tests {
             }
         }
         assert!(nested);
+    }
+
+    #[test]
+    fn entry_loop_is_cleared_on_tree_reuse() {
+        let mut f = Function::default();
+        let entry = f.append_block();
+        let back = f.make_inst(InstData::Jump { dest: BlockCall { block: entry, args: ValueList::EMPTY } }, &[]);
+        f.append_inst(entry, back);
+        let cfg = Cfg::compute(&f);
+        let dt = DomTree::compute(&f, &cfg);
+        let info = LoopInfo::compute(&f, &cfg, &dt);
+        assert_eq!(info.loops.len(), 1);
+        assert_eq!(info.loops[0].blocks, [entry]);
+
+        f.insts[back.index()] = InstData::Return { args: ValueList::EMPTY };
+        let cfg = Cfg::compute(&f);
+        let dt = DomTree::compute_in(&f, &cfg, dt);
+        assert_eq!(dt, DomTree::compute(&f, &cfg));
+        assert!(LoopInfo::compute(&f, &cfg, &dt).loops.is_empty());
     }
 
     #[test]
