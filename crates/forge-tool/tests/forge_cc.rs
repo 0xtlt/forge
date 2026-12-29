@@ -1601,7 +1601,9 @@ fn batched_headerless_misses_retry_silent_and_diagnostic_units_separately() {
 #[test]
 fn automatic_prefix_replays_native_dependencies_and_reuses_only_validated_inputs() {
     let Some(f) = Fixture::new("prefix") else { return };
-    let env = [("FORGE_JOBS", "4")];
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(4).max(2);
+    let workers_env = workers.to_string();
+    let env = [("FORGE_JOBS", workers_env.as_str())];
     let includes = "#include <algorithm>\n#include <vector>\n#include <numeric>\n#include <string>\n#include <iostream>\n\
         #include <map>\n#include <unordered_map>\n#include <optional>\n#include <tuple>\n#include <memory>\n";
     let mut names: Vec<_> = (0..32).map(|i| format!("part{i}.cpp")).collect();
@@ -1618,11 +1620,11 @@ fn automatic_prefix_replays_native_dependencies_and_reuses_only_validated_inputs
         assert!(out.status.success(), "{}", said(&out));
         said(&out)
     };
-    let cold = build(&[], 4);
+    let cold = build(&[], workers);
     assert!(!cold.contains("precompiled"));
     assert!(fs::read_dir(f.dir.join("home/native-cache/pch")).unwrap().all(|d| !d.unwrap().path().join("prefix.pch").exists()));
-    let again = build(&[], 4);
-    assert_eq!(again.matches("object from the cache").count(), 4, "{again}");
+    let again = build(&[], workers);
+    assert_eq!(again.matches("object from the cache").count(), workers, "{again}");
     let plain = fs::read(f.src("part0.o")).unwrap();
     let wide = build(&[], 16);
     assert!(wide.contains("built precompiled system headers") && wide.contains("Clang batches"), "{wide}");
@@ -1658,7 +1660,7 @@ fn automatic_prefix_replays_native_dependencies_and_reuses_only_validated_inputs
     }
     let changed = build(&["-DVALUE=17"], 32);
     assert!(changed.contains("built precompiled") && !changed.contains("object from the cache"), "{changed}");
-    assert!(changed.contains("32 misses in 4 Clang batches"), "{changed}");
+    assert!(changed.contains(&format!("32 misses in {workers} Clang batches")), "{changed}");
     assert!(fs::read(f.src("part0.o")).unwrap() != plain);
     assert_eq!(build(&["-DVALUE=17"], 32).matches("object from the cache").count(), 32);
 
