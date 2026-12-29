@@ -73,6 +73,26 @@ pub(super) fn standard_header(name: &str) -> bool {
     )
 }
 
+fn is_apple_sdk_root(sdk_root: &Path) -> bool {
+    if sdk_root.starts_with("/Library/Developer/CommandLineTools/SDKs") {
+        return true;
+    }
+    let mut parts = sdk_root.components();
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(apps)),
+            Some(std::path::Component::Normal(app)),
+            Some(std::path::Component::Normal(contents)),
+            Some(std::path::Component::Normal(developer)),
+        ) if apps == "Applications"
+            && app.to_str().is_some_and(|name| name.starts_with("Xcode") && name.ends_with(".app"))
+            && contents == "Contents"
+            && developer == "Developer"
+    )
+}
+
 fn guarded(name: &str, data: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(data) else { return false };
     let guard = format!("_LIBCPP_{}", name.to_ascii_uppercase());
@@ -239,9 +259,7 @@ impl Prefix {
         let libcxx = sdk.join("usr/include/c++/v1");
         let sdk_root = sdk.canonicalize().ok()?;
         let builtin = resource.canonicalize().ok()?;
-        if !sdk_root.starts_with("/Library/Developer/CommandLineTools/SDKs")
-            && !sdk_root.starts_with("/Applications/Xcode.app/Contents/Developer")
-        {
+        if !is_apple_sdk_root(&sdk_root) {
             return None;
         }
         store::create_private_dir_all(dir).ok()?;
@@ -429,6 +447,25 @@ mod tests {
         assert!(worth_building(16, 4));
         assert!(worth_building(32, 4));
         assert!(!worth_building(16, 14));
+    }
+
+    #[test]
+    fn versioned_xcode_and_command_line_tools_sdk_roots_are_accepted() {
+        for path in [
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX15.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "/Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk",
+            "/Applications/Xcode-beta.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.sdk",
+        ] {
+            assert!(is_apple_sdk_root(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/tmp/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "/Applications/Other.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "/Applications/Xcode_16.4.app/Other/Developer/SDKs/MacOSX.sdk",
+        ] {
+            assert!(!is_apple_sdk_root(Path::new(path)), "{path}");
+        }
     }
 
     #[test]
