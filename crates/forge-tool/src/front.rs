@@ -3075,10 +3075,28 @@ fn query_targets(tc: &Toolchain, opts: &ConfigArgs, place: &ConfigPlace) -> Resu
 enum Llvm {
     /// Nothing to generate.
     NoCode,
-    /// The user asked for it, or the target is not one of Forge's.
+    /// The user asked for `--llvm`.
+    Requested,
+    /// Forge cannot build it: an unsupported target, disabled bootstrap, or
+    /// a toolchain that cannot load the backend.
     Expected(String),
     /// The plugin is missing or not this rustc's: `forge doctor`.
     Broken(String),
+}
+
+enum LlvmIssue<'a> {
+    Requested,
+    Unavailable(&'a str),
+}
+
+impl Llvm {
+    fn issue(&self) -> Option<LlvmIssue<'_>> {
+        match self {
+            Llvm::NoCode => None,
+            Llvm::Requested => Some(LlvmIssue::Requested),
+            Llvm::Expected(why) | Llvm::Broken(why) => Some(LlvmIssue::Unavailable(why)),
+        }
+    }
 }
 
 impl From<String> for Llvm {
@@ -3108,7 +3126,7 @@ pub(crate) fn host_mismatch(host: &str) -> Option<String> {
 /// and says nothing of it.
 fn choose_backend(args: &CargoArgs, kind: Kind, tc: &Toolchain) -> Result<(PathBuf, Vec<String>), Llvm> {
     if args.llvm {
-        return Err(Llvm::Expected("--llvm".into()));
+        return Err(Llvm::Requested);
     }
     match kind {
         Kind::Codegen | Kind::Tests => forge_backend(args, tc),
@@ -3164,6 +3182,23 @@ fn forge_backend(args: &CargoArgs, tc: &Toolchain) -> Result<(PathBuf, Vec<Strin
     Ok((checked, targets))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildStdAction {
+    Ignore,
+    Refuse,
+    Build,
+}
+
+fn build_std_action(parsed: &CargoArgs, kind: Kind) -> BuildStdAction {
+    if matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
+        BuildStdAction::Build
+    } else if kind == Kind::Check && is_frontend_check(parsed.subcommand.as_deref()) {
+        BuildStdAction::Ignore
+    } else {
+        BuildStdAction::Refuse
+    }
+}
+
 /// `FORGE_BUILD_STD=1`: the cargo arguments that also build the standard
 /// library (`-Zbuild-std`) with the profile of the build, so that Forge
 /// compiles it too. The store shares it like any dependency: one build per
@@ -3176,15 +3211,12 @@ fn build_std_args(parsed: &CargoArgs, tc: &Toolchain, targets: &[String], wasm_u
     if !tc.nightly() {
         return Err("requires a nightly toolchain".into());
     }
-    if !matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "run" | "r")) {
-        return Err("only for `build` and `run`".into());
-    }
-    if parsed.cargo.iter().any(|a| a.starts_with("-Zbuild-std") || a == "build-std") {
-        return Ok(parsed.cargo.clone());
-    }
     let sysroot = tc.rustc.parent().and_then(Path::parent).unwrap_or(Path::new(""));
     if !sysroot.join("lib/rustlib/src/rust/library/std/Cargo.toml").exists() {
         return Err("the toolchain has no `rust-src` component (`rustup component add rust-src`)".into());
+    }
+    if parsed.cargo.iter().any(|a| a.starts_with("-Zbuild-std") || a == "build-std") {
+        return Ok(parsed.cargo.clone());
     }
     // WebAssembly aborts unless the build unwinds with exception handling
     // (`wasm_unwind`): `panic_unwind` does not build there otherwise, and
@@ -4202,6 +4234,10 @@ fn refuse(errors: Vec<String>, link_tools: LinkTools, rustc_version: String) -> 
     CargoRun { code: 101, stdout: String::new(), rustc_version }
 }
 
+fn refuse_build_std(why: String, link_tools: LinkTools, rustc_version: String) -> CargoRun {
+    refuse(vec![format!("forge: error: FORGE_BUILD_STD: {why}")], link_tools, rustc_version)
+}
+
 /// Does this command run doc tests? As cargo decides: `test`, without
 /// `--no-run`, and either `--doc` or no selection of other targets.
 fn runs_doctests(parsed: &CargoArgs) -> bool {
@@ -4223,10 +4259,9 @@ fn runs_doctests(parsed: &CargoArgs) -> bool {
 /// The error of a `--no-llvm-fallback` build for a whole build LLVM would
 /// get; `None` when there is no code to generate.
 fn whole_build_refusal(llvm: &Llvm) -> Option<String> {
-    match llvm {
-        Llvm::NoCode => None,
-        Llvm::Expected(why) if why == "--llvm" => Some("forge: error: --llvm and --no-llvm-fallback contradict each other".into()),
-        Llvm::Expected(why) | Llvm::Broken(why) => Some(refused_error(&format!("this build would compile everything with LLVM ({why})"))),
+    match llvm.issue()? {
+        LlvmIssue::Requested => Some("forge: error: --llvm and --no-llvm-fallback contradict each other".into()),
+        LlvmIssue::Unavailable(why) => Some(refused_error(&format!("this build would compile everything with LLVM ({why})"))),
     }
 }
 
@@ -8449,6 +8484,15 @@ fn run_cargo_traced(
     let mut cached_ws_root: Option<Option<PathBuf>> = None;
     let mut cached_build_dir: Option<Result<PathBuf, BuildDirUnresolved>> = None;
     let mut profile_rustflags: Option<Vec<String>> = None;
+    let build_std = if std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+        build_std_action(parsed, kind)
+    } else {
+        BuildStdAction::Ignore
+    };
+    if build_std == BuildStdAction::Refuse {
+        return refuse_build_std("only for `build` and `run`".into(), link_tools, tc.version);
+    }
+    let build_std_requested = build_std == BuildStdAction::Build;
     trace.enter(FrontSpan::ChooseBackend);
     let backend_choice = choose_backend(parsed, kind, &tc);
     trace.enter(FrontSpan::ManifestAndProfile);
@@ -8502,10 +8546,10 @@ fn run_cargo_traced(
             // and Forge compiles that with exception handling.
             let wasm_unwind = wasm_target && wasm_panic_unwind(&cwd, &parsed.config_args.overrides, &targets);
             let wasm_eh = wasm_unwind && wasm_exception_handling_possible(&cwd, &parsed.cargo);
-            let build_std = if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+            let build_std_args = if build_std_requested {
                 match build_std_args(parsed, &tc, &targets, wasm_eh) {
                     Ok(args) => Some(args),
-                    Err(why) => return refuse(vec![format!("forge: error: FORGE_BUILD_STD: {why}")], link_tools, tc.version),
+                    Err(why) => return refuse_build_std(why, link_tools, tc.version),
                 }
             } else {
                 None
@@ -8526,6 +8570,9 @@ fn run_cargo_traced(
                     }
                     _ => {}
                 }
+            }
+            if build_std_requested && !llvm_units.is_empty() {
+                return refuse_build_std(format!("cannot fall back to LLVM ({})", llvm_units.join("; ")), link_tools, tc.version);
             }
             if strict && !llvm_units.is_empty() {
                 return refuse(llvm_units.into_iter().map(refused_error).collect(), link_tools, tc.version);
@@ -8676,7 +8723,7 @@ fn run_cargo_traced(
                     }
                 }
             }
-            if let Some(args) = build_std {
+            if let Some(args) = build_std_args {
                 cargo_args = args;
             }
             // Apply after build_std_args, which replaces the argument list.
@@ -8690,11 +8737,19 @@ fn run_cargo_traced(
             pgo.set_env(&mut cmd, parsed.subcommand.as_deref(), has_target, optimized);
         }
         Err(llvm) => {
+            if build_std_requested && let Some(issue) = llvm.issue() {
+                let why = match issue {
+                    LlvmIssue::Requested => "cannot be used with `--llvm`".to_string(),
+                    LlvmIssue::Unavailable(why) => format!("cannot fall back to LLVM ({why})"),
+                };
+                return refuse_build_std(why, link_tools, tc.version);
+            }
             if strict && let Some(error) = whole_build_refusal(&llvm) {
                 return refuse(vec![error], link_tools, tc.version);
             }
             match &llvm {
                 Llvm::NoCode => {}
+                Llvm::Requested => emit_note(&mut replay_notes, parsed.quiet, "compiling with LLVM: --llvm"),
                 Llvm::Expected(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("compiling with LLVM: {why}")),
                 // Even with --quiet.
                 Llvm::Broken(why) => {
@@ -13381,26 +13436,6 @@ mod tests {
         assert!(mixed.unwrap_err().contains("wasm32 and native"));
         let both = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "wasm32-wasip1".into()], false).unwrap();
         assert_eq!(both.join(" "), "build -Zbuild-std=std,panic_abort");
-        assert!(args("test").is_err() && args("install --path .").is_err());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn build_std_rejects_stable_even_with_rust_src() {
-        let dir = std::env::temp_dir().join(format!("forge-build-std-stable-{}", std::process::id()));
-        let lib = dir.join("lib/rustlib/src/rust/library/std");
-        fs::create_dir_all(&lib).unwrap();
-        fs::write(lib.join("Cargo.toml"), "").unwrap();
-        let tc = Toolchain {
-            cargo: dir.join("bin/cargo"),
-            rustc: dir.join("bin/rustc"),
-            version: "host: aarch64-apple-darwin\nrelease: 1.100.1\n".into(),
-            source: Source::Default,
-            dir: None,
-            direct_rustc: None,
-        };
-        let why = build_std_args(&parse("build --release"), &tc, &[], false).unwrap_err();
-        assert_eq!(why, "requires a nightly toolchain");
         fs::remove_dir_all(&dir).unwrap();
     }
 

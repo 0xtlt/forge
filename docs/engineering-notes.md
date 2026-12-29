@@ -745,11 +745,13 @@ either directory is being built, or when `CARGO_TARGET_DIR` or a Cargo config
 puts the target directory elsewhere.
 
 `FORGE_BUILD_STD=1 forge build` (or `run`) also compiles the standard library
-with Forge (`cargo -Zbuild-std`; needs a nightly toolchain with the `rust-src`
-component), with the profile of the build. The store keeps it like any
-dependency: it is built once per toolchain, target and set of flags (about
-8 s), and the binary goes
-to `target/<triple>/<profile>`. It is opt-in because it does not pay yet:
+with Forge (`cargo -Zbuild-std`; needs the Forge backend, a nightly toolchain
+with the `rust-src` component, and no mix of `wasm32` and native targets when
+it adds `-Zbuild-std` itself), with the profile of the build. If the front-end
+cannot honor it, the command stops with `forge: error: FORGE_BUILD_STD: ...`
+before compiling anything. The store keeps it like any dependency: it is
+built once per toolchain, target and set of flags (about 8 s), and the binary goes to
+`target/<triple>/<profile>`. It is opt-in because it does not pay yet:
 measured on synbench and realworld, the binaries are 2.3% larger (Forge's
 code for std's cold paths, the backtrace symbolizer above all, is 1.4x
 LLVM's, more than the unwind tables a `panic = "abort"` std saves) and take

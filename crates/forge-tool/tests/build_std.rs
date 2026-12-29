@@ -82,6 +82,7 @@ impl Sandbox {
         cmd.args(args)
             .current_dir(self.dir.join("ws"))
             .env("FORGE_HOME", self.dir.join("home"))
+            .env("CARGO_HOME", self.dir.join("cargo-home"))
             .env("FORGE_BACKEND", self.dir.join(PLUGIN))
             .env("FORGE_CARGO", self.dir.join("toolchain/bin/cargo"))
             .env("FORGE_RUSTC", self.dir.join("toolchain/bin/rustc"))
@@ -127,13 +128,93 @@ fn explicit_build_std_fails_without_rust_src_before_cargo() {
     let sandbox = Sandbox::new("no-rust-src", "1.102.0-nightly", false);
     let out = sandbox.forge(&["build", "--release"], &[("FORGE_BUILD_STD", "1")]);
     assert_refused(&out, "the toolchain has no `rust-src` component (`rustup component add rust-src`)");
+    // Already passing `-Zbuild-std` still needs the component.
+    let out = sandbox.forge(&["build", "--release", "-Zbuild-std=std"], &[("FORGE_BUILD_STD", "1")]);
+    assert_refused(&out, "the toolchain has no `rust-src` component (`rustup component add rust-src`)");
     assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
 }
 
 #[test]
-fn explicit_build_std_fails_for_other_codegen_commands_before_cargo() {
+fn explicit_build_std_fails_for_test_before_cargo() {
     let sandbox = Sandbox::new("test", "1.102.0-nightly", true);
     let out = sandbox.forge(&["test", "--no-run"], &[("FORGE_BUILD_STD", "1")]);
     assert_refused(&out, "only for `build` and `run`");
+    assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
+}
+
+#[test]
+fn explicit_build_std_fails_with_llvm_before_cargo() {
+    let sandbox = Sandbox::new("llvm", "1.102.0-nightly", true);
+    let out = sandbox.forge(&["build", "--release", "--llvm"], &[("FORGE_BUILD_STD", "1")]);
+    assert_refused(&out, "cannot be used with `--llvm`");
+    assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
+}
+
+#[test]
+fn explicit_build_std_fails_when_rustc_bootstrap_disabled_before_cargo() {
+    let sandbox = Sandbox::new("bootstrap-off", "1.102.0-nightly", true);
+    let out = sandbox.forge(&["build", "--release"], &[("FORGE_BUILD_STD", "1"), ("RUSTC_BOOTSTRAP", "-1")]);
+    assert_refused(&out, "cannot fall back to LLVM (RUSTC_BOOTSTRAP=-1 disables -Zcodegen-backend)");
+    assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
+}
+
+#[test]
+fn explicit_build_std_fails_when_plugin_is_missing_before_cargo() {
+    let sandbox = Sandbox::new("missing-plugin", "1.102.0-nightly", true);
+    let missing = sandbox.dir.join("missing.dll");
+    let out = sandbox.forge(
+        &["build", "--release"],
+        &[("FORGE_BUILD_STD", "1"), ("FORGE_BACKEND", missing.to_str().unwrap())],
+    );
+    assert_refused(&out, "cannot fall back to LLVM (the Forge plugin is missing)");
+    assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
+}
+
+#[test]
+fn explicit_build_std_fails_for_package_and_publish_before_cargo() {
+    let sandbox = Sandbox::new("package", "1.102.0-nightly", true);
+    let out = sandbox.forge(&["package", "--allow-dirty"], &[("FORGE_BUILD_STD", "1")]);
+    assert_refused(&out, "only for `build` and `run`");
+    let out = sandbox.forge(&["publish", "--dry-run", "--allow-dirty"], &[("FORGE_BUILD_STD", "1")]);
+    assert_refused(&out, "only for `build` and `run`");
+    assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
+}
+
+#[test]
+fn explicit_build_std_fails_for_size_on_stable_before_cargo() {
+    let sandbox = Sandbox::new("size-stable", "1.100.1", true);
+    let out = sandbox.forge(&["size", "--release"], &[("FORGE_BUILD_STD", "1")]);
+    assert_refused(&out, "requires a nightly toolchain");
+    assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
+}
+
+#[test]
+fn explicit_build_std_reaches_size_build_cargo_args() {
+    let sandbox = Sandbox::new("size-nightly", "1.102.0-nightly", true);
+    let out = sandbox.forge(&["size", "--release"], &[("FORGE_BUILD_STD", "1")]);
+    let log = fs::read_to_string(&sandbox.cargo_log).unwrap();
+    assert!(log.contains("build") && log.contains("-Zbuild-std=std,panic_unwind,panic_abort"), "{log}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the build made no executable"), "{out:?}");
+}
+
+#[test]
+fn explicit_build_std_is_ignored_by_check() {
+    let sandbox = Sandbox::new("check", "1.100.1", true);
+    let out = sandbox.forge(&["check"], &[("FORGE_BUILD_STD", "1")]);
+    assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    let log = fs::read_to_string(&sandbox.cargo_log).unwrap();
+    assert!(log.contains("check") && !log.contains("-Zbuild-std"), "{log}");
+}
+
+#[test]
+fn explicit_build_std_fails_when_wasm_units_would_fall_back_to_llvm_before_cargo() {
+    let sandbox = Sandbox::new("wasm-fallback", "1.102.0-nightly", true);
+    let args = ["build", "--release", "--target", "wasm32-unknown-unknown"];
+    let env = [("FORGE_BUILD_STD", "1"), ("RUSTFLAGS", "-C panic=unwind")];
+    let why = "cannot fall back to LLVM (wasm32 units with -Cpanic=unwind without -Ctarget-feature=+exception-handling use LLVM)";
+    let out = sandbox.forge(&args, &env);
+    assert_refused(&out, why);
+    let out = sandbox.forge(&args, &[("FORGE_BUILD_STD", "1"), ("RUSTFLAGS", "-C panic=unwind"), ("FORGE_NO_LLVM_FALLBACK", "1")]);
+    assert_refused(&out, why);
     assert!(!sandbox.cargo_was_run(), "Cargo ran despite the refused build-std request");
 }
