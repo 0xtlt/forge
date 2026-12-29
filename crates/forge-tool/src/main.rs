@@ -26,6 +26,7 @@
 //! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
 //! forge docker init | build          # Dockerfile with cached dependency layers, compiled by Forge
 //! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
+//! forge blood [--forge-mode=M] [--forge-explain] <blood args>  # Blood builds and runs, with Forge application objects
 //! forge go [--forge-mode=M] [--forge-explain] <go args>  # the go command, Forge's store as its cache (and code)
 //! forge swiftc [--forge-mode=M] [--forge-explain] <swiftc args>  # swiftc, with Forge's store, and its code when asked
 //! forge zig [--forge-mode=M] [--forge-explain] <zig args>  # zig (`zig build` too), with Forge's code and store for its objects
@@ -64,6 +65,7 @@ mod docker;
 mod doctor;
 mod explain;
 mod file_lock;
+mod forge_blood;
 mod forge_go;
 mod forge_swift;
 mod forge_zig;
@@ -207,6 +209,10 @@ fn usage_text() -> &'static str {
          \x20                                    build with per-crate timings: store hits, phases, critical path\n\
          \x20 forge cc [--forge|--clang|--auto] [--explain] -- <C compiler args>   (Unix)\n\
          \x20                                    the C compiler as build scripts get it: cached, or Forge's\n\
+         \x20 forge blood [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=BLOOD]\n\
+         \x20             [--forge-no-embed-ir] <blood arguments>\n\
+         \x20                                    Blood packages and scripts with Forge application objects\n\
+         \x20                                    (forge blood --forge-help for supported builds)\n\
          \x20 forge go [--forge-mode=off|cache|forge] [--forge-explain] <go command and arguments>\n\
          \x20                                    the go command, with Forge's store as Go's build cache\n\
          \x20                                    (forge: and Forge's verified vector code for simple loops, arm64)\n\
@@ -244,6 +250,8 @@ fn usage_text() -> &'static str {
          \x20 FORGE_GO=off|cache|forge (forge go: the go command alone, or with the store as Go's build cache, the default;\n\
          \x20 forge: cache, and Go's compiler with Forge's code for simple loops on arm64), FORGE_GO_SCOPE=NAME (the trust\n\
          \x20 scope of Go's entries),\n\
+         \x20 FORGE_BLOOD=off|cache|forge (Blood alone, with the store, or Forge code, the default),\n\
+         \x20 FORGE_BLOOD_BIN=PATH (the blood compiler forge blood runs),\n\
          \x20 FORGE_SWIFT=off|cache|forge (forge swift and forge swiftc: swiftc alone, with the store, the default, or with\n\
          \x20 Forge's code too), FORGE_SWIFT_BIN=PATH (the swiftc forge swiftc runs; forge swift, the swift next to it),\n\
          \x20 FORGE_ZIG=off|cache|forge (forge zig: zig alone, the store for build-obj, or Forge's code, the default),\n\
@@ -964,10 +972,10 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
     assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
 }
 
-/// Commands with local help.
+/// Commands with local help. Blood reserves `--help` for its own driver.
 const FORGE_COMMANDS: &[&str] = &[
     "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
-    "bloat", "timings", "watch", "docker", "go", "swift", "swiftc", "zig",
+    "bloat", "timings", "watch", "docker", "blood", "go", "swift", "swiftc", "zig",
     #[cfg(unix)]
     "cc",
     #[cfg(unix)]
@@ -1051,7 +1059,8 @@ fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
     let rest = split_leading_toolchain(argv).map_or(argv, |(_, _, rest)| rest);
     match rest {
         [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => {
-            Some(vec![cmd.clone(), "--help".into()])
+            let option = if cmd == "blood" { "--forge-help" } else { "--help" };
+            Some(vec![cmd.clone(), option.into()])
         }
         _ => None,
     }
@@ -1139,6 +1148,10 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let argv0 = args.next();
     #[cfg(unix)]
+    if let Some(code) = argv0.as_deref().and_then(forge_blood::stand_in) {
+        return child_exit_code(code);
+    }
+    #[cfg(unix)]
     if argv0.as_deref().is_some_and(forge_swift::frontend::stands_in) {
         return child_exit_code(forge_swift::frontend::run(argv0.as_deref().unwrap_or_default(), args.collect()));
     }
@@ -1174,6 +1187,10 @@ fn main() -> ExitCode {
         }
         // Keep the original raw argument path for rustc and cargo.
         let mut args = std::env::args_os().skip(1).peekable();
+        if args.peek().is_some_and(|arg| arg == "blood") {
+            eprintln!("forge blood: expected UTF-8 arguments");
+            return ExitCode::from(2);
+        }
         let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
@@ -1237,6 +1254,7 @@ fn main() -> ExitCode {
         Some("cc") if tc_name.is_none() => return child_exit_code(native_objects::forge_cc::cmd(native_objects::forge_cc::Lang::C, &rest[1..])),
         #[cfg(unix)]
         Some("c++" | "cxx") if tc_name.is_none() => return child_exit_code(native_objects::forge_cc::cmd(native_objects::forge_cc::Lang::Cxx, &rest[1..])),
+        Some("blood") if tc_name.is_none() => return child_exit_code(forge_blood::cmd(&rest[1..])),
         Some("go") if tc_name.is_none() => return child_exit_code(forge_go::cmd(&rest[1..])),
         Some("swift") if tc_name.is_none() => return child_exit_code(forge_swift::package::cmd(&rest[1..])),
         Some("swiftc") if tc_name.is_none() => return child_exit_code(forge_swift::cmd(&rest[1..])),

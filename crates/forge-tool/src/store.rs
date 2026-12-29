@@ -3554,6 +3554,23 @@ pub fn load_trusted_config_strict(home: &Path) -> Result<Option<(String, StoreCo
     Ok(Some((text, cfg)))
 }
 
+/// Loads only `store.max_size` from `$FORGE_HOME/config.toml`, even if
+/// unrelated `[store]` keys such as `incr_max_size` are invalid. Returns `Err`
+/// if the file may have one that cannot be known, and `Ok(None)` if it has none.
+#[cfg(unix)]
+pub fn load_trusted_max_size(home: &Path) -> Result<Option<u64>, String> {
+    let Some(text) = load_trusted_config_text(home)? else {
+        return Ok(None);
+    };
+    let ignoring = |e: String| format!("ignoring {}: {e}", config_path(home).display());
+    let doc = toml_edit::Document::parse(&text).map_err(|e| ignoring(format!("invalid TOML: {e}")))?;
+    let Some(store) = doc.get("store") else {
+        return Ok(None);
+    };
+    let store = store.as_table_like().ok_or_else(|| ignoring("`[store]` must be a table".to_string()))?;
+    store.get("max_size").map(parse_max_size).transpose().map_err(ignoring)
+}
+
 fn load_trusted_config_text(home: &Path) -> Result<Option<String>, String> {
     let path = config_path(home);
     if !home.is_absolute() {

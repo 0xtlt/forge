@@ -324,6 +324,20 @@ pub(crate) fn compile_partition(lang: SourceLang, ir: &str, level: u8, size: Opt
         .map(|(partition, _)| partition)
 }
 
+#[cfg(unix)]
+pub(crate) fn compile_profiled(
+    lang: SourceLang,
+    ir: &str,
+    level: u8,
+    size: OptSize,
+    embed: bool,
+    pgo: forge::PgoMode,
+    tls: forge::TlsOptions,
+) -> Result<(Compiled, forge::CompileStats), String> {
+    compile_inner(lang, ir, level, size, embed, inline_policy(size), pgo, tls)
+        .map(|(partition, stats)| (partition.compiled, stats))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_inner(
     lang: SourceLang,

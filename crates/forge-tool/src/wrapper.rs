@@ -2811,6 +2811,9 @@ pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_ZIG", "FORGE_ZIG_BIN", "FORGE_ZIG_DEBUG_LINES",
     // `forge swiftc` only (`forge_swift::SETTINGS`): nothing of a Rust build reads them.
     "FORGE_SWIFT", "FORGE_SWIFT_BIN",
+    // The Blood driver and its mode have no bearing on Rust units.
+    "FORGE_BLOOD",
+    "FORGE_BLOOD_BIN",
 ];
 
 /// Native PGO: the plugin adds counters to what it compiles.

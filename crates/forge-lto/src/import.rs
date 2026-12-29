@@ -99,11 +99,18 @@ fn pool_fence(m: &Module, f: &ir::Function) -> Option<[FuncId; 4]> {
         .then_some(ids)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Scalar,
+    Objc,
+    HiddenFast,
+}
+
 struct Selection<'a> {
     caller: &'a Module,
     provider: &'a Module,
     is_final: &'a dyn Fn(&str) -> bool,
-    pools: bool,
+    policy: Policy,
 }
 
 impl Selection<'_> {
@@ -111,7 +118,9 @@ impl Selection<'_> {
     // individual body is small. A partial closure is never committed.
     fn visit(&self, id: FuncId, parent: &ir::FuncDecl, seen: &mut BTreeMap<FuncId, bool>) -> Result<(), &'static str> {
         let d = self.provider.decls.func(id);
-        if !d.target_features_compatible_with_arch(parent, Some(ir::TargetArch::AArch64)) {
+        let fast = self.policy == Policy::HiddenFast;
+        let arch = (!fast).then_some(ir::TargetArch::AArch64);
+        if !d.target_features_compatible_with_arch(parent, arch) {
             return Err("incompatible CPU features");
         }
         if let Some(done) = seen.get(&id) {
@@ -134,8 +143,12 @@ impl Selection<'_> {
         {
             return Err("retained, noinline or unwinding function");
         }
+        if fast && (d.linkage != Linkage::Hidden || !d.nounwind || d.cold || body.has_returns_twice || body.eh.is_some()) {
+            return Err("not a hidden non-unwinding leaf");
+        }
+        let convention = if fast { ir::CallConv::Fast } else { ir::CallConv::Default };
         if d.sig.variadic_from.is_some()
-            || d.sig.call_conv != ir::CallConv::Default
+            || d.sig.call_conv != convention
             || d.sig
                 .params
                 .iter()
@@ -153,6 +166,11 @@ impl Selection<'_> {
         }
         if let Some(existing) = self.caller.decls.func_by_name(&d.name) {
             let decl = self.caller.decls.func(existing);
+            if fast
+                && (!decl.nounwind || decl.noreturn || decl.inline == ir::InlineHint::Never || decl.target_features != d.target_features)
+            {
+                return Err("incompatible fast declaration");
+            }
             if decl.linkage != Linkage::Import || decl.sig != d.sig || escapes(self.caller, existing) {
                 return Err("incompatible or address-taken declaration");
             }
@@ -160,7 +178,7 @@ impl Selection<'_> {
         if body.insts.len() > 128 {
             return Err("large provider body");
         }
-        if self.pools {
+        if self.policy == Policy::Objc {
             if !d.nounwind || pool_fence(self.provider, body).is_none() {
                 return Err("unverified exception fence");
             }
@@ -174,7 +192,7 @@ impl Selection<'_> {
         // operations or implicit dependencies on the provider's data.
         for inst in &body.insts {
             match *inst {
-                InstData::Call { callee, .. } => self.visit(callee, d, seen)?,
+                InstData::Call { callee, .. } if !fast => self.visit(callee, d, seen)?,
                 _ if scalar(inst) => {}
                 _ => return Err("non-scalar operation or runtime effect"),
             }
@@ -187,15 +205,22 @@ impl Selection<'_> {
 /// `is_final` proves native resolution, including uses outside the two IR
 /// units. If any call of a declaration is unsafe, leave that declaration alone.
 pub fn leaves(caller: &mut Module, provider: &Module, is_final: impl Fn(&str) -> bool) -> Result<Vec<Edge>, String> {
-    select(caller, provider, is_final, false)
+    select(caller, provider, is_final, Policy::Scalar)
 }
 
 /// Hub has verified the Objective-C dialect and retained the provider.
 pub fn objc_leaves(caller: &mut Module, provider: &Module, is_final: impl Fn(&str) -> bool) -> Result<Vec<Edge>, String> {
-    select(caller, provider, is_final, true)
+    select(caller, provider, is_final, Policy::Objc)
 }
 
-fn select(caller: &mut Module, provider: &Module, is_final: impl Fn(&str) -> bool, pools: bool) -> Result<Vec<Edge>, String> {
+/// Import direct calls to hidden, stateless fastcc leaves. The provider
+/// remains the sole definition. The driver proves final resolution for
+/// each selected name and checks that both units target the same machine.
+pub fn hidden_fast_leaves(caller: &mut Module, provider: &Module, is_final: impl Fn(&str) -> bool) -> Result<Vec<Edge>, String> {
+    select(caller, provider, is_final, Policy::HiddenFast)
+}
+
+fn select(caller: &mut Module, provider: &Module, is_final: impl Fn(&str) -> bool, policy: Policy) -> Result<Vec<Edge>, String> {
     let mut calls = BTreeMap::<FuncId, Vec<(FuncId, bool)>>::new();
     for (from, body) in caller.defined_funcs() {
         for &block in &body.layout {
@@ -215,7 +240,7 @@ fn select(caller: &mut Module, provider: &Module, is_final: impl Fn(&str) -> boo
     }
     let mut edges = vec![];
     let mut selected = BTreeSet::new();
-    let check = Selection { caller, provider, is_final: &is_final, pools };
+    let check = Selection { caller, provider, is_final: &is_final, policy };
     for (&id, sites) in &calls {
         let mut closure = BTreeMap::new();
         let decision = sites.iter().try_for_each(|&(from, invoke)| {
@@ -334,6 +359,63 @@ block0(v0: i32):
         )
         .unwrap();
         (caller, provider)
+    }
+
+    #[test]
+    fn fast_imports_preserve_the_owner_and_refuse_effects_and_abi_changes() {
+        let caller = ir::parse::parse_module(
+            "decl @gain(i64) -> i64 fastcc import nounwind
+func @apply(i64) -> i64 fastcc hidden nounwind {
+block0(v0: i64):
+  v1 = call @gain(v0)
+  return v1
+}
+",
+        )
+        .unwrap();
+        let source = "func @gain(i64) -> i64 fastcc hidden inlinehint nounwind {
+block0(v0: i64):
+  v1 = iconst.i64 7
+  v2 = imul v0, v1
+  return v2
+}
+";
+        let provider = ir::parse::parse_module(source).unwrap();
+        let mut accepted = caller.clone();
+        let edges = hidden_fast_leaves(&mut accepted, &provider, |name| name == "gain").unwrap();
+        assert_eq!(edges.len(), 1);
+        assert!(edges[0].refusal.is_none());
+        let id = accepted.decls.func_by_name("gain").unwrap();
+        assert_eq!(accepted.decls.func(id).linkage, Linkage::AvailableExternally);
+        assert_eq!(provider.decls.func(provider.decls.func_by_name("gain").unwrap()).linkage, Linkage::Hidden);
+        assert_eq!(ir::drop_available_externally(&mut accepted), 1);
+        assert_eq!(accepted.decls.func(id).linkage, Linkage::Import);
+        assert!(hidden_fast_leaves(&mut caller.clone(), &provider, |_| false).unwrap()[0].refusal.is_some());
+        // The default ABI and Objective-C paths cannot pick up a fastcc body.
+        assert!(leaves(&mut caller.clone(), &provider, |_| true).unwrap()[0].refusal.is_some());
+        assert!(objc_leaves(&mut caller.clone(), &provider, |_| true).unwrap()[0].refusal.is_some());
+        for text in [
+            source.replace("hidden", "export"),
+            source.replace("hidden", "weak_hidden"),
+            source.replace("fastcc ", ""),
+            source.replace("inlinehint", "noinline"),
+            source.replace("nounwind", ""),
+            source.replace("i64", "i32"),
+            source.replace("imul v0, v1", "udiv v0, v1"),
+            format!("{source}func @address() -> ptr export {{\nblock0:\n  p = symbol_addr @gain\n  return p\n}}\n"),
+            source.replace("  return v2", "  trap 1"),
+            format!("decl @effect(i64) import nounwind\n{}", source.replace("  return v2", "  call @effect(v0)\n  return v2")),
+            format!("{}\n{}", source.replace("gain", "helper"), source.replace("imul v0, v1", "call @helper(v0)")),
+        ] {
+            let other = ir::parse::parse_module(&text).unwrap();
+            let mut denied = caller.clone();
+            let edges = hidden_fast_leaves(&mut denied, &other, |_| true).unwrap();
+            assert!(edges[0].refusal.is_some(), "{text}");
+            assert!(denied.body(id).is_none());
+        }
+        let mut incompatible = provider.clone();
+        incompatible.decls.funcs[0].target_features = ir::TargetFeatures::new(vec!["avx2".into()]);
+        assert!(hidden_fast_leaves(&mut caller.clone(), &incompatible, |_| true).unwrap()[0].refusal.is_some());
     }
 
     #[test]

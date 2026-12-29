@@ -1,0 +1,11 @@
+namespace app
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let n = std.num.parse_u64(std.sys.Env.arg(0) ?? "0") ?? 0u64
+    let bytes = std.buf.filled<u8>(n + 2, 0xA5u8)
+    let middle: [u8] = std.buf.slice_u8_mut(mut bytes, 1, n + 1)
+    std.mem.volatile_zero(mut middle)
+    if bytes.get(0) != 0xA5u8 || bytes.get(n + 1) != 0xA5u8 { return 1 }
+    for i in 1u64..(n + 1) { if bytes.get(i) != 0u8 { return 2 } }
+    0
+}

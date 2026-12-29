@@ -10300,6 +10300,18 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 );
                 native.legacy_bytes
             };
+            #[cfg(unix)]
+            {
+                use crate::forge_blood::space;
+                match space::usage(&root) {
+                    Ok(Some((n, bytes))) => {
+                        let limit = space::limit().map_or_else(|| "no limit".to_owned(), human);
+                        println!("Blood databases  {} / {limit} ({})", human(bytes), counted(n, "database", "databases"));
+                    }
+                    Ok(None) => {}
+                    Err(e) => println!("Blood databases  not counted ({e})"),
+                }
+            }
             #[cfg(not(unix))]
             let native_legacy_bytes = 0;
             let legacy_bytes = st.legacy_bytes + native_legacy_bytes;
@@ -10347,7 +10359,8 @@ pub fn store_cmd(args: &[String]) -> i32 {
         }
         // What a build starts in the background when `store.max_size` is
         // set (see `collect_after_build`). It waits for nothing: a build
-        // storing a unit, or another collection, and it leaves.
+        // storing a unit, or another collection, and it leaves. Only for the
+        // Blood databases it waits a moment (see `forge_blood::space`).
         Some("gc") if args[1..] == ["--auto"] => {
             let home = store::forge_home();
             let incr_max = store::resolve_incr_max_size(&home);
@@ -10358,6 +10371,11 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     eprintln!("forge: cannot collect the store at {}: {e}", root.display());
                     return 1;
                 }
+            }
+            #[cfg(unix)]
+            if let Err(e) = crate::forge_blood::space::auto_gc(&root) {
+                eprintln!("forge: cannot collect the Blood databases: {e}");
+                return 1;
             }
         }
         Some("gc") => {
@@ -10436,6 +10454,33 @@ pub fn store_cmd(args: &[String]) -> i32 {
                 for name in [crate::frontend_cache::SWIFT, crate::frontend_cache::ZIG] {
                     if let Err(e) = crate::frontend_cache::gc(&home, name, &opts) {
                         eprintln!("forge: cannot collect {name}: {e}");
+                        return 1;
+                    }
+                }
+                match crate::forge_blood::space::gc(&root, &opts, lock_timeout) {
+                    Ok(Some(r)) => {
+                        if r.removed + r.kept > 0 || r.stuck.is_some() {
+                            println!(
+                                "removed {} ({}); {} left ({}{})",
+                                counted(r.removed, "Blood database", "Blood databases"),
+                                human(r.freed),
+                                r.kept,
+                                human(r.left),
+                                if r.busy > 0 { format!(", {} in use", r.busy) } else { String::new() }
+                            );
+                        }
+                        if let Some((bytes, e)) = r.stuck {
+                            eprintln!(
+                                "forge: cannot delete {} in {}: {e}; the next collection tries again",
+                                human(bytes),
+                                root.join("blood").display()
+                            );
+                            return 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("forge: cannot collect the Blood databases: {e}");
                         return 1;
                     }
                 }
