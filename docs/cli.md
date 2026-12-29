@@ -36,13 +36,67 @@ A release profile's executables are built in **whole-program mode** (Forge's own
 
 ## Optional standard libraries
 
-Run `forge std add` in a Rust package to add JSON, YAML and TOML as a single
-relative path dependency. Select individual modules with `forge std add json`,
-`forge std add yaml`, `forge std add toml` or a list of names. Existing
-selections are kept. `forge std warm [--release] [json|yaml|toml]...`
-prebuilds the selected libraries in the normal store without editing the
-project. See the [schema and format guide](serialization.md) and the
-[JSON and C ABI examples](json.md).
+[Forge Std](../crates/forge-std/README.md) is a single Rust dependency with
+eight modules. Use stock Cargo on Rust 1.85 or newer, or install the bundled
+sources in a package with `forge std add`. The two commands take the same
+module names.
+
+```sh
+forge std add [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...
+forge std warm [--release] [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...
+```
+
+| Selection | Result in a new package |
+| --- | --- |
+| No arguments | [JSON, YAML and TOML](serialization.md), the three defaults |
+| `json`, `yaml` or `toml` | One format, with the shared traits and derives |
+| `alloc` or `alloc-hardened` | [`forge_std::alloc::ForgeAlloc`](forge-alloc.md#cargo-on-stable-rust) with standard or extra checks |
+| `hash` | [Digest, authentication and table APIs](hash.md) |
+| `time` | [UTC timestamps, civil dates and fixed offsets](time.md) |
+| `log` | [Text or JSON Lines with timestamps](log.md). Add `time` to access `forge_std::time` too |
+| `regex` | [UTF-8 search, captures and replacements](regex.md) |
+| `full` | All eight modules. Use `full alloc-hardened` for the hardened profile |
+
+### Select and prebuild modules
+
+```sh
+forge std add json regex
+forge std warm json regex
+forge build
+forge std add time log
+forge std warm --release json regex time log
+forge build --release
+```
+
+`add` extends the existing selection, preserving enabled defaults and
+explicit features. To prebuild everything, run `forge std warm --release full`
+and select it with `forge std add full`. Warming builds a temporary application
+in the local store and leaves your project unchanged. Match the module list,
+compiler, target, flags and profile of the intended build. Your application
+still compiles its own code and links its own binary.
+
+### Bundles and upgrades
+
+`add` writes `forge-libs/` beside the package manifest and invokes
+`cargo add --offline` with a relative path. Commit the directory, manifest
+and lockfile. A teammate can then use `cargo build --locked`. The bundle
+includes source for optional dependencies because Cargo resolves their
+paths even when they are disabled.
+
+Before treating a module as enabled, Forge checks the installed
+`forge-libs/forge-std/Cargo.toml`, feature relationships and crate paths.
+For a recognized older bundle it stages the current manifest, `src/lib.rs`
+and missing crates together, retaining local files and module choices.
+If either generated file has been edited and the bundle needs an upgrade,
+Forge stops before replacing the bundle. Back up your edits, restore the
+original pair from version control, retry and reapply your changes.
+A conflicting dependency or unrelated `forge-libs/` also stops installation.
+
+If Cargo fails, the diagnostic prints the same command with the selected
+toolchain, offline flag, default-feature choice and explicit features.
+Resolve the Cargo error and run that command from the package directory.
+With a registry dependency, edit its feature list directly. For standalone
+allocation with Cargo, use [`forge-allocator`](../crates/forge-allocator).
 
 ## Forge Alloc
 
@@ -50,7 +104,13 @@ project. See the [schema and format guide](serialization.md) and the
 for eligible Rust executables. Use `--allocator=forge-hardened` for extra
 checks or `--allocator=system` for the default. `FORGE_ALLOCATOR` selects
 the policy through the environment. See [Hub allocator selection](hub.md#allocator-selection)
-for mixed builds. Adding Forge Std does not select an allocator.
+for mixed builds.
+
+With ordinary Cargo, install [Forge Alloc](forge-alloc.md#cargo-on-stable-rust)
+using `#[global_allocator]` and either `forge_allocator::ForgeAlloc` or
+`forge_std::alloc::ForgeAlloc`. Enabling a feature alone leaves the allocator
+unchanged. Remove any explicit global allocator before using
+`--allocator=forge` or `--allocator=forge-hardened` for compiler selection.
 
 ## Forge flags
 

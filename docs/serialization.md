@@ -1,20 +1,25 @@
 # Forge Std for JSON, YAML and TOML
 
-[Forge Std](cli.md#optional-standard-libraries) is an opt-in Rust library
-named `forge-std`. It works with Cargo on Rust 1.85
-or newer. It does not change the compiler, the allocator or the behavior
-of other crates. Each format can be enabled independently.
+[`forge-std`](../crates/forge-std/README.md) works with stock Cargo on
+Rust 1.85 or newer. The three formats are enabled by default and share
+a single schema. The same crate also exposes [allocation](forge-alloc.md),
+[hashing](hash.md), [time](time.md), [logging](log.md) and [regular
+expressions](regex.md). Choose one dependency line.
 
 ```toml
 [dependencies]
 forge-std = "0.3.0"
+# forge-std = { version = "0.3", default-features = false, features = ["json"] }
+# forge-std = { version = "0.3", features = ["full"] }
 ```
 
-For JSON alone, use
-`forge-std = { version = "0.3.0", default-features = false, features = ["json"] }`.
-The other feature names are `yaml` and `toml`. With no features,
-`CompactStr`, the traits and the derives remain available. Applications
-that only want string storage can depend directly on `forge-rt`.
+The eight module features are `json`, `yaml`, `toml`, `alloc`, `hash`,
+`time`, `log` and `regex`. `full` enables them together. With every module
+disabled, `CompactStr`, `Value`, the traits and the two derives remain
+available. The derives use Rust's `proc_macro` API and need no third-party
+parser. Use `forge-rt` directly if you only need string storage.
+
+## One schema for three formats
 
 ```rust
 use forge_std::{json, toml, yaml, CompactStr, Deserialize, Serialize};
@@ -132,7 +137,7 @@ anchors and expansion limits. TOML accepts a single document.
 
 ## Local bundles and store
 
-For a bundled dependency, run these commands in the application package.
+For the three default formats, run these commands inside the application.
 
 ```sh
 forge std warm --release
@@ -141,19 +146,33 @@ forge build --release
 cargo build --locked
 ```
 
-`add` writes the source set and licenses to `forge-libs/` and calls Cargo
-offline to install `forge-std` by relative path. Commit that directory, the
-manifest and the application lockfile. Other developers can use stock Cargo.
-Select modules with `forge std add yaml toml`. Subsequent invocations add to
-that selection and keep local source edits. An unrecognized installation
-directory or conflicting existing dependency stops installation.
+For a new package that needs YAML and logging, select both explicitly.
+Add more modules later without replacing existing selections.
 
-`warm` is optional. It compiles into the normal local store using a
-temporary application. It never writes to the current project. Match the
-modules, compiler, profile, target and flags of the future build, for example
-`forge std warm --release json` followed by `forge std add json`. The store
-validates each dependency before reuse. An application always compiles its
-own schema and links its own binary.
+```sh
+forge std add yaml log
+forge std warm yaml log
+forge std add full
+forge std warm --release full
+```
+
+`add` writes source and licenses to `forge-libs/`, then calls Cargo offline
+to add `forge-std` by relative path. Commit the directory, manifest and
+lockfile. Earlier three-format bundles can be upgraded when their generated
+`forge-std/Cargo.toml` and `forge-std/src/lib.rs` are intact. An upgrade
+conflict names the files to restore before retrying. For details, see
+[bundles and upgrades](cli.md#bundles-and-upgrades).
+
+`warm` builds a temporary project without writing to the current one.
+Select the same modules, compiler, profile, target and flags as the next
+build. The store validates each dependency before reuse. An application
+still compiles its own schema and links its binary.
+
+For the allocator, use `forge std add alloc` or `forge std add alloc-hardened`
+and install `forge_std::alloc::ForgeAlloc` with `#[global_allocator]` in the
+application. The [standalone `forge-allocator`](../crates/forge-allocator)
+exposes the same type. It and the direct `forge-hash`, `forge-time`,
+`forge-log` and `forge-regex` crates need no procedural macros.
 
 ## Types and derives
 

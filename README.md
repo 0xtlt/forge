@@ -22,6 +22,7 @@
 <p align="center">
   <a href="#install">Install</a> &nbsp;&middot;&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;&middot;&nbsp;
+  <a href="#forge-std">Forge Std</a> &nbsp;&middot;&nbsp;
   <a href="#why-forge">Why Forge?</a> &nbsp;&middot;&nbsp;
   <a href="#forge-030-benchmarks">Benchmarks</a> &nbsp;&middot;&nbsp;
   <a href="#documentation">Docs</a>
@@ -31,7 +32,7 @@
 
 In a Rust workspace, `forge build --release` runs Cargo with Forge as the `rustc` backend. Your manifests and lockfile stay the same. The other drivers work with the language's own toolchain. See [what each driver compiles](docs/cli.md#language-drivers).
 
-[Forge Hub](docs/hub.md) builds projects that combine languages through typed interfaces. It can also build standalone Blood packages. [Forge Alloc](docs/forge-alloc.md) is an optional allocator. [Forge Std](docs/serialization.md) provides typed JSON, YAML and TOML libraries for Rust.
+[Forge Hub](docs/hub.md) builds projects that combine languages through typed interfaces. It can also build standalone Blood packages. [Forge Std](#forge-std) brings eight Rust modules together in one crate. The libraries also work with stock Cargo on Rust 1.85 and newer.
 
 ## Install
 
@@ -175,7 +176,7 @@ forge watch                    # re-runs `forge check` whenever a source file ch
 forge std add                  # optional, adds JSON, YAML and TOML to this Rust package
 ```
 
-Use `forge run`, `forge clippy`, `forge doc` and other Cargo commands as usual. For just the JSON module of [Forge Std](docs/serialization.md), use `forge std add json`. To try [Forge Alloc](docs/forge-alloc.md) on an eligible executable, run `forge build --release --allocator=forge`.
+Use `forge run`, `forge clippy`, `forge doc` and other Cargo commands as usual. On eligible executables, `forge build --release --allocator=forge` selects [Forge Alloc](docs/forge-alloc.md) through the compiler.
 
 For other languages, install the corresponding toolchain and run the matching example in your project. The `.m` and `.mm` examples use the macOS SDK.
 
@@ -213,6 +214,48 @@ FORGE_TURBO=true forge build --release
 | `FORGE_LINKER` | `auto` \| `wild` \| `mold` \| `lld` \| `system` | Fast linker selection with automatic fallback (`auto` tries `wild`, then `mold`, then `rust-lld` on Linux GNU; explicit `FORGE_LINKER`, `FORGE_NO_LLD=1`, and `[build] linker` in `config.toml` take precedence over `FORGE_TURBO`) |
 
 See [CLI reference -> Environment variables](docs/cli.md#environment-variables) for full precedence and troubleshooting details (`forge doctor` shows the active `turbo` state).
+
+## Forge Std
+
+[`forge-std`](crates/forge-std/README.md) provides eight modules through one
+Cargo dependency. Only first-party Forge crates and Rust are required.
+JSON, YAML and TOML are on by default. Choose one line for your package.
+
+```toml
+[dependencies]
+forge-std = "0.3"
+# forge-std = { version = "0.3", features = ["full"] }
+# forge-std = { version = "0.3", default-features = false, features = ["json", "regex"] }
+```
+
+| Feature | Use | Standalone crate |
+| --- | --- | --- |
+| [`json`](docs/json.md) | Borrow fields, stream records and encode typed JSON | [`forge-json`](crates/forge-json) |
+| [`yaml`](docs/serialization.md) | Read YAML 1.2 Core configuration and document streams | [`forge-yaml`](crates/forge-yaml) |
+| [`toml`](docs/serialization.md) | Read and write TOML 1.0 tables | [`forge-toml`](crates/forge-toml) |
+| [`alloc`](docs/forge-alloc.md#cargo-on-stable-rust) | Install `ForgeAlloc` with `#[global_allocator]` | [`forge-allocator`](crates/forge-allocator) |
+| [`hash`](docs/hash.md) | SHA-256, HMAC-SHA256, BLAKE3, hash maps and sets | [`forge-hash`](crates/forge-hash) |
+| [`time`](docs/time.md) | Parse RFC 3339, work with fixed offsets and measure elapsed time | [`forge-time`](crates/forge-time) |
+| [`log`](docs/log.md) | Write filtered text and structured JSON Lines | [`forge-log`](crates/forge-log) |
+| [`regex`](docs/regex.md) | Search UTF-8, extract named captures and replace text | [`forge-regex`](crates/forge-regex) |
+
+Each feature exposes the matching `forge_std` module. `CompactStr`,
+`str::CompactStr`, `Value`, the serialization traits and their derives
+are always available. `full` selects all eight modules. Add `alloc-hardened`
+for extra allocator checks. The application still chooses its global allocator.
+
+For a local source bundle, run these commands from the Rust package.
+
+```sh
+forge std add time log          # add two modules
+forge std warm time log         # prepare the dev build
+forge std add full              # extend the same dependency to all eight
+forge std warm --release full   # prepare the release build
+```
+
+Commit `forge-libs/` with the Cargo manifest and lockfile. Other developers
+can use stock Cargo. See the [CLI guide](docs/cli.md#optional-standard-libraries)
+for feature selection, older bundles and store reuse.
 
 ## Why Forge?
 
@@ -259,6 +302,21 @@ On the Apple M4 Pro, ZLS used Zig's default host tools. With line tables enabled
 - With [Forge Alloc](docs/benchmarks.md#forge-alloc), `syn` 2.0.119 parsed 1.13 MB of Rust in 55.32 ms at 49.19 MiB peak RSS. The same work took 86.83 ms and 52.98 MiB with glibc, and 56.04 ms and 61.05 MiB with jemalloc.
 - [Forge Std](docs/benchmarks.md#forge-std) decoded three fields from 137,019 GH Archive events (207 MB) in 55.77 ms, compared with 104.48 ms for `serde_json`. It decoded a 2,048-service inventory in 3.37 ms from YAML and 3.16 ms from TOML.
 
+With stock Cargo on a separate Ryzen 7 2700X, [`forge-allocator`](crates/forge-allocator)
+built in 0.912 s. Its engine, selected through `forge_std::alloc`, used 26.3%
+less time and 8.0% less peak memory than glibc on a Rust parser workload.
+
+| Standalone library | Cold release build | Measured runtime vs reference |
+| --- | ---: | --- |
+| [`forge-hash`](docs/hash.md) | 0.782 s | 1.23x BLAKE3 throughput on 64 MiB with AVX2 vs `blake3` |
+| [`forge-time`](docs/time.md) | 0.287 s | 1.80x on 1M RFC 3339 parses vs `chrono` |
+| [`forge-log`](docs/log.md) | 0.388 s | 5.16x on 100k JSON records without timestamps vs `tracing` with subscriber |
+| [`forge-regex`](docs/regex.md) | 0.976 s | 1.72x on a Rust keyword search vs `regex` |
+
+These are medians for the workloads in the [library benchmarks](docs/benchmarks.md#forge-std).
+Builds used cached sources and empty target directories. The logging test
+measured formatting into a byte counter.
+
 See the [workloads, measurements and checks](docs/benchmarks.md#forge-030) for build options, sample counts and output verification.
 
 ## Built-in tools
@@ -303,7 +361,11 @@ These commands ship in the `forge` binary. Builds still need the relevant langua
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 | [x86-64 CPU features](docs/x86-64-cpu-features.md) | Which CPU features run-time detection reports under Forge, which stay masked and why, and `FORGE_X86_EXPOSE` |
 | [Forge Alloc](docs/forge-alloc.md) | Opt into the allocator for Rust and Hub builds or use its C and Zig interfaces |
-| [Serialization (Forge Std)](docs/serialization.md) | Use one Rust schema for JSON, YAML and TOML |
+| [Forge Std](crates/forge-std/README.md) | Select individual modules or all eight through `full` |
+| [Serialization](docs/serialization.md) | Use one Rust schema for JSON, YAML and TOML |
+| [Hash](docs/hash.md) | Hash data, verify tags and store trusted keys |
+| [Time](docs/time.md) and [Log](docs/log.md) | Work with RFC 3339 and emit structured logs |
+| [Regex](docs/regex.md) | Search, capture and replace UTF-8 text |
 | [JSON](docs/json.md) | Read and write JSON from Rust and use the C ABI |
 
 Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) and [`forge-aarch64`](crates/forge-aarch64/README.md) (AArch64 backend). Design rationale: [ARCHITECTURE.md](ARCHITECTURE.md).

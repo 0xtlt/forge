@@ -32,10 +32,14 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for the design rationale.
 | [`forge-cc-native`](../crates/forge-cc-native) | Experimental standalone C frontend for LP64 targets. It parses C directly, separately from the Clang-based `forge cc` driver |
 | [`forge-iface`](../crates/forge-iface) | Validates Hub contracts, computes layouts and fingerprints, and generates bindings |
 | [`forge-alloc-core`](../crates/forge-alloc-core), [`forge-alloc-os`](../crates/forge-alloc-os), [`forge-alloc-abi`](../crates/forge-alloc-abi) | [Forge Alloc](forge-alloc.md) engine, operating system support, Rust and C entry points |
-| [`forge-std`](../crates/forge-std), [`forge-rt`](../crates/forge-rt) | [Forge Std](serialization.md) format selection and shared `CompactStr` string type |
+| [`forge-allocator`](../crates/forge-allocator) | Standalone Rust application entry point for `ForgeAlloc` |
+| [`forge-std`](../crates/forge-std), [`forge-rt`](../crates/forge-rt) | [Forge Std](../crates/forge-std/README.md) module selection and shared `CompactStr` string type |
+| [`forge-hash`](../crates/forge-hash) | [Hashes](hash.md), message authentication and fast table hashing |
+| [`forge-regex`](../crates/forge-regex) | [Regular expressions](regex.md) with SIMD literal search, lazy DFAs and a Thompson VM |
 | [`forge-serde`](../crates/forge-serde), [`forge-serde-derive`](../crates/forge-serde-derive) | Serialization and deserialization traits and derive macros |
 | [`forge-json`](../crates/forge-json), [`forge-std-json`](../crates/forge-std-json) | [JSON](json.md) implementation and its versioned C ABI |
 | [`forge-yaml`](../crates/forge-yaml), [`forge-toml`](../crates/forge-toml) | YAML and TOML readers and writers |
+| [`forge-time`](../crates/forge-time), [`forge-log`](../crates/forge-log) | [Fixed-offset time](time.md) and [structured logging](log.md) |
 
 ## Compilation pipeline
 
@@ -63,7 +67,11 @@ builds. [Go](go.md) sends eligible functions to Forge and keeps its object
 format, runtime metadata and linker. [Swift](swift.md) uses Forge for
 supported optimized jobs and keeps ordinary debug builds with Swift.
 [Forge Alloc](forge-alloc.md) and [Forge Std](serialization.md) are optional
-libraries, independent of the choice of frontend.
+libraries, independent of the choice of frontend. The `forge-std` dependency
+always includes `forge-rt`, `forge-serde` and the token-based derives.
+Three formats are enabled by default. `full` adds allocation, hashing, time,
+logging and regex. The allocator module and `forge-allocator` both re-export
+the same `ForgeAlloc` from `forge-alloc-abi`.
 
 For Rust, `rustc` handles parsing, type checking, borrow checking,
 monomorphization and codegen unit (CGU) partitioning. The plugin lowers

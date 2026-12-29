@@ -8,15 +8,21 @@ system allocator or Forge Alloc.
 
 | Crate | Contents |
 |---|---|
+| [`forge-allocator`](../crates/forge-allocator) | Standalone Rust API with only the allocator crates as dependencies |
+| [`forge-std`](../crates/forge-std) | The same type in `forge_std::alloc` with the `alloc` or `alloc-hardened` feature |
 | [`forge-alloc-core`](../crates/forge-alloc-core) | The engine: size classes, pages, thread heaps, depots, large blocks, return of memory. It reaches the operating system only through the traits of `os.rs` |
 | [`forge-alloc-os`](../crates/forge-alloc-os) | Those traits for Linux, macOS and Windows, and the state of each thread |
 | [`forge-alloc-abi`](../crates/forge-alloc-abi) | `ForgeAlloc` for `#[global_allocator]`, the private `__forge_v1_*` functions, and the C interface `fa_v1_*` of [`forge_alloc.h`](../crates/forge-alloc-abi/include/forge_alloc.h) |
 
 Nothing uses it by default (`--allocator=system`). Opt in for eligible final executables on Linux (`x86_64`/`aarch64`, `musl` and `gnu`), macOS (ARM64 and x64) and experimental Windows x64 (GNU and MSVC, with `FORGE_EXPERIMENTAL_WINDOWS=1`) with `forge build --release --allocator=forge` (fast profile) or `forge build --release --allocator=forge-hardened` (hardened profile), or via `FORGE_ALLOCATOR=forge` / `FORGE_ALLOCATOR=forge-hardened`.
 
-On Windows x64, linking and execution have been verified with GNU/MinGW.
-MSVC object files have been checked for TLS and relocations. Linking and
-running the allocator with the MSVC runtime remain untested.
+On Windows x64, the allocator ran with GNU/MinGW and MSVC. On Windows 11,
+stock Rust for `x86_64-pc-windows-msvc` passed the four allocator crates'
+tests in standard and hardened configurations. Release binaries using
+`#[global_allocator]` checked aligned reallocations from 7 bytes to over
+8 MiB and transferred 2,048 buffers to another thread for release. This
+covers the Cargo integration. The Forge compiler's Windows backend remains
+experimental.
 
 On Linux, the allocator uses initial-exec TLS to avoid calling
 `__tls_get_addr` during allocation. On musl, link a shared library that
@@ -29,16 +35,57 @@ For direct `rustc -Zcodegen-backend=...` invocations outside `forge-tool`, set `
 
 ## Use
 
-The allocator crates build on stable Rust. The compiler backend still uses the repository's pinned nightly.
+### Cargo on stable Rust
+
+On Rust 1.85 or newer, add the standalone crate to an application.
+
+```toml
+[dependencies]
+forge-allocator = "0.3"
+```
 
 ```rust
-use forge_alloc_abi::ForgeAlloc;
+use forge_allocator::ForgeAlloc;
 
 #[global_allocator]
 static GLOBAL: ForgeAlloc = ForgeAlloc::new();
+
+fn main() {
+    let values: Vec<u64> = (0..1000).collect();
+    assert_eq!(values.iter().sum::<u64>(), 499_500);
+}
 ```
 
-C, with a static library that has no dependencies besides the C library:
+For extra checks, enable the `hardened` feature on `forge-allocator`.
+
+An application using Forge Std can import `forge_std::alloc::ForgeAlloc`
+in the same example. Use the dependency below to skip all three formats.
+Omit `default-features = false` to keep them. The `alloc-hardened` feature
+includes `alloc` and enables hardening across the allocator crates.
+
+```toml
+[dependencies]
+forge-std = { version = "0.3", default-features = false, features = ["alloc"] }
+```
+
+For a local [source bundle](serialization.md#local-bundles-and-store), run
+`forge std add alloc` or `forge std add alloc-hardened`. You can first run
+`forge std warm --release alloc` for the matching release build. Adding the
+dependency only makes the type available. The application installs it with
+`#[global_allocator]`.
+
+### Compiler selection
+
+To let Forge select the allocator, remove any `#[global_allocator]`
+declaration and run `forge build --release --allocator=forge`. An explicit
+global allocator anywhere in the dependency graph conflicts with this
+selection. The compiler can specialize known size classes and elide eligible
+same-class `realloc` calls. The hardened compiler profile keeps the full
+validation path. The compiler backend uses the repository's pinned nightly.
+
+### C
+
+Build a static library with no dependencies besides the C library.
 
 ```sh
 cargo rustc -p forge-alloc-abi --lib --crate-type staticlib --features staticlib --release \
@@ -171,7 +218,9 @@ A fresh piece can satisfy a zeroed allocation without writing to the mapping. Th
 ## Tests
 
 ```sh
-cargo test -p forge-alloc-core -p forge-alloc-os -p forge-alloc-abi
+cargo test -p forge-alloc-core -p forge-alloc-os -p forge-alloc-abi -p forge-allocator
+cargo test -p forge-std --no-default-features --features alloc
+cargo test -p forge-std --no-default-features --features alloc-hardened
 ```
 
 | Test | What |

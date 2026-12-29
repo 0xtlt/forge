@@ -12,7 +12,8 @@ binary.
 - [Linux](#linux-x86-64) covers ripgrep, SQLite, Zstd, simdjson, Ninja and bgrep.
 - [macOS](#macos-arm64) covers ZLS, esbuild, swift-format, FMDB and simdjson with Foundation.
 - [Forge Alloc](#forge-alloc) compares memory use and time on a Rust parser.
-- [Forge Std](#forge-std) measures decoding JSON, YAML and TOML.
+- [Forge Std](#forge-std) covers all eight Rust modules, from decoding and
+  [cold Cargo builds](#cold-cargo-builds) to [regex search](#utf-8-regex-search).
 
 ### Reading the tables
 
@@ -256,6 +257,15 @@ Elapsed time fell by 36.29% and 1.29%, respectively.
 
 ### Forge Std
 
+The [eight modules](../crates/forge-std/README.md) work with stock Cargo.
+To try all of them from bundled sources, run `forge std add full` and
+`forge std warm --release full`. Warming is separate from the cold builds
+reported below. See [module selection](cli.md#optional-standard-libraries)
+for smaller configurations and [distribution checks](../bench/formats/README.md#distribution-memory-safety-and-abi)
+for the registry and store tests.
+
+#### JSON, YAML and TOML
+
 The same Rust compiler built both release clients on the Linux 8700GE.
 Times cover decoding only, with 15 pairs per input. Separate instrumented
 runs counted allocation and reallocation calls.
@@ -279,3 +289,131 @@ YAML and TOML described the same service inventory in 367,398 and
 serialized output independently. See the [JSON recipe](../bench/json/README.md),
 [configuration recipe](../bench/formats/README.md) and
 [serialization guide](serialization.md).
+
+Forge recorded a lower decoding time in all 15 pairs for each input.
+The median ratios were 1.87x for the complete event array, 5.54x for the
+projection, 2.78x for YAML and 2.07x for TOML. This series did not measure
+cold compilation of the format crates.
+
+#### Cold Cargo builds
+
+The following library experiments ran on a separate shared Linux x86-64
+host with a Ryzen 7 2700X and stock Rust 1.101.0. All builds used cached
+sources, existing lockfiles, empty target directories and offline Cargo.
+The OS filesystem cache stayed warm. These are measurements of the
+individual modules during development of 0.3.0. The workloads and
+dependency features differ, so compare entries within a row.
+
+| Cargo dependency | Release (s) | Reference build | Release (s) | Reference / Forge |
+| --- | ---: | --- | ---: | ---: |
+| [`forge-allocator`](../crates/forge-allocator) | 0.912 | Same engine via `forge-std` with `alloc` alone | 1.073 | 1.18x |
+| [`forge-hash`](hash.md) | 0.7823 | `sha2` 0.11.3 + `blake3` 1.8.9 + `ahash` 0.8.17 | 4.8597 | 6.21x |
+| [`forge-time`](time.md) | 0.287 | `chrono` 0.4.46 | 2.144 | 7.47x |
+| `forge-time` | 0.287 | `time` 0.3.55 with parsing and formatting | 3.082 | 10.74x |
+| [`forge-log`](log.md) with `time` | 0.490 | `tracing` 0.1.45 + `tracing-subscriber` 0.3.24 | 9.112 | 18.6x |
+| `forge-log` with `time` | 0.490 | `env_logger` 0.11.13 + `log` 0.4.35 + Serde JSON | 11.614 | 23.7x |
+| [`forge-regex`](regex.md) | 0.976 | `regex` 1.13.2 | 4.932 | 5.06x |
+
+The allocator builds alternated over six rounds. The hashing test linked
+an application using all three operations in five rounds. Time and logging
+used small re-exporting libraries in three rounds. The logging stacks
+included JSON and filtering. `forge-log` without timestamps built in 0.388 s.
+Regex used five library builds. In dev, the hash application took 0.7204 s
+against 4.7565 s, and regex took 0.552 s against 2.643 s.
+
+#### Allocator with stock Cargo
+
+On the 2700X, `syn` 2.0.119 parsed 1,138,827 bytes of Rust and `quote` 1.0.47
+printed the tokens. A release client installed `ForgeAlloc` from
+`forge_std::alloc` with `#[global_allocator]`. It used the same engine as
+`forge-allocator`. This run used `panic = "abort"` and no Forge backend.
+All three outputs were byte-identical. Thirty rounds covered the six
+execution orders five times each on one logical CPU. Wall time includes
+process startup and exit. Peak RSS comes from `wait4`.
+
+| Allocator | Wall time (ms) | Peak RSS (MiB) |
+| --- | ---: | ---: |
+| glibc 2.41 | 172.285 | 53.389 |
+| jemalloc 5.3.0 | 130.897 | 60.938 |
+| Forge Alloc | 126.958 | 49.143 |
+
+Forge used 26.31% less time and 7.95% less peak memory than glibc.
+Against jemalloc the differences were 3.01% and 19.36%. The
+[compiler-selected allocator run](#forge-alloc) used a different CPU and
+source file, so the two series cannot isolate the effect of code generation.
+
+#### Hash throughput and table lookups
+
+Each digest test ran on a pinned thread with pre-generated input. The table
+shows the median of three process medians, each based on 21 samples after
+warmup. The runners compared digests before timing and alternated order.
+Higher throughput is better.
+
+| Operation | Forge (MiB/s) | Reference (MiB/s) |
+| --- | ---: | ---: |
+| BLAKE3, 64 B | 988.0 | 936.8 |
+| BLAKE3, 4 KiB | 1,831.7 | 1,735.0 |
+| BLAKE3, 1 MiB | 2,750.9 | 2,651.3 |
+| BLAKE3, 64 MiB | 2,732.4 | 2,217.0 |
+| SHA-256, 64 B | 922.2 | 794.6 |
+| SHA-256, 64 MiB | 1,970.7 | 1,951.5 |
+
+The AVX2 BLAKE3 path reached 1.23x the reference throughput at 64 MiB.
+SHA-NI reached 1.16x for a 64-byte message, with larger inputs close to
+parity. Successful lookups in a pre-sized table of 100,000 integer keys
+took 4.525 ns per key against 4.707 ns for `ahash`. A run under competing
+load reversed that ordering at 12.260 ns against 10.276 ns.
+
+#### RFC 3339 and structured logging
+
+The time and logging tests used seven runs on a pinned thread after 2,048
+warmup operations. Each time measurement cycled through eight dates,
+including positive and negative offsets, instants before and after 1970,
+and fractional seconds with zero to nine digits.
+
+| One million operations | Forge (ms) | `chrono` (ms) | `time` (ms) |
+| --- | ---: | ---: | ---: |
+| Parse RFC 3339 | 24.013 | 43.112 | 24.934 |
+| Format into a buffer | 27.234 | 230.326 | 65.724 |
+| Format into an owned result | 21.560 | 68.137 | 33.952 |
+
+Forge owns its formatted value inline. In the buffer test `chrono` renders
+UTC as `+00:00` and Forge uses `Z`. Parsing preserved offsets. Converting
+directly to a UTC `Timestamp` took 31.457 ms for one million inputs.
+
+| Logging stack | 100,000 JSON records (ms) | 1M filtered calls (ms) |
+| --- | ---: | ---: |
+| `forge-log` | 19.584 | 0.527 |
+| `forge-log` with `time` | 31.448 | 0.251 |
+| `tracing` + `tracing-subscriber` | 100.998 | 0.251 |
+| `env_logger` + `log` + `serde` + `serde_json` | 89.328 | 0.251 |
+
+Each event included a method, status and latency. A byte-counting sink
+checked the number of lines without terminal or disk I/O. Only the second
+row included a clock read and RFC 3339 timestamp. Without timestamps the
+reference stacks emitted the same volume of data as Forge. The reference
+times were 5.16x and 4.56x the Forge time. The filtered-call column measures
+loop throughput. These short-record measurements preceded the change to
+buffer oversized records before locking the writer.
+
+#### UTF-8 regex search
+
+The search test compared `forge-regex` with `regex` 1.13.2 on 297 Rust
+files (8,414,054 bytes) and 50,000 synthetic HTTP log lines (7,722,169 bytes).
+It compiled patterns before timing, compared spans and captures, and ran
+11 alternating trials on one logical CPU. Times are per traversal.
+
+| Workload | Forge (ms) | `regex` (ms) | Reference / Forge |
+| --- | ---: | ---: | ---: |
+| Rust keywords | 8.068 | 13.853 | 1.72x |
+| Rust identifiers | 58.680 | 91.042 | 1.55x |
+| HTTP captures | 14.953 | 21.184 | 1.42x |
+| Dates | 3.490 | 4.461 | 1.28x |
+| IP addresses | 11.564 | 14.544 | 1.26x |
+| Apache log captures | 31.630 | 37.033 | 1.17x |
+| Email addresses | 5.238 | 6.079 | 1.16x |
+
+Forge recorded lower medians for all 14 tested cases. The Unicode word
+pattern differed by less than 1%, close to measurement noise. A separate
+comparison found no differences over 4,352,818 pattern and input pairs.
+The [syntax guide](regex.md#syntax) lists the supported subset.
