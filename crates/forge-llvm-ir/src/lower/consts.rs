@@ -523,6 +523,16 @@ fn write<'a>(layouts: &mut TypeLayouts<'_, '_>, ty: &Type<'a>, c: &Constant<'a>,
     if matches!(c, Constant::ZeroInitializer | Constant::Null | Constant::Undef | Constant::Poison) {
         return Ok(());
     }
+    // Packed flags such as Zig's syscall clobbers can have a wide storage
+    // type even when the initializer fits in the low 128 bits. The image
+    // starts zeroed, including the rest of the integer and any padding.
+    if let (Type::Int(129..), Constant::Int(text)) = (ty, c)
+        && let Ok(low) = text.parse::<u128>()
+    {
+        let Some(dst) = img.bytes.get_mut(off..off + 16) else { return malformed("initializer overflows its global") };
+        dst.copy_from_slice(&low.to_le_bytes());
+        return Ok(());
+    }
     let sc = sc_of(ty)?;
     if big_vec(ty).is_some() || sc.and_then(Sc::vec_bits).is_some_and(|b| b > 128) {
         let mut bytes = Vec::new();

@@ -225,6 +225,22 @@ fn takes(inputs: &[&str], registers: &[&str; 7]) -> bool {
     !inputs.is_empty() && registers.starts_with(inputs)
 }
 
+/// Linux can discard SVE state on entry to the kernel. Forge allocates
+/// no predicate registers. The backend treats all V registers (the low
+/// 128 bits of Z) as clobbered across a system call.
+fn aarch64_syscall(operands: &[&str]) -> bool {
+    let n = operands.iter().take_while(|c| !c.starts_with('~')).count();
+    takes(&operands[..n], &SYSCALL_AARCH64) && operands[n..].iter().all(|c| {
+        let Some(reg) = c.strip_prefix("~{").and_then(|r| r.strip_suffix('}')) else { return false };
+        let (limit, index) = match reg.as_bytes() {
+            [b'p', ..] => (16, &reg[1..]),
+            [b'z', ..] => (32, &reg[1..]),
+            _ => return false,
+        };
+        index.parse::<u8>().is_ok_and(|i| i < limit)
+    })
+}
+
 fn classify(asm: &InlineAsm<'_>) -> Option<Shape> {
     if asm.unwind {
         return None;
@@ -275,7 +291,7 @@ fn classify(asm: &InlineAsm<'_>) -> Option<Shape> {
         ["={rax}", ref inputs @ .., "~{rcx}", "~{r11}"] if barrier && asm.template.trim() == "syscall" && takes(inputs, &SYSCALL_X86_64) => {
             Some(Shape::SystemCall(Arch::X86_64))
         }
-        ["={x0}", ref inputs @ ..] if barrier && asm.template.trim() == "svc #0" && takes(inputs, &SYSCALL_AARCH64) => {
+        ["={x0}", ref inputs @ ..] if barrier && asm.template.trim() == "svc #0" && aarch64_syscall(inputs) => {
             Some(Shape::SystemCall(Arch::AArch64))
         }
         ["=r", "r", "r", "r", "0"] if !barrier && !asm.align_stack && !asm.inteldialect => compare_move(asm.template).map(Shape::CompareMove),

@@ -66,8 +66,8 @@ pub const A64_ASM_PREFIX: &str = "__forge_a64_asm_";
 pub const A64_SAVE_REGISTERS: &str = "__forge_a64_save_registers";
 
 /// The pseudo-op for a Linux system call: its number, then up to six
-/// arguments, all `i64`, and the `i64` the kernel returns. The kernel changes
-/// no other register, and may access any memory.
+/// arguments, all `i64`, and the `i64` the kernel returns. The kernel may access any
+/// memory. Conservatively clobber all SIMD registers for SVE callers.
 pub const A64_SYSCALL: &str = "__forge_a64_syscall";
 
 /// The encoding of `svc #0`.

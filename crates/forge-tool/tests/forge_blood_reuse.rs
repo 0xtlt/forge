@@ -113,6 +113,8 @@ static int refused(const char *from) {
     return 1;
 }
 #ifdef __APPLE__
+#include <stdlib.h>
+__attribute__((constructor)) static void only_forge(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
 static int layered(const char *from, const char *to) { return refused(from) ? -1 : rename(from, to); }
 __attribute__((used, section("__DATA,__interpose"))) static const void *interpose[] = {layered, rename};
 #else

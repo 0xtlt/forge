@@ -65,6 +65,23 @@ block0(n: i64, a: i64, b: i64):
 }
 
 #[test]
+fn simd_values_spill_across_the_system_call() {
+    let code = words(
+        "decl @__forge_a64_syscall(i64) -> i64 import
+func @f(i64, f64) -> f64 export {
+block0(n: i64, a: f64):
+  r = call @__forge_a64_syscall(n)
+  return a
+}
+",
+    );
+    let at = code.iter().position(|&w| w == SVC).unwrap();
+    // A live double cannot stay even in v8-v15 when Z registers are clobbered.
+    let memory = |w: &u32| w >> 25 & 0b101 == 0b100;
+    assert!(code[..at].iter().any(memory) && code[at + 1..].iter().any(memory), "{code:08x?}");
+}
+
+#[test]
 fn other_signatures_are_refused() {
     let ir = "decl @__forge_a64_syscall(i32) -> i64 import
 func @f(i32) -> i64 export {

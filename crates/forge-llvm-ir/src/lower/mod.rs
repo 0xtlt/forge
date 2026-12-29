@@ -1092,6 +1092,10 @@ fn declare_globals(cx: &mut ModCx<'_, '_>) -> LResult<Vec<PendingData>> {
                 return unsupported(ReasonKind::CommonLinkage, what);
             }
             FLinkage::Export
+        } else if cx.target.elf() && !defined && g.linkage == Linkage::ExternWeak && g.visibility == Visibility::Hidden {
+            // Keep the nullable GOT reference. Data declarations carry ELF
+            // visibility separately, so a shared library cannot satisfy it.
+            FLinkage::WeakImport
         } else {
             map_linkage(g.linkage, g.visibility, defined, &what)?
         };
@@ -1121,7 +1125,7 @@ fn declare_globals(cx: &mut ModCx<'_, '_>) -> LResult<Vec<PendingData>> {
         let id = cx.out.declare_data(&name, linkage, kind);
         let d = &mut cx.out.decls.datas[id.index()];
         d.comdat = group_key(g.comdat, linkage, &name, &what)?;
-        d.elf_hidden = cx.target.elf() && linkage == FLinkage::Import && g.visibility == Visibility::Hidden;
+        d.elf_hidden = cx.target.elf() && matches!(linkage, FLinkage::Import | FLinkage::WeakImport) && g.visibility == Visibility::Hidden;
         cx.globals.insert(g.name, GSym::Data { id, tls, off: 0 });
         if defined {
             pending.push(PendingData { ast: i, id });

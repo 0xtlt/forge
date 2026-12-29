@@ -1524,6 +1524,8 @@ impl MInst {
             MInst::Call { info, .. } | MInst::CallInd { info, .. } | MInst::TlsAddr { info, .. } => {
                 Some(infos[*info as usize].clobbers)
             }
+            // SVE Z registers overlap the entire SIMD register file.
+            MInst::Raw { enc: crate::SVC, .. } => Some((0..32).fold(PRegSet::EMPTY, |s, i| s.with(crate::regs::v(i)))),
             _ => None,
         }
     }

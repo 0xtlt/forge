@@ -1271,6 +1271,19 @@ fn system_calls() {
         assert_eq!(called, Some((name.to_string(), f.block_params(f.entry_block().unwrap()).to_vec())));
         refused(header, &call(asm, "i32"), ReasonKind::InlineAsm);
     }
+    let mut sve = arm.trim_end_matches('"').to_owned();
+    for (bank, count) in [('p', 16), ('z', 32)] {
+        for i in 0..count {
+            sve.push_str(&format!(",~{{{bank}{i}}}"));
+        }
+    }
+    sve.push('"');
+    let body = call(&sve, "i64");
+    let m = lower_for(LINUX_ARM, &body);
+    assert!(m.decls.func_by_name("__forge_a64_syscall").is_some());
+    for bad in ["p16", "z32", "x0"] {
+        refused(LINUX_ARM, &body.replace("p0", bad), ReasonKind::InlineAsm);
+    }
     // Another kernel, with other registers and another way to fail.
     refused(DARWIN, &call(arm, "i64"), ReasonKind::InlineAsm);
     refused(LINUX_X86, &call(arm, "i64"), ReasonKind::InlineAsm);
@@ -2044,6 +2057,46 @@ fn refused_weak_aliases() {
 }
 
 #[test]
+fn hidden_weak_elf_data_uses_the_got() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget, SymbolFlags, elf};
+    let body = "@_DYNAMIC = extern_weak hidden constant { i64, i64 }, align 8\n\
+                define ptr @f() {\n  ret ptr getelementptr inbounds (i8, ptr @_DYNAMIC, i64 0)\n}\n";
+    for (header, expected) in [
+        (LINUX_ARM, &[elf::R_AARCH64_ADR_GOT_PAGE, elf::R_AARCH64_LD64_GOT_LO12_NC][..]),
+        (LINUX_X86, &[elf::R_X86_64_REX_GOTPCRELX]),
+    ] {
+        let l = try_lower(header, body).unwrap();
+        let data = &l.module.decls.datas[0];
+        assert!(data.elf_hidden && data.linkage == Linkage::WeakImport);
+        let opts = forge::CompileOptions { triple: l.triple, opt_level: forge::OptLevel::O2, ..Default::default() };
+        let bytes = forge::compile_module(l.module, &opts).unwrap();
+        let file = object::File::parse(&*bytes).unwrap();
+        let sym = file.symbol_by_name("_DYNAMIC").unwrap();
+        assert!(sym.is_undefined() && sym.is_weak());
+        assert!(matches!(sym.flags(), SymbolFlags::Elf { st_other: elf::STV_HIDDEN, .. }));
+        let got: Vec<_> = file.sections().flat_map(|s| s.relocations()).filter_map(|(_, r)| {
+            let RelocationFlags::Elf { r_type } = r.flags() else { return None };
+            (r.target() == RelocationTarget::Symbol(sym.index())).then_some(r_type)
+        }).collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn zig_aarch64_syscall_clobbers_in_debug_data() {
+    for value in [1u128, 332306998946227787634331047658782721] {
+        let body = format!("@os.linux.aarch64.clobbers = internal unnamed_addr constant i384 {value}, align 16, !dbg !127\n");
+        let m = lower_for(LINUX_ARM, &body);
+        let data = &m.decls.datas[0];
+        let mut bytes = [0; 48];
+        bytes[..16].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(data.align, 16);
+        assert_eq!(data.bytes, bytes);
+    }
+    refused(LINUX_ARM, "@g = constant i384 340282366920938463463374607431768211456\n", ReasonKind::Type);
+}
+
+#[test]
 fn weak_linkages() {
     use Linkage::*;
     let of = [
@@ -2058,7 +2111,7 @@ fn weak_linkages() {
             }
         }
     }
-    refused(LINUX_X86, "@w = extern_weak hidden global i32\ndefine ptr @f() {\n  ret ptr @w\n}\n", ReasonKind::ExternWeak);
+    refused(DARWIN, "@w = extern_weak hidden global i32\ndefine ptr @f() {\n  ret ptr @w\n}\n", ReasonKind::ExternWeak);
     refused(LINUX_X86, "declare extern_weak hidden void @w()\ndefine ptr @f() {\n  ret ptr @w\n}\n", ReasonKind::ExternWeak);
 }
 
