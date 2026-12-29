@@ -82,7 +82,10 @@ static NOINLINE void halves(const uint8_t *p) {
     vst2q_lane_f16((float16_t *)to, a, 7); vst3q_lane_f16((float16_t *)(to + 6), b, 0); vst4q_lane_f16((float16_t *)(to + 14), c, 5);
     vst2_lane_f16((float16_t *)(to + 24), d, 3); vst3_lane_f16((float16_t *)(to + 30), e, 2); vst4_lane_f16((float16_t *)(to + 38), f, 1);
     dump("stored", to, sizeof to);
-    DUMP(vld1q_dup_f16(h + 4)); DUMP(vld1q_lane_f16(h + 5, a.val[0], 6)); DUMP(vextq_f16(a.val[0], c.val[1], 3)); DUMP(vzip1q_f16(b.val[0], b.val[1]));
+    DUMP(vld1q_dup_f16(h + 4)); DUMP(vld1q_lane_f16(h + 5, a.val[0], 6));
+#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
+    DUMP(vextq_f16(a.val[0], c.val[1], 3)); DUMP(vzip1q_f16(b.val[0], b.val[1]));
+#endif
 }
 
 static NOINLINE void products(const uint8_t *p) {
