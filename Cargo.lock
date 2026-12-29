@@ -412,6 +412,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-hash"
+version = "0.3.0"
+
+[[package]]
 name = "forge-iface"
 version = "0.3.0"
 dependencies = [
