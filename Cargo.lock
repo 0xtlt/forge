@@ -529,10 +529,15 @@ version = "0.3.0"
 name = "forge-std"
 version = "0.3.0"
 dependencies = [
+ "forge-alloc-abi",
+ "forge-hash",
  "forge-json",
+ "forge-log",
+ "forge-regex",
  "forge-rt",
  "forge-serde",
  "forge-serde-derive",
+ "forge-time",
  "forge-toml",
  "forge-yaml",
 ]

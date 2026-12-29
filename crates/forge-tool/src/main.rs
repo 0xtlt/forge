@@ -194,8 +194,8 @@ fn usage_text() -> &'static str {
          \x20 Projects and libraries:\n\
          \x20 forge hub build|check|run|test|clean [--forge-manifest PATH]   Forge Hub projects (forge.toml)\n\
          \x20 forge iface diff OLD NEW           compare Hub interface contracts\n\
-         \x20 forge std add [json|yaml|toml]...  add Forge Std libraries to a Rust package\n\
-         \x20 forge std warm [--release] [json|yaml|toml]...   prebuild the selected libraries\n\
+         \x20 forge std add [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...  add Forge Std libraries to a Rust package\n\
+         \x20 forge std warm [--release] [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...   prebuild the selected libraries\n\
          \x20     --allocator=forge|forge-hardened   opt in to Forge Alloc for eligible Rust and Hub builds\n\
          \n\
          \x20 Build tools:\n\

@@ -1,5 +1,7 @@
 //! Opt-in libraries. Ship source, never compiler-specific .rlib or proc-macro
 //! binaries. The ordinary store takes care of reuse and invalidation.
+mod upgrade;
+
 use crate::{child, front, private_tmp::PrivateDir};
 use std::fs;
 use std::io;
@@ -7,11 +9,13 @@ use std::path::Path;
 use std::process::Command;
 
 const HELP: &str = "\
-usage: forge std add [json|yaml|toml]...
-       forge std warm [--release] [json|yaml|toml]...
+usage: forge std add [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...
+       forge std warm [--release] [json|yaml|toml|alloc|alloc-hardened|hash|time|log|regex|full]...
 
-Omit modules to enable all three formats. Adding another module preserves
-the existing selection and never replaces an installed source file.
+Omit modules for JSON, YAML and TOML. Use full for all eight modules.
+Use alloc-hardened for extra checks. Set #[global_allocator] in the app.
+Adding modules preserves earlier choices. Older bundles are upgraded only
+when the original forge-std manifest and library are intact.
 
 add   Write forge-libs/ beside Cargo.toml and add forge-std by relative path.
       Commit the directory, Cargo.toml and Cargo.lock for other Cargo users.
@@ -24,7 +28,7 @@ const DEP: &str = "forge-libs/forge-std";
 macro_rules! sources {
     ($($name:literal => [$($file:literal),+ $(,)?]),+ $(,)?) => {
         &[$(
-            (concat!($name, "/Cargo.toml"), bundled_str!("crates/", $name, "/", env!("FORGE_SOURCE_MANIFEST"))),
+            (concat!($name, "/Cargo.toml"), include_str!(concat!(env!("OUT_DIR"), "/", $name, ".toml"))),
             (concat!($name, "/README.md"), bundled_str!("crates/", $name, "/README.md")),
             $((concat!($name, "/src/", $file), bundled_str!("crates/", $name, "/src/", $file)),)+
         )+
@@ -40,11 +44,35 @@ const FILES: &[(&str, &str)] = sources![
     "forge-json" => ["codec.rs", "decode.rs", "encode.rs", "lib.rs", "raw.rs", "reader.rs", "scan.rs", "stream.rs"],
     "forge-yaml" => ["block.rs", "encode.rs", "flow.rs", "lib.rs", "scalar.rs", "stream.rs", "tag.rs"],
     "forge-toml" => ["decode.rs", "encode.rs", "lib.rs", "scalar.rs", "table.rs"],
+    "forge-alloc-core" => [
+        "arena.rs", "audit.rs", "classes.rs", "cold.rs", "depot.rs", "domain.rs",
+        "heap.rs", "large.rs", "large/cache.rs", "lib.rs", "os.rs", "page.rs",
+        "quarantine.rs", "radix.rs", "segment.rs", "sync.rs",
+    ],
+    "forge-alloc-os" => ["lib.rs", "tls.rs", "unix.rs", "windows.rs"],
+    "forge-alloc-abi" => ["lib.rs", "sdk.rs", "shims.rs"],
+    "forge-hash" => [
+        "lib.rs", "digest.rs", "fast.rs", "sha256.rs", "blake3/mod.rs", "blake3/compress.rs",
+        "blake3/compress/avx2.rs", "blake3/compress/x86.rs", "blake3/compress/neon.rs",
+    ],
+    "forge-time" => ["civil.rs", "lib.rs", "rfc3339.rs"],
+    "forge-log" => ["filter.rs", "format.rs", "lib.rs", "macros.rs", "value.rs"],
+    "forge-regex" => ["class.rs", "dfa.rs", "iter.rs", "lib.rs", "linear.rs", "literal.rs", "pike.rs", "program.rs", "replace.rs", "set.rs", "simd.rs", "syntax.rs", "unicode.rs"],
     "forge-std" => ["lib.rs"],
 ];
 
 fn write_sources(root: &Path) -> io::Result<()> {
+    // Cargo resolves optional path dependencies even when disabled. Ship
+    // their library sources together so later additions need no rewrites.
     for &(name, contents) in FILES {
+        // The ABI manifest ends with the unbundled benchmark target.
+        let contents = if name == "forge-alloc-abi/Cargo.toml" {
+            contents
+                .split_once("[[bench]]")
+                .map_or(contents, |(lib, _)| lib)
+        } else {
+            contents
+        };
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, contents)?;
@@ -60,28 +88,36 @@ fn add(toolchain: Option<&str>, modules: &[&str]) -> Result<i32, String> {
         return Err("run this command in the package that needs forge-std".into());
     }
     let dest = dir.join(DIR);
+    let mut defaults = modules.is_empty();
     if let Some(dep) = doc.get("dependencies").and_then(|d| d.get("forge-std")) {
-        if dep.get("path").and_then(|p| p.as_str()) != Some(DEP)
-            || !dest.join("forge-std/Cargo.toml").is_file()
-        {
+        if dep.get("path").and_then(|p| p.as_str()) != Some(DEP) {
             return Err("forge-std is already declared, leaving the manifest unchanged".into());
         }
-        let defaults = dep
+        let upgraded = upgrade::ensure(&dest)?;
+        let has_defaults = dep
             .get("default-features")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let features = dep.get("features").and_then(|v| v.as_array());
-        if defaults
-            || (!modules.is_empty()
-                && modules
-                    .iter()
-                    .all(|m| features.is_some_and(|fs| fs.iter().any(|v| v.as_str() == Some(*m)))))
-        {
+        let has =
+            |name: &str| features.is_some_and(|fs| fs.iter().any(|v| v.as_str() == Some(name)));
+        let enabled = if modules.is_empty() {
+            has_defaults || has("full")
+        } else {
+            modules.iter().all(|&name| {
+                has(name)
+                    || (has("full") && name != "alloc-hardened")
+                    || (has_defaults && matches!(name, "json" | "yaml" | "toml"))
+                    || (name == "alloc" && has("alloc-hardened"))
+            })
+        };
+        if enabled && !upgraded {
             eprintln!(
                 "forge std: requested modules are already enabled, keeping the local sources"
             );
             return Ok(0);
         }
+        defaults |= has_defaults;
     } else {
         if dest.symlink_metadata().is_ok() {
             return Err(format!("{DIR} already exists, refusing to replace it"));
@@ -98,18 +134,20 @@ fn add(toolchain: Option<&str>, modules: &[&str]) -> Result<i32, String> {
         args.push(tc.to_string());
     }
     args.extend(["add", "--offline", "--path", DEP].map(str::to_owned));
-    if modules.is_empty() {
-        args.push("--default-features".into());
+    args.push(if defaults {
+        "--default-features".into()
     } else {
-        args.extend([
-            "--no-default-features".into(),
-            "--features".into(),
-            modules.join(","),
-        ]);
+        "--no-default-features".into()
+    });
+    if !modules.is_empty() {
+        args.extend(["--features".into(), modules.join(",")]);
     }
     let code = front::cargo(&args);
     if code != 0 {
-        eprintln!("forge std: bundled sources are in {DIR}. Retry with `cargo add --path {DEP}`.");
+        eprintln!(
+            "forge std: bundled sources are in {DIR}. Retry with `cargo {}`.",
+            args.join(" ")
+        );
     }
     Ok(code)
 }
@@ -163,7 +201,8 @@ pub fn run(toolchain: Option<&str>, args: &[String]) -> i32 {
     for option in options {
         match option.as_str() {
             "--release" if verb == "warm" && !release => release = true,
-            name @ ("json" | "yaml" | "toml") => {
+            name @ ("json" | "yaml" | "toml" | "alloc" | "alloc-hardened" | "hash" | "time"
+            | "log" | "regex" | "full") => {
                 if !modules.contains(&name) {
                     modules.push(name);
                 }

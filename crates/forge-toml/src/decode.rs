@@ -6,7 +6,7 @@ use crate::{
 use forge_serde::select::Select;
 use std::borrow::Cow;
 
-pub fn document<'a>(text: &'a str, select: impl Select) -> Result<Value<'a>> {
+pub fn document(text: &str, select: impl Select) -> Result<Value<'_>> {
     let mut p = Parser {
         text,
         pos: if text.starts_with('\u{feff}') { 3 } else { 0 },
