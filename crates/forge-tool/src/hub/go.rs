@@ -110,8 +110,8 @@ impl Group {
         let mode = opt
             .go_mode
             .clone()
-            .or_else(|| env::var(forge_go::MODE_ENV).ok())
-            .unwrap_or_else(|| "cache".into());
+            .or_else(|| env::var(forge_go::MODE_ENV).ok().or_else(|| env::var(forge_go::MODE_ALIAS).ok()).filter(|v| !v.trim().is_empty()))
+            .unwrap_or_else(|| "forge".into());
         if !matches!(mode.as_str(), "cache" | "forge") {
             return Err("Hub --go-mode must be cache or forge".into());
         }

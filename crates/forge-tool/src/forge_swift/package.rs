@@ -9,23 +9,23 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{BIN_ENV, MODE_ENV, parse_args, past_wrappers};
-use crate::ir_front_end::{Mode, Say, env_var, mode_from_env, run};
+use super::{BIN_ENV, MODE_ALIAS, MODE_ENV, parse_args, past_wrappers};
+use crate::ir_front_end::{Mode, Say, driver_mode, env_var, run};
 
 fn usage() -> &'static str {
     "usage: forge swift [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=SWIFT]
                    [--forge-no-embed-ir] <swift command and arguments>
 
 Runs swift. For `build`, `test` and `run` with `-c release`, the modules SwiftPM
-compiles go through Forge's build store, and its code generation when asked:
+compiles use Forge's build store and code generation for supported inputs:
 `forge swift build -c release`. Everything after the Forge options goes to swift
 unchanged, and any other swift command runs untouched.
 
-  --forge-mode=MODE        cache: swiftc compiles, and the store keeps the modules
-                           (the default); forge: swiftc writes the LLVM IR and the
-                           modules, Forge compiles the objects, and the store keeps
-                           both; off: swift alone, untouched. Default: FORGE_SWIFT,
-                           or cache
+  --forge-mode=MODE        forge (default): swiftc writes LLVM IR and modules,
+                           Forge compiles objects, and the store keeps both.
+                           cache: swiftc compiles and the store keeps the modules.
+                           off: swift alone. Environment: FORGE_SWIFT, then
+                           FORGE_SWIFT_MODE
   --forge-explain          say on stderr, once swift is done, what Forge compiled,
                            what the store had, and what swiftc compiled, and why
   --forge-frontend=SWIFT   the swift to run. Default: the one next to
@@ -57,11 +57,7 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let (from_env, note) = mode_from_env(MODE_ENV, Mode::Cache, std::env::var_os(MODE_ENV).as_deref());
-    if let Some(note) = note {
-        eprintln!("forge: note: {note}");
-    }
-    let mode = parsed.mode.unwrap_or(from_env);
+    let mode = driver_mode(parsed.mode, MODE_ENV, MODE_ALIAS, Mode::Forge);
     let say = Say { on: parsed.explain, command: "swift" };
     let swift = match (&parsed.frontend, env_var(BIN_ENV)) {
         (Some(swift), _) => PathBuf::from(swift),

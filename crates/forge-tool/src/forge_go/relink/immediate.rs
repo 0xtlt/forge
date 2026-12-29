@@ -6,7 +6,6 @@
 
 use super::goobj::{Object, protected};
 use super::{Sha256, le};
-use crate::arm64_link::Immediates;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 const MAGIC: &[u8] = b"\"\nmain\n\n\n!\n\0go120ld";
@@ -61,16 +60,14 @@ pub(super) fn verified(bytes: &[u8], ids: [usize; 2], id: &str) -> Option<std::o
     Some(base..base + end)
 }
 
-pub(super) fn take(bytes: &mut [u8], ids: [usize; 2], id: &str) -> Option<Immediates> {
+/// A verified entry point can refer to string data even when it has
+/// no immediate operands eligible for masking.
+pub(super) fn entry(bytes: &[u8], ids: [usize; 2], id: &str) -> Option<(std::ops::Range<usize>, Vec<bool>)> {
     let body = verified(bytes, ids, id)?;
     let (start, size, relocs) = function(&bytes[body.clone()])?;
     let protected = protected(size, relocs)?;
     let base = body.start + start;
-    let words = Immediates::mask_with_movk(&mut bytes[base..base + size], &protected)?;
-    for at in ids {
-        bytes[at..at + 41].fill(0);
-    }
-    Some(words)
+    Some((base..base + size, protected))
 }
 
 #[test]

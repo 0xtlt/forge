@@ -147,7 +147,8 @@ pub struct Lowered {
     pub discardable_globals: Vec<String>,
     /// Candidates carrying Clang's ARC lifetime guarantees. Only meaningful
     /// on the freshly lowered bodies, before any rewriting or inlining.
-    pub objc_forwarders: Vec<FuncId>,
+    /// Each bit in the mask identifies a scalar message operand.
+    pub objc_forwarders: Vec<(FuncId, u8)>,
     pub stats: LowerStats,
 }
 
@@ -362,8 +363,8 @@ fn lower_impl<'a>(m: &Module<'a>, opts: &LowerOptions, bodies: Option<&crate::pa
             }
         }
         let body = func::lower_function(&mut cx, i, id, &mut ssa, f).map_err(|e| e.in_function(&display_name(&f.name)))?;
-        if cx.clang_arc && objc::forwarder(f) {
-            objc_forwarders.push(id);
+        if cx.clang_arc && let Some(scalars) = objc::forwarder(f) {
+            objc_forwarders.push((id, scalars));
         }
         // A `noexcept` function has landing pads too: those that terminate.
         cx.out.decls.unwind |= body.has_invoke();

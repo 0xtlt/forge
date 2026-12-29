@@ -3770,3 +3770,79 @@ fn masked_loads_of_three_quarters_of_a_register() {
     let four: Vec<_> = (0..16).map(|i| Some(i % 4)).collect();
     refused(LINUX_X86, &with_features("+avx,+avx2", &body(24, "i8", "splat (i1 true)", &four, "poison")), ReasonKind::Intrinsic);
 }
+
+const STRCMP: &str = r#"
+@lit = private unnamed_addr constant [2 x i8] c"X\00", align 1
+declare i32 @strcmp(ptr, ptr)
+define i32 @f(ptr %p) {
+  %n = call i32 @strcmp(ptr %p, ptr @lit)
+  %match = icmp eq i32 %n, 0
+  %answer = zext i1 %match to i32
+  ret i32 %answer
+}
+"#;
+
+fn lower_strcmp(header: &str, body: &str, optimized_clang: bool) -> Module {
+    let opts = LowerOptions { optimized_clang, ..Default::default() };
+    let m = forge_llvm_ir::lower_text(&format!("{header}{body}"), &opts).unwrap().module;
+    forge_ir::verify::verify_module(&m).unwrap();
+    m
+}
+
+#[test]
+fn short_strcmp_does_not_read_past_a_terminator() {
+    for header in [DARWIN, LINUX_X86] {
+        for (lit, expected) in [(r#"[1 x i8] c"\00""#, b"".as_slice()), (r#"[2 x i8] c"X\00""#, b"X"), (r#"[2 x i8] c"\FF\00""#, b"\xff")] {
+            for reverse in [false, true] {
+                let mut src = STRCMP.replace(r#"[2 x i8] c"X\00""#, lit);
+                if reverse {
+                    src = src.replace("ptr %p, ptr @lit", "ptr @lit, ptr %p").replace("eq i32 %n, 0", "ne i32 0, %n");
+                }
+                let mut m = lower_strcmp(header, &src, true);
+                for _ in 0..2 {
+                    assert!(!insts(&m).iter().any(|i| matches!(i, InstData::Call { .. })));
+                    for input in [b"\0".as_slice(), b"X\0", b"XY\0", b"\xff\0", b"\xffX\0", b"a\0"] {
+                        let mut it = Interpreter::new(&m);
+                        let len = input.len() as u64;
+                        let p = it.mem.malloc(len).unwrap();
+                        it.mem.slice_mut(p, len).unwrap().copy_from_slice(input);
+                        // A read past NUL would trap at the end of the interpreter heap.
+                        let want = (input[..input.len() - 1] == *expected) ^ reverse;
+                        assert_eq!(it.call("f", &[Val::ptr(p)]).unwrap(), [Val::i32(i32::from(want))], "{src} {input:?}");
+                    }
+                    forge_opt::optimize_module(&mut m, forge_opt::OptLevel::O2);
+                    forge_ir::verify::verify_module(&m).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_strcmp_requires_the_library_call_and_only_zero_tests() {
+    let kept = |m: &Module| insts(m).iter().any(|i| matches!(i, InstData::Call { .. }));
+    assert!(kept(&lower_strcmp(DARWIN, STRCMP, false)));
+    for body in [
+        STRCMP.replace("private unnamed_addr constant", "internal global"),
+        STRCMP.replace("private unnamed_addr constant", "weak constant"),
+        STRCMP.replace("private unnamed_addr constant", "private externally_initialized constant"),
+        STRCMP.replace(r#"[2 x i8] c"X\00""#, r#"[3 x i8] c"XY\00""#),
+        STRCMP.replace(r#"c"X\00""#, r#"c"XY""#),
+        STRCMP.replace("eq i32 %n, 0", "slt i32 %n, 0"),
+        STRCMP.replace("eq i32 %n, 0", "ne i32 %n, 1"),
+        STRCMP.replace("ret i32 %answer", "br label %next\nnext:\n  ret i32 %n"),
+        STRCMP.replace("declare i32 @strcmp(ptr, ptr)", "define internal i32 @strcmp(ptr %a, ptr %b) {\n  ret i32 7\n}"),
+        STRCMP.replace("declare i32 @strcmp(ptr, ptr)", "declare i32 @strcmp(ptr, ptr) #0") + "attributes #0 = { nobuiltin }\n",
+    ] {
+        assert!(kept(&lower_strcmp(DARWIN, &body, true)), "{body}");
+    }
+    for body in [
+        STRCMP.replace("ptr @lit)", "ptr @lit) nobuiltin"),
+        STRCMP.replace("ptr %p) {", "ptr %p) \"no-builtin-strcmp\" {"),
+    ] {
+        let opts = LowerOptions { optimized_clang: true, ..Default::default() };
+        let src = format!("{DARWIN}{body}");
+        assert!(matches!(lower_module(&parse_module(&src).unwrap(), &opts),
+            Err(LowerError::Unsupported(r)) if r.kind == ReasonKind::NoBuiltins));
+    }
+}

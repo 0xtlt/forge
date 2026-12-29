@@ -189,7 +189,7 @@ fn usage_text() -> &'static str {
          \x20 forge blood [options] <args>       Blood packages and scripts\n\
          \x20     --forge-mode=off|cache|forge    run the native tool, cache its output or use Forge code generation\n\
          \x20     --forge-explain                 report how the build ran and which objects were reused\n\
-         \x20     Go and Swift default to cache. The other drivers default to Forge for supported inputs.\n\
+         \x20     Native drivers default to Forge for supported inputs.\n\
          \n\
          \x20 Projects and libraries:\n\
          \x20 forge hub build|check|run|test|clean [--forge-manifest PATH]   Forge Hub projects (forge.toml)\n\
@@ -260,13 +260,13 @@ fn usage_text() -> &'static str {
          \x20 Forge from Clang's LLVM IR, with FORGE_CC_CLANG=PATH, FORGE_CC_EMBED_IR=0, FORGE_CC_ALLOW=CRATES),\n\
          \x20 FORGE_CXX=off|cache|forge (the same for C++, with FORGE_CXX_CLANG=PATH),\n\
          \x20 FORGE_FRONTEND_CLANG=PATH (for both languages),\n\
-         \x20 FORGE_GO=off|cache|forge (forge go: the go command alone, or with the store as Go's build cache, the default;\n\
-         \x20 forge: cache, and Go's compiler with Forge's code on arm64 and amd64), FORGE_GO_SCOPE=NAME (the trust\n\
+         \x20 FORGE_GO=off|cache|forge (forge go: Go alone, the store as Go's build cache, or cache with Forge's code\n\
+         \x20 by default on arm64 and amd64. Alias FORGE_GO_MODE), FORGE_GO_SCOPE=NAME (the trust\n\
          \x20 scope of Go's entries),\n\
          \x20 FORGE_BLOOD=off|cache|forge (Blood alone, with the store, or Forge code, the default),\n\
          \x20 FORGE_BLOOD_BIN=PATH (the blood compiler forge blood runs),\n\
-         \x20 FORGE_SWIFT=off|cache|forge (forge swift and forge swiftc: swiftc alone, with the store, the default, or with\n\
-         \x20 Forge's code too), FORGE_SWIFT_BIN=PATH (the swiftc forge swiftc runs; forge swift, the swift next to it),\n\
+         \x20 FORGE_SWIFT=off|cache|forge (forge swift and forge swiftc: swiftc alone, with the store, or with Forge code\n\
+         \x20 by default. Alias FORGE_SWIFT_MODE), FORGE_SWIFT_BIN=PATH (swiftc and the swift next to it),\n\
          \x20 FORGE_ZIG=off|cache|forge (forge zig: zig alone, the store for build-obj, or Forge's code, the default),\n\
          \x20 FORGE_ZIG_BIN=PATH (the zig forge zig runs),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\

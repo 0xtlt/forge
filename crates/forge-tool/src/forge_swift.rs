@@ -1,4 +1,4 @@
-//! `forge swiftc`: swiftc, with Forge's build store and, when asked, its code
+//! `forge swiftc`: swiftc, with Forge's build store and its code
 //! generation for the objects of an optimized build. Unoptimized objects
 //! come from the native compiler and can also be reused.
 //!
@@ -25,7 +25,7 @@ use forge::ir::c_payload::SourceLang;
 
 use crate::hash::{self, Hasher};
 use crate::ir_front_end::{
-    Args, CHILDREN, Failure, Mode, Objects, Say, Signals, caught_signal, compile_partition, env_var, exit_code, guarded, inline_policy, mode_from_env, program,
+    Args, CHILDREN, Failure, Mode, Objects, Say, Signals, caught_signal, compile_partition, driver_mode, env_var, exit_code, guarded, inline_policy, program,
     program_digest, refused, run, salt, stopped, timeout, write_changed,
 };
 use crate::private_tmp::PrivateDir;
@@ -53,11 +53,12 @@ mod sdk_cache;
 
 /// `off`, `cache` or `forge`.
 pub(crate) const MODE_ENV: &str = "FORGE_SWIFT";
+const MODE_ALIAS: &str = "FORGE_SWIFT_MODE";
 /// The swiftc to run.
 pub(crate) const BIN_ENV: &str = "FORGE_SWIFT_BIN";
 /// Every setting of `forge swiftc`.
 #[cfg(test)]
-pub(crate) const SETTINGS: &[&str] = &[MODE_ENV, BIN_ENV];
+pub(crate) const SETTINGS: &[&str] = &[MODE_ENV, MODE_ALIAS, BIN_ENV];
 
 /// The namespace of the keys of `forge swiftc`'s objects.
 const NAMESPACE: &str = "swift-v2";
@@ -100,15 +101,15 @@ fn usage() -> &'static str {
                     [--forge-no-embed-ir] <swiftc arguments>
 
 Runs swiftc with Forge's build store for objects, executables and libraries.
-The native compiler produces unoptimized objects. Forge can compile optimized
-ones (`-O`, `-Osize`, `-Ounchecked`) when asked. Everything after the Forge
+Forge compiles supported optimized objects (`-O`, `-Osize`, `-Ounchecked`).
+The native compiler produces unoptimized objects. Everything after the Forge
 options goes to swiftc unchanged.
 
-  --forge-mode=MODE         cache: swiftc compiles, and the store keeps its objects
-                            (the default); forge: swiftc writes the LLVM IR, Forge
-                            compiles the objects and keeps them in the store,
-                            swiftc's linker links; off: swiftc alone, untouched.
-                            Default: FORGE_SWIFT, or cache
+  --forge-mode=MODE         forge (default): swiftc writes LLVM IR, Forge compiles
+                            and stores the objects, and swiftc's linker links.
+                            cache: swiftc compiles and the store keeps its objects.
+                            off: swiftc alone. Environment: FORGE_SWIFT, then
+                            FORGE_SWIFT_MODE
   --forge-explain           say on stderr what Forge compiled, what the store had,
                             and why swiftc compiled alone
   --forge-frontend=SWIFTC   the swiftc to run. Default: FORGE_SWIFT_BIN, or swiftc
@@ -152,12 +153,7 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // swiftc's code generation unless Forge's is asked for.
-    let (from_env, note) = mode_from_env(MODE_ENV, Mode::Cache, std::env::var_os(MODE_ENV).as_deref());
-    if let Some(note) = note {
-        eprintln!("forge: note: {note}");
-    }
-    let mode = parsed.mode.unwrap_or(from_env);
+    let mode = driver_mode(parsed.mode, MODE_ENV, MODE_ALIAS, Mode::Forge);
     let say = Say { on: parsed.explain, command: "swiftc" };
     let asked = parsed.frontend.clone().or_else(|| env_var(BIN_ENV));
     let swiftc = match past_wrappers("swiftc", asked.map(PathBuf::from)) {

@@ -62,7 +62,7 @@ Blood packages build as standalone executables.
   -j N, --jobs N           limit parallel jobs
   --explain-misses         report build and cache decisions
   --no-store               bypass the shared store
-  --go-mode MODE           cache or forge for Go packages
+  --go-mode MODE           forge (default) or cache for Go packages
   --no-lto                 skip link-time optimization
   --require-inline A=B     require a direct call to be inlined in a release link
   --allocator POLICY       system (default), forge or forge-hardened

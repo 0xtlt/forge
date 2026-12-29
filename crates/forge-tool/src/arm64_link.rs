@@ -1,10 +1,42 @@
 //! Layout-preserving arm64 edits for verified one-image links. Only the
-//! 16 immediate bits of an unrelocated MOVZ or opted-in MOVK may change.
+//! 16 immediate bits of an unrelocated MOVZ or opted-in MOVK contribute
+//! to the generic immediate mask.
 //! Each front-end validates its own symbol, object, dependencies and signer.
 
 use object::{Object, ObjectSection, ObjectSymbol};
 
 const MASK: u32 = 0xffff << 5;
+
+/// Keep opcode, register, shift and register width fixed.
+pub(crate) fn move_key(word: u32, movk: bool) -> Option<u32> {
+    let opcode = word & 0x7f80_0000;
+    let wide = word >> 31 != 0 || word & (1 << 22) == 0;
+    (wide && (opcode == 0x5280_0000 || movk && opcode == 0x7280_0000)).then_some(word & !MASK)
+}
+
+/// Locate the complete input code at one aligned text definition.
+pub(crate) fn text_offset(image: &[u8], name: &[u8], size: usize) -> Option<usize> {
+    let file = object::File::parse(image).ok()?;
+    let mut symbols = file.symbols().filter(|s| s.name_bytes().ok() == Some(name));
+    let sym = symbols.next()?;
+    if symbols.next().is_some() || !sym.is_definition() || sym.kind() != object::SymbolKind::Text {
+        return None;
+    }
+    let section = file.section_by_index(sym.section_index()?).ok()?;
+    if section.name().ok()? != "__text" || section.kind() != object::SectionKind::Text {
+        return None;
+    }
+    let (base, length) = section.file_range()?;
+    let offset = sym.address().checked_sub(section.address())?;
+    if offset.checked_add(size as u64)? > length {
+        return None;
+    }
+    let base = usize::try_from(base.checked_add(offset)?).ok()?;
+    if !base.is_multiple_of(4) || image.get(base..base.checked_add(size)?).is_none() {
+        return None;
+    }
+    Some(base)
+}
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Immediates {
@@ -34,11 +66,11 @@ impl Immediates {
         for (i, chunk) in text.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let word = u32::from_le_bytes(*chunk);
             let at = i * 4;
-            let opcode = word & 0x7f80_0000;
-            let wide = word >> 31 != 0 || word & (1 << 22) == 0;
-            if wide && (opcode == 0x5280_0000 || keep && opcode == 0x7280_0000) && !protected[at..at + 4].contains(&true) {
+            if let Some(key) = move_key(word, keep)
+                && !protected[at..at + 4].contains(&true)
+            {
                 moves.push((at, word));
-                *chunk = (word & !MASK).to_le_bytes();
+                *chunk = key.to_le_bytes();
             }
         }
         (!moves.is_empty()).then_some(Self { size: text.len(), moves })
@@ -48,25 +80,7 @@ impl Immediates {
     /// eligible word must equal the corresponding word in the linked image.
     /// On reuse, only its immediate field may have changed.
     pub(crate) fn changes(&self, image: &[u8], name: &[u8]) -> Option<Vec<(usize, u32)>> {
-        let file = object::File::parse(image).ok()?;
-        let mut symbols = file.symbols().filter(|s| s.name_bytes().ok() == Some(name));
-        let sym = symbols.next()?;
-        if symbols.next().is_some() || !sym.is_definition() || sym.kind() != object::SymbolKind::Text {
-            return None;
-        }
-        let section = file.section_by_index(sym.section_index()?).ok()?;
-        if section.name().ok()? != "__text" || section.kind() != object::SectionKind::Text {
-            return None;
-        }
-        let (base, size) = section.file_range()?;
-        let offset = sym.address().checked_sub(section.address())?;
-        if offset.checked_add(self.size as u64)? > size {
-            return None;
-        }
-        let base = usize::try_from(base.checked_add(offset)?).ok()?;
-        if !base.is_multiple_of(4) || image.get(base..base.checked_add(self.size)?).is_none() {
-            return None;
-        }
+        let base = text_offset(image, name, self.size)?;
         let mut changes = Vec::new();
         for &(offset, word) in &self.moves {
             let at = base + offset;

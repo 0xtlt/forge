@@ -4,6 +4,8 @@
 static int live;
 @interface Counter : NSObject
 - (NSInteger)order:(Counter *)other;
+- (BOOL)test:(Counter *)b error:(NSError **)error count:(NSInteger)n other:(Counter *)other context:(void *)context;
+- (BOOL)take:(Counter * __attribute__((ns_consumed)))b;
 @end
 
 @implementation Counter
@@ -12,6 +14,10 @@ static int live;
     return self;
 }
 - (NSInteger)order:(Counter *)other { return other ? 37 : 19; }
+- (BOOL)test:(Counter *)b error:(NSError **)error count:(NSInteger)n other:(Counter *)other context:(void *)context {
+    return b && n == 9 && !other && !error && !context;
+}
+- (BOOL)take:(Counter * __attribute__((ns_consumed)))b { return b != nil; }
 - (void)dealloc { --live; }
 @end
 
@@ -21,6 +27,16 @@ static __weak Counter *watch;
 __attribute__((noinline))
 NSInteger forward(Counter *a, Counter *b) {
     return [a order:b];
+}
+
+__attribute__((noinline))
+BOOL forwardBool(Counter *a, Counter *b, NSInteger n) {
+    return [a test:b error:NULL count:n other:nil context:NULL];
+}
+
+__attribute__((noinline))
+BOOL consumed(Counter *a, Counter *b) {
+    return [a take:b];
 }
 
 __attribute__((noinline))
@@ -63,6 +79,8 @@ NSInteger throwing(Counter *a, Counter *b) {
 int main(void) {
     @autoreleasepool {
         Counter *a = [Counter new], *b = [Counter new];
+        if (!forwardBool(a, b, 9) || forwardBool(a, nil, 9) || forwardBool(nil, b, 9)) return 2;
+        if (!consumed(a, b) || consumed(a, nil)) return 3;
         printf("%ld %ld %ld\n", (long)forward(a, b), (long)forward(a, nil), (long)forward(nil, b));
         printf("%ld %ld\n", (long)precise(a, b), (long)escaped(a, b));
         printf("%ld %ld\n", (long)observe(a, b), (long)throwing(a, nil));

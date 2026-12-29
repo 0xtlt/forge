@@ -6,6 +6,7 @@
 //! an SSA variable of the builder; every other one is a stack slot.
 
 mod snapshot;
+mod strcmp;
 pub(super) mod swift_stack;
 
 use std::rc::Rc;
@@ -85,6 +86,7 @@ pub(crate) struct Fx<'f, 'm, 'a> {
     abi: AbiSig,
     pub(super) vals: FxHashMap<LocalRef<'a>, LV>,
     locals: FxHashMap<LocalRef<'a>, Local>,
+    strcmp_tests: Option<rustc_hash::FxHashSet<LocalRef<'a>>>,
     /// What the function's `swifterror` parameter holds: the error it returns.
     swift_error: Option<Variable>,
     /// A `musttail` call was lowered: the `ret` that has to follow it.
@@ -486,6 +488,7 @@ pub(crate) fn lower_function<'m, 'a>(
         abi,
         vals: FxHashMap::default(),
         locals: FxHashMap::default(),
+        strcmp_tests: None,
         swift_error: None,
         after_tail_call: false,
         heap: FxHashMap::default(),
@@ -1978,6 +1981,16 @@ impl<'f, 'a> Fx<'f, '_, 'a> {
             if let Some(k) = self.cx.attrs(&callee.fn_attrs, &callee.attr_groups).find_map(saved_registers_attr) {
                 return unsupported(ReasonKind::AbiAttribute, format!("call to \"{k}\" {name}"));
             }
+        }
+        if self.cx.target.optimized_clang
+            && matches!(callee, Callee::Global(GlobalRef::Named("strcmp")))
+            && let Some(GSym::Func { id, ast }) = gsym
+            && self.cx.out.decls.func(id).linkage == forge_ir::Linkage::Import
+            && edges.is_none() && next.is_some() && operand_bundles.is_empty()
+            && let Some(dest) = dest
+            && self.short_strcmp(&self.m.functions[ast], site, dest)?
+        {
+            return Ok(());
         }
         // (What follows the call is in a block of its own then.)
         let edges = edges.map(|e| Edges { normal: e.normal.filter(|_| runtime.is_none()), ..e });

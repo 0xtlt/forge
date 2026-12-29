@@ -2654,11 +2654,11 @@ fn is_known_forge_env(name: &str) -> bool {
         "FORGE_CXX", "FORGE_CXX_CLANG", "FORGE_FRONTEND_CLANG",
         // `forge go`: Go's build cache, its trust scope and the profile that
         // chooses Go's functions. No Rust unit reads them.
-        "FORGE_GO", "FORGE_GO_SCOPE", "FORGE_GO_PROFILE", "FORGE_GO_NOOP", "FORGE_GO_SDK",
+        "FORGE_GO", "FORGE_GO_MODE", "FORGE_GO_SCOPE", "FORGE_GO_PROFILE", "FORGE_GO_NOOP", "FORGE_GO_SDK",
         // `forge zig`: its mode and the zig it runs. No Rust unit reads them.
         "FORGE_ZIG", "FORGE_ZIG_BIN", "FORGE_ZIG_DEBUG_LINES",
         // `forge swiftc`: its mode and the swiftc it runs. No Rust unit reads them.
-        "FORGE_SWIFT", "FORGE_SWIFT_BIN",
+        "FORGE_SWIFT", "FORGE_SWIFT_MODE", "FORGE_SWIFT_BIN",
         "FORGE_BLOOD", "FORGE_BLOOD_BIN",
         "FORGE_LINUX_ARCH", "FORGE_LINUX_CC", "FORGE_LINUX_RUN",
         "FORGE_LINUX_CONTAINER", "FORGE_LINUX_IMAGE", "FORGE_LINUX_MOUNTS",
@@ -2895,6 +2895,7 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_TURBO"));
     assert!(is_known_forge_env("FORGE_TOOLCHAIN"));
     assert!(is_known_forge_env("FORGE_GO"));
+    assert!(is_known_forge_env("FORGE_GO_MODE"));
     assert!(is_known_forge_env("FORGE_GO_SCOPE"));
     assert!(is_known_forge_env("FORGE_GO_PROFILE"));
     assert!(is_known_forge_env("FORGE_GO_NOOP"));
@@ -2905,6 +2906,7 @@ fn store_link_mode_env_does_not_disable_lto_cache() {
     assert!(is_known_forge_env("FORGE_BLOOD"));
     assert!(is_known_forge_env("FORGE_BLOOD_BIN"));
     assert!(is_known_forge_env("FORGE_SWIFT"));
+    assert!(is_known_forge_env("FORGE_SWIFT_MODE"));
     assert!(is_known_forge_env("FORGE_SWIFT_BIN"));
     assert!(!is_known_forge_env("FORGE_OPT"));
     assert!(!is_known_forge_env("FORGE_UNKNOWN_DEBUG_SWITCH"));

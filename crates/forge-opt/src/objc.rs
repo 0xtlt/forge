@@ -15,7 +15,7 @@ struct Forward {
     remove: SmallVec<[Inst; 8]>,
 }
 
-fn prove(f: &Function, decls: &ModuleDecls) -> Option<Forward> {
+fn prove(f: &Function, decls: &ModuleDecls, scalars: u8) -> Option<Forward> {
     let &[entry] = f.layout.as_slice() else {
         return None;
     };
@@ -58,7 +58,7 @@ fn prove(f: &Function, decls: &ModuleDecls) -> Option<Forward> {
     for &i in &insts[..at] {
         let (callee, args) = match *f.inst(i) {
             I::Call { callee, args } => (decls.func(callee), f.list(args)),
-            I::Iconst { imm: 0, .. }
+            I::Iconst { .. } | I::Fconst { .. }
             | I::SymbolAddr {
                 sym: Symbol::Func(_),
                 offset: 0,
@@ -80,15 +80,42 @@ fn prove(f: &Function, decls: &ModuleDecls) -> Option<Forward> {
         proof.retained.push((f.first_result(i), arg));
         proof.remove.push(i);
     }
-    // A consumed argument needs an extra +1. Accept only the bijection
-    // between retained inputs, borrowed message arguments and cleanups.
+    // A consumed argument needs an extra +1. Match the retained inputs
+    // individually, keeping a bijection with their imprecise cleanups.
+    // The receiver may be the method's unretained self. No extra object
+    // argument is accepted, even when its machine type looks like i64.
     let releases = &insts[at + 1..];
     if proof.retained.is_empty()
-        || args.len() != proof.retained.len() + 1
+        || !(2..=8).contains(&args.len())
+        || scalars & 3 != 0
+        || u16::from(scalars) >> args.len() != 0
         || releases.len() != proof.retained.len()
         || f.iconst_value(args[1]) != Some(0)
     {
         return None;
+    }
+    for (index, &arg) in args.iter().enumerate() {
+        let arg = f.resolve(arg);
+        let scalar = scalars & (1 << index) != 0;
+        if proof.retained.iter().any(|&(token, _)| arg == token) {
+            if scalar {
+                return None;
+            }
+            continue;
+        }
+        if f.iconst_value(arg) == Some(0) {
+            continue;
+        }
+        if proof.retained.iter().any(|&(_, original)| arg == original) {
+            return None;
+        }
+        if index == 0 && f.block_params(entry).first() == Some(&arg) {
+            continue;
+        }
+        let param = matches!(f.value_def(arg), ValueDef::Param(b, _) if b == entry);
+        if !scalar || !(param || matches!(f.value_inst_data(arg), Some(I::Iconst { .. } | I::Fconst { .. }))) {
+            return None;
+        }
     }
     for (&(value, _), &i) in proof.retained.iter().zip(releases.iter().rev()) {
         let I::Call {
@@ -118,8 +145,8 @@ fn prove(f: &Function, decls: &ModuleDecls) -> Option<Forward> {
 /// Call only on fresh bodies marked by the LLVM reader: all releases must
 /// be imprecise, all ownership operations genuine ARC intrinsics and the
 /// send free of ARC exception cleanups. Runtime names alone cannot prove it.
-pub fn elide_forwarded_parameters(f: &mut Function, decls: &ModuleDecls) -> bool {
-    let Some(proof) = prove(f, decls) else {
+pub fn elide_forwarded_parameters(f: &mut Function, decls: &ModuleDecls, scalars: u8) -> bool {
+    let Some(proof) = prove(f, decls, scalars) else {
         return false;
     };
     for (old, arg) in proof.retained {
@@ -155,17 +182,21 @@ block0(v0: i64, v1: i64, v2: i64):
 "#;
 
     fn check(source: &str, change: bool) {
+        check_mask(source, 0, change);
+    }
+
+    fn check_mask(source: &str, scalars: u8, change: bool) {
         let mut m = parse_module(source).unwrap();
         verify_module(&m).unwrap();
         let before = module_to_string(&m);
         let id = m.decls.func_by_name("forward").unwrap();
         let f = m.bodies[id.index()].as_mut().unwrap();
-        assert_eq!(elide_forwarded_parameters(f, &m.decls), change, "{source}");
-        assert!(!elide_forwarded_parameters(f, &m.decls));
+        assert_eq!(elide_forwarded_parameters(f, &m.decls, scalars), change, "{source}");
+        assert!(!elide_forwarded_parameters(f, &m.decls, scalars));
         verify_module(&m).unwrap();
         let after = module_to_string(&m);
         if change {
-            assert!(after.contains("@objc_msgSend$order:(v1, v5, v2)"), "{after}");
+            assert!(after.contains("@objc_msgSend$order:(v1, v5, v2"), "{after}");
             assert!(!after.contains("call @objc_retain") && !after.contains("call @objc_release"));
         } else {
             assert_eq!(before, after);
@@ -175,6 +206,19 @@ block0(v0: i64, v1: i64, v2: i64):
     #[test]
     fn forwards_borrowed_parameters() {
         check(SOURCE, true);
+    }
+
+    #[test]
+    fn only_a_proven_scalar_can_use_an_extra_word_argument() {
+        let extra = SOURCE
+            .replace("order:(i64, i64, i64)", "order:(i64, i64, i64, i64)")
+            .replace("v3, v5, v4)", "v3, v5, v4, v0)");
+        check_mask(&extra, 0b1000, true);
+        check_mask(&extra, 0, false);
+        check_mask(&extra, 0b1100, false);
+        check_mask(&extra, 0b1001, false);
+        check_mask(&extra.replace("v4, v0)", "v4, v2)"), 0b1000, false);
+        check_mask(&extra.replace("v4, v0)", "v4, v5)"), 0, true);
     }
 
     #[test]

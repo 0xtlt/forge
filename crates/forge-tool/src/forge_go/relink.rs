@@ -1,7 +1,8 @@
 //! Incremental internal PIE links. Go's main archive embeds its action ID
 //! twice, even if a source edit did not change any code or debug info.
 //! Reuse an identical layout, optionally replacing verified non-relocated
-//! MOVZ or MOVK immediates or a same-sized short string through a live relocation.
+//! MOVZ or MOVK immediates or a same-sized string literal through a live
+//! relocation, including verified inline uses of its final byte.
 //! All dependencies and all other object bytes must match.
 //! cmd/go still assigns the final content ID and signs the executable.
 //! See Go 1.27 cmd/link/internal/ld and cmd/go/internal/work/buildid.go.
@@ -39,7 +40,7 @@ pub(super) fn stock(args: &[String], flags: &str) -> bool {
     eligible(args, flags) && super::probes::stock_root().is_some()
 }
 
-/// Keep the default mode on the original compiler. As in the native
+/// Keep cache mode on the original compiler. As in the native
 /// driver, adjust only its GC policy, never the application's environment.
 pub(super) fn stock_heap(cmd: &mut Command, args: &[String]) {
     if env_var(ALLOW).as_deref() != Some("stock")
@@ -372,10 +373,20 @@ impl<'a> Link<'a> {
         let mut bytes = small(Path::new(main), MAX)?;
         let mut main_bytes = if bytes.len() <= 1 << 20 { bytes.clone() } else { Vec::new() };
         let ids = archive(&mut bytes, id, &version)?;
-        let words = immediate::take(&mut bytes, ids, id);
-        if words.is_none() {
+        let words = if let Some((code, protected)) = immediate::entry(&bytes, ids, id) {
+            // Keep the verified archive for literal edits independently
+            // of whether main also contains a MOVZ or MOVK.
+            let words = Immediates::mask_with_movk(&mut bytes[code], &protected);
+            if words.is_some() {
+                for at in ids {
+                    bytes[at..at + 41].fill(0);
+                }
+            }
+            words
+        } else {
             main_bytes.clear();
-        }
+            None
+        };
         let mut h = Hasher::derive_key("forge go darwin internal pie layout v5");
         h.field([u8::from(words.is_some())]);
         h.field(&tag);

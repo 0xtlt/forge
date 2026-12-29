@@ -242,7 +242,9 @@ fn arc(body: &str, flags: &str, optimized_clang: bool, expect: bool) {
     let mut l = forge_llvm_ir::lower_text(&src, &opts).unwrap_or_else(|e| panic!("{e}\n{body}"));
     let id = l.module.decls.func_by_name("forward").unwrap();
     let f = l.module.bodies[id.index()].as_mut().unwrap();
-    let changed = l.objc_forwarders.contains(&id) && forge_opt::objc::elide_forwarded_parameters(f, &l.module.decls);
+    let changed = l.objc_forwarders.iter().any(|&(candidate, scalars)| {
+        candidate == id && forge_opt::objc::elide_forwarded_parameters(f, &l.module.decls, scalars)
+    });
     assert_eq!(changed, expect, "{body}");
     let text = forge_ir::print::function_to_string(f, Some(&l.module.decls));
     assert_eq!(text.matches("call @objc_retain(").count(), if expect { 0 } else { 2 }, "{text}");
@@ -387,6 +389,147 @@ define void @f(ptr %o, ptr %value) {
         if guarded {
             let text = forge_ir::print::function_to_string(f, Some(&m.decls));
             assert!(text.contains("icmp eq"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn arc_forwards_scalars_and_nil_but_never_an_extra_ownership_token() {
+    let extra = FORWARD
+        .replace("order:", "test:error:count:other:context:")
+        .replace("ptr %b) {", "ptr %b, i64 %count) {")
+        .replace("ptr %x, ptr undef, ptr %y)", "ptr %ctx, ptr undef, ptr %x, ptr null, i64 %count, ptr %y, ptr null)");
+    for ty in ["zeroext i1", "signext i8", "i16", "i32", "i64", "float", "double"] {
+        let ret = ty.split_whitespace().last().unwrap();
+        let body = extra.replace("i64 @", &format!("{ty} @")).replace("ret i64 %r", &format!("ret {ret} %r"));
+        arc(&body, FLAGS, true, true);
+    }
+    for body in [
+        extra.replace("i64 %count, ptr %y", "ptr %a, ptr %y"),
+        extra.replace("i64 %count, ptr %y", "ptr %x, ptr %y"),
+        extra.replace("ptr %ctx, ptr undef", "ptr %a, ptr undef"),
+        extra.replace("  %r =", "  call void @use(ptr %x)\n  %r ="),
+        extra.replace("  ret i64", "  call void @use(ptr %x)\n  ret i64"),
+        extra.replace("ptr %y, ptr null)", "ptr %b, ptr null)"),
+        extra.replace("i64 @", "ptr @").replace("ret i64 %r", "ret ptr %r"),
+        extra.replace(", !clang.arc.no_objc_arc_exceptions !0", ""),
+    ] {
+        arc(&body, FLAGS, true, false);
+    }
+}
+
+#[test]
+fn arc_return_ownership_requires_the_same_object_and_an_unobservable_transfer() {
+    let body = r#"
+declare ptr @llvm.objc.retain(ptr)
+define ptr @f(ptr %a, ptr %b) {
+  %slot = alloca ptr, align 8
+  %result = alloca ptr, align 8
+  store ptr %a, ptr %slot
+  %x = load ptr, ptr %slot
+  %token = call ptr @llvm.objc.retain(ptr %x)
+  store ptr %token, ptr %result
+  %old = load ptr, ptr %slot
+  call void @llvm.objc.release(ptr %old), !clang.imprecise_release !0
+  %r = load ptr, ptr %result
+  %v = tail call ptr @llvm.objc.autoreleaseReturnValue(ptr %r)
+  ret ptr %v
+}
+!0 = !{}
+"#;
+    let header = arm64("macosx15.0.0");
+    assert_eq!(calls(&optimized_arc(&header, body, true)), ["objc_autoreleaseReturnValue"]);
+    for changed in [
+        body.replace("release(ptr %old)", "release(ptr %b)"),
+        body.replace("  %old =", "  call void @use(ptr %a)\n  %old ="),
+        body.replace("  %old =", "  call void (...) @llvm.objc.clang.arc.use(ptr %token)\n  %old ="),
+        body.replace("store ptr %token", "store volatile ptr %token"),
+        body.replace("  %old =", "  call void @use(ptr %result)\n  %old ="),
+        body.replace("load ptr, ptr %slot", "load volatile ptr, ptr %slot"),
+        body.replace(", !clang.imprecise_release !0", ""),
+        body.replace("ptr %b) {", "ptr %b) personality ptr @__objc_personality_v0 {"),
+        body.replace("@llvm.objc.retain(", "@objc_retain("),
+    ] {
+        let list = calls(&optimized_arc(&header, &changed, true));
+        assert!(list.iter().any(|n| n == "objc_retain") && list.iter().any(|n| n == "objc_release"), "{list:?}\n{changed}");
+    }
+}
+
+#[test]
+fn arc_drops_only_proven_nil_releases() {
+    let body = r#"
+define void @f(ptr %a) {
+  %slot = alloca ptr, align 8
+  store ptr null, ptr %slot
+  %old = load ptr, ptr %slot
+  store ptr %a, ptr %slot
+  call void @llvm.objc.release(ptr %old), !clang.imprecise_release !0
+  call void @llvm.objc.release(ptr null)
+  call void @llvm.objc.release(ptr %a)
+  ret void
+}
+!0 = !{}
+"#;
+    let header = arm64("macosx15.0.0");
+    assert_eq!(calls(&optimized_arc(&header, body, true)), ["objc_release"]);
+    assert_eq!(calls(&optimized_arc(&header, &body.replace("store ptr null", "store ptr %a"), true)), ["objc_release"; 2]);
+    assert_eq!(calls(&optimized_arc(&header, body, false)), ["objc_release"; 3]);
+}
+
+#[test]
+fn arc_nil_edge_requires_one_entrance_and_the_tested_value() {
+    let header = arm64("macosx15.0.0");
+    let body = r#"
+define void @f(ptr %a, ptr %b) {
+  %nil = icmp eq ptr %a, null
+  br i1 %nil, label %empty, label %full
+empty:
+  call void @llvm.objc.release(ptr %a), !clang.imprecise_release !0
+  ret void
+full:
+  call void @use(ptr %b)
+  ret void
+}
+!0 = !{}
+"#;
+    assert_eq!(calls(&optimized_arc(&header, body, true)), ["use"]);
+    for changed in [
+        body.replace("release(ptr %a)", "release(ptr %b)"),
+        body.replace("icmp eq", "icmp ne"),
+        body.replace("call void @use(ptr %b)\n  ret void", "br label %empty"),
+        body.replace("label %empty, label %full", "label %empty, label %empty"),
+    ] {
+        assert!(calls(&optimized_arc(&header, &changed, true)).iter().any(|name| name == "objc_release"), "{changed}");
+    }
+}
+
+#[test]
+fn arc_preserves_retain_autorelease_on_the_heap() {
+    let body = r#"
+declare ptr @llvm.objc.retainAutorelease(ptr returned)
+define ptr @f(ptr %a) {
+  %b = call ptr @llvm.objc.retainAutorelease(ptr %a)
+  ret ptr %b
+}
+"#;
+    for (header, enable, guard) in [
+        (arm64("macosx15.0.0"), true, true),
+        (arm64("macosx12.0.0"), true, false),
+        (arm64("macosx15.0.0"), false, false),
+        (INTEL.to_string(), true, false),
+    ] {
+        let m = optimized_arc(&header, body, enable);
+        assert_eq!(calls(&m), ["objc_retainAutorelease"]);
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        assert_eq!(f.layout.len(), if guard { 3 } else { 1 });
+        if guard {
+            let entry = f.layout[0];
+            let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.terminator(entry).unwrap()) else { panic!() };
+            let Some(InstData::Icmp { cc: forge_ir::IntCC::Slt, args: [value, zero] }) = f.value_inst_data(cond) else { panic!() };
+            assert_eq!(*value, f.block_params(entry)[0]);
+            assert_eq!(f.iconst_value(*zero), Some(0));
+            assert!(matches!(f.inst(f.block_insts(else_dest.block)[0]), InstData::Call { .. }));
+            assert!(matches!(f.inst(f.block_insts(then_dest.block)[0]), InstData::Return { .. }));
         }
     }
 }

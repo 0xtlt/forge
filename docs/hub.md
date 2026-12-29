@@ -212,9 +212,9 @@ func main() {
 }
 ```
 
-Run `forge run --go-mode=cache --explain-misses` or select
-`--go-mode=forge` for the existing Go compiler overlay. The default comes
-from `FORGE_GO` or `cache`. Both modes retain the Go scheduler, GC and
+Hub uses the Forge compiler overlay for Go packages by default.
+`--go-mode=cache` selects Go's compiler with the store. The flag overrides
+`FORGE_GO`, which takes precedence over `FORGE_GO_MODE`. Both modes retain the Go scheduler, GC and
 cgo transitions. Prefer slices for batch operations that amortize call cost.
 
 A provider uses the same `go_mod` and `package` keys with `iface` or

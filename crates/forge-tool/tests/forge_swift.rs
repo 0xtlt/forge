@@ -239,7 +239,13 @@ fn other_commands_their_exit_codes_and_signals_pass_through() {
 fn off_leaves_swiftc_and_the_store_untouched() {
     let (s, swiftc) = with_fake("off");
     let args = ["-O", "-c", "k.swift", "-o", "x.o"];
-    for (flags, envs) in [(&["--forge-mode=off"][..], &[][..]), (&[], &[("FORGE_SWIFT", "off")]), (&["--forge-mode=off"], &[("FORGE_SWIFT", "forge")])] {
+    for (flags, envs) in [
+        (&["--forge-mode=off"][..], &[][..]),
+        (&[], &[("FORGE_SWIFT", "off")]),
+        (&[], &[("FORGE_SWIFT_MODE", "off")]),
+        (&[], &[("FORGE_SWIFT", "off"), ("FORGE_SWIFT_MODE", "cache")]),
+        (&["--forge-mode=off"], &[("FORGE_SWIFT", "forge")]),
+    ] {
         let mut all = vec!["--forge-explain", "--forge-frontend", swiftc.as_str()];
         all.extend(flags);
         all.extend(args);
@@ -286,7 +292,7 @@ esac
     let frontend = FRONTEND.replace("source=$4", "source='k.swift b.swift'");
     common::write_executable(&s.path("tc/usr/bin/swift-frontend"), &frontend);
     let run = |before: &str| {
-        let args = ["--forge-explain", "--forge-frontend", &swiftc, "-O", "-j2", "-c", "k.swift", "b.swift"];
+        let args = ["--forge-mode=cache", "--forge-explain", "--forge-frontend", &swiftc, "-O", "-j2", "-c", "k.swift", "b.swift"];
         let out = s.forge(&args, &[("FAKE_OBJECT", &object), ("FAKE_DO", before)]);
         let said = text(&out.stderr);
         assert!(out.status.success(), "{said}");
@@ -309,7 +315,7 @@ fn the_store_keeps_only_what_the_frontend_wrote_for_the_files_it_read() {
     let forge = |args: &[&str], envs: &[(&str, &str)]| {
         let mut all = vec!["--forge-explain", "--forge-frontend", swiftc.as_str(), "-O", "-c", "k.swift"];
         all.extend(args);
-        let mut with = vec![("FAKE_OBJECT", object.as_str())];
+        let mut with = vec![("FORGE_SWIFT_MODE", "cache"), ("FAKE_OBJECT", object.as_str())];
         with.extend(envs);
         let out = s.forge(&all, &with);
         assert!(out.status.success(), "{}", text(&out.stderr));
@@ -399,7 +405,7 @@ fn signals_stop_the_build_and_leave_nothing_behind() {
     let spawn = |ignore: Option<i32>, what: &str| {
         let _ = fs::remove_file(&ready);
         let mut cmd = s.command(FORGE);
-        cmd.args(["swiftc", "--forge-frontend", &swiftc, "-O", "-c", "k.swift"]).env("FAKE_OBJECT", &object).env("FAKE_DO", what);
+        cmd.args(["swiftc", "--forge-mode=cache", "--forge-frontend", &swiftc, "-O", "-c", "k.swift"]).env("FAKE_OBJECT", &object).env("FAKE_DO", what);
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
         // The tests may run with one ignored (`nohup`).
         use std::os::unix::process::CommandExt;
@@ -478,8 +484,8 @@ fn same_as_swiftc(s: &Scratch, swiftc: &Path, args: &[&str], sources: &[&str]) -
     all.extend(sources);
     let out = s.command(swiftc).args(&all).args(["-o", "stock"]).output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
-    let mut forge = vec!["--forge-mode=forge"];
-    forge.extend(&all);
+    // Supported optimized objects must use Forge without a mode switch.
+    let mut forge = all;
     forge.extend(["-o", "forged"]);
     let said = s.explain(&forge);
     let (want, got) = (s.run("stock"), s.run("forged"));
@@ -725,7 +731,7 @@ fn main() {
     all.extend(args);
     let said = s.explain(&all);
     assert!(said.contains("no .forge.ir") && !sections("kernels.o").contains("__forge_ir"), "{said}");
-    // swiftc's code has none: the default mode gives the very object swiftc
+    // swiftc's code has none: cache mode gives the very object swiftc
     // makes. (But for the hash swiftc keeps there of its own options, which
     // say where the object goes.)
     let object = || {
@@ -735,10 +741,10 @@ fn main() {
         bytes[at as usize..(at + size) as usize].fill(0);
         bytes
     };
-    s.explain(&args);
-    let by_default = object();
+    s.explain(&[&["--forge-mode=cache"][..], &args].concat());
+    let cached = object();
     assert!(s.command(&swiftc).args(args).status().unwrap().success());
-    assert!(object() == by_default, "not the object of swiftc");
+    assert!(object() == cached, "not the object of swiftc");
 }
 
 #[test]
@@ -1256,7 +1262,7 @@ fn driver_plan_is_bound_to_the_request_and_build_and_rejects_corruption() {
     let build = |args: &[&str], env: &[(&str, &str)], hit: bool| {
         let queries = || fs::read_to_string(s.path("home/queries")).unwrap_or_default().lines().count();
         let n = queries();
-        let out = s.forge(&[&["--forge-explain", "--forge-frontend", &swiftc, "-O", "-c"][..], args].concat(),
+        let out = s.forge(&[&["--forge-mode=cache", "--forge-explain", "--forge-frontend", &swiftc, "-O", "-c"][..], args].concat(),
             &[&[("FAKE_OBJECT", object.as_str())][..], env].concat());
         let said = text(&out.stderr);
         assert!(out.status.success(), "{said}");
@@ -1313,7 +1319,7 @@ fn driver_plan_is_bound_to_the_request_and_build_and_rejects_corruption() {
 #[test]
 fn simultaneous_plan_writers_publish_a_complete_record() {
     let Some((s, swiftc, object)) = with_plan("race") else { return };
-    let launch = || s.command(FORGE).args(["swiftc", "--forge-explain", "--forge-frontend", &swiftc, "-O", "-c", "k.swift"])
+    let launch = || s.command(FORGE).args(["swiftc", "--forge-mode=cache", "--forge-explain", "--forge-frontend", &swiftc, "-O", "-c", "k.swift"])
         .env("FAKE_OBJECT", &object).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let children: Vec<_> = (0..6).map(|_| launch()).collect();
     for child in children {
@@ -1644,7 +1650,7 @@ impl Package<'_> {
 
     fn swift(&self, program: &str, args: &[&str]) -> Output {
         let mut cmd = self.s.command(program);
-        cmd.current_dir(&self.dir).env("FORGE_SWIFT", "forge").args(args);
+        cmd.current_dir(&self.dir).args(args);
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{args:?}: {:?}\n{}\n{}", out.status, text(&out.stdout), text(&out.stderr));
         out
@@ -2068,7 +2074,7 @@ fn rust_builds_do_not_see_swift_s_settings() {
     write_crate(&s, &files);
     let said = forge_build(&s, &plugin, &[]);
     assert!(said.contains("0 units from the store, 2 compiled"), "{said}");
-    for envs in [&[("FORGE_SWIFT", "forge"), ("FORGE_SWIFT_BIN", "/no/swiftc")][..], &[("FORGE_SWIFT", "off")], &[]] {
+    for envs in [&[("FORGE_SWIFT", "forge"), ("FORGE_SWIFT_BIN", "/no/swiftc")][..], &[("FORGE_SWIFT", "off")], &[("FORGE_SWIFT_MODE", "cache")], &[]] {
         let said = forge_build(&s, &plugin, envs);
         assert!(said.contains("2 units from the store (") && said.contains(", 0 compiled"), "{envs:?} {said}");
     }
@@ -2155,7 +2161,7 @@ echo "$LIB" > "$4"
 "#,
     );
     let run = |flag: &str, extra: &[(&str, &str)]| {
-        let args = ["--forge-explain", "--forge-frontend", &swiftc, "-O", flag, "k.swift"];
+        let args = ["--forge-mode=cache", "--forge-explain", "--forge-frontend", &swiftc, "-O", flag, "k.swift"];
         let mut env = vec![("FAKE_OBJECT", object.as_str())];
         env.extend_from_slice(extra);
         let out = s.forge(&args, &env);
@@ -2212,7 +2218,7 @@ fn linux_swiftpm_rebuilds_after_clean_and_tracks_c_imports() {
         let command = |forge: bool| {
             let mut cmd = s.command(if forge { FORGE } else { "swift" });
             if forge {
-                cmd.args(["swift", "--forge-explain"]);
+                cmd.args(["swift", "--forge-mode=cache", "--forge-explain"]);
             }
             let out = cmd.current_dir(&pkg.dir).args(build).output().unwrap();
             assert!(out.status.success(), "{}\n{}", text(&out.stdout), text(&out.stderr));
@@ -2261,7 +2267,7 @@ fn native_debug_objects_are_reusable_and_separate_from_release() {
         assert_eq!(want, ("42\n".into(), Some(0), None));
         for pass in 0..2 {
             fs::remove_file(s.path("work/app")).unwrap();
-            let said = s.explain(&args);
+            let said = s.explain(&[&["--forge-mode=cache"][..], &args].concat());
             // The driver can spell the default and an explicit -Onone
             // identically. Either way a second build must restore both.
             if pass == 1 {
@@ -2273,7 +2279,7 @@ fn native_debug_objects_are_reusable_and_separate_from_release() {
         }
     }
     s.write("lib.swift", "func value() -> Int { 43 }\n");
-    let said = s.explain(&["--forge-mode=forge", "-Onone", "-module-name", "App", "-j2", "main.swift", "lib.swift", "-o", "app"]);
+    let said = s.explain(&["-Onone", "-module-name", "App", "-j2", "main.swift", "lib.swift", "-o", "app"]);
     assert!(!said.contains("compiled by Forge") && !said.contains("from the store"), "{said}");
     assert_eq!(s.run("app"), ("43\n".into(), Some(0), None));
 }

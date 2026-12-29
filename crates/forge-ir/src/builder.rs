@@ -160,6 +160,13 @@ impl<'a> FunctionBuilder<'a> {
         self.cur
     }
 
+    /// Return the source of the sole incoming edge, once all edges are known.
+    pub fn single_predecessor(&self, block: Block) -> Option<Block> {
+        let state = self.ssa.blocks.get(block.index())?;
+        let &[(pred, _)] = state.preds.as_slice() else { return None };
+        state.sealed.then_some(pred)
+    }
+
     /// True if the current block already ends in a terminator.
     pub fn is_filled(&self) -> bool {
         self.cur.is_none_or(|b| self.func.terminator(b).is_some())

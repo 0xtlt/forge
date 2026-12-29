@@ -8,9 +8,9 @@
 //! fresh CI worker takes the packages another build compiled from the store.
 //!
 //! * `off` (`FORGE_GO=off`, `--forge-mode=off`): `go` runs untouched.
-//! * `cache`, the default: `GOCACHEPROG` is this binary
+//! * `cache`: `GOCACHEPROG` is this binary
 //!   (`forge go --forge-internal-cacheprog`), unless the user has one.
-//! * `forge`: the same, and the user's packages are compiled by the
+//! * `forge` (the build default): the same, and the user's packages are compiled by the
 //!   toolchain's own compiler built with Forge's code generation
 //!   ([`overlay`]): a function that matches one of a few verified shapes gets
 //!   Forge's AArch64 or x86-64 code ahead of Go's, behind guards that send
@@ -65,6 +65,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::hash::{self, Hasher};
+use crate::ir_front_end::{Mode, driver_mode};
 use crate::private_tmp::PrivateDir;
 use crate::sha256::Sha256;
 use crate::store::{self, Manifest, Output, RestorePolicy, Store};
@@ -93,6 +94,7 @@ mod x64;
 
 /// `FORGE_GO=off|cache|forge`.
 pub(crate) const MODE_ENV: &str = "FORGE_GO";
+pub(crate) const MODE_ALIAS: &str = "FORGE_GO_MODE";
 /// The trust scope of the entries a build reads and writes: builds of one
 /// scope never read what another wrote.
 pub(crate) const SCOPE_ENV: &str = "FORGE_GO_SCOPE";
@@ -104,7 +106,7 @@ const SDK_ENV: &str = "FORGE_GO_SDK";
 /// profile. None reaches a Rust compilation: the plugin knows them (`lto.rs`)
 /// and the front-end keeps them out of keys.
 #[cfg(test)]
-pub(crate) const SETTINGS: &[&str] = &[MODE_ENV, SCOPE_ENV, PROFILE_ENV, "FORGE_GO_NOOP", SDK_ENV];
+pub(crate) const SETTINGS: &[&str] = &[MODE_ENV, MODE_ALIAS, SCOPE_ENV, PROFILE_ENV, "FORGE_GO_NOOP", SDK_ENV];
 
 /// The store root of the helper, as `forge go` resolved it.
 const STORE_ENV: &str = "__FORGE_GO_STORE";
@@ -183,45 +185,12 @@ const BASE64_LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPu
     base64::engine::GeneralPurposeConfig::new().with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    /// The go command alone.
-    Off,
-    /// The go command, with the store as its cache.
-    Cache,
-    /// `Cache`, and Forge's code generation for the user's packages.
-    Forge,
-}
-
-impl Mode {
-    fn from_name(name: &str) -> Option<Mode> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Mode::Off),
-            "cache" => Some(Mode::Cache),
-            "forge" => Some(Mode::Forge),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Mode::Off => "off",
-            Mode::Cache => "cache",
-            Mode::Forge => "forge",
-        }
-    }
-}
-
-/// The mode `FORGE_GO` asks for, and a note when it is not one.
-fn mode_from_env(value: Option<&OsStr>) -> (Mode, Option<String>) {
-    match value.map(OsStr::to_str) {
-        None => (Mode::Cache, None),
-        Some(Some(v)) if v.trim().is_empty() => (Mode::Cache, None),
-        Some(Some(v)) => match Mode::from_name(v) {
-            Some(mode) => (mode, None),
-            None => (Mode::Cache, Some(format!("{MODE_ENV}={v} is not `off`, `cache` or `forge`: using `cache`"))),
-        },
-        Some(None) => (Mode::Cache, Some(format!("{MODE_ENV} is not Unicode: using `cache`"))),
+// Do not bootstrap a compiler for metadata queries. An explicit forge
+// setting still works with "go version" to prepare or verify the compiler.
+fn default_mode(action: Option<&str>) -> Mode {
+    match action {
+        Some("build" | "test" | "run" | "install" | "vet") => Mode::Forge,
+        _ => Mode::Cache,
     }
 }
 
@@ -233,11 +202,12 @@ Runs the go command (`go` on PATH) with Forge's build store as Go's build cache
 what another build compiled. Everything after the Forge options goes to the go
 command unchanged: `forge go build ./...`, `forge go test -run X ./...`.
 
-  --forge-mode=MODE   cache: Go's build cache in the store (the default); off: the
-                      go command alone, untouched; forge: cache, and your packages
-                      compiled by Go's compiler with Forge's code generation (arm64
-                      and amd64, on darwin or linux, Go 1.24 or later; the compiler
-                      is built once per Go toolchain). Default: FORGE_GO, or cache
+  --forge-mode=MODE   forge (default for builds): cache and Forge code generation
+                      for your packages on arm64 and amd64, Darwin or Linux,
+                      Go 1.24 or later. The compiler builds once per toolchain.
+                      If setup fails, Go compiles with the cache and a diagnostic.
+                      cache: Go's compiler and the store. off: Go alone.
+                      Environment: FORGE_GO, then FORGE_GO_MODE
   --forge-install-compiler DIR
                       install a compiler for this GOROOT in a new directory.
                       Set FORGE_GO_SDK to its absolute path for forge mode
@@ -331,65 +301,151 @@ fn run_target(args: &[String]) -> i32 {
     run(cmd)
 }
 
-// Only cmd/go options affect our runner. Stop at the first package or
-// source file and skip separate option values, even ones starting with '-'.
-fn run_flags(args: &[String]) -> impl Iterator<Item = &str> {
-    let mut args = args.iter().map(String::as_str);
-    std::iter::from_fn(move || {
-        let arg = args.next()?;
-        if !arg.starts_with('-') || matches!(arg, "-" | "--") {
-            return None;
-        }
-        if matches!(
-            arg.trim_start_matches('-'),
-            "C" | "p"
-                | "asmflags"
-                | "compiler"
-                | "buildmode"
-                | "gcflags"
-                | "gccgoflags"
-                | "mod"
-                | "modfile"
-                | "overlay"
-                | "installsuffix"
-                | "ldflags"
-                | "pgo"
-                | "pkgdir"
-                | "tags"
-                | "covermode"
-                | "coverpkg"
-                | "debug-actiongraph"
-                | "debug-runtime-trace"
-                | "debug-trace"
-        ) {
-            args.next();
-        }
-        Some(arg)
-    })
-    .fuse()
+// cmd/go consumes a separate value even if it looks like another flag.
+// Unknown flags (including custom vet and test flags) may have either
+// arity. Leave the whole invocation to Go instead of guessing.
+fn takes_value(action: &str, name: &str) -> Option<bool> {
+    match name {
+        "C" | "p" | "asmflags" | "compiler" | "buildmode" | "gcflags" | "gccgoflags" | "mod" | "modfile" | "overlay"
+        | "installsuffix" | "ldflags" | "pgo" | "pkgdir" | "tags" | "toolexec" | "debug-actiongraph" | "debug-runtime-trace" | "debug-trace" => Some(true),
+        "a" | "n" | "v" | "x" | "asan" | "buildvcs" | "json" | "linkshared" | "modcacherw" | "msan" | "race" | "trimpath" | "work" => Some(false),
+        "covermode" | "coverpkg" if action != "vet" => Some(true),
+        "cover" if action != "vet" => Some(false),
+        "o" if matches!(action, "build" | "test") => Some(true),
+        "exec" if matches!(action, "run" | "test") => Some(true),
+        "vet" if action == "test" => Some(true),
+        "c" if action == "test" => Some(false),
+        "c" | "vettool" if action == "vet" => Some(true),
+        "diff" if action == "vet" => Some(false),
+        _ if action == "test" => match name.strip_prefix("test.").unwrap_or(name) {
+            "bench" | "benchtime" | "blockprofile" | "blockprofilerate" | "count" | "coverprofile" | "cpu" | "cpuprofile" | "fuzz"
+            | "fuzzminimizetime" | "fuzztime" | "list" | "memprofile" | "memprofilerate" | "mutexprofile" | "mutexprofilefraction"
+            | "outputdir" | "parallel" | "run" | "shuffle" | "skip" | "timeout" | "trace" => Some(true),
+            "artifacts" | "benchmem" | "failfast" | "fullpath" | "short" | "v" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
-// Match the standard library action IDs on the first build. GOFLAGS is
-// parsed before explicit command flags. A package ends the build flags.
-fn trimpath(args: &[String], goflags: &str) -> bool {
-    let defaults = quoted_split(goflags).unwrap_or_default();
-    let options = args.get(subcommand(args) + 1..).unwrap_or_default();
-    defaults.iter().map(String::as_str).chain(run_flags(options)).fold(false, |enabled, arg| {
-        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else { return enabled };
-        match flag {
-            "trimpath" => true,
-            _ => match flag.strip_prefix("trimpath=") {
-                Some("1" | "t" | "T" | "true" | "TRUE" | "True") => true,
-                Some("0" | "f" | "F" | "false" | "FALSE" | "False") => false,
-                _ => enabled,
-            },
-        }
-    })
+fn flag_parts(arg: &str) -> Option<(&str, Option<&str>)> {
+    let flag = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    let (name, value) = flag.split_once('=').map_or((flag, None), |(n, v)| (n, Some(v)));
+    (!name.is_empty() && !name.starts_with('-')).then_some((name, value))
 }
 
-fn has_toolexec(args: &[String]) -> bool {
-    let i = subcommand(args);
-    if args.get(i).is_some_and(|s| s == "run") { run_flags(&args[i + 1..]).any(is_toolexec_flag) } else { args.iter().any(|arg| is_toolexec_flag(arg)) }
+fn go_bool(value: Option<&str>) -> Option<bool> {
+    match value {
+        None | Some("1" | "t" | "T" | "true" | "TRUE" | "True") => Some(true),
+        Some("0" | "f" | "F" | "false" | "FALSE" | "False") => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct DriverFlags {
+    dry_run: Option<bool>,
+    trimpath: Option<bool>,
+    help: bool,
+    toolexec: bool,
+    native_run: bool,
+    // Indices of the flags themselves, never their separate values.
+    gcflags: Vec<usize>,
+}
+
+impl DriverFlags {
+    fn record(&mut self, name: &str, value: Option<&str>) -> Option<()> {
+        match name {
+            "n" => self.dry_run = Some(go_bool(value)?),
+            "trimpath" => self.trimpath = Some(go_bool(value)?),
+            "h" | "help" => self.help = true,
+            "toolexec" => self.toolexec = true,
+            "exec" | "x" => self.native_run = true,
+            _ => {}
+        }
+        Some(())
+    }
+
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut flags = Self::default();
+        let cmd = subcommand(args);
+        let action = args.get(cmd).map(String::as_str);
+        if default_mode(action) != Mode::Forge {
+            flags.toolexec = args.iter().any(|arg| is_toolexec_flag(arg));
+            return Some(flags);
+        }
+        let action = action?;
+        let mut i = cmd + 1;
+        let mut packages = false;
+        while let Some(arg) = args.get(i) {
+            if arg == "--" || (action == "test" && matches!(arg.as_str(), "-args" | "--args")) {
+                break;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                // Only test accepts flags after its package list. A second
+                // positional group belongs to the test binary.
+                if action != "test" || packages {
+                    break;
+                }
+                packages = true;
+                while args.get(i).is_some_and(|s| !s.starts_with('-') || s == "-") {
+                    i += 1;
+                }
+                continue;
+            }
+            let (name, value) = flag_parts(arg)?;
+            flags.record(name, value)?;
+            if flags.help {
+                break;
+            }
+            if name == "gcflags" {
+                flags.gcflags.push(i);
+            }
+            // An unknown test flag also changes where the package list ends.
+            let separate = match takes_value(action, name) {
+                Some(takes_value) => takes_value && value.is_none(),
+                None if action == "vet" && value.is_some() => false, // Analyzer option with an explicit value.
+                None => return None,
+            };
+            if separate {
+                i += 1;
+                args.get(i)?;
+            }
+            i += 1;
+        }
+        Some(flags)
+    }
+
+    // GOFLAGS has one quoted word per option. Go applies these defaults
+    // before explicit flags, including an explicit -n=false.
+    fn apply_defaults(&mut self, goflags: &str) -> Option<()> {
+        let mut defaults = Self::default();
+        for arg in quoted_split(goflags)? {
+            let (name, value) = flag_parts(&arg)?;
+            defaults.record(name, value)?;
+        }
+        self.dry_run = self.dry_run.or(defaults.dry_run);
+        self.trimpath = self.trimpath.or(defaults.trimpath);
+        self.help |= defaults.help;
+        self.native_run |= defaults.native_run || defaults.toolexec;
+        Some(())
+    }
+
+    fn skip_setup(&self) -> bool {
+        self.help || self.dry_run == Some(true)
+    }
+
+    fn mark_args(&self, args: &[String], mark: &str) -> Vec<String> {
+        let mut out = args.to_vec();
+        for &i in &self.gcflags {
+            if let Some((flag, value)) = args[i].split_once('=') {
+                out[i] = format!("{flag}={}", mark_gcflags(value, mark));
+            } else {
+                out[i + 1] = mark_gcflags(&args[i + 1], mark);
+            }
+        }
+        out
+    }
 }
 
 fn host_target(name: &str, value: &str) -> bool {
@@ -408,15 +464,10 @@ fn host_target(name: &str, value: &str) -> bool {
     }
 }
 
-fn run_prefix(exe: Option<&str>, args: &[String], file: &GoEnvFile) -> Option<String> {
-    // Do not override a user runner, automatic cross-target execution,
-    // a dry run or printed commands, including any from GOFLAGS.
-    let flags = go_setting(&env_var, file, "GOFLAGS").unwrap_or_default();
-    if ["GOOS", "GOARCH"].iter().any(|k| go_setting(&env_var, file, k).is_some_and(|v| !host_target(k, &v)))
-        || run_flags(args).chain(quoted_split(&flags)?.iter().map(String::as_str)).any(|arg| {
-            let flag = arg.trim_start_matches('-').split('=').next();
-            arg.starts_with('-') && matches!(flag, Some("exec" | "n" | "x" | "toolexec"))
-        })
+fn run_prefix(exe: Option<&str>, flags: &DriverFlags, file: &GoEnvFile) -> Option<String> {
+    // Don't override a user runner, automatic cross-target execution or printed commands.
+    if flags.native_run || flags.toolexec || flags.skip_setup()
+        || ["GOOS", "GOARCH"].iter().any(|k| go_setting(&env_var, file, k).is_some_and(|v| !host_target(k, &v)))
     {
         return None;
     }
@@ -452,11 +503,10 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let (from_env, note) = mode_from_env(std::env::var_os(MODE_ENV).as_deref());
-    if let Some(note) = note {
-        eprintln!("forge: note: {note}");
-    }
-    let mode = parsed.mode.unwrap_or(from_env);
+    let index = subcommand(&parsed.rest);
+    let action = parsed.rest.get(index).map(String::as_str);
+    let default = default_mode(action);
+    let mode = driver_mode(parsed.mode, MODE_ENV, MODE_ALIAS, default);
     if mode == Mode::Off {
         if parsed.explain {
             eprintln!("forge go: mode off: the go command runs alone");
@@ -468,7 +518,6 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
     let started = Instant::now();
     let report = parsed.explain || forge::ir::time::enabled();
     let exe = std::env::current_exe().ok().and_then(|exe| exe.into_os_string().into_string().ok());
-    let index = subcommand(&parsed.rest);
     let at = if index == 0 { 1 } else { 0 };
     let dir = match parsed.rest.get(at).map(String::as_str) {
         Some("-C" | "--C") => parsed.rest.get(at + 1).map(String::as_str),
@@ -483,15 +532,20 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
         }
         run(command)
     };
-    let action = parsed.rest.get(index).map(String::as_str);
     if matches!(action, Some("generate" | "tool")) {
+        return native();
+    }
+    let Some(mut flags) = DriverFlags::parse(&parsed.rest) else { return native() };
+    let goflags = env_var("GOFLAGS");
+    // Avoid even the toolchain probe for explicit help and dry runs.
+    if default == Mode::Forge && (goflags.as_deref().is_some_and(|s| flags.apply_defaults(s).is_none()) || flags.skip_setup()) {
         return native();
     }
     // A launcher or automatic toolchain selection can change GOROOT.
     // Reuse the selected compiler's query for the distribution defaults
     // before exporting GOFLAGS. Never run this probe in a cache helper.
     let compiler_env =
-        (mode == Mode::Forge).then(|| if has_toolexec(&parsed.rest) { Err("-toolexec is on the command line".into()) } else { overlay::GoEnv::query(dir) });
+        (mode == Mode::Forge).then(|| if flags.toolexec { Err("-toolexec is on the command line".into()) } else { overlay::GoEnv::query(dir) });
     let launched = std::cell::OnceCell::new();
     let launch = || launched.get_or_init(|| launcher_root(dir)).clone();
     let selected = match &compiler_env {
@@ -500,8 +554,15 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
         _ => None,
     };
     let file = GoEnvFile::in_dir(&env_var, Path::new(dir.unwrap_or(".")), selected, launch);
+    // The selected toolchain or the user's go env file may also supply GOFLAGS.
+    if default == Mode::Forge && goflags.is_none()
+        && let Some(value) = go_setting(&env_var, &file, "GOFLAGS")
+        && (flags.apply_defaults(&value).is_none() || flags.skip_setup())
+    {
+        return native();
+    }
     let runner = match action {
-        Some("run") => match run_prefix(exe.as_deref(), &parsed.rest[index + 1..], &file) {
+        Some("run") => match run_prefix(exe.as_deref(), &flags, &file) {
             Some(prefix) => Some(prefix),
             None => return native(),
         },
@@ -509,7 +570,7 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
     };
     let mut forge = Err(String::new());
     if let Some(env) = compiler_env {
-        forge = env.and_then(|env| forge_run(exe.as_deref(), &parsed, &file, env));
+        forge = env.and_then(|env| forge_run(exe.as_deref(), &parsed, flags.trimpath.unwrap_or(false), env));
     } else if !parsed.only.is_empty() {
         eprintln!("forge: note: --forge-go-only does nothing in mode {}", mode.name());
     }
@@ -520,13 +581,13 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
         && relink::stock(&parsed.rest, &go_setting(&env_var, &file, "GOFLAGS").unwrap_or_default());
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let stock_link = false;
-    let mut plan = setup(exe.as_deref(), |name| go_setting(&env_var, &file, name), report || mark.is_some() || stock_link, mark, &parsed.rest);
+    let mut plan = setup(exe.as_deref(), |name| go_setting(&env_var, &file, name), report || mark.is_some() || stock_link, mark, flags.toolexec);
     if forge.is_ok() && plan.goflags.is_none() {
         forge = Err("GOFLAGS cannot carry Forge's -toolexec".into());
     }
     let mut command = Command::new("go");
     let mut argv = match &forge {
-        Ok(f) => mark_args(&parsed.rest, &f.mark),
+        Ok(f) => flags.mark_args(&parsed.rest, &f.mark),
         Err(_) => parsed.rest.clone(),
     };
     if let Some(prefix) = runner {
@@ -609,7 +670,7 @@ pub(crate) fn cmd(args: &[String]) -> i32 {
         command.env(STATS_ENV, stats.path());
     } else {
         if let Some(ForgeState::Off(why)) = forge_state {
-            eprintln!("forge go: note: Forge's code generation is off for this command ({why}): Go's compiler runs alone");
+            eprintln!("forge go: note: Forge's code generation is off for this command ({why}): falling back to cache mode with Go's compiler");
         }
         for note in &plan.notes {
             eprintln!("forge go: {note}");
@@ -671,14 +732,13 @@ struct ForgeRun {
 
 /// Forge's compiler for the toolchain the go command would use, built if
 /// needed, or why there is none for this command.
-fn forge_run(exe: Option<&str>, args: &GoArgs, file: &GoEnvFile, env: overlay::GoEnv) -> Result<ForgeRun, String> {
-    let (only, args, explain) = (&args.only, &args.rest, args.explain);
+fn forge_run(exe: Option<&str>, args: &GoArgs, trim: bool, env: overlay::GoEnv) -> Result<ForgeRun, String> {
+    let (only, explain) = (&args.only, args.explain);
     let exe = exe.ok_or("the path of forge is not Unicode")?;
     if let Some(why) = env.unsupported() {
         return Err(why);
     }
     let home = std::path::absolute(store::forge_home()).map_err(|e| format!("FORGE_HOME: {e}"))?;
-    let trim = trimpath(args, &go_setting(&env_var, file, "GOFLAGS").unwrap_or_default());
     let compiler = overlay::ensure(&env, &home, trim)?;
     if explain && compiler.installed {
         eprintln!("forge go: installed compiler {}", compiler.path.display());
@@ -694,34 +754,6 @@ fn forge_run(exe: Option<&str>, args: &GoArgs, file: &GoEnvFile, env: overlay::G
 /// to Go.
 fn mark_gcflags(value: &str, mark: &str) -> String {
     if value.trim().is_empty() { value.to_string() } else { format!("{value} {MARK_FLAG}{mark}") }
-}
-
-/// The go command's arguments with the mark in each `-gcflags` among the
-/// flags of the subcommand (until its first other argument: after it, a
-/// flag may be a program's).
-fn mark_args(args: &[String], mark: &str) -> Vec<String> {
-    let mut out = args.to_vec();
-    let mut i = subcommand(args) + 1;
-    let test = out.get(i - 1).is_some_and(|s| s == "test");
-    while i < out.len() {
-        let arg = out[i].as_str();
-        // go test gives every argument following -args to the test binary.
-        if arg == "--" || !arg.starts_with('-') || (test && matches!(arg, "-args" | "--args")) {
-            break;
-        }
-        if arg == "-gcflags" || arg == "--gcflags" {
-            if let Some(value) = out.get_mut(i + 1) {
-                *value = mark_gcflags(value, mark);
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("-gcflags=").or_else(|| arg.strip_prefix("--gcflags=")) {
-            out[i] = format!("-gcflags={}", mark_gcflags(value, mark));
-        }
-        i += 1;
-    }
-    out
 }
 
 /// The user's `GOFLAGS` behind the mark for all packages but the standard
@@ -958,7 +990,7 @@ struct Setup {
 /// `user(name)`: the value of a setting of the go command, as `go env`
 /// would say (the environment, then the go env file). `toolexec`: run the
 /// tools through Forge's wrapper; `mark`: Forge's mark in `forge` mode.
-fn setup(exe: Option<&str>, user: impl Fn(&str) -> Option<String>, toolexec: bool, mark: Option<&str>, args: &[String]) -> Setup {
+fn setup(exe: Option<&str>, user: impl Fn(&str) -> Option<String>, toolexec: bool, mark: Option<&str>, has_toolexec: bool) -> Setup {
     let mut s = Setup::default();
     let Some(exe) = exe else {
         s.notes.push("the path of forge is not Unicode: the go command keeps its own cache".into());
@@ -974,7 +1006,7 @@ fn setup(exe: Option<&str>, user: impl Fn(&str) -> Option<String>, toolexec: boo
     if !toolexec {
         return s;
     }
-    if has_toolexec(args) {
+    if has_toolexec {
         s.notes.push("-toolexec is on the command line: the tools that ran are not counted".into());
         return s;
     }
@@ -1343,7 +1375,7 @@ impl Report<'_> {
                     line(format!("codegen: for {only} only"));
                 }
             }
-            Some(ForgeState::Off(why)) => line(format!("mode forge: Forge's code generation is off for this command ({why}): Go's compiler ran alone, with the cache below")),
+            Some(ForgeState::Off(why)) => line(format!("mode forge: Forge's code generation is off for this command ({why}): fell back to cache mode with Go's compiler")),
             None => {}
         }
         match (self.kept_cacheprog, self.store) {
@@ -2829,14 +2861,14 @@ mod tests {
     }
 
     #[test]
-    fn forge_go_picks_the_mode() {
-        assert_eq!(mode_from_env(None), (Mode::Cache, None));
-        assert_eq!(mode_from_env(Some(OsStr::new(""))), (Mode::Cache, None));
-        assert_eq!(mode_from_env(Some(OsStr::new("off"))), (Mode::Off, None));
-        assert_eq!(mode_from_env(Some(OsStr::new(" Forge "))), (Mode::Forge, None));
-        let (mode, note) = mode_from_env(Some(OsStr::new("fast")));
-        assert_eq!(mode, Mode::Cache);
-        assert!(note.unwrap().contains("FORGE_GO=fast"));
+    fn builds_default_to_forge_and_queries_skip_compiler_setup() {
+        for action in ["build", "test", "run", "install", "vet"] {
+            assert_eq!(default_mode(Some(action)), Mode::Forge);
+        }
+        for action in ["version", "env", "help", "clean", "tool", "mod"] {
+            assert_eq!(default_mode(Some(action)), Mode::Cache);
+        }
+        assert_eq!(default_mode(None), Mode::Cache);
     }
 
     #[test]
@@ -2872,26 +2904,25 @@ mod tests {
     #[test]
     fn setup_keeps_the_users_helper_and_their_toolexec() {
         let none = |_: &str| None;
-        let args = strings(&["build", "./..."]);
-        let s = setup(Some("/f/forge"), none, false, None, &args);
+        let s = setup(Some("/f/forge"), none, false, None, false);
         assert_eq!(s.cacheprog.as_deref(), Some("/f/forge go --forge-internal-cacheprog"));
         assert_eq!((s.goflags, s.kept_cacheprog), (None, None));
         let theirs = |name: &str| (name == "GOCACHEPROG").then(|| "my-cacher --dir x".to_string());
-        let s = setup(Some("/f/forge"), theirs, true, None, &args);
+        let s = setup(Some("/f/forge"), theirs, true, None, false);
         assert_eq!((s.cacheprog, s.kept_cacheprog.as_deref()), (None, Some("my-cacher --dir x")));
         assert_eq!(s.goflags.as_deref(), Some("\"-toolexec=/f/forge go --forge-internal-toolexec\""));
         let flags = |name: &str| (name == "GOFLAGS").then(|| "-toolexec=strace -mod=mod".to_string());
-        let s = setup(Some("/f/forge"), flags, true, None, &args);
+        let s = setup(Some("/f/forge"), flags, true, None, false);
         assert_eq!(s.next_toolexec.as_deref(), Some("strace"));
         assert_eq!(quoted_split(s.goflags.as_deref().unwrap()).unwrap(), strings(&["-mod=mod", "-toolexec=/f/forge go --forge-internal-toolexec"]));
         // On the command line it wins over GOFLAGS: nothing is counted.
         for flag in ["-toolexec=x", "--toolexec", "-toolexec"] {
-            let s = setup(Some("/f/forge"), none, true, None, &strings(&["build", flag, "y", "."]));
+            let s = setup(Some("/f/forge"), none, true, None, DriverFlags::parse(&strings(&["build", flag, "y", "."])).unwrap().toolexec);
             assert_eq!(s.goflags, None);
             assert!(s.notes[0].contains("-toolexec"), "{flag}");
         }
         assert!(!is_toolexec_flag("-toolexecx") && !is_toolexec_flag("toolexec"));
-        let s = setup(None, none, true, None, &args);
+        let s = setup(None, none, true, None, false);
         assert_eq!((s.cacheprog, s.goflags), (None, None));
     }
 
@@ -2921,7 +2952,11 @@ mod tests {
 
     #[test]
     fn bootstrap_matches_the_effective_build_trimpath_setting() {
-        let check = |command: &str, flags| trimpath(&command.split_whitespace().map(str::to_string).collect::<Vec<_>>(), flags);
+        let check = |command: &str, defaults: &str| {
+            let mut flags = DriverFlags::parse(&command.split_whitespace().map(str::to_string).collect::<Vec<_>>()).unwrap();
+            flags.apply_defaults(defaults).unwrap();
+            flags.trimpath.unwrap_or(false)
+        };
         assert!(!check("build ./cmd", ""));
         assert!(check("build -p 2 -trimpath .", ""));
         assert!(check("-C pkg build ./cmd", "-p=2 '-trimpath'"));
@@ -3040,6 +3075,72 @@ mod tests {
     }
 
     #[test]
+    fn only_driver_gcflags_get_marked() {
+        let marked = |args: &[&str]| {
+            let args = strings(args);
+            DriverFlags::parse(&args).unwrap().mark_args(&args, "m")
+        };
+        for name in ["-gcflags=artifact", "-gcflags"] {
+            let args = ["build", "-o", name, "."];
+            assert_eq!(marked(&args), args);
+        }
+        assert_eq!(marked(&["build", "-o", "app", "-gcflags=-m", "."]), ["build", "-o", "app", "-gcflags=-m -forge=m", "."]);
+        for (action, options) in [
+            ("build", "C o tags ldflags asmflags pkgdir overlay pgo mod modfile buildmode compiler gccgoflags installsuffix toolexec coverpkg"),
+            ("test", "o exec coverprofile cpuprofile memprofile outputdir vet run test.run test.coverprofile timeout"),
+            ("run", "exec p covermode"),
+            ("install", "tags coverpkg"),
+            ("vet", "vettool c tags"),
+        ] {
+            for option in options.split_whitespace() {
+                let option = format!("--{option}");
+                let args = [action, &option, "-gcflags", "--gcflags", "-m", "."];
+                assert_eq!(marked(&args), [action, &option, "-gcflags", "--gcflags", "-m -forge=m", "."], "{args:?}");
+            }
+        }
+        assert_eq!(marked(&["-C", "-gcflags", "test", "-c", ".", "./pkg", "--gcflags=-m"])[6], "--gcflags=-m -forge=m");
+        for args in [
+            &["build", "--", "-gcflags=-m"][..],
+            &["run", "-C", "dir", "-tags", "abc", "main.go", "-gcflags=-m"],
+            &["test", ".", "-args", "-gcflags=-m"],
+            &["test", ".", "-v", "literal", "-gcflags=-m"],
+        ] {
+            assert_eq!(marked(args), args);
+        }
+    }
+
+    #[test]
+    fn help_and_dry_run_respect_driver_boundaries_and_precedence() {
+        let skip = |args: &[&str], goflags: &str| {
+            let mut flags = DriverFlags::parse(&strings(args)).unwrap();
+            flags.apply_defaults(goflags).unwrap();
+            flags.skip_setup()
+        };
+        for action in ["build", "test", "run", "install", "vet"] {
+            for flag in ["-n", "--n=True", "-h", "-help", "--help"] {
+                assert!(skip(&[action, "-C", "dir", "-tags", "tag", flag, "."], ""));
+                assert!(!skip(&["-C", "dir", action, "-ldflags", flag, "."], ""));
+                assert!(!skip(&[action, "--", flag], ""));
+            }
+            assert!(skip(&[action, "."], "'-tags=a b' --n"));
+            assert!(!skip(&[action, "-n=false", "."], "-n"));
+            assert!(!skip(&[action, "-n", "--n=0", "."], "-n=true"));
+            assert!(!skip(&[action, "."], "-n -n=false '-ldflags=-n -h'"));
+        }
+        assert!(skip(&["test", ".", "-n"], ""));
+        assert!(skip(&["test", "-run", "-n", ".", "-help"], ""));
+        for args in [
+            &["build", "-o", "-n", "."][..],
+            &["build", "-o", "--help", "."],
+            &["run", ".", "-n", "-h"],
+            &["test", "-run", "-n", ".", "--args", "--help"],
+            &["test", ".", "-args", "-n"],
+        ] {
+            assert!(!skip(args, ""), "{args:?}");
+        }
+    }
+
+    #[test]
     fn the_mark_goes_into_every_gcflags_and_out_of_the_compiles() {
         let m = "0123";
         let flags = mark_goflags("-mod=mod -gcflags=-m '-gcflags=all=-l -B' -gcflags=", m).unwrap();
@@ -3050,6 +3151,7 @@ mod tests {
         assert_eq!(quoted_split(&mark_goflags("", m).unwrap()).unwrap(), strings(&["-gcflags=all=-forge=0123", "-gcflags=std="]));
         assert!(mark_goflags("'broken", m).is_none());
         // On the command line: the subcommand's flags only.
+        let mark_args = |args: &[String], mark: &str| DriverFlags::parse(args).unwrap().mark_args(args, mark);
         assert_eq!(
             mark_args(&strings(&["build", "-gcflags=-S", "--gcflags", "std=-N", "-o", "out", ".", "-gcflags=x"]), m),
             strings(&["build", "-gcflags=-S -forge=0123", "--gcflags", "std=-N -forge=0123", "-o", "out", ".", "-gcflags=x"])
@@ -3710,6 +3812,7 @@ fn only_native_run_targets_without_a_runner_can_use_exec() {
     assert_eq!(subcommand(&["--C=m".into(), "run".into()]), 1);
     assert_eq!(subcommand(&["tool".into(), "run".into()]), 0);
     for flag in ["-exec=launcher", "--exec", "-n", "-x", "-toolexec=other"] {
-        assert!(run_prefix(Some("/forge"), &[flag.into()], &GoEnvFile::default()).is_none());
+        let flags = DriverFlags::parse(&["run".into(), flag.into(), ".".into()]).unwrap();
+        assert!(run_prefix(Some("/forge"), &flags, &GoEnvFile::default()).is_none());
     }
 }

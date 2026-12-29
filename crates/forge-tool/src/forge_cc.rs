@@ -1809,9 +1809,9 @@ fn compile_lowered(mut lowered: Lowered, work: &Work) -> Result<Compiled, String
     // Only the fresh LLVM reader knows which ARC releases are imprecise.
     // Complete the proof on promoted SSA values before serializing for LTO.
     if work.level > 0 {
-        for id in &lowered.objc_forwarders {
+        for &(id, scalars) in &lowered.objc_forwarders {
             if let Some(f) = &mut lowered.module.bodies[id.index()] {
-                forge_opt::objc::elide_forwarded_parameters(f, &lowered.module.decls);
+                forge_opt::objc::elide_forwarded_parameters(f, &lowered.module.decls, scalars);
             }
         }
     }

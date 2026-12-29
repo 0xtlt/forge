@@ -2806,11 +2806,11 @@ pub(crate) const FRONT_END_ONLY_ENV: &[&str] = &[
     "FORGE_CC", "FORGE_CC_CLANG", "FORGE_CC_LINK_PLAN", "FORGE_CC_EMBED_IR", "FORGE_CC_ALLOW", "FORGE_CC_TIMEOUT",
     "FORGE_CXX", "FORGE_CXX_CLANG", "FORGE_FRONTEND_CLANG", "FORGE_NATIVE_ALLOW", "FORGE_NATIVE_TIMEOUT",
     // `forge go` only (`forge_go::SETTINGS`): nothing of a Rust build reads them.
-    "FORGE_GO", "FORGE_GO_SCOPE", "FORGE_GO_PROFILE", "FORGE_GO_NOOP", "FORGE_GO_SDK",
+    "FORGE_GO", "FORGE_GO_MODE", "FORGE_GO_SCOPE", "FORGE_GO_PROFILE", "FORGE_GO_NOOP", "FORGE_GO_SDK",
     // `forge zig` only (`forge_zig::SETTINGS`): nothing of a Rust build reads them.
     "FORGE_ZIG", "FORGE_ZIG_BIN", "FORGE_ZIG_DEBUG_LINES",
     // `forge swiftc` only (`forge_swift::SETTINGS`): nothing of a Rust build reads them.
-    "FORGE_SWIFT", "FORGE_SWIFT_BIN",
+    "FORGE_SWIFT", "FORGE_SWIFT_MODE", "FORGE_SWIFT_BIN",
     // The Blood driver and its mode have no bearing on Rust units.
     "FORGE_BLOOD",
     "FORGE_BLOOD_BIN",

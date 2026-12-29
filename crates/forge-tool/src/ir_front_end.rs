@@ -72,6 +72,26 @@ pub(crate) fn mode_from_env(name: &str, default: Mode, value: Option<&OsStr>) ->
     }
 }
 
+/// A mode flag takes priority over both spellings of a driver setting.
+/// Missing and blank settings use the command's default. Preserve the
+/// cache-only fallback and diagnostic for an invalid explicit setting.
+pub(crate) fn driver_mode(flag: Option<Mode>, name: &str, alias: &str, default: Mode) -> Mode {
+    if let Some(mode) = flag {
+        return mode;
+    }
+    let Some((key, value)) = [name, alias].into_iter().find_map(|k| std::env::var_os(k).map(|v| (k, v))) else {
+        return default;
+    };
+    if value.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return default;
+    }
+    let (mode, note) = mode_from_env(key, Mode::Cache, Some(&value));
+    if let Some(note) = note {
+        eprintln!("forge: note: {note}");
+    }
+    mode
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Args {
     pub(crate) mode: Option<Mode>,

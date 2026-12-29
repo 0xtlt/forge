@@ -818,12 +818,15 @@ fn arc_elides_only_the_scalar_message_forwarder() {
     let reference = f.tool("/usr/bin/objdump", &["-dr", "--no-show-raw-insn", "arc.ref.o"]);
     let reference = reference.split_once("<_forward>:").unwrap().1.split("\n\n").next().unwrap();
     if cfg!(target_arch = "aarch64") && reference.contains("_objc_msgSend$order:") {
+        let boolean = body("forwardBool");
+        assert!(boolean.contains("_objc_msgSend$test:error:count:other:context:"), "{boolean}");
+        assert!(!boolean.contains("_objc_retain") && !boolean.contains("_objc_release"), "{boolean}");
         let safe = body("forward");
         assert!(safe.contains("_objc_msgSend$order:"), "{safe}");
         assert!(!safe.contains("_objc_retain") && !safe.contains("_objc_release"), "{safe}");
         assert!(safe.contains("\tb\t") && !safe.contains("\tbl\t"), "{safe}");
     }
-    for name in ["precise", "escaped", "observe", "borrow", "throwing"] {
+    for name in ["precise", "escaped", "observe", "borrow", "throwing", "consumed"] {
         let guarded = body(name);
         assert!(guarded.contains("_objc_retain") && guarded.contains("_objc_release"), "{name}: {guarded}");
     }
@@ -959,5 +962,33 @@ fn arc_cache_reads_system_headers_even_when_the_depfile_omits_them() {
         build("new", "-fobjc-arc", "-DOPTION=6", 18, false);
         build("new", "-fno-objc-arc", "-DOPTION=6", 8, false);
         build("old", "-fobjc-arc", "-DOPTION=3", 14, true);
+    }
+}
+
+#[test]
+fn short_strcmp_stops_at_the_last_mapped_byte() {
+    let Some(f) = Fixture::new("strcmp") else { return };
+    let predicates = r#"
+#include <string.h>
+int predicates(const char *p) {
+    return (strcmp(p, "X") == 0) + 2 * (strcmp("", p) != 0) + 4 * (strcmp(p, "\xff") == 0);
+}
+"#;
+    f.write(&[("test.m", predicates), ("guard.c", include_str!("objc/strcmp_guard.c"))]);
+    for builtin in [true, false] {
+        let mut flags = vec!["-O2", "-fobjc-arc", "-c", "test.m", "-o", "test.o"];
+        if !builtin {
+            flags.push("-fno-builtin-strcmp");
+        }
+        let said = f.forge("cc", &flags);
+        if builtin {
+            said.by_forge("test.m");
+        } else {
+            said.ok();
+        }
+        let imports = f.tool("/usr/bin/nm", &["-u", "test.o"]);
+        assert_eq!(imports.contains("_strcmp"), !builtin, "{imports}");
+        f.tool("/usr/bin/clang", &["guard.c", "test.o", "-framework", "Foundation", "-o", "guard"]);
+        assert_eq!(f.run("guard"), (String::new(), Some(0)));
     }
 }

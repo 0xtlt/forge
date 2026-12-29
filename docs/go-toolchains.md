@@ -1,5 +1,10 @@
 # Go compiler packages
 
+`forge go build` uses Forge code generation by default. Packaging is optional.
+With no matching package, Forge builds a private compiler from the local Go
+sources. If setup fails, Go compiles in cache mode and Forge reports the reason.
+Use `forge go --forge-mode=cache build` to skip compiler setup.
+
 Install Go and put its own bin directory first on PATH. The packaging tool
 requires Python 3 and a Forge binary built from this checkout. On Apple
 silicon, the following commands build and verify the package for Go 1.27.5.
@@ -10,7 +15,7 @@ go version
 cargo build --locked --release -j2 -p forge-tool
 scripts/forge-go-compile package --forge target/release/forge
 scripts/forge-go-compile verify --forge target/release/forge
-target/release/forge go --forge-mode=forge --forge-explain build ./...
+target/release/forge go --forge-explain build ./...
 ```
 
 The default root is `~/.cache/forge/go-toolchains`. Use

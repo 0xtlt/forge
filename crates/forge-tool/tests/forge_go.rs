@@ -116,7 +116,7 @@ fn text(bytes: &[u8]) -> String {
 fn arguments_settings_and_exit_codes_reach_go() {
     let s = Scratch::new("args");
     let args = ["build", "-C", "sub dir", "-ldflags=-X 'main.v=a b'", "./...", "--", "--forge-explain", "--forge-mode=off"];
-    let out = s.fake(&args, &[("FAKE_GO_EXIT", "3"), ("MARK", "kept")]);
+    let out = s.fake(&args, &[("FORGE_GO", "cache"), ("FAKE_GO_EXIT", "3"), ("MARK", "kept")]);
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{}{}", text(&out.stdout), text(&out.stderr));
     assert_eq!(s.args(), args);
@@ -136,6 +136,8 @@ fn off_leaves_go_untouched() {
         (&["--forge-mode=off", "env", "GOCACHEPROG"][..], &[][..]),
         (&["--forge-mode", "off", "env", "GOCACHEPROG"], &[("FORGE_GO", "cache")]),
         (&["env", "GOCACHEPROG"], &[("FORGE_GO", "off")]),
+        (&["env", "GOCACHEPROG"], &[("FORGE_GO_MODE", "off")]),
+        (&["env", "GOCACHEPROG"], &[("FORGE_GO", "off"), ("FORGE_GO_MODE", "forge")]),
     ] {
         let mut envs = envs.to_vec();
         envs.push(("MARK", "same"));
@@ -253,7 +255,7 @@ fn a_users_cache_helper_and_toolexec_are_kept() {
     let out = s.fake(&["build", "./..."], &[("GOCACHEPROG", "my-cacher --dir /x")]);
     assert!(out.status.success());
     assert_eq!(s.logged("GOCACHEPROG"), "my-cacher --dir /x");
-    let out = s.fake(&["--forge-explain", "build", "./..."], &[("GOFLAGS", "-mod=mod \"-toolexec=mytool -v\"")]);
+    let out = s.fake(&["--forge-mode=cache", "--forge-explain", "build", "./..."], &[("GOFLAGS", "-mod=mod \"-toolexec=mytool -v\"")]);
     assert!(out.status.success());
     assert_eq!(s.logged("NEXT"), "mytool -v");
     assert_eq!(s.logged("GOFLAGS"), format!("-mod=mod \"-toolexec={FORGE} go --forge-internal-toolexec\""));
@@ -275,7 +277,7 @@ fn a_signal_that_ends_go_ends_forge_go() {
         assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{args:?}: {:?} {}", out.status, text(&out.stderr));
     }
     // The report came before.
-    assert!(text(&s.fake(&["--forge-explain", "build"], &[("FAKE_GO_EXIT", "term")]).stderr).contains("forge go: mode cache"));
+    assert!(text(&s.fake(&["--forge-explain", "build"], &[("FAKE_GO_EXIT", "term")]).stderr).contains("forge go: mode forge"));
 }
 
 #[test]
@@ -471,7 +473,7 @@ fn a_local_driver_requires_matching_tools_and_an_ordinary_go_environment() {
     };
     let forge = || {
         let mut cmd = command(FORGE);
-        cmd.args(["go", "--forge-mode=forge", "--forge-explain", "--forge-go-only=Times"]);
+        cmd.args(["go", "--forge-explain", "--forge-go-only=Times"]);
         cmd
     };
     let log = build(&mut forge());
@@ -483,7 +485,7 @@ fn a_local_driver_requires_matching_tools_and_an_ordinary_go_environment() {
     assert!(!log.contains("verified native Go driver"), "{log}");
     build(command("go").env("GOCACHE", s.path("stock")));
     let stock = fs::read(s.path("product")).unwrap();
-    let log = build(command(FORGE).args(["go", "--forge-explain"]).env("FORGE_STORE", s.path("default-store")).env("GOCACHE", s.path("default-cache")));
+    let log = build(command(FORGE).args(["go", "--forge-mode=cache", "--forge-explain"]).env("FORGE_STORE", s.path("stock-store")).env("GOCACHE", s.path("stock-cache")));
     assert!(log.contains("verified native Go driver") && !log.contains("codegen:"), "{log}");
     assert!(stock == fs::read(s.path("product")).unwrap());
 
@@ -493,7 +495,7 @@ fn a_local_driver_requires_matching_tools_and_an_ordinary_go_environment() {
     let log = build(&mut forge());
     assert!(!log.contains("verified native Go driver") && !log.contains("built in"), "{log}");
 
-    let log = build(command(FORGE).args(["go", "--forge-explain"]).env("FORGE_HOME", s.path("empty-home")));
+    let log = build(command(FORGE).args(["go", "--forge-mode=cache", "--forge-explain"]).env("FORGE_HOME", s.path("empty-home")));
     assert!(!log.contains("verified native Go driver") && !log.contains("built in"), "{log}");
     assert!(stock == fs::read(s.path("product")).unwrap());
 }
@@ -544,7 +546,7 @@ fn an_installed_compiler_works_with_empty_caches() {
             cmd.env("FORGE_GO_SDK", &bin);
         }
         let out = cmd
-            .args(["--forge-mode=forge", "--forge-explain", "--forge-go-only=Times", "build", "-p", "2"])
+            .args(["--forge-explain", "--forge-go-only=Times", "build", "-p", "2"])
             .args(trim.then_some("-trimpath"))
             .args(["-buildvcs=false", "-o", "product", "."])
             .env("GOCACHE", s.path("cache"))
@@ -829,7 +831,8 @@ fn go_rewrites_a_pie_for_comments_and_immediates_but_relinks_a_layout_change() {
     let run = |driver: bool, hit: bool, expected: &[u8], trim: bool| {
         let mut cmd = s.command(if driver { FORGE } else { "go" });
         if driver {
-            cmd.args(["go", "--forge-explain"]);
+            // Compare against a full link of the same stock Go objects.
+            cmd.args(["go", "--forge-mode=cache", "--forge-explain"]);
         }
         let exe = s.path("app");
         let _ = fs::remove_file(&exe);
@@ -913,6 +916,61 @@ fn go_rewrites_a_pie_for_comments_and_immediates_but_relinks_a_layout_change() {
             assert!(edited == run(false, false, output.as_bytes(), trim), "literal {value} differs from cmd/link");
         }
     }
+    // Both representations of a full content key, and the conservative
+    // upper bound. Each successful reuse must reproduce the whole PIE.
+    for len in [8, 9, 15, 100, 101, 256, 257] {
+        for (i, c) in ["a", "b"].iter().enumerate() {
+            let value = format!("{}{}", "F".repeat(len - 1), c);
+            literal(&value);
+            let output = format!("{value}\n7100\n");
+            let edited = build(true, i != 0 && len <= 256, output.as_bytes());
+            assert!(edited == build(false, false, output.as_bytes()), "literal of length {len} differs from cmd/link");
+        }
+    }
+    // Make Go both materialize a string header and compare against the
+    // literal inline. The last byte is also a constant in separate code.
+    // Switching from '9' to '0' can change MOVZ into a logical immediate.
+    for prefix in ["packet-0", "packet-version"] {
+        for (i, digit) in ['8', '9', '0', '1'].into_iter().enumerate() {
+            let value = format!("{prefix}{digit}");
+            let src = format!(r#"package main
+const tag = "{value}"
+//go:noinline
+func show(x any) {{ v := x.(string); println(v, v == tag) }}
+//go:noinline
+func last() byte {{ return tag[len(tag)-1] }}
+func main() {{ show(tag); println(last()) }}
+"#);
+            fs::write(s.path("main.go"), src).unwrap();
+            let output = format!("{value} true\n{}\n", digit as u8);
+            let edited = build(true, i != 0, output.as_bytes());
+            assert!(edited == build(false, false, output.as_bytes()), "compared literal {value} differs from cmd/link");
+        }
+    }
+    // A second reference with its own header becomes shared and then
+    // independent again. Neither transition can reuse a previous layout.
+    for value in ["layout001", "layout002", "layout003"] {
+        let src = format!("package main\n//go:noinline\nfunc show(x any) {{ println(x.(string)) }}\nfunc main() {{ show(\"{value}\"); show(\"layout002\") }}\n");
+        fs::write(s.path("main.go"), src).unwrap();
+        let output = format!("{value}\nlayout002\n");
+        assert!(build(true, false, output.as_bytes()) == build(false, false, output.as_bytes()));
+    }
+    // A user package can own the same full string key. Never redirect a
+    // dependency to the edited bytes, or create a new alias on a fast link.
+    fs::write(s.path("go.mod"), "module example.test/app\n\ngo 1.24\n").unwrap();
+    fs::create_dir(s.path("dep")).unwrap();
+    fs::write(s.path("dep/key.go"), "package dep\n//go:noinline\nfunc Key() string { return \"overlap01\" }\n").unwrap();
+    for (value, hit) in [("overlap00", false), ("overlap10", true), ("overlap01", false), ("overlap12", false), ("overlap13", true)] {
+        let src = format!(r#"package main
+import "example.test/app/dep"
+//go:noinline
+func show(x any) {{ println(x.(string)) }}
+func main() {{ show("{value}"); println(dep.Key()) }}
+"#);
+        fs::write(s.path("main.go"), src).unwrap();
+        let output = format!("{value}\noverlap01\n");
+        assert!(build(true, hit, output.as_bytes()) == build(false, false, output.as_bytes()));
+    }
 }
 
 #[test]
@@ -932,6 +990,7 @@ fn official_go_takes_another_checkouts_packages_from_the_store() {
         let mut cmd = s.command(FORGE);
         cmd.arg("go")
             .args(args)
+            .env("FORGE_GO_MODE", "cache")
             .current_dir(s.path(checkout))
             .env("GOCACHE", s.path(gocache))
             .env("GOPATH", s.path("gopath"))
@@ -989,15 +1048,109 @@ fn forge_mode_without_a_usable_toolchain_runs_go_alone() {
     let s = Scratch::new("forge-off");
     // The fake go answers `go env -json` with nothing: Forge's compiler is
     // off, the build goes on in cache mode, and no mark reaches go.
-    let out = s.fake(&["--forge-mode=forge", "build", "-gcflags=-m", "."], &[]);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("Forge's code generation is off for this command"), "{}", text(&out.stderr));
-    assert_eq!(s.args(), ["build", "-gcflags=-m", "."]);
-    assert_eq!(s.logged("GOFLAGS"), "<unset>");
-    assert!(s.logged("GOCACHEPROG").ends_with("go --forge-internal-cacheprog"));
+    for opts in [&[][..], &["--forge-mode=forge"]] {
+        let args = ["build", "-gcflags=-m", "."];
+        let out = s.fake(&[opts, &args].concat(), &[]);
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert!(log.contains("Forge's code generation is off for this command") && log.contains("falling back to cache mode"), "{log}");
+        assert_eq!(s.args(), args);
+        assert_eq!(s.logged("GOFLAGS"), "<unset>");
+        assert!(s.logged("GOCACHEPROG").ends_with("go --forge-internal-cacheprog"));
+    }
+    for env in ["FORGE_GO", "FORGE_GO_MODE"] {
+        let out = s.fake(&["--forge-explain", "build", "."], &[(env, "cache")]);
+        assert!(text(&out.stderr).contains("mode cache:"), "{}", text(&out.stderr));
+    }
+    for cmd in ["version", "env", "help"] {
+        let out = s.fake(&[cmd], &[]);
+        assert!(out.status.success() && out.stderr.is_empty(), "{}", text(&out.stderr));
+        assert_eq!(s.args(), [cmd]);
+    }
     // A -toolexec of the user's on the command line: Forge never asks go.
     let out = s.fake(&["--forge-mode=forge", "--forge-explain", "build", "-toolexec=strace", "."], &[]);
     assert!(text(&out.stderr).contains("off for this command (-toolexec is on the command line)"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn dry_runs_and_help_leave_a_fresh_forge_home_untouched() {
+    let s = Scratch::new("dry-run");
+    if !official_go(&s) {
+        return;
+    }
+    fs::write(s.path("go.mod"), "module example.com/dryrun\n\ngo 1.24\n").unwrap();
+    fs::write(s.path("main.go"), "package main\nfunc main() {}\n").unwrap();
+    for action in ["build", "test", "run", "install", "vet"] {
+        for (flags, args) in [("", &["-n", "."][..]), ("-n", &["."]), ("", &["-h"]), ("", &["-help"]), ("", &["--help"])] {
+            let out = s.command(FORGE)
+                .current_dir(&s.0)
+                .envs([("GOTOOLCHAIN", "local"), ("GOWORK", "off"), ("GOPROXY", "off"), ("CGO_ENABLED", "0"), ("GOFLAGS", flags)])
+                .args(["go", action]).args(args).output().unwrap();
+            let log = text(&out.stderr);
+            if args.last() == Some(&".") {
+                assert!(out.status.success() && log.contains("compile"), "{action} {flags} {args:?}: {log}");
+            } else {
+                assert!(log.contains("usage:") || text(&out.stdout).contains("usage:"), "{action} {args:?}: {log}");
+            }
+            // Even the parent of the compiler, its lock and its .failed file must be absent.
+            assert!(!s.path("forge-home/go-overlays").exists(), "{action} {flags} {args:?}");
+        }
+    }
+}
+
+#[test]
+fn an_explicit_dry_run_override_wins_over_the_go_env_file() {
+    let s = Scratch::new("dry-run-env");
+    let file = s.path("settings");
+    fs::write(&file, "GOFLAGS=-n\n").unwrap();
+    let env = [("GOENV", file.to_str().unwrap())];
+    assert!(s.fake(&["build", "."], &env).status.success());
+    assert_eq!(s.logged("GOCACHEPROG"), "<unset>");
+    assert!(s.fake(&["build", "-n=false", "."], &env).status.success());
+    assert!(s.logged("GOCACHEPROG").ends_with("go --forge-internal-cacheprog"));
+}
+
+#[test]
+fn ambiguous_flags_pass_through_without_partial_rewrites() {
+    let s = Scratch::new("ambiguous");
+    for args in [
+        &["build", "-gcflags=-m", "-unknown", "-gcflags=literal", "."][..],
+        &["test", ".", "-custom", "-gcflags=literal"],
+        &["test", "-custom=value", "literal", "-gcflags=literal"],
+        &["run", "-gcflags=-m", "-exec"],
+    ] {
+        assert!(s.fake(args, &[]).status.success());
+        assert_eq!(s.args(), args);
+        assert_eq!(s.logged("GOCACHEPROG"), "<unset>");
+        assert_eq!(s.logged("GOFLAGS"), "<unset>");
+    }
+}
+
+#[test]
+fn offline_build_falls_back_to_the_store_if_compiler_setup_fails() {
+    let s = Scratch::new("offline-no-overlay");
+    if !official_go(&s) {
+        return;
+    }
+    fs::create_dir(s.path("forge-home")).unwrap();
+    // A regular file prevents bootstrap even for a privileged test runner.
+    fs::write(s.path("forge-home/go-overlays"), "occupied").unwrap();
+    fs::write(s.path("main.go"), "package main\nfunc main(){println(42)}\n").unwrap();
+    let out = s.command(FORGE)
+        .current_dir(&s.0)
+        .env("FORGE_GO_SDK", s.path("missing-sdk"))
+        .env("GOCACHE", s.path("cache"))
+        .envs([("GOTOOLCHAIN", "local"), ("GOWORK", "off"), ("GOPROXY", "off"), ("CGO_ENABLED", "0")])
+        .args(["go", "--forge-explain", "build", "-buildvcs=false", "-o", "app", "main.go"])
+        .output()
+        .unwrap();
+    let log = text(&out.stderr);
+    assert!(out.status.success() && log.contains("fell back to cache mode") && !log.contains("codegen:"), "{log}");
+    assert!(reported(&log, "forge go: cache: ", "puts") > 0, "{log}");
+    assert_eq!(fs::read_to_string(s.path("forge-home/go-overlays")).unwrap(), "occupied");
+    let run = Command::new(s.path("app")).output().unwrap();
+    assert!(run.status.success() && run.stdout.is_empty());
+    assert_eq!(run.stderr, b"42\n");
 }
 
 #[test]
@@ -1285,7 +1438,7 @@ impl Codegen {
             fs::write(path, content).unwrap();
         }
         let mut c = Codegen { goarch: goarch.into(), first: String::new(), s };
-        c.first = c.build("forge", "diff.forge", "./cmd/diff", &[], &[]);
+        c.first = c.build("default", "diff.forge", "./cmd/diff", &[], &[]);
         Some(c)
     }
 
@@ -1306,7 +1459,11 @@ impl Codegen {
     /// Builds `cmd` into `exe` with `forge go` in `mode`; its report.
     fn build(&self, mode: &str, exe: &str, cmd: &str, extra: &[&str], envs: &[(&str, &str)]) -> String {
         let mut go = self.command(FORGE);
-        go.args(["go", &format!("--forge-mode={mode}"), "--forge-explain"]);
+        go.arg("go");
+        if mode != "default" {
+            go.arg(format!("--forge-mode={mode}"));
+        }
+        go.arg("--forge-explain");
         let (ours, theirs): (Vec<&str>, Vec<&str>) = extra.iter().partition(|arg| arg.starts_with("--forge-"));
         go.args(ours).args(["build", "-trimpath", "-buildvcs=false"]).args(theirs).arg("-o").arg(self.s.path(exe)).arg(cmd);
         let out = go.envs(envs.iter().copied()).output().unwrap();
@@ -1334,6 +1491,43 @@ impl Codegen {
 fn assert_same(what: &str, got: &str, want: &str) {
     let differs = got.lines().zip(want.lines()).find(|(got, want)| got != want);
     assert!(got == want, "{what}: Forge's build computes something else: {differs:?} ({} and {} lines)", got.lines().count(), want.lines().count());
+}
+
+#[test]
+fn output_names_and_program_arguments_are_not_driver_flags() {
+    let Some(c) = codegen() else { return };
+    let dir = c.s.path("driver-flags");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("go.mod"), "module example.com/driverflags\n\ngo 1.24\n").unwrap();
+    for (i, (goflags, args)) in [
+        ("", &["build", "-o", "-gcflags=artifact", "."][..]),
+        ("", &["build", "-o", "-gcflags", "."]),
+        ("", &["build", "-o", "app", "-gcflags=-m", "."]),
+        ("-n", &["build", "-n=false", "-o", "active", "."]),
+        ("", &["run", ".", "-n"]),
+    ].into_iter().enumerate() {
+        // Force a fresh compile of exactly one non-standard package in every case.
+        let source = if args[0] == "run" {
+            "package main\nimport \"os\"\nfunc main() { println(os.Args[1]) }\n".to_string()
+        } else {
+            format!("package main\nfunc main() {{ println({i}) }}\n")
+        };
+        fs::write(dir.join("main.go"), source).unwrap();
+        let out = c.command(FORGE).current_dir(&dir).env("GOFLAGS", goflags).args(["go", "--forge-explain"]).args(args).output().unwrap();
+        let log = text(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {log}");
+        assert_eq!(reported(&log, "forge go: codegen: ", "compiles"), 1, "{args:?}: {log}");
+        if args[0] == "build" {
+            let output = args[args.iter().position(|&a| a == "-o").unwrap() + 1];
+            let exe = dir.join(output);
+            assert!(exe.is_file(), "{args:?}: {log}");
+            let run = Command::new(exe).output().unwrap();
+            assert!(run.status.success());
+            assert_eq!(text(&run.stderr), format!("{i}\n"));
+        } else {
+            assert!(log.lines().any(|line| line == "-n"), "{log}");
+        }
+    }
 }
 
 #[test]

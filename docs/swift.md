@@ -1,22 +1,22 @@
 # `forge swiftc` and `forge swift`
 
-`forge swiftc` uses the selected Swift 6 driver and libraries on macOS and Linux. It can reuse objects across builds and compile optimized LLVM IR with Forge. `forge swift` runs Swift commands, including [SwiftPM builds and tests](#packages-forge-swift). Place Forge options before the first Swift argument.
+`forge swiftc` uses the selected Swift 6 driver and libraries on macOS and Linux. It reuses objects across builds and compiles supported optimized LLVM IR with Forge by default. `forge swift` runs Swift commands, including [SwiftPM builds and tests](#packages-forge-swift). Place Forge options before the first Swift argument.
 
 ```sh
-forge swiftc -O main.swift -o app                       # swiftc's objects, kept in the store
-forge swiftc --forge-mode=forge -O main.swift -o app    # Forge's objects, linked by swiftc's linker
+forge swiftc -O main.swift -o app                       # Forge objects linked by swiftc
+forge swiftc --forge-mode=cache -O main.swift -o app    # cached swiftc objects
 forge swiftc --forge-explain -Osize -c kernels.swift
-forge swiftc --version                                  # any other command: swiftc's, untouched
-forge swift build -c release                            # a package, its modules kept in the store
-forge swift --forge-mode=forge test -c release -Xswiftc -enable-testing
+forge swiftc --version
+forge swift build -c release
+forge swift test -c release -Xswiftc -enable-testing
 ```
 
 ## How it works
 
-`swiftc -###` prints the plan of a command without running it: one frontend command for each object, then the link. Forge runs that plan, and takes each object from the store when it is there. One that is not there is made by:
+`swiftc -###` prints the plan of a command without running it: one frontend command for each object, then the link. Forge runs that plan, and takes each object from the store when it is there. On a miss, the mode determines which compiler produces the object.
 
-- `cache` (the default): the frontend command as planned;
-- With `forge`, the same frontend writes optimized LLVM IR (`-emit-ir`). Forge lowers the IR with `forge-llvm-ir` and runs its optimizer and code generator.
+- In `forge` mode (the default), the frontend writes optimized LLVM IR (`-emit-ir`). Forge lowers the IR with `forge-llvm-ir` and runs its optimizer and code generator.
+- In `cache` mode, the frontend runs as planned.
 
 For a construct Forge cannot lower, a supported Xcode or Linux frontend can finish that object from the existing optimized IR. This includes direct compilation of asynchronous Swift code on Linux. Forge checks the target, backend options, exit status, diagnostics and object format. If the check fails, the original source job runs again. Direct builds with supplementary outputs and custom drivers use the source job immediately. The store records Swift as the producer of these objects.
 
@@ -62,7 +62,7 @@ Swift handles objects that use asynchronous calling conventions unsupported by F
 
 | Option | Effect |
 |---|---|
-| `--forge-mode=<mode>` | `cache` (the default): swiftc compiles, and the store keeps its objects; `forge`: Forge compiles the objects; `off`: swiftc alone, untouched. Default: what `FORGE_SWIFT` says, or `cache` |
+| `--forge-mode=<mode>` | `forge` (default) compiles supported optimized objects with Forge. `cache` stores swiftc's objects. `off` runs swiftc alone. A flag overrides `FORGE_SWIFT`, which takes precedence over `FORGE_SWIFT_MODE`. |
 | `--forge-explain` | Say on stderr what Forge compiled and how long it and swiftc took, what the store had, and why swiftc compiled |
 | `--forge-frontend=<swiftc>` | The swiftc to run. Default: `FORGE_SWIFT_BIN`, or `swiftc` on `PATH` |
 | `--forge-no-embed-ir` | No `__DWARF,__forge_ir` in the objects |
@@ -115,13 +115,13 @@ The store trusts whoever can write in it, as it does for Rust: its entries are c
 
 ## Packages: `forge swift`
 
-SwiftPM owns package resolution, scheduling and linking. Release builds, tests and runs can use Forge's frontend. Swift handles scripts, `package` operations, the REPL and ordinary debug builds. On macOS, Forge can enter the selected Xcode SwiftPM tool through `xcrun` directly. Custom launchers, toolchain overrides and `--forge-mode=off` retain the original dispatch.
+SwiftPM owns package resolution, scheduling and linking. Release builds, tests and runs use Forge's frontend by default. Swift handles scripts, `package` operations, the REPL and ordinary debug builds. On macOS, Forge can enter the selected Xcode SwiftPM tool through `xcrun` directly. Custom launchers, toolchain overrides and `--forge-mode=off` retain the original dispatch.
 
 ```sh
-forge swift build -c release                                     # swiftc's objects, kept in the store
-forge swift --forge-mode=forge build -c release                  # Forge's objects
-FORGE_SWIFT=forge forge swift run -c release app --its-option
-forge swift --forge-explain --forge-mode=forge test -c release -Xswiftc -enable-testing
+forge swift build -c release                            # Forge objects
+forge swift --forge-mode=cache build -c release         # cached swiftc objects
+forge swift run -c release app --its-option
+forge swift --forge-explain test -c release -Xswiftc -enable-testing
 ```
 
 Forge's options (`--forge-mode`, `--forge-explain`, `--forge-no-embed-ir`, and `--forge-frontend=<swift>` for the `swift` to run) come before swift's command. `--forge-explain` says, once swift is done, what became of each module:
@@ -147,7 +147,7 @@ With Apple's system Swift, Forge can start SwiftPM from a mirror of the selected
 - A release object with a `noinline optnone` function keeps the frontend's optimizations for its other functions. Forge compiles that partition at O0 and omits its link-time IR so the protected function stays unoptimized. `--forge-explain` identifies such partitions.
 - For optimized builds on macOS and Linux, the selected Swift frontend can finish any rejected partitions from its optimized IR, including a module with no Forge objects. This avoids repeating type checking and optimization for the whole module. A failure or an additional diagnostic triggers the original source compilation. The log distinguishes mixed objects from a module compiled entirely by one compiler.
 - On ARM64 with Xcode or a Linux Swift installation, Forge limits further SIL inlining into large callers when generating IR for a partitioned whole-module SwiftPM release build. This applies to a normal `-O` build with implicit debug information. It leaves `-Osize`, `-Ounchecked`, primary-file jobs, custom frontends and Swift's own object generation unchanged.
-- SwiftPM requests `-g` by default in release builds. With `--forge-mode=forge`, Forge emits line tables for source locations. On macOS and with the Linux ARM64 toolchain it requests those tables directly during IR generation. Use `-Xswiftc -g`, `--debug-info-format` or the default cache mode for Swift's full debug information.
+- SwiftPM requests `-g` by default in release builds. In the default mode, Forge emits line tables for source locations. On macOS and with the Linux ARM64 toolchain it requests those tables directly during IR generation. Use `-Xswiftc -g`, `--debug-info-format` or `--forge-mode=cache` for Swift's full debug information.
 - For link-time optimization with Rust or C, take the static library of `--build-system native` (`libCore.a`), or the objects of the default build system in `.build/out/Intermediates.noindex`. The library the default build system makes has passed through `ld -r`, which leaves out what is in `__DWARF`, Forge's IR with it.
 - swift runs alone with `--toolchain`, `--toolset`, `--swift-sdk` or `--destination`, and when `SWIFT_EXEC` is set: they can name another compiler.
 
@@ -179,8 +179,8 @@ Forge supports AArch64 and x86-64. An Xcode build that invokes swiftc directly s
 
 | Variable | Effect |
 |---|---|
-| `FORGE_SWIFT` | The mode: `off`, `cache` or `forge` |
+| `FORGE_SWIFT` | `forge` (default), `cache` or `off`. `FORGE_SWIFT_MODE` is an alias when `FORGE_SWIFT` is unset. |
 | `FORGE_SWIFT_BIN` | The swiftc to run. `forge swift` runs the `swift` next to it |
 | `FORGE_NATIVE_TIMEOUT` | Seconds Forge may take on one module before swiftc compiles it (default 120) |
 
-`FORGE_SWIFT` and `FORGE_SWIFT_BIN` never reach a Rust build: they are not in the keys of Rust units, and they leave the whole-program cache on.
+`FORGE_SWIFT`, `FORGE_SWIFT_MODE` and `FORGE_SWIFT_BIN` leave Rust build keys and the whole-program cache unchanged.

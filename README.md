@@ -171,6 +171,12 @@ forge watch                    # re-runs `forge check` whenever a source file ch
 
 Every other Cargo command works too (`forge run`, `forge clippy`, `forge doc`, `forge install`, ...). See the [CLI reference](docs/cli.md).
 
+[`forge go build`](docs/cli.md#forge-go) and [`forge swift build -c release`](docs/swift.md)
+use Forge code generation by default for supported inputs. Go can build a private
+compiler from its local sources on first use. If setup fails, Forge reports the
+reason and keeps Go's compiler with the store. Use `--forge-mode=cache` for
+cached native builds or `--forge-mode=off` to run the native tool directly.
+
 Use `forge std add` to opt in to [typed JSON, YAML and TOML](docs/serialization.md).
 The same Rust libraries also work with ordinary Cargo.
 
