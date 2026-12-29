@@ -38,7 +38,7 @@ const RECIPE_VERSION: u64 = 1;
 /// The nightly the Forge plugin is built with (from the workspace's
 /// `rust-toolchain.toml`).
 fn forge_toolchain() -> &'static str {
-    include_str!("../../../rust-toolchain.toml")
+    bundled_str!("rust-toolchain.toml")
         .lines()
         .find_map(|l| l.trim().strip_prefix("channel"))
         .and_then(|rest| rest.split('"').nth(1))

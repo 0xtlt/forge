@@ -50,6 +50,13 @@
 // the frameworks at startup (`build.rs`).
 #![cfg_attr(target_os = "macos", allow(linker_messages))]
 
+/// Files shared by the workspace and the standalone Cargo archive.
+macro_rules! bundled_str {
+    ($($path:expr),+ $(,)?) => {
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("FORGE_SOURCE_ROOT"), "/", $($path),+))
+    };
+}
+
 mod allocator;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod arm64_link;

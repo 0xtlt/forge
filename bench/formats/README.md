@@ -92,6 +92,14 @@ CARGO_PROFILE_DEV_OPT_LEVEL=0 MIRIFLAGS=-Zmiri-strict-provenance \
     -p forge-yaml -p forge-toml -p forge-std -p forge-std-json --lib --tests
 ```
 
+To verify the compiler archives as well, run
+`cargo package --locked --offline --workspace --exclude forge-cc-native`
+from a checkout with Git symlinks enabled. Cargo copies the linked headers,
+toolchain, release keys and library sources into the archives as regular
+files. The workspace command supplies unpublished dependencies through
+Cargo's temporary registry. Packaging `forge-tool` alone requires those
+exact versions in the selected registry.
+
 The ABI check uses the Cargo and Forge release libraries plus an ASan build.
 Each runs C11 against the dynamic library and C++11 against the static library.
 It checks all ten exported names against the v1 header. The instrumented

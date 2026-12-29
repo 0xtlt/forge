@@ -48,7 +48,7 @@ const RECOVERY_TAG: &str = "update-recovery";
 /// The file in the Forge home whose lock serializes updates.
 const LOCK_FILE: &str = ".self-update.lock";
 /// The keys stable releases are signed with, and how (SECURITY.md).
-const ALLOWED_SIGNERS: &str = include_str!("../../../keys/allowed_signers");
+const ALLOWED_SIGNERS: &str = bundled_str!("keys/allowed_signers");
 const SIGNER_IDENTITY: &str = "releases@forge.prismsdk.dev";
 const SIGNATURE_NAMESPACE: &str = "file";
 
@@ -270,7 +270,7 @@ impl BuildInfo {
             version: nonempty(option_env!("FORGE_BUILD_TAG")).unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION"))),
             git_sha: nonempty(option_env!("FORGE_BUILD_SHA")),
             channel: nonempty(option_env!("FORGE_BUILD_CHANNEL")).unwrap_or_else(|| "dev".into()),
-            toolchain: toolchain_channel(include_str!("../../../rust-toolchain.toml")),
+            toolchain: toolchain_channel(bundled_str!("rust-toolchain.toml")),
         }
     }
 

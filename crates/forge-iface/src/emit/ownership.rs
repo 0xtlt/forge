@@ -3,7 +3,7 @@
 //! adapter. Pure value calls retain their direct ABI.
 use super::*;
 
-const SDK: &str = include_str!("../../../forge-alloc-abi/include/forge_alloc.h");
+const SDK: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("FORGE_ALLOC_HEADER")));
 const HEADER: &str = include_str!("ownership.h");
 const INTERNAL: &str = include_str!("ownership_internal.h");
 

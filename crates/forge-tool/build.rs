@@ -24,6 +24,16 @@ fn supported(dir: &Path) -> bool {
 }
 
 fn main() {
+    // Cargo expands the bundle links when packaging. Use the original
+    // files in checkouts, including Git installations without symlinks.
+    // The .in suffix keeps Cargo from treating each input as a subpackage.
+    let (root, manifest) = if Path::new("Cargo.toml.orig").is_file() {
+        ("bundle", "Cargo.toml.in")
+    } else {
+        ("../..", "Cargo.toml")
+    };
+    println!("cargo::rustc-env=FORGE_SOURCE_ROOT={root}");
+    println!("cargo::rustc-env=FORGE_SOURCE_MANIFEST={manifest}");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=DEVELOPER_DIR");
     println!("cargo::rerun-if-env-changed=SDKROOT");

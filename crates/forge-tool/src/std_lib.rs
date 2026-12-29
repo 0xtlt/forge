@@ -22,68 +22,29 @@ const DIR: &str = "forge-libs";
 const DEP: &str = "forge-libs/forge-std";
 
 macro_rules! sources {
-    ($($file:literal),+ $(,)?) => {
-        &[$(($file, include_str!(concat!("../../", $file)))),+]
+    ($($name:literal => [$($file:literal),+ $(,)?]),+ $(,)?) => {
+        &[$(
+            (concat!($name, "/Cargo.toml"), bundled_str!("crates/", $name, "/", env!("FORGE_SOURCE_MANIFEST"))),
+            (concat!($name, "/README.md"), bundled_str!("crates/", $name, "/README.md")),
+            $((concat!($name, "/src/", $file), bundled_str!("crates/", $name, "/src/", $file)),)+
+        )+
+        ("LICENSE-MIT", bundled_str!("LICENSE-MIT")),
+        ("LICENSE-APACHE", bundled_str!("LICENSE-APACHE"))]
     };
 }
 
 const FILES: &[(&str, &str)] = sources![
-    "forge-rt/Cargo.toml",
-    "forge-rt/README.md",
-    "forge-rt/src/lib.rs",
-    "forge-serde/Cargo.toml",
-    "forge-serde/README.md",
-    "forge-serde/src/impls.rs",
-    "forge-serde/src/lib.rs",
-    "forge-serde/src/select.rs",
-    "forge-serde/src/value.rs",
-    "forge-serde-derive/Cargo.toml",
-    "forge-serde-derive/README.md",
-    "forge-serde-derive/src/attr.rs",
-    "forge-serde-derive/src/emit.rs",
-    "forge-serde-derive/src/enums.rs",
-    "forge-serde-derive/src/lib.rs",
-    "forge-serde-derive/src/model.rs",
-    "forge-json/Cargo.toml",
-    "forge-json/README.md",
-    "forge-json/src/codec.rs",
-    "forge-json/src/decode.rs",
-    "forge-json/src/encode.rs",
-    "forge-json/src/lib.rs",
-    "forge-json/src/raw.rs",
-    "forge-json/src/reader.rs",
-    "forge-json/src/scan.rs",
-    "forge-json/src/stream.rs",
-    "forge-yaml/Cargo.toml",
-    "forge-yaml/README.md",
-    "forge-yaml/src/block.rs",
-    "forge-yaml/src/encode.rs",
-    "forge-yaml/src/flow.rs",
-    "forge-yaml/src/lib.rs",
-    "forge-yaml/src/scalar.rs",
-    "forge-yaml/src/stream.rs",
-    "forge-yaml/src/tag.rs",
-    "forge-toml/Cargo.toml",
-    "forge-toml/README.md",
-    "forge-toml/src/decode.rs",
-    "forge-toml/src/encode.rs",
-    "forge-toml/src/lib.rs",
-    "forge-toml/src/scalar.rs",
-    "forge-toml/src/table.rs",
-    "forge-std/Cargo.toml",
-    "forge-std/README.md",
-    "forge-std/src/lib.rs",
+    "forge-rt" => ["lib.rs"],
+    "forge-serde" => ["impls.rs", "lib.rs", "select.rs", "value.rs"],
+    "forge-serde-derive" => ["attr.rs", "emit.rs", "enums.rs", "lib.rs", "model.rs"],
+    "forge-json" => ["codec.rs", "decode.rs", "encode.rs", "lib.rs", "raw.rs", "reader.rs", "scan.rs", "stream.rs"],
+    "forge-yaml" => ["block.rs", "encode.rs", "flow.rs", "lib.rs", "scalar.rs", "stream.rs", "tag.rs"],
+    "forge-toml" => ["decode.rs", "encode.rs", "lib.rs", "scalar.rs", "table.rs"],
+    "forge-std" => ["lib.rs"],
 ];
 
-fn bundled() -> impl Iterator<Item = (&'static str, &'static str)> {
-    FILES.iter().copied().chain([
-        ("LICENSE-MIT", include_str!("../../../LICENSE-MIT")),
-        ("LICENSE-APACHE", include_str!("../../../LICENSE-APACHE")),
-    ])
-}
-
 fn write_sources(root: &Path) -> io::Result<()> {
-    for (name, contents) in bundled() {
+    for &(name, contents) in FILES {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, contents)?;

@@ -9,7 +9,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 unset CARGO_TARGET_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-export CARGO_BUILD_JOBS=2 FORGE_THREADS=2 FORGE_JOBS=2 FORGE_CODEGEN_THREADS=2
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" FORGE_THREADS=2 FORGE_JOBS=2 FORGE_CODEGEN_THREADS=2
 export FORGE_SCHEDULER=0 FORGE_HOME="$tmp/home" FORGE_NO_LLVM_FALLBACK=1
 forge="$repo/target/release/forge"
 packages=(forge-rt forge-serde-derive forge-serde forge-json forge-yaml forge-toml forge-std forge-std-json)
@@ -49,26 +49,48 @@ edition = "2021"
 [workspace]
 [dependencies]
 forge-std = "=0.3.0"
+# Enable the same test gates as forge-std's default format selection.
+[features]
+default = ["json", "yaml", "toml"]
+json = []
+yaml = []
+toml = []
 EOF
 python3 -B - "$repo" <<'PY'
 from pathlib import Path
 import re, sys
 doc = (Path(sys.argv[1]) / "docs/serialization.md").read_text()
 examples = re.findall(r"\x60{3}rust\n(.*?)\x60{3}", doc, re.S)
-assert len(examples) == 3
-Path("src/main.rs").write_text(examples[0])
-Path("src/lib.rs").write_text("#![allow(dead_code)]\n" + "\n".join(examples[1:]))
+programs, snippets = [], []
+for block in examples:
+    (programs if re.search(r"^fn main\s*\(", block, re.M) else snippets).append(block)
+if len(programs) < 3 or len(snippets) < 2:
+    raise SystemExit("Missing executable examples or library snippets in serialization.md")
+Path("src/main.rs").write_text(programs[0])
+Path("examples").mkdir()
+for i, program in enumerate(programs[1:], 2):
+    Path(f"examples/doc{i}.rs").write_text(program)
+Path("src/lib.rs").write_text("#![allow(dead_code)]\n" + "\n".join(
+    f"mod snippet{i} {{\n{block}\n}}" for i, block in enumerate(snippets)
+))
 PY
+cp src/main.rs "$tmp/all-formats.rs"
+run_examples() {
+    local toolchain=$1 example
+    cargo +"$toolchain" run --offline --locked
+    for example in examples/*.rs; do
+        cargo +"$toolchain" run --offline --locked --example "$(basename "$example" .rs)"
+    done
+}
 mkdir tests
-tail -n +2 "$repo/crates/forge-std/tests/formats.rs" > tests/formats.rs
-tail -n +2 "$repo/crates/forge-std/tests/attributes.rs" > tests/attributes.rs
+cp "$repo/crates/forge-std/tests/"{formats,attributes}.rs tests/
 (
     export CARGO_HOME="$tmp/fresh-cargo"
     cargo +1.85.0 generate-lockfile --offline
     for toolchain in 1.85.0 stable; do
         cargo +"$toolchain" -V
         cargo +"$toolchain" tree --offline --locked | tee "$out/packages/registry-$toolchain.tree"
-        cargo +"$toolchain" run --offline --locked
+        run_examples "$toolchain"
         cargo +"$toolchain" test --offline --locked
     done
     python3 -B - <<'PY'
@@ -81,17 +103,17 @@ assert all(p["name"].startswith("forge-") and p["version"] == "0.3.0" for p in d
 PY
     # Keep a portable, offline reproduction of the published consumer.
     mkdir -p "$out/consumer"
-    cp -R Cargo.toml Cargo.lock src tests .cargo "$out/consumer/"
+    cp -R Cargo.toml Cargo.lock src examples tests .cargo "$out/consumer/"
     sed -i 's|^local-registry = .*|local-registry = "../registry"|' "$out/consumer/.cargo/config.toml"
     (
         mkdir -p "$tmp/portable"
         cp -R "$out/consumer" "$out/registry" "$tmp/portable/"
         cd "$tmp/portable/consumer"
         CARGO_HOME="$tmp/portable-home" cargo +1.85.0 test --offline --locked
-        CARGO_HOME="$tmp/portable-home" cargo +1.85.0 run --offline --locked
+        CARGO_HOME="$tmp/portable-home" run_examples 1.85.0
         echo "Portable registry and consumer passed with a separate Cargo home."
     )
-    rm -r tests
+    rm -r tests examples
     rm src/lib.rs
     # Check the minimal graph and dependency alias outside the workspace.
     sed -i 's/^forge-std = .*/kit = { package = "forge-std", version = "=0.3.0", default-features = false }/' Cargo.toml
@@ -160,12 +182,7 @@ for mode in all json yaml toml dev-yaml; do
     cd "$tmp/$mode"
     sed '/^\[dependencies\]/,$d' "$tmp/registry/Cargo.toml" > Cargo.toml
     if [[ "$mode" = all ]]; then
-        python3 -B - "$repo" <<'PY'
-from pathlib import Path
-import re, sys
-doc = (Path(sys.argv[1]) / "docs/serialization.md").read_text()
-Path("src/main.rs").write_text(re.search(r"\x60{3}rust\n(.*?)\x60{3}", doc, re.S)[1])
-PY
+        cp "$tmp/all-formats.rs" src/main.rs
     else
         cat > src/main.rs <<EOF
 use forge_std::{${modules[0]} as codec, CompactStr, Serialize, Deserialize};

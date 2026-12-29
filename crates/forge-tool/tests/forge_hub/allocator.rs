@@ -15,7 +15,7 @@ fn zig_allocator_profiles() {
     p.put("lib.zig", include_str!("allocator.zig"));
     p.put(
         "forge_alloc.h",
-        include_str!("../../../forge-alloc-abi/include/forge_alloc.h"),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("FORGE_SOURCE_ROOT"), "/crates/forge-alloc-abi/include/forge_alloc.h")),
     );
     p.put(
         "app.c",

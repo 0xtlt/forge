@@ -3694,7 +3694,7 @@ mod tests {
             }
         }
         // The plugin's list of the settings that keep its object cache.
-        let lto = include_str!("../../rustc_codegen_forge/src/lto.rs");
+        let lto = bundled_str!("crates/rustc_codegen_forge/src/lto.rs");
         let known = lto.split_once("fn is_known_forge_env").and_then(|(_, rest)| rest.split_once("];")).expect("is_known_forge_env").0;
         for name in SETTINGS {
             assert!(name.starts_with("FORGE_GO"));
