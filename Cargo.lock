@@ -468,6 +468,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-log"
+version = "0.3.0"
+dependencies = [
+ "forge-time",
+]
+
+[[package]]
 name = "forge-lto"
 version = "0.3.0"
 dependencies = [
