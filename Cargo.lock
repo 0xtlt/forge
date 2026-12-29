@@ -507,6 +507,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-regex"
+version = "0.3.0"
+
+[[package]]
 name = "forge-rt"
 version = "0.3.0"
 
