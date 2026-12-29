@@ -2517,6 +2517,31 @@ define i64 @f(i128 %x) {
 }
 
 #[test]
+fn weak_tls_initializer_guard_compares_the_runtime_address() {
+    let ir = r#"
+declare extern_weak void @_ZTH5plain()
+define void @_ZTW5plain() {
+  br i1 icmp ne (ptr @_ZTH5plain, ptr null), label %init, label %done
+init:
+  call void @_ZTH5plain()
+  br label %done
+done:
+  ret void
+}
+"#;
+    let m = lower_for(LINUX_ARM, ir);
+    let init = m.decls.func_by_name("_ZTH5plain").unwrap();
+    let f = m.body(m.decls.func_by_name("_ZTW5plain").unwrap()).unwrap();
+    let branch = f.terminator(f.entry_block().unwrap()).unwrap();
+    let InstData::Brif { cond, .. } = *f.inst(branch) else { panic!("missing TLS guard") };
+    let Some(InstData::Icmp { cc: forge_ir::IntCC::Ne, args }) = f.value_inst_data(cond) else {
+        panic!("expected a runtime null check");
+    };
+    assert!(matches!(f.value_inst_data(args[0]), Some(InstData::SymbolAddr { sym, .. }) if *sym == forge_ir::Symbol::Func(init)));
+    assert_eq!(f.iconst_value(args[1]), Some(0));
+}
+
+#[test]
 fn narrow_a_relocated_pointer_inside_a_function() {
     let ir = r#"
 @p = global i8 1

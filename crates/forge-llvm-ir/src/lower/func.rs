@@ -980,6 +980,16 @@ impl<'f, 'a> Fx<'f, '_, 'a> {
     }
 
     pub fn constant(&mut self, ty: &Type<'a>, c: &Constant<'a>) -> LResult<LV> {
+        // Clang 18 guards TLS initialization with a constant expression.
+        // An extern_weak function can resolve to null, so compare at runtime.
+        if let (Type::Int(1), Constant::Expr(expr)) = (ty, c)
+            && let ast::ConstExpr::ICmp { pred, ty: ptr @ Type::Ptr(0), lhs, rhs } = expr.as_ref()
+        {
+            let lhs = self.constant(ptr, lhs)?;
+            let rhs = self.constant(ptr, rhs)?;
+            let (x, y) = (self.single(lhs)?, self.single(rhs)?);
+            return Ok(LV::S(self.b.icmp(super::scalar::int_cc(*pred), x, y)));
+        }
         // A narrow relocation is not generally representable in data.
         // In executable code materialize the full address, then resize it.
         if let (Type::Int(bits @ 1..=128), Constant::Expr(expr)) = (ty, c)
