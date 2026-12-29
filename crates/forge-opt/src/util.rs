@@ -594,11 +594,12 @@ pub fn num_edges(f: &Function, term: Inst) -> usize {
 pub struct IncomingEdges {
     start: SmallVec<[u32; 10]>,
     data: SmallVec<[(Inst, u32); 8]>,
+    pending: SmallVec<[(Block, Inst, u32); 8]>,
 }
 
 impl IncomingEdges {
     pub(crate) fn capacity(&self) -> usize {
-        self.start.capacity().max(self.data.capacity())
+        self.start.capacity().max(self.data.capacity()).max(self.pending.capacity())
     }
 }
 
@@ -620,139 +621,48 @@ pub fn incoming_edges(f: &Function) -> IncomingEdges {
 
 /// Fills `edges` with the incoming edges of every block, reusing its buffers.
 pub fn incoming_edges_into(f: &Function, edges: &mut IncomingEdges) {
-    let n = f.blocks.len();
-    // Counts at `b + 2`: after the prefix sum `start[b + 1]` is the fill
-    // cursor of `b`, and ends up as the start of `b + 1`.
-    edges.start.clear();
-    edges.start.resize(n + 2, 0);
-    for &b in &f.layout {
-        if let Some(t) = f.terminator(b) {
-            f.for_each_dest(t, |bc| edges.start[bc.block.index() + 2] += 1);
-        }
-    }
-    for i in 1..n + 2 {
-        edges.start[i] += edges.start[i - 1];
-    }
-    edges.data.clear();
-    edges.data.resize(edges.start[n + 1] as usize, (Inst::INVALID, 0u32));
-    for &b in &f.layout {
-        if let Some(t) = f.terminator(b) {
-            let mut i = 0u32;
-            f.for_each_dest(t, |bc| {
-                let at = &mut edges.start[bc.block.index() + 1];
-                edges.data[*at as usize] = (t, i);
-                *at += 1;
-                i += 1;
-            });
-        }
-    }
-    edges.start.pop();
+    collect_incoming::<false>(f, edges);
 }
 
 /// Like [`incoming_edges_into`], but only records edges carrying arguments
 /// (i.e. targeting blocks with parameters), skipping the 90%+ parameterless edges.
 pub fn incoming_edges_with_args_into(f: &Function, edges: &mut IncomingEdges) {
+    collect_incoming::<true>(f, edges);
+}
+
+fn collect_incoming<const WITH_ARGS: bool>(f: &Function, edges: &mut IncomingEdges) {
     let n = f.blocks.len();
     edges.start.clear();
     edges.start.resize(n + 2, 0);
-    for &b in &f.layout {
-        let Some(t) = f.terminator(b) else { continue };
-        match *f.inst(t) {
-            InstData::Jump { dest } => {
-                if !dest.args.is_empty() {
-                    edges.start[dest.block.index() + 2] += 1;
-                }
-            }
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if !then_dest.args.is_empty() {
-                    edges.start[then_dest.block.index() + 2] += 1;
-                }
-                if !else_dest.args.is_empty() {
-                    edges.start[else_dest.block.index() + 2] += 1;
-                }
-            }
-            InstData::Invoke { normal, unwind, .. } => {
-                if !normal.args.is_empty() {
-                    edges.start[normal.block.index() + 2] += 1;
-                }
-                if !unwind.args.is_empty() {
-                    edges.start[unwind.block.index() + 2] += 1;
-                }
-            }
-            InstData::Switch { table, .. } => {
-                let sw = &f.switches[table.index()];
-                for (_, bc) in &sw.cases {
-                    if !bc.args.is_empty() {
-                        edges.start[bc.block.index() + 2] += 1;
-                    }
-                }
-                if !sw.default.args.is_empty() {
-                    edges.start[sw.default.block.index() + 2] += 1;
-                }
-            }
-            _ => {}
-        }
+    // Keep each qualifying edge in source order while counting. The
+    // scatter then reads a dense list instead of the whole graph again.
+    let pending = &mut edges.pending;
+    pending.clear();
+    if !WITH_ARGS {
+        pending.reserve(f.layout.len());
     }
-    for i in 1..n + 2 {
-        edges.start[i] += edges.start[i - 1];
+    for &b in &f.layout {
+        let Some(&t) = f.block_insts(b).last() else { continue };
+        let mut i = 0u32;
+        f.for_each_dest(t, |bc| {
+            if !WITH_ARGS || !bc.args.is_empty() {
+                edges.start[bc.block.index() + 2] += 1;
+                pending.push((bc.block, t, i));
+            }
+            i += 1;
+        });
     }
     edges.data.clear();
-    let total = edges.start[n + 1] as usize;
-    if total == 0 {
-        edges.start.pop();
-        return;
-    }
-    edges.data.resize(total, (Inst::INVALID, 0u32));
-    for &b in &f.layout {
-        let Some(t) = f.terminator(b) else { continue };
-        match *f.inst(t) {
-            InstData::Jump { dest } => {
-                if !dest.args.is_empty() {
-                    let at = &mut edges.start[dest.block.index() + 1];
-                    edges.data[*at as usize] = (t, 0);
-                    *at += 1;
-                }
-            }
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if !then_dest.args.is_empty() {
-                    let at = &mut edges.start[then_dest.block.index() + 1];
-                    edges.data[*at as usize] = (t, 0);
-                    *at += 1;
-                }
-                if !else_dest.args.is_empty() {
-                    let at = &mut edges.start[else_dest.block.index() + 1];
-                    edges.data[*at as usize] = (t, 1);
-                    *at += 1;
-                }
-            }
-            InstData::Invoke { normal, unwind, .. } => {
-                if !normal.args.is_empty() {
-                    let at = &mut edges.start[normal.block.index() + 1];
-                    edges.data[*at as usize] = (t, 0);
-                    *at += 1;
-                }
-                if !unwind.args.is_empty() {
-                    let at = &mut edges.start[unwind.block.index() + 1];
-                    edges.data[*at as usize] = (t, 1);
-                    *at += 1;
-                }
-            }
-            InstData::Switch { table, .. } => {
-                let sw = &f.switches[table.index()];
-                for (i, (_, bc)) in sw.cases.iter().enumerate() {
-                    if !bc.args.is_empty() {
-                        let at = &mut edges.start[bc.block.index() + 1];
-                        edges.data[*at as usize] = (t, i as u32);
-                        *at += 1;
-                    }
-                }
-                if !sw.default.args.is_empty() {
-                    let at = &mut edges.start[sw.default.block.index() + 1];
-                    edges.data[*at as usize] = (t, sw.cases.len() as u32);
-                    *at += 1;
-                }
-            }
-            _ => {}
+    if !pending.is_empty() {
+        // After the prefix sum start[b + 1] is the fill cursor of b.
+        for i in 1..n + 2 {
+            edges.start[i] += edges.start[i - 1];
+        }
+        edges.data.resize(pending.len(), (Inst::INVALID, 0));
+        for &(b, t, i) in pending.iter() {
+            let at = &mut edges.start[b.index() + 1];
+            edges.data[*at as usize] = (t, i);
+            *at += 1;
         }
     }
     edges.start.pop();
@@ -1757,6 +1667,39 @@ mod tests {
     use crate::{OptLevel, PassCtx, Requirement};
     use forge_ir::parse::parse_module;
     use forge_ir::verify::{verify_function, verify_module};
+
+    #[test]
+    fn incoming_edges_keep_arm_numbers_and_source_order_across_reuse() {
+        let mut f = Function::default();
+        let [a, b, c, d, x, y] = std::array::from_fn(|_| f.append_block());
+        let cond = f.append_block_param(a, Type::I32);
+        let empty = f.block_call(x, &[]);
+        let arg = f.block_call(y, &[cond]);
+        f.switches.push(SwitchData { cases: vec![(1, empty), (2, arg), (3, arg)], default: arg });
+        let terms = [
+            InstData::Brif { cond, then_dest: empty, else_dest: arg },
+            InstData::Switch { arg: cond, table: SwitchRef(0) },
+            InstData::Invoke { normal: empty, unwind: arg, action: ACTION_CLEANUP },
+            InstData::Jump { dest: arg },
+        ];
+        let [br, sw, inv, jump] = terms.map(|term| f.make_inst(term, &[]));
+        for (block, inst) in [(a, br), (b, sw), (c, inv), (d, jump)] {
+            f.append_inst(block, inst);
+        }
+        let mut edges = IncomingEdges::default();
+        for _ in 0..2 {
+            incoming_edges_into(&f, &mut edges);
+            assert_eq!(edges[x.index()], [(br, 0), (sw, 0), (inv, 0)]);
+            let expected = [(br, 1), (sw, 1), (sw, 2), (sw, 3), (inv, 1), (jump, 0)];
+            assert_eq!(edges[y.index()], expected);
+            incoming_edges_with_args_into(&f, &mut edges);
+            assert!(edges[x.index()].is_empty());
+            assert_eq!(edges[y.index()], expected);
+            incoming_edges_with_args_into(&Function::default(), &mut edges);
+            assert!(edges.data.is_empty());
+            assert_eq!(edges.start.as_slice(), [0]);
+        }
+    }
 
     const SHAPES: &str = r#"
 func @single(i8, i64, i64) -> i64 export {
