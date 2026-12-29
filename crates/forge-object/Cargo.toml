@@ -4,6 +4,8 @@ description = "Object file emission for Forge (Mach-O, ELF, COFF, and WebAssembl
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 forge-ir.workspace = true

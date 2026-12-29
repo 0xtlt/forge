@@ -4,6 +4,8 @@ description = "Cargo wrapper, language drivers and shared build cache for the Fo
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [[bin]]
 name = "forge"

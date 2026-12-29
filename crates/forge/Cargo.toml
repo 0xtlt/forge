@@ -4,6 +4,8 @@ description = "Forge compiler facade for optimization, code generation and objec
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
 
 [dependencies]
 forge-ir.workspace = true
