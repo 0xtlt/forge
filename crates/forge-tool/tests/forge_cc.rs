@@ -1601,7 +1601,7 @@ fn batched_headerless_misses_retry_silent_and_diagnostic_units_separately() {
 #[test]
 fn automatic_prefix_replays_native_dependencies_and_reuses_only_validated_inputs() {
     let Some(f) = Fixture::new("prefix") else { return };
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(4).max(2);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
     let workers_env = workers.to_string();
     let env = [("FORGE_JOBS", workers_env.as_str())];
     let includes = "#include <algorithm>\n#include <vector>\n#include <numeric>\n#include <string>\n#include <iostream>\n\
@@ -1652,9 +1652,11 @@ fn automatic_prefix_replays_native_dependencies_and_reuses_only_validated_inputs
             let text = String::from_utf8(actual).unwrap();
             assert!(!text.contains("prefix.hpp") && !text.contains("prefix.pch"));
             if flags[0] == "-MD" {
-                for header in ["float.h", "unistd.h", "stddef.h", "sched.h"] {
+                for header in ["c++/v1/algorithm", "c++/v1/iostream", "stddef.h", "stdint.h"] {
                     assert!(text.contains(header), "{header}");
                 }
+            } else {
+                assert!(!text.contains("c++/v1/algorithm"), "{text}");
             }
         }
     }
