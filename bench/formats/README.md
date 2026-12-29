@@ -71,14 +71,36 @@ python3 -B bench/formats/diff.py --cases 10000 --toml-test "$out/toml-test" \
 ## Distribution, memory safety and ABI
 
 Build the release Forge CLI and backend as described in the JSON guide.
-Install the 1.85.0 and stable toolchains for the Cargo probes. Fetch the
-reference dependencies by running the JSON and configuration clients first.
-The distribution check reads the packaged crates through a temporary Cargo
-registry and makes no registry writes. It also checks the no-format graph, a
-renamed dependency, simultaneous Serde derives, the documented examples,
-diagnostics and warm-store reuse for new applications. Its output includes
-a self-contained `registry/` and `consumer/`. Copy both directories together
-to a temporary directory, enter `consumer/` and use `cargo run --locked --offline`
+Install Rust 1.85.0, stable and the nightly pinned in `rust-toolchain.toml`.
+Run the reference clients first to cache their dependencies, including
+`serde` 1.0.230 with derives and `serde_json` 1.0.157 for the compatibility
+probe. The verification runs offline and never publishes.
+
+`distribution.sh` packages the 16 libraries, checks the licenses, README
+files and checksums, and uses Cargo's temporary registry from a clean Cargo
+home. It compiles the serialization guide, tries a renamed dependency
+without default features, checks diagnostics and combines Serde and Forge
+derives. The five direct crates for allocation, hashing, time, logging and
+regex must build without a procedural macro. Both `forge-allocator` and
+`forge_std::alloc` run in standard and hardened configurations.
+
+The script tests each of these selections in **dev and release**. Each
+case warms an empty Forge store, checks that the project stayed untouched,
+adds the bundled sources, verifies the dependency graph and store hits,
+and runs the program with both Forge and ordinary Cargo.
+
+| Test label | Arguments to `forge std add` and `forge std warm` |
+| --- | --- |
+| `all` | No arguments, selecting JSON, YAML and TOML |
+| `json`, `yaml`, `toml` | One format at a time |
+| `alloc`, `alloc-hardened` | One allocator profile at a time |
+| `hash`, `time`, `log`, `regex` | One module at a time |
+| `time-log` | `time log` |
+| `full` | All eight modules |
+| `full-hardened` | `full alloc-hardened` |
+
+The output includes a portable `registry/` and `consumer/`. Copy both
+directories together, enter `consumer/` and run `cargo run --locked --offline`
 to try the packaged sources with a fresh Cargo installation.
 
 ```sh
