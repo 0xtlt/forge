@@ -2970,8 +2970,8 @@ impl Drop for FileLock {
 ///
 /// Any process holding a read-only descriptor to a hardlink of the blob (or a
 /// suspended `forge` process) could otherwise stall restores indefinitely. On
-/// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
-/// (such as Linux NFS or illumos/Solaris) — returns `None` so the caller
+/// timeout - or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
+/// (such as Linux NFS or illumos/Solaris) - returns `None` so the caller
 /// safely falls back to copying.
 #[cfg(unix)]
 fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {

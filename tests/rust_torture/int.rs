@@ -141,8 +141,8 @@ macro_rules! fold_inner {
     )*};
 }
 macro_rules! fold_cross {
-    ($h:ident, $t:ty; [$($a:expr),*]; $bs:tt) => {$(
-        fold_cross!(@one $h, $t, $a; $bs);
+    ($h:ident, $t:ty; [$($a:expr),*]; $rhs:tt) => {$(
+        fold_cross!(@one $h, $t, $a; $rhs);
     )*};
     (@one $h:ident, $t:ty, $a:expr; [$($b:expr),*]) => {
         fold_inner!($h, $t, $a; $($b),*);

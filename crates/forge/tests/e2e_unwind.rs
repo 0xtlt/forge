@@ -831,8 +831,8 @@ extern "C" int64_t thrower(int64_t a) {
 int main() {
   const int64_t as[] = {5, 13, 20, 13};
   for (int64_t a : as) std::printf("chain %lld\n", (long long)chain(a));
-  const int64_t bs[][2] = {{4, 5}, {13, 5}, {13, 13}, {13, 6}};
-  for (auto &b : bs) std::printf("nested %lld\n", (long long)nested(b[0], b[1]));
+  const int64_t pairs[][2] = {{4, 5}, {13, 5}, {13, 13}, {13, 6}};
+  for (auto &b : pairs) std::printf("nested %lld\n", (long long)nested(b[0], b[1]));
   return 0;
 }
 "#;

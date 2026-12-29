@@ -3160,7 +3160,7 @@ fn split_overlapping_words(f: &mut Function, an: &Analysis, regions: &[Option<Bi
         }
         // Only split unaligned `i64` accesses inside an unpromoted overlap
         // group when every other access in that group stays within a single
-        // 8-byte chunk — otherwise splitting cannot break the group into
+        // 8-byte chunk - otherwise splitting cannot break the group into
         // promotable <=8-byte fields (e.g., an `i128` or `v128` still spans
         // across the boundary).
         let accs = &su.accesses;
@@ -3829,8 +3829,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                      first_store_in_blk: &mut [u32],
                      ue_blocks: &mut [SmallVec<[Block; 4]>],
                      fresh_store: &mut [bool]| {
-        let bs = use_stamp[v];
-        if bs == u32::MAX {
+        let block_id = use_stamp[v];
+        if block_id == u32::MAX {
             return;
         }
         let full_kill = !read_before_kill[v] && (kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0));
@@ -3839,7 +3839,7 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 fresh_store[first_store_in_blk[v] as usize] = true;
             }
         } else {
-            ue_blocks[v].push(Block(bs));
+            ue_blocks[v].push(Block(block_id));
         }
         use_stamp[v] = u32::MAX;
         kill_mask[v] = 0;
@@ -3847,14 +3847,14 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         first_store_in_blk[v] = u32::MAX;
     };
     for &(b, ev) in &acc_list {
-        let bs = b.0;
+        let block_id = b.0;
         let kind = ev & EV_KIND_MASK;
         if kind == 0 {
             let a = accs[ev as usize];
             let v = a.var as usize;
-            if use_stamp[v] != bs {
+            if use_stamp[v] != block_id {
                 flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                use_stamp[v] = bs;
+                use_stamp[v] = block_id;
             }
             if a.store {
                 if first_store_in_blk[v] == u32::MAX && kill_mask[v] == 0 {
@@ -3862,8 +3862,8 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
                 }
                 let smask = if var_ty[v] == Type::V256 { v256_half_mask(a.ty, a.shift) } else { bits_mask(a.ty) << a.shift };
                 kill_mask[v] |= smask;
-                if def_stamp[v] != bs {
-                    def_stamp[v] = bs;
+                if def_stamp[v] != block_id {
+                    def_stamp[v] = block_id;
                     def_blocks[v].push(b);
                 }
             } else {
@@ -3877,21 +3877,21 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
         let (base, cnt) = slot_vars[(ev & !EV_KIND_MASK) as usize];
         if kind == LIFE_TAG {
             for v in base as usize..(base + cnt) as usize {
-                if use_stamp[v] != bs {
+                if use_stamp[v] != block_id {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                    use_stamp[v] = bs;
+                    use_stamp[v] = block_id;
                 }
                 kill_mask[v] = u128::MAX;
-                if def_stamp[v] != bs {
-                    def_stamp[v] = bs;
+                if def_stamp[v] != block_id {
+                    def_stamp[v] = block_id;
                     def_blocks[v].push(b);
                 }
             }
         } else if kind == EV_SYNC_RO {
             for v in base as usize..(base + cnt) as usize {
-                if use_stamp[v] != bs {
+                if use_stamp[v] != block_id {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                    use_stamp[v] = bs;
+                    use_stamp[v] = block_id;
                 }
                 let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
                 if !killed {
@@ -3900,17 +3900,17 @@ fn promote(f: &mut Function, an: &Analysis, cfg: &Cfg, dt: &DomTree, regions: &[
             }
         } else {
             for v in base as usize..(base + cnt) as usize {
-                if use_stamp[v] != bs {
+                if use_stamp[v] != block_id {
                     flush_var(v, use_stamp, &mut kill_mask, &mut read_before_kill, &mut first_store_in_blk, ue_blocks, &mut fresh_store);
-                    use_stamp[v] = bs;
+                    use_stamp[v] = block_id;
                 }
                 let killed = kill_mask[v] == u128::MAX || (written[v] != 0 && written[v] & !kill_mask[v] == 0);
                 if !killed {
                     read_before_kill[v] = true;
                 }
                 kill_mask[v] = u128::MAX;
-                if def_stamp[v] != bs {
-                    def_stamp[v] = bs;
+                if def_stamp[v] != block_id {
+                    def_stamp[v] = block_id;
                     def_blocks[v].push(b);
                 }
             }

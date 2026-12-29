@@ -1627,7 +1627,7 @@ impl<'a> Invocation<'a> {
     ///   references (for dylibs) and transitive dependencies whenever Forge
     ///   compiles or restores an extern-able artifact.
     /// - Only when an `--extern` artifact lacks a valid Forge sidecar (e.g.
-    ///   built outside Forge — including a Rust `dylib` that might re-export a
+    ///   built outside Forge - including a Rust `dylib` that might re-export a
     ///   manifest-reading proc-macro from `-L dependency=`), or a bare
     ///   `--extern` is not matched to a verified-clean dylib, or `-L all=` /
     ///   `-L crate=` search dirs are present, do we conservatively fall back to
@@ -16390,7 +16390,7 @@ mod tests {
         // At the end of the arguments: what follows is the same either way.
         assert_eq!(changed(&items_of(&f, &format!("{base} --target x86_64-unknown-linux-gnu"))), one("target", "added --target=x86_64-unknown-linux-gnu"));
         assert_eq!(changed(&items_of(&f, &base.replace("metadata=abc", "metadata=abd"))), one("metadata", "-C metadata changed"));
-        assert_eq!(changed(&items_of(&f, &format!("{base} -C link-arg=/home/me/secret.ld"))), one("linker and files", "added -C link-arg"));
+        assert_eq!(changed(&items_of(&f, &format!("{base} -C link-arg=/accounts/me/secret.ld"))), one("linker and files", "added -C link-arg"));
         f.env.insert("SOURCE_DATE_EPOCH".into(), "1".into());
         assert_eq!(changed(&items_of(&f, &base)), one("env", "added SOURCE_DATE_EPOCH"));
         f.env.insert("CARGO_PKG_VERSION".into(), "1.2.4".into());
@@ -16414,13 +16414,13 @@ mod tests {
         assert_eq!(of_known(&items_of(&f, &base)), one("toolchain", "rustc changed"));
         // Values are shown for settings, never for what may be a path or a secret.
         let leaky = [
-            "-C link-arg=/home/me/secret.ld",
-            "-C ar=/home/me/secret/ar",
-            "-C llvm-args=-load=/home/me/secret.so",
-            "-C linker-plugin-lto=/home/me/secret.so",
-            "-Z dump-mir-dir=/home/me/secret",
-            "--cfg data_dir=\"/home/me/secret\"",
-            "--target /home/me/secret.json",
+            "-C link-arg=/accounts/me/secret.ld",
+            "-C ar=/accounts/me/secret/ar",
+            "-C llvm-args=-load=/accounts/me/secret.so",
+            "-C linker-plugin-lto=/accounts/me/secret.so",
+            "-Z dump-mir-dir=/accounts/me/secret",
+            "--cfg data_dir=\"/accounts/me/secret\"",
+            "--target /accounts/me/secret.json",
         ];
         let shown = items_of(&f, &format!("{base} {}", leaky.join(" "))).to_text();
         assert!(!shown.contains("secret") && !shown.contains(&f.paths.target_dir), "{shown}");
@@ -16428,7 +16428,7 @@ mod tests {
         let paths = &f.paths;
         let target_dir = &paths.target_dir;
         // Absolute on this platform: Windows wants a drive.
-        let root = if cfg!(windows) { "C:/home/me" } else { "/home/me" };
+        let root = if cfg!(windows) { "C:/accounts/me" } else { "/accounts/me" };
         assert_eq!(explain_source(&format!("{root}/.cargo/registry/src/x/serde-1.0.0/src/lib.rs"), &format!("{root}/.cargo/registry/src/x/serde-1.0.0"), paths), "src/lib.rs");
         assert_eq!(explain_source("base/src/lib.rs", &format!("{root}/work/base"), paths), "base/src/lib.rs");
         assert_eq!(explain_source(&format!("{target_dir}/release/build/x-1/out/probe.rs"), &format!("{root}/work/x"), paths), "$TARGET/release/build/x-1/out/probe.rs");
@@ -17810,7 +17810,7 @@ mod tests {
         let cmd = a.cmdline();
         let inv = parse_invocation(&cmd).unwrap();
         let k = |cwd: &str| level1_key(&a.ctx, &inv, cwd, &a.paths, &a.env, &[], true).0;
-        assert_ne!(k("/home/me/project-one"), k("/home/me/project-two"));
+        assert_ne!(k("/accounts/me/project-one"), k("/accounts/me/project-two"));
     }
 
     /// A checkout of a workspace with one crate, and the unit of that crate.
@@ -19477,7 +19477,7 @@ mod tests {
             unmap_workspace: None,
         };
         let (here, there) = (paths("/target"), paths("/elsewhere/t"));
-        let others = "src/target/mod.rs ./target/a.rs /home/u/target/b.rs /target-2/c.rs /target.d/d.rs /targets/e.rs";
+        let others = "src/target/mod.rs ./target/a.rs /accounts/u/target/b.rs /target-2/c.rs /target.d/d.rs /targets/e.rs";
         let rule = |target: &str| format!("{target}/debug/deps/x.d: {others} {target}/g.rs {target}/debug/build/x/out/h.rs\n\n{target}/g.rs:\n");
         let written = rule("/target");
         let saved = here.depinfo_paths(&written, false).unwrap();

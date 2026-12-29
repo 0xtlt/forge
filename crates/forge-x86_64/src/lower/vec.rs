@@ -278,8 +278,8 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(src) = self.widen_u8_sum_psadbw(inst, op, shape, args) {
                     let wide = shape == VecShape::I64x4;
-                    let bs = if wide { VecShape::I8x32 } else { VecShape::I8x16 };
-                    let (rn, rm) = if let Some([a, b]) = self.fuse_byte_abs_diff(src, bs, inst) {
+                    let byte_shape = if wide { VecShape::I8x32 } else { VecShape::I8x16 };
+                    let (rn, rm) = if let Some([a, b]) = self.fuse_byte_abs_diff(src, byte_shape, inst) {
                         if wide {
                             for (r, m) in [(a, b), (b, a)] {
                                 if let Some(mem) = self.mem_operand(m, inst, Type::V256) {

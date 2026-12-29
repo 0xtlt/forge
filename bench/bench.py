@@ -7969,7 +7969,7 @@ def _fmt_compare_tools_line(tools: dict[str, Any] | None) -> str | None:
         elif tc:
             detail += f" on `{escape_md_cell(tc, max_len=64)}`"
         if clif.get("available") is False:
-            detail += " — unavailable"
+            detail += " - unavailable"
         parts.append(f"Cranelift ({detail})")
     blz = tools.get("blaze")
     if isinstance(blz, dict):
@@ -7982,7 +7982,7 @@ def _fmt_compare_tools_line(tools: dict[str, Any] | None) -> str | None:
         else:
             detail = "unavailable"
         if blz.get("available") is False and ver:
-            detail += " — unavailable"
+            detail += " - unavailable"
         parts.append(f"Blaze ({detail})")
     return ", ".join(parts) if parts else None
 
@@ -9095,14 +9095,14 @@ def render_markdown(report: dict[str, Any], *, max_bytes: int = MAX_MARKDOWN_BYT
                     lines.append("_Note: One or more shards reached their soft time budget; partial results are included below._")
                     lines.append("")
                 s = top.get("summary") or aggregate_top500_results(top.get("crates", []))
-                bs = s["baseline"]
+                baseline_stats = s["baseline"]
                 hs = s["head"]
                 lines.append(f"| Metric | `forge {base_label}` | `forge {head_label}` |")
                 lines.append("|---|---:|---:|")
                 lines.append(f"| Crates tested (host-compatible / skipped) | {s['total_tested']} ({s['host_compatible']} / {s['skipped_host']}) | {s['total_tested']} ({s['host_compatible']} / {s['skipped_host']}) |")
-                lines.append(f"| Pass rate | {bs['passed']}/{s['host_compatible']} ({bs['pass_rate_pct']:.2f}%) | {hs['passed']}/{s['host_compatible']} ({hs['pass_rate_pct']:.2f}%) |")
-                lines.append(f"| Zero-fallback passes | {bs['zero_fallback_passed']} | {hs['zero_fallback_passed']} |")
-                lines.append(f"| Total LLVM fallbacks | {bs['total_fallbacks']} | {hs['total_fallbacks']} |")
+                lines.append(f"| Pass rate | {baseline_stats['passed']}/{s['host_compatible']} ({baseline_stats['pass_rate_pct']:.2f}%) | {hs['passed']}/{s['host_compatible']} ({hs['pass_rate_pct']:.2f}%) |")
+                lines.append(f"| Zero-fallback passes | {baseline_stats['zero_fallback_passed']} | {hs['zero_fallback_passed']} |")
+                lines.append(f"| Total LLVM fallbacks | {baseline_stats['total_fallbacks']} | {hs['total_fallbacks']} |")
                 agg_cargo = f"{s['aggregate_speedup_vs_cargo']:.2f}x" if s.get("aggregate_speedup_vs_cargo") else "-"
                 agg_base = f"{s['aggregate_speedup_vs_baseline']:.2f}x" if s.get("aggregate_speedup_vs_baseline") else "-"
                 med_base = f"{s['median_speedup_vs_baseline']:.2f}x" if s.get("median_speedup_vs_baseline") else "-"

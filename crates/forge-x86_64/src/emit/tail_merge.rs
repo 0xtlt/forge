@@ -207,7 +207,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
         for &(_, b, falls) in &groups[g + 1..e] {
             let b = b as usize;
             debug_assert!(!falls, "two blocks fall into one");
-            let (bs, be, b_cold) = (lc.mblocks[b].start, lc.mblocks[b].end, lc.mblocks[b].cold);
+            let (b_start, be, b_cold) = (lc.mblocks[b].start, lc.mblocks[b].end, lc.mblocks[b].cold);
             // The longest tail shared with a kept one: (instructions with
             // the jump, host).
             let mut best: Option<(u32, usize)> = None;
@@ -219,7 +219,7 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
                     continue;
                 }
                 let (hs, he) = (hm.start, hm.end);
-                let max = (be - bs).min(he - hs).min(MAX_TAIL);
+                let max = (be - b_start).min(he - hs).min(MAX_TAIL);
                 // The jumps (same target) and the edits before them.
                 let same_gap = |i: u32, j: u32| {
                     let (x, y) = (gap(edits, i), gap(edits, j));

@@ -4135,7 +4135,7 @@ const FEW_COPIES_SITES: u32 = 4;
 const FEW_COPIES_THRESHOLD: usize = 10;
 const O2_NESTED_STACK_THRESHOLD: usize = O2_THRESHOLD * 5 / 2;
 /// Outside loops in a very-rare arm (`rare_blocks` tier >= 3, static
-/// frequency <= 1/16 — e.g. wide >=16-arm `match` dispatchers like
+/// frequency <= 1/16 - e.g. wide >=16-arm `match` dispatchers like
 /// `prost::Message::merge_field` or `serde::Deserialize`), a `single_site`
 /// callee is no longer unconditionally exempt once the caller is already
 /// non-trivial (`size >= BIG_CALLER` or `caller_slot_bytes >= RARE_SINGLE_CALLER_SLOTS`).
@@ -5484,9 +5484,9 @@ fn surviving_cost(f: &Function, args: &[Value], callee: &Done<'_>, consts: &[(us
 
 /// A callee with at least `MANY_SITES` call sites is capped outside loops:
 /// `MANY_SITES_THRESHOLD` (250) at O1/O2 or when `FORGE_INLINE_THRESHOLD` is
-/// explicitly overridden, and `MANY_SITES_O3_THRESHOLD` (140) — or
+/// explicitly overridden, and `MANY_SITES_O3_THRESHOLD` (140) - or
 /// `MANY_SITES_O3_NONLEAF_HINT_THRESHOLD` (120) for non-leaf `#[inline]`
-/// helpers — at O3 (falling back to the fast side when partial inlining fits).
+/// helpers - at O3 (falling back to the fast side when partial inlining fits).
 /// Above these limits, `#[inline]` doubling the threshold pulls 130–220 inst
 /// bodies into dozens of callers where a call suffices (e.g. `pdf_writer`'s
 /// `Dict::insert` / `Dict::pair`, large `#[inline]` crypto/codec helpers).

@@ -345,7 +345,7 @@ fn has_coverage_or_profile_arg(args: &[OsString]) -> bool {
 /// `<target_dir>` path prefixes (spelled and canonical, without trailing `/`)
 /// to remap to `/forge-target` via `-ffile-prefix-map=<dir>/=/forge-target/`.
 ///
-/// Only `<target_dir>` is remapped — workspace C/C++ files keep their real
+/// Only `<target_dir>` is remapped - workspace C/C++ files keep their real
 /// paths so debuggers (`lldb`/`gdb`), coverage tools, `__FILE__`, and
 /// `assert()` stay intact. The trailing `/` prevents matching sibling
 /// directories such as `<target_dir>-other`.

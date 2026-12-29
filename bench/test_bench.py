@@ -707,7 +707,7 @@ class CleanupAndEnvironmentTests(unittest.TestCase):
             bundle = bench.load_prebuilt_bundle(root)
             self.assertEqual(bundle["manifest"]["ref"], "v0.1.3")
             self.assertEqual(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11-13"), root / "backend" / "nightly-2026-11-13" / p_name)
-            # Exact toolchain matching only — prefix must NOT match!
+            # Exact toolchain matching only - prefix must NOT match!
             self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly"))
             self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11"))
             self.assertIsNone(bench.resolve_plugin_for_tc(bundle, "nightly-2026-11-13-extra"))

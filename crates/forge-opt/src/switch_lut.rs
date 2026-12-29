@@ -2304,7 +2304,7 @@ block5:
     fn lowers_when_case_and_default_share_self_contained_arm_block() {
         // Case 0 and the default arm share `block5`, which stays surviving and
         // jumps to `block6`, but its constant `v0` is only used inside `block5`
-        // itself — so lowering to a LUT is safe and must still trigger.
+        // itself - so lowering to a LUT is safe and must still trigger.
         let src = r#"
 func @shared_default_arm(i32) -> i32 export {
 block0(x: i32):

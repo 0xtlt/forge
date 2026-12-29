@@ -4073,7 +4073,7 @@ fn exdev_note(text: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix("exdev\t"))
         .filter(|s| !s.is_empty())?;
     Some(format!(
-        "forge: note: store ({store}) and target are on different filesystems; reflinks disabled — move store with 'forge store config set --project <path>'"
+        "forge: note: store ({store}) and target are on different filesystems; reflinks disabled. Move store with 'forge store config set --project <path>'"
     ))
 }
 
@@ -13156,7 +13156,7 @@ mod tests {
             }
             (hash_file, dep_file)
         };
-        let (bs, _) = add_fg(
+        let (build_script, _) = add_fg(
             "app", "1111111111111111", "build-script-build-script-build", 10,
             r#"{"profile":100,"deps":[[1,"bhren",false,20],[2,"shared",false,90]]}"#,
             b"build.rs",
@@ -13217,7 +13217,7 @@ mod tests {
         );
 
         invalidate_plain_cargo_units(&fg);
-        assert!(bs.exists(), "build script must stay intact");
+        assert!(build_script.exists(), "build script must stay intact");
         assert!(bs_dep.exists(), "renamed build script dep must stay intact");
         assert!(pm.exists(), "proc-macro must stay intact");
         assert!(pm_dep.exists() && pm_dep_dep.exists(), "proc-macro dep hash+dep must stay intact");
@@ -14561,7 +14561,7 @@ mod tests {
         let note = exdev_note(log).expect("expected exdev note");
         assert_eq!(
             note,
-            "forge: note: store (/mnt/ssd/forge-store) and target are on different filesystems; reflinks disabled — move store with 'forge store config set --project <path>'"
+            "forge: note: store (/mnt/ssd/forge-store) and target are on different filesystems; reflinks disabled. Move store with 'forge store config set --project <path>'"
         );
         let summary = summarize(log).expect("expected summary");
         assert!(summary.contains("1 unit from the store"), "{summary}");

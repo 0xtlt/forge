@@ -414,8 +414,8 @@ mod tests {
         assert_eq!(platform(&go).as_deref(), Some("go1.27.5-linux-arm64"));
         go.version.push_str("/../bad");
         assert!(platform(&go).is_none());
-        let search = |cache: &str| roots(Some("/bin/forge".into()), Some(cache.into()), Some("/home/name".into())).collect::<Vec<_>>();
-        assert_eq!(search("relative"), [Path::new("/bin/go-toolchains"), Path::new("/home/name/.cache/forge/go-toolchains")]);
+        let search = |cache: &str| roots(Some("/bin/forge".into()), Some(cache.into()), Some("/accounts/name".into())).collect::<Vec<_>>();
+        assert_eq!(search("relative"), [Path::new("/bin/go-toolchains"), Path::new("/accounts/name/.cache/forge/go-toolchains")]);
         assert_eq!(search("/cache")[1], Path::new("/cache/forge/go-toolchains"));
     }
 

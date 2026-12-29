@@ -605,7 +605,7 @@ pub fn render_html(t: &Timeline, s: &Summary) -> String {
         let crit = if critical.contains(&i) { " crit" } else { "" };
         let phases: Vec<String> = u.phases.iter().map(|(k, v)| format!("{k} {}", secs(*v))).collect();
         let title = format!(
-            "{} — {} ({}){}{}\nstart {}, end {}{}",
+            "{} - {} ({}){}{}\nstart {}, end {}{}",
             unit_name(u),
             secs(u.duration()),
             label(u),
@@ -715,7 +715,7 @@ document.querySelectorAll('#t th').forEach((th, i) => {{
         cpus = s.cpus,
         par = s.parallelism(),
         crit = secs(s.critical_time(t)),
-        path = if path.is_empty() { "—".to_string() } else { path.join(" → ") },
+        path = if path.is_empty() { "-".to_string() } else { path.join(" → ") },
     )
 }
 

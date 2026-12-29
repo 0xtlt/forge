@@ -2893,8 +2893,8 @@ block0:
   au = uext.i32 a
   bu = uext.i32 b
   sh = iconst.i32 16
-  bs = ishl bu, sh
-  r = bor au, bs
+  b_shifted = ishl bu, sh
+  r = bor au, b_shifted
   return r
 }
 "#;

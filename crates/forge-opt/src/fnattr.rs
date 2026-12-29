@@ -1416,7 +1416,7 @@ fn effects(
 
 /// Summaries of a whole module at once, cycles included: every function
 /// starts with the best summary and loses what its body (given the current
-/// summaries of its callees) does not support, until nothing changes — the
+/// summaries of its callees) does not support, until nothing changes - the
 /// greatest fixpoint. It is sound because each property fails at one
 /// instruction of one body (a store, a kept pointer), which the summary of
 /// that body reports whatever is assumed of its callees, and the callers'

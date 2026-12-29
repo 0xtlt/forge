@@ -1040,7 +1040,7 @@ fn forge_home_prefers_its_backend_over_a_plugin_next_to_forge() {
 /// Stable `1.100.1` works out of the box with 0 nightly toolchains installed:
 /// `forge setup` records `1.100.1`, `forge doctor` passes with 0 warnings, and
 /// `RUSTC_BOOTSTRAP=1` is set ONLY on the wrapped `rustc` invocation that
-/// passes `-Zcodegen-backend=...` — never on `cargo`, `build.rs`, proc-macros,
+/// passes `-Zcodegen-backend=...` - never on `cargo`, `build.rs`, proc-macros,
 /// or `--print` / `-vV` probes.
 #[test]
 fn stable_toolchain_works_without_nightly_and_scopes_rustc_bootstrap() {

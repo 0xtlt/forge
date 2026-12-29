@@ -4702,7 +4702,7 @@ block5:
 
     #[test]
     fn fold_param_compares_folds_dominated_option_char_none_check_and_respects_none_edge() {
-        // Positive: zip(a.chars(), b.chars()) — param `ch` of block3 is always <= 255,
+        // Positive: zip(a.chars(), b.chars()) - param `ch` of block3 is always <= 255,
         // tested against 0xffffffff in downstream block4.
         let pos = parse_module(r#"
 func @f(i8, i8, i8) -> i32 export {

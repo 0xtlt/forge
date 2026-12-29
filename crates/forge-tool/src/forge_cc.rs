@@ -2616,7 +2616,7 @@ mod tests {
     fn constant_time_crates_are_denied_unless_allowed() {
         let none = BTreeSet::new();
         let by = |package: Option<&str>, dir: Option<&str>, source: &str| denied(package, dir.map(Path::new), Path::new(source), &none);
-        let registry = "/home/u/.cargo/registry/src/index.crates.io-1/";
+        let registry = "/accounts/u/.cargo/registry/src/index.crates.io-1/";
         assert_eq!(by(Some("ring"), None, "/b/x.c"), Some("ring"));
         assert_eq!(by(None, Some(&format!("{registry}aws-lc-sys-0.48.0")), "/b/x.c"), Some("aws-lc-sys"));
         assert_eq!(by(None, None, &format!("{registry}ring-0.17.14/crypto/mem.c")), Some("ring"));
@@ -2631,7 +2631,7 @@ mod tests {
         assert_eq!(by(None, None, &format!("{registry}openssl-src-300.5.4+3.5.4/openssl/crypto/mem.c")), Some("openssl-src"));
         let allow = BTreeSet::from(["openssl-src".to_string()]);
         assert_eq!(denied(Some("openssl-sys"), None, Path::new(copied), &allow), None);
-        for source in ["/home/ring/project/a.c", "/w/ring-buffer/a.c", "/w/string-1/a.c", "/w/ring-0.17.14.c"] {
+        for source in ["/accounts/ring/project/a.c", "/w/ring-buffer/a.c", "/w/string-1/a.c", "/w/ring-0.17.14.c"] {
             assert_eq!(by(Some("app"), Some("/w/app"), source), None, "{source}");
         }
         let allow = BTreeSet::from(["ring".to_string()]);

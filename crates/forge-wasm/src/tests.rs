@@ -8035,7 +8035,7 @@ block0(base: i32):
     let m = forge_ir::parse::parse_module(ir).unwrap();
     let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
     let compiled = crate::lower::compile_function(&m.decls, f).unwrap();
-    // Only the two intermediate call results (`r1`, `r2`) need locals — none for `p1`/`p2`/`p3`.
+    // Only the two intermediate call results (`r1`, `r2`) need locals - none for `p1`/`p2`/`p3`.
     let non_param_locals = count_non_param_locals(&compiled.code);
     assert!(non_param_locals <= 2, "expected <= 2 locals for call results, got {non_param_locals}");
 

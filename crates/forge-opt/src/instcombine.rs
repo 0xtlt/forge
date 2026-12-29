@@ -10426,14 +10426,14 @@ block0(old: i32, r: i8, g: i8, b: i8, a: i8):
   m2 = iconst.i32 0xff00ffff
   m3 = iconst.i32 0x00ffffff
   gs = ishl g32, c8
-  bs = ishl b32, c16
+  blue_shifted = ishl b32, c16
   as_ = ishl a32, c24
   t0 = band old, m0
   v1 = bor t0, r32
   t1 = band v1, m1
   v2 = bor t1, gs
   t2 = band v2, m2
-  v3 = bor t2, bs
+  v3 = bor t2, blue_shifted
   t3 = band v3, m3
   v4 = bor t3, as_
   return v4
@@ -10465,13 +10465,13 @@ block0(old: i32, r: i8, g: i8, b: i8):
   m1 = iconst.i32 0xffff00ff
   m2 = iconst.i32 0xff00ffff
   gs = ishl g32, c8
-  bs = ishl b32, c16
+  blue_shifted = ishl b32, c16
   t0 = band old, m0
   v1 = bor t0, r32
   t1 = band v1, m1
   v2 = bor t1, gs
   t2 = band v2, m2
-  v3 = bor t2, bs
+  v3 = bor t2, blue_shifted
   return v3
 }
 "#;

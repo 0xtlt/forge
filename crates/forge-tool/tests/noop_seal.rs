@@ -1326,7 +1326,7 @@ fn forge_turbo_enables_fast_noop_cgu_cache_and_respects_overrides() {
 
 #[test]
 fn build_script_file_dir_addition_and_env_invalidation() {
-    let sb = Sandbox::new("bs-file-dir-env");
+    let sb = Sandbox::new("build-script-file-dir-env");
     fs::create_dir_all(sb.proj().join("assets")).unwrap();
     fs::write(sb.proj().join("config.txt"), "cfg1").unwrap();
     fs::write(sb.proj().join("assets/a.txt"), "a1").unwrap();

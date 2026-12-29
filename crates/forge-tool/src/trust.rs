@@ -520,8 +520,8 @@ mod tests {
 
     const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash\n\
         daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
-        alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
-        bob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+        alice:x:1000:1000:Alice:/accounts/alice:/bin/bash\n\
+        bob:x:1001:1001:Bob:/accounts/bob:/bin/bash\n";
     const GROUP: &str = "root:x:0:\nadm:x:4:syslog,alice\nalice:x:1000:\nbob:x:1001:\nstaff:x:50:alice,bob\n";
 
     /// With SSSD in use: [`sssd_unused`] has its own tests.
@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(private(PASSWD, &GROUP.replace("alice:x:1000:", "alice:x:1000:bob"), &[]), None);
         assert_eq!(private(PASSWD, &GROUP.replace("alice:x:1000:", "alice:x:1000:alice,bob"), &[]), None);
         // Another account whose primary group it is.
-        assert_eq!(private(&format!("{PASSWD}carol:x:1002:1000::/home/carol:/bin/sh\n"), GROUP, &[]), None);
+        assert_eq!(private(&format!("{PASSWD}carol:x:1002:1000::/accounts/carol:/bin/sh\n"), GROUP, &[]), None);
         // The group defined twice, once with a member.
         assert_eq!(private(PASSWD, &format!("{GROUP}shared:x:1000:bob\n"), &[]), None);
         // A group password.
@@ -747,7 +747,7 @@ mod tests {
             ubuntu.write("proc/self/gid_map", "         0          0 4294967295\n");
             ubuntu.write("run/systemd/userdb/io.systemd.DynamicUser", "");
             ubuntu.nsswitch("files systemd sss");
-            ubuntu.write("etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice,,,:/home/alice:/bin/bash\n");
+            ubuntu.write("etc/passwd", "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice,,,:/accounts/alice:/bin/bash\n");
             ubuntu.write("etc/group", "root:x:0:\nadm:x:4:syslog,alice\nusers:x:100:alice\nalice:x:1000:\n");
             ubuntu
         }
@@ -804,9 +804,9 @@ mod tests {
         };
         refused("a supplementary member", &|u| u.write("etc/group", "root:x:0:\nalice:x:1000:other\n"));
         refused("a member next to alice", &|u| u.write("etc/group", "root:x:0:\nalice:x:1000:alice,other\n"));
-        refused("a second user with the primary group", &|u| u.append("etc/passwd", "bob:x:1001:1000::/home/bob:/bin/sh\n"));
-        refused("another primary group", &|u| u.write("etc/passwd", "alice:x:1000:100::/home/alice:/bin/sh\n"));
-        refused("another user", &|u| u.write("etc/passwd", "bob:x:1001:1000::/home/bob:/bin/sh\n"));
+        refused("a second user with the primary group", &|u| u.append("etc/passwd", "bob:x:1001:1000::/accounts/bob:/bin/sh\n"));
+        refused("another primary group", &|u| u.write("etc/passwd", "alice:x:1000:100::/accounts/alice:/bin/sh\n"));
+        refused("another user", &|u| u.write("etc/passwd", "bob:x:1001:1000::/accounts/bob:/bin/sh\n"));
         for file in ["etc/passwd", "etc/group"] {
             refused(file, &|u| std::fs::remove_file(u.path(file)).unwrap());
             refused(file, &|u| u.append(file, "+::::::\n"));
@@ -1034,11 +1034,11 @@ mod tests {
 
     #[test]
     fn only_unmapped_owners_in_a_user_namespace_may_own_the_directories_above_home() {
-        let homes = [PathBuf::from("/home/alice"), PathBuf::from("/var/home/alice")];
+        let homes = [PathBuf::from("/accounts/alice"), PathBuf::from("/var/accounts/alice")];
         let above = |dirs: &[&str]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
         // bubblewrap's `--unshare-user`: only this user is mapped.
         let sandbox = unmapped(Some("      1000       1000          1\n"), Some("65534\n"), &homes).unwrap();
-        assert_eq!(sandbox, Unmapped { uid: 65534, above_home: above(&["/home", "/", "/var/home", "/var"]) });
+        assert_eq!(sandbox, Unmapped { uid: 65534, above_home: above(&["/accounts", "/", "/var/accounts", "/var"]) });
         // The initial namespace: `overflowuid` is a real owner there.
         assert_eq!(unmapped(Some("         0          0 4294967295\n"), Some("65534\n"), &homes), None);
         // A namespace that maps `overflowuid` (a rootless container's range).
@@ -1050,15 +1050,15 @@ mod tests {
         assert_eq!(unmapped(Some("1000 1000 1\n"), Some("65534"), &[PathBuf::from("relative")]), None);
 
         let writers = Writers { euid: 1000, groups: vec![0, 1000], unmapped: Some(sandbox) };
-        for dir in ["/", "/home", "/var", "/var/home"] {
+        for dir in ["/", "/accounts", "/var", "/var/accounts"] {
             assert!(writers.owner(Path::new(dir), 65534), "{dir}");
         }
         // Not the home directory itself, what is in it, or anything else.
-        for path in ["/home/alice", "/home/alice/.forge", "/home/bob", "/usr", "/tmp"] {
+        for path in ["/accounts/alice", "/accounts/alice/.forge", "/accounts/bob", "/usr", "/tmp"] {
             assert!(!writers.owner(Path::new(path), 65534), "{path}");
         }
         // Other unknown owners stay unknown.
-        assert!(!writers.owner(Path::new("/home"), 1001));
+        assert!(!writers.owner(Path::new("/accounts"), 1001));
         assert!(writers.owner(Path::new("/anywhere"), 0) && writers.owner(Path::new("/anywhere"), 1000));
     }
 }

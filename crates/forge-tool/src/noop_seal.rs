@@ -1568,21 +1568,21 @@ fn check_cargo_was_noop(ctx: &SealContext<'_>) -> Option<String> {
         return Some(format!("artifact not fresh: {} ({})", dirty.target_name, dirty.package_id));
     }
     // Check that no build script actually ran during this Cargo invocation.
-    for bs in &ctx.capture.build_scripts {
-        let Some(paths) = resolve_build_script_paths(&bs.out_dir) else {
-            return Some(format!("unrecognized build script out_dir: {}", bs.out_dir.display()));
+    for build_script in &ctx.capture.build_scripts {
+        let Some(paths) = resolve_build_script_paths(&build_script.out_dir) else {
+            return Some(format!("unrecognized build script out_dir: {}", build_script.out_dir.display()));
         };
         let Some(ts_id) = FileIdentity::from_path(&paths.invoked_ts) else {
             return Some(format!("missing build script invoked.timestamp: {}", paths.invoked_ts.display()));
         };
         if !ts_id.settled(ctx.run_started) {
-            return Some(format!("build script ran during build: {}", bs.package_id));
+            return Some(format!("build script ran during build: {}", build_script.package_id));
         }
         let Some(out_id) = FileIdentity::from_path(&paths.output) else {
             return Some(format!("missing build script output: {}", paths.output.display()));
         };
         if !out_id.settled(ctx.run_started) {
-            return Some(format!("build script output updated during build: {}", bs.package_id));
+            return Some(format!("build script output updated during build: {}", build_script.package_id));
         }
     }
     None
@@ -2015,23 +2015,23 @@ fn build_seal(ctx: &SealContext<'_>) -> Result<NoopSeal, String> {
 
     // 8. Build scripts (RunCustomBuild).
     let mut build_script_entry_budget = MAX_BUILD_SCRIPT_ENTRIES;
-    for bs in &ctx.capture.build_scripts {
+    for build_script in &ctx.capture.build_scripts {
         if let Some(err) = b.failed.take() {
             return Err(err);
         }
-        let pkg_root = pkg_roots.get(&bs.package_id).map(PathBuf::as_path);
+        let pkg_root = pkg_roots.get(&build_script.package_id).map(PathBuf::as_path);
         let is_path_pkg = match pkg_root {
-            Some(r) => classify_package(&bs.package_id, &r.join("Cargo.toml"), &cargo_home)?,
+            Some(r) => classify_package(&build_script.package_id, &r.join("Cargo.toml"), &cargo_home)?,
             None => false,
         };
         record_build_script(
             &mut b,
-            bs,
+            build_script,
             pkg_root,
             is_path_pkg,
             &mut build_script_entry_budget,
         )
-        .ok_or_else(|| b.failed.clone().unwrap_or_else(|| format!("build script failed for {}", bs.package_id)))?;
+        .ok_or_else(|| b.failed.clone().unwrap_or_else(|| format!("build script failed for {}", build_script.package_id)))?;
     }
 
     if let Some(err) = b.failed.take() {
@@ -3437,13 +3437,13 @@ fn build_script_has_warnings(output: &Path, stderr: &Path) -> Option<bool> {
 
 fn record_build_script(
     b: &mut SealBuilder,
-    bs: &CapturedBuildScript,
+    build_script: &CapturedBuildScript,
     pkg_root: Option<&Path>,
     is_path_pkg: bool,
     budget: &mut usize,
 ) -> Option<()> {
-    let Some(paths) = resolve_build_script_paths(&bs.out_dir) else {
-        b.fail(format!("unrecognized build script out_dir {}", bs.out_dir.display()));
+    let Some(paths) = resolve_build_script_paths(&build_script.out_dir) else {
+        b.fail(format!("unrecognized build script out_dir {}", build_script.out_dir.display()));
         return None;
     };
 
@@ -3454,7 +3454,7 @@ fn record_build_script(
         match build_script_has_warnings(&paths.output, &paths.stderr) {
             Some(false) => {}
             Some(true) => {
-                b.fail(format!("build script {} emitted warning/stderr", bs.package_id));
+                b.fail(format!("build script {} emitted warning/stderr", build_script.package_id));
                 return None;
             }
             None => {
@@ -3561,7 +3561,7 @@ fn record_build_script(
             // failing closed if > MAX_BUILD_SCRIPT_ENTRIES.
             if is_path_pkg {
                 let Some(root) = pkg_root else {
-                    b.fail(format!("missing pkg_root for legacy build script {}", bs.package_id));
+                    b.fail(format!("missing pkg_root for legacy build script {}", build_script.package_id));
                     return None;
                 };
                 if walk_tree_capped(b, root, true, budget).is_none() {
@@ -4497,7 +4497,7 @@ mod tests {
 
     #[test]
     fn build_script_warning_detection() {
-        let dir = store::test_dir("noop-bs-warn");
+        let dir = store::test_dir("noop-build-script-warn");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

@@ -7558,9 +7558,9 @@ fn vector_loop(f: &mut Function, plan: &Plan, uf: u32, rest: Option<Block>, boun
                             // The x86 selector folds this cone and the three widening
                             // stages into (v)psadbw, with a qword result per eight bytes.
                             let (a, b) = (em.vec(f, a, u), em.vec(f, b, u));
-                            let bs = em.plan.shape_for(Type::I8);
+                            let byte_shape = em.plan.shape_for(Type::I8);
                             let bin = |f: &mut Function, out: &mut Vec<Inst>, op, args| {
-                                push(f, out, InstData::VBinary { op, shape: bs, args }, bs.vec_type())
+                                push(f, out, InstData::VBinary { op, shape: byte_shape, args }, byte_shape.vec_type())
                             };
                             let hi = bin(f, &mut em.vb_insts, BinaryOp::Umax, [a, b]);
                             let lo = bin(f, &mut em.vb_insts, BinaryOp::Umin, [a, b]);

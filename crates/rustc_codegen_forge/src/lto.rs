@@ -146,9 +146,9 @@ impl std::fmt::Display for ExportPattern {
 /// `*` is accepted as `Prefix("")` and matches every symbol). Leading and
 /// trailing whitespace around each segment is trimmed and empty segments are
 /// ignored. Empty or whitespace-only values disable filtering (`Ok(None)`). Any
-/// malformed entry — wildcard `*` anywhere other than a single trailing `*`,
+/// malformed entry - wildcard `*` anywhere other than a single trailing `*`,
 /// unsupported glob characters (`?`, `[`, `]`), embedded whitespace or control
-/// characters, or a non-empty value with no patterns (e.g. `","`) — returns
+/// characters, or a non-empty value with no patterns (e.g. `","`) - returns
 /// `Err(...)` rather than being silently ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DylibExportFilter {
@@ -627,9 +627,9 @@ pub(crate) use forge_lto::symbols::canonical_name as object_symbol_to_canonical;
 /// references, normalized to canonical Forge IR symbol names and excluding
 /// symbols strongly defined within the `.rlib` itself.
 ///
-/// Returns `Err(())` if the archive cannot be scanned soundly — for example,
+/// Returns `Err(())` if the archive cannot be scanned soundly - for example,
 /// a bitcode-only `-C linker-plugin-lto` archive, a thin archive, a deferred
-/// Forge stub `.rlib`, an unsupported object format, or a corrupt member — so
+/// Forge stub `.rlib`, an unsupported object format, or a corrupt member - so
 /// the caller can gracefully fall back to building without whole-program LTO.
 pub(crate) fn scan_opaque_rlib_refs(rlib: &Path, target: &rustc_target::spec::Target) -> Result<Vec<String>, ()> {
     let format = match target.binary_format {
@@ -983,7 +983,7 @@ fn read_linked_drop_sidecars(
 ///    untouched.
 /// 2. When `FORGE_DYLIB_LTO=1` and `FORGE_DYLIB_EXPORTS` are set, filters
 ///    `crate_info.exported_symbols[&CrateType::Dylib]` to matching symbols and
-///    warns once per pattern that matched no exported symbols — covering
+///    warns once per pattern that matched no exported symbols - covering
 ///    merged, fallback, LTO-cache-hit, and `-Zno-link` / `-Zlink-only` builds.
 ///
 /// Returns `(object_path, drop_sidecar_path)` pairs so the caller can remove
@@ -4281,7 +4281,7 @@ fn a_rust_dylib_with_filtered_exports_preserves_used_constructors_and_warns_on_f
     let host_rs = dir.join("host.rs");
 
     // `reg_state` holds the atomic flag; `reg` has ONLY a `#[used]` constructor
-    // that sets it, with NO symbols called directly by the dylib — so `reg`'s
+    // that sets it, with NO symbols called directly by the dylib - so `reg`'s
     // archive member is ONLY pulled in if `CrateInfo::linked_symbols` keeps its
     // `#[used]` static!
     std::fs::write(

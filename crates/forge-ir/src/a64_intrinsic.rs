@@ -193,8 +193,8 @@ fn parse_hex8(s: &str) -> Option<u32> {
         .flatten()
 }
 
-/// Whether `word` — an AArch64 instruction encoding with its register fields
-/// zero — is a pure register-only instruction the frontend emits through
+/// Whether `word` - an AArch64 instruction encoding with its register fields
+/// zero - is a pure register-only instruction the frontend emits through
 /// `__forge_a64_raw_*`: AdvSIMD data processing or scalar floating-point
 /// three-source fused multiply-add. Loads/stores, inline assembly, system
 /// instructions and flag-setting integer operations are rejected.

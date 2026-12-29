@@ -1010,7 +1010,7 @@ fn rustdoc_starts_with_options_or_an_argfile() {
         assert!(starts_rustdoc(first.as_ref()), "{first}");
     }
     // A rustc wrapper's first argument is the compiler.
-    for first in ["/home/u/.rustup/toolchains/nightly/bin/rustc", "rustc", r"C:\Users\u\.rustup\toolchains\nightly\bin\rustc.exe", "build", "+nightly", ""] {
+    for first in ["/accounts/u/.rustup/toolchains/nightly/bin/rustc", "rustc", r"C:\Users\u\.rustup\toolchains\nightly\bin\rustc.exe", "build", "+nightly", ""] {
         assert!(!starts_rustdoc(first.as_ref()), "{first}");
     }
 }
