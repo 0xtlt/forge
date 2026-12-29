@@ -382,6 +382,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-cc-native"
+version = "0.2.4"
+dependencies = [
+ "forge",
+ "forge-ir",
+ "object 0.37.3",
+ "rustc-hash",
+ "smallvec",
+]
+
+[[package]]
 name = "forge-codegen"
 version = "0.2.4"
 dependencies = [
