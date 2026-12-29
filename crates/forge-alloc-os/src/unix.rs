@@ -389,6 +389,41 @@ unsafe impl OsVm for SystemOs {
         Some(reservation)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn reserve_dense_segment(&self, size: usize, grain: usize) -> Option<Reservation> {
+        const HUGE_PAGE: usize = 2 << 20;
+        if !grain.is_power_of_two()
+            || grain > HUGE_PAGE
+            || !size.is_multiple_of(HUGE_PAGE)
+            || size == 0
+        {
+            return None;
+        }
+        let _errno = ErrnoGuard::save();
+        let page = page_size();
+        if grain < page {
+            return None;
+        }
+        // Keep the directory and its guards outside the first huge page.
+        // The kernel's normal THP policy decides whether to promote the data.
+        let kept = size.checked_add(grain)?;
+        let mapped = kept.checked_add(HUGE_PAGE - page)?;
+        let base = map(mapped)?;
+        let before = base.addr().get().wrapping_add(grain).wrapping_neg() & (HUGE_PAGE - 1);
+        // SAFETY: before is a page multiple at most HUGE_PAGE - page.
+        // Only the middle, still exclusively owned, is returned.
+        unsafe {
+            let start = base.add(before);
+            unmap(base, before);
+            unmap(start.add(kept), mapped - before - kept);
+            Some(Reservation {
+                base: start,
+                size: kept,
+                start,
+            })
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn group_limit(&self) -> usize {
         // Each separated group costs a VMA. Leave most of a 65,530-map

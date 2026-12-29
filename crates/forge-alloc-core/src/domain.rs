@@ -14,7 +14,9 @@ use crate::page::{Batch, PageDesc, State};
 #[cfg(feature = "hardened")]
 use crate::quarantine::{DRAIN_BATCH, QUARANTINE_CAP_BYTES, QuarantineEntry, QuarantineShard};
 use crate::radix::{Entry, Radix};
-use crate::segment::{GRAIN_BYTES, Given, GrainZeroLayout, SEGMENT_BYTES, Segment, Segments};
+use crate::segment::{
+    DENSE_BYTES, GRAIN_BYTES, Given, GrainZeroLayout, SEGMENT_BYTES, Segment, Segments,
+};
 use crate::sync::Once;
 use core::cell::UnsafeCell;
 use core::ptr::{NonNull, copy_nonoverlapping, null_mut};
@@ -70,7 +72,7 @@ impl Block {
 /// Amounts of memory, for tests and diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Segments of 4 MiB.
+    /// Segments, including those reserved for dense runs.
     pub segments: usize,
     /// Segments without a page.
     pub unused_segments: usize,
@@ -513,7 +515,8 @@ impl<O: Os> Domain<O> {
             let slot = class;
             #[cfg(not(feature = "hardened"))]
             let mut slot = class;
-            if ThreadHeap::has_page(heap, class) {
+            let replacing = ThreadHeap::has_page(heap, class);
+            if replacing {
                 let page = ThreadHeap::current(heap, class);
                 match self.refill(page) {
                     Some(true) => return self.take(page),
@@ -538,7 +541,7 @@ impl<O: Os> Domain<O> {
                     self.surrender(ThreadHeap::detach(heap, class), shard);
                 }
             }
-            let page = self.acquire(shard, class);
+            let page = self.acquire(shard, class, replacing);
             if page.is_null() {
                 return Block::NONE;
             }
@@ -561,7 +564,7 @@ impl<O: Os> Domain<O> {
     /// Takes a block for a thread without state. No page stays with the thread.
     unsafe fn take_detached(&self, class: usize) -> Block {
         unsafe {
-            let page = self.acquire(0, class);
+            let page = self.acquire(0, class, false);
             if page.is_null() {
                 return self.take_large(class);
             }
@@ -642,7 +645,7 @@ impl<O: Os> Domain<O> {
     }
 
     /// A page for `class` that belongs to the caller, or null.
-    unsafe fn acquire(&self, shard: u32, class: usize) -> *mut PageDesc {
+    unsafe fn acquire(&self, shard: u32, class: usize, replacing: bool) -> *mut PageDesc {
         let mut budget = SEARCH_BUDGET;
         for offset in 0..=self.config().shard_mask {
             let page = self
@@ -652,10 +655,10 @@ impl<O: Os> Domain<O> {
                 return page;
             }
         }
-        unsafe { self.new_page(class) }
+        unsafe { self.new_page(class, replacing) }
     }
 
-    unsafe fn new_page(&self, class: usize) -> *mut PageDesc {
+    unsafe fn new_page(&self, class: usize, replacing: bool) -> *mut PageDesc {
         let bytes = class_page_bytes(class);
         let grains = (bytes / GRAIN_BYTES) as u32;
         let config = self.config();
@@ -702,11 +705,24 @@ impl<O: Os> Domain<O> {
                 }
                 bitmap
             };
+            // Only a full small page followed by another request indicates a
+            // dense stream. Keep first pages and small working sets sparse.
+            let mut dense = cfg!(not(feature = "hardened"))
+                && replacing
+                && grains == 1
+                && self.cold.used() >= DENSE_BYTES
+                && !self.cold.under_pressure();
             let span = loop {
-                if let Some(span) = self.segments.take(&self.os, grains) {
+                if let Some(span) = self.segments.take(&self.os, grains, dense) {
                     break span;
                 }
-                if !self.new_segment() {
+                if !self.new_segment(dense) {
+                    if dense {
+                        // Unsupported policy or failed optional reservation.
+                        // Retry the ordinary list before mapping more memory.
+                        dense = false;
+                        continue;
+                    }
                     self.arena.recycle_bitmap(&self.os, bitmap, bucket);
                     return null_mut();
                 }
@@ -740,23 +756,29 @@ impl<O: Os> Domain<O> {
         }
     }
 
-    fn new_segment(&self) -> bool {
+    fn new_segment(&self, dense: bool) -> bool {
         let config = self.config();
-        let Some(reservation) = self.os.reserve_segment(SEGMENT_BYTES) else {
+        let reservation = if dense {
+            self.os.reserve_dense_segment(DENSE_BYTES, GRAIN_BYTES)
+        } else {
+            self.os.reserve_segment(SEGMENT_BYTES)
+        };
+        let Some(reservation) = reservation else {
             return false;
         };
         let start = reservation.start.addr().get();
         let layout = GrainZeroLayout::for_page_size(config.page_size);
         // SAFETY: the reservation is new and belongs to this thread until `add`.
         unsafe {
-            let ready = Radix::covers(start, SEGMENT_BYTES)
-                && self.radix.prepare(
-                    &self.arena,
-                    &self.os,
-                    start,
-                    SEGMENT_BYTES,
-                    config.page_shift,
-                )
+            let bytes = if dense {
+                DENSE_BYTES + GRAIN_BYTES
+            } else {
+                SEGMENT_BYTES
+            };
+            let ready = Radix::covers(start, bytes)
+                && self
+                    .radix
+                    .prepare(&self.arena, &self.os, start, bytes, config.page_shift)
                 && (config.commit_step == 0
                     || self
                         .os
@@ -778,8 +800,10 @@ impl<O: Os> Domain<O> {
                 self.os.release(reservation);
                 return false;
             }
-            self.segments
-                .add(&self.os, Segment::init(reservation, layout.dir_offset));
+            self.segments.add(
+                &self.os,
+                Segment::init(reservation, layout.dir_offset, dense),
+            );
         }
         true
     }
@@ -917,6 +941,10 @@ impl<O: Os> Domain<O> {
             }
             let mut given = self.segments.give(&self.os, span, None, now, keep);
             if matches!(given, Given::PurgeFirst) {
+                // The cold cache has already declined this page. Discard its
+                // backing directly instead of lazily freeing part of a huge page.
+                // The span still pins the segment until the second give.
+                let strong = strong || (*span.0).dense;
                 // On a strong purge of a previously dirty span, purge the whole span so any
                 // tail left committed by an earlier weak purge is decommitted too.
                 let purge_bytes = if strong && !zeroed {

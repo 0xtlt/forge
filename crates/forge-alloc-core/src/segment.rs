@@ -1,4 +1,5 @@
-//! Segments: 4 MiB of addresses, cut into 64 grains of 64 KiB.
+//! Segments of 64 KiB grains. Sparse segments have 63 data grains and
+//! dense segments have 32, so one dense run can fill a whole huge page.
 //!
 //! The first grain holds the header and the descriptors of the pages that start
 //! in the other grains. Nothing there is found through the address of a block
@@ -15,8 +16,15 @@ pub const GRAIN_BYTES: usize = 64 << 10;
 /// Distance between two descriptors.
 pub const DESC_STRIDE: usize = 512;
 const GRAINS: usize = SEGMENT_BYTES / GRAIN_BYTES;
-/// Grains for pages.
-const ALL: u64 = !1;
+/// Keep the directory separate from the entire dense payload.
+pub const DENSE_BYTES: usize = 2 << 20;
+const fn data_grains(dense: bool) -> u64 {
+    if dense {
+        ((1u64 << (DENSE_BYTES / GRAIN_BYTES)) - 1) << 1
+    } else {
+        !1
+    }
+}
 /// Segments that one search looks at.
 const SEARCH: u32 = 64;
 /// Bytes of the first grain that are in use for the segment header and page descriptors.
@@ -70,11 +78,13 @@ impl GrainZeroLayout {
     }
 }
 
-/// Header of a segment. The lock of [`Segments`] protects every field behind `reservation`.
+/// Header of a segment. The lock of [`Segments`] protects the lists and grain maps.
 #[repr(C, align(128))]
 pub struct Segment {
     reservation: Reservation,
-    /// Neighbors in the list of all segments. Those with free grains come first.
+    /// Immutable from initialization until the reservation is released.
+    pub(crate) dense: bool,
+    /// Neighbors in the list for this policy. Segments with free grains come first.
     next: *mut Segment,
     prev: *mut Segment,
     /// Grains without a page.
@@ -123,7 +133,8 @@ struct List {
 
 pub struct Segments {
     lock: Lock,
-    list: UnsafeCell<List>,
+    // Keep sparse and dense streams separate without extending bounded searches.
+    lists: [UnsafeCell<List>; 2],
 }
 
 fn mask(first: u32, grains: u32) -> u64 {
@@ -158,14 +169,15 @@ impl Segment {
     ///
     /// The reservation is new, `dir_offset` is aligned to `align_of::<Segment>()`, and
     /// `[dir_offset, dir_offset + DIRECTORY_BYTES)` is committed.
-    pub unsafe fn init(reservation: Reservation, dir_offset: usize) -> *mut Segment {
+    pub unsafe fn init(reservation: Reservation, dir_offset: usize, dense: bool) -> *mut Segment {
         let segment = unsafe { reservation.start.as_ptr().add(dir_offset).cast::<Segment>() };
         unsafe {
             segment.write(Segment {
                 reservation,
+                dense,
                 next: null_mut(),
                 prev: null_mut(),
-                free: ALL,
+                free: data_grains(dense),
                 dirty: 0,
                 purged: 0,
                 starts: [0; GRAINS],
@@ -227,20 +239,23 @@ impl Segments {
     pub const fn new() -> Self {
         Self {
             lock: Lock::new(),
-            list: UnsafeCell::new(List {
-                first: null_mut(),
-                last: null_mut(),
-                count: 0,
-                unused: 0,
-            }),
+            lists: [const {
+                UnsafeCell::new(List {
+                    first: null_mut(),
+                    last: null_mut(),
+                    count: 0,
+                    unused: 0,
+                })
+            }; 2],
         }
     }
 
     /// Segments, and how many of them have no page.
     pub fn count(&self, os: &impl Os) -> (usize, usize) {
-        let list = self.list.get();
-        self.lock
-            .with(os, || unsafe { ((*list).count, (*list).unused) })
+        self.lock.with(os, || unsafe {
+            let [a, b] = self.lists.each_ref().map(|list| &*list.get());
+            (a.count + b.count, a.unused + b.unused)
+        })
     }
 
     /// Adds a segment without pages.
@@ -249,16 +264,16 @@ impl Segments {
     ///
     /// `segment` comes from [`Segment::init`] and is in no list.
     pub unsafe fn add(&self, os: &impl Os, segment: *mut Segment) {
-        let list = self.list.get();
         self.lock.with(os, || unsafe {
+            let list = self.lists[(*segment).dense as usize].get();
             (*list).push_first(segment);
             (*list).unused += 1;
         });
     }
 
     /// Takes neighboring grains for one page. Never asks the operating system.
-    pub fn take(&self, os: &impl Os, grains: u32) -> Option<Span> {
-        let list = self.list.get();
+    pub fn take(&self, os: &impl Os, grains: u32, dense: bool) -> Option<Span> {
+        let list = self.lists[dense as usize].get();
         self.lock.with(os, || unsafe {
             let mut segment = (*list).first;
             for _ in 0..SEARCH {
@@ -279,7 +294,7 @@ impl Segments {
                     63 - runs.leading_zeros()
                 };
                 let mask = mask(first, grains);
-                if free == ALL {
+                if free == data_grains(dense) {
                     (*list).unused -= 1;
                 }
                 (*segment).free &= !mask;
@@ -322,10 +337,13 @@ impl Segments {
         now: u32,
         keep: usize,
     ) -> Given {
-        let list = self.list.get();
         self.lock.with(os, || unsafe {
+            let list = self.lists[(*segment).dense as usize].get();
             let mask = mask(first, grains);
-            let leaves = (*segment).free | mask == ALL && (*list).unused >= keep;
+            // The retention budget is shared between both lists.
+            let all = data_grains((*segment).dense);
+            let leaves = (*segment).free | mask == all
+                && self.lists.iter().map(|l| (*l.get()).unused).sum::<usize>() >= keep;
             if leaves {
                 (*list).unlink(segment);
                 return Given::Release((*segment).reservation);
@@ -345,21 +363,22 @@ impl Segments {
                 (*list).push_first(segment);
             }
             (*segment).free |= mask;
-            (*list).unused += ((*segment).free == ALL) as usize;
+            (*list).unused += ((*segment).free == all) as usize;
             Given::Kept
         })
     }
 
     /// Takes one segment without pages out. The caller must release it.
     pub fn take_unused(&self, os: &impl Os) -> Option<Reservation> {
-        let list = self.list.get();
         self.lock.with(os, || unsafe {
-            if (*list).unused == 0 {
-                return None;
-            }
+            let list = self
+                .lists
+                .iter()
+                .map(UnsafeCell::get)
+                .find(|list| (**list).unused != 0)?;
             let mut segment = (*list).first;
             while !segment.is_null() {
-                if (*segment).free == ALL {
+                if (*segment).free == data_grains((*segment).dense) {
                     (*list).unlink(segment);
                     (*list).unused -= 1;
                     return Some((*segment).reservation);
@@ -377,14 +396,16 @@ impl Segments {
     /// No other thread may use the domain during the call.
     pub unsafe fn for_each_page(&self, mut visit: impl FnMut(*mut PageDesc)) {
         unsafe {
-            let mut segment = (*self.list.get()).first;
-            while !segment.is_null() {
-                for (grain, start) in (*segment).starts.iter().enumerate() {
-                    if grain != 0 && *start as usize == grain {
-                        visit(Segment::desc(segment, grain as u32));
+            for list in &self.lists {
+                let mut segment = (*list.get()).first;
+                while !segment.is_null() {
+                    for (grain, start) in (*segment).starts.iter().enumerate() {
+                        if grain != 0 && *start as usize == grain {
+                            visit(Segment::desc(segment, grain as u32));
+                        }
                     }
+                    segment = (*segment).next;
                 }
-                segment = (*segment).next;
             }
         }
     }

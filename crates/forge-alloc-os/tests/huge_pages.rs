@@ -95,3 +95,56 @@ fn large_groups_keep_huge_pages_until_the_batch_fallback() {
         assert_eq!(disabled, batch);
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn dense_data_starts_after_the_guarded_directory() {
+    const HUGE: usize = 2 << 20;
+    const GRAIN: usize = 64 << 10;
+    let r = SystemOs.reserve_dense_segment(2 * HUGE, GRAIN).unwrap();
+    let data = r.start.addr().get() + GRAIN;
+    assert!(data.is_multiple_of(HUGE));
+    assert!(r.base.addr().get() + r.size >= data + 2 * HUGE);
+    assert!(!no_huge_pages(data));
+    // SAFETY: this test is the sole owner of the reservation.
+    unsafe { SystemOs.release(r) };
+}
+
+#[test]
+#[cfg(all(target_arch = "x86_64", not(feature = "hardened")))]
+fn only_repeated_small_pages_use_the_dense_pool() {
+    static DOMAIN: Domain<SystemOs> = Domain::new(SystemOs);
+    let heap = DOMAIN.create_heap();
+    assert!(!heap.is_null());
+    // SAFETY: only this thread owns the heap, blocks and domain.
+    unsafe {
+        let mut blocks = Vec::new();
+        for i in 0..4096 {
+            let block = DOMAIN.alloc(heap, 2048, 8);
+            assert!(!block.is_null());
+            block.write_bytes(i as u8, 2048);
+            blocks.push(block);
+        }
+        let first = DOMAIN.alloc(heap, 64, 8);
+        let medium = DOMAIN.alloc(heap, 16 << 10, 8);
+        assert!(!first.is_null() && !medium.is_null());
+        // NOHUGEPAGE is optional on kernels built without THP.
+        if no_huge_pages(blocks[0].addr()) {
+            assert!(no_huge_pages(blocks[256].addr()));
+            assert!(!no_huge_pages(blocks.last().unwrap().addr()));
+            assert!(no_huge_pages(first.addr()));
+            assert!(no_huge_pages(medium.addr()));
+        }
+        assert_eq!(DOMAIN.audit().unwrap().live(), blocks.len() + 2);
+        DOMAIN.free(heap, first);
+        DOMAIN.free(heap, medium);
+        for (i, block) in blocks.into_iter().enumerate() {
+            assert_eq!(block.read(), i as u8);
+            assert_eq!(block.add(2047).read(), i as u8);
+            DOMAIN.free(heap, block);
+        }
+        DOMAIN.release_heap(heap);
+    }
+    DOMAIN.collect_domain(true);
+    assert_eq!(DOMAIN.stats().segments, 0);
+}

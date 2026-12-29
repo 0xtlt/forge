@@ -81,6 +81,15 @@ pub unsafe trait OsVm {
         self.reserve(size, size)
     }
 
+    /// Optional reservation for a run of densely allocated small pages.
+    /// Reserve `grain` bytes for the directory followed by `size` data bytes.
+    /// Both sizes are powers of two and multiples of the OS page size.
+    /// The start only needs grain alignment. Return `None` to fall back
+    /// to ordinary segments.
+    fn reserve_dense_segment(&self, _size: usize, _grain: usize) -> Option<Reservation> {
+        None
+    }
+
     /// Maximum number of live separated groups per domain, including
     /// groups with pieces in the spare cache. Zero disables grouping.
     fn group_limit(&self) -> usize {
