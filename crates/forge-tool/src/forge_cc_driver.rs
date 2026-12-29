@@ -725,17 +725,77 @@ impl Launch<'_> {
         cmd
     }
 
-    /// Becomes the alias, for `unit`.
+    /// Compile one unit here when possible, or become the alias.
     fn exec(&self, unit: &Unit) -> i32 {
-        let error = self.unit(unit).exec();
+        let mut cmd = self.unit(unit);
+        #[cfg(target_os = "linux")]
+        if unit.lto.is_none() && let Some(result) = self.in_process(&unit.args) {
+            match result {
+                Ok(status) => return status.into(),
+                // Preserve native-cache fallback, including its original
+                // environment. An expired backend dies with this exec.
+                Err(crate::native_objects::Fallback::NativeCache) => {
+                    cmd.env(super::SKIP, "1");
+                }
+                Err(crate::native_objects::Fallback::Uncached) => {
+                    cmd = self.compiler();
+                    cmd.args(&unit.args);
+                }
+            }
+        }
+        let error = cmd.exec();
         eprintln!("forge: cannot run {}: {error}", self.compiler.display());
         127
+    }
+
+    #[cfg(target_os = "linux")]
+    fn standalone(&self) -> bool {
+        use crate::native_objects as native;
+
+        let nested = [
+            super::MODE, super::FRONTEND, super::EXPLAIN, native::STORE,
+            super::SKIP, super::LTO, "__FORGE_SESSION", "OUT_DIR",
+        ];
+        self.resolve
+            && !nested.iter().any(|name| std::env::var_os(name).is_some())
+            && !std::env::vars_os().any(|(name, _)| name.as_encoded_bytes().starts_with(super::UNDER.as_bytes()))
+            && std::env::current_exe().is_ok_and(|exe| crate::native_cache::is_compiler(self.compiler, &exe))
+    }
+
+    /// A single, standalone translation unit needs no second copy of this
+    /// process. Nested wrappers and build scripts keep their alias protocol.
+    #[cfg(target_os = "linux")]
+    fn in_process(&self, args: &[String]) -> Option<Result<u8, crate::native_objects::Fallback>> {
+        use super::{CLI_DRIVER, CLI_EXPLAIN, Job};
+        use crate::native_objects as native;
+        use std::ffi::OsString;
+
+        let (settings, root) = self.batch?;
+        if !self.standalone() {
+            return None;
+        }
+        let driver = self.compiler.file_name()?;
+        let args: Vec<OsString> = args.iter().map(Into::into).collect();
+        CLI_DRIVER.set((self.under.to_owned(), self.compiler.to_owned())).ok()?;
+        CLI_EXPLAIN.store(self.explain, std::sync::atomic::Ordering::Relaxed);
+        Some(native::try_forge(self.compiler, driver, root, || {
+            Job::prepare(self.compiler, driver, &args, settings, false)
+        }))
     }
 
     /// Becomes the compiler's command `args`, as it is.
     fn exec_compiler(&self, args: &[String]) -> i32 {
         // (Nothing more to explain: the cache does not take it either.)
-        let error = (self.command)(args).env_remove(super::EXPLAIN).exec();
+        let mut command = (self.command)(args);
+        #[cfg(target_os = "linux")]
+        if !args.iter().any(|a| a == "-c" || a.starts_with('@') || a.starts_with("-flto"))
+            && self.standalone()
+        {
+            // A plain link cannot be an object-cache request.
+            command = self.compiler();
+            command.args(args);
+        }
+        let error = command.env_remove(super::EXPLAIN).exec();
         eprintln!("forge: cannot run {}: {error}", self.compiler.display());
         127
     }

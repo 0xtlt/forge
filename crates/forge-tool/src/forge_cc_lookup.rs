@@ -1,9 +1,9 @@
-//! Recover a single negative search result from an Apple dependency file.
+//! Recover a single negative search result from a frontend dependency file.
 //! A literal first directive must have been processed. If it resolved in
-//! the only -I directory, the earlier source-directory candidate missed.
+//! an explicit -I directory, the earlier source-directory candidate missed.
 //! Changing that directory while writing a sibling object is harmless for
 //! this candidate only. All other candidates keep the full parent check.
-use super::{Key, native};
+use crate::native_objects::{self as native, Key};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -24,12 +24,14 @@ fn lookup<'a>(source: &'a str, opts: &[String], chosen: &Path) -> Option<&'a str
     if !simple(name) || chosen.file_name()? != name {
         return None;
     }
-    let mut inc = None;
+    let mut inc = Vec::new();
     for arg in opts {
         if let Some(dir) = arg.strip_prefix("-I") {
-            if !simple(dir) || inc.replace(dir).is_some() {
+            if !simple(dir) || inc.contains(&dir) || (!cfg!(target_os = "linux") && !inc.is_empty())
+            {
                 return None;
             }
+            inc.push(dir);
         } else if !(arg.starts_with("-O")
             || arg.starts_with("-std=")
             || arg.starts_with("-D")
@@ -38,7 +40,9 @@ fn lookup<'a>(source: &'a str, opts: &[String], chosen: &Path) -> Option<&'a str
             return None;
         }
     }
-    (chosen == Path::new(inc?).join(name)).then_some(name)
+    inc.iter()
+        .any(|dir| chosen == Path::new(dir).join(name))
+        .then_some(name)
 }
 
 pub(super) fn missing(
@@ -95,11 +99,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_literal_first_directive_with_one_explicit_search_root() {
+    fn only_a_literal_first_directive_with_an_explicit_search_root() {
         let text = "#include \"api.h\"\n#include <stdio.h>\n";
         let opts = ["-O3".to_owned(), "-Iinc".to_owned()];
         let path = Path::new("inc/api.h");
         assert_eq!(lookup(text, &opts, path), Some("api.h"));
+        let more = ["-Ifirst".to_owned(), "-Iinc".to_owned()];
+        assert_eq!(
+            lookup(text, &more, path),
+            cfg!(target_os = "linux").then_some("api.h")
+        );
         for input in [
             "#if 1\n#include \"api.h\"\n#endif",
             "#include NAME",

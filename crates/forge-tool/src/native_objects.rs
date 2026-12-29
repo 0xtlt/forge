@@ -31,9 +31,9 @@
 //! token-pasting (`##`) that dynamically constructs `__has_include` or
 //! `__has_embed` names is outside direct mode's static-scan guarantee.
 //!
-//! With `FORGE_CC=forge`, a miss has two things to ask Clang: the
-//! preprocessed source, for the key, and the LLVM IR. They run side by side
-//! when the process has a thread to spare ([`forge_cc::Ahead`]).
+//! Standalone Forge jobs can key the backend by the freshly emitted module
+//! and its inputs. When preprocessing is needed, it can run alongside IR
+//! emission if the process has a thread to spare ([`forge_cc::Ahead`]).
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -54,6 +54,8 @@ use crate::store::{self, Manifest, Output, Store};
 
 #[path = "forge_cc.rs"]
 pub(super) mod forge_cc;
+#[path = "forge_cc_probes.rs"]
+mod probes;
 
 /// Set by the front-end: where the objects are.
 pub(super) const STORE: &str = "__FORGE_NATIVE_STORE";
@@ -1353,7 +1355,11 @@ fn verify_inputs(
         recheck = !search_dirs_unchanged(c, dirs, started);
     }
     if recheck && !c.plain_asm {
-        let mut cmd = Command::new(compiler);
+        // A module key has no preprocessing pass against which to compare.
+        if key.preprocess_sha.is_empty() {
+            return false;
+        }
+        let mut cmd = forge_cc::compiler_command(compiler);
         cmd.args(remap_flags)
             .args(verify_preprocess_args(c))
             .stdin(Stdio::null())
@@ -1395,19 +1401,9 @@ pub(super) fn run(driver: &OsStr, args: &[OsString]) -> u8 {
 fn run_compiler(compiler: &Path, driver: &OsStr, args: &[OsString]) -> u8 {
     let native = forge_cc::native_lto(driver, args);
     let args = native.as_deref().unwrap_or(args);
-    if let Some(job) = forge_cc::Job::new(compiler, driver, args) {
-        if let Ok(status) = cached(&job.clang, driver, &job.args, Some(&job)) {
-            return status;
-        }
-        job.abandoned();
-    }
-    let rejection = if forge_cc::leaves_uncached(driver, args) {
-        "compiler mode"
-    } else {
-        match cached(compiler, driver, args, None) {
-            Ok(status) => return status,
-            Err(reason) => reason,
-        }
+    let rejection = match cached(compiler, driver, args) {
+        Ok(status) => return status,
+        Err(reason) => reason,
     };
     if explaining()
         && let Some((kind, source, detail)) = bypass_event(args, rejection)
@@ -1426,13 +1422,49 @@ enum Found {
     Miss(Key),
 }
 
+const UNKNOWN_COMPILER: &str = "unknown compiler";
+
+enum Fallback {
+    NativeCache,
+    Uncached,
+}
+
+// The first version query runs while preparing the job. A changed driver
+// or an incomplete identity must also bypass the native cache on fallback.
+fn try_forge(
+    compiler: &Path,
+    driver: &OsStr,
+    root: &Path,
+    prepare: impl FnOnce() -> Option<forge_cc::Job>,
+) -> Result<u8, Fallback> {
+    let before = store::FileIdentity::from_path(compiler).ok_or(Fallback::Uncached)?;
+    let job = prepare();
+    if store::FileIdentity::from_path(compiler) != Some(before) {
+        return Err(Fallback::Uncached);
+    }
+    let job = job.ok_or(Fallback::NativeCache)?;
+    cached_in(&job.clang, driver, &job.args, Some(&job), root).map_err(|why| {
+        job.abandoned();
+        if why == UNKNOWN_COMPILER { Fallback::Uncached } else { Fallback::NativeCache }
+    })
+}
+
 /// An error explains why the original compiler command must run.
-fn cached(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&forge_cc::Job>) -> Result<u8, &'static str> {
+fn cached(compiler: &Path, driver: &OsStr, args: &[OsString]) -> Result<u8, &'static str> {
     let root = PathBuf::from(
         std::env::var_os(STORE)
             .filter(|v| !v.is_empty())
             .ok_or("cache disabled")?,
     );
+    match try_forge(compiler, driver, &root, || forge_cc::Job::new(compiler, driver, args)) {
+        Ok(status) => Ok(status),
+        Err(Fallback::Uncached) => Err(UNKNOWN_COMPILER),
+        Err(Fallback::NativeCache) if forge_cc::leaves_uncached(driver, args) => Err("compiler mode"),
+        Err(Fallback::NativeCache) => cached_in(compiler, driver, args, None, &root),
+    }
+}
+
+fn cached_in(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&forge_cc::Job>, root: &Path) -> Result<u8, &'static str> {
     let started = SystemTime::now();
     let c = parse(args).ok_or("unsupported arguments")?;
     // Colors and the width of a terminal are the compiler's business.
@@ -1450,7 +1482,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&for
     if !c.plain_asm && c.options.iter().any(|o| names_the_clock(o.as_bytes())) {
         return Err("time macro");
     }
-    let info = compiler_info(compiler, forge.is_some()).ok_or("unknown compiler")?;
+    let info = compiler_info(compiler, forge.is_some()).ok_or(UNKNOWN_COMPILER)?;
     let remaps = if info.file_prefix_map && !has_prefix_map_arg(args) && !has_coverage_or_profile_arg(args) {
         current_target_prefix_maps()
     } else {
@@ -1459,7 +1491,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&for
     let target_dir = current_target_dir();
     let prefixes = prefixes(&cwd, c.debug, &remaps);
     let driver_str = driver.to_str().ok_or("unknown driver")?;
-    let store = Store::new(&root).without_exdev_note();
+    let store = Store::new(root).without_exdev_note();
 
     // Direct mode: avoid spawning `<compiler> -E` on repeated cache hits.
     let direct_keys = if !c.plain_asm {
@@ -1483,9 +1515,19 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&for
         && remaps.is_empty()
         && job.clang.as_os_str() == compiler.as_os_str()
         && forge_cc::standalone_driver(compiler)
-        && let Some(result) = job.precompiled(&store, &root, &c, &info, driver_str, &cwd)
     {
-        return result;
+        if let Some(result) = job.precompiled(&store, root, &c, &info, driver_str, &cwd) {
+            return result;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(direct) = direct_keys.as_ref() {
+            let frontend = forge_cc::frontend::Frontend {
+                job, c: &c, store: &store, info: &info, driver: driver_str, direct, cwd: &cwd, output: &output,
+            };
+            if let Some(result) = frontend.run() {
+                return result;
+            }
+        }
     }
     let search_dirs = SearchDirSnapshot::capture(&c, &cwd);
     let remap_flags = prefix_map_flags(&remaps);
@@ -1493,7 +1535,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&for
         let text = if c.plain_asm {
             fs::read(cwd.join(&c.source)).map_err(|_| "unreadable assembly")?
         } else {
-            let mut cmd = Command::new(compiler);
+            let mut cmd = forge_cc::compiler_command(compiler);
             cmd.args(&remap_flags)
                 .args(preprocess_command_args(&c, info.date_time_warning))
                 .stdin(Stdio::null());
@@ -1595,7 +1637,7 @@ fn cached(compiler: &Path, driver: &OsStr, args: &[OsString], forge: Option<&for
     let links = linked_inputs(&key, &cwd);
     let before = written(&output);
     let clock = Instant::now();
-    let mut cmd = Command::new(compiler);
+    let mut cmd = forge_cc::compiler_command(compiler);
     cmd.args(&remap_flags).args(args).stdin(Stdio::inherit());
     let out = crate::child::output(&mut cmd).map_err(|_| "compiler launch failed")?;
     let _ = std::io::stdout().write_all(&out.stdout);
@@ -1987,6 +2029,10 @@ struct DirectIncluded {
     sha: String,
     is_symlink: bool,
     path: String,
+    /// Canonical path, normalized like the spelling in the depfile.
+    resolved: String,
+    /// Files with the same (dev, ino) share a group, including hard links.
+    group: u32,
     link_target: Option<String>,
     /// Settled `FileIdentity` recorded at save time for regular files. When
     /// `symlink_metadata` matches this exact identity and is settled at lookup
@@ -2051,7 +2097,8 @@ struct DirectEntry {
 }
 
 fn has_opaque_direct_token(s: &str) -> bool {
-    let bytes = s.as_bytes();
+    let spliced = splice_continuations(s.as_bytes());
+    let bytes = spliced.as_ref();
     memchr::memmem::find(bytes, b"__TIMESTAMP__").is_some()
         || memchr::memmem::find(bytes, b"__has_include").is_some()
         || memchr::memmem::find(bytes, b"__has_embed").is_some()
@@ -2242,10 +2289,10 @@ fn expand_direct_path(raw: &str, target_dir: Option<&str>, cwd: &Path, debug: bo
     Some(PathBuf::from(out.as_ref()))
 }
 
-// Version 4 could omit a probe when Clang spliced a backslash and LF-CR.
+// Version 5 did not record parent symlinks or file aliasing.
 fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
     let mut lines = text.lines();
-    if lines.next()? != "forge-direct\t5" {
+    if lines.next()? != "forge-direct\t6" {
         return None;
     }
     let mut entries = Vec::new();
@@ -2315,6 +2362,8 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
                     let mut parts = rest.split('\t');
                     let sha = parts.next()?;
                     let kind = parts.next()?;
+                    let group = parts.next()?.parse().ok()?;
+                    let resolved = store::unesc(parts.next()?);
                     let path = parts.next()?;
                     let extra = parts.next();
                     if parts.next().is_some() || !store::valid_blob_id(sha) {
@@ -2335,6 +2384,8 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
                         sha: sha.to_string(),
                         is_symlink,
                         path: store::unesc(path),
+                        resolved,
+                        group,
                         link_target,
                         settled_id,
                     });
@@ -2366,7 +2417,7 @@ fn parse_direct_manifest(text: &str) -> Option<Vec<DirectEntry>> {
 fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
     use std::fmt::Write as _;
 
-    let mut out = String::from("forge-direct\t5\n");
+    let mut out = String::from("forge-direct\t6\n");
     for entry in entries.iter().take(MAX_DIRECT_ENTRIES) {
         out.push_str("entry\n");
         out.push_str("obj\t");
@@ -2398,23 +2449,16 @@ fn serialize_direct_manifest(entries: &[DirectEntry]) -> String {
             out.push('\n');
         }
         for inc in &entry.included {
-            out.push_str("inc\t");
-            out.push_str(&inc.sha);
-            out.push('\t');
+            let kind = if inc.is_symlink { 'l' } else { 'f' };
+            let _ = write!(out, "inc\t{}\t{kind}\t{}\t{}\t{}", inc.sha, inc.group, store::esc(&inc.resolved), store::esc(&inc.path));
             if inc.is_symlink {
-                out.push_str("l\t");
-                out.push_str(&store::esc(&inc.path));
                 out.push('\t');
                 if let Some(target) = &inc.link_target {
                     out.push_str(&store::esc(target));
                 }
-            } else {
-                out.push_str("f\t");
-                out.push_str(&store::esc(&inc.path));
-                if let Some(id) = &inc.settled_id {
-                    out.push('\t');
-                    out.push_str(&format_file_id(id));
-                }
+            } else if let Some(id) = &inc.settled_id {
+                out.push('\t');
+                out.push_str(&format_file_id(id));
             }
             out.push('\n');
         }
@@ -2476,6 +2520,13 @@ fn write_dep_file(dest: &Path, bytes: &[u8]) -> Option<()> {
         return None;
     }
     Some(())
+}
+
+// Number groups in manifest order. Repeating that order at lookup preserves
+// both aliasing and distinctness without pinning a cache to one filesystem.
+fn inode_group(groups: &mut HashMap<(u64, u64), u32>, inode: (u64, u64)) -> Option<u32> {
+    let next = u32::try_from(groups.len()).ok()?;
+    Some(*groups.entry(inode).or_insert(next))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2550,19 +2601,26 @@ fn verify_direct_entry(
             return None;
         }
     }
+    let mut file_groups = HashMap::with_capacity(entry.included.len());
     for inc in &entry.included {
         let resolved = resolve_path(&inc.path)?;
         let lmd = fs::symlink_metadata(&resolved).ok()?;
-        if lmd.file_type().is_symlink() != inc.is_symlink {
+        if lmd.file_type().is_symlink() != inc.is_symlink || resolved.canonicalize().ok()? != resolve_path(&inc.resolved)? {
             return None;
         }
-        if inc.is_symlink {
+        let md = if inc.is_symlink {
             let expected = resolve_path(inc.link_target.as_deref()?)?;
             let actual = fs::read_link(&resolved).ok()?;
             if actual != expected {
                 return None;
             }
-        } else if !lmd.is_file() {
+            fs::metadata(&resolved).ok()?
+        } else {
+            lmd
+        };
+        // Check before both fast paths: identical bytes are insufficient
+        // when #pragma once would count a formerly distinct header once.
+        if !md.is_file() || inode_group(&mut file_groups, (md.dev(), md.ino()))? != inc.group {
             return None;
         }
         if resolved == source_path {
@@ -2576,7 +2634,7 @@ fn verify_direct_entry(
         }
         if !inc.is_symlink
             && let Some(expected_id) = inc.settled_id
-            && let Some(actual_id) = store::FileIdentity::from_metadata(&lmd)
+            && let Some(actual_id) = store::FileIdentity::from_metadata(&md)
             && actual_id == expected_id
             && actual_id.settled(started)
         {
@@ -2703,6 +2761,15 @@ fn ambiguous_splice(bytes: &[u8]) -> bool {
     })
 }
 
+// A splice can create a paste even in a file that already contains other
+// pastes. Removing continuations preserves every preexisting occurrence.
+fn splice_forms_paste(raw: &[u8], spliced: &[u8]) -> bool {
+    [b"##".as_slice(), b"%:%:"].into_iter().any(|token| {
+        let count = |s: &[u8]| memchr::memchr_iter(token[0], s).filter(|&i| s[i..].starts_with(token)).count();
+        count(spliced) != count(raw)
+    })
+}
+
 #[test]
 fn splice_bytes_before_scanning_header_names() {
     for pad in ["", " ", "\t", " \x0b\x0c\t"] {
@@ -2711,6 +2778,8 @@ fn splice_bytes_before_scanning_header_names() {
             let scan = scan_source_for_direct(input.as_bytes()).unwrap();
             assert_eq!(scan.directives.len(), 1);
             assert_eq!(scan.directives[0].name, "data.h");
+            let paste = format!("#define JOIN(x,y) x ## y\n#define CAT(a,b) a #\\{pad}{sep}# b\n");
+            assert!(scan_source_for_direct(paste.as_bytes()).is_none());
         }
         // Clang consumes both characters, GCC only the LF. A scan that
         // misses the joined token must never justify a direct cache hit.
@@ -3365,7 +3434,7 @@ fn scan_headers_inner(bytes: &[u8], both_separators: bool, cpp: bool) -> Option<
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let spliced = splice_continuations(bytes);
-    if matches!(spliced, Cow::Owned(_)) && (ambiguous_splice(bytes) || has_trigraph(&spliced)) {
+    if matches!(spliced, Cow::Owned(_)) && (ambiguous_splice(bytes) || has_trigraph(&spliced) || splice_forms_paste(bytes, &spliced)) {
         return None;
     }
     let s = spliced.as_ref();
@@ -4029,7 +4098,7 @@ fn system_include_dirs(
     {
         return Some(parsed);
     }
-    let mut cmd = Command::new(compiler);
+    let mut cmd = forge_cc::compiler_command(compiler);
     cmd.args(&query_flags)
         .args(["-E", "-v", "/dev/null", "-o", "/dev/null"])
         .env("LC_ALL", "C")
@@ -4038,8 +4107,12 @@ fn system_include_dirs(
     for var in DIRECT_INCLUDE_ENV {
         cmd.env_remove(var);
     }
-    let out = crate::child::output(&mut cmd).ok()?;
-    if !out.status.success() {
+    let before = store::FileIdentity::from_path(compiler)?;
+    let out = match probes::Driver::new(compiler) {
+        Some(driver) => driver.include_dirs(&mut cmd, &info.identity)?,
+        None => crate::child::output(&mut cmd).ok()?,
+    };
+    if !out.status.success() || store::FileIdentity::from_path(compiler) != Some(before) {
         return None;
     }
     let SystemSearchDirs { entries, missing } = parse_system_search_dirs(&out.stderr)?;
@@ -4612,15 +4685,10 @@ fn prepare_direct_after_lookup(
                         if store::FileIdentity::from_metadata(&md) != Some(expected_id) {
                             return None;
                         }
-                        if lmd.file_type().is_symlink() && !included_paths.contains(cand) {
-                            let st_lmd = metadata_settled_state(&lmd, started);
-                            if st_lmd == SettledState::AfterStart {
-                                return None;
-                            }
-                            let (parent_path, parent_md, parent_lmd) = nearest_existing_parent(cand)?;
-                            if st_lmd == SettledState::MarginBeforeStart || parent_needs_recheck(&parent_md, &parent_lmd)? {
-                                unsettled_parents.insert(parent_path, store::FileIdentity::from_metadata(&parent_md)?);
-                            }
+                        // Preprocessor line markers can omit a second name
+                        // skipped by #pragma once. Its alias could later split.
+                        if !included_paths.contains(cand) {
+                            return None;
                         }
                         accounted.insert(inode);
                     } else {
@@ -4756,7 +4824,12 @@ fn prepare_direct_after_lookup(
     // on Linux), re-verify preprocessing against `key.preprocess_sha` and
     // confirm every unsettled path/parent stayed unchanged.
     if !unsettled_parents.is_empty() || !unsettled_present.is_empty() {
-        let mut cmd = Command::new(compiler);
+        // The exact module still has a safe key, but it cannot prove the
+        // result of an unsettled include search for a future direct hit.
+        if key.preprocess_sha.is_empty() {
+            return None;
+        }
+        let mut cmd = forge_cc::compiler_command(compiler);
         cmd.args(remap_flags)
             .args(verify_preprocess_args(c))
             .stdin(Stdio::null())
@@ -4806,26 +4879,28 @@ fn prepare_direct_after_lookup(
             }
             let dir_state = match sdir.inode {
                 None => DirectSearchState::Missing,
-                Some(inode) => {
-                    let next_group = u32::try_from(group_by_inode.len()).ok()?;
-                    let group = *group_by_inode.entry(inode).or_insert(next_group);
-                    DirectSearchState::Dir { group }
-                }
+                Some(inode) => DirectSearchState::Dir { group: inode_group(&mut group_by_inode, inode)? },
             };
             search_dirs.push(DirectSearchDir { kind: sdir.kind, path: norm, state: dir_state });
         }
         let mut included = Vec::with_capacity(key.file_records.len());
+        let mut file_groups = HashMap::with_capacity(key.file_records.len());
         for rec in &key.file_records {
             let path = normalize_direct_path(&rec.path, prefixes, shared_mode)?;
+            let resolved = normalize_direct_path(&rec.resolved, prefixes, shared_mode)?;
+            let id = rec.id?;
+            let group = inode_group(&mut file_groups, (id.dev, id.ino as u64))?;
             let link_target = match &rec.link_target {
                 Some(t) => Some(normalize_direct_path(Path::new(t), prefixes, shared_mode)?),
                 None => None,
             };
-            let settled_id = (!rec.is_symlink).then_some(rec.id).flatten().filter(|id| id.settled(started));
+            let settled_id = (!rec.is_symlink && id.settled(started)).then_some(id);
             included.push(DirectIncluded {
                 sha: rec.sha.clone(),
                 is_symlink: rec.is_symlink,
                 path,
+                resolved,
+                group,
                 link_target,
                 settled_id,
             });
@@ -5030,34 +5105,47 @@ const MAX_PROBES_ENTRIES: usize = 64;
 impl Probes {
     const BOTH: Probes = Probes { file_prefix_map: true, date_time_warning: true };
 
-    fn ask(compiler: &Path) -> Probes {
-        Probes { file_prefix_map: supports_file_prefix_map(compiler), date_time_warning: supports_date_time_warning(compiler) }
-    }
-
-    /// The same answers, asked side by side. That a compiler knows both is
-    /// remembered from one build to the next: `identity` covers its content,
-    /// what it says of itself and the configuration it reads.
-    fn remembered(compiler: &Path, identity: &str, cache_dir: &Path) -> Probes {
-        let file = cache_dir.join(PROBES_CACHE_FILE);
-        let known = fs::read_to_string(&file).unwrap_or_default();
-        if known.lines().any(|line| line == identity) {
-            return Probes::BOTH;
+    /// Remember two positive answers only if both came from the driver
+    /// whose identity was established before taking the lock.
+    fn ask(compiler: &Path, identity: Option<&str>, revalidate: impl Fn() -> Option<()> + Sync) -> Option<Probes> {
+        let checked = |probe: fn(&Path) -> bool| {
+            let supported = probe(compiler);
+            revalidate()?;
+            Some(supported)
+        };
+        let prefix = || checked(supports_file_prefix_map);
+        let date = || checked(supports_date_time_warning);
+        let sequential = || Some(Probes { file_prefix_map: prefix()?, date_time_warning: date()? });
+        let Some(identity) = identity.filter(|_| std::env::var_os(probes::ACTIVE).is_none()) else {
+            return sequential();
+        };
+        let file = store::forge_home().join("cache").join(PROBES_CACHE_FILE);
+        let read = || probes::read(&file);
+        if read().lines().any(|line| line == identity) {
+            return Some(Probes::BOTH);
         }
-        let (file_prefix_map, date_time_warning) =
-            forge::ir::threads::join(|| supports_file_prefix_map(compiler), || supports_date_time_warning(compiler));
-        let probes = Probes { file_prefix_map, date_time_warning };
+        let Ok(_lock) = crate::file_lock::LockedFile::cache_entry(&file) else {
+            return sequential();
+        };
+        revalidate()?;
+        let known = read();
+        if known.lines().any(|line| line == identity) {
+            return Some(Probes::BOTH);
+        }
+        let (file_prefix_map, date_time_warning) = forge::ir::threads::join(prefix, date);
+        let probes = Probes { file_prefix_map: file_prefix_map?, date_time_warning: date_time_warning? };
         // (The reason for a no could be gone the next time.)
         if probes == Probes::BOTH {
             let lines: Vec<&str> = std::iter::once(identity).chain(known.lines().take(MAX_PROBES_ENTRIES - 1)).collect();
             let _ = store::with_private_parent(&file, || crate::wrapper::write_artifact_record(&file, &(lines.join("\n") + "\n")));
         }
-        probes
+        Some(probes)
     }
 }
 
 fn supports_file_prefix_map(compiler: &Path) -> bool {
-    let mut cmd = Command::new(compiler);
-    cmd.args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", "/dev/null"])
+    let mut cmd = forge_cc::compiler_command(compiler);
+    cmd.env(probes::ACTIVE, "1").args(["-ffile-prefix-map=/a/=/b/", "-E", "-x", "c", "/dev/null"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -5065,8 +5153,8 @@ fn supports_file_prefix_map(compiler: &Path) -> bool {
 }
 
 fn supports_date_time_warning(compiler: &Path) -> bool {
-    let mut cmd = Command::new(compiler);
-    cmd.args([
+    let mut cmd = forge_cc::compiler_command(compiler);
+    cmd.env(probes::ACTIVE, "1").args([
         "-Wdate-time",
         "-Wno-error=date-time",
         "-fdiagnostics-show-option",
@@ -5085,12 +5173,12 @@ fn supports_date_time_warning(compiler: &Path) -> bool {
 /// run side by side, and not again for what an earlier build or the choice
 /// of the Clang that writes the LLVM IR asked already. The answer is the same.
 fn compiler_info(compiler: &Path, forge: bool) -> Option<CompilerInfo> {
-    let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).and_then(|session| {
-        use std::os::unix::fs::MetadataExt;
-        let md = fs::metadata(compiler).ok()?;
+    let before = store::FileIdentity::from_path(compiler)?;
+    let unchanged = || (store::FileIdentity::from_path(compiler)? == before).then_some(());
+    let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).map(|session| {
         let mut h = Hasher::derive_key("forge store v2 native compiler memo");
         h.field(compiler.as_os_str().as_encoded_bytes());
-        for n in [md.dev(), md.ino(), md.size(), md.ctime() as u64, md.ctime_nsec() as u64] {
+        for n in [before.dev, before.ino as u64, before.len, before.ctime as u64, before.ctime_nsec as u64] {
             h.field(n.to_le_bytes());
         }
         for name in crate::native_cache::TOOL_ENV.iter().flat_map(|names| names.iter()) {
@@ -5102,7 +5190,7 @@ fn compiler_info(compiler: &Path, forge: bool) -> Option<CompilerInfo> {
         h.field(std::env::var_os("DYLD_LIBRARY_PATH").unwrap_or_default().as_encoded_bytes());
         // `xcode-select --switch`
         h.field(fs::read_link("/var/db/xcode_select_link").unwrap_or_default().as_os_str().as_encoded_bytes());
-        Some(crate::wrapper::memo_dir(&session).join(format!("cc6-{}", h.hex())))
+        crate::wrapper::memo_dir(&session).join(format!("cc7-{}", h.hex()))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok()) {
         let mut lines = text.lines();
@@ -5112,23 +5200,33 @@ fn compiler_info(compiler: &Path, forge: bool) -> Option<CompilerInfo> {
             && matches!(fpm, "0" | "1")
             && matches!(dtw, "0" | "1")
         {
+            unchanged()?;
             return Some(CompilerInfo::new(identity.to_string(), Probes { file_prefix_map: fpm == "1", date_time_warning: dtw == "1" }));
         }
     }
+    let queries = probes::Driver::new(compiler);
     let ask = |option: &str, locale: bool| {
-        let mut cmd = Command::new(compiler);
+        let mut cmd = forge_cc::compiler_command(compiler);
         cmd.arg(option).stdin(Stdio::null());
         if locale {
             cmd.env("LC_ALL", "C");
         }
-        crate::child::output(&mut cmd).ok()
+        let out = match &queries {
+            Some(driver) => driver.output(option, &mut cmd)?,
+            None => crate::child::output(&mut cmd).ok()?,
+        };
+        unchanged()?;
+        Some(out)
     };
     // The version, the default target, the helper programs' directory and
     // the configuration files the driver reads by itself.
     let version = || ask("-v", true);
     // gcc's compilers and assembler are separate programs.
     let program = |name: &str| if cfg!(target_os = "macos") { None } else { ask(&format!("-print-prog-name={name}"), false) };
-    let identity = || crate::native_cache::compiler_identity(compiler);
+    let identity = || match &queries {
+        Some(driver) => Some(driver.identity.clone()),
+        None => crate::native_cache::compiler_identity(compiler),
+    };
     let (identity, (out, programs)) = if forge {
         use forge::ir::threads::join;
         let version = || forge_cc::said_version(compiler).or_else(version);
@@ -5145,7 +5243,7 @@ fn compiler_info(compiler: &Path, forge: bool) -> Option<CompilerInfo> {
     if !out.status.success() {
         return None;
     }
-    let mut h = Hasher::derive_key("forge store v6 native compiler info");
+    let mut h = Hasher::derive_key("forge store v7 native compiler info");
     h.field(identity);
     h.field(&out.stderr);
     for line in String::from_utf8_lossy(&out.stderr).lines() {
@@ -5155,18 +5253,26 @@ fn compiler_info(compiler: &Path, forge: bool) -> Option<CompilerInfo> {
     }
     if cfg!(not(target_os = "macos")) {
         for out in programs {
-            let name = String::from_utf8(out?.stdout).ok()?;
+            let out = out?;
+            if !out.status.success() {
+                return None;
+            }
+            let name = probes::program_name(&out.stdout)?;
             let path: Vec<_> = std::env::split_paths(&std::env::var_os("PATH")?).collect();
-            let found = crate::native_cache::find(&path, OsStr::new(name.trim()));
+            let found = crate::native_cache::find(&path, OsStr::new(name));
             hash_compiler_helper(found, &mut h)?;
         }
     }
     let identity = h.hex();
-    let probes = if forge {
-        Probes::remembered(compiler, &identity, &store::forge_home().join("cache"))
-    } else {
-        Probes::ask(compiler)
-    };
+    let stamp = queries.as_ref().map(|driver| driver.key(&["capabilities", &identity]));
+    let probes = Probes::ask(compiler, stamp.as_deref().or(forge.then_some(&identity)), || {
+        unchanged()?;
+        if let Some(driver) = &queries {
+            driver.revalidate()?;
+        }
+        Some(())
+    })?;
+    unchanged()?;
     if let Some(file) = memo {
         let _ = crate::wrapper::write_artifact_record(
             &file,
@@ -6444,6 +6550,8 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
                     sha: "b".repeat(64),
                     is_symlink: false,
                     path: "$FORGE{TARGET}/out/a.c".into(),
+                    resolved: "$FORGE{TARGET}/out/a.c".into(),
+                    group: 0,
                     link_target: None,
                     settled_id: Some(store::FileIdentity {
                         dev: 1,
@@ -6459,6 +6567,8 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
                     sha: "c".repeat(64),
                     is_symlink: true,
                     path: "/tmp/link h.h".into(),
+                    resolved: "/tmp/real\th.h".into(),
+                    group: 1,
                     link_target: Some("/tmp/real\th.h".into()),
                     settled_id: None,
                 },
@@ -6467,7 +6577,7 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
             present: vec!["/usr/include/opt.h".into()],
         }];
         let text = serialize_direct_manifest(&entries);
-        assert!(text.starts_with("forge-direct\t5\n"));
+        assert!(text.starts_with("forge-direct\t6\n"));
         assert!(text.contains(&format!("obj\t{}\n", "a".repeat(64))));
         assert_eq!(parse_direct_manifest(&text), Some(entries));
 
@@ -6477,14 +6587,15 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
             "forge-direct\t2\n",
             "forge-direct\t3\n",
             "forge-direct\t4\n",
-            "forge-direct\t6\n",
-            "forge-direct\t5\nentry\nobj\tbad\nobj_shared\t1\nend\n",
-            "forge-direct\t5\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
-            "forge-direct\t5\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tr\t$FORGE{TARGET}/out\nend\n",
-            "forge-direct\t5\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tx\tm\t/bad/kind\nend\n",
-            "forge-direct\t5\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tg:bad\t/bad/group\nend\n",
-            "forge-direct\t5\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\td:10:20\t/legacy/dev\nend\n",
-            "forge-direct\t5\nentry\n",
+            "forge-direct\t5\n",
+            "forge-direct\t7\n",
+            "forge-direct\t6\nentry\nobj\tbad\nobj_shared\t1\nend\n",
+            "forge-direct\t6\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nend\n",
+            "forge-direct\t6\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tr\t$FORGE{TARGET}/out\nend\n",
+            "forge-direct\t6\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tx\tm\t/bad/kind\nend\n",
+            "forge-direct\t6\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\tg:bad\t/bad/group\nend\n",
+            "forge-direct\t6\nentry\nobj\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nobj_shared\t1\nsdir\tu\td:10:20\t/legacy/dev\nend\n",
+            "forge-direct\t6\nentry\n",
         ] {
             assert!(parse_direct_manifest(bad).is_none(), "must reject malformed: {bad:?}");
         }
@@ -6515,6 +6626,8 @@ _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated\""
                 sha: src_sha.clone(),
                 is_symlink: false,
                 path: src.to_str().unwrap().into(),
+                resolved: src.canonicalize().unwrap().to_str().unwrap().into(),
+                group: 0,
                 link_target: None,
                 settled_id: None,
             }],

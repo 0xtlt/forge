@@ -2,7 +2,7 @@
 //! while it preprocesses a cache miss. Keep this namespace local to the exact
 //! installation and working directory. Wrappers and build-script aliases use
 //! the generic compiler discovery path.
-use super::{Job, Lang, Miss, Settings, explain, flags, link_plan, parse_version, target_of};
+use super::{Job, Lang, Miss, Settings, explain, flags, link_plan, lookup, parse_version, target_of};
 use crate::hash::Hasher;
 use crate::native_cache;
 use crate::native_objects::{self as native, CompilerInfo, Key, KeyEnv, Probes};
@@ -16,8 +16,6 @@ use std::process::{Command, Stdio};
 
 #[path = "forge_cc_apple_deferred.rs"]
 mod deferred;
-#[path = "forge_cc_apple_lookup.rs"]
-mod lookup;
 #[path = "forge_cc_apple_make.rs"]
 mod make;
 #[path = "forge_cc_apple_objc.rs"]

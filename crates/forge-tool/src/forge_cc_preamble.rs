@@ -97,7 +97,7 @@ struct Prefix<'a> {
 
 impl Prefix<'_> {
     fn command(&self, frozen: bool, deps: &str) -> Option<Command> {
-        let mut cmd = Command::new(&self.job.clang);
+        let mut cmd = super::compiler_command(&self.job.clang);
         let dir = self.stage.path();
         cmd.env_remove("PWD")
             .args(&self.c.options)

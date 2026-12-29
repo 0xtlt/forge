@@ -82,10 +82,20 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "/dev/null")) { kind = verbose ? "dirs" : "probe"; break; }
     }
     if (resolve) kind = "resolve";
+    if (getenv("TEST_DRIVER_QUERIES") && argc == 2 &&
+        (verbose || !strncmp(argv[1], "-print-prog-name=", 17))) kind = argv[1];
     int ir = !strcmp(kind, "ir"), side = ir || !strcmp(kind, "preprocess");
     const char *first = getenv("TEST_FIRST"), *hang = getenv("TEST_HANG");
     if (side && first && strcmp(first, kind)) wait_for("edited");
     note(kind);
+    if (getenv("TEST_DRIVER_FAIL") && !strcmp(kind, "-v")) return 70;
+    const char *replace = getenv("TEST_DRIVER_REPLACE");
+    if (replace && !strcmp(kind, replace)) rename("replacement", argv[0]);
+    const char *helper = getenv("TEST_HELPER_ANSWER");
+    if (helper && !strcmp(kind, "-print-prog-name=cc1")) {
+        fputs(helper, stdout);
+        return getenv("TEST_HELPER_FAIL") ? 70 : 0;
+    }
     if (side && getenv("TEST_MEET")) wait_for(ir ? "preprocess" : "ir");
     if (hang && !strcmp(hang, kind)) for (int i = 0; i < 60; i++) sleep(1);
     argv[0] = "CLANG";
@@ -2183,3 +2193,8 @@ int main(int argc, char **argv) {
         f.assert_clean();
     }
 }
+
+
+#[cfg(target_os = "linux")]
+#[path = "forge_cc/standalone.rs"]
+mod standalone_linux;

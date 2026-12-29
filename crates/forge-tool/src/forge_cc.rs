@@ -65,6 +65,18 @@ const REAL_LINK: &str = ".real";
 static CXX: AtomicBool = AtomicBool::new(false);
 /// Direct invocations have no alias environment to carry --forge-explain.
 static CLI_EXPLAIN: AtomicBool = AtomicBool::new(false);
+/// One standalone compilation can run in the command process itself. Pass
+/// its recursion guard only to compiler children, as the alias would do.
+static CLI_DRIVER: OnceLock<(String, PathBuf)> = OnceLock::new();
+
+pub(super) fn compiler_command(compiler: &Path) -> Command {
+    let mut cmd = Command::new(compiler);
+    if let Some((under, path)) = CLI_DRIVER.get() {
+        cmd.env(under, path);
+    }
+    cmd
+}
+
 /// The name of the alias that stands for `zig cc`.
 const ZIG: &str = "zig-cc";
 /// This process took over from one that gave up on a source.
@@ -689,9 +701,10 @@ fn usual_selector(options: &[String]) -> bool {
 }
 
 pub(super) fn standalone_driver(compiler: &Path) -> bool {
-    std::env::vars_os().any(|(name, path)| {
-        name.as_encoded_bytes().starts_with(UNDER.as_bytes()) && path == compiler
-    })
+    CLI_DRIVER.get().is_some_and(|(_, path)| path.as_os_str() == compiler.as_os_str())
+        || std::env::vars_os().any(|(name, path)| {
+            name.as_encoded_bytes().starts_with(UNDER.as_bytes()) && path == compiler
+        })
 }
 
 // Keep Cargo's build-script aliases and implicit debug builds on their
@@ -796,28 +809,36 @@ pub(super) fn said_version(compiler: &Path) -> Option<std::process::Output> {
 
 /// What a compiler says when run with `options`, asked once per build.
 fn ask<S: AsRef<str>>(compiler: &Path, options: &[S], said: fn(std::process::Output) -> Vec<u8>) -> Option<String> {
-    let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).and_then(|session| {
+    let md = fs::metadata(compiler).ok()?;
+    let id = store::FileIdentity::from_metadata(&md)?;
+    let memo = std::env::var_os("__FORGE_SESSION").map(PathBuf::from).map(|session| {
         let mut h = Hasher::derive_key("forge store v2 forge cc compiler answer");
         for option in options {
             h.field(option.as_ref());
         }
         h.field(compiler.as_os_str().as_encoded_bytes());
-        native_cache::hash_metadata(&mut h, &fs::metadata(compiler).ok()?);
+        native_cache::hash_metadata(&mut h, &md);
         for name in native_cache::TOOL_ENV.iter().flat_map(|names| names.iter()).chain(&["PATH"]) {
             h.field(std::env::var_os(name).unwrap_or_default().as_encoded_bytes());
         }
-        Some(crate::wrapper::memo_dir(&session).join(format!("ccsays1-{}", h.hex())))
+        crate::wrapper::memo_dir(&session).join(format!("ccsays1-{}", h.hex()))
     });
     if let Some(text) = memo.as_ref().and_then(|file| fs::read_to_string(file).ok()) {
         return Some(text);
     }
-    let id = store::FileIdentity::from_path(compiler);
-    let mut cmd = Command::new(compiler);
+    let mut cmd = compiler_command(compiler);
     cmd.args(options.iter().map(AsRef::as_ref)).env("LC_ALL", "C").stdin(Stdio::null());
-    let out = crate::child::output(&mut cmd).ok().filter(|out| out.status.code().is_some())?;
-    if matches!(options, [option] if option.as_ref() == "-v")
-        && let (Some(id), Ok(mut said)) = (id, SAID.lock())
-    {
+    let version = matches!(options, [option] if option.as_ref() == "-v");
+    let out = if version && let Some(driver) = super::probes::Driver::new(compiler) {
+        driver.output("-v", &mut cmd)
+    } else {
+        crate::child::output(&mut cmd).ok()
+    };
+    let out = out.filter(|out| out.status.code().is_some())?;
+    if store::FileIdentity::from_path(compiler) != Some(id) {
+        return None;
+    }
+    if version && let Ok(mut said) = SAID.lock() {
         said.push((compiler.to_owned(), id, out.clone()));
     }
     let text = String::from_utf8_lossy(&said(out)).into_owned();
@@ -843,6 +864,7 @@ fn is_system_root(sysroot: &str) -> bool {
 fn clang_for(lang: Lang, compiler: &Path, own: &Version, chosen: Option<&Path>) -> Result<(PathBuf, Version), String> {
     let name = lang.name();
     let found = match chosen {
+        Some(clang) if clang.as_os_str() == compiler.as_os_str() => Some((clang.to_owned(), Some(own.clone()))),
         Some(clang) => Some((clang.to_owned(), version(clang))),
         None if own.clang.is_some() => Some((compiler.to_owned(), Some(own.clone()))),
         None => clang_on_path(lang).map(|clang| (clang.clone(), version(&clang))),
@@ -1446,7 +1468,7 @@ impl Job {
     }
 
     fn ir_command<S: AsRef<str>>(&self, remap_flags: &[String], args: &[S], output: &Path) -> Command {
-        let mut cmd = Command::new(&self.clang);
+        let mut cmd = compiler_command(&self.clang);
         if self.level == 0 {
             cmd.args(["-Xclang", "-disable-O0-optnone"]);
         }
@@ -2016,6 +2038,11 @@ fn write_object(output: &Path, object: &[u8]) -> std::io::Result<()> {
 /// would return them afterwards. Returns if it cannot start.
 fn restart() {
     forge::ir::threads::surrender();
+    // The standalone CLI execs its alias with SKIP on return. Restarting
+    // the original CLI argv here would retry the same job indefinitely.
+    if CLI_DRIVER.get().is_some() {
+        return;
+    }
     let mut args = std::env::args_os();
     let (Some(argv0), Ok(exe)) = (args.next(), std::env::current_exe()) else { return };
     let _ = Command::new(exe).arg0(argv0).args(args).env(SKIP, "1").exec();
@@ -2126,6 +2153,12 @@ pub(crate) fn doctor(lang: Lang) -> (bool, String, Option<&'static str>) {
 mod apple;
 #[path = "forge_cc_preamble.rs"]
 mod preamble;
+#[cfg(target_os = "linux")]
+#[path = "forge_cc_frontend.rs"]
+pub(super) mod frontend;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "forge_cc_lookup.rs"]
+mod lookup;
 #[path = "forge_cc_driver.rs"]
 mod driver;
 #[path = "forge_cc_link.rs"]
