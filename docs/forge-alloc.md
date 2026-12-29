@@ -85,14 +85,16 @@ including when freeing on another thread.
 
 **Size classes.** 80 classes up to 32 KiB: steps of 8 bytes up to 128, then 8 classes for each doubling, so a block is at most 12.5% larger than its request there. Alignments up to 4096 round the size up, and the class then has the alignment. The class comes from a few instructions without a table, and from none when the size is a constant. Larger requests get a reservation of their own.
 
-**Pages.** A page holds blocks of one class: 64 KiB, or 256 KiB for classes above 4 KiB. Its descriptor lives outside, in the 32 KiB directory inside grain 0 (64 KiB) of a 4 MiB segment. Grain 0 guard layout depends on the OS page size, always preserving all 63 data grains (zero lost data grains):
+**Pages.** A page holds blocks of one class: 64 KiB, or 256 KiB for classes above 4 KiB. A sparse 4 MiB segment holds 63 data grains and a 64 KiB directory grain. The directory uses 32 KiB of grain 0. The OS page size determines how the remaining space protects it.
 - **4 KiB and 16 KiB pages** (Linux, Windows, macOS): bilateral guards place the 32 KiB directory at `[16 KiB, 48 KiB)`, flanked by a 16 KiB leading guard `[0, 16 KiB)` and a 16 KiB trailing guard `[48 KiB, 64 KiB)`. Both flanks are marked inaccessible (`PROT_NONE` on Unix; left uncommitted `PAGE_NOACCESS` on Windows, where only `[16 KiB, 48 KiB)` is committed), protecting the segment header from forward overflows out of grain 63 of an adjacent lower segment and protecting descriptors from backward underflows out of grain 1.
 - **32 KiB pages**: directory at `[0, 32 KiB)` with a 32 KiB trailing guard at `[32 KiB, 64 KiB)`.
 - **64 KiB pages and larger**: no guard fits inside grain 0, so guard protection is skipped.
 
-On Linux, each guarded segment splits grain 0 into separate VMAs (`mprotect(PROT_NONE)`), turning 1 VMA into 4 (+3 VMAs per isolated segment, +4 if adjacent segments would otherwise merge, +2 on 32 KiB pages). At Linux's default `vm.max_map_count = 65530`, this caps small-block heaps around ~16,000 concurrent segments (~64 GiB) unless `vm.max_map_count` is raised.
+On Linux x86-64 the standard profile can also place small pages in dense segments. Each has a separate 64 KiB directory grain followed by 32 data grains aligned as a single 2 MiB run. The run follows the system transparent huge page (THP) policy. The hardened profile uses sparse segments.
 
-Medium pages grow down from the high end. With transparent huge pages (THP) set to `always`, one small write there can fault in the entire upper 2 MiB despite the directory guards. Before installing those guards, Forge requests `MADV_NOHUGEPAGE` for the segment. If the kernel declines the hint, the segment keeps the system policy. Direct reservations retain their existing policy even when their size and alignment match a segment.
+With four virtual memory areas per guarded segment and a Linux `vm.max_map_count` of 65,530, about 16,000 segments fit before accounting for other mappings. That represents roughly 64 GiB of sparse segments or 32 GiB of dense payload. Other mappings reduce both estimates.
+
+Medium pages grow down from the high end of a sparse segment. With THP set to `always`, one small write there can fault in the entire upper 2 MiB. Forge requests `MADV_NOHUGEPAGE` for sparse segments before installing the guards. If the kernel declines the hint, the segment keeps the system policy. Direct reservations retain their existing policy.
 
 The line that the owner writes and the line that other threads write are separate. New blocks are handed out in batches, so untouched memory stays untouched.
 

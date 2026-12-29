@@ -1,6 +1,9 @@
 //! Exercise the real driver with a private store and a short launcher path.
 #![cfg(unix)]
 mod blood;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "blood/leases.rs"]
+mod leases;
 
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -368,6 +371,30 @@ mod standalone {
         .then_some(())
     }
 
+    fn check_workspace_fallback(p: &Package, cmd: &mut Command) {
+        for _ in 0..2 {
+            let log = build(cmd);
+            assert!(!log.contains(SHORTCUT), "{log}");
+        }
+        let out = Command::new(p.0.join("work/app"))
+            .arg("10")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"total=20\n");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn shortcut_workspace(name: &str) -> Option<(Package, Command)> {
+        workspace_pair()?;
+        let (p, mut cmd) = workspace(name)?;
+        if !leases::supported(&p.0.join("work/apps/counter/main.blood")) {
+            check_workspace_fallback(&p, &mut cmd);
+            return None;
+        }
+        Some((p, cmd))
+    }
+
     #[test]
     fn local_workspace_can_build_without_a_shortcut() {
         let Some((p, mut cmd)) = workspace("ordinary") else {
@@ -379,22 +406,13 @@ mod standalone {
         if workspace_pair().is_some() {
             cmd.env("BLOOD_CC", "clang");
         }
-        for _ in 0..2 {
-            let log = build(&mut cmd);
-            assert!(!log.contains(SHORTCUT), "{log}");
-        }
-        let out = Command::new(p.0.join("work/app"))
-            .arg("10")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        assert_eq!(out.stdout, b"total=20\n");
+        check_workspace_fallback(&p, &mut cmd);
     }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn workspace_distinguishes_lld_version_and_honors_each_reproduction_request() {
-        let Some((p, mut cmd)) = workspace_pair().and_then(|()| workspace("lld-env")) else {
+        let Some((p, mut cmd)) = shortcut_workspace("lld-env") else {
             return;
         };
         cmd.env_remove("LLD_VERSION").env_remove("LLD_REPRODUCE");
@@ -425,7 +443,7 @@ mod standalone {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
 
-        let Some((p, mut cmd)) = workspace_pair().and_then(|()| workspace("race")) else {
+        let Some((p, mut cmd)) = shortcut_workspace("race") else {
             return;
         };
         warm(&mut cmd);
@@ -487,7 +505,7 @@ mod standalone {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn local_workspace_rechecks_dependencies_members_and_the_retained_image() {
-        let Some((p, mut cmd)) = workspace_pair().and_then(|()| workspace("local")) else {
+        let Some((p, mut cmd)) = shortcut_workspace("local") else {
             return;
         };
         let work = p.0.join("work");

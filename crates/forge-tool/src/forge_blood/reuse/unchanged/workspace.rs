@@ -452,6 +452,10 @@ pub(super) fn closed(sources: &[PathBuf]) -> Option<String> {
     Some(h.hex())
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../../../tests/blood/leases.rs"]
+mod leases;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +487,7 @@ mod tests {
         let temp = crate::private_tmp::PrivateDir::new("mapping").unwrap();
         let paths = [temp.path().join("source.blood")];
         fs::write(&paths[0], b"value").unwrap();
+        let supported = leases::supported(&paths[0]);
         let file = fs::File::options()
             .read(true)
             .write(true)
@@ -508,6 +513,10 @@ mod tests {
         }
         // SAFETY: unmap the original region exactly once.
         assert_eq!(unsafe { libc::munmap(addr, 5) }, 0);
+        if !supported {
+            assert!(closed(&paths).is_none());
+            return;
+        }
         let proof = closed(&paths).unwrap();
         fs::write(&paths[0], b"value").unwrap();
         assert_ne!(closed(&paths).unwrap(), proof);
@@ -567,6 +576,7 @@ mod tests {
             .unwrap();
             assert!(package(&package_file, &mut h).is_none());
         }
+        let supported = leases::supported(&package_file);
         let files = [temp.path().join("main.blood")];
         for source in [
             "const a = @include_bytes(x)",
@@ -581,9 +591,9 @@ mod tests {
             "/// @include_bytes(x)\nnamespace test.comptime\n",
         )
         .unwrap();
-        assert!(closed(&files).is_some());
+        assert_eq!(closed(&files).is_some(), supported);
         fs::write(&files[0], r#"let s = "text\0--comptime\" diagnostic""#).unwrap();
-        assert!(closed(&files).is_some());
+        assert_eq!(closed(&files).is_some(), supported);
         fs::write(&files[0], r#"let s = "quoted\" text"; comptime { f() }"#).unwrap();
         assert!(closed(&files).is_none());
         fs::remove_file(&files[0]).unwrap();
