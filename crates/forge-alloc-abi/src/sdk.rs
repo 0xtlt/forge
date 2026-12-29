@@ -62,9 +62,7 @@ impl fa_buffer_v1 {
         let capacity = core::mem::take(&mut self.capacity);
         let alignment = core::mem::replace(&mut self.alignment, 1);
         self.len = 0;
-        if let Some(release) = self.release.take()
-            && !data.is_null()
-        {
+        if let Some(release) = self.release.take().filter(|_| !data.is_null()) {
             unsafe { release(owner, data, capacity, alignment) };
         }
         true

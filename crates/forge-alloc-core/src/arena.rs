@@ -244,7 +244,7 @@ impl Arena {
             let index = used.trailing_ones();
             match self.reserve_used.compare_exchange_weak(
                 used,
-                used | 1 << index,
+                used | (1 << index),
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
@@ -284,8 +284,9 @@ impl Arena {
         if limit == 0 {
             return None;
         }
+        #[allow(deprecated, reason = "Rust 1.85 predates AtomicUsize::try_update")]
         self.live_groups
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < limit).then_some(n + 1)
             })
             .ok()?;

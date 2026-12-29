@@ -192,7 +192,7 @@ impl Sim {
 
     fn map_pieces(&self, size: usize, align: usize, pieces: usize) -> Reservation {
         let page = self.machine.page_size;
-        assert!(size != 0 && size.is_multiple_of(page) && align.is_multiple_of(page));
+        assert!(size != 0 && size % page == 0 && align % page == 0);
         let before = if self.machine.margin && align > page {
             align
         } else {
@@ -336,8 +336,8 @@ unsafe impl OsVm for Sim {
         if self.machine.group_limit == 0 || self.fails() {
             return None;
         }
-        assert!(total.is_power_of_two() && total.is_multiple_of(block));
-        assert!(block.is_multiple_of(self.machine.page_size));
+        assert!(total.is_power_of_two() && total % block == 0);
+        assert!(block % self.machine.page_size == 0);
         self.refilled.set(self.refilled.get() + total);
         Some(
             self.map_pieces(total, self.machine.page_size, total / block)
@@ -349,7 +349,7 @@ unsafe impl OsVm for Sim {
         if self.machine.group_limit == 0 || self.fails() {
             return None;
         }
-        assert!(total.is_multiple_of(block) && total >= 2 << 20);
+        assert!(total % block == 0 && total >= 2 << 20);
         self.refilled.set(self.refilled.get() + total);
         Some(
             self.map_pieces(total, self.machine.page_size, total / block)
@@ -372,7 +372,7 @@ unsafe impl OsVm for Sim {
     unsafe fn commit(&self, start: NonNull<u8>, bytes: usize) -> bool {
         assert_ne!(self.machine.commit_step, 0);
         let page = self.machine.page_size;
-        assert!(start.addr().get().is_multiple_of(page) && bytes.is_multiple_of(page));
+        assert!(start.addr().get() % page == 0 && bytes % page == 0);
         if self.fails() {
             return false;
         }
@@ -396,7 +396,7 @@ unsafe impl OsVm for Sim {
 
     unsafe fn guard(&self, start: NonNull<u8>, bytes: usize) -> Result<(), GuardError> {
         let page = self.machine.page_size;
-        assert!(bytes != 0 && start.addr().get().is_multiple_of(page) && bytes.is_multiple_of(page));
+        assert!(bytes != 0 && start.addr().get() % page == 0 && bytes % page == 0);
         if self.fails() {
             return Err(GuardError);
         }
@@ -504,7 +504,7 @@ unsafe impl OsVm for Sim {
         }
         let base = reservation.base.addr().get();
         let room = self.range(base, 1, |mapping, _| mapping.room);
-        if size <= room && self.calls.get().is_multiple_of(2) {
+        if size <= room && self.calls.get() % 2 == 0 {
             self.range(base, 1, |mapping, _| {
                 let old = mapping.size;
                 let added = unsafe { mapping.memory.add(old) };

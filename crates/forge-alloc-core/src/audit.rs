@@ -68,7 +68,7 @@ unsafe fn audit_page(
                 return Some(false);
             }
             let offset = head.addr().wrapping_sub(hot.lo.addr());
-            if offset >= hot.bytes || !offset.is_multiple_of(stride) {
+            if offset >= hot.bytes || offset % stride != 0 {
                 return None;
             }
             let next =

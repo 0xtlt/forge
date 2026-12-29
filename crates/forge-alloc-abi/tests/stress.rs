@@ -292,16 +292,19 @@ fn concurrent_returns_of_adjacent_slots_during_refill() {
     // Interleave slots from the same words among different freeing threads.
     // The owner continues to allocate while they publish the previous batch.
     thread::scope(|scope| {
+        // A scope can finish before thread-local destructors have run.
+        // Join each worker so its allocator exit hook precedes assert_empty.
+        let mut workers = Vec::new();
         let senders: Vec<_> = (0..8)
             .map(|_| {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Block>>(1);
-                scope.spawn(move || {
+                workers.push(scope.spawn(move || {
                     for batch in rx {
                         for block in batch {
                             block.free();
                         }
                     }
-                });
+                }));
                 tx
             })
             .collect();
@@ -315,6 +318,10 @@ fn concurrent_returns_of_adjacent_slots_during_refill() {
             for (tx, batch) in senders.iter().zip(batches) {
                 tx.send(batch).unwrap();
             }
+        }
+        drop(senders);
+        for worker in workers {
+            worker.join().unwrap();
         }
     });
     assert_empty();
@@ -409,9 +416,10 @@ fn cache_hits_leave_spare_room_for_other_threads() {
     let layout = Layout::from_size_align(MIB, 8).unwrap();
     let phase = std::sync::Barrier::new(25);
     thread::scope(|s| {
+        let mut workers = Vec::new();
         for id in 0..24 {
             let phase = &phase;
-            s.spawn(move || {
+            workers.push(s.spawn(move || {
                 // Fill the 16 MiB budget, then hold all 16 blocks live again.
                 if id < 16 {
                     Block::new(layout, false).free();
@@ -432,7 +440,7 @@ fn cache_hits_leave_spare_room_for_other_threads() {
                 if let Some(block) = live {
                     block.free();
                 }
-            });
+            }));
         }
         for _ in 0..4 {
             phase.wait();
@@ -441,6 +449,9 @@ fn cache_hits_leave_spare_room_for_other_threads() {
         phase.wait();
         assert_eq!((stats.large_blocks, stats.used_bytes), (16, 16 * MIB));
         assert_eq!(stats.cold_bytes, 8 * MIB);
+        for worker in workers {
+            worker.join().unwrap();
+        }
     });
     assert_empty();
 }
@@ -451,9 +462,10 @@ fn domain_collection_races_large_cache_reuse_and_exit() {
     let _guard = alone();
     let ready = std::sync::Barrier::new(9);
     thread::scope(|s| {
+        let mut workers = Vec::new();
         for id in 0..8 {
             let ready = &ready;
-            s.spawn(move || unsafe {
+            workers.push(s.spawn(move || unsafe {
                 ready.wait();
                 for i in 0..512 {
                     let bytes = (64 << 10) << ((i + id) % 5);
@@ -466,12 +478,15 @@ fn domain_collection_races_large_cache_reuse_and_exit() {
                     assert_eq!(p.add(bytes - 1).read(), i as u8);
                     FORGE.dealloc(p, layout);
                 }
-            });
+            }));
         }
         ready.wait();
         for _ in 0..64 {
             FORGE.collect_domain(true);
             thread::yield_now();
+        }
+        for worker in workers {
+            worker.join().unwrap();
         }
     });
     let stats = FORGE.stats();
@@ -486,24 +501,28 @@ fn remote_batches_race_collection_and_issuing_thread_exit() {
     let layout = Layout::from_size_align(64 << 10, 8).unwrap();
     let start = std::sync::Barrier::new(9);
     thread::scope(|s| {
+        let mut workers = Vec::new();
         for _ in 0..4 {
             let start = &start;
             let (send, receive) = std::sync::mpsc::sync_channel::<Block>(32);
-            s.spawn(move || {
+            workers.push(s.spawn(move || {
                 start.wait();
                 for i in 0..256 {
                     send.send(Block::new(layout, i % 17 == 0)).unwrap();
                 }
-            });
-            s.spawn(move || {
+            }));
+            workers.push(s.spawn(move || {
                 start.wait();
                 receive.iter().for_each(Block::free);
-            });
+            }));
         }
         start.wait();
         for _ in 0..64 {
             FORGE.collect_domain(true);
             thread::yield_now();
+        }
+        for worker in workers {
+            worker.join().unwrap();
         }
     });
     let stats = FORGE.stats();

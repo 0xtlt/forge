@@ -184,11 +184,9 @@ impl Cold {
     /// Recheck the shared allowance and ceiling when charging, before mapping.
     #[cfg(not(feature = "hardened"))]
     pub fn reserve_refill(&self, bytes: usize) -> bool {
-        self.spare_bytes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |charge| {
-                (bytes <= self.refill_room_for(charge)).then_some(charge + bytes as u64)
-            })
-            .is_ok()
+        self.try_charge(|charge| {
+            (bytes <= self.refill_room_for(charge)).then_some(charge + bytes as u64)
+        })
     }
 
     /// Charge newly retired blocks and credit against both limits.
@@ -196,12 +194,10 @@ impl Cold {
     pub fn reserve_local(&self, bytes: usize) -> bool {
         let cap = self.recent_peak().clamp(SPARE_MIN_CAP, MAX_CAP);
         let charge = local_charge(bytes, false);
-        self.spare_bytes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |before| {
-                let after = before + charge;
-                (local_bytes(after) <= LOCAL_CAP && total_bytes(after) <= cap).then_some(after)
-            })
-            .is_ok()
+        self.try_charge(|before| {
+            let after = before + charge;
+            (local_bytes(after) <= LOCAL_CAP && total_bytes(after) <= cap).then_some(after)
+        })
     }
 
     #[cfg(not(feature = "hardened"))]
@@ -223,14 +219,19 @@ impl Cold {
         if self.under_pressure() || bytes > MAX_CAP {
             return false;
         }
+        self.try_charge(|current| {
+            let mut cap = self.shared_spare_cap(clients, local_bytes(current));
+            if batch {
+                cap = cap.max(self.recent_peak().min(MAX_CAP));
+            }
+            (total_bytes(current) + bytes <= cap).then_some(current + bytes as u64)
+        })
+    }
+
+    #[allow(deprecated, reason = "Rust 1.85 predates AtomicU64::try_update")]
+    fn try_charge(&self, update: impl FnMut(u64) -> Option<u64>) -> bool {
         self.spare_bytes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                let mut cap = self.shared_spare_cap(clients, local_bytes(current));
-                if batch {
-                    cap = cap.max(self.recent_peak().min(MAX_CAP));
-                }
-                (total_bytes(current) + bytes <= cap).then_some(current + bytes as u64)
-            })
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, update)
             .is_ok()
     }
 
@@ -295,10 +296,10 @@ impl Cold {
 
     /// A live large block changed capacity from `old` to `new`.
     pub fn note_resize(&self, old: usize, new: usize) {
-        if new > old {
-            self.note_use(new - old);
-        } else if old > new {
-            self.note_free(old - new);
+        match new.cmp(&old) {
+            core::cmp::Ordering::Greater => self.note_use(new - old),
+            core::cmp::Ordering::Less => self.note_free(old - new),
+            core::cmp::Ordering::Equal => {}
         }
     }
 

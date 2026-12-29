@@ -1,0 +1,17 @@
+[package]
+name = "forge-allocator"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85"
+license.workspace = true
+repository = "https://github.com/0xtlt/forge"
+description = "Forge's thread-local memory allocator for Rust applications"
+readme = "README.md"
+keywords = ["allocator", "memory", "global-allocator", "no-std"]
+categories = ["memory-management", "no-std"]
+
+[features]
+hardened = ["forge-alloc-abi/hardened"]
+
+[dependencies]
+forge-alloc-abi.workspace = true

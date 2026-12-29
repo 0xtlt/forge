@@ -225,7 +225,7 @@ fn large_blocks_have_bilateral_guards_and_zero_leaks_on_faults() {
                 assert!(!p.is_null(), "{machine:?} size={size} align={align}");
                 assert_eq!(p.addr() % align, 0);
                 let cap = domain.usable_size(p);
-                assert!(cap >= size && cap.is_multiple_of(page));
+                assert!(cap >= size && cap % page == 0);
 
                 // Both leading and trailing flanks must be `Access::Guarded`.
                 os.assert_guarded(p.addr() - page, page);

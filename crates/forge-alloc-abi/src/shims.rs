@@ -113,15 +113,12 @@ pub extern "C" fn fa_v1_layout_id() -> u64 {
     LAYOUT_ID
 }
 
-#[cfg(all(feature = "private-shims", not(feature = "hardened")))]
-const LAYOUT_SENTINEL_NAME: &str = "__forge_v1_layout_668f1178dd671b4e";
-
-#[cfg(all(feature = "private-shims", feature = "hardened"))]
-const LAYOUT_SENTINEL_NAME: &str = "__forge_v1_layout_7ba62d5da4be0607";
-
 #[cfg(feature = "private-shims")]
 const _: () = {
-    let bytes = LAYOUT_SENTINEL_NAME.as_bytes();
+    #[cfg(not(feature = "hardened"))]
+    let bytes = b"__forge_v1_layout_668f1178dd671b4e";
+    #[cfg(feature = "hardened")]
+    let bytes = b"__forge_v1_layout_7ba62d5da4be0607";
     let prefix = b"__forge_v1_layout_";
     assert!(bytes.len() == prefix.len() + 16);
     let mut i = 0;

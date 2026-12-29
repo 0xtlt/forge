@@ -103,7 +103,7 @@ fn dense_data_starts_after_the_guarded_directory() {
     const GRAIN: usize = 64 << 10;
     let r = SystemOs.reserve_dense_segment(2 * HUGE, GRAIN).unwrap();
     let data = r.start.addr().get() + GRAIN;
-    assert!(data.is_multiple_of(HUGE));
+    assert_eq!(data % HUGE, 0);
     assert!(r.base.addr().get() + r.size >= data + 2 * HUGE);
     assert!(!no_huge_pages(data));
     // SAFETY: this test is the sole owner of the reservation.

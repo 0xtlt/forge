@@ -1,16 +1,20 @@
 [package]
 name = "forge-alloc-abi"
 description = "Rust global allocator, private compiler entry points and C interface of the Forge allocator"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+categories = ["memory-management", "no-std"]
 
 [features]
 # Exports the `__forge_v1_*` symbols that generated code calls.
 private-shims = []
 # Exports the `fa_v1_*` symbols of include/forge_alloc.h.
 c-sdk = []
-# Provides an aborting `#[panic_handler]` for standalone staticlib builds.
+# Provides an aborting `#[panic_handler]` for standalone staticlib builds with panic=abort.
 panic-abort = []
 # For `--crate-type staticlib`: both sets of symbols, and an abort in place of panics.
 staticlib = ["private-shims", "c-sdk", "panic-abort"]
@@ -18,8 +22,8 @@ staticlib = ["private-shims", "c-sdk", "panic-abort"]
 hardened = ["forge-alloc-core/hardened", "forge-alloc-os/hardened"]
 
 [dependencies]
-forge-alloc-core.workspace = true
-forge-alloc-os.workspace = true
+forge-alloc-core = { version = "=0.3.0", path = "../forge-alloc-core" }
+forge-alloc-os = { version = "=0.3.0", path = "../forge-alloc-os" }
 
 [[bench]]
 name = "alloc"

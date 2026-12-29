@@ -584,7 +584,7 @@ impl<O: Os> Domain<O> {
         }
         let stride = class_stride(class);
         // The lowest bit of a stride is the largest alignment that its class promises.
-        let align = stride.isolate_lowest_one().min(SMALL_ALIGN_MAX);
+        let align = (stride & stride.wrapping_neg()).min(SMALL_ALIGN_MAX);
         self.try_large(stride, align, 0, u8::MAX)
     }
 
@@ -1077,9 +1077,11 @@ impl<O: Os> Domain<O> {
             // SAFETY: the page left the list, so it belongs to this thread.
             unsafe { self.return_page(page, now, force, !force as usize) };
         }
-        while force && let Some(reservation) = self.segments.take_unused(&self.os) {
-            // SAFETY: the segment has no page and left the list.
-            unsafe { self.os.release(reservation) };
+        if force {
+            while let Some(reservation) = self.segments.take_unused(&self.os) {
+                // SAFETY: the segment has no page and left the list.
+                unsafe { self.os.release(reservation) };
+            }
         }
     }
 
@@ -1275,21 +1277,20 @@ impl<O: Os> Domain<O> {
                 || !self.many_heaps()
                 || (*heap).detached
                 || ThreadHeap::seen_large(heap, bytes >> self.config().page_shift);
-            if keep
-                && (bytes <= 65536 || (*heap).previous_large == bytes)
-                && let Some(sent) = self.spare.caches.put_local(
+            if keep && (bytes <= 65536 || (*heap).previous_large == bytes) {
+                if let Some(sent) = self.spare.caches.put_local(
                     &self.os,
                     &self.cold,
                     self.cache_index(heap),
                     block,
                     now,
-                )
-            {
-                if sent != 0 {
-                    self.large_blocks.fetch_sub(sent, Ordering::Relaxed);
-                    self.cold.note_free(sent * bytes);
+                ) {
+                    if sent != 0 {
+                        self.large_blocks.fetch_sub(sent, Ordering::Relaxed);
+                        self.cold.note_free(sent * bytes);
+                    }
+                    return;
                 }
-                return;
             }
             self.share_large(block, now, keep);
         }
@@ -1508,7 +1509,7 @@ impl<O: Os> Domain<O> {
     unsafe fn tick(&self, heap: *mut ThreadHeap) {
         unsafe {
             (*heap).ticks = (*heap).ticks.wrapping_add(1);
-            if (*heap).ticks.is_multiple_of(64) {
+            if (*heap).ticks % 64 == 0 {
                 self.sample_idle(heap);
             }
         }

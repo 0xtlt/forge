@@ -392,11 +392,7 @@ unsafe impl OsVm for SystemOs {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn reserve_dense_segment(&self, size: usize, grain: usize) -> Option<Reservation> {
         const HUGE_PAGE: usize = 2 << 20;
-        if !grain.is_power_of_two()
-            || grain > HUGE_PAGE
-            || !size.is_multiple_of(HUGE_PAGE)
-            || size == 0
-        {
+        if !grain.is_power_of_two() || grain > HUGE_PAGE || size % HUGE_PAGE != 0 || size == 0 {
             return None;
         }
         let _errno = ErrnoGuard::save();
@@ -435,7 +431,8 @@ unsafe impl OsVm for SystemOs {
     fn reserve_group(&self, total: usize, block: usize) -> Option<NonNull<u8>> {
         const HUGE_PAGE: usize = 2 << 20;
         let page = page_size();
-        if total != HUGE_PAGE || block >= total || block < page || !total.is_multiple_of(block) {
+        // The divisors of HUGE_PAGE are exactly the powers of two up to it.
+        if total != HUGE_PAGE || block >= total || block < page || !block.is_power_of_two() {
             return None;
         }
         // Straddle a huge-page boundary so a sparse write cannot fault
@@ -444,7 +441,7 @@ unsafe impl OsVm for SystemOs {
         // with the group. The spare queues only require page alignment.
         let _errno = ErrnoGuard::save();
         let start = map(total + 3 * page)?;
-        let before = if (start.addr().get() + page).is_multiple_of(HUGE_PAGE) {
+        let before = if (start.addr().get() + page) % HUGE_PAGE == 0 {
             2 * page
         } else {
             page
@@ -621,8 +618,8 @@ mod tests {
         for shift in 16..=20 {
             let block = 1 << shift;
             let base = SystemOs.reserve_group(GROUP, block).unwrap();
-            assert!(base.addr().get().is_multiple_of(page_size()));
-            assert!(!base.addr().get().is_multiple_of(GROUP));
+            assert_eq!(base.addr().get() % page_size(), 0);
+            assert_ne!(base.addr().get() % GROUP, 0);
             for offset in (0..GROUP).step_by(block).rev() {
                 // SAFETY: each piece is a separate reservation, released once.
                 unsafe {

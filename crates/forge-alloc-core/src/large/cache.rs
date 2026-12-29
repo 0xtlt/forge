@@ -8,7 +8,7 @@ use crate::cold::Cold;
 use crate::os::Os;
 use crate::sync::Lock;
 use core::cell::UnsafeCell;
-use core::mem::take;
+use core::mem::replace;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -20,7 +20,7 @@ const LIMIT: usize = 1 << 20;
 const LANES: usize = if cfg!(miri) { 2 } else { 32 };
 
 pub(super) fn index(bytes: usize) -> Option<usize> {
-    if (36 << 10..SMALL_EXTENT).contains(&bytes) && bytes.is_multiple_of(4096) {
+    if (36 << 10..SMALL_EXTENT).contains(&bytes) && bytes % 4096 == 0 {
         Some(POWERS + ((bytes - (36 << 10)) >> 12))
     } else if (SMALL_EXTENT..=LIMIT).contains(&bytes) && bytes.is_power_of_two() {
         Some((bytes.trailing_zeros() - SMALL_EXTENT.trailing_zeros()) as usize)
@@ -43,7 +43,6 @@ pub(super) fn fit(bytes: usize) -> usize {
 
 // Only the owner of the list touches links. Batches pass between
 // locks by value, never by borrowing the other queue.
-#[derive(Default)]
 struct Bin {
     first: *mut LargeDesc,
     last: *mut LargeDesc,
@@ -220,7 +219,7 @@ impl Cache {
             local.held += bytes;
             local.count += batch.len;
             local.last = now;
-            local.bins[0].append(take(batch));
+            local.bins[0].append(replace(batch, Bin::EMPTY));
             true
         }) == Some(true)
     }
@@ -357,7 +356,7 @@ impl Caches {
                 bin.push(block);
             }
             if bin.len == BATCH {
-                batch = take(bin);
+                batch = replace(bin, Bin::EMPTY);
                 local.held -= BATCH * bytes;
                 local.reserved -= BATCH * bytes;
                 local.count -= BATCH;
@@ -370,8 +369,10 @@ impl Caches {
             // block's issuing lane is only a locality hint for this batch.
             let destination = unsafe { (*block).lane as usize };
             if destination != lane
-                && let Some(cache) = self.lanes.get(destination)
-                && unsafe { cache.accept(cold, &mut batch, now) }
+                && self
+                    .lanes
+                    .get(destination)
+                    .is_some_and(|cache| unsafe { cache.accept(cold, &mut batch, now) })
             {
                 return Some(0);
             }

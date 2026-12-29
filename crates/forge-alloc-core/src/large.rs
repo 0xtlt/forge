@@ -182,10 +182,10 @@ impl Spare {
             let slots = unsafe { &mut *self.slots.get() };
             let mut best = null_mut();
             for slot in slots {
-                if !slot.is_null()
-                    && let Some(rank) = rank(unsafe { &**slot })
-                    && rank < lowest
-                {
+                let Some(rank) = unsafe { slot.as_ref() }.and_then(&rank) else {
+                    continue;
+                };
+                if rank < lowest {
                     lowest = rank;
                     best = slot;
                 }
@@ -275,10 +275,10 @@ impl<O: Os> Large<'_, O> {
             if let Some(base) = self.os.reserve_group(GROUP, bytes) {
                 // Count even the unprepared pieces before publishing the first one.
                 // Another thread may take and release it while we finish the group.
+                // The power-of-two check above makes this an exact division.
+                let pieces = GROUP >> bytes.trailing_zeros();
                 unsafe {
-                    group
-                        .as_ref()
-                        .store((GROUP / bytes) as u64, Ordering::Relaxed);
+                    group.as_ref().store(pieces as u64, Ordering::Relaxed);
                     self.enqueue(base, GROUP, bytes, Some(group), spare, cold);
                 }
                 return;
@@ -648,10 +648,10 @@ impl<O: Os> Large<'_, O> {
                 let moved = self.os.remap(reservation, bytes, true);
                 let (current, result) = match moved {
                     Some(moved) if Radix::covers(moved.start.addr().get(), bytes) => {
-                        if moved.start != reservation.start
-                            && let Some(group) = (*large).group.take()
-                        {
-                            self.drop_piece(group);
+                        if moved.start != reservation.start {
+                            if let Some(group) = (*large).group.take() {
+                                self.drop_piece(group);
+                            }
                         }
                         (*large).reservation = moved;
                         (*large).bytes = bytes;

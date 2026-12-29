@@ -228,7 +228,9 @@ unsafe impl GlobalAlloc for ForgeAlloc {
 
 /// Panics have no place to go in a C program. There are none in the engine: the compiler only needs
 /// this function to exist.
-#[cfg(feature = "panic-abort")]
+// Cargo test harnesses and ordinary libraries with unwinding link std,
+// which already provides the panic handler. The standalone SDK uses panic=abort.
+#[cfg(all(feature = "panic-abort", panic = "abort", not(test)))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     use forge_alloc_core::os::OsPlatform;

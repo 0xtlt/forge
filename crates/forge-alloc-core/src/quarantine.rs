@@ -108,9 +108,10 @@ impl QuarantineShard {
             ring.bytes += stride;
             (true, count)
         });
-        // SAFETY: both exits count only the entries written above. Avoid
-        // clearing a 512-byte temporary to evict a single slot.
-        (pushed, unsafe { evicted[..count].assume_init_ref() })
+        // SAFETY: both exits count only the entries written above. MaybeUninit<T>
+        // has the size and alignment of T, and the slice borrows the caller's array.
+        let initialized = unsafe { core::slice::from_raw_parts(evicted.as_ptr().cast(), count) };
+        (pushed, initialized)
     }
 
     /// Pops up to `DRAIN_BATCH` oldest entries from this shard.
