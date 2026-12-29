@@ -566,6 +566,9 @@ fn a_function_has_to_have_the_extension() {
     let compile = |cc: &str, code: &str| {
         fs::write(&file, code).unwrap();
         let mut cmd = Command::new(cc);
+        if cc == "gcc" {
+            cmd.arg("-march=x86-64");
+        }
         cmd.args(["-c", "-O2", "-o"])
             .args([&dir.0.join("x.o"), &file]);
         cmd.output().unwrap()
@@ -793,10 +796,20 @@ _Pragma("GCC target(\"sse4.1\")")
 int f(__attribute__((vector_size(32))) int *p) { return (*p + *p)[1]; }
 "#;
     for cc in [NATIVE, "gcc"] {
+        let base: &[&str] = if cc == "gcc" {
+            &["-march=x86-64", "-c", "-O2"]
+        } else {
+            &["-c", "-O2"]
+        };
+        let with_ext: &[&str] = if cc == "gcc" {
+            &["-march=x86-64", "-c", "-O2", "-mavx2", "-mbmi2"]
+        } else {
+            &["-c", "-O2", "-mavx2", "-mbmi2"]
+        };
         fs::write(&file, code).unwrap();
-        build(cc, &["-c", "-O2"], &[&file], &out).unwrap();
+        build(cc, base, &[&file], &out).unwrap();
         fs::write(&file, options).unwrap();
-        build(cc, &["-c", "-O2", "-mavx2", "-mbmi2"], &[&file], &out).unwrap();
+        build(cc, with_ext, &[&file], &out).unwrap();
     }
 }
 
