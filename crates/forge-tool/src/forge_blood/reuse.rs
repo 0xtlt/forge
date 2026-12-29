@@ -783,7 +783,7 @@ pub(super) fn shebang_safe(dir: &Path) -> bool {
                 .is_ok_and(|s| bytes <= script_limit(s.trim())))
 }
 
-fn claim(dir: &Path) -> Option<LockedFile> {
+pub(super) fn claim(dir: &Path) -> Option<LockedFile> {
     create_private_dir_all(dir).ok()?;
     hold(dir)
 }

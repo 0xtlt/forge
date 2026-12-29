@@ -1022,8 +1022,9 @@ mod tests {
                 scope.spawn(move || {
                     for round in 0..150usize {
                         let dir = path(root.path(), ((thread * 7 + round * 5) % 9) as u8);
-                        store::create_private_dir_all(&dir).unwrap();
-                        let Some(lock) = reuse::hold(&dir) else {
+                        // An eviction can remove the directory during its creation.
+                        // Use the same fallible claim as the build being simulated.
+                        let Some(lock) = reuse::claim(&dir) else {
                             continue;
                         };
                         // As a build does: all of an earlier one, or nothing.
