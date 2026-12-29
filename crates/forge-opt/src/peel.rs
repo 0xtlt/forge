@@ -268,6 +268,57 @@ fn input_driven_cycle(f: &Function, cx: &PassCtx, h: Block, blocks: &[Block], ar
     false
 }
 
+// Only full expansion of a read-only walk pays for the copies. If the
+// sole exit tests an induction variable with a known start and common
+// step on every latch, check just the prefix we could afford to peel.
+// Use the IR comparison at each step so wraparound and signed bounds
+// behave as they do when folding an actual copy.
+fn beyond_budget(f: &Function, h: Block, blocks: &[Block], args: ValueList) -> Option<bool> {
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(f.terminator(h)?) else { return None };
+    let InstData::Icmp { cc, args: [x, y] } = *f.value_inst_data(cond)? else { return None };
+    let (iv, cc, limit) = if let Some((_, limit)) = iconst_of(f, y) {
+        (f.resolve(x), cc, limit)
+    } else {
+        (f.resolve(y), cc.swap(), iconst_of(f, x)?.1)
+    };
+    let slot = f.block_params(h).iter().position(|&p| p == iv)?;
+    let (ty, mut value) = iconst_of(f, *f.list(args).get(slot)?)?;
+    if ty.bits() > 64 {
+        return None;
+    }
+    let cc = match (blocks.contains(&then_dest.block), blocks.contains(&else_dest.block)) {
+        (true, false) => cc,
+        (false, true) => cc.inverse(),
+        _ => return None,
+    };
+    let mut step = None;
+    for &b in blocks {
+        if b == h {
+            continue;
+        }
+        let t = f.terminator(b)?;
+        for k in 0..num_edges(f, t) {
+            let dest = edge(f, t, k);
+            if dest.block == h {
+                let delta = crate::idiom::step_from(f, *f.list(dest.args).get(slot)?, iv)?;
+                if step.replace(delta).is_some_and(|s| s != delta) {
+                    return None;
+                }
+            } else if !blocks.contains(&dest.block) {
+                return None;
+            }
+        }
+    }
+    let step = step? as u128;
+    for _ in 0..=MAX_PEELS {
+        if !crate::fold::icmp(cc, ty, value, limit) {
+            return Some(false);
+        }
+        value = value.wrapping_add(step);
+    }
+    Some(true)
+}
+
 fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
     let ana = crate::util::analyses_loops(f);
     let (cfg, li) = (&ana.cfg, ana.li());
@@ -279,7 +330,8 @@ fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Opt
     })?;
     let h = blocks[0];
     tried.push(h);
-    if input_driven_cycle(f, cx, h, &blocks, edge(f, t, e).args) {
+    let incoming = edge(f, t, e).args;
+    if input_driven_cycle(f, cx, h, &blocks, incoming) || beyond_budget(f, h, &blocks, incoming) == Some(true) {
         return Some(false);
     }
     let backup = f.clone();
@@ -706,6 +758,57 @@ block5:
         assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
         forge_ir::verify::verify_module(&m).unwrap();
         assert!(crate::util::analyses_loops(m.body(id).unwrap()).li().loops.is_empty());
+    }
+
+    #[test]
+    fn compare_the_peel_budget_with_wrapping_induction_and_side_exits() {
+        let src = r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  v1 = iconst.i8 0
+  v2 = iconst.i8 9
+  v3 = iconst.i8 1
+  jump block1(v1)
+block1(v4: i8):
+  v5 = icmp ult v4, v2
+  brif v5, block2, block4
+block2:
+  jump block3
+block3:
+  v6 = iadd v3, v4
+  jump block1(v6)
+block4:
+  return v0
+}
+"#;
+        let check = |src: &str| {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let ana = crate::util::analyses_loops(f);
+            let l = &ana.li().loops[0];
+            let t = f.terminator(f.entry_block().unwrap()).unwrap();
+            beyond_budget(f, l.header, &l.blocks, edge(f, t, 0).args)
+        };
+        assert_eq!(check(src), Some(true));
+        assert_eq!(check(&src.replace("i8 9", "i8 8")), Some(false));
+        assert_eq!(check(&src.replace("ult v4, v2", "sgt v2, v4")), Some(true));
+        assert_eq!(check(&src.replace("ult", "uge").replace("v5, block2, block4", "v5, block4, block2")), Some(true));
+        assert_eq!(check(&src.replace("i8 0", "i8 252").replace("i8 9", "i8 3").replace("ult", "ne")), Some(false));
+        assert_eq!(check(&src.replace("jump block3", "brif v0, block3, block4")), None);
+        let descending = src
+            .replace("i8 0", "i8 10")
+            .replace("i8 9", "i8 1")
+            .replace("iadd v3, v4", "isub v4, v3")
+            .replace("ult", "sgt");
+        assert_eq!(check(&descending), Some(true));
+        let two = src.replace("jump block3", "brif v0, block3, block5").replace(
+            "block4:",
+            "block5:\n  v7 = iadd v4, v3\n  jump block1(v7)\nblock4:",
+        );
+        assert_eq!(check(&two), Some(true));
+        assert_eq!(check(&two.replace("iadd v4, v3", "isub v4, v3")), None);
+        assert_eq!(check(&src.replace("i8", "i128")), None);
     }
 
     #[test]
