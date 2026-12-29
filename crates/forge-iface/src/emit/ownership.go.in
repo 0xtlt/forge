@@ -1,0 +1,172 @@
+// Package fh1 shares ownership across generated contract packages.
+// Only the bindings can construct owners from raw ABI values.
+package fh1
+
+// #include "hub.h"
+import "C"
+import (
+	"sync"
+	"unsafe"
+)
+
+// Copies share a single obligation. Protect only state transitions, never
+// native calls, data copies or destructors, which may re-enter Go.
+var state sync.Mutex
+
+type cell struct {
+	closed  bool
+	readers int
+	handle  C.uint64_t
+	buffer  C.fa_buffer_v1
+}
+
+type owner struct{ c *cell }
+
+func (v owner) Close()        { v.c.finish(true) }
+func (v owner) source() *cell { return v.c }
+func (v *owner) init(c *cell) { v.c = c }
+
+func (c *cell) begin() {
+	state.Lock()
+	defer state.Unlock()
+	if c == nil || c.closed {
+		panic("closed Hub owner")
+	}
+	c.readers++
+}
+func (c *cell) finish(close bool) {
+	if c == nil {
+		return
+	}
+	state.Lock()
+	if close {
+		if c.closed {
+			state.Unlock()
+			return
+		}
+		c.closed = true
+	} else {
+		c.readers--
+	}
+	release := c.closed && c.readers == 0
+	state.Unlock()
+	if release {
+		if c.handle != 0 {
+			C.fh1_close(&c.handle)
+		} else {
+			C.fh1_destroy(&c.buffer)
+		}
+	}
+}
+
+// A frame either moves all its arguments or leaves every owner intact.
+// The destinations are generated, typed C locals in the calling package.
+type transfer struct {
+	src *cell
+	dst unsafe.Pointer
+}
+
+func To(v interface{ source() *cell }, dst unsafe.Pointer) transfer {
+	return transfer{v.source(), dst}
+}
+
+func Move(args ...transfer) {
+	state.Lock()
+	defer state.Unlock()
+	for i, a := range args {
+		if a.src == nil || a.src.closed || a.src.readers != 0 {
+			panic("cannot move closed or borrowed Hub owner")
+		}
+		for _, prev := range args[:i] {
+			if prev.src == a.src {
+				panic("duplicate Hub owner")
+			}
+		}
+	}
+	for _, a := range args {
+		a.src.closed = true
+		if a.src.handle != 0 {
+			*(*C.uint64_t)(a.dst) = a.src.handle
+		} else {
+			*(*C.fa_buffer_v1)(a.dst) = a.src.buffer
+		}
+	}
+}
+
+type OwnedBytes struct{ owner }
+type OwnedString struct{ owner }
+type OwnedVec[T any] struct {
+	owner
+	_ [0]T
+}
+
+func AdoptBuffer(dst interface{ init(*cell) }, src unsafe.Pointer) {
+	dst.init(&cell{buffer: C.fh1_move((*C.fa_buffer_v1)(src))})
+}
+
+func NewBuffer[T any](dst interface{ init(*cell) }, src []T, capacity int) unsafe.Pointer {
+	var elem T
+	size := int(unsafe.Sizeof(elem))
+	if capacity < len(src) || capacity > int(^uint(0)>>1)/size {
+		panic("invalid Hub capacity")
+	}
+	c := new(cell)
+	if C.fh1_alloc(&c.buffer, C.size_t(len(src)*size), C.size_t(capacity*size), C.size_t(unsafe.Alignof(elem))) == 0 {
+		panic("Hub allocation failed")
+	}
+	copy(unsafe.Slice((*T)(c.buffer.data), len(src)), src)
+	dst.init(c)
+	return c.buffer.data
+}
+
+func copyBuffer[T any](c *cell) []T {
+	c.begin()
+	defer c.finish(false)
+	var elem T
+	n := int(c.buffer.len) / int(unsafe.Sizeof(elem))
+	return append([]T(nil), unsafe.Slice((*T)(c.buffer.data), n)...)
+}
+
+func (v OwnedBytes) Copy() []byte    { return copyBuffer[byte](v.c) }
+func (v OwnedString) String() string { return string(copyBuffer[byte](v.c)) }
+func (v OwnedVec[T]) Copy() []T      { return copyBuffer[T](v.c) }
+
+// The producer's private marker T distinguishes unrelated resource types.
+// A native caller already pinned an incoming loan for the whole callback.
+type Handle[T any] struct {
+	owner
+	_ [0]T
+}
+type Borrow[T any] struct {
+	id uint64
+	_  [0]T
+}
+type Ref[T any] interface {
+	loan(T) (uint64, func())
+}
+
+func AdoptHandle[T any](dst *Handle[T], src unsafe.Pointer) {
+	dst.init(&cell{handle: C.fh1_take((*C.uint64_t)(src))})
+}
+
+func Lend[T any](dst *Borrow[T], id uint64) { dst.id = id }
+
+func (v Handle[T]) loan(T) (uint64, func()) {
+	v.c.begin()
+	return uint64(v.c.handle), func() { v.c.finish(false) }
+}
+
+func (v Borrow[T]) loan(T) (uint64, func()) {
+	if v.id == 0 {
+		panic("invalid Hub borrow")
+	}
+	return v.id, func() {}
+}
+
+func Begin[T any](v Ref[T]) (uint64, func()) {
+	var tag T
+	return v.loan(tag)
+}
+
+func Live() uint   { return uint(C.fh1_live()) }
+func Domain() uint { return uint(uintptr(C.fh1_domain())) }

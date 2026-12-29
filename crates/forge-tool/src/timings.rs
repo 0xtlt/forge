@@ -11,7 +11,7 @@
 //! unit    CRATE TARGET TYPES START END STATUS BACKEND DETAIL INV   the wrapper: one rustc invocation
 //! phase   CRATE NAME START END INV                                 the plugin: backend / link, wall time
 //! work    CRATE NAME MICROS AT INV                                 the plugin: opt / codegen, summed over threads
-//! native  FILE START END hit|miss                                  the C/C++ object cache
+//! native  FILE START END hit|miss|forge|fallback                   the C/C++ object cache, and Forge's C
 //! build   START END EXIT                                           `forge timings` itself
 //! ```
 //!
@@ -130,17 +130,19 @@ fn record_unit_to(path: &Path, krate: &str, target: &str, types: &str, start: u6
     append_to(path, &["unit", krate, target, types, &start.to_string(), &end.to_string(), status, backend, &detail, inv]);
 }
 
-/// A C/C++ object of a build script: compiled, or from the cache.
+/// A C/C++ object of a build script: from the cache (`hit`), compiled
+/// (`miss`), compiled by Forge (`forge`), or left by Forge to the compiler
+/// (`fallback`), which another line is about.
 #[cfg(unix)]
-pub fn record_native(file: &str, start: u64, hit: bool) {
+pub fn record_native(file: &str, start: u64, outcome: &str) {
     if let Some(path) = log_path() {
-        record_native_to(path, file, start, hit);
+        record_native_to(path, file, start, outcome);
     }
 }
 
 #[cfg(any(unix, test))]
-fn record_native_to(path: &Path, file: &str, start: u64, hit: bool) {
-    append_to(path, &["native", file, &start.to_string(), &now_us().to_string(), if hit { "hit" } else { "miss" }]);
+fn record_native_to(path: &Path, file: &str, start: u64, outcome: &str) {
+    append_to(path, &["native", file, &start.to_string(), &now_us().to_string(), outcome]);
 }
 
 // --------------------------------------------------------------- reading
@@ -177,7 +179,8 @@ pub struct Native {
     pub name: String,
     pub start: u64,
     pub end: u64,
-    pub hit: bool,
+    /// `hit`, `miss`, `forge` or `fallback`.
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -230,7 +233,7 @@ pub fn parse_log(text: &str) -> Timeline {
             }
             Some("native") if f.len() >= 5 => {
                 if let (Some(s), Some(e)) = (num(f.get(2)), num(f.get(3))) {
-                    natives.push(Native { name: f[1].into(), start: s, end: e.max(s), hit: f[4] == "hit" });
+                    natives.push(Native { name: f[1].into(), start: s, end: e.max(s), outcome: f[4].into() });
                 }
             }
             Some("build") if f.len() >= 3 => {
@@ -310,6 +313,8 @@ pub struct Summary {
     pub local: usize,
     pub native_hits: usize,
     pub native_misses: usize,
+    pub native_forge: usize,
+    pub native_fallbacks: usize,
     /// Indexes into the units, from the first to the last.
     pub critical_path: Vec<usize>,
     pub phases: Vec<(&'static str, u64)>,
@@ -369,6 +374,7 @@ fn sum_saturating(times: impl Iterator<Item = u64>) -> u64 {
 pub fn summarize(t: &Timeline, cpus: usize) -> Summary {
     let count = |s: &str| t.units.iter().filter(|u| u.status == s).count();
     let phases = PHASES.map(|p| (p, sum_saturating(t.units.iter().filter_map(|u| u.phase(p))))).to_vec();
+    let native = |outcome: &str| t.natives.iter().filter(|n| n.outcome == outcome).count();
     Summary {
         wall: t.wall,
         busy: sum_saturating(t.units.iter().map(Unit::duration)),
@@ -376,8 +382,10 @@ pub fn summarize(t: &Timeline, cpus: usize) -> Summary {
         hits: count("hit"),
         misses: count("miss"),
         local: count("local"),
-        native_hits: t.natives.iter().filter(|n| n.hit).count(),
-        native_misses: t.natives.iter().filter(|n| !n.hit).count(),
+        native_hits: native("hit"),
+        native_misses: native("miss"),
+        native_forge: native("forge"),
+        native_fallbacks: native("fallback"),
         critical_path: critical_path(&t.units),
         phases,
     }
@@ -462,8 +470,11 @@ pub fn render(t: &Timeline, s: &Summary, top: usize) -> String {
             let _ = write!(out, "  store: not used");
         }
     }
-    if s.native_hits + s.native_misses > 0 {
-        let _ = write!(out, "   native objects: {} cached, {} compiled", s.native_hits, s.native_misses);
+    if s.native_hits + s.native_misses + s.native_forge > 0 {
+        let _ = write!(out, "   native objects: {} cached, {} compiled", s.native_hits, s.native_misses + s.native_forge);
+    }
+    if s.native_forge + s.native_fallbacks > 0 {
+        let _ = write!(out, " ({} by Forge, {} left to the C compiler)", s.native_forge, s.native_fallbacks);
     }
     out.push('\n');
     if t.units.is_empty() {
@@ -510,7 +521,7 @@ pub fn to_json(t: &Timeline, s: &Summary) -> Value {
         "parallelism": (s.parallelism() * 100.0).round() / 100.0,
         "exit": t.exit,
         "store": {"hits": s.hits, "misses": s.misses, "uncached": s.local, "hit_rate": s.hit_rate()},
-        "native": {"hits": s.native_hits, "misses": s.native_misses},
+        "native": {"hits": s.native_hits, "misses": s.native_misses, "forge": s.native_forge, "fallbacks": s.native_fallbacks},
         "critical_path": {
             "us": s.critical_time(t),
             "crates": s.critical_path.iter().map(|&i| t.units[i].name.clone()).collect::<Vec<_>>(),
@@ -529,7 +540,7 @@ pub fn to_json(t: &Timeline, s: &Summary) -> Value {
             "phases_us": u.phases.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
         })).collect::<Vec<_>>(),
         "native_objects": t.natives.iter().map(|n| json!({
-            "file": n.name, "start_us": n.start, "end_us": n.end, "hit": n.hit,
+            "file": n.name, "start_us": n.start, "end_us": n.end, "hit": n.outcome == "hit", "outcome": n.outcome,
         })).collect::<Vec<_>>(),
     })
 }
@@ -1051,7 +1062,7 @@ mod tests {
         note_backend_state(true);
         note_state("miss", "stored");
         record_unit_to(&path, "mycrate", "wasm32-unknown-unknown", "lib", now_us() - 10_000, "4242");
-        record_native_to(&path, "x\tc", now_us(), true);
+        record_native_to(&path, "x\tc", now_us(), "hit");
         let t = parse_log(&std::fs::read_to_string(&path).unwrap());
         assert_eq!(t.units.len(), 1);
         let u = &t.units[0];
@@ -1060,6 +1071,20 @@ mod tests {
         assert_eq!(u.inv, "4242");
         assert_eq!(t.natives[0].name, "x c");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source that Forge gave up on has two lines, and is one object.
+    #[test]
+    fn c_compiled_by_forge_is_counted_apart() {
+        let lines = ["native\ta.c\t10\t20\tforge", "native\tb.c\t10\t20\tfallback", "native\tb.c\t20\t90\tmiss", "native\tc.c\t10\t11\thit"];
+        let t = parse_log(&lines.join("\n"));
+        let s = summarize(&t, 4);
+        assert_eq!((s.native_hits, s.native_misses, s.native_forge, s.native_fallbacks), (1, 1, 1, 1));
+        let text = render(&t, &s, 3);
+        assert!(text.contains("native objects: 1 cached, 2 compiled (1 by Forge, 1 left to the C compiler)"), "{text}");
+        let j = to_json(&t, &s);
+        assert_eq!((&j["native"]["forge"], &j["native"]["fallbacks"]), (&json!(1), &json!(1)));
+        assert_eq!(j["native_objects"][0]["outcome"], "forge");
     }
 
     /// Two units of `foo` at once (the host's for a build script, the

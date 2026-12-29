@@ -128,6 +128,8 @@ pub struct CargoArgs {
     pub targets: Vec<String>,
     /// `--power`.
     pub power: Option<String>,
+    /// `--allocator` occurrences before `--` (`None` when `--allocator` has no value).
+    pub allocator_args: Vec<Option<String>>,
     /// `-j` / `--jobs`, which cargo gets too.
     pub jobs: Option<String>,
     /// Where the subcommand is in `cargo`.
@@ -245,6 +247,17 @@ pub fn parse_cargo_args(args: &[String]) -> CargoArgs {
                 i += 1;
             }
             _ if a.starts_with("--power=") => out.power = a.strip_prefix("--power=").map(str::to_string),
+            "--allocator" => {
+                if let Some(val) = args.get(i).filter(|v| v.as_str() != "--") {
+                    out.allocator_args.push(Some(val.clone()));
+                    i += 1;
+                } else {
+                    out.allocator_args.push(None);
+                }
+            }
+            _ if a.starts_with("--allocator=") => {
+                out.allocator_args.push(a.strip_prefix("--allocator=").map(str::to_string));
+            }
             _ => {
                 let before = i;
                 if let Some(v) = value_of("--config", &mut i) {
@@ -1647,6 +1660,11 @@ fn direct_toolchain_binary_with_drivers(tool: &Path, known_sysroot: Option<(&Pat
     Some((canon, drivers))
 }
 
+/// Resolve the compiler for standalone Rust inputs before fingerprinting it.
+pub(crate) fn standalone_rustc(path: PathBuf) -> PathBuf {
+    unwrap_rustup_proxy(path, "rustc", None)
+}
+
 /// If `tool` is a rustup proxy, ask `rustup which <kind>` in `dir` for the
 /// real toolchain binary behind it so Forge invokes and identifies that binary
 /// directly. Falls back to `tool` if `rustup` cannot resolve it (in which case
@@ -2301,14 +2319,28 @@ fn valid_plugin_digest(digest: &str) -> bool {
     digest.strip_prefix("blake3-").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn compute_plugin_digest(data: &[u8]) -> String {
-    format!("blake3-{}", hash::hex_of(data))
+/// The loadable part of an ELF plugin often ends well before its debug
+/// sections. As soon as the dynamic dependencies can be read in full,
+/// stream the rest through the same digest without retaining those bytes.
+/// A missing or incomplete dynamic table still gets the full-file parser.
+fn read_plugin_info(mut reader: impl Read, prefix: usize) -> io::Result<(Option<String>, String)> {
+    let mut data = Vec::with_capacity(prefix);
+    reader.by_ref().take(prefix as u64).read_to_end(&mut data)?;
+    if data.len() == prefix && let Some(driver) = elf_plugin_driver(&data) {
+        let mut digest = blake3::Hasher::new();
+        digest.update(&data);
+        drop(data);
+        digest.update_reader(reader)?;
+        return Ok((Some(driver), format!("blake3-{}", digest.finalize().to_hex())));
+    }
+    reader.read_to_end(&mut data)?;
+    Ok((scan_plugin_driver(&data), format!("blake3-{}", hash::hex_of(&data))))
 }
 
 type PluginInfoMap = HashMap<String, (Option<String>, String)>;
 
 /// Returns `(rustc_driver_name, backend_digest)` for `plugin`, reading the
-/// ~10 MB shared library at most once on a miss and zero times when the
+/// shared library at most once on a miss and zero times when the
 /// plugin is settled and matches `$FORGE_HOME/cache/plugin-meta-v1-*`.
 fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
     static CACHE: Mutex<Option<PluginInfoMap>> = Mutex::new(None);
@@ -2339,9 +2371,8 @@ fn plugin_info(plugin: &Path) -> std::io::Result<(Option<String>, String)> {
             }
         }
     }
-    let data = fs::read(&canon)?;
-    let driver = scan_plugin_driver(&data);
-    let digest = compute_plugin_digest(&data);
+    let prefix = md.len().min(32 << 20) as usize;
+    let (driver, digest) = read_plugin_info(fs::File::open(&canon)?, prefix)?;
     if let Some(key) = meta_key
         && store::FileIdentity::from_path(&canon).map(|now| plugin_meta_key(&canon, &now)).as_deref() == Some(key.as_str())
     {
@@ -4235,17 +4266,111 @@ fn explain_misses(parsed: &CargoArgs) -> bool {
     parsed.explain_misses || std::env::var_os("FORGE_EXPLAIN_MISSES").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Session details are opt-in. The historical object totals only count
+/// cache lookups. A rejected compilation runs too, so count it here.
+fn native_details(text: &str) -> Option<String> {
+    let (mut direct, mut preprocessed, mut asm_hits) = (0, 0, 0);
+    let (mut probes, mut compiles, mut inline, mut assembly) = (0, 0, 0, 0);
+    let mut rejected = BTreeMap::<&str, usize>::new();
+    let mut restored = [0u64; 3];
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(kind), Some(_), Some(bytes), Some(_), Some(detail), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        match (kind, detail) {
+            ("cc-hit", "direct") => direct += 1,
+            ("cc-hit", "preprocessed") => preprocessed += 1,
+            ("cc-hit", "assembly") => asm_hits += 1,
+            ("cc-probe", _) => probes += 1,
+            ("cc-miss" | "cc-reject", detail) => {
+                let what = if kind == "cc-reject" {
+                    let Some((what, why)) = detail.split_once(':') else {
+                        continue;
+                    };
+                    *rejected.entry(why).or_default() += 1;
+                    what
+                } else {
+                    detail
+                };
+                match what {
+                    "compile" => compiles += 1,
+                    "inline-asm" => inline += 1,
+                    "assembly" => assembly += 1,
+                    "probe" => probes += 1,
+                    _ => {}
+                }
+            }
+            ("restore", method) => {
+                let index = match method {
+                    "hardlink" => 0,
+                    "copy" => 1,
+                    "reflink" => 2,
+                    _ => continue,
+                };
+                restored[index] = restored[index].saturating_add(bytes.parse().unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+    let mut lines = Vec::new();
+    if direct + preprocessed + probes + compiles + inline + assembly + asm_hits != 0 {
+        let count = rejected.values().sum::<usize>();
+        let why = rejected
+            .into_iter()
+            .map(|(k, v)| format!("{k} ({v})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reasons = if why.is_empty() {
+            why
+        } else {
+            format!(" [{why}]")
+        };
+        lines.push(format!(
+            "forge: native: {direct} direct hits, {preprocessed} preprocessed hits, {asm_hits} raw assembly hits, \
+             {count} key rejections{reasons}, {probes} capability probes, {compiles} real C/C++ compiles, \
+             {inline} backend inline-asm (in.s), {assembly} other assemblies"
+        ));
+    }
+    let [link, copy, clone] = restored;
+    if restored != [0; 3] {
+        lines.push(format!(
+            "forge: restored files: {link} B hardlink, {copy} B copy, {clone} B reflink"
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn summarize(text: &str) -> Option<String> {
     let (mut hits, mut hit_bytes, mut hit_ms, mut misses, mut stored) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut cloned, mut hardlinked, mut copied) = (false, false, false);
     let (mut native_hits, mut native_misses) = (0u64, 0u64);
     let (mut s3_hits, mut s3_puts) = (0u64, 0u64);
+    let mut detailed = false;
     let mut backend_reused = std::collections::BTreeSet::new();
     for line in text.lines() {
         let mut fields = line.split('\t');
-        let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-        else { continue };
+        let (Some(kind), Some(_), Some(bytes), Some(ms), Some(detail), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        detailed |= matches!(
+            kind,
+            "cc-hit" | "cc-miss" | "cc-reject" | "cc-probe" | "restore"
+        ) && !detail.is_empty();
         match kind {
             "hit" => {
                 hits += 1;
@@ -4272,7 +4397,7 @@ fn summarize(text: &str) -> Option<String> {
         }
     }
     if hits + misses == 0 {
-        return None;
+        return if detailed { native_details(text) } else { None };
     }
     let how = match (cloned, hardlinked, copied) {
         (_, true, false) => "hardlinked, no extra disk",
@@ -4296,13 +4421,19 @@ fn summarize(text: &str) -> Option<String> {
     if native_hits + native_misses > 0 {
         s += &format!("; C/C++: {native_hits} object{} reused, {native_misses} compiled", if native_hits == 1 { "" } else { "s" });
     }
+    #[cfg(unix)]
+    s.push_str(&crate::native_objects::forge_cc::summary(text));
+    if detailed && let Some(details) = native_details(text) {
+        s.push('\n');
+        s.push_str(&details);
+    }
     Some(s)
 }
 
 /// Whether the build compiled a unit or a C/C++ object, and so may have
 /// added to the stores.
 fn compiled_anything(log: &str) -> bool {
-    log.lines().any(|line| line.starts_with("miss\t") || line.starts_with("cc-miss\t"))
+    log.lines().any(|line| ["miss\t", "cc-miss\t", "cc-forge\t", "cxx-forge\t"].iter().any(|kind| line.starts_with(kind)))
 }
 
 /// The stores `forge store gc --auto` collects: the build's, and (on Unix)
@@ -4964,6 +5095,12 @@ fn without_forge_flags(args: &[String]) -> Vec<String> {
             | "--explain-misses" => {}
             "--power" => i += 1,
             _ if a.starts_with("--power=") => {}
+            "--allocator" => {
+                if args.get(i).is_some_and(|v| v != "--") {
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--allocator=") => {}
             _ => out.push(a.to_string()),
         }
     }
@@ -4995,6 +5132,15 @@ fn scan_raw_head(args: &[String]) -> Option<RawHead> {
         }
         if a == "--power" {
             i += 1;
+            continue;
+        }
+        if a == "--allocator" {
+            if args.get(i).is_some_and(|v| v != "--") {
+                i += 1;
+            }
+            continue;
+        }
+        if a.starts_with("--allocator=") {
             continue;
         }
         if let Some(v) = flag_value(args, a, "--config", &mut i) {
@@ -5760,19 +5906,21 @@ fn compilation_config<'a>(
     // the id of a build without it is what it always was.
     // `__FORGE_NO_LLVM_FALLBACK`: cargo must compile again what an earlier
     // build may have given to LLVM.
+    // `__FORGE_CC`: what compiles the C and C++ of build scripts, which are target
+    // code in a build for this machine and host code in a cross build.
     // `plugin`: the `FORGE_*` settings the plugin reads.
     let (context, settings, options, plugin): (&str, &[&str], &[&str], bool) = match scope {
         ConfigScope::Target => (
             "forge store v2 cargo config",
             &["__FORGE_BACKEND_ID", "__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB",
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_EAGER_CRATES", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_NO_LLVM_FALLBACK", "__FORGE_DEV_DYLIB", "__FORGE_CC",
               crate::wrapper::PGO_USE_ID_ENV, crate::wrapper::PGO_HOST_ENV],
             true,
         ),
         ConfigScope::Host => (
             "forge store v2 cargo host config",
             &["__FORGE_UNWIND", "__FORGE_CROSS"],
-            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER"],
+            &["__FORGE_HOST_MACROS", "__FORGE_RELOCATE", "__FORGE_NO_LLD", "__FORGE_LINKER", "__FORGE_HOST_LINKER", "__FORGE_CC"],
             false,
         ),
         ConfigScope::Check => ("forge store v2 cargo check config", &[], &["__FORGE_RELOCATE"], false),
@@ -7253,8 +7401,16 @@ impl FpScanCache {
     }
 }
 
-fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache) {
+fn fp_scan_checksum(scope: &str, bytes: &[u8]) -> String {
+    let mut h = Hasher::derive_key("forge fingerprint index v1");
+    h.field(scope);
+    h.field(bytes);
+    h.hex()
+}
+
+fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache, scope: &str) {
     let Some(bytes) = cache.encode() else { return };
+    let checksum = fp_scan_checksum(scope, &bytes);
     let path = profile_dir.join(FP_SCAN_CACHE_FILE);
     let (tmp, mut file) = loop {
         let tmp = store::temp_sibling(&path);
@@ -7267,7 +7423,9 @@ fn write_fp_scan_cache(profile_dir: &Path, cache: &FpScanCache) {
             Err(_) => return,
         }
     };
-    let result = file.write_all(&bytes);
+    let result = file
+        .write_all(checksum.as_bytes())
+        .and_then(|_| file.write_all(&bytes));
     drop(file);
     if result.and_then(|_| fs::rename(&tmp, &path)).is_err() {
         let _ = fs::remove_file(tmp);
@@ -7410,7 +7568,7 @@ fn classify_artifact_paths(paths: impl IntoIterator<Item = PathBuf>, fp_stem: &s
             continue;
         }
         match path.extension().and_then(OsStr::to_str) {
-            Some("d" | "pdb" | "dwp" | "forge-lto" | "o" | "obj" | "exp") => {}
+            Some("d" | "pdb" | "dwp" | "forge-lto" | "forge-c-ir" | "o" | "obj" | "exp") => {}
             Some("rmeta") => has_rmeta = true,
             Some("dylib" | "so" | "dll") => {
                 has_codegen = true;
@@ -7517,10 +7675,18 @@ fn discover_units_in_fp_dir(
     }
 }
 
-fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
+fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime, scope: &str) -> bool {
     let cache_path = profile_dir.join(FP_SCAN_CACHE_FILE);
     let Ok(raw) = fs::read(&cache_path) else { return false };
-    let Some(mut cache) = FpScanCache::decode(&raw) else { return false };
+    let Some((check, bytes)) = raw.split_at_checked(64) else {
+        return false;
+    };
+    if fp_scan_checksum(scope, bytes).as_bytes() != check {
+        return false;
+    }
+    let Some(mut cache) = FpScanCache::decode(bytes) else {
+        return false;
+    };
 
     // One `stat` per watched directory and dependency file, on several
     // threads: a large workspace has a thousand of them, and the system
@@ -7650,7 +7816,7 @@ fn try_fp_scan_cache(profile_dir: &Path, scan_started: SystemTime) -> bool {
         }
         cache.units.retain(|u| !changed_fp_dirs.contains(&(u.dir_idx as usize)));
         cache.units.extend(new_units);
-        write_fp_scan_cache(profile_dir, &cache);
+        write_fp_scan_cache(profile_dir, &cache, scope);
     }
     true
 }
@@ -7877,20 +8043,21 @@ fn discover_profile_units(profile_dir: &Path, scan_started: SystemTime) -> ScanP
 /// loads it, and the program is the same. A unit `forge` compiled is
 /// cargo's to compile again: it depends on the configuration id of its
 /// scope.
+#[cfg(test)]
 fn invalidate_plain_cargo_units(profile_dir: &Path) -> ScanOutcome {
-    scan_plain_cargo_units(profile_dir, true)
+    scan_plain_cargo_units(profile_dir, true, "")
 }
 
-fn refresh_plain_cargo_scan_cache(profile_dir: &Path) {
-    let _ = scan_plain_cargo_units(profile_dir, false);
+fn refresh_plain_cargo_scan_cache(profile_dir: &Path, scope: &str) {
+    let _ = scan_plain_cargo_units(profile_dir, false, scope);
 }
 
-fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
+fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool, scope: &str) -> ScanOutcome {
     if !profile_dir.is_dir() {
         return ScanOutcome::NeedsPostBuildRefresh;
     }
     let scan_started = SystemTime::now();
-    if try_fp_scan_cache(profile_dir, scan_started) {
+    if try_fp_scan_cache(profile_dir, scan_started, scope) {
         return ScanOutcome::CacheHit;
     }
 
@@ -7918,7 +8085,7 @@ fn scan_plain_cargo_units(profile_dir: &Path, invalidate: bool) -> ScanOutcome {
                     dirs: watched_dirs,
                     units: watched_units,
                 };
-                write_fp_scan_cache(profile_dir, &cache);
+                write_fp_scan_cache(profile_dir, &cache, scope);
                 return ScanOutcome::CleanWritten;
             }
         }
@@ -8126,7 +8293,8 @@ fn invalidate_plain_cargo_fingerprints(
     tc: &Toolchain,
     targets: &[String],
     pre_resolved_build_dir: Option<&Result<PathBuf, BuildDirUnresolved>>,
-) -> Vec<(PathBuf, ScanOutcome)> {
+    scope: &str,
+) -> Vec<PathBuf> {
     // Cargo refuses the profile name: it builds nothing to invalidate.
     let Some(prof) = profile_dir_name(&parsed.profile) else {
         return Vec::new();
@@ -8138,9 +8306,10 @@ fn invalidate_plain_cargo_fingerprints(
     };
     let mut refresh = Vec::new();
     let mut run_one = |dir: PathBuf| {
-        let outcome = invalidate_plain_cargo_units(&dir);
-        if outcome != ScanOutcome::CacheHit {
-            refresh.push((dir, outcome));
+        // A newly written index is as useful as a hit. Both revalidate
+        // every stamp and rescan changed units at the next invocation.
+        if scan_plain_cargo_units(&dir, true, scope) == ScanOutcome::NeedsPostBuildRefresh {
+            refresh.push(dir);
         }
     };
     if targets.is_empty() {
@@ -8207,6 +8376,16 @@ fn run_cargo_traced(
             return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
         }
     };
+    let alloc_policy = match crate::allocator::resolve_policy(
+        &parsed.allocator_args,
+        std::env::var(crate::allocator::ENV_ALLOCATOR).ok().as_deref(),
+    ) {
+        Ok(policy) => policy,
+        Err(e) => {
+            eprintln!("forge: {e}");
+            return CargoRun { code: 101, stdout: String::new(), rustc_version: String::new() };
+        }
+    };
     // The session log, its link-tool answers and memos live in a fresh
     // private directory: a predictable name in a shared `/tmp` could be a
     // symlink planted by another user (see `private_tmp`).
@@ -8226,12 +8405,21 @@ fn run_cargo_traced(
     let read_log = || session.and_then(|path| fs::read_to_string(path).ok()).unwrap_or_default();
     let mut cmd = Command::new(&tc.cargo);
     clear_plugin_env(&mut cmd);
-    // Never forward FORGE_TRACE, FORGE_FAST_NOOP, or FORGE_TURBO to Cargo or wrapper
-    // subprocesses so they cannot enter `wrapper::tracks_env` and bust store keys.
+    // Never forward FORGE_TRACE, FORGE_FAST_NOOP, FORGE_TURBO, or raw allocator selection vars
+    // to Cargo or wrapper subprocesses so they cannot enter `wrapper::tracks_env` and bust store keys.
     let (turbo_on, turbo_warning) = parse_turbo_var(std::env::var_os(FORGE_TURBO_ENV).as_deref());
     cmd.env_remove(FORGE_TRACE_ENV);
     cmd.env_remove(crate::noop_seal::FORGE_FAST_NOOP_ENV);
     cmd.env_remove(FORGE_TURBO_ENV);
+    cmd.env_remove(crate::allocator::ENV_ALLOCATOR);
+    cmd.env_remove(crate::allocator::ENV_ALLOC_ARCHIVE);
+    cmd.env_remove(crate::allocator::ENV_ALLOC_MODE);
+    cmd.env_remove(crate::allocator::ENV_ALLOC_LAYOUT_ID);
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("__FORGE_ALLOC_")) {
+            cmd.env_remove(k);
+        }
+    }
     if let Some(ref warn) = turbo_warning {
         emit_note(&mut replay_notes, parsed.quiet, &format!("warning: {warn}"));
     }
@@ -8440,10 +8628,12 @@ fn run_cargo_traced(
     let mut host_state = None;
     let mut chosen_plugin: Option<PathBuf> = None;
     let mut chosen_backend_id: Option<String> = None;
+    let mut prepared_alloc_seal = crate::allocator::AllocSealInputs::default();
     let mut broken = false;
     // A stable toolchain whose units Forge compiles with `RUSTC_BOOTSTRAP=1`.
     let mut stable_bootstrap = false;
     let mut refresh_after_build = Vec::new();
+    let mut scan_scope = String::new();
     let mut backend_targets = None;
     let mut cached_ws_root: Option<Option<PathBuf>> = None;
     let mut cached_build_dir: Option<Result<PathBuf, BuildDirUnresolved>> = None;
@@ -8622,7 +8812,16 @@ fn run_cargo_traced(
                 let resolved = cached_build_dir.get_or_insert_with(|| {
                     resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
                 });
-                refresh_after_build = invalidate_plain_cargo_fingerprints(parsed, &cwd, &dir, &tc, &targets, Some(resolved));
+                scan_scope = format!("{rustc_id}/{hash}");
+                refresh_after_build = invalidate_plain_cargo_fingerprints(
+                    parsed,
+                    &cwd,
+                    &dir,
+                    &tc,
+                    &targets,
+                    Some(resolved),
+                    &scan_scope,
+                );
                 trace.enter(FrontSpan::ManifestAndProfile);
             }
             if let Some(doc_flags) = doc_flags {
@@ -8678,12 +8877,70 @@ fn run_cargo_traced(
             if lto_plan.force_cargo_lto_false && kind == Kind::Tests {
                 cmd.env("CARGO_PROFILE_TEST_LTO", "false").env("CARGO_PROFILE_BENCH_LTO", "false");
             }
+            if alloc_policy.is_forge() && generates_code {
+                let eff_targets: Vec<String> = if targets.is_empty() {
+                    vec![tc.host().to_string()]
+                } else {
+                    targets.clone()
+                };
+                let no_redirect = crate::allocator::env_flag_set(
+                    std::env::var_os(crate::allocator::ENV_NO_ALLOC_REDIRECT).as_deref(),
+                );
+                let no_fast_path = alloc_policy.is_hardened()
+                    || crate::allocator::env_flag_set(
+                        std::env::var_os(crate::allocator::ENV_NO_ALLOC_FAST_PATH).as_deref(),
+                    );
+                for target in &eff_targets {
+                    let (prepared, seal_inputs) = match crate::allocator::prepare_archive(
+                        crate::allocator::ArchiveKind::Private,
+                        None,
+                        alloc_policy,
+                        target,
+                        &forge_home,
+                        &cwd,
+                        &tc.rustc,
+                        tc.cargo(),
+                        tc.sysroot(),
+                        tc.host(),
+                        &rustc_id,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return refuse(vec![format!("forge: {e}")], link_tools, tc.version);
+                        }
+                    };
+                    let alloc_id = crate::allocator::compute_alloc_id(
+                        alloc_policy,
+                        target,
+                        "crt-default",
+                        &prepared.engine_version,
+                        &prepared.archive_hash,
+                        prepared.abi_version,
+                        prepared.layout_id,
+                        no_redirect,
+                        no_fast_path,
+                    );
+                    cmd.env(crate::allocator::alloc_plan_env_name(target), prepared.encode_plan());
+                    cmd.env(crate::allocator::alloc_id_env_name(target), &alloc_id);
+                    prepared_alloc_seal.extend(seal_inputs);
+                }
+            }
             let opt_level = std::env::var(format!("{prefix}_OPT_LEVEL")).ok();
             let optimized = opt_level.map(|v| v != "0").or(profile.optimized).unwrap_or(profile.release);
             let has_target = !targets.is_empty() || cargo_args.iter().any(|a| a.starts_with("--target="));
             pgo.set_env(&mut cmd, parsed.subcommand.as_deref(), has_target, optimized);
         }
         Err(llvm) => {
+            if alloc_policy.is_forge() && kind != Kind::Check {
+                return refuse(
+                    vec![format!(
+                        "forge: --allocator={} requires the Forge backend (cannot be used with LLVM)",
+                        alloc_policy.as_str()
+                    )],
+                    link_tools,
+                    tc.version,
+                );
+            }
             if strict && let Some(error) = whole_build_refusal(&llvm) {
                 return refuse(vec![error], link_tools, tc.version);
             }
@@ -8935,7 +9192,15 @@ fn run_cargo_traced(
     }
     set_config_ids(&mut cmd);
     let followed = if elsewhere { None } else { resolve_ws_root() };
-    crate::inputs::configure(&mut cmd, followed.as_deref());
+    let input_profiles = cached_build_dir.as_ref().and_then(|resolved| {
+        all_profile_dirs(
+            resolved.as_ref().ok()?,
+            profile_dir_name(&parsed.profile)?,
+            backend_targets.as_deref()?,
+            tc.host(),
+        )
+    });
+    crate::inputs::configure(&mut cmd, followed.as_deref(), input_profiles.as_deref());
     match &current_exe {
         Ok(exe) => {
             if !parsed.quiet && let Some(other) = configured_rustc_wrapper(parsed, &tc) {
@@ -9111,7 +9376,7 @@ fn run_cargo_traced(
         })
         .collect();
     if !strict
-        && let Some((store_root, _, _)) = &host_state
+        && let Some((store_root, rustc, backend)) = &host_state
         && let Some(prof) = profile_dir_name(&parsed.profile)
     {
         let ws_hint = cached_ws_root.get_or_insert_with(|| workspace_root(&project_dir)).clone();
@@ -9119,7 +9384,12 @@ fn run_cargo_traced(
             resolve_build_dir_exact(parsed, &cwd, &project_dir, ws_hint.as_deref(), Some(&tc))
         });
         if let Ok(dir) = build_dir {
-            earlier_llvm.extend(crate::wrapper::persisted_host_llvm_fallbacks(&dir.join(prof), store_root));
+            earlier_llvm.extend(crate::wrapper::persisted_host_llvm_fallbacks(
+                &dir.join(prof),
+                store_root,
+                rustc,
+                backend,
+            ));
         }
     }
     let mut host_lib_earlier: Vec<(String, String)> = Vec::new();
@@ -9231,14 +9501,8 @@ fn run_cargo_traced(
         }
     }
     if status.as_ref().is_ok_and(|s| s.success()) {
-        for (profile_dir, outcome) in refresh_after_build {
-            // No unit went through the wrapper: the scan before the build
-            // wrote what it would write again. (Skipping it is only ever
-            // slower: the next build checks every stamp it recorded.)
-            if outcome == ScanOutcome::CleanWritten && session.is_some() && log.is_empty() {
-                continue;
-            }
-            refresh_plain_cargo_scan_cache(&profile_dir);
+        for profile_dir in refresh_after_build {
+            refresh_plain_cargo_scan_cache(&profile_dir, &scan_scope);
         }
     }
     let show_summary = show_build_summary(parsed);
@@ -9251,6 +9515,11 @@ fn run_cargo_traced(
         }
     }
     if show_summary && let Some(s) = summarize(&log) {
+        eprintln!("{s}");
+    } else if !show_summary
+        && explain_misses(parsed)
+        && let Some(s) = native_details(&log)
+    {
         eprintln!("{s}");
     }
     // Asked for: even with `--quiet` or `run`.
@@ -9320,6 +9589,7 @@ fn run_cargo_traced(
             backend_id: chosen_backend_id.as_deref(),
             eager_note: eager_note.as_deref(),
             linker_env: resolved_linker.env_linker.as_deref(),
+            alloc_seal: &prepared_alloc_seal,
             replay_notes,
         };
         #[cfg(target_os = "macos")]
@@ -10139,6 +10409,10 @@ pub fn store_cmd(args: &[String]) -> i32 {
             #[cfg(unix)]
             {
                 let native = crate::native_objects::default_root();
+                let discarded = crate::zig_cache::collect(&native.join("zig"), &opts);
+                if discarded > 0 {
+                    println!("removed {discarded} Zig build caches");
+                }
                 let r = match collect(&Store::new(&native)) {
                     Ok(r) => r,
                     Err(e) => {
@@ -10158,6 +10432,12 @@ pub fn store_cmd(args: &[String]) -> i32 {
                     );
                 } else {
                     println!("removed {} C/C++ objects ({}); {} left ({})", r.units_removed, human(r.bytes_freed), r.units_kept, human(r.bytes_left));
+                }
+                for name in [crate::frontend_cache::SWIFT, crate::frontend_cache::ZIG] {
+                    if let Err(e) = crate::frontend_cache::gc(&home, name, &opts) {
+                        eprintln!("forge: cannot collect {name}: {e}");
+                        return 1;
+                    }
                 }
             }
         }
@@ -10988,6 +11268,21 @@ mod tests {
         let macho = b"\xcf\xfa\xed\xfe....@rpath/librustc_driver-0123456789abcdef.dylib\0";
         assert_eq!(elf_needed(macho), None);
         assert_eq!(scan_plugin_driver(macho).as_deref(), Some(DRIVER));
+    }
+
+    #[test]
+    fn plugin_digest_covers_debug_sections_and_split_headers() {
+        let mut elf = fake_elf(&["librustc_driver-0123456789abcdef.so"], 512);
+        let end = elf.len();
+        elf.extend_from_slice(&[42; 65537]);
+        let raw = b"prefix rustc_driver-fedcba9876543210.dll";
+        for bytes in [elf.as_slice(), raw.as_slice(), &elf[..end - 20], &[]] {
+            for prefix in [0, 3, 25, end / 2, end, bytes.len(), bytes.len() + 1] {
+                let (driver, digest) = read_plugin_info(bytes, prefix).unwrap();
+                assert_eq!(driver, scan_plugin_driver(bytes));
+                assert_eq!(digest, format!("blake3-{}", hash::hex_of(bytes)));
+            }
+        }
     }
 
     #[test]
@@ -12184,7 +12479,7 @@ mod tests {
         // What the plugin is, and what it is told: target code only.
         let plugin = [
             ("__FORGE_BACKEND_ID", "forge:new"), ("__FORGE_EAGER_CRATES", "syn"), ("__FORGE_NO_LLVM_FALLBACK", "1"),
-            ("FORGE_LTO", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"),
+            ("FORGE_LTO", "0"), ("FORGE_LTO_C", "0"), ("FORGE_LAZY_LIBS", "0"), ("FORGE_OPT", "0"),
         ];
         for extra in plugin {
             assert_ne!(key(ConfigScope::Target, &base), key(ConfigScope::Target, &with(extra)), "{extra:?}");
@@ -12279,6 +12574,23 @@ mod tests {
         assert_eq!(roots("clippy --release --no-deps --workspace"), Some(true));
         assert_eq!(roots("fix --allow-dirty --bins"), Some(false));
         assert_eq!(roots("doc --no-deps --open -p app"), Some(true));
+    }
+
+    #[test]
+    fn config_ids_hold_the_c_front_end_only_when_it_is_not_the_default() {
+        let key = |scope, pairs: &[(&str, &str)]| compilation_config(scope, pairs.iter().map(|(k, v)| (k.into(), v.into())), std::iter::empty());
+        let user = [("FORGE_CC", "forge"), ("FORGE_CC_CLANG", "/bin/clang"), ("FORGE_CC_EMBED_IR", "0"), ("FORGE_CC_ALLOW", "ring"), ("FORGE_CC_TIMEOUT", "9")];
+        for scope in ConfigScope::ALL {
+            // What the user sets counts as the front end reads it.
+            assert_eq!(key(scope, &user), key(scope, &[]), "{scope:?}");
+            let mut ids = vec![key(scope, &[])];
+            for setting in ["off", "forge", "forge\tembed-ir=0", "forge\tclang=/bin/clang", "forge\tallow=ring"] {
+                ids.push(key(scope, &[("__FORGE_CC", setting)]));
+            }
+            let distinct = ids.iter().collect::<HashSet<_>>().len();
+            // Metadata does not depend on the C of build scripts.
+            assert_eq!(distinct, if scope == ConfigScope::Check { 1 } else { ids.len() }, "{scope:?}");
+        }
     }
 
     #[test]
@@ -14212,6 +14524,59 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_index_requires_the_same_toolchain_and_intact_snapshot() {
+        let tmp = crate::private_tmp::PrivateDir::new("fp-index").unwrap();
+        let profile = tmp.path();
+        refresh_plain_cargo_scan_cache(profile, "tool-a");
+        let valid = |scope| try_fp_scan_cache(profile, SystemTime::now(), scope);
+        assert!(valid("tool-a"));
+        assert!(!valid("tool-b"));
+        let path = profile.join(FP_SCAN_CACHE_FILE);
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(!valid("tool-a"));
+        refresh_plain_cargo_scan_cache(profile, "tool-b");
+        assert!(valid("tool-b"));
+        fs::create_dir(profile.join("build")).unwrap();
+        assert!(!valid("tool-b"));
+        fs::remove_file(path).unwrap();
+        assert!(!valid("tool-b"));
+    }
+
+    #[test]
+    fn native_regression_detailed_counts_keep_the_legacy_totals() {
+        let log = concat!(
+            "hit\tx\t42\t5\tcopy\n",
+            "cc-hit\tx.c\t0\t0\tdirect\n",
+            "cc-hit\ty.cpp\t0\t0\tpreprocessed\n",
+            "cc-miss\tz.cc\t0\t0\tcompile\n",
+            "cc-miss\tin.s\t0\t0\tinline-asm\n",
+            "cc-reject\tw.c\t0\t0\tcompile:opaque input\n",
+            "cc-probe\tcc\t0\t0\tprobe\n",
+            "restore\tx.rmeta\t12\t0\tcopy\n",
+            "restore\tx.rlib\t23\t0\thardlink\n",
+            "restore\ty.rlib\t7\t0\treflink\n",
+        );
+        let report = summarize(log).unwrap();
+        for part in [
+            "C/C++: 2 objects reused, 2 compiled",
+            "1 direct hit",
+            "1 preprocessed hit",
+            "1 key rejection",
+            "opaque input (1)",
+            "1 capability probe",
+            "2 real C/C++ compiles",
+            "1 backend inline-asm",
+            "23 B hardlink",
+            "12 B copy",
+            "7 B reflink",
+        ] {
+            assert!(report.contains(part), "{part} missing from {report}");
+        }
+    }
+
+    #[test]
     fn a_single_reused_native_object_is_singular() {
         let log = "hit\tfoo\t1024\t10\tclone\ncc-hit\tx.c\t0\t0\t\n";
         let summary = summarize(log).expect("expected summary");
@@ -15684,5 +16049,45 @@ mod tests {
             verbose_frontend_threads_label(Some(2), Some(ExplicitFrontendThreads::Passthrough)),
             "user"
         );
+    }
+
+    #[test]
+    fn allocator_cli_parsing_strips_before_dash_dash_and_preserves_after() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let p = parse_cargo_args(&s(&["build", "--release", "--allocator=forge", "--", "--allocator=other"]));
+        assert_eq!(p.allocator_args, vec![Some("forge".into())]);
+        assert_eq!(p.cargo, s(&["build", "--release", "--", "--allocator=other"]));
+
+        let p2 = parse_cargo_args(&s(&["build", "--allocator", "forge", "--", "--allocator", "system"]));
+        assert_eq!(p2.allocator_args, vec![Some("forge".into())]);
+        assert_eq!(p2.cargo, s(&["build", "--", "--allocator", "system"]));
+
+        let p3 = parse_cargo_args(&s(&["build", "--allocator"]));
+        assert_eq!(p3.allocator_args, vec![None]);
+        assert!(crate::allocator::resolve_policy(&p3.allocator_args, None).is_err());
+
+        let p4 = parse_cargo_args(&s(&["build", "--allocator=forge", "--allocator", "system"]));
+        assert!(crate::allocator::resolve_policy(&p4.allocator_args, None).is_err());
+
+        assert_eq!(
+            without_forge_flags(&s(&["build", "--allocator", "forge", "--allocator=forge", "--", "--allocator=keep"])),
+            s(&["build", "--", "--allocator=keep"])
+        );
+
+        let head_sep = scan_raw_head(&s(&["--allocator", "forge", "myalias", "--release"])).unwrap();
+        assert_eq!(head_sep.subcommand_at, 2);
+        let head_eq = scan_raw_head(&s(&["--allocator=forge", "myalias", "--release"])).unwrap();
+        assert_eq!(head_eq.subcommand_at, 1);
+
+        // Raw FORGE_ALLOCATOR must not perturb compilation_config for neutral crates.
+        for scope in ConfigScope::ALL {
+            let base = compilation_config(scope, std::iter::empty(), std::iter::empty());
+            let with_alloc = compilation_config(
+                scope,
+                [(OsString::from(crate::allocator::ENV_ALLOCATOR), OsString::from("forge"))].into_iter(),
+                std::iter::empty(),
+            );
+            assert_eq!(base, with_alloc, "{scope:?} must ignore raw FORGE_ALLOCATOR");
+        }
     }
 }

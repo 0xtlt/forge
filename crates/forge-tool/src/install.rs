@@ -718,6 +718,7 @@ pub fn run(parsed: &mut CargoArgs) -> Option<i32> {
         targets: plan.target.iter().cloned().collect(),
         config_args: parsed.config_args.clone(),
         power: parsed.power.clone(),
+        allocator_args: parsed.allocator_args.clone(),
         jobs: parsed.jobs.clone(),
         subcommand_at: 0,
         project: Some(plan.path.clone()),

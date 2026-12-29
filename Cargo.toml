@@ -8,6 +8,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+forge-iface = { path = "crates/forge-iface" }
 forge-ir = { path = "crates/forge-ir" }
 forge-llvm-ir = { path = "crates/forge-llvm-ir" }
 forge-opt = { path = "crates/forge-opt" }

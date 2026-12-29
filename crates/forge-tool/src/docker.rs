@@ -1149,7 +1149,7 @@ fn parse_cook(args: &[String]) -> Result<CookArgs, String> {
             c.no_build = true;
         } else if matches!(a, "--all-features" | "--no-default-features" | "--locked" | "--offline" | "--frozen" | "--llvm" | "--workspace" | "--bins" | "--no-store") {
             c.build.push(a.into());
-        } else if let Some(flag) = ["--bin", "--package", "-p", "--features", "-F", "--example", "--exclude", "--power", "-j", "--jobs"]
+        } else if let Some(flag) = ["--bin", "--package", "-p", "--features", "-F", "--example", "--exclude", "--power", "--allocator", "-j", "--jobs"]
             .iter()
             .find(|f| a == **f || a.starts_with(&format!("{f}=")))
         {
@@ -2122,6 +2122,15 @@ mod tests {
         assert_eq!(c.build, s(&["--release", "--target", "x86_64-unknown-linux-musl", "--bin", "app", "-p", "core", "--features", "a,b", "--locked", "--llvm"]));
         assert_eq!(parse_cook(&s(&["--profile", "dev"])).unwrap().profile_dir(), "debug");
         assert_eq!(parse_cook(&s(&["--profile=dist"])).unwrap().profile_dir(), "dist");
+        assert_eq!(
+            parse_cook(&s(&["--release", "--allocator=forge"])).unwrap().build,
+            s(&["--release", "--allocator", "forge"])
+        );
+        assert_eq!(
+            parse_cook(&s(&["--release", "--allocator", "system"])).unwrap().build,
+            s(&["--release", "--allocator", "system"])
+        );
+        assert!(parse_cook(&s(&["--allocator"])).is_err());
         assert!(parse_cook(&s(&["--bogus"])).is_err());
         assert!(parse_cook(&s(&["--bin"])).is_err());
     }

@@ -14,6 +14,17 @@ use std::ops::{Deref, DerefMut};
 pub struct LockedFile(File);
 
 impl LockedFile {
+    /// Lock a stable sibling while a cache entry is read and replaced.
+    /// The entry itself changes inode on each atomic publication.
+    #[cfg(unix)]
+    pub fn cache_entry(path: &std::path::Path) -> io::Result<LockedFile> {
+        let lock = path.with_added_extension("lock");
+        let file = crate::store::with_private_parent(&lock, || {
+            File::options().create(true).truncate(false).write(true).open(&lock)
+        })?;
+        Self::exclusive(file)
+    }
+
     /// Waits for the exclusive lock on `file`.
     pub fn exclusive(file: File) -> io::Result<LockedFile> {
         file.lock()?;

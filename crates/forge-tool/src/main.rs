@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--no-host-macros]
-//!             [--no-llvm-fallback] [--power auto|eco|max]
+//!             [--no-llvm-fallback] [--power auto|eco|max] [--allocator=system|forge|forge-hardened|auto]
 //! forge <any other cargo command>    # passed to cargo unchanged
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
@@ -26,6 +26,9 @@
 //! forge timings [--html PATH] [-- ARGS]       # where a build's time goes
 //! forge docker init | build          # Dockerfile with cached dependency layers, compiled by Forge
 //! forge docker prepare | cook        # its two steps (recipe.json, then dependencies)
+//! forge go [--forge-mode=M] [--forge-explain] <go args>  # the go command, Forge's store as its cache (and code)
+//! forge swiftc [--forge-mode=M] [--forge-explain] <swiftc args>  # swiftc, with Forge's store, and its code when asked
+//! forge zig [--forge-mode=M] [--forge-explain] <zig args>  # zig (`zig build` too), with Forge's code and store for its objects
 //! ```
 //!
 //! Forge IR tools (like llc/opt):
@@ -45,6 +48,9 @@
 // the frameworks at startup (`build.rs`).
 #![cfg_attr(target_os = "macos", allow(linker_messages))]
 
+mod allocator;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod arm64_link;
 mod audit;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cache_disk;
@@ -58,14 +64,23 @@ mod docker;
 mod doctor;
 mod explain;
 mod file_lock;
+mod forge_go;
+mod forge_swift;
+mod forge_zig;
 #[cfg(target_os = "macos")]
 mod framework;
 mod front;
+#[cfg(unix)]
+mod frontend_cache;
 #[cfg(test)]
 mod fuzz;
 mod hash;
+mod hub;
 mod inputs;
 mod install;
+mod ir_front_end;
+mod llvm_ir_check;
+mod llvm_ir_compile;
 mod macro_scan;
 #[cfg(unix)]
 mod native_cache;
@@ -91,6 +106,8 @@ mod watch;
 #[cfg(unix)]
 mod worktree;
 mod wrapper;
+#[cfg(unix)]
+mod zig_cache;
 
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -188,6 +205,24 @@ fn usage_text() -> &'static str {
          \x20                                    builds the project's binary without PATH)\n\
          \x20 forge timings [--release] [--html PATH] [--json] [--top N] [-- cargo build args]\n\
          \x20                                    build with per-crate timings: store hits, phases, critical path\n\
+         \x20 forge cc [--forge|--clang|--auto] [--explain] -- <C compiler args>   (Unix)\n\
+         \x20                                    the C compiler as build scripts get it: cached, or Forge's\n\
+         \x20 forge go [--forge-mode=off|cache|forge] [--forge-explain] <go command and arguments>\n\
+         \x20                                    the go command, with Forge's store as Go's build cache\n\
+         \x20                                    (forge: and Forge's verified vector code for simple loops, arm64)\n\
+         \x20 forge swift [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=SWIFT]\n\
+         \x20             [--forge-no-embed-ir] <swift command and arguments>\n\
+         \x20                                    swift build, swift test and swift run with Forge's store for the\n\
+         \x20                                    modules of a release build (forge: and Forge's code for them, on\n\
+         \x20                                    macOS); other swift commands untouched\n\
+         \x20 forge swiftc [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=SWIFTC]\n\
+         \x20              [--forge-no-embed-ir] <swiftc arguments>\n\
+         \x20                                    swiftc with Forge's store for the objects of optimized builds\n\
+         \x20                                    (forge: and Forge's code for them, on macOS)\n\
+         \x20 forge zig [--forge-mode=off|cache|forge] [--forge-explain] [--forge-frontend=ZIG]\n\
+         \x20           [--forge-no-embed-ir] <zig command and arguments>\n\
+         \x20                                    zig build, build-obj, build-exe and build-lib with Forge's code and\n\
+         \x20                                    store for the objects (zig links); other zig commands untouched\n\
          \x20 forge docker init [--target musl|gnu|T] [--base scratch|distroless|alpine|debian] [--bin N]\n\
          \x20                  [--port P] [--llvm] [--output PATH] [--force]\n\
          \x20                                    multi-stage Dockerfile + .dockerignore, compiled in the image\n\
@@ -202,6 +237,17 @@ fn usage_text() -> &'static str {
          \x20 FORGE_BUILD_STD=1 (build and run, nightly with rust-src: compile std with Forge too, once per toolchain and flags),\n\
          \x20 FORGE_PGO_GEN=<dir> (the program writes .fprof profiles there when it runs), FORGE_PGO_USE=<file|dir> (optimize with them),\n\
          \x20 FORGE_NATIVE_CACHE=0 (do not cache C/C++ objects; 1: use the built-in cache even when ccache is installed),\n\
+         \x20 FORGE_CC=off|cache|forge (the C of build scripts: no cache, the object cache (default), or compiled by\n\
+         \x20 Forge from Clang's LLVM IR, with FORGE_CC_CLANG=PATH, FORGE_CC_EMBED_IR=0, FORGE_CC_ALLOW=CRATES),\n\
+         \x20 FORGE_CXX=off|cache|forge (the same for C++, with FORGE_CXX_CLANG=PATH),\n\
+         \x20 FORGE_FRONTEND_CLANG=PATH (for both languages),\n\
+         \x20 FORGE_GO=off|cache|forge (forge go: the go command alone, or with the store as Go's build cache, the default;\n\
+         \x20 forge: cache, and Go's compiler with Forge's code for simple loops on arm64), FORGE_GO_SCOPE=NAME (the trust\n\
+         \x20 scope of Go's entries),\n\
+         \x20 FORGE_SWIFT=off|cache|forge (forge swift and forge swiftc: swiftc alone, with the store, the default, or with\n\
+         \x20 Forge's code too), FORGE_SWIFT_BIN=PATH (the swiftc forge swiftc runs; forge swift, the swift next to it),\n\
+         \x20 FORGE_ZIG=off|cache|forge (forge zig: zig alone, the store for build-obj, or Forge's code, the default),\n\
+         \x20 FORGE_ZIG_BIN=PATH (the zig forge zig runs),\n\
          \x20 FORGE_STORE_VERIFY=1 (quarantine store entries that fail verification, and say so),\n\
          \x20 FORGE_TURBO=true|1 (enable preview speedups: FORGE_FAST_NOOP=1, FORGE_CGU_CACHE=1, FORGE_LINKER=auto; explicit flags override),\n\
          \x20 FORGE_FAST_NOOP=1|shadow|0 (skip spawning cargo on provably clean build/check no-ops; shadow logs disagreements),\n\
@@ -209,6 +255,7 @@ fn usage_text() -> &'static str {
          \x20 FORGE_LINKER=auto|wild|mold|lld|system (select linker on Linux GNU, or lld on Windows MSVC; also [build] linker in config.toml),\n\
          \x20 FORGE_HOST_LINKER=keep (Windows MSVC: link build scripts and proc-macros with the configured linker, not rust-lld),\n\
          \x20 FORGE_DEV_DYLIB=1 (Linux GNU and macOS dev bin/test links: bundle third-party deps into a cached dylib),\n\
+         \x20 FORGE_ALLOCATOR=system|forge|forge-hardened|auto (or --allocator=system|forge|forge-hardened|auto; opt-in Forge allocator for eligible final binaries),\n\
          \x20 FORGE_TRACE=front (print front-end startup timing spans to stderr),\n\
          \x20 FORGE_ALLOW_UNTRUSTED_BACKEND=1 (load a plugin that other users could have replaced)\n\n\
          IR tools (`-` as the output: stdout):\n  forge compile in.fir [-o out.o] [-O0..-O3] [--verify] [--target T] [-j N]\n\
@@ -842,26 +889,13 @@ fn wrapper_recognizes_workspace_wrappers_with_any_name() {
 }
 
 fn child_exit_code(code: i32) -> ExitCode {
+    // ExitStatus exposes the Windows DWORD as i32. Stable ExitCode can only
+    // represent a byte, so forward wider values after the command has returned.
     #[cfg(windows)]
-    {
-        use std::os::windows::process::ExitCodeExt;
-        // ExitStatus::code exposes the DWORD as i32, including NTSTATUS
-        // failures with the high bit set. Preserve all 32 bits for Cargo.
-        ExitCode::from_raw(code as u32)
+    if !(0..=255).contains(&code) {
+        std::process::exit(code);
     }
-    #[cfg(not(windows))]
-    {
-        ExitCode::from(code.clamp(0, 255) as u8)
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn child_status_preserves_the_windows_exit_code() {
-    use std::os::windows::process::ExitCodeExt;
-    for raw in [0, 101, 256, 0xc000_0005, 0xc000_0409] {
-        assert_eq!(child_exit_code(raw as i32), ExitCode::from_raw(raw));
-    }
+    ExitCode::from(code.clamp(0, 255) as u8)
 }
 
 /// Splits a leading rustup `+TOOLCHAIN` selector from `argv`, returning the
@@ -930,11 +964,16 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
     assert_eq!(dist_or_cross_args(&args(&["+", "dist"])), None);
 }
 
-/// The commands Forge answers itself rather than passing to cargo, so that
-/// `forge help CMD` is `forge CMD --help` for them.
+/// Commands with local help.
 const FORGE_COMMANDS: &[&str] = &[
     "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
-    "bloat", "timings", "watch", "docker",
+    "bloat", "timings", "watch", "docker", "go", "swift", "swiftc", "zig",
+    #[cfg(unix)]
+    "cc",
+    #[cfg(unix)]
+    "c++",
+    #[cfg(unix)]
+    "cxx",
 ];
 
 /// Whether Cargo runs us as `RUSTDOC` (`__FORGE_RUSTDOC`): it starts rustdoc
@@ -1011,7 +1050,9 @@ fn version(argv: &[String], verbose: bool) -> ExitCode {
 fn help_for_forge_command(argv: &[String]) -> Option<Vec<String>> {
     let rest = split_leading_toolchain(argv).map_or(argv, |(_, _, rest)| rest);
     match rest {
-        [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => Some(vec![cmd.clone(), "--help".into()]),
+        [help, cmd] if help == "help" && FORGE_COMMANDS.contains(&cmd.as_str()) => {
+            Some(vec![cmd.clone(), "--help".into()])
+        }
         _ => None,
     }
 }
@@ -1024,6 +1065,65 @@ fn help_for_forge_command_handles_leading_toolchain() {
     assert_eq!(help_for_forge_command(&args(&["+nightly-2026-11-13", "help", "build"])), None);
     assert_eq!(help_for_forge_command(&args(&["+", "help", "doctor"])), None);
     assert_eq!(help_for_forge_command(&args(&["--", "help", "doctor"])), None);
+}
+
+/// Non-Unicode paths and program arguments are valid native inputs. Only
+/// consume Forge's leading options. Never decode or rebuild the native tail.
+fn native_byte_args(args: &[std::ffi::OsString]) -> Option<Command> {
+    let (name, mut rest) = args.split_first()?;
+    let zig = match name.to_str()? {
+        "zig" => true,
+        "go" => false,
+        _ => return None,
+    };
+    let mut program = if zig { std::env::var_os("FORGE_ZIG_BIN").filter(|p| !p.is_empty()).unwrap_or_else(|| name.clone()) } else { name.clone() };
+    while let Some((arg, tail)) = rest.split_first() {
+        match arg.to_str() {
+            Some("--") => {
+                rest = tail;
+                break;
+            }
+            Some("--forge-explain") => (),
+            Some("--forge-no-embed-ir") if zig => (),
+            Some("--forge-mode") => {
+                rest = tail.get(1..)?;
+                continue;
+            }
+            Some("--forge-frontend") if zig => {
+                program = tail.first()?.clone();
+                rest = &tail[1..];
+                continue;
+            }
+            Some("--forge-go-only") if !zig => {
+                rest = tail.get(1..)?;
+                continue;
+            }
+            Some(s) if s.starts_with("--forge-mode=") || (!zig && s.starts_with("--forge-go-only=")) => (),
+            Some(s) if zig && s.starts_with("--forge-frontend=") => program = s["--forge-frontend=".len()..].into(),
+            _ => break,
+        }
+        rest = tail;
+    }
+    let mut command = Command::new(program);
+    command.args(rest);
+    Some(command)
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_arguments_stay_with_the_explicit_native_command() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let raw = OsString::from_vec(vec![b'x', 255]);
+    for name in ["go", "zig"] {
+        let args = [name.into(), "--forge-mode=forge".into(), "run".into(), raw.clone(), "--forge-explain".into()];
+        let cmd = native_byte_args(&args).unwrap();
+        assert!(cmd.get_args().eq(&args[2..]));
+    }
+    let cmd = native_byte_args(&["zig".into(), "--forge-frontend".into(), raw.clone(), "--".into(), "version".into()]).unwrap();
+    assert_eq!(cmd.get_program(), raw);
+    assert!(cmd.get_args().eq(["version"]));
+    assert!(native_byte_args(&["build".into(), raw]).is_none());
 }
 
 fn main() -> ExitCode {
@@ -1039,6 +1139,15 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let argv0 = args.next();
     #[cfg(unix)]
+    if argv0.as_deref().is_some_and(forge_swift::frontend::stands_in) {
+        return child_exit_code(forge_swift::frontend::run(argv0.as_deref().unwrap_or_default(), args.collect()));
+    }
+    // The build runner's zig has a real-zig sibling. Let it handle the
+    // compiler protocol before the generic Cargo alias matches by name.
+    if let Some(code) = argv0.as_deref().and_then(forge_zig::build::stand_in) {
+        return child_exit_code(code);
+    }
+    #[cfg(unix)]
     if let Some(status) = argv0.as_deref().and_then(|name| native_cache::run(name, &mut args)) {
         return ExitCode::from(status);
     }
@@ -1049,10 +1158,22 @@ fn main() -> ExitCode {
         return child_exit_code(wrapper::run_rustdoc(&rustdoc, args.collect()));
     }
     let valid_name = argv0.as_deref().is_none_or(|name| name.to_str().is_some());
-    let Some(argv) = valid_name.then(|| args.map(|arg| arg.into_string().ok()).collect::<Option<Vec<String>>>()).flatten() else {
-        // An argument that is not Unicode: nothing here can parse or key
-        // it. Run what we stand in for (rustc as a wrapper, cargo otherwise).
-        let mut args = std::env::args_os().skip(1);
+    // Swift accepts arbitrary bytes in argv. Keep its command recognizable
+    // for dispatch. The driver can recover the original OS arguments.
+    let swift = matches!(args.peek().and_then(|a| a.to_str()), Some(name @ ("swift" | "swiftc")) if FORGE_COMMANDS.contains(&name));
+    let decode = |arg: std::ffi::OsString| match arg.into_string() {
+        Ok(value) => Some(value),
+        Err(raw) if swift => Some(raw.to_string_lossy().into_owned()),
+        Err(_) => None,
+    };
+    let Some(argv) = valid_name.then(|| args.map(decode).collect::<Option<Vec<String>>>()).flatten() else {
+        if std::env::var_os("__FORGE_WRAPPER").is_none()
+            && let Some(cmd) = native_byte_args(&std::env::args_os().skip(1).collect::<Vec<_>>())
+        {
+            return child_exit_code(ir_front_end::run(cmd));
+        }
+        // Keep the original raw argument path for rustc and cargo.
+        let mut args = std::env::args_os().skip(1).peekable();
         let compiler = if std::env::var_os("__FORGE_WRAPPER").is_some() { args.next() } else { None };
         let status = Command::new(compiler.as_deref().unwrap_or(std::ffi::OsStr::new("cargo"))).args(args).status();
         return child_exit_code(status.ok().and_then(|s| s.code()).unwrap_or(1));
@@ -1061,6 +1182,9 @@ fn main() -> ExitCode {
     // `forge <workspace-wrapper> <rustc> <args>` during a `forge build`.
     if std::env::var_os("__FORGE_WRAPPER").is_some() && wrapped_invocation(&argv) {
         return child_exit_code(wrapper::run(&argv));
+    }
+    if let Some(code) = hub::dispatch(&argv) {
+        return child_exit_code(code);
     }
     let argv = help_for_forge_command(&argv).unwrap_or(argv);
     if let Some((cmd, args)) = dist_or_cross_args(&argv) {
@@ -1087,6 +1211,8 @@ fn main() -> ExitCode {
         Some("-h" | "--help") if tc_name.is_none() || rest.len() == 1 => return help(),
         Some("help") if rest.len() == 1 => return help(),
         Some("compile" | "disasm" | "opt" | "gen") if tc_name.is_none() => {}
+        Some("llvm-ir-check") if tc_name.is_none() => return child_exit_code(llvm_ir_check::cmd(&rest[1..])),
+        Some("llvm-ir-compile") if tc_name.is_none() => return child_exit_code(llvm_ir_compile::cmd(&rest[1..])),
         // `forge bench x.fir` benchmarks the code generator; `forge bench`
         // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`),
         // but not after `--`, which hands the rest to Cargo.
@@ -1107,6 +1233,14 @@ fn main() -> ExitCode {
             eprintln!("forge: `forge worktree seed` is only available on Unix");
             return ExitCode::FAILURE;
         }
+        #[cfg(unix)]
+        Some("cc") if tc_name.is_none() => return child_exit_code(native_objects::forge_cc::cmd(native_objects::forge_cc::Lang::C, &rest[1..])),
+        #[cfg(unix)]
+        Some("c++" | "cxx") if tc_name.is_none() => return child_exit_code(native_objects::forge_cc::cmd(native_objects::forge_cc::Lang::Cxx, &rest[1..])),
+        Some("go") if tc_name.is_none() => return child_exit_code(forge_go::cmd(&rest[1..])),
+        Some("swift") if tc_name.is_none() => return child_exit_code(forge_swift::package::cmd(&rest[1..])),
+        Some("swiftc") if tc_name.is_none() => return child_exit_code(forge_swift::cmd(&rest[1..])),
+        Some("zig") if tc_name.is_none() => return child_exit_code(forge_zig::cmd(&rest[1..])),
         Some("du") => return child_exit_code(front::du_cmd(&rest[1..])),
         Some("doctor") => {
             let code = doctor::run_with_toolchain(tc_name, &rest[1..]);

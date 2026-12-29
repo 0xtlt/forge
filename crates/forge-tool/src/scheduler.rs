@@ -128,7 +128,7 @@ fn is_locked(path: &Path) -> bool {
 /// the locks on it (they belong to the open file, not to the process). On
 /// purpose, rustc's linker too: it uses the slot's CPU until the link is done.
 #[cfg(unix)]
-fn share_with_children(file: &File) {
+pub(crate) fn share_with_children(file: &File) {
     use std::os::fd::AsRawFd;
     // SAFETY: a descriptor of ours. (A failure only costs the sharing.)
     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
@@ -614,6 +614,11 @@ impl Lease {
 use mem::MemoryReservation;
 /// The front-end's way to find, in its session log, the jobs memory held back.
 pub(crate) use mem::SESSION_KIND as MEMORY_WAIT;
+
+/// Physical memory, capped by the effective cgroup limit where applicable.
+pub(crate) fn total_memory_bytes() -> Option<u64> {
+    mem::system_memory().map(|snapshot| snapshot.total_bytes)
+}
 
 mod mem {
     use super::*;

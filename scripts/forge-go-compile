@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Build or verify the compiler package for the selected Go installation."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def digest(path):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"{path} must be a regular file")
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(128 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify(forge, path, platform, go, env):
+    manifest = path / "compiler.id"
+    if not stat.S_ISDIR(path.lstat().st_mode) or not stat.S_ISREG(manifest.lstat().st_mode) or manifest.stat().st_size > 8192:
+        raise ValueError(f"invalid package in {path}")
+    metadata = json.loads(manifest.read_bytes())
+    if metadata["format"] != 1 or metadata["platform"] != platform:
+        raise ValueError("package targets a different Go installation")
+    binary = path / "compile"
+    sha = digest(binary)
+    if sha != metadata["sha256"] or binary.stat().st_size != metadata["size"]:
+        raise ValueError("compiler size or SHA-256 mismatch")
+    if "driver" in metadata:
+        driver = path / "forge-go"
+        if digest(driver) != metadata["driver"]["sha256"] or driver.stat().st_size != metadata["driver"]["size"]:
+            raise ValueError("driver size or SHA-256 mismatch")
+        assembler = path / "forge-go-asm"
+        if digest(assembler) != metadata["driver"]["asm_sha256"] or assembler.stat().st_size != metadata["driver"]["asm_size"]:
+            raise ValueError("assembler size or SHA-256 mismatch")
+        linker = path / "forge-go-link"
+        if digest(linker) != metadata["driver"]["link_sha256"] or linker.stat().st_size != metadata["driver"]["link_size"]:
+            raise ValueError("linker size or SHA-256 mismatch")
+    tool = f"pkg/tool/{go['GOHOSTOS']}_{go['GOHOSTARCH']}"
+    files = ("VERSION", "go.env", "bin/go", f"{tool}/compile", f"{tool}/asm", f"{tool}/link")
+    if metadata["goroot"] != {f: digest(Path(go["GOROOT"]) / f) for f in files}:
+        raise ValueError("GOROOT mismatch")
+    # Use a clean verification directory to check the package against the
+    # actual Forge overlay recipe, including changes to Go's source files.
+    with tempfile.TemporaryDirectory(prefix="forge-go-verify-") as work:
+        env = dict(env, FORGE_HOME=work + "/home", FORGE_STORE=work + "/store",
+                   GOCACHE=work + "/cache", FORGE_GO_SDK=str(path))
+        cmd = [forge, "go", "--forge-mode=forge", "--forge-explain", "version"]
+        result = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
+        if f"forge go: installed compiler {binary}" not in result.stderr.splitlines():
+            raise ValueError("Forge did not accept the package: " + result.stderr.strip())
+        version = subprocess.check_output([binary, "-V=full"], env={}, text=True)
+        if go["GOVERSION"] not in version.split():
+            raise ValueError("unexpected compiler version")
+        if "driver" in metadata:
+            assembled = subprocess.check_output([assembler, "-V=full"], env={}, text=True)
+            if assembled.strip() != f"forge-go-asm version {go['GOVERSION']}":
+                raise ValueError("unexpected assembler version")
+            print(f"{metadata['driver']['asm_sha256']}  {assembler}")
+            linked = subprocess.check_output([linker, "-V=full"], env={}, text=True)
+            if go["GOVERSION"] not in linked.split():
+                raise ValueError("unexpected linker version")
+            print(f"{metadata['driver']['link_sha256']}  {linker}")
+            reported = subprocess.check_output([driver, "version"], env=dict(env, GOROOT=go["GOROOT"]), text=True)
+            if reported.strip() != f"go version {go['GOVERSION']} {go['GOHOSTOS']}/{go['GOHOSTARCH']}":
+                raise ValueError("unexpected driver version")
+            print(f"{metadata['driver']['sha256']}  {driver}")
+    print(f"{sha}  {binary}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["package", "verify"])
+    parser.add_argument("--root", type=Path, default=Path.home() / ".cache/forge/go-toolchains")
+    parser.add_argument("--forge", default="forge", help="Forge executable, e.g. target/release/forge")
+    parser.add_argument("--version", default="go1.27.5", help="required GOVERSION")
+    args = parser.parse_args()
+    forge = shutil.which(args.forge)
+    if not forge:
+        raise ValueError(f"cannot find Forge executable {args.forge!r}")
+    env = dict(os.environ, GOENV="off", GOFLAGS="", GOWORK="off", GOTOOLCHAIN="local",
+               CGO_ENABLED="0", GOPROXY="off")
+    for name in ("GOOS", "GOARCH", "GOEXPERIMENT", "GOCACHEPROG", "FORGE_GO_SDK"):
+        env.pop(name, None)
+    go = json.loads(subprocess.check_output(
+        ["go", "env", "-json", "GOVERSION", "GOHOSTOS", "GOHOSTARCH", "GOROOT"], env=env))
+    if go["GOVERSION"] != args.version:
+        raise ValueError(f"expected {args.version}, found {go['GOVERSION']}")
+    platform = "-".join(go[key] for key in ("GOVERSION", "GOHOSTOS", "GOHOSTARCH"))
+    if not re.fullmatch(r"go1\.[0-9a-z.]+-(darwin|linux)-(arm64|amd64)", platform):
+        raise ValueError(f"unsupported platform {platform!r}")
+    root = args.root.absolute()
+    path = root / platform
+    if args.command == "package":
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not stat.S_ISDIR(root.lstat().st_mode) or root.stat().st_mode & 0o022:
+            raise ValueError(f"{root} must be a trusted directory")
+        subprocess.run([forge, "go", "--forge-install-compiler", path], env=env, check=True)
+    verify(forge, path, platform, go, env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as err:
+        sys.exit(f"forge-go-compile: {err}")
