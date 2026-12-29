@@ -362,6 +362,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-alloc-abi"
+version = "0.2.4"
+dependencies = [
+ "forge-alloc-core",
+ "forge-alloc-os",
+]
+
+[[package]]
+name = "forge-alloc-core"
+version = "0.2.4"
+
+[[package]]
+name = "forge-alloc-os"
+version = "0.2.4"
+dependencies = [
+ "forge-alloc-core",
+]
+
+[[package]]
 name = "forge-codegen"
 version = "0.2.4"
 dependencies = [

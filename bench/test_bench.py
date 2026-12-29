@@ -4013,11 +4013,11 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
         # 2. macOS ps output parsing (including paths containing spaces).
         ps_text = "\n".join(
             [
-                "  100     1   100   10240 /Users/dev/.cargo/bin/cargo",
-                "  101   100   100   51200 /Users/dev/My Toolchain/bin/rustc",
-                "  102     1   100   40960 /Users/dev/.rustup/toolchains/nightly/bin/rustc",
-                "  200     1   200   20480 /Users/dev/.forge/bin/forge",
-                "  201   200   200   61440 /Users/dev/.rustup/toolchains/nightly/bin/rustc",
+                "  100     1   100   10240 /opt/dev/.cargo/bin/cargo",
+                "  101   100   100   51200 /opt/dev/My Toolchain/bin/rustc",
+                "  102     1   100   40960 /opt/dev/.rustup/toolchains/nightly/bin/rustc",
+                "  200     1   200   20480 /opt/dev/.forge/bin/forge",
+                "  201   200   200   61440 /opt/dev/.rustup/toolchains/nightly/bin/rustc",
                 "  888     1   888  999999 /usr/bin/rustc",
             ]
         )

@@ -20986,7 +20986,7 @@ mod tests {
     #[test]
     fn session_leak_scanner_folds_windows_spellings() {
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-        let scanner = SessionLeakScanner::new([r"D:\Temp\Forge-Target-1".to_owned(), r"\\?\C:\Users\Me\Game".to_owned()], true);
+        let scanner = SessionLeakScanner::new([r"D:\Temp\Forge-Target-1".to_owned(), r"\\?\C:\Build\Me\Game".to_owned()], true);
         for hit in [
             r"D:\Temp\Forge-Target-1",
             r"d:\temp\forge-target-1\debug\deps",
@@ -20999,10 +20999,10 @@ mod tests {
             assert_eq!(scanner.find(text.as_bytes()), Some(r"D:\Temp\Forge-Target-1"), "{hit}");
             assert_eq!(scanner.find(&utf16(&text)), Some(r"D:\Temp\Forge-Target-1"), "UTF-16 {hit}");
         }
-        for hit in [r"c:\users\me\game\src", "C:/Users/me/game", r"\\?\C:\Users\Me\Game\src"] {
-            assert_eq!(scanner.find(hit.as_bytes()), Some(r"\\?\C:\Users\Me\Game"), "{hit}");
+        for hit in [r"c:\build\me\game\src", "C:/Build/me/game", r"\\?\C:\Build\Me\Game\src"] {
+            assert_eq!(scanner.find(hit.as_bytes()), Some(r"\\?\C:\Build\Me\Game"), "{hit}");
         }
-        for clean in [r".\crates\game\src\lib.rs", r"D:\Temp\forge-target", r"C:\Users\Me\.cargo\registry", "/rustc/abc/library/core"] {
+        for clean in [r".\crates\game\src\lib.rs", r"D:\Temp\forge-target", r"C:\Build\Me\.cargo\registry", "/rustc/abc/library/core"] {
             assert_eq!(scanner.find(clean.as_bytes()), None, "{clean}");
             assert_eq!(scanner.find(&utf16(clean)), None, "UTF-16 {clean}");
         }

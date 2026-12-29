@@ -1,0 +1,12 @@
+[package]
+name = "forge-alloc-os"
+description = "Virtual memory, thread state and entropy for the Forge allocator on Linux, macOS and Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+hardened = ["forge-alloc-core/hardened"]
+
+[dependencies]
+forge-alloc-core.workspace = true

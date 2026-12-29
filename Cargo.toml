@@ -16,6 +16,8 @@ forge-x86_64 = { path = "crates/forge-x86_64" }
 forge-wasm = { path = "crates/forge-wasm" }
 forge-object = { path = "crates/forge-object" }
 forge = { path = "crates/forge" }
+forge-alloc-core = { path = "crates/forge-alloc-core" }
+forge-alloc-os = { path = "crates/forge-alloc-os" }
 object = { version = "0.37", default-features = false, features = ["std", "write", "macho", "elf", "coff"] }
 rustc-hash = "2.1"
 smallvec = { version = "1.15", features = ["union", "const_generics"] }

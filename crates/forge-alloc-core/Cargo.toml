@@ -1,0 +1,14 @@
+[package]
+name = "forge-alloc-core"
+description = "Platform independent engine of the Forge allocator: size classes, pages, thread heaps and remote frees"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Enables hardened security defenses (out-of-band occupation bitmap, tail canaries,
+# full payload scrubbing, bounded FIFO quarantine, bilateral large-block guards,
+# and strict OS entropy).
+hardened = []
+
+[dependencies]
