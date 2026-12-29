@@ -1,6 +1,10 @@
-# The Forge allocator
+# Forge Alloc
 
-`forge-alloc` is a general memory allocator in Rust, without dependencies and without `std`. One engine serves Rust programs, C programs, and later the code that Forge generates for other languages.
+Forge Alloc is an optional memory allocator written in Rust. Its core has
+no dependencies and does not use `std`. See the [CLI options](cli.md#forge-alloc)
+for Rust executables and [Forge Hub](hub.md#allocator-selection) for
+mixed-language projects. [Forge Std](serialization.md) works with the
+system allocator or Forge Alloc.
 
 | Crate | Contents |
 |---|---|
@@ -25,7 +29,7 @@ For direct `rustc -Zcodegen-backend=...` invocations outside `forge-tool`, set `
 
 ## Use
 
-The allocator crates build on stable Rust. The compiler backend still uses the repository’s pinned nightly.
+The allocator crates build on stable Rust. The compiler backend still uses the repository's pinned nightly.
 
 ```rust
 use forge_alloc_abi::ForgeAlloc;
@@ -131,17 +135,17 @@ With at least eight attached heaps on x86-64 Linux, the standard profile also re
 
 All large-block spares share a **16 MiB ceiling**. Local blocks and credit for the next free can occupy at most 12 MiB of it. This leaves at least 4 MiB outside the thread caches for shared reuse, including requests such as 200 KiB that have no local bin. A transfer changes which cache owns the charge. Statistics exclude unused credit.
 
-The ordinary shared allowance is 1/32 of the recent peak, clamped to 4–16 MiB. For shared returns, the domain takes the larger of that allowance plus actual local charges and 1 MiB per occupied lane. It applies the 16 MiB ceiling and subtracts any loan to empty pages. Local returns and queues with at least three entries can borrow against the recent peak within the 16 MiB ceiling. Local returns do not deduct loans to empty pages. The next sweep checks those pages against their updated allowance. When more than 12 lanes are occupied, only the first eight keep unused credit on a cache hit. The others release it so workers can share the space. Memory pressure disables admission. Hardened reservations retain their individual guards and scrubbing policy.
+The ordinary shared allowance is 1/32 of the recent peak, clamped to 4-16 MiB. For shared returns, the domain takes the larger of that allowance plus actual local charges and 1 MiB per occupied lane. It applies the 16 MiB ceiling and subtracts any loan to empty pages. Local returns and queues with at least three entries can borrow against the recent peak within the 16 MiB ceiling. Local returns do not deduct loans to empty pages. The next sweep checks those pages against their updated allowance. When more than 12 lanes are occupied, only the first eight keep unused credit on a cache hit. The others release it so workers can share the space. Memory pressure disables admission. Hardened reservations retain their individual guards and scrubbing policy.
 
-On Linux, the standard profile can refill power-of-two sizes from 64 KiB through 1 MiB. For each run of requests of the same rounded size, the heap counts only lane-cache misses toward the refill threshold. A request served by the shared queue still counts. The threshold is `16 MiB / rounded size`, clamped to 8–256 misses. That gives 256 misses at 64 KiB, 128 at 128 KiB and 16 at 1 MiB.
+On Linux, the standard profile can refill power-of-two sizes from 64 KiB through 1 MiB. For each run of requests of the same rounded size, the heap counts only lane-cache misses toward the refill threshold. A request served by the shared queue still counts. The threshold is `16 MiB / rounded size`, clamped to 8-256 misses. That gives 256 misses at 64 KiB, 128 at 128 KiB and 16 at 1 MiB.
 
 The allocator waits for this threshold if another class has shared spares, or if the previous run had at least two lane-cache misses totaling less than 16 MiB. A run can empty its queue before any of its blocks come back. Delaying the next group leaves space for those returns. The 64 KiB class always waits because its lane can hold seven returns before transferring a batch. In other cases an empty shared pool can refill on request two.
 
-Under the requested queue’s lock the allocator checks for an exact match and atomically reserves room for the whole 2 MiB group. Other spares reduce the remaining allowance by their actual size. The allocator releases the lock before mapping. Local blocks and unused credit count toward the same 16 MiB ceiling.
+Under the requested queue's lock the allocator checks for an exact match and atomically reserves room for the whole 2 MiB group. Other spares reduce the remaining allowance by their actual size. The allocator releases the lock before mapping. Local blocks and unused credit count toward the same 16 MiB ceiling.
 
-The allocator maps three extra OS pages and unmaps one or two pages at each end so the group straddles a 2 MiB boundary. The gaps prevent a complete 2 MiB huge page from fitting inside the group. Both separated groups and individual reservations follow the system’s huge-page policy. A growing buffer can therefore use huge pages after `mremap`, even when it started as a group piece. Smaller transparent huge pages can reduce faults on full writes and increase RSS on sparse writes. Requests with stricter alignment can reuse a piece only if its address meets that alignment. Other systems reserve each block separately.
+The allocator maps three extra OS pages and unmaps one or two pages at each end so the group straddles a 2 MiB boundary. The gaps prevent a complete 2 MiB huge page from fitting inside the group. Both separated groups and individual reservations follow the system's huge-page policy. A growing buffer can therefore use huge pages after `mremap`, even when it started as a group piece. Smaller transparent huge pages can reduce faults on full writes and increase RSS on sparse writes. Requests with stricter alignment can reuse a piece only if its address meets that alignment. Other systems reserve each block separately.
 
-Alternating sizes can bypass group refill. On a system with 4 KiB pages, consecutive top-down mappings leave gaps of just 4–8 KiB. A 64 KiB block or metadata chunk cannot fill a gap and merge with the neighboring groups. Individual mappings can still merge with each other. With transparent huge pages set to `always`, deferring all writes until after a run of individual reservations can still fault huge pages across those reservations.
+Alternating sizes can bypass group refill. On a system with 4 KiB pages, consecutive top-down mappings leave gaps of just 4-8 KiB. A 64 KiB block or metadata chunk cannot fill a gap and merge with the neighboring groups. Individual mappings can still merge with each other. With transparent huge pages set to `always`, deferring all writes until after a run of individual reservations can still fault huge pages across those reservations.
 
 When other sizes leave less than 2 MiB under the shared allowance or the 16 MiB ceiling, the same fallback to individual mappings applies and THP `always` can still increase RSS on sparse writes.
 
@@ -183,71 +187,10 @@ cargo test -p forge-alloc-core -p forge-alloc-os -p forge-alloc-abi
 | `huge_pages` | Linux mapping flags for separated groups and batches after the group limit |
 | `c_sdk` | The static library with a C program |
 
-`cargo bench -p forge-alloc-abi` compares it with the allocator of the system. Each scenario runs in processes of its own, in turns, and the table has medians.
+## Linux measurements
 
-## Linux ARM64 measurements
-
-### Size-specific refills and cross-thread reuse
-
-The following service measurements used the earlier threshold of three requests. Nine randomized rounds compared the standard and hardened profiles with jemalloc, mimalloc and glibc. Each process ran on six virtual CPUs with a 3 GiB limit and 4 KiB pages. The host enabled 16 KiB transparent huge pages and used `madvise` for 2 MiB pages. All five processes in each round produced matching checksums.
-
-The two CPU columns are medians in µs per operation. The remaining columns are median within-round changes for Forge standard relative to jemalloc. Higher throughput and lower CPU, p99 and RSS are favorable. RPC and transfer latency include queue time. RSS uses the median of samples between 50% and 95% of the run, or the final reading if the window contains no samples.
-
-| Workload | Forge CPU | jemalloc CPU | Throughput | CPU/op | p99 | RSS |
-|---|---:|---:|---:|---:|---:|---:|
-| RPC 8 | 2.2899 | 2.3847 | +13.15% | -8.42% | +7.37% | -53.64% |
-| RPC 12 | 2.4225 | 2.5382 | +14.89% | -7.29% | +1.35% | -57.32% |
-| 4P → 4C | 0.8905 | 0.8899 | -13.79% | +2.00% | +30.11% | -9.31% |
-| 6P → 6C | 0.7163 | 0.7985 | -5.54% | -7.82% | -16.45% | -18.38% |
-| 32 classes | 0.0673 | 0.0643 | -6.28% | +0.29% | +0.00% | -1.32% |
-| 64 KiB full | 1.2410 | 1.2624 | +4.86% | -6.10% | -4.43% | -6.20% |
-| 1 MiB full | 21.0069 | 21.0755 | +1.26% | +1.47% | -4.99% | -14.75% |
-| 64 KiB sparse | 0.0774 | 0.2352 | +193.72% | -66.61% | -30.22% | -39.74% |
-| 1 MiB sparse | 0.0757 | 0.3001 | +201.75% | -76.57% | -71.53% | -85.87% |
-
-Forge standard had both higher throughput and lower CPU per operation on five of nine workloads. Its steady RSS was lower than both jemalloc and mimalloc on all nine. After a 519.375 MiB burst with 5% of objects retained, median RSS at five seconds was 208.29 MiB for standard, 204.26 MiB for hardened, 543.21 MiB for jemalloc, 424.61 MiB for mimalloc and 298.60 MiB for glibc. The host was shared and heavily loaded. Small differences and latency tails can vary between runs.
-
-With the size-dependent threshold, one thread allocating two, four or eight 1 MiB buffers followed by eight 64 KiB buffers and releasing them in reverse order incurred zero minor faults per round after warm-up. The fixed threshold of eight requests had caused 64, 195 and 448 minor faults per round respectively. These are medians of nine Linux ARM64 runs with one write per 4 KiB page.
-
-All eight sparse tests passed on each of three Debian 13 ARM64 boots with 768 MiB, THP set to `always` and a limit of 65,530 VMAs. In separate measurements, retaining one spare of another size before allocating 1,000 sparse buffers of 256 KiB, 512 KiB or 1 MiB added 6.93–29.78 MiB of RSS. The second growing 256 MiB vector reached 64 KiB on request 256, started that allocation in a group and used 254 MiB of huge pages with 647–648 minor faults.
-
-### Concurrent service workloads
-
-The standard profile ran against `397fdb5` on six virtual CPUs with 4 KiB pages, THP set to `madvise` and 16 KiB THP enabled. Each of nine randomized rounds ran both versions in fresh processes with the same inputs and checked their results. The table shows median CPU time per operation for each version and the median throughput ratio across pairs.
-
-| Workload | Baseline CPU | Updated CPU | Throughput ratio |
-|---|---:|---:|---:|
-| RPC, 8 threads | 12.363 µs | 2.267 µs | 4.54× |
-| RPC, 12 threads | 12.696 µs | 2.569 µs | 4.09× |
-| 64 KiB, full writes | 2.109 µs | 1.217 µs | 1.62× |
-| 1 MiB, full writes | 18.381 µs | 17.308 µs | 1.03× |
-| 64 KiB, sparse writes | 1.019 µs | 0.135 µs | 4.72× |
-| 1 MiB, sparse writes | 0.415 µs | 0.099 µs | 3.55× |
-
-RPC used one producer per consumer. The buffer workloads used eight workers, with sparse writes touching the first and last bytes. Median RSS for 12-thread RPC rose from 21.0 to 32.9 MiB. The host was shared, so small changes and tail latency can vary between runs.
-
-### Earlier FIFO and transfer measurements
-
-The standard profile ran on six virtual CPUs with 4 KiB pages and transparent huge pages set to `madvise`. Times are medians of 11 fresh processes after one warm-up, in randomized order. The baseline is the allocator at `5f75aa2`. Each FIFO workload allocates 1 GiB in total, writes and checks the ends of each buffer and a word per 4 KiB, then frees each batch in order.
-
-| Buffer size | Buffers per batch | Baseline | Updated allocator | Speedup |
-|---|---:|---:|---:|---:|
-| 4 KiB | 256 | 45.53 ms | 2.95 ms | 15.44× |
-| 64 KiB | 256 | 62.85 ms | 4.13 ms | 15.22× |
-| 1 MiB | 16 | 35.66 ms | 4.09 ms | 8.71× |
-
-The 64 KiB and 1 MiB rows were rerun after changing group placement. The 4 KiB workload uses a separate allocation path.
-
-With 4,194,304 transfers of 64-byte blocks in batches of 256, one producer and one consumer took 41.61 ms, down from 75.48 ms. Four pairs took 14.80 ms, down from 30.60 ms. In batches of 16, one pair took 868.89 ms versus 897.28 ms at baseline. Run times overlapped widely at this batch size.
-
-The unbatched `transfer_1_pair` workload regressed from 39.49 to 51.64 ns per transfer. It passes one million 64-byte blocks through a queue with 4,096 slots. The `churn_mixed` median was 80.22 ns per operation for both allocators.
-
-Under a 512 MiB memory limit, three runs on each of two Linux ARM64 kernels completed with zero OOM events. The table shows median process RSS. Each sparse write covers the first 200 bytes of a buffer.
-
-| Workload | Linux 7.2, `madvise` | Debian 13 Linux 6.12, `always` |
-|---|---:|---:|
-| 1,000 × 1 MiB, every zeroed byte checked | 13.0 MiB | 12.8 MiB |
-| 1,000 × 1 MiB, sparse writes | 28.6 MiB | 16.8 MiB |
-| 8,000 × 64 KiB, sparse writes | 132.4 MiB | 38.6 MiB |
-
-With `madvise`, keeping one buffer in 32 and forcing collection left 11.4 MiB charged to the memory cgroup.
+On Linux x86-64, `syn` 2.0.119 parsed 1.13 MB of Rust source and printed
+the resulting tokens. The median time was 55.321 ms with Forge Alloc,
+56.042 ms with jemalloc and 86.831 ms with glibc. See the
+[allocator comparison](benchmarks.md#forge-alloc) for peak memory,
+the input and the measurement procedure.

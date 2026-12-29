@@ -20,7 +20,7 @@ cargo clippy --locked --workspace --all-targets --target-dir target -- -D warnin
 
 The supported object targets are `aarch64-apple-darwin`,
 `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`. Use
-`--target=… -c` for cross compilation. Native links use Apple ld and the
+`--target=... -c` for cross compilation. Native links use Apple ld and the
 macOS SDK, or GNU ld and glibc startup files. Set `SDKROOT` or `-isysroot`
 for a nonstandard SDK. On Linux an explicit cross sysroot selects the
 target-prefixed GNU linker.
@@ -456,10 +456,9 @@ invocations use normal release settings. Warm filesystem pages are allowed.
 ```sh
 cargo build --locked --release -p forge-tool -p forge-cc-native --target-dir target
 bench=crates/forge-cc-native/bench
-python3 -B "$bench/paired.py" target/results.jsonl
 curl -fsSL https://raw.githubusercontent.com/zserge/jsmn/fdcef3ebf886fa210d14956d3c068a653e76a24e/jsmn.h -o target/jsmn.h
 python3 -B "$bench/paired.py" target/json.jsonl --cases jsmn --jsmn target/jsmn.h
-python3 -B "$bench/summary.py" target/results.jsonl target/json.jsonl > target/results.csv
+python3 -B "$bench/summary.py" target/json.jsonl > target/results.csv
 ```
 
 For the complete upstream test suite, extract the pinned archive and run

@@ -1,10 +1,19 @@
 # Forge Hub
 
-Connect Go packages and standalone C, C++, Rust, Zig, Swift and Objective-C modules through a typed contract.
+Forge Hub builds standalone projects that connect Rust, [C and C++](cli.md#forge-cc-and-forge-c),
+[Zig](zig.md), [Go](#go-packages-and-cgo), [Swift](swift.md),
+[Objective-C and Objective-C++](objc.md) through typed interfaces.
 Objective-C++ uses the Objective-C surface with the C++ driver.
-Put `forge.toml` in the invocation directory or pass `--forge-manifest PATH`.
-Forge never searches parent directories. With both manifests present,
-`--manifest-path Cargo.toml` selects Cargo. Passing both selectors is an error.
+[Blood packages](#blood-packages) build as standalone executables.
+
+Run `forge hub build --plan` to inspect a graph or `forge hub --help`
+to list the [project commands](cli.md#forge-hub). A `forge.toml` with a
+`[hub]` table in the current directory also enables the short forms
+`forge build`, `forge check`, `forge run`, `forge test` and `forge clean`.
+Forge never searches parent directories. Pass `--forge-manifest PATH`
+to select a Hub project elsewhere. With both manifests present, use
+`forge build --manifest-path Cargo.toml` to select Cargo. Combining
+selectors is an error.
 
 ## Try a C executable with a Zig library
 
@@ -62,9 +71,9 @@ int main(void) {
 }
 ```
 
-Run `forge run --explain-misses` to print 21. Change the factor to 4 and
+Run `forge hub run --explain-misses` to print 21. Change the factor to 4 and
 run it again. The C object and guard stay cached and the new image prints 28.
-This graph needs a C compiler and Zig 0.16 or 0.17. With the default allocator, only graphs with Rust
+This graph needs a C compiler and Zig 0.16 or 0.17. CI uses Zig 0.17.1. With the default allocator, only graphs with Rust
 modules require rustc. Select compilers with `CC`, `CXX`, `FORGE_ZIG_BIN`,
 `FORGE_SWIFT_BIN` or `RUSTC`.
 
@@ -156,8 +165,8 @@ jump out through a foreign stack frame.
 
 ## Blood packages
 
-Use [`forge blood`](blood.md) for a standalone executable with its own
-package graph. Set `root` to the package manifest relative to `forge.toml`.
+Use [`forge blood`](blood.md) with v0.0.26, v0.0.25 or v0.0.19 for a standalone
+executable with its own package graph. Set `root` to the package manifest relative to `forge.toml`.
 
 ```toml
 [hub]
@@ -212,7 +221,8 @@ func main() {
 }
 ```
 
-Hub uses the Forge compiler overlay for Go packages by default.
+Hub uses the [Forge compiler overlay](go.md) for Go packages by default.
+The [optional compiler package](go-toolchains.md) uses Go 1.27.5.
 `--go-mode=cache` selects Go's compiler with the store. The flag overrides
 `FORGE_GO`, which takes precedence over `FORGE_GO_MODE`. Both modes retain the Go scheduler, GC and
 cgo transitions. Prefer slices for batch operations that amortize call cost.
@@ -363,6 +373,8 @@ Zig. The original caller retains ownership. Keep the forwarded borrow
 within the call that received it.
 
 ## Allocator selection
+
+See [Forge Alloc](forge-alloc.md) for the available profiles and runtime requirements.
 
 `--allocator` overrides `FORGE_ALLOCATOR`. All three choices use the same
 `fh1` signatures. The link plan records the selected profile and `alloc_id`.

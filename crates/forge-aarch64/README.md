@@ -8,13 +8,13 @@ symbolic relocations + compact-unwind encoding (`forge_codegen::CompiledFunction
 
 ```
 IR Function
-  │  forge_codegen::legalize::legalize_i128   (only if the function uses i128)
-  ▼
-lower.rs + lower/ops.rs    instruction selection → MInst with virtual registers
-  │  machine DCE (emit.rs)
-  ▼
+  |  forge_codegen::legalize::legalize_i128   (only if the function uses i128)
+  v
+lower.rs + lower/ops.rs    instruction selection -> MInst with virtual registers
+  |  machine DCE (emit.rs)
+  v
 forge_codegen::regalloc     linear scan with splitting (Wimmer-style)
-  ▼
+  v
 emit.rs                     frame layout, prologue/epilogue, edits (moves),
                             encoding (encode.rs), branch fixups, jump tables
 ```
@@ -23,21 +23,21 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
 
 * Blocks are lowered **backwards** (terminator first). A user can fold the
   definition of an operand into itself if it is in the same block, has a
-  single use and is pure (loads: no intervening store/call — "side-effect
+  single use and is pure (loads: no intervening store/call - "side-effect
   colors"). Each IR instruction's code is produced forward into a chunk; the
   chunks are reversed at the end of the block.
 * Use counts are kept exact: every IR operand reference becomes exactly one
   of `reg(v)`, `ext32/ext64(v)` or an absorbed immediate (`consume(v)`).
   Definitions whose results end up unused are skipped.
-* Fusions: `icmp`/`fcmp` + `brif` → `cmp` + `b.cond`; compares with 0 →
-  `cbz/cbnz`; single-bit tests and sign tests → `tbz/tbnz`; overflow flag +
-  `brif` → `adds/subs` + `b.vs/b.hs/b.lo`; compare + `select` → `csel/fcsel`,
+* Fusions: `icmp`/`fcmp` + `brif` -> `cmp` + `b.cond`; compares with 0 ->
+  `cbz/cbnz`; single-bit tests and sign tests -> `tbz/tbnz`; overflow flag +
+  `brif` -> `adds/subs` + `b.vs/b.hs/b.lo`; compare + `select` -> `csel/fcsel`,
   `cset`, `csetm`; add/sub/cmp 12-bit (shifted) immediates (negated when
   needed); logical immediates; shifted-register and extended-register
   operands; `madd/msub`; `bic/orn/eon`; addressing modes `[x, #imm]`
   (scaled/unscaled/large), `[x, x, lsl #n]` (also when the shift is shared),
   `[x, w, sxtw|uxtw]`, stack slots `[sp, #off]`; extending loads
-  (`ldrsb`, `ldrh`, ...); `mul` by power of two → `lsl`. A `uext`/`sext` of
+  (`ldrsb`, `ldrh`, ...); `mul` by power of two -> `lsl`. A `uext`/`sext` of
   a constant is a constant for all of these (unoptimized code widens every
   constant shift and rotate amount: `rotl x, uext(13)` is `ror x, x, #51`).
 * Constants: `movz/movn/movk` minimal sequences or `orr #bitmask`; floats via
@@ -45,8 +45,8 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   function's literal pool (also when rematerialized under pressure). Single-instruction constants are
   rematerialized at each use **in their defining block**; uses in other blocks
   share the definition (so constants hoisted out of loops stay hoisted).
-* Switch: dense (≥4 merged ranges, key span < 3·retained cases and < 65,536)
-  → bounds check + inline relative jump table (`adr/ldrsw/add/br`); otherwise a
+* Switch: dense (>=4 merged ranges, key span < 3*retained cases and < 65,536)
+  -> bounds check + inline relative jump table (`adr/ldrsw/add/br`); otherwise a
   binary/linear compare tree.
 * Critical edges and edges with block arguments out of multi-successor
   blocks get **edge blocks**; empty ones are threaded away at emission.
@@ -83,7 +83,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
 * Vector instructions (`lower/vec.rs`, NEON on q registers):
   * lane-wise ops map 1:1 (`add/sub/mul/and/orr/eor/smin/.../fadd/.../
     fminnm/fmaxnm/frint*/scvtf/fcvtzs/...`); `bic/orn` folds, `mla/mls`
-    for `acc ± x*y` (8-32-bit lanes); i64x2 `imul` is scalarized (2 `mul`),
+    for `acc +/- x*y` (8-32-bit lanes); i64x2 `imul` is scalarized (2 `mul`),
     i64x2 min/max are `cmgt/cmhi` + `bsl`; `select(x cc y, x, y)` becomes
     `smin/smax/umin/umax`.
   * long ops: a multiply whose operands are lanes half as wide, both zero-
@@ -95,9 +95,9 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     accumulator, and `udot/sdot` by ones for bytes summed into 32-bit lanes
     where the target has DotProd (Apple Silicon; `FORGE_AARCH64_DOTPROD=0/1`).
     `vselect(a < b, b - a, a - b)` is `uabd/sabd` (lanes of 8 to 32 bits).
-  * shifts: constant splat amounts → `shl/ushr/sshr #imm` (modulo the lane
-    width, 0 = move); other constants → `ushl/sshl` by a (negated) constant;
-    variable → `and` with lanes-1, `neg` for right shifts, `ushl/sshl`.
+  * shifts: constant splat amounts -> `shl/ushr/sshr #imm` (modulo the lane
+    width, 0 = move); other constants -> `ushl/sshl` by a (negated) constant;
+    variable -> `and` with lanes-1, `neg` for right shifts, `ushl/sshl`.
   * compares: `cmeq/cmgt/cmge/cmhi/cmhs` (operands swapped for lt/le,
     `ne` = `mvn(cmeq)`), `#0` forms and `cmtst` against zero vectors,
     `fcmeq/fcmgt/fcmge` (+ `#0`), ord/uno = `fcmeq x, x` (and'ed).
@@ -124,7 +124,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
     become (`umaxp v, v, v` reduces a 64-byte block in `memchr`).
   * reductions: `addv` / `addp d`, `s|u min|max v` (i64x2: scalar `cmp` +
     `csel`), f64x2 `faddp/fminnmp/fmaxnmp d`, f32x4 `fadd` strictly ordered
-    (`faddp s` + 2 × `mov s, v.s[i]; fadd`), f32x4 min/max `fminnmv/
+    (`faddp s` + 2 x `mov s, v.s[i]; fadd`), f32x4 min/max `fminnmv/
     fmaxnmv`.
   * `fmin/fmax` (scalar and vector, and min/max reductions) first quiet
     operands that may be signaling NaNs (`fminnm x, x, x`, skipped for
@@ -134,15 +134,15 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
   * 128-bit constants (`VecLoadConst`, rematerializable): `movi/mvni/fmov`
     immediates, `fneg` of one (sign masks), `mov w16 + dup`, else an
     `ldr q` from a literal pool appended (16-byte aligned) after the
-    function; beyond ±1 MiB the function is re-emitted building constants
+    function; beyond +/-1 MiB the function is re-emitted building constants
     from x16. Constants created by the lowering (masks, `tbl` indices) are
     hoisted to the loop preheader (`late_consts`), like IR constants.
-* `v128` values: `load.v128`/`store` → `ldr/str q` with every address mode (`[x, #imm]`
-  scaled by 16, `ldur/stur q` for other offsets in ±256, x17 otherwise;
-  `[x, x, lsl #4]`, `[x, w, sxtw]`, stack slots); copies → `mov vd.16b,
-  vn.16b`. `bitcast` v128↔i128 arrives from the i128 legalizer as a
-  two-result `bitcast.i64` (→ `fmov x_lo, d` + `mov x_hi, v.d[1]`, each only
-  if used) and a `bor` with a v128 result (→ `fmov d, x_lo` + `mov v.d[1],
+* `v128` values: `load.v128`/`store` -> `ldr/str q` with every address mode (`[x, #imm]`
+  scaled by 16, `ldur/stur q` for other offsets in +/-256, x17 otherwise;
+  `[x, x, lsl #4]`, `[x, w, sxtw]`, stack slots); copies -> `mov vd.16b,
+  vn.16b`. `bitcast` v128<->i128 arrives from the i128 legalizer as a
+  two-result `bitcast.i64` (-> `fmov x_lo, d` + `mov x_hi, v.d[1]`, each only
+  if used) and a `bor` with a v128 result (-> `fmov d, x_lo` + `mov v.d[1],
   x_hi`, `xzr` for zero halves); see `forge_codegen::legalize`.
 
 ### Narrow-integer invariant
@@ -151,7 +151,7 @@ emit.rs                     frame layout, prologue/epilogue, edits (moves),
 width are **undefined**. Operations whose result depends on those bits
 extend explicitly: compares (first operand extended, second via the
 extended-register `cmp` form), division/remainder, right shifts and rotates,
-`clz/ctz/popcnt/bitrev/bswap`, min/max, int→float, `uext/sext`, switch
+`clz/ctz/popcnt/bitrev/bswap`, min/max, int->float, `uext/sext`, switch
 selectors, narrow overflow ops, call arguments / returns with `ArgExt`
 (Darwin: extended to 32 bits by the caller). `trunc` is free (register
 alias). Values known to be zero-extended (narrow loads, compare results,
@@ -164,15 +164,15 @@ known to be zero-extended.
 
 ### ABI (`abi.rs`; Apple arm64 below, the other platforms in the table further down)
 
-x0–x7 / v0–v7 for arguments and results, `sret` in x8, stack arguments packed
+x0-x7 / v0-v7 for arguments and results, `sret` in x8, stack arguments packed
 at natural size/alignment (Darwin), C-variadic arguments in 8-byte stack
 slots, i128 in two consecutive GPRs (Darwin does not align to an even
 register) or a 16-byte stack slot. v128 (`uint8x16_t`, `Simd<u8, 16>`) takes
-the next vector register (one q register; the v0–v7 counter is shared with
-f32/f64) or, once v0–v7 are used up, a 16-byte aligned 16-byte stack slot
+the next vector register (one q register; the v0-v7 counter is shared with
+f32/f64) or, once v0-v7 are used up, a 16-byte aligned 16-byte stack slot
 (both ABIs; matches clang); it is returned in the next vector register.
-Variadic v128 arguments are rejected. Multiple return values use x0–x7 /
-v0–v7 in order; more is an error.
+Variadic v128 arguments are rejected. Multiple return values use x0-x7 /
+v0-v7 in order; more is an error.
 
 ### Register allocation
 
@@ -181,22 +181,22 @@ ranges with holes, SSA path-exploration liveness, splitting/spilling with
 next-use heuristics (spill right after the last use before the conflict),
 spill store once at the definition, constants rematerialized instead of
 spilled, move hints (also through block parameters and ABI registers),
-data-flow resolution of edges with parallel-move sequentialization. Allocatable: x0–x15, x19–x28
+data-flow resolution of edges with parallel-move sequentialization. Allocatable: x0-x15, x19-x28
 (caller-saved first, so leaf functions never touch callee-saved registers),
-v0–v31 (v8–v15 callee-saved, low 64 bits). Never allocated: **x16/x17**
+v0-v31 (v8-v15 callee-saved, low 64 bits). Never allocated: **x16/x17**
 (emission scratch: parallel-move cycles, stack-to-stack moves, large offsets,
 CAS/memcpy expansions; linker veneers clobber them too), **x18** (Apple
 platform register), x29 (fp), x30 (lr), sp.
 
 Register classes: `Int` (x registers), `Float` (f32/f64) and `Vector`
-(v128). `Float` and `Vector` form one bank (v0–v31) and are allocated
+(v128). `Float` and `Vector` form one bank (v0-v31) and are allocated
 together; every allocator edit carries the class of the moved value, so
 vector moves copy all 128 bits (`mov v.16b`, `ldr/str q`). Calls preserve
-only the low 64 bits of v8–v15 (`RegEnv::partially_saved`): for `Vector`
+only the low 64 bits of v8-v15 (`RegEnv::partially_saved`): for `Vector`
 values those registers count as clobbered by every call, so a v128 live
 across a call is spilled (or kept in its slot) and reloaded, while f32/f64
-values keep using v8–v15 across calls. The prologue/epilogue still save only
-d8–d15 (low halves), which is all the ABI requires of the callee. Parallel-move
+values keep using v8-v15 across calls. The prologue/epilogue still save only
+d8-d15 (low halves), which is all the ABI requires of the callee. Parallel-move
 cycles of 64-bit values go through x16; 128-bit cycles go through a
 dedicated 16-byte spill slot (allocated only in functions that need it).
 
@@ -295,10 +295,10 @@ v0-v7) and fills in the five fields of the AAPCS64 `va_list` after them;
 
 * `tests/encoding.rs`: ~200 instruction forms checked bit-for-bit against the
   system assembler (`cc -c -x assembler`), all logical immediates round-tripped.
-* End-to-end tests live in `crates/forge/tests/` (IR → object → linked with a
-  C/C++ driver → run); `e2e_v128.rs` covers v128 against clang's
+* End-to-end tests live in `crates/forge/tests/` (IR -> object -> linked with a
+  C/C++ driver -> run); `e2e_v128.rs` covers v128 against clang's
   `uint8x16_t`/`__int128`; `e2e_vec_ops.rs` runs every vector (op, shape)
-  on edge inputs (NaN/sNaN, ±0, ±inf, INT_MIN, oversized shift amounts,
+  on edge inputs (NaN/sNaN, +/-0, +/-inf, INT_MIN, oversized shift amounts,
   every shuffle class) against the interpreter at O0 and O2; `progen`
   programs (`e2e_progen.rs`) mix random vector code into everything.
 * `forge-codegen`'s `regalloc::tests::random_vector_programs` checks the

@@ -27,7 +27,7 @@ nice -n 10 python3 -B bench/json/run.py --out "$results" \
     --blocks 5 --rounds 9 --build-rounds 5 --cases std-compact all-compact serde-owned
 ```
 
-`build-blood.sh` checks the Linux release archive for Blood v0.0.25 by
+`build-blood.sh` checks the Linux release archive for Blood v0.0.26 by
 SHA-256 and removes its temporary project and database. `BLOOD_ARCHIVE` may
 point to a previously downloaded copy. Omit the build and `--blood` for a
 Rust-only run. `--locks PATH` reuses a saved `locks/` directory. The scripts
@@ -116,11 +116,11 @@ a large exponent requires no machine float. Timing uses serde_json's
 default numeric settings.
 
 ```sh
-rustup toolchain install 1.100.1 --profile minimal
+rustup toolchain install 1.101.0 --profile minimal
 rustup component add miri
 rustup target add aarch64-unknown-linux-musl aarch64-apple-darwin i686-unknown-linux-gnu
 nice -n 10 python3 -B bench/json/verify.py --out "$results/verification" \
-    --avx2 --arm-runner "$(command -v qemu-aarch64)" --stable 1.100.1 \
+    --avx2 --arm-runner "$(command -v qemu-aarch64)" --stable 1.101.0 \
     --check-target aarch64-apple-darwin --check-target i686-unknown-linux-gnu --miri
 nice -n 10 cargo test --locked
 nice -n 10 cargo clippy --locked --all-targets -- -D warnings

@@ -1,6 +1,7 @@
-# One schema for JSON, YAML and TOML
+# Forge Std for JSON, YAML and TOML
 
-The `forge-std` Rust library is opt-in. It works with Cargo on Rust 1.85
+[Forge Std](cli.md#optional-standard-libraries) is an opt-in Rust library
+named `forge-std`. It works with Cargo on Rust 1.85
 or newer. It does not change the compiler, the allocator or the behavior
 of other crates. Each format can be enabled independently.
 
@@ -264,6 +265,9 @@ booleans. A hash map has no stable iteration order.
 For typed decoding, YAML and TOML build an intermediate document with
 borrowed strings where possible. They limit nesting to 64 levels. JSON
 limits input nesting to 128 arrays and objects. Reading and writing can
-change layout, comments and original quoting. See the
+change layout, comments and original quoting.
+
+See the [JSON, YAML and TOML results](benchmarks.md#forge-std) for
+decoding times and allocation counts. See the
 [JSON benchmark](../bench/json/README.md)
 and [configuration benchmark](../bench/formats/README.md) for reproduction.

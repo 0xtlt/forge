@@ -1,6 +1,12 @@
 # `forge zig`
 
-`forge zig` runs zig (0.16 or 0.17) with Forge's code generation and build store for the objects of `zig build-obj`, `build-exe`, `build-lib` and `zig build`. Everything after the Forge options goes to zig unchanged:
+[`forge zig`](cli.md#forge-zig) supports Zig 0.16 and 0.17. CI uses
+**Zig 0.17.1**. Zig 0.16.0 uses the build runner and 0.17.0 and 0.17.1
+use `maker`. Some cache optimizations require an exact protocol version. The driver uses Forge's code generator and store for
+eligible objects of `zig build-obj`, `build-exe`, `build-lib` and `zig build`.
+Put Forge options first. Use `forge help zig` for the driver options or
+try [a Zig library with a C executable](hub.md#try-a-c-executable-with-a-zig-library)
+in Forge Hub.
 
 ```sh
 forge zig build-obj -OReleaseFast kernels.zig           # kernels.o, compiled by Forge
@@ -50,12 +56,12 @@ Set `FORGE_ZIG_DEBUG_LINES=1` to let Forge compile Debug executables in the buil
 
 Zig 0.17.1 uses a standalone build runner called `maker`. With debug line tables enabled on Apple Silicon, Forge can compile this tool from the standard Zig distribution. Only the runner uses the portable CPU model and ReleaseSafe. The project keeps its own target settings. Custom SDKs and launchers can still use Zig's original runner.
 
-The same opt-in lets Forge compile the separate `configurer` executable that evaluates `build.zig` and the test executables requested by `b.addTest`. Forge records both the source files read by Zig's front end and the link inputs. This lets `maker` invalidate its graph after a change to an imported build script. An unchanged build can skip the configurer entirely. Test filters participate in the object key and go only to the test front end. The runner still decides which test artifacts to execute.
+With this opt-in, Forge can compile the `configurer` executable that evaluates `build.zig` on Zig 0.17.0 and 0.17.1. On 0.17.1 it can also compile the test executables requested by `b.addTest`. Forge records both the source files read by Zig's front end and the link inputs. This lets `maker` invalidate its graph after a change to an imported build script. An unchanged build can skip the configurer entirely. Test filters participate in the object key and go only to the test front end. The runner still decides which test artifacts to execute.
 
-For example, from a checkout of the `zigtools/zls` tag `0.17.1` with its dependencies available, run the following with Zig 0.17.1 on `PATH`.
+The [ZLS measurements](benchmarks.md#zig) cover both host tool settings. From a checkout of the `zigtools/zls` tag `0.17.1` with its dependencies available, run the following with Zig 0.17.1 on `PATH`.
 
 ```sh
-FORGE_ZIG_DEBUG_LINES=1 forge zig --forge-mode=forge --forge-explain build -j2 -Doptimize=fast -Dversion-string=0.17.1
+FORGE_ZIG_DEBUG_LINES=1 forge zig --forge-explain build -j2 -Doptimize=fast -Dversion-string=0.17.1
 zig-out/bin/zls --version
 ```
 

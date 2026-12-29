@@ -1,4 +1,4 @@
-# Optional JSON for Rust and native callers
+# Forge Std JSON for Rust and native callers
 
 See the [shared schema guide](serialization.md) for all formats, Cargo
 dependencies and attributes. Use `forge std add json` in a Rust package to
@@ -155,5 +155,6 @@ cc -std=c11 -Icrates/forge-std-json/include crates/forge-std-json/examples/event
 target/event
 ```
 
-See the [benchmark procedure](../bench/json/README.md) for reproduction,
+See the [GH Archive results](benchmarks.md#forge-std) for decoding time
+and allocation counts, and the [benchmark procedure](../bench/json/README.md) for reproduction,
 SIMD checks, the external JSON corpus and Miri.

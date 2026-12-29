@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Drop-in Rust compiler &amp; build cache. Zero LLVM.</h3>
+<h3 align="center">One compiler backend and a shared build cache for nine languages.</h3>
 
 <p align="center">Type <code>forge</code> wherever you'd type <code>cargo</code>.</p>
 
@@ -15,18 +15,23 @@
 
 <p align="center">
   <a href="https://github.com/0xtlt/forge/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/0xtlt/forge?style=flat&label=release&labelColor=0d1117&color=c2410c"></a>&nbsp;
-  <a href="#install"><img alt="Platforms: macOS arm64 · Linux x86-64 and arm64" src="https://img.shields.io/badge/macOS%20%C2%B7%20Linux-arm64%20%C2%B7%20x86--64-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
+  <a href="#install"><img alt="Platforms: macOS arm64 &middot; Linux x86-64 and arm64" src="https://img.shields.io/badge/macOS%20%C2%B7%20Linux-arm64%20%C2%B7%20x86--64-1f2430?style=flat&labelColor=0d1117"></a>&nbsp;
   <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1f2430?style=flat&labelColor=0d1117"></a>
 </p>
 
 <p align="center">
-  <a href="#install">Install</a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#why-forge">Why Forge?</a> &nbsp;·&nbsp;
+  <a href="#install">Install</a> &nbsp;&middot;&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;&middot;&nbsp;
+  <a href="#why-forge">Why Forge?</a> &nbsp;&middot;&nbsp;
+  <a href="#forge-030-benchmarks">Benchmarks</a> &nbsp;&middot;&nbsp;
   <a href="#documentation">Docs</a>
 </p>
 
-Forge is a code generation backend for `rustc`, written in Rust, plus a `forge` CLI that wraps Cargo. Your `Cargo.toml`, `Cargo.lock` and workspaces stay as they are. `forge build --release` runs the real Cargo, compiles your code with Forge instead of LLVM, and shares every compiled crate through a content-addressed store in `~/.forge/store`.
+**Forge 0.3.0 uses Forge code generation by default for all nine languages** on supported builds. Rust, C, C++, Zig, Go, Swift, Blood, Objective-C and Objective-C++ need no mode flag.
+
+In a Rust workspace, `forge build --release` runs Cargo with Forge as the `rustc` backend. Your manifests and lockfile stay the same. The other drivers work with the language's own toolchain. See [what each driver compiles](docs/cli.md#language-drivers).
+
+[Forge Hub](docs/hub.md) builds projects that combine languages through typed interfaces. It can also build standalone Blood packages. [Forge Alloc](docs/forge-alloc.md) is an optional allocator. [Forge Std](docs/serialization.md) provides typed JSON, YAML and TOML libraries for Rust.
 
 ## Install
 
@@ -100,7 +105,7 @@ $env:FORGE_EXPERIMENTAL_WINDOWS = '1'
 forge doctor
 ```
 
-Forge unwinds on MSVC with `__CxxFrameHandler3` funclets, as rustc+LLVM do: units built with `panic = "unwind"` (Cargo's default, and every test) go through Forge too. See [Engineering notes → Windows x64 MSVC](docs/engineering-notes.md#windows-x64-msvc).
+Forge unwinds on MSVC with `__CxxFrameHandler3` funclets, as rustc+LLVM do: units built with `panic = "unwind"` (Cargo's default, and every test) go through Forge too. See [Engineering notes -> Windows x64 MSVC](docs/engineering-notes.md#windows-x64-msvc).
 
 **Native Windows x64 GNU (experimental, from source):** requires a MinGW-w64 GNU toolchain (`x86_64-pc-windows-gnu`). From PowerShell:
 
@@ -115,7 +120,7 @@ cargo build --release -p rustc_codegen_forge -p forge-tool
 .\target\forge-dist\forge.exe setup
 ```
 
-Keep `$env:FORGE_EXPERIMENTAL_WINDOWS = '1'` set when invoking `forge` on a Windows host (or cross-compiling to `windows-x64`). See [Engineering notes → Windows x64 GNU](docs/engineering-notes.md#windows-x64-gnu) for details.
+Keep `$env:FORGE_EXPERIMENTAL_WINDOWS = '1'` set when invoking `forge` on a Windows host (or cross-compiling to `windows-x64`). See [Engineering notes -> Windows x64 GNU](docs/engineering-notes.md#windows-x64-gnu) for details.
 
 ### From source
 
@@ -167,18 +172,29 @@ In any Rust project:
 forge build --release          # cargo build, with the Forge backend and the shared store
 forge test --fast              # each test in its own process, in parallel
 forge watch                    # re-runs `forge check` whenever a source file changes
+forge std add                  # optional, adds JSON, YAML and TOML to this Rust package
 ```
 
-Every other Cargo command works too (`forge run`, `forge clippy`, `forge doc`, `forge install`, ...). See the [CLI reference](docs/cli.md).
+Use `forge run`, `forge clippy`, `forge doc` and other Cargo commands as usual. For just the JSON module of [Forge Std](docs/serialization.md), use `forge std add json`. To try [Forge Alloc](docs/forge-alloc.md) on an eligible executable, run `forge build --release --allocator=forge`.
 
-[`forge go build`](docs/cli.md#forge-go) and [`forge swift build -c release`](docs/swift.md)
-use Forge code generation by default for supported inputs. Go can build a private
-compiler from its local sources on first use. If setup fails, Forge reports the
-reason and keeps Go's compiler with the store. Use `--forge-mode=cache` for
-cached native builds or `--forge-mode=off` to run the native tool directly.
+For other languages, install the corresponding toolchain and run the matching example in your project. The `.m` and `.mm` examples use the macOS SDK.
 
-Use `forge std add` to opt in to [typed JSON, YAML and TOML](docs/serialization.md).
-The same Rust libraries also work with ordinary Cargo.
+```sh
+forge cc -O2 main.c -o hello-c
+forge c++ -O2 -std=c++20 main.cpp -o hello-cpp
+forge cc -O2 -fobjc-arc -c view.m -o view.o
+forge c++ -O2 -fobjc-arc -c model.mm -o model.o
+forge zig build-exe -OReleaseFast main.zig -lc
+forge go build ./...
+forge swift build -c release                         # Swift package
+forge swiftc -O main.swift -o hello-swift
+forge blood run --release         # package.blood
+forge hub build --plan                               # inspect a forge.toml graph
+```
+
+[Go](docs/go.md) can build a compiler from its local sources on first use. If setup fails, Forge reports the reason and caches Go's own output. [SwiftPM](docs/swift.md) uses Forge in release builds and keeps ordinary debug builds with Swift.
+
+Use `--forge-explain` to see which compiler produced an object. For the non-Rust drivers, `--forge-mode=cache` keeps native outputs in the store and `--forge-mode=off` runs the native tool directly. For a mixed project, try [a C program with a Zig library](docs/hub.md#try-a-c-executable-with-a-zig-library).
 
 Profile-guided optimization is built in: build with `FORGE_PGO_GEN=<dir>`, run the program, then build again with `FORGE_PGO_USE=<dir>`. See [Profile-guided optimization](docs/cli.md#profile-guided-optimization-pgo).
 
@@ -200,17 +216,54 @@ See [CLI reference -> Environment variables](docs/cli.md#environment-variables) 
 
 ## Why Forge?
 
-- **Native Rust backend, no libLLVM.** Forge lowers rustc's MIR to its own SSA IR, optimizes it, and emits AArch64, x86-64 and WebAssembly machine code directly. The plugin links 0 MB of `libLLVM`.
-- **Shared copy-on-write store.** A crate compiled once is reused by every checkout that needs the same build, as a copy-on-write clone on macOS APFS, Linux filesystems with reflink support and Windows Dev Drives (ReFS), and a plain copy elsewhere. An optional S3-compatible remote cache (AWS S3, Cloudflare R2, MinIO, Tigris, Garage, and others — embedded via `rustls` backed by `aws-lc-rs` and statically linked `zstd`, with zero system `curl` or `openssl-sys` runtime dependency) can layer behind the local store for teams and CI. On `synbench`, a second git worktree builds in **0.17 s** where Cargo takes 7.11 s (**42× faster**). On `realworld`, warm one-line edits are **2.2× faster** (0.25 s) and no-op rebuilds take **34 ms**.
-- **Smaller, faster binaries.** Compared with rustc + LLVM 23.1.5: **−20% to −52%** binary size and **−21% to −28%** run time on the headline benchmarks. Forge has also compiled `rustc` itself: **72 s** to build and link, an **89 MB** binary (LLVM: 232 MB).
+- **One compiler core.** Forge lowers Rust MIR, supported Go SSA functions and [LLVM IR](docs/cli.md#llvm-ir-input-experimental) from native frontends to its own SSA representation. Its optimizer and AArch64, x86-64 and WebAssembly backends generate code without linking libLLVM. Available targets and fallback behavior depend on the driver.
+- **Native toolchains.** Clang, Zig, Swift and Blood can supply textual LLVM IR to `forge-llvm-ir`. They still handle language rules and linking. The separate, experimental [`forge-cc-native`](crates/forge-cc-native/README.md) frontend lowers LP64 C directly to Forge IR. See the [compilation pipeline](docs/architecture.md#compilation-pipeline).
+- **Shared build cache.** Checkouts that need the same crate build can reuse a single copy. Forge uses copy-on-write clones on macOS APFS, Linux filesystems with reflink support and Windows Dev Drives, and copies files elsewhere. Teams and CI can share an [S3-compatible remote cache](docs/cli.md#remote-s3-compatible-cache-l2).
+- **Executable size.** On Linux x86-64, the `ripgrep` 15.1.0 release binary was 11.4 MB with Forge and 31.1 MB with Cargo and LLVM. Results vary by program and target.
 - **Native hosts.** macOS on Apple Silicon, and on Intel from source (no prebuilt release). Linux on arm64 and x86-64 (glibc). Windows x64 is experimental (`FORGE_EXPERIMENTAL_WINDOWS=1`).
-- **20 targets out of the box, plus 2 experimental.** macOS, static `linux-musl` (cross-linked with the bundled `rust-lld`, nothing to install), Linux glibc, iOS, tvOS, watchOS, visionOS, Mac Catalyst, Android, `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip1-threads` (threads and atomics) and `wasm32-wasip2` (WASI 0.2 components). WebAssembly 2.0 is the baseline, with the Wasm 3.0 features `relaxed-simd`, `tail-call`, `atomics` and `exception-handling` (`panic=unwind`) on request; legacy Wasm 1.0/MVP builds fall back to LLVM. Windows MSVC and GNU need `FORGE_EXPERIMENTAL_WINDOWS=1`. See [Cross-compilation](docs/cross-compilation.md).
+- **20 Rust targets out of the box, plus 2 experimental.** macOS, static `linux-musl` (cross-linked with the bundled `rust-lld`, nothing to install), Linux glibc, iOS, tvOS, watchOS, visionOS, Mac Catalyst, Android, `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip1-threads` (threads and atomics) and `wasm32-wasip2` (WASI 0.2 components). WebAssembly 2.0 is the baseline, with the Wasm 3.0 features `relaxed-simd`, `tail-call`, `atomics` and `exception-handling` (`panic=unwind`) on request; legacy Wasm 1.0/MVP builds fall back to LLVM. Windows MSVC and GNU need `FORGE_EXPERIMENTAL_WINDOWS=1`. See [Cross-compilation](docs/cross-compilation.md).
 
-The headline numbers come from [forge.prismsdk.dev](https://forge.prismsdk.dev/) (Apple M4 Pro, `nightly-2026-11-13`, interleaved medians). [Benchmarks](docs/benchmarks.md) covers the method and the full tables. On the `v0.2.0` release candidate (`79eb21bc`, 2026-12-11), the 13 single-file programs of `bench/programs` run at 0.955× LLVM's time on an Apple M4 Pro and 0.964× on a Zen 4 Ryzen, and 20 crypto, hash and auto-vectorization kernels at 0.991× and 0.761×. On x86-64, AVX-512 (F, VL, BW, DQ, IFMA) is now exposed to run-time feature detection by default.
+## Forge 0.3.0 benchmarks
+
+After a one-file edit, **ripgrep 15.1.0 rebuilt in 584 ms** with Forge, down from 2,333 ms with Cargo and LLVM. A cold build took 3.89 s with Forge and 7.27 s with Cargo. Both builds returned the same matches.
+
+The tables show median elapsed time in milliseconds. Each pair reads **native tool / Forge**. Lower is better. These are measurements from the 0.3.0 development and verification runs. Different projects used different machines and build settings.
+
+### Linux x86-64
+
+| Language and project | Native tool | Cold build (ms) | Run (ms) |
+|---|---|---:|---:|
+| Rust, ripgrep 15.1.0 | Cargo + LLVM | 7267.78 / 3891.81 | 83.74 / 79.83 |
+| C, SQLite 3.55.0 | Clang | 8801.83 / 2388.61 | 115.44 / 111.65 |
+| C, Zstd 1.6.0 | Clang | 3031.98 / 2803.86 | 120.53 / 118.66 |
+| C++, simdjson 5.6.0 | Clang++ | 4407.09 / 1932.08 | 17.67 / 17.04 |
+| C++, Ninja 1.13.2 | Clang++ | 43446.73 / 13217.45 | 126.80 / 116.09 |
+| Blood, bgrep 0.1.9 | Blood 0.0.26 | 13825.17 / 8973.28 | 301.47 / 261.12 |
+
+Ninja ran on a shared Ryzen 7 2700X. The load changed during the run, so the [median reduction within the five cold build pairs](docs/benchmarks.md#ninja) of **24.06%** is more informative than the ratio of the two medians. The other rows used a Ryzen 7 PRO 8700GE. An unchanged bgrep build took 32.44 ms with Blood and 13.91 ms with Forge.
+
+### macOS arm64
+
+| Language and project | Native tool | Cold build (ms) | Run (ms) |
+|---|---|---:|---:|
+| Zig, ZLS 0.17.1 | Zig 0.17.1 | 75872.12 / 43428.69 | 63.41 / 62.66 |
+| Go, esbuild v0.28.2 | Go 1.27.5 | 3697.80 / 3646.52 | 21.26 / 21.09 |
+| Swift, swift-format 6.4.4 | Apple Swift 6.4.4 | 148424.96 / 116216.46 | 321.43 / 315.76 |
+| Objective-C, FMDB 2.7.12 | Apple Clang | 643.81 / 569.53 | 243.48 / 240.87 |
+| Objective-C++, simdjson 5.6.0 + Foundation | Apple Clang++ | 1563.89 / 1164.51 | 105.36 / 104.20 |
+
+On the Apple M4 Pro, ZLS used Zig's default host tools. With line tables enabled for those tools, the cold build took 77.25 s with Zig and 19.34 s with Forge. The esbuild row uses the longer repeat with a prepared compiler. Cold and unchanged Go builds varied between runs. See the [macOS measurements](docs/benchmarks.md#macos-arm64) for both series and one-file edits.
+
+### Libraries on Linux
+
+- With [Forge Alloc](docs/benchmarks.md#forge-alloc), `syn` 2.0.119 parsed 1.13 MB of Rust in 55.32 ms at 49.19 MiB peak RSS. The same work took 86.83 ms and 52.98 MiB with glibc, and 56.04 ms and 61.05 MiB with jemalloc.
+- [Forge Std](docs/benchmarks.md#forge-std) decoded three fields from 137,019 GH Archive events (207 MB) in 55.77 ms, compared with 104.48 ms for `serde_json`. It decoded a 2,048-service inventory in 3.37 ms from YAML and 3.16 ms from TOML.
+
+See the [workloads, measurements and checks](docs/benchmarks.md#forge-030) for build options, sample counts and output verification.
 
 ## Built-in tools
 
-These ship inside the one `forge` binary, so there is nothing else to install or compile.
+These commands ship in the `forge` binary. Builds still need the relevant language toolchain.
 
 | Command | What it does | Replaces |
 |---|---|---|
@@ -223,33 +276,41 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [`forge unused`](docs/cli.md#forge-unused) / [`outdated`](docs/cli.md#forge-outdated) | Finds unused dependencies and newer releases on crates.io | `cargo-machete`, `cargo-outdated` |
 | [`forge dist`](docs/cli.md#forge-dist) / [`cross`](docs/cli.md#forge-cross) | Builds reproducible release archives with `SHA256SUMS` for many targets in one command | `cargo-dist`, `cross` |
 | [`forge store`](docs/cli.md#forge-store) `verify` / `gc` / `s3 check` | Rehashes and quarantines damaged store entries, prunes old ones, and checks S3 remote cache connectivity | `sccache` |
-| [`forge cache doctor`](docs/cli.md#forge-cache-doctor) | Reports workspace incremental storage and previews optional local budgets on Linux and macOS | — |
-| [`forge du`](docs/cli.md#forge-du) | Shows how much disk space a `target/` really uses, counting shared clones once | — |
-| [`forge doctor`](docs/cli.md#forge-doctor) | Checks the installation and says how to fix each problem | — |
+| [`forge cache doctor`](docs/cli.md#forge-cache-doctor) | Reports workspace incremental storage and previews optional local budgets on Linux and macOS | - |
+| [`forge du`](docs/cli.md#forge-du) | Shows how much disk space a `target/` really uses, counting shared clones once | - |
+| [`forge doctor`](docs/cli.md#forge-doctor) | Checks the installation and says how to fix each problem | - |
 
 ## Documentation
 
 | Guide | Contents |
 |---|---|
-| [CLI reference](docs/cli.md) | Every command and flag: Cargo commands, built-in tools, store, setup, IR tools |
+| [CLI reference](docs/cli.md) | Cargo, language drivers, built-in tools, store, setup and IR commands |
+| [Forge Hub](docs/hub.md) | Build a standalone `forge.toml` project, declare interfaces and link modules |
+| [C and C++](docs/cli.md#forge-cc-and-forge-c) | Compile and link with `forge cc` and `forge c++`, including Cargo build scripts |
+| [Objective-C and Objective-C++](docs/objc.md) | Apple Clang, ARC, blocks, exceptions and frameworks |
+| [Zig](docs/zig.md) | Compile objects, executables, libraries and `build.zig` projects |
+| [Go](docs/go.md) | Build modules, inspect cache use and [prepare a compiler package](docs/go-toolchains.md) |
+| [Swift](docs/swift.md) | SwiftPM packages and direct `swiftc` builds |
 | [Blood](docs/blood.md) | Build and run Blood packages and scripts with Forge application objects |
 | [Docker](docs/docker.md) | `forge docker init / build / prepare / cook`, BuildKit caches, static `scratch` and `distroless` images |
 | [CI](docs/ci.md) | Cold builds vs Cargo, caching the store between runs, GitHub Actions recipes, recommended settings |
 | [Cross-compilation](docs/cross-compilation.md) | The supported targets, zero-setup musl, Windows, WebAssembly, Apple and Android, `forge dist` / `forge cross` |
 | [Security](docs/security.md) | Store integrity and permissions, backend trust checks, stack protector, `forge audit` |
 | [Architecture](docs/architecture.md) | Crate map, the compilation pipeline, whole-program LTO, environment variables |
-| [Benchmarks](docs/benchmarks.md) | Method and results: Cargo vs MBX vs Forge, LLVM 23.1.5, `rustc` built by Forge, the `v0.2.0` release candidate on Apple M4 Pro, Zen 4 and GitHub Actions |
+| [Benchmarks](docs/benchmarks.md) | Real-world build and run times, allocator memory use and decoding performance |
 | [Official rustc tests](docs/rustc-tests.md) | Upstream `core`, `alloc`, `std`, and `rust-lang/rust` `tests/ui` pass rates on Linux x86-64 and macOS arm64, and the runner |
 | [Engineering notes](docs/engineering-notes.md) | The detailed design and measurement log (unwinding, debug info, Linux, Windows, store internals) |
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 | [x86-64 CPU features](docs/x86-64-cpu-features.md) | Which CPU features run-time detection reports under Forge, which stay masked and why, and `FORGE_X86_EXPOSE` |
-| [Allocator](docs/forge-alloc.md) | `forge-alloc`, a memory allocator for Rust and C programs: use, design, limits and tests |
+| [Forge Alloc](docs/forge-alloc.md) | Opt into the allocator for Rust and Hub builds or use its C and Zig interfaces |
+| [Serialization (Forge Std)](docs/serialization.md) | Use one Rust schema for JSON, YAML and TOML |
+| [JSON](docs/json.md) | Read and write JSON from Rust and use the C ABI |
 
 Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) and [`forge-aarch64`](crates/forge-aarch64/README.md) (AArch64 backend). Design rationale: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Status
 
-Forge ships prebuilt backends for **stable Rust (`1.101.0`, `1.100.1` and `1.99.1`)** and **nightly (`nightly-2026-11-13`)** and picks the matching plugin automatically for the active toolchain (selecting `1.101.0` when `rustup`'s default is `stable` and there is no `rust-toolchain.toml`; projects pinned to `1.100.1`, `1.99.1` or `nightly-2026-11-13` via `rust-toolchain.toml`, `RUSTUP_TOOLCHAIN`, or `forge +<toolchain>` automatically load their matching plugin). On stable toolchains (`1.101.0`, `1.100.1`, `1.99.1`), `RUSTC_BOOTSTRAP=1` is scoped strictly to the wrapped `rustc`/`rustdoc` invocations that load `-Zcodegen-backend=...` (plus Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries when needed) — it is never exposed to the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc` probes. Stable builds are for stable Rust code: because `RUSTC_BOOTSTRAP=1` is set on Forge-compiled crates (and not on build scripts or LLVM-fallback crates), use `forge +nightly-2026-11-13` or a `rust-toolchain.toml` for crates that use `#![feature(...)]`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
+Forge ships prebuilt backends for **stable Rust (`1.101.0`, `1.100.1` and `1.99.1`)** and **nightly (`nightly-2026-11-13`)** and picks the matching plugin automatically for the active toolchain (selecting `1.101.0` when `rustup`'s default is `stable` and there is no `rust-toolchain.toml`; projects pinned to `1.100.1`, `1.99.1` or `nightly-2026-11-13` via `rust-toolchain.toml`, `RUSTUP_TOOLCHAIN`, or `forge +<toolchain>` automatically load their matching plugin). On stable toolchains (`1.101.0`, `1.100.1`, `1.99.1`), `RUSTC_BOOTSTRAP=1` is scoped strictly to the wrapped `rustc`/`rustdoc` invocations that load `-Zcodegen-backend=...` (plus Cargo's internal read-only `-Zunstable-options` config/`--unit-graph` queries when needed). It is never exposed to the main Cargo build, `build.rs`, user proc-macros, LLVM-fallback crates, or `rustc` probes. Stable builds are for stable Rust code: because `RUSTC_BOOTSTRAP=1` is set on Forge-compiled crates (and not on build scripts or LLVM-fallback crates), use `forge +nightly-2026-11-13` or a `rust-toolchain.toml` for crates that use `#![feature(...)]`. Anything Forge cannot compile yet falls back to LLVM, one crate at a time, with one `forge: warning:` line naming the crate and the reason. That fallback covers build scripts, proc-macros by default, and a few crates such as `portable-atomic`'s 128-bit atomics. `forge build --llvm` compiles everything with LLVM.
 
 To develop Forge itself, use the [mise](https://mise.jdx.dev/) tasks (`mise run dev`, `mise run test`, `mise run build` and `mise run clean`), or enter the Nix development shell with `nix develop`. Run the Nix test suite with `nix flake check`.
 

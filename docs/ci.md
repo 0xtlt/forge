@@ -8,58 +8,25 @@ toolchain.
 
 ## Cold builds
 
-A cold build starts with an empty store. Every unit is a miss, so Forge
-compiles it and then hashes the outputs, writes them to the store, and copies
-or clones them into `target/`. Cargo only writes them to `target/`. On a small
-workspace the extra work is visible even when Forge wins. Measured on
-[`synbench`](../bench/compile/synbench) (8 units) on a 4-vCPU x86_64 Linux
-machine with 7.8 GiB RAM, Forge v0.2.0, `rustc 1.102.0-nightly (8eb778d04)`,
-`--release --jobs 2`:
+A cold build compiles each unit, hashes its outputs, writes them to the
+store and restores them into `target/`. The store adds work on a miss.
+Savings in code generation can still shorten the build. For example, a
+[cold release build of ripgrep 15.1.0](benchmarks.md#rust) took 3.892 s
+with Forge 0.3.0 and 7.268 s with Cargo and LLVM on Linux. A one-file edit
+took 0.584 s and 2.333 s respectively.
 
-| Build | Wall | User CPU | Sys CPU |
-|---|---:|---:|---:|
-| `cargo build --release`, fresh target | 7.82 / 8.15 s | 12.45 / 12.88 s | 0.81 / 0.80 s |
-| `forge build --release`, empty store | 5.32 / 4.62 s | 4.91 / 4.80 s | 3.24 / 1.87 s |
-| `forge build --release --llvm`, empty store | 9.72 s | 13.72 s | 3.50 s |
-| `forge build --release --no-store` | 3.60 s | 4.16 s | 1.06 s |
-| `forge build --release`, warm store, fresh target | 0.13 s | 0.02 s | 0.10 s |
-
-Two runs for the repeated rows, one for the controls; the machine is shared, so
-read differences under about 10% as noise. `--llvm` keeps the store and the
-parallel frontend but uses LLVM's backend, the control for "what does the store
-cost with the same code generation?". `--no-store` is the Forge backend without
-store reads or writes.
-
-The store's writes show up as system time: 1.06 s with `--no-store`, 1.87 to
-3.24 s with an empty store. With the same LLVM backend, the store and wrapper
-took 9.72 s against Cargo's 7.82 to 8.15 s.
-
-Wall time is not CPU time. A cold build's critical path is mostly the serial
-chain of build scripts, proc-macros, LLVM-compiled host code and link steps,
-and Forge's backend does not shorten that chain ("Forge's code generation is
-not on that path, apart from the executable", [engineering notes](engineering-notes.md)).
-Forge can spend much less CPU and still finish later. That is what
-[issue #674](https://github.com/0xtlt/forge/issues/674) reports on a 217-unit
-workspace (Apple Silicon, Rust 1.100.1, Forge v0.1.8):
-
-| Command | Wall | User CPU |
-|---|---:|---:|
-| `forge test --workspace --locked` | 84.8 s | 178 s |
-| `cargo +1.100.1 test` | 72.1 s | 268 s |
-
-Forge used 34% less CPU and took 18% more wall time there. The two results are
-consistent: the backend is the saving, the cold store is the overhead, and
-which one dominates depends on the workspace and the critical path. Do not
-treat a cold-cache comparison as Forge's number; measure the second run.
+Compare wall time as well as CPU time on your own runners. Build scripts,
+proc-macros and linking may determine the critical path. To isolate the
+cost of the store, compare Forge with and without `--no-store`. To keep
+the store and change the backend, use `--llvm` with the same frontend
+thread count.
 
 ## Warm builds: keep the store
 
-A store hit skips `rustc` entirely and Forge clones or copies the outputs into
-`target/`. From [issue #674](https://github.com/0xtlt/forge/issues/674), with
-the store warm and a fresh target directory, the same 217-unit workspace built
-in 26.3 s against 53.1 s for Cargo. In the `synbench` measurement above, a warm
-build with a fresh target directory took 0.13 s against 7.82 to 8.15 s for
-Cargo.
+On a hit, Forge skips `rustc` and clones or copies the outputs into
+`target/`. Test this with a fresh target directory and a restored store.
+An unchanged build in an existing target directory can skip compilation
+even when the store is empty.
 
 The store is content-addressed. Each distinct output is one blob at
 `v2/blobs/<aa>/<digest>`, named by the BLAKE3 digest of its content and

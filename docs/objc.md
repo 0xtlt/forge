@@ -10,7 +10,13 @@ make CC="forge cc" CXX="forge c++" OBJC="forge cc" OBJCXX="forge c++"
 FORGE_CC=forge FORGE_CXX=forge forge build --release      # the .m and .mm of build scripts
 ```
 
-Clang (Apple's, or the one `--forge-frontend` names) writes the LLVM IR of the source before optimization. Forge optimizes it, writes the object and keeps it in its store. [`forge cc` and `forge c++`](cli.md#forge-cc-and-forge-c) has the options, the store and the rules for commands with several sources.
+Forge 0.3.0 was tested on Apple Silicon with **Apple Clang 21.0.0** from
+Xcode 27.3. Both drivers select Forge by default for supported builds.
+See [FMDB and simdjson with Foundation](benchmarks.md#objective-c-and-objective-c)
+for build and runtime results. For a mixed project, see the [Forge Hub macOS example](hub.md#run-the-macos-example).
+Use `forge help cc` or `forge help c++` to see the driver options.
+
+Clang (Apple's, or the one `--forge-frontend` names) writes the LLVM IR of the source before optimization. Forge optimizes it, writes the object and keeps it in its store. The [CLI reference](cli.md#forge-cc-and-forge-c) describes driver options, caching and commands with several sources.
 
 ## What is Objective-C
 
@@ -29,15 +35,17 @@ A `.m` file is Objective-C for `forge cc` and for `forge c++`, and a `.mm` or `.
 
 `-O1`, `-O2`, `-O3`, `-Os` and `-Oz` are Forge's, for arm64 and x86-64. Options such as `-fobjc-arc-exceptions`, `-fobjc-weak`, `-fobjc-abi-version=2`, `-fobjc-runtime=macosx-14.0`, `-mmacosx-version-min=`, `-isysroot`, `-F` and `-iframework` go to Clang, and into the key of the object. `-framework` and `-lobjc` are the linker's.
 
-The compiler compiles everything else, with its original command:
+With explicit `-O0` and no debug information or LTO, Forge can compile
+an ordinary object without embedding IR. Use `--forge-explain` to see
+which compiler handled a source.
 
-- `-O0`, as in C;
+Clang handles the following cases with the original arguments.
+
 - `-fmodules` and `@import`: Clang would read modules of its own cache, which the key does not name. `#import <Foundation/Foundation.h>` without `-fmodules` is Forge's;
 - another runtime than Apple's (GNUstep, ObjFW), the old one of 32-bit macOS, and targets other than macOS;
 - garbage collection, and any flag of the module about Objective-C that Forge does not know;
 - inline assembly, `long double` on x86-64, and what else Forge does not compile in C and C++.
 
-`--forge-explain` says which it was.
 
 ## The runtime's contracts
 

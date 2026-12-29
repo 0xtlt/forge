@@ -11,6 +11,14 @@ forge swift build -c release
 forge swift test -c release -Xswiftc -enable-testing
 ```
 
+Forge 0.3.0 was tested on Apple Silicon with **Apple Swift 6.4.4** from
+Xcode 27.3. The [swift-format results](benchmarks.md#swift) cover a cold
+release build, a one-file change, an unchanged build and recursive formatting.
+SwiftPM debug builds stay with Swift. Use
+`forge help swift` and `forge help swiftc` for [Forge options](cli.md#forge-swift-and-forge-swiftc).
+`forge swift --help` and `forge swiftc --help` request the native tools'
+help. For a mixed project, see [the macOS example in Forge Hub](hub.md#run-the-macos-example).
+
 ## How it works
 
 `swiftc -###` prints the plan of a command without running it: one frontend command for each object, then the link. Forge runs that plan, and takes each object from the store when it is there. On a miss, the mode determines which compiler produces the object.

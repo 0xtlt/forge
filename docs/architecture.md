@@ -1,11 +1,16 @@
 # Architecture
 
-Forge has two halves:
+Forge separates the build driver from code generation. The `forge` binary
+wraps Cargo for Rust and provides [language drivers](cli.md#language-drivers)
+for C, C++, Objective-C, Objective-C++, Zig, Go, Swift and Blood. Each driver
+works with the language's own build tools and can reuse results from the
+shared store. [Forge Hub](hub.md) schedules modules and generates bindings
+from typed interfaces. Blood packages currently build as standalone targets.
 
-- **The backend.** `rustc_codegen_forge` is a rustc codegen backend (`-Zcodegen-backend`). It lowers MIR to Forge IR, optimizes it, and writes native objects without LLVM. It compiles only Rust, which keeps every layer small.
-- **The front-end.** `forge` (crate `forge-tool`) is Cargo's `RUSTC_WRAPPER`. It picks the backend for each unit, looks the unit up in the shared store, and otherwise runs rustc and stores what rustc wrote.
-
-The design rationale is in [ARCHITECTURE.md](../ARCHITECTURE.md).
+The compiler core works on a shared SSA representation. Its optimizer and
+backends do not link libLLVM. Several drivers read textual LLVM IR produced
+by external compilers. Go has its own integration with the Go compiler.
+See [ARCHITECTURE.md](../ARCHITECTURE.md) for the design rationale.
 
 ## Crate map
 
@@ -21,33 +26,51 @@ The design rationale is in [ARCHITECTURE.md](../ARCHITECTURE.md).
 | [`forge-interp`](../crates/forge-interp) | Reference interpreter and random program generator, used for differential testing of passes |
 | [`forge`](../crates/forge) | Facade: verify, optimize, parallel code generation, object bytes. `lookup_isa(triple)` picks the backend |
 | [`forge-lto`](../crates/forge-lto) | Link-time optimization over the modules that C and C++ objects carry, without rustc: one module from the objects of a link. The plugin shares its symbol and call rules |
-| [`rustc_codegen_forge`](../crates/rustc_codegen_forge) | The rustc plugin: MIR → Forge IR, rustc integration, whole-program LTO |
-| [`forge-tool`](../crates/forge-tool) | The `forge` binary: Cargo front-end, rustc wrapper, store, built-in tools, IR tools |
-| [`forge-alloc-core`](../crates/forge-alloc-core), [`-os`](../crates/forge-alloc-os), [`-abi`](../crates/forge-alloc-abi) | Memory allocator for Rust and C programs, on its own so far: see [The Forge allocator](forge-alloc.md) |
+| [`rustc_codegen_forge`](../crates/rustc_codegen_forge) | The rustc plugin: MIR -> Forge IR, rustc integration, whole-program LTO |
+| [`forge-tool`](../crates/forge-tool) | Cargo wrapper, shared store, IR tools and drivers for `cc`, `c++`, `zig`, `go`, `swift`, `swiftc` and `blood`. `hub` builds module graphs and `std` manages optional libraries |
+| [`forge-llvm-ir`](../crates/forge-llvm-ir) | Parses textual LLVM IR in Rust, checks target and ABI constraints and lowers supported constructs to Forge IR |
+| [`forge-cc-native`](../crates/forge-cc-native) | Experimental standalone C frontend for LP64 targets. It parses C directly, separately from the Clang-based `forge cc` driver |
+| [`forge-iface`](../crates/forge-iface) | Validates Hub contracts, computes layouts and fingerprints, and generates bindings |
+| [`forge-alloc-core`](../crates/forge-alloc-core), [`forge-alloc-os`](../crates/forge-alloc-os), [`forge-alloc-abi`](../crates/forge-alloc-abi) | [Forge Alloc](forge-alloc.md) engine, operating system support, Rust and C entry points |
+| [`forge-std`](../crates/forge-std), [`forge-rt`](../crates/forge-rt) | [Forge Std](serialization.md) format selection and shared `CompactStr` string type |
+| [`forge-serde`](../crates/forge-serde), [`forge-serde-derive`](../crates/forge-serde-derive) | Serialization and deserialization traits and derive macros |
+| [`forge-json`](../crates/forge-json), [`forge-std-json`](../crates/forge-std-json) | [JSON](json.md) implementation and its versioned C ABI |
+| [`forge-yaml`](../crates/forge-yaml), [`forge-toml`](../crates/forge-toml) | YAML and TOML readers and writers |
 
 ## Compilation pipeline
 
 ```text
- rustc        parse, typeck, borrowck, MIR opts, monomorphization, CGU partitioning
-   │  MIR per mono item
-   ▼
- rustc_codegen_forge    MIR → Forge IR (per CGU, on rustc's thread pool)
-   │  forge_ir::Module
-   ▼
- forge::compile_module  per CGU, on rustc_codegen_ssa worker threads
-   ├─ forge-opt         early pipeline (inlining, SROA, CSE, ...), late pipeline
-   ├─ forge-codegen     legalization, register allocation
-   ├─ forge-aarch64  ┐
-   ├─ forge-x86_64   ├─ instruction selection, ABI, frame layout, direct encoding
-   ├─ forge-wasm     ┘
-   └─ forge-object      Mach-O / ELF / COFF (wasm objects from forge-wasm)
-   ▼
- .o files → rustc's normal linker invocation
+forge-tool
+  +- Cargo, language drivers and the shared store
+  +- Forge Hub -> forge-iface -> bindings and module builds
+
+Inputs to Forge SSA IR
+  Rust                                -> rustc MIR -> rustc_codegen_forge
+  C, C++, Objective-C, Objective-C++  -> Clang -> forge-llvm-ir
+  Zig, Swift, Blood                   -> native frontend -> forge-llvm-ir
+  Go                                  -> compiler overlay -> selected Go SSA
+  C (experimental)                    -> forge-cc-native
+
+Forge SSA IR -> forge-opt
+  +- forge-codegen -> forge-aarch64 or forge-x86_64
+  |    +- forge-object -> Mach-O, ELF or COFF
+  +- forge-wasm -> relocatable WebAssembly objects
 ```
 
-Choices that keep it fast:
+The available targets depend on the driver. Each native build tool keeps
+control of linking. All nine drivers use Forge by default for supported
+builds. [Go](go.md) sends eligible functions to Forge and keeps its object
+format, runtime metadata and linker. [Swift](swift.md) uses Forge for
+supported optimized jobs and keeps ordinary debug builds with Swift.
+[Forge Alloc](forge-alloc.md) and [Forge Std](serialization.md) are optional
+libraries, independent of the choice of frontend.
 
-- **Rust-only IR.** No generic metadata or debug intrinsics. Unwinding is one terminator (`invoke`) after an ordinary call. Each instruction is a fixed-size enum, and variable-length operands share one pool.
+For Rust, `rustc` handles parsing, type checking, borrow checking,
+monomorphization and codegen unit (CGU) partitioning. The plugin lowers
+MIR to `forge_ir::Module` per CGU. `forge::compile_module` runs on
+`rustc_codegen_ssa` workers and hands objects back to rustc for linking.
+
+- **Shared IR.** Unwinding uses one terminator (`invoke`) after an ordinary call. Each instruction is a fixed-size enum, and variable-length operands share one pool.
 - **Reuse rustc's MIR optimizer.** rustc already inlines and does GVN and SROA on MIR. Forge's passes handle what MIR cannot: CSE on address arithmetic, inlining after monomorphization, mem2reg after inlining, LICM, bounds-check elimination.
 - **Crate-wide optimization.** Optimized builds use rustc's local-ThinLTO hooks: the CGUs come back unoptimized and are linked into one module, so inlining crosses CGU boundaries and duplicated `#[inline]` bodies are optimized once.
 - **Parallelism.** Each CGU is lowered on rustc's thread pool and compiled on a worker. Functions inside a module are independent, so the backend also fans out per function. Threads come from a jobserver shared by every `forge` build on the machine.
@@ -60,12 +83,12 @@ Adding a target means writing a new `forge-<isa>` crate that implements `TargetI
 `forge` sets itself as Cargo's `RUSTC_WRAPPER`, like sccache does. Cargo keeps doing dependency resolution, scheduling, fingerprints and build scripts. `forge` sees every rustc invocation, so it can choose the backend per crate and fall back to LLVM for a crate it cannot compile.
 
 - **The store** (`~/.forge/store`) holds one blob per distinct content and one manifest per unit. Files are cloned in and out with APFS `clonefile` on macOS, `FICLONE` on Linux filesystems with reflinks and block cloning on Windows ReFS (Dev Drive), so a hit costs no disk space. Other filesystems copy.
-- **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
+- **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's output (see [Security -> What the key covers](security.md#what-the-key-covers)).
 - **Workspaces across checkouts.** In store keys, the workspace root is normalized to `/forge-workspace`; in compiler outputs and debug info, it is remapped to `.` so debuggers resolve sources directly from any checkout without configuration. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
 - **Native C/C++ cache.** On Unix, the objects that build scripts compile with `cc`, `clang`, `gcc` (and their C++ variants) are cached in `$FORGE_HOME/native-cache`. If `ccache` is on `PATH`, Forge uses it instead.
 - **Zig working caches.** Cargo scripts can reuse private, locked Zig caches on Unix. Forge keeps the requested install path and runs the build graph unless it can verify a closed installation recipe. See [Zig builds from Cargo scripts](cli.md#zig-builds-from-cargo-scripts).
 
-Full design notes: [Engineering notes → Design](engineering-notes.md#design).
+Full design notes: [Engineering notes -> Design](engineering-notes.md#design).
 
 ## Whole-program LTO
 
@@ -147,7 +170,7 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1`, `FORGE_X86_NO_DISPATCH_COPIES=1` | Turn off x86-64 emitter optimizations |
 | `FORGE_NO_INT_SCHED=1`, `FORGE_NO_CCMP_GUARD=1`, `FORGE_NO_EDGE_CSEL=1`, `FORGE_NO_EDGE_COPY_HOIST=1`, `FORGE_NO_NARROW_PEEPHOLE=1` | Turn off AArch64 emitter optimizations |
 
-Every optimizer and emitter switch, with its exact effect and source location, is listed in [Engineering notes → Use it](engineering-notes.md#use-it).
+Every optimizer and emitter switch, with its exact effect and source location, is listed in [Engineering notes -> Use it](engineering-notes.md#use-it).
 
 ## Using the plugin without `forge`
 
