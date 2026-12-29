@@ -1,6 +1,6 @@
 //! Avoid a second frontend invocation for a self-contained release build.
 //! A miss is only a request for Blood to decide. Never use this for a run,
-//! a workspace, an external input or a diagnostic mode.
+//! an external input or a diagnostic mode.
 use super::super::{Job, cc::Link};
 use super::{FileIdentity, Hasher, Members, Product, State, write};
 use std::fs;
@@ -9,8 +9,31 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(in crate::forge_blood) mod objects;
+pub(in crate::forge_blood) mod system;
+mod workspace;
 
 pub(super) const RECEIPT: &str = "unchanged";
+const NATIVE_ONLY: &str = "native-only";
+const SOURCES: &str = "workspace-sources";
+
+struct Workspace {
+    paths: Vec<PathBuf>,
+    program: String,
+    content: Option<String>,
+}
+
+pub(in crate::forge_blood) fn output_lock(job: &Job<'_>) -> Option<fs::File> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !job.run && !job.script && !absent(Path::new("workspace.blood")) {
+        let pair = job.opts.rest.windows(2).find(|args| args[0] == "-o")?;
+        let lock = workspace::lock_output(Path::new(&pair[1]))?;
+        // Blood can outlive Forge and still publish this output.
+        crate::scheduler::share_with_children(&lock);
+        return Some(lock);
+    }
+    let _ = job;
+    None
+}
 
 pub(in crate::forge_blood) struct Inputs {
     digest: String,
@@ -20,6 +43,7 @@ pub(in crate::forge_blood) struct Inputs {
     // These identities retain ctime, unlike the stable receipt key.
     packs: Vec<(FileIdentity, String)>,
     archives: Vec<PathBuf>,
+    workspace: Option<Workspace>,
     // A native link plan is eligible only with an unambiguous tool.
     pub(in crate::forge_blood) linker: Option<PathBuf>,
 }
@@ -35,7 +59,7 @@ fn files(path: &Path) -> Option<Vec<PathBuf>> {
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    list.sort_unstable();
+    list.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     Some(list)
 }
 
@@ -374,21 +398,27 @@ impl Inputs {
             return None;
         }
         let cwd = std::env::current_dir().ok()?;
+        let workspace = !absent(&cwd.join("workspace.blood"));
         for dir in cwd.ancestors() {
             for name in ["workspace.blood", ".blood-version", "blood-toolchain"] {
+                if name == "workspace.blood" && dir == cwd {
+                    continue;
+                }
                 if !absent(&dir.join(name)) {
                     return None;
                 }
             }
         }
-        let mut h = Hasher::derive_key("forge blood standalone inputs v3");
+        let mut h = Hasher::derive_key("forge blood release inputs v4");
         let mut env = std::collections::BTreeMap::new();
         for (k, v) in std::env::vars_os() {
             let key = k.to_str()?;
             let allowed = match key {
                 "BLOOD_CPU" | "BLOOD_CALLS" | "BLOOD_JOBS" => true,
+                "BLOOD_DIR" => job.blood.parent() == Some(Path::new(&v)),
                 "BLOOD_TOOLCHAIN" => v == "local",
                 "BLOOD_TOOLCHAIN_AUTO" => v == "0",
+                "LD_PRELOAD" | "LD_AUDIT" | "LD_DEBUG" | "LLD_REPRODUCE" => false,
                 _ => !key.starts_with("BLOOD_") && !key.starts_with("B2_"),
             };
             if !allowed {
@@ -400,6 +430,7 @@ impl Inputs {
                 || matches!(
                     key,
                     "PATH"
+                        | "LLD_VERSION"
                         | "LIBRARY_PATH"
                         | "LD_LIBRARY_PATH"
                         | "LD_RUN_PATH"
@@ -435,6 +466,11 @@ impl Inputs {
                         | "DEVELOPER_DIR"
                         | "HOME"
                         | "XDG_CACHE_HOME"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                        | "LC_MESSAGES"
+                        | "LC_CTYPE"
+                        | "TMPDIR"
                         | "LANG"
                         | "LC_ALL"
                         | "NO_COLOR"
@@ -463,14 +499,27 @@ impl Inputs {
         let mut packs = Vec::new();
         let mut archives = Vec::new();
         standard(&std, &mut h, &mut packs, &mut archives, 10)?;
-        let manifest = cwd.join("package.blood");
-        if regular(&manifest)?.len() > 4 * 1024 * 1024 {
-            return None;
-        }
-        let source = fs::read_to_string(manifest).ok()?;
-        let message = format!("ok: built {} -> {file}\n", entry(&source, requested)?);
-        h.field(source);
-        sources(&cwd, Some(file), 10, &mut (16 * 1024 * 1024), &mut h)?;
+        let (entry, workspace) = if workspace {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return None;
+            }
+            let name = requested?;
+            (
+                name.to_owned(),
+                Some(workspace::snapshot(&cwd, name, file, &mut h)?),
+            )
+        } else {
+            let manifest = cwd.join("package.blood");
+            if regular(&manifest)?.len() > 4 * 1024 * 1024 {
+                return None;
+            }
+            let source = fs::read_to_string(manifest).ok()?;
+            let entry = entry(&source, requested)?.to_owned();
+            h.field(source);
+            sources(&cwd, Some(file), 10, &mut (16 * 1024 * 1024), &mut h)?;
+            (entry, None)
+        };
+        let message = format!("ok: built {entry} -> {file}\n");
         let linker = linker()?;
         hash_linker(&linker, &mut h)?;
         // Clang can prefer a sibling to Blood's PATH lookup.
@@ -483,14 +532,58 @@ impl Inputs {
         if ambiguous {
             hash_linker(&sibling, &mut h)?;
         }
+        let workspace = if let Some(paths) = workspace {
+            // The state key covers driver contents. Bind a workspace
+            // receipt to these installations too, as for Clang and LLD.
+            let forge = std::env::current_exe().ok()?;
+            for tool in [job.blood, &forge] {
+                h.field(tool.as_os_str().as_encoded_bytes());
+                h.field(FileIdentity::from_path(tool)?.stamp_string());
+            }
+            let program = super::super::cc::program_key(&job.clang, &linker)?;
+            h.field(&program);
+            Some(Workspace {
+                paths,
+                program,
+                content: None,
+            })
+        } else {
+            None
+        };
         Some(Self {
             digest: h.hex(),
+            workspace,
             message,
             output: file.clone(),
             packs,
             archives,
             linker: (!ambiguous).then_some(linker),
         })
+    }
+
+    pub(in crate::forge_blood) fn workspace(&self) -> bool {
+        self.workspace.is_some()
+    }
+
+    pub(in crate::forge_blood) fn enable_workspace(&mut self, dir: &Path) -> std::io::Result<()> {
+        if let Some(workspace) = &mut self.workspace {
+            workspace.content = workspace::closed(&workspace.paths);
+            if workspace.content.is_some() {
+                fs::write(
+                    dir.join(system::ENABLED),
+                    serde_json::to_vec(&self.archives)?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // A previous attempt can decline a workspace even after a successful
+    // link. Let Blood check its own receipt in that case. This hint never
+    // authorizes a shortcut, and any change gives the check a fresh chance.
+    pub(super) fn needs_link(&self, build: &Path) -> bool {
+        self.workspace()
+            && !fs::read_to_string(build.join(NATIVE_ONLY)).is_ok_and(|s| s == self.digest)
     }
 
     pub(super) fn pack_digest(&self, id: FileIdentity) -> Option<String> {
@@ -502,9 +595,19 @@ impl Inputs {
 
     fn key(&self, state: &State, product: &Product) -> Option<String> {
         let build = state.build();
-        let mut h = Hasher::derive_key("forge blood standalone receipt v1");
+        let mut h = Hasher::derive_key("forge blood release receipt v2");
         h.field(&self.digest);
         h.field(&self.message);
+        if self.workspace() {
+            // This digest was measured under read leases on both sides
+            // of the link. The inventory binds it to those file versions.
+            let sources = fs::read_to_string(build.join(SOURCES)).ok()?;
+            if !super::valid_blob_id(&sources) {
+                return None;
+            }
+            h.field(sources);
+            h.field(system::check(&build)?);
+        }
         h.field(build.as_os_str().as_encoded_bytes());
         if product.path != std::env::current_dir().ok()?.join(&self.output) {
             return None;
@@ -520,21 +623,39 @@ impl Inputs {
         Some(h.hex())
     }
 
-    pub(in crate::forge_blood) fn hit(&self, state: &State) -> Option<(Members, Link)> {
+    pub(in crate::forge_blood) fn hit(
+        &self,
+        state: &State,
+        job: &Job<'_>,
+    ) -> Option<(Members, Link)> {
         // Authenticate and consume the same product record, including
         // the executable digest and the list of application objects.
         let product = state.product()?;
-        let link = match fs::read_to_string(state.build().join(RECEIPT)) {
-            Ok(saved) if self.key(state, &product)? == saved => Link::Native,
+        let receipt = fs::read_to_string(state.build().join(RECEIPT));
+        let link = match &receipt {
+            Ok(saved) if self.key(state, &product)? == *saved => Link::Native,
             Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound && self.relinked(state, &product) =>
+                if !self.workspace()
+                    && e.kind() == std::io::ErrorKind::NotFound
+                    && self.relinked(state, &product) =>
             {
                 Link::Restored
             }
             _ => return None,
         };
-        let objects = state.retained_objects(product)?;
-        for (name, hash, by) in &objects {
+        // Workspace sources use settled file identities. Always rehash
+        // the executable itself, independently of any saved product stamp.
+        let seen = (!self.workspace()).then(|| state.build().join("seen"));
+        let image = super::verified_file(
+            &product.path,
+            &product.digest,
+            seen.as_deref(),
+            Some(product.mode),
+        )?;
+        if product.objects.is_empty() {
+            return None;
+        }
+        for (name, hash, by) in &product.objects {
             if name.is_empty()
                 || !super::valid_blob_id(hash)
                 || super::attested(state.dir(), hash).as_ref() != Some(by)
@@ -542,20 +663,62 @@ impl Inputs {
                 return None;
             }
         }
-        Some((objects, link))
+        // Never combine an earlier input inventory with a later repair
+        // of a damaged output. Hold the original descriptor throughout.
+        if self.workspace() && Inputs::read(job)?.key(state, &product)? != receipt.ok()? {
+            return None;
+        }
+        image.still_named(&product.path)?;
+        Some((product.objects, link))
     }
 
     pub(in crate::forge_blood) fn save(&mut self, state: &State, job: &Job<'_>, dir: &Path) {
+        // Only a new checked ELF link with no foreign compilation can
+        // certify a workspace. A previous native receipt is insufficient.
+        let build = state.build();
+        if let Some(workspace) = &self.workspace {
+            if regular(&dir.join("linked")).is_none() || state.product().is_none() {
+                return;
+            }
+            let _ = write(&build.join(NATIVE_ONLY), self.digest.as_bytes());
+            let Some(content) = &workspace.content else {
+                return;
+            };
+            if !absent(&dir.join("foreign-job"))
+                || system::save(dir, &build).is_none()
+                || linker()
+                    .and_then(|path| {
+                        super::super::cc::confirm_program(
+                            dir,
+                            &job.clang,
+                            &path,
+                            &workspace.program,
+                        )
+                    })
+                    .is_none()
+                || workspace::closed(&workspace.paths).as_ref() != Some(content)
+                || write(&build.join(SOURCES), content.as_bytes()).is_err()
+            {
+                return;
+            }
+        }
         if fs::read(dir.join("report")).is_ok_and(|s| s == self.message.as_bytes())
             && fs::metadata(dir.join("diagnostics")).is_ok_and(|m| m.len() == 0)
             && let Some(now) = Inputs::read(job)
             && now.digest == self.digest
             && let Some(product) = state.product()
             && let Some(key) = self.key(state, &product)
+            && (!self.workspace()
+                || super::verified_file(&product.path, &product.digest, None, Some(product.mode))
+                    .is_some())
         {
             self.packs = now.packs;
-            let _ = write(&state.build().join(RECEIPT), key.as_bytes());
-            let _ = self.index_objects(state, dir);
+            let saved = write(&build.join(RECEIPT), key.as_bytes());
+            if !self.workspace() {
+                let _ = self.index_objects(state, dir);
+            } else if saved.is_ok() {
+                let _ = fs::remove_file(build.join(NATIVE_ONLY));
+            }
         }
     }
 

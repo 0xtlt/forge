@@ -15,7 +15,7 @@ use crate::store::Store;
 use forge::ir::{OptSize, c_payload::SourceLang};
 use object::{Object, ObjectSymbol};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write as _};
@@ -28,7 +28,7 @@ pub(super) const DRIVER: &str = "forge-blood-clang";
 pub(super) const HELPER: &str = "forge-blood-cc";
 mod direct;
 mod lto;
-pub(super) use direct::HELPER as LINKER;
+pub(super) use direct::{HELPER as LINKER, confirm_program, program_key};
 pub(super) const RUNNER: &str = "forge-blood-run";
 const OBJECTS: Objects = Objects {
     crate_name: "blood",
@@ -631,9 +631,9 @@ fn job(dir: &Path, args: &[String], linker: bool) -> io::Result<i32> {
             .invoke(&config, dir, args);
     }
     if let Some(direct) = &config.direct
-        && let Some(code) = direct.probe(&config.clang, args)
+        && let Some(code) = direct.probe(dir, &config.clang, args)
     {
-        return Ok(code);
+        return code;
     }
     let mut clang = Command::new(&config.clang);
     clang.args(args);
@@ -714,6 +714,14 @@ fn job(dir: &Path, args: &[String], linker: bool) -> io::Result<i32> {
         io::stdout().write_all(&result.stdout)?;
         io::stderr().write_all(&result.stderr)?;
         return Ok(exit_code(result.status));
+    }
+    // A native compile could read a header outside the workspace. Its
+    // inputs cannot be certified by the local source inventory.
+    if args != ["--version"]
+        && args != ["-v", "--target=x86_64-unknown-linux-gnu"]
+        && dir.join(reuse::unchanged::system::ENABLED).is_file()
+    {
+        fs::write(dir.join("foreign-job"), [])?;
     }
     // Clang still handles other probes, native sources and support
     // units that cannot be represented in Forge IR.
@@ -960,6 +968,9 @@ impl Config {
             && let Some((by, _)) = OBJECTS.restore(store, key, dest)
             && by == "Forge support"
         {
+            if let Some(state) = &self.state {
+                reuse::attest(state, &hash::hex_of(&fs::read(dest)?), &by)?;
+            }
             return Ok(Some(0));
         }
         let Ok((opt @ 1..=3, size)) = level(flags, &ir) else {
@@ -974,6 +985,9 @@ impl Config {
             Err(Failure::Refused { .. }) => return Ok(None),
         };
         write_object(dest, &made.object)?;
+        if let Some(state) = &self.state {
+            reuse::attest(state, &hash::hex_of(&made.object), "Forge support")?;
+        }
         if let Some((store, key)) = cache {
             let _ = OBJECTS.put(&store, &key, &made.object, "Forge support", &[]);
         }
@@ -1096,7 +1110,7 @@ fn link(
     response: Option<Response<'_>>,
     flags: &[String],
 ) -> io::Result<i32> {
-    use reuse::unchanged::objects as linked;
+    use reuse::unchanged::{objects as linked, system};
     let paths = link_objects(response.as_ref(), flags)?;
     let inputs = response.map(|r| r.inputs);
     let recipe = config
@@ -1104,7 +1118,8 @@ fn link(
         .then(|| linked::recipe(inputs, flags))
         .flatten();
     let mut batch = (recipe.is_some() && config.imports).then(lto::Batch::default);
-    let (mut receipt, objects) = verify_link(config, dir, &paths, &mut batch)?;
+    let mut covered = BTreeSet::new();
+    let (mut receipt, objects) = verify_link(config, dir, &paths, &mut batch, &mut covered)?;
     let mut replacements = BTreeMap::new();
     if let Some((_, inputs_to_link)) = recipe {
         if let Some(changes) = batch.and_then(|b| b.stage(dir))
@@ -1123,10 +1138,22 @@ fn link(
     if let (Some(state), None) = (&config.state, &config.runner) {
         reuse::relink(state)?;
     }
+    let workspace = dir.join(system::ENABLED).is_file();
+    let audit = (workspace
+        && inputs.is_none()
+        && recipe.is_some_and(|(_, files)| system::covered(dir, dest, files, &covered).is_some()))
+    .then(|| {
+        command.arg(format!(
+            "--dependency-file={}",
+            dir.join(system::DEPFILE).display()
+        ));
+        std::time::SystemTime::now()
+    });
     // Verification precedes the link. Only the optional index can
     // overlap it, and the parent publishes it only after success.
     let status = crate::ir_front_end::spawn_and_wait_with(&mut command, || {
-        if let Some((thread_libs, paths)) = recipe
+        if !workspace
+            && let Some((thread_libs, paths)) = recipe
             && dir.join("diagnostics").is_file()
         {
             let _ = linked::record(dir, thread_libs, paths, &replacements);
@@ -1135,6 +1162,9 @@ fn link(
     if status.success() {
         if abandoned(dir) {
             return Err(io::Error::other("Forge was killed, its link is dropped"));
+        }
+        if let (Some(start), Some((_, paths))) = (audit, recipe) {
+            let _ = system::record(dir, start, dest, flags, paths, &replacements);
         }
         if recipe.is_some() && linked::layout(Path::new(dest)).is_some() {
             receipt.push_str("\ncoalesced adjacent ELF loads");
@@ -1211,11 +1241,12 @@ fn check_standard_archive(input: &str) -> io::Result<()> {
 /// digest, from an earlier one in the same state. All those of this build
 /// must be there. A support object (even one defining C main) cannot attest
 /// to a Blood application. A cache hit must satisfy the same check as a miss.
-fn verify_link(
+fn verify_link<'a>(
     config: &Config,
     dir: &Path,
-    paths: &[&str],
+    paths: &[&'a str],
     batch: &mut Option<lto::Batch>,
+    covered: &mut BTreeSet<&'a str>,
 ) -> io::Result<(String, Members)> {
     let mut expected = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
@@ -1229,11 +1260,16 @@ fn verify_link(
     for &input in paths {
         let bytes = fs::read(input)?;
         let obj = object::File::parse(&*bytes).map_err(io::Error::other)?;
-        let Some(name) = definitions(&obj).find(|name| application_symbol(name)) else {
-            continue;
-        };
         let digest = hash::hex_of(&bytes);
         let state = config.state.as_deref();
+        let Some(name) = definitions(&obj).find(|name| application_symbol(name)) else {
+            // A native object retained by Blood need not queue a compiler
+            // job this time. Require actual support IR provenance.
+            if state.and_then(|s| reuse::attested(s, &digest)).as_deref() == Some("Forge support") {
+                covered.insert(input);
+            }
+            continue;
+        };
         let by = if let Some(line) = expected.remove(&digest) {
             let by = if line.starts_with("Clang ") {
                 "Clang"
@@ -1255,6 +1291,7 @@ fn verify_link(
             return Err(io::Error::other(why));
         };
         let forge = by == "Forge";
+        covered.insert(input);
         objects.push((name.to_owned(), digest, by));
         if let Some(units) = batch
             && (!forge || !units.add(input, bytes))

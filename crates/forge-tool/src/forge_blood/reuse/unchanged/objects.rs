@@ -316,7 +316,7 @@ impl Inputs {
         state: &State,
         job: &Job<'_>,
     ) -> Option<Members> {
-        if !absent(Path::new(&self.output)) {
+        if self.workspace() || !absent(Path::new(&self.output)) {
             return None;
         }
         let store = Store::open(&Store::default_root()).ok()?;

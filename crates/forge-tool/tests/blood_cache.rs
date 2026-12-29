@@ -267,6 +267,330 @@ mod standalone {
         assert_ne!(old.metadata().unwrap().ino(), app.metadata().unwrap().ino());
     }
 
+    fn workspace(name: &str) -> Option<(Package, Command)> {
+        let (p, mut cmd) = release_at(name, Some("app.main"))?;
+        let search = p.0.join("lib");
+        fs::create_dir(&search).unwrap();
+        cmd.env("LIBRARY_PATH", &search);
+        cmd.env("BLOOD_DIR", p.0.join("bin"));
+        let work = p.0.join("work");
+        let app = work.join("apps/counter");
+        let lib = work.join("pkg/math/calc");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+        fs::rename(work.join("main.blood"), app.join("main.blood")).unwrap();
+        let math = lib.join("math.blood");
+        fs::rename(work.join("math.blood"), &math).unwrap();
+        fs::write(work.join("package.blood"), "Package { name: \"root\" }\n").unwrap();
+        fs::write(
+            work.join("workspace.blood"),
+            "Workspace { members: [\"apps/*\", \"pkg/**\"] }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("package.blood"),
+            r#"Package {
+    name: "counter"
+    entry: "app.main"
+    deps: [Dep { name: "calc" }]
+}"#,
+        )
+        .unwrap();
+        fs::write(lib.join("package.blood"), "Package { name: \"calc\" }\n").unwrap();
+        Some((p, cmd))
+    }
+
+    // The workspace shortcut requires a versioned ELF pair in one
+    // directory. Check the installed tools independently of Forge's log.
+    #[cfg(target_arch = "x86_64")]
+    fn workspace_pair() -> Option<()> {
+        use std::io::Read;
+        let path = std::env::var_os("PATH")?;
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        if dirs.iter().any(|d| !d.is_absolute()) {
+            return None;
+        }
+        let executable = |p: &Path| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        };
+        let mut newest = None;
+        for dir in &dirs {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if let Some(version) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("clang-"))
+                    .and_then(|s| s.parse::<u32>().ok())
+                    && newest.as_ref().is_none_or(|(n, _)| version > *n)
+                    && executable(&entry.path())
+                {
+                    newest = Some((version, entry.path()));
+                }
+            }
+        }
+        let (version @ 16..=23, clang) = newest? else {
+            return None;
+        };
+        let lld = (16..=23).rev().find_map(|v| {
+            dirs.iter()
+                .map(|d| d.join(format!("ld.lld-{v}")))
+                .find(|p| executable(p))
+        })?;
+        let name = format!("ld.lld-{version}");
+        if lld != clang.with_file_name(&name) {
+            return None;
+        }
+        for path in [&clang, &lld] {
+            let mut magic = [0; 4];
+            fs::File::open(path).ok()?.read_exact(&mut magic).ok()?;
+            if &magic != b"\x7fELF" {
+                return None;
+            }
+        }
+        let result = Command::new(clang)
+            .arg("--target=x86_64-unknown-linux-gnu")
+            .arg(format!("-print-prog-name={name}"))
+            .arg("-v")
+            .output()
+            .ok()?;
+        let verbose = String::from_utf8_lossy(&result.stderr);
+        (result.status.success()
+            && result.stdout == format!("{}\n", lld.display()).as_bytes()
+            && ![
+                "Configuration file:",
+                "configuration file directory:",
+                "warning:",
+                "error:",
+            ]
+            .iter()
+            .any(|s| verbose.contains(s)))
+        .then_some(())
+    }
+
+    #[test]
+    fn local_workspace_can_build_without_a_shortcut() {
+        let Some((p, mut cmd)) = workspace("ordinary") else {
+            return;
+        };
+        // A compiler override also exercises the fallback on a host with
+        // a matching pair. Other architectures always use the frontend.
+        #[cfg(target_arch = "x86_64")]
+        if workspace_pair().is_some() {
+            cmd.env("BLOOD_CC", "clang");
+        }
+        for _ in 0..2 {
+            let log = build(&mut cmd);
+            assert!(!log.contains(SHORTCUT), "{log}");
+        }
+        let out = Command::new(p.0.join("work/app"))
+            .arg("10")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"total=20\n");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn workspace_distinguishes_lld_version_and_honors_each_reproduction_request() {
+        let Some((p, mut cmd)) = workspace_pair().and_then(|()| workspace("lld-env")) else {
+            return;
+        };
+        cmd.env_remove("LLD_VERSION").env_remove("LLD_REPRODUCE");
+        warm(&mut cmd);
+        let version = "forge-blood-version-test";
+        relink(cmd.env("LLD_VERSION", version));
+        let image = fs::read(p.0.join("work/app")).unwrap();
+        assert!(
+            image
+                .windows(version.len())
+                .any(|window| window == version.as_bytes())
+        );
+        warm(&mut cmd);
+        warm(cmd.env_remove("LLD_VERSION"));
+        let archive = p.0.join("reproduce.tar");
+        cmd.env("LLD_REPRODUCE", &archive);
+        for _ in 0..2 {
+            relink(&mut cmd);
+            assert!(archive.metadata().unwrap().len() > 512);
+            fs::remove_file(&archive).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn local_workspace_rejects_a_repaired_image_after_a_coordinated_source_edit() {
+        use std::os::fd::AsRawFd;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let Some((p, mut cmd)) = workspace_pair().and_then(|()| workspace("race")) else {
+            return;
+        };
+        warm(&mut cmd);
+        let work = p.0.join("work");
+        let exe = work.join("app");
+        let image = fs::read(&exe).unwrap();
+        fs::write(&exe, b"damaged").unwrap();
+
+        // Opening the receipt is after the first inventory and before
+        // opening the image. A write lease makes this a deterministic
+        // barrier without a sleep or a test hook in the compiler.
+        let state = only_dir(&p.0.join("store/blood"));
+        let build = only_dir(&state.join("builds"));
+        let barrier = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(build.join("unchanged"))
+            .unwrap();
+        let fd = barrier.as_raw_fd();
+        const SETSIG: libc::c_int = 10; // F_SETSIG on Linux x86-64.
+        // SAFETY: fd stays open until the lease is dropped below.
+        unsafe {
+            assert_eq!(libc::fcntl(fd, SETSIG, libc::SIGURG), 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        // SAFETY: a query on the same live descriptor.
+        while unsafe { libc::fcntl(fd, libc::F_GETLEASE) } == libc::F_WRLCK {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "did not check the receipt"
+            );
+            if start.elapsed() > Duration::from_secs(15) {
+                drop(barrier);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("receipt barrier was not reached");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let math = work.join("pkg/math/calc/math.blood");
+        let old = fs::read_to_string(&math).unwrap();
+        fs::write(&math, old.replace("== 0", "== 1")).unwrap();
+        fs::write(&exe, image).unwrap();
+        drop(barrier);
+        let out = child.wait_with_output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && !log.contains(SHORTCUT), "{log}");
+        let out = Command::new(exe).arg("10").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"total=25\n");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn local_workspace_rechecks_dependencies_members_and_the_retained_image() {
+        let Some((p, mut cmd)) = workspace_pair().and_then(|()| workspace("local")) else {
+            return;
+        };
+        let work = p.0.join("work");
+        let lib = work.join("pkg/math/calc");
+        let math = lib.join("math.blood");
+        let search = p.0.join("lib");
+        let exe = work.join("app");
+        let check = |expected: &[u8]| {
+            let out = Command::new(&exe).arg("10").output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout, expected);
+        };
+        warm(&mut cmd);
+        check(b"total=20\n");
+        let before = exe.metadata().unwrap();
+        assert!(build(&mut cmd).contains(SHORTCUT));
+        let after = exe.metadata().unwrap();
+        assert_eq!(
+            (before.ino(), before.ctime(), before.ctime_nsec()),
+            (after.ino(), after.ctime(), after.ctime_nsec())
+        );
+        // A new installation or manifest at the same path must invalidate
+        // the shortcut, even when its bytes and mtime haven't changed.
+        for path in [
+            p.0.join("bin/blood"),
+            work.join("workspace.blood"),
+            work.join("package.blood"),
+        ] {
+            let copy = path.with_extension("new");
+            fs::copy(&path, &copy).unwrap();
+            fs::File::open(&copy)
+                .unwrap()
+                .set_modified(path.metadata().unwrap().modified().unwrap())
+                .unwrap();
+            fs::rename(copy, path).unwrap();
+            relink(&mut cmd);
+            warm(&mut cmd);
+        }
+        let stamp = math.metadata().unwrap().modified().unwrap();
+        fs::write(
+            &math,
+            fs::read_to_string(&math).unwrap().replace("== 0", "== 1"),
+        )
+        .unwrap();
+        fs::File::open(&math).unwrap().set_modified(stamp).unwrap();
+        relink(&mut cmd);
+        check(b"total=25\n");
+        warm(&mut cmd);
+        relink(cmd.env("SOURCE_DATE_EPOCH", "12"));
+        warm(&mut cmd);
+        // A new library can shadow the previous choice on a stable search path.
+        fs::write(search.join("libm.a"), b"!<arch>\n").unwrap();
+        relink(&mut cmd);
+        warm(&mut cmd);
+        // A directory override must still name this verified installation.
+        assert!(!build(cmd.env("BLOOD_DIR", &work)).contains(SHORTCUT));
+        warm(cmd.env("BLOOD_DIR", p.0.join("bin")));
+        let another = work.join("apps/other");
+        fs::create_dir(&another).unwrap();
+        fs::write(
+            another.join("package.blood"),
+            "Package { name: \"other\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            another.join("other.blood"),
+            "namespace other\npub fn value() -> u8 { 1 }\n",
+        )
+        .unwrap();
+        relink(&mut cmd);
+        warm(&mut cmd);
+        let stamp = exe.metadata().unwrap().modified().unwrap();
+        let image = fs::File::options().write(true).open(&exe).unwrap();
+        image.write_all_at(b"broken", 0).unwrap();
+        image.set_modified(stamp).unwrap();
+        drop(image);
+        relink(&mut cmd);
+        check(b"total=25\n");
+        warm(&mut cmd);
+        // A conservative refusal must still let Blood reuse its own
+        // native receipt. An opaque-looking literal exercises that path.
+        let prior = fs::read_to_string(&math).unwrap();
+        fs::write(
+            &math,
+            format!("{prior}\npriv fn text() -> str {{ \"@embed\" }}\n"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(!build(&mut cmd).contains(SHORTCUT));
+        }
+        let log = build(&mut cmd);
+        assert!(
+            log.contains("of the retained product") && !log.contains(SHORTCUT),
+            "{log}"
+        );
+        fs::write(&math, prior).unwrap();
+        warm(&mut cmd);
+        fs::write(lib.join("broken.blood"), "not a declaration").unwrap();
+        let failed = cmd.output().unwrap();
+        assert!(!failed.status.success());
+        assert!(!String::from_utf8_lossy(&failed.stderr).contains(SHORTCUT));
+    }
+
     #[test]
     fn interactive_build_keeps_the_native_receipt() {
         use std::io::IsTerminal;
@@ -824,13 +1148,21 @@ pub fn even_sum(n: u64) -> u64 {
         let db = only_dir(&p.0.join("store/blood")).join("db");
         let saved = db.join("settled");
         let before = fs::read(&saved).unwrap();
-        // Another build imports the same backing pack after this one.
-        fs::hard_link(db.join("k2-cache/build/cursor/backing"), p.0.join("linked")).unwrap();
+        // A hard link changes ctime without changing the bytes. Blood
+        // 0.0.26 can keep a digest seal instead of the backing pack.
+        let cursor = db.join("k2-cache/build/cursor");
+        let backing = cursor.join("backing");
+        let pin = if backing.try_exists().unwrap() {
+            backing
+        } else {
+            cursor.join("backing.seal")
+        };
+        fs::hard_link(pin, p.0.join("linked")).unwrap();
         assert!(build(&mut cmd).contains(SHORTCUT));
         let refreshed = fs::read(&saved).unwrap();
         assert!(
             refreshed != before,
-            "the next hit would rehash the pack again"
+            "the next hit would rehash the cursor file again"
         );
         assert!(build(&mut cmd).contains(SHORTCUT));
         assert_eq!(fs::read(&saved).unwrap(), refreshed);

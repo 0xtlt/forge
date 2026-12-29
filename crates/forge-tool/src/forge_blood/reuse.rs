@@ -85,8 +85,6 @@ const RECORD: &str = "settled";
 /// [`ASIDE`]. The database is the first to go and the last to come back.
 const REPLACED: [&str; 2] = ["builds", "db"];
 const ASIDE: &str = "aside";
-/// Linux before 5.1 reads this much of a `#!` line.
-const SHEBANG: usize = 126;
 /// Track package settings missing from Blood's script key, verification
 /// modes that disable reuse, and linker and library search paths. Never
 /// retain even a digest of other variables, which may contain secrets.
@@ -126,6 +124,8 @@ struct Image {
     dir: PathBuf,
     dev: u64,
     ino: u64,
+    mode: u32,
+    digest: String,
     objects: Members,
 }
 
@@ -135,6 +135,13 @@ struct Product {
     mode: u32,
     digest: String,
     objects: Members,
+}
+
+impl Product {
+    fn verified(self, seen: Option<&Path>) -> Option<Members> {
+        verified_file(&self.path, &self.digest, seen, Some(self.mode))?;
+        (!self.objects.is_empty()).then_some(self.objects)
+    }
 }
 
 pub(super) struct State {
@@ -157,12 +164,7 @@ fn fingerprints(job: &super::Job<'_>) -> Option<(String, String, String)> {
     let driver = || program_digest(job.blood);
     let mut jobs = 1;
     if !crate::store::forge_home().join("cache").is_dir() {
-        jobs = std::thread::available_parallelism().map_or(1, usize::from);
-        for key in ["FORGE_JOBS", "FORGE_THREADS", "BLOOD_JOBS"] {
-            if let Some(limit) = env_var(key).and_then(|v| v.parse::<usize>().ok()) {
-                jobs = jobs.min(limit);
-            }
-        }
+        jobs = super::checks::workers();
     }
     if jobs <= 1 {
         return Some((native()?, settings()?, driver()?));
@@ -197,7 +199,9 @@ impl State {
         let embed = !job.opts.no_embed_ir;
         let run = job.run;
         let args = &job.opts.rest;
-        if super::cc::opaque_env() {
+        // A reproduction archive is a requested linker side effect. Even
+        // Blood's native receipts and script launchers would bypass it.
+        if super::cc::opaque_env() || std::env::var_os("LLD_REPRODUCE").is_some() {
             return None;
         }
         // Anything can be behind a launcher that was asked for.
@@ -216,6 +220,12 @@ impl State {
         h.field(settings);
         h.field(mode.name());
         h.field([u8::from(embed), u8::from(job.automatic)]);
+        // LLD writes this value to .comment. An empty override and an
+        // absent override can produce different bytes.
+        if let Some(version) = std::env::var_os("LLD_VERSION") {
+            h.field("LLD_VERSION");
+            h.field(version.as_encoded_bytes());
+        }
         if super::cc::link_override(job) {
             h.field("native link override");
         }
@@ -366,6 +376,7 @@ impl State {
         command: &mut Command,
         script: bool,
         verified: bool,
+        inputs: Option<&unchanged::Inputs>,
     ) -> io::Result<()> {
         if script {
             // Blood has no database option for a script, but finds the
@@ -388,7 +399,9 @@ impl State {
         let build = self.build();
         if self.command.is_none()
             || verified
-            || (self.product().is_some() && unchanged::absent(&build.join(unchanged::RECEIPT)))
+            || (!inputs.is_some_and(|i| i.needs_link(&build))
+                && self.product().is_some()
+                && unchanged::absent(&build.join(unchanged::RECEIPT)))
         {
             rename_dir(&build.join("finished"), &live)?;
         }
@@ -424,17 +437,7 @@ impl State {
     /// The objects of the product that Blood left in place, if it is still
     /// the one this command linked.
     pub(super) fn retained(&self) -> Option<Members> {
-        self.retained_objects(self.product()?)
-    }
-
-    fn retained_objects(&self, product: Product) -> Option<Members> {
-        verified_file(
-            &product.path,
-            &product.digest,
-            &self.build().join("seen"),
-            Some(product.mode),
-        )?;
-        (!product.objects.is_empty()).then_some(product.objects)
+        self.product()?.verified(Some(&self.build().join("seen")))
     }
 
     /// Is the database another than the last build left? Damage shows here,
@@ -651,38 +654,70 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Keep the descriptor and the exact identity sampled before reading it.
+/// A rename leaves the descriptor valid but changes what the caller gets.
+struct Executable {
+    file: File,
+    identity: FileIdentity,
+    mode: u32,
+}
+
+impl Executable {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let md = file.metadata().ok()?;
+        if !md.is_file() || md.mode() & 0o100 == 0 {
+            return None;
+        }
+        Some(Self {
+            file,
+            identity: FileIdentity::from_metadata(&md)?,
+            mode: md.mode(),
+        })
+    }
+
+    fn still_named(&self, path: &Path) -> Option<()> {
+        for md in [self.file.metadata().ok()?, fs::symlink_metadata(path).ok()?] {
+            if md.mode() != self.mode || FileIdentity::from_metadata(&md)? != self.identity {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
 /// Open the verified file for its caller. `seen` remembers the
 /// metadata of a file that was read, like the shared memo of the compilers'
 /// digests, which is small and not for the products of every edit.
-fn verified_file(path: &Path, digest: &str, seen: &Path, mode: Option<u32>) -> Option<File> {
+fn verified_file(
+    path: &Path,
+    digest: &str,
+    seen: Option<&Path>,
+    mode: Option<u32>,
+) -> Option<Executable> {
     let started = SystemTime::now();
     // Loss of execute permission leaves the digest intact. Reject it before
     // marking a run as started, while Blood can still rebuild the program.
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .ok()?;
-    let identity = file
-        .metadata()
-        .ok()
-        .filter(|md| md.is_file() && md.mode() & 0o100 != 0)
-        .filter(|md| mode.is_none_or(|expected| md.mode() == expected))
-        .and_then(|md| FileIdentity::from_metadata(&md))?;
-    let settled = identity.settled(started);
-    let line = format!("{digest} {identity:?}");
-    if settled && fs::read_to_string(seen).is_ok_and(|text| text == line) {
-        return Some(file);
-    }
-    if contents(&mut file).is_none_or(|found| found != digest)
-        || FileIdentity::from_file(&file) != Some(identity)
-    {
+    let mut image = Executable::open(path)?;
+    if mode.is_some_and(|expected| image.mode != expected) {
         return None;
     }
-    if settled {
+    let identity = image.identity;
+    let seen = seen.filter(|_| identity.settled(started));
+    let line = format!("{digest} {identity:?}");
+    let known = seen.is_some_and(|path| fs::read_to_string(path).is_ok_and(|text| text == line));
+    if !known && contents(&mut image.file)? != digest {
+        return None;
+    }
+    image.still_named(path)?;
+    if !known && let Some(seen) = seen {
         let _ = write(seen, line.as_bytes());
     }
-    Some(file)
+    Some(image)
 }
 
 fn contents(file: &mut File) -> Option<String> {
@@ -722,12 +757,30 @@ pub(super) fn find_root(store: &Path) -> io::Result<Option<PathBuf>> {
     root.canonicalize().map(Some)
 }
 
-/// The kernel splits the first line of a launcher at white space.
+// Reserve room for a newline and terminator. Linux doubled its script
+// buffer in 5.1. Unknown releases and other systems keep the short limit.
+fn script_limit(release: &str) -> usize {
+    let mut parts = release.split('.');
+    let mut number = || parts.next().and_then(|s| s.parse::<u32>().ok());
+    match (number(), number()) {
+        (Some(major), Some(minor)) if (major, minor) >= (5, 1) => 254,
+        _ => 126,
+    }
+}
+
+/// The kernel splits a launcher line at whitespace. Count bytes, not
+/// characters. The run interpreter and its argument are both longer
+/// than their compiler counterparts, so this also bounds the CC script.
 pub(super) fn shebang_safe(dir: &Path) -> bool {
-    let line = launcher(&dir.join(super::cc::RUNNER), "");
-    dir.to_str()
-        .is_some_and(|dir| !dir.contains(char::is_whitespace))
-        && line.trim_end().len() <= SHEBANG
+    if !dir.is_absolute() || dir.to_str().is_none_or(|s| s.contains(char::is_whitespace)) {
+        return false;
+    }
+    let bytes = launcher(&dir.join(super::cc::RUNNER), "").trim_end().len();
+    bytes <= 126
+        || (cfg!(target_os = "linux")
+            && bytes <= 254
+            && fs::read_to_string("/proc/sys/kernel/osrelease")
+                .is_ok_and(|s| bytes <= script_limit(s.trim())))
 }
 
 fn claim(dir: &Path) -> Option<LockedFile> {
@@ -779,8 +832,17 @@ pub(super) fn relink(state: &Path) -> io::Result<()> {
 /// Blood renames `staged` to its output, whose name is not always among the
 /// arguments. It stages in `<output directory>/.b2-link-*/`.
 pub(super) fn linked(scratch: &Path, staged: &Path, objects: &Members) -> io::Result<()> {
-    let md = fs::metadata(staged)?;
-    let staged = std::path::absolute(staged)?;
+    // Always replace the previous record, even when staging was unstable.
+    // A null image makes settle discard both receipts.
+    let image = staged_image(staged, objects);
+    fs::write(scratch.join(IMAGE), serde_json::to_vec(&image)?)
+}
+
+fn staged_image(staged: &Path, objects: &Members) -> Option<Image> {
+    let mut image = Executable::open(staged)?;
+    let digest = contents(&mut image.file)?;
+    image.still_named(staged)?;
+    let staged = std::path::absolute(staged).ok()?;
     let stage = staged.ancestors().find(|dir| {
         dir.file_name()
             .is_some_and(|name| name.as_encoded_bytes().starts_with(b".b2-link-"))
@@ -790,13 +852,14 @@ pub(super) fn linked(scratch: &Path, staged: &Path, objects: &Members) -> io::Re
         .and_then(Path::parent)
         .unwrap_or(Path::new(""))
         .to_owned();
-    let image = Image {
+    Some(Image {
         dir,
-        dev: md.dev(),
-        ino: md.ino(),
+        dev: image.identity.dev,
+        ino: image.identity.ino.try_into().ok()?,
+        mode: image.mode,
+        digest,
         objects: objects.clone(),
-    };
-    fs::write(scratch.join(IMAGE), serde_json::to_vec(&image)?)
+    })
 }
 
 fn published(image: Image) -> Option<Product> {
@@ -806,17 +869,14 @@ fn published(image: Image) -> Option<Product> {
         .flatten()
         .find(|entry| entry.ino() == image.ino && entry.metadata().is_ok_and(ours))?
         .path();
-    let mut file = File::open(&path).ok()?;
-    let md = file.metadata().ok()?;
-    let mode = md.mode();
-    if !ours(md) {
+    let checked = verified_file(&path, &image.digest, None, Some(image.mode))?;
+    if checked.identity.dev != image.dev || checked.identity.ino != u128::from(image.ino) {
         return None;
     }
-    let digest = contents(&mut file)?;
     Some(Product {
         path,
-        mode,
-        digest,
+        mode: image.mode,
+        digest: image.digest,
         objects: image.objects,
     })
 }
@@ -917,14 +977,86 @@ pub(super) fn program(state: &Path, launcher: &Path) -> Option<(PathBuf, File, M
         return None;
     }
     let (image, objects): (String, Members) = serde_json::from_slice(&receipt).ok()?;
-    let file = verified_file(&path, &image, &dir.with_extension("seen"), None)?;
-    (!objects.is_empty()).then_some((path, file, objects))
+    let file = verified_file(&path, &image, Some(&dir.with_extension("seen")), None)?;
+    (!objects.is_empty()).then_some((path, file.file, objects))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn script_limit_is_conservative_on_unknown_kernels() {
+        for release in ["", "5", "5.0.20", "4.20.8", "current"] {
+            assert_eq!(script_limit(release), 126);
+        }
+        for release in ["5.1.0", "6.12.0-custom"] {
+            assert_eq!(script_limit(release), 254);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn use_long_launchers_only_if_the_kernel_can_start_them() {
+        let temp = crate::private_tmp::PrivateDir::new("line").unwrap();
+        let dir = temp.path().join("d".repeat(115));
+        fs::create_dir(&dir).unwrap();
+        let runner = dir.join(super::super::cc::RUNNER);
+        std::os::unix::fs::symlink("/bin/true", &runner).unwrap();
+        let script = dir.join("start");
+        fs::write(&script, launcher(&runner, "test")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let starts = Command::new(script).status().is_ok_and(|s| s.success());
+        assert_eq!(shebang_safe(&dir), starts);
+        assert!(!shebang_safe(&dir.join("two words")));
+        assert!(!shebang_safe(&dir.join("é".repeat(80))));
+    }
+
+    #[test]
+    fn publication_cannot_certify_a_rewrite_on_the_staged_inode() {
+        let scratch = crate::private_tmp::PrivateDir::new("publication").unwrap();
+        let root = scratch.path();
+        let state = State {
+            dir: root.join("state"),
+            lock: claim(&root.join("state")).unwrap(),
+            compiler: String::new(),
+            command: Some("command".into()),
+            fresh: false,
+        };
+        let stage = root.join(".b2-link-test");
+        fs::create_dir(&stage).unwrap();
+        let staged = stage.join("image");
+        let output = root.join("app");
+        let objects = vec![("function".into(), hash::hex_of(b"obj"), "Forge".into())];
+        for change in ["none", "rewrite", "mode", "replace"] {
+            fs::write(&staged, "original").unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+            linked(root, &staged, &objects).unwrap();
+            let held = File::open(&staged).unwrap();
+            fs::rename(&staged, &output).unwrap();
+            write(&state.receipts().join("native"), b"proof").unwrap();
+            match change {
+                "rewrite" => {
+                    fs::write(&output, "modified").unwrap();
+                    assert_eq!(
+                        held.metadata().unwrap().ino(),
+                        output.metadata().unwrap().ino()
+                    );
+                }
+                "mode" => fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap(),
+                "replace" => {
+                    fs::copy(&output, &staged).unwrap();
+                    fs::rename(&staged, &output).unwrap();
+                }
+                _ => {}
+            }
+            state.settle(root).unwrap();
+            assert!(!state.receipts().exists());
+            assert_eq!(state.build().join("finished").exists(), change == "none");
+            assert_eq!(state.retained().is_some(), change == "none");
+        }
+    }
 
     #[test]
     fn identical_images_keep_the_objects_of_each_link() {

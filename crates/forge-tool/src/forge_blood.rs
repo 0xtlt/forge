@@ -15,6 +15,8 @@ use pgo::Pgo;
 #[cfg(unix)]
 mod cc;
 #[cfg(unix)]
+mod checks;
+#[cfg(unix)]
 mod reuse;
 #[cfg(unix)]
 pub(crate) mod space;
@@ -314,6 +316,7 @@ fn build(
         automatic,
         say,
     };
+    let output_lock = reuse::unchanged::output_lock(&job);
     // Blood resolves explicit slots and validates accepted heads itself.
     // A native profile is invisible to Blood, so retain no state for it.
     let mut state = (database == Database::Private && job.pgo == Pgo::Off)
@@ -321,7 +324,8 @@ fn build(
         .flatten();
     let mut inputs = state
         .as_ref()
-        .and_then(|_| reuse::unchanged::Inputs::read(&job));
+        .and_then(|_| reuse::unchanged::Inputs::read(&job))
+        .filter(|i| !i.workspace() || output_lock.is_some());
     let mut linker = inputs.as_mut().and_then(|i| i.linker.take());
     let doubtful = state
         .as_ref()
@@ -329,7 +333,7 @@ fn build(
     use std::io::IsTerminal as _;
     let interactive = std::io::stdout().is_terminal() || std::io::stderr().is_terminal();
     let verified = match (&inputs, &state) {
-        (Some(inputs), Some(s)) if !doubtful => inputs.hit(s),
+        (Some(inputs), Some(s)) if !doubtful => inputs.hit(s, &job),
         _ => None,
     };
     // A terminal needs Blood's live report. Still let Blood check its own
@@ -520,7 +524,7 @@ struct Job<'a> {
 fn attempt(
     job: &Job,
     state: Option<&reuse::State>,
-    inputs: Option<&mut reuse::unchanged::Inputs>,
+    mut inputs: Option<&mut reuse::unchanged::Inputs>,
     keep_receipt: bool,
     linker: Option<std::path::PathBuf>,
     report: &mut Option<std::fs::File>,
@@ -549,7 +553,10 @@ fn attempt(
         *report = Some(file);
     }
     if let Some(state) = state {
-        state.prepare(&mut command, job.script, keep_receipt)?;
+        if let Some(inputs) = inputs.as_mut() {
+            inputs.enable_workspace(&dir)?;
+        }
+        state.prepare(&mut command, job.script, keep_receipt, inputs.as_deref())?;
     } else if job.run && job.database == Database::Frontend {
         // --frozen in 0.0.25 governs dependency resolution. Unlike
         // --read-only-store, it may still publish a workspace launcher.

@@ -551,6 +551,56 @@ fn an_unchanged_build_keeps_its_verified_product() {
 }
 
 #[test]
+fn a_reused_native_object_still_needs_its_external_header() {
+    let Some(s) = Scratch::new() else { return };
+    let member = s.work("counter");
+    fs::create_dir(&member).unwrap();
+    for file in [
+        "package.blood",
+        "main.blood",
+        "math.blood",
+        "weigh.blood",
+        "include",
+    ] {
+        fs::rename(s.work(file), member.join(file)).unwrap();
+    }
+    let header = s.0.join("external.h");
+    fs::write(&header, "#define SCALE 1\n").unwrap();
+    fs::remove_file(s.work("host.c")).unwrap();
+    s.put(
+        "counter/host.c",
+        &HOST.replace("scale.h", header.to_str().unwrap()),
+    );
+    s.put("package.blood", "Package { name: \"root\" }\n");
+    s.put("workspace.blood", "Workspace { members: [\"counter\"] }\n");
+    let check = |expected: &str| {
+        let out = s.build(&[
+            "--forge-mode=forge",
+            "build",
+            "app.main",
+            "--release",
+            "-o",
+            "app",
+        ]);
+        out.objects();
+        assert!(
+            !out.said.contains("unchanged package inputs verified"),
+            "{}",
+            out.said
+        );
+        assert_eq!(s.total("app"), expected);
+    };
+    check("total=20\n");
+    // Only the Blood unit changes. Blood may now supply host.o without
+    // issuing another C job, so foreign-job alone cannot protect this link.
+    s.put("counter/math.blood", &MATH.replace("== 0", "== 1"));
+    check("total=25\n");
+    check("total=25\n");
+    fs::write(header, "#define SCALE 2\n").unwrap();
+    check("total=50\n");
+}
+
+#[test]
 fn edits_reach_the_product_through_every_input() {
     let Some(s) = Scratch::new() else { return };
     for mode in MODES {
@@ -1689,8 +1739,9 @@ const RUN: &[&str] = &["run", "--release", "--", "10", "once"];
 /// even if Forge cannot store what it has to after the build.
 #[test]
 fn compiler_jobs_that_go_on_keep_their_state() {
-    // On macOS, Blood ends its jobs itself before SIGTERM ends it.
-    let signal = if cfg!(target_os = "macos") {
+    // Blood can reap its jobs on SIGTERM, including on Linux since
+    // 0.0.26. Kill the compiler directly so a job outlives it.
+    let signal = if cfg!(any(target_os = "macos", target_os = "linux")) {
         libc::SIGKILL
     } else {
         libc::SIGTERM
@@ -1699,6 +1750,16 @@ fn compiler_jobs_that_go_on_keep_their_state() {
         (BUILD, signal, false),
         (BUILD, signal, true),
         (RUN, signal, true),
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn forge_propagates_sigterm_and_releases_the_state_after_the_jobs_exit() {
+    jobs_that_go_on(&[
+        (BUILD, libc::SIGTERM, false),
+        (BUILD, libc::SIGTERM, true),
+        (RUN, libc::SIGTERM, true),
     ]);
 }
 
@@ -1762,9 +1823,28 @@ fn jobs_that_go_on(cases: &[(&[&str], i32, bool)]) {
         let forge_id = child.id() as i32;
         let crash = signal == libc::SIGABRT;
         let to_forge = signal == libc::SIGTERM;
+        assert!(
+            lock.try_lock().is_err(),
+            "{case}: missing lock during compilation"
+        );
         // SAFETY: a signal to a child that is still there, or to its child.
-        unsafe { libc::kill(if to_forge { forge_id } else { blood }, signal) };
-        let end = child.wait().unwrap();
+        assert_eq!(
+            unsafe { libc::kill(if to_forge { forge_id } else { blood }, signal) },
+            0
+        );
+        let start = std::time::Instant::now();
+        let end = loop {
+            if let Some(end) = child.try_wait().unwrap() {
+                break end;
+            }
+            if start.elapsed().as_secs() >= 30 {
+                fs::remove_file(&hold).unwrap();
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{case}: Forge did not terminate");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         let text = fs::read_to_string(&said).unwrap();
         if error {
             assert_eq!(end.code(), Some(1), "{case}: {text}");
@@ -1783,9 +1863,44 @@ fn jobs_that_go_on(cases: &[(&[&str], i32, bool)]) {
         // SAFETY: signal 0 only asks if the process is there.
         let there = |id| unsafe { libc::kill(id, 0) } == 0;
         assert!(!there(blood), "{case}: Blood goes on");
+        let total = format!("total={}\n", 20 * n * n);
+        #[cfg(target_os = "linux")]
+        if to_forge {
+            // Some releases reap the jobs themselves. Others leave them
+            // alive. A zombie has already closed its inherited descriptors.
+            let jobs: Vec<_> = fs::read_to_string(&hold)
+                .unwrap()
+                .lines()
+                .map(|line| line.split_once(' ').unwrap().1.parse::<i32>().unwrap())
+                .collect();
+            let running = || {
+                jobs.iter().any(|id| {
+                    fs::read_to_string(format!("/proc/{id}/stat")).is_ok_and(|s| {
+                        s.rsplit_once(") ")
+                            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+                    })
+                })
+            };
+            if running() {
+                assert!(lock.try_lock().is_err(), "{case}: free with a live job");
+            }
+            fs::remove_file(&hold).unwrap();
+            let start = std::time::Instant::now();
+            while running() || lock.try_lock().is_err() {
+                assert!(
+                    start.elapsed().as_secs() < 30,
+                    "{case}: jobs or lock survived"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            lock.unlock().unwrap();
+            built(&mut forge(BUILD)).objects();
+            assert_eq!(s.total("app"), total, "{case}");
+            assert_eq!(s.states().len(), 1, "{case}");
+            continue;
+        }
         assert!(there(job), "{case}: the job has ended");
         assert!(lock.try_lock().is_err(), "{case}: the state is free");
-        let total = format!("total={}\n", 20 * n * n);
         built(&mut forge(BUILD)).objects();
         assert_eq!(s.total("app"), total, "{case}");
         assert_eq!(s.states().len(), 2, "{case}");

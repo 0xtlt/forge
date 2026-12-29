@@ -1,4 +1,4 @@
-//! Let Blood cache the native link plan on a standalone release. Clang
+//! Let Blood cache the native link plan on a checked release. Clang
 //! still computes it, with a private stand-in as the linker. The stand-in
 //! checks the actual objects before passing Blood's arguments to LLD.
 use super::{Config, gnu_words, link, run};
@@ -8,6 +8,9 @@ use std::borrow::Cow;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod program;
+pub(in crate::forge_blood) use program::{confirm as confirm_program, key as program_key};
 
 pub(in crate::forge_blood) const HELPER: &str = "forge-blood-ld";
 
@@ -58,16 +61,23 @@ fn expand(flags: &[String]) -> io::Result<Cow<'_, [String]>> {
     Ok(Cow::Owned(expanded))
 }
 
+fn paired(clang: &Path, program: &Path) -> bool {
+    let Some(version) = clang
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("clang-"))
+    else {
+        return false;
+    };
+    version.parse::<u8>().is_ok_and(|n| (16..=23).contains(&n))
+        && program == clang.with_file_name(format!("ld.lld-{version}"))
+}
+
 impl Direct {
     pub(super) fn prepare(clang: &Path, program: PathBuf, state: &Path) -> Option<Self> {
         // Restrict the replacement to a matched, versioned pair. Scripts
         // and ambiguous search paths must keep their own link commands.
-        let version = clang.file_name()?.to_str()?.strip_prefix("clang-")?;
-        if !(16..=23).contains(&version.parse::<u8>().ok()?)
-            || program != clang.with_file_name(format!("ld.lld-{version}"))
-            || !elf(clang)
-            || !elf(&program)
-        {
+        if !paired(clang, &program) || !elf(clang) || !elf(&program) {
             return None;
         }
         let helper = state.join(HELPER);
@@ -82,9 +92,28 @@ impl Direct {
         ensure_alias(&helper, &exe, false).then_some(Self { program, helper })
     }
 
+    fn program_query(&self, args: &[String]) -> bool {
+        matches!(args, [target, query, verbose]
+            if target == "--target=x86_64-unknown-linux-gnu" && verbose == "-v"
+                && query.strip_prefix("-print-prog-name=").is_some_and(|name| self.program.file_name().is_some_and(|n| n == name)))
+    }
+
+    pub(super) fn probe(
+        &self,
+        dir: &Path,
+        clang: &Path,
+        args: &[String],
+    ) -> Option<io::Result<i32>> {
+        if self.program_query(args) {
+            let name = program::key(clang, &self.program)?;
+            return Some(program::invoke(dir, clang, &self.program, args, &name));
+        }
+        self.plan(clang, args).map(Ok)
+    }
+
     /// Blood asks Clang for a plan using /dev/null, then supplies the
     /// actual inputs on each link. Leave all other probes alone.
-    pub(super) fn probe(&self, clang: &Path, args: &[String]) -> Option<i32> {
+    fn plan(&self, clang: &Path, args: &[String]) -> Option<i32> {
         if !args.iter().any(|a| a == "-###") || args.iter().any(|a| a == "-E") {
             return None;
         }
@@ -169,13 +198,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_verbose_host_linker_query_is_memoizable() {
+        let driver = Direct {
+            program: "/bin/ld.lld-23".into(),
+            helper: "/tmp/compiler/forge-blood-ld".into(),
+        };
+        let args = [
+            "--target=x86_64-unknown-linux-gnu",
+            "-print-prog-name=ld.lld-23",
+            "-v",
+        ]
+        .map(String::from);
+        assert!(driver.program_query(&args));
+        assert!(!driver.program_query(&args[..2]));
+        for (i, flag) in [
+            (0, "--target=aarch64-unknown-linux-gnu"),
+            (1, "-print-prog-name=ld.lld-22"),
+            (2, "-###"),
+        ] {
+            let mut other = args.clone();
+            other[i] = flag.to_owned();
+            assert!(!driver.program_query(&other));
+        }
+        let mut extra = args.to_vec();
+        extra.push("-B/other".into());
+        assert!(!driver.program_query(&extra));
+    }
+
+    #[test]
     fn only_a_matching_link_plan_can_use_the_stand_in() {
         let direct = Direct {
             program: "/bin/ld.lld-19".into(),
             helper: "/tmp/compiler/forge-blood-ld".into(),
         };
         let probe = |args: &[&str]| {
-            direct.probe(
+            direct.plan(
                 Path::new("/no/compiler"),
                 &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             )

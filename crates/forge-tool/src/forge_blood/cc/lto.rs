@@ -1,7 +1,8 @@
-//! Give loop callers the bodies of small, stateless functions from other
+//! Give loop callers the bodies of selected hidden functions from other
 //! application objects. The linker still sees every owning object and chooses
 //! all weak definitions, including Blood's shared source locations.
 use super::{application_symbol, guarded, timeout, write_object};
+use crate::forge_blood::checks;
 use forge::ir::analysis::{Cfg, DomTree, LoopInfo};
 use forge::ir::c_payload::{self, Frames, SourceLang};
 use forge::ir::{CallConv, InstData, Linkage, Module, OptSize};
@@ -11,6 +12,17 @@ use object::{Object, ObjectSection, ObjectSymbol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
+
+mod wide;
+
+const MAX_OBJECTS: usize = 128;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Imports {
+    Leaves(usize),
+    Wide,
+}
 
 #[derive(Default)]
 pub(super) struct Batch {
@@ -23,7 +35,7 @@ impl Batch {
     // number of modules searched for each caller.
     pub(super) fn add(&mut self, path: &str, bytes: Vec<u8>) -> bool {
         self.size += bytes.len();
-        if self.size > 16 * 1024 * 1024 || self.objects.len() >= 32 {
+        if self.size > MAX_BYTES || self.objects.len() >= MAX_OBJECTS {
             return false;
         }
         self.objects.push((path.to_owned(), bytes));
@@ -43,8 +55,12 @@ impl Batch {
             let path = dir.join(format!("import-{i}.o"));
             write_object(&path, &bytes).ok()?;
             changes.files.insert(source, path.to_str()?.to_owned());
+            let what = match count {
+                Imports::Leaves(n) => format!("{n} scalar leaves"),
+                Imports::Wide => "a wide loop call".to_owned(),
+            };
             changes.report.push_str(&format!(
-                "\nimported {count} scalar leaves for this link, linked={}",
+                "\nimported {what} for this link, linked={}",
                 crate::hash::hex_of(&bytes)
             ));
         }
@@ -173,7 +189,12 @@ impl Unit {
         })
     }
 
-    fn compile(&self, module: Module, imported: &BTreeSet<String>) -> Option<Vec<u8>> {
+    fn compile(
+        &self,
+        module: Module,
+        imported: &BTreeSet<String>,
+        added: &BTreeSet<String>,
+    ) -> Option<Vec<u8>> {
         let options = CompileOptions {
             triple: "x86_64-unknown-linux-gnu".into(),
             opt_level: OptLevel::O3,
@@ -213,6 +234,9 @@ impl Unit {
         {
             return None;
         }
+        after
+            .used
+            .retain(|n| !added.contains(n) || before.used.contains(n));
         for symbols in [&mut before, &mut after] {
             symbols.strong.sort_unstable();
             symbols.weak.sort_unstable();
@@ -225,8 +249,14 @@ impl Unit {
 
 // Recompiling a unit costs more than an isolated call. Require a direct
 // application call inside a natural loop in the original IR.
-fn loop_calls(module: &Module) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+#[derive(Default)]
+struct Calls {
+    leaves: BTreeSet<String>,
+    wide: BTreeSet<String>,
+}
+
+fn loop_calls(module: &Module, small: bool) -> Calls {
+    let mut calls = Calls::default();
     for (id, body) in module.defined_funcs() {
         let caller = module.decls.func(id);
         if caller.cold
@@ -238,7 +268,7 @@ fn loop_calls(module: &Module) -> BTreeSet<String> {
         }
         let loops = std::cell::OnceCell::new();
         for (block, inst) in body.layout_insts() {
-            let InstData::Call { callee, .. } = *body.inst(inst) else {
+            let InstData::Call { callee, args } = *body.inst(inst) else {
                 continue;
             };
             let decl = module.decls.func(callee);
@@ -248,23 +278,40 @@ fn loop_calls(module: &Module) -> BTreeSet<String> {
             {
                 continue;
             }
+            // Twice as many integer arguments as SysV argument registers
+            // implies substantial stack traffic. Only pay for a larger
+            // body in a nested loop, with a constant to specialize.
+            let wide = args.len() >= 12
+                && caller.linkage == Linkage::Hidden
+                && body
+                    .list(args)
+                    .iter()
+                    .any(|&v| body.iconst_value(body.resolve(v)).is_some());
+            if !small && !wide {
+                continue;
+            }
             let info = loops.get_or_init(|| {
                 let cfg = Cfg::compute(body);
                 LoopInfo::compute(body, &cfg, &DomTree::compute(body, &cfg))
             });
-            if info.loop_depth(block) != 0 {
-                names.insert(decl.name.clone());
+            if wide && info.loop_depth(block) >= 2 {
+                calls.wide.insert(decl.name.clone());
+            }
+            if small && info.loop_depth(block) != 0 {
+                calls.leaves.insert(decl.name.clone());
             }
         }
     }
-    names
+    calls
 }
 
-fn optimize(objects: Vec<(String, Vec<u8>)>) -> Option<Vec<(String, Vec<u8>, usize)>> {
-    let units: Vec<_> = objects
-        .into_iter()
-        .map(|(path, bytes)| Unit::read(path, &bytes))
-        .collect::<Option<_>>()?;
+fn optimize(objects: Vec<(String, Vec<u8>)>) -> Option<Vec<(String, Vec<u8>, Imports)>> {
+    // Limit the quadratic search for scalar leaves to small links. Wide
+    // calls use one indexed lookup per candidate, even for large links.
+    let small = objects.len() <= 32
+        && objects.iter().map(|(_, b)| b.len()).sum::<usize>() <= 16 * 1024 * 1024;
+    let units = checks::collect(&objects, |(path, bytes)| Unit::read(path.clone(), bytes))?;
+    drop(objects);
     let mut owners = BTreeMap::new();
     for (i, unit) in units.iter().enumerate() {
         for name in unit.symbols.strong.iter().filter(|n| application_symbol(n)) {
@@ -274,8 +321,29 @@ fn optimize(objects: Vec<(String, Vec<u8>)>) -> Option<Vec<(String, Vec<u8>, usi
         }
     }
     let mut made = Vec::new();
+    let mut budget = 2;
     for unit in &units {
-        let calls = loop_calls(&unit.module);
+        if budget == 0 && !small {
+            break;
+        }
+        let calls = loop_calls(&unit.module, small);
+        if let Some(bytes) = calls.wide.into_iter().find_map(|name| {
+            if budget == 0 {
+                return None;
+            }
+            let provider = &units[*owners.get(name.as_str())?];
+            budget -= 1;
+            let mut caller = unit.module.clone();
+            let added = wide::import(&mut caller, provider, &name)?;
+            unit.compile(caller, &BTreeSet::from([name]), &added)
+        }) {
+            made.push((unit.path.clone(), bytes, Imports::Wide));
+            continue;
+        }
+        if !small {
+            continue;
+        }
+        let calls = calls.leaves;
         let providers: BTreeSet<_> = calls
             .iter()
             .filter_map(|n| owners.get(n.as_str()))
@@ -300,9 +368,9 @@ fn optimize(objects: Vec<(String, Vec<u8>)>) -> Option<Vec<(String, Vec<u8>, usi
             );
         }
         if !imported.is_empty()
-            && let Some(bytes) = unit.compile(caller, &imported)
+            && let Some(bytes) = unit.compile(caller, &imported, &BTreeSet::new())
         {
-            made.push((unit.path.clone(), bytes, imported.len()));
+            made.push((unit.path.clone(), bytes, Imports::Leaves(imported.len())));
         }
     }
     Some(made)
@@ -359,7 +427,7 @@ define hidden fastcc i64 @blood$pkg.score$id(i64 %x) inlinehint nounwind {
         let result = optimize(inputs.clone()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "a.o");
-        assert_eq!(result[0].2, 1);
+        assert_eq!(result[0].2, Imports::Leaves(1));
         let symbols = Symbols::read(&result[0].1).unwrap();
         assert_eq!(symbols.used, ["notify"]);
         assert_eq!(symbols.strong, ["blood$pkg.run$id"]);
@@ -400,18 +468,111 @@ define hidden fastcc i64 @blood$pkg.run$id(i64 %x) nounwind {
 }
 "#;
         let caller = Unit::read("a.o".into(), &object(ir, 3, true)).unwrap();
-        assert!(loop_calls(&caller.module).is_empty());
+        let calls = loop_calls(&caller.module, true);
+        assert!(calls.leaves.is_empty() && calls.wide.is_empty());
+    }
+
+    const NESTED: &str = r#"
+declare hidden fastcc i64 @blood$pkg.update$id(ptr, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) nounwind
+define hidden fastcc i64 @blood$pkg.walk$id(ptr %p, i64 %n) nounwind {
+entry:
+  br label %outer
+outer:
+  %i = phi i64 [ 0, %entry ], [ %next, %exit ]
+  br label %inner
+inner:
+  %j = phi i64 [ 0, %outer ], [ %inc, %inner ]
+  %value = call fastcc i64 @blood$pkg.update$id(ptr %p, i64 %i, i64 %j, i64 %n, i64 %i, i64 %j, i64 %n, i64 %i, i64 %j, i64 %n, i64 %j, i64 1)
+  %inc = add i64 %j, 1
+  %again = icmp ult i64 %inc, %n
+  br i1 %again, label %inner, label %exit
+exit:
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %outer, label %done
+done:
+  ret i64 %value
+}
+"#;
+    const UPDATE: &str = r#"
+@bias = weak hidden constant i64 7
+declare void @consume(ptr, i64) nounwind
+define hidden fastcc i64 @blood$pkg.update$id(ptr %p, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f, i64 %g, i64 %h, i64 %i, i64 %j, i64 %k, i64 %l) nounwind {
+  %v = load i64, ptr %p
+  %w = add i64 %v, %c
+  %x = add i64 %w, %l
+  store i64 %x, ptr %p
+  call void @consume(ptr @bias, i64 %x)
+  ret i64 %x
+}
+"#;
+
+    #[test]
+    fn nested_loop_import_keeps_the_owners_data_and_runtime_calls() {
+        let caller = object(NESTED, 3, true);
+        let provider = object(UPDATE, 3, true);
+        let link = |a: &[u8], b: &[u8]| {
+            optimize(vec![("a.o".into(), a.to_vec()), ("b.o".into(), b.to_vec())])
+                .unwrap_or_default()
+        };
+        let result = link(&caller, &provider);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "a.o");
+        assert_eq!(result[0].2, Imports::Wide);
+        let mut symbols = Symbols::read(&result[0].1).unwrap();
+        symbols.used.sort();
+        assert_eq!(symbols.used, ["bias", "consume"]);
+        assert_eq!(symbols.strong, ["blood$pkg.walk$id"]);
+        assert!(symbols.weak.is_empty());
+        assert_eq!(Symbols::read(&provider).unwrap().weak, ["bias"]);
+        for rejected in [
+            UPDATE.replace(") nounwind {", ") noinline nounwind {"),
+            UPDATE.replace("weak hidden constant", "private constant"),
+            UPDATE.replace("weak hidden constant", "weak hidden global"),
+            UPDATE
+                .replace("i64 %l)", "i32 %l)")
+                .replace("%w, %l", "%w, 1"),
+            UPDATE.replace("define hidden", "define weak hidden"),
+            format!("{UPDATE}\n@escape = global ptr @blood$pkg.update$id\n"),
+        ] {
+            assert!(
+                link(&caller, &object(&rejected, 3, true)).is_empty(),
+                "{rejected}"
+            );
+        }
+        let dynamic = NESTED.replace("i64 %j, i64 1)", "i64 %j, i64 %i)");
+        assert!(link(&object(&dynamic, 3, true), &provider).is_empty());
+    }
+
+    #[test]
+    fn a_wide_import_cannot_drop_noinline_on_a_nested_call() {
+        let provider = UPDATE.replace(
+            "@consume(ptr, i64) nounwind",
+            "@consume(ptr, i64) noinline nounwind",
+        );
+        let provider = Unit::read("b.o".into(), &object(&provider, 3, true)).unwrap();
+        // walk -> update -> consume. The caller already owns consume.
+        for (hint, allowed) in [("", false), ("noinline", true)] {
+            let ir = format!(
+                "{NESTED}\ndefine hidden void @consume(ptr %p, i64 %v) {hint} nounwind {{\n  store i64 %v, ptr %p\n  ret void\n}}\n"
+            );
+            let mut caller = Unit::read("a.o".into(), &object(&ir, 3, true)).unwrap();
+            assert_eq!(
+                wide::import(&mut caller.module, &provider, "blood$pkg.update$id").is_some(),
+                allowed
+            );
+        }
     }
 
     #[test]
     fn oversized_batches_do_not_attempt_a_partial_import() {
         let mut batch = Batch::default();
-        for n in 0..32 {
+        for n in 0..MAX_OBJECTS {
             assert!(batch.add(&format!("{n}.o"), Vec::new()));
         }
         assert!(!batch.add("other.o", Vec::new()));
         let mut batch = Batch {
-            size: 16 * 1024 * 1024,
+            size: MAX_BYTES,
             ..Batch::default()
         };
         assert!(!batch.add("large.o", vec![0]));
