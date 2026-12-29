@@ -2924,6 +2924,14 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
     if lc.has_landings || lc.loop_parent.is_empty() || lc.mblocks.len() < 2 {
         return;
     }
+    // Without a literal pool every use makes its constant anew.
+    let min_uses = if lc.go { 1 } else { 2 };
+    // A loop cannot have enough uses if the whole function has fewer.
+    // Avoid constructing the machine CFG and walking every loop nest
+    // for the common case of code without pool operands.
+    if lc.insts.iter().filter(|mi| matches!(mi, MInst::VAluPoolV { .. })).nth(min_uses - 1).is_none() {
+        return;
+    }
     let nb = lc.mblocks.len();
     let nl = lc.loop_parent.len();
     let mut id_to_idx = vec![NONE; lc.num_mblock_ids as usize];
@@ -3058,8 +3066,6 @@ fn hoist_pool_consts(lc: &mut LowerCtx) {
                 }
             }
         }
-        // Without a literal pool every use makes its constant anew.
-        let min_uses = if lc.go { 1 } else { 2 };
         if !counts.iter().any(|e| e.2.len() >= min_uses) {
             continue;
         }
@@ -12707,6 +12713,35 @@ block4(res: i64):
             lc5.remat_keep_across_call.is_empty(),
             "pre-existing entry-block symbol must not be flagged in remat_keep_across_call"
         );
+    }
+
+    #[test]
+    fn one_vector_mask_is_enough_only_without_a_literal_pool() {
+        let ir = r#"func @abs_loop(i64, v128) -> v128 export {
+block0(n: i64, v: v128):
+  jump block1(n, v)
+block1(i: i64, acc: v128):
+  a = vfabs.f32x4 acc
+  one = iconst.i64 1
+  next = isub i, one
+  brif next, block1(next, a), block2(a)
+block2(res: v128):
+  return res
+}
+"#;
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        for go in [false, true] {
+            let mut lc = LowerCtx::default();
+            crate::lower::Lower { f, decls: &m.decls, c: &mut lc, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            let masks = |lc: &LowerCtx| lc.insts.iter().filter(|i| matches!(i, MInst::VAluPoolV { .. })).count();
+            assert_eq!(masks(&lc), 1);
+            // Compare both literal policies on the same lowered instructions.
+            lc.go = go;
+            hoist_pool_consts(&mut lc);
+            assert_eq!(masks(&lc), usize::from(!go));
+        }
     }
 
     #[test]
