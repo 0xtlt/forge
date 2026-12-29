@@ -3167,7 +3167,8 @@ fn forge_backend(args: &CargoArgs, tc: &Toolchain) -> Result<(PathBuf, Vec<Strin
 /// `FORGE_BUILD_STD=1`: the cargo arguments that also build the standard
 /// library (`-Zbuild-std`) with the profile of the build, so that Forge
 /// compiles it too. The store shares it like any dependency: one build per
-/// toolchain, target and set of flags, whatever the project.
+/// toolchain, target and set of flags, whatever the project. An error stops
+/// the build instead of silently linking the toolchain's std.
 ///
 /// Opt-in: measured on synbench and realworld, a Forge-built std makes the
 /// binary larger and slower than the toolchain's LLVM-built one today.
@@ -8501,6 +8502,14 @@ fn run_cargo_traced(
             // and Forge compiles that with exception handling.
             let wasm_unwind = wasm_target && wasm_panic_unwind(&cwd, &parsed.config_args.overrides, &targets);
             let wasm_eh = wasm_unwind && wasm_exception_handling_possible(&cwd, &parsed.cargo);
+            let build_std = if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
+                match build_std_args(parsed, &tc, &targets, wasm_eh) {
+                    Ok(args) => Some(args),
+                    Err(why) => return refuse(vec![format!("forge: error: FORGE_BUILD_STD: {why}")], link_tools, tc.version),
+                }
+            } else {
+                None
+            };
             if generates_code && wasm_unwind && !wasm_eh {
                 llvm_units.push("wasm32 units with -Cpanic=unwind without -Ctarget-feature=+exception-handling use LLVM");
             }
@@ -8667,11 +8676,8 @@ fn run_cargo_traced(
                     }
                 }
             }
-            if generates_code && !install_bins && std::env::var("FORGE_BUILD_STD").is_ok_and(|v| !v.is_empty() && v != "0") {
-                match build_std_args(parsed, &tc, &targets, wasm_eh) {
-                    Ok(args) => cargo_args = args,
-                    Err(why) => emit_note(&mut replay_notes, parsed.quiet, &format!("FORGE_BUILD_STD: {why}: linking the toolchain's std")),
-                }
+            if let Some(args) = build_std {
+                cargo_args = args;
             }
             // Apply after build_std_args, which replaces the argument list.
             lto_plan.apply_cargo_lto(&mut cmd, &mut cargo_args, parsed, &lto_var);
@@ -13376,6 +13382,25 @@ mod tests {
         let both = build_std_args(&parse("build"), &tc, &["wasm32-unknown-unknown".into(), "wasm32-wasip1".into()], false).unwrap();
         assert_eq!(both.join(" "), "build -Zbuild-std=std,panic_abort");
         assert!(args("test").is_err() && args("install --path .").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_std_rejects_stable_even_with_rust_src() {
+        let dir = std::env::temp_dir().join(format!("forge-build-std-stable-{}", std::process::id()));
+        let lib = dir.join("lib/rustlib/src/rust/library/std");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("Cargo.toml"), "").unwrap();
+        let tc = Toolchain {
+            cargo: dir.join("bin/cargo"),
+            rustc: dir.join("bin/rustc"),
+            version: "host: aarch64-apple-darwin\nrelease: 1.100.1\n".into(),
+            source: Source::Default,
+            dir: None,
+            direct_rustc: None,
+        };
+        let why = build_std_args(&parse("build --release"), &tc, &[], false).unwrap_err();
+        assert_eq!(why, "requires a nightly toolchain");
         fs::remove_dir_all(&dir).unwrap();
     }
 
