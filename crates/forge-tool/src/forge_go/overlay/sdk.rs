@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MANIFEST: &str = "compiler.id";
@@ -155,6 +155,14 @@ pub(super) fn local(go: &GoEnv, dir: &Path, key: &str) -> Option<Compiler> {
     Some(Compiler { installed: false, ..compiler })
 }
 
+// Go creates executables subject to the caller's umask. The SDK loader
+// rejects group-writable tools, so publish them with owner-only access.
+fn publish_tool(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fs::set_permissions(source, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    fs::rename(source, destination)
+}
+
 pub(in crate::forge_go) fn install_compiler(dir: &Path) -> Result<(), String> {
     let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
     if dir.try_exists().map_err(|e| e.to_string())? {
@@ -185,14 +193,15 @@ pub(in crate::forge_go) fn install_compiler(dir: &Path) -> Result<(), String> {
     let binary = dir.join(COMPILE);
     let manifest = dir.join(MANIFEST);
     let publish = || -> io::Result<()> {
-        fs::rename(&compiler.path, &binary)?;
+        publish_tool(&compiler.path, &binary)?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if package.driver.is_some() {
-            fs::rename(&source, dir.join(driver::NAME))?;
-            fs::rename(source.with_file_name(driver::ASM), dir.join(driver::ASM))?;
-            fs::rename(source.with_file_name(driver::LINK), dir.join(driver::LINK))?;
+            publish_tool(&source, &dir.join(driver::NAME))?;
+            publish_tool(&source.with_file_name(driver::ASM), &dir.join(driver::ASM))?;
+            publish_tool(&source.with_file_name(driver::LINK), &dir.join(driver::LINK))?;
         }
-        fs::write(&manifest, record)
+        // The loader rejects group-writable manifests, even under umask 0002.
+        store::create_private_file(&manifest)?.write_all(&record)
     };
     if let Err(e) = publish() {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -423,7 +432,7 @@ mod tests {
     fn installed_compiler_is_bound_to_sources_tools_platform_and_both_checksums() {
         let tmp = PrivateDir::new("go-toolchain").unwrap();
         let dir = tmp.path().join("sdk");
-        fs::create_dir(&dir).unwrap();
+        store::create_private_dir_all(&dir).unwrap();
         let bin = dir.join(COMPILE);
         let record = dir.join(MANIFEST);
         let check = tmp.path().join("checked");
@@ -433,9 +442,11 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, &tool).unwrap();
         }
-        fs::write(&bin, "first").unwrap();
+        let built = tmp.path().join("built");
+        fs::write(&built, "first").unwrap();
+        fs::set_permissions(&built, fs::Permissions::from_mode(0o775)).unwrap();
+        publish_tool(&built, &bin).unwrap();
         let mode = |mode| fs::set_permissions(&bin, fs::Permissions::from_mode(mode)).unwrap();
-        mode(0o755);
         let stat = fs::metadata(&bin).unwrap();
         let package = Package {
             format: FORMAT,
@@ -450,7 +461,7 @@ mod tests {
         let get = |key| load(&dir, &go, key, &check, None);
         assert!(get("a").is_none());
         let valid = serde_json::to_string(&package).unwrap();
-        fs::write(&record, &valid).unwrap();
+        store::create_private_file(&record).unwrap().write_all(valid.as_bytes()).unwrap();
         assert!(get("a").unwrap().installed);
         assert!(get("b").is_none());
         for corrupt in [

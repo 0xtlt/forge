@@ -11,6 +11,7 @@ mod common;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -510,7 +511,8 @@ fn an_installed_compiler_works_with_empty_caches() {
     assert!(env.status.success());
     let platform = text(&env.stdout).lines().collect::<Vec<_>>().join("-");
     let root = s.path("home/.cache/forge/go-toolchains");
-    fs::create_dir_all(&root).unwrap();
+    // Discovery requires a trusted SDK root regardless of the umask.
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).unwrap();
     let bin = root.join(&platform);
     let forge = || {
         let mut cmd = s.command(FORGE);
