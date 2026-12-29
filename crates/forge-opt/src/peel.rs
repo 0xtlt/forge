@@ -221,16 +221,71 @@ pub(crate) fn outside_uses(f: &Function, blocks: &[Block], in_loop: &BitSet) -> 
     out
 }
 
+// A second cursor can keep the loop going independently of the constant
+// cursor. Look for a path back to the header guarded only by input loads
+// and equality tests on them, with the same input pointer plus an offset.
+// Folding the constant reads leaves those tests in each copy. Avoid the
+// speculative whole-function copies and cleanup rounds in that case.
+// This is only a profitability test: it never removes a path from the IR.
+fn input_driven_cycle(f: &Function, cx: &PassCtx, h: Block, blocks: &[Block], args: ValueList) -> bool {
+    for (k, (&p, &init)) in f.block_params(h).iter().zip(f.list(args)).enumerate() {
+        if f.value_type(p) != f.ptr_ty() || rodata(f, cx, init) {
+            continue;
+        }
+        let input = |v| matches!(f.value_inst_data(v), Some(&InstData::Load { addr, .. }) if strip(f, addr) == p);
+        let mut seen: SmallVec<[Block; 8]> = smallvec::smallvec![h];
+        let mut i = 0;
+        while i < seen.len() {
+            let b = seen[i];
+            i += 1;
+            let Some(t) = f.terminator(b) else { continue };
+            match *f.inst(t) {
+                InstData::Jump { .. } => {}
+                InstData::Brif { cond, .. } => {
+                    let dynamic = input(cond) || matches!(
+                        f.value_inst_data(cond),
+                        Some(&InstData::Icmp { cc: IntCC::Eq | IntCC::Ne, args: [x, y] })
+                            if f.resolve(x) != f.resolve(y) && (input(x) || input(y))
+                    );
+                    if !dynamic {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            for e in 0..num_edges(f, t) {
+                let bc = edge(f, t, e);
+                if bc.block == h {
+                    if f.list(bc.args).get(k).is_some_and(|&a| strip(f, a) == p) {
+                        return true;
+                    }
+                } else if blocks.contains(&bc.block) && !seen.contains(&bc.block) {
+                    seen.push(bc.block);
+                }
+            }
+        }
+    }
+    false
+}
+
 fn peel_some_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) -> Option<bool> {
     let ana = crate::util::analyses_loops(f);
-    let (cfg, _dt, li) = (&ana.cfg, ana.dt(), ana.li());
-    let h = li.loops.iter().rev().map(|l| l.header).find(|&h| !tried.contains(&h) && analyze_in(f, cx, h, cfg, li).is_some())?;
+    let (cfg, li) = (&ana.cfg, ana.li());
+    let (blocks, t, e, _) = li.loops.iter().rev().find_map(|l| {
+        if tried.contains(&l.header) {
+            return None;
+        }
+        analyze_in(f, cx, l.header, cfg, li)
+    })?;
+    let h = blocks[0];
     tried.push(h);
+    if input_driven_cycle(f, cx, h, &blocks, edge(f, t, e).args) {
+        return Some(false);
+    }
     let backup = f.clone();
     // Constants of the loop used after it move to the entry block, so they
     // dominate those uses whichever copy runs.
     {
-        let (blocks, ..) = analyze_in(f, cx, h, cfg, li)?;
         let mut in_loop = BitSet::new(f.blocks.len());
         for &b in &blocks {
             in_loop.insert(b.index());
@@ -598,6 +653,60 @@ fn peel_first_iter_loop(f: &mut Function, cx: &PassCtx, tried: &mut Vec<Block>) 
 mod tests {
     use super::*;
     use forge_interp::{Val, check_refines, run_outcome};
+
+    #[test]
+    fn a_runtime_cursor_keeps_a_backedge_unless_the_constant_stream_controls_it() {
+        let src = r#"
+data @bytes local rodata align 1 = "a\00"
+func @f(i64) -> i32 export {
+block0(v0: i64):
+  v1 = symbol_addr @bytes
+  jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+  v4 = load.i8 v2
+  v5 = load.i8 v3
+  v6 = icmp eq v4, v5
+  brif v6, block2, block4
+block2:
+  brif v4, block3, block5
+block3:
+  v7 = iconst.i64 1
+  v8 = iadd v2, v7
+  v9 = iadd v3, v7
+  jump block1(v8, v9)
+block4:
+  v10 = iconst.i32 0
+  return v10
+block5:
+  v11 = iconst.i32 1
+  return v11
+}
+"#;
+        for (src, skip) in [
+            (src.to_owned(), true),
+            (src.replace("brif v4,", "brif v5,"), false),
+            (src.replace("jump block1(v0, v1)", "jump block1(v1, v1)"), false),
+            (src.replace("jump block1(v8, v9)", "jump block1(v1, v9)"), false),
+        ] {
+            let m = forge_ir::parse::parse_module(&src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+            let (_, f) = m.defined_funcs().next().unwrap();
+            let ana = crate::util::analyses_loops(f);
+            let h = ana.li().loops[0].header;
+            let (blocks, t, e, _) = analyze_in(f, &cx, h, &ana.cfg, ana.li()).unwrap();
+            assert_eq!(input_driven_cycle(f, &cx, h, &blocks, edge(f, t, e).args), skip);
+        }
+
+        // An input mismatch can leave early, but a constant sentinel
+        // still bounds the loop. The ordinary peeler must get that chance.
+        let mut m = forge_ir::parse::parse_module(&src.replace("brif v4,", "brif v5,")).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O2, attrs: None };
+        assert!(run(m.bodies[id.index()].as_mut().unwrap(), &cx));
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert!(crate::util::analyses_loops(m.body(id).unwrap()).li().loops.is_empty());
+    }
 
     #[test]
     fn peels_first_iteration_skip_guard_out_of_hot_loop() {
