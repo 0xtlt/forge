@@ -39,6 +39,9 @@ every layer small and fast.
 | `forge` | Facade: verify → optimize → parallel codegen → object bytes. |
 | `forge-tool` | `forge` CLI: the Cargo front-end and shared store ([docs/cli.md](docs/cli.md)), plus compile/disasm/bench of IR text files (like `llc`). |
 | `rustc_codegen_forge` | The rustc plugin. |
+| `forge-alloc-core` | Memory allocator engine, `no_std` and without dependencies ([docs/forge-alloc.md](docs/forge-alloc.md)). Nothing uses it by default. |
+| `forge-alloc-os` | Its access to Linux, macOS and Windows. |
+| `forge-alloc-abi` | Its entry points: Rust global allocator, private functions for generated code, C interface. |
 
 ## Design choices that make it fast
 

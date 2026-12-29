@@ -21,9 +21,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 if __package__:
-    from . import laravel_rust as chirper
+    from . import laravel_rust as chirper, stage2
 else:
     import laravel_rust as chirper
+    import stage2
 
 BENCH_PATH = Path(__file__).resolve().with_name("bench.py")
 _SPEC = importlib.util.spec_from_file_location("forge_bench", BENCH_PATH)
@@ -31,6 +32,142 @@ assert _SPEC and _SPEC.loader
 bench = importlib.util.module_from_spec(_SPEC)
 sys.modules["forge_bench"] = bench
 _SPEC.loader.exec_module(bench)
+
+
+class Stage2BenchmarkTests(unittest.TestCase):
+    nightly = "nightly-2026-11-13"
+
+    def test_native_build_plan_and_dispatch_inputs(self) -> None:
+        for suite in stage2.DISPATCH_SUITES:
+            expected = [self.nightly]
+            if suite in ("all", "external", "rust-apps", "poquelin"):
+                expected.append("1.100.1")
+            self.assertEqual(stage2.toolchains(stage2.LINUX, suite, self.nightly), expected)
+        self.assertEqual(stage2.toolchains(stage2.MACOS, "all", self.nightly), [self.nightly])
+        with self.assertRaises(ValueError):
+            stage2.toolchains("x86_64-pc-windows-msvc", "core", self.nightly)
+        with self.assertRaises(ValueError):
+            stage2.toolchains(stage2.LINUX, "core", "nightly")
+        wf = (bench.ROOT / ".github/workflows/benchmark.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--build-only-to", wf)
+        self.assertEqual(wf.count("--require-stage2-pgo"), wf.count("--baseline-bin-dir") + 1)
+
+    def test_resolve_pins_release_without_local_tags_and_deduplicates_checkouts(self) -> None:
+        head = "b" * 40
+        other = "c" * 40
+        inputs = {
+            "INPUT_HEAD_REF": "HEAD", "INPUT_BASELINE_REF": stage2.RELEASE, "INPUT_SUITES": "core",
+            "INPUT_TOP_CRATES": "500", "INPUT_MAX_REGRESSION_PCT": "5",
+        }
+        outputs = {}
+        with (
+            patch.dict(os.environ, inputs),
+            patch.object(stage2, "output", side_effect=outputs.__setitem__),
+            patch.object(stage2.bench, "resolve_git_sha", side_effect=lambda _, ref: {"HEAD": head, "other": other}[ref]),
+            redirect_stdout(io.StringIO()),
+        ):
+            stage2.resolve()
+            self.assertEqual(outputs, {"baseline_sha": stage2.RELEASE_SHA, "head_sha": head, "baseline_checkout": ""})
+            os.environ["INPUT_BASELINE_REF"] = "other"
+            stage2.resolve()
+            self.assertEqual(outputs["baseline_checkout"], other)
+            os.environ["INPUT_HEAD_REF"] = "other"
+            stage2.resolve()
+            self.assertEqual(outputs["baseline_checkout"], "")
+            os.environ["INPUT_MAX_REGRESSION_PCT"] = "nan"
+            with self.assertRaises(ValueError):
+                stage2.resolve()
+
+    def test_source_stage_checks_gates_and_exact_files(self) -> None:
+        sha = "a" * 40
+        tcs = [self.nightly, "1.100.1"]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / stage2.SCRIPT
+            script.parent.mkdir(parents=True)
+            script.write_text("""#!/bin/sh
+set -eu
+[ "$TARGET" = x86_64-unknown-linux-gnu ]
+[ -z "${CARGO_TARGET_DIR:-}" ]
+if [ "$BUILD_FORGE_BIN" = 1 ]; then
+    [ "$TOOLCHAIN" = nightly-2026-11-13 ]
+    [ -z "${RUSTC_BOOTSTRAP:-}" ]
+    [ "$FORGE_BUILD_SHA" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]
+    cat > "$OUT_DIR/forge" <<'CLI'
+#!/bin/sh
+[ "$1" = --forge-version ] || exit 1
+echo 'forge bench (aaaaaaaaaaaa, bench channel)'
+echo 'host x86_64-unknown-linux-gnu'
+CLI
+    echo 'pgo-gate: matched 15000/15000 fns (100.0%)'
+else
+    [ "$TOOLCHAIN" = 1.100.1 ]
+    [ "$RUSTC_BOOTSTRAP" = 1 ]
+fi
+echo 'pgo-gate: matched 12500/12500 fns (100.0%)'
+echo "$TOOLCHAIN" > "$OUT_DIR/librustc_codegen_forge.so"
+""", encoding="utf-8")
+            script.chmod(0o755)
+            out = root / "dist"
+            with (
+                patch.object(stage2.bench, "resolve_git_sha", return_value=sha),
+                patch.object(bench, "host_target_triple", return_value=stage2.LINUX),
+                redirect_stdout(io.StringIO()),
+            ):
+                proof = stage2.stage(root, sha, stage2.LINUX, tcs, out)
+                bundle = bench.load_prebuilt_bundle(out)
+                self.assertEqual(bench.verify_stage2_bundle(bundle, tcs), proof)
+                self.assertEqual(len(proof["pgo_matches"][self.nightly]), 2)
+                self.assertEqual(len(proof["pgo_matches"]["1.100.1"]), 1)
+                for path in (bundle["forge_bin"], *bundle["plugins"].values()):
+                    original = path.read_bytes()
+                    path.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        bench.verify_stage2_bundle(bundle, tcs)
+                    path.write_bytes(original)
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    bench.verify_stage2_bundle(bundle, [self.nightly, "1.99.1"])
+                del bundle["manifest"]["stage2_pgo"]
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    bench.verify_stage2_bundle(bundle, tcs)
+                script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "gate"):
+                    stage2.stage(root, sha, stage2.LINUX, tcs, root / "missing-gate")
+
+    def test_release_digest_checked_before_unpacking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / "forge.tar.gz"
+            archive.write_bytes(b"not a Forge release")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                stage2.unpack_release(archive, stage2.MACOS, Path(td), ["bin/forge"])
+
+    def test_merge_requires_build_provenance_for_each_shard_and_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            expected, files = {}, []
+            for target, digest in ((stage2.LINUX, "a" * 64), (stage2.MACOS, "b" * 64)):
+                proof = {
+                    "sha": "c" * 40, "source": "build-stage2-pgo.sh", "sha256": {"bin/forge": digest},
+                    "pgo_matches": {self.nightly: ["15000/15000", "12500/12500"]},
+                }
+                expected[target] = {"baseline": proof, "head": proof}
+                report = {
+                    "host": {"target": target, "stage2_pgo": expected[target]},
+                    "refs": {role: {"sha": proof["sha"]} for role in ("baseline", "head")},
+                    "suites": {},
+                }
+                files.append(Path(td) / f"{target}.json")
+                files[-1].write_text(json.dumps(report), encoding="utf-8")
+            md = bench.render_markdown(bench.merge_reports(files, expected_stage2=expected))
+            self.assertEqual(md.count("## Stage 2 PGO"), 2)
+            self.assertIn("a" * 64, md)
+            self.assertIn("b" * 64, md)
+            self.assertIn("15000/15000", md)
+            bad = Path(td) / "bad-shard.json"
+            bad.write_text(files[0].read_text().replace("a" * 64, "d" * 64))
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                bench.merge_reports([*files, bad], expected_stage2=expected)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                bench.merge_reports(files, expected_stage2={})
 
 
 class ShardPartitionTests(unittest.TestCase):
@@ -3295,7 +3432,7 @@ class PoquelinSuiteTests(unittest.TestCase):
         wf_path = bench.ROOT / ".github" / "workflows" / "benchmark.yml"
         wf_text = wf_path.read_text(encoding="utf-8")
         self.assertIn("bench-poquelin-linux:", wf_text)
-        self.assertIn('"poquelin"', wf_text)
+        self.assertIn("poquelin", stage2.DISPATCH_SUITES)
         self.assertIn("- poquelin", wf_text)
         self.assertIn("- bench-poquelin-linux", wf_text)
         self.assertIn("--only poquelin", wf_text)
@@ -4154,7 +4291,7 @@ class WorktreeStressAndRssSamplerTests(unittest.TestCase):
         wf_text = (bench.ROOT / ".github" / "workflows" / "benchmark.yml").read_text(encoding="utf-8")
         self.assertIn("bench-worktree-stress-linux:", wf_text)
         self.assertIn("- worktree-stress", wf_text)
-        self.assertIn('"worktree-stress"', wf_text)
+        self.assertIn("worktree-stress", stage2.DISPATCH_SUITES)
         self.assertIn("- bench-worktree-stress-linux", wf_text)
         self.assertIn("--only worktree-stress", wf_text)
 

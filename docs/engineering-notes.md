@@ -45,6 +45,12 @@ function with a loop pointer; empty or `0` is the default, see
 every predecessor of a join makes to the same address right before jumping
 to it into that join; empty or `0` keeps it on, see `sink_stores` in
 `crates/forge-opt/src/tailmerge.rs`),
+`FORGE_NO_DEAD_BUFFERS=1` (a growable buffer nobody reads is built all the
+same, also when the caller of the function that returns it only wants the
+length, see `crates/forge-opt/src/sret_partial.rs`;
+`FORGE_PRINT_DEAD_BUFFERS=1` prints what the pass decides),
+`FORGE_NO_BOUNDED_SLOTS=1` (an allocation of a size known at run time always
+goes to the heap, see `run_bounded` in `crates/forge-opt/src/heap2stack.rs`),
 `FORGE_NO_THREEWAY_FOLD=1` (instcombine no longer moves the constant
 tests of a block param that only receives three-way comparisons, the
 `Ordering`s of lexicographic `cmp` chains, to its incoming edges as compares
@@ -56,6 +62,9 @@ see `crates/forge-opt/README.md`),
 `FORGE_NO_ARGFACTS=1` (a pointer parameter of a local function that every
 caller hands a private stack slot is no longer made `noalias` and
 dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
+`FORGE_NO_SPECIALIZE=1` (no copies of a large function for the constants its
+callers pass, see `crates/forge-opt/src/specialize.rs`;
+`FORGE_PRINT_SPECIALIZE=1` prints what the pass decides),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
 object writer, as with `-Z merge-functions=disabled`; unlike that option it
 also stops the merging of duplicate function bodies in the IR, see
@@ -117,6 +126,10 @@ is entered from the branch only; empty or `0` leaves it on; see
 instructions and allocator moves before a jump to the same block, a return
 or a trap each keep their copy, instead of jumping to one; empty or `0`
 leaves it on; see `crates/forge-x86_64/src/emit/tail_merge.rs`),
+`FORGE_X86_NO_DISPATCH_COPIES=1` (x86-64: the jumps back to a short block
+that ends in a jump table stay jumps to one block, instead of being copies
+of it; empty or `0` leaves it on; see
+`crates/forge-x86_64/src/emit/dispatch.rs`),
 `FORGE_NO_INT_SCHED=1` (AArch64:
 loads and multiplies of hot loop blocks are no longer moved up ahead of
 the instructions they do not depend on before register allocation, see
@@ -656,6 +669,11 @@ no C file. This covers compiler calls that resolve `cc`, `c++`, `clang`,
   header, or one that appears, is a miss. The key also covers the compiler
   (and the SDK), the options and, with debug information, the working
   directory and the contents of every file read.
+* With `FORGE_CC=forge` or `FORGE_CXX=forge`, Clang writes the LLVM IR while the source is
+  preprocessed for the key, if the jobserver has a thread to spare. The LLVM
+  IR only counts when every file that either run read had stopped changing
+  before both started. Otherwise, and without a thread to spare, Clang writes
+  it after the key is known. A hit stops it.
 * For cached `-c` compilations, when the compiler supports `-ffile-prefix-map`
   and the caller did not pass a prefix-map or coverage/profile flag, Forge
   adds `-ffile-prefix-map=<target_dir>/=/forge-target/` so generated headers
@@ -2990,6 +3008,57 @@ How it is built:
   --crate bench/compile/synbench`) gives the same output, compiled with
   3.7x less CPU (4.1 s against 15.3 s; 3.1 s against 4.7 s wall) and
   running 1.23x faster (1.19 s against 1.46 s of CPU, minimum of 3).
+* **C++ exceptions.** Each function names its personality routine
+  (`forge_ir::Personality`: `rust`, `cxx` for `__gxx_personality_v0`, `c`
+  for `__gcc_personality_v0`, cleanups only) and, for C++, a table of the
+  `typeinfo` objects it catches and of its actions (`eh_type` and
+  `eh_action` lines in the text form). `invoke normal, action N pad`
+  picks one: 0 is a cleanup, 1 a catch-all, from 2 a list of clauses
+  (`catch T`, `catch_all`, `filter(T, ...)`) tried in order, then maybe a
+  cleanup. `e, s = landingpad` also yields the selector (`x1` / `rdx`),
+  which the pad compares with `eh_typeid T`: the 1-based index of `T` in
+  the LSDA's type table. That LSDA has a chain of action records per
+  action, the type table (`DW_EH_PE_indirect | pcrel | sdata4`: through
+  a `DW.ref.<typeinfo>` slot on ELF, through the GOT on Mach-O) and the
+  filter lists after it; Rust's tables keep their bytes. ELF has a CIE
+  per personality, and each compact unwind entry names its function's.
+  Inlining merges the callee's table into the caller's and nests the
+  callee's actions in the call's (its clauses first). A resume that would
+  unwind to a catching pad of the same frame must become a jump:
+  `__gxx_personality_v0` keeps the handler it found in its search phase
+  and would enter the same cleanup again, forever (Rust's personality
+  reads the table again). The inliner chains them, and the verifier
+  rejects one left for any personality but Rust's. A resume that keeps
+  its selector is `call @__forge_eh_resume(e, s)`; code generation makes
+  it `_Unwind_Resume(e)`. Functions of two personalities that both have
+  pads are not inlined into each other, the pads copied earlier in the
+  same round included (the inliners lay out those blocks at the end of
+  the round only: `Function::has_eh_pads_in_any_block`). A catch type is
+  a reference like any other: reachability, the sidecar and LTO read a
+  body's symbols through `Function::for_each_symbol`, which lists them.
+  `eh_typeid` numbers are a function's own, so `pgo_split`, like
+  `cold_outline`, never moves one away from its pad. A Mach-O LSDA that
+  names a `local` typeinfo (an anonymous namespace's) keeps a private name
+  instead of a content key: ld64 would coalesce it with another object's
+  table for another type of the same name. The verifier also refuses a
+  type listed twice, a selector under the Rust routine and a resume
+  declared `nounwind` under another one.
+  The front end (`crates/forge-llvm-ir/src/lower/eh.rs`) puts each
+  `Invoke` right after its call: the values the unwind edge passes are
+  made before the call, and conversions of its results in a block of
+  their own on the normal edge. An `invoke` of a `nounwind` callee is a
+  call and a jump. A module unwinds (`ModuleDecls::unwind`) if one of its
+  definitions is not `nounwind` or has a landing pad: a `noexcept`
+  function has one, for `std::terminate`. What `__cxa_*` functions do is
+  only what their declarations say; `__cxa_end_catch` runs a destructor
+  and may throw. `crates/forge-llvm-ir/tests/cpp_exceptions.rs` compares
+  with Clang, in programs of one compiler and of several; its generator
+  (`tests/cpp_support/generate.rs`) nests `try`, destructors, rethrows,
+  `noexcept` and specifications at random and throws from each step in
+  turn. `FORGE_EH_SEEDS=1000..1200 FORGE_VERIFY_EACH_PASS=1` runs more.
+  `crates/forge/tests/e2e_cxx_eh.rs` runs typed catches, a `throw()`
+  filter and a cleanup inlined under a catch against the system's C++
+  runtime.
 
 Cost (syn parsing 11 MB): with `panic=abort` nothing changes (the objects
 are byte-identical to before). With `panic=unwind` Forge runs 1.29x faster
@@ -3200,7 +3269,7 @@ constant without a name, whose data each codegen unit names for itself.
   supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
   and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
   shuffles, half-to-f32 casts, the F16C f32-to-half intrinsics, and f32-to-half casts in functions with F16C are supported.
-  Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. Other targets (AArch64 Linux) support calls to variadic functions only. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
+  Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. In Rust code, other targets (AArch64 Linux) support calls to variadic functions only; the AArch64 backend itself builds the AAPCS64 `va_list` for definitions, which `forge llvm-ir-compile` uses. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst

@@ -20,8 +20,10 @@ The design rationale is in [ARCHITECTURE.md](../ARCHITECTURE.md).
 | [`forge-object`](../crates/forge-object) | Object writers: Mach-O, ELF, COFF, plus DWARF line tables and identical-code folding |
 | [`forge-interp`](../crates/forge-interp) | Reference interpreter and random program generator, used for differential testing of passes |
 | [`forge`](../crates/forge) | Facade: verify, optimize, parallel code generation, object bytes. `lookup_isa(triple)` picks the backend |
+| [`forge-lto`](../crates/forge-lto) | Link-time optimization over the modules that C and C++ objects carry, without rustc: one module from the objects of a link. The plugin shares its symbol and call rules |
 | [`rustc_codegen_forge`](../crates/rustc_codegen_forge) | The rustc plugin: MIR → Forge IR, rustc integration, whole-program LTO |
 | [`forge-tool`](../crates/forge-tool) | The `forge` binary: Cargo front-end, rustc wrapper, store, built-in tools, IR tools |
+| [`forge-alloc-core`](../crates/forge-alloc-core), [`-os`](../crates/forge-alloc-os), [`-abi`](../crates/forge-alloc-abi) | Memory allocator for Rust and C programs, on its own so far: see [The Forge allocator](forge-alloc.md) |
 
 ## Compilation pipeline
 
@@ -61,12 +63,17 @@ Adding a target means writing a new `forge-<isa>` crate that implements `TargetI
 - **The key** of a unit is a domain-separated BLAKE3 digest over everything that determines rustc's output (see [Security → What the key covers](security.md#what-the-key-covers)).
 - **Workspaces across checkouts.** In store keys, the workspace root is normalized to `/forge-workspace`; in compiler outputs and debug info, it is remapped to `.` so debuggers resolve sources directly from any checkout without configuration. A new git worktree therefore takes its unchanged workspace crates from the store. `FORGE_RELOCATE_WORKSPACE=0` turns this off.
 - **Native C/C++ cache.** On Unix, the objects that build scripts compile with `cc`, `clang`, `gcc` (and their C++ variants) are cached in `$FORGE_HOME/native-cache`. If `ccache` is on `PATH`, Forge uses it instead.
+- **Zig working caches.** Cargo scripts can reuse private, locked Zig caches on Unix. Forge keeps the requested install path and runs the build graph unless it can verify a closed installation recipe. See [Zig builds from Cargo scripts](cli.md#zig-builds-from-cargo-scripts).
 
 Full design notes: [Engineering notes → Design](engineering-notes.md#design).
 
 ## Whole-program LTO
 
 Forge has its own whole-program mode instead of LLVM's LTO. Each library writes its optimized Forge IR module next to its rlib (`lib<name>.forge-lto`, with large bodies as LZ4 blocks). The executable links every library module into its own, internalizes every function that only Rust code can reach, and optimizes and compiles that one module in parallel.
+
+On x86-64 Linux with glibc, Rust O3 whole-program builds specialize shared helpers in the library sidecars as well as in the final module. This lets the optimizer remove temporary allocations before it saves the library bodies for reuse. With unwinding, both stages use the same inlining budget to account for cleanup paths. With `panic = "abort"`, the library uses the normal O3 call-site and code growth budgets and the linker uses the O3 loop budget. Size profiles, profile-guided builds and explicit inlining thresholds keep their own policies.
+
+For automatic whole-program builds with unwinding, the nightly wrapper shares generic instantiations across crates and uses MIR optimization level 1. This avoids repeating MIR inlining and value numbering on cleanup paths before Forge runs its O3 passes. Both flags enter the unit cache key. Explicit MIR and generic-sharing options take precedence. Incremental builds, test harnesses, build scripts and aborting profiles keep rustc's usual pipeline.
 
 | Setting | Effect |
 |---|---|
@@ -78,9 +85,18 @@ Forge has its own whole-program mode instead of LLVM's LTO. Each library writes 
 | `FORGE_LTO_RAW=1` | Libraries write unoptimized modules, and the executable optimizes everything from scratch (more cross-crate inlining, about twice the work) |
 | `FORGE_DYLIB_LTO=1` | Same step for a Rust `dylib`. It keeps global what rustc exports and makes the rest local |
 | `FORGE_DYLIB_EXPORTS=<list>` | With `FORGE_DYLIB_LTO=1`, narrows every Rust `dylib` crate in the build to comma-separated exact canonical symbol names or trailing-`*` prefixes (without Mach-O's leading `_`, e.g. `__rustc_codegen_backend,rust_metadata_*`), restricting both the LTO export contract and linker exports across normal, cached, fallback, and `-Zno-link`/`-Zlink-only` split builds while preserving `#[used]` constructors and unmerged dependencies |
+| `FORGE_LTO_NATIVE=0` | Leaves the C and C++ that `FORGE_CC=forge` and `FORGE_CXX=forge` compiled, and the Zig of `forge zig`, out of the step (see below) |
 | `FORGE_LAZY_LIBS=0` | Libraries keep their native objects. By default under `forge`, a plain rlib on Darwin and x64 Windows stops after writing its module, and its object becomes a stub. A link that needs its code compiles the module on demand |
 
-A dependency without a module (the prebuilt std) is a boundary. With `FORGE_BUILD_STD=1`, std becomes part of the program as well. Each whole-program object is also stored (`lto/<key>/<key>.o`), so relinking an unchanged program skips the optimizer and code generator. Implementation: `crates/rustc_codegen_forge/src/lto.rs`.
+A dependency without a module (the prebuilt std) is a boundary. With `FORGE_BUILD_STD=1`, std becomes part of the program as well. Each whole-program object is also stored (`lto/<key>/<key>.o`), so relinking an unchanged program skips the optimizer and code generator. After an edit of the program's own crate, the functions it did not change come from a cache next to that object (`crates/forge-ir/src/body_cache.rs`). A function is found again as long as its body and the declarations it reaches are the same: a new function elsewhere compiles alone. `FORGE_TIME=1` prints the hits of each phase, and `FORGE_CGU_CACHE=verify` compiles everything again without the cache, even when the object is stored, and fails when a byte differs. Implementation: `crates/rustc_codegen_forge/src/lto.rs`.
+
+With `FORGE_CC=forge` or `FORGE_CXX=forge`, the step takes in C or C++ as well, and always the Zig that [`forge zig`](zig.md#zig-in-a-rust-program) compiled. A library that bundles a static library writes the C modules it finds in that archive's objects next to its own (`lib<name>.forge-c-ir`), and the executable merges them, with those of the static libraries it links itself. An object is merged whole or not at all, and only when the program reaches it. The merged module defines every global symbol of the objects it took, so the linker never loads them from the rlib. Assembly, files that Forge left to the C compiler, and objects whose symbols are also defined elsewhere stay native. A `staticlib` keeps its C native too, because its archive already holds every object. So does any program whose linker arguments ask for whole libraries (`--whole-archive`, `-all_load`, `-force_load`) or use `--wrap`, which has no effect on calls inside one object. Implementation: `crates/rustc_codegen_forge/src/lto/c_ir.rs`.
+
+In C++, any number of objects define a template, an inline function or a virtual table. The IR marks these definitions (`Linkage::is_odr`), and the merged module has one copy of each, which can be inlined, but from which nothing is concluded about the calls that stay: the linker may keep another object's copy. In an object file they are weak symbols, in COMDAT groups on ELF (`crates/forge-object/src/elf.rs`, `Groups`). When the program links, a function of this kind becomes private to the merged module (`Reach::private_copies` in `c_ir.rs`) if no native object and no export list names it and the source does not compare its address, such as a constructor. Variables, their guards, type information and constants always stay shared. An object whose shared definitions use one of its own `static` variables stays native.
+
+### C and C++ alone
+
+`forge cc -flto` and `forge c++ -flto` link without rustc. Here the order is the other way around: the linker runs first, on the native code of the objects, and says what it loads (`-map` on macOS, `--trace` elsewhere). That list is the program: the order of the objects, the members of archives, the libraries. `forge_lto::program::link` merges the modules of the objects in it, under the same rules as above, and makes local every symbol that no native object, dynamic symbol table or linker option names. The object of the merged module takes the place of the first object it stands for, the linker runs again, and the list of what it loads now is compared with the first one: the same objects and members, each as many times, and their constructors in the same order. So are the exported symbols and the shared libraries of the two programs. An object that `ld -r` joined from code of several compilers is a native one, as its module does not have all of it. A difference, an unknown linker option or any failure means the link of the native objects, which is always valid. The optimized object and its functions are cached under the same store as the objects. Implementation: `crates/forge-tool/src/forge_cc_lto.rs` and `crates/forge-lto/src/program.rs`.
 
 ## Environment variables
 
@@ -116,18 +132,19 @@ User-facing variables (`FORGE_HOME`, `FORGE_STORE`, `FORGE_POWER`, `FORGE_THREAD
 | `FORGE_NO_V256=1` / `FORGE_NO_V512=1` | x86-64: no `v256` / `v512` instructions inside function bodies (128-bit, resp. 128/256-bit, lowering instead); the `ymm` / `zmm` ABI is kept |
 | `FORGE_X86_QRED_ZMM=1` | x86-64 O3: opt into a 512-bit tier for simple contiguous qword min/max scans in AVX512F+VL functions, entered at 128 or more elements. Shorter scans use the YMM/scalar loops, though vector register copies can still use the function's ZMM-sized frame. Off by default; `FORGE_NO_V512` takes priority. |
 | `FORGE_NO_CRATE_OPT=1` | Optimize each CGU alone |
+| `FORGE_NO_DEAD_BUFFERS=1`, `FORGE_NO_BOUNDED_SLOTS=1` | Keep heap buffers nobody reads, and small ones of a size known at run time (see [`forge-opt`](../crates/forge-opt/README.md)) |
 | `FORGE_NO_TAIL_CALLS=1` | No tail calls |
 | `FORGE_INLINE_THRESHOLD=<n>` | Inliner threshold |
 | `FORGE_UNWIND_CALL_COST=<n>` | Extra inlining cost per call that may unwind |
 | `FORGE_NO_UNWIND=1` | Compile without unwinding: no cleanup pads or LSDAs |
 | `FORGE_NO_DEBUGINFO=1` | No DWARF even with `-Cdebuginfo` |
 | `FORGE_NO_ICF=1` | No identical-code folding in the object writer (as `-Z merge-functions=disabled`), and no merging of duplicate function bodies in `forge-opt` (which `-Z merge-functions=disabled` keeps). Without it, functions fold from `opt-level=2` on (and at `s` and `z`), as with LLVM, and constants from `opt-level=1` |
-| `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
+| `FORGE_NO_DEVIRT=1`, `FORGE_NO_ARGFACTS=1`, `FORGE_NO_FASTPATH=1`, `FORGE_NO_PARAM_MERGE=1`, `FORGE_NO_SPECIALIZE=1` | Turn off individual optimizations (see [`forge-opt`](../crates/forge-opt/README.md)) |
 | `FORGE_NO_ALLOC_REDIRECT=1`, `FORGE_NO_ALLOC_FAST_PATH=1` | Executables call the `__rust_alloc` shim, and no direct `malloc` / `free` (64-bit Apple and Linux GNU/musl) |
 | `FORGE_AARCH64_FP16=0` | Promote `f16` arithmetic to `f32` on AArch64 (see [`f16`](f16.md)) |
 | `FORGE_AARCH64_DOTPROD=0` / `1` | AArch64: without / with `udot`/`sdot` whatever the target's baseline (on for Apple Silicon) |
 | `FORGE_NO_FAST_O0=1` | Disable the fast `-O0` backend codegen path (keep full regalloc and AArch64/x86-64 machine passes at `-O0`) |
-| `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1` | Turn off x86-64 emitter optimizations |
+| `FORGE_X86_NO_PEEPHOLE=1`, `FORGE_X86_NO_EDGE_HOIST=1`, `FORGE_X86_NO_TAIL_MERGE=1`, `FORGE_X86_NO_DISPATCH_COPIES=1` | Turn off x86-64 emitter optimizations |
 | `FORGE_NO_INT_SCHED=1`, `FORGE_NO_CCMP_GUARD=1`, `FORGE_NO_EDGE_CSEL=1`, `FORGE_NO_EDGE_COPY_HOIST=1`, `FORGE_NO_NARROW_PEEPHOLE=1` | Turn off AArch64 emitter optimizations |
 
 Every optimizer and emitter switch, with its exact effect and source location, is listed in [Engineering notes → Use it](engineering-notes.md#use-it).

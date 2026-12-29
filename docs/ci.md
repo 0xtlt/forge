@@ -88,7 +88,7 @@ another path) is conditional:
 | Path | Cache it? | Why |
 |---|---|---|
 | What `forge store path` prints (`$FORGE_HOME/store` by default) | Yes, the one that matters | Compiled units and their output blobs |
-| `$FORGE_HOME/native-cache` | Only if build scripts compile C/C++ | C/C++ and assembly objects from build scripts. Used on Unix only, when `ccache` is not on `PATH` or `FORGE_NATIVE_CACHE=1` is set; `FORGE_NATIVE_CACHE=0` and `--no-store` turn it off. It stays under `$FORGE_HOME` when `FORGE_STORE` or `[store] path` moves the store |
+| `$FORGE_HOME/native-cache` | For Unix build scripts that use C/C++ or Zig | C/C++ and assembly objects when using the built-in cache, plus private [Zig working caches](cli.md#zig-builds-from-cargo-scripts). `FORGE_NATIVE_CACHE=0` and `--no-store` disable both. This directory stays under `$FORGE_HOME` when the store moves |
 | `$FORGE_HOME/cache/toolchain-*` | If the runner image ships the Rust toolchain, as hosted Windows images do | A small record of the digests of the installed toolchain's files. Without it, the first build hashes the whole installation. See [Toolchain already on the runner](#toolchain-already-on-the-runner) |
 | The rest of `$FORGE_HOME/cache` | No | `rustc` probe answers and compiler wrappers, keyed by the path, size, inode and timestamps of the installed tools, which a fresh runner changes |
 | `$FORGE_HOME/index-cache` | Only for `forge outdated --offline` | crates.io index responses that `forge outdated` saves and reads. `forge audit` does not use it |
@@ -149,7 +149,7 @@ trusted runs, as the recipe does, and never from `pull_request_target` or any
 job that runs untrusted pull-request code. Pull requests still restore
 `main`'s store; they never write one.
 
-If build scripts compile C/C++, add `~/.forge/native-cache` to `path` in both
+If build scripts use C/C++ or Zig, add `~/.forge/native-cache` to `path` in both
 the restore and the save step, and read [Trimming](#trimming) for what that
 does to the cache size.
 
@@ -208,10 +208,11 @@ keeps the 30-day limit too.
 
 The cap applies to each store on its own. One `forge store gc` collects the
 active store (what `forge store path` prints) and then, on Unix, the C/C++
-object cache in `$FORGE_HOME/native-cache`, each down to the cap. With both in
-the cache entry, `--max-size 2G` can leave up to 4 GB. Stores of other
-projects (`[store.projects]`, another `FORGE_STORE`) are not collected by that
-call. Sizes are decimal: `2G` is 2,000,000,000 bytes.
+object cache in `$FORGE_HOME/native-cache`, the Zig cache and the
+[Blood databases](blood.md#disk-space) in the store's `blood/`, each down to
+the cap. With all four in the cache entry, `--max-size 2G` can leave up to
+8 GB, plus active working directories. Stores of other projects (`[store.projects]`, another `FORGE_STORE`) are
+not collected by that call. Sizes are decimal: `2G` is 2,000,000,000 bytes.
 
 Choose `--max-size` so that the stores you save, added together, fit the
 repository's cache limit divided by the number of saved lineages. Leave
@@ -319,7 +320,7 @@ before deciding whether to move Clippy onto `forge clippy`.
 | Lockfile | `--locked` | Reproducible dependency set and stable cache keys |
 | Jobs | `--jobs` (or `FORGE_JOBS`) set to the runner's cores | Forge shares one CPU budget across builds on the machine |
 | Store | Cache what `forge store path` prints between runs | Turns the second run into hits |
-| Native object cache | Cache `$FORGE_HOME/native-cache` only if build scripts compile C/C++ | Unix only, and unused when `ccache` is on `PATH` |
+| Native caches | Cache `$FORGE_HOME/native-cache` for C/C++ or Zig build scripts | Unix only. Keep absolute project and toolchain paths stable across runs |
 | Toolchain record | Cache `$FORGE_HOME/cache/toolchain-*` if the runner image ships the toolchain | The first build does not hash the whole Rust installation again, which takes the longest on Windows |
 | `target/` | Do not cache it | The store already makes it disposable, and caching it duplicates data |
 | Cache save | Trusted runs on the default branch only | Manifests are unsigned; a store written by pull-request code must not be restored |
@@ -372,8 +373,8 @@ rm -rf -- "$base"
 under `v2/llvm-only/`, which is why the `--no-store` control also sets a
 temporary `FORGE_STORE`): `FORGE_OFFLINE=1` keeps any configured S3 remote store
 out of the measurement (after `cargo fetch --locked` prefetches dependencies),
-and `FORGE_STORE` does not move the C/C++ object cache in
-`$FORGE_HOME/native-cache`. If build scripts compile C/C++, run the whole recipe
+and `FORGE_STORE` does not move the native caches in
+`$FORGE_HOME/native-cache`. If build scripts use C/C++ or Zig, run the whole recipe
 with `FORGE_NATIVE_CACHE=0` so an earlier run cannot warm a later one.
 
 Pass the same `--jobs` to every build. Interleave the runs so machine load

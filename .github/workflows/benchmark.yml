@@ -4,10 +4,10 @@
 # Security architecture & isolation boundaries:
 #   - Triggered ONLY via workflow_dispatch (never pull_request / pull_request_target).
 #   - Top-level permissions: {} (strict zero permissions by default).
-#   - Stage 1 (build-forge-linux, build-forge-macos) has contents: read ONLY,
-#     persist-credentials: false, builds baseline + head binaries from 0xtlt/forge
-#     and stages a self-contained bench harness artifact.
-#   - Untrusted third-party / sandboxed Stage 2 workloads (bench-shopify: wasm32-wasip1,
+#   - Preparation and both native Stage 2 PGO builds have contents: read ONLY,
+#     persist-credentials: false. Resolve refs once, before running the selected
+#     sources. Only dispatch trusted Forge refs. Use the dispatcher's harness.
+#   - Untrusted third-party / sandboxed workloads (bench-shopify: wasm32-wasip1,
 #     bench-external-linux: laravel/freya, bench-rust-apps-linux: ripgrep/typst,
 #     bench-poquelin-linux: poquelin, bench-worktree-stress-linux: multi-worktree stress,
 #     bench-top500: crates.io top-N) run strictly on Linux
@@ -47,9 +47,9 @@ on:
           - worktree-stress
           - top500
       baseline_ref:
-        description: Baseline git ref or tag (empty = auto-detect latest semver tag)
+        description: Baseline ref (default v0.2.4 release, empty = latest tag)
         required: false
-        default: ""
+        default: "v0.2.4"
         type: string
       head_ref:
         description: Head git ref (empty = triggering ref)
@@ -75,22 +75,21 @@ env:
   NO_COLOR: "1"
 
 jobs:
-  build-forge-linux:
-    name: build forge (x86_64-unknown-linux-gnu)
+  prepare:
+    name: Resolve revisions and stage benchmark harness
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      head_sha: ${{ steps.refs.outputs.head_sha }}
+      baseline_sha: ${{ steps.refs.outputs.baseline_sha }}
+      baseline_checkout: ${{ steps.refs.outputs.baseline_checkout }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      - uses: ./.github/actions/setup-toolchain
-
-      - name: Install stable toolchain (1.100.1)
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustc-dev,llvm-tools,rust-src
 
       - name: Resolve and validate refs and inputs
         id: refs
@@ -100,86 +99,7 @@ jobs:
           INPUT_HEAD_REF: ${{ inputs.head_ref }}
           INPUT_TOP_CRATES: ${{ inputs.top_crates }}
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
-        run: |
-          python3 - <<'PY'
-          import importlib.util, math, os
-          from pathlib import Path
-
-          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-
-          raw_suites = os.environ.get("INPUT_SUITES", "all").strip()
-          allowed_suites = {"all", "core", "shopify", "external", "rust-apps", "poquelin", "worktree-stress", "top500"}
-          if raw_suites not in allowed_suites:
-              raise SystemExit(f"invalid suites input: {raw_suites!r} (expected one of {sorted(allowed_suites)})")
-          mod.validate_suite_list(raw_suites)
-
-          raw_base = os.environ.get("INPUT_BASELINE_REF", "").strip()
-          raw_head = os.environ.get("INPUT_HEAD_REF", "").strip()
-          raw_top = os.environ.get("INPUT_TOP_CRATES", "500").strip()
-          raw_reg = os.environ.get("INPUT_MAX_REGRESSION_PCT", "5").strip()
-
-          base_ref = mod.validate_git_ref(raw_base) if raw_base else mod.detect_latest_semver_tag(Path("."))
-          head_ref = mod.validate_git_ref(raw_head) if raw_head else "HEAD"
-          base_sha = mod.resolve_git_sha(Path("."), base_ref)
-          head_sha = mod.resolve_git_sha(Path("."), head_ref)
-
-          top_n = int(raw_top)
-          if top_n < 1 or top_n > 1000:
-              raise SystemExit(f"invalid top_crates (must be 1..=1000): {top_n}")
-          max_reg = float(raw_reg)
-          if not math.isfinite(max_reg) or max_reg < 0.0 or max_reg > 1000.0:
-              raise SystemExit(f"invalid max_regression_pct (must be finite and 0..=1000): {raw_reg!r}")
-
-          import subprocess
-          tc_show = subprocess.run(
-              ["git", "show", f"{head_sha}:rust-toolchain.toml"],
-              capture_output=True, text=True, check=False,
-          )
-          if tc_show.returncode == 0:
-              m = __import__("re").search(r'^\s*channel\s*=\s*"([^"]+)"', tc_show.stdout, __import__("re").M)
-              head_tc = m.group(1) if m else mod.parse_rust_toolchain_toml(Path("."))
-          else:
-              head_tc = mod.parse_rust_toolchain_toml(Path("."))
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"baseline_ref={base_ref}\n")
-              fh.write(f"head_ref={head_ref}\n")
-              fh.write(f"baseline_sha={base_sha}\n")
-              fh.write(f"head_sha={head_sha}\n")
-              fh.write(f"head_tc={head_tc}\n")
-          print(f"Resolved baseline={base_ref} ({base_sha[:10]}), head={head_ref} ({head_sha[:10]}), tc={head_tc}")
-          PY
-
-      - name: Build baseline Forge artifacts
-        env:
-          BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
-          HEAD_TC: ${{ steps.refs.outputs.head_tc }}
-        run: |
-          python3 bench/bench.py \
-            --build-only-to dist/baseline \
-            --ref "$BASELINE_REF" \
-            --extra-toolchains "1.100.1,$HEAD_TC"
-
-      - name: Build head Forge artifacts
-        env:
-          HEAD_REF: ${{ steps.refs.outputs.head_ref }}
-        run: |
-          python3 bench/bench.py \
-            --build-only-to dist/head \
-            --ref "$HEAD_REF" \
-            --extra-toolchains 1.100.1
-
-      - name: Upload Linux Forge binary artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: forge-bins-x86_64-unknown-linux-gnu
-          path: |
-            dist/baseline
-            dist/head
-          retention-days: 1
-          if-no-files-found: error
+        run: python3 bench/stage2.py resolve
 
       - name: Stage self-contained benchmark harness
         env:
@@ -189,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p harness/bench/compile harness/benchmarks
-          cp bench/bench.py harness/bench/bench.py
+          cp bench/bench.py bench/stage2.py harness/bench/
           chmod +x harness/bench/bench.py
           cp -R bench/programs harness/bench/programs
           cp -R bench/kernels harness/bench/kernels
@@ -198,23 +118,14 @@ jobs:
           cp -R benchmarks/shopify-function harness/benchmarks/shopify-function
           git show "${HEAD_SHA}:rust-toolchain.toml" > harness/rust-toolchain.toml
           python3 - <<'PY'
-          import importlib.util
+          import os
           from pathlib import Path
-          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-          mod.prepare_synbench_input(Path("."), Path("harness/bench/compile/synbench"))
+          from bench import bench
+
+          bench.prepare_synbench_input(Path("."), Path("harness/bench/compile/synbench"))
+          if os.environ["INPUT_SUITES"] in ("all", "top500"):
+              bench.fetch_top_crates(int(os.environ["INPUT_TOP_CRATES"]), cache_path=Path("harness/top-crates.json"))
           PY
-          if [ "$INPUT_SUITES" = "all" ] || [ "$INPUT_SUITES" = "top500" ]; then
-            python3 - <<'PY'
-          import importlib.util, os
-          from pathlib import Path
-          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-          mod.fetch_top_crates(int(os.environ["INPUT_TOP_CRATES"]), cache_path=Path("harness/top-crates.json"))
-          PY
-          fi
 
       - name: Upload benchmark harness artifact
         uses: actions/upload-artifact@v4
@@ -224,124 +135,67 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  build-forge-macos:
-    name: build forge (aarch64-apple-darwin)
-    if: inputs.suites == 'all' || inputs.suites == 'core'
-    runs-on: macos-15
+  build-forge-linux:
+    name: Stage 2 PGO (x86_64-unknown-linux-gnu)
+    needs: prepare
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       contents: read
-    steps:
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    outputs:
+      provenance: ${{ steps.build.outputs.provenance }}
+    steps: &stage2-steps
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.head_sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        if: needs.prepare.outputs.baseline_checkout != ''
+        with:
+          ref: ${{ needs.prepare.outputs.baseline_checkout }}
+          path: baseline-src
           persist-credentials: false
 
       - uses: ./.github/actions/setup-toolchain
 
-      - name: Resolve and validate refs and inputs
-        id: refs
-        env:
-          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
-          INPUT_HEAD_REF: ${{ inputs.head_ref }}
-          INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
-        run: |
-          python3 - <<'PY'
-          import importlib.util, math, os
-          from pathlib import Path
-
-          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-
-          raw_base = os.environ.get("INPUT_BASELINE_REF", "").strip()
-          raw_head = os.environ.get("INPUT_HEAD_REF", "").strip()
-          raw_reg = os.environ.get("INPUT_MAX_REGRESSION_PCT", "5").strip()
-
-          base_ref = mod.validate_git_ref(raw_base) if raw_base else mod.detect_latest_semver_tag(Path("."))
-          head_ref = mod.validate_git_ref(raw_head) if raw_head else "HEAD"
-          base_sha = mod.resolve_git_sha(Path("."), base_ref)
-          head_sha = mod.resolve_git_sha(Path("."), head_ref)
-          max_reg = float(raw_reg)
-          if not math.isfinite(max_reg) or max_reg < 0.0 or max_reg > 1000.0:
-              raise SystemExit(f"invalid max_regression_pct (must be finite and 0..=1000): {raw_reg!r}")
-          import subprocess
-          tc_show = subprocess.run(
-              ["git", "show", f"{head_sha}:rust-toolchain.toml"],
-              capture_output=True, text=True, check=False,
-          )
-          if tc_show.returncode == 0:
-              m = __import__("re").search(r'^\s*channel\s*=\s*"([^"]+)"', tc_show.stdout, __import__("re").M)
-              head_tc = m.group(1) if m else mod.parse_rust_toolchain_toml(Path("."))
-          else:
-              head_tc = mod.parse_rust_toolchain_toml(Path("."))
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"baseline_ref={base_ref}\n")
-              fh.write(f"head_ref={head_ref}\n")
-              fh.write(f"baseline_sha={base_sha}\n")
-              fh.write(f"head_sha={head_sha}\n")
-              fh.write(f"head_tc={head_tc}\n")
-          PY
-
-      - name: Build baseline Forge artifacts
-        env:
-          BASELINE_REF: ${{ steps.refs.outputs.baseline_ref }}
-          HEAD_TC: ${{ steps.refs.outputs.head_tc }}
-        run: |
-          python3 bench/bench.py \
-            --build-only-to dist/baseline \
-            --ref "$BASELINE_REF" \
-            --extra-toolchains "$HEAD_TC"
-
-      - name: Build head Forge artifacts
-        env:
-          HEAD_REF: ${{ steps.refs.outputs.head_ref }}
-        run: |
-          python3 bench/bench.py \
-            --build-only-to dist/head \
-            --ref "$HEAD_REF"
-
-      - name: Upload macOS Forge binary artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: forge-bins-aarch64-apple-darwin
+          name: bench-harness
+          path: ${{ runner.temp }}/bench-harness
+
+      - name: Build and verify Stage 2 PGO CLI and required plugins
+        id: build
+        env:
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          BASELINE_SHA: ${{ needs.prepare.outputs.baseline_sha }}
+          INPUT_SUITES: ${{ inputs.suites }}
+        run: python3 "$RUNNER_TEMP/bench-harness/bench/stage2.py" build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-bins-${{ env.TARGET }}
           path: |
             dist/baseline
             dist/head
           retention-days: 1
           if-no-files-found: error
 
-      - name: Stage macOS core benchmark harness
-        env:
-          HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-          mkdir -p harness/bench/compile harness/benchmarks
-          cp bench/bench.py harness/bench/bench.py
-          chmod +x harness/bench/bench.py
-          cp -R bench/programs harness/bench/programs
-          cp -R bench/kernels harness/bench/kernels
-          cp -R bench/compile/synbench harness/bench/compile/synbench
-          cp -R bench/realworld harness/bench/realworld
-          cp -R benchmarks/shopify-function harness/benchmarks/shopify-function
-          git show "${HEAD_SHA}:rust-toolchain.toml" > harness/rust-toolchain.toml
-          python3 - <<'PY'
-          import importlib.util
-          from pathlib import Path
-          spec = importlib.util.spec_from_file_location("forge_bench", "bench/bench.py")
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-          mod.prepare_synbench_input(Path("."), Path("harness/bench/compile/synbench"))
-          PY
-
-      - name: Upload macOS core harness artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-harness-macos
-          path: harness
-          retention-days: 1
-          if-no-files-found: error
+  build-forge-macos:
+    name: Stage 2 PGO (aarch64-apple-darwin)
+    if: inputs.suites == 'all' || inputs.suites == 'core'
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-apple-darwin
+    outputs:
+      provenance: ${{ steps.build.outputs.provenance }}
+    steps: *stage2-steps
 
   bench-core-linux:
     name: core (x86_64-unknown-linux-gnu)
@@ -391,6 +245,7 @@ jobs:
             --compare cranelift \
             --cachegrind auto \
             --cachegrind-timeout 300 \
+            --require-stage2-pgo \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
@@ -412,10 +267,10 @@ jobs:
     timeout-minutes: 60
     permissions: {}
     steps:
-      - name: Download macOS core harness
+      - name: Download benchmark harness
         uses: actions/download-artifact@v4
         with:
-          name: bench-harness-macos
+          name: bench-harness
           path: .
 
       - name: Download prebuilt Forge binaries
@@ -501,6 +356,7 @@ jobs:
             --only programs,kernels,synbench,realworld \
             --compare cranelift,blaze \
             "${extra_args[@]}" \
+            --require-stage2-pgo \
             --baseline-bin-dir prebuilt/baseline \
             --head-bin-dir prebuilt/head \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
@@ -597,6 +453,7 @@ jobs:
             forge-sandbox-shopify \
             sh -c 'exec /opt/venv/bin/python3 /harness/bench/bench.py \
               --only shopify \
+              --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
               --max-regression "$MAX_REGRESSION_PCT" \
@@ -699,6 +556,7 @@ jobs:
             sh -c 'exec python3 /harness/bench/bench.py \
               --only laravel,freya \
               --stable-toolchain 1.100.1 \
+              --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
               --max-regression "$MAX_REGRESSION_PCT" \
@@ -803,6 +661,7 @@ jobs:
             sh -c 'exec python3 /harness/bench/bench.py \
               --only poquelin \
               --stable-toolchain 1.100.1 \
+              --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
               --max-regression "$MAX_REGRESSION_PCT" \
@@ -898,6 +757,7 @@ jobs:
             forge-sandbox-worktree-stress \
             sh -c 'exec python3 /harness/bench/bench.py \
               --only worktree-stress \
+              --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
               --max-regression "$MAX_REGRESSION_PCT" \
@@ -996,6 +856,7 @@ jobs:
             sh -c 'exec python3 /harness/bench/bench.py \
               --only rust-apps \
               --stable-toolchain 1.100.1 \
+              --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
               --max-regression "$MAX_REGRESSION_PCT" \
@@ -1107,6 +968,7 @@ jobs:
               --crate-timeout 180 \
               --time-budget 4500 \
               --resume "/work/results/top500-shard-${SHARD_INDEX}.jsonl" \
+              --require-stage2-pgo \
               --baseline-bin-dir /prebuilt/baseline \
               --head-bin-dir /prebuilt/head \
               --max-regression "$MAX_REGRESSION_PCT" \
@@ -1154,18 +1016,10 @@ jobs:
     timeout-minutes: 15
     permissions: {}
     steps:
-      - name: Download benchmark harness (Linux)
+      - name: Download benchmark harness
         uses: actions/download-artifact@v4
         with:
           name: bench-harness
-          path: .
-        continue-on-error: true
-
-      - name: Download benchmark harness fallback (macOS)
-        if: ${{ hashFiles('bench/bench.py') == '' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: bench-harness-macos
           path: .
         continue-on-error: true
 
@@ -1179,6 +1033,8 @@ jobs:
 
       - name: Merge results and publish step summary
         env:
+          STAGE2_LINUX: ${{ needs.build-forge-linux.outputs.provenance }}
+          STAGE2_MACOS: ${{ needs.build-forge-macos.outputs.provenance }}
           INPUT_MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct }}
         run: |
           set -euo pipefail
@@ -1192,7 +1048,7 @@ jobs:
             exit 0
           fi
           python3 bench/bench.py \
-            --merge all-results \
+            --require-stage2-pgo --merge all-results \
             --max-regression "$INPUT_MAX_REGRESSION_PCT" \
             --markdown report-out/summary.md \
             --json report-out/combined.json

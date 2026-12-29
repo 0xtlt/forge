@@ -171,6 +171,9 @@ forge watch                    # re-runs `forge check` whenever a source file ch
 
 Every other Cargo command works too (`forge run`, `forge clippy`, `forge doc`, `forge install`, ...). See the [CLI reference](docs/cli.md).
 
+Use `forge std add` to opt in to [typed JSON, YAML and TOML](docs/serialization.md).
+The same Rust libraries also work with ordinary Cargo.
+
 Profile-guided optimization is built in: build with `FORGE_PGO_GEN=<dir>`, run the program, then build again with `FORGE_PGO_USE=<dir>`. See [Profile-guided optimization](docs/cli.md#profile-guided-optimization-pgo).
 
 ### Turbo mode (`FORGE_TURBO=true`)
@@ -223,6 +226,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | Guide | Contents |
 |---|---|
 | [CLI reference](docs/cli.md) | Every command and flag: Cargo commands, built-in tools, store, setup, IR tools |
+| [Blood](docs/blood.md) | Build and run Blood packages and scripts with Forge application objects |
 | [Docker](docs/docker.md) | `forge docker init / build / prepare / cook`, BuildKit caches, static `scratch` and `distroless` images |
 | [CI](docs/ci.md) | Cold builds vs Cargo, caching the store between runs, GitHub Actions recipes, recommended settings |
 | [Cross-compilation](docs/cross-compilation.md) | The supported targets, zero-setup musl, Windows, WebAssembly, Apple and Android, `forge dist` / `forge cross` |
@@ -233,6 +237,7 @@ These ship inside the one `forge` binary, so there is nothing else to install or
 | [Engineering notes](docs/engineering-notes.md) | The detailed design and measurement log (unwinding, debug info, Linux, Windows, store internals) |
 | [Scalar `f16`](docs/f16.md) | Half-precision support and how to validate it |
 | [x86-64 CPU features](docs/x86-64-cpu-features.md) | Which CPU features run-time detection reports under Forge, which stay masked and why, and `FORGE_X86_EXPOSE` |
+| [Allocator](docs/forge-alloc.md) | `forge-alloc`, a memory allocator for Rust and C programs: use, design, limits and tests |
 
 Per-crate notes: [`forge-opt`](crates/forge-opt/README.md) (optimizer passes) and [`forge-aarch64`](crates/forge-aarch64/README.md) (AArch64 backend). Design rationale: [ARCHITECTURE.md](ARCHITECTURE.md).
 
