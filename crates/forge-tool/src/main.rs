@@ -6,6 +6,7 @@
 //! forge build | run | test | check | ... [cargo args] [--llvm] [--unwind] [--no-store] [--explain-misses] [--no-host-macros]
 //!             [--no-llvm-fallback] [--power auto|eco|max] [--allocator=system|forge|forge-hardened|auto]
 //! forge <any other cargo command>    # passed to cargo unchanged
+//! forge std add [module] | warm [--release] [module]  # optional bundled libraries
 //! forge watch [-x CMD]... [-w PATH]  # run forge commands again when sources change
 //! forge test --fast [-j N] ...       # every test in its own process, in parallel
 //! forge store status | gc | verify | explain | path | config | s3 check  # the shared build store
@@ -98,6 +99,7 @@ mod semver;
 mod sha256;
 mod size;
 mod sshsig;
+mod std_lib;
 mod store;
 mod test_runner;
 mod timings;
@@ -164,6 +166,7 @@ fn usage_text() -> &'static str {
          \x20     --power auto|eco|max  how much of the machine to use (also FORGE_POWER): auto leaves up to\n\
          \x20                  4 cores free on AC, and is eco on battery: half the P-cores, low clocks\n\
          \x20 forge <any other cargo command>   (passed to cargo unchanged)\n\
+         \x20 forge std add [module] | warm [--release] [module]   add or cache JSON, YAML and TOML libraries\n\
          \x20 forge watch [-x CMD]... [-s SHELL]... [-w PATH]... [-i GLOB]... [--debounce-ms N] [--clear]\n\
          \x20             [--postpone] [--once] [--poll] [--no-vcs-ignores] [-- ARGS]   run `forge CMD` (default: check) again\n\
          \x20                  when the sources change (forge watch --help)\n\
@@ -975,7 +978,7 @@ fn prefixed_toolchain_reaches_dist_and_cross() {
 /// Commands with local help. Blood reserves `--help` for its own driver.
 const FORGE_COMMANDS: &[&str] = &[
     "store", "worktree", "du", "dist", "cross", "setup", "doctor", "self-update", "audit", "unused", "outdated", "size",
-    "bloat", "timings", "watch", "docker", "blood", "go", "swift", "swiftc", "zig",
+    "bloat", "timings", "watch", "docker", "std", "blood", "go", "swift", "swiftc", "zig",
     #[cfg(unix)]
     "cc",
     #[cfg(unix)]
@@ -1234,6 +1237,7 @@ fn main() -> ExitCode {
         // is `cargo bench`. The file can come after flags (`bench -O2 x.fir`),
         // but not after `--`, which hands the rest to Cargo.
         Some("bench") if tc_name.is_none() && argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a.ends_with(".fir")) => {}
+        Some("std") => return child_exit_code(std_lib::run(tc_arg, &rest[1..])),
         Some("store") => return child_exit_code(front::store_cmd(&rest[1..])),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some("cache") if rest.get(1).is_some_and(|s| s == "doctor") => return child_exit_code(cache_disk::cmd(&rest[1..])),

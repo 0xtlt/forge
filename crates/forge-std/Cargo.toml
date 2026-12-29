@@ -1,0 +1,25 @@
+[package]
+name = "forge-std"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["json", "yaml", "toml", "serialization", "derive"]
+categories = ["encoding", "parser-implementations"]
+license = "MIT OR Apache-2.0"
+description = "Typed JSON, YAML and TOML with compact strings and dependency-free derives"
+
+[features]
+default = ["json", "yaml", "toml"]
+json = ["dep:forge-json"]
+yaml = ["dep:forge-yaml"]
+toml = ["dep:forge-toml"]
+
+[dependencies]
+forge-serde = { version = "=0.3.0", path = "../forge-serde" }
+forge-rt = { version = "=0.3.0", path = "../forge-rt" }
+forge-serde-derive = { version = "=0.3.0", path = "../forge-serde-derive" }
+forge-json = { version = "=0.3.0", path = "../forge-json", default-features = false, optional = true }
+forge-yaml = { version = "=0.3.0", path = "../forge-yaml", optional = true }
+forge-toml = { version = "=0.3.0", path = "../forge-toml", optional = true }

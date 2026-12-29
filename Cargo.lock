@@ -436,6 +436,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-json"
+version = "0.3.0"
+dependencies = [
+ "forge-rt",
+ "forge-serde",
+ "forge-serde-derive",
+]
+
+[[package]]
 name = "forge-llvm-ir"
 version = "0.2.4"
 dependencies = [
@@ -477,6 +486,47 @@ dependencies = [
  "forge-ir",
  "rustc-hash",
  "smallvec",
+]
+
+[[package]]
+name = "forge-rt"
+version = "0.3.0"
+
+[[package]]
+name = "forge-serde"
+version = "0.3.0"
+dependencies = [
+ "forge-rt",
+]
+
+[[package]]
+name = "forge-serde-derive"
+version = "0.3.0"
+
+[[package]]
+name = "forge-std"
+version = "0.3.0"
+dependencies = [
+ "forge-json",
+ "forge-rt",
+ "forge-serde",
+ "forge-serde-derive",
+ "forge-toml",
+ "forge-yaml",
+]
+
+[[package]]
+name = "forge-std-json"
+version = "0.3.0"
+dependencies = [
+ "forge-json",
+]
+
+[[package]]
+name = "forge-toml"
+version = "0.3.0"
+dependencies = [
+ "forge-serde",
 ]
 
 [[package]]
@@ -529,6 +579,13 @@ dependencies = [
  "object 0.37.3",
  "rustc-hash",
  "smallvec",
+]
+
+[[package]]
+name = "forge-yaml"
+version = "0.3.0"
+dependencies = [
+ "forge-serde",
 ]
 
 [[package]]

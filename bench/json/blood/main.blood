@@ -1,0 +1,32 @@
+namespace events;
+
+@derive(std.Json)
+struct Event {
+    id: str,
+    @std.Json(rename: "type") event_type: str,
+    created_at: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        let input = std.sys.Fs.read(args[0]) ?? return 3
+        let expected = std.sys.Fs.read_text(args[1]) ?? return 4
+        let n = std.num.parse_u64(args[2]) ?? return 5
+        for trial in 0..=n {
+            let a0 = std.perf.heap_allocs()
+            let t0 = std.perf.now_ns()
+            let rows = std.json.decode_bytes<Vec<Event>>(input) ?? return 6
+            let t1 = std.perf.now_ns()
+            let a1 = std.perf.heap_allocs()
+            let t2 = std.perf.now_ns()
+            let encoded = std.json.encode<Vec<Event>>(rows)
+            let t3 = std.perf.now_ns()
+            let a2 = std.perf.heap_allocs()
+            if rows.len() != 137019 || encoded != expected { return 7 }
+            std.sys.Stdio.write_out("$trial,${t1 - t0},${t3 - t2},${a1 - a0},${a2 - a1}\n") ?? return 8
+        }
+        0
+    }
+}

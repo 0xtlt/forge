@@ -1,0 +1,14 @@
+[package]
+name = "forge-serde"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/0xtlt/forge"
+readme = "README.md"
+keywords = ["serialization", "deserialization"]
+categories = ["encoding", "parser-implementations"]
+license = "MIT OR Apache-2.0"
+description = "Static serialization traits for Forge formats"
+
+[dependencies]
+forge-rt = { version = "=0.3.0", path = "../forge-rt" }
