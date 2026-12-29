@@ -120,5 +120,5 @@ pub use forge_yaml as yaml;
 /// ```
 #[cfg(feature = "alloc")]
 pub mod alloc {
-    pub use forge_alloc_abi::ForgeAlloc;
+    pub use forge_allocator_abi::ForgeAlloc;
 }

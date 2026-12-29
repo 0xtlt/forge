@@ -339,7 +339,7 @@ name = "forge"
 version = "0.3.0"
 dependencies = [
  "forge-aarch64",
- "forge-alloc-core",
+ "forge-allocator-core",
  "forge-codegen",
  "forge-interp",
  "forge-ir",
@@ -363,29 +363,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-alloc-abi"
-version = "0.3.0"
-dependencies = [
- "forge-alloc-core",
- "forge-alloc-os",
-]
-
-[[package]]
-name = "forge-alloc-core"
-version = "0.3.0"
-
-[[package]]
-name = "forge-alloc-os"
-version = "0.3.0"
-dependencies = [
- "forge-alloc-core",
-]
-
-[[package]]
 name = "forge-allocator"
 version = "0.3.0"
 dependencies = [
- "forge-alloc-abi",
+ "forge-allocator-abi",
+]
+
+[[package]]
+name = "forge-allocator-abi"
+version = "0.3.0"
+dependencies = [
+ "forge-allocator-core",
+ "forge-allocator-os",
+]
+
+[[package]]
+name = "forge-allocator-core"
+version = "0.3.0"
+
+[[package]]
+name = "forge-allocator-os"
+version = "0.3.0"
+dependencies = [
+ "forge-allocator-core",
 ]
 
 [[package]]
@@ -529,7 +529,7 @@ version = "0.3.0"
 name = "forge-std"
 version = "0.3.0"
 dependencies = [
- "forge-alloc-abi",
+ "forge-allocator-abi",
  "forge-hash",
  "forge-json",
  "forge-log",
@@ -569,7 +569,7 @@ dependencies = [
  "blake3",
  "bytes",
  "forge",
- "forge-alloc-core",
+ "forge-allocator-core",
  "forge-iface",
  "forge-llvm-ir",
  "forge-lto",
@@ -1519,7 +1519,7 @@ dependencies = [
  "ar_archive_writer",
  "blake3",
  "forge",
- "forge-alloc-core",
+ "forge-allocator-core",
  "forge-interp",
  "forge-ir",
  "forge-llvm-ir",

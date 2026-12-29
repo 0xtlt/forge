@@ -123,7 +123,7 @@ pub struct ForgeAlloc {
     /// Mangled symbol names of `__rust_alloc`, `__rust_alloc_zeroed`,
     /// `__rust_dealloc`, and `__rust_realloc`.
     pub names: [String; 4],
-    /// Frozen layout identity from `forge_alloc_core::LAYOUT_ID`.
+    /// Frozen layout identity from `forge_allocator_core::LAYOUT_ID`.
     pub layout_id: u64,
     /// Redirect remaining dynamic/large calls straight to `__forge_v1_*`.
     pub allow_redirect: bool,
@@ -832,14 +832,14 @@ fn shift_meets_align(bits: u32, shift: u64, align: u64) -> bool {
 /// so dead or stack-promotable allocations are already gone. Lowers constant small
 /// allocator calls directly to `__forge_v1_alloc_class`,
 /// `__forge_v1_alloc_zeroed_class`, `__forge_v1_free_class`, and
-/// `__forge_v1_realloc_class` (using `forge_alloc_core::size_class`), elides
+/// `__forge_v1_realloc_class` (using `forge_allocator_core::size_class`), elides
 /// same-class small `realloc` calls, and redirects remaining global allocator
 /// calls directly to `__forge_v1_*` when allowed.
 fn lower_forge_allocator(module: &mut ir::Module, fa: &ForgeAlloc) {
     use ir::{FuncId, Inst, InstData, Linkage, Signature, Type};
 
-    let is_fast = fa.layout_id == forge_alloc_core::LAYOUT_ID_FAST;
-    let is_hardened = fa.layout_id == forge_alloc_core::LAYOUT_ID_HARDENED;
+    let is_fast = fa.layout_id == forge_allocator_core::LAYOUT_ID_FAST;
+    let is_hardened = fa.layout_id == forge_allocator_core::LAYOUT_ID_HARDENED;
     if module.decls.ptr_32 || (!is_fast && !is_hardened) {
         return;
     }
@@ -955,7 +955,7 @@ fn lower_forge_allocator(module: &mut ir::Module, fa: &ForgeAlloc) {
                 && align.is_power_of_two()
                 && let Ok(size_u) = usize::try_from(size)
                 && let Ok(align_u) = usize::try_from(align)
-                && let Some(class) = forge_alloc_core::size_class(size_u, align_u)
+                && let Some(class) = forge_allocator_core::size_class(size_u, align_u)
             {
                 todo.push((block, inst, Rewrite::AllocClass(class)));
             } else if op == 1
@@ -967,7 +967,7 @@ fn lower_forge_allocator(module: &mut ir::Module, fa: &ForgeAlloc) {
                 && align.is_power_of_two()
                 && let Ok(size_u) = usize::try_from(size)
                 && let Ok(align_u) = usize::try_from(align)
-                && let Some(class) = forge_alloc_core::size_class(size_u, align_u)
+                && let Some(class) = forge_allocator_core::size_class(size_u, align_u)
             {
                 todo.push((block, inst, Rewrite::AllocZeroedClass(class)));
             } else if op == 2
@@ -979,7 +979,7 @@ fn lower_forge_allocator(module: &mut ir::Module, fa: &ForgeAlloc) {
                 && align.is_power_of_two()
                 && let Ok(size_u) = usize::try_from(size)
                 && let Ok(align_u) = usize::try_from(align)
-                && let Some(class) = forge_alloc_core::size_class(size_u, align_u)
+                && let Some(class) = forge_allocator_core::size_class(size_u, align_u)
             {
                 todo.push((block, inst, Rewrite::FreeClass(class)));
             } else if op == 3
@@ -994,8 +994,8 @@ fn lower_forge_allocator(module: &mut ir::Module, fa: &ForgeAlloc) {
                 && let Ok(align_u) = usize::try_from(align)
                 && let Ok(new_u) = usize::try_from(new_size)
                 && let (Some(old_class), Some(new_class)) = (
-                    forge_alloc_core::size_class(old_u, align_u),
-                    forge_alloc_core::size_class(new_u, align_u),
+                    forge_allocator_core::size_class(old_u, align_u),
+                    forge_allocator_core::size_class(new_u, align_u),
                 )
             {
                 if old_class == new_class && !is_invoke_call {
@@ -1871,7 +1871,7 @@ block0(dyn_n: i64):
         // same-class small realloc -> elided, others -> __forge_v1_*.
         let fa = ForgeAlloc {
             names: names.clone(),
-            layout_id: forge_alloc_core::LAYOUT_ID,
+            layout_id: forge_allocator_core::LAYOUT_ID,
             allow_redirect: true,
             allow_fast_path: true,
         };
@@ -1896,8 +1896,8 @@ block0(dyn_n: i64):
                 _ => None,
             })
             .collect();
-        let c32_class = forge_alloc_core::size_class(32, 8).unwrap() as i64;
-        let c792_class = forge_alloc_core::size_class(792, 8).unwrap() as i64;
+        let c32_class = forge_allocator_core::size_class(32, 8).unwrap() as i64;
+        let c792_class = forge_allocator_core::size_class(792, 8).unwrap() as i64;
         assert_eq!(calls[0], ("__forge_v1_alloc_class", vec![Some(c32_class)]));
         assert_eq!(calls[1], ("__forge_v1_alloc_class", vec![Some(c792_class)]));
         assert_eq!(calls[2].0, "__forge_v1_alloc");
@@ -1928,7 +1928,7 @@ block0(dyn_n: i64):
         // direct __forge_v1_* redirects.
         let fa_no_fast = ForgeAlloc {
             names: names.clone(),
-            layout_id: forge_alloc_core::LAYOUT_ID,
+            layout_id: forge_allocator_core::LAYOUT_ID,
             allow_redirect: true,
             allow_fast_path: false,
         };
@@ -1952,7 +1952,7 @@ block0(dyn_n: i64):
         // through full hardened validation.
         let fa_hardened = ForgeAlloc {
             names: names.clone(),
-            layout_id: forge_alloc_core::LAYOUT_ID_HARDENED,
+            layout_id: forge_allocator_core::LAYOUT_ID_HARDENED,
             allow_redirect: true,
             allow_fast_path: true,
         };
@@ -1981,7 +1981,7 @@ block0(dyn_n: i64):
         // FORGE_NO_ALLOC_REDIRECT=1 keeps everything going through __rust_*.
         let fa_no_redir = ForgeAlloc {
             names,
-            layout_id: forge_alloc_core::LAYOUT_ID,
+            layout_id: forge_allocator_core::LAYOUT_ID,
             allow_redirect: false,
             allow_fast_path: false,
         };
@@ -2029,7 +2029,7 @@ block2:
                 "__rust_realloc",
             ]
             .map(str::to_owned),
-            layout_id: forge_alloc_core::LAYOUT_ID,
+            layout_id: forge_allocator_core::LAYOUT_ID,
             allow_redirect: true,
             allow_fast_path: true,
         };

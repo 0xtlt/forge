@@ -388,7 +388,7 @@ See [Forge Alloc](forge-alloc.md) for the available profiles and runtime require
   the allocator's hardened protections. Address reuse can still hide a stale
   native copy.
 
-Forge profiles use a combined `forge-alloc-abi` archive built with
+Forge profiles use a combined `forge-allocator-abi` archive built with
 `staticlib` and, for the hardened profile, `hardened`. Building from source
 requires Cargo and rustc. An explicit `FORGE_ALLOC_ARCHIVE` must provide the
 matching layout sentinel, private shims and SDK functions. These choices

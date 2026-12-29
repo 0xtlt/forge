@@ -11,7 +11,7 @@ keywords = ["allocator", "memory", "global-allocator", "no-std"]
 categories = ["memory-management", "no-std"]
 
 [features]
-hardened = ["forge-alloc-abi/hardened"]
+hardened = ["forge-allocator-abi/hardened"]
 
 [dependencies]
-forge-alloc-abi.workspace = true
+forge-allocator-abi.workspace = true

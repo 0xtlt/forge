@@ -84,7 +84,7 @@ fn main() {
         }
         let hardened = modules.contains(&"alloc-hardened");
         let allocator = (hardened || modules.contains(&"alloc")).then_some(hardened);
-        for name in ["forge-alloc-core", "forge-alloc-os", "forge-alloc-abi"] {
+        for name in ["forge-allocator-core", "forge-allocator-os", "forge-allocator-abi"] {
             let present = tree
                 .lines()
                 .find(|line| line.starts_with(&format!("{name} v")))
@@ -172,7 +172,7 @@ fn allocator_runs_on_stock_cargo_and_stays_opt_in() {
     assert!(app.add(&["alloc-hardened", "alloc-hardened"]));
     app.check_modules(&["alloc-hardened"]);
     let libs = app.0.join("forge-libs");
-    for name in ["forge-alloc-core", "forge-alloc-os", "forge-alloc-abi"] {
+    for name in ["forge-allocator-core", "forge-allocator-os", "forge-allocator-abi"] {
         let dir = libs.join(name);
         assert!(dir.join("src/lib.rs").is_file());
         for excluded in ["tests", "benches", "include", "zig-sdk.sh", "target"] {
@@ -460,9 +460,9 @@ impl App {
         assert!(app.add(modules));
         let root = app.0.join("forge-libs");
         for name in [
-            "forge-alloc-core",
-            "forge-alloc-os",
-            "forge-alloc-abi",
+            "forge-allocator-core",
+            "forge-allocator-os",
+            "forge-allocator-abi",
             "forge-hash",
             "forge-time",
             "forge-log",

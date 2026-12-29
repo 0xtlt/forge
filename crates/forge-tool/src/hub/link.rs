@@ -211,7 +211,7 @@ impl LinkPlan {
             },
             allocator::ENGINE_VERSION,
             archive.as_ref().map_or("", |a| &a.archive_hash),
-            forge_alloc_core::classes::ABI_VERSION,
+            forge_allocator_core::classes::ABI_VERSION,
             policy.expected_layout_id().unwrap_or_default(),
             true,
             true,

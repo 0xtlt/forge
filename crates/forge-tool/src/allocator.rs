@@ -85,8 +85,8 @@ impl AllocatorPolicy {
 
     pub fn expected_layout_id(self) -> Option<u64> {
         match self {
-            Self::Forge => Some(forge_alloc_core::LAYOUT_ID_FAST),
-            Self::ForgeHardened => Some(forge_alloc_core::LAYOUT_ID_HARDENED),
+            Self::Forge => Some(forge_allocator_core::LAYOUT_ID_FAST),
+            Self::ForgeHardened => Some(forge_allocator_core::LAYOUT_ID_HARDENED),
             Self::System | Self::Auto => None,
         }
     }
@@ -328,9 +328,9 @@ pub fn hash_file_hex(path: &Path) -> io::Result<String> {
 
 fn find_workspace_root() -> Option<PathBuf> {
     let is_ws = |dir: &Path| {
-        dir.join("crates/forge-alloc-abi/Cargo.toml").is_file()
-            && dir.join("crates/forge-alloc-core/Cargo.toml").is_file()
-            && dir.join("crates/forge-alloc-os/Cargo.toml").is_file()
+        dir.join("crates/forge-allocator-abi/Cargo.toml").is_file()
+            && dir.join("crates/forge-allocator-core/Cargo.toml").is_file()
+            && dir.join("crates/forge-allocator-os/Cargo.toml").is_file()
     };
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
@@ -419,9 +419,9 @@ fn source_build_key_with_env(
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for rel_crate in [
-        "crates/forge-alloc-core",
-        "crates/forge-alloc-os",
-        "crates/forge-alloc-abi",
+        "crates/forge-allocator-core",
+        "crates/forge-allocator-os",
+        "crates/forge-allocator-abi",
     ] {
         let crate_dir = ws_root.join(rel_crate);
         dirs.push(crate_dir.clone());
@@ -444,7 +444,7 @@ fn source_build_key_with_env(
     h.field(ENGINE_VERSION);
     h.field(target);
     h.field(rustc_id);
-    h.field(forge_alloc_core::classes::ABI_VERSION.to_le_bytes());
+    h.field(forge_allocator_core::classes::ABI_VERSION.to_le_bytes());
     h.field(expected_layout_id.to_le_bytes());
     h.field(if target.contains("-linux-") { "tls=initial-exec" } else { "tls=default" });
     if target.contains("-apple-") {
@@ -628,7 +628,7 @@ fn find_cached_archive(
             archive_path: path,
             archive_hash: digest,
             layout_id: expected_layout_id,
-            abi_version: forge_alloc_core::classes::ABI_VERSION,
+            abi_version: forge_allocator_core::classes::ABI_VERSION,
             engine_version: ENGINE_VERSION.to_owned(),
         });
     }
@@ -713,7 +713,7 @@ fn stage_verified_archive(
         archive_path: final_path,
         archive_hash,
         layout_id: expected_layout_id,
-        abi_version: forge_alloc_core::classes::ABI_VERSION,
+        abi_version: forge_allocator_core::classes::ABI_VERSION,
         engine_version: ENGINE_VERSION.to_owned(),
     })
 }
@@ -735,7 +735,7 @@ fn archive_build_command(
         .arg("--manifest-path")
         .arg(ws_root.join("Cargo.toml"))
         .arg("-p")
-        .arg("forge-alloc-abi")
+        .arg("forge-allocator-abi")
         .arg("--lib")
         .arg("--crate-type")
         .arg("staticlib")
@@ -846,7 +846,7 @@ pub fn prepare_archive(
 
     // Check prebuilt archive under `$FORGE_HOME/allocator/<target>/` first when no
     // workspace sources are present; when workspace sources exist, build/cache by
-    // source digest so local edits to `forge-alloc-*` always take effect immediately.
+    // source digest so local edits to `forge-allocator-*` always take effect immediately.
     let Some(ws_root) = find_workspace_root() else {
         let prebuilt_dir = forge_home.join("allocator").join(target);
         if let Some(found) = find_cached_archive(kind, &prebuilt_dir, policy, target) {
@@ -858,7 +858,7 @@ pub fn prepare_archive(
             return Ok((found, seal));
         }
         return Err(format!(
-            "cannot find prebuilt {} archive under {} and forge-alloc-abi sources are unavailable",
+            "cannot find prebuilt {} archive under {} and forge-allocator-abi sources are unavailable",
             policy.as_str(),
             prebuilt_dir.display()
         ));
@@ -923,11 +923,11 @@ pub fn prepare_archive(
 
         let output = cmd
             .output()
-            .map_err(|e| format!("failed to build forge-alloc-abi for `{target}`: {e}"))?;
+            .map_err(|e| format!("failed to build forge-allocator-abi for `{target}`: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!(
-                "building forge-alloc-abi for `{target}` failed:\n{}",
+                "building forge-allocator-abi for `{target}` failed:\n{}",
                 stderr.trim()
             ));
         }
@@ -935,7 +935,7 @@ pub fn prepare_archive(
         let raw_archive_path = tmp_dir
             .join(target)
             .join("release")
-            .join(archive_name(target, "forge_alloc_abi"));
+            .join(archive_name(target, "forge_allocator_abi"));
         let raw_bytes = fs::read(&raw_archive_path).map_err(|e| {
             format!(
                 "cannot read built allocator archive {}: {e}",
@@ -960,11 +960,11 @@ pub fn prepare_archive(
             let Ok(name) = std::str::from_utf8(member.name()) else {
                 continue;
             };
-            if name.starts_with("forge_alloc_abi") && name.ends_with(".o") {
+            if name.starts_with("forge_allocator_abi") && name.ends_with(".o") {
                 let data = member
                     .data(&*raw_bytes)
                     .map_err(|e| format!("cannot extract `{name}`: {e}"))?;
-                let obj_path = repack_dir.join(format!("forge_alloc_abi.{}.o", extracted.len()));
+                let obj_path = repack_dir.join(format!("forge_allocator_abi.{}.o", extracted.len()));
                 fs::write(&obj_path, data)
                     .map_err(|e| format!("cannot write {}: {e}", obj_path.display()))?;
                 extracted.push(obj_path);
@@ -972,7 +972,7 @@ pub fn prepare_archive(
         }
         if extracted.is_empty() {
             return Err(format!(
-                "built {} contained no `forge_alloc_abi*.o` object member",
+                "built {} contained no `forge_allocator_abi*.o` object member",
                 raw_archive_path.display()
             ));
         }
@@ -1056,8 +1056,8 @@ mod tests {
             lib_name: "forge_alloc_aaaaaaaaaaaa".into(),
             archive_path: PathBuf::from("/tmp/forge/cache/libforge_alloc_aaaaaaaaaaaa.a"),
             archive_hash: hash.clone(),
-            layout_id: forge_alloc_core::LAYOUT_ID_FAST,
-            abi_version: forge_alloc_core::classes::ABI_VERSION,
+            layout_id: forge_allocator_core::LAYOUT_ID_FAST,
+            abi_version: forge_allocator_core::classes::ABI_VERSION,
             engine_version: ENGINE_VERSION.into(),
         };
         let encoded = plan.encode_plan();
@@ -1072,8 +1072,8 @@ mod tests {
                 "/tmp/forge/cache/libforge_alloc_hardened_aaaaaaaaaaaa.a",
             ),
             archive_hash: hash.clone(),
-            layout_id: forge_alloc_core::LAYOUT_ID_HARDENED,
-            abi_version: forge_alloc_core::classes::ABI_VERSION,
+            layout_id: forge_allocator_core::LAYOUT_ID_HARDENED,
+            abi_version: forge_allocator_core::classes::ABI_VERSION,
             engine_version: ENGINE_VERSION.into(),
         };
         let encoded_h = hardened_plan.encode_plan();
@@ -1088,8 +1088,8 @@ mod tests {
             "crt-static",
             ENGINE_VERSION,
             &hash,
-            forge_alloc_core::classes::ABI_VERSION,
-            forge_alloc_core::LAYOUT_ID_FAST,
+            forge_allocator_core::classes::ABI_VERSION,
+            forge_allocator_core::LAYOUT_ID_FAST,
             false,
             false,
         );
@@ -1099,8 +1099,8 @@ mod tests {
             "crt-static",
             ENGINE_VERSION,
             &hash,
-            forge_alloc_core::classes::ABI_VERSION,
-            forge_alloc_core::LAYOUT_ID_HARDENED,
+            forge_allocator_core::classes::ABI_VERSION,
+            forge_allocator_core::LAYOUT_ID_HARDENED,
             false,
             true,
         );
@@ -1110,8 +1110,8 @@ mod tests {
             "crt-dynamic",
             ENGINE_VERSION,
             &hash,
-            forge_alloc_core::classes::ABI_VERSION,
-            forge_alloc_core::LAYOUT_ID_FAST,
+            forge_allocator_core::classes::ABI_VERSION,
+            forge_allocator_core::LAYOUT_ID_FAST,
             false,
             false,
         );
@@ -1121,8 +1121,8 @@ mod tests {
             "crt-static",
             ENGINE_VERSION,
             &"b".repeat(64),
-            forge_alloc_core::classes::ABI_VERSION,
-            forge_alloc_core::LAYOUT_ID_FAST,
+            forge_allocator_core::classes::ABI_VERSION,
+            forge_allocator_core::LAYOUT_ID_FAST,
             false,
             false,
         );
@@ -1132,8 +1132,8 @@ mod tests {
             "crt-static",
             ENGINE_VERSION,
             &hash,
-            forge_alloc_core::classes::ABI_VERSION,
-            forge_alloc_core::LAYOUT_ID_FAST,
+            forge_allocator_core::classes::ABI_VERSION,
+            forge_allocator_core::LAYOUT_ID_FAST,
             false,
             true,
         );
@@ -1146,11 +1146,11 @@ mod tests {
     #[test]
     fn windows_archives_follow_the_target_abi() {
         for (target, file) in [
-            (crate::wrapper::WINDOWS_GNU, "libforge_alloc_abi.a"),
-            (crate::wrapper::WINDOWS_MSVC, "forge_alloc_abi.lib"),
+            (crate::wrapper::WINDOWS_GNU, "libforge_allocator_abi.a"),
+            (crate::wrapper::WINDOWS_MSVC, "forge_allocator_abi.lib"),
         ] {
             assert!(is_eligible_target(target));
-            assert_eq!(archive_name(target, "forge_alloc_abi"), file);
+            assert_eq!(archive_name(target, "forge_allocator_abi"), file);
             for policy in [AllocatorPolicy::Forge, AllocatorPolicy::ForgeHardened] {
                 let name = format!("{}abc123abc123", policy.archive_lib_prefix());
                 let dir = PathBuf::from(r"C:\Forge Home\cache");
@@ -1162,7 +1162,7 @@ mod tests {
                     lib_name: name,
                     archive_hash: "a".repeat(64),
                     layout_id: policy.expected_layout_id().unwrap(),
-                    abi_version: forge_alloc_core::classes::ABI_VERSION,
+                    abi_version: forge_allocator_core::classes::ABI_VERSION,
                     engine_version: ENGINE_VERSION.into(),
                 };
                 assert_eq!(PreparedArchive::decode_plan(&plan.encode_plan()), Some(plan));
@@ -1277,8 +1277,8 @@ mod tests {
 
     #[test]
     fn verify_archive_enforces_layout_sentinel_and_mangled_forbidden_symbols() {
-        let fast_id = forge_alloc_core::LAYOUT_ID_FAST;
-        let hardened_id = forge_alloc_core::LAYOUT_ID_HARDENED;
+        let fast_id = forge_allocator_core::LAYOUT_ID_FAST;
+        let hardened_id = forge_allocator_core::LAYOUT_ID_HARDENED;
         let expected_layout = layout_sentinel_symbol(fast_id);
         let hardened_layout = layout_sentinel_symbol(hardened_id);
         let base_linux = [

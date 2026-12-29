@@ -51,9 +51,9 @@ for how the drivers use the compiler core without linking libLLVM.
 | `forge-serde`, `forge-serde-derive` | Serialization traits and derive macros. |
 | `forge-json`, `forge-std-json`, `forge-yaml`, `forge-toml` | JSON, its [C ABI](docs/json.md), YAML and TOML. |
 | `rustc_codegen_forge` | The rustc plugin. |
-| `forge-alloc-core` | Memory allocator engine, `no_std` and without dependencies ([docs/forge-alloc.md](docs/forge-alloc.md)). Nothing uses it by default. |
-| `forge-alloc-os` | Its access to Linux, macOS and Windows. |
-| `forge-alloc-abi` | Its entry points: Rust global allocator, private functions for generated code, C interface. |
+| `forge-allocator-core` | Memory allocator engine, `no_std` and without dependencies ([docs/forge-alloc.md](docs/forge-alloc.md)). Nothing uses it by default. |
+| `forge-allocator-os` | Its access to Linux, macOS and Windows. |
+| `forge-allocator-abi` | Its entry points: Rust global allocator, private functions for generated code, C interface. |
 
 ## Design choices that make it fast
 

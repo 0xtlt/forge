@@ -15,7 +15,7 @@ forge-aarch64.workspace = true
 forge-x86_64.workspace = true
 forge-wasm.workspace = true
 forge-object.workspace = true
-forge-alloc-core.workspace = true
+forge-allocator-core.workspace = true
 
 object = { workspace = true, features = ["read_core", "archive"] }
 

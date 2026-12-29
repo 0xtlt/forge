@@ -492,7 +492,7 @@ pub use implementation::fh1_start;"#
             "zig" => {
                 let mut text = self.client_guard(Language::Zig, n, &imports);
                 if m.zig_allocator {
-                    let sdk = bundled_str!("crates/forge-alloc-abi/include/forge_alloc.zig");
+                    let sdk = bundled_str!("crates/forge-allocator-abi/include/forge_alloc.zig");
                     generated("forge_alloc.zig", sdk.into())?;
                     text.push_str("pub const forge_alloc = @import(\"forge_alloc.zig\");\n");
                 }

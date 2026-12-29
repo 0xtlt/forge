@@ -44,13 +44,13 @@ const FILES: &[(&str, &str)] = sources![
     "forge-json" => ["codec.rs", "decode.rs", "encode.rs", "lib.rs", "raw.rs", "reader.rs", "scan.rs", "stream.rs"],
     "forge-yaml" => ["block.rs", "encode.rs", "flow.rs", "lib.rs", "scalar.rs", "stream.rs", "tag.rs"],
     "forge-toml" => ["decode.rs", "encode.rs", "lib.rs", "scalar.rs", "table.rs"],
-    "forge-alloc-core" => [
+    "forge-allocator-core" => [
         "arena.rs", "audit.rs", "classes.rs", "cold.rs", "depot.rs", "domain.rs",
         "heap.rs", "large.rs", "large/cache.rs", "lib.rs", "os.rs", "page.rs",
         "quarantine.rs", "radix.rs", "segment.rs", "sync.rs",
     ],
-    "forge-alloc-os" => ["lib.rs", "tls.rs", "unix.rs", "windows.rs"],
-    "forge-alloc-abi" => ["lib.rs", "sdk.rs", "shims.rs"],
+    "forge-allocator-os" => ["lib.rs", "tls.rs", "unix.rs", "windows.rs"],
+    "forge-allocator-abi" => ["lib.rs", "sdk.rs", "shims.rs"],
     "forge-hash" => [
         "lib.rs", "digest.rs", "fast.rs", "sha256.rs", "blake3/mod.rs", "blake3/compress.rs",
         "blake3/compress/avx2.rs", "blake3/compress/x86.rs", "blake3/compress/neon.rs",
@@ -66,7 +66,7 @@ fn write_sources(root: &Path) -> io::Result<()> {
     // their library sources together so later additions need no rewrites.
     for &(name, contents) in FILES {
         // The ABI manifest ends with the unbundled benchmark target.
-        let contents = if name == "forge-alloc-abi/Cargo.toml" {
+        let contents = if name == "forge-allocator-abi/Cargo.toml" {
             contents
                 .split_once("[[bench]]")
                 .map_or(contents, |(lib, _)| lib)

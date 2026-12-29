@@ -248,7 +248,7 @@ fn private_archive_without_sdk_is_rejected() {
             "--offline",
             "--release",
             "-p",
-            "forge-alloc-abi",
+            "forge-allocator-abi",
             "--lib",
             "--crate-type",
             "staticlib",
@@ -271,7 +271,7 @@ fn private_archive_without_sdk_is_rejected() {
     assert!(build.status.success(), "{}", text(&build.stderr));
     let out = p
         .command()
-        .env("FORGE_ALLOC_ARCHIVE", target.join("release/libforge_alloc_abi.a"))
+        .env("FORGE_ALLOC_ARCHIVE", target.join("release/libforge_allocator_abi.a"))
         .args(["build", "--allocator=forge"])
         .output()
         .unwrap();

@@ -15,7 +15,7 @@ fn zig_allocator_profiles() {
     p.put("lib.zig", include_str!("allocator.zig"));
     p.put(
         "forge_alloc.h",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("FORGE_SOURCE_ROOT"), "/crates/forge-alloc-abi/include/forge_alloc.h")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/", env!("FORGE_SOURCE_ROOT"), "/crates/forge-allocator-abi/include/forge_alloc.h")),
     );
     p.put(
         "app.c",
@@ -45,8 +45,8 @@ int main(void) {
     );
     p.fail(&["build"], "zig_allocator requires --allocator");
     for (profile, layout) in [
-        ("forge", forge_alloc_core::LAYOUT_ID_FAST),
-        ("forge-hardened", forge_alloc_core::LAYOUT_ID_HARDENED),
+        ("forge", forge_allocator_core::LAYOUT_ID_FAST),
+        ("forge-hardened", forge_allocator_core::LAYOUT_ID_HARDENED),
     ] {
         for args in [
             &["run", "--allocator", profile][..],

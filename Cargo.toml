@@ -19,8 +19,8 @@ forge-wasm = { version = "=0.3.0", path = "crates/forge-wasm" }
 forge-object = { version = "=0.3.0", path = "crates/forge-object" }
 forge-lto = { version = "=0.3.0", path = "crates/forge-lto" }
 forge = { version = "=0.3.0", path = "crates/forge" }
-forge-alloc-core = { version = "=0.3.0", path = "crates/forge-alloc-core" }
-forge-alloc-abi = { version = "=0.3.0", path = "crates/forge-alloc-abi" }
+forge-allocator-core = { version = "=0.3.0", path = "crates/forge-allocator-core" }
+forge-allocator-abi = { version = "=0.3.0", path = "crates/forge-allocator-abi" }
 object = { version = "0.37", default-features = false, features = ["std", "write", "macho", "elf", "coff"] }
 rustc-hash = "2.1"
 smallvec = { version = "1.15", features = ["union", "const_generics"] }

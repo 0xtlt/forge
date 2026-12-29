@@ -10,9 +10,9 @@ system allocator or Forge Alloc.
 |---|---|
 | [`forge-allocator`](../crates/forge-allocator) | Standalone Rust API with only the allocator crates as dependencies |
 | [`forge-std`](../crates/forge-std) | The same type in `forge_std::alloc` with the `alloc` or `alloc-hardened` feature |
-| [`forge-alloc-core`](../crates/forge-alloc-core) | The engine: size classes, pages, thread heaps, depots, large blocks, return of memory. It reaches the operating system only through the traits of `os.rs` |
-| [`forge-alloc-os`](../crates/forge-alloc-os) | Those traits for Linux, macOS and Windows, and the state of each thread |
-| [`forge-alloc-abi`](../crates/forge-alloc-abi) | `ForgeAlloc` for `#[global_allocator]`, the private `__forge_v1_*` functions, and the C interface `fa_v1_*` of [`forge_alloc.h`](../crates/forge-alloc-abi/include/forge_alloc.h) |
+| [`forge-allocator-core`](../crates/forge-allocator-core) | The engine: size classes, pages, thread heaps, depots, large blocks, return of memory. It reaches the operating system only through the traits of `os.rs` |
+| [`forge-allocator-os`](../crates/forge-allocator-os) | Those traits for Linux, macOS and Windows, and the state of each thread |
+| [`forge-allocator-abi`](../crates/forge-allocator-abi) | `ForgeAlloc` for `#[global_allocator]`, the private `__forge_v1_*` functions, and the C interface `fa_v1_*` of [`forge_alloc.h`](../crates/forge-allocator-abi/include/forge_alloc.h) |
 
 Nothing uses it by default (`--allocator=system`). Opt in for eligible final executables on Linux (`x86_64`/`aarch64`, `musl` and `gnu`), macOS (ARM64 and x64) and experimental Windows x64 (GNU and MSVC, with `FORGE_EXPERIMENTAL_WINDOWS=1`) with `forge build --release --allocator=forge` (fast profile) or `forge build --release --allocator=forge-hardened` (hardened profile), or via `FORGE_ALLOCATOR=forge` / `FORGE_ALLOCATOR=forge-hardened`.
 
@@ -29,9 +29,9 @@ On Linux, the allocator uses initial-exec TLS to avoid calling
 uses `ForgeAlloc` at process startup. Loading such a `cdylib` later with
 `dlopen` can fail with `initial-exec TLS resolves to dynamic definition`.
 
-When no prebuilt archive is installed under `$FORGE_HOME/allocator/<target>/` or supplied via `FORGE_ALLOC_ARCHIVE`, `--allocator=forge` and `--allocator=forge-hardened` build and cache separate runtime archives from the Forge workspace sources (`crates/forge-alloc-*`).
+When no prebuilt archive is installed under `$FORGE_HOME/allocator/<target>/` or supplied via `FORGE_ALLOC_ARCHIVE`, `--allocator=forge` and `--allocator=forge-hardened` build and cache separate runtime archives from the Forge workspace sources (`crates/forge-allocator-*`).
 
-For direct `rustc -Zcodegen-backend=...` invocations outside `forge-tool`, set `FORGE_ALLOCATOR=forge` and pass `-Lnative=<dir> -lstatic=forge_alloc_<hash>` (built from `forge-alloc-abi` with `--features private-shims,panic-abort`, without `--whole-archive`), or set `FORGE_ALLOCATOR=forge-hardened` and pass `-Lnative=<dir> -lstatic=forge_alloc_hardened_<hash>` (built with `--features private-shims,panic-abort,hardened`). Fast and hardened profiles publish distinct link-time layout sentinels (`__forge_v1_layout_<id>`) so mismatched archives fail to link. Kill switches: `FORGE_NO_ALLOC_REDIRECT=1` keeps calls going through the `__rust_alloc` shim, and `FORGE_NO_ALLOC_FAST_PATH=1` disables static size-class lowering (`__forge_v1_alloc_class`, `__forge_v1_alloc_zeroed_class`, `__forge_v1_free_class`, `__forge_v1_realloc_class`, and same-class `realloc` elision). In `forge-hardened` mode, static size-class lowering and same-class `realloc` elision are always disabled so every allocation, resize, and free goes through full hardened validation.
+For direct `rustc -Zcodegen-backend=...` invocations outside `forge-tool`, set `FORGE_ALLOCATOR=forge` and pass `-Lnative=<dir> -lstatic=forge_alloc_<hash>` (built from `forge-allocator-abi` with `--features private-shims,panic-abort`, without `--whole-archive`), or set `FORGE_ALLOCATOR=forge-hardened` and pass `-Lnative=<dir> -lstatic=forge_alloc_hardened_<hash>` (built with `--features private-shims,panic-abort,hardened`). Fast and hardened profiles publish distinct link-time layout sentinels (`__forge_v1_layout_<id>`) so mismatched archives fail to link. Kill switches: `FORGE_NO_ALLOC_REDIRECT=1` keeps calls going through the `__rust_alloc` shim, and `FORGE_NO_ALLOC_FAST_PATH=1` disables static size-class lowering (`__forge_v1_alloc_class`, `__forge_v1_alloc_zeroed_class`, `__forge_v1_free_class`, `__forge_v1_realloc_class`, and same-class `realloc` elision). In `forge-hardened` mode, static size-class lowering and same-class `realloc` elision are always disabled so every allocation, resize, and free goes through full hardened validation.
 
 ## Use
 
@@ -88,7 +88,7 @@ validation path. The compiler backend uses the repository's pinned nightly.
 Build a static library with no dependencies besides the C library.
 
 ```sh
-cargo rustc -p forge-alloc-abi --lib --crate-type staticlib --features staticlib --release \
+cargo rustc -p forge-allocator-abi --lib --crate-type staticlib --features staticlib --release \
   --config "profile.release.panic='abort'" --config "profile.release.lto='fat'"
 ```
 
@@ -96,19 +96,19 @@ cargo rustc -p forge-alloc-abi --lib --crate-type staticlib --features staticlib
 
 ### Zig
 
-[`forge_alloc.zig`](../crates/forge-alloc-abi/include/forge_alloc.zig) provides
+[`forge_alloc.zig`](../crates/forge-allocator-abi/include/forge_alloc.zig) provides
 a `std.mem.Allocator` for Zig 0.16 and 0.17. In [Hub](hub.md#allocator-selection),
 enable `zig_allocator = true` and use `@import("root").forge_alloc.allocator()`.
 
 #### Outside Hub
 
 From the repository root on Linux or macOS, build the Zig archive and run
-the [standalone example](../crates/forge-alloc-abi/tests/sdk.zig). It grows
+the [standalone example](../crates/forge-allocator-abi/tests/sdk.zig). It grows
 an allocation, checks its contents and prints the allocator layout ID.
 
 ```sh
-sh crates/forge-alloc-abi/zig-sdk.sh standard
-cp crates/forge-alloc-abi/include/forge_alloc.zig crates/forge-alloc-abi/tests/sdk.zig target/release/
+sh crates/forge-allocator-abi/zig-sdk.sh standard
+cp crates/forge-allocator-abi/include/forge_alloc.zig crates/forge-allocator-abi/tests/sdk.zig target/release/
 cd target/release
 zig build-exe sdk.zig libforge_alloc.a -lc
 ./sdk
@@ -218,7 +218,7 @@ A fresh piece can satisfy a zeroed allocation without writing to the mapping. Th
 ## Tests
 
 ```sh
-cargo test -p forge-alloc-core -p forge-alloc-os -p forge-alloc-abi -p forge-allocator
+cargo test -p forge-allocator-core -p forge-allocator-os -p forge-allocator-abi -p forge-allocator
 cargo test -p forge-std --no-default-features --features alloc
 cargo test -p forge-std --no-default-features --features alloc-hardened
 ```

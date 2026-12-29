@@ -390,7 +390,7 @@ fn main() {
 #[test]
 fn forge_global_allocator_links_and_runs_with_initial_exec_tls() {
     let dir = test_dir("global-tls");
-    let abi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forge-alloc-abi");
+    let abi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forge-allocator-abi");
     fs::create_dir(dir.join("src")).unwrap();
     fs::write(
         dir.join("Cargo.toml"),
@@ -403,7 +403,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-forge-alloc-abi = {{ path = {abi:?} }}
+forge-allocator-abi = {{ path = {abi:?} }}
 "#
         ),
     )
@@ -411,7 +411,7 @@ forge-alloc-abi = {{ path = {abi:?} }}
     fs::write(
         dir.join("src/main.rs"),
         r#"
-use forge_alloc_abi::ForgeAlloc;
+use forge_allocator_abi::ForgeAlloc;
 
 #[global_allocator]
 static GLOBAL: ForgeAlloc = ForgeAlloc::new();
@@ -1694,10 +1694,10 @@ fn main() {
     .unwrap();
 
     let bin_path = ws.join("target/release/app");
-    let fast_sentinel = format!("__forge_v1_layout_{:016x}", forge_alloc_core::LAYOUT_ID_FAST);
+    let fast_sentinel = format!("__forge_v1_layout_{:016x}", forge_allocator_core::LAYOUT_ID_FAST);
     let hardened_sentinel = format!(
         "__forge_v1_layout_{:016x}",
-        forge_alloc_core::LAYOUT_ID_HARDENED
+        forge_allocator_core::LAYOUT_ID_HARDENED
     );
 
     // 1. Build with --allocator=forge under FORGE_VERIFY_EACH_PASS=1.

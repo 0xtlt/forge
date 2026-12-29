@@ -16,8 +16,8 @@ full = ["json", "yaml", "toml", "alloc", "hash", "time", "log", "regex"]
 json = ["dep:forge-json"]
 yaml = ["dep:forge-yaml"]
 toml = ["dep:forge-toml"]
-alloc = ["dep:forge-alloc-abi"]
-alloc-hardened = ["alloc", "forge-alloc-abi/hardened"]
+alloc = ["dep:forge-allocator-abi"]
+alloc-hardened = ["alloc", "forge-allocator-abi/hardened"]
 hash = ["dep:forge-hash"]
 time = ["dep:forge-time"]
 log = ["dep:forge-log", "forge-log/time"]
@@ -30,7 +30,7 @@ forge-serde-derive = { version = "=0.3.0", path = "../forge-serde-derive" }
 forge-json = { version = "=0.3.0", path = "../forge-json", default-features = false, optional = true }
 forge-yaml = { version = "=0.3.0", path = "../forge-yaml", optional = true }
 forge-toml = { version = "=0.3.0", path = "../forge-toml", optional = true }
-forge-alloc-abi = { version = "=0.3.0", path = "../forge-alloc-abi", optional = true }
+forge-allocator-abi = { version = "=0.3.0", path = "../forge-allocator-abi", optional = true }
 forge-hash = { version = "=0.3.0", path = "../forge-hash", optional = true }
 forge-time = { version = "=0.3.0", path = "../forge-time", optional = true }
 forge-log = { version = "=0.3.0", path = "../forge-log", optional = true }

@@ -31,7 +31,7 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for the design rationale.
 | [`forge-llvm-ir`](../crates/forge-llvm-ir) | Parses textual LLVM IR in Rust, checks target and ABI constraints and lowers supported constructs to Forge IR |
 | [`forge-cc-native`](../crates/forge-cc-native) | Experimental standalone C frontend for LP64 targets. It parses C directly, separately from the Clang-based `forge cc` driver |
 | [`forge-iface`](../crates/forge-iface) | Validates Hub contracts, computes layouts and fingerprints, and generates bindings |
-| [`forge-alloc-core`](../crates/forge-alloc-core), [`forge-alloc-os`](../crates/forge-alloc-os), [`forge-alloc-abi`](../crates/forge-alloc-abi) | [Forge Alloc](forge-alloc.md) engine, operating system support, Rust and C entry points |
+| [`forge-allocator-core`](../crates/forge-allocator-core), [`forge-allocator-os`](../crates/forge-allocator-os), [`forge-allocator-abi`](../crates/forge-allocator-abi) | [Forge Alloc](forge-alloc.md) engine, operating system support, Rust and C entry points |
 | [`forge-allocator`](../crates/forge-allocator) | Standalone Rust application entry point for `ForgeAlloc` |
 | [`forge-std`](../crates/forge-std), [`forge-rt`](../crates/forge-rt) | [Forge Std](../crates/forge-std/README.md) module selection and shared `CompactStr` string type |
 | [`forge-hash`](../crates/forge-hash) | [Hashes](hash.md), message authentication and fast table hashing |
@@ -71,7 +71,7 @@ libraries, independent of the choice of frontend. The `forge-std` dependency
 always includes `forge-rt`, `forge-serde` and the token-based derives.
 Three formats are enabled by default. `full` adds allocation, hashing, time,
 logging and regex. The allocator module and `forge-allocator` both re-export
-the same `ForgeAlloc` from `forge-alloc-abi`.
+the same `ForgeAlloc` from `forge-allocator-abi`.
 
 For Rust, `rustc` handles parsing, type checking, borrow checking,
 monomorphization and codegen unit (CGU) partitioning. The plugin lowers

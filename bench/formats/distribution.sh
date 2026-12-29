@@ -17,7 +17,7 @@ export FORGE_SCHEDULER=0 FORGE_HOME="$tmp/home" FORGE_NO_LLVM_FALLBACK=1
 forge="$repo/target/release/forge"
 packages=(
     forge-rt forge-serde forge-serde-derive forge-json forge-std-json forge-yaml forge-toml
-    forge-alloc-core forge-alloc-os forge-alloc-abi forge-allocator
+    forge-allocator-core forge-allocator-os forge-allocator-abi forge-allocator
     forge-hash forge-time forge-log forge-regex forge-std
 )
 args=()
@@ -184,7 +184,7 @@ EOF
 import sys, tomllib
 from pathlib import Path
 api = sys.argv[1]
-expected = {api, "forge-alloc-core", "forge-alloc-os", "forge-alloc-abi"}
+expected = {api, "forge-allocator-core", "forge-allocator-os", "forge-allocator-abi"}
 if api == "forge-std":
     expected.update(["forge-rt", "forge-serde", "forge-serde-derive"])
 deps = [p for p in tomllib.loads(Path("Cargo.lock").read_text())["package"] if "source" in p]
@@ -347,9 +347,9 @@ check_graph() {
     esac
     case "$mode" in
         alloc-hardened|full-hardened)
-            test "$(grep -Ec '^forge-alloc-(abi|core|os) .*\|.*hardened' "$tree")" -eq 3 ;;
-        alloc|full) ! grep -Eq '^forge-alloc-.*\|.*hardened' "$tree" || exit 1 ;;
-        *) ! grep -Fq 'forge-alloc-' "$tree" || exit 1 ;;
+            test "$(grep -Ec '^forge-allocator-(abi|core|os) .*\|.*hardened' "$tree")" -eq 3 ;;
+        alloc|full) ! grep -Eq '^forge-allocator-.*\|.*hardened' "$tree" || exit 1 ;;
+        *) ! grep -Fq 'forge-allocator-' "$tree" || exit 1 ;;
     esac
 }
 

@@ -8,7 +8,7 @@ fn main() {
         assert!(sdk.contains("#define FORGE_ALLOC_H"), "package from a checkout with symlinks enabled");
         "forge_alloc.h"
     } else {
-        "../forge-alloc-abi/include/forge_alloc.h"
+        "../forge-allocator-abi/include/forge_alloc.h"
     };
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-env=FORGE_ALLOC_HEADER={header}");

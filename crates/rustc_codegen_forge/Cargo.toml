@@ -15,7 +15,7 @@ forge = { workspace = true, optional = true }
 forge-wasm = { workspace = true, optional = true }
 forge-ir.workspace = true
 forge-lto.workspace = true
-forge-alloc-core.workspace = true
+forge-allocator-core.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
 memchr = { version = "2", default-features = false }

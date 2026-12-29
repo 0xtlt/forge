@@ -650,9 +650,9 @@ fn resolve_allocator_for_session(tcx: TyCtxt<'_>) -> ResolvedAllocator {
     let is_hardened = req == AllocatorRequest::ForgeHardened;
     let mode_label = if is_hardened { "forge-hardened" } else { "forge" };
     let expected_layout_id = if is_hardened {
-        forge_alloc_core::LAYOUT_ID_HARDENED
+        forge_allocator_core::LAYOUT_ID_HARDENED
     } else {
-        forge_alloc_core::LAYOUT_ID_FAST
+        forge_allocator_core::LAYOUT_ID_FAST
     };
     let fail_or_keep = |reason: &str| -> ResolvedAllocator {
         if matches!(req, AllocatorRequest::Forge | AllocatorRequest::ForgeHardened) {
@@ -2366,7 +2366,7 @@ fn cgu_body_cache_key_distinguishes_every_option() {
         ("forge_alloc", |m| {
             m.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
                 names: ["a", "z", "d", "r"].map(str::to_owned),
-                layout_id: forge_alloc_core::LAYOUT_ID,
+                layout_id: forge_allocator_core::LAYOUT_ID,
                 allow_redirect: true,
                 allow_fast_path: true,
             });
@@ -2381,21 +2381,21 @@ fn cgu_body_cache_key_distinguishes_every_option() {
     let mut fm_full = make_base();
     fm_full.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
         names: ["a", "z", "d", "r"].map(str::to_owned),
-        layout_id: forge_alloc_core::LAYOUT_ID,
+        layout_id: forge_allocator_core::LAYOUT_ID,
         allow_redirect: true,
         allow_fast_path: true,
     });
     let mut fm_no_fast = make_base();
     fm_no_fast.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
         names: ["a", "z", "d", "r"].map(str::to_owned),
-        layout_id: forge_alloc_core::LAYOUT_ID,
+        layout_id: forge_allocator_core::LAYOUT_ID,
         allow_redirect: true,
         allow_fast_path: false,
     });
     let mut fm_hardened = make_base();
     fm_hardened.opts.forge_alloc = Some(crate::backend::ForgeAlloc {
         names: ["a", "z", "d", "r"].map(str::to_owned),
-        layout_id: forge_alloc_core::LAYOUT_ID_HARDENED,
+        layout_id: forge_allocator_core::LAYOUT_ID_HARDENED,
         allow_redirect: true,
         allow_fast_path: false,
     });
