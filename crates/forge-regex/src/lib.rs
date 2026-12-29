@@ -299,10 +299,12 @@ impl Regex {
     }
 
     fn from_compiled(compiled: Arc<Compiled>) -> Self {
-        Self {
-            scratch: Mutex::new(Scratch::new(&compiled)),
-            compiled,
-        }
+        let scratch = Mutex::new(Scratch::new(&compiled));
+        // Apple targets allocate the pthread mutex on first lock. Pay
+        // that cost with the other scratch storage, before any search.
+        #[cfg(target_vendor = "apple")]
+        drop(scratch.lock().unwrap());
+        Self { scratch, compiled }
     }
 
     fn scratch(&self) -> MutexGuard<'_, Scratch> {

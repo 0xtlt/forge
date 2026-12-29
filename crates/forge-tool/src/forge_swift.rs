@@ -741,7 +741,7 @@ pub(crate) fn words(line: &str) -> Option<Vec<String>> {
 // --------------------------------------------------- the files of the units
 
 /// The most headers a key reads.
-const MAX_HEADERS: usize = 10_000;
+const MAX_HEADERS: usize = 200_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchKind {

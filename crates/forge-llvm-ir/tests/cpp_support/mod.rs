@@ -68,7 +68,15 @@ pub fn tool(name: &str, args: &[&str]) {
 
 /// Runs `clang++` with [`CFLAGS`].
 pub fn compile(target: &[&str], args: &[&str]) {
-    tool("clang++", &[target, CFLAGS, args].concat());
+    // Some Apple linkers fold identical instructions even when the LSDA
+    // names different catch types. Keep each specialization's handlers
+    // distinct in both the reference executable and mixed-object links.
+    let link: &[&str] = if cfg!(target_os = "macos") && !args.contains(&"-c") && !args.contains(&"-S") {
+        &["-Wl,-no_deduplicate"]
+    } else {
+        &[]
+    };
+    tool("clang++", &[target, CFLAGS, link, args].concat());
 }
 
 /// Compiles the LLVM IR file `ll` to the object `obj`, as `forge c++` does.

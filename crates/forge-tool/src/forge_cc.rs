@@ -1753,20 +1753,24 @@ fn run_guarded<T: Send + 'static>(
         return Err(expired());
     }
     let (done, result) = mpsc::channel();
+    // A worker can finish before the caller even reaches recv_timeout.
+    // Charge startup to the same budget and measure completion in the worker.
+    let start = Instant::now();
     let thread = std::thread::Builder::new().name("forge-cc".into()).stack_size(STACK).spawn(move || {
-        let _ = done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        let _ = done.send((start.elapsed(), outcome));
     });
     match thread {
         Err(e) => Err(Failure { reason: format!("no thread: {e}"), lasting: false, expired: false }),
-        Ok(_) => match result.recv_timeout(limit) {
-            Ok(Ok(result)) => result.map_err(Failure::from),
-            Ok(Err(payload)) => {
+        Ok(_) => match result.recv_timeout(limit.saturating_sub(start.elapsed())) {
+            Ok((elapsed, Ok(result))) if elapsed <= limit => result.map_err(Failure::from),
+            Ok((_, Err(payload))) => {
                 // Dropping it can panic again.
                 std::mem::forget(payload);
                 let message = message.lock().ok().and_then(|mut m| m.take()).unwrap_or_default();
                 Err(format!("panic: {message}").into())
             }
-            Err(_) => Err(expired()),
+            Ok((_, Ok(_))) | Err(_) => Err(expired()),
         },
     }
 }

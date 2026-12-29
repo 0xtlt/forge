@@ -21,6 +21,8 @@
 //! repairs its caches, but not the part in [`CURSOR`]. The database waits aside
 //! then, as the sources can be at fault as well. `space.rs` bounds what all
 //! these directories take.
+#[cfg(target_os = "macos")]
+mod macho;
 pub(super) mod unchanged;
 use super::space;
 use crate::file_lock::LockedFile;
@@ -124,6 +126,8 @@ struct Image {
     dir: PathBuf,
     dev: u64,
     ino: u64,
+    #[cfg(target_os = "macos")]
+    signed: Option<String>,
     mode: u32,
     digest: String,
     objects: Members,
@@ -840,7 +844,17 @@ pub(super) fn linked(scratch: &Path, staged: &Path, objects: &Members) -> io::Re
 
 fn staged_image(staged: &Path, objects: &Members) -> Option<Image> {
     let mut image = Executable::open(staged)?;
+    #[cfg(not(target_os = "macos"))]
     let digest = contents(&mut image.file)?;
+    #[cfg(target_os = "macos")]
+    let (digest, signed) = {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        image.file.read_to_end(&mut bytes).ok()?;
+        let digest = hash::hex_of(&bytes);
+        let signed = macho::signed_digest(&mut bytes, staged.file_name()?.as_encoded_bytes());
+        (digest, signed)
+    };
     image.still_named(staged)?;
     let staged = std::path::absolute(staged).ok()?;
     let stage = staged.ancestors().find(|dir| {
@@ -856,6 +870,8 @@ fn staged_image(staged: &Path, objects: &Members) -> Option<Image> {
         dir,
         dev: image.identity.dev,
         ino: image.identity.ino.try_into().ok()?,
+        #[cfg(target_os = "macos")]
+        signed,
         mode: image.mode,
         digest,
         objects: objects.clone(),
@@ -869,14 +885,21 @@ fn published(image: Image) -> Option<Product> {
         .flatten()
         .find(|entry| entry.ino() == image.ino && entry.metadata().is_ok_and(ours))?
         .path();
-    let checked = verified_file(&path, &image.digest, None, Some(image.mode))?;
+    let verify = |digest: String| {
+        let checked = verified_file(&path, &digest, None, Some(image.mode))?;
+        Some((digest, checked))
+    };
+    #[cfg(target_os = "macos")]
+    let (digest, checked) = image.signed.and_then(verify).or_else(|| verify(image.digest))?;
+    #[cfg(not(target_os = "macos"))]
+    let (digest, checked) = verify(image.digest)?;
     if checked.identity.dev != image.dev || checked.identity.ino != u128::from(image.ino) {
         return None;
     }
     Some(Product {
         path,
         mode: image.mode,
-        digest: image.digest,
+        digest,
         objects: image.objects,
     })
 }

@@ -198,6 +198,10 @@ impl Builder {
             && io::stderr().is_terminal()
             && std::env::var_os("NO_COLOR").is_none();
         let writer = Mutex::new(self.writer.unwrap_or_else(|| Box::new(io::stderr())));
+        // Apple targets allocate the pthread mutex on first lock. Keep
+        // that allocation in setup, outside the first record.
+        #[cfg(target_vendor = "apple")]
+        drop(writer.lock().unwrap());
         Ok(Logger {
             format: self.format,
             filter,

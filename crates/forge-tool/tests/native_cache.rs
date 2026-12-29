@@ -2397,6 +2397,26 @@ fn direct_mode_soundness_include_tail_pragma_and_warning_comment_desyncs() {
 }
 
 #[test]
+fn direct_mode_rechecks_a_symlink_skipped_by_pragma_once() {
+    let f = Fixture::new("once-symlink");
+    f.write("original.h", "#pragma once\n#define VALUE 1\n");
+    let alias = f.dir.join("src/alias.h");
+    symlink("original.h", &alias).unwrap();
+    f.write("a.c", "#include \"original.h\"\n#include \"alias.h\"\nint v(void) { return VALUE; }\n");
+    let args = ["-c", "a.c", "-o", "a.o"];
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(f.cc(&args, &[]).status.success());
+    let first = fs::read(f.dir.join("src/a.o")).unwrap();
+    let pre = f.preprocesses();
+    assert!(f.cc(&args, &[]).status.success());
+    assert_eq!(f.preprocesses(), pre);
+    fs::remove_file(alias).unwrap();
+    f.write("alias.h", "#undef VALUE\n#define VALUE 2\n");
+    assert!(f.cc(&args, &[]).status.success());
+    assert_ne!(fs::read(f.dir.join("src/a.o")).unwrap(), first);
+}
+
+#[test]
 fn direct_mode_catches_macro_pasted_clock_without_breaking_werror() {
     // R5 B2: token-pasted `__TIME__` / `__DATE__` / `__TIMESTAMP__` must be
     // caught via `-Wdate-time` on `-E` so it never serves a stale direct hit,

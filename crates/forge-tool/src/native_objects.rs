@@ -4615,6 +4615,7 @@ fn prepare_direct_after_lookup(
     }
 
     let search = collect_search_dirs(compiler, info, c, driver, cwd)?;
+    let mut aliases = Vec::new();
     let mut accounted: HashSet<(u64, u64)> = HashSet::with_capacity(included_inodes.len());
     let src_id = source_rec.id?;
     accounted.insert((src_id.dev, src_id.ino as u64));
@@ -4685,10 +4686,30 @@ fn prepare_direct_after_lookup(
                         if store::FileIdentity::from_metadata(&md) != Some(expected_id) {
                             return None;
                         }
-                        // Preprocessor line markers can omit a second name
-                        // skipped by #pragma once. Its alias could later split.
+                        // Line markers can omit a symlink skipped by #pragma once.
+                        // Keep both names in the same file group so a later split
+                        // invalidates the entry. A quoted include would need a
+                        // separate search from the directory of the alias.
                         if !included_paths.contains(cand) {
-                            return None;
+                            if !lmd.file_type().is_symlink()
+                                || !store::settled(&lmd, started)
+                                || included_paths.len() >= MAX_DIRECT_INCLUDED
+                                || outer_framework(cand).is_some()
+                            {
+                                return None;
+                            }
+                            let (alias, _) = read_file_record(cand, None)?;
+                            let original = key.file_records.iter().find(|r| r.path == alias.resolved)?;
+                            let scan = original.scan.as_ref()?;
+                            if alias.id != Some(expected_id)
+                                || alias.sha != original.sha
+                                || scan.uses_file_macro
+                                || scan.directives.iter().any(|d| d.kind == IncludeKind::Quote || d.next)
+                            {
+                                return None;
+                            }
+                            included_paths.insert(cand.clone());
+                            aliases.push(alias);
                         }
                         accounted.insert(inode);
                     } else {
@@ -4885,7 +4906,7 @@ fn prepare_direct_after_lookup(
         }
         let mut included = Vec::with_capacity(key.file_records.len());
         let mut file_groups = HashMap::with_capacity(key.file_records.len());
-        for rec in &key.file_records {
+        for rec in key.file_records.iter().chain(&aliases) {
             let path = normalize_direct_path(&rec.path, prefixes, shared_mode)?;
             let resolved = normalize_direct_path(&rec.resolved, prefixes, shared_mode)?;
             let id = rec.id?;
