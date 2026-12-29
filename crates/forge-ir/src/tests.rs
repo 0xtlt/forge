@@ -2938,35 +2938,44 @@ block4(u: i64, w: i64):
         seed ^= seed << 17;
         (seed % n as u64) as usize
     };
-    for _ in 0..4000 {
+    let mut owned = 0;
+    for round in 0..4000 {
         let mut m = base.clone();
         let f = m.bodies[1].as_mut().unwrap();
+        // Every other body has lists that cross the words of the claimed set.
+        // Few edits leave many bodies owned; many leave few.
+        let odds = if round % 4 < 2 { 2 } else { 12 };
+        let longest = if round % 2 == 0 { 3 } else { 80 };
+        if longest > 3 {
+            let v = f.pool[0];
+            f.pool.resize(700, v);
+        }
         let n = f.pool.len();
         let rand_list = |next: &mut dyn FnMut(usize) -> usize| {
             let start = next(n);
-            ValueList { start: start as u32, len: next(n - start + 1).min(3) as u32 }
+            ValueList { start: start as u32, len: next((n - start).min(longest) + 1) as u32 }
         };
         let tables = f.switches.len();
         let insts: Vec<Inst> = f.layout_insts().map(|(_, i)| i).collect();
         for &i in &insts {
             let mut d = *f.inst(i);
             match &mut d {
-                InstData::Call { args, .. } | InstData::Return { args } if next(2) == 0 => *args = rand_list(&mut next),
+                InstData::Call { args, .. } | InstData::Return { args } if next(odds) == 0 => *args = rand_list(&mut next),
                 InstData::Brif { then_dest, else_dest, .. } => {
                     for e in [then_dest, else_dest] {
-                        if next(2) == 0 {
+                        if next(odds) == 0 {
                             e.args = rand_list(&mut next);
                         }
                     }
                 }
-                InstData::Switch { table, .. } if next(2) == 0 => *table = SwitchRef::new(next(tables)),
+                InstData::Switch { table, .. } if next(odds) == 0 => *table = SwitchRef::new(next(tables)),
                 _ => {}
             }
             f.insts[i.index()] = d;
         }
         for t in f.switches.iter_mut() {
             for k in 0..=t.cases.len() {
-                if next(2) == 0 {
+                if next(odds) == 0 {
                     let l = rand_list(&mut next);
                     match t.cases.get_mut(k) {
                         Some(c) => c.1.args = l,
@@ -2976,11 +2985,16 @@ block4(u: i64, w: i64):
             }
         }
         let before = operand_lists(f);
+        // The walk that lets an owned body skip the repair decides the same.
+        assert_eq!(f.owns_pool_entries(), f.first_shared_pool_entry().is_none(), "{f}");
+        owned += usize::from(f.owns_pool_entries());
         f.unshare_pool_entries();
         assert_eq!(f.first_shared_pool_entry(), None, "{f}");
+        assert!(f.owns_pool_entries(), "{f}");
         assert_eq!(operand_lists(f), before, "{f}");
         assert!(!f.unshare_pool_entries());
     }
+    assert!((100..3900).contains(&owned), "both answers are exercised: {owned} owned");
 }
 
 /// Two returns share one list `[v]` (a body recorded before pool

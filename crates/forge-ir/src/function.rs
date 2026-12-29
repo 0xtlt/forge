@@ -784,6 +784,52 @@ impl Function {
         None
     }
 
+    /// Whether every laid-out instruction owns its operand lists and switch
+    /// table: [`Function::first_shared_pool_entry`] finds nothing, in one
+    /// read-only walk that claims a list's slots a word at a time. `false`
+    /// as well for a corrupt body (an index out of range), which the walks
+    /// of [`Function::unshare_pool_entries`] then look at entry by entry.
+    pub(crate) fn owns_pool_entries(&self) -> bool {
+        let n = self.pool.len();
+        let mut slots: SmallVec<[u64; 32]> = smallvec::smallvec![0; n.div_ceil(64)];
+        let mut claim = |l: ValueList| -> bool {
+            let (mut at, end) = (l.start as usize, l.start as usize + l.len as usize);
+            if end > n {
+                return false;
+            }
+            while at < end {
+                let bit = at % 64;
+                let take = (64 - bit).min(end - at);
+                let mask = (u64::MAX >> (64 - take)) << bit;
+                let word = &mut slots[at / 64];
+                if *word & mask != 0 {
+                    return false;
+                }
+                *word |= mask;
+                at += take;
+            }
+            true
+        };
+        let mut tables = BitSet::new(self.switches.len());
+        self.layout.iter().all(|b| {
+            let Some(block) = self.blocks.get(b.index()) else { return false };
+            block.insts.iter().all(|i| match self.insts.get(i.index()) {
+                Some(InstData::Call { args, .. } | InstData::CallIndirect { args, .. } | InstData::Return { args }) => claim(*args),
+                Some(InstData::Jump { dest }) => claim(dest.args),
+                Some(InstData::Brif { then_dest: x, else_dest: y, .. } | InstData::Invoke { normal: x, unwind: y, .. }) => {
+                    claim(x.args) && claim(y.args)
+                }
+                Some(InstData::Switch { table, .. }) => {
+                    self.switches.get(table.index()).is_some_and(|t| {
+                        tables.insert(table.index()) && t.cases.iter().all(|c| claim(c.1.args)) && claim(t.default.args)
+                    })
+                }
+                Some(_) => true,
+                None => false,
+            })
+        })
+    }
+
     /// Re-establishes the pool-ownership invariant (see
     /// [`Function::first_shared_pool_entry`]) without changing the values
     /// any operand reads, in two walks over the laid-out instructions:
@@ -826,6 +872,12 @@ impl Function {
     /// [`Function::try_unshare_pool_entries`] with the pool's end held to
     /// `slot_cap` (`u32::MAX` but in tests, which cannot build `2^32` slots).
     pub(crate) fn unshare_within(&mut self, budget: usize, slot_cap: usize) -> Result<bool, PoolFull> {
+        // Almost every body already owns its entries, and the walks below
+        // then change nothing (`wave33_pool_check_reuse.lean`:
+        // `unshare_owned_id`, `check_sound`).
+        if self.owns_pool_entries() {
+            return Ok(false);
+        }
         let mut left = budget;
         let mut charge = |bytes: usize| -> Result<(), PoolFull> {
             left = left.checked_sub(bytes).ok_or(PoolFull)?;
