@@ -197,6 +197,31 @@ fn pairwise(from: u32, levels: u32, signed: bool, accumulate: bool) -> String {
 }
 
 #[test]
+fn unsigned_byte_pairs_reduce_directly_to_uaddlv() {
+    let reduction = |signed| pairwise(8, 1, signed, false)
+        .replace("-> v128", "-> i16")
+        .replace("return sum0", "r = vreduce_iadd.i16x8 sum0\n  return r");
+    let src = reduction(false);
+    let has_uaddlv = |ir: &str| compile(ir).iter().any(|&word| word & !0x3ff == 0x6e30_3800);
+    assert!(has_uaddlv(&src));
+    assert!(pairs(&lower(&src, false)).is_empty());
+
+    // The pair sums must be exact, unsigned and used only by the reduction.
+    for other in [
+        reduction(true),
+        src.replace("vushr.i16x8 t,", "vushr.i16x8 acc,"),
+        src.replace("0xff00ff00ff00ff", "0x7f007f007f007f"),
+        src.replace("0x8000800080008", "0x7000700070007"),
+    ] {
+        assert_ne!(other, src);
+        assert!(!has_uaddlv(&other), "{other}");
+    }
+    let shared = src.replace("return r", "q = vreduce_umax.i16x8 sum0\n  both = iadd r, q\n  return both");
+    assert!(!has_uaddlv(&shared));
+    assert_eq!(pairs(&lower(&shared, false)), [(VecOp2::Uaddlp, 0)]);
+}
+
+#[test]
 fn pairwise_widening_adds_are_addlp_and_adalp() {
     for signed in [false, true] {
         let (addlp, adalp, dot) = if signed { (VecOp2::Saddlp, VecAccOp::Sadalp, VecAccOp::Sdot) } else { (VecOp2::Uaddlp, VecAccOp::Uadalp, VecAccOp::Udot) };

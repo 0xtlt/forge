@@ -303,6 +303,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
                 c(&format!("rev32 v1.{t}, v2.{t}"), enc_vec_rr(VecOp2::Rev32, sz, 1, 2));
             }
         }
+        c("uaddlv h1, v2.16b", enc_vec_reduce(VecRedOp::Uaddlv, 0, 1, 2));
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
         c("rbit v1.16b, v2.16b", enc_vec_rr(VecOp2::Rbit, 0, 1, 2));
         c("rbit v31.16b, v30.16b", enc_vec_rr(VecOp2::Rbit, 0, 31, 30));

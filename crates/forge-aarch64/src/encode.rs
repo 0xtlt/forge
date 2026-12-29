@@ -869,6 +869,7 @@ pub fn enc_vec_reduce(op: VecRedOp, size: u8, rd: u32, rn: u32) -> u32 {
     let pair = |u: u32, s: u32, opc: u32| 0x5E30_0800 | (u << 29) | (s << 22) | (opc << 12) | (rn << 5) | rd;
     match op {
         Addv => across(0, sz, 0b11011),
+        Uaddlv => across(1, sz, 0b00011),
         Smaxv => across(0, sz, 0b01010),
         Sminv => across(0, sz, 0b11010),
         Umaxv => across(1, sz, 0b01010),
